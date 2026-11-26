@@ -1,0 +1,254 @@
+"""存储包的对外类：服务层只跟它打交道。
+
+每个公开方法从连接池借一个连接、跑一个事务，再把决定对象返回给服务层。
+类名沿用改造前的 DurableTaskStore（状态现在持久在 PostgreSQL 里，仍然「持久」），
+方法名也沿用；语义变了的两个已改名：find_existing（只读的重复提交检查，不再补写请求体）、
+list_queued_tasks（启动时只取排队中的任务，运行中的任务交给租约到期清理）。
+"""
+from __future__ import annotations
+
+import uuid
+from typing import Callable, List, Optional, Tuple
+
+import psycopg
+
+from app.models import (
+    AcquireWorkspaceRequest,
+    AcquireWorkspaceResponse,
+    ExecuteRequest,
+    ExecuteResult,
+    Task,
+    WorkspaceExpiryCandidate,
+    WorkspaceState,
+)
+from app.store import tasks, workspaces
+from app.store._pool import ConnectionPool
+
+
+def _is_uuid(value: str) -> bool:
+    """外部传来的任务号、工作区号必须是 UUID；不是就按「不存在」处理，与改造前查不到字典键一致。"""
+    try:
+        uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return True
+from app.store.contracts import (
+    DELETE_MISSING,
+    CancelDecision,
+    CompletionCandidate,
+    CreateDecision,
+    DeleteDecision,
+    ExclusiveBegin,
+    QueryDecision,
+    SealDecision,
+)
+
+
+class DurableTaskStore:
+    def __init__(
+        self,
+        conninfo: str,
+        *,
+        instance_id: str,
+        queue_cap: Optional[int] = 128,
+        lease_seconds: float = 90.0,
+        queue_wait_seconds: float = 30.0,
+        retention_days: int = 30,
+        workspace_creation_enabled: bool = True,
+        max_connections: int = 8,
+    ):
+        """conninfo 是 libpq 连接串（postgresql://...）；instance_id 是本实例的身份，写进租约的持有实例字段。
+
+        queue_cap 是排队上限（None 表示不限）；lease_seconds 是租约到期时长，续租间隔由服务层安排；
+        queue_wait_seconds 是从登记时刻起的排队等待上限；retention_days 是历史记录保留天数。
+        """
+        if not instance_id:
+            raise ValueError("instance_id must not be blank")
+        self.instance_id = instance_id
+        self.queue_cap = queue_cap
+        self.lease_seconds = lease_seconds
+        self.queue_wait_seconds = queue_wait_seconds
+        self.retention_days = retention_days
+        self.workspace_creation_enabled = workspace_creation_enabled
+        self._pool = ConnectionPool(
+            lambda: psycopg.connect(conninfo, autocommit=True, options="-c timezone=UTC"),
+            max_size=max_connections,
+        )
+
+    def close(self) -> None:
+        """关闭连接池；之后不能再调用任何方法。"""
+        self._pool.close()
+
+    # ------------------------------------------------------------ 任务：登记
+
+    def create_with_admission(self, task: Task, admission: Optional[Callable[[], object]] = None) -> CreateDecision:
+        """登记任务；新任务登记成功后在同一个事务里调用 admission（通常是放进本地执行队列）。
+
+        admission 抛异常时整个事务回滚，任务不留记录，与改造前一致；重复提交不调用 admission。
+        调用期间持有的是跨实例的排队名额锁，所以 admission 必须立即返回：不能阻塞等待，
+        也不能再向本存储包借连接。
+        """
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                decision = tasks.create_task(
+                    conn, task=task, queue_cap=self.queue_cap,
+                    creation_enabled=self.workspace_creation_enabled,
+                )
+                if admission is not None and decision.task is not None and not decision.existing:
+                    admission()
+        return decision
+
+    def find_existing(self, request: ExecuteRequest) -> Optional[CreateDecision]:
+        """登记前的重复提交检查（只读）。"""
+        with self._pool.connection() as conn:
+            return tasks.find_existing(
+                conn, request=request, creation_enabled=self.workspace_creation_enabled
+            )
+
+    # ------------------------------------------------------------ 任务：开始与写回
+
+    def begin_execution_exclusive(self, task_id: str) -> ExclusiveBegin:
+        if not _is_uuid(task_id):
+            return ExclusiveBegin(task=None)
+        with self._pool.connection() as conn:
+            return tasks.begin_execution_exclusive(
+                conn, task_id=task_id, instance_id=self.instance_id, lease_seconds=self.lease_seconds
+            )
+
+    def complete_execution(self, task_id: str, candidate: CompletionCandidate) -> Task:
+        with self._pool.connection() as conn:
+            return tasks.complete_execution(
+                conn, task_id=task_id, instance_id=self.instance_id, candidate=candidate
+            )
+
+    # ------------------------------------------------------------ 任务：读取
+
+    def get(self, task_id: str) -> Optional[Task]:
+        if not _is_uuid(task_id):
+            return None
+        with self._pool.connection() as conn:
+            return tasks.get_task(conn, task_id)
+
+    def get_by_operation_id(self, operation_id: str) -> Optional[Task]:
+        with self._pool.connection() as conn:
+            return tasks.get_by_operation_id(conn, operation_id)
+
+    def list_queued_tasks(self, limit: int = 1000) -> List[Task]:
+        """启动时取排队中的任务（按登记先后），交给服务层重新入队。"""
+        with self._pool.connection() as conn:
+            return tasks.list_queued_tasks(conn, limit=limit)
+
+    # ------------------------------------------------------------ 任务：取消
+
+    def cancel_by_task_id(self, cancel_request_id: str, task_id: str, reason: str) -> CancelDecision:
+        """按任务号取消。cancel_request_id 保留在签名里但不再落库：重复提交返回任务当前记录。"""
+        del cancel_request_id
+        if not _is_uuid(task_id):
+            return CancelDecision("NOT_FOUND", None, None)
+        with self._pool.connection() as conn:
+            return tasks.cancel_by_task_id(conn, task_id=task_id, reason=reason)
+
+    def cancel_by_operation(
+        self, cancel_request_id: str, operation_id: str, request_fingerprint: str, reason: str
+    ) -> CancelDecision:
+        """按操作号取消；操作号还没登记时登记一条没有请求体的已取消任务。"""
+        del cancel_request_id
+        with self._pool.connection() as conn:
+            return tasks.cancel_by_operation(
+                conn, operation_id=operation_id, fingerprint=request_fingerprint, reason=reason
+            )
+
+    # ------------------------------------------------------------ 容器身份
+
+    def prepare_container_identity(self, task_id: str, deployment_id: str = "stable") -> dict:
+        with self._pool.connection() as conn:
+            return tasks.prepare_container_identity(
+                conn, task_id=task_id, instance_id=self.instance_id, deployment_id=deployment_id
+            )
+
+    def record_container_id(self, task_id: str, container_id: Optional[str]) -> None:
+        with self._pool.connection() as conn:
+            tasks.record_container_id(conn, task_id=task_id, container_id=container_id)
+
+    # ------------------------------------------------------------ 后台动作
+
+    def renew_leases(self) -> int:
+        """本实例持有的运行中任务全部续租。返回续上的条数。"""
+        with self._pool.connection() as conn:
+            return tasks.renew_leases(conn, instance_id=self.instance_id, lease_seconds=self.lease_seconds)
+
+    def expire_leases(self, batch: int = 100) -> Tuple[int, int, int]:
+        """把到期的运行中任务记失败并处理所属工作区，返回 (任务数, 标脏的工作区数, 一并记失败的排队任务数)。"""
+        with self._pool.connection() as conn:
+            return tasks.expire_leases(conn, batch=batch)
+
+    def fail_queue_timeouts(self, build_result: Optional[Callable[[Task, int], ExecuteResult]] = None) -> int:
+        """把等待超过上限的排队任务记失败（排队超时）。返回条数。"""
+        with self._pool.connection() as conn:
+            return tasks.fail_queue_timeouts(
+                conn, wait_seconds=self.queue_wait_seconds, build_result=build_result
+            )
+
+    def sweep_retention(self) -> Tuple[int, int]:
+        """历史数据清理：终态任务、已删除的工作区行、没有目录的封存行满保留期删行。返回 (任务数, 工作区数)。"""
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                removed_tasks = tasks.sweep_task_retention(conn, retention_days=self.retention_days)
+                removed_workspaces = workspaces.sweep_workspace_retention(
+                    conn, retention_days=self.retention_days
+                )
+        return removed_tasks, removed_workspaces
+
+    # ------------------------------------------------------------ 工作区
+
+    def acquire_workspace(self, request: AcquireWorkspaceRequest) -> AcquireWorkspaceResponse:
+        with self._pool.connection() as conn:
+            return workspaces.acquire_workspace(
+                conn,
+                workspace_id=str(uuid.uuid4()),
+                run_id=request.run_id,
+                known_workspace_id=request.known_workspace_id,
+                known_generation=request.known_workspace_generation,
+                creation_enabled=self.workspace_creation_enabled,
+            )
+
+    def get_workspace(self, workspace_id: str) -> Optional[WorkspaceState]:
+        if not _is_uuid(workspace_id):
+            return None
+        with self._pool.connection() as conn:
+            return workspaces.get_workspace(conn, workspace_id)
+
+    def seal_workspace(self, run_id: str, idempotency_key: str) -> SealDecision:
+        with self._pool.connection() as conn:
+            return workspaces.seal_workspace(conn, run_id=run_id, idempotency_key=idempotency_key)
+
+    def query_workspace(self, run_id: str) -> QueryDecision:
+        with self._pool.connection() as conn:
+            return workspaces.query_workspace(conn, run_id)
+
+    def list_workspace_expiry_candidates(
+        self, page_size: int, page_token: str = ""
+    ) -> Tuple[List[WorkspaceExpiryCandidate], str]:
+        with self._pool.connection() as conn:
+            return workspaces.list_workspace_expiry_candidates(
+                conn, page_size=page_size, page_token=page_token
+            )
+
+    def delete_workspace_begin(
+        self, workspace_id: str, idempotency_key: str, expected_last_active_at: Optional[str] = None
+    ) -> DeleteDecision:
+        if not _is_uuid(workspace_id):
+            return DeleteDecision(outcome=DELETE_MISSING)
+        with self._pool.connection() as conn:
+            return workspaces.delete_workspace_begin(
+                conn,
+                workspace_id=workspace_id,
+                idempotency_key=idempotency_key,
+                expected_last_active_at=expected_last_active_at,
+            )
+
+    def delete_workspace_finish(self, workspace_id: str, disk_removed: bool) -> DeleteDecision:
+        if not _is_uuid(workspace_id):
+            return DeleteDecision(outcome=DELETE_MISSING)
+        with self._pool.connection() as conn:
+            return workspaces.delete_workspace_finish(conn, workspace_id=workspace_id, disk_removed=disk_removed)
