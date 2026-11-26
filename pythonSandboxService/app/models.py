@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, List, Optional
@@ -25,28 +26,10 @@ class TaskStatus(str, Enum):
     CANCELED = "CANCELED"
 
 
-# 260809-26Q3-stage1-w2 D11 (task #108): how a CANCELED terminal state was
-# evidenced.  Frozen by codex d6841a2e's four rules: a cancellation is only
-# real when the execution layer OBSERVED it — a stop request or an issued
-# kill alone is never enough (rule 4), and a child that finished before the
-# stop took effect keeps its genuine SUCCEEDED/FAILED result (rule 3).
-class CancellationEvidence(str, Enum):
-    NONE = "none"
-    # by_operation cancel arrived BEFORE any create was persisted: tombstone
-    # task (schema v3), no request ever existed, nothing ever ran.
-    PRE_CREATE_CANCEL = "pre_create_cancel"
-    # cancel arrived while the task was QUEUED: terminalized inside the store
-    # lock before any worker started it — nothing ever ran.
-    QUEUED_CANCEL = "queued_cancel"
-    # cancel arrived after dispatch but execution never started (the pool
-    # Future was canceled before a container worker picked the job up).
-    CANCELED_BEFORE_START = "canceled_before_start"
-    # the bounded wrapper OBSERVED the cancel marker (owned by the
-    # container's unprivileged user — deletable by the same-uid user child,
-    # the cancel-resistance trade-off frog accepted 2026-08-18) and, because
-    # of it, killed its own child process group — the only evidence that
-    # justifies CANCELED for a task whose child was actually running.
-    MARKER_OBSERVED = "marker_observed"
+# 改造前这里定义的「取消是怎么确认的」分级枚举（cancellation_evidence）已随
+# 状态迁入 PostgreSQL 移除：执行器自己知道容器是被停掉的还是已经跑完，写终态
+# 时直接给出 CANCELED／SUCCEEDED／FAILED（设计 3.3 节），分级字段不进接口，
+# 存储包也不再保留这一列。
 
 
 class ExecuteRequest(BaseModel):
@@ -167,8 +150,8 @@ class ExecuteRequest(BaseModel):
             )
         if self.run_id and self.operation_id:
             # operationId embeds the Run identity (runId:toolCallId:attempt,
-            # task_store._validate_identity); a mismatched pair is rejected
-            # before any state mutation.
+            # 存储包 normalize_identity 校验同一格式); a mismatched pair is
+            # rejected before any state mutation.
             if not self.operation_id.startswith(self.run_id + ":"):
                 raise ValueError("operation_id Run prefix does not match run_id")
         # Dataset rules keyed off the
@@ -518,10 +501,9 @@ class Task(BaseModel):
     # 260809-26Q3-stage1-w2 D11 (task #108, schema v3): request is None ONLY
     # for a pre-create cancel tombstone — a by_operation cancel that arrived
     # before any create payload was persisted, so there was never a request
-    # to store.  The first matching create ADOPTS the tombstone and fills the
-    # request (plus payload digest / frozen limits / image ref).  Every
-    # non-tombstone task always carries its request; v1/v2 state files can
-    # never contain a request-less task (task_store._load enforces both).
+    # to store.  A later create with the same operation_id returns this
+    # canceled task as-is; the request body is never back-filled.  Every
+    # other task always carries its request.
     request: Optional[ExecuteRequest] = None
     result: Optional[ExecuteResult] = None
     error: Optional[str] = None
@@ -542,14 +524,13 @@ class Task(BaseModel):
     runtime_image_ref: Optional[str] = None
     # === end work-package-C (ccqwen) ===
     # === 260809-26Q3-stage1-w2 D11 (task #108): cancellation bookkeeping ===
-    # cancellation_evidence records HOW the CANCELED terminal state was
-    # evidenced (see CancellationEvidence); it stays NONE for every task that
-    # was never canceled.  cancel_requested is the durable audit flag that a
-    # cancel was asked for a RUNNING task (it does NOT by itself justify a
-    # forced CANCELED — d6841a2e rule 4).  cancel_reason carries the
-    # caller-supplied audit reason (USER_REQUEST / QUEUE_TIMEOUT /
-    # RUN_CANCELED / TOOLJOB_FINALIZER), never used for routing.
-    cancellation_evidence: CancellationEvidence = CancellationEvidence.NONE
+    # cancel_requested is the durable audit flag that a cancel was asked for
+    # a RUNNING task (the executor still decides the terminal state after it
+    # stops the container).  cancel_reason carries the caller-supplied audit
+    # reason (USER_REQUEST / QUEUE_TIMEOUT / RUN_CANCELED /
+    # TOOLJOB_FINALIZER), never used for routing.  改造前的
+    # cancellation_evidence 分级字段已删除：执行器写终态时直接定
+    # CANCELED／SUCCEEDED／FAILED。
     cancel_reason: Optional[str] = None
     cancel_requested: bool = False
     # === end D11 (task #108) ===
@@ -873,10 +854,26 @@ class QueryWorkspaceResponse(BaseModel):
 
 
 class ListWorkspaceExpiryCandidatesRequest(BaseModel):
-    """Bounded page over this instance's local non-DELETED workspaces."""
+    """Bounded page over this instance's local non-DELETED workspaces.
+
+    The token is the workspace_id of the previous page's last row (issued by
+    the store); the store compares it as a UUID in SQL, so a token that is
+    not a UUID is an input error rejected at the edge (400), never a
+    database cast failure.
+    """
 
     page_size: int = Field(..., gt=0)
     page_token: str = ""
+
+    @model_validator(mode="after")
+    def validate_page_token(self) -> "ListWorkspaceExpiryCandidatesRequest":
+        self.page_token = self.page_token.strip()
+        if self.page_token:
+            try:
+                uuid.UUID(self.page_token)
+            except (ValueError, AttributeError, TypeError):
+                raise ValueError("page_token must be a workspace_id issued by this endpoint") from None
+        return self
 
 
 class WorkspaceExpiryCandidate(BaseModel):
@@ -903,6 +900,12 @@ class OperationLookupResponse(BaseModel):
     status: Optional[TaskStatus] = None
     request_fingerprint: Optional[str] = None
     error: Optional[str] = None
+
+
+class InflightImageRefsResponse(BaseModel):
+    """镜像清理脚本的只读接口的回答：排队中与运行中的任务正在引用的镜像，去重。"""
+
+    refs: List[str] = Field(default_factory=list)
 
 
 # === 260809-26Q3-stage1-w2 D11 (task #108): POST /tasks/cancel API ===

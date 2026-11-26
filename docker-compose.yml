@@ -726,6 +726,14 @@ services:
     environment:
       AF_SANDBOX_DATA_DIR: /data/database_fetched
       AF_SANDBOX_DEBUG: ${AF_SANDBOX_DEBUG:-false}
+      # 任务与工作区状态存 PostgreSQL 主库（v1.5 需求 02）：与其他服务同一组主库变量同源，
+      # 服务启动时据此拼连接串（也可用 AF_SANDBOX_STORE_DSN 直接给 libpq 连接串覆盖）。
+      # 两处都没有时服务启动即拒绝。
+      AF_DB_MAIN_HOST: ${AF_DB_MAIN_HOST:-host.docker.internal}
+      AF_DB_MAIN_PORT: ${AF_DB_MAIN_PORT:-5432}
+      AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
+      AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
+      AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
       AF_SANDBOX_MAX_CONCURRENCY: ${AF_SANDBOX_MAX_CONCURRENCY:-20}
       AF_SANDBOX_EXECUTION_TIMEOUT: ${AF_SANDBOX_EXECUTION_TIMEOUT:-5}
       # D13 release-binding (codex a1b749ad single-writer裁定): canonical companion
@@ -771,7 +779,6 @@ services:
       # 来源从 python-sandbox /health 回读（queue_wait_timeout_seconds/_source）。
       AF_SANDBOX_QUEUE_WAIT_TIMEOUT: ${AF_SANDBOX_QUEUE_WAIT_TIMEOUT:-30}
       AF_SANDBOX_WORKSPACE_ROOT: /sandbox/runs
-      AF_SANDBOX_TASK_STORE_PATH: /data/sandbox_tasks/state.json
       AF_SANDBOX_COMPAT_INPUT_PATH: "true"
       # 持久工作区（默认关闭）。开启时与预热池互斥（同真即拒绝启动）。
       # AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT 是宿主绝对根目录：部署层把同一

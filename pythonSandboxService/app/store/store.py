@@ -138,6 +138,11 @@ class DurableTaskStore:
         with self._pool.connection() as conn:
             return tasks.list_queued_tasks(conn, limit=limit)
 
+    def list_inflight_image_refs(self) -> List[str]:
+        """排队中与运行中的任务引用的镜像（去重）。镜像清理脚本的只读接口用它。"""
+        with self._pool.connection() as conn:
+            return tasks.list_inflight_image_refs(conn)
+
     # ------------------------------------------------------------ 任务：取消
 
     def cancel_by_task_id(self, cancel_request_id: str, task_id: str, reason: str) -> CancelDecision:

@@ -1,43 +1,25 @@
-"""Persistent-workspace lifecycle tests (store, config and transport shape).
+"""持久工作区生命周期测试（PostgreSQL 存储包、配置互斥与 HTTP 传输形状）。
 
-These tests pin the persistent-workspace single-writer contract on the
-synchronous store level (plus the config mutex and the HTTP transport
-shape). Everything here runs WITHOUT Docker; the container-level
-behaviors (uid probe, shared directory, restart sweep) live in
-test_workspace_docker.py behind AF_RUN_DOCKER_TESTS.
+本文件把改造前针对本地文件存储（已删除的 app/task_store.py）写的生命周期
+用例迁到新的 PostgreSQL 存储包（app/store）上，逐条保住同一批可观察行为：
+申请 → 登记 → 开始（占用单写者名额）→ 写回（释放名额）→ 删除两阶段。
+一切不连 Docker；容器层的对账行为里只有「身份元组双向比对」这类纯逻辑留在
+这里（假 Docker 客户端），真实 Docker 的用例仍在 test_workspace_docker.py。
 
-Covered groups:
+与改造前有意不同的行为（按新存储包的语义写成期望，不算缺陷）：
 
-* positive acceptance: legacy path unchanged, workspace path
-  acquire → create → begin (holder slot) → complete → release;
-* 同盘排队和标脏规则：只有带可信停止证明的成功或普通失败释放工作区；
-  其他持有者终态标脏工作区，并明确失败仍在排队的同盘任务；
-* late-duplicate safety: a create refused by the workspace gate refuses
-  again when a duplicate of the same operation arrives later (the gate
-  is a pure function of monotone durable state, so no orphan task can
-  appear after the caller finalized on the refusal);
-* replay visibility: a task admitted before the workspace turned dirty
-  is found by the operationId lookup even though a create replay of the
-  same operation is refused — the authoritative recovery path is the
-  query, not the replay;
-* admission quota: the durable count of QUEUED tasks caps concurrent
-  creates (threads), a RUNNING transition frees a slot, an idempotent
-  replay never takes a second slot;
-* crash window: a restart dirties the abandoned RUNNING holder's
-  workspace, fails its QUEUED siblings, and requeues only healthy
-  QUEUED tasks;
-* delete state machine: busy-while-held, two-phase removal with
-  terminalized QUEUED siblings, retryable failure on a failed removal,
-  idempotent repeats, and stable refusals for the dead identity;
-* switch routing: creation off blocks NEW workspaces only; existing
-  ones keep being served (create + delete) after the switch flips off;
-* config mutex: the warm pool and the persistent workspace cannot be
-  enabled together (startup fails closed);
-* transport shape: the create refusal answers 200 with an empty
-  task_id, absent status and the workspace_result machine field; the
-  acquire/delete endpoints map their business outcomes.
+* 写回终态一律正常释放工作区（改造前：不可信的失败/超时/取消/OOM 会标脏）；
+  现在标脏只发生在「租约到期清理」（expire_leases）：任务记失败 OWNER_LOST、
+  工作区标脏（dirtied_by_task_id），同盘排队任务一并记失败 WORKSPACE_DIRTY；
+* recover_after_restart 已删除：进程死亡后的运行中任务由租约到期扫描处理，
+  启动重排只取数据库里排队中的任务（list_queued_tasks）；
+* 工作区状态在库里是大写、模型里是小写；acquire 对已删除的行原样返回；
+* 排队名额以数据库里 QUEUED 行数为权威（advisory lock 下计数）。
+
+运行条件：环境变量 AF_SANDBOX_STORE_TEST_DSN 指向测试库（StoreTestBase 负责
+建表、清表并把 main.task_store 换成本用例的实例）；没设 DSN 时存储相关的类
+整体跳过，配置校验、compose 合同这类不碰存储的类照常运行。
 """
-
 from __future__ import annotations
 
 import asyncio
@@ -48,26 +30,39 @@ import tempfile
 import threading
 import types
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
-from app.models import (
-    SandboxResourceUsage,
+# --- 环境前置：必须在导入 app.* 之前设置（load_config 要求显式镜像引用） ---
+os.environ.setdefault(
+    "AF_SANDBOX_IMAGE",
+    "sha256:" + "a" * 64,
+)
+os.environ.setdefault("AF_SANDBOX_IMAGE_ALLOW_DEV_TAG", "true")
+
+llm_sandbox = types.ModuleType("llm_sandbox")
+llm_sandbox.SandboxSession = object
+llm_sandbox_exceptions = types.ModuleType("llm_sandbox.exceptions")
+llm_sandbox_exceptions.SandboxTimeoutError = TimeoutError
+sys.modules.setdefault("llm_sandbox", llm_sandbox)
+sys.modules.setdefault("llm_sandbox.exceptions", llm_sandbox_exceptions)
+
+from app.models import (  # noqa: E402
     AcquireWorkspaceRequest,
-    AcquireWorkspaceResponse,
-    CancellationEvidence,
     DeleteWorkspaceRequest,
     ExecuteRequest,
     ExecuteResult,
+    SandboxResourceUsage,
     Task,
     TaskStatus,
     WorkspaceResult,
     WorkspaceStatus,
 )
-from app.task_store import (
+from app.store import (  # noqa: E402
     DELETE_BUSY,
     DELETE_DONE,
     DELETE_MISSING,
@@ -79,43 +74,19 @@ from app.task_store import (
     OperationConflictError,
     request_payload_digest,
 )
+from tests.store_test_base import (  # noqa: E402
+    DSN,
+    FINGERPRINT_A,
+    FINGERPRINT_B,
+    StoreTestBase,
+    ws_request,
+)
 
-FINGERPRINT_A = "sha256:" + "a" * 64
+from app import main  # noqa: E402
+from app.canonical_fingerprint import spec_from_request  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
 IMAGE_REF = "registry.local/alphafrog/runtime@sha256:" + "f" * 64
-
-
-def ws_request(
-    run_id: str,
-    workspace_id: str,
-    generation: str = "1",
-    code: str = "print(1)",
-    call: str = "call-1",
-    fingerprint: str = FINGERPRINT_A,
-) -> ExecuteRequest:
-    """A workspace-enabled request: three identity fields, no dataset.
-
-    A workspace request may carry no dataset (later calls of the same Run
-    read what earlier calls left in the workspace); the validator accepts
-    dataset_id=None exactly in this shape.
-    """
-    return ExecuteRequest(
-        dataset_id=None,
-        code=code,
-        operation_id=f"{run_id}:{call}:1",
-        request_fingerprint=fingerprint,
-        resource_class="STANDARD",
-        memory_limit_bytes=512 * 1024 * 1024,
-        timeout_millis=60_000,
-        runtime_environment_version="python-runtime-v1",
-        canonical_spec_schema_version="sandbox_create_v1",
-        code_hash="sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest(),
-        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-        libraries_digest="sha256:" + "d" * 64,
-        sandbox_options_digest="sha256:" + "e" * 64,
-        run_id=run_id,
-        workspace_id=workspace_id,
-        workspace_generation=generation,
-    )
 
 
 def legacy_request(
@@ -123,7 +94,7 @@ def legacy_request(
     fingerprint: str = FINGERPRINT_A,
     code: str = "print(1)",
 ) -> ExecuteRequest:
-    """A pre-workspace request: no identity fields, dataset required."""
+    """改造前的工作区时代之前的请求：三个身份字段同时缺省，dataset_id 必填。"""
     return ExecuteRequest(
         dataset_id="dataset-1",
         code=code,
@@ -143,325 +114,435 @@ def legacy_request(
 
 def ok_result() -> ExecuteResult:
     return ExecuteResult(
-        exit_code=0, stdout="ok", stderr="", dataset_dir="/tmp/done",
+        exit_code=0,
+        stdout="ok",
+        stderr="",
+        dataset_dir="/tmp/done",
         resource_usage=SandboxResourceUsage(
-            resource_class="STANDARD", exit_reason="SUCCEEDED",
-            oom_killed=False, timed_out=False,
-        )
+            resource_class="STANDARD",
+            exit_reason="SUCCEEDED",
+            oom_killed=False,
+            timed_out=False,
+        ),
+        retryable=False,
     )
 
 
 def failed_result() -> ExecuteResult:
+    """普通脚本失败（非零退出）：与改造前同一形状，退出原因 NON_ZERO_EXIT。"""
     return ExecuteResult(
-        exit_code=1, stdout="", stderr="boom", dataset_dir="/tmp/done"
-    )
-
-
-def complete(store: DurableTaskStore, task_id: str, result: ExecuteResult):
-    return store.complete_execution(
-        task_id,
-        CompletionCandidate(
-            status=(
-                TaskStatus.SUCCEEDED
-                if result.exit_code == 0
-                else TaskStatus.FAILED
-            ),
-            result=result,
-            evidence=CancellationEvidence.NONE,
-            workspace_safe_to_continue=result.exit_code == 0,
+        exit_code=1,
+        stdout="",
+        stderr="boom",
+        dataset_dir="/tmp/done",
+        resource_usage=SandboxResourceUsage(
+            resource_class="STANDARD",
+            exit_reason="NON_ZERO_EXIT",
         ),
+        retryable=False,
     )
 
 
-class _WorkspaceStoreTestBase(unittest.TestCase):
-    """A fresh temp dir + DurableTaskStore per test."""
+def endpoint_request(run_id: str, workspace_id: str, call: str) -> dict:
+    """带真实规范指纹（canonical fingerprint）的工作区请求体，供 /tasks 端点用。"""
+    request = ws_request(run_id, workspace_id, call=call)
+    request.request_fingerprint = spec_from_request(request).request_fingerprint()
+    return request.model_dump()
 
-    def setUp(self) -> None:
-        self._temp_dir = tempfile.TemporaryDirectory()
-        self.state_path = Path(self._temp_dir.name) / "state.json"
-        self.store = DurableTaskStore(self.state_path)
 
-    def tearDown(self) -> None:
-        self._temp_dir.cleanup()
+class patched_config:
+    """临时改写 main.config 的一个字段（frozen dataclass，走 object.__setattr__）。"""
 
-    def reload_store(self) -> DurableTaskStore:
-        """Simulate a service restart: a second store on the same file."""
-        return DurableTaskStore(self.state_path)
+    def __init__(self, attr: str, value) -> None:
+        self._attr = attr
+        self._value = value
+
+    def __enter__(self):
+        self._previous = getattr(main.config, self._attr)
+        object.__setattr__(main.config, self._attr, self._value)
+        return self._value
+
+    def __exit__(self, *exc_info) -> None:
+        object.__setattr__(main.config, self._attr, self._previous)
+
+
+class LifecycleStoreTest(StoreTestBase):
+    """存储相关的生命周期用例共用的基类：在 StoreTestBase 上补几个小工具。
+
+    任务号必须是 UUID（表里是 uuid 列），统一在这里生成；
+    「租约到期」一律用数据库侧的 UPDATE 把到期时间拨到过去，不靠真实等待。
+    """
 
     def acquire_active_workspace(self, run_id: str) -> str:
-        response = self.store.acquire_workspace(
-            AcquireWorkspaceRequest(run_id=run_id)
-        )
-        assert isinstance(response, AcquireWorkspaceResponse)
-        assert response.workspace is not None
-        assert response.workspace_result is None
+        response = self.store.acquire_workspace(AcquireWorkspaceRequest(run_id=run_id))
+        self.assertIsNone(response.workspace_result)
+        self.assertIsNotNone(response.workspace)
         return response.workspace.workspace_id
 
-    def add_ws_task(self, task_id: str, run_id: str, workspace_id: str,
-                    call: str = "call-1") -> Task:
+    def add_ws_task(
+        self,
+        run_id: str,
+        workspace_id: str,
+        call: str = "call-1",
+        code: str = "print(1)",
+        fingerprint: str = FINGERPRINT_A,
+    ) -> Task:
         task = Task(
-            task_id=task_id,
+            task_id=str(uuid.uuid4()),
             status=TaskStatus.QUEUED,
-            request=ws_request(run_id, workspace_id, call=call),
+            request=ws_request(
+                run_id, workspace_id, call=call, code=code, fingerprint=fingerprint
+            ),
         )
         decision = self.store.create_with_admission(task)
-        assert decision.task is not None
+        self.assertIsNone(decision.workspace_result)
+        self.assertIsNotNone(decision.task)
         return decision.task
 
+    def begin(self, task: Task):
+        return self.store.begin_execution_exclusive(task.task_id)
 
-class AcceptancePositiveTests(_WorkspaceStoreTestBase):
+    def complete(self, task: Task, result: ExecuteResult):
+        return self.store.complete_execution(
+            task.task_id,
+            CompletionCandidate(
+                status=(
+                    TaskStatus.SUCCEEDED
+                    if result.exit_code == 0
+                    else TaskStatus.FAILED
+                ),
+                result=result,
+            ),
+        )
+
+    def age_lease(self, task_id: str) -> None:
+        """把任务的租约到期时间拨到过去：模拟持有实例失联。"""
+        self.sql(
+            "UPDATE alphafrog_sandbox_task SET lease_expires_at = now()"
+            " - interval '1 second' WHERE task_id = %s",
+            (task_id,),
+        )
+
+    def count_rows(self, statement: str) -> int:
+        return self.fetchone(statement)[0]
+
+
+class AcceptancePositiveTests(LifecycleStoreTest):
+    """正向验收：申请建行、任务占用/释放名额、旧式任务不受影响。"""
+
     def test_first_acquisition_creates_and_second_returns_same(self) -> None:
-        first = self.store.acquire_workspace(
-            AcquireWorkspaceRequest(run_id="run-pos")
-        )
-        second = self.store.acquire_workspace(
-            AcquireWorkspaceRequest(run_id="run-pos")
-        )
+        first = self.store.acquire_workspace(AcquireWorkspaceRequest(run_id="run-pos"))
+        second = self.store.acquire_workspace(AcquireWorkspaceRequest(run_id="run-pos"))
         self.assertIsNotNone(first.workspace)
         self.assertIsNone(first.workspace_result)
-        self.assertEqual(first.workspace.workspace_id,
-                         second.workspace.workspace_id)
+        self.assertEqual(first.workspace.workspace_id, second.workspace.workspace_id)
         self.assertEqual(first.workspace.workspace_generation, "1")
-        self.assertEqual(first.workspace.status, WorkspaceStatus.ACTIVE.value)
+        self.assertEqual(first.workspace.status, WorkspaceStatus.ACTIVE)
         self.assertEqual(first.workspace.owned_by_run_id, "run-pos")
-        # Durable: a restarted store serves the same identity.
-        reloaded = self.reload_store()
-        third = reloaded.acquire_workspace(
-            AcquireWorkspaceRequest(run_id="run-pos")
-        )
-        self.assertEqual(third.workspace.workspace_id,
-                         first.workspace.workspace_id)
+        # 持久性：另一个实例（模拟进程重启后）对同一个 run 回答同一个身份。
+        reloaded = DurableTaskStore(DSN, instance_id="inst-second")
+        self.addCleanup(reloaded.close)
+        third = reloaded.acquire_workspace(AcquireWorkspaceRequest(run_id="run-pos"))
+        self.assertEqual(third.workspace.workspace_id, first.workspace.workspace_id)
 
     def test_workspace_task_lifecycle_takes_and_releases_holder(self) -> None:
         workspace_id = self.acquire_active_workspace("run-life")
-        task = self.add_ws_task("task-life", "run-life", workspace_id)
+        task = self.add_ws_task("run-life", workspace_id)
 
-        begin = self.store.begin_execution_exclusive("task-life")
+        begin = self.begin(task)
         self.assertIsNotNone(begin.task)
         self.assertFalse(begin.busy)
         self.assertEqual(begin.task.status, TaskStatus.RUNNING)
         holder = self.store.get_workspace(workspace_id)
-        self.assertEqual(holder.holder_task_id, "task-life")
+        self.assertEqual(holder.holder_task_id, task.task_id)
 
-        complete(self.store, "task-life", ok_result())
+        self.complete(task, ok_result())
         released = self.store.get_workspace(workspace_id)
         self.assertEqual(released.status, WorkspaceStatus.ACTIVE)
         self.assertIsNone(released.holder_task_id)
 
-        # The next task of the same workspace can take the slot.
-        nxt = self.add_ws_task("task-life-2", "run-life", workspace_id,
-                               call="call-2")
-        begin2 = self.store.begin_execution_exclusive("task-life-2")
+        # 同一工作区的下一个任务可以再拿到名额。
+        nxt = self.add_ws_task("run-life", workspace_id, call="call-2")
+        begin2 = self.begin(nxt)
         self.assertIsNotNone(begin2.task)
-        self.assertEqual(self.store.get_workspace(workspace_id).holder_task_id,
-                         "task-life-2")
-        self.assertEqual(nxt.status, TaskStatus.RUNNING)
+        self.assertEqual(
+            self.store.get_workspace(workspace_id).holder_task_id, nxt.task_id
+        )
+        self.assertEqual(begin2.task.status, TaskStatus.RUNNING)
 
     def test_legacy_task_lifecycle_unchanged(self) -> None:
         task = Task(
-            task_id="task-leg",
+            task_id=str(uuid.uuid4()),
             status=TaskStatus.QUEUED,
             request=legacy_request(),
         )
         decision = self.store.create_with_admission(task)
         self.assertIsNone(decision.workspace_result)
-        begin = self.store.begin_execution_exclusive("task-leg")
+        begin = self.store.begin_execution_exclusive(task.task_id)
         self.assertIsNotNone(begin.task)
-        complete(self.store, "task-leg", ok_result())
-        self.assertEqual(self.store.get("task-leg").status,
-                         TaskStatus.SUCCEEDED)
-        # No workspace registry entry was created for a legacy task.
-        self.assertEqual(self.store.workspaces, {})
+        self.complete(task, ok_result())
+        self.assertEqual(
+            self.store.get(task.task_id).status, TaskStatus.SUCCEEDED
+        )
+        # 旧式任务不给工作区表留下任何行。
+        self.assertEqual(
+            self.count_rows("SELECT count(*) FROM alphafrog_sandbox_workspace"), 0
+        )
 
 
-class DigestProjectionTests(_WorkspaceStoreTestBase):
+class DigestProjectionTests(LifecycleStoreTest):
+    """请求摘要的身份投影：同一操作号按内容判断重复与冲突。"""
+
     def test_identity_fields_change_the_payload_digest(self) -> None:
-        # Same operation id on both sides: the ONLY difference between
-        # the two digests is the identity projection.
+        # 两边的操作号相同：两个摘要唯一的差别就是身份投影。
         legacy = legacy_request(operation_id="run-dig:call-1:1")
         workspace = ws_request("run-dig", "ws-dig-1")
-        # The legacy projection keeps the pre-upgrade byte layout: the
-        # same request minus the identity fields digests like a legacy
-        # request with identical remaining fields.
+        # 旧式投影保持升级前的字节布局：去掉身份字段、补回 dataset 之后，
+        # 与字段相同的旧式请求摘要一致。
         stripped = ws_request("run-dig", "ws-dig-1").model_dump()
         for key in ("run_id", "workspace_id", "workspace_generation"):
             stripped[key] = None
         stripped["dataset_id"] = "dataset-1"
         stripped_request = ExecuteRequest.model_validate(stripped)
 
-        self.assertNotEqual(request_payload_digest(workspace),
-                            request_payload_digest(stripped_request))
-        self.assertEqual(request_payload_digest(stripped_request),
-                         request_payload_digest(legacy))
-        # The identity projection is stable across repeated evaluation.
-        self.assertEqual(request_payload_digest(workspace),
-                         request_payload_digest(
-                             ws_request("run-dig", "ws-dig-1")))
+        self.assertNotEqual(
+            request_payload_digest(workspace),
+            request_payload_digest(stripped_request),
+        )
+        self.assertEqual(
+            request_payload_digest(stripped_request),
+            request_payload_digest(legacy),
+        )
+        # 身份投影在重复求值时保持稳定。
+        self.assertEqual(
+            request_payload_digest(workspace),
+            request_payload_digest(ws_request("run-dig", "ws-dig-1")),
+        )
 
     def test_same_operation_replays_are_refused_or_conflict_never_wrong_disk(
         self,
     ) -> None:
         workspace = self.acquire_active_workspace("run-conf")
-        # A second workspace of a DIFFERENT run, used as a fabricated
-        # identity for this run's operation id.
+        # 另一个 run 的工作区，用来当这个 run 的操作号的伪造身份。
         foreign = self.acquire_active_workspace("run-conf-2")
 
+        first_id = str(uuid.uuid4())
         first = Task(
-            task_id="task-conf-1",
+            task_id=first_id,
             status=TaskStatus.QUEUED,
             request=ws_request("run-conf", workspace, call="c1"),
         )
         self.store.create_with_admission(first)
 
-        # Same operation id with a foreign workspace identity: the gate
-        # refuses before the replay is ever consulted — the replay can
-        # never return the first task through another disk.
+        # 同一操作号带着别人的工作区身份：准入门在查重复提交之前就拒绝——
+        # 重复提交永远不可能把第一个任务从另一块盘上还回来。
         foreign_duplicate = Task(
-            task_id="task-conf-2",
+            task_id=str(uuid.uuid4()),
             status=TaskStatus.QUEUED,
             request=ws_request("run-conf", foreign, call="c1"),
         )
         decision = self.store.create_with_admission(foreign_duplicate)
         self.assertIsNone(decision.task)
-        self.assertEqual(decision.workspace_result,
-                         WorkspaceResult.WORKSPACE_OWNERSHIP_MISMATCH)
-        self.assertNotIn("task-conf-2", self.store.tasks)
+        self.assertEqual(
+            decision.workspace_result, WorkspaceResult.WORKSPACE_OWNERSHIP_MISMATCH
+        )
+        self.assertIsNone(self.store.get(foreign_duplicate.task_id))
+        found = self.store.get_by_operation_id("run-conf:c1:1")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.task_id, first_id)
 
-        # Same operation id, SAME identity, different payload: now the
-        # gate passes and the payload-digest mismatch raises the
-        # operation conflict (the caller may never rebind an operation
-        # to different content).
+        # 同一操作号、声明了不同的指纹：存储包按指纹冲突拒绝
+        # （操作号永不改绑另一份指纹）。
         mutated = Task(
-            task_id="task-conf-3",
+            task_id=str(uuid.uuid4()),
             status=TaskStatus.QUEUED,
-            request=ws_request("run-conf", workspace, call="c1",
-                               code="print(2)"),
+            request=ws_request(
+                "run-conf", workspace, call="c1", fingerprint=FINGERPRINT_B
+            ),
         )
         with pytest.raises(OperationConflictError):
             self.store.create_with_admission(mutated)
 
-        # Same operation id, same identity, same payload: an idempotent
-        # replay returns the original task.
+        # 同一操作号、同一身份、同一声明指纹但请求体不同：同样按冲突拒绝
+        # （存储包按请求体现算摘要再比一遍，与改造前一致——客户端把指纹
+        # 算错时不能悄悄拿回旧任务），与改造前测试的断言相同。
+        mutated_payload = Task(
+            task_id=str(uuid.uuid4()),
+            status=TaskStatus.QUEUED,
+            request=ws_request("run-conf", workspace, call="c1", code="print(2)"),
+        )
+        with pytest.raises(OperationConflictError):
+            self.store.create_with_admission(mutated_payload)
+        # 冲突不留任何新记录。
+        self.assertIsNone(self.store.get(mutated_payload.task_id))
+
+        # 同一操作号、同一身份、同一份请求体：幂等重放返回原任务。
         replay = Task(
-            task_id="task-conf-4",
+            task_id=str(uuid.uuid4()),
             status=TaskStatus.QUEUED,
             request=ws_request("run-conf", workspace, call="c1"),
         )
         replay_decision = self.store.create_with_admission(replay)
         self.assertIsNotNone(replay_decision.task)
         self.assertTrue(replay_decision.existing)
-        self.assertEqual(replay_decision.task.task_id, "task-conf-1")
+        self.assertEqual(replay_decision.task.task_id, first_id)
 
 
-class BusyAndDirtyTests(_WorkspaceStoreTestBase):
+class BusyAndDirtyTests(LifecycleStoreTest):
+    """占用（busy）与标脏（dirty）：busy 靠持有名额，dirty 只来自租约到期。"""
+
     def test_second_begin_on_held_workspace_reports_busy(self) -> None:
         workspace_id = self.acquire_active_workspace("run-busy")
-        self.add_ws_task("task-b1", "run-busy", workspace_id, call="c1")
-        self.add_ws_task("task-b2", "run-busy", workspace_id, call="c2")
-        first = self.store.begin_execution_exclusive("task-b1")
-        self.assertIsNotNone(first.task)
+        first = self.add_ws_task("run-busy", workspace_id, call="c1")
+        second = self.add_ws_task("run-busy", workspace_id, call="c2")
+        self.assertIsNotNone(self.begin(first).task)
 
-        second = self.store.begin_execution_exclusive("task-b2")
-        self.assertTrue(second.busy)
-        self.assertIsNone(second.task)
-        # The deferred task stays durably QUEUED — deferral never
-        # terminalizes anything.
-        self.assertEqual(self.store.get("task-b2").status, TaskStatus.QUEUED)
-
-    def test_failed_holder_dirties_and_fails_queued_siblings(self) -> None:
-        workspace_id = self.acquire_active_workspace("run-dirty")
-        healthy_id = self.acquire_active_workspace("run-healthy")
-        self.add_ws_task("task-h", "run-dirty", workspace_id, call="c1")
-        self.add_ws_task("task-s", "run-dirty", workspace_id, call="c2")
-        healthy = self.add_ws_task("task-x", "run-healthy", healthy_id,
-                                   call="c1")
-        self.assertIsNotNone(self.store.begin_execution_exclusive("task-h").task)
-
-        complete(self.store, "task-h", failed_result())
-
-        workspace = self.store.get_workspace(workspace_id)
-        self.assertEqual(workspace.status, WorkspaceStatus.DIRTY)
-        self.assertIsNone(workspace.holder_task_id)
-        self.assertEqual(workspace.dirtied_by_task_id, "task-h")
-
-        sibling = self.store.get("task-s")
-        self.assertEqual(sibling.status, TaskStatus.FAILED)
-        self.assertFalse(sibling.retryable)
-        self.assertIn("marked dirty", sibling.error)
+        begin2 = self.begin(second)
+        self.assertTrue(begin2.busy)
+        self.assertIsNone(begin2.task)
+        # 被让路的任务在数据库里仍然是排队中——延后从不终态化任何任务。
         self.assertEqual(
-            sibling.result.resource_usage.exit_reason, "WORKSPACE_DIRTY"
+            self.store.get(second.task_id).status, TaskStatus.QUEUED
         )
 
-        # The healthy workspace is untouched.
-        self.assertEqual(self.store.get_workspace(healthy_id).status,
-                         WorkspaceStatus.ACTIVE)
-        self.assertEqual(healthy.status, TaskStatus.QUEUED)
+    def test_failed_holder_releases_workspace_and_sibling_takes_over(self) -> None:
+        # 有意的行为变化：普通脚本失败（非零退出）现在正常释放工作区，
+        # 不再标脏；同盘排队任务照常接盘。
+        workspace_id = self.acquire_active_workspace("run-fail")
+        holder = self.add_ws_task("run-fail", workspace_id, call="c1")
+        sibling = self.add_ws_task("run-fail", workspace_id, call="c2")
+        self.assertIsNotNone(self.begin(holder).task)
 
-        # A NEW create for the dirty workspace is refused.
+        final = self.complete(holder, failed_result())
+        self.assertEqual(final.status, TaskStatus.FAILED)
+        self.assertEqual(final.result.stderr, "boom")
+        self.assertFalse(final.retryable)
+
+        workspace = self.store.get_workspace(workspace_id)
+        self.assertEqual(workspace.status, WorkspaceStatus.ACTIVE)
+        self.assertIsNone(workspace.holder_task_id)
+        self.assertEqual(
+            self.store.get(sibling.task_id).status, TaskStatus.QUEUED
+        )
+        begin2 = self.begin(sibling)
+        self.assertIsNotNone(begin2.task)
+        self.assertEqual(
+            self.store.get_workspace(workspace_id).holder_task_id, sibling.task_id
+        )
+
+    def test_lease_expiry_dirties_workspace_and_fails_queued_siblings(self) -> None:
+        # 标脏的唯一路径：持有任务的租约到期（持有实例失联）。
+        dirty_id = self.acquire_active_workspace("run-dirty")
+        healthy_id = self.acquire_active_workspace("run-healthy")
+        holder = self.add_ws_task("run-dirty", dirty_id, call="c1")
+        sibling = self.add_ws_task("run-dirty", dirty_id, call="c2")
+        healthy = self.add_ws_task("run-healthy", healthy_id, call="c1")
+        self.assertIsNotNone(self.begin(holder).task)
+
+        self.age_lease(holder.task_id)
+        failed_tasks, dirtied_workspaces, failed_siblings = self.store.expire_leases()
+        self.assertEqual((failed_tasks, dirtied_workspaces, failed_siblings), (1, 1, 1))
+
+        holder_row = self.store.get(holder.task_id)
+        self.assertEqual(holder_row.status, TaskStatus.FAILED)
+        self.assertEqual(holder_row.error, "OWNER_LOST")
+        self.assertTrue(holder_row.retryable)
+        self.assertEqual(holder_row.result.resource_usage.exit_reason, "UNKNOWN")
+        self.assertIsNotNone(holder_row.finished_at)
+
+        workspace = self.store.get_workspace(dirty_id)
+        self.assertEqual(workspace.status, WorkspaceStatus.DIRTY)
+        self.assertIsNone(workspace.holder_task_id)
+        self.assertEqual(workspace.dirtied_by_task_id, holder.task_id)
+
+        sibling_row = self.store.get(sibling.task_id)
+        self.assertEqual(sibling_row.status, TaskStatus.FAILED)
+        self.assertFalse(sibling_row.retryable)
+        self.assertEqual(
+            sibling_row.result.resource_usage.exit_reason, "WORKSPACE_DIRTY"
+        )
+        self.assertEqual(
+            sibling_row.error,
+            f"workspace {dirty_id} marked dirty by task {holder.task_id};"
+            " not re-admitted",
+        )
+
+        # 健康的工作区毫发无损。
+        self.assertEqual(
+            self.store.get_workspace(healthy_id).status, WorkspaceStatus.ACTIVE
+        )
+        self.assertEqual(
+            self.store.get(healthy.task_id).status, TaskStatus.QUEUED
+        )
+
+        # 对标脏工作区的新登记被拒绝。
         refused = Task(
-            task_id="task-new",
+            task_id=str(uuid.uuid4()),
             status=TaskStatus.QUEUED,
-            request=ws_request("run-dirty", workspace_id, call="c3"),
+            request=ws_request("run-dirty", dirty_id, call="c3"),
         )
         decision = self.store.create_with_admission(refused)
         self.assertIsNone(decision.task)
-        self.assertEqual(decision.workspace_result,
-                         WorkspaceResult.WORKSPACE_DIRTY)
+        self.assertEqual(decision.workspace_result, WorkspaceResult.WORKSPACE_DIRTY)
 
     def test_late_duplicate_create_after_refusal_still_refused(self) -> None:
-        # The gate is a pure function of monotone durable state: after a
-        # refusal, a late-arriving duplicate of the same operation must be
-        # refused again — the caller may safely finalize its member on
-        # the first refusal without leaving an orphan task behind.
+        # 准入门是持久状态（单调变化）的纯函数：拒绝之后，同一操作号迟到的
+        # 重复提交必须再次被拒——调用方可以在第一次拒绝上安全定论，不留孤儿任务。
         workspace_id = self.acquire_active_workspace("run-late")
-        self.add_ws_task("task-l1", "run-late", workspace_id, call="c1")
-        self.assertIsNotNone(self.store.begin_execution_exclusive("task-l1").task)
-        complete(self.store, "task-l1", failed_result())
+        holder = self.add_ws_task("run-late", workspace_id, call="c1")
+        self.assertIsNotNone(self.begin(holder).task)
+        # 新路径：让持有任务失联，把工作区标脏。
+        self.age_lease(holder.task_id)
+        self.store.expire_leases()
 
         refused_request = ws_request("run-late", workspace_id, call="c2")
-        first = Task(task_id="task-l2", status=TaskStatus.QUEUED,
-                     request=refused_request)
+        first = Task(
+            task_id=str(uuid.uuid4()), status=TaskStatus.QUEUED, request=refused_request
+        )
         first_decision = self.store.create_with_admission(first)
-        self.assertEqual(first_decision.workspace_result,
-                         WorkspaceResult.WORKSPACE_DIRTY)
+        self.assertEqual(
+            first_decision.workspace_result, WorkspaceResult.WORKSPACE_DIRTY
+        )
+        self.assertIsNone(first_decision.task)
 
-        # The late duplicate: same operation id, same payload.
-        late = Task(task_id="task-l3", status=TaskStatus.QUEUED,
-                    request=ws_request("run-late", workspace_id, call="c2"))
+        # 迟到的重复提交：同一操作号、同一内容。
+        late = Task(
+            task_id=str(uuid.uuid4()),
+            status=TaskStatus.QUEUED,
+            request=ws_request("run-late", workspace_id, call="c2"),
+        )
         late_decision = self.store.create_with_admission(late)
         self.assertIsNone(late_decision.task)
-        self.assertEqual(late_decision.workspace_result,
-                         WorkspaceResult.WORKSPACE_DIRTY)
+        self.assertEqual(
+            late_decision.workspace_result, WorkspaceResult.WORKSPACE_DIRTY
+        )
 
-        # No task was ever recorded for the operation.
+        # 这个操作号从来没有留下任何任务记录。
         self.assertIsNone(self.store.get_by_operation_id("run-late:c2:1"))
-        self.assertNotIn("task-l2", self.store.tasks)
-        self.assertNotIn("task-l3", self.store.tasks)
-        # The same holds through the pre-capacity consult entry.
-        consult = self.store.find_existing_or_adopt_tombstone(
-            ws_request("run-late", workspace_id, call="c2"), None, IMAGE_REF
+        self.assertIsNone(self.store.get(first.task_id))
+        self.assertIsNone(self.store.get(late.task_id))
+        # 登记前的只读咨询入口给同一个回答。
+        consult = self.store.find_existing(
+            ws_request("run-late", workspace_id, call="c2")
         )
         self.assertIsNotNone(consult)
-        self.assertEqual(consult.workspace_result,
-                         WorkspaceResult.WORKSPACE_DIRTY)
+        self.assertEqual(consult.workspace_result, WorkspaceResult.WORKSPACE_DIRTY)
 
     def test_replay_after_dirty_refused_but_query_finds_task(self) -> None:
-        # A task was admitted BEFORE the workspace turned dirty and the
-        # caller lost the create response. The replay is refused by the
-        # gate (this call creates nothing), but the authoritative
-        # operationId lookup still finds the original task with its
-        # honest terminal result — the documented recovery path.
+        # 任务在工作区标脏之前已登记、调用方又丢了登记响应：重放被门拒绝
+        # （这次调用什么都不创建），但权威的操作号查询仍能找到原任务和它
+        # 诚实的终态结果——这就是文档化的恢复路径。
         workspace_id = self.acquire_active_workspace("run-replay")
-        admitted = self.add_ws_task("task-r1", "run-replay", workspace_id,
-                                    call="c1")
-        self.assertIsNotNone(
-            self.store.begin_execution_exclusive("task-r1").task
+        admitted = self.add_ws_task("run-replay", workspace_id, call="c1")
+        self.assertIsNotNone(self.begin(admitted).task)
+        self.age_lease(admitted.task_id)
+        self.store.expire_leases()
+        self.assertEqual(
+            self.store.get(admitted.task_id).status, TaskStatus.FAILED
         )
-        complete(self.store, "task-r1", failed_result())
-        self.assertEqual(admitted.status, TaskStatus.FAILED)
 
         replay = Task(
-            task_id="task-r2",
+            task_id=str(uuid.uuid4()),
             status=TaskStatus.QUEUED,
             request=ws_request("run-replay", workspace_id, call="c1"),
         )
@@ -471,33 +552,35 @@ class BusyAndDirtyTests(_WorkspaceStoreTestBase):
 
         found = self.store.get_by_operation_id("run-replay:c1:1")
         self.assertIsNotNone(found)
-        self.assertEqual(found.task_id, "task-r1")
+        self.assertEqual(found.task_id, admitted.task_id)
         self.assertEqual(found.status, TaskStatus.FAILED)
 
 
-class AdmissionQuotaTests(_WorkspaceStoreTestBase):
+class AdmissionQuotaTests(LifecycleStoreTest):
+    """排队名额：数据库里 QUEUED 行数是权威，重复提交不占名额。"""
+
     def test_concurrent_creates_capped_by_durable_quota(self) -> None:
-        self.store.admission_limit = 4
+        capped = DurableTaskStore(DSN, instance_id="inst-quota", queue_cap=4)
+        self.addCleanup(capped.close)
         barrier = threading.Barrier(10)
         outcomes: list[str] = []
         lock = threading.Lock()
 
         def creator(index: int) -> None:
             request = legacy_request(operation_id=f"run-q:call-{index}:1")
-            task = Task(task_id=f"task-q-{index}", status=TaskStatus.QUEUED,
-                        request=request)
+            task = Task(
+                task_id=str(uuid.uuid4()), status=TaskStatus.QUEUED, request=request
+            )
             barrier.wait()
             try:
-                decision = self.store.create_with_admission(task)
+                decision = capped.create_with_admission(task)
                 with lock:
-                    outcomes.append("admitted" if decision.task is not None
-                                    else "refused")
+                    outcomes.append("admitted" if decision.task is not None else "refused")
             except AdmissionExhaustedError:
                 with lock:
                     outcomes.append("exhausted")
 
-        threads = [threading.Thread(target=creator, args=(i,))
-                   for i in range(10)]
+        threads = [threading.Thread(target=creator, args=(i,)) for i in range(10)]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -506,199 +589,249 @@ class AdmissionQuotaTests(_WorkspaceStoreTestBase):
         self.assertEqual(outcomes.count("admitted"), 4)
         self.assertEqual(outcomes.count("exhausted"), 6)
         self.assertEqual(outcomes.count("refused"), 0)
-        queued = sum(1 for task in self.store.tasks.values()
-                     if task.status == TaskStatus.QUEUED)
+        queued = self.count_rows(
+            "SELECT count(*) FROM alphafrog_sandbox_task WHERE status = 'QUEUED'"
+        )
         self.assertEqual(queued, 4)
-        # A refused create leaves no durable trace.
-        self.assertEqual(len(self.store.tasks), 4)
-        self.assertEqual(len(self.store.operations), 4)
+        # 被拒的登记不留下任何持久痕迹。
+        self.assertEqual(
+            self.count_rows("SELECT count(*) FROM alphafrog_sandbox_task"), 4
+        )
 
     def test_running_transition_frees_quota_slot(self) -> None:
-        self.store.admission_limit = 1
-        first = Task(task_id="task-f1", status=TaskStatus.QUEUED,
-                     request=legacy_request(operation_id="run-f:c1:1"))
-        self.store.create_with_admission(first)
-
-        # QUEUED→RUNNING removes the task from the counted set, so the
-        # next create fits without waiting for the terminal state.
-        self.assertIsNotNone(
-            self.store.begin_execution_exclusive("task-f1").task
+        capped = DurableTaskStore(DSN, instance_id="inst-quota1", queue_cap=1)
+        self.addCleanup(capped.close)
+        first = Task(
+            task_id=str(uuid.uuid4()),
+            status=TaskStatus.QUEUED,
+            request=legacy_request(operation_id="run-f:c1:1"),
         )
-        second = Task(task_id="task-f2", status=TaskStatus.QUEUED,
-                      request=legacy_request(operation_id="run-f:c2:1"))
-        decision = self.store.create_with_admission(second)
+        capped.create_with_admission(first)
+
+        # 排队 → 运行中把任务移出计数集合，所以下一个登记不用等终态就放得下。
+        self.assertIsNotNone(capped.begin_execution_exclusive(first.task_id).task)
+        second = Task(
+            task_id=str(uuid.uuid4()),
+            status=TaskStatus.QUEUED,
+            request=legacy_request(operation_id="run-f:c2:1"),
+        )
+        decision = capped.create_with_admission(second)
         self.assertIsNotNone(decision.task)
 
     def test_idempotent_replay_takes_no_second_slot(self) -> None:
-        self.store.admission_limit = 1
-        first = Task(task_id="task-i1", status=TaskStatus.QUEUED,
-                     request=legacy_request(operation_id="run-i:c1:1"))
-        self.store.create_with_admission(first)
-        replay = Task(task_id="task-i2", status=TaskStatus.QUEUED,
-                      request=legacy_request(operation_id="run-i:c1:1"))
-        decision = self.store.create_with_admission(replay)
-        # The replay resolves to the existing task instead of consuming
-        # the (already exhausted) quota.
+        capped = DurableTaskStore(DSN, instance_id="inst-quota-r", queue_cap=1)
+        self.addCleanup(capped.close)
+        first = Task(
+            task_id=str(uuid.uuid4()),
+            status=TaskStatus.QUEUED,
+            request=legacy_request(operation_id="run-i:c1:1"),
+        )
+        capped.create_with_admission(first)
+        replay = Task(
+            task_id=str(uuid.uuid4()),
+            status=TaskStatus.QUEUED,
+            request=legacy_request(operation_id="run-i:c1:1"),
+        )
+        decision = capped.create_with_admission(replay)
+        # 重放解析到已有任务，而不是消耗（已经用完的）名额。
         self.assertIsNotNone(decision.task)
         self.assertTrue(decision.existing)
-        self.assertEqual(decision.task.task_id, "task-i1")
+        self.assertEqual(decision.task.task_id, first.task_id)
 
 
-class OwnershipGateTests(_WorkspaceStoreTestBase):
+class OwnershipGateTests(LifecycleStoreTest):
+    """登记前的工作区准入：身份、归属、代数与创建开关。"""
+
     def test_unknown_workspace_not_found_then_unsupported_when_off(self) -> None:
-        unknown = ws_request("run-unk", "ws-never-created")
+        unknown = str(uuid.uuid4())
         decision = self.store.create_with_admission(
-            Task(task_id="task-unk", status=TaskStatus.QUEUED,
-                 request=unknown)
+            Task(
+                task_id=str(uuid.uuid4()),
+                status=TaskStatus.QUEUED,
+                request=ws_request("run-unk", unknown),
+            )
         )
-        self.assertEqual(decision.workspace_result,
-                         WorkspaceResult.WORKSPACE_NOT_FOUND)
+        self.assertEqual(
+            decision.workspace_result, WorkspaceResult.WORKSPACE_NOT_FOUND
+        )
 
-        self.store.workspace_creation_enabled = False
-        decision_off = self.store.create_with_admission(
-            Task(task_id="task-unk2", status=TaskStatus.QUEUED,
-                 request=ws_request("run-unk", "ws-never-created"))
+        closed = DurableTaskStore(
+            DSN, instance_id="inst-closed", workspace_creation_enabled=False
         )
-        self.assertEqual(decision_off.workspace_result,
-                         WorkspaceResult.WORKSPACE_UNSUPPORTED)
+        self.addCleanup(closed.close)
+        decision_off = closed.create_with_admission(
+            Task(
+                task_id=str(uuid.uuid4()),
+                status=TaskStatus.QUEUED,
+                request=ws_request("run-unk2", str(uuid.uuid4())),
+            )
+        )
+        self.assertEqual(
+            decision_off.workspace_result, WorkspaceResult.WORKSPACE_UNSUPPORTED
+        )
 
     def test_ownership_mismatch_refused(self) -> None:
         workspace_id = self.acquire_active_workspace("run-owner")
         decision = self.store.create_with_admission(
-            Task(task_id="task-own", status=TaskStatus.QUEUED,
-                 request=ws_request("run-other", workspace_id))
+            Task(
+                task_id=str(uuid.uuid4()),
+                status=TaskStatus.QUEUED,
+                request=ws_request("run-other", workspace_id),
+            )
         )
         self.assertIsNone(decision.task)
-        self.assertEqual(decision.workspace_result,
-                         WorkspaceResult.WORKSPACE_OWNERSHIP_MISMATCH)
+        self.assertEqual(
+            decision.workspace_result, WorkspaceResult.WORKSPACE_OWNERSHIP_MISMATCH
+        )
 
     def test_generation_mismatch_refused(self) -> None:
         workspace_id = self.acquire_active_workspace("run-gen")
-        decision = self.store.create_with_admission(
-            Task(task_id="task-gen", status=TaskStatus.QUEUED,
-                 request=ws_request("run-gen", workspace_id, generation="2"))
+        request = ws_request("run-gen", workspace_id).model_copy(
+            update={"workspace_generation": "2"}
         )
-        self.assertEqual(decision.workspace_result,
-                         WorkspaceResult.WORKSPACE_IDENTITY_CONFLICT)
+        decision = self.store.create_with_admission(
+            Task(task_id=str(uuid.uuid4()), status=TaskStatus.QUEUED, request=request)
+        )
+        self.assertEqual(
+            decision.workspace_result, WorkspaceResult.WORKSPACE_IDENTITY_CONFLICT
+        )
 
     def test_known_identity_recovery_pair_rules(self) -> None:
         workspace_id = self.acquire_active_workspace("run-rec")
-        match = self.store.acquire_workspace(AcquireWorkspaceRequest(
-            run_id="run-rec",
-            known_workspace_id=workspace_id,
-            known_workspace_generation="1",
-        ))
+        match = self.store.acquire_workspace(
+            AcquireWorkspaceRequest(
+                run_id="run-rec",
+                known_workspace_id=workspace_id,
+                known_workspace_generation="1",
+            )
+        )
         self.assertIsNotNone(match.workspace)
-        conflict = self.store.acquire_workspace(AcquireWorkspaceRequest(
-            run_id="run-rec",
-            known_workspace_id=workspace_id,
-            known_workspace_generation="2",
-        ))
+        conflict = self.store.acquire_workspace(
+            AcquireWorkspaceRequest(
+                run_id="run-rec",
+                known_workspace_id=workspace_id,
+                known_workspace_generation="2",
+            )
+        )
         self.assertIsNone(conflict.workspace)
-        self.assertEqual(conflict.workspace_result,
-                         WorkspaceResult.WORKSPACE_IDENTITY_CONFLICT)
-        # Half-known identity is a parameter error, not a silent
-        # first-acquisition.
+        self.assertEqual(
+            conflict.workspace_result, WorkspaceResult.WORKSPACE_IDENTITY_CONFLICT
+        )
+        # 半知身份是参数错误，不是悄悄的首次申请。
         with pytest.raises(ValidationError):
-            AcquireWorkspaceRequest(run_id="run-rec",
-                                    known_workspace_id=workspace_id)
+            AcquireWorkspaceRequest(
+                run_id="run-rec", known_workspace_id=workspace_id
+            )
 
     def test_dataset_rules_keyed_off_identity(self) -> None:
-        # Legacy (no identity): blank dataset is a parameter error.
+        # 旧式（无身份）：空白 dataset 是参数错误。
         legacy_blank = legacy_request().model_dump()
         legacy_blank["dataset_id"] = "   "
         with pytest.raises(ValidationError):
             ExecuteRequest.model_validate(legacy_blank)
-        # Workspace identity: blank dataset normalizes to None.
+        # 工作区身份：空白 dataset 归一化成 None。
         workspace_blank = ws_request("run-ds", "ws-ds").model_dump()
         workspace_blank["dataset_id"] = "   "
         normalized = ExecuteRequest.model_validate(workspace_blank)
         self.assertIsNone(normalized.dataset_id)
-        # files always requires a dataset, workspace identity included.
+        # files 永远要求有 dataset，工作区身份也不例外。
         files_no_dataset = ws_request("run-ds", "ws-ds").model_dump()
         files_no_dataset["files"] = ["a.csv"]
         with pytest.raises(ValidationError):
             ExecuteRequest.model_validate(files_no_dataset)
-        # Partial identity is a parameter error.
+        # 半拉子身份是参数错误。
         partial = ws_request("run-ds", "ws-ds").model_dump()
         partial["workspace_generation"] = None
         with pytest.raises(ValidationError):
             ExecuteRequest.model_validate(partial)
-        # operationId embeds the run id; a mismatched pair is rejected.
+        # 操作号内嵌 run id；对不上的组合被拒绝。
         mismatched = ws_request("run-ds", "ws-ds").model_dump()
         mismatched["operation_id"] = "run-other:c1:1"
         with pytest.raises(ValidationError):
             ExecuteRequest.model_validate(mismatched)
 
 
-class CrashWindowTests(_WorkspaceStoreTestBase):
-    def test_restart_dirties_holder_fails_siblings_requeues_healthy(self) -> None:
+class LeaseExpiryTests(LifecycleStoreTest):
+    """失联窗口：等价于改造前的重启恢复——持有任务记失败、工作区标脏、
+    同盘排队任务一并记失败；启动重排只取健康的排队任务。"""
+
+    def test_lease_expiry_dirties_holder_fails_siblings_requeues_healthy(self) -> None:
         dirty_id = self.acquire_active_workspace("run-crash")
         healthy_id = self.acquire_active_workspace("run-fine")
-        self.add_ws_task("task-c1", "run-crash", dirty_id, call="c1")
-        self.add_ws_task("task-c2", "run-crash", dirty_id, call="c2")
-        self.add_ws_task("task-c3", "run-fine", healthy_id, call="c1")
-        self.assertIsNotNone(
-            self.store.begin_execution_exclusive("task-c1").task
+        holder = self.add_ws_task("run-crash", dirty_id, call="c1")
+        sibling = self.add_ws_task("run-crash", dirty_id, call="c2")
+        healthy = self.add_ws_task("run-fine", healthy_id, call="c1")
+        self.assertIsNotNone(self.begin(holder).task)
+
+        # 失联后的清理：新存储没有 recover_after_restart，改由租约到期扫描处理。
+        self.age_lease(holder.task_id)
+        failed_tasks, dirtied_workspaces, failed_siblings = self.store.expire_leases()
+        self.assertEqual((failed_tasks, dirtied_workspaces, failed_siblings), (1, 1, 1))
+
+        # 被遗弃的运行中持有者被记失败，工作区在同一事务里标脏。
+        self.assertEqual(
+            self.store.get(holder.task_id).status, TaskStatus.FAILED
         )
-
-        reloaded = self.reload_store()
-        requeue = reloaded.recover_after_restart()
-
-        # The abandoned RUNNING holder is terminalized and its workspace
-        # dirtied in the same atomic write.
-        self.assertEqual(reloaded.get("task-c1").status, TaskStatus.FAILED)
-        workspace = reloaded.get_workspace(dirty_id)
+        workspace = self.store.get_workspace(dirty_id)
         self.assertEqual(workspace.status, WorkspaceStatus.DIRTY)
-        self.assertEqual(workspace.dirtied_by_task_id, "task-c1")
-        # The same-workspace QUEUED sibling is failed explicitly, never
-        # re-admitted.
-        sibling = reloaded.get("task-c2")
-        self.assertEqual(sibling.status, TaskStatus.FAILED)
-        self.assertEqual(sibling.result.resource_usage.exit_reason,
-                         "WORKSPACE_DIRTY")
-        # Only the healthy QUEUED task is re-enqueued.
-        self.assertEqual(requeue, ["task-c3"])
-        self.assertEqual(reloaded.get_workspace(healthy_id).status,
-                         WorkspaceStatus.ACTIVE)
-        # The restarted store refuses new work for the dirtied workspace.
-        decision = reloaded.create_with_admission(
-            Task(task_id="task-c4", status=TaskStatus.QUEUED,
-                 request=ws_request("run-crash", dirty_id, call="c3"))
+        self.assertEqual(workspace.dirtied_by_task_id, holder.task_id)
+        # 同工作区的排队任务被明确记失败，绝不重新准入。
+        sibling_row = self.store.get(sibling.task_id)
+        self.assertEqual(sibling_row.status, TaskStatus.FAILED)
+        self.assertEqual(
+            sibling_row.result.resource_usage.exit_reason, "WORKSPACE_DIRTY"
         )
-        self.assertEqual(decision.workspace_result,
-                         WorkspaceResult.WORKSPACE_DIRTY)
+        # 只有健康的排队任务会被启动重排取走。
+        requeue = [t.task_id for t in self.store.list_queued_tasks()]
+        self.assertEqual(requeue, [healthy.task_id])
+        self.assertEqual(
+            self.store.get_workspace(healthy_id).status, WorkspaceStatus.ACTIVE
+        )
+        # 重启后的存储拒绝给已标脏的工作区派新活。
+        decision = self.store.create_with_admission(
+            Task(
+                task_id=str(uuid.uuid4()),
+                status=TaskStatus.QUEUED,
+                request=ws_request("run-crash", dirty_id, call="c3"),
+            )
+        )
+        self.assertEqual(decision.workspace_result, WorkspaceResult.WORKSPACE_DIRTY)
 
 
-class DeleteRaceTests(_WorkspaceStoreTestBase):
+class DeleteRaceTests(LifecycleStoreTest):
+    """删除状态机：占用时忙、两阶段删除（排队任务终态化）、失败可重试、
+    幂等重复、死身份的稳定拒绝。"""
+
     def test_delete_busy_while_holder_running(self) -> None:
         workspace_id = self.acquire_active_workspace("run-delbusy")
-        self.add_ws_task("task-db", "run-delbusy", workspace_id)
-        self.assertIsNotNone(
-            self.store.begin_execution_exclusive("task-db").task
-        )
+        task = self.add_ws_task("run-delbusy", workspace_id)
+        self.assertIsNotNone(self.begin(task).task)
         decision = self.store.delete_workspace_begin(workspace_id, "dk-1")
         self.assertEqual(decision.outcome, DELETE_BUSY)
-        self.assertEqual(self.store.get_workspace(workspace_id).status,
-                         WorkspaceStatus.ACTIVE)
+        self.assertEqual(
+            self.store.get_workspace(workspace_id).status, WorkspaceStatus.ACTIVE
+        )
 
     def test_delete_two_phase_terminalizes_siblings_and_confirms(self) -> None:
         workspace_id = self.acquire_active_workspace("run-del")
-        self.add_ws_task("task-d1", "run-del", workspace_id, call="c1")
-        self.add_ws_task("task-d2", "run-del", workspace_id, call="c2")
-        self.assertIsNotNone(
-            self.store.begin_execution_exclusive("task-d1").task
-        )
-        complete(self.store, "task-d1", ok_result())
+        first = self.add_ws_task("run-del", workspace_id, call="c1")
+        sibling = self.add_ws_task("run-del", workspace_id, call="c2")
+        self.assertIsNotNone(self.begin(first).task)
+        self.complete(first, ok_result())
 
         decision = self.store.delete_workspace_begin(workspace_id, "dk-1")
         self.assertEqual(decision.outcome, DELETE_STARTED)
-        # Every still-QUEUED task of the workspace is terminalized at the
-        # DELETING transition — nothing waits for a wake that never comes.
-        sibling = self.store.get("task-d2")
-        self.assertEqual(sibling.status, TaskStatus.FAILED)
-        self.assertEqual(sibling.result.resource_usage.exit_reason,
-                         "WORKSPACE_DELETING")
+        # 进入 DELETING 的那一步把还在排队的同盘任务全部终态化——
+        # 没有任务可以等一个永远不会来的唤醒。
+        sibling_row = self.store.get(sibling.task_id)
+        self.assertEqual(sibling_row.status, TaskStatus.FAILED)
+        self.assertEqual(
+            sibling_row.result.resource_usage.exit_reason, "WORKSPACE_DELETING"
+        )
+        self.assertEqual(
+            sibling_row.error,
+            f"workspace {workspace_id} entered deletion; task not re-admitted",
+        )
 
         finish = self.store.delete_workspace_finish(workspace_id, True)
         self.assertEqual(finish.outcome, DELETE_DONE)
@@ -707,7 +840,7 @@ class DeleteRaceTests(_WorkspaceStoreTestBase):
         self.assertIsNotNone(deleted.deleted_at)
         self.assertEqual(deleted.delete_idempotency_key, "dk-1")
 
-        # Idempotent repeats answer DONE without re-entering the machine.
+        # 幂等重复直接回答 DONE，不再进状态机。
         self.assertEqual(
             self.store.delete_workspace_begin(workspace_id, "dk-1").outcome,
             DELETE_DONE,
@@ -716,66 +849,65 @@ class DeleteRaceTests(_WorkspaceStoreTestBase):
             self.store.delete_workspace_begin(workspace_id, "dk-other").outcome,
             DELETE_DONE,
         )
-        # Late creates for the dead identity are refused; the first
-        # acquisition for the run reports the recorded truth instead of
-        # silently creating a replacement.
+        # 死身份的迟到登记被拒绝；该 run 的首次申请原样报告已记录的事实，
+        # 而不是悄悄重建一个替身。
         late = self.store.create_with_admission(
-            Task(task_id="task-d3", status=TaskStatus.QUEUED,
-                 request=ws_request("run-del", workspace_id, call="c3"))
+            Task(
+                task_id=str(uuid.uuid4()),
+                status=TaskStatus.QUEUED,
+                request=ws_request("run-del", workspace_id, call="c3"),
+            )
         )
         self.assertEqual(late.workspace_result, WorkspaceResult.WORKSPACE_DELETED)
         acquired = self.store.acquire_workspace(
             AcquireWorkspaceRequest(run_id="run-del")
         )
         self.assertIsNotNone(acquired.workspace)
-        self.assertEqual(acquired.workspace.status,
-                         WorkspaceStatus.DELETED.value)
+        self.assertEqual(acquired.workspace.status, WorkspaceStatus.DELETED)
 
     def test_delete_failed_removal_stays_retryable(self) -> None:
         workspace_id = self.acquire_active_workspace("run-retry")
         self.store.delete_workspace_begin(workspace_id, "dk-r")
         finish = self.store.delete_workspace_finish(workspace_id, False)
         self.assertEqual(finish.outcome, DELETE_RETRYABLE)
-        self.assertEqual(self.store.get_workspace(workspace_id).status,
-                         WorkspaceStatus.DELETING)
+        self.assertEqual(
+            self.store.get_workspace(workspace_id).status, WorkspaceStatus.DELETING
+        )
 
-        # A repeated delete continues the removal until it is confirmed.
+        # 重复删除继续删除动作，直到确认为止。
         again = self.store.delete_workspace_begin(workspace_id, "dk-r")
         self.assertEqual(again.outcome, DELETE_STARTED)
         confirmed = self.store.delete_workspace_finish(workspace_id, True)
         self.assertEqual(confirmed.outcome, DELETE_DONE)
 
     def test_delete_unknown_workspace_reports_missing(self) -> None:
-        decision = self.store.delete_workspace_begin("ws-nope", "dk-x")
+        decision = self.store.delete_workspace_begin(str(uuid.uuid4()), "dk-x")
         self.assertEqual(decision.outcome, DELETE_MISSING)
 
 
-class SwitchRoutingTests(_WorkspaceStoreTestBase):
+class SwitchRoutingTests(LifecycleStoreTest):
+    """开关路由：创建开关只挡新工作区；已有工作区照常服务（登记与删除）。"""
+
     def test_creation_off_blocks_new_and_serves_existing(self) -> None:
         workspace_id = self.acquire_active_workspace("run-sw")
 
-        self.store.workspace_creation_enabled = False
+        closed = DurableTaskStore(
+            DSN, instance_id="inst-sw-closed", workspace_creation_enabled=False
+        )
+        self.addCleanup(closed.close)
 
-        # New run: acquisition and unknown-identity create are refused.
+        # 新 run：申请与未知身份的登记都被拒绝。
         self.assertEqual(
-            self.store.acquire_workspace(
+            closed.acquire_workspace(
                 AcquireWorkspaceRequest(run_id="run-sw-new")
             ).workspace_result,
             WorkspaceResult.WORKSPACE_UNSUPPORTED,
         )
-        # Existing workspace: create is served (the gate passes; the
-        # registry entry exists regardless of the switch).
-        served = self.store.create_with_admission(
-            Task(task_id="task-sw", status=TaskStatus.QUEUED,
-                 request=ws_request("run-sw", workspace_id, call="c1"))
-        )
-        self.assertIsNone(served.workspace_result)
-        self.assertIsNotNone(served.task)
-        self.assertIsNotNone(
-            self.store.begin_execution_exclusive("task-sw").task
-        )
-        complete(self.store, "task-sw", ok_result())
-        # Deletion of the existing workspace still works after the flip.
+        # 已有的工作区：登记照常服务（行的存在与开关无关）。
+        task = self.add_ws_task("run-sw", workspace_id, call="c1")
+        self.assertIsNotNone(self.begin(task).task)
+        self.complete(task, ok_result())
+        # 开关翻转之后，已有工作区的删除照常工作。
         self.assertEqual(
             self.store.delete_workspace_begin(workspace_id, "dk-sw").outcome,
             DELETE_STARTED,
@@ -783,6 +915,8 @@ class SwitchRoutingTests(_WorkspaceStoreTestBase):
 
 
 class ConfigMutexTests(unittest.TestCase):
+    """配置互斥：热池与持久工作区不能同时开启（启动即失败）。"""
+
     def test_pool_and_workspace_mutually_exclusive(self) -> None:
         from app.config import load_config
 
@@ -791,8 +925,7 @@ class ConfigMutexTests(unittest.TestCase):
             "AF_SANDBOX_IMAGE_ALLOW_DEV_TAG": "true",
             "AF_SANDBOX_POOL_ENABLED": "true",
             "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-            # A valid explicit root keeps the root validation quiet so the
-            # mutex contradiction is the error under test.
+            # 显式给一个合法根目录，让互斥矛盾成为被测的那条错误。
             "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": "/tmp/ws-mutex-test",
             "AF_DEPLOYMENT_ID": "deploy-a",
         }
@@ -805,70 +938,27 @@ class ConfigMutexTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Transport shape (app.main): the create refusal rides the normal 200
-# response; the acquire/delete endpoints map their business outcomes.
+# 传输形状（app.main）：登记拒绝坐普通 200 响应；申请/删除端点映射业务结论。
 # ---------------------------------------------------------------------------
 
-os.environ.setdefault(
-    "AF_SANDBOX_IMAGE",
-    "sha256:" + "a" * 64,
-)
-os.environ.setdefault("AF_SANDBOX_IMAGE_ALLOW_DEV_TAG", "true")
 
-llm_sandbox = types.ModuleType("llm_sandbox")
-llm_sandbox.SandboxSession = object
-llm_sandbox_exceptions = types.ModuleType("llm_sandbox.exceptions")
-llm_sandbox_exceptions.SandboxTimeoutError = TimeoutError
-sys.modules.setdefault("llm_sandbox", llm_sandbox)
-sys.modules.setdefault("llm_sandbox.exceptions", llm_sandbox_exceptions)
-
-from fastapi.testclient import TestClient  # noqa: E402
-
-from app import main  # noqa: E402
-from app.canonical_fingerprint import spec_from_request  # noqa: E402
-
-
-def endpoint_request(run_id: str, workspace_id: str, call: str) -> dict:
-    """Serialize a workspace request with its REAL canonical fingerprint."""
-    request = ws_request(run_id, workspace_id, call=call)
-    request.request_fingerprint = spec_from_request(request).request_fingerprint()
-    return request.model_dump()
-
-
-class TransportShapeTests(unittest.TestCase):
+class TransportShapeTests(LifecycleStoreTest):
     def setUp(self) -> None:
+        super().setUp()
         self._temp_dir = tempfile.TemporaryDirectory()
-        self.store = DurableTaskStore(
-            Path(self._temp_dir.name) / "state.json"
-        )
-        self._previous_store = main.task_store
-        self._previous_tasks = main.tasks
-        self._previous_root = main.config.persistent_workspace_root
-        main.task_store = self.store
-        main.tasks = self.store.tasks
-        object.__setattr__(
-            main.config,
+        self.addCleanup(self._temp_dir.cleanup)
+        self._root_patch = patched_config(
             "persistent_workspace_root",
             Path(self._temp_dir.name) / "persistent_workspaces",
         )
+        self._root_patch.__enter__()
+        self.addCleanup(self._root_patch.__exit__, None, None, None)
         self.client = TestClient(main.app)
 
-    def tearDown(self) -> None:
-        main.task_store = self._previous_store
-        main.tasks = self._previous_tasks
-        object.__setattr__(
-            main.config,
-            "persistent_workspace_root",
-            self._previous_root,
-        )
-        self._temp_dir.cleanup()
-
     def test_acquire_create_refusal_and_delete_endpoints(self) -> None:
-        acquired = self.client.post(
-            "/workspaces/acquire", json={"run_id": "run-ep"}
-        )
+        acquired = self.client.post("/workspaces/acquire", json={"run_id": "run-ep"})
         self.assertEqual(acquired.status_code, 200)
-        # The snake_case body mirrors the pydantic model.
+        # snake_case 响应体与 pydantic 模型一致。
         body = acquired.json()["workspace"]
         workspace_id = body["workspace_id"]
         self.assertEqual(body["status"], WorkspaceStatus.ACTIVE.value)
@@ -881,13 +971,12 @@ class TransportShapeTests(unittest.TestCase):
         self.assertTrue(created.json()["task_id"])
         self.assertIsNone(created.json().get("workspace_result"))
 
-        # Dirty the workspace through the store (holder failure), then a
-        # NEW create must answer the machine refusal on the 200 body.
-        begin = self.store.begin_execution_exclusive(
-            self.store.get_by_operation_id("run-ep:c1:1").task_id
-        )
-        self.assertIsNotNone(begin.task)
-        complete(self.store, begin.task.task_id, failed_result())
+        # 新的标脏路径：让持有任务失联，由租约到期扫描标脏工作区，
+        # 然后新的登记必须在 200 响应体里回答机器可读的拒绝。
+        holder = self.store.get_by_operation_id("run-ep:c1:1")
+        self.assertIsNotNone(self.store.begin_execution_exclusive(holder.task_id).task)
+        self.age_lease(holder.task_id)
+        self.store.expire_leases()
 
         refused = self.client.post(
             "/tasks", json=endpoint_request("run-ep", workspace_id, "c2")
@@ -898,14 +987,13 @@ class TransportShapeTests(unittest.TestCase):
         self.assertIsNone(payload["status"])
         self.assertEqual(payload["workspace_result"], "WORKSPACE_DIRTY")
 
-        # The authoritative lookup still finds the admitted task.
+        # 权威查询仍能找到已登记的任务。
         lookup = self.client.get("/operations/run-ep:c1:1")
         self.assertEqual(lookup.status_code, 200)
         self.assertTrue(lookup.json()["found"])
 
-        # Delete: two-phase with a real directory under the temp root. The
-        # live-container pre-check is faked green here (its refusal path
-        # has a dedicated test below).
+        # 删除：两阶段，真目录在临时根下（活容器预检在这里假绿，
+        # 其拒绝路径有下面的专项用例）。
         with patch(
             "app.main.verify_workspace_containers_stopped",
             return_value=True,
@@ -920,11 +1008,11 @@ class TransportShapeTests(unittest.TestCase):
 
         missing = self.client.post(
             "/workspaces/delete",
-            json={"workspace_id": "ws-nope", "idempotency_key": "dk-x"},
+            json={"workspace_id": str(uuid.uuid4()), "idempotency_key": "dk-x"},
         )
         self.assertEqual(missing.status_code, 404)
 
-        # Half-known recovery identity on acquire: parameter error 400.
+        # 申请时带半知的恢复身份：参数错误 400。
         bad_acquire = self.client.post(
             "/workspaces/acquire",
             json={"run_id": "run-ep", "known_workspace_id": workspace_id},
@@ -932,55 +1020,51 @@ class TransportShapeTests(unittest.TestCase):
         self.assertEqual(bad_acquire.status_code, 400)
 
     def test_delete_keeps_deleting_when_container_check_fails(self) -> None:
-        acquired = self.client.post(
-            "/workspaces/acquire", json={"run_id": "run-dcc"}
-        )
+        acquired = self.client.post("/workspaces/acquire", json={"run_id": "run-dcc"})
         workspace_id = acquired.json()["workspace"]["workspace_id"]
 
-        # The live-container pre-check refusing (Docker unreachable, or a
-        # foreign container still binds the directory) must keep the
-        # retryable DELETING state — the directory is never removed blind.
+        # 活容器预检拒绝（Docker 不可达，或别人的容器还占着目录）必须保持
+        # 可重试的 DELETING 状态——目录绝不盲删。
         with patch(
             "app.main.verify_workspace_containers_stopped",
             return_value=False,
         ):
             refused = self.client.post(
                 "/workspaces/delete",
-                json={"workspace_id": workspace_id,
-                      "idempotency_key": "dk-dcc"},
+                json={
+                    "workspace_id": workspace_id,
+                    "idempotency_key": "dk-dcc",
+                },
             )
         self.assertEqual(refused.status_code, 200)
         self.assertFalse(refused.json()["deleted"])
         self.assertTrue(refused.json()["retryable_failure"])
         self.assertEqual(
-            self.store.get_workspace(workspace_id).status,
-            WorkspaceStatus.DELETING,
+            self.store.get_workspace(workspace_id).status, WorkspaceStatus.DELETING
         )
 
-        # The same idempotency key continues the delete once the check
-        # passes.
+        # 同一个幂等键在预检放行后继续删除。
         with patch(
             "app.main.verify_workspace_containers_stopped",
             return_value=True,
         ):
             finished = self.client.post(
                 "/workspaces/delete",
-                json={"workspace_id": workspace_id,
-                      "idempotency_key": "dk-dcc"},
+                json={
+                    "workspace_id": workspace_id,
+                    "idempotency_key": "dk-dcc",
+                },
             )
         self.assertTrue(finished.json()["deleted"])
 
 
 class ComposeWorkspaceMountContractTests(unittest.TestCase):
-    """Pin the compose wiring of the persistent-workspace root.
+    """钉住持久工作区根目录的 compose 接线。
 
-    The service resolves the trusted root inside its own container and
-    hands that very path to the host Docker daemon as the task container's
-    bind source, which the daemon resolves on the HOST filesystem. The
-    host path, the container path and the configured root may therefore
-    never diverge: compose wires all three positions from ONE substitution
-    source so they cannot drift apart, and the substitution default must
-    be an absolute path.
+    服务在自己的容器里解析可信根，并把同一路径作为绑定源交给宿主 Docker
+    守护进程（守护进程按宿主文件系统解析）。宿主路径、容器路径与配置的根
+    因此永远不能分叉：compose 用同一个替换源接这三个位置，替换默认值必须是
+    绝对路径。
     """
 
     def test_persistent_workspace_mount_uses_one_identity_path(self) -> None:
@@ -995,13 +1079,13 @@ class ComposeWorkspaceMountContractTests(unittest.TestCase):
         service = compose["services"]["python-sandbox-service"]
         env_root = service["environment"]["AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT"]
         mounts = [
-            volume for volume in service["volumes"]
+            volume
+            for volume in service["volumes"]
             if "persistent_workspaces" in volume
         ]
         self.assertEqual(len(mounts), 1)
-        # Both sides may be ${VAR:-default} substitutions, so a plain colon
-        # split is ambiguous; the mount separator is the "}:${" boundary
-        # (falling back to the last colon for plain paths).
+        # 两边都可能是 ${VAR:-default} 替换，直接按冒号切有歧义；
+        # 挂载分隔符用 "}:${" 边界（纯路径回退到最后一个冒号）。
         raw_mount = mounts[0]
         if "}:${" in raw_mount:
             host_side, rest = raw_mount.split("}:${", 1)
@@ -1010,17 +1094,16 @@ class ComposeWorkspaceMountContractTests(unittest.TestCase):
         else:
             host_side, container_side = raw_mount.rsplit(":", 1)
         self.assertEqual(
-            host_side, container_side,
-            "host and container side must be the SAME absolute path: the "
-            "service hands its configured root to the host Docker daemon "
-            "as the bind source, so any divergence mounts task containers "
-            "onto an unrelated host directory",
+            host_side,
+            container_side,
+            "宿主侧与容器侧必须是同一条绝对路径：服务把配置的根交给宿主"
+            " Docker 当绑定源，一旦分叉任务容器就会挂到无关的宿主目录上",
         )
         self.assertEqual(
-            env_root, container_side,
-            "the service trusted root must come from the same substitution "
-            "source as the volume, so the bind source it computes always "
-            "matches the directory mounted into the service container",
+            env_root,
+            container_side,
+            "服务的可信根必须与卷来自同一个替换源，这样它算出的绑定源"
+            "才总是与挂进服务容器的目录一致",
         )
         for side in (host_side, container_side, env_root):
             candidate = side
@@ -1028,11 +1111,13 @@ class ComposeWorkspaceMountContractTests(unittest.TestCase):
                 candidate = candidate.split(":-", 1)[1].rstrip("}")
             self.assertTrue(
                 candidate.startswith("/"),
-                f"substitution default must be an absolute path, got {side!r}",
+                f"替换默认值必须是绝对路径，得到 {side!r}",
             )
 
 
-class HeaderOnlyCsvNormalizationTests(_WorkspaceStoreTestBase):
+class HeaderOnlyCsvNormalizationTests(unittest.TestCase):
+    """只有表头的 CSV 在无 dataset 调用里归一化成「缺席」。"""
+
     def test_header_only_csvs_normalize_to_absent_when_no_dataset(self) -> None:
         base = ws_request("run-csv", "ws-csv").model_dump()
         base["paths_dataset_csv"] = "run_local_id,persisted_path"
@@ -1040,192 +1125,118 @@ class HeaderOnlyCsvNormalizationTests(_WorkspaceStoreTestBase):
         request = ExecuteRequest.model_validate(base)
         self.assertIsNone(request.paths_dataset_csv)
         self.assertIsNone(request.path_manifest_csv)
-        # ONE projection: header-only and absent digests are identical, so
-        # an idempotent replay across the two wire forms is stable.
-        self.assertEqual(request_payload_digest(request),
-                         request_payload_digest(ws_request("run-csv", "ws-csv")))
-        # A CSV with real data rows is never normalized.
+        # 唯一投影：只有表头与缺席的摘要完全一致，所以两种线上形态之间的
+        # 幂等重放是稳定的。
+        self.assertEqual(
+            request_payload_digest(request),
+            request_payload_digest(ws_request("run-csv", "ws-csv")),
+        )
+        # 带真实数据行的 CSV 永远不归一化。
         filled = ws_request("run-csv", "ws-csv").model_dump()
         filled["paths_dataset_csv"] = "run_local_id,persisted_path\n1,/data/x\n"
         filled_request = ExecuteRequest.model_validate(filled)
         self.assertIsNotNone(filled_request.paths_dataset_csv)
-        # With a dataset present, header-only stays a config error for the
-        # runner to surface — normalization is a no-dataset-call courtesy.
+        # 有 dataset 时，只有表头仍是配置错误，由运行器去暴露——
+        # 归一化只是无 dataset 调用的人情。
         with_dataset = legacy_request().model_dump()
         with_dataset["paths_dataset_csv"] = "run_local_id,persisted_path"
         with_dataset_request = ExecuteRequest.model_validate(with_dataset)
         self.assertIsNotNone(with_dataset_request.paths_dataset_csv)
 
 
-class ReadmitBusyRestoresHeadTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self._temp_dir = tempfile.TemporaryDirectory()
-        self.store = DurableTaskStore(Path(self._temp_dir.name) / "state.json")
-        self._previous_store = main.task_store
-        self._previous_tasks = main.tasks
-        self._previous_root = main.config.persistent_workspace_root
-        main.task_store = self.store
-        main.tasks = self.store.tasks
-        object.__setattr__(
-            main.config,
-            "persistent_workspace_root",
-            Path(self._temp_dir.name) / "persistent_workspaces",
-        )
-        # Earlier tests in this module may have left admitted ids in the
-        # module-level queue (no workers run under test); drain so the
-        # emptiness assertions below are about THIS test only.
-        while not main.task_queue.empty():
-            main.task_queue.get_nowait()
-            main.task_queue.task_done()
+class ReadmitBusyRestoresHeadTests(LifecycleStoreTest):
+    """工作区再次被占时，延后队的队头必须回到队首而不是被丢掉。"""
 
-    def tearDown(self) -> None:
-        main.task_store = self._previous_store
-        main.tasks = self._previous_tasks
-        object.__setattr__(
-            main.config,
-            "persistent_workspace_root",
-            self._previous_root,
-        )
-        self._temp_dir.cleanup()
-
-    async def test_busy_workspace_head_returns_to_fifo_front(self) -> None:
-        workspace_id = self.store.acquire_workspace(
-            AcquireWorkspaceRequest(run_id="run-rm")
-        ).workspace.workspace_id
-        for call, task_id in (("c1", "task-rm-1"), ("c2", "task-rm-2")):
-            self.store.create_with_admission(Task(
-                task_id=task_id,
-                status=TaskStatus.QUEUED,
-                request=ws_request("run-rm", workspace_id, call=call),
-            ))
-        # Holder takes the slot; the second task lands in the deferral FIFO.
-        self.assertIsNotNone(
-            self.store.begin_execution_exclusive("task-rm-1").task
-        )
-        main.workspace_deferrals.defer(workspace_id, "task-rm-2")
+    def test_busy_workspace_head_returns_to_fifo_front(self) -> None:
+        workspace_id = self.acquire_active_workspace("run-rm")
+        first = self.add_ws_task("run-rm", workspace_id, call="c1")
+        second = self.add_ws_task("run-rm", workspace_id, call="c2")
+        # 持有者拿走名额；第二个任务落进延后 FIFO。
+        self.assertIsNotNone(self.begin(first).task)
+        main.workspace_deferrals.defer(workspace_id, second.task_id)
         main._readmit_inflight.discard(workspace_id)
 
-        await main._readmit_workspace_head(workspace_id)
+        asyncio.run(main._readmit_workspace_head(workspace_id))
 
-        # The workspace is busy again, so the head must be BACK in the FIFO
-        # (not dropped) and nothing may enter the global queue.
+        # 工作区又被占了，所以队头必须回到 FIFO 里（不是被丢），
+        # 全局队列里也不能进任何东西。
         self.assertEqual(
-            main.workspace_deferrals.pending().get(workspace_id),
-            ["task-rm-2"],
+            main.workspace_deferrals.pending().get(workspace_id), [second.task_id]
         )
-        self.assertTrue(main.task_queue.empty())
-        # FIFO order survives a later restore: head first.
-        main.workspace_deferrals.defer(workspace_id, "task-rm-3")
+        self.assertEqual(self.queue_ids(), [])
+        # FIFO 顺序在之后的恢复里也活着：队头优先。
+        third_id = self.new_task_id()
+        main.workspace_deferrals.defer(workspace_id, third_id)
         popped = main.workspace_deferrals.pop_head(workspace_id)
-        self.assertEqual(popped, "task-rm-2")
+        self.assertEqual(popped, second.task_id)
         main.workspace_deferrals.push_front(workspace_id, popped)
-        self.assertEqual(
-            main.workspace_deferrals.pop_head(workspace_id), "task-rm-2"
-        )
+        self.assertEqual(main.workspace_deferrals.pop_head(workspace_id), second.task_id)
 
 
-class PoolBypassTests(unittest.IsolatedAsyncioTestCase):
+class PoolBypassTests(LifecycleStoreTest):
+    """工作区任务绝不搭热池的车。"""
+
     def setUp(self) -> None:
+        super().setUp()
         self._temp_dir = tempfile.TemporaryDirectory()
-        self.store = DurableTaskStore(Path(self._temp_dir.name) / "state.json")
-        self._previous_store = main.task_store
-        self._previous_tasks = main.tasks
-        self._previous_root = main.config.persistent_workspace_root
-        self._previous_pool = main.pool
-        self._previous_pool_enabled = main.config.pool_enabled
-        main.task_store = self.store
-        main.tasks = self.store.tasks
-        object.__setattr__(
-            main.config,
-            "persistent_workspace_root",
-            Path(self._temp_dir.name) / "persistent_workspaces",
-        )
+        self.addCleanup(self._temp_dir.cleanup)
 
-    def tearDown(self) -> None:
-        main.task_store = self._previous_store
-        main.tasks = self._previous_tasks
-        main.pool = self._previous_pool
-        object.__setattr__(
-            main.config, "pool_enabled", self._previous_pool_enabled
-        )
-        object.__setattr__(
-            main.config,
-            "persistent_workspace_root",
-            self._previous_root,
-        )
-        self._temp_dir.cleanup()
-
-    async def test_workspace_task_never_rides_the_pool(self) -> None:
+    def test_workspace_task_never_rides_the_pool(self) -> None:
         class _BoobyPool:
             def run_task(self, *args, **kwargs):  # pragma: no cover - guard
-                raise AssertionError(
-                    "a workspace task must never run on the warm pool"
-                )
+                raise AssertionError("a workspace task must never run on the warm pool")
 
-        workspace_id = self.store.acquire_workspace(
-            AcquireWorkspaceRequest(run_id="run-pb")
-        ).workspace.workspace_id
-        task = Task(
-            task_id="task-pb",
-            status=TaskStatus.QUEUED,
-            request=ws_request("run-pb", workspace_id),
-        )
-        self.store.create_with_admission(task)
-
-        main.pool = _BoobyPool()
-        object.__setattr__(main.config, "pool_enabled", True)
+        workspace_id = self.acquire_active_workspace("run-pb")
+        task = self.add_ws_task("run-pb", workspace_id)
 
         captured: dict = {}
 
         def fake_run_in_sandbox(config, task_id, *args, **kwargs):
             captured.update(kwargs)
             return {
-                "exit_code": 0, "stdout": "", "stderr": "",
-                "dataset_dir": "/tmp/done", "timings": {},
+                "exit_code": 0,
+                "stdout": "",
+                "stderr": "",
+                "dataset_dir": "/tmp/done",
+                "timings": {},
                 "container_id": "ctr-pb",
             }
 
-        with patch("app.main.run_in_sandbox", fake_run_in_sandbox):
-            await main._process_task_inner(self.store.get("task-pb"), 1)
+        async def scenario() -> None:
+            with patch.object(main, "pool", _BoobyPool()), patched_config(
+                "pool_enabled", True
+            ), patched_config(
+                "persistent_workspace_root",
+                Path(self._temp_dir.name) / "persistent_workspaces",
+            ), patch("app.main.run_in_sandbox", fake_run_in_sandbox):
+                await main._process_task_inner(self.store.get(task.task_id), 1)
+            # 完成回调会派生释放钩子任务，等它跑完再关事件循环。
+            await asyncio.sleep(0.1)
 
-        final = self.store.get("task-pb")
+        asyncio.run(scenario())
+
+        final = self.store.get(task.task_id)
         self.assertEqual(final.status, TaskStatus.SUCCEEDED)
-        # The fresh-container path ran WITH the workspace mount bound.
+        # 新容器路径带着工作区挂载跑了（挂载里有完整的身份标签）。
         self.assertIn("workspace_mount", captured)
         runner = captured["workspace_mount"]
-        self.assertEqual(runner.labels["com.alphafrog.sandbox.workspace-id"],
-                         workspace_id)
-        # The identity tuple was persisted before the container existed.
+        self.assertEqual(
+            runner.labels["com.alphafrog.sandbox.workspace-id"], workspace_id
+        )
+        # 身份元组在容器存在之前就已持久化；容器号也回写了。
         self.assertIsNotNone(final.container_identity)
+        self.assertEqual(final.container_id, "ctr-pb")
 
 
-class QueueStaleResidentPurgeTests(unittest.IsolatedAsyncioTestCase):
-    """The durable QUEUED count is the ONLY admission authority.
+class QueueStaleResidentPurgeTests(LifecycleStoreTest):
+    """数据库里的 QUEUED 数是唯一的准入权威。
 
-    Counterexample pinned here: capacity 1, task A admitted then canceled
-    while its id still sits in the in-memory transport queue. A fresh
-    create B must be ADMITTED — the stale resident may neither trigger
-    the early full() refusal nor make the final enqueue fail.
+    这里钉一个反例：容量 1，任务 A 登记后、其 id 还留在内存队列里时被取消；
+    新的登记 B 必须被接纳——陈旧的队列住户既不能触发提前的 full() 拒绝，
+    也不能让最后的入队失败。
     """
 
-    def setUp(self) -> None:
-        self._temp_dir = tempfile.TemporaryDirectory()
-        self.store = DurableTaskStore(Path(self._temp_dir.name) / "state.json")
-        self.store.admission_limit = 1
-        self._previous_store = main.task_store
-        self._previous_tasks = main.tasks
-        self._previous_queue = main.task_queue
-        main.task_store = self.store
-        main.tasks = self.store.tasks
-        main.task_queue = asyncio.Queue(maxsize=1)
-
-    def tearDown(self) -> None:
-        main.task_store = self._previous_store
-        main.tasks = self._previous_tasks
-        main.task_queue = self._previous_queue
-        self._temp_dir.cleanup()
-
-    async def test_canceled_resident_does_not_refuse_next_create(self) -> None:
+    def test_canceled_resident_does_not_refuse_next_create(self) -> None:
         def endpoint_request(operation_id: str) -> dict:
             request = legacy_request(operation_id=operation_id)
             request.request_fingerprint = (
@@ -1233,47 +1244,56 @@ class QueueStaleResidentPurgeTests(unittest.IsolatedAsyncioTestCase):
             )
             return request.model_dump()
 
-        first = await main.create_task(
-            ExecuteRequest.model_validate(endpoint_request("run-stale:c1:1"))
-        )
-        self.assertTrue(first.task_id)
-        self.assertTrue(main.task_queue.full())
+        original_queue = main.task_queue
+        main.task_queue = asyncio.Queue(maxsize=1)
+        try:
 
-        # Cancel while queued: the durable slot is released immediately,
-        # the in-memory resident is now stale.
-        self.store.cancel_by_task_id("cr-stale", first.task_id, "USER_REQUEST")
-        self.assertEqual(
-            self.store.get(first.task_id).status, TaskStatus.CANCELED
-        )
-        self.assertTrue(main.task_queue.full())
+            async def scenario() -> None:
+                first = await main.create_task(
+                    ExecuteRequest.model_validate(endpoint_request("run-stale:c1:1"))
+                )
+                self.assertTrue(first.task_id)
+                self.assertTrue(main.task_queue.full())
 
-        second = await main.create_task(
-            ExecuteRequest.model_validate(endpoint_request("run-stale:c2:1"))
-        )
-        # B is admitted; no 503, no rollback.
-        self.assertTrue(second.task_id)
-        self.assertIsNone(second.workspace_result)
-        self.assertEqual(self.store.get(second.task_id).status, TaskStatus.QUEUED)
-        # The transport queue now holds ONLY the live id.
-        residents = []
-        while not main.task_queue.empty():
-            residents.append(main.task_queue.get_nowait())
-            main.task_queue.task_done()
-        self.assertEqual(residents, [second.task_id])
+                # 排队时取消：持久名额立即释放，内存住户已成陈旧。
+                self.store.cancel_by_task_id("cr-stale", first.task_id, "USER_REQUEST")
+                self.assertEqual(
+                    self.store.get(first.task_id).status, TaskStatus.CANCELED
+                )
+                self.assertTrue(main.task_queue.full())
+
+                second = await main.create_task(
+                    ExecuteRequest.model_validate(endpoint_request("run-stale:c2:1"))
+                )
+                # B 被接纳：没有 503，也没有回滚。
+                self.assertTrue(second.task_id)
+                self.assertIsNone(second.workspace_result)
+                self.assertEqual(
+                    self.store.get(second.task_id).status, TaskStatus.QUEUED
+                )
+                # 传输队列现在只持有活着的那个 id。
+                residents = []
+                while not main.task_queue.empty():
+                    residents.append(main.task_queue.get_nowait())
+                    main.task_queue.task_done()
+                self.assertEqual(residents, [second.task_id])
+
+            asyncio.run(scenario())
+        finally:
+            main.task_queue = original_queue
 
 
-class DeleteContainerCheckTests(_WorkspaceStoreTestBase):
-    """The pre-removal container check uses the FULL identity tuple.
+class DeleteContainerCheckTests(LifecycleStoreTest):
+    """删除前的容器预检用完整的身份元组。
 
-    An unknown task id or a wrong generation on a same-deployment,
-    same-workspace container must NOT be stopped; only a container whose
-    labels match a persisted task record two-for-two is removed.
+    未知任务号、或同部署同工作区容器上的错代数，都必须不被停掉；
+    只有标签与持久化任务记录两两全对的容器才会被移除。
     """
 
     class _FakeContainer:
         def __init__(self, labels: dict):
             self.labels = dict(labels)
-            self.id = "ctr-" + labels.get("com.alphafrog.sandbox.task-id", "x")
+            self.id = "ctr-" + labels.get("com.alphafrog.sandbox.task-id", "x")[:8]
             self.status = "running"
             self.stopped = False
             self.removed = False
@@ -1296,16 +1316,15 @@ class DeleteContainerCheckTests(_WorkspaceStoreTestBase):
         from app.sandbox_runner import verify_workspace_containers_stopped
 
         workspace_id = self.acquire_active_workspace("run-vc")
-        self.add_ws_task("task-vc", "run-vc", workspace_id)
-        identity = self.store.prepare_container_identity("task-vc", "deploy-test")
+        task = self.add_ws_task("run-vc", workspace_id)
+        identity = self.store.prepare_container_identity(task.task_id, "deploy-test")
         config = types.SimpleNamespace(deployment_id="deploy-test")
 
         forged = {
             "com.alphafrog.role": "python-sandbox-worker",
-            "com.alphafrog.sandbox.store-instance":
-                self.store.store_instance_id,
+            "com.alphafrog.sandbox.store-instance": self.store.instance_id,
             "com.alphafrog.sandbox.deployment-id": "deploy-test",
-            "com.alphafrog.sandbox.task-id": "unknown-task",
+            "com.alphafrog.sandbox.task-id": str(uuid.uuid4()),
             "com.alphafrog.sandbox.workspace-id": workspace_id,
             "com.alphafrog.sandbox.workspace-generation": "999",
         }
@@ -1328,18 +1347,18 @@ class DeleteContainerCheckTests(_WorkspaceStoreTestBase):
         from app.sandbox_runner import verify_workspace_containers_stopped
 
         workspace_id = self.acquire_active_workspace("run-vc2")
-        self.add_ws_task("task-vc2", "run-vc2", workspace_id)
-        identity = self.store.prepare_container_identity("task-vc2", "deploy-test")
+        task = self.add_ws_task("run-vc2", workspace_id)
+        identity = self.store.prepare_container_identity(task.task_id, "deploy-test")
         config = types.SimpleNamespace(deployment_id="deploy-test")
 
-        matched = self._FakeContainer({
-            "com.alphafrog.role": "python-sandbox-worker",
-            **identity,
-        })
+        matched = self._FakeContainer(
+            {
+                "com.alphafrog.role": "python-sandbox-worker",
+                **identity,
+            }
+        )
         client = self._FakeClient([matched])
-        with patch(
-            "app.sandbox_runner.build_docker_client", return_value=client
-        ):
+        with patch("app.sandbox_runner.build_docker_client", return_value=client):
             verified = verify_workspace_containers_stopped(
                 config, self.store, workspace_id
             )
@@ -1349,7 +1368,7 @@ class DeleteContainerCheckTests(_WorkspaceStoreTestBase):
 
 
 class ConfigWorkspaceValidationTests(unittest.TestCase):
-    """Startup validation of the trusted root and the deployment identity."""
+    """启动阶段对可信根与部署身份的校验。"""
 
     def setUp(self) -> None:
         self._temp_dir = tempfile.TemporaryDirectory()
@@ -1357,8 +1376,9 @@ class ConfigWorkspaceValidationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._temp_dir.cleanup()
 
-    def _load(self, extra: dict, pop_deployment: bool = False,
-              pop_root: bool = False):
+    def _load(
+        self, extra: dict, pop_deployment: bool = False, pop_root: bool = False
+    ):
         from app.config import load_config
 
         env = {
@@ -1375,41 +1395,46 @@ class ConfigWorkspaceValidationTests(unittest.TestCase):
             return load_config()
 
     def test_missing_root_variable_rejected_when_enabled(self) -> None:
-        # With the feature on there is no default location: the variable
-        # itself must be present and non-blank, so a deployment that forgot
-        # to set it fails startup instead of silently using a host path it
-        # never mounted into the service container.
+        # 功能开着就没有默认位置：变量本身必须在且非空，忘了配的部署应该
+        # 启动失败，而不是悄悄用一个从未挂进服务容器的宿主路径。
         with pytest.raises(ValueError) as raised:
-            self._load({
-                "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-                "AF_DEPLOYMENT_ID": "deploy-a",
-            }, pop_root=True)
+            self._load(
+                {
+                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
+                    "AF_DEPLOYMENT_ID": "deploy-a",
+                },
+                pop_root=True,
+            )
         self.assertIn("AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT", str(raised.value))
         for blank in ("", "   "):
             with pytest.raises(ValueError) as raised:
-                self._load({
-                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": blank,
-                    "AF_DEPLOYMENT_ID": "deploy-a",
-                })
+                self._load(
+                    {
+                        "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
+                        "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": blank,
+                        "AF_DEPLOYMENT_ID": "deploy-a",
+                    }
+                )
             self.assertIn(
                 "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT", str(raised.value)
             )
 
     def test_whitespace_padded_root_rejected_when_enabled(self) -> None:
-        # The compose volume mount substitutes the variable VERBATIM, so a
-        # padded value must fail startup instead of being normalized inside
-        # the service — normalizing would split the service root and the
-        # mounted directory apart.
-        for padded in (" /data/persistent_workspaces",
-                       "/data/persistent_workspaces ",
-                       " /data/persistent_workspaces "):
+        # compose 的卷挂载按原文替换变量，所以带空白的值必须让启动失败，
+        # 而不是在服务内部归一化——归一化会把服务根和挂载目录劈开。
+        for padded in (
+            " /data/persistent_workspaces",
+            "/data/persistent_workspaces ",
+            " /data/persistent_workspaces ",
+        ):
             with pytest.raises(ValueError) as raised:
-                self._load({
-                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": padded,
-                    "AF_DEPLOYMENT_ID": "deploy-a",
-                })
+                self._load(
+                    {
+                        "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
+                        "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": padded,
+                        "AF_DEPLOYMENT_ID": "deploy-a",
+                    }
+                )
             self.assertIn(
                 "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT", str(raised.value)
             )
@@ -1424,51 +1449,59 @@ class ConfigWorkspaceValidationTests(unittest.TestCase):
 
     def test_relative_root_rejected_when_enabled(self) -> None:
         with pytest.raises(ValueError) as raised:
-            self._load({
-                "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-                "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": "relative/ws",
-                "AF_DEPLOYMENT_ID": "deploy-a",
-            })
+            self._load(
+                {
+                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
+                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": "relative/ws",
+                    "AF_DEPLOYMENT_ID": "deploy-a",
+                }
+            )
         self.assertIn("absolute", str(raised.value))
 
     def test_root_aliasing_control_tree_rejected_after_normalization(self) -> None:
         workdir = str(Path(self._temp_dir.name) / "sandbox")
-        # The env values deliberately carry a redundant /./ or /sub/../
-        # segment: the aliasing verdict must be computed on the NORMALIZED
-        # path, not the raw string.
+        # 环境值故意带冗余的 /./ 或 /sub/../ 段：别名判定必须按归一化后的
+        # 路径算，不按原始字符串算。
         for env_root in (
             workdir + "/.",
             workdir + "/sub/../runs",
             workdir + "/sub/ws",
         ):
             with pytest.raises(ValueError) as raised:
-                self._load({
-                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-                    "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": env_root,
-                    "AF_DEPLOYMENT_ID": "deploy-a",
-                })
+                self._load(
+                    {
+                        "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
+                        "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": env_root,
+                        "AF_DEPLOYMENT_ID": "deploy-a",
+                    }
+                )
             self.assertIn("control", str(raised.value))
 
     def test_valid_root_stored_normalized(self) -> None:
         root = str(Path(self._temp_dir.name) / "ws")
-        config = self._load({
-            "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-            "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": root + "/.",
-            "AF_DEPLOYMENT_ID": "deploy-a",
-        })
-        self.assertEqual(
-            config.persistent_workspace_root, Path(root).resolve()
+        config = self._load(
+            {
+                "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
+                "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": root + "/.",
+                "AF_DEPLOYMENT_ID": "deploy-a",
+            }
         )
+        self.assertEqual(config.persistent_workspace_root, Path(root).resolve())
         self.assertEqual(config.deployment_id, "deploy-a")
 
     def test_deployment_identity_required_when_enabled(self) -> None:
         base = {
             "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-            "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT":
-                str(Path(self._temp_dir.name) / "ws"),
+            "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": str(
+                Path(self._temp_dir.name) / "ws"
+            ),
         }
-        for deployment_value, pop in (("stable", False), ("", False),
-                                      (None, True), ("   ", False)):
+        for deployment_value, pop in (
+            ("stable", False),
+            ("", False),
+            (None, True),
+            ("   ", False),
+        ):
             extra = dict(base)
             if deployment_value is not None:
                 extra["AF_DEPLOYMENT_ID"] = deployment_value
@@ -1481,17 +1514,23 @@ class ConfigWorkspaceValidationTests(unittest.TestCase):
         self.assertEqual(config.deployment_id, "stable")
 
 
-class BlankIdentityTests(_WorkspaceStoreTestBase):
+class BlankIdentityTests(LifecycleStoreTest):
+    """空白身份一律拒绝：模型层与存储层双重防御。"""
+
     def test_blank_acquire_identity_rejected(self) -> None:
         with pytest.raises(ValidationError):
             AcquireWorkspaceRequest(run_id="   ")
         with pytest.raises(ValidationError):
-            AcquireWorkspaceRequest(run_id="run-bi",
-                                    known_workspace_id="ws-1",
-                                    known_workspace_generation="  ")
-        stripped = AcquireWorkspaceRequest(run_id="  run-bi  ",
-                                           known_workspace_id=" ws-1 ",
-                                           known_workspace_generation=" 1 ")
+            AcquireWorkspaceRequest(
+                run_id="run-bi",
+                known_workspace_id="ws-1",
+                known_workspace_generation="  ",
+            )
+        stripped = AcquireWorkspaceRequest(
+            run_id="  run-bi  ",
+            known_workspace_id=" ws-1 ",
+            known_workspace_generation=" 1 ",
+        )
         self.assertEqual(stripped.run_id, "run-bi")
         self.assertEqual(stripped.known_workspace_id, "ws-1")
         self.assertEqual(stripped.known_workspace_generation, "1")
@@ -1511,7 +1550,12 @@ class BlankIdentityTests(_WorkspaceStoreTestBase):
             ExecuteRequest.model_validate(request)
 
     def test_store_defends_against_blank_run_id(self) -> None:
+        # 绕过模型校验（model_construct）后，存储包自己也要拒绝空 run_id。
         with pytest.raises(ValueError):
             self.store.acquire_workspace(
                 AcquireWorkspaceRequest.model_construct(run_id="   ")
             )
+
+
+if __name__ == "__main__":
+    unittest.main()

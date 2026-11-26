@@ -22,10 +22,11 @@ the stop flag and act immediately when the stop came first.
 d6841a2e rule 4 boundary (kill_issued alone is NOT valid forced-CANCELED
 evidence): everything in this module only DELIVERS stop requests.  Whether a
 task ends up CANCELED is decided exclusively by what the execution layer
-OBSERVED (pool Future canceled before start -> CANCELED_BEFORE_START;
-wrapper observed the cancel marker and killed its child -> MARKER_OBSERVED),
-recorded by task_store.complete_execution from the CompletionCandidate the
-worker computes.  A request_stop() that nobody observes produces no CANCELED.
+OBSERVED (pool Future canceled before start -> 已取消，合成取消结果；wrapper
+observed the cancel marker and killed its child -> 已取消，保留真实输出),
+written by the worker as the CompletionCandidate status through the store's
+complete_execution.  A request_stop() that nobody observes produces no
+CANCELED.
 
 Marker writing is deliberately NOT done inline in the endpoint: the marker
 file lives inside the sandbox container (the task control dir under

@@ -1240,19 +1240,21 @@ def classify_workspace_container(labels: Dict[str, str], config, store) -> str:
     """Full-tuple verdict of one live container's labels vs the records.
 
     Returns "matched" only when EVERY identity element agrees with a
-    persisted record in this state document: the state-store instance
-    UUID and the deployment identity (anything else is "foreign" —
-    another deployment's or another store's container, never touched),
-    a known task id with a persisted container_identity tuple that
+    persisted record in the database: the deployment identity (anything
+    else is "foreign" — another deployment's container, never touched), a
+    known task id with a persisted container_identity tuple that
     matches the live labels in BOTH directions, and (for workspace
     tasks) the workspace id and generation recorded on the task's
     request. Unknown tasks, missing identities, tampered or
     wrong-generation labels all answer "mismatched".
     """
     task_id = labels.get("com.alphafrog.sandbox.task-id", "")
-    instance = labels.get("com.alphafrog.sandbox.store-instance", "")
     deployment = labels.get("com.alphafrog.sandbox.deployment-id", "")
-    if instance != store.store_instance_id or deployment != config.deployment_id:
+    # 容器对账的实例身份改为部署标识（设计 3.5 节）：状态迁入 PostgreSQL 后
+    # 记录跨进程共享，同一次部署内跨进程重启留下的容器也必须能被清扫，所以
+    # 不再比对进程级的存储实例号；「store-instance」标签仍随持久化的身份
+    # 元组参与下面的双向比对，进程级身份由它间接保证。
+    if deployment != config.deployment_id:
         return "foreign"
     if not task_id:
         return "mismatched"
@@ -1280,16 +1282,17 @@ def classify_workspace_container(labels: Dict[str, str], config, store) -> str:
 def reconcile_workspace_containers(config: SandboxConfig, store) -> dict:
     """Two-way, identity-checked sweep of leftover task containers.
 
-    Runs after the store-side restart recovery (which already terminalized
-    abandoned RUNNING tasks and marked their workspaces dirty). A container
-    is stopped ONLY when its FULL label tuple matches a persisted record in
-    THIS state document — same state-store instance UUID, same deployment
-    identity, same task id, and (workspace tasks) the same workspace id +
-    generation. Everything else is left untouched and reported: another
+    Runs at service startup. A container is stopped ONLY when its FULL
+    label tuple matches a persisted record in the database — same
+    deployment identity (the arbitration key since the store moved to
+    PostgreSQL), same task id, and (workspace tasks) the same workspace id
+    + generation. Everything else is left untouched and reported: another
     deployment's containers on a shared Docker host, containers carrying
     only the generic worker labels, and containers whose labels were
     tampered with. Docker being unreachable propagates to the caller (the
-    service logs an alarm and continues; no workspace is auto-released).
+    service logs an alarm and continues; no workspace is auto-released —
+    abandoned RUNNING tasks and their workspaces are handled by the
+    lease-expiry sweep).
 
     Returns counters: stopped / matched-left-running / foreign (other
     deployment or store) / unlabeled-or-mismatched.

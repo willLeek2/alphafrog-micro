@@ -24,7 +24,7 @@ from .canonical_fingerprint import (
     CanonicalSpecError,
     verify_request_fingerprint,
 )
-from .config import load_config
+from .config import SandboxConfig, load_config
 from .cancel_registry import registry as cancel_registry, shutdown_marker_write_pool
 from .models import (
     AcquireWorkspaceRequest,
@@ -32,7 +32,6 @@ from .models import (
     CancelOutcome,
     CancelTaskRequest,
     CancelTaskResponse,
-    CancellationEvidence,
     CreateTaskResponse,
     DeleteWorkspaceRequest,
     DeleteWorkspaceResponse,
@@ -43,6 +42,7 @@ from .models import (
     FinanceRecordChannel,
     ListWorkspaceExpiryCandidatesRequest,
     ListWorkspaceExpiryCandidatesResponse,
+    InflightImageRefsResponse,
     OperationLookupResponse,
     QueryWorkspaceRequest,
     QueryWorkspaceResponse,
@@ -52,8 +52,6 @@ from .models import (
     Task,
     TaskStatus,
     WorkspaceDeleteOutcome,
-    WorkspaceInfo,
-    WorkspaceQueryOutcome,
     WorkspaceStatus,
 )
 from .nacos_config import DynamicSandboxConfig, start_nacos_listener
@@ -69,21 +67,18 @@ from .sandbox_runner import (
     run_in_sandbox,
     verify_workspace_containers_stopped,
 )
-from .task_store import (
+from .store import (
     DELETE_BUSY,
     DELETE_DONE,
     DELETE_MISSING,
-    DELETE_RETRYABLE,
     DELETE_REVOKED,
-    DELETE_STARTED,
     AdmissionExhaustedError,
-    CancelRequestBindingError,
     CompletionCandidate,
     DurableTaskStore,
     OperationConflictError,
-    _format_activity_utc,
-    _workspace_info,
     build_canceled_result,
+    format_activity_utc,
+    workspace_info,
 )
 
 # Setup logging with Asia/Shanghai timezone
@@ -117,24 +112,39 @@ logger = logging.getLogger(__name__)
 config = load_config()
 dynamic_config = DynamicSandboxConfig(config)
 
-# Durable task/result storage and operationId index
-task_store = DurableTaskStore(config.task_store_path)
-tasks: Dict[str, Task] = task_store.tasks
+
+def build_task_store(sandbox_config: SandboxConfig) -> DurableTaskStore | None:
+    """构造 PostgreSQL 存储包实例；未配置数据库连接串时返回 None。
+
+    排队上限沿用 AF_SANDBOX_QUEUE_MAX_SIZE（排队名额的权威计数在存储包里，
+    与本地有界队列共用同一个值）；排队等待上限沿用 AF_SANDBOX_QUEUE_WAIT_TIMEOUT
+    （config.queue_wait_timeout_seconds，单一事实来源）；持久工作区开关保持
+    实例级配置，不迁库。
+    """
+    if not sandbox_config.store_dsn:
+        return None
+    return DurableTaskStore(
+        sandbox_config.store_dsn,
+        instance_id=sandbox_config.store_instance_id,
+        queue_cap=sandbox_config.queue_max_size,
+        workspace_creation_enabled=sandbox_config.persistent_workspace_enabled,
+        lease_seconds=sandbox_config.store_lease_seconds,
+        queue_wait_seconds=sandbox_config.queue_wait_timeout_seconds,
+        retention_days=sandbox_config.store_retention_days,
+    )
+
+
+# 存储包实例：导入阶段绝不连接数据库——DSN 未配置时保持 None，lifespan
+# 启动阶段快速失败并给出中文报错。测试可以直接给 main.task_store 赋值注入
+# 自己的实例。
+task_store: DurableTaskStore | None = build_task_store(config)
+
 # D13 (26Q3): BOUNDED acceptance queue. create_task rejects 503 BEFORE
 # persisting when the queue is full, making capacity exhaustion
 # machine-observable (frozen D13 category OVERLOADED_OR_UNAVAILABLE →
 # Gateway maps purely by downstream HTTP status). Size comes from
 # AF_SANDBOX_QUEUE_MAX_SIZE (default 128, config.queue_max_size).
 task_queue: asyncio.Queue = asyncio.Queue(maxsize=config.queue_max_size)
-
-# Persistent-workspace wiring. The admission quota is the durable
-# count of QUEUED tasks inside the store — asyncio.Queue.qsize() is never the
-# authority, and the bounded queue can no longer refuse an admitted task
-# (queue residents are a subset of QUEUED tasks, which the create critical
-# section caps at the same limit). The creation switch blocks NEW workspaces
-# only; existing ones keep being served after the feature is turned off.
-task_store.admission_limit = config.queue_max_size
-task_store.workspace_creation_enabled = config.persistent_workspace_enabled
 
 
 def _purge_stale_queue_ids() -> int:
@@ -188,9 +198,9 @@ class _WorkspaceDeferralRegistry:
 
     A QUEUED task whose workspace is held by another task waits here
     instead of occupying a worker. The table is memory-only by design: the
-    durable truth is the task's QUEUED status in the state document, so a
-    restart loses nothing (recover_after_restart re-enqueues every healthy
-    QUEUED task) and a lost wake is repaired by the periodic sweeper.
+    durable truth is the task's QUEUED status in the database, so a restart
+    loses nothing (启动时 list_queued_tasks 把每个健康的排队任务重新入队)
+    and a lost wake is repaired by the periodic sweeper.
     """
 
     def __init__(self) -> None:
@@ -290,8 +300,11 @@ async def _readmit_workspace_head(workspace_id: str) -> None:
             task_id = workspace_deferrals.pop_head(workspace_id)
             if task_id is None:
                 return
-            task = task_store.get(task_id)
-            workspace = task_store.get_workspace(workspace_id)
+            # 阻塞的数据库读取放线程池，不挡事件循环。
+            task = await asyncio.to_thread(task_store.get, task_id)
+            workspace = await asyncio.to_thread(
+                task_store.get_workspace, workspace_id
+            )
             if task is None or task.status != TaskStatus.QUEUED:
                 # Dead head (canceled/timed out/terminalized while
                 # deferred): dropping it is correct — nothing needs a wake.
@@ -318,17 +331,20 @@ async def _readmit_workspace_head(workspace_id: str) -> None:
         _readmit_inflight.discard(workspace_id)
 
 
-def _release_workspace_after_completion(final_task: Task) -> None:
+async def _release_workspace_after_completion(final_task: Task) -> None:
     """Schedule the workspace release hook for one finished attempt.
 
-    成功或可信普通脚本失败在终态同一次持久写入中释放工作区，因此
-    只唤醒一个延后任务。真正标脏时，store 已失败该盘全部排队任务，
-    内存队列也随之清除，避免把这些任务重新投入执行。
+    写回终态即在同一事务里释放工作区名额（设计 3.3 规则 4），所以这里只
+    唤醒一个延后任务。工作区已是标脏状态时（只有租约到期失联会标脏），
+    到期扫描已把该盘全部排队任务记失败，内存延后表随之清除，避免把这些
+    任务重新投入执行。阻塞的数据库读取放线程池。
     """
     request = final_task.request
     if request is None or not request.workspace_id:
         return
-    workspace = task_store.get_workspace(request.workspace_id)
+    workspace = await asyncio.to_thread(
+        task_store.get_workspace, request.workspace_id
+    )
     if workspace is None:
         return
     if (
@@ -343,28 +359,19 @@ def _release_workspace_after_completion(final_task: Task) -> None:
 _DEFERRAL_SWEEP_INTERVAL_SECONDS = 5.0
 
 
-def _admission_callback(task_id: str, request: ExecuteRequest):
-    """Post-persist admission for one accepted create (runs under the store
-    lock with rollback). A workspace task whose workspace is already held
-    goes to the per-workspace deferral FIFO instead of the global queue; a
-    free workspace — and every legacy task — enters the bounded queue
-    directly. The worker-side begin CAS resolves any race: a task admitted
-    to the queue for a workspace that turns busy is deferred there, and a
-    task deferred just as the holder clears is picked up by the periodic
-    sweeper within one interval.
+def _admission_callback(task_id: str):
+    """登记事务内的准入回调：只做本地有界队列的非阻塞入队。
+
+    这个回调在存储包的数据库事务里、持有跨实例排队名额锁期间执行，必须
+    立即返回：不允许等待，也不允许再向存储包借连接（会在连接池上死锁）。
+    所以改造前「工作区被占用就改进延后队列」的检查挪到了 worker 领取任务
+    时做——begin_execution_exclusive 返回 busy 时把任务放进延后 FIFO（见
+    _process_task_inner），被占用期间任务保持在排队状态，由延后清扫器和
+    完成回调重新入队（设计 3.3 规则 2）。队列满时 _admit_to_queue 抛
+    asyncio.QueueFull，存储包回滚本次登记（任务不留任何记录），端点回答 503，
+    与改造前的回滚行为一致。
     """
-    workspace_id = request.workspace_id if request is not None else None
-    if not workspace_id:
-        return lambda: _admit_to_queue(task_id)
-
-    def _admit() -> None:
-        workspace = task_store.get_workspace(workspace_id)
-        if workspace is not None and workspace.holder_task_id is not None:
-            workspace_deferrals.defer(workspace_id, task_id)
-            return
-        _admit_to_queue(task_id)
-
-    return _admit
+    return lambda: _admit_to_queue(task_id)
 
 
 def _workspace_directory(workspace_id: str) -> Path:
@@ -413,43 +420,48 @@ def _remove_workspace_directory(workspace_id: str) -> bool:
 async def _workspace_deferral_sweeper():
     """Periodic bottom-up safety net for the deferral side table.
 
-    Two jobs per round: (1) terminalize deferred tasks whose queue wait
-    exceeded the configured timeout (anchor stays created_at); (2) re-admit
-    heads that became admissible without a completion signal — the classic
-    case is a head canceled while deferred, or a completion racing the
-    admission-time deferral. Both are idempotent with the completion hook.
+    Three jobs per round: (1) log deferred tasks whose local queue-wait
+    estimate exceeded the configured timeout (anchor stays created_at);
+    (2) let the store fail EVERY overdue QUEUED task in one transaction —
+    the durable timeout verdict is computed from the DATABASE clock, so the
+    deferred table, the queue residents and any other instance's queued
+    tasks all share one authority; (3) re-admit heads that became
+    admissible without a completion signal. All steps are idempotent with
+    the completion hook.
     """
     while True:
         try:
             await asyncio.sleep(_DEFERRAL_SWEEP_INTERVAL_SECONDS)
             now = datetime.utcnow()
-            for workspace_id, task_ids in workspace_deferrals.pending().items():
+            pending = workspace_deferrals.pending()
+            for workspace_id, task_ids in pending.items():
                 for task_id in task_ids:
-                    task = task_store.get(task_id)
+                    task = await asyncio.to_thread(task_store.get, task_id)
                     if task is None or task.status != TaskStatus.QUEUED:
                         continue
                     queued_ms = int(
                         (now - task.created_at).total_seconds() * 1000
                     )
-                    if queued_ms <= int(
+                    if queued_ms > int(
                         config.queue_wait_timeout_seconds * 1000
                     ):
-                        continue
-                    task_store.complete_execution(
-                        task_id,
-                        CompletionCandidate(
-                            status=TaskStatus.FAILED,
-                            result=_queue_timeout_result(task, queued_ms),
-                            evidence=CancellationEvidence.NONE,
-                            error="sandbox queue wait timeout",
-                        ),
-                    )
-                    logger.info(
-                        "TASK_DEFERRED_QUEUE_TIMEOUT task=%s workspace=%s"
-                        " queued_ms=%s",
-                        task_id, workspace_id, queued_ms,
-                    )
-                workspace = task_store.get_workspace(workspace_id)
+                        logger.info(
+                            "TASK_DEFERRED_QUEUE_TIMEOUT task=%s"
+                            " workspace=%s queued_ms=%s",
+                            task_id, workspace_id, queued_ms,
+                        )
+            # 排队超时的最终裁决以数据库时钟为准：一次调用把库里所有超过
+            # 等待上限的排队任务（不限于延后表里的）记失败。
+            failed = await asyncio.to_thread(
+                task_store.fail_queue_timeouts,
+                build_result=_queue_timeout_result,
+            )
+            if failed:
+                logger.info("QUEUE_TIMEOUT_SWEEP failed_tasks=%s", failed)
+            for workspace_id in pending:
+                workspace = await asyncio.to_thread(
+                    task_store.get_workspace, workspace_id
+                )
                 if (
                     workspace is not None
                     and workspace.status == WorkspaceStatus.ACTIVE
@@ -458,8 +470,81 @@ async def _workspace_deferral_sweeper():
                     asyncio.create_task(_readmit_workspace_head(workspace_id))
         except asyncio.CancelledError:
             break
-        except Exception as error:
-            logger.error("workspace deferral sweeper error: %s", error)
+        except Exception:
+            # 数据库连接被服务端断开等错误只记日志，循环不退出，下一轮再试
+            # （存储包不自动重连，下一次借连接时会重建）。
+            logger.exception("workspace deferral sweeper error")
+
+
+async def _lease_renew_loop():
+    """本实例持有的运行中任务定时续租（设计 3.3 规则 3）。
+
+    续租跟随任务的执行过程：执行过程异常退出（进程被杀）就不再续租，
+    租约到期后由到期扫描把任务记失败。数据库连接被服务端断开等错误只记
+    日志，循环不退出，下一轮再试。
+    """
+    while True:
+        try:
+            await asyncio.sleep(config.store_lease_renew_seconds)
+            renewed = await asyncio.to_thread(task_store.renew_leases)
+            if renewed:
+                # 每 30 秒一次的常规续租只记调试日志，不刷屏
+                logger.debug("LEASE_RENEWED count=%s", renewed)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("lease renew loop error")
+
+
+_LEASE_EXPIRY_SWEEP_INTERVAL_SECONDS = 15.0
+
+
+async def _lease_expiry_loop():
+    """租约到期扫描：把失联实例名下的运行中任务记失败、所属工作区标脏。
+
+    等价改造前的重启恢复（设计 3.3 规则 3）；标脏时同工作区的排队任务由
+    存储包在同一事务里一并记失败。记日志的三个数字是（记失败任务数，
+    标脏工作区数，一并记失败的排队任务数）。循环永不退出。
+    """
+    while True:
+        try:
+            await asyncio.sleep(_LEASE_EXPIRY_SWEEP_INTERVAL_SECONDS)
+            (
+                failed_tasks,
+                dirtied_workspaces,
+                failed_siblings,
+            ) = await asyncio.to_thread(task_store.expire_leases)
+            if failed_tasks or dirtied_workspaces or failed_siblings:
+                logger.info(
+                    "LEASE_EXPIRY_SWEEP failed_tasks=%s dirtied_workspaces=%s"
+                    " failed_queued_siblings=%s",
+                    failed_tasks, dirtied_workspaces, failed_siblings,
+                )
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("lease expiry sweep error")
+
+
+_RETENTION_SWEEP_INTERVAL_SECONDS = 24 * 3600.0
+
+
+async def _retention_sweep_loop():
+    """历史数据每日清理（限制 L6）：终态任务与已删除工作区满保留期删行。"""
+    while True:
+        try:
+            await asyncio.sleep(_RETENTION_SWEEP_INTERVAL_SECONDS)
+            removed_tasks, removed_workspaces = await asyncio.to_thread(
+                task_store.sweep_retention
+            )
+            logger.info(
+                "RETENTION_SWEEP removed_tasks=%s removed_workspaces=%s",
+                removed_tasks, removed_workspaces,
+            )
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("retention sweep error")
 
 
 async def _log_pool_stats():
@@ -493,7 +578,7 @@ async def worker(worker_id: int):
     while True:
         try:
             task_id = await task_queue.get()
-            task = tasks.get(task_id)
+            task = await asyncio.to_thread(task_store.get, task_id)
             if task and task.status == TaskStatus.QUEUED:
                 await process_task(task, worker_id)
             task_queue.task_done()
@@ -564,38 +649,33 @@ async def process_task(task: Task, worker_id: int):
 
 
 async def _process_task_inner(task: Task, worker_id: int):
+    task_id = task.task_id
     started_at = datetime.utcnow()
     queued_ms = int((started_at - task.created_at).total_seconds() * 1000)
     if queued_ms > int(config.queue_wait_timeout_seconds * 1000):
-        # 260808-finance-methodspec-v5 work package D: queue timeout runs
-        # before sandbox opens, so no execution_environment is available;
-        # presence-aware consumers see hasExecutionEnvironment() == false.
-        result = _queue_timeout_result(task, queued_ms)
-        # D11: the terminal state is persisted through the same
-        # complete_execution gate as every other outcome — if a cancel
-        # already terminalized the task in the store lock, the CANCELED
-        # state wins and this timeout result is dropped (d6841a2e rule 3).
-        # No TASK_COMPLETED log on this branch (pre-D11 behavior kept).
-        task_store.complete_execution(
-            task.task_id,
-            CompletionCandidate(
-                status=TaskStatus.FAILED,
-                result=result,
-                evidence=CancellationEvidence.NONE,
-                error="sandbox queue wait timeout",
-            ),
+        # 本地时钟先发现可能超时；是否真的记失败以数据库时钟为准——存储包
+        # 一次把库里所有超过等待上限的排队任务记失败（含其他实例的排队任务）。
+        # 之后重读任务：已不是排队状态（被超时清扫记失败，或已被取消/删除）
+        # 就不再处理。排队超时发生在沙箱打开之前，没有 execution_environment
+        # 可用；presence-aware 的消费方看到 hasExecutionEnvironment() == false。
+        await asyncio.to_thread(
+            task_store.fail_queue_timeouts, build_result=_queue_timeout_result
         )
-        return
-    # The begin gate returns a deep copy snapshot so the execution path
-    # reads a stable frozen task and cannot accidentally overwrite a
-    # cancel terminal-state through a stray save().  For workspace tasks
+        task = await asyncio.to_thread(task_store.get, task_id)
+        if task is None or task.status != TaskStatus.QUEUED:
+            logger.info(
+                "TASK_QUEUE_TIMEOUT task=%s worker=%s queued_ms=%s",
+                task_id, worker_id, queued_ms,
+            )
+            return
+    # The begin gate returns a snapshot so the execution path
+    # reads a stable frozen task.  For workspace tasks
     # the SAME atomic commit also takes the workspace single-writer slot;
     # busy means another task holds it — the task is deferred to the
     # per-workspace FIFO and the worker moves on.  task=None without busy
-    # means the task is no longer QUEUED inside the store lock — a cancel
+    # means the task is no longer QUEUED in the database — a cancel
     # terminalized it and the worker must not touch it.
-    task_id = task.task_id
-    begin = task_store.begin_execution_exclusive(task_id)
+    begin = await asyncio.to_thread(task_store.begin_execution_exclusive, task_id)
     if begin.busy:
         workspace_deferrals.defer(task.request.workspace_id, task_id)
         logger.info(
@@ -671,8 +751,10 @@ async def _process_task_inner(task: Task, worker_id: int):
             # runner before any user code starts).
             workspace_mount = None
             if task.request.workspace_id:
-                identity_labels = task_store.prepare_container_identity(
-                    task.task_id, config.deployment_id
+                identity_labels = await asyncio.to_thread(
+                    task_store.prepare_container_identity,
+                    task.task_id,
+                    config.deployment_id,
                 )
                 try:
                     host_dir = _workspace_directory(task.request.workspace_id)
@@ -706,8 +788,10 @@ async def _process_task_inner(task: Task, worker_id: int):
                 **collect_kwargs,
             )
             if workspace_mount is not None:
-                task_store.record_container_id(
-                    task.task_id, result_dict.get("container_id")
+                await asyncio.to_thread(
+                    task_store.record_container_id,
+                    task.task_id,
+                    result_dict.get("container_id"),
                 )
         usage_payload = result_dict.get("resource_usage")
         resource_usage = None
@@ -752,44 +836,42 @@ async def _process_task_inner(task: Task, worker_id: int):
         result = _attach_finance_record_channel(
             result, result_dict.get("finance_record_channel")
         )
-        # D11 (task #108): MARKER_OBSERVED is the ONLY evidence that may turn
-        # a genuinely completed run into CANCELED — it means the wrapper saw
-        # the cancel marker and, because of it, killed its own child process
-        # group (d6841a2e rule 2).  Without that observation the genuine
-        # SUCCEEDED/FAILED result stands even when a cancel was requested
-        # (rules 3+4: the child may have finished before the stop landed).
-        evidence = (
-            CancellationEvidence.MARKER_OBSERVED
-            if result_dict.get("cancel_observed")
-            else CancellationEvidence.NONE
-        )
-        candidate = CompletionCandidate(
-            status=status,
-            result=result,
-            evidence=evidence,
-            workspace_safe_to_continue=(
-                result_dict.get("workspace_safe_to_continue") is True
-            ),
-            error=(
-                f"sandbox exited with code {result_dict['exit_code']}"
-                if status == TaskStatus.FAILED
-                else None
-            ),
-        )
+        # 取消终态由执行器直接判定：只有包装脚本观察到取消标记并因此停掉
+        # 自己的子进程（容器确实是被取消停掉的），才写已取消；否则即使收到过
+        # 取消请求，脚本赶在停止生效前跑完的真实结果照常生效（设计 3.3 规则 5）。
+        # 观察到标记时保留真实输出，与改造前 MARKER_OBSERVED 分支一致：
+        # 不可重试，退出原因改写为 CANCELED。
+        if result_dict.get("cancel_observed"):
+            result.retryable = False
+            if result.resource_usage is not None:
+                result.resource_usage.exit_reason = "CANCELED"
+            candidate = CompletionCandidate(
+                status=TaskStatus.CANCELED,
+                result=result,
+                error=None,
+            )
+        else:
+            candidate = CompletionCandidate(
+                status=status,
+                result=result,
+                error=(
+                    f"sandbox exited with code {result_dict['exit_code']}"
+                    if status == TaskStatus.FAILED
+                    else None
+                ),
+            )
     except SandboxTaskCanceledBeforeStart as canceled_exc:
-        # D11 (task #108): the pool Future was canceled BEFORE any container
-        # worker started this job — observed cancellation evidence (d6841a2e
-        # rule 2).  complete_execution turns it into the CANCELED terminal
-        # state with the shared honest canceled result.
+        # 池 Future 在容器开工前就被取消：触发这条路径的唯一入口是取消登记
+        # （cancel_registry 是唯一的取消方），所以直接写已取消终态，结果用
+        # 与改造前同一份合成取消结果（无退出码、无测量值、不可重试）。
         logger.info(
             "Task %s canceled before pool execution started: %s",
             task.task_id, canceled_exc,
         )
         candidate = CompletionCandidate(
-            status=TaskStatus.FAILED,
+            status=TaskStatus.CANCELED,
             result=build_canceled_result(task.request),
-            evidence=CancellationEvidence.CANCELED_BEFORE_START,
-            error=str(canceled_exc),
+            error=None,
         )
     except Exception as e:
         logger.error("Task %s failed: %s", task.task_id, e)
@@ -838,17 +920,17 @@ async def _process_task_inner(task: Task, worker_id: int):
                 else result_dict.get("execution_environment"),
             ),
         )
-        # D11 (task #108): a runner exception is genuine failure evidence,
-        # never cancellation evidence — even with cancel_requested set, a
-        # crash is not an observed stop (d6841a2e rule 4).
+        # 运行包抛异常是真实失败，不是取消证据：即使收到过取消请求，
+        # 崩溃也不是「观察到停止」，终态按失败写（设计 3.3 规则 5）。
         candidate = CompletionCandidate(
             status=TaskStatus.FAILED,
             result=result,
-            evidence=CancellationEvidence.NONE,
             error=str(e),
         )
-    final_task = task_store.complete_execution(task.task_id, candidate)
-    _release_workspace_after_completion(final_task)
+    final_task = await asyncio.to_thread(
+        task_store.complete_execution, task.task_id, candidate
+    )
+    await _release_workspace_after_completion(final_task)
     duration_ms = int(
         (final_task.finished_at - final_task.started_at).total_seconds() * 1000
     )
@@ -898,6 +980,15 @@ async def _process_task_inner(task: Task, worker_id: int):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global pool
+    # 存储是硬依赖：导入阶段允许没有连接串（方便无数据库的静态导入），
+    # 但对外服务必须在有存储时才开放，缺配置就在启动阶段快速失败。
+    if task_store is None:
+        raise RuntimeError(
+            "存储数据库未配置：环境变量 AF_SANDBOX_STORE_DSN 不能为空。"
+            "任务与工作区状态现在保存在 PostgreSQL（libpq 连接串，例如"
+            " postgresql://user@127.0.0.1:5432/af_sandbox），服务拒绝在"
+            "没有存储的情况下启动。"
+        )
     worker_count = max(1, config.max_concurrency)
 
     # 260814 scheduler-03: in local-image-id mode the configured Image ID must
@@ -915,24 +1006,28 @@ async def lifespan(app: FastAPI):
     # startup whenever the recovered backlog exceeds the queue capacity, so
     # recovery IDs are materialized here and only enqueued AFTER the workers
     # exist (workers drain the queue while the backlog is being put).
-    recovered_task_ids = list(task_store.recover_after_restart())
+    # 启动重排：只取数据库里排队中的任务（部分索引，按登记先后）；运行中
+    # 的任务不重排，由租约到期扫描记失败（持有实例已随上次进程消失）。
+    recovered_tasks = await asyncio.to_thread(task_store.list_queued_tasks)
 
-    # Restart container reconciliation (identity-checked, best effort): the
-    # store recovery above already terminalized abandoned RUNNING tasks and
-    # marked their workspaces dirty, so this pass only reclaims leftover
-    # containers whose FULL persisted label tuple matches a record in THIS
-    # state document — another deployment's containers, generic-label
-    # containers and tampered labels are never touched. Docker being
-    # unreachable fails soft with an alarm (workspaces stay dirty either
-    # way; nothing is auto-released).
+    # Restart container reconciliation (identity-checked, best effort):
+    # this pass reclaims leftover containers whose FULL persisted label
+    # tuple matches a record in the database — another deployment's
+    # containers, generic-label containers and tampered labels are never
+    # touched (arbitration is by deployment identity now, see
+    # classify_workspace_container). Docker being unreachable fails soft
+    # with an alarm (nothing is auto-released; the workspace was or will
+    # be marked dirty by the lease-expiry sweep).
     try:
-        sweep_report = reconcile_workspace_containers(config, task_store)
+        sweep_report = await asyncio.to_thread(
+            reconcile_workspace_containers, config, task_store
+        )
         if sweep_report.get("stopped") or sweep_report.get("foreign"):
             logger.info("WORKSPACE_CONTAINER_SWEEP %s", sweep_report)
     except Exception as sweep_error:
         logger.error(
             "WORKSPACE_CONTAINER_SWEEP_FAILED error=%s (containers left"
-            " untouched; workspaces already dirty from store recovery)",
+            " untouched; workspaces are handled by the lease-expiry sweep)",
             sweep_error,
         )
 
@@ -950,19 +1045,44 @@ async def lifespan(app: FastAPI):
     worker_tasks = [asyncio.create_task(worker(i + 1)) for i in range(worker_count)]
     # D13 (26Q3): enqueue recovered tasks only after the workers exist so a
     # backlog larger than the bounded queue cannot deadlock startup.
-    for recovered_task_id in recovered_task_ids:
-        await task_queue.put(recovered_task_id)
+    # 重排走与新建任务相同的本地入队路径（非阻塞 put，带一次陈旧清理重试）；
+    # 队列满时放弃这一条并保持其在库里的排队状态——由排队超时清扫记失败，
+    # 或等下次启动再重排。
+    for recovered_task in recovered_tasks:
+        try:
+            _admit_to_queue(recovered_task.task_id)
+        except asyncio.QueueFull:
+            logger.warning(
+                "STARTUP_REQUEUE_LEFT_QUEUED task=%s (本地队列已满，任务保持"
+                "排队状态，由排队超时清扫或下次启动重排)",
+                recovered_task.task_id,
+            )
     stats_task = asyncio.create_task(_log_pool_stats())
     deferral_sweeper_task = asyncio.create_task(_workspace_deferral_sweeper())
+    lease_renew_task = asyncio.create_task(_lease_renew_loop())
+    lease_expiry_task = asyncio.create_task(_lease_expiry_loop())
+    retention_task = asyncio.create_task(_retention_sweep_loop())
     yield
 
-    # Shutdown workers
-    stats_task.cancel()
-    deferral_sweeper_task.cancel()
+    # Shutdown workers and background sweeps
+    for background_task in (
+        stats_task,
+        deferral_sweeper_task,
+        lease_renew_task,
+        lease_expiry_task,
+        retention_task,
+    ):
+        background_task.cancel()
     for worker_task in worker_tasks:
         worker_task.cancel()
     await asyncio.gather(
-        *worker_tasks, stats_task, deferral_sweeper_task, return_exceptions=True
+        *worker_tasks,
+        stats_task,
+        deferral_sweeper_task,
+        lease_renew_task,
+        lease_expiry_task,
+        retention_task,
+        return_exceptions=True
     )
 
     # Close pool
@@ -1171,14 +1291,13 @@ async def create_task(request: ExecuteRequest):
     )
     frozen_image_ref = config.sandbox_image
     # D11 (task #108, v4-4 re-check #1): the authoritative store consult
-    # BEFORE the capacity check.  An idempotent replay and a pre-create
-    # tombstone adoption need no queue slot, so they must never be rejected
-    # by a full queue (cancellation cannot be bypassed by racing capacity);
-    # None means the operation is still unknown and a fresh create proceeds.
+    # BEFORE the capacity check.  An idempotent replay and the canceled
+    # pre-create tombstone need no queue slot, so they must never be
+    # rejected by a full queue (cancellation cannot be bypassed by racing
+    # capacity); None means the operation is still unknown and a fresh
+    # create proceeds.
     try:
-        early_decision = task_store.find_existing_or_adopt_tombstone(
-            request, frozen_limits, frozen_image_ref
-        )
+        early_decision = await asyncio.to_thread(task_store.find_existing, request)
     except OperationConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
@@ -1222,8 +1341,8 @@ async def create_task(request: ExecuteRequest):
         _purge_stale_queue_ids()
     if task_queue.full():
         try:
-            full_decision = task_store.find_existing_or_adopt_tombstone(
-                request, frozen_limits, frozen_image_ref
+            full_decision = await asyncio.to_thread(
+                task_store.find_existing, request
             )
         except OperationConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -1247,17 +1366,21 @@ async def create_task(request: ExecuteRequest):
             detail="sandbox task queue is full; retry later",
         )
     # D11 / codex 4334bc9d constraint 1 (v4-4 re-check #3): the final dedup
-    # re-check, the insert, the persist AND the queue admission share ONE
-    # store critical section.  When the queue filled between full() above
-    # and the admission, the store rolls the just-written records back under
-    # the SAME lock before the QueueFull propagates — a rejected create
-    # leaves no durable trace, so the 503 below is honest.  (Crash boundary:
-    # if the process dies after the persist but before the enqueue returns,
-    # the task stays QUEUED on disk and recover_after_restart re-enqueues it
-    # on the next startup — the documented honest resolution.)
+    # re-check, the insert, the transaction AND the queue admission share
+    # ONE store critical section.  When the queue filled between full()
+    # above and the admission, the store rolls the just-written row back in
+    # the SAME transaction before the QueueFull propagates — a rejected
+    # create leaves no durable trace, so the 503 below is honest.
+    # (Crash boundary: if the process dies after the transaction commits
+    # but before the enqueue returns, the task stays QUEUED in the database
+    # and the startup requeue re-enqueues it on the next start — the
+    # documented honest resolution.)
+    # 这一次调用有意不放进线程池：准入回调必须同步地把任务放进本事件循环的
+    # asyncio.Queue（跨线程 put_nowait 不安全，而且只有同步抛出 QueueFull
+    # 才能触发存储包在事务内回滚）。
     try:
         decision = task_store.create_with_admission(
-            task, admission=_admission_callback(task.task_id, task.request)
+            task, admission=_admission_callback(task.task_id)
         )
     except OperationConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -1325,12 +1448,12 @@ async def cancel_task(request: CancelTaskRequest):
             raise HTTPException(
                 status_code=400, detail="by_task_id.task_id must not be empty"
             )
-        try:
-            decision = task_store.cancel_by_task_id(
-                cancel_request_id, target_task_id, reason
-            )
-        except CancelRequestBindingError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+        # 取消请求号保留在签名里但存储包不再落库：同一请求重复提交时按任务
+        # 当前记录幂等返回。排队中的任务由存储包直接改已取消；运行中的任务
+        # 只记取消意图，终态由执行器写回（设计 3.3 规则 5）。
+        decision = await asyncio.to_thread(
+            task_store.cancel_by_task_id, cancel_request_id, target_task_id, reason
+        )
     else:
         operation_id = (request.by_operation.operation_id or "").strip()
         fingerprint = (request.by_operation.request_fingerprint or "").strip()
@@ -1343,17 +1466,21 @@ async def cancel_task(request: CancelTaskRequest):
                 ),
             )
         try:
-            decision = task_store.cancel_by_operation(
-                cancel_request_id, operation_id, fingerprint, reason
+            decision = await asyncio.to_thread(
+                task_store.cancel_by_operation,
+                cancel_request_id,
+                operation_id,
+                fingerprint,
+                reason,
             )
         except OperationConflictError as error:
             # Same operationId, different fingerprint (codex a3aee2ad
             # section 四末: the by_operation path verifies identity before
             # answering) → UNSPECIFIED outcome + CONFLICT category → 409.
             raise HTTPException(status_code=409, detail=str(error)) from error
-        except CancelRequestBindingError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
+            # 操作号或指纹不合格式（runId:toolCallId:attempt / sha256:<64 位
+            # 十六进制>）是参数错误 → 400。
             raise HTTPException(status_code=400, detail=str(error)) from error
     # The actual stop signal for a RUNNING task travels the cancel registry
     # OUTSIDE the store lock: pool Future cancellation / cancel-marker write
@@ -1393,7 +1520,7 @@ async def acquire_workspace(request: AcquireWorkspaceRequest):
     Run's workspace; callers that must check Run state do it before
     calling.
     """
-    response = task_store.acquire_workspace(request)
+    response = await asyncio.to_thread(task_store.acquire_workspace, request)
     if response.workspace_result is not None:
         logger.info(
             "WORKSPACE_ACQUIRE_REFUSED run=%s result=%s",
@@ -1424,7 +1551,8 @@ async def delete_workspace(request: DeleteWorkspaceRequest):
     (deleted=false, retryable_failure=false): nothing was deleted and the
     coordinator revokes its cleanup mark.
     """
-    decision = task_store.delete_workspace_begin(
+    decision = await asyncio.to_thread(
+        task_store.delete_workspace_begin,
         request.workspace_id,
         request.idempotency_key,
         expected_last_active_at=request.expected_last_active_at,
@@ -1454,14 +1582,15 @@ async def delete_workspace(request: DeleteWorkspaceRequest):
         return DeleteWorkspaceResponse(
             deleted=True, outcome=WorkspaceDeleteOutcome.WORKSPACE_DELETE_DELETED
         )
-    # DELETE_STARTED: the DELETING state is durable. Before touching the
-    # disk, verify no LIVE container still binds the directory (crash-window
-    # containers whose sweep failed, or a container another deployment
-    # owns): an unchecked removal would strand a running container on a
-    # deleted directory while the audit row already says gone. Any doubt
-    # keeps the retryable DELETING state — a repeated delete continues.
-    if not verify_workspace_containers_stopped(
-        config, task_store, request.workspace_id
+    # 进入删除中：DELETING 状态已落库。动磁盘之前，确认没有仍在运行、绑定
+    # 这个目录的容器（对账清扫失败留下的崩溃窗口容器，或其他部署的容器）：
+    # 不检查就删会把还在跑的容器留在已删除的目录上，而审计行已经写着删除。
+    # 任何存疑都保持可重试的删除中状态——重复调用会继续删除。
+    if not await asyncio.to_thread(
+        verify_workspace_containers_stopped,
+        config,
+        task_store,
+        request.workspace_id,
     ):
         logger.warning(
             "WORKSPACE_DELETE_CONTAINERS_UNVERIFIED id=%s", request.workspace_id
@@ -1474,7 +1603,9 @@ async def delete_workspace(request: DeleteWorkspaceRequest):
             ),
         )
     disk_removed = _remove_workspace_directory(request.workspace_id)
-    finish = task_store.delete_workspace_finish(request.workspace_id, disk_removed)
+    finish = await asyncio.to_thread(
+        task_store.delete_workspace_finish, request.workspace_id, disk_removed
+    )
     if finish.outcome == DELETE_DONE:
         # Memory hygiene only — the store already terminalized every
         # still-QUEUED task of this workspace when it entered DELETING.
@@ -1507,7 +1638,9 @@ async def seal_workspace(request: SealWorkspaceRequest):
     Run has one) reports its status as-is: sealed after this call, or
     deleting/deleted when a deletion was already underway.
     """
-    decision = task_store.seal_workspace(request.run_id, request.idempotency_key)
+    decision = await asyncio.to_thread(
+        task_store.seal_workspace, request.run_id, request.idempotency_key
+    )
     logger.info(
         "WORKSPACE_SEALED run=%s workspace=%s status=%s",
         request.run_id,
@@ -1517,7 +1650,7 @@ async def seal_workspace(request: SealWorkspaceRequest):
     return SealWorkspaceResponse(
         sealed=decision.sealed,
         workspace=(
-            _workspace_info(decision.workspace)
+            workspace_info(decision.workspace)
             if decision.workspace is not None
             else None
         ),
@@ -1536,20 +1669,20 @@ async def query_workspace(request: QueryWorkspaceRequest):
     deletion (with the old identity attached); FOUND without a workspace
     is the durable diskless seal.
     """
-    decision = task_store.query_workspace(request.run_id)
+    decision = await asyncio.to_thread(task_store.query_workspace, request.run_id)
     response = QueryWorkspaceResponse(outcome=decision.outcome)
     if decision.workspace is not None:
-        response.workspace = _workspace_info(decision.workspace)
+        response.workspace = workspace_info(decision.workspace)
+        # 改造前的「无目录封存」单独记录（run_seal）已并入工作区表：封存是
+        # 工作区的一种状态，这类行 last_active_at 为空，按空处理即可。
         if decision.workspace.last_active_at is not None:
-            response.last_active_at = _format_activity_utc(
+            response.last_active_at = format_activity_utc(
                 decision.workspace.last_active_at
             )
         if decision.workspace.deleted_at is not None:
-            response.deleted_at = _format_activity_utc(
+            response.deleted_at = format_activity_utc(
                 decision.workspace.deleted_at
             )
-    elif decision.run_seal is not None:
-        response.last_active_at = _format_activity_utc(decision.run_seal.sealed_at)
     return response
 
 
@@ -1560,15 +1693,19 @@ async def query_workspace(request: QueryWorkspaceRequest):
 async def list_workspace_expiry_candidates(
     request: ListWorkspaceExpiryCandidatesRequest,
 ):
-    """One bounded page of this instance's local, non-DELETED workspaces.
+    """One bounded page of non-DELETED workspaces recorded in the store.
 
-    The coordinator walks pages across every deployment generation and
-    re-checks each row (due-ness with its current retention configuration,
-    lane ownership from its database) before acting; DELETED audit rows
-    stay per-Run queryable forever and never appear here.
+    The rows come from the shared store (every instance reads the same
+    table); the coordinator walks pages across every deployment generation
+    and re-checks each row (due-ness with its current retention
+    configuration, lane ownership from its database) before acting; DELETED
+    audit rows stay per-Run queryable forever and never appear here. A
+    page_token that is not a workspace_id is rejected at the edge (400).
     """
-    candidates, next_token = task_store.list_workspace_expiry_candidates(
-        request.page_size, request.page_token
+    candidates, next_token = await asyncio.to_thread(
+        task_store.list_workspace_expiry_candidates,
+        request.page_size,
+        request.page_token,
     )
     return ListWorkspaceExpiryCandidatesResponse(
         candidates=candidates, next_page_token=next_token
@@ -1577,7 +1714,7 @@ async def list_workspace_expiry_candidates(
 
 @app.get("/tasks/{task_id}", response_model=Task)
 async def get_task(task_id: str):
-    task = task_store.get(task_id)
+    task = await asyncio.to_thread(task_store.get, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return task
@@ -1585,7 +1722,7 @@ async def get_task(task_id: str):
 
 @app.get("/operations/{operation_id}", response_model=OperationLookupResponse)
 async def get_task_by_operation_id(operation_id: str):
-    task = task_store.get_by_operation_id(operation_id)
+    task = await asyncio.to_thread(task_store.get_by_operation_id, operation_id)
     if task is None:
         return OperationLookupResponse(found=False)
     return OperationLookupResponse(
@@ -1596,9 +1733,20 @@ async def get_task_by_operation_id(operation_id: str):
     )
 
 
+@app.get("/internal/inflight-image-refs", response_model=InflightImageRefsResponse)
+async def get_inflight_image_refs():
+    """镜像清理脚本的只读接口：排队中与运行中的任务正在引用的镜像。
+
+    这些镜像不能删；只被终态任务引用过的镜像不在名单里。脚本调用失败时自己
+    按一次都不删处理，所以这里只回答数据，不做判断。
+    """
+    refs = await asyncio.to_thread(task_store.list_inflight_image_refs)
+    return InflightImageRefsResponse(refs=refs)
+
+
 @app.get("/tasks/{task_id}/result", response_model=ExecuteResult)
 async def get_task_result(task_id: str):
-    task = task_store.get(task_id)
+    task = await asyncio.to_thread(task_store.get, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
     if task.status != TaskStatus.SUCCEEDED:

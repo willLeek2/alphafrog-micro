@@ -56,7 +56,10 @@ class DataIntenseRuntimeTest(unittest.TestCase):
         self.assertEqual(config.container_max_concurrency, 1)
         self.assertEqual(config.standard_memory_limit_bytes, 512 * 1024 * 1024)
         self.assertEqual(config.heavy_memory_limit_bytes, 1536 * 1024 * 1024)
-        self.assertEqual(config.task_store_path, Path("/data/sandbox_tasks/state.json"))
+        # 任务状态已迁入 PostgreSQL（app/store），旧状态文件的 task_store_path
+        # 设置（及环境变量 AF_SANDBOX_TASK_STORE_PATH）随文件存储一并删除；
+        # 配置对象上不应再出现这个字段。
+        self.assertFalse(hasattr(config, "task_store_path"))
 
     def test_metadata_materialization_is_versioned_path_free_and_partial_safe(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

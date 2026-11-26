@@ -1,18 +1,26 @@
-"""Unit tests for the D11 cancel endpoint (POST /tasks/cancel) in app.main.
+"""D11 取消端点（POST /tasks/cancel）的单元测试（PostgreSQL 存储版）。
 
-260809-26Q3-stage1-w2 D11 (task #108): covers the endpoint's body validation
-(the deliberate 400 surface that replaces FastAPI's 422), the five business
-outcomes (CANCELED / CANCEL_INTENT_RECORDED / ALREADY_TERMINAL / NOT_FOUND
-via 200 bodies), the durable cancelRequestId binding (same-target replay and
-different-target 409), the by_operation pre-create tombstone plus its
-adoption by a late create_task (golden path), and the codex 4334bc9d
-constraint-1 QueueFull rollback that shares ONE store critical section.
+覆盖：请求体校验（端点自己的 400 面，取代 FastAPI 的 422）、五种业务结果
+（CANCELED / CANCEL_INTENT_RECORDED / ALREADY_TERMINAL / NOT_FOUND 都是 200
+带响应体）、按操作号的「取消比创建先到」墓碑与其被迟到创建按原样认领、
+排队满时的 503 拒绝与登记回滚（一个事务里不留任何记录），以及取消停止
+信号经 cancel_registry 的派发与合并规则（codex c6c49248）。
 
-The endpoint functions are called DIRECTLY (no TestClient / HTTP layer), the
-durable store and the bounded acceptance queue are patched onto app.main
-exactly like tests/test_main_idempotency.py, and the llm_sandbox module is
-stubbed before app.main is imported (the sandbox runner imports it and it is
-not installed in the test environment).
+改造后的预期行为（与旧版测试的差异，均为设计变更而非缺陷）：
+
+* 取消请求号不再落库绑定：同一请求号重复提交返回任务的当前记录——第一次
+  CANCELED，之后 ALREADY_TERMINAL，都是 200；换一个任务复用同一请求号也
+  不再报 409（CancelRequestBindingError 分支已删除）。
+* Task.cancellation_evidence 分级字段已删除（GET /tasks/{id} 的 JSON 里
+  没有这个键）；终态由执行器直接写。
+* 「取消比创建先到」的墓碑按原样返回：迟到创建拿到 existing=True 和同一个
+  任务号，请求体不再回填（request 保持 None）。
+
+端点协程用 asyncio.run 直接调用（不起 TestClient 的 lifespan——本机没有
+Docker，lifespan 起的 worker 会把任务跑成 EXECUTION_ERROR）；存储包由
+tests/store_test_base.StoreTestBase 注入 app.main.task_store，未设置
+AF_SANDBOX_STORE_TEST_DSN 时存储相关测试类整体干净跳过。HTTP 层的 422→400
+转换测试（CancelEndpointHttpLayerTest）不碰存储，任何环境都运行。
 """
 
 from __future__ import annotations
@@ -22,29 +30,24 @@ import hashlib
 import os
 import queue
 import sys
-import tempfile
 import threading
 import types
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
-from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 # D15 release-binding (codex a1b749ad) made AF_SANDBOX_IMAGE required at
 # config load (no implicit default, no silent 'latest' fallback). Set a
 # valid digest reference before app.main import so the cancel endpoint
-# tests can load the production config. Same pattern as
-# test_main_d14_operation_id_gate.
+# tests can load the production config.
 os.environ.setdefault(
     "AF_SANDBOX_IMAGE",
     "registry.local/alphafrog/runtime@sha256:" + "a" * 64,
 )
 # 260814 scheduler-03: 默认校验模式 local-image-id 只接受裸 sha256:<64hex>；
-# 本测试用 digest 引用（registry/...@sha256:...），按 test_main_d13_error_surface
-# 同款方式固定 strict-release 模式。
+# 本测试用 digest 引用，按 test_main_d13_error_surface 同款方式固定
+# strict-release 模式。
 os.environ.setdefault("AF_SANDBOX_IMAGE_VERIFY_MODE", "strict-release")
-
-from fastapi.testclient import TestClient
 
 llm_sandbox = types.ModuleType("llm_sandbox")
 llm_sandbox.SandboxSession = object
@@ -52,6 +55,8 @@ llm_sandbox_exceptions = types.ModuleType("llm_sandbox.exceptions")
 llm_sandbox_exceptions.SandboxTimeoutError = TimeoutError
 sys.modules.setdefault("llm_sandbox", llm_sandbox)
 sys.modules.setdefault("llm_sandbox.exceptions", llm_sandbox_exceptions)
+
+from fastapi.testclient import TestClient  # noqa: E402
 
 from fastapi import HTTPException  # noqa: E402
 
@@ -62,47 +67,38 @@ from app.models import (  # noqa: E402
     CancelOutcome,
     CancelTaskRequest,
     CancelTaskResponse,
-    CancellationEvidence,
     ExecuteRequest,
     OperationCancelTarget,
     Task,
     TaskIdCancelTarget,
     TaskStatus,
 )
-from app.task_store import DurableTaskStore  # noqa: E402
+from tests.store_test_base import StoreTestBase, ws_request  # noqa: E402
 
 
-class _QueueStub:
-    """Deterministic stand-in for the bounded acceptance queue.
+class _AlwaysFullOnPutQueue:
+    """full() 报告未满、但 put_nowait 恒抛 QueueFull 的桩队列。
 
-    create_task consults ``full()`` (after a stale-resident purge pass)
-    and admits via ``put_nowait`` with one purge-retry; this stub controls
-    both independently so the admission race (queue fills BETWEEN the
-    full() check and the put) and the genuinely-full case can be tested
-    without any real queue capacity juggling. A "full" stub carries one
-    phantom resident no store knows: the purge pass drops it as stale,
-    and the endpoint still reaches the tested refusal / rollback path.
+    模拟「入口预检通过之后、事务内准入入队之前」队列被并发塞满的竞态窗口：
+    只有让 QueueFull 从准入回调里同步抛出，存储包才会在同一个事务里回滚
+    本次登记。三个只读方法（full/empty/get_nowait）按空队列作答，陈旧清理
+    循环扫不到任何残留。
     """
 
-    def __init__(self, full: bool) -> None:
-        self._full = full
+    def __init__(self) -> None:
         self.put_nowait_calls: list = []
-        self._residents: list = ["stub-phantom-resident"] if full else []
 
     def full(self) -> bool:
-        return self._full and bool(self._residents)
+        return False
 
     def empty(self) -> bool:
-        return not self._residents
+        return True
 
     def get_nowait(self):
-        return self._residents.pop(0)
+        raise asyncio.QueueFull  # 与真实空队列行为一致
 
     def task_done(self) -> None:
         pass
-
-    def qsize(self) -> int:
-        return len(self.put_nowait_calls)
 
     def put_nowait(self, item: object) -> None:
         self.put_nowait_calls.append(item)
@@ -110,11 +106,10 @@ class _QueueStub:
 
 
 class _CapturingExecutor:
-    """A ThreadPoolExecutor that captures every submitted Future in a queue.
+    """把每个提交的 Future 收进队列的线程池（取消标记派发测试用）。
 
-    Used by the marker-retry tests so they can wait for the COMPLETE dispatch
-    cycle — writer execution, exception handling, AND the outer finally that
-    resets ``_marker_dispatch_idle`` — before asserting on the handle state.
+    测试要等「派发整轮结束」（写手执行、异常处理、外层 finally 复位
+    _marker_dispatch_idle）之后再断言句柄状态，靠收住的 Future 等待。
     """
 
     def __init__(self, max_workers: int = 2) -> None:
@@ -129,11 +124,11 @@ class _CapturingExecutor:
         return future
 
     def captured(self) -> Future:
-        """Block until a Future is available, then return it."""
+        """阻塞等到有 Future 可取，然后返回它。"""
         return self._queue.get(timeout=5.0)
 
     def captured_nowait(self) -> Future | None:
-        """Return a Future if one was submitted, else None immediately."""
+        """有 Future 就立即返回，否则马上返回 None。"""
         try:
             return self._queue.get(timeout=0.1)
         except queue.Empty:
@@ -143,40 +138,16 @@ class _CapturingExecutor:
         self._pool.shutdown(wait=wait)
 
 
-class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.store = DurableTaskStore(Path(self.temp_dir.name) / "state.json")
-        self.queue: asyncio.Queue = asyncio.Queue()
-        self.store_patch = patch.object(main, "task_store", self.store)
-        self.tasks_patch = patch.object(main, "tasks", self.store.tasks)
-        self.queue_patch = patch.object(main, "task_queue", self.queue)
-        self.store_patch.start()
-        self.tasks_patch.start()
-        self.queue_patch.start()
-        # Every registry handle a test registers MUST be unregistered again:
-        # the registry is a module-level singleton shared across tests.
-        self.registered_task_ids: list = []
-
-    async def asyncTearDown(self) -> None:
-        for task_id in self.registered_task_ids:
-            cancel_registry_module.registry.unregister(task_id)
-        self.registered_task_ids.clear()
-        self.queue_patch.stop()
-        self.tasks_patch.stop()
-        self.store_patch.stop()
-        self.temp_dir.cleanup()
-
+class CancelEndpointTest(StoreTestBase):
     # ------------------------------------------------------------------ #
-    # helpers
+    # 辅助方法
     # ------------------------------------------------------------------ #
 
     def fingerprint_for(self, operation_id: str, code: str = "print(1)") -> str:
-        """Build the REAL canonical fingerprint for an operation identity.
+        """按真实规范算出操作身份对应的请求指纹。
 
-        Mirrors the CanonicalSandboxCreateSpec construction used by
-        tests/test_main_idempotency.py so verify_request_fingerprint accepts
-        the requests built by ``request()`` below.
+        与 tests/test_main_idempotency.py 的做法一致，保证 request() 造出的
+        请求能通过 verify_request_fingerprint 的重算比对。
         """
         code_hash = "sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest()
         spec = CanonicalSandboxCreateSpec(
@@ -196,7 +167,7 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
     def request(
         self, code: str = "print(1)", operation_id: str = "run-1:call-1:1"
     ) -> ExecuteRequest:
-        """A valid keyed ExecuteRequest whose fingerprint genuinely matches."""
+        """一个指纹真实匹配的带号请求（能走完 create_task 全流程）。"""
         code_hash = "sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest()
         return ExecuteRequest(
             dataset_id="dataset-1",
@@ -215,46 +186,58 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
             sandbox_options_digest="sha256:" + "e" * 64,
         )
 
-    def save_task(self, task_id: str, status: TaskStatus) -> Task:
-        """Persist a bare task in the given status (no queue entry)."""
+    def make_queued_task(self, call: str = "call-1") -> Task:
+        """直接经存储包登记一个排队中的任务（不进本地队列）。"""
         task = Task(
-            task_id=task_id,
-            status=status,
-            request=ExecuteRequest(dataset_id="dataset-1", code="print(1)"),
+            task_id=self.new_task_id(),
+            status=TaskStatus.QUEUED,
+            request=ws_request(None, None, call=call),
         )
-        self.store.save(task)
-        return task
+        decision = self.store.create_with_admission(task)
+        self.assertFalse(decision.existing)
+        return decision.task
+
+    def make_running_task(self, call: str = "call-1") -> Task:
+        """登记一个排队任务并让它开始执行（排队 → 运行中）。"""
+        task = self.make_queued_task(call=call)
+        begun = self.store.begin_execution_exclusive(task.task_id)
+        self.assertIsNotNone(begun.task)
+        return begun.task
+
+    def task_count(self) -> int:
+        return self.fetchone("SELECT count(*) FROM alphafrog_sandbox_task")[0]
 
     def assert_store_untouched(self) -> None:
-        """A rejected cancel must never reach the durable store."""
-        self.assertEqual(len(self.store.tasks), 0)
-        self.assertEqual(self.store.cancel_requests, {})
+        """被拒绝的取消必须一个记录都没写。"""
+        self.assertEqual(self.task_count(), 0)
 
-    async def assert_cancel_rejected(
+    def assert_cancel_rejected(
         self, request: CancelTaskRequest, expected_status: int
     ) -> None:
         with self.assertRaises(HTTPException) as raised:
-            await main.cancel_task(request)
+            asyncio.run(main.cancel_task(request))
         self.assertEqual(raised.exception.status_code, expected_status)
 
     # ------------------------------------------------------------------ #
-    # body validation: every defect answers 400 BEFORE any store call
+    # 请求体校验：每种缺陷都在碰存储之前回答 400
     # ------------------------------------------------------------------ #
 
-    async def test_cancel_request_id_missing_or_blank_is_rejected(self) -> None:
+    def test_cancel_request_id_missing_or_blank_is_rejected(self) -> None:
         for bad_id in (None, "   "):
             with self.assertRaises(HTTPException) as raised:
-                await main.cancel_task(
-                    CancelTaskRequest(
-                        by_task_id=TaskIdCancelTarget(task_id="task-x"),
-                        cancel_request_id=bad_id,
+                asyncio.run(
+                    main.cancel_task(
+                        CancelTaskRequest(
+                            by_task_id=TaskIdCancelTarget(task_id="task-x"),
+                            cancel_request_id=bad_id,
+                        )
                     )
                 )
             self.assertEqual(raised.exception.status_code, 400)
         self.assert_store_untouched()
 
-    async def test_cancel_with_both_targets_set_is_rejected(self) -> None:
-        await self.assert_cancel_rejected(
+    def test_cancel_with_both_targets_set_is_rejected(self) -> None:
+        self.assert_cancel_rejected(
             CancelTaskRequest(
                 by_task_id=TaskIdCancelTarget(task_id="task-x"),
                 by_operation=OperationCancelTarget(
@@ -267,15 +250,15 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assert_store_untouched()
 
-    async def test_cancel_with_no_target_is_rejected(self) -> None:
-        await self.assert_cancel_rejected(
+    def test_cancel_with_no_target_is_rejected(self) -> None:
+        self.assert_cancel_rejected(
             CancelTaskRequest(cancel_request_id="cr-validation"),
             400,
         )
         self.assert_store_untouched()
 
-    async def test_cancel_by_task_id_with_blank_task_id_is_rejected(self) -> None:
-        await self.assert_cancel_rejected(
+    def test_cancel_by_task_id_with_blank_task_id_is_rejected(self) -> None:
+        self.assert_cancel_rejected(
             CancelTaskRequest(
                 by_task_id=TaskIdCancelTarget(task_id="   "),
                 cancel_request_id="cr-validation",
@@ -284,8 +267,8 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assert_store_untouched()
 
-    async def test_cancel_by_operation_with_blank_operation_id_is_rejected(self) -> None:
-        await self.assert_cancel_rejected(
+    def test_cancel_by_operation_with_blank_operation_id_is_rejected(self) -> None:
+        self.assert_cancel_rejected(
             CancelTaskRequest(
                 by_operation=OperationCancelTarget(
                     operation_id="",
@@ -297,8 +280,8 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assert_store_untouched()
 
-    async def test_cancel_by_operation_with_blank_fingerprint_is_rejected(self) -> None:
-        await self.assert_cancel_rejected(
+    def test_cancel_by_operation_with_blank_fingerprint_is_rejected(self) -> None:
+        self.assert_cancel_rejected(
             CancelTaskRequest(
                 by_operation=OperationCancelTarget(
                     operation_id="run-1:call-1:1",
@@ -311,30 +294,32 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
         self.assert_store_untouched()
 
     # ------------------------------------------------------------------ #
-    # by_task_id happy paths
+    # by_task_id 主路径
     # ------------------------------------------------------------------ #
 
-    async def test_cancel_queued_task_terminalizes_and_records_reason(self) -> None:
-        self.save_task("task-queued", TaskStatus.QUEUED)
+    def test_cancel_queued_task_terminalizes_and_records_reason(self) -> None:
+        task = self.make_queued_task()
 
-        response = await main.cancel_task(
-            CancelTaskRequest(
-                by_task_id=TaskIdCancelTarget(task_id="task-queued"),
-                cancel_request_id="cr-queued",
-                reason="user requested",
+        response = asyncio.run(
+            main.cancel_task(
+                CancelTaskRequest(
+                    by_task_id=TaskIdCancelTarget(task_id=task.task_id),
+                    cancel_request_id="cr-queued",
+                    reason="user requested",
+                )
             )
         )
 
         self.assertIsInstance(response, CancelTaskResponse)
         self.assertEqual(response.outcome, CancelOutcome.CANCELED)
         self.assertEqual(response.status, TaskStatus.CANCELED)
-        self.assertEqual(response.task_id, "task-queued")
+        self.assertEqual(response.task_id, task.task_id)
         self.assertIsNone(response.error)
-        persisted = self.store.get("task-queued")
+        persisted = self.store.get(task.task_id)
         self.assertEqual(persisted.status, TaskStatus.CANCELED)
-        self.assertEqual(
-            persisted.cancellation_evidence, CancellationEvidence.QUEUED_CANCEL
-        )
+        # 改造后没有 cancellation_evidence 分级字段：GET /tasks/{id} 的 JSON
+        # 里没有这个键，终态就是已取消本身。
+        self.assertNotIn("cancellation_evidence", persisted.model_dump())
         self.assertIs(persisted.retryable, False)
         self.assertEqual(persisted.cancel_reason, "user requested")
         self.assertIsNotNone(persisted.result)
@@ -342,136 +327,139 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(persisted.result.exit_code, -1)
         self.assertEqual(persisted.result.resource_usage.exit_reason, "CANCELED")
 
-    async def test_cancel_running_task_dispatches_stop_to_registered_handle(self) -> None:
-        self.save_task("task-running", TaskStatus.RUNNING)
-        # The execution path normally registers the handle; emulate it here so
-        # the endpoint's registry dispatch has somewhere to land.
-        handle = cancel_registry_module.registry.register("task-running")
-        self.registered_task_ids.append("task-running")
+    def test_cancel_running_task_dispatches_stop_to_registered_handle(self) -> None:
+        task = self.make_running_task()
+        # 执行路径本来会先登记句柄；这里模拟它，让端点的停止信号有着落。
+        handle = cancel_registry_module.registry.register(task.task_id)
+        self.addCleanup(cancel_registry_module.registry.unregister, task.task_id)
 
-        response = await main.cancel_task(
-            CancelTaskRequest(
-                by_task_id=TaskIdCancelTarget(task_id="task-running"),
-                cancel_request_id="cr-running",
+        response = asyncio.run(
+            main.cancel_task(
+                CancelTaskRequest(
+                    by_task_id=TaskIdCancelTarget(task_id=task.task_id),
+                    cancel_request_id="cr-running",
+                )
             )
         )
 
         self.assertEqual(response.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
         self.assertEqual(response.status, TaskStatus.RUNNING)
-        self.assertEqual(response.task_id, "task-running")
-        persisted = self.store.get("task-running")
+        self.assertEqual(response.task_id, task.task_id)
+        persisted = self.store.get(task.task_id)
         self.assertEqual(persisted.status, TaskStatus.RUNNING)
         self.assertTrue(persisted.cancel_requested)
-        self.assertIsNone(persisted.cancel_reason)
-        # The endpoint dispatched the actual stop signal through the registry.
+        # 没填原因时审计字段为空（存储包把请求里的空串原样落库）。
+        self.assertFalse(persisted.cancel_reason)
+        # 端点确实经注册表派发了真正的停止信号。
         self.assertIs(handle.stop_requested(), True)
 
-    async def test_cancel_running_task_without_handle_records_intent_safely(self) -> None:
-        self.save_task("task-running-orphan", TaskStatus.RUNNING)
+    def test_cancel_running_task_without_handle_records_intent_safely(self) -> None:
+        task = self.make_running_task()
 
-        response = await main.cancel_task(
-            CancelTaskRequest(
-                by_task_id=TaskIdCancelTarget(task_id="task-running-orphan"),
-                cancel_request_id="cr-orphan",
+        response = asyncio.run(
+            main.cancel_task(
+                CancelTaskRequest(
+                    by_task_id=TaskIdCancelTarget(task_id=task.task_id),
+                    cancel_request_id="cr-orphan",
+                )
             )
         )
 
         self.assertEqual(response.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
         self.assertEqual(response.status, TaskStatus.RUNNING)
-        self.assertEqual(response.task_id, "task-running-orphan")
-        persisted = self.store.get("task-running-orphan")
+        self.assertEqual(response.task_id, task.task_id)
+        persisted = self.store.get(task.task_id)
         self.assertEqual(persisted.status, TaskStatus.RUNNING)
         self.assertTrue(persisted.cancel_requested)
-        # request_stop on an unknown task must be a silent no-op, and the
-        # endpoint must not have created a handle as a side effect.
-        self.assertIsNone(cancel_registry_module.registry.get("task-running-orphan"))
+        # 对未知任务的 request_stop 必须是安静的无操作，端点也不该顺手造句柄。
+        self.assertIsNone(cancel_registry_module.registry.get(task.task_id))
 
-    async def test_same_id_same_target_replay_returns_first_outcome_live_status(self) -> None:
-        self.save_task("task-replay", TaskStatus.QUEUED)
-
-        first = await main.cancel_task(
-            CancelTaskRequest(
-                by_task_id=TaskIdCancelTarget(task_id="task-replay"),
-                cancel_request_id="cr-1",
-            )
+    def test_cancel_replay_returns_current_record_regardless_of_request_id(self) -> None:
+        """取消请求号不再落库：同一请求号重复提交（甚至换号重提）都返回任务
+        当前的记录——第一次 CANCELED，之后 ALREADY_TERMINAL，都是 200。"""
+        task = self.make_queued_task()
+        cancel_request = CancelTaskRequest(
+            by_task_id=TaskIdCancelTarget(task_id=task.task_id),
+            cancel_request_id="cr-1",
         )
-        replay = await main.cancel_task(
-            CancelTaskRequest(
-                by_task_id=TaskIdCancelTarget(task_id="task-replay"),
-                cancel_request_id="cr-1",
+
+        first = asyncio.run(main.cancel_task(cancel_request))
+        replay_same_id = asyncio.run(main.cancel_task(cancel_request))
+        replay_new_id = asyncio.run(
+            main.cancel_task(
+                CancelTaskRequest(
+                    by_task_id=TaskIdCancelTarget(task_id=task.task_id),
+                    cancel_request_id="cr-2",
+                )
             )
         )
 
         self.assertEqual(first.outcome, CancelOutcome.CANCELED)
-        # Replay returns the FIRST recorded outcome with a LIVE status lookup.
-        self.assertEqual(replay.outcome, CancelOutcome.CANCELED)
-        self.assertEqual(replay.status, TaskStatus.CANCELED)
-        self.assertEqual(replay.task_id, "task-replay")
+        self.assertEqual(first.status, TaskStatus.CANCELED)
+        # 重放拿到的是任务的当前记录：结果分支变成 ALREADY_TERMINAL，
+        # 状态仍是已取消，任务号不变，且不抛任何 HTTP 错误。
+        self.assertEqual(replay_same_id.outcome, CancelOutcome.ALREADY_TERMINAL)
+        self.assertEqual(replay_same_id.status, TaskStatus.CANCELED)
+        self.assertEqual(replay_same_id.task_id, task.task_id)
+        self.assertEqual(replay_new_id.outcome, CancelOutcome.ALREADY_TERMINAL)
+        self.assertEqual(replay_new_id.status, TaskStatus.CANCELED)
+        self.assertEqual(replay_new_id.task_id, task.task_id)
 
-    async def test_same_id_different_task_rebind_is_conflict(self) -> None:
-        self.save_task("task-a", TaskStatus.QUEUED)
-        self.save_task("task-b", TaskStatus.QUEUED)
-        await main.cancel_task(
-            CancelTaskRequest(
-                by_task_id=TaskIdCancelTarget(task_id="task-a"),
-                cancel_request_id="cr-2",
-            )
-        )
-
-        with self.assertRaises(HTTPException) as raised:
-            await main.cancel_task(
-                CancelTaskRequest(
-                    by_task_id=TaskIdCancelTarget(task_id="task-b"),
-                    cancel_request_id="cr-2",
+    def test_cancel_unknown_task_id_is_business_not_found(self) -> None:
+        """查无此任务（包括不是 UUID 的任务号）是业务上的 NOT_FOUND：200 + 空任务号。"""
+        for bad_task_id in (str(self.new_task_id()), "not-a-uuid"):
+            response = asyncio.run(
+                main.cancel_task(
+                    CancelTaskRequest(
+                        by_task_id=TaskIdCancelTarget(task_id=bad_task_id),
+                        cancel_request_id="cr-not-found",
+                    )
                 )
             )
-        self.assertEqual(raised.exception.status_code, 409)
-        # The rebind attempt must not have altered task-b's state.
-        self.assertEqual(self.store.get("task-b").status, TaskStatus.QUEUED)
+            self.assertEqual(response.outcome, CancelOutcome.NOT_FOUND)
+            self.assertIsNone(response.task_id)
+            self.assertIsNone(response.status)
+        self.assert_store_untouched()
 
-    async def test_cancel_unknown_task_id_is_business_not_found(self) -> None:
-        response = await main.cancel_task(
-            CancelTaskRequest(
-                by_task_id=TaskIdCancelTarget(task_id="task-missing"),
-                cancel_request_id="cr-not-found",
-            )
+    def test_cancel_terminal_task_is_already_terminal(self) -> None:
+        task = self.make_queued_task()
+        # 先失败掉：排队任务被排队超时记失败，落一个 FAILED 终态。
+        self.sql(
+            "UPDATE alphafrog_sandbox_task SET status = 'FAILED', finished_at = now()"
+            " WHERE task_id = %s",
+            (task.task_id,),
         )
 
-        self.assertEqual(response.outcome, CancelOutcome.NOT_FOUND)
-        self.assertIsNone(response.task_id)
-        self.assertIsNone(response.status)
-        # The binding is still recorded so a same-key replay stays stable.
-        self.assertIn("cr-not-found", self.store.cancel_requests)
-
-    async def test_cancel_terminal_task_is_already_terminal(self) -> None:
-        self.save_task("task-failed", TaskStatus.FAILED)
-
-        response = await main.cancel_task(
-            CancelTaskRequest(
-                by_task_id=TaskIdCancelTarget(task_id="task-failed"),
-                cancel_request_id="cr-terminal",
+        response = asyncio.run(
+            main.cancel_task(
+                CancelTaskRequest(
+                    by_task_id=TaskIdCancelTarget(task_id=task.task_id),
+                    cancel_request_id="cr-terminal",
+                )
             )
         )
 
         self.assertEqual(response.outcome, CancelOutcome.ALREADY_TERMINAL)
         self.assertEqual(response.status, TaskStatus.FAILED)
-        self.assertEqual(response.task_id, "task-failed")
-        self.assertEqual(self.store.get("task-failed").status, TaskStatus.FAILED)
+        self.assertEqual(response.task_id, task.task_id)
+        self.assertEqual(self.store.get(task.task_id).status, TaskStatus.FAILED)
 
     # ------------------------------------------------------------------ #
-    # by_operation paths (tombstone, adoption, conflicts)
+    # by_operation 路径（墓碑、认领、冲突）
     # ------------------------------------------------------------------ #
 
-    async def test_cancel_by_operation_unknown_operation_creates_tombstone(self) -> None:
+    def test_cancel_by_operation_unknown_operation_creates_tombstone(self) -> None:
         operation_id = "run-9:call-9:1"
 
-        response = await main.cancel_task(
-            CancelTaskRequest(
-                by_operation=OperationCancelTarget(
-                    operation_id=operation_id,
-                    request_fingerprint=self.fingerprint_for(operation_id),
-                ),
-                cancel_request_id="cr-pre-create",
+        response = asyncio.run(
+            main.cancel_task(
+                CancelTaskRequest(
+                    by_operation=OperationCancelTarget(
+                        operation_id=operation_id,
+                        request_fingerprint=self.fingerprint_for(operation_id),
+                    ),
+                    cancel_request_id="cr-pre-create",
+                )
             )
         )
 
@@ -482,65 +470,69 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(tombstone)
         self.assertEqual(tombstone.status, TaskStatus.CANCELED)
         self.assertIsNone(tombstone.request)
-        self.assertEqual(
-            tombstone.cancellation_evidence, CancellationEvidence.PRE_CREATE_CANCEL
-        )
-        entry = self.store.operations[operation_id]
-        self.assertEqual(entry["task_id"], response.task_id)
-        self.assertIsNone(entry["payload_digest"])
+        self.assertIs(tombstone.retryable, False)
+        # 操作号索引指向这条墓碑；墓碑没有请求体，载荷摘要也无从谈起。
+        indexed = self.store.get_by_operation_id(operation_id)
+        self.assertIsNotNone(indexed)
+        self.assertEqual(indexed.task_id, response.task_id)
+        self.assertIsNone(indexed.request)
 
-    async def test_create_after_pre_create_cancel_adopts_tombstone(self) -> None:
-        # GOLDEN PATH: a by_operation cancel arrives BEFORE the create; the
-        # late create adopts the tombstone instead of ever running.
+    def test_create_after_pre_create_cancel_adopts_tombstone(self) -> None:
+        """主路径：by_operation 取消先到，迟到的创建按原样认领墓碑，永不执行。"""
         operation_id = "run-9:call-9:1"
-        cancel_response = await main.cancel_task(
-            CancelTaskRequest(
-                by_operation=OperationCancelTarget(
-                    operation_id=operation_id,
-                    request_fingerprint=self.fingerprint_for(operation_id),
-                ),
-                cancel_request_id="cr-golden",
+        cancel_response = asyncio.run(
+            main.cancel_task(
+                CancelTaskRequest(
+                    by_operation=OperationCancelTarget(
+                        operation_id=operation_id,
+                        request_fingerprint=self.fingerprint_for(operation_id),
+                    ),
+                    cancel_request_id="cr-golden",
+                )
             )
         )
         self.assertEqual(cancel_response.outcome, CancelOutcome.CANCELED)
 
-        create_response = await main.create_task(
-            self.request(operation_id=operation_id)
+        create_response = asyncio.run(
+            main.create_task(self.request(operation_id=operation_id))
         )
 
         self.assertTrue(create_response.existing)
         self.assertEqual(create_response.task_id, cancel_response.task_id)
         self.assertEqual(create_response.status, TaskStatus.CANCELED)
-        # Adoption needs no queue slot: the bounded queue stayed empty.
-        self.assertEqual(self.queue.qsize(), 0)
+        # 认领不需要排队名额：本地队列全程是空的。
+        self.assertEqual(self.queue_ids(), [])
         adopted = self.store.get(cancel_response.task_id)
-        self.assertIsNotNone(adopted.request)
+        # 预期行为变化：请求体不再回填，墓碑保持没有请求体的样子。
+        self.assertIsNone(adopted.request)
         self.assertEqual(adopted.status, TaskStatus.CANCELED)
         self.assertIs(adopted.retryable, False)
 
-    async def test_cancel_by_operation_wrong_fingerprint_is_conflict(self) -> None:
+    def test_cancel_by_operation_wrong_fingerprint_is_conflict(self) -> None:
         operation_id = "run-3:call-3:1"
-        await main.create_task(self.request(operation_id=operation_id))
+        asyncio.run(main.create_task(self.request(operation_id=operation_id)))
         wrong_fingerprint = "sha256:" + "f" * 64
 
         with self.assertRaises(HTTPException) as raised:
-            await main.cancel_task(
-                CancelTaskRequest(
-                    by_operation=OperationCancelTarget(
-                        operation_id=operation_id,
-                        request_fingerprint=wrong_fingerprint,
-                    ),
-                    cancel_request_id="cr-mismatch",
+            asyncio.run(
+                main.cancel_task(
+                    CancelTaskRequest(
+                        by_operation=OperationCancelTarget(
+                            operation_id=operation_id,
+                            request_fingerprint=wrong_fingerprint,
+                        ),
+                        cancel_request_id="cr-mismatch",
+                    )
                 )
             )
         self.assertEqual(raised.exception.status_code, 409)
-        # The mismatched cancel must not have touched the existing task.
+        # 指纹对不上的取消不能碰已有任务。
         self.assertEqual(
             self.store.get_by_operation_id(operation_id).status, TaskStatus.QUEUED
         )
 
-    async def test_cancel_by_operation_malformed_operation_id_is_invalid(self) -> None:
-        await self.assert_cancel_rejected(
+    def test_cancel_by_operation_malformed_operation_id_is_invalid(self) -> None:
+        self.assert_cancel_rejected(
             CancelTaskRequest(
                 by_operation=OperationCancelTarget(
                     operation_id="no-colons-here",
@@ -550,94 +542,146 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
             ),
             400,
         )
-        # The store's ValueError surfaced as 400 before any record was made.
-        self.assertEqual(self.store.operations, {})
+        # 存储包的 ValueError 在写任何记录之前就变成了 400。
+        self.assertIsNone(self.store.get_by_operation_id("no-colons-here"))
 
     # ------------------------------------------------------------------ #
-    # constraint 1 (codex 4334bc9d): QueueFull rollback shares ONE store
-    # critical section with the dedup re-check, insert and persist
+    # 排队满：入口预检 503、陈旧残留放行、墓碑认领、事务内回滚
     # ------------------------------------------------------------------ #
 
-    async def test_admission_race_rollback_leaves_no_durable_trace(self) -> None:
-        # The queue reports NOT full, then the admission put raises QueueFull:
-        # the queue filled between the full() check and the put.
-        stub = _QueueStub(full=False)
-        operation_id = "run-18:call-18:1"
-
-        with patch.object(main, "task_queue", stub):
-            with self.assertRaises(HTTPException) as raised:
-                await main.create_task(self.request(operation_id=operation_id))
-
-        self.assertEqual(raised.exception.status_code, 503)
-        # Two enqueue attempts are the contract now: the initial put, then
-        # one retry after the stale-resident purge (the purge found nothing
-        # drainable on this stub, so the retry fails identically and the
-        # QueueFull propagates into the rollback).
-        self.assertEqual(len(stub.put_nowait_calls), 2)
-        # A rejected create leaves no durable trace: the rollback removed the
-        # task AND the operation binding under the same store lock.
-        self.assertEqual(len(self.store.tasks), 0)
-        self.assertEqual(self.store.operations, {})
-
-    async def test_queue_full_unknown_operation_is_rejected_without_trace(self) -> None:
-        stub = _QueueStub(full=True)
+    def test_queue_full_of_live_resident_rejects_503_without_trace(self) -> None:
+        """队列里是真实排队任务的活残留时：预检 503，新任务一个字节都不落库。"""
+        resident = self.make_queued_task(call="resident")
+        bounded: asyncio.Queue = asyncio.Queue(maxsize=1)
+        bounded.put_nowait(resident.task_id)
         operation_id = "run-19:call-19:1"
 
-        with patch.object(main, "task_queue", stub):
+        with patch.object(main, "task_queue", bounded):
             with self.assertRaises(HTTPException) as raised:
-                await main.create_task(self.request(operation_id=operation_id))
+                asyncio.run(main.create_task(self.request(operation_id=operation_id)))
 
         self.assertEqual(raised.exception.status_code, 503)
-        # The pre-check no longer refuses on stale residents: the purge
-        # drops the phantom, the admission proceeds and BOTH enqueue
-        # attempts fail (the stub always raises), so the 503 comes from the
-        # rolled-back admission — still no durable trace.
-        self.assertEqual(len(stub.put_nowait_calls), 2)
-        self.assertEqual(len(self.store.tasks), 0)
-        self.assertEqual(self.store.operations, {})
+        # 库里只有那个活残留，队列也原样保留它。
+        self.assertEqual(self.task_count(), 1)
+        self.assertEqual(list(bounded._queue), [resident.task_id])
+        self.assertIsNone(self.store.get_by_operation_id(operation_id))
 
-    async def test_queue_full_still_adopts_existing_tombstone(self) -> None:
-        # v4-4 re-check #2: a tombstone adoption needs no queue slot, so a
-        # full queue must NOT reject a create whose operation was already
-        # pre-canceled.
+    def test_queue_full_of_stale_ids_does_not_refuse_create(self) -> None:
+        """队列里只剩陈旧残留（排队中被取消、终态已在库里）时不拒新任务：
+        预检先把陈旧号清出去，登记照常完成并入队。"""
+        stale = self.make_queued_task(call="stale")
+        decision = self.store.cancel_by_task_id("cr-stale", stale.task_id, "")
+        self.assertEqual(decision.outcome, "CANCELED")
+        bounded: asyncio.Queue = asyncio.Queue(maxsize=1)
+        bounded.put_nowait(stale.task_id)  # 唯一名额被一个死号占着
+        operation_id = "run-stale:call-2:1"
+
+        with patch.object(main, "task_queue", bounded):
+            response = asyncio.run(
+                main.create_task(self.request(operation_id=operation_id))
+            )
+
+        self.assertFalse(response.existing)
+        # 陈旧号被清掉，新任务占住了这个名额。
+        self.assertEqual(len(list(bounded._queue)), 1)
+        self.assertNotIn(stale.task_id, list(bounded._queue))
+        self.assertEqual(self.store.get(response.task_id).status, TaskStatus.QUEUED)
+
+    def test_queue_full_still_adopts_existing_tombstone(self) -> None:
+        """v4-4 re-check #2：认领墓碑不需要排队名额，队列满也不能拒绝已被
+        预先取消的操作的迟到创建。"""
         operation_id = "run-20:call-20:1"
-        cancel_response = await main.cancel_task(
-            CancelTaskRequest(
-                by_operation=OperationCancelTarget(
-                    operation_id=operation_id,
-                    request_fingerprint=self.fingerprint_for(operation_id),
-                ),
-                cancel_request_id="cr-full-queue",
+        cancel_response = asyncio.run(
+            main.cancel_task(
+                CancelTaskRequest(
+                    by_operation=OperationCancelTarget(
+                        operation_id=operation_id,
+                        request_fingerprint=self.fingerprint_for(operation_id),
+                    ),
+                    cancel_request_id="cr-full-queue",
+                )
             )
         )
         self.assertEqual(cancel_response.outcome, CancelOutcome.CANCELED)
 
-        stub = _QueueStub(full=True)
-        with patch.object(main, "task_queue", stub):
-            create_response = await main.create_task(
-                self.request(operation_id=operation_id)
+        resident = self.make_queued_task(call="resident")
+        bounded: asyncio.Queue = asyncio.Queue(maxsize=1)
+        bounded.put_nowait(resident.task_id)
+        with patch.object(main, "task_queue", bounded):
+            create_response = asyncio.run(
+                main.create_task(self.request(operation_id=operation_id))
             )
 
         self.assertTrue(create_response.existing)
         self.assertEqual(create_response.task_id, cancel_response.task_id)
         self.assertEqual(create_response.status, TaskStatus.CANCELED)
-        # The queue was never touched: adoption bypasses admission entirely.
-        self.assertEqual(stub.put_nowait_calls, [])
+        # 队列全程没被碰：认领完全绕开准入。
+        self.assertEqual(list(bounded._queue), [resident.task_id])
+
+    def test_queue_full_at_admission_rolls_back_create(self) -> None:
+        """准入回调约束（评审固定）：入口预检通过后队列才真正塞满（竞态），
+        put_nowait 抛出的 QueueFull 从同步回调传进存储包的登记事务并回滚——
+        任务行与操作号索引都不留记录，端点回答 503。"""
+        stub = _AlwaysFullOnPutQueue()
+        operation_id = "run-18:call-18:1"
+
+        with patch.object(main, "task_queue", stub):
+            with patch.object(
+                self.store,
+                "create_with_admission",
+                wraps=self.store.create_with_admission,
+            ) as spy:
+                with self.assertRaises(HTTPException) as raised:
+                    asyncio.run(
+                        main.create_task(self.request(operation_id=operation_id))
+                    )
+
+        self.assertEqual(raised.exception.status_code, 503)
+        # 503 确实来自事务内的准入回滚，不是入口预检直接拒绝。
+        spy.assert_called_once()
+        # 回滚干净：任务行和操作号绑定都不存在。
+        self.assertEqual(self.task_count(), 0)
+        self.assertIsNone(self.store.get_by_operation_id(operation_id))
+
+    def test_admission_callback_only_enqueues_and_never_touches_store(self) -> None:
+        """准入回调约束（评审固定）：_admission_callback(task_id) 返回的必须
+        是普通同步可调用对象——只调用一次 _admit_to_queue(task_id)、不需要
+        await、全程不碰存储包的任何方法（在跨实例排队名额锁内borrow连接会
+        死锁）。"""
+        task_id = self.new_task_id()
+
+        with patch.object(main, "_admit_to_queue") as admit_mock:
+            with patch.object(
+                main, "task_store", MagicMock(wraps=self.store)
+            ) as store_mock:
+                callback = main._admission_callback(task_id)
+                # 必须是普通函数对象：不是协程函数，也不是可等待对象，
+                # 直接同步调用就完成（不需要 await）。
+                self.assertFalse(asyncio.iscoroutinefunction(callback))
+                self.assertFalse(hasattr(callback, "__await__"))
+                callback()
+                admit_mock.assert_called_once_with(task_id)
+                # 回调全程没有访问存储包（mock_calls 记录任何方法触碰）。
+                self.assertEqual(store_mock.mock_calls, [])
+        # 真实接线下的同一个回调：返回 None、无协程，并且任务号真的进了
+        # main.task_queue（默认队列有空间）。
+        real_callback = main._admission_callback(task_id)
+        self.assertIsNone(real_callback())
+        self.assertFalse(asyncio.iscoroutine(real_callback()))
+        self.assertIn(task_id, self.queue_ids())
 
     # ------------------------------------------------------------------ #
-    # codex c6c49248: cancel replay must RE-DISPATCH the marker after a
-    # first write finishes (success or failure).  Writer failures on the
-    # first attempt must not block retry through same-key replay or a
-    # fresh cancelRequestId.
+    # codex c6c49248：第一轮写完（无论成败）之后，取消重放要重新派发标记。
+    # 第一次写手失败不能堵死同号重放或换号重提的重试路径。
     # ------------------------------------------------------------------ #
 
-    async def test_writer_failure_then_same_key_replay_re_dispatches(self) -> None:
-        """First writer raises → outer finally resets idle → same-key replay
-        dispatches again.  Synced via captured Future, not writer signals."""
-        self.save_task("task-replay-fail", TaskStatus.RUNNING)
-        handle = cancel_registry_module.registry.register("task-replay-fail")
-        self.registered_task_ids.append("task-replay-fail")
+    def test_writer_failure_then_same_key_replay_re_dispatches(self) -> None:
+        """第一次写手抛异常 → 外层 finally 复位 idle → 同号重放再派发一次。"""
+        task = self.make_running_task()
+        handle = cancel_registry_module.registry.register(task.task_id)
+        self.addCleanup(cancel_registry_module.registry.unregister, task.task_id)
         executor = _CapturingExecutor(max_workers=2)
+        self.addCleanup(executor.shutdown, True)
         dispatch_log: list[str] = []
         fail_next: list[bool] = [True]
 
@@ -650,42 +694,33 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
 
         handle.set_marker_writer(writer)
 
-        try:
-            with patch.object(
-                cancel_registry_module, "_get_write_pool", return_value=executor
-            ):
-                resp1 = await main.cancel_task(
-                    CancelTaskRequest(
-                        by_task_id=TaskIdCancelTarget(task_id="task-replay-fail"),
-                        cancel_request_id="cr-fail",
-                    )
-                )
-                self.assertEqual(resp1.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
-                # Await the complete dispatch cycle — writer ran, exception
-                # caught, outer finally reset _marker_dispatch_idle.
-                await asyncio.to_thread(executor.captured().result, 5.0)
-                self.assertEqual(dispatch_log, ["fail"])
+        request = CancelTaskRequest(
+            by_task_id=TaskIdCancelTarget(task_id=task.task_id),
+            cancel_request_id="cr-fail",
+        )
+        # 派发必须走测试自己的线程池，收得住每一个 Future。
+        with patch.object(
+            cancel_registry_module, "_get_write_pool", return_value=executor
+        ):
+            resp1 = asyncio.run(main.cancel_task(request))
+            self.assertEqual(resp1.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
+            # 等整轮派发结束（写手已跑、异常已吞、idle 已复位）。
+            executor.captured().result(timeout=5.0)
+            self.assertEqual(dispatch_log, ["fail"])
 
-                # Same-key replay: idle is True now, dispatches again.
-                replay = await main.cancel_task(
-                    CancelTaskRequest(
-                        by_task_id=TaskIdCancelTarget(task_id="task-replay-fail"),
-                        cancel_request_id="cr-fail",
-                    )
-                )
-                self.assertEqual(replay.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
-                await asyncio.to_thread(executor.captured().result, 5.0)
-                self.assertEqual(dispatch_log, ["fail", "success"])
-        finally:
-            executor.shutdown(wait=True)
+            replay = asyncio.run(main.cancel_task(request))
+            self.assertEqual(replay.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
+            executor.captured().result(timeout=5.0)
+            self.assertEqual(dispatch_log, ["fail", "success"])
 
-    async def test_different_cancel_request_id_re_dispatches_marker(self) -> None:
-        """Fresh cancelRequestId on same RUNNING task re-dispatches after
-        the first complete cycle finishes.  Precise count == 2."""
-        self.save_task("task-replay-diff", TaskStatus.RUNNING)
-        handle = cancel_registry_module.registry.register("task-replay-diff")
-        self.registered_task_ids.append("task-replay-diff")
+    def test_different_cancel_request_id_re_dispatches_marker(self) -> None:
+        """同一个运行中的任务换一个取消请求号重提：上一轮完整结束后再派发，
+        派发次数恰好等于 2。"""
+        task = self.make_running_task()
+        handle = cancel_registry_module.registry.register(task.task_id)
+        self.addCleanup(cancel_registry_module.registry.unregister, task.task_id)
         executor = _CapturingExecutor(max_workers=2)
+        self.addCleanup(executor.shutdown, True)
         dispatch_counter: list[int] = [0]
 
         def writer():
@@ -693,40 +728,41 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
 
         handle.set_marker_writer(writer)
 
-        try:
-            with patch.object(
-                cancel_registry_module, "_get_write_pool", return_value=executor
-            ):
-                resp1 = await main.cancel_task(
+        with patch.object(
+            cancel_registry_module, "_get_write_pool", return_value=executor
+        ):
+            resp1 = asyncio.run(
+                main.cancel_task(
                     CancelTaskRequest(
-                        by_task_id=TaskIdCancelTarget(task_id="task-replay-diff"),
+                        by_task_id=TaskIdCancelTarget(task_id=task.task_id),
                         cancel_request_id="cr-a",
                     )
                 )
-                self.assertEqual(resp1.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
-                await asyncio.to_thread(executor.captured().result, 5.0)
-                self.assertEqual(dispatch_counter[0], 1)
+            )
+            self.assertEqual(resp1.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
+            executor.captured().result(timeout=5.0)
+            self.assertEqual(dispatch_counter[0], 1)
 
-                resp2 = await main.cancel_task(
+            resp2 = asyncio.run(
+                main.cancel_task(
                     CancelTaskRequest(
-                        by_task_id=TaskIdCancelTarget(task_id="task-replay-diff"),
+                        by_task_id=TaskIdCancelTarget(task_id=task.task_id),
                         cancel_request_id="cr-b",
                     )
                 )
-                self.assertEqual(resp2.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
-                await asyncio.to_thread(executor.captured().result, 5.0)
-                self.assertEqual(dispatch_counter[0], 2)
-        finally:
-            executor.shutdown(wait=True)
+            )
+            self.assertEqual(resp2.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
+            executor.captured().result(timeout=5.0)
+            self.assertEqual(dispatch_counter[0], 2)
 
-    async def test_concurrent_replays_coalesce_to_one_inflight_write(self) -> None:
-        """While a writer is blocked, concurrent stops coalesce.  After release
-        and the captured Future proves the full cycle ended, the next stop
-        dispatches exactly once more.  Zero sleeps."""
-        self.save_task("task-coalesce", TaskStatus.RUNNING)
-        handle = cancel_registry_module.registry.register("task-coalesce")
-        self.registered_task_ids.append("task-coalesce")
+    def test_concurrent_replays_coalesce_to_one_inflight_write(self) -> None:
+        """写手被卡住时，并发来的停止请求合并成一次在途写；释放并等整轮结束
+        之后，下一次停止再派发一次，且没有多余的第三次。"""
+        task = self.make_running_task()
+        handle = cancel_registry_module.registry.register(task.task_id)
+        self.addCleanup(cancel_registry_module.registry.unregister, task.task_id)
         executor = _CapturingExecutor(max_workers=2)
+        self.addCleanup(executor.shutdown, True)
         dispatch_counter: list[int] = [0]
         entered: threading.Event = threading.Event()
         release: threading.Event = threading.Event()
@@ -734,66 +770,72 @@ class CancelEndpointTest(unittest.IsolatedAsyncioTestCase):
         def blocking_writer():
             dispatch_counter[0] += 1
             entered.set()
-            release.wait()  # test controls when this writer finishes
+            release.wait()  # 测试控制这个写手何时结束
 
         handle.set_marker_writer(blocking_writer)
 
-        try:
-            with patch.object(
-                cancel_registry_module, "_get_write_pool", return_value=executor
-            ):
-                # First cancel — the writer blocks inside the pool thread.
-                await main.cancel_task(
+        with patch.object(
+            cancel_registry_module, "_get_write_pool", return_value=executor
+        ):
+            # 第一次取消——写手在池线程里被卡住。
+            resp1 = asyncio.run(
+                main.cancel_task(
                     CancelTaskRequest(
-                        by_task_id=TaskIdCancelTarget(task_id="task-coalesce"),
+                        by_task_id=TaskIdCancelTarget(task_id=task.task_id),
                         cancel_request_id="cr-blocked",
                     )
                 )
-                # Snapshot the in-flight Future so we can wait for it later.
-                in_flight = executor.captured()
-                self.assertTrue(await asyncio.to_thread(entered.wait, 5.0))
-                self.assertEqual(dispatch_counter[0], 1)
+            )
+            self.assertEqual(resp1.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
+            # 先把在途的 Future 抓出来，最后等它结束。
+            in_flight = executor.captured()
+            self.assertTrue(entered.wait(timeout=5.0))
+            self.assertEqual(dispatch_counter[0], 1)
 
-                # Fire more stops while the writer is blocked.
-                for i in range(3):
-                    await main.cancel_task(
+            # 写手被卡期间再来的停止请求全部合并。
+            for i in range(3):
+                replay = asyncio.run(
+                    main.cancel_task(
                         CancelTaskRequest(
-                            by_task_id=TaskIdCancelTarget(task_id="task-coalesce"),
+                            by_task_id=TaskIdCancelTarget(task_id=task.task_id),
                             cancel_request_id=f"cr-coalesce-{i}",
                         )
                     )
-                # None submitted a second Future — all coalesced.
-                self.assertIsNone(executor.captured_nowait())
-                self.assertEqual(dispatch_counter[0], 1)
+                )
+                self.assertEqual(replay.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
+            # 没有提交第二个 Future——全部被合并。
+            self.assertIsNone(executor.captured_nowait())
+            self.assertEqual(dispatch_counter[0], 1)
 
-                # Release the blocked writer and wait for the full cycle.
-                release.set()
-                await asyncio.to_thread(in_flight.result, 5.0)
-                self.assertEqual(dispatch_counter[0], 1)
+            # 放开被卡的写手，等整轮结束。
+            release.set()
+            in_flight.result(timeout=5.0)
+            self.assertEqual(dispatch_counter[0], 1)
 
-                # Now idle is True; a further stop dispatches once more.
-                await main.cancel_task(
+            # 现在 idle 已复位；再来的停止派发一次。
+            final = asyncio.run(
+                main.cancel_task(
                     CancelTaskRequest(
-                        by_task_id=TaskIdCancelTarget(task_id="task-coalesce"),
+                        by_task_id=TaskIdCancelTarget(task_id=task.task_id),
                         cancel_request_id="cr-after-unblock",
                     )
                 )
-                await asyncio.to_thread(executor.captured().result, 5.0)
-                self.assertEqual(dispatch_counter[0], 2)
+            )
+            self.assertEqual(final.outcome, CancelOutcome.CANCEL_INTENT_RECORDED)
+            executor.captured().result(timeout=5.0)
+            self.assertEqual(dispatch_counter[0], 2)
 
-                # No stray third Future either.
-                self.assertIsNone(executor.captured_nowait())
-        finally:
-            executor.shutdown(wait=True)
+            # 也没有多出来的第三个 Future。
+            self.assertIsNone(executor.captured_nowait())
 
 
 class CancelEndpointHttpLayerTest(unittest.TestCase):
-    """codex c6c49248: real HTTP-layer tests that catch body-type 422 leaks.
+    """codex c6c49248：真实 HTTP 层测试，抓身体类型缺陷漏成 422 的情况。
 
-    The endpoint handler validates fields inside the function body (400),
-    but FastAPI's builtin request-body parsing runs BEFORE the handler and
-    answers 422 for type/shape defects by default.  The exception handler
-    mapped on /tasks/cancel must convert those to 400.
+    端点处理函数在函数体内校验字段（400），但 FastAPI 内建的请求体解析在
+    处理函数之前运行，默认对类型/形状缺陷回答 422。/tasks/cancel 上挂的
+    异常处理器必须把这些转换成 400。这些用例在进入处理函数之前就被拦下，
+    不碰存储，所以不需要数据库（TestClient 不进 with 块，不触发 lifespan）。
     """
 
     @classmethod
@@ -801,7 +843,7 @@ class CancelEndpointHttpLayerTest(unittest.TestCase):
         cls.client = TestClient(main.app)
 
     def test_cancel_with_object_body_where_array_expected_returns_400(self) -> None:
-        """by_task_id must be an object; passing an array is a schema fault."""
+        """by_task_id 必须是对象；传数组是形状缺陷。"""
         resp = self.client.post(
             "/tasks/cancel",
             json={"by_task_id": [1, 2, 3], "cancel_request_id": "cr-test"},
@@ -809,7 +851,7 @@ class CancelEndpointHttpLayerTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_cancel_with_scalar_type_instead_of_object_returns_400(self) -> None:
-        """cancel_request_id must be a string; a number is a schema fault."""
+        """cancel_request_id 必须是字符串；传数字是形状缺陷。"""
         resp = self.client.post(
             "/tasks/cancel",
             json={
@@ -820,12 +862,12 @@ class CancelEndpointHttpLayerTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_cancel_with_non_object_request_body_returns_400(self) -> None:
-        """The body must be a JSON object; a bare array must answer 400."""
+        """请求体必须是 JSON 对象；裸数组也要回答 400。"""
         resp = self.client.post("/tasks/cancel", json=[1, 2, 3])
         self.assertEqual(resp.status_code, 400)
 
     def test_cancel_with_malformed_json_returns_400(self) -> None:
-        """An undecodable body must also be 400, not a bare 422."""
+        """解不开的请求体也必须 400，而不是裸 422。"""
         resp = self.client.post(
             "/tasks/cancel",
             data=b"not json",
@@ -834,7 +876,7 @@ class CancelEndpointHttpLayerTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_cancel_with_nested_field_type_mismatch_returns_400(self) -> None:
-        """task_id inside by_task_id is a string; a number must answer 400."""
+        """by_task_id 里的 task_id 是字符串；传数字必须回答 400。"""
         resp = self.client.post(
             "/tasks/cancel",
             json={
@@ -845,7 +887,11 @@ class CancelEndpointHttpLayerTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_non_cancel_route_still_returns_422(self) -> None:
-        """codex 5e7f7a48: the cancel 400 handler MUST NOT change behavior
-        on other routes.  POST /tasks with a broken body must still be 422."""
+        """codex 5e7f7a48：cancel 的 400 处理器绝不能改变其他路由的行为。
+        POST /tasks 带坏请求体必须仍然是 422。"""
         resp = self.client.post("/tasks", json=[])
         self.assertEqual(resp.status_code, 422)
+
+
+if __name__ == "__main__":
+    unittest.main()

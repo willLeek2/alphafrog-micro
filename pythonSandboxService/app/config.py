@@ -4,6 +4,10 @@ import logging
 import math
 import os
 import re
+import socket
+import uuid
+
+import psycopg.conninfo
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -302,7 +306,6 @@ class SandboxConfig:
     # otherwise. Purely informational — no execution logic branches on it.
     queue_wait_timeout_source: str = "default"
     usage_sampling_interval_millis: int = 200
-    task_store_path: Path = Path("/data/sandbox_tasks/state.json")
     # D13 (26Q3): bounded acceptance queue. create rejects with HTTP 503
     # when the queue already holds queue_max_size waiting tasks, making
     # capacity exhaustion machine-observable (frozen D13 category
@@ -369,6 +372,24 @@ class SandboxConfig:
     # started. A real deployment must set it explicitly when the workspace
     # feature is on; "stable" is a placeholder for feature-off deployments.
     deployment_id: str = "stable"
+    # --- PostgreSQL 存储包配置（需求 02 分步 S3）---
+    # 命名暂定：AF_SANDBOX_STORE_* 这组环境变量的最终命名规范由需求 04 统一
+    # 制定，规范确认后再整体改名，改动只发生在本文件。
+    # libpq 连接串（例如 postgresql://user@127.0.0.1:5432/af_sandbox）。
+    # 允许为空：导入配置时绝不连接数据库；为空时存储包实例不构造，
+    # lifespan 启动阶段快速失败并给出中文报错。
+    store_dsn: str = ""
+    # 租约到期时长（秒）：运行中任务超过该时长没有续租，由到期扫描记为失败。
+    store_lease_seconds: float = 90.0
+    # 续租间隔（秒）：必须小于租约时长，否则正常运行中就会被误判失联。
+    store_lease_renew_seconds: float = 30.0
+    # 历史数据保留天数：终态任务与已删除的工作区行满该天数后由每日清理删除。
+    store_retention_days: int = 30
+    # 本实例身份（写进租约的持有实例字段）。默认「主机名-8 位随机串」，
+    # 每次进程启动都是新身份——租约按进程生命周期计算，同机重启后旧进程
+    # 名下的租约自然过期，不会把新进程误认成旧实例。环境变量主要给测试
+    # 固定身份用。
+    store_instance_id: str = ""
 
 
 # --- D13 (26Q3) release timeout binding keys --------------------------------
@@ -550,7 +571,6 @@ def load_config() -> SandboxConfig:
     )
     queue_wait_timeout_source = "env" if queue_wait_timeout_env is not None else "default"
     usage_sampling_interval_millis = int(os.getenv("AF_SANDBOX_USAGE_SAMPLE_MILLIS", "200"))
-    task_store_path = Path(os.getenv("AF_SANDBOX_TASK_STORE_PATH", "/data/sandbox_tasks/state.json"))
     queue_max_size = int(os.getenv("AF_SANDBOX_QUEUE_MAX_SIZE", "128"))
     # D14 (Q-14): default false = production refuse create without operation_id.
     # Explicit true only for annotated non-production fixtures.
@@ -630,6 +650,35 @@ def load_config() -> SandboxConfig:
             " delete decisions rely on it"
         )
 
+    # --- PostgreSQL 存储包配置（命名暂定，待需求 04 定规范后统一改名）---
+    # 连接串允许为空：导入配置阶段不连库，存储包实例由 main 在启动阶段
+    # 构造，为空时 lifespan 快速失败。
+    store_dsn = os.getenv("AF_SANDBOX_STORE_DSN", "").strip()
+    if not store_dsn and os.getenv("AF_DB_MAIN_HOST", "").strip():
+        # 没有单独的连接串时，按各服务共用的主库变量拼（与 docker-compose 里 Java 服务的
+        # AF_DB_MAIN_* 同源）；make_conninfo 负责转义，密码里有特殊字符也不会拼坏。
+        parts = {
+            "host": os.getenv("AF_DB_MAIN_HOST", "").strip(),
+            "port": os.getenv("AF_DB_MAIN_PORT", "5432").strip(),
+            "dbname": os.getenv("AF_DB_MAIN_DATABASE", "").strip(),
+            "user": os.getenv("AF_DB_MAIN_USER", "").strip(),
+            "password": os.getenv("AF_DB_MAIN_PASSWORD", ""),
+        }
+        store_dsn = psycopg.conninfo.make_conninfo(**{k: v for k, v in parts.items() if v})
+    store_lease_seconds = float(os.getenv("AF_SANDBOX_STORE_LEASE_SECONDS", "90"))
+    store_lease_renew_seconds = float(
+        os.getenv("AF_SANDBOX_STORE_LEASE_RENEW_SECONDS", "30")
+    )
+    store_retention_days = int(os.getenv("AF_SANDBOX_STORE_RETENTION_DAYS", "30"))
+    # 排队等待上限沿用现有 AF_SANDBOX_QUEUE_WAIT_TIMEOUT（单一事实来源），
+    # 存储包的排队超时扫描用同一个值。
+    # 实例身份：默认「主机名-本次启动随机 8 位」。每次调用 load_config（即每次
+    # 进程启动）都生成新身份；不取自进程号，避免同机重启后进程号复用认错实例。
+    store_instance_id = (
+        os.getenv("AF_SANDBOX_INSTANCE_ID", "").strip()
+        or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
+    )
+
     # Config validation
     if pool_enabled and pool_min_size > pool_max_size:
         raise ValueError(
@@ -644,6 +693,23 @@ def load_config() -> SandboxConfig:
         raise ValueError("AF_SANDBOX_USAGE_SAMPLE_MILLIS must be positive")
     if queue_max_size < 1:
         raise ValueError("AF_SANDBOX_QUEUE_MAX_SIZE must be >= 1")
+    # 租约与保留期配置快速失败：租约时长和续租间隔必须是正数，且续租间隔
+    # 必须小于租约时长（否则正常运行中就会被到期扫描误判失联）；保留期至少
+    # 一天。连接串的“必填”校验放在启动阶段（lifespan），这里允许为空。
+    if store_lease_seconds <= 0 or store_lease_renew_seconds <= 0:
+        raise ValueError(
+            "AF_SANDBOX_STORE_LEASE_SECONDS and"
+            " AF_SANDBOX_STORE_LEASE_RENEW_SECONDS must be positive"
+        )
+    if store_lease_renew_seconds >= store_lease_seconds:
+        raise ValueError(
+            f"AF_SANDBOX_STORE_LEASE_RENEW_SECONDS ({store_lease_renew_seconds})"
+            " must be shorter than AF_SANDBOX_STORE_LEASE_SECONDS"
+            f" ({store_lease_seconds}); otherwise running tasks would be"
+            " declared lost between renewals"
+        )
+    if store_retention_days < 1:
+        raise ValueError("AF_SANDBOX_STORE_RETENTION_DAYS must be >= 1")
     # Hard mutual exclusion: the persistent-workspace single-writer
     # bookkeeping and the warm-container pool cannot run together — pooled
     # containers are reused across tasks, which would let two tasks touch
@@ -722,13 +788,17 @@ def load_config() -> SandboxConfig:
         queue_wait_timeout_seconds=queue_wait_timeout_seconds,
         queue_wait_timeout_source=queue_wait_timeout_source,
         usage_sampling_interval_millis=usage_sampling_interval_millis,
-        task_store_path=task_store_path,
         queue_max_size=queue_max_size,
         max_task_timeout_seconds=max_task_timeout_seconds,
         allow_create_without_operation_id=allow_create_without_operation_id,
         persistent_workspace_enabled=persistent_workspace_enabled,
         persistent_workspace_root=persistent_workspace_root,
         deployment_id=deployment_id,
+        store_dsn=store_dsn,
+        store_lease_seconds=store_lease_seconds,
+        store_lease_renew_seconds=store_lease_renew_seconds,
+        store_retention_days=store_retention_days,
+        store_instance_id=store_instance_id,
     )
 
 

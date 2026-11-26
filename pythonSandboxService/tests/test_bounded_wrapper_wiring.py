@@ -42,6 +42,7 @@ import sys
 import tempfile
 import types
 import unittest
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,6 +72,13 @@ os.environ.setdefault("AF_SANDBOX_IMAGE_VERIFY_MODE", "strict-release")
 _SERVICE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SERVICE_ROOT not in sys.path:
     sys.path.insert(0, _SERVICE_ROOT)
+
+import psycopg  # noqa: E402
+
+# 存储包测试共用的连接串与跳过开关：AF_SANDBOX_STORE_TEST_DSN 指向 PostgreSQL
+# 测试库；没有设置时，涉及存储包的测试类在 setUpClass 里整体跳过。
+# store_test_base 会间接导入 app.main，所以必须放在上面的环境变量之后。
+from tests.store_test_base import DSN, needs_db  # noqa: E402
 
 from app import sandbox_runner  # noqa: E402
 from app.bounded_exec_wrapper import (  # noqa: E402
@@ -1782,278 +1790,227 @@ class CaptureTamperingWiringTest(unittest.TestCase):
 
 
 class CreateTaskSnapshotTest(unittest.IsolatedAsyncioTestCase):
-    """§7.2/§13: create_task freezes the snapshot; it never moves afterwards."""
+    """§7.2/§13: create_task freezes the snapshot; it never moves afterwards.
 
-    async def test_snapshot_is_frozen_per_task_and_persisted(self):
+    存储包换成了 PostgreSQL 版：任务状态落在 alphafrog_sandbox_task 表里，
+    state.json 不复存在。需要 AF_SANDBOX_STORE_TEST_DSN 指向测试库，没有设置
+    时整个类跳过。改造前靠「重新打开 state.json」验证持久化，现在等价做法是
+    在同一个库上再开一个存储包实例读同一批任务。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        needs_db()
+
+    def setUp(self):
         import app.main as main_module
 
-        with tempfile.TemporaryDirectory(prefix="af-snapshot-test-") as tmp:
-            state_path = Path(tmp) / "state.json"
-            store = main_module.DurableTaskStore(state_path)
-            dynamic = main_module.DynamicSandboxConfig(main_module.config)
-            saved = (
-                main_module.task_store,
-                main_module.tasks,
-                main_module.dynamic_config,
+        # 用例前清空两张表；main 的本地任务队列是进程级对象，也一并清空，
+        # 否则残留的任务号会让有界队列看起来是满的。
+        self.admin = psycopg.connect(DSN, autocommit=True)
+        self.addCleanup(self.admin.close)
+        self.admin.execute(
+            "TRUNCATE alphafrog_sandbox_task, alphafrog_sandbox_workspace"
+        )
+        while not main_module.task_queue.empty():
+            main_module.task_queue.get_nowait()
+            main_module.task_queue.task_done()
+
+    def _make_store(self, instance_id: str):
+        """在测试库上开一个存储包实例；用例结束后关闭它的连接池。"""
+        import app.main as main_module
+
+        store = main_module.DurableTaskStore(DSN, instance_id=instance_id)
+        self.addCleanup(store.close)
+        return store
+
+    async def test_snapshot_is_frozen_per_task(self):
+        import app.main as main_module
+
+        store = self._make_store("inst-wiring-snapshot")
+        dynamic = main_module.DynamicSandboxConfig(main_module.config)
+        saved = (
+            main_module.task_store,
+            main_module.dynamic_config,
+        )
+        # D14 (task #112) made operation_id required at production. This
+        # pre-D14 test pins snapshot/store semantics, not operationId gate
+        # behavior, so toggle the in-memory config flag (read from
+        # main_module.config at create_task time, not at module import).
+        # config is a frozen dataclass so use object.__setattr__.
+        saved_allow_legacy = main_module.config.allow_create_without_operation_id
+        object.__setattr__(
+            main_module.config,
+            "allow_create_without_operation_id",
+            True,
+        )
+        main_module.task_store = store
+        main_module.dynamic_config = dynamic
+        try:
+            request = main_module.ExecuteRequest(
+                dataset_id="ds1", code="print(1)"
             )
-            # D14 (task #112) made operation_id required at production. This
-            # pre-D14 test pins snapshot/store semantics, not operationId gate
-            # behavior, so toggle the in-memory config flag (read from
-            # main_module.config at create_task time, not at module import).
-            # config is a frozen dataclass so use object.__setattr__.
-            saved_allow_legacy = main_module.config.allow_create_without_operation_id
+            first = await main_module.create_task(request)
+            task_first = store.get(first.task_id)
+            self.assertEqual(
+                task_first.effective_output_limits,
+                main_module.EffectiveOutputLimits(
+                    **dynamic.output_limits_snapshot()
+                ),
+            )
+            self.assertEqual(
+                task_first.effective_output_limits.sourceRevision,
+                "static-default",
+            )
+            # §7.1 (b5a92810): the validated image ref is frozen at
+            # create time and is never empty while QUEUED.
+            self.assertEqual(
+                task_first.runtime_image_ref,
+                main_module.config.sandbox_image,
+            )
+            frozen_stdout = task_first.effective_output_limits.stdoutMaxBytes
+
+            # A hot Nacos update changes NEW snapshots only.
+            self.assertTrue(
+                dynamic.apply_dynamic_payload({"stdoutMaxBytes": 4096})
+            )
+            second = await main_module.create_task(request)
+            task_second = store.get(second.task_id)
+            self.assertNotEqual(first.task_id, second.task_id)
+            self.assertEqual(
+                task_second.effective_output_limits.stdoutMaxBytes, 4096
+            )
+            self.assertNotEqual(
+                task_second.effective_output_limits.sourceRevision,
+                "static-default",
+            )
+            # The FIRST task's frozen snapshot is untouched.
+            self.assertEqual(
+                store.get(first.task_id).effective_output_limits.stdoutMaxBytes,
+                frozen_stdout,
+            )
+
+            # 持久化断言（改造前是 state.json 的 schema_version 与重开文件，
+            # 改成数据库）：同一个库上的第二个实例读到相同的冻结快照与镜像引用。
+            reloaded = self._make_store("inst-wiring-snapshot-2")
+            self.assertEqual(
+                reloaded.get(first.task_id).effective_output_limits,
+                task_first.effective_output_limits,
+            )
+            self.assertEqual(
+                reloaded.get(second.task_id).effective_output_limits,
+                task_second.effective_output_limits,
+            )
+            self.assertEqual(
+                reloaded.get(first.task_id).runtime_image_ref,
+                main_module.config.sandbox_image,
+            )
+        finally:
             object.__setattr__(
                 main_module.config,
                 "allow_create_without_operation_id",
-                True,
+                saved_allow_legacy,
             )
-            main_module.task_store = store
-            main_module.tasks = store.tasks
-            main_module.dynamic_config = dynamic
-            try:
-                request = main_module.ExecuteRequest(
-                    dataset_id="ds1", code="print(1)"
-                )
-                first = await main_module.create_task(request)
-                task_first = store.get(first.task_id)
-                self.assertEqual(
-                    task_first.effective_output_limits,
-                    main_module.EffectiveOutputLimits(
-                        **dynamic.output_limits_snapshot()
-                    ),
-                )
-                self.assertEqual(
-                    task_first.effective_output_limits.sourceRevision,
-                    "static-default",
-                )
-                # §7.1 (b5a92810): the validated image ref is frozen at
-                # create time and is never empty while QUEUED.
-                self.assertEqual(
-                    task_first.runtime_image_ref,
-                    main_module.config.sandbox_image,
-                )
-                frozen_stdout = task_first.effective_output_limits.stdoutMaxBytes
-
-                # A hot Nacos update changes NEW snapshots only.
-                self.assertTrue(
-                    dynamic.apply_dynamic_payload({"stdoutMaxBytes": 4096})
-                )
-                second = await main_module.create_task(request)
-                task_second = store.get(second.task_id)
-                self.assertNotEqual(first.task_id, second.task_id)
-                self.assertEqual(
-                    task_second.effective_output_limits.stdoutMaxBytes, 4096
-                )
-                self.assertNotEqual(
-                    task_second.effective_output_limits.sourceRevision,
-                    "static-default",
-                )
-                # The FIRST task's frozen snapshot is untouched.
-                self.assertEqual(
-                    store.get(first.task_id).effective_output_limits.stdoutMaxBytes,
-                    frozen_stdout,
-                )
-
-                # state.json round-trip: the current write format is
-                # sandbox_task_store_v5 (v1-v4 stay readable); reload restores
-                # the frozen snapshots and image refs.
-                document = json.loads(state_path.read_text(encoding="utf-8"))
-                self.assertEqual(
-                    document["schema_version"], "sandbox_task_store_v5"
-                )
-                reloaded = main_module.DurableTaskStore(state_path)
-                self.assertEqual(
-                    reloaded.get(first.task_id).effective_output_limits,
-                    task_first.effective_output_limits,
-                )
-                self.assertEqual(
-                    reloaded.get(second.task_id).effective_output_limits,
-                    task_second.effective_output_limits,
-                )
-                self.assertEqual(
-                    reloaded.get(first.task_id).runtime_image_ref,
-                    main_module.config.sandbox_image,
-                )
-            finally:
-                object.__setattr__(
-                    main_module.config,
-                    "allow_create_without_operation_id",
-                    saved_allow_legacy,
-                )
-                (
-                    main_module.task_store,
-                    main_module.tasks,
-                    main_module.dynamic_config,
-                ) = saved
+            (
+                main_module.task_store,
+                main_module.dynamic_config,
+            ) = saved
 
     async def test_runtime_image_ref_is_frozen_and_idempotent(self):
         """§7.1 (codex b5a92810): create/duplicate/restart keep the original
-        ref; a later image change affects NEW tasks only."""
+        ref; a later image change affects NEW tasks only.
+
+        「重启后仍在」改用同一个测试库上的第二个存储包实例验证（改造前是重开
+        state.json）。
+        """
         import app.main as main_module
 
-        with tempfile.TemporaryDirectory(prefix="af-imgref-test-") as tmp:
-            state_path = Path(tmp) / "state.json"
-            store = main_module.DurableTaskStore(state_path)
-            saved = (
+        store = self._make_store("inst-wiring-imgref")
+        saved = (
+            main_module.task_store,
+            main_module.dynamic_config,
+            main_module.config,
+            main_module.verify_request_fingerprint,
+        )
+        main_module.task_store = store
+        main_module.dynamic_config = main_module.DynamicSandboxConfig(
+            main_module.config
+        )
+        # This test pins store/seam semantics, not fingerprint math.
+        main_module.verify_request_fingerprint = lambda request: None
+        try:
+            def _request(operation_id):
+                # §4.2 canonical create spec, mirroring the shared helper
+                # in tests/test_task_store.py: REAL code_hash over the
+                # code, fixed dataset/library/options digests, and the
+                # production resource/memory/timeout triple (identical
+                # across the idempotent duplicate, so payload_digest
+                # matches and the original task is returned).
+                code = "print(1)"
+                return main_module.ExecuteRequest(
+                    dataset_id="ds1",
+                    code=code,
+                    operation_id=operation_id,
+                    request_fingerprint="sha256:" + "0" * 64,
+                    resource_class="STANDARD",
+                    memory_limit_bytes=512 * 1024 * 1024,
+                    timeout_millis=60_000,
+                    runtime_environment_version="python-runtime-v1",
+                    canonical_spec_schema_version="sandbox_create_v1",
+                    code_hash="sha256:"
+                    + hashlib.sha256(code.encode("utf-8")).hexdigest(),
+                    immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
+                    libraries_digest="sha256:" + "d" * 64,
+                    sandbox_options_digest="sha256:" + "e" * 64,
+                )
+
+            first = await main_module.create_task(_request("run1:tool1:1"))
+            self.assertFalse(first.existing)
+            original_ref = store.get(first.task_id).runtime_image_ref
+            self.assertTrue(original_ref)  # QUEUED is never empty
+            self.assertEqual(original_ref, main_module.config.sandbox_image)
+
+            # Idempotent re-create returns the ORIGINAL task and ref.
+            duplicate = await main_module.create_task(_request("run1:tool1:1"))
+            self.assertTrue(duplicate.existing)
+            self.assertEqual(duplicate.task_id, first.task_id)
+            self.assertEqual(
+                store.get(first.task_id).runtime_image_ref, original_ref
+            )
+
+            # A later image change affects NEW tasks only.
+            main_module.config = replace(
+                main_module.config,
+                sandbox_image="alphafrog-sandbox-runtime@sha256:" + "a" * 64,
+            )
+            second = await main_module.create_task(_request("run1:tool1:2"))
+            self.assertFalse(second.existing)
+            self.assertNotEqual(second.task_id, first.task_id)
+            self.assertEqual(
+                store.get(second.task_id).runtime_image_ref,
+                main_module.config.sandbox_image,
+            )
+            self.assertEqual(
+                store.get(first.task_id).runtime_image_ref, original_ref
+            )
+
+            # 重启语义：第二个实例读到的镜像引用不变。
+            reloaded = self._make_store("inst-wiring-imgref-2")
+            self.assertEqual(
+                reloaded.get(first.task_id).runtime_image_ref, original_ref
+            )
+        finally:
+            (
                 main_module.task_store,
-                main_module.tasks,
                 main_module.dynamic_config,
                 main_module.config,
                 main_module.verify_request_fingerprint,
-            )
-            main_module.task_store = store
-            main_module.tasks = store.tasks
-            main_module.dynamic_config = main_module.DynamicSandboxConfig(
-                main_module.config
-            )
-            # This test pins store/seam semantics, not fingerprint math.
-            main_module.verify_request_fingerprint = lambda request: None
-            try:
-                def _request(operation_id):
-                    # §4.2 canonical create spec, mirroring the shared helper
-                    # in tests/test_task_store.py: REAL code_hash over the
-                    # code, fixed dataset/library/options digests, and the
-                    # production resource/memory/timeout triple (identical
-                    # across the idempotent duplicate, so payload_digest
-                    # matches and the original task is returned).
-                    code = "print(1)"
-                    return main_module.ExecuteRequest(
-                        dataset_id="ds1",
-                        code=code,
-                        operation_id=operation_id,
-                        request_fingerprint="sha256:" + "0" * 64,
-                        resource_class="STANDARD",
-                        memory_limit_bytes=512 * 1024 * 1024,
-                        timeout_millis=60_000,
-                        runtime_environment_version="python-runtime-v1",
-                        canonical_spec_schema_version="sandbox_create_v1",
-                        code_hash="sha256:"
-                        + hashlib.sha256(code.encode("utf-8")).hexdigest(),
-                        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-                        libraries_digest="sha256:" + "d" * 64,
-                        sandbox_options_digest="sha256:" + "e" * 64,
-                    )
-
-                first = await main_module.create_task(_request("run1:tool1:1"))
-                self.assertFalse(first.existing)
-                original_ref = store.get(first.task_id).runtime_image_ref
-                self.assertTrue(original_ref)  # QUEUED is never empty
-                self.assertEqual(original_ref, main_module.config.sandbox_image)
-
-                # Idempotent re-create returns the ORIGINAL task and ref.
-                duplicate = await main_module.create_task(_request("run1:tool1:1"))
-                self.assertTrue(duplicate.existing)
-                self.assertEqual(duplicate.task_id, first.task_id)
-                self.assertEqual(
-                    store.get(first.task_id).runtime_image_ref, original_ref
-                )
-
-                # A later image change affects NEW tasks only.
-                main_module.config = replace(
-                    main_module.config,
-                    sandbox_image="alphafrog-sandbox-runtime@sha256:" + "a" * 64,
-                )
-                second = await main_module.create_task(_request("run1:tool1:2"))
-                self.assertFalse(second.existing)
-                self.assertNotEqual(second.task_id, first.task_id)
-                self.assertEqual(
-                    store.get(second.task_id).runtime_image_ref,
-                    main_module.config.sandbox_image,
-                )
-                self.assertEqual(
-                    store.get(first.task_id).runtime_image_ref, original_ref
-                )
-
-                # Restart round-trip: the original ref survives reload.
-                reloaded = main_module.DurableTaskStore(state_path)
-                self.assertEqual(
-                    reloaded.get(first.task_id).runtime_image_ref, original_ref
-                )
-            finally:
-                (
-                    main_module.task_store,
-                    main_module.tasks,
-                    main_module.dynamic_config,
-                    main_module.config,
-                    main_module.verify_request_fingerprint,
-                ) = saved
+            ) = saved
 
 
-class TaskStoreSchemaV3Test(unittest.TestCase):
-    """D11 (task #108): state.json upgraded to sandbox_task_store_v3
-    (cancel_requests binding map added); v1/v2 stay readable."""
-
-    def _task(self):
-        import app.main as main_module
-
-        return main_module.Task(
-            task_id="task-v3",
-            status=main_module.TaskStatus.QUEUED,
-            request=main_module.ExecuteRequest(dataset_id="ds1", code="print(1)"),
-        )
-
-    def test_writes_v3_reads_v1_rejects_unknown(self):
-        import app.main as main_module
-
-        with tempfile.TemporaryDirectory(prefix="af-store-v3-") as tmp:
-            # Current writes are v5 and carry the frozen §7.2 fields.
-            state_path = Path(tmp) / "state.json"
-            store = main_module.DurableTaskStore(state_path)
-            task = self._task()
-            task.effective_output_limits = main_module.EffectiveOutputLimits(
-                stdoutMaxBytes=1024,
-                stderrMaxBytes=512,
-                recordChannelMaxBytes=512,
-                recordChannelMaxRecords=8,
-                sourceRevision="rev-test",
-            )
-            task.runtime_image_ref = (
-                "alphafrog-sandbox-runtime@sha256:" + "b" * 64
-            )
-            store.create(task)
-            document = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertEqual(document["schema_version"], "sandbox_task_store_v5")
-            self.assertEqual(
-                main_module.DurableTaskStore(state_path)
-                .get("task-v3")
-                .effective_output_limits,
-                task.effective_output_limits,
-            )
-
-            # Legacy v1 documents (no frozen fields) still load.
-            v1_payload = self._task().model_dump(mode="json")
-            v1_payload["task_id"] = "task-v1"
-            v1_path = Path(tmp) / "state-v1.json"
-            v1_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "sandbox_task_store_v1",
-                        "tasks": {"task-v1": v1_payload},
-                        "operations": {},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            legacy_task = main_module.DurableTaskStore(v1_path).get("task-v1")
-            self.assertIsNone(legacy_task.effective_output_limits)
-            self.assertIsNone(legacy_task.runtime_image_ref)
-
-            # Unknown versions fail closed (never silently migrate).  The
-            # workspace activity and seal fields bumped the known versions
-            # to v1..v5, so v6 is the unknown one.
-            bad_path = Path(tmp) / "state-bad.json"
-            bad_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "sandbox_task_store_v6",
-                        "tasks": {},
-                        "operations": {},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with self.assertRaises(RuntimeError):
-                main_module.DurableTaskStore(bad_path)
+# 改造前的 TaskStoreSchemaV3Test（state.json 的 sandbox_task_store_v1..v6
+# 读写与未知版本拒绝）随文件存储一起删除：状态现在在 PostgreSQL 表里，表结构
+# 由 026 号迁移脚本管理，不存在「状态文件版本升级」这件事。
 
 
 class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
@@ -2062,9 +2019,18 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
     Drives the REAL ``process_task`` -> ``run_in_sandbox`` -> wrapper ->
     readback chain (Docker replaced by the host-backed FakeContainerSession)
     and asserts ① a reader consistency error FAILs the task, and ② nothing
-    unbounded ever reaches ``task_store.save()`` (§7.1: stdout/stderr must
-    already be bounded BEFORE any save action).
+    unbounded ever reaches the durable task record (§7.1: stdout/stderr must
+    already be bounded BEFORE any completion write-back).
+
+    存储包是 PostgreSQL 版：持久化断言改从 ``store.get(task_id)`` 读任务记录
+    （改造前是解析 state.json 的 JSON 文档）。任务号必须是 UUID——存储包把
+    非 UUID 按不存在处理。需要 AF_SANDBOX_STORE_TEST_DSN，没有设置时整个类
+    跳过。
     """
+
+    @classmethod
+    def setUpClass(cls):
+        needs_db()
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-ptask-test-")
@@ -2073,6 +2039,12 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
         # D11: host fake session cannot create /run — see WrapperPathFunctionalTest.
         self._saved_control_root = os.environ.get("AF_TASK_CONTROL_ROOT")
         os.environ["AF_TASK_CONTROL_ROOT"] = str(self.root / "task-control")
+        # 用例前清空任务表，避免上一用例的残留影响查重与读取
+        self.admin = psycopg.connect(DSN, autocommit=True)
+        self.addCleanup(self.admin.close)
+        self.admin.execute(
+            "TRUNCATE alphafrog_sandbox_task, alphafrog_sandbox_workspace"
+        )
 
     def tearDown(self):
         if self._saved_control_root is None:
@@ -2124,28 +2096,25 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 session.close()
 
-        state_path = self.root / "state.json"
-        store = main_module.DurableTaskStore(state_path)
+        store = main_module.DurableTaskStore(DSN, instance_id="inst-ptask")
+        self.addCleanup(store.close)
         saved = (
             main_module.task_store,
-            main_module.tasks,
             main_module.dynamic_config,
             main_module.config,
             main_module.pool,
             main_module.run_in_sandbox,
         )
         main_module.task_store = store
-        main_module.tasks = store.tasks
         main_module.dynamic_config = main_module.DynamicSandboxConfig(config)
         main_module.config = config
         main_module.pool = None
         main_module.run_in_sandbox = fake_run_in_sandbox
-        return main_module, store, state_path, saved
+        return main_module, store, saved
 
     def _restore(self, main_module, saved):
         (
             main_module.task_store,
-            main_module.tasks,
             main_module.dynamic_config,
             main_module.config,
             main_module.pool,
@@ -2207,62 +2176,54 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
                     )
                 return super().execute_command(command, workdir)
 
-        main_module, store, state_path, saved = self._harness(
-            TamperedReadbackSession
-        )
+        main_module, store, saved = self._harness(TamperedReadbackSession)
         try:
+            # 任务号必须是 UUID：存储包把非 UUID 按不存在处理
+            task_id = str(uuid.uuid4())
             task = self._queued_task(
-                main_module, "print('leak-check-payload')", "task-ptask-bad"
+                main_module, "print('leak-check-payload')", task_id
             )
-            store.create(task)
+            store.create_with_admission(task)
             await main_module.process_task(task, worker_id=1)
 
-            self.assertEqual(task.status, main_module.TaskStatus.FAILED)
-            self.assertEqual(task.result.exit_code, -1)
+            # 持久化的任务记录（改造前断言内存里的 task 对象，现在断言
+            # 存储包里落库的记录：终态由 complete_execution 写进数据库）。
+            persisted = store.get(task_id)
+            self.assertEqual(persisted.status, main_module.TaskStatus.FAILED)
+            self.assertEqual(persisted.result.exit_code, -1)
             # Nothing unbounded is persisted: stdout is EMPTY and the stderr
             # is only the reader's diagnostic (counts, never artifact bytes).
-            self.assertEqual(task.result.stdout, "")
-            self.assertNotIn("leak-check-payload", task.result.stderr)
-            self.assertNotIn("hello", task.result.stderr)
-            self.assertEqual(task.error, task.result.stderr)
-
-            persisted = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertEqual(persisted["schema_version"], "sandbox_task_store_v5")
-            saved_result = persisted["tasks"]["task-ptask-bad"]["result"]
-            self.assertEqual(saved_result["stdout"], "")
-            self.assertEqual(saved_result["stderr"], task.error)
-            self.assertNotIn("leak-check-payload", saved_result["stderr"])
+            self.assertEqual(persisted.result.stdout, "")
+            self.assertNotIn("leak-check-payload", persisted.result.stderr)
+            self.assertNotIn("hello", persisted.result.stderr)
+            self.assertEqual(persisted.error, persisted.result.stderr)
         finally:
             self._restore(main_module, saved)
 
     async def test_successful_run_persists_only_bounded_outputs(self):
-        main_module, store, state_path, saved = self._harness(FakeContainerSession)
+        main_module, store, saved = self._harness(FakeContainerSession)
         try:
-            task = self._queued_task(
-                main_module, _user_code_happy(), "task-ptask-ok"
-            )
-            store.create(task)
+            task_id = str(uuid.uuid4())
+            task = self._queued_task(main_module, _user_code_happy(), task_id)
+            store.create_with_admission(task)
             await main_module.process_task(task, worker_id=1)
 
-            self.assertEqual(task.status, main_module.TaskStatus.SUCCEEDED)
-            persisted = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertEqual(persisted["schema_version"], "sandbox_task_store_v5")
-            saved_task = persisted["tasks"]["task-ptask-ok"]
-            saved_result = saved_task["result"]
+            persisted = store.get(task_id)
+            self.assertEqual(persisted.status, main_module.TaskStatus.SUCCEEDED)
+            saved_result = persisted.result
             # The persisted stdout is EXACTLY the bounded §4.2 reassembly and
             # within the frozen cap; the persisted stderr is the bounded
-            # stderr. Nothing else from the container can reach state.json.
-            self.assertEqual(saved_result["stdout"], task.result.stdout)
-            self.assertIn("ordinary-line-1", saved_result["stdout"])
-            self.assertIn(MARKER_V1_PREFIX + _RECORD_PAYLOAD, saved_result["stdout"])
+            # stderr. Nothing unbounded reaches the durable record.
+            self.assertIn("ordinary-line-1", saved_result.stdout)
+            self.assertIn(MARKER_V1_PREFIX + _RECORD_PAYLOAD, saved_result.stdout)
             self.assertLessEqual(
-                len(saved_result["stdout"].encode("utf-8")),
+                len(saved_result.stdout.encode("utf-8")),
                 _LIMITS["stdoutMaxBytes"],
             )
-            self.assertEqual(saved_result["stderr"], "warning-line\n")
-            # The frozen image ref rode the whole execution into state.
+            self.assertEqual(saved_result.stderr, "warning-line\n")
+            # The frozen image ref rode the whole execution into the record.
             self.assertEqual(
-                saved_task["runtime_image_ref"], main_module.config.sandbox_image
+                persisted.runtime_image_ref, main_module.config.sandbox_image
             )
         finally:
             self._restore(main_module, saved)

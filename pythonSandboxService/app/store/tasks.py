@@ -80,6 +80,18 @@ def list_queued_tasks(conn, *, limit: int = 1000) -> List[Task]:
         return [task_from_row(row) for row in cur.fetchall()]
 
 
+def list_inflight_image_refs(conn) -> List[str]:
+    """排队中与运行中的任务正在引用的镜像引用（去重）。镜像清理脚本据此决定哪些镜像不能删。"""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT runtime_image_ref FROM alphafrog_sandbox_task
+            WHERE status IN ('QUEUED', 'RUNNING') AND runtime_image_ref IS NOT NULL
+            """
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
 def gate_workspace(
     conn,
     *,
@@ -121,8 +133,15 @@ def _request_or_none(request_json: Any) -> Optional[ExecuteRequest]:
     return ExecuteRequest.model_validate(request_json) if request_json is not None else None
 
 
-def _lookup_existing(conn, operation_id: str, fingerprint: str) -> Optional[CreateDecision]:
-    """按操作号找已有任务：指纹相同返回已有任务，不同则冲突，没有则 None。"""
+def _lookup_existing(
+    conn, operation_id: str, fingerprint: str, request: Optional[ExecuteRequest] = None
+) -> Optional[CreateDecision]:
+    """按操作号找已有任务：指纹相同返回已有任务，不同则冲突，没有则 None。
+
+    传入 request 时再比一遍请求体摘要（按请求体现算，表里不存）：同一操作号、同一指纹
+    但请求体不同也按冲突处理，与改造前一致——客户端算错指纹时不能悄悄拿回旧任务。
+    已取消任务没有请求体时跳过这一步。
+    """
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             f"SELECT {TASK_COLUMNS} FROM alphafrog_sandbox_task WHERE operation_id = %s",
@@ -135,6 +154,11 @@ def _lookup_existing(conn, operation_id: str, fingerprint: str) -> Optional[Crea
         raise OperationConflictError(
             "operation_id is already bound to a different request fingerprint"
         )
+    if request is not None and row["request"] is not None:
+        if request_payload_digest(_request_or_none(row["request"])) != request_payload_digest(request):
+            raise OperationConflictError(
+                "operation_id is already bound to a different request payload"
+            )
     return CreateDecision(task=task_from_row(row), existing=True)
 
 
@@ -149,7 +173,7 @@ def find_existing(
         if not request.operation_id:
             return None
         operation_id, fingerprint = normalize_identity(request.operation_id, request.request_fingerprint)
-        return _lookup_existing(conn, operation_id, fingerprint)
+        return _lookup_existing(conn, operation_id, fingerprint, request)
 
 
 def _refused_by_workspace(
@@ -193,7 +217,7 @@ def create_task(
         task.payload_digest = request_payload_digest(request)
         if request.operation_id:
             operation_id, fingerprint = normalize_identity(request.operation_id, request.request_fingerprint)
-            existing = _lookup_existing(conn, operation_id, fingerprint)
+            existing = _lookup_existing(conn, operation_id, fingerprint, request)
             if existing is not None:
                 return existing
         else:
@@ -226,7 +250,7 @@ def create_task(
             )
             inserted = cur.fetchone()
             if inserted is None:
-                return _lookup_existing(conn, operation_id, fingerprint)
+                return _lookup_existing(conn, operation_id, fingerprint, request)
             task.created_at = from_db_time(inserted[0])
         if request.workspace_id is not None:
             with conn.cursor() as cur:
@@ -493,6 +517,9 @@ def expire_leases(conn, *, batch: int = 100) -> Tuple[int, int, int]:
 
     到期任务行用「跳过已上锁行」的方式取：正被写回或续租的任务这一轮跳过，写回成功就不再是运行中。
     已封存或其他非活跃状态的工作区只释放名额，不标脏。返回 (记失败的任务数, 标脏的工作区数, 一并记失败的排队任务数)。
+    标脏的同时把工作区的最后活跃时刻改成当前时间：失联任务在这里到达终态，工作区的空闲计时从这一刻
+    重新开始（与改造前重启恢复的做法一致），否则一个跑了很久的任务失联后，工作区会按它开始前的
+    活跃时刻计龄，远早于真实的结束时间就被到期扫描收走。
     """
     with conn.transaction():
         with conn.cursor(row_factory=dict_row) as cur:
@@ -524,7 +551,8 @@ def expire_leases(conn, *, batch: int = 100) -> Tuple[int, int, int]:
                 cur.execute(
                     """
                     UPDATE alphafrog_sandbox_workspace
-                    SET status = 'DIRTY', dirtied_by_task_id = holder_task_id, holder_task_id = NULL, status_changed_at = now()
+                    SET status = 'DIRTY', dirtied_by_task_id = holder_task_id, holder_task_id = NULL,
+                        status_changed_at = now(), last_active_at = now()
                     WHERE workspace_id = ANY(%(ws)s::uuid[]) AND holder_task_id = ANY(%(ids)s::uuid[]) AND status = 'ACTIVE'
                     RETURNING workspace_id, dirtied_by_task_id
                     """,

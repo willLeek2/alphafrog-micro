@@ -183,6 +183,11 @@ class CreateTests(_StoreTestBase):
         self.assertEqual(decision.task.status, TaskStatus.QUEUED)
         with self.assertRaises(OperationConflictError):
             self.store.create_with_admission(new_task(ws_request("run-c", ws, fingerprint=FINGERPRINT_B)))
+        # 同一操作号、同一指纹但请求体不同（这里是代码不同）：同样按冲突处理，不悄悄返回旧任务
+        with self.assertRaises(OperationConflictError):
+            self.store.create_with_admission(new_task(ws_request("run-c", ws, code="print(2)")))
+        with self.assertRaises(OperationConflictError):
+            self.store.find_existing(ws_request("run-c", ws, code="print(2)"))
         self.assertEqual(self.store.get_by_operation_id("run-c:call-1:1").task_id, first.task_id)
         self.assertEqual(self.store.find_existing(ws_request("run-c", ws)).task.task_id, first.task_id)
         self.assertIsNone(self.store.find_existing(ws_request("run-c", ws, call="later")))
@@ -266,8 +271,8 @@ class CreateTests(_StoreTestBase):
         real_lookup = app_store_tasks._lookup_existing
         lookups: List[object] = []
 
-        def lookup_missing_first_time(conn, op, fp):
-            result = real_lookup(conn, op, fp)
+        def lookup_missing_first_time(conn, op, fp, request=None):
+            result = real_lookup(conn, op, fp, request)
             if op == operation_id and result is not None and not lookups:
                 lookups.append(result)
                 return None  # 只把第一次查重伪装成「还没登记」
@@ -332,6 +337,27 @@ class CreateTests(_StoreTestBase):
         self.assertEqual(self.store.get(created.task_id).container_identity, labels)
         self.store.record_container_id(created.task_id, "container-abc")
         self.assertEqual(self.store.get(created.task_id).container_id, "container-abc")
+
+
+    def test_inflight_image_refs_list_queued_and_running_only(self) -> None:
+        """镜像清理脚本的只读接口：只列排队中与运行中任务的镜像，去重；终态任务的不算。"""
+        ws = self.new_run("run-img")
+        queued = new_task(ws_request("run-img", ws))
+        queued.runtime_image_ref = IMAGE_REF
+        self.store.create_with_admission(queued)
+        running = new_task(ws_request("run-img", ws, call="c2"))
+        running.runtime_image_ref = IMAGE_REF
+        self.store.create_with_admission(running)
+        self.begin(running.task_id)
+        done = new_task(ws_request("run-img", ws, call="c3"))
+        done.runtime_image_ref = "sha256:" + "9" * 64
+        self.store.create_with_admission(done)
+        self.store.begin_execution_exclusive(done.task_id)  # 工作区被占，留在排队
+        self.assertEqual(self.store.list_inflight_image_refs(), [IMAGE_REF, done.runtime_image_ref])
+        self.complete(running.task_id, ok_result())
+        self.store.begin_execution_exclusive(done.task_id)
+        self.complete(done.task_id, ok_result())
+        self.assertEqual(self.store.list_inflight_image_refs(), [IMAGE_REF])
 
 
 class BeginAndCompleteTests(_StoreTestBase):

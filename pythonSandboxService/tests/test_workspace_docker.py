@@ -1,43 +1,51 @@
-"""Docker-gated persistent-workspace container tests (authorized env only).
+"""需要真实 Docker 的持久工作区容器测试（仅在授权验收环境运行）。
 
-These tests need a REAL Docker daemon and the runtime image present
-locally. They run only when BOTH hold:
+运行条件（两条同时满足，否则整类跳过，开发机上保持跳过、绝不当作已执行）：
 
-    AF_RUN_DOCKER_TESTS=1 is exported AND `docker info` succeeds.
+    导出了 AF_RUN_DOCKER_TESTS=1 且 `docker info` 可用。
 
-They are written for the authorized verification environment; the dev
-laptops do not start Docker, so there they stay skipped and NOTHING in
-this file is ever claimed as executed locally.
+存储侧的测试类还需要环境变量 AF_SANDBOX_STORE_TEST_DSN 指向 PostgreSQL 测试库
+（未设置时该类整体跳过；AF_SANDBOX_IMAGE 未设置时模块按默认镜像引用兜底，
+镜像不在 daemon 上时在 setUpClass 跳过）。
 
-Covered behaviors (the container-level half of the contract):
+覆盖的行为（契约的容器侧一半）：
 
-* ownership boundary of the persistent directory: prepared as
-  uid 10000 / gid 10001 with mode 0755, the unprivileged container user
-  can write through the mount while a DIFFERENT uid cannot;
-* shared-directory semantics: two separate one-shot containers binding
-  the same host directory see each other's files (the Run's later calls
-  read what earlier calls wrote);
-* restart sweep: after a crash, reconcile_workspace_containers stops and
-  removes ONLY containers whose full persisted label tuple matches a
-  record in this state document; another deployment's container and a
-  generic-label container are left running untouched.
-
-Required environment (beyond the gate): AF_SANDBOX_IMAGE must reference
-the image id/ref the daemon actually has (used verbatim as `docker run`
-image argument).
+* 持久目录的属主边界：以 uid 10000 / gid 10001、mode 0755 准备，非特权容器
+  用户能通过挂载写入，其他 uid 不能；
+* 同盘共享语义：两个独立的一次性容器绑同一个宿主目录，能看到彼此的文件
+  （同一个 Run 的后续调用能读到前面调用写的内容）；
+* 失联清扫（对账）：reconcile_workspace_containers(config, store) 只停止并
+  删除「完整标签元组与库里的记录双向一致」的容器——其他部署的容器和只有
+  通用标签的容器照常运行、绝不触碰。仲裁键是部署标识，「store-instance」
+  标签仍作为双向身份元组的一部分参与比对。
 """
 
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
 
+# 本模块的测试类会经由 tests.store_test_base 导入 app.main，先准备好镜像环境
+# 变量（授权环境应显式覆盖为 daemon 上真实存在的镜像）。
+os.environ.setdefault(
+    "AF_SANDBOX_IMAGE",
+    "sha256:" + "a" * 64,
+)
+os.environ.setdefault("AF_SANDBOX_IMAGE_ALLOW_DEV_TAG", "true")
+
+from tests.store_test_base import StoreTestBase, ws_request  # noqa: E402
+from app.models import AcquireWorkspaceRequest  # noqa: E402
+
 _DOCKER_GATED = os.environ.get("AF_RUN_DOCKER_TESTS") == "1"
+
+_DOCKER_GATE_MESSAGE = (
+    "docker-gated: set AF_RUN_DOCKER_TESTS=1 with a reachable docker"
+    " daemon (authorized verification environment only)"
+)
 
 
 def _docker_reachable() -> bool:
@@ -53,17 +61,18 @@ def _docker_reachable() -> bool:
         return False
 
 
-@unittest.skipUnless(
-    _DOCKER_GATED and _docker_reachable(),
-    "docker-gated: set AF_RUN_DOCKER_TESTS=1 with a reachable docker"
-    " daemon (authorized verification environment only)",
-)
-class WorkspaceContainerDockerTests(unittest.TestCase):
+def _docker(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["docker", *args], capture_output=True, text=True, timeout=timeout
+    )
+
+
+@unittest.skipUnless(_DOCKER_GATED and _docker_reachable(), _DOCKER_GATE_MESSAGE)
+class WorkspaceDirectoryDockerTests(unittest.TestCase):
+    """持久目录的属主与共享语义（不涉及存储）。"""
+
     @classmethod
     def setUpClass(cls) -> None:
-        from app.config import load_config
-
-        cls.config = load_config()
         cls.image = os.environ["AF_SANDBOX_IMAGE"].strip()
         cls._proc = subprocess.run(
             ["docker", "image", "inspect", cls.image],
@@ -80,20 +89,9 @@ class WorkspaceContainerDockerTests(unittest.TestCase):
         self.root = Path(self._temp_dir.name) / "persistent_workspaces"
 
     def tearDown(self) -> None:
-        for name in getattr(self, "_started_containers", []):
-            subprocess.run(
-                ["docker", "rm", "-f", name],
-                capture_output=True,
-                timeout=60,
-            )
         self._temp_dir.cleanup()
 
     # -- helpers ---------------------------------------------------------
-
-    def _docker(self, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["docker", *args], capture_output=True, text=True, timeout=timeout
-        )
 
     def _prepare_dir(self) -> Path:
         from app.sandbox_runner import _prepare_persistent_workspace_dir
@@ -106,7 +104,7 @@ class WorkspaceContainerDockerTests(unittest.TestCase):
                  ) -> subprocess.CompletedProcess:
         from app.sandbox_runner import CONTAINER_PERSISTENT_WORKSPACE_MOUNT
 
-        return self._docker(
+        return _docker(
             "run", "--rm",
             "--user", user,
             "-v", f"{host_dir}:{CONTAINER_PERSISTENT_WORKSPACE_MOUNT}",
@@ -130,8 +128,7 @@ class WorkspaceContainerDockerTests(unittest.TestCase):
         )
         self.assertTrue((host_dir / ".probe").exists())
 
-        # The directory is 0755 and owned by the workspace uid: a
-        # different uid must NOT be able to create files in it.
+        # 目录是 0755、属主是工作区 uid：另一个 uid 不得在其中创建文件。
         stranger = self._oneshot(host_dir, "65534:65534",
                                  "touch /sandbox/workspace/.stranger")
         self.assertNotEqual(stranger.returncode, 0)
@@ -151,29 +148,63 @@ class WorkspaceContainerDockerTests(unittest.TestCase):
         self.assertEqual(reader.returncode, 0, reader.stderr)
         self.assertIn("hello-from-first", reader.stdout)
 
-    def test_restart_sweep_stops_only_matched_containers(self) -> None:
-        from app.models import AcquireWorkspaceRequest, Task, TaskStatus
-        from app.sandbox_runner import reconcile_workspace_containers
-        from app.task_store import DurableTaskStore
 
-        store = DurableTaskStore(Path(self._temp_dir.name) / "state.json")
-        workspace_id = store.acquire_workspace(
+@unittest.skipUnless(_DOCKER_GATED and _docker_reachable(), _DOCKER_GATE_MESSAGE)
+class RestartSweepDockerTests(StoreTestBase):
+    """失联清扫（对账）只动「标签元组与库中记录双向一致」的容器。
+
+    存储侧用 PostgreSQL 测试库（StoreTestBase 注入 self.store）；
+    Docker 侧用真实 daemon。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()  # needs_db：未设置 DSN 时整类跳过
+        from app.config import load_config
+
+        cls.config = load_config()
+        cls.image = os.environ["AF_SANDBOX_IMAGE"].strip()
+        cls._proc = subprocess.run(
+            ["docker", "image", "inspect", cls.image],
+            capture_output=True,
+            timeout=60,
+        )
+        if cls._proc.returncode != 0:
+            raise unittest.SkipTest(
+                f"AF_SANDBOX_IMAGE not present on the daemon: {cls.image}"
+            )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._started_containers = []
+
+    def tearDown(self) -> None:
+        for name in self._started_containers:
+            _docker("rm", "-f", name, timeout=60)
+        super().tearDown()
+
+    def test_restart_sweep_stops_only_matched_containers(self) -> None:
+        from app.models import Task, TaskStatus
+        from app.sandbox_runner import reconcile_workspace_containers
+
+        workspace_id = self.store.acquire_workspace(
             AcquireWorkspaceRequest(run_id="run-sweep")
         ).workspace.workspace_id
-        task_id = f"sweep-{uuid.uuid4()}"
-        store.create_with_admission(Task(
+        task_id = str(uuid.uuid4())
+        decision = self.store.create_with_admission(Task(
             task_id=task_id,
             status=TaskStatus.QUEUED,
-            request=_sweep_request("run-sweep", workspace_id),
+            request=ws_request("run-sweep", workspace_id, call="sweep"),
         ))
-        labels = store.prepare_container_identity(task_id,
-                                                  self.config.deployment_id)
+        self.assertIsNone(decision.workspace_result)
+        labels = self.store.prepare_container_identity(
+            task_id, self.config.deployment_id
+        )
 
         base = {
             "com.alphafrog.role": "python-sandbox-worker",
             "com.alphafrog.owner": "python-sandbox-service",
         }
-        self._started_containers = []
         matched_name = f"af-sweep-matched-{uuid.uuid4().hex[:8]}"
         foreign_name = f"af-sweep-foreign-{uuid.uuid4().hex[:8]}"
         generic_name = f"af-sweep-generic-{uuid.uuid4().hex[:8]}"
@@ -186,62 +217,32 @@ class WorkspaceContainerDockerTests(unittest.TestCase):
             ]
         for name, extra in (
             (matched_name, labels),
-            # Another deployment on the same daemon: never touched.
+            # 同一 daemon 上的另一个部署：绝不触碰。
             (foreign_name, {**labels,
                             "com.alphafrog.sandbox.deployment-id":
                                 "not-this-deployment"}),
-            # Generic worker labels without the identity tuple: reported,
-            # never stopped.
+            # 只有通用 worker 标签、没有身份元组的容器：上报，但绝不停止。
             (generic_name, {}),
         ):
-            started = self._docker(
+            started = _docker(
                 "run", "-d", "--name", name, *run_label_args(extra),
                 self.image, "sleep", "120",
             )
             self.assertEqual(started.returncode, 0, started.stderr)
 
-        report = reconcile_workspace_containers(self.config, store)
+        report = reconcile_workspace_containers(self.config, self.store)
 
         self.assertEqual(report["stopped"], 1)
         self.assertGreaterEqual(report["foreign"], 1)
         self.assertGreaterEqual(report["mismatched"], 1)
-        # The matched container is gone (stop + remove confirmed).
-        gone = self._docker("inspect", matched_name)
+        # 匹配的容器已被停止并删除（inspect 不到）。
+        gone = _docker("inspect", matched_name)
         self.assertNotEqual(gone.returncode, 0)
-        # The foreign and generic containers keep running.
+        # 其他部署的容器和通用标签容器照常运行。
         for name in (foreign_name, generic_name):
-            state = self._docker(
-                "inspect", "-f", "{{.State.Running}}", name,
-            )
+            state = _docker("inspect", "-f", "{{.State.Running}}", name)
             self.assertEqual(state.returncode, 0, state.stderr)
             self.assertEqual(state.stdout.strip(), "true")
-
-
-def _sweep_request(run_id: str, workspace_id: str):
-    """Workspace request for the sweep test (fingerprint not verified at
-    store level; only the identity fields matter here)."""
-    import hashlib
-
-    from app.models import ExecuteRequest
-
-    return ExecuteRequest(
-        dataset_id=None,
-        code="print(1)",
-        operation_id=f"{run_id}:sweep:1",
-        request_fingerprint="sha256:" + "a" * 64,
-        resource_class="STANDARD",
-        memory_limit_bytes=512 * 1024 * 1024,
-        timeout_millis=60_000,
-        runtime_environment_version="python-runtime-v1",
-        canonical_spec_schema_version="sandbox_create_v1",
-        code_hash="sha256:" + hashlib.sha256(b"print(1)").hexdigest(),
-        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-        libraries_digest="sha256:" + "d" * 64,
-        sandbox_options_digest="sha256:" + "e" * 64,
-        run_id=run_id,
-        workspace_id=workspace_id,
-        workspace_generation="1",
-    )
 
 
 if __name__ == "__main__":
