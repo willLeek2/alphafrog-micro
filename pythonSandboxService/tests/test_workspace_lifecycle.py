@@ -914,29 +914,6 @@ class SwitchRoutingTests(LifecycleStoreTest):
         )
 
 
-class ConfigMutexTests(unittest.TestCase):
-    """配置互斥：热池与持久工作区不能同时开启（启动即失败）。"""
-
-    def test_pool_and_workspace_mutually_exclusive(self) -> None:
-        from app.config import load_config
-
-        env = {
-            "AF_SANDBOX_IMAGE": "sha256:" + "a" * 64,
-            "AF_SANDBOX_IMAGE_ALLOW_DEV_TAG": "true",
-            "AF_SANDBOX_POOL_ENABLED": "true",
-            "AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED": "true",
-            # 显式给一个合法根目录，让互斥矛盾成为被测的那条错误。
-            "AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT": "/tmp/ws-mutex-test",
-            "AF_DEPLOYMENT_ID": "deploy-a",
-        }
-        with patch.dict(os.environ, env):
-            with pytest.raises(ValueError) as raised:
-                load_config()
-        message = str(raised.value)
-        self.assertIn("AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED", message)
-        self.assertIn("AF_SANDBOX_POOL_ENABLED", message)
-
-
 # ---------------------------------------------------------------------------
 # 传输形状（app.main）：登记拒绝坐普通 200 响应；申请/删除端点映射业务结论。
 # ---------------------------------------------------------------------------
@@ -1171,61 +1148,6 @@ class ReadmitBusyRestoresHeadTests(LifecycleStoreTest):
         self.assertEqual(popped, second.task_id)
         main.workspace_deferrals.push_front(workspace_id, popped)
         self.assertEqual(main.workspace_deferrals.pop_head(workspace_id), second.task_id)
-
-
-class PoolBypassTests(LifecycleStoreTest):
-    """工作区任务绝不搭热池的车。"""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self._temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self._temp_dir.cleanup)
-
-    def test_workspace_task_never_rides_the_pool(self) -> None:
-        class _BoobyPool:
-            def run_task(self, *args, **kwargs):  # pragma: no cover - guard
-                raise AssertionError("a workspace task must never run on the warm pool")
-
-        workspace_id = self.acquire_active_workspace("run-pb")
-        task = self.add_ws_task("run-pb", workspace_id)
-
-        captured: dict = {}
-
-        def fake_run_in_sandbox(config, task_id, *args, **kwargs):
-            captured.update(kwargs)
-            return {
-                "exit_code": 0,
-                "stdout": "",
-                "stderr": "",
-                "dataset_dir": "/tmp/done",
-                "timings": {},
-                "container_id": "ctr-pb",
-            }
-
-        async def scenario() -> None:
-            with patch.object(main, "pool", _BoobyPool()), patched_config(
-                "pool_enabled", True
-            ), patched_config(
-                "persistent_workspace_root",
-                Path(self._temp_dir.name) / "persistent_workspaces",
-            ), patch("app.main.run_in_sandbox", fake_run_in_sandbox):
-                await main._process_task_inner(self.store.get(task.task_id), 1)
-            # 完成回调会派生释放钩子任务，等它跑完再关事件循环。
-            await asyncio.sleep(0.1)
-
-        asyncio.run(scenario())
-
-        final = self.store.get(task.task_id)
-        self.assertEqual(final.status, TaskStatus.SUCCEEDED)
-        # 新容器路径带着工作区挂载跑了（挂载里有完整的身份标签）。
-        self.assertIn("workspace_mount", captured)
-        runner = captured["workspace_mount"]
-        self.assertEqual(
-            runner.labels["com.alphafrog.sandbox.workspace-id"], workspace_id
-        )
-        # 身份元组在容器存在之前就已持久化；容器号也回写了。
-        self.assertIsNotNone(final.container_identity)
-        self.assertEqual(final.container_id, "ctr-pb")
 
 
 class QueueStaleResidentPurgeTests(LifecycleStoreTest):

@@ -42,12 +42,6 @@ def _test_config() -> SandboxConfig:
         skip_environment_setup=True,
         preinstalled_libraries=frozenset(),
         container_max_concurrency=1,
-        pool_enabled=False,
-        pool_min_size=0,
-        pool_max_size=1,
-        pool_acquire_timeout_seconds=30.0,
-        pool_idle_timeout_seconds=None,
-        pool_max_container_uses=None,
         workspace_root="/sandbox/runs",
         compat_input_path_enabled=True,
     )
@@ -201,12 +195,6 @@ class SandboxRunnerPostInstallReCollectionTest(unittest.TestCase):
             skip_environment_setup=False,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=0,
-            pool_max_size=1,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root="/sandbox/runs",
             compat_input_path_enabled=True,
         )
@@ -421,12 +409,6 @@ class SandboxRunnerContainerWriteTest(unittest.TestCase):
             skip_environment_setup=False,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=0,
-            pool_max_size=1,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root="/sandbox/runs",
             compat_input_path_enabled=True,
         )
@@ -564,7 +546,7 @@ class ValidateDynamicInstallSafetyTest(unittest.TestCase):
     (those vars now travel via the task-local wrapper-input.json) — so the
     sitecustomize race is no longer a concurrency blocker. The cmc==1 rule
     STILL holds, now driven solely by the dynamic-install venv mutation
-    race (PoolWorker.execution_environment is captured once and never
+    race (the baked environment identity is captured once and never
     refreshed, so concurrent tasks would see stale environmentId while the
     venv had already been mutated by session.install()).
 
@@ -586,12 +568,6 @@ class ValidateDynamicInstallSafetyTest(unittest.TestCase):
             skip_environment_setup=False,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=0,
-            pool_max_size=1,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root="/sandbox/runs",
             compat_input_path_enabled=True,
         )
@@ -669,12 +645,6 @@ class PostInstallFailClosedTest(unittest.TestCase):
             skip_environment_setup=False,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=0,
-            pool_max_size=1,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root="/sandbox/runs",
             compat_input_path_enabled=True,
         )
@@ -984,13 +954,12 @@ class PostInstallFailClosedTest(unittest.TestCase):
             cm.exception.execution_environment["environment_id"],
         )
 
-    def test_post_install_pollution_recycles_after_successful_install(self) -> None:
-        """codex 2026-08-08 23:16 (bc11e841 item 1): every successful
-        dynamic install MUST set container_recycled=True with reason
-        "post_install_pollution" — even when user code itself succeeded.
-        The next task in this worker would otherwise inherit the mutated
-        venv while PoolWorker.execution_environment still holds the baked
-        snapshot, causing environmentId to disagree with actual state.
+    def test_post_install_env_reflects_successful_install(self) -> None:
+        """codex 2026-08-08 23:16 (bc11e841 item 1): a successful dynamic
+        install MUST still run the user code and record the post-install
+        environmentId on the result — the recorded envId has to agree with
+        the container's actual (mutated) venv state. 预热池删除后没有
+        「回收标志」可言，但这条安装后重采集的契约不变。
         """
         session = self._build_session()
         config = self._test_config()
@@ -1032,27 +1001,15 @@ class PostInstallFailClosedTest(unittest.TestCase):
         # session.install + collect + copy + run all succeeded.
         self.assertEqual([["requests"]], session.install_calls)
         self.assertEqual(1, len(session.run_calls))
-        # Result MUST signal the pool worker to drain and recycle.
-        self.assertTrue(
-            result["container_recycled"],
-            f"after a successful dynamic install the worker MUST be marked "
-            f"for recycling (container_recycled=True); got: {result['container_recycled']}",
-        )
-        self.assertEqual(
-            "post_install_pollution", result["recycle_reason"],
-            f"recycle_reason MUST be 'post_install_pollution' on successful "
-            f"install; got: {result['recycle_reason']!r}",
-        )
-        # post_install env still drives the HTTP execution_environment
-        # field; the recycle signal is orthogonal to the recorded envId.
+        # post_install env drives the HTTP execution_environment field.
         result_env = result["execution_environment"]
         self.assertIsNotNone(result_env)
         self.assertEqual("sha256:post_install", result_env["environment_id"])
 
-    def test_no_install_path_does_not_recycle(self) -> None:
+    def test_no_install_path_does_not_recollect(self) -> None:
         """skip_environment_setup=True OR empty install_libraries MUST NOT
-        set container_recycled — the no-install path leaves the venv
-        pristine, the next task can safely reuse the worker."""
+        re-collect the runtime environment — the no-install path leaves the
+        venv pristine, so the baked env identity stays honest."""
         session = self._build_session()
         config = self._test_config(skip_environment_setup=True)
         baked_env = self._baked_env()
@@ -1083,11 +1040,7 @@ class PostInstallFailClosedTest(unittest.TestCase):
 
         self.assertEqual([], session.install_calls)
         self.assertEqual(1, len(session.run_calls))
-        self.assertFalse(
-            result["container_recycled"],
-            f"no-install path MUST NOT recycle; got: {result['container_recycled']}",
-        )
-        self.assertIsNone(result["recycle_reason"])
+        self.assertEqual(0, result["exit_code"])
         # Re-collection MUST NOT have been triggered.
         self.assertEqual(0, collect_mock.call_count)
 

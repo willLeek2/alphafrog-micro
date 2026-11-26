@@ -55,10 +55,6 @@ from .models import (
     WorkspaceStatus,
 )
 from .nacos_config import DynamicSandboxConfig, start_nacos_listener
-from .pool_scheduler import (
-    ContainerPoolScheduler,
-    SandboxTaskCanceledBeforeStart,
-)
 from .retry_classification import classify_terminal_retryable
 from .runtime_image_verify import build_docker_client, verify_local_image_id
 from .sandbox_runner import (
@@ -76,7 +72,6 @@ from .store import (
     CompletionCandidate,
     DurableTaskStore,
     OperationConflictError,
-    build_canceled_result,
     format_activity_utc,
     workspace_info,
 )
@@ -233,9 +228,6 @@ class _WorkspaceDeferralRegistry:
     def pending(self) -> Dict[str, List[str]]:
         with self._lock:
             return {k: list(v) for k, v in self._queues.items() if v}
-
-# Container scheduler (created in lifespan)
-pool: ContainerPoolScheduler | None = None
 
 workspace_deferrals = _WorkspaceDeferralRegistry()
 # Single-flight guard so the completion hook and the sweeper never admit two
@@ -557,32 +549,6 @@ async def _retention_sweep_loop():
             logger.exception("retention sweep error")
 
 
-async def _log_pool_stats():
-    """Background task: emit pool stats every 30s so operators can see warm-up progress."""
-    while True:
-        try:
-            await asyncio.sleep(30)
-            if pool is not None:
-                try:
-                    stats = pool.get_stats()
-                    logger.info(
-                        "POOL_STATS total=%s ready=%s busy=%s queued=%s max=%s min=%s states=%s",
-                        stats.get("total_size"),
-                        stats.get("ready"),
-                        stats.get("busy"),
-                        stats.get("queued"),
-                        stats.get("max_size"),
-                        stats.get("min_size"),
-                        stats.get("state_counts"),
-                    )
-                except Exception:
-                    pass
-        except asyncio.CancelledError:
-            break
-        except Exception:
-            pass
-
-
 async def worker(worker_id: int):
     logger.info("Worker %s started", worker_id)
     while True:
@@ -647,7 +613,7 @@ def _safe_parse_execution_environment(payload):
 async def process_task(task: Task, worker_id: int):
     # 260809-26Q3-stage1-w2 D11 (task #108): this task's cancel handle exists
     # before any other processing, so a stop request that arrives at ANY
-    # moment (pool Future not built yet / job enqueued / child running) can
+    # moment (task still queued / child running) can
     # be delivered by the registry; it is removed only after the terminal
     # state is persisted.  register() is idempotent, so a handle created by
     # an earlier interleaving is reused, never replaced.
@@ -704,9 +670,9 @@ async def _process_task_inner(task: Task, worker_id: int):
         )
         return
     logger.info(
-        "TASK_START task=%s worker=%s queued_ms=%s dataset=%s pool_enabled=%s",
+        "TASK_START task=%s worker=%s queued_ms=%s dataset=%s",
         task.task_id, worker_id, queued_ms,
-        task.request.dataset_id, config.pool_enabled,
+        task.request.dataset_id,
     )
 
     result_dict: dict = {}
@@ -729,83 +695,56 @@ async def _process_task_inner(task: Task, worker_id: int):
         else {}
     )
     try:
-        # Run synchronous sandbox runner in thread pool.  Workspace tasks
-        # NEVER ride the warm pool: a pooled container is reused across
-        # tasks and carries no per-Run mount, so an old Run would silently
-        # lose its persistent directory.  This also covers the restart
-        # where the feature was switched OFF while workspaces exist (the
-        # startup mutex only fires while the feature is ON) and the pool
-        # was enabled — legacy tasks keep pooling, workspace tasks take a
-        # fresh container with their mount.
-        if (
-            pool is not None
-            and config.pool_enabled
-            and not task.request.workspace_id
-        ):
-            result_dict = await asyncio.to_thread(
-                pool.run_task,
+        # Run the synchronous sandbox runner in a worker thread: 每任务一个
+        # 全新容器（预热池已删除），跑完由 run_in_sandbox 关闭并销毁容器。
+        # Workspace tasks: persist the container identity tuple BEFORE
+        # the container exists and bind the Run's persistent directory
+        # into the task container (the write probe runs inside the
+        # runner before any user code starts).
+        workspace_mount = None
+        if task.request.workspace_id:
+            identity_labels = await asyncio.to_thread(
+                task_store.prepare_container_identity,
                 task.task_id,
-                task.request.dataset_id,
-                task.request.dataset_ids,
-                task.request.code,
-                task.request.files,
-                task.request.libraries,
-                task.request.timeout_seconds,
-                task.request.paths_dataset_csv,
-                task.request.path_manifest_csv,
-                task.request.resource_class,
-                effective_output_limits=frozen_limits,
-                **collect_kwargs,
+                config.deployment_id,
             )
-        else:
-            # Workspace tasks: persist the container identity tuple BEFORE
-            # the container exists and bind the Run's persistent directory
-            # into the task container (the write probe runs inside the
-            # runner before any user code starts).
-            workspace_mount = None
-            if task.request.workspace_id:
-                identity_labels = await asyncio.to_thread(
-                    task_store.prepare_container_identity,
-                    task.task_id,
-                    config.deployment_id,
-                )
-                try:
-                    host_dir = _workspace_directory(task.request.workspace_id)
-                except ValueError as error:
-                    raise RuntimeError(
-                        f"unresolvable workspace directory for"
-                        f" {task.request.workspace_id}: {error}"
-                    ) from error
-                workspace_mount = WorkspaceMount(host_dir=str(host_dir), labels=identity_labels)
-            result_dict = await asyncio.to_thread(
-                run_in_sandbox,
-                config,
+            try:
+                host_dir = _workspace_directory(task.request.workspace_id)
+            except ValueError as error:
+                raise RuntimeError(
+                    f"unresolvable workspace directory for"
+                    f" {task.request.workspace_id}: {error}"
+                ) from error
+            workspace_mount = WorkspaceMount(host_dir=str(host_dir), labels=identity_labels)
+        result_dict = await asyncio.to_thread(
+            run_in_sandbox,
+            config,
+            task.task_id,
+            task.request.dataset_id,
+            task.request.dataset_ids,
+            task.request.code,
+            task.request.files,
+            task.request.libraries,
+            task.request.timeout_seconds,
+            paths_dataset_csv=task.request.paths_dataset_csv,
+            path_manifest_csv=task.request.path_manifest_csv,
+            queue_wait_ms=queued_ms,
+            resource_class=task.request.resource_class,
+            memory_limit_bytes=task.request.memory_limit_bytes,
+            effective_output_limits=frozen_limits,
+            **(
+                {"workspace_mount": workspace_mount}
+                if workspace_mount is not None
+                else {}
+            ),
+            **collect_kwargs,
+        )
+        if workspace_mount is not None:
+            await asyncio.to_thread(
+                task_store.record_container_id,
                 task.task_id,
-                task.request.dataset_id,
-                task.request.dataset_ids,
-                task.request.code,
-                task.request.files,
-                task.request.libraries,
-                task.request.timeout_seconds,
-                paths_dataset_csv=task.request.paths_dataset_csv,
-                path_manifest_csv=task.request.path_manifest_csv,
-                queue_wait_ms=queued_ms,
-                resource_class=task.request.resource_class,
-                memory_limit_bytes=task.request.memory_limit_bytes,
-                effective_output_limits=frozen_limits,
-                **(
-                    {"workspace_mount": workspace_mount}
-                    if workspace_mount is not None
-                    else {}
-                ),
-                **collect_kwargs,
+                result_dict.get("container_id"),
             )
-            if workspace_mount is not None:
-                await asyncio.to_thread(
-                    task_store.record_container_id,
-                    task.task_id,
-                    result_dict.get("container_id"),
-                )
         usage_payload = result_dict.get("resource_usage")
         resource_usage = None
         if usage_payload:
@@ -823,8 +762,6 @@ async def _process_task_inner(task: Task, worker_id: int):
             artifacts={
                 "timings": result_dict.get("timings", {}),
                 "container_id": result_dict.get("container_id"),
-                "container_recycled": result_dict.get("container_recycled", False),
-                "recycle_reason": result_dict.get("recycle_reason"),
             },
             resource_usage=resource_usage,
             retryable=classify_terminal_retryable(
@@ -873,19 +810,6 @@ async def _process_task_inner(task: Task, worker_id: int):
                     else None
                 ),
             )
-    except SandboxTaskCanceledBeforeStart as canceled_exc:
-        # 池 Future 在容器开工前就被取消：触发这条路径的唯一入口是取消登记
-        # （cancel_registry 是唯一的取消方），所以直接写已取消终态，结果用
-        # 与改造前同一份合成取消结果（无退出码、无测量值、不可重试）。
-        logger.info(
-            "Task %s canceled before pool execution started: %s",
-            task.task_id, canceled_exc,
-        )
-        candidate = CompletionCandidate(
-            status=TaskStatus.CANCELED,
-            result=build_canceled_result(task.request),
-            error=None,
-        )
     except Exception as e:
         logger.error("Task %s failed: %s", task.task_id, e)
         usage_payload = getattr(e, "resource_usage", None)
@@ -949,12 +873,10 @@ async def _process_task_inner(task: Task, worker_id: int):
     )
 
     timings = result_dict.get("timings", {})
-    container_recycled = result_dict.get("container_recycled", False)
-    recycle_reason = result_dict.get("recycle_reason")
     container_id = result_dict.get("container_id", "-")
     container_create_ms = timings.get("container_create_ms")
     if container_create_ms is None:
-        container_create_ms = "n/a" if config.pool_enabled else "-"
+        container_create_ms = "-"
 
     if final_task.status == TaskStatus.SUCCEEDED:
         status_label = "SUCCESS"
@@ -964,16 +886,15 @@ async def _process_task_inner(task: Task, worker_id: int):
         status_label = "FAILED"
     logger.info(
         "TASK_COMPLETED task=%s worker=%s status=%s duration_ms=%s "
-        "queued_ms=%s pool_enabled=%s queue_wait_ms=%s container_id=%s container_create_ms=%s "
+        "queued_ms=%s queue_wait_ms=%s container_id=%s container_create_ms=%s "
         "workspace_prepare_ms=%s script_run_ms=%s workspace_cleanup_ms=%s "
         "env_load_ms=%s code_exec_ms=%s artifact_collect_ms=%s "
-        "total_runner_ms=%s total_duration_ms=%s container_recycled=%s recycle_reason=%s",
+        "total_runner_ms=%s total_duration_ms=%s",
         task.task_id,
         worker_id,
         status_label,
         duration_ms,
         queued_ms,
-        config.pool_enabled,
         timings.get("queue_wait_ms", "-"),
         container_id,
         container_create_ms,
@@ -985,14 +906,11 @@ async def _process_task_inner(task: Task, worker_id: int):
         timings.get("artifact_collect_ms", "-"),
         timings.get("total_runner_ms", "-"),
         timings.get("total_duration_ms", "-"),
-        container_recycled,
-        recycle_reason or "none",
     )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global pool
     # 存储是硬依赖：导入阶段允许没有连接串（方便无数据库的静态导入），
     # 但对外服务必须在有存储时才开放，缺配置就在启动阶段快速失败。
     if task_store is None:
@@ -1047,14 +965,6 @@ async def lifespan(app: FastAPI):
     # Start Nacos config listener for hot-reloadable values.
     start_nacos_listener(config, dynamic_config)
 
-    # Create container pool if enabled
-    if config.pool_enabled:
-        pool = ContainerPoolScheduler(config, dynamic_config=dynamic_config)
-        pool.start()
-        logger.info("Container scheduler initialized for sandbox runner")
-    else:
-        logger.info("Container pool disabled, using fresh containers per task")
-
     worker_tasks = [asyncio.create_task(worker(i + 1)) for i in range(worker_count)]
     # D13 (26Q3): enqueue recovered tasks only after the workers exist so a
     # backlog larger than the bounded queue cannot deadlock startup.
@@ -1070,7 +980,6 @@ async def lifespan(app: FastAPI):
                 "排队状态，由排队超时清扫或下次启动重排)",
                 recovered_task.task_id,
             )
-    stats_task = asyncio.create_task(_log_pool_stats())
     deferral_sweeper_task = asyncio.create_task(_workspace_deferral_sweeper())
     lease_renew_task = asyncio.create_task(_lease_renew_loop())
     lease_expiry_task = asyncio.create_task(_lease_expiry_loop())
@@ -1079,7 +988,6 @@ async def lifespan(app: FastAPI):
 
     # Shutdown workers and background sweeps
     for background_task in (
-        stats_task,
         deferral_sweeper_task,
         lease_renew_task,
         lease_expiry_task,
@@ -1090,19 +998,12 @@ async def lifespan(app: FastAPI):
         worker_task.cancel()
     await asyncio.gather(
         *worker_tasks,
-        stats_task,
         deferral_sweeper_task,
         lease_renew_task,
         lease_expiry_task,
         retention_task,
         return_exceptions=True
     )
-
-    # Close pool
-    if pool is not None:
-        logger.info("Closing container pool...")
-        pool.close()
-        pool = None
 
     # D11 (task #108): stop accepting cancel-marker writes.  wait=False:
     # marker writes are best-effort by contract and must never hang shutdown.
@@ -1161,7 +1062,6 @@ async def cancel_validation_handler(request: Request, exc: RequestValidationErro
 async def health() -> dict:
     result = {
         "status": "ok",
-        "pool_enabled": config.pool_enabled,
         # The effective boolean only — no user file or code content is ever
         # reflected here.
         "persistent_workspace_enabled": config.persistent_workspace_enabled,
@@ -1172,12 +1072,6 @@ async def health() -> dict:
         "queue_wait_timeout_seconds": config.queue_wait_timeout_seconds,
         "queue_wait_timeout_source": config.queue_wait_timeout_source,
     }
-    if pool is not None:
-        try:
-            stats = pool.get_stats()
-            result["pool_stats"] = stats
-        except Exception:
-            pass
     return result
 
 
@@ -1237,7 +1131,7 @@ async def create_task(request: ExecuteRequest):
     # ONCE: `0 < effective <= max`.
     #
     # MF2 freeze: when neither timeout_seconds nor timeout_millis is
-    # supplied, the execution path (run_in_sandbox / pool.run_task) falls
+    # supplied, the execution path (run_in_sandbox) falls
     # back to config.execution_timeout_seconds — that configured default IS
     # the final effective timeout. It is frozen into the persisted request
     # HERE (same mutation precedent as the millis→seconds normalization
@@ -1496,8 +1390,8 @@ async def cancel_task(request: CancelTaskRequest):
             # 十六进制>）是参数错误 → 400。
             raise HTTPException(status_code=400, detail=str(error)) from error
     # The actual stop signal for a RUNNING task travels the cancel registry
-    # OUTSIDE the store lock: pool Future cancellation / cancel-marker write
-    # are best-effort deliveries, and the durable CANCELED terminal state is
+    # OUTSIDE the store lock: the cancel-marker write
+    # is a best-effort delivery, and the durable CANCELED terminal state is
     # only ever written by complete_execution once the execution layer
     # reports real observed evidence (d6841a2e rules 2+4).  A repeated or
     # replayed CANCEL_INTENT_RECORDED re-requests idempotently (the handle

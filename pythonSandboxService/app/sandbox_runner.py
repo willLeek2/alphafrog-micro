@@ -81,13 +81,11 @@ WRAPPER_MODULE_FILES = (
 )
 WRAPPER_DIR_NAME = "bounded-wrapper"
 
-# P0-5 (codex 5777cda8): one-task-per-container security floor.  Any task
-# that went through the bounded wrapper path is ALWAYS recycled, regardless
-# of success/failure/dynamic-install — user code leaves residual state
-# (installed packages, filesystem writes, kernel object caches) that no
-# cleanup step can fully undo, so the container is single-use by policy.
-# Supersedes work package D's conditional recycle.
-RECYCLE_REASON_SECURITY_FLOOR = "one_task_per_container_security_floor"
+# P0-5 (codex 5777cda8): one-task-per-container security floor.  Every task
+# runs on a FRESH container that the caller destroys after the run — user
+# code leaves residual state (installed packages, filesystem writes, kernel
+# object caches) that no cleanup step can fully undo, so the container is
+# single-use by construction; nothing is ever reused across tasks.
 WRAPPER_BOOTSTRAP_NAME = "run_wrapper.py"
 WRAPPER_INPUT_FILE_NAME = "wrapper-input.json"
 USER_SCRIPT_FILE_NAME = "user_script.py"
@@ -108,17 +106,14 @@ RUNTIME_ENVIRONMENT_FILE_NAME = "runtime-environment.json"
 # shares the container uid, so a malicious child can delete its own marker
 # and thereby SUPPRESS an external cancel until the ordinary timeout —
 # accepting that residual risk is frog's documented decision for the
-# non-root simplification.  Containers are single-use on the
-# bounded-wrapper path (P0-5 recycle), so no OTHER task's child can
+# non-root simplification.  Containers are single-use (one fresh container
+# per task, destroyed after the run), so no OTHER task's child can
 # pre-plant or clean a marker in this tree.
 # AF_TASK_CONTROL_ROOT overrides the default for host-side tests (the
 # wrapper derives the SAME path from the SAME env var).
 TASK_CONTROL_ROOT_DEFAULT = "/sandbox/alphafrog-task-control"
 TASK_CONTROL_ROOT_ENV_NAME = "AF_TASK_CONTROL_ROOT"
 TASK_CONTROL_MARKER_NAME = "cancel"
-# A stale control dir after cleanup is a residue the single-use container
-# policy must not leave behind: cleanup failure recycles the container.
-RECYCLE_REASON_CONTROL_CLEANUP_FAILED = "control_cleanup_failed"
 # === end D11 cancel control root ============================================
 
 # Contract §13 line 644: the four frozen limit keys, verbatim.
@@ -352,20 +347,6 @@ def _copy_runtime_loader_modules(
         if not source.is_file():
             raise FileNotFoundError(f"sandbox loader module not found: {source}")
         _copy_dataset_file(session, source, f"{sandbox_dir}/{filename}")
-
-
-def prepare_container_loader_modules(
-    session: SandboxSession,
-    config: SandboxConfig,
-) -> None:
-    """Copy static loader modules once per warm container.
-
-    In the pooled path, concurrent tasks share the same container; copying the
-    same files for every task is redundant and races on /sandbox/*. Copy them
-    once at container warm-up time instead.
-    """
-    _copy_runtime_loader_modules(session, config)
-    logger.info("CONTAINER_LOADER_MODULES_READY container=%s", get_session_container_id(session))
 
 
 def _loader_smoke_check_command(config: SandboxConfig) -> str:
@@ -682,7 +663,8 @@ def _prepare_task_workspace(
     # spawning the user child. makedirs/chdir/sys.path for the user child are
     # likewise performed by the wrapper pre-spawn. Removing the per-task write
     # to the global sitecustomize.py eliminates the cross-task race that
-    # cleanup-failure / pool reuse previously exposed (D15 §6 red line 3).
+    # cleanup-failure / shared-container reuse previously exposed
+    # (D15 §6 red line 3).
     # AF_RUNTIME_ENVIRONMENT_FILE is unchanged: still set once per container by
     # create_sandbox_session and read by every task in that container.
 
@@ -1076,7 +1058,7 @@ def _cleanup_task_workspace(
     task_id: str,
     config: SandboxConfig,
 ) -> bool:
-    """Clean up task workspace. Returns True on success, False on failure (container should be recycled)."""
+    """Clean up task workspace. Returns True on success, False on failure (a failed cleanup revokes ``workspace_script_completed_safely``)."""
     task_workspace = f"{config.workspace_root}/{task_id}"
     _log_in_container(session, task_id, config, "cleanup_start")
     try:
@@ -1132,14 +1114,14 @@ def validate_dynamic_install_safety(config: SandboxConfig) -> None:
     S3B-04 and out of scope for D15.
 
     Dynamic install (skip_environment_setup=False) mutates the shared venv
-    via ``session.install()``: ``PoolWorker.execution_environment`` is
-    captured once at warm-up and never refreshed, so a second task in the
-    same worker would read the baked environmentId while the container's
+    via ``session.install()``: the baked environment identity collected at
+    container creation is never refreshed, so a second task reusing the
+    same container would read a stale environmentId while the container's
     actual venv had already been mutated by ``session.install()`` from the
-    previous task. To prevent that drift, exactly one task per worker
-    container at a time. Raise ``ConfigurationError`` (with a stable code)
+    previous task. To prevent that drift, exactly one task per container
+    at a time. Raise ``ConfigurationError`` (with a stable code)
     if the invariant is violated. Callers that mutate config dynamically
-    (Nacos hot-reload, pool_min_size adjustment, etc.) MUST re-run this
+    (Nacos hot-reload, etc.) MUST re-run this
     check before accepting the new config; failing closed prevents silent
     throughput drift that would corrupt environment identity under the
     surface.
@@ -1156,8 +1138,8 @@ def validate_dynamic_install_safety(config: SandboxConfig) -> None:
             f"container_max_concurrency={config.container_max_concurrency} "
             "is not allowed. Dynamic install (skip_environment_setup=False) "
             "mutates the shared venv via session.install(); "
-            "PoolWorker.execution_environment is captured once at warm-up "
-            "and never refreshed, so a second task in the same worker would "
+            "the baked environment identity is never refreshed, so a second "
+            "task in the same container would "
             "read a stale environmentId while the container's venv had "
             "already been mutated. (D15 §4.2 removed the historical "
             "sitecustomize.py race as a concurrency blocker; lifting cmc>1 "
@@ -1519,16 +1501,15 @@ def initialize_runtime_environment(
     drives both the container file and the wire field (single-source
     invariant).
 
-    For non-pool mode, task_id is logged to aid ops correlation. For pool
-    mode, task_id may be None because the same container serves many tasks;
-    the environment is constant per container so the file is logically
-    valid for any task in that container.
+    task_id is logged to aid ops correlation. Every task runs on a fresh
+    container, so the constant-per-container environment is always valid
+    for exactly the one task that container serves.
 
     Spec §8 L1019 + codex 2026-08-08 23:06 (A plan): the file path is the
     container-global ``<workdir>/runtime-environment.json`` set by
     ``create_sandbox_session``. Per-task sitecustomize overrides were
-    removed because they were racy under pool reuse (concurrent tasks
-    clobbered each other's bootstrap files).
+    removed because they were racy when a container served concurrent
+    tasks (they clobbered each other's bootstrap files).
     """
     container_id = get_session_container_id(session)
     env = collect_runtime_environment(container_id=container_id, session=session)
@@ -1573,27 +1554,6 @@ def get_session_container_id(session: SandboxSession) -> str:
         if value:
             return str(value)
     return "unknown"
-
-
-def smoke_check_session(config: SandboxConfig, session: SandboxSession, container_id: str) -> None:
-    """Verify the warm container has a usable baked runtime.
-
-    With skip_environment_setup=True on a fresh SandboxSession, llm-sandbox
-    executes code with system `python`, not the venv path. Check that actual
-    runner path first, then verify the baked venv compatibility path if present.
-    """
-    import_check = "import numpy, pandas, matplotlib, scipy; print('sandbox runtime ready')"
-    script = f"""
-set -e
-python -c {shlex.quote(import_check)}
-if [ -x {shlex.quote(config.workdir)}/.sandbox-venv/bin/python ]; then
-  {shlex.quote(config.workdir)}/.sandbox-venv/bin/python -c {shlex.quote(import_check)}
-fi
-test -w {shlex.quote(config.workdir)}
-"""
-    _exec_checked_script(
-        session, script, f"ready_check container={container_id}"
-    )
 
 
 def _read_runtime_text(session: SandboxSession, command: str) -> str:
@@ -2396,8 +2356,6 @@ def run_in_open_session(
     path_manifest_csv: str | None = None,
     queue_wait_ms: int | None = None,
     container_id: str | None = None,
-    pool_enabled: bool = True,
-    prepare_loader_modules: bool = True,
     resource_class: str = "STANDARD",
     usage_sampling_interval_millis: int | None = None,
     effective_output_limits: Dict[str, Any] | None = None,
@@ -2408,15 +2366,8 @@ def run_in_open_session(
 ) -> dict:
     """Run one task inside an already-open session.
 
-    The caller owns the container lifecycle. This function returns
-    container_recycled=True when the caller should destroy and replace it.
-
-    P0-5 (codex 5777cda8): whenever the task went through the bounded
-    wrapper path (``effective_output_limits`` frozen), the container is
-    ALWAYS recycled — ``container_recycled=True`` with
-    ``recycle_reason=RECYCLE_REASON_SECURITY_FLOOR`` — regardless of
-    success, failure or dynamic install (one-task-per-container security
-    floor; supersedes the earlier conditional recycle).
+    每任务一个全新容器（P0-5 一任务一容器安全底线）：调用方负责容器生命
+    周期——本函数返回后由调用方关闭并销毁容器，容器绝不在任务之间复用。
     """
     dataset_id_list = _normalize_dataset_ids(dataset_id, dataset_ids)
     timeout = timeout_seconds or config.execution_timeout_seconds
@@ -2432,8 +2383,6 @@ def run_in_open_session(
     timings: Dict[str, float] = {}
     timings["queue_wait_ms"] = queue_wait_ms if queue_wait_ms is not None else 0
     result = None
-    container_recycled = False
-    recycle_reason: str | None = None
     actual_container_id = container_id or get_session_container_id(session)
     collector = SandboxResourceUsageCollector(
         resource_class,
@@ -2457,9 +2406,8 @@ def run_in_open_session(
     # Spec §8 L1019 + Kimi rework 2026-08-08: when this task actually installs
     # non-preinstalled packages, re-collect the runtime environment after the
     # install so the task's HTTP execution_environment field reflects the
-    # post-install state. Pool container reuse across tasks otherwise leaves
-    # residual installs polluting the next task's environment identity if we
-    # only sample at container warm-up time. Effective env falls back to the
+    # post-install state — the recorded environmentId must agree with the
+    # actual container state. Effective env falls back to the
     # caller-supplied baked env if re-collection fails or no install happened.
     post_install_environment: ExecutionEnvironment | None = None
 
@@ -2470,9 +2418,7 @@ def run_in_open_session(
     collected_artifacts: List[Dict[str, Any]] | None = None
     skipped_artifacts: List[Dict[str, Any]] | None = None
     task_workspace = f"{config.workspace_root}/{task_id}"
-    # P0-5: the floor keys off the SELECTED path (frozen limits present), so
-    # a task that fails mid-preparation is recycled exactly like a task that
-    # ran to completion — the bounded path is single-use, period.
+    # 有界包装器路径（冻结 limits 在场）才会建控制目录、要求持久工作区。
     bounded_path_selected = effective_output_limits is not None
     if persistent_workspace is not None and not bounded_path_selected:
         # The persistent-workspace child cwd is a WRAPPER contract: without
@@ -2493,7 +2439,7 @@ def run_in_open_session(
             files,
             paths_dataset_csv=paths_dataset_csv,
             path_manifest_csv=path_manifest_csv,
-            copy_loader_modules=prepare_loader_modules,
+            copy_loader_modules=True,
         )
         timings["workspace_prepare_ms"] = int((time.monotonic() - t_workspace_start) * 1000)
 
@@ -2522,8 +2468,8 @@ def run_in_open_session(
         _smoke_check_loader_modules(session, config, task_id)
         if install_libraries:
             # Phase 1: dynamic install via llm-sandbox's install(). Failure
-            # raises; pool worker must close session and not reuse the
-            # partially-mutated venv for the next task.
+            # raises; the container is destroyed after this run and never
+            # reused, so the next task always starts on a fresh one.
             try:
                 t_install_start = time.monotonic()
                 session.install(install_libraries)
@@ -2533,13 +2479,8 @@ def run_in_open_session(
             except Exception as install_exc:
                 # Spec §8 L1019 + codex 2026-08-08 23:06 (A plan): session.install
                 # already mutated the container's shared venv. If we silently
-                # fall back, the next task in this worker inherits a partial
-                # install set whose environmentId disagrees with what HTTP
-                # records. Mark the container for recycling so the pool
-                # scheduler retires this worker and the next task gets a
-                # fresh baked container.
-                container_recycled = True
-                recycle_reason = "post_install_install_failed"
+                # fall back, the recorded environmentId would disagree with
+                # the actual container state — fail the task instead.
                 logger.error(
                     "RUNTIME_ENVIRONMENT_POST_INSTALL_INSTALL_FAILED "
                     "task=%s libraries=%s error=%s",
@@ -2550,9 +2491,8 @@ def run_in_open_session(
             # the container and push it to the SAME container-global path
             # initialize_runtime_environment wrote (so user code reads the new
             # file via the AF_RUNTIME_ENVIRONMENT_FILE env var set at container
-            # creation). Any failure (collect OR copy) raises; the pool worker
-            # observes container_recycled=True and retires the worker so the
-            # next task gets a fresh baked container.
+            # creation). Any failure (collect OR copy) raises and fails the
+            # task; the container is never reused after the run.
             try:
                 t_post_install_start = time.monotonic()
                 recollected_environment = collect_runtime_environment(
@@ -2586,9 +2526,7 @@ def run_in_open_session(
                 # Spec §8 L1019 + codex 2026-08-08 23:06 (A plan): the install
                 # above already changed the venv. If collect OR copy fails,
                 # the recorded environmentId would not match the actual
-                # container state; recycling is mandatory, not optional.
-                container_recycled = True
-                recycle_reason = "post_install_collect_or_write_failed"
+                # container state — fail the task instead of running it.
                 logger.error(
                     "RUNTIME_ENVIRONMENT_POST_INSTALL_COLLECT_OR_WRITE_FAILED "
                     "task=%s libraries=%s error=%s",
@@ -2603,20 +2541,15 @@ def run_in_open_session(
                 # above propagates and session.run() is NOT called.
                 result = session.run(code, libraries=None, timeout=timeout)
                 # Spec §8 L1019 + codex (A) plan 2026-08-08 23:06: session.install()
-                # mutated the shared venv in this container. Even on a successful
-                # run the worker must NOT serve another task because that next task
-                # would inherit the polluted venv while PoolWorker.execution_environment
-                # still holds the baked snapshot — the recorded environmentId
-                # would then disagree with the actual container state.
-                # Mark the container for recycling unconditionally; the pool worker's
-                # _on_job_done observes container_recycled=True and drains the worker
-                # so the next task gets a fresh baked container.
-                container_recycled = True
-                recycle_reason = "post_install_pollution"
+                # mutated the shared venv in this container, so the recorded
+                # post-install environmentId is the only honest one for this
+                # run. The container is destroyed after the run and never
+                # reused, so the mutated venv dies with it — 留下这条日志只为
+                # 让运维看到本任务做过动态安装。
                 logger.info(
                     "RUNTIME_ENVIRONMENT_POST_INSTALL_POLLUTION task=%s "
-                    "installed=%s recycle_reason=%s",
-                    task_id, install_libraries, recycle_reason,
+                    "installed=%s",
+                    task_id, install_libraries,
                 )
             else:
                 # No dynamic install: just run user code; libraries=[] is a no-op
@@ -2678,7 +2611,7 @@ def run_in_open_session(
         timings.setdefault("script_run_ms", int((time.monotonic() - t_run_start) * 1000) if "t_run_start" in locals() else 0)
         logger.error("Task %s timed out: %s", task_id, e)
         _flush_container_log(session, task_id, config)
-        _log_in_container(session, task_id, config, "script_timeout recycle=timeout")
+        _log_in_container(session, task_id, config, "script_timeout")
     except Exception as e:
         execution_error = e
         exit_reason = "EXECUTION_ERROR"
@@ -2740,29 +2673,12 @@ def run_in_open_session(
             cleanup_ok = _cleanup_task_workspace(session, task_id, config)
             # D11 (task #108): remove this task's control dir alongside its
             # workspace.  The root dir itself is reused across tasks; only
-            # the task subdir goes.  A failed cleanup recycles the container
-            # (single-use policy) but never changes the task outcome — the
-            # marker write window is over by now.
+            # the task subdir goes.  清理失败不改变任务结果（marker 写入窗口
+            # 到这里已经关闭），只撤销 workspace_script_completed_safely。
             if bounded_path_selected:
                 if not _cleanup_task_control_dir(session, task_id):
                     control_cleanup_ok = False
-                    container_recycled = True
-                    if recycle_reason is None:
-                        recycle_reason = RECYCLE_REASON_CONTROL_CLEANUP_FAILED
         timings["workspace_cleanup_ms"] = int((time.monotonic() - t_cleanup_start) * 1000)
-        if not cleanup_ok:
-            container_recycled = True
-            # Preserve a more specific reason (post-install install/collect/write
-            # failure) over the generic cleanup_failed; both still recycle, but
-            # the operator can act on the root cause.
-            if recycle_reason is None:
-                recycle_reason = "cleanup_failed"
-        if bounded_path_selected:
-            # P0-5 security floor (codex 5777cda8): ALWAYS recycle after a
-            # bounded-path task.  This reason supersedes cleanup_failed —
-            # both demand recycling; the floor names the policy.
-            container_recycled = True
-            recycle_reason = RECYCLE_REASON_SECURITY_FLOOR
         resource_usage = collector.finish(
             container_id=actual_container_id,
             queue_wait_millis=int(timings.get("queue_wait_ms", 0)),
@@ -2809,13 +2725,10 @@ def run_in_open_session(
 
     primary_mount = f"{config.workdir}/input/{dataset_id}"
     logger.info(
-        "Sandbox task=%s container=%s pool_enabled=%s %s recycled=%s recycle_reason=%s",
+        "Sandbox task=%s container=%s %s",
         task_id,
         actual_container_id,
-        pool_enabled,
         " ".join(f"{k}={v}" for k, v in timings.items()),
-        container_recycled,
-        recycle_reason or "none",
     )
 
     return {
@@ -2831,8 +2744,6 @@ def run_in_open_session(
         "stderr": result.stderr or "",
         "dataset_dir": primary_mount,
         "timings": timings,
-        "container_recycled": container_recycled,
-        "recycle_reason": recycle_reason,
         "container_id": actual_container_id,
         "resource_usage": resource_usage.model_dump(mode="json"),
         # §5.1 write path: the snake_case channel built from the capture
@@ -2944,7 +2855,6 @@ def run_in_sandbox(
             path_manifest_csv=path_manifest_csv,
             queue_wait_ms=queue_wait_ms,
             container_id=container_id,
-            pool_enabled=False,
             resource_class=resource_class,
             effective_output_limits=effective_output_limits,
             execution_environment=execution_environment,
@@ -2958,7 +2868,7 @@ def run_in_sandbox(
         timings["container_create_ms"] = container_create_ms
         timings["total_duration_ms"] = int((time.monotonic() - t0) * 1000)
         logger.info(
-            "Sandbox task=%s container=%s pool_enabled=False container_create_ms=%s total_duration_ms=%s",
+            "Sandbox task=%s container=%s container_create_ms=%s total_duration_ms=%s",
             task_id,
             container_id,
             container_create_ms,

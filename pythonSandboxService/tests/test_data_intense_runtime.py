@@ -52,7 +52,6 @@ class DataIntenseRuntimeTest(unittest.TestCase):
         ):
             config = load_config()
 
-        self.assertFalse(config.pool_enabled)
         self.assertEqual(config.container_max_concurrency, 1)
         self.assertEqual(config.standard_memory_limit_bytes, 512 * 1024 * 1024)
         self.assertEqual(config.heavy_memory_limit_bytes, 1536 * 1024 * 1024)

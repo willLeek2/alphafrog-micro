@@ -195,7 +195,7 @@ class MainIdempotencyTest(StoreTestBase):
 
         # D11：process_task 先经存储包的排队→运行中独占开始（与生产流程
         # 一致），再把终态经 complete_execution 落库。
-        with patch.object(main, "pool", None), patch.object(
+        with patch.object(
             main, "run_in_sandbox", runner
         ):
             asyncio.run(main.process_task(task, 1))
@@ -210,7 +210,7 @@ class MainIdempotencyTest(StoreTestBase):
     def test_unclassified_runner_exception_becomes_explicit_execution_error(self) -> None:
         task = self.make_queued_task(call="exception")
 
-        with patch.object(main, "pool", None), patch.object(
+        with patch.object(
             main,
             "run_in_sandbox",
             side_effect=RuntimeError("runner failed before usage"),
@@ -240,7 +240,7 @@ class MainIdempotencyTest(StoreTestBase):
             inventory_complete=True,
         ).model_dump(mode="json")
 
-        with patch.object(main, "pool", None), patch.object(
+        with patch.object(
             main, "run_in_sandbox", side_effect=runner_exc
         ):
             asyncio.run(main.process_task(task, 1))
@@ -270,7 +270,7 @@ class MainIdempotencyTest(StoreTestBase):
         )
         runner = MagicMock(return_value=self.runner_result(0, ""))
 
-        with patch.object(main, "pool", None), patch.object(
+        with patch.object(
             main, "run_in_sandbox", runner
         ):
             # 领取时重读数据库，拿到拨慢过的登记时刻。

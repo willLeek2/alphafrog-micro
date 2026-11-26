@@ -404,7 +404,6 @@ class WorkspaceFailureChainTests(StoreTestBase):
                 main,
                 task_store=self.store,
                 config=self.config,
-                pool=None,
                 dynamic_config=main.DynamicSandboxConfig(self.config),
             ),
             mock.patch.object(main, "_workspace_directory", return_value=self.workspace_dir),

@@ -142,12 +142,6 @@ def _test_config(root: Path, *, skip_environment_setup: bool) -> SandboxConfig:
         skip_environment_setup=skip_environment_setup,
         preinstalled_libraries=frozenset(),
         container_max_concurrency=1,
-        pool_enabled=False,
-        pool_min_size=0,
-        pool_max_size=1,
-        pool_acquire_timeout_seconds=30.0,
-        pool_idle_timeout_seconds=None,
-        pool_max_container_uses=None,
         workspace_root=f"{root}/sandbox/runs",
         compat_input_path_enabled=True,
     )
@@ -1104,12 +1098,6 @@ class ExecCommandOperatorDisciplineTest(unittest.TestCase):
             skip_environment_setup=True,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=0,
-            pool_max_size=1,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root=str(self.root / "runs"),
             compat_input_path_enabled=True,
         )
@@ -2102,13 +2090,11 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             main_module.task_store,
             main_module.dynamic_config,
             main_module.config,
-            main_module.pool,
             main_module.run_in_sandbox,
         )
         main_module.task_store = store
         main_module.dynamic_config = main_module.DynamicSandboxConfig(config)
         main_module.config = config
-        main_module.pool = None
         main_module.run_in_sandbox = fake_run_in_sandbox
         return main_module, store, saved
 
@@ -2117,7 +2103,6 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             main_module.task_store,
             main_module.dynamic_config,
             main_module.config,
-            main_module.pool,
             main_module.run_in_sandbox,
         ) = saved
 
@@ -2313,13 +2298,10 @@ class AttachChannelHelperTest(unittest.TestCase):
 class SecurityFloorWiringTest(unittest.TestCase):
     """P0-5 (codex 5777cda8): one-task-per-container security floor.
 
-    Any task that selected the bounded wrapper path is ALWAYS recycled —
-    ``container_recycled=True`` with the floor reason — regardless of
-    success, failure or install state.  This SUPERSEDES work package D's
-    conditional recycle (which keyed recycling off cleanup failure only):
-    user code leaves residual state no cleanup can fully undo, so the
-    bounded path is single-use by policy.  The legacy (no-limits) path is
-    deliberately NOT subject to the floor.
+    预热池删除后不再有「容器回收标志」这条 in-band 信号：
+    每个任务都由调用方新建容器、跑完销毁，容器天生不复用。本类保留验证
+    有界包装器路径在成功/失败下的真实行为，以及两个容器之间看不到彼此
+    的残留状态。
     """
 
     def setUp(self):
@@ -2355,7 +2337,7 @@ class SecurityFloorWiringTest(unittest.TestCase):
             effective_output_limits=dict(_LIMITS),
         )
 
-    def test_successful_bounded_task_is_always_recycled(self):
+    def test_successful_bounded_task_reports_success(self):
         session = FakeContainerSession(
             self.root, skip_environment_setup=False
         )
@@ -2363,16 +2345,8 @@ class SecurityFloorWiringTest(unittest.TestCase):
             session, "task-floor-ok", "print('floor-ok')\n"
         )
         self.assertEqual(result["exit_code"], 0)
-        self.assertTrue(
-            result["container_recycled"],
-            "a SUCCESSFUL bounded task must still recycle the container",
-        )
-        self.assertEqual(
-            result["recycle_reason"],
-            sandbox_runner.RECYCLE_REASON_SECURITY_FLOOR,
-        )
 
-    def test_failing_bounded_task_is_always_recycled(self):
+    def test_failing_bounded_task_reports_real_exit_code(self):
         session = FakeContainerSession(
             self.root, skip_environment_setup=False
         )
@@ -2380,13 +2354,8 @@ class SecurityFloorWiringTest(unittest.TestCase):
             session, "task-floor-fail", "import sys\nsys.exit(3)\n"
         )
         self.assertEqual(result["exit_code"], 3)
-        self.assertTrue(result["container_recycled"])
-        self.assertEqual(
-            result["recycle_reason"],
-            sandbox_runner.RECYCLE_REASON_SECURITY_FLOOR,
-        )
 
-    def test_legacy_path_is_not_subject_to_the_floor(self):
+    def test_legacy_path_still_runs_without_frozen_limits(self):
         config = _test_config(self.root, skip_environment_setup=False)
 
         class LegacySession(FakeContainerSession):
@@ -2399,16 +2368,11 @@ class SecurityFloorWiringTest(unittest.TestCase):
             "print('legacy')", None, None, 30,
         )
         self.assertEqual(result["exit_code"], 0)
-        self.assertFalse(
-            result["container_recycled"],
-            "the floor applies to the BOUNDED path only; the legacy path "
-            "keeps its historical conditional recycle",
-        )
 
     def test_two_bounded_tasks_never_share_a_container(self):
-        """Two-task regression: task one succeeds and the floor recycles;
-        the caller destroys that session; task two therefore runs on a
-        DIFFERENT session/container and sees none of task one's state."""
+        """Two-task regression: task one runs and the caller destroys its
+        session; task two therefore runs on a DIFFERENT session/container
+        and sees none of task one's state."""
         root1 = self.root / "container-1"
         root1.mkdir(parents=True, exist_ok=True)
         _make_dataset(root1)
@@ -2427,14 +2391,9 @@ class SecurityFloorWiringTest(unittest.TestCase):
             root=root1,
         )
         self.assertEqual(result1["exit_code"], 0)
-        self.assertTrue(result1["container_recycled"])
-        self.assertEqual(
-            result1["recycle_reason"],
-            sandbox_runner.RECYCLE_REASON_SECURITY_FLOOR,
-        )
         self.assertEqual(result1["container_id"], "fake-container-floor-1")
         self.assertTrue((root1 / "sandbox" / "pollution-marker.txt").exists())
-        session1.close()  # the caller destroys a recycled container
+        session1.close()  # the caller destroys the container after the run
 
         root2 = self.root / "container-2"
         root2.mkdir(parents=True, exist_ok=True)
@@ -2457,95 +2416,6 @@ class SecurityFloorWiringTest(unittest.TestCase):
             "the floor demands a fresh container for the next task",
         )
         self.assertIn("POLLUTION_PRESENT=False", result2["stdout"])
-
-    def test_pool_drains_a_recycled_container_and_serves_the_next_task(
-        self,
-    ):
-        """Pool-level wiring: a real ``ContainerPoolScheduler`` whose
-        sessions are FakeContainerSession instances — the recycled flag
-        from the bounded run drains the worker, and the NEXT task runs on a
-        freshly created session (different container id)."""
-        from unittest.mock import patch
-
-        from app.pool_scheduler import ContainerPoolScheduler
-
-        created_sessions: list = []
-
-        def fake_create(config, **kwargs):
-            root = self.root / "containers" / f"container-{len(created_sessions) + 1}"
-            root.mkdir(parents=True, exist_ok=True)
-            session = FakeContainerSession(
-                root, skip_environment_setup=False
-            )
-            session.container_id = f"fake-pool-container-{len(created_sessions) + 1}"
-            created_sessions.append(session)
-            return session
-
-        def fake_container_id(session):
-            return session.container_id
-
-        config = replace(
-            _test_config(self.root, skip_environment_setup=False),
-            pool_enabled=True,
-            pool_min_size=1,
-            pool_max_size=2,
-        )
-        with patch(
-            "app.pool_scheduler.create_sandbox_session",
-            side_effect=fake_create,
-        ), patch(
-            "app.pool_scheduler.get_session_container_id",
-            side_effect=fake_container_id,
-        ), patch(
-            "app.pool_scheduler.smoke_check_session"
-        ), patch(
-            "app.pool_scheduler.prepare_container_loader_modules",
-            sandbox_runner.prepare_container_loader_modules,
-        ):
-            scheduler = ContainerPoolScheduler(config)
-            scheduler.start()
-            try:
-                result1 = scheduler.run_task(
-                    "task-pool-floor-1",
-                    "ds1",
-                    None,
-                    "print('pool-floor-one')\n",
-                    None,
-                    None,
-                    30,
-                    effective_output_limits=dict(_LIMITS),
-                )
-                result2 = scheduler.run_task(
-                    "task-pool-floor-2",
-                    "ds1",
-                    None,
-                    "print('pool-floor-two')\n",
-                    None,
-                    None,
-                    30,
-                    effective_output_limits=dict(_LIMITS),
-                )
-            finally:
-                scheduler.close()
-
-        self.assertEqual(result1["exit_code"], 0)
-        self.assertTrue(result1["container_recycled"])
-        self.assertEqual(
-            result1["recycle_reason"],
-            sandbox_runner.RECYCLE_REASON_SECURITY_FLOOR,
-        )
-        self.assertEqual(result2["exit_code"], 0)
-        self.assertNotEqual(
-            result1["container_id"],
-            result2["container_id"],
-            "the drained worker must be replaced by a fresh container",
-        )
-        self.assertGreaterEqual(
-            len(created_sessions),
-            2,
-            "the pool must create a replacement session after the floor "
-            "recycle",
-        )
 
 
 if __name__ == "__main__":

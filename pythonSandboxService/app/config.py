@@ -285,17 +285,10 @@ class SandboxConfig:
     skip_environment_setup: bool
     preinstalled_libraries: frozenset[str]
     # Per-container concurrency: how many Python tasks may execute concurrently
-    # inside a single warm container. Default 5; set to 1 for the legacy serial
+    # inside a single container. Default 5; set to 1 for the legacy serial
     # behavior. Values >1 require compat_input_path_enabled=False (global symlink
     # would otherwise collide across concurrent tasks).
     container_max_concurrency: int
-    # Pool config
-    pool_enabled: bool
-    pool_min_size: int
-    pool_max_size: int
-    pool_acquire_timeout_seconds: float
-    pool_idle_timeout_seconds: float | None
-    pool_max_container_uses: int | None
     workspace_root: str
     compat_input_path_enabled: bool
     standard_memory_limit_bytes: int = 512 * 1024 * 1024
@@ -552,13 +545,6 @@ def load_config() -> SandboxConfig:
         raise ValueError(
             f"Invalid container_max_concurrency ({container_max_concurrency}): must be >= 1."
         )
-    # Pool config (default disabled for safe rollout)
-    pool_enabled = _parse_bool(os.getenv("AF_SANDBOX_POOL_ENABLED"), default=False)
-    pool_min_size = int(os.getenv("AF_SANDBOX_POOL_MIN_SIZE", "2"))
-    pool_max_size = int(os.getenv("AF_SANDBOX_POOL_MAX_SIZE", str(max_concurrency)))
-    pool_acquire_timeout = float(os.getenv("AF_SANDBOX_POOL_ACQUIRE_TIMEOUT", "30"))
-    pool_idle_timeout = _parse_float_or_none(os.getenv("AF_SANDBOX_POOL_IDLE_TIMEOUT"), default=300.0)
-    pool_max_container_uses = _parse_int_or_none(os.getenv("AF_SANDBOX_POOL_MAX_CONTAINER_USES"))
     workspace_root = os.getenv("AF_SANDBOX_WORKSPACE_ROOT", "/sandbox/runs")
     compat_input_path_enabled = _parse_bool(os.getenv("AF_SANDBOX_COMPAT_INPUT_PATH"), default=True)
     standard_memory_limit_bytes = int(os.getenv("AF_SANDBOX_STANDARD_MEMORY_BYTES", str(512 * 1024 * 1024)))
@@ -680,11 +666,6 @@ def load_config() -> SandboxConfig:
     )
 
     # Config validation
-    if pool_enabled and pool_min_size > pool_max_size:
-        raise ValueError(
-            f"Invalid pool config: pool_min_size ({pool_min_size}) > pool_max_size ({pool_max_size}). "
-            f"Ensure AF_SANDBOX_POOL_MIN_SIZE <= AF_SANDBOX_POOL_MAX_SIZE."
-        )
     if standard_memory_limit_bytes <= 0 or heavy_memory_limit_bytes <= standard_memory_limit_bytes:
         raise ValueError("Sandbox memory limits must be positive and HEAVY must exceed STANDARD")
     if queue_wait_timeout_seconds <= 0:
@@ -710,18 +691,6 @@ def load_config() -> SandboxConfig:
         )
     if store_retention_days < 1:
         raise ValueError("AF_SANDBOX_STORE_RETENTION_DAYS must be >= 1")
-    # Hard mutual exclusion: the persistent-workspace single-writer
-    # bookkeeping and the warm-container pool cannot run together — pooled
-    # containers are reused across tasks, which would let two tasks touch
-    # one workspace through the same recycled container. Fail the startup
-    # with an explicit error instead of corrupting workspace guarantees.
-    if persistent_workspace_enabled and pool_enabled:
-        raise ValueError(
-            "Invalid config: AF_SANDBOX_PERSISTENT_WORKSPACE_ENABLED and"
-            " AF_SANDBOX_POOL_ENABLED cannot both be enabled; the persistent"
-            " workspace single-writer contract requires one fresh container"
-            " per task."
-        )
     if persistent_workspace_enabled:
         control_root = Path(workdir).expanduser().resolve()
         if (
@@ -775,12 +744,6 @@ def load_config() -> SandboxConfig:
         skip_environment_setup=skip_environment_setup,
         preinstalled_libraries=preinstalled_libraries,
         container_max_concurrency=container_max_concurrency,
-        pool_enabled=pool_enabled,
-        pool_min_size=pool_min_size,
-        pool_max_size=pool_max_size,
-        pool_acquire_timeout_seconds=pool_acquire_timeout,
-        pool_idle_timeout_seconds=pool_idle_timeout,
-        pool_max_container_uses=pool_max_container_uses,
         workspace_root=workspace_root,
         compat_input_path_enabled=compat_input_path_enabled,
         standard_memory_limit_bytes=standard_memory_limit_bytes,
@@ -806,21 +769,3 @@ def _parse_bool(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
-
-
-def _parse_float_or_none(value: str | None, default: float | None) -> float | None:
-    if value is None or value.strip() == "":
-        return default
-    try:
-        return float(value)
-    except ValueError:
-        return default
-
-
-def _parse_int_or_none(value: str | None) -> int | None:
-    if value is None or value.strip() == "":
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None

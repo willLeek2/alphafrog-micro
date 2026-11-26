@@ -75,12 +75,6 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
             skip_environment_setup=True,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=0,
-            pool_max_size=1,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root=str(workspace_root),
             compat_input_path_enabled=True,
         )
@@ -232,7 +226,6 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
                 None,
                 3.0,
                 container_id=container_id,
-                pool_enabled=False,
             )
             elapsed = time.monotonic() - started
             self.assertLess(
@@ -256,7 +249,6 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
                 None,
                 30.0,
                 container_id=container_id,
-                pool_enabled=False,
             )
             self.assertEqual(
                 result_probe["exit_code"],

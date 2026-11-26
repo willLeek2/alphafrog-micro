@@ -48,12 +48,6 @@ def _test_config(tmp_path: Path) -> SandboxConfig:
         skip_environment_setup=True,
         preinstalled_libraries=frozenset(),
         container_max_concurrency=1,
-        pool_enabled=False,
-        pool_min_size=0,
-        pool_max_size=1,
-        pool_acquire_timeout_seconds=30.0,
-        pool_idle_timeout_seconds=None,
-        pool_max_container_uses=None,
         workspace_root="/sandbox/runs",
         compat_input_path_enabled=True,
     )
