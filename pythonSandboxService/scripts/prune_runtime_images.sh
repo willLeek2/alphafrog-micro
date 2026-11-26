@@ -19,9 +19,14 @@
 #                     * `docker inspect` failure while classifying a single
 #                       candidate image (including empty output or an
 #                       unparseable label verdict)
-#                     * $AF_STATE_FILE set but unreadable/corrupt
-#                   ($AF_STATE_FILE UNSET is normal operation, not a failure;
-#                   only a set-but-unusable state file is a failure.)
+#                     * fetching the QUEUED/RUNNING task-image refs from the
+#                       sandbox service fails (container not resolvable,
+#                       connection refused, non-200 status, timeout,
+#                       malformed JSON, wrong response shape)
+#                   ($AF_SANDBOX_SERVICE_URL UNSET is normal operation, not a
+#                   failure: the base URL is then derived from the running
+#                   service container's bridge IP. Only an unusable container
+#                   or an unusable service response is a failure.)
 #
 # EXIT CODES
 #   0  success (plan or apply; plan also exits 0 when it issued warnings)
@@ -40,8 +45,8 @@
 #
 # CANONICAL IDENTIFIERS (single namespace for protection arithmetic)
 #   Every identifier -- deletion candidates, $AF_CURRENT_RUNTIME_IMAGE,
-#   $AF_PREVIOUS_RUNTIME_IMAGE, runtime_image_ref entries from
-#   $AF_STATE_FILE, and images of running containers -- is normalized to ONE
+#   $AF_PREVIOUS_RUNTIME_IMAGE, inflight-image-refs entries served by the
+#   sandbox service, and images of running containers -- is normalized to ONE
 #   canonical form before candidates-minus-protection is computed: the full
 #   image ID `sha256:<64hex>` resolved via `docker inspect --type=image
 #   --format '{{.Id}}'`. A tag, a registry digest (repo@sha256:...) and a
@@ -61,12 +66,16 @@
 #   removed:
 #     - $AF_CURRENT_RUNTIME_IMAGE  (current production image)
 #     - $AF_PREVIOUS_RUNTIME_IMAGE (previous generation)
-#     - runtime_image_ref of every QUEUED/RUNNING task in $AF_STATE_FILE
-#       (refs referenced ONLY by terminal tasks -- SUCCEEDED/FAILED/CANCELED --
-#       are NOT protected)
+#     - the DISTINCT image refs of every QUEUED/RUNNING task, fetched from
+#       the sandbox service read-only interface
+#       `GET /internal/inflight-image-refs` (since step S3 the service owns
+#       task state in PostgreSQL; the state.json file store is gone). Refs
+#       referenced ONLY by terminal tasks -- SUCCEEDED/FAILED/CANCELED --
+#       are filtered out service-side and are NOT protected
 #     - images in use by running containers (per `docker ps`)
 #
-# JSON extraction uses python3 (stdlib only); no jq / external deps.
+# JSON extraction and the inflight-image-refs HTTP fetch use python3
+# (stdlib only); no jq / external deps.
 # bash 3.2 compatible (macOS default): no associative arrays, no mapfile,
 # no ${var,,}.
 set -u
@@ -74,6 +83,7 @@ set -u
 RUNTIME_LABEL="com.alphafrog.runtime"
 RUNTIME_LABEL_KV="${RUNTIME_LABEL}=true"
 ABORT_EXIT=3
+SANDBOX_SERVICE_PORT=8095
 
 APPLY=0
 for arg in "$@"; do
@@ -164,45 +174,96 @@ add_delete() {
 add_protected_ref "${AF_CURRENT_RUNTIME_IMAGE:-}"
 add_protected_ref "${AF_PREVIOUS_RUNTIME_IMAGE:-}"
 
-# runtime_image_ref of QUEUED/RUNNING tasks in $AF_STATE_FILE.
-# AF_STATE_FILE unset is normal; set-but-unusable is a failure.
+# runtime_image_ref of every QUEUED/RUNNING task, fetched from the sandbox
+# service read-only interface `GET /internal/inflight-image-refs` (since
+# step S3 the service owns task state in PostgreSQL; the old state.json
+# file store is gone). The service answers `{"refs": [...]}` with the
+# DISTINCT refs of all inflight tasks; refs of terminal tasks
+# (SUCCEEDED/FAILED/CANCELED) are filtered out service-side.
 #
-# Schema notes: the durable state.json schema sandbox_task_store_v2 freezes
-# the per-task image reference as the snake_case `runtime_image_ref`. Older
-# sandbox_task_store_v1 records carry no runtime_image_ref at all; they are
-# tolerated (skipped) and must neither crash the script nor gain extra
-# protections. Only QUEUED/RUNNING refs are protected: refs referenced only
-# by terminal tasks (SUCCEEDED/FAILED/CANCELED) are NOT protected.
-if [ -n "${AF_STATE_FILE:-}" ]; then
-  if ! task_refs="$(python3 - "$AF_STATE_FILE" <<'PY'
-import json, sys
-path = sys.argv[1]
+# AF_SANDBOX_SERVICE_URL unset is normal operation: the base URL is then
+# derived from the running service container's bridge IP (production runs
+# on a Linux Docker host, where the host reaches container bridge IPs).
+# ANY failure -- service container not resolvable, connection refused,
+# non-200 status, timeout, malformed JSON, wrong response shape -- is
+# fail-closed: the task-image protection set would be unknown, so APPLY
+# aborts before any deletion and PLAN records an unknown/partial warning.
+sandbox_base=""
+if [ -n "${AF_SANDBOX_SERVICE_URL:-}" ]; then
+  sandbox_base="${AF_SANDBOX_SERVICE_URL%/}"
+else
+  sandbox_container="${AF_SANDBOX_CONTAINER_NAME:-alphafrog-python-sandbox-service}"
+  if ! sandbox_ips="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$sandbox_container" 2>/dev/null)"; then
+    report_problem "docker inspect failed for sandbox service container ${sandbox_container}; task-image protection unknown"
+  else
+    sandbox_ip=""
+    for sandbox_addr in $sandbox_ips; do
+      if [ -n "$sandbox_addr" ]; then
+        sandbox_ip="$sandbox_addr"
+        break
+      fi
+    done
+    if [ -z "$sandbox_ip" ]; then
+      report_problem "docker inspect returned no bridge IP for sandbox service container ${sandbox_container}; task-image protection unknown"
+    else
+      sandbox_base="http://${sandbox_ip}:${SANDBOX_SERVICE_PORT}"
+    fi
+  fi
+fi
+
+if [ -n "$sandbox_base" ]; then
+  refs_url="${sandbox_base}/internal/inflight-image-refs"
+  if ! task_refs="$(python3 - "$refs_url" <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
 try:
-    with open(path, "r", encoding="utf-8") as fh:
-        state = json.load(fh)
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        if resp.status != 200:
+            sys.stderr.write(
+                "inflight-image-refs returned non-200 status %s at %s\n"
+                % (resp.status, url)
+            )
+            sys.exit(1)
+        body = resp.read()
+except urllib.error.HTTPError as exc:
+    sys.stderr.write(
+        "inflight-image-refs returned non-200 status %s at %s\n"
+        % (exc.code, url)
+    )
+    sys.exit(1)
 except Exception as exc:
-    sys.stderr.write("state file unreadable/corrupt: %s\n" % exc)
+    sys.stderr.write("inflight-image-refs unreachable at %s: %s\n" % (url, exc))
     sys.exit(1)
-if not isinstance(state, dict):
-    sys.stderr.write("state file root is not a JSON object\n")
+try:
+    payload = json.loads(body.decode("utf-8"))
+except Exception as exc:
+    sys.stderr.write(
+        "inflight-image-refs malformed response at %s: %s\n" % (url, exc)
+    )
     sys.exit(1)
-tasks = state.get("tasks") or {}
-if not isinstance(tasks, dict):
-    sys.stderr.write("state file 'tasks' is not a JSON object\n")
+if not isinstance(payload, dict) or not isinstance(payload.get("refs"), list):
+    sys.stderr.write(
+        'inflight-image-refs malformed response at %s: expected a JSON '
+        'object with a "refs" list\n' % url
+    )
     sys.exit(1)
-for task in tasks.values():
-    if not isinstance(task, dict):
-        continue
-    status = task.get("status")
-    if status not in ("QUEUED", "RUNNING"):
-        continue  # terminal tasks (SUCCEEDED/FAILED/CANCELED) never protect
-    ref = task.get("runtime_image_ref")  # v2 key; absent in v1 records
-    if isinstance(ref, str) and ref:
+for ref in payload["refs"]:
+    if not isinstance(ref, str):
+        sys.stderr.write(
+            'inflight-image-refs malformed response at %s: "refs" entries '
+            "must be strings\n" % url
+        )
+        sys.exit(1)
+    if ref:
         print(ref)
 PY
 )"
   then
-    report_problem "AF_STATE_FILE is set but unusable (${AF_STATE_FILE}); task-image protection unknown"
+    report_problem "sandbox service inflight-image-refs unusable at ${refs_url}; task-image protection unknown"
   else
     while IFS= read -r ref; do
       add_protected_ref "$ref"

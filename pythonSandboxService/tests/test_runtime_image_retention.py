@@ -7,11 +7,12 @@ must:
   deletes images;
 * treat only images labeled ``com.alphafrog.runtime=true`` as candidates;
 * never remove the protection set: the current production image, the previous
-  generation, images referenced (via the sandbox_task_store_v2 per-task key
-  ``runtime_image_ref``) by QUEUED/RUNNING tasks in ``state.json``, and images
-  in use by running containers. Refs referenced ONLY by terminal tasks
-  (SUCCEEDED/FAILED/CANCELED) are NOT protected; sandbox_task_store_v1 records
-  (no ``runtime_image_ref``) are tolerated and gain no extra protection;
+  generation, the DISTINCT image refs of every QUEUED/RUNNING task as served
+  by the sandbox service read-only interface ``GET
+  /internal/inflight-image-refs`` (since step S3 the service keeps task state
+  in PostgreSQL; the ``state.json`` file store is gone), and images in use by
+  running containers. Refs of terminal tasks (SUCCEEDED/FAILED/CANCELED) are
+  filtered out service-side and are NOT protected;
 * never touch unknown images (no ``com.alphafrog.runtime`` label, or inspect
   failure);
 * use explicit machine-readable docker flags only (``--no-trunc`` /
@@ -21,7 +22,9 @@ must:
 * be fail-closed in APPLY mode: any failure while gathering protection or
   classifying candidates aborts with exit code 3 and zero ``rmi`` calls.
   PLAN mode instead prints an "unknown/partial" warning and exits 0.
-  ``AF_STATE_FILE`` unset is normal; only set-but-unusable is a failure.
+  ``AF_SANDBOX_SERVICE_URL`` unset is normal (the base URL is then derived
+  from the sandbox service container's bridge IP); only an unusable
+  service/container or an unusable response is a failure.
 
 Fake docker CLI contract: the stub logs the FULL argv of every invocation
 (one call per line, space-joined) to ``$DOCKER_CALL_LOG`` so tests can assert
@@ -58,6 +61,23 @@ the exact flags the script passes. Fixture env hooks:
 * ``FAKE_DOCKER_INVENTORY_FILE``   inventory JSON document printed by the
                                    fake ``docker run`` inventory query
                                    (round-2 R2-2 gate tests).
+* ``FAKE_DOCKER_CONTAINER_IP``     bridge IP answered for the sandbox
+                                   service container probe (``docker
+                                   inspect --format '{{range
+                                   .NetworkSettings.Networks}}{{.IPAddress}}
+                                   {{end}}'`` -- the prune script's
+                                   default-URL derivation). Unset or empty
+                                   makes that inspect fail (container not
+                                   resolvable).
+
+The base class also starts an in-process HTTP server
+(``_FakeInflightRefsService``, stdlib ``http.server`` + ``threading``) on an
+ephemeral 127.0.0.1 port emulating the sandbox service's read-only
+inflight-image-refs interface, and exports its base URL as
+``AF_SANDBOX_SERVICE_URL``. Per-test ``set_refs`` / ``set_raw`` control the
+served response (status + body), so the fail-closed branches (unreachable,
+non-200, invalid JSON, wrong shape) are exercised against a real HTTP
+round-trip.
 
 The stub also emulates just enough of ``docker compose`` (version/up/ps -q)
 and ``docker inspect -f`` health probes for deploy_latest.sh --deploy-only
@@ -81,13 +101,16 @@ subprocess.
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -218,6 +241,10 @@ REGISTRY_DIGEST_OLD_RUNTIME = (
 )
 
 CONTAINER_ID = "container-0001"
+
+# Compose container_name of the sandbox service; the prune script's default
+# container-name when $AF_SANDBOX_CONTAINER_NAME is unset.
+DEFAULT_SANDBOX_CONTAINER_NAME = "alphafrog-python-sandbox-service"
 
 # Fake docker CLI stub. Logs the full argv of every invocation to
 # $DOCKER_CALL_LOG (one call per line), then serves canned, machine-readable
@@ -476,6 +503,19 @@ if [ "$cmd" = "inspect" ]; then
       case "$fmt" in
         *State.Health*) echo "healthy"; continue ;;
         *State.Running*) echo "true"; continue ;;
+        *NetworkSettings*)
+          # prune_runtime_images.sh default-URL derivation probes the sandbox
+          # service container's bridge IP with this format. FAKE_DOCKER_
+          # CONTAINER_IP unset/empty makes the probe fail (container not
+          # resolvable), exercising the fail-closed derivation branch.
+          if [ -n "${FAKE_DOCKER_CONTAINER_IP:-}" ]; then
+            printf '%s\n' "${FAKE_DOCKER_CONTAINER_IP}"
+          else
+            echo "fake docker: no such container: $ref" >&2
+            status=1
+          fi
+          continue
+          ;;
       esac
       canon=""
       if [ "$typ" = "container" ]; then
@@ -533,8 +573,73 @@ exit 0
 """
 
 
+class _FakeInflightRefsService:
+    """In-process stand-in for the sandbox service read-only interface.
+
+    Serves ``GET /internal/inflight-image-refs`` on an ephemeral 127.0.0.1
+    port from a daemon thread. The response is fully controllable per test:
+    ``set_refs`` answers 200 + ``{"refs": [...]}``, ``set_raw`` answers an
+    arbitrary status/body so the fail-closed branches (non-200, invalid
+    JSON, wrong shape) run against a real HTTP round-trip.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._status = 200
+        self._body = json.dumps({"refs": []}).encode("utf-8")
+        self._server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), self._make_handler()
+        )
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}"
+
+    def set_refs(self, refs: list) -> None:
+        with self._lock:
+            self._status = 200
+            self._body = json.dumps({"refs": list(refs)}).encode("utf-8")
+
+    def set_raw(self, status: int, body: bytes) -> None:
+        with self._lock:
+            self._status = status
+            self._body = body
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def _make_handler(self):
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 (stdlib naming)
+                with outer._lock:
+                    status, body = outer._status, outer._body
+                # The path is irrelevant for the fixture: any GET is answered
+                # with the configured response (closed-port tests use a port
+                # nothing listens on instead).
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args) -> None:
+                pass  # keep the unittest output clean
+
+        return Handler
+
+
 class RuntimeImageRetentionTestBase(unittest.TestCase):
-    """Shared fixture plumbing: fake docker CLI on PATH + fixture state.json."""
+    """Shared fixture plumbing: fake docker CLI on PATH + fake inflight-image-refs service."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="af-prune-test-")
@@ -587,42 +692,6 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
             f"{CONTAINER_ID} {IMAGE_CONTAINER}\n", encoding="utf-8"
         )
 
-        # Fixture state.json (durable schema sandbox_task_store_v2: the
-        # per-task image reference is the snake_case `runtime_image_ref`).
-        # QUEUED/RUNNING refs are protected; refs referenced only by terminal
-        # tasks (SUCCEEDED/FAILED/CANCELED) are NOT protected.
-        self.state_file = tmp / "state.json"
-        self.state_file.write_text(
-            json.dumps(
-                {
-                    "schema_version": "sandbox_task_store_v2",
-                    "tasks": {
-                        "task-queued": {
-                            "status": "QUEUED",
-                            "runtime_image_ref": IMAGE_TASK_QUEUED,
-                        },
-                        "task-running": {
-                            "status": "RUNNING",
-                            "runtime_image_ref": IMAGE_TASK_RUNNING,
-                        },
-                        "task-done": {
-                            "status": "SUCCEEDED",
-                            "runtime_image_ref": IMAGE_OLD_RUNTIME,
-                        },
-                        "task-failed-terminal": {
-                            "status": "FAILED",
-                            "runtime_image_ref": IMAGE_TASK_TERMINAL_ONLY,
-                        },
-                        "task-canceled-terminal": {
-                            "status": "CANCELED",
-                            "runtime_image_ref": IMAGE_TASK_TERMINAL_ONLY,
-                        },
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-
         # Default fabricated ACTUAL image inventory for the round-2 inventory
         # gate (R2-2): served by the fake `docker run` inventory query. Tests
         # overwrite this file (or the env hook) to inject drift.
@@ -630,6 +699,15 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
         self.inventory_file.write_text(
             json.dumps(DEFAULT_INVENTORY), encoding="utf-8"
         )
+
+        # In-process stand-in for the sandbox service's read-only
+        # inflight-image-refs interface (since step S3 the script learns the
+        # QUEUED/RUNNING task-image protections from this interface; the old
+        # state.json fixture is gone). Default fixture refs mirror the old
+        # state.json fixture: the QUEUED and RUNNING task images.
+        self.sandbox_service = _FakeInflightRefsService()
+        self.addCleanup(self.sandbox_service.close)
+        self.sandbox_service.set_refs([IMAGE_TASK_QUEUED, IMAGE_TASK_RUNNING])
 
         self.env = dict(os.environ)
         self.env["PATH"] = str(tmp) + os.pathsep + self.env.get("PATH", "")
@@ -640,7 +718,7 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
         self.env["FAKE_DOCKER_PS_FILE"] = str(ps_file)
         self.env["FAKE_DOCKER_CONTAINERS_FILE"] = str(containers_file)
         self.env["FAKE_DOCKER_INVENTORY_FILE"] = str(self.inventory_file)
-        self.env["AF_STATE_FILE"] = str(self.state_file)
+        self.env["AF_SANDBOX_SERVICE_URL"] = self.sandbox_service.base_url
         self.env["AF_CURRENT_RUNTIME_IMAGE"] = IMAGE_CURRENT
         self.env["AF_PREVIOUS_RUNTIME_IMAGE"] = IMAGE_PREVIOUS
 
@@ -778,6 +856,13 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
             targets.extend(parts[1:])
         return targets
 
+    def closed_port_url(self) -> str:
+        """A 127.0.0.1 base URL whose port is (transiently) guaranteed free,
+        for the connection-refused branch of the inflight-image-refs fetch."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return f"http://127.0.0.1:{sock.getsockname()[1]}"
+
     def assert_rmi_succeeds_cleanly(self, result: subprocess.CompletedProcess) -> None:
         self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
 
@@ -880,8 +965,8 @@ class ProtectionSetTest(RuntimeImageRetentionTestBase):
         protected = {
             IMAGE_CURRENT,      # current production image
             IMAGE_PREVIOUS,     # previous generation
-            IMAGE_TASK_QUEUED,  # QUEUED task in state.json
-            IMAGE_TASK_RUNNING,  # RUNNING task in state.json
+            IMAGE_TASK_QUEUED,  # ref served by inflight-image-refs
+            IMAGE_TASK_RUNNING,  # ref served by inflight-image-refs
             IMAGE_CONTAINER,    # in use by a running container
         }
         self.assertEqual(
@@ -942,17 +1027,6 @@ class ApplyFailClosedTest(RuntimeImageRetentionTestBase):
         result = self.run_prune("--apply")
         self.assert_fail_closed(result)
 
-    def test_apply_corrupt_state_file_zero_rmi_and_nonzero_exit(self) -> None:
-        self.state_file.write_text("{ this is not json", encoding="utf-8")
-        result = self.run_prune("--apply")
-        self.assert_fail_closed(result)
-
-    def test_apply_missing_state_file_zero_rmi_and_nonzero_exit(self) -> None:
-        # Set-but-unusable: AF_STATE_FILE points at a nonexistent file.
-        self.env["AF_STATE_FILE"] = str(Path(self._tmp.name) / "no-such-state.json")
-        result = self.run_prune("--apply")
-        self.assert_fail_closed(result)
-
     def test_apply_unresolvable_protection_entry_zero_rmi_and_nonzero_exit(self) -> None:
         # Inspect failure while resolving a protection entry (dangling ref).
         self.env["AF_CURRENT_RUNTIME_IMAGE"] = "registry.local/alphafrog/runtime:gone"
@@ -988,8 +1062,8 @@ class ApplyFailClosedTest(RuntimeImageRetentionTestBase):
         for ref in (
             IMAGE_CURRENT,       # AF_CURRENT_RUNTIME_IMAGE
             IMAGE_PREVIOUS,      # AF_PREVIOUS_RUNTIME_IMAGE
-            IMAGE_TASK_QUEUED,   # QUEUED task digest in state.json
-            IMAGE_TASK_RUNNING,  # RUNNING task digest in state.json
+            IMAGE_TASK_QUEUED,   # ref served by inflight-image-refs
+            IMAGE_TASK_RUNNING,  # ref served by inflight-image-refs
             IMAGE_CONTAINER,     # image of a running container
         ):
             self.assertTrue(
@@ -1010,12 +1084,20 @@ class ApplyFailClosedTest(RuntimeImageRetentionTestBase):
             f"inspect, got: {classify_calls}",
         )
 
-    def test_apply_unset_state_file_is_normal_not_a_failure(self) -> None:
-        # AF_STATE_FILE unset is normal operation: proceed, exit 0.
-        del self.env["AF_STATE_FILE"]
+    def test_apply_unset_service_url_derives_from_container(self) -> None:
+        # AF_SANDBOX_SERVICE_URL unset is normal operation: the base URL is
+        # derived from the service container's bridge IP. With the fake
+        # docker answering the probe with 127.0.0.1 but nothing serving the
+        # fixed port 8095 in the test environment, the fetch fails and APPLY
+        # must fail closed -- the seam tests below pin the exact derivation
+        # (inspect probe + URL assembly); here we pin that derivation does
+        # NOT crash the script with an unrelated error and still fails
+        # closed with zero rmi.
+        del self.env["AF_SANDBOX_SERVICE_URL"]
+        self.env["FAKE_DOCKER_CONTAINER_IP"] = "127.0.0.1"
         result = self.run_prune("--apply")
-        self.assert_rmi_succeeds_cleanly(result)
-        self.assertIn(IMAGE_OLD_RUNTIME, self.rmi_targets())
+        self.assert_fail_closed(result)
+        self.assertIn("inflight-image-refs", result.stderr)
 
 
 class PlanModePartialKnowledgeTest(RuntimeImageRetentionTestBase):
@@ -1031,10 +1113,14 @@ class PlanModePartialKnowledgeTest(RuntimeImageRetentionTestBase):
         result = self.run_prune()
         self.assert_plan_warns_unknown_and_exits_zero(result)
 
-    def test_plan_corrupt_state_file_warns_unknown_and_exits_zero(self) -> None:
-        self.state_file.write_text("{ this is not json", encoding="utf-8")
+    def test_plan_inflight_refs_unreachable_warns_unknown_and_exits_zero(self) -> None:
+        # The inflight-image-refs interface is unreachable (closed port):
+        # PLAN mode records the unknown/partial task-image protection as a
+        # warning and still exits 0 (no deletion happens in plan mode).
+        self.env["AF_SANDBOX_SERVICE_URL"] = self.closed_port_url()
         result = self.run_prune()
         self.assert_plan_warns_unknown_and_exits_zero(result)
+        self.assertIn("inflight-image-refs", result.stderr)
 
     def test_plan_unresolvable_protection_entry_warns_unknown_and_exits_zero(self) -> None:
         self.env["AF_CURRENT_RUNTIME_IMAGE"] = "registry.local/alphafrog/runtime:gone"
@@ -1052,87 +1138,140 @@ class PlanModePartialKnowledgeTest(RuntimeImageRetentionTestBase):
         self.assertNotIn(f"would remove: {IMAGE_OLD_RUNTIME}", result.stdout)
 
 
-class TaskStoreRetentionSeamTest(RuntimeImageRetentionTestBase):
-    """Item 2 seam tests over fabricated state.json fixtures.
+class InflightImageRefsSeamTest(RuntimeImageRetentionTestBase):
+    """Seam tests for the sandbox service read-only task-protection interface.
 
-    The durable state.json schema ``sandbox_task_store_v2`` freezes the
-    per-task image reference as the snake_case key ``runtime_image_ref``:
-    QUEUED/RUNNING refs are ALWAYS protected; refs referenced only by
-    terminal tasks (SUCCEEDED/FAILED/CANCELED) are NOT protected; v1 records
-    (no ``runtime_image_ref``) are tolerated and gain no extra protection.
+    Since step S3 the sandbox service owns task state in PostgreSQL and the
+    prune script learns the QUEUED/RUNNING task-image protections from
+    ``GET /internal/inflight-image-refs`` (``{"refs": [...]}``) instead of
+    parsing the old ``state.json``. These tests run the script against a real
+    in-process HTTP server (``_FakeInflightRefsService``):
+
+    * every non-empty ref the interface returns is protected (whatever the
+      service filters down to -- terminal-task refs never appear here);
+    * an empty ``refs`` list is normal operation, not a failure;
+    * the default base URL is derived from the service container's bridge IP
+      when ``AF_SANDBOX_SERVICE_URL`` is unset;
+    * ANY fetch/parse failure (closed port, non-200 status, invalid JSON,
+      wrong shape) is fail-closed in APPLY mode: exit 3, zero ``rmi``.
     """
 
-    def write_state(self, state: dict) -> None:
-        self.state_file.write_text(json.dumps(state), encoding="utf-8")
-
-    def test_v2_queued_and_running_refs_always_protected(self) -> None:
-        # Pin the normally-unprotected IMAGE_OLD_RUNTIME through QUEUED and
-        # RUNNING tasks (one via bare ID, one via a tag alias -> both must
-        # resolve to the same canonical image and protect it).
-        self.write_state(
-            {
-                "schema_version": "sandbox_task_store_v2",
-                "tasks": {
-                    "t-queued": {
-                        "status": "QUEUED",
-                        "runtime_image_ref": IMAGE_OLD_RUNTIME,
-                    },
-                    "t-running": {
-                        "status": "RUNNING",
-                        "runtime_image_ref": TAG_OLD_RUNTIME_ALT,
-                    },
-                },
-            }
-        )
+    def test_inflight_refs_are_protected(self) -> None:
+        # Every ref the interface returns must protect its image, in ANY
+        # identifier form: one bare image ID + one tag alias below, both
+        # resolving to the same canonical image (normalization happens
+        # before protection arithmetic, exactly as for the other sources).
+        self.sandbox_service.set_refs([IMAGE_OLD_RUNTIME, TAG_OLD_RUNTIME_ALT])
         result = self.run_prune("--apply")
         self.assert_rmi_succeeds_cleanly(result)
         self.assertNotIn(IMAGE_OLD_RUNTIME, self.rmi_targets())
         self.assertIn(f"protected: {IMAGE_OLD_RUNTIME}", result.stdout)
 
-    def test_v2_terminal_only_refs_not_protected(self) -> None:
-        self.write_state(
-            {
-                "schema_version": "sandbox_task_store_v2",
-                "tasks": {
-                    "t-ok": {"status": "SUCCEEDED", "runtime_image_ref": IMAGE_OLD_RUNTIME},
-                    "t-bad": {"status": "FAILED", "runtime_image_ref": IMAGE_OLD_RUNTIME},
-                    "t-off": {"status": "CANCELED", "runtime_image_ref": IMAGE_OLD_RUNTIME},
-                },
-            }
-        )
+    def test_base_fixture_inflight_refs_protected_and_terminal_only_prunable(self) -> None:
+        # Base fixture refs mirror the old state.json fixture: the QUEUED and
+        # RUNNING task images are protected, while IMAGE_TASK_TERMINAL_ONLY
+        # (referenced by no inflight task) stays a deletion candidate -- the
+        # interface is the ONLY task-protection source.
+        result = self.run_prune("--apply")
+        self.assert_rmi_succeeds_cleanly(result)
+        targets = set(self.rmi_targets())
+        self.assertNotIn(IMAGE_TASK_QUEUED, targets)
+        self.assertNotIn(IMAGE_TASK_RUNNING, targets)
+        self.assertIn(IMAGE_TASK_TERMINAL_ONLY, targets)
+
+    def test_empty_refs_list_is_normal_operation(self) -> None:
+        # No inflight tasks -> a 200 with an empty refs list is normal
+        # operation: no failure reported and no extra protection gained.
+        self.sandbox_service.set_refs([])
         result = self.run_prune("--apply")
         self.assert_rmi_succeeds_cleanly(result)
         self.assertIn(IMAGE_OLD_RUNTIME, self.rmi_targets())
-        self.assertNotIn(f"protected: {IMAGE_OLD_RUNTIME}", result.stdout)
+        self.assertNotIn("unknown/partial", result.stderr)
+        self.assertNotIn("warning:", result.stderr)
 
-    def test_v2_terminal_only_image_from_base_fixture_is_prunable(self) -> None:
-        # Base fixture: IMAGE_TASK_TERMINAL_ONLY is referenced only by FAILED
-        # and CANCELED tasks -> it must be a deletion candidate.
+    def test_service_down_fail_closed(self) -> None:
+        # Closed port: connection refused must fail closed BEFORE any rmi,
+        # with the failure reported on stderr (both the python fetch detail
+        # and the report_problem funnel name the interface and the URL).
+        self.env["AF_SANDBOX_SERVICE_URL"] = self.closed_port_url()
         result = self.run_prune("--apply")
-        self.assert_rmi_succeeds_cleanly(result)
-        self.assertIn(IMAGE_TASK_TERMINAL_ONLY, self.rmi_targets())
-
-    def test_v1_records_tolerated_and_gain_no_extra_protection(self) -> None:
-        # sandbox_task_store_v1 records carry no runtime_image_ref. The
-        # script must not crash on them (including malformed records) and
-        # must NOT fall back to the legacy camelCase key: the QUEUED record
-        # below carries a legacy runtimeImageDigest, which must gain nothing.
-        self.write_state(
-            {
-                "schema_version": "sandbox_task_store_v1",
-                "tasks": {
-                    "legacy-no-ref": {"status": "RUNNING"},
-                    "legacy-camelcase": {
-                        "status": "QUEUED",
-                        "runtimeImageDigest": IMAGE_OLD_RUNTIME,
-                    },
-                    "legacy-malformed": "not-even-a-dict",
-                },
-            }
+        self.assert_fail_closed(result)
+        self.assertIn("inflight-image-refs", result.stderr)
+        self.assertIn("unreachable", result.stderr)
+        self.assertEqual(
+            self.calls_for("rmi"),
+            [],
+            "fail-closed violation: rmi ran despite an unreachable service",
         )
+
+    def test_non_200_status_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(503, b"unavailable")
         result = self.run_prune("--apply")
-        self.assert_rmi_succeeds_cleanly(result)
-        self.assertIn(IMAGE_OLD_RUNTIME, self.rmi_targets())
+        self.assert_fail_closed(result)
+        self.assertIn("non-200 status", result.stderr)
+
+    def test_invalid_json_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(200, b"{ this is not json")
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn("malformed response", result.stderr)
+
+    def test_refs_not_a_list_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(200, b'{"refs": "queued-ref"}')
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn("malformed response", result.stderr)
+
+    def test_refs_key_missing_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(200, b'{"nope": []}')
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn("malformed response", result.stderr)
+
+    def test_refs_entry_not_a_string_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(200, b'{"refs": [123]}')
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn("must be strings", result.stderr)
+
+    def test_default_url_derived_from_container_bridge_ip(self) -> None:
+        # AF_SANDBOX_SERVICE_URL unset -> the script derives the base URL
+        # from the service container's bridge IP via `docker inspect
+        # --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}
+        # {{end}}' <container-name>` plus the FIXED port 8095. The fake
+        # docker answers the probe with 127.0.0.1; nothing serves 8095 in
+        # the test environment, so the fetch fails with the DERIVED URL on
+        # stderr -- which pins both halves of the derivation (the inspect
+        # probe recorded in the fake docker argv, and the URL assembly)
+        # without ever binding the fixed production port. PLAN mode: the
+        # failure is an unknown/partial warning and the plan still exits 0.
+        del self.env["AF_SANDBOX_SERVICE_URL"]
+        self.env["FAKE_DOCKER_CONTAINER_IP"] = "127.0.0.1"
+        result = self.run_prune()
+        self.assert_plan_warns_unknown_and_exits_zero(result)
+        inspect_calls = self.calls_for("inspect")
+        self.assertTrue(
+            any(
+                "NetworkSettings.Networks" in " ".join(call)
+                and DEFAULT_SANDBOX_CONTAINER_NAME in call
+                for call in inspect_calls
+            ),
+            f"script never asked docker inspect for the service container's "
+            f"bridge IP: {inspect_calls}",
+        )
+        self.assertIn(
+            "http://127.0.0.1:8095/internal/inflight-image-refs",
+            result.stderr,
+        )
+
+    def test_derivation_container_inspect_failure_fail_closed(self) -> None:
+        # AF_SANDBOX_SERVICE_URL unset AND the service container not
+        # resolvable (docker inspect fails for it): fail-closed -- exit 3,
+        # zero rmi, stderr names the probed container.
+        del self.env["AF_SANDBOX_SERVICE_URL"]
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn(DEFAULT_SANDBOX_CONTAINER_NAME, result.stderr)
 
 
 class ShellDigestReferenceSharedVectorTest(RuntimeImageRetentionTestBase):

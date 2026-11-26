@@ -655,7 +655,8 @@ if is_in_list "python-sandbox-service" "${SELECTED[@]}" || is_in_list "python-sa
   echo "=== Runtime image retention plan (MethodSpec V5 §12, PLAN mode; deletion requires explicit --apply by frog) ==="
   AF_CURRENT_RUNTIME_IMAGE="${AF_CURRENT_RUNTIME_IMAGE:-}" \
   AF_PREVIOUS_RUNTIME_IMAGE="${AF_PREVIOUS_RUNTIME_IMAGE:-}" \
-  AF_STATE_FILE="${AF_STATE_FILE:-$ROOT_DIR/data/sandbox_tasks/state.json}" \
+  AF_SANDBOX_SERVICE_URL="${AF_SANDBOX_SERVICE_URL:-}" \
+  AF_SANDBOX_CONTAINER_NAME="${AF_SANDBOX_CONTAINER_NAME:-}" \
     bash "$ROOT_DIR/pythonSandboxService/scripts/prune_runtime_images.sh"
 fi
 

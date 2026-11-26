@@ -760,10 +760,11 @@ services:
       # 留空会被 python-sandbox-service 配置加载拒绝（fail-fast），默认 alphafrog-sandbox。
       AF_SANDBOX_CHILD_USER: ${AF_SANDBOX_CHILD_USER:-alphafrog-sandbox}
       # MethodSpec V5 §12 运行时镜像保留（pythonSandboxService/scripts/prune_runtime_images.sh）：
-      # 保护集 = 当前镜像 + 上一代镜像 + state.json 中 QUEUED/RUNNING 任务引用的镜像 + 运行中容器镜像。
+      # 保护集 = 当前镜像 + 上一代镜像 + 服务只读接口 /internal/inflight-image-refs
+      # 返回的 QUEUED/RUNNING 任务镜像引用 + 运行中容器镜像（宿主机上的清理脚本
+      # 直接向本服务发只读 HTTP 请求，不再读取 state.json 状态文件）。
       AF_CURRENT_RUNTIME_IMAGE: ${AF_CURRENT_RUNTIME_IMAGE:-}
       AF_PREVIOUS_RUNTIME_IMAGE: ${AF_PREVIOUS_RUNTIME_IMAGE:-}
-      AF_STATE_FILE: ${AF_STATE_FILE:-/data/sandbox_tasks/state.json}
       AF_SANDBOX_SKIP_ENVIRONMENT_SETUP: ${AF_SANDBOX_SKIP_ENVIRONMENT_SETUP:-true}
       AF_SANDBOX_PREINSTALLED_LIBRARIES: ${AF_SANDBOX_PREINSTALLED_LIBRARIES:-numpy,pandas,matplotlib,scipy}
       # Data-intense P0 保持一任务一容器，使内存上限与 resourceUsage 可归属到单个 attempt。

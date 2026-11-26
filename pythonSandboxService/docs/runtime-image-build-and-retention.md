@@ -219,8 +219,9 @@ identical to `scripts/build_runtime_manifest.py::validate_af_sandbox_image`
 ## 6. Image retention: plan by default, `--apply` deletes
 
 Spec §12 lines 1309–1310: 保留脚本默认只显示计划，显式 `--apply` 才删除。只处理带
-`com.alphafrog.runtime=true` 标签的镜像，保护当前、上一代、`state.json` 中
-QUEUED/RUNNING 任务引用和 Docker 正在使用的镜像，不碰未知镜像。
+`com.alphafrog.runtime=true` 标签的镜像，保护当前、上一代、沙箱服务只读接口
+`/internal/inflight-image-refs` 返回的 QUEUED/RUNNING 任务镜像引用和 Docker
+正在使用的镜像，不碰未知镜像。
 
 `scripts/prune_runtime_images.sh`:
 
@@ -232,23 +233,33 @@ QUEUED/RUNNING 任务引用和 Docker 正在使用的镜像，不碰未知镜像
 - **Protection set** (never removed):
   - `$AF_CURRENT_RUNTIME_IMAGE` (current production image);
   - `$AF_PREVIOUS_RUNTIME_IMAGE` (previous generation);
-  - `runtime_image_ref` of every `QUEUED`/`RUNNING` task in `$AF_STATE_FILE`
-    (the task store JSON, `{"tasks": {...}}`). The durable schema
-    `sandbox_task_store_v2` freezes the per-task image reference as the
-    snake_case key `runtime_image_ref`; refs referenced ONLY by terminal
-    tasks (`SUCCEEDED`/`FAILED`/`CANCELED`) are NOT protected, and legacy
-    `sandbox_task_store_v1` records (no `runtime_image_ref`) are tolerated
-    without crashing and without gaining extra protection;
+  - the image refs of every `QUEUED`/`RUNNING` task, fetched from the
+    sandbox service read-only interface `GET /internal/inflight-image-refs`
+    (`{"refs": [...]}`, the DISTINCT `runtime_image_ref` of all inflight
+    tasks; since step S3 the service keeps task state in PostgreSQL and the
+    `state.json` file store is gone). Refs referenced ONLY by terminal
+    tasks (`SUCCEEDED`/`FAILED`/`CANCELED`) are filtered out service-side
+    and are NOT protected. The script derives the service base URL from
+    `$AF_SANDBOX_SERVICE_URL`, or — when that is unset — from the bridge IP
+    of the service container (`$AF_SANDBOX_CONTAINER_NAME`, default
+    `alphafrog-python-sandbox-service`) plus the fixed port 8095. ANY
+    failure (container not resolvable, unreachable, non-200 status,
+    timeout, malformed JSON, wrong response shape) is fail-closed in
+    `--apply` mode: abort with exit 3 BEFORE any deletion;
   - images in use by running containers (per `docker ps`).
-- Deletion set = runtime candidates minus protection set. JSON parsing uses
-  python3 stdlib only (no jq); the script is bash-3.2 compatible.
+- Deletion set = runtime candidates minus protection set. JSON parsing and
+  the HTTP fetch use python3 stdlib only (no jq); the script is bash-3.2
+  compatible.
 
 ## 7. Deployment wiring
 
 - `docker-compose.yml` (`python-sandbox-service`): `AF_SANDBOX_IMAGE` plus
   `AF_SANDBOX_IMAGE_ALLOW_DEV_TAG` (empty default) and the retention
-  protection-set vars `AF_CURRENT_RUNTIME_IMAGE`, `AF_PREVIOUS_RUNTIME_IMAGE`,
-  `AF_STATE_FILE` — see comments in the compose file.
+  protection-set vars `AF_CURRENT_RUNTIME_IMAGE`,
+  `AF_PREVIOUS_RUNTIME_IMAGE` — see comments in the compose file. The
+  QUEUED/RUNNING task-image protections are no longer wired through compose
+  environment: the host-side prune script reads them from the service's
+  read-only interface `GET /internal/inflight-image-refs`.
 - `docker.env.example`: same variables with safe defaults and comments, plus
   the build/deploy-time release-gate escape hatch
   `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD` (empty default; never implicit).
