@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from psycopg.rows import dict_row
 
@@ -497,17 +497,27 @@ def record_container_id(conn, *, task_id: str, container_id: Optional[str]) -> N
 
 # ---------------------------------------------------------------- 规则 3：租约与清理
 
-def renew_leases(conn, *, instance_id: str, lease_seconds: float) -> int:
-    """持有实例给自己在跑的任务续租。返回续上的条数。"""
+def renew_leases(
+    conn, *, instance_id: str, lease_seconds: float, task_ids: Sequence[str]
+) -> int:
+    """持有实例给指定的、自己正在执行的任务续租。返回续上的条数。
+
+    只续调用方点名的前台任务（工作进程正在执行的那些），不按「本实例持有的全部运行中任务」续：
+    执行过程一旦异常退出，调用方就不再点名它，租约到期后由 expire_leases 记失败。
+    不属于本实例或已不是运行中的任务不会被续上。
+    """
+    task_ids = list(task_ids)
+    if not task_ids:
+        return 0
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
                 """
                 UPDATE alphafrog_sandbox_task
                 SET lease_expires_at = now() + make_interval(secs => %s)
-                WHERE owner_instance_id = %s AND status = 'RUNNING'
+                WHERE owner_instance_id = %s AND status = 'RUNNING' AND task_id = ANY(%s::uuid[])
                 """,
-                (lease_seconds, instance_id),
+                (lease_seconds, instance_id, task_ids),
             )
             return cur.rowcount
 

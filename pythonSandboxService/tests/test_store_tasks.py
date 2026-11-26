@@ -463,7 +463,7 @@ class LeaseTests(_StoreTestBase):
         a = self.add_task("run-l", ws)
         b = self.add_task("run-l", ws, call="c2")
         self.begin(a.task_id)
-        self.assertEqual(self.store.renew_leases(), 1)
+        self.assertEqual(self.store.renew_leases([a.task_id]), 1)
         self.expire_now(a.task_id)
         self.assertEqual(self.store.expire_leases(), (1, 1, 1))
         expired = self.store.get(a.task_id)
@@ -523,8 +523,11 @@ class LeaseTests(_StoreTestBase):
         self.begin(a.task_id)
         other = DurableTaskStore(_DSN, instance_id="inst-2")
         self.addCleanup(other.close)
-        self.assertEqual(other.renew_leases(), 0)
-        self.assertEqual(self.store.renew_leases(), 1)
+        self.assertEqual(other.renew_leases([a.task_id]), 0)
+        self.assertEqual(self.store.renew_leases([a.task_id]), 1)
+        # 续租跟随执行过程：没有点名的任务不续（工作进程已放弃的任务就让它到期）
+        self.assertEqual(self.store.renew_leases([]), 0)
+        self.assertEqual(self.store.renew_leases([str(uuid.uuid4())]), 0)
 
     def test_queue_timeout_counts_from_created_at_including_workspace_wait(self) -> None:
         """规则 2：从登记时刻起等待超过上限的排队任务记失败，包括因工作区被占用而等待的任务。"""

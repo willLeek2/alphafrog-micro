@@ -476,17 +476,27 @@ async def _workspace_deferral_sweeper():
             logger.exception("workspace deferral sweeper error")
 
 
-async def _lease_renew_loop():
-    """本实例持有的运行中任务定时续租（设计 3.3 规则 3）。
+# 本实例此刻正在执行的任务号：工作进程领取任务时登记，执行结束（无论正常还是异常）时注销。
+# 续租循环只给这些任务续租，所以执行过程一旦异常退出，任务不再被续租，按租约到期处理。
+# 只在事件循环线程里读写，不需要加锁。
+_executing_task_ids: set[str] = set()
 
-    续租跟随任务的执行过程：执行过程异常退出（进程被杀）就不再续租，
-    租约到期后由到期扫描把任务记失败。数据库连接被服务端断开等错误只记
-    日志，循环不退出，下一轮再试。
+
+async def _lease_renew_loop():
+    """本实例正在执行的任务定时续租（设计 3.3 规则 3）。
+
+    续租跟随任务的执行过程：只给工作进程正在执行的任务（_executing_task_ids）续租。
+    执行过程异常退出——进程被杀，或者工作进程在任务还是运行中时就放弃——任务就不再被
+    续租，租约到期后由到期扫描把任务记失败。没有在执行的任务时不碰数据库。
+    数据库连接被服务端断开等错误只记日志，循环不退出，下一轮再试。
     """
     while True:
         try:
             await asyncio.sleep(config.store_lease_renew_seconds)
-            renewed = await asyncio.to_thread(task_store.renew_leases)
+            executing = tuple(_executing_task_ids)
+            if not executing:
+                continue
+            renewed = await asyncio.to_thread(task_store.renew_leases, executing)
             if renewed:
                 # 每 30 秒一次的常规续租只记调试日志，不刷屏
                 logger.debug("LEASE_RENEWED count=%s", renewed)
@@ -642,10 +652,13 @@ async def process_task(task: Task, worker_id: int):
     # state is persisted.  register() is idempotent, so a handle created by
     # an earlier interleaving is reused, never replaced.
     cancel_registry.register(task.task_id)
+    # 从这里到执行结束，续租循环会给这个任务续租；工作进程无论怎么退出都会注销它。
+    _executing_task_ids.add(task.task_id)
     try:
         await _process_task_inner(task, worker_id)
     finally:
         cancel_registry.unregister(task.task_id)
+        _executing_task_ids.discard(task.task_id)
 
 
 async def _process_task_inner(task: Task, worker_id: int):

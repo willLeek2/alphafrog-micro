@@ -8,7 +8,7 @@ list_queued_tasks（启动时只取排队中的任务，运行中的任务交给
 from __future__ import annotations
 
 import uuid
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import psycopg
 
@@ -177,10 +177,19 @@ class DurableTaskStore:
 
     # ------------------------------------------------------------ 后台动作
 
-    def renew_leases(self) -> int:
-        """本实例持有的运行中任务全部续租。返回续上的条数。"""
+    def renew_leases(self, task_ids: Sequence[str]) -> int:
+        """给本实例正在执行的指定任务续租（只续其中仍是运行中、且归本实例持有的）。返回续上的条数。
+
+        调用方只点名工作进程正在执行的任务：执行过程异常退出的任务不再被点名，租约到期后记失败。
+        名单为空时不碰数据库。
+        """
+        task_ids = list(task_ids)
+        if not task_ids:
+            return 0
         with self._pool.connection() as conn:
-            return tasks.renew_leases(conn, instance_id=self.instance_id, lease_seconds=self.lease_seconds)
+            return tasks.renew_leases(
+                conn, instance_id=self.instance_id, lease_seconds=self.lease_seconds, task_ids=task_ids
+            )
 
     def expire_leases(self, batch: int = 100) -> Tuple[int, int, int]:
         """把到期的运行中任务记失败并处理所属工作区，返回 (任务数, 标脏的工作区数, 一并记失败的排队任务数)。"""
