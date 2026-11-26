@@ -24,8 +24,8 @@ from app.config import (  # noqa: E402
 from app.sandbox_runner import (  # noqa: E402
     _atomic_copy_text_to_runtime,
     _build_agent_run_metadata_documents,
-    create_sandbox_session,
 )
+from app.security import open_task_container  # noqa: E402
 
 # Shared accept/reject vectors (single source of truth pinning identical
 # semantics at every digest-validation entry point, Spec §12 hardening).
@@ -98,7 +98,7 @@ class DataIntenseRuntimeTest(unittest.TestCase):
         class FakeSession:
             def __init__(self, **kwargs):
                 captured.update(kwargs)
-                # Post-open non-root contract (260818): create_sandbox_session
+                # Post-open non-root contract (260818): open_task_container
                 # installs the root-exec guards and verifies the live
                 # identity, both against the container proxy.
                 self.container = types.SimpleNamespace(
@@ -110,7 +110,7 @@ class DataIntenseRuntimeTest(unittest.TestCase):
                 return None
 
             def execute_command(self, command: str):
-                # create_sandbox_session verifies the container user's
+                # open_task_container verifies the container user's
                 # LIVE identity after open() (grace round-3).
                 flag = command.split()[-1]
                 uid_gid = {"-u": "10000", "-g": "10001"}.get(flag, "")
@@ -127,9 +127,10 @@ class DataIntenseRuntimeTest(unittest.TestCase):
             clear=True,
         ):
             config = load_config()
-        with patch("app.sandbox_runner.SandboxSession", FakeSession):
-            create_sandbox_session(
+        with patch("app.security.session.SandboxSession", FakeSession):
+            open_task_container(
                 config,
+                task_id="heavy",
                 execution_timeout=60,
                 memory_limit_bytes=config.heavy_memory_limit_bytes,
             )

@@ -8,7 +8,7 @@ import types
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 llm_sandbox = types.ModuleType("llm_sandbox")
 llm_sandbox.SandboxSession = object
@@ -19,12 +19,14 @@ sys.modules.setdefault("llm_sandbox.exceptions", llm_sandbox_exceptions)
 
 from app.config import SandboxConfig  # noqa: E402
 from app.models import ExecutionEnvironment  # noqa: E402
+from app.security import (  # noqa: E402
+    ConfigurationError,
+    validate_dynamic_install_safety,
+)
 from app.sandbox_runner import (  # noqa: E402
     SANDBOX_LOADER_FILES,
-    ConfigurationError,
     _loader_smoke_check_command,
     run_in_open_session,
-    validate_dynamic_install_safety,
 )
 
 
@@ -50,7 +52,7 @@ def _test_config() -> SandboxConfig:
 class _PutArchiveRecorder:
     """Host-side fake for the non-root staging path (260818): production
     staging hands a tar owned by the container user to docker
-    ``put_archive`` (app.container_copy) instead of llm-sandbox's
+    ``put_archive`` (app.security.container_copy) instead of llm-sandbox's
     ``copy_to_runtime`` (root chown).  This recorder parses the tar and
     records ``(payload_bytes, dest_path)`` per member; container
     destination paths stay container paths, nothing touches the host
@@ -80,7 +82,7 @@ def _equip_nonroot(fake) -> None:
     ``(uid, gid)`` identity that ``prime_container_identity`` installs on
     REAL sessions at creation time (so the in-container ``id -u``/``id -g``
     lookup never runs in these suites)."""
-    from app.container_copy import CONTAINER_IDENTITY_ATTR
+    from app.security.container_copy import CONTAINER_IDENTITY_ATTR
 
     fake.container = _PutArchiveRecorder()
     setattr(fake, CONTAINER_IDENTITY_ATTR, (10000, 10001))
@@ -450,7 +452,7 @@ class SandboxRunnerContainerWriteTest(unittest.TestCase):
         """Verify the container-global runtime-environment.json is
         copy_to_runtime'd into the container at <workdir>/runtime-environment.json.
         codex (A) plan 2026-08-08 23:06: the file path is the container-global
-        <workdir>/runtime-environment.json set by create_sandbox_session. D15
+        <workdir>/runtime-environment.json set by open_task_container. D15
         §4.2 (Scenario B, 2026-08-10) additionally removed the per-task
         sitecustomize.py write altogether — AF_TASK_* now travels via the
         task-local wrapper-input.json taskEnvironment field. Without the
@@ -1049,7 +1051,7 @@ class WriteRuntimeEnvironmentToContainerTest(unittest.TestCase):
     """260808-finance-methodspec-v5 codex rework 2026-08-08 22:49,
     updated 260818: write_runtime_environment_to_container delegates
     persistence to the NON-ROOT staging path (container.put_archive via
-    app.container_copy). The tempfile is local-only and MUST be cleaned
+    app.security.container_copy). The tempfile is local-only and MUST be cleaned
     up after the staging attempt, even on failure (no leaked
     service-host files).
     """
@@ -1151,9 +1153,9 @@ class WriteRuntimeEnvironmentToContainerTest(unittest.TestCase):
 class RunInSandboxInitFailClosedTest(unittest.TestCase):
     """codex 2026-08-08 23:28 (msg 0d67cf11) init fail-closed lifecycle:
     ``initialize_runtime_environment`` MUST run inside the same
-    ``try/finally session.close()`` as ``run_in_open_session``. If the
+    ``try/finally container.close(...)`` as ``run_in_open_session``. If the
     helper raises (collect or container write), the freshly-created
-    session/container MUST be closed exactly once so we don't leak
+    container MUST be closed exactly once so we don't leak
     containers into the pool.
     """
 
@@ -1162,6 +1164,7 @@ class RunInSandboxInitFailClosedTest(unittest.TestCase):
 
     def test_initialize_failure_closes_session_exactly_once(self) -> None:
         from app import sandbox_runner
+        from app.security import TaskContainer
 
         class _TrackingSession:
             def __init__(self) -> None:
@@ -1174,11 +1177,18 @@ class RunInSandboxInitFailClosedTest(unittest.TestCase):
                 raise RuntimeError("container copy unreachable")
 
         tracking_session = _TrackingSession()
+        # 假容器对象：close 走真实 TaskContainer.close 的语义（内部会关掉
+        # 会话），只在外面包一层 spy 记录主干传入的 task_result。
+        real_container = TaskContainer(self._config(), task_id="task-init-leak")
+        real_container.session = tracking_session
+        real_container.container_id = "container-init-leak"
+        fake_container = types.SimpleNamespace(
+            session=tracking_session,
+            container_id="container-init-leak",
+            close=Mock(side_effect=real_container.close),
+        )
 
-        def fake_create(config, **kwargs):
-            return tracking_session
-
-        with patch.object(sandbox_runner, "create_sandbox_session", side_effect=fake_create):
+        with patch.object(sandbox_runner, "open_task_container", return_value=fake_container):
             with self.assertRaises(RuntimeError):
                 sandbox_runner.run_in_sandbox(
                     self._config(),
@@ -1190,6 +1200,7 @@ class RunInSandboxInitFailClosedTest(unittest.TestCase):
                     None,
                     5.0,
                 )
+        fake_container.close.assert_called_once_with(task_result=None)
         self.assertEqual(
             1, tracking_session.close_count,
             "run_in_sandbox init failure MUST close the just-created "
@@ -1206,13 +1217,18 @@ class RunInSandboxInitFailClosedTest(unittest.TestCase):
             def copy_to_runtime(self, source: str, dest_path: str) -> None:
                 raise RuntimeError("container copy unreachable")
 
+        fake_container = types.SimpleNamespace(
+            session=_TrackingSession(),
+            container_id="container-init-leak",
+            close=Mock(return_value=False),
+        )
         run_calls = []
 
         def fake_run_in_open_session(*args, **kwargs):
             run_calls.append((args, kwargs))
             return {}
 
-        with patch.object(sandbox_runner, "create_sandbox_session", return_value=_TrackingSession()), \
+        with patch.object(sandbox_runner, "open_task_container", return_value=fake_container), \
             patch.object(sandbox_runner, "run_in_open_session", side_effect=fake_run_in_open_session):
             with self.assertRaises(RuntimeError):
                 sandbox_runner.run_in_sandbox(
@@ -1225,6 +1241,7 @@ class RunInSandboxInitFailClosedTest(unittest.TestCase):
                     None,
                     5.0,
                 )
+        fake_container.close.assert_called_once_with(task_result=None)
         self.assertEqual(
             [], run_calls,
             "run_in_open_session MUST NOT be invoked when initialize raises; "

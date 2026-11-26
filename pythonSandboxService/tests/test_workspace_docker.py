@@ -94,7 +94,7 @@ class WorkspaceDirectoryDockerTests(unittest.TestCase):
     # -- helpers ---------------------------------------------------------
 
     def _prepare_dir(self) -> Path:
-        from app.sandbox_runner import _prepare_persistent_workspace_dir
+        from app.security.session import _prepare_persistent_workspace_dir
 
         host_dir = self.root / str(uuid.uuid4())
         _prepare_persistent_workspace_dir(str(host_dir))
@@ -102,7 +102,7 @@ class WorkspaceDirectoryDockerTests(unittest.TestCase):
 
     def _oneshot(self, host_dir: Path, user: str, script: str
                  ) -> subprocess.CompletedProcess:
-        from app.sandbox_runner import CONTAINER_PERSISTENT_WORKSPACE_MOUNT
+        from app.security import CONTAINER_PERSISTENT_WORKSPACE_MOUNT
 
         return _docker(
             "run", "--rm",
@@ -185,7 +185,7 @@ class RestartSweepDockerTests(StoreTestBase):
 
     def test_restart_sweep_stops_only_matched_containers(self) -> None:
         from app.models import Task, TaskStatus
-        from app.sandbox_runner import reconcile_workspace_containers
+        from app.security import reconcile_workspace_containers
 
         workspace_id = self.store.acquire_workspace(
             AcquireWorkspaceRequest(run_id="run-sweep")

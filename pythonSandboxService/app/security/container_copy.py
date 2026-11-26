@@ -30,13 +30,12 @@ NOTHING ever runs as root inside a sandbox container, so this module:
 from __future__ import annotations
 
 import io
-import os
 import posixpath
 import shlex
 import tarfile
 from pathlib import Path
 
-from .config import reject_root_container_user
+from ..config import reject_root_container_user
 
 CONTAINER_IDENTITY_ATTR = "af_container_uid_gid"
 

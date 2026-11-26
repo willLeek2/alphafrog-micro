@@ -57,10 +57,10 @@ from .models import (
 from .nacos_config import DynamicSandboxConfig, start_nacos_listener
 from .retry_classification import classify_terminal_retryable
 from .runtime_image_verify import build_docker_client, verify_local_image_id
-from .sandbox_runner import (
+from .sandbox_runner import run_in_sandbox
+from .security import (
     WorkspaceMount,
     reconcile_workspace_containers,
-    run_in_sandbox,
     verify_workspace_containers_stopped,
 )
 from .store import (

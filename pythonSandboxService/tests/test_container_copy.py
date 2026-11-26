@@ -1,5 +1,5 @@
 # === work-package-C (ccqwen) ===
-"""Tests for app.container_copy — the non-root staging path (260818).
+"""Tests for app.security.container_copy — the non-root staging path (260818).
 
 grace review on 874b77ad required the replacement copy path to PROVE, in
 tests, that:
@@ -14,7 +14,7 @@ tests, that:
 4. every production copy entry point routes through this module instead
    of ``session.copy_to_runtime`` (whose library implementation execs
    ``chown -R`` as root — see the module docstring of
-   app/container_copy.py).
+   app/security/container_copy.py).
 
 The docker ``put_archive`` call is faked host-side: the tar bytes are
 parsed directly for the ownership/mode assertions and extracted onto the
@@ -47,8 +47,8 @@ if "llm_sandbox" not in sys.modules:
     _llm_sandbox_exceptions.SandboxTimeoutError = TimeoutError
     sys.modules["llm_sandbox.exceptions"] = _llm_sandbox_exceptions
 
-from app import container_copy  # noqa: E402
-from app.container_copy import (  # noqa: E402
+from app.security import container_copy  # noqa: E402
+from app.security.container_copy import (  # noqa: E402
     CONTAINER_IDENTITY_ATTR,
     NonRootContractError,
     copy_file_to_container,

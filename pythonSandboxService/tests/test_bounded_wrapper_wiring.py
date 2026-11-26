@@ -153,7 +153,7 @@ class HostArchiveContainer:
     ``put_archive(dest_dir, tar_bytes)`` extracts each tar member into the
     literal host directory (fakes use host paths as container paths) and
     records ``(dest_dir, name, uid, gid, mode, size)`` per entry so tests
-    can assert the non-root ownership contract of app.container_copy.
+    can assert the non-root ownership contract of app.security.container_copy.
     """
 
     def __init__(self) -> None:
@@ -207,7 +207,7 @@ class FakeContainerSession:
         # Non-root copy path (grace review): a host-backed stand-in for the
         # docker container object — put_archive extracts the staged tar into
         # the literal host dir and RECORDS each entry's uid/gid/mode so tests
-        # can assert the ownership contract of app.container_copy.
+        # can assert the ownership contract of app.security.container_copy.
         self.container = HostArchiveContainer()
         if not skip_environment_setup:
             venv_python = Path(self.python_executable_path)
@@ -227,7 +227,7 @@ class FakeContainerSession:
         # here means a regression back to its root-chown copy path.
         raise AssertionError(
             "session.copy_to_runtime must never be called: staging goes "
-            "through app.container_copy (no-root contract)"
+            "through app.security.container_copy (no-root contract)"
         )
 
     def execute_command(self, command: str, workdir=None):

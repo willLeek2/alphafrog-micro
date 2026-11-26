@@ -1235,7 +1235,7 @@ class DeleteContainerCheckTests(LifecycleStoreTest):
             return self._containers
 
     def test_unknown_task_and_wrong_generation_are_not_stopped(self) -> None:
-        from app.sandbox_runner import verify_workspace_containers_stopped
+        from app.security import verify_workspace_containers_stopped
 
         workspace_id = self.acquire_active_workspace("run-vc")
         task = self.add_ws_task("run-vc", workspace_id)
@@ -1256,7 +1256,7 @@ class DeleteContainerCheckTests(LifecycleStoreTest):
             container = self._FakeContainer(labels)
             client = self._FakeClient([container])
             with patch(
-                "app.sandbox_runner.build_docker_client", return_value=client
+                "app.security.containers.build_docker_client", return_value=client
             ):
                 verified = verify_workspace_containers_stopped(
                     config, self.store, workspace_id
@@ -1266,7 +1266,7 @@ class DeleteContainerCheckTests(LifecycleStoreTest):
             self.assertFalse(container.removed)
 
     def test_fully_matched_container_is_stopped_and_removed(self) -> None:
-        from app.sandbox_runner import verify_workspace_containers_stopped
+        from app.security import verify_workspace_containers_stopped
 
         workspace_id = self.acquire_active_workspace("run-vc2")
         task = self.add_ws_task("run-vc2", workspace_id)
@@ -1280,7 +1280,7 @@ class DeleteContainerCheckTests(LifecycleStoreTest):
             }
         )
         client = self._FakeClient([matched])
-        with patch("app.sandbox_runner.build_docker_client", return_value=client):
+        with patch("app.security.containers.build_docker_client", return_value=client):
             verified = verify_workspace_containers_stopped(
                 config, self.store, workspace_id
             )

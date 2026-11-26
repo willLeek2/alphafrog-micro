@@ -2,7 +2,7 @@
 
 Production staging no longer calls llm-sandbox ``copy_to_runtime`` (it
 execs chown as root); it hands a tar entry owned by the container user to
-the docker container proxy's ``put_archive`` (see app/container_copy.py).
+the docker container proxy's ``put_archive`` (see app/security/container_copy.py).
 Test fakes therefore need a container object whose ``put_archive`` PARSES
 the staged tar instead of extracting it — container destination paths in
 these suites are literal container paths (``/sandbox/...``), not host
@@ -19,7 +19,7 @@ from __future__ import annotations
 import io
 import tarfile
 
-from app.container_copy import CONTAINER_IDENTITY_ATTR
+from app.security.container_copy import CONTAINER_IDENTITY_ATTR
 
 FAKE_CONTAINER_UID = 10000
 FAKE_CONTAINER_GID = 10001
@@ -60,7 +60,7 @@ class RecordingPutArchive:
 
 
 def prime_fake_session(session) -> None:
-    """Equip a fake session for app.container_copy:
+    """Equip a fake session for app.security.container_copy:
 
     * a recording ``container`` proxy (``put_archive`` + ``exec_run``);
     * the cached container identity ``(10000, 10001)`` — the same

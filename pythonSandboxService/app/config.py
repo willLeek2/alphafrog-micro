@@ -237,7 +237,7 @@ def reject_root_container_user(user: str) -> None:
     (case-insensitive), numeric ``0`` on either side, empty fields, extra
     colons, or any other malformed shape.
 
-    Public because app.container_copy reuses this exact parser for the
+    Public because app.security.container_copy reuses this exact parser for the
     runtime root-exec guard — one grammar, no drift between the startup
     config check and the runtime check (grace round-3 MUST-FIX 2).
     """
@@ -346,6 +346,10 @@ class SandboxConfig:
     # load_config always passes the AF_SANDBOX_CHILD_USER-derived value
     # explicitly; the default only exists so test constructors stay small.
     container_user: str = "alphafrog-sandbox"
+    # 容器网络策略开关（AF_SANDBOX_CONTAINER_NETWORK_DISABLED，默认关闭、保持现状）：
+    # 打开后每个任务容器都创建成断网容器（docker 的 NetworkDisabled）。
+    # 本轮只预留封装，启用留给后续安全专项（先定「运行期动态安装依赖」类任务如何联网）。
+    container_network_disabled: bool = False
     # Optional cross-check (local-image-id mode only): a mutable tag that must
     # currently resolve to the SAME local Image ID at startup. Resolution
     # happens exactly once; task creation never re-resolves it.
@@ -483,6 +487,9 @@ def load_config() -> SandboxConfig:
             "default)"
         )
     reject_root_container_user(container_user)
+    container_network_disabled = _parse_bool(
+        os.getenv("AF_SANDBOX_CONTAINER_NETWORK_DISABLED"), default=False
+    )
     # Spec §12: AF_SANDBOX_IMAGE has NO implicit default (the pre-§12 silent
     # fallback to "alphafrog-sandbox-runtime:latest" is removed).
     # 260814 scheduler-03: which reference grammar applies is selected by
@@ -739,6 +746,7 @@ def load_config() -> SandboxConfig:
         log_level=log_level,
         sandbox_image=sandbox_image,
         container_user=container_user,
+        container_network_disabled=container_network_disabled,
         verify_mode=verify_mode,
         image_tag_check=image_tag_check,
         skip_environment_setup=skip_environment_setup,

@@ -61,6 +61,9 @@ from app.models import (  # noqa: E402
     TaskStatus,
     WorkspaceStatus,
 )
+from app.security import TaskContainer  # noqa: E402
+from app.security import containers as security_containers  # noqa: E402
+from app.security.session import _prepare_persistent_workspace_dir  # noqa: E402
 from app.store import CompletionCandidate  # noqa: E402
 
 
@@ -91,8 +94,8 @@ class ContainerProofTests(unittest.TestCase):
         client = mock.Mock()
         client.containers.get.side_effect = error
         client.containers.get.return_value = container
-        with mock.patch.object(sandbox_runner, "build_docker_client", return_value=client):
-            result = sandbox_runner.verify_completed_task_container(
+        with mock.patch.object(security_containers, "build_docker_client", return_value=client):
+            result = security_containers.verify_completed_task_container(
                 CONTAINER_ID, expected, after_close=after_close,
             )
         client.containers.get.assert_called_once_with(CONTAINER_ID)
@@ -126,7 +129,10 @@ class ContainerProofTests(unittest.TestCase):
             config = _test_config(Path(directory), skip_environment_setup=False)
             session = SimpleNamespace(container_id=CONTAINER_ID,
                                       close=mock.Mock(side_effect=RuntimeError("close failed")))
-            with mock.patch.object(sandbox_runner, "create_sandbox_session", return_value=session), \
+            # 真实 TaskContainer 承担关闭语义：主体没有结果时，关闭失败必须抛出。
+            container = TaskContainer(config, task_id="plain")
+            container.session = session
+            with mock.patch.object(sandbox_runner, "open_task_container", return_value=container), \
                  mock.patch.object(sandbox_runner, "initialize_runtime_environment", return_value=None), \
                  mock.patch.object(sandbox_runner, "run_in_open_session", return_value={"exit_code": 0}):
                 with self.assertRaisesRegex(RuntimeError, "close failed"):
@@ -382,11 +388,21 @@ class WorkspaceFailureChainTests(StoreTestBase):
                     raise RuntimeError("close failed")
                 # 模拟 SDK 吞掉 stop 失败，close 正常返回但容器仍在运行。
 
-        def create_session(*args, **kwargs):
-            self.attrs = container_attrs(kwargs["container_labels"])
+        def create_container(config, *, task_id, workspace_mount=None, **kwargs):
+            self.attrs = container_attrs(
+                workspace_mount.labels if workspace_mount is not None else None
+            )
             self.attrs["State"]["OOMKilled"] = self.extra_oom
             self.removed = False
-            return Session(self.root, skip_environment_setup=False)
+            # 真实 TaskContainer 承担打开/关闭语义（宿主机目录准备、关闭前后
+            # 核验、失败时的结果保留）；这里替身只覆盖「创建容器」这一步，
+            # open() 里容器出现之前的宿主机目录准备要在替身里重演。
+            if workspace_mount is not None:
+                _prepare_persistent_workspace_dir(workspace_mount.host_dir)
+            container = TaskContainer(config, task_id=task_id, workspace_mount=workspace_mount)
+            container.session = Session(self.root, skip_environment_setup=False)
+            container.container_id = CONTAINER_ID
+            return container
 
         def get_container(container_id):
             from docker.errors import NotFound
@@ -407,11 +423,13 @@ class WorkspaceFailureChainTests(StoreTestBase):
                 dynamic_config=main.DynamicSandboxConfig(self.config),
             ),
             mock.patch.object(main, "_workspace_directory", return_value=self.workspace_dir),
-            mock.patch.object(sandbox_runner, "CONTAINER_PERSISTENT_WORKSPACE_MOUNT", str(self.workspace_dir)),
-            mock.patch.object(sandbox_runner, "create_sandbox_session", side_effect=create_session),
+            # 挂载点常量已搬进安全包，WorkspaceMount.container_path 在那里读取。
+            mock.patch.object(security_containers, "CONTAINER_PERSISTENT_WORKSPACE_MOUNT", str(self.workspace_dir)),
+            mock.patch.object(sandbox_runner, "open_task_container", side_effect=create_container),
             mock.patch.object(sandbox_runner, "initialize_runtime_environment", return_value=None),
-            mock.patch.object(sandbox_runner, "build_docker_client", return_value=client),
-            mock.patch.object(sandbox_runner, "_container_oom_killed", return_value=False),
+            # 容器核验函数的全局 build_docker_client 现在住在安全包里。
+            mock.patch.object(security_containers, "build_docker_client", return_value=client),
+            mock.patch.object(sandbox_runner, "container_was_oom_killed", return_value=False),
             mock.patch.object(sandbox_runner, "_cleanup_task_control_dir", side_effect=lambda *a: self.cleanup_ok),
             mock.patch.dict(os.environ, {"AF_TASK_CONTROL_ROOT": str(self.root / "control")}),
             # 采样器的 Docker 查询也禁止落到真实本机 daemon。

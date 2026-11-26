@@ -9,8 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
-from . import container_copy
 from .models import ExecutionEnvironment, SandboxPackageApi
+from .security import container_copy
 
 
 logger = logging.getLogger(__name__)

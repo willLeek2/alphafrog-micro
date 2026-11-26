@@ -769,6 +769,9 @@ services:
       AF_SANDBOX_PREINSTALLED_LIBRARIES: ${AF_SANDBOX_PREINSTALLED_LIBRARIES:-numpy,pandas,matplotlib,scipy}
       # Data-intense P0 保持一任务一容器，使内存上限与 resourceUsage 可归属到单个 attempt。
       AF_SANDBOX_CONTAINER_MAX_CONCURRENCY: ${AF_SANDBOX_CONTAINER_MAX_CONCURRENCY:-1}
+      # 容器网络策略开关：true 时任务容器创建成断网容器。本轮只预留，默认保持现状；
+      # 启用留给后续安全专项。
+      AF_SANDBOX_CONTAINER_NETWORK_DISABLED: ${AF_SANDBOX_CONTAINER_NETWORK_DISABLED:-false}
       # 014-opt-04 排队期限：任务入队后等待调度的超时上限（秒），超时走 200-data
       # 终态。启动时经 load_config 读一次固化（改后需重启，无热更新）；生效值与
       # 来源从 python-sandbox /health 回读（queue_wait_timeout_seconds/_source）。

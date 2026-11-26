@@ -96,7 +96,7 @@ class _FakeSession:
         self.container = _SessionContainer(self)
         # 非 root 合同：生产在会话创建时预解析容器身份（uid 10000/gid 10001），
         # 这里同样预置缓存，避免 fake 的 id -u/id -g 查询。
-        from app.container_copy import CONTAINER_IDENTITY_ATTR
+        from app.security.container_copy import CONTAINER_IDENTITY_ATTR
 
         setattr(self, CONTAINER_IDENTITY_ATTR, (10000, 10001))
 

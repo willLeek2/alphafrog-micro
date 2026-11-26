@@ -46,9 +46,8 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
         # Imported here (not at module top) so the file still loads — and the
         # tests skip cleanly — when Docker/llm_sandbox is unavailable.
         from app.config import SandboxConfig
+        from app.security import open_task_container
         from app.sandbox_runner import (
-            create_sandbox_session,
-            get_session_container_id,
             run_in_open_session,
             run_in_sandbox,
         )
@@ -78,8 +77,7 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
             workspace_root=str(workspace_root),
             compat_input_path_enabled=True,
         )
-        self._create_sandbox_session = create_sandbox_session
-        self._get_session_container_id = get_session_container_id
+        self._open_task_container = open_task_container
         self._run_in_open_session = run_in_open_session
         self._run_in_sandbox = run_in_sandbox
 
@@ -211,9 +209,12 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
             "print('LEFTOVER:' + ','.join(found))\n"
         )
 
-        session = self._create_sandbox_session(self.config, execution_timeout=30.0)
+        container = self._open_task_container(
+            self.config, task_id="task-timeout", execution_timeout=30.0
+        )
         try:
-            container_id = self._get_session_container_id(session)
+            session = container.session
+            container_id = container.container_id
             started = time.monotonic()
             result_timeout = self._run_in_open_session(
                 self.config,
@@ -264,7 +265,7 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
                 f"container (spec §7.1 实施方式 6): pids={leftover!r}",
             )
         finally:
-            session.close()
+            container.close(task_result=None)
 
     def test_marker_prefix_never_leaks_into_model_facing_output(self) -> None:
         """§18 (任一异步 preview 含金融 marker 必须停止上线) + §7.1
