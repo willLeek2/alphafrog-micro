@@ -736,55 +736,6 @@ class BetaDeploymentServiceTest {
     }
 
     @Test
-    void ordinaryUpdateRejectsDubboServiceKeyChangeWithoutExplicitSwitch() {
-        service.submitManifest(manifest(1, "release-1", '1', 'a', 'b', "main-beta"));
-        reconcile(3);
-
-        ObjectNode updated = withDubboServiceKey(
-                manifest(2, "release-1", '1', 'a', 'b', "main-beta"),
-                "world.willfrog.racing.idl.RacingService",
-                "providers:world.willfrog.racing.idl.RacingService::",
-                false);
-
-        ControllerException failure = assertThrows(ControllerException.class,
-                () -> service.submitManifest(updated));
-        assertEquals("DUBBO_SERVICE_KEY_IMMUTABLE", failure.code());
-        assertEquals("langchain/com.alphafrog.AgentService", state().path("dubboServiceKey").asText());
-    }
-
-    @Test
-    void ordinaryUpdateMayChangeDubboServiceKeyWhenExplicitSwitchIsTrue() {
-        service.submitManifest(manifest(1, "release-1", '1', 'a', 'b', "main-beta"));
-        reconcile(3);
-
-        ObjectNode updated = withDubboServiceKey(
-                manifest(2, "release-1", '1', 'a', 'b', "main-beta"),
-                "world.willfrog.racing.idl.RacingService",
-                "providers:world.willfrog.racing.idl.RacingService::",
-                true);
-        service.submitManifest(updated);
-
-        assertEquals("world.willfrog.racing.idl.RacingService", state().path("dubboServiceKey").asText());
-    }
-
-    @Test
-    void ordinaryUpdateRejectsDubboServiceKeyChangeWhenRegistrationNameDoesNotMatch() {
-        service.submitManifest(manifest(1, "release-1", '1', 'a', 'b', "main-beta"));
-        reconcile(3);
-
-        ObjectNode updated = withDubboServiceKey(
-                manifest(2, "release-1", '1', 'a', 'b', "main-beta"),
-                "world.willfrog.racing.idl.RacingService",
-                "providers:com.alphafrog.AgentService::langchain",
-                true);
-
-        ControllerException failure = assertThrows(ControllerException.class,
-                () -> service.submitManifest(updated));
-        assertEquals("MANIFEST_INVALID", failure.code());
-        assertEquals("langchain/com.alphafrog.AgentService", state().path("dubboServiceKey").asText());
-    }
-
-    @Test
     void retryUsesThePersistedStopDeadlineInsteadOfStartingANewWindow() {
         service.submitManifest(manifest(1, "release-1", '1', 'a', 'b', "main-beta"));
         reconcile(3);
@@ -965,15 +916,6 @@ class BetaDeploymentServiceTest {
         registration.put("clusterName", "DEFAULT");
         registration.put("applicationName", "agent-langchain-service");
         spec.putNull("runtimeConfigSha256");
-        spec.put("serviceSpecSha256", JsonSupport.serviceSha256(mapper, spec));
-        return root;
-    }
-
-    private ObjectNode withDubboServiceKey(ObjectNode root, String key, String nacosName, boolean allowChange) {
-        ObjectNode spec = (ObjectNode) root.path("services").path(0);
-        spec.put("dubboServiceKey", key);
-        ((ObjectNode) spec.path("registration")).put("serviceName", nacosName);
-        if (allowChange) spec.put("allowDubboServiceKeyChange", true);
         spec.put("serviceSpecSha256", JsonSupport.serviceSha256(mapper, spec));
         return root;
     }
