@@ -139,6 +139,11 @@
         "dubboServiceKey": {
           "$ref": "#/$defs/dubboServiceKey"
         },
+        "allowDubboServiceKeyChange": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, an ordinary update may replace this service's dubboServiceKey. Omitted or false keeps the key immutable."
+        },
         "releaseId": {
           "$ref": "#/$defs/opaqueId"
         },

@@ -886,7 +886,8 @@ public class BetaDeploymentService {
             JsonNode spec = findService(manifest, service.path("serviceName").asText());
             if (spec == null)
                 throw new ControllerException("STATE_MANIFEST_MISMATCH", "Leading manifest removed a service");
-            if (!service.path("dubboServiceKey").equals(spec.path("dubboServiceKey")))
+            if (!service.path("dubboServiceKey").equals(spec.path("dubboServiceKey"))
+                    && !spec.path("allowDubboServiceKeyChange").asBoolean(false))
                 throw new ControllerException("STATE_MANIFEST_MISMATCH", "Leading manifest changed a Dubbo service key");
             for (String role : new String[]{"activeInstance", "candidateInstance", "drainingInstance"}) {
                 JsonNode instance = service.path(role);
@@ -935,7 +936,17 @@ public class BetaDeploymentService {
             existing.add(service.path("serviceName").asText());
             service.put("targetManifestVersion", manifest.path("manifestVersion").asLong());
             service.put("targetServiceSpecSha256", spec.path("serviceSpecSha256").asText());
-            service.put("dubboServiceKey", spec.path("dubboServiceKey").asText());
+            String previousKey = service.path("dubboServiceKey").asText();
+            String nextKey = spec.path("dubboServiceKey").asText();
+            if (!previousKey.equals(nextKey)) {
+                log.info("Dubbo service key changed by operator {} at {} for service {}: {} -> {}",
+                        manifest.path("owner").path("ownerId").asText(),
+                        Instant.now(clock),
+                        service.path("serviceName").asText(),
+                        previousKey,
+                        nextKey);
+            }
+            service.put("dubboServiceKey", nextKey);
             if ("CLEAN_RETRYABLE".equals(service.path("lastError").path("recoveryClass").asText())) {
                 service.put("phase", service.path("activeInstance").isObject() ? "STABLE" : "CREATING");
                 service.putNull("failedManifestVersion");
@@ -1116,7 +1127,8 @@ public class BetaDeploymentService {
                     || !oldSpec.path("runtime").path("hostPorts").equals(next.path("runtime").path("hostPorts"))) {
                 throw new ControllerException("SERVICE_LOCATION_IMMUTABLE", "Machine and fixed host ports cannot change during update");
             }
-            if (!oldSpec.path("dubboServiceKey").equals(next.path("dubboServiceKey"))) {
+            if (!oldSpec.path("dubboServiceKey").equals(next.path("dubboServiceKey"))
+                    && !next.path("allowDubboServiceKeyChange").asBoolean(false)) {
                 throw new ControllerException("DUBBO_SERVICE_KEY_IMMUTABLE", "Dubbo service key cannot change during update");
             }
         }
