@@ -44,6 +44,18 @@ class RacingExperimentClientTest {
     }
 
     @Test
+    void evaluateAcceptsOrdinaryDefaultWithAssignmentId() {
+        EvaluationValue value = evaluation(ValueSourceKind.ORDINARY_DEFAULT, "assign-1");
+        RacingService service = mock(RacingService.class);
+        when(service.evaluate(any())).thenReturn(EvaluateReply.newBuilder().setValue(value).build());
+        EvaluationValue actual = client(service).evaluate(context(), "exp-1",
+                ORDINARY_DEFAULT_JSON, ORDINARY_DEFAULT_SOURCE_JSON);
+        assertEquals("7", actual.getValueJson());
+        assertEquals("assign-1", actual.getAssignmentId());
+        assertEquals(ValueSourceKind.ORDINARY_DEFAULT, actual.getSource().getKind());
+    }
+
+    @Test
     void evaluateRejectsExperimentWithoutAssignmentId() {
         EvaluationValue value = evaluation(ValueSourceKind.EXPERIMENT, "");
         RacingService service = mock(RacingService.class);

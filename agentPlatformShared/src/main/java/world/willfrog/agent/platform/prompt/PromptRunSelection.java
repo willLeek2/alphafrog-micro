@@ -226,7 +226,6 @@ public record PromptRunSelection(
                 check(selection.getOrigin().getDefaultRevision() == 0, "结束固定集合不能使用普通默认修订");
             }
             case ORDINARY_DEFAULT -> {
-                check(!experiment.hasAssignmentId(), "实验普通默认不能携带分配编号");
                 validateExperimentDefault(selection, source);
             }
             default -> throw blocked("整组提示词实验的实际来源种类无效");

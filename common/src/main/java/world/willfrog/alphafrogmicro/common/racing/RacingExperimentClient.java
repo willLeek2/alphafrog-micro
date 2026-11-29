@@ -54,8 +54,8 @@ public final class RacingExperimentClient {
                 }
             }
             case ORDINARY_DEFAULT -> {
-                if (!value.getAssignmentId().isEmpty() || source.hasCandidateId()) {
-                    throw failure("PERSISTENCE_UNCONFIRMED", "普通默认回复不能携带分配编号或混入候选身份");
+                if (source.hasCandidateId()) {
+                    throw failure("PERSISTENCE_UNCONFIRMED", "普通默认回复不能混入候选身份");
                 }
                 requireJson(source.getBusinessDefaultSourceJson(), "PERSISTENCE_UNCONFIRMED");
             }

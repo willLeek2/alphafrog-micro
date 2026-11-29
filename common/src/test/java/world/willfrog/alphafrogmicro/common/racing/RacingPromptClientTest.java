@@ -105,6 +105,19 @@ class RacingPromptClientTest {
     }
 
     @Test
+    void getSelectionAcceptsOrdinaryDefaultExperimentWithAssignmentId() {
+        RacingService service = mock(RacingService.class);
+        PromptSelection selection = experimentSelection(ValueSourceKind.ORDINARY_DEFAULT, "assign-1", 1);
+        stubSelection(service, selection);
+        PromptSelection actual = client(service).getSelection(GetPromptSelectionRequest.newBuilder()
+                .setContext(context("racing", GENERATION_A)).setSelectionId("sel-1").build());
+        assertEquals("sel-1", actual.getSelectionId());
+        assertEquals("assign-1", actual.getOrigin().getExperiment().getAssignmentId());
+        assertEquals(ValueSourceKind.ORDINARY_DEFAULT, actual.getOrigin().getExperiment().getValueSource().getKind());
+        assertEquals(1, actual.getOrigin().getDefaultRevision());
+    }
+
+    @Test
     void getSelectionRejectsExperimentWithoutAssignmentId() {
         RacingService service = mock(RacingService.class);
         stubSelection(service, experimentSelection(ValueSourceKind.EXPERIMENT, null, 0));

@@ -193,9 +193,7 @@ public final class RacingPromptClient {
             requireValueSource(valueSource);
             if (valueSource.getKind() == ValueSourceKind.ENDED_FIXED) {
                 require(assignmentId == null, "结束固定值不能携带虚构分配编号");
-            } else if (valueSource.getKind() == ValueSourceKind.ORDINARY_DEFAULT) {
-                require(assignmentId == null, "实验普通默认不能携带分配编号");
-            } else {
+            } else if (valueSource.getKind() != ValueSourceKind.ORDINARY_DEFAULT) {
                 require(assignmentId != null, "实验来源缺少已确认分配编号");
             }
         } else if (valueSource != null) {
@@ -302,9 +300,7 @@ public final class RacingPromptClient {
                 "集合实验来源不属于当前目标范围");
         if (source.getKind() == ValueSourceKind.ENDED_FIXED) {
             require(!experiment.hasAssignmentId(), "结束固定集合不能伪造分配编号");
-        } else if (source.getKind() == ValueSourceKind.ORDINARY_DEFAULT) {
-            require(!experiment.hasAssignmentId(), "实验普通默认不能携带分配编号");
-        } else {
+        } else if (source.getKind() != ValueSourceKind.ORDINARY_DEFAULT) {
             require(experiment.hasAssignmentId(), "集合实验缺少已保存分配");
             requireText(experiment.getAssignmentId(), "集合实验分配编号为空");
         }

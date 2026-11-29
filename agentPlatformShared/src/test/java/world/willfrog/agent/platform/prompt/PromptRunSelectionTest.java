@@ -74,6 +74,16 @@ class PromptRunSelectionTest {
     }
 
     @Test
+    void fromRacingAcceptsOrdinaryDefaultExperimentWithAssignmentId() {
+        PromptRunSelection stored = PromptRunSelection.fromRacing(
+                experimentSelection(ValueSourceKind.ORDINARY_DEFAULT, "assign-1", 1), DATE);
+        assertEquals("assign-1", stored.racingSelection().getOrigin().getExperiment().getAssignmentId());
+        assertEquals(ValueSourceKind.ORDINARY_DEFAULT,
+                stored.racingSelection().getOrigin().getExperiment().getValueSource().getKind());
+        assertEquals(1, stored.racingSelection().getOrigin().getDefaultRevision());
+    }
+
+    @Test
     void fromRacingRejectsExperimentWithoutAssignmentId() {
         ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
                 () -> PromptRunSelection.fromRacing(
