@@ -1,5 +1,7 @@
 package world.willfrog.alphafrogmicro.common.racing;
 
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.util.JsonFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
@@ -8,10 +10,12 @@ import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.racing.idl.GetPromptSelectionRequest;
+import world.willfrog.racing.idl.PromptExperimentSource;
 import world.willfrog.racing.idl.PromptScope;
 import world.willfrog.racing.idl.PromptSelection;
 import world.willfrog.racing.idl.PromptSelectionOrigin;
 import world.willfrog.racing.idl.PromptSelectionReply;
+import world.willfrog.racing.idl.PromptSetDefault;
 import world.willfrog.racing.idl.PromptSetVersionRef;
 import world.willfrog.racing.idl.PromptTargetRef;
 import world.willfrog.racing.idl.RacingError;
@@ -24,6 +28,7 @@ import world.willfrog.racing.idl.ValueSource;
 import world.willfrog.racing.idl.ValueSourceKind;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -84,6 +89,90 @@ class RacingPromptClientTest {
                         .setContext(context("racing", GENERATION_A)).setSelectionId("sel-1").build()));
         assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
         assertEquals("FORBIDDEN", failure.racingFailure().code());
+    }
+
+    @Test
+    void getSelectionAcceptsOrdinaryDefaultExperimentWithoutAssignmentId() {
+        RacingService service = mock(RacingService.class);
+        PromptSelection selection = experimentSelection(ValueSourceKind.ORDINARY_DEFAULT, null, 1);
+        stubSelection(service, selection);
+        PromptSelection actual = client(service).getSelection(GetPromptSelectionRequest.newBuilder()
+                .setContext(context("racing", GENERATION_A)).setSelectionId("sel-1").build());
+        assertEquals("sel-1", actual.getSelectionId());
+        assertFalse(actual.getOrigin().getExperiment().hasAssignmentId());
+        assertEquals(ValueSourceKind.ORDINARY_DEFAULT, actual.getOrigin().getExperiment().getValueSource().getKind());
+        assertEquals(1, actual.getOrigin().getDefaultRevision());
+    }
+
+    @Test
+    void getSelectionRejectsExperimentWithoutAssignmentId() {
+        RacingService service = mock(RacingService.class);
+        stubSelection(service, experimentSelection(ValueSourceKind.EXPERIMENT, null, 0));
+        ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
+                () -> client(service).getSelection(GetPromptSelectionRequest.newBuilder()
+                        .setContext(context("racing", GENERATION_A)).setSelectionId("sel-1").build()));
+        assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
+        assertEquals("集合实验缺少已保存分配", failure.reason());
+    }
+
+    @Test
+    void getSelectionRejectsEndedFixedWithAssignmentId() {
+        RacingService service = mock(RacingService.class);
+        stubSelection(service, experimentSelection(ValueSourceKind.ENDED_FIXED, "assign-1", 0));
+        ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
+                () -> client(service).getSelection(GetPromptSelectionRequest.newBuilder()
+                        .setContext(context("racing", GENERATION_A)).setSelectionId("sel-1").build()));
+        assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
+        assertEquals("结束固定集合不能伪造分配编号", failure.reason());
+    }
+
+    private static void stubSelection(RacingService service, PromptSelection selection) {
+        when(service.getPromptSelection(any())).thenReturn(PromptSelectionReply.newBuilder()
+                .setSelection(selection)
+                .setActualTarget(RuntimeIdentity.newBuilder().setEnvironment("beta")
+                        .setScopeInstanceId("platform-1").setRouteTag("main-beta")
+                        .setDeploymentId("racing").setActualTargetGenerationId(GENERATION_A))
+                .build());
+    }
+
+    private static PromptSelection experimentSelection(ValueSourceKind kind, String assignmentId,
+                                                       long defaultRevision) {
+        PromptScope scope = PromptScope.newBuilder().setEnvironment("beta").setScopeInstanceId("platform-1").build();
+        PromptSetVersionRef version = PromptSetVersionRef.newBuilder().setScope(scope)
+                .setPromptSetId("set-1").setVersion(1).build();
+        ValueSource.Builder source = ValueSource.newBuilder().setKind(kind)
+                .setConfigurationScopeInstanceId("platform-1");
+        if (kind == ValueSourceKind.ORDINARY_DEFAULT) {
+            source.setBusinessDefaultSourceJson(promptSetDefaultJson(scope, version, defaultRevision));
+        } else {
+            source.setConfigurationVersion(1);
+            if (kind == ValueSourceKind.EXPERIMENT) {
+                source.setCandidateId("cand-1");
+            }
+        }
+        PromptExperimentSource.Builder experiment = PromptExperimentSource.newBuilder()
+                .setExperimentId("lane-exp-1").setValueSource(source);
+        if (assignmentId != null) {
+            experiment.setAssignmentId(assignmentId);
+        }
+        return PromptSelection.newBuilder().setRoot(root())
+                .setTarget(target("beta", "platform-1", "main-beta", "racing", GENERATION_A))
+                .setSelectionId("sel-1").setSelectionKey("agent.default_prompt_set")
+                .setSelectedTarget(PromptTargetRef.newBuilder().setPromptSetVersion(version))
+                .setOrigin(PromptSelectionOrigin.newBuilder().setSourceScope(scope)
+                        .setBusinessName("alphafrog.agent").setDefaultRevision(defaultRevision)
+                        .setExperiment(experiment))
+                .build();
+    }
+
+    private static String promptSetDefaultJson(PromptScope scope, PromptSetVersionRef version, long revision) {
+        try {
+            return JsonFormat.printer().omittingInsignificantWhitespace().print(PromptSetDefault.newBuilder()
+                    .setScope(scope).setBusinessName("alphafrog.agent")
+                    .setVersion(version).setRevision(revision).build());
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalStateException(failure);
+        }
     }
 
     private static RacingPromptClient client(RacingService service) {
