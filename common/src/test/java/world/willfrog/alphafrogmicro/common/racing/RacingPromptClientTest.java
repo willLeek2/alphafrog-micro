@@ -118,6 +118,33 @@ class RacingPromptClientTest {
     }
 
     @Test
+    void getSelectionAcceptsExperimentCandidateAndEndedFixedWithZeroDefaultRevision() {
+        RacingService service = mock(RacingService.class);
+        stubSelection(service, experimentSelection(ValueSourceKind.EXPERIMENT, "assign-1", 0));
+        PromptSelection experiment = client(service).getSelection(GetPromptSelectionRequest.newBuilder()
+                .setContext(context("racing", GENERATION_A)).setSelectionId("sel-1").build());
+        assertEquals(0, experiment.getOrigin().getDefaultRevision());
+        assertEquals(ValueSourceKind.EXPERIMENT, experiment.getOrigin().getExperiment().getValueSource().getKind());
+
+        stubSelection(service, experimentSelection(ValueSourceKind.ENDED_FIXED, null, 0));
+        PromptSelection ended = client(service).getSelection(GetPromptSelectionRequest.newBuilder()
+                .setContext(context("racing", GENERATION_A)).setSelectionId("sel-1").build());
+        assertEquals(0, ended.getOrigin().getDefaultRevision());
+        assertEquals(ValueSourceKind.ENDED_FIXED, ended.getOrigin().getExperiment().getValueSource().getKind());
+    }
+
+    @Test
+    void getSelectionRejectsExperimentCandidateWithOrdinaryDefaultRevision() {
+        RacingService service = mock(RacingService.class);
+        stubSelection(service, experimentSelection(ValueSourceKind.EXPERIMENT, "assign-1", 7));
+        ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
+                () -> client(service).getSelection(GetPromptSelectionRequest.newBuilder()
+                        .setContext(context("racing", GENERATION_A)).setSelectionId("sel-1").build()));
+        assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
+        assertEquals("实验候选不能伪造默认修订", failure.reason());
+    }
+
+    @Test
     void getSelectionRejectsExperimentWithoutAssignmentId() {
         RacingService service = mock(RacingService.class);
         stubSelection(service, experimentSelection(ValueSourceKind.EXPERIMENT, null, 0));

@@ -84,6 +84,29 @@ class PromptRunSelectionTest {
     }
 
     @Test
+    void fromRacingAcceptsExperimentCandidateAndEndedFixedWithZeroDefaultRevision() {
+        PromptRunSelection experiment = PromptRunSelection.fromRacing(
+                experimentSelection(ValueSourceKind.EXPERIMENT, "assign-1", 0), DATE);
+        assertEquals(0, experiment.racingSelection().getOrigin().getDefaultRevision());
+        assertEquals(ValueSourceKind.EXPERIMENT,
+                experiment.racingSelection().getOrigin().getExperiment().getValueSource().getKind());
+        PromptRunSelection ended = PromptRunSelection.fromRacing(
+                experimentSelection(ValueSourceKind.ENDED_FIXED, null, 0), DATE);
+        assertEquals(0, ended.racingSelection().getOrigin().getDefaultRevision());
+        assertEquals(ValueSourceKind.ENDED_FIXED,
+                ended.racingSelection().getOrigin().getExperiment().getValueSource().getKind());
+    }
+
+    @Test
+    void fromRacingRejectsExperimentCandidateWithOrdinaryDefaultRevision() {
+        ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
+                () -> PromptRunSelection.fromRacing(
+                        experimentSelection(ValueSourceKind.EXPERIMENT, "assign-1", 7), DATE));
+        assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
+        assertEquals("实验候选不能使用普通默认修订", failure.reason());
+    }
+
+    @Test
     void fromRacingRejectsExperimentWithoutAssignmentId() {
         ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
                 () -> PromptRunSelection.fromRacing(
