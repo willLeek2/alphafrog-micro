@@ -70,7 +70,7 @@ public final class RacingExperimentClient {
         return value;
     }
 
-    /** 业务错误原样抛出；成功时由传输层核对实际处理实例和代际。 */
+    /** 业务错误原样抛出；成功时由传输层核对回执完整。 */
     public ExperimentUsageReceipt recordUsage(RuntimeCallContext context, RecordExperimentUsageRequest request) {
         if (context == null || !context.hasRoot() || !context.hasTarget() || request == null
                 || request.getExperimentId().isBlank() || request.getUsageAttemptId().isBlank()

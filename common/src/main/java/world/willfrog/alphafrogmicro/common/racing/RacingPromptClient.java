@@ -383,11 +383,9 @@ public final class RacingPromptClient {
     }
 
     private static boolean sameLogicalTarget(TargetIdentity expected, TargetIdentity actual) {
-        // transport按本次部署配置核对构建代际，逻辑目标身份保持原值。
         return expected.getEnvironment().equals(actual.getEnvironment())
                 && expected.getTargetScopeInstanceId().equals(actual.getTargetScopeInstanceId())
-                && expected.getTargetRouteTag().equals(actual.getTargetRouteTag())
-                && expected.getTargetDeploymentId().equals(actual.getTargetDeploymentId());
+                && expected.getTargetRouteTag().equals(actual.getTargetRouteTag());
     }
 
     private static void requireValueSource(ValueSource source) {

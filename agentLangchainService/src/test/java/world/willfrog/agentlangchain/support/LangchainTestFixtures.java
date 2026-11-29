@@ -19,7 +19,6 @@ import world.willfrog.agent.platform.prompt.PromptSelectionCoordinator;
 import world.willfrog.agent.platform.service.PromptBootstrapExporter;
 import world.willfrog.agentlangchain.execution.ToolPromptCatalog;
 import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
-import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
 import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
 import world.willfrog.alphafrogmicro.common.racing.input.ModelInputStore;
@@ -409,12 +408,11 @@ public final class LangchainTestFixtures {
                 });
                 return selected;
             });
-            var promptClient = mock(RacingPromptClient.class, org.mockito.Mockito.withSettings().mockMaker("mock-maker-inline"));
             var promptSet = world.willfrog.racing.idl.PromptSetVersion.newBuilder();
             versions.keySet().forEach(fragment -> promptSet.addMembers(
                     world.willfrog.racing.idl.PromptSetMember.newBuilder().setFragmentName(fragment)));
-            when(promptClient.readSet(any())).thenReturn(promptSet.build());
-            reader = new AgentPromptTextReader(contexts, runs, json, promptClient, remote);
+            when(remote.readSet(any(), any())).thenReturn(promptSet.build());
+            reader = new AgentPromptTextReader(contexts, runs, json, remote);
             prompts = new AgentPromptService(llmProperties(), new AgentLlmLocalConfigLoader(json),
                     new DefaultPromptVariantSelector(), reader);
             var storage = mock(RacingInputClient.class, org.mockito.Mockito.withSettings().mockMaker("mock-maker-inline"));

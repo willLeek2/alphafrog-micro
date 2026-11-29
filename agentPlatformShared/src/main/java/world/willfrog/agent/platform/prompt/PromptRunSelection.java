@@ -184,9 +184,7 @@ public record PromptRunSelection(
         checkText(selection.getRoot().getRootId());
         checkText(selection.getTarget().getEnvironment());
         checkText(selection.getTarget().getTargetScopeInstanceId());
-        checkText(selection.getTarget().getTargetDeploymentId());
-        // 逻辑目标由创建身份确定，主范围允许空路由标签。
-        checkText(selection.getTarget().getExpectedTargetGenerationId());
+        // 环境名与平台实例编号必填；主范围允许空路由标签。部署编号和构建代际可随请求携带。
         checkText(selection.getSelectionId());
         checkText(selection.getSelectionKey());
         check(selection.hasSelectedTarget() && selection.getSelectedTarget().hasPromptSetVersion(),

@@ -10,7 +10,7 @@ import world.willfrog.racing.idl.RootIdentity;
 import world.willfrog.racing.idl.RuntimeCallContext;
 import world.willfrog.racing.idl.RuntimeIdentity;
 
-/** 新根冻结可信绑定，重启和子运行沿持久关系读取原绑定，普通发布只刷新本次代际。 */
+/** 新根冻结并确认绑定；后续读取沿持久关系返回原绑定，不再远程确认。 */
 @Component
 public final class ExperimentRunContextFactory {
     private final RacingClientSettings settings;
@@ -47,7 +47,7 @@ public final class ExperimentRunContextFactory {
                 || !settings.ownRouteTag().equals(saved.getRoot().getOwnerRouteTag())) {
             throw RacingCallException.failure("SCOPE_MISMATCH", "当前执行实例不属于根运行保存的原范围");
         }
-        return confirm(saved.toBuilder().setCurrentRunId(runId).setOperationId(operationId).build());
+        return saved.toBuilder().setCurrentRunId(runId).setOperationId(operationId).build();
     }
 
     private RuntimeCallContext confirm(RuntimeCallContext proposed) {
