@@ -55,6 +55,20 @@ class PythonSandboxAtomicReadbackTest {
         verify(service).claimPreparingWaitMember(any(), any(), anyLong(), any(), any(), any(), any());
     }
 
+    @Test void readbackUnavailableStopsAfterThirtyAttempts() throws Exception {
+        var f = new SqlAtomicMemberPreparingTest.Fixture();
+        ToolJobAnchorService service = mock(ToolJobAnchorService.class);
+        when(service.claimPreparingWaitMember(any(), any(), anyLong(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("commit response lost"));
+        when(service.readPreparingWaitMember(any(), any(), anyLong(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("read unavailable"));
+        assertThatThrownBy(() -> store(service).persistPreparingWaitMember("run", f.anchor, 7,
+                "member", f.proof, null, null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("read unavailable");
+        verify(service, times(30)).readPreparingWaitMember(any(), any(), anyLong(), any(), any(), any(), any());
+    }
+
     @Test void unresolvedOwnershipDoesNotPublishAnUnconfirmedPendingProof() throws Exception {
         var f = new SqlAtomicMemberPreparingTest.Fixture();
         ToolJobAnchorService service = uncertain(ToolJobAnchorService.MemberPreparingReadback.OWNERSHIP_LOST);

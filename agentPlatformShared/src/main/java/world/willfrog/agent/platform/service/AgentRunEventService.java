@@ -909,14 +909,10 @@ public class AgentRunEventService {
     }
 
     /**
-     * 按 seq 游标增量读取事件（默认 Redis；Redis 无该 run 数据时回退 DB）。
+     * 按 seq 游标增量读取事件。普通查询入口读取 PostgreSQL。
      */
     public List<AgentRunEvent> listByRunIdAfterSeq(String runId, int afterSeq, int limit) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.listByRunIdAfterSeq(runId, afterSeq, limit);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.listByRunIdAfterSeq(runId, afterSeq, limit);
+        return listByRunIdAfterSeqFromDatabase(runId, afterSeq, limit);
     }
 
     /**
@@ -943,14 +939,10 @@ public class AgentRunEventService {
     }
 
     /**
-     * 读取 run 最近 N 条事件（默认 Redis；Redis 无该 run 数据时回退 DB）。
+     * 读取 run 最近 N 条事件。普通查询入口读取 PostgreSQL。
      */
     public List<AgentRunEvent> listLatestByRunId(String runId, int limit) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.listLatestByRunId(runId, limit);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.listLatestByRunId(runId, limit);
+        return listLatestByRunIdFromDatabase(runId, limit);
     }
 
     /** 管理员诊断读取专用：直接读取 PostgreSQL 最近事件，不冲刷 Redis pending。 */
@@ -959,14 +951,10 @@ public class AgentRunEventService {
     }
 
     /**
-     * 读取 run 全部事件（默认 Redis；Redis 无该 run 数据时回退 DB）。
+     * 读取 run 全部事件。普通查询入口读取 PostgreSQL。
      */
     public List<AgentRunEvent> listByRunId(String runId) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.listByRunId(runId);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.listByRunId(runId);
+        return listByRunIdFromDatabase(runId);
     }
 
     /** 管理员诊断读取专用：直接读取 PostgreSQL 全量事件，不冲刷 Redis pending。 */
@@ -975,11 +963,7 @@ public class AgentRunEventService {
     }
 
     public AgentRunEvent findLatestByRunId(String runId) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.findLatestByRunId(runId);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.findLatestByRunId(runId);
+        return findLatestByRunIdFromDatabase(runId);
     }
 
     /** 管理员诊断读取专用：直接读取 PostgreSQL 最后一条事件，不冲刷 Redis pending。 */
@@ -988,11 +972,7 @@ public class AgentRunEventService {
     }
 
     public Integer findMaxSeq(String runId) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.findMaxSeq(runId);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.findMaxSeq(runId);
+        return findMaxSeqFromDatabase(runId);
     }
 
     /** 管理员诊断读取专用：直接读取 PostgreSQL 最大事件序号，不冲刷 Redis pending。 */

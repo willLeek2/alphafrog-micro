@@ -8,6 +8,7 @@ import org.apache.ibatis.annotations.Result;
 import org.apache.ibatis.annotations.ResultMap;
 import org.apache.ibatis.annotations.Results;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AgentRunLlmCallCredit;
 
 import java.util.List;
@@ -51,6 +52,14 @@ public interface AgentRunLlmCallCreditDao {
     @ResultMap("llmCallCreditResultMap")
     List<AgentRunLlmCallCredit> listByRunId(@Param("runId") String runId);
 
-    @Delete("DELETE FROM alphafrog_agent_run_llm_call_credit WHERE expires_at < CURRENT_TIMESTAMP")
+    @Update("UPDATE alphafrog_agent_run_llm_call_credit SET settlement_status = #{settlementStatus}, "
+            + "ext = CAST(#{ext} AS jsonb), expires_at = CURRENT_TIMESTAMP + INTERVAL '30 days' "
+            + "WHERE idempotency_key = #{idempotencyKey}")
+    int updateStatusExtAndExpire(@Param("idempotencyKey") String idempotencyKey,
+                                 @Param("settlementStatus") String settlementStatus,
+                                 @Param("ext") String ext);
+
+    @Delete("DELETE FROM alphafrog_agent_run_llm_call_credit WHERE expires_at < CURRENT_TIMESTAMP "
+            + "AND settlement_status IN ('SETTLED', 'MISSING')")
     int deleteExpired();
 }

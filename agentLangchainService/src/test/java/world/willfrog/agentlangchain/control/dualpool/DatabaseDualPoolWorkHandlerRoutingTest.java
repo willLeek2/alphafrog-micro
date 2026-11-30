@@ -132,8 +132,29 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
      * <p>读数里这几项报的是这里登记的数，不是属性请求值；服务所有权有效期至少 1 秒。</p>
      */
     @Test
+    void preparingInterruptedExitStopsAfterThirtyAttemptsAndRestoresInterrupt() {
+        NodeWorkItemIdentity original = new NodeWorkItemIdentity("run", 2, "node", 1, 0);
+        handler.preparingExitRetrySleepMs = 0L;
+        org.mockito.Mockito.doThrow(new IllegalStateException("DB unavailable"))
+                .when(workItemStore).acknowledgeWorkerExit(original, 3);
+        Thread.currentThread().interrupt();
+        try {
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> handler.acknowledgePreparingInterruptedWorkerExit(original, 3))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("DB unavailable");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            verify(workItemStore, org.mockito.Mockito.times(30)).acknowledgeWorkerExit(original, 3);
+        } finally {
+            Thread.interrupted();
+            world.willfrog.agent.platform.dataanalysis.MemberPreparingInterruption.consume();
+        }
+    }
+
+    @Test
     void preparingInterruptedExitRetriesOriginalClaimEpochAndRestoresInterrupt() {
         NodeWorkItemIdentity original = new NodeWorkItemIdentity("run", 2, "node", 1, 0);
+        handler.preparingExitRetrySleepMs = 0L;
         java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
         org.mockito.Mockito.doAnswer(call -> {
             if (attempts.incrementAndGet() == 1) throw new IllegalStateException("DB unavailable");

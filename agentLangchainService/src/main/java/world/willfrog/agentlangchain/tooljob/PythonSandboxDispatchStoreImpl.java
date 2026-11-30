@@ -143,7 +143,10 @@ public class PythonSandboxDispatchStoreImpl implements PythonSandboxDispatchStor
                     } catch (world.willfrog.agent.platform.wait.WaitGroupMemberPendingException pending) {
                         throw pending;
                     } catch (RuntimeException unavailable) {
-                        if (++attempts == 1 || attempts % 30 == 0) {
+                        if (++attempts >= 30) {
+                            throw unavailable;
+                        }
+                        if (attempts == 1 || attempts % 30 == 0) {
                             log.warn("SQL提交暂不能锁定读回，原线程保留预约并等待: run={} operation={} attempts={}",
                                     runId, anchor.getOperationId(), attempts);
                         }

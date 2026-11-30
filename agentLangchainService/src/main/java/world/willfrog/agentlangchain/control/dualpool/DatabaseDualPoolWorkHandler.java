@@ -118,6 +118,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     /** 已受理子运行意图：创建已经完成、只是还没启动。协调扫描不把这类记录收成创建失败。 */
     private final ChildRunIntentStore childRunIntents;
     private volatile String claimant;
+    /** 准备阶段退出回执重试间隔。测试里改成 0，避免等满 30 秒。 */
+    volatile long preparingExitRetrySleepMs = 1000L;
     private final RunServiceLeaseStore leaseStore;
     private final AgentRunStateStore runStateStore;
     private final AgentRunFinalizationService finalizationService;
@@ -1079,12 +1081,15 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                     workItemStore.acknowledgeWorkerExit(identity, claimEpoch);
                     return;
                 } catch (RuntimeException unavailable) {
-                    if (++attempts == 1 || attempts % 30 == 0) {
+                    if (++attempts >= 30) {
+                        throw unavailable;
+                    }
+                    if (attempts == 1 || attempts % 30 == 0) {
                         log.warn("SQL裁决后原worker退出回执暂未确认，保留原领取代际重试: identity={} claimEpoch={}",
                                 identity.describe(), claimEpoch);
                     }
                     try {
-                        Thread.sleep(1000);
+                        Thread.sleep(preparingExitRetrySleepMs);
                     } catch (InterruptedException repeatedStop) {
                         interrupted = true;
                     }

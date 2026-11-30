@@ -1089,6 +1089,9 @@ public class AgentRunObservabilityService {
      */
     public String loadObservabilityJson(String runId, String snapshotJson) {
         Optional<String> cached = stateStore.loadObservability(runId);
+        if (cached.isPresent() && "\"\"".equals(cached.get())) {
+            return "";
+        }
         if (cached.isPresent()) {
             // 执行中优先读 Redis，因为这里保存的是最新 trace 列表和 streaming progress。
             // snapshot 只在终态写回，不能代表当前执行中的实时状态。
@@ -1133,7 +1136,13 @@ public class AgentRunObservabilityService {
      * {@link #buildSummaryMap} 裁剪为摘要视图。</p>
      */
     public String loadObservabilitySummaryJson(String runId, String snapshotJson) {
-        String full = loadObservabilityJson(runId, snapshotJson);
+        String full;
+        try {
+            full = loadObservabilityJson(runId, snapshotJson);
+        } catch (RuntimeException redisFailed) {
+            log.warn("loadObservabilitySummaryJson redis failed: runId={}", runId, redisFailed);
+            return "";
+        }
         if (full == null || full.isBlank()) {
             return "";
         }
@@ -1155,9 +1164,14 @@ public class AgentRunObservabilityService {
      * <p>用途：前端可据此判断是否需要展示"完整观测"入口。</p>
      */
     public boolean isFullObservabilityAvailable(String runId, String snapshotJson) {
-        Optional<String> cached = stateStore.loadObservability(runId);
-        if (cached.isPresent() && !cached.get().isBlank()) {
-            return true;
+        try {
+            Optional<String> cached = stateStore.loadObservability(runId);
+            if (cached.isPresent() && !cached.get().isBlank() && !"\"\"".equals(cached.get())) {
+                return true;
+            }
+        } catch (RuntimeException redisFailed) {
+            log.warn("isFullObservabilityAvailable redis failed: runId={}", runId, redisFailed);
+            return false;
         }
         Map<String, Object> snapshot = parseJsonObject(snapshotJson);
         return snapshot.get("observability") != null;
@@ -1476,8 +1490,8 @@ public class AgentRunObservabilityService {
             ensurePhaseKeys(parsed);
             return parsed;
         } catch (Exception e) {
-            log.warn("Parse observability state failed, fallback empty state: runId={}, error={}", runId, e.getMessage());
-            return newState();
+            log.warn("Parse observability state failed, abort mutation: runId={}, error={}", runId, e.getMessage());
+            throw new IllegalStateException("Parse observability state failed: runId=" + runId, e);
         }
     }
 

@@ -8,6 +8,8 @@ import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.config.RunStageConfig;
+import world.willfrog.agent.platform.config.StageLlmConfig;
+import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.service.AgentAiServiceFactory;
 import world.willfrog.agent.platform.service.AgentLlmResolver;
@@ -29,6 +31,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -95,7 +98,8 @@ class LangchainRunStageModelResolverAcceptanceTest {
                 return ChatResponse.builder().aiMessage(AiMessage.from("真")).build();
             }
         };
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrder(any(), any(), any())).thenReturn(real);
+        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                any(), any(), nullable(Double.class), nullable(Integer.class))).thenReturn(real);
 
         LangchainRunStageModelResolver.StageModels models = resolver.resolve(run());
         verifyNoInteractions(aiServiceFactory);
@@ -106,7 +110,8 @@ class LangchainRunStageModelResolverAcceptanceTest {
                 .chat(ChatRequest.builder().messages(List.of(UserMessage.from("继续"))).build());
 
         assertThat(response.aiMessage().text()).isEqualTo("真");
-        verify(aiServiceFactory).buildArchivedChatModelWithProviderOrder(any(), any(), any());
+        verify(aiServiceFactory).buildArchivedChatModelWithProviderOrderAndTemperature(
+                any(), any(), nullable(Double.class), nullable(Integer.class));
     }
 
     @Test
@@ -117,17 +122,51 @@ class LangchainRunStageModelResolverAcceptanceTest {
                 .thenReturn(new AgentLlmResolver.ResolvedLlm(
                         "openrouter", "https://example.test", "some-model", "k", null, List.of(), 4096));
         ChatModel realModel = mock(ChatModel.class);
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrder(any(), any(), any())).thenReturn(realModel);
+        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                any(), any(), nullable(Double.class), nullable(Integer.class))).thenReturn(realModel);
 
         LangchainRunStageModelResolver.StageModels models = resolver.resolve(run());
 
-        // 没有独立配置的阶段退化成执行模型，与改动前的行为一致。
-        assertThat(models.executionModel()).isSameAs(realModel);
-        assertThat(models.planningModel()).isSameAs(realModel);
-        assertThat(models.finalAnswerModel()).isSameAs(realModel);
+        // 没有独立配置的阶段退化成执行模型，并套同一层推理强度包装。
+        assertThat(models.executionModel()).isInstanceOf(LangchainRunStageModelResolver.StageReasoningChatModel.class);
+        assertThat(models.planningModel()).isSameAs(models.executionModel());
+        assertThat(models.finalAnswerModel()).isSameAs(models.executionModel());
+        assertThat(((LangchainRunStageModelResolver.StageReasoningChatModel) models.executionModel()).delegate())
+                .isSameAs(realModel);
         // 不是夹具 Run 就不该带任何放行策略：普通 Run 上不许出现「被压住的成员」。
         assertThat(models.acceptanceReleasePolicy()).isNull();
         verifyNoInteractions(acceptancePolicies);
+    }
+
+    @Test
+    void planningStageWritesReasoningEffortForDoChatAndPassesTemperature() {
+        when(acceptanceFixtureModels.stageForRun(any())).thenReturn(Optional.empty());
+        StageLlmConfig planning = new StageLlmConfig();
+        planning.setEndpointName("openrouter");
+        planning.setModelName("plan-model");
+        planning.setReasoningEffort("high");
+        planning.setTemperature(0.2D);
+        planning.setMaxTokens(111);
+        RunStageConfig stageConfig = new RunStageConfig();
+        stageConfig.setPlanning(planning);
+        when(stageConfigResolver.resolve(any())).thenReturn(stageConfig);
+        when(aiServiceFactory.resolveLlm(nullable(String.class), nullable(String.class)))
+                .thenReturn(new AgentLlmResolver.ResolvedLlm(
+                        "openrouter", "https://example.test", "some-model", "k", null, List.of(), 4096));
+        ChatModel captured = mock(ChatModel.class);
+        when(captured.doChat(any())).thenAnswer(invocation -> {
+            assertThat(AgentContext.getReasoningEffort()).isEqualTo("high");
+            return ChatResponse.builder().aiMessage(AiMessage.from("ok")).build();
+        });
+        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                any(), any(), nullable(Double.class), nullable(Integer.class))).thenReturn(captured);
+
+        LangchainRunStageModelResolver.StageModels models = resolver.resolve(run());
+        AgentContext.clearReasoningEffort();
+        models.planningModel().doChat(ChatRequest.builder().messages(List.of(UserMessage.from("q"))).build());
+        assertThat(AgentContext.getReasoningEffort()).isNull();
+        verify(aiServiceFactory).buildArchivedChatModelWithProviderOrderAndTemperature(
+                any(), any(), eq(0.2D), eq(111));
     }
 
     @Test

@@ -38,9 +38,6 @@ import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.platform.experiment.ExperimentRunPreparation;
 import world.willfrog.agent.platform.mapper.AcceptanceReleasePointMapper;
 import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
-import world.willfrog.agent.platform.service.AgentRunEventProjectionRepair;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.ChildRunIntentMapper;
 import world.willfrog.agent.platform.coordination.MybatisRunCoordinationStore;
@@ -2221,51 +2218,6 @@ class Stage3WaitContractPostgresTest {
                 + creation.run().getId() + "' AND event_type = 'RUN_RECEIVED'"))
                 .as("接收事实也在库里：投射失败时它就是重建事件流的那份来源")
                 .isEqualTo(1);
-    }
-
-    /**
-     * 补投：库里有接收事实、事件流里没有时，周期修补按数据库那一行再投一次。
-     *
-     * <p>用的是行里原来的序号、时间与负载：事件流按 seq 记成员，重投要让成员与分数和当初那条逐字一致，
-     * 否则同一条事实会在流里变成两条。这一条就是「谁是那个消费者」的真库证据——不靠重试运气，
-     * 靠一个按数据库事实重扫的修补。</p>
-     */
-    @Test
-    void theRepairReappendsThePersistedReceivedFactVerbatim() throws Exception {
-        AgentRunEventRedisStore broken = Mockito.mock(AgentRunEventRedisStore.class);
-        Mockito.doThrow(new IllegalStateException("事件流写不进去")).when(broken).append(Mockito.any());
-        AgentRunEventService service = admissionService(broken);
-        AgentRunEventService.RunCreation creation = createNewRun(service, "user-repair", "key-repair-1");
-        assertThat(creation.created()).as("投射失败不影响创建").isTrue();
-
-        AgentRunEventMapper eventMapper =
-                new SqlSessionTemplate(sqlSessionFactory).getMapper(AgentRunEventMapper.class);
-        AgentRunEvent persisted = eventMapper.findFirstByRunIdAndType(creation.run().getId(), "RUN_RECEIVED");
-        assertThat(persisted).as("接收事实在库里").isNotNull();
-
-        AgentRunEventRedisStore healed = Mockito.mock(AgentRunEventRedisStore.class);
-        Mockito.lenient().when(healed.repairMissing(Mockito.any())).thenReturn(true);
-        // 保留期只有一份出处：回扫窗口读的就是事件流自己那份 TTL。
-        Mockito.lenient().when(healed.retention()).thenReturn(java.time.Duration.ofDays(7));
-        DeploymentIdentityProvider identityProvider = Mockito.mock(DeploymentIdentityProvider.class);
-        Mockito.lenient().when(identityProvider.current())
-                .thenReturn(new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
-        AgentRunEventProjectionRepair repair =
-                new AgentRunEventProjectionRepair(eventMapper, healed, identityProvider, 200, 16, 2000);
-
-        assertThat(repair.repair()).as("保留期内至少读到刚建的那一条").isGreaterThanOrEqualTo(1);
-
-        ArgumentCaptor<AgentRunEvent> appended = ArgumentCaptor.forClass(AgentRunEvent.class);
-        Mockito.verify(healed, Mockito.atLeastOnce()).repairMissing(appended.capture());
-        AgentRunEvent repaired = appended.getAllValues().stream()
-                .filter(event -> creation.run().getId().equals(event.getRunId()))
-                .findFirst().orElseThrow();
-        assertThat(repaired.getSeq())
-                .as("序号取自行里的原值，不重新生成").isEqualTo(persisted.getSeq());
-        assertThat(repaired.getCreatedAt())
-                .as("时间也取自行里的原值").isEqualTo(persisted.getCreatedAt());
-        assertThat(repaired.getPayloadJson())
-                .as("负载逐字一致：事件流的成员必须和当初那条一样").isEqualTo(persisted.getPayloadJson());
     }
 
     /**

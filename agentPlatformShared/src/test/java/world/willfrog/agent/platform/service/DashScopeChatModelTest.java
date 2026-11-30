@@ -4,6 +4,7 @@ import world.willfrog.agent.platform.service.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.output.TokenUsage;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -187,6 +188,205 @@ class DashScopeChatModelTest {
         assertEquals("llm-call-1", traceId);
         assertTrue(AgentContext.consumeProviderLlmTraceId() == null);
         AgentContext.clear();
+    }
+
+    @Test
+    void recordBillingWithoutRawHttp_shouldPassTokenUsageAndTraceIdWithNullHttp() {
+        AgentContext.clear();
+        AgentContext.setRunId("run-dashscope-billing");
+        AgentContext.setPhase("planning");
+        AgentRunObservabilityService observabilityService = mock(AgentRunObservabilityService.class);
+        TokenUsage tokenUsage = new TokenUsage(12, 4, 16);
+        when(observabilityService.recordLlmCallWithRawHttp(
+                eq("run-dashscope-billing"),
+                eq("planning"),
+                eq(tokenUsage),
+                eq(7),
+                eq(50L),
+                eq(100L),
+                eq(150L),
+                eq("dashscope"),
+                eq("qwen-plus"),
+                isNull(),
+                isNull(),
+                isNull(),
+                isNull(),
+                isNull(),
+                isNull(),
+                eq(List.of()),
+                eq("llm-call-billing")
+        )).thenReturn("llm-call-billing");
+        DashScopeChatModel model = new DashScopeChatModel(
+                new ObjectMapper(),
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "dashscope-key",
+                "qwen-plus",
+                0.6D,
+                1024,
+                mock(RawHttpLogger.class),
+                observabilityService,
+                "dashscope",
+                true,
+                mock(AgentLlmLocalConfigLoader.class),
+                mock(AgentRunEventService.class),
+                mock(LangchainLlmLatencyWindow.class)
+        );
+
+        String traceId = ReflectionTestUtils.invokeMethod(
+                model,
+                "recordBillingWithoutRawHttp",
+                "llm-call-billing",
+                tokenUsage,
+                7,
+                100L,
+                50L,
+                null,
+                null,
+                null,
+                List.of()
+        );
+
+        assertEquals("llm-call-billing", traceId);
+        AgentContext.clear();
+    }
+
+    @Test
+    void recordObservability_shouldBillWithoutRawHttpWhenCaptureOff() {
+        AgentContext.clear();
+        AgentContext.setRunId("run-dashscope-no-capture");
+        AgentContext.setPhase("execution");
+        AgentRunObservabilityService observabilityService = mock(AgentRunObservabilityService.class);
+        TokenUsage tokenUsage = new TokenUsage(8, 2, 10);
+        when(observabilityService.recordLlmCallWithRawHttp(
+                eq("run-dashscope-no-capture"),
+                eq("execution"),
+                eq(tokenUsage),
+                eq(3),
+                anyLong(),
+                anyLong(),
+                anyLong(),
+                eq("dashscope"),
+                eq("qwen-plus"),
+                isNull(),
+                isNull(),
+                isNull(),
+                isNull(),
+                isNull(),
+                isNull(),
+                eq(List.of()),
+                eq("llm-call-no-capture")
+        )).thenReturn("llm-call-no-capture");
+        DashScopeChatModel model = new DashScopeChatModel(
+                new ObjectMapper(),
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "dashscope-key",
+                "qwen-plus",
+                0.6D,
+                1024,
+                mock(RawHttpLogger.class),
+                observabilityService,
+                "dashscope",
+                true,
+                mock(AgentLlmLocalConfigLoader.class),
+                mock(AgentRunEventService.class),
+                mock(LangchainLlmLatencyWindow.class)
+        );
+
+        String traceId = ReflectionTestUtils.invokeMethod(
+                model,
+                "recordObservability",
+                false,
+                "llm-call-no-capture",
+                tokenUsage,
+                3,
+                null,
+                null,
+                null,
+                100L,
+                40L,
+                null,
+                null,
+                null,
+                List.of()
+        );
+
+        assertEquals("llm-call-no-capture", traceId);
+        AgentContext.clear();
+    }
+
+    @Test
+    void recordObservability_shouldRecordErrorWhenCaptureOffAndNoTokens() {
+        AgentContext.clear();
+        AgentContext.setRunId("run-dashscope-error");
+        AgentRunObservabilityService observabilityService = mock(AgentRunObservabilityService.class);
+        when(observabilityService.recordLlmCallWithRawHttp(
+                eq("run-dashscope-error"),
+                anyString(),
+                isNull(),
+                isNull(),
+                anyLong(),
+                anyLong(),
+                anyLong(),
+                eq("dashscope"),
+                eq("qwen-plus"),
+                eq("INTERRUPTED"),
+                isNull(),
+                isNull(),
+                isNull(),
+                isNull(),
+                isNull(),
+                eq(List.of()),
+                eq("llm-call-error")
+        )).thenReturn("llm-call-error");
+        DashScopeChatModel model = new DashScopeChatModel(
+                new ObjectMapper(),
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "dashscope-key",
+                "qwen-plus",
+                0.6D,
+                1024,
+                mock(RawHttpLogger.class),
+                observabilityService,
+                "dashscope",
+                true,
+                mock(AgentLlmLocalConfigLoader.class),
+                mock(AgentRunEventService.class),
+                mock(LangchainLlmLatencyWindow.class)
+        );
+
+        String traceId = ReflectionTestUtils.invokeMethod(
+                model,
+                "recordObservability",
+                false,
+                "llm-call-error",
+                null,
+                null,
+                null,
+                null,
+                null,
+                100L,
+                10L,
+                "INTERRUPTED",
+                null,
+                null,
+                List.of()
+        );
+
+        assertEquals("llm-call-error", traceId);
+        AgentContext.clear();
+    }
+
+    @Test
+    void extractCachedTokensFromUsage_shouldReadDashScopePromptDetails() {
+        DashScopeChatModel model = newModel("qwen-plus", true);
+        Map<String, Object> usage = new LinkedHashMap<>();
+        usage.put("prompt_tokens", 5000);
+        usage.put("completion_tokens", 100);
+        usage.put("prompt_tokens_details", Map.of("cached_tokens", 4500));
+
+        Integer cached = ReflectionTestUtils.invokeMethod(model, "extractCachedTokensFromUsage", usage);
+
+        assertEquals(4500, cached);
     }
 
     @Test

@@ -208,6 +208,25 @@ class AgentRunObservabilityServiceEnhancedTest {
     }
 
     @Test
+    void loadObservabilityJson_whenRedisThrows_doesNotFallbackToSnapshot() {
+        String runId = "test-load-timeout";
+        when(stateStore.loadObservability(eq(runId)))
+                .thenThrow(new IllegalStateException("redis timeout"));
+
+        assertThrows(IllegalStateException.class,
+                () -> service.loadObservabilityJson(runId, "{\"observability\":{\"summary\":{\"status\":\"FAILED\"}}}"));
+    }
+
+    @Test
+    void isFullObservabilityAvailable_whenRedisThrows_returnsFalse() {
+        String runId = "test-full-timeout";
+        when(stateStore.loadObservability(eq(runId)))
+                .thenThrow(new IllegalStateException("redis timeout"));
+
+        assertFalse(service.isFullObservabilityAvailable(runId, "{\"observability\":{}}"));
+    }
+
+    @Test
     void recordLlmCallWithRawHttp_shouldParseInputMessagesIntoDetailBlobNotTrace() throws Exception {
         String runId = "test-raw-http-input";
         setupStateStore(runId);

@@ -27,6 +27,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -35,7 +36,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -89,6 +92,22 @@ class AgentRunCreditSettlementServiceDedupTest {
                 });
         lenient().when(llmCallCreditDao.listByRunId(anyString()))
                 .thenAnswer(invocation -> new ArrayList<>(persisted));
+        lenient().when(llmCallCreditDao.updateStatusExtAndExpire(anyString(), anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    String key = invocation.getArgument(0);
+                    String status = invocation.getArgument(1);
+                    String ext = invocation.getArgument(2);
+                    for (AgentRunLlmCallCredit record : persisted) {
+                        if (key.equals(record.getIdempotencyKey())) {
+                            record.setSettlementStatus(status);
+                            if (ext != null) {
+                                record.setExt(ext);
+                            }
+                            return 1;
+                        }
+                    }
+                    return 0;
+                });
 
         // run/observability 准备：两条 trace，分别对应 call-stable / call-pending。
         AgentRun run = new AgentRun();
@@ -149,12 +168,12 @@ class AgentRunCreditSettlementServiceDedupTest {
         assertTrue(ext.contains("\"immediateSettledCount\":1"));
         assertTrue(ext.contains("\"delayedSettledCount\":1"));
 
-        // ledger 写入路径：debit operator 应被调用两次（immediate / delayed），各对应一笔 SETTLED 金额。
+        // ledger 写入路径：debit operator 应被调用两次（attempt-1 / attempt-2 各自一批），各对应一笔 SETTLED 金额。
         verify(debitOperator).debitAndWriteLedger(
-                argLedgerWithIdem(RUN_ID + ":immediate"),
+                argLedgerWithPrefix(RUN_ID + ":attempt-1:"),
                 eq(new BigDecimal("0.500000")), eq(false), eq(42L));
         verify(debitOperator).debitAndWriteLedger(
-                argLedgerWithIdem(RUN_ID + ":delayed"),
+                argLedgerWithPrefix(RUN_ID + ":attempt-2:"),
                 eq(new BigDecimal("0.300000")), eq(false), eq(42L));
     }
 
@@ -292,6 +311,28 @@ class AgentRunCreditSettlementServiceDedupTest {
                 + "]}}";
     }
 
+    @Test
+    void debitFailureKeepsPendingDebitAndSummaryPending() {
+        when(adapterRegistry.quote(anyString(), argMatches("call-stable"), eq(1)))
+                .thenReturn(settled("call-stable", "0.500000"));
+        when(adapterRegistry.quote(anyString(), argMatches("call-pending"), eq(1)))
+                .thenReturn(pendingRetry("call-pending"));
+        doThrow(new IllegalStateException("ledger insert failed"))
+                .when(debitOperator).debitAndWriteLedger(any(), any(), anyBoolean(), any());
+
+        assertThrows(IllegalStateException.class, () -> service.settleOnce(RUN_ID, USER_ID, 1));
+
+        AgentRunLlmCallCredit debitRow = persisted.stream()
+                .filter(r -> "call-stable".equals(r.getLlmCallId()))
+                .findFirst().orElseThrow();
+        assertEquals(AgentRunCreditSettlementService.SETTLEMENT_STATUS_PENDING_DEBIT,
+                debitRow.getSettlementStatus());
+        AgentRunCreditSummary summary = captureLatestSummary();
+        assertEquals("PENDING_RETRY", summary.getSettlementStatus());
+        verify(debitOperator, times(1)).debitAndWriteLedger(any(), any(), anyBoolean(), any());
+        verify(creditSettlementScheduler).schedule(any(Runnable.class), anyLong(), any());
+    }
+
     private LlmCallBillingContext argMatches(String callId) {
         return org.mockito.ArgumentMatchers.argThat(ctx ->
                 ctx != null && callId.equals(ctx.getCallId()));
@@ -300,5 +341,11 @@ class AgentRunCreditSettlementServiceDedupTest {
     private static world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditLedger argLedgerWithIdem(String idem) {
         return org.mockito.ArgumentMatchers.argThat(ledger ->
                 ledger != null && idem.equals(ledger.getIdempotencyKey()));
+    }
+
+    private static world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditLedger argLedgerWithPrefix(String prefix) {
+        return org.mockito.ArgumentMatchers.argThat(ledger ->
+                ledger != null && ledger.getIdempotencyKey() != null
+                        && ledger.getIdempotencyKey().startsWith(prefix));
     }
 }
