@@ -5,14 +5,13 @@ import org.apache.dubbo.config.spring.reference.ReferenceBeanBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import world.willfrog.alphafrogmicro.common.lane.DualSubscribeSupport;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 
 /**
- * RAG 和搜索读取的外部信息服务不在 Beta 部署。
- * 进程配了 production 注册中心地址时，这份引用只订阅 production；
- * 单注册中心部署不写注册中心编号，继续使用该部署的默认注册中心。
- * RagTools 与 SearchTools 的超时和重试相同，共用这一份引用。
- * 依赖检查按 ExternalInfoDubboService 寻找唯一引用，两份引用会让该项变成未检查。
+ * RAG 和搜索共用一份外部资讯引用。进程配了生产注册中心地址时同时订阅
+ * {@code beta} 与 {@code production}；单注册中心部署不写编号。
+ * 依赖检查按 ExternalInfoDubboService 寻找唯一引用。
  */
 @Configuration(proxyBeanMethods = false)
 public class ExternalInfoRpcConfiguration {
@@ -22,8 +21,8 @@ public class ExternalInfoRpcConfiguration {
         ReferenceBeanBuilder builder = new ReferenceBeanBuilder().setInterface(ExternalInfoDubboService.class);
         builder.setTimeout(60000);
         builder.setRetries(0);
-        if (environment.containsProperty("dubbo.registries.production.address")) {
-            builder.setRegistry(new String[] {"production"});
+        if (DualSubscribeSupport.enabled(environment)) {
+            builder.setRegistry(DualSubscribeSupport.REGISTRY_IDS);
         }
         return builder.build();
     }

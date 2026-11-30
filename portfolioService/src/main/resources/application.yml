@@ -3,9 +3,9 @@ spring:
     name: portfolio-service
   datasource:
     driver-class-name: org.postgresql.Driver
-    url: jdbc:postgresql://${AF_DB_MAIN_HOST}:${AF_DB_MAIN_PORT}/${AF_DB_MAIN_DATABASE}
-    username: ${AF_DB_MAIN_USER}
-    password: ${AF_DB_MAIN_PASSWORD}
+    url: ${DB_RW_URL:jdbc:postgresql://${AF_DB_MAIN_HOST}:${AF_DB_MAIN_PORT}/${AF_DB_MAIN_DATABASE}}
+    username: ${DB_RW_USER:${AF_DB_MAIN_USER}}
+    password: ${DB_RW_PASSWORD:${AF_DB_MAIN_PASSWORD}}
   jackson:
     serialization:
       write-dates-as-timestamps: false

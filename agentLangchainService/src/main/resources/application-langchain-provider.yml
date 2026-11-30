@@ -2,9 +2,9 @@ spring:
   application:
     name: agentLangchainService
   datasource:
-    url: jdbc:postgresql://${AF_DB_MAIN_HOST:localhost}:${AF_DB_MAIN_PORT:5432}/${AF_DB_MAIN_DATABASE:alphafrog}
-    username: ${AF_DB_MAIN_USER:postgres}
-    password: ${AF_DB_MAIN_PASSWORD:postgres}
+    url: ${DB_RW_URL:jdbc:postgresql://${AF_DB_MAIN_HOST:localhost}:${AF_DB_MAIN_PORT:5432}/${AF_DB_MAIN_DATABASE:alphafrog}}
+    username: ${DB_RW_USER:${AF_DB_MAIN_USER:postgres}}
+    password: ${DB_RW_PASSWORD:${AF_DB_MAIN_PASSWORD:postgres}}
     driver-class-name: org.postgresql.Driver
   data:
     redis:
@@ -19,9 +19,9 @@ alphafrog:
     enabled: ${AF_MARKET_READ_ENABLED:false}
   datasource:
     market-read:
-      url: jdbc:postgresql://${AF_DB_MARKET_HOST:}:${AF_DB_MARKET_PORT:5432}/${AF_DB_MARKET_DATABASE:alphafrog-v3}
-      username: ${AF_DB_MARKET_USER:}
-      password: ${AF_DB_MARKET_PASSWORD:}
+      url: ${DB_RO_URL:jdbc:postgresql://${AF_DB_MARKET_HOST:}:${AF_DB_MARKET_PORT:5432}/${AF_DB_MARKET_DATABASE:alphafrog-v3}}
+      username: ${DB_RO_USER:${AF_DB_MARKET_USER:}}
+      password: ${DB_RO_PASSWORD:${AF_DB_MARKET_PASSWORD:}}
 
 mybatis:
   mapper-locations: classpath*:mapper/*.xml

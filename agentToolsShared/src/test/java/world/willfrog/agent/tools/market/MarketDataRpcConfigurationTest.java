@@ -6,10 +6,12 @@ import org.apache.dubbo.config.spring.ReferenceBean;
 import org.apache.dubbo.config.spring.context.annotation.EnableDubbo;
 import org.apache.dubbo.config.spring.reference.ReferenceBeanBuilder;
 import org.apache.dubbo.config.spring.reference.ReferenceBeanManager;
+import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
@@ -18,6 +20,9 @@ import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
 import world.willfrog.agent.tools.dataset.ManifestWriter;
 import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
+import world.willfrog.alphafrogmicro.common.lane.BetaFallbackCluster;
+import world.willfrog.alphafrogmicro.common.lane.LaneRegistryAutoConfiguration;
+import world.willfrog.alphafrogmicro.common.lane.RegistryDefaultFlagPostProcessor;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexService;
 
 import java.util.LinkedHashMap;
@@ -28,6 +33,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
 
 class MarketDataRpcConfigurationTest {
+    private static final List<String> DUAL_SUBSCRIBE = List.of(
+            "marketDomesticFundService",
+            "marketDomesticIndexService",
+            "marketDomesticListedAssetService");
     private static final Map<String, String> MARKET_FIELDS = Map.of(
             "marketDomesticStockService", "domesticStockService",
             "marketDomesticFundService", "domesticFundService",
@@ -35,24 +44,54 @@ class MarketDataRpcConfigurationTest {
             "marketDomesticListedAssetService", "domesticListedAssetService");
 
     @Test
-    void betaDualRegistriesSelectOnlyProductionForMarketReferences() {
-        Map<String, Object> properties = baseProperties();
-        registry(properties, "dubbo.registries.beta", "nacos://127.0.0.1:8848?group=alphafrog-beta");
-        registry(properties, "dubbo.registries.production", "nacos://127.0.0.1:8848?group=DEFAULT_GROUP");
-        properties.put("dubbo.registries.beta.preferred", "true");
-        properties.put("dubbo.registries.production.preferred", "false");
-        try (AnnotationConfigApplicationContext context = context(properties)) {
+    void liveForm_stockAndOrdinarySubscribeOnlyBeta_dualSubscribeReadsBetaAndProduction() {
+        Map<String, Object> properties = liveFormProperties();
+        try (AnnotationConfigApplicationContext context = context(properties, true)) {
             assertMarketInjectionAndLifecycle(context);
-            for (String name : MARKET_FIELDS.keySet()) {
-                ReferenceBean<?> bean = reference(context, name);
-                assertEquals("production", bean.getReferenceConfig().getRegistryIds());
-                assertEquals(List.of("production"), registryIds(bean));
-            }
+            assertNotNull(context.getBean(RegistryDefaultFlagPostProcessor.class));
+            ApplicationModel applicationModel = context.getBean(ApplicationModel.class);
+            List<RegistryConfig> defaults = applicationModel.getApplicationConfigManager().getDefaultRegistries();
+            String dump = dumpRegistries(applicationModel);
+            assertEquals(1, defaults.size(), dump);
+            assertEquals("beta", defaults.get(0).getId(), dump);
+
+            ReferenceBean<?> stock = reference(context, "marketDomesticStockService");
+            assertNull(stock.getReferenceConfig().getRegistryIds());
+            assertEquals(List.of("beta"), registryIds(stock));
+            assertNull(stock.getReferenceConfig().getCluster());
+
             ReferenceBean<?> ordinary = reference(context, "ordinaryIndexService");
-            assertEquals(List.of("beta", "production"), registryIds(ordinary));
-            RegistryConfig beta = ordinary.getReferenceConfig().getRegistries().stream()
-                    .filter(registry -> "beta".equals(registry.getId())).findFirst().orElseThrow();
-            assertEquals(Boolean.TRUE, beta.getPreferred(), "其他引用保留 Beta 优先，市场引用不应修改全局偏好");
+            assertEquals(List.of("beta"), registryIds(ordinary));
+
+            for (String name : DUAL_SUBSCRIBE) {
+                ReferenceBean<?> bean = reference(context, name);
+                assertEquals(List.of("beta", "production"), registryIds(bean));
+                assertNull(bean.getReferenceConfig().getCluster());
+            }
+            RegistryConfig production = applicationModel.getApplicationConfigManager()
+                    .getRegistry("production")
+                    .orElseThrow();
+            assertEquals(BetaFallbackCluster.NAME, production.getCluster());
+            assertEquals(Boolean.FALSE, production.isDefault());
+        }
+    }
+
+    @Test
+    void oldForm_stockAndOrdinarySubscribeSingular_betaIdMissing() {
+        Map<String, Object> properties = baseProperties();
+        registry(properties, "dubbo.registry", "nacos://127.0.0.1:8848");
+        registry(properties, "dubbo.registries.production", "nacos://127.0.0.1:8848?group=DEFAULT_GROUP");
+        try (AnnotationConfigApplicationContext context = context(properties, true)) {
+            assertMarketInjectionAndLifecycle(context);
+            ApplicationModel applicationModel = context.getBean(ApplicationModel.class);
+            assertTrue(applicationModel.getApplicationConfigManager().getRegistry("beta").isEmpty());
+            ReferenceBean<?> stock = reference(context, "marketDomesticStockService");
+            String dump = dumpRegistries(applicationModel);
+            assertEquals(1, registryIds(stock).size(), dump);
+            assertNotEquals("production", stock.getReferenceConfig().getRegistries().get(0).getId(), dump);
+            ReferenceBean<?> ordinary = reference(context, "ordinaryIndexService");
+            assertNotEquals(List.of("production"), registryIds(ordinary));
+            assertFalse(registryIds(ordinary).contains("production"));
         }
     }
 
@@ -60,7 +99,7 @@ class MarketDataRpcConfigurationTest {
     void productionSingleRegistryKeepsDefaultWithoutRequiringProductionId() {
         Map<String, Object> properties = baseProperties();
         registry(properties, "dubbo.registry", "nacos://127.0.0.1:8848");
-        try (AnnotationConfigApplicationContext context = context(properties)) {
+        try (AnnotationConfigApplicationContext context = context(properties, true)) {
             assertMarketInjectionAndLifecycle(context);
             for (String name : MARKET_FIELDS.keySet()) {
                 ReferenceBean<?> bean = reference(context, name);
@@ -69,13 +108,29 @@ class MarketDataRpcConfigurationTest {
                 assertEquals(1, registries.size());
                 assertEquals("nacos://127.0.0.1:8848", registries.get(0).getAddress());
                 assertNotEquals("production", registries.get(0).getId());
+                assertNull(bean.getReferenceConfig().getCluster());
             }
         }
     }
 
-    private static AnnotationConfigApplicationContext context(Map<String, Object> properties) {
+    @Test
+    void withoutProcessor_ordinaryReferenceIncludesProduction() {
+        Map<String, Object> properties = liveFormProperties();
+        try (AnnotationConfigApplicationContext context = context(properties, false)) {
+            ReferenceBean<?> ordinary = reference(context, "ordinaryIndexService");
+            assertTrue(registryIds(ordinary).contains("production"));
+        }
+    }
+
+    private static AnnotationConfigApplicationContext context(Map<String, Object> properties, boolean loadProcessor) {
         AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
         context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("market-test", properties));
+        if (loadProcessor) {
+            context.register(LaneRegistryAutoConfiguration.class);
+        }
+        if (properties.containsKey("dubbo.registry.address")) {
+            context.register(SingularRegistryTestConfiguration.class);
+        }
         context.register(TestConfiguration.class, MarketDataRpcConfiguration.class, MarketDataTools.class);
         try {
             context.refresh();
@@ -86,13 +141,22 @@ class MarketDataRpcConfigurationTest {
         }
     }
 
+    private static Map<String, Object> liveFormProperties() {
+        Map<String, Object> properties = baseProperties();
+        registry(properties, "dubbo.registry", "nacos://127.0.0.1:8848");
+        registry(properties, "dubbo.registries.beta", "nacos://127.0.0.1:8848?group=alphafrog-beta");
+        registry(properties, "dubbo.registries.production", "nacos://127.0.0.1:8848?group=DEFAULT_GROUP");
+        properties.put("dubbo.registries.beta.preferred", "true");
+        properties.put("dubbo.registries.production.preferred", "false");
+        return properties;
+    }
+
     private static Map<String, Object> baseProperties() {
         Map<String, Object> properties = new LinkedHashMap<>();
         properties.put("dubbo.application.name", "market-registry-test");
         properties.put("dubbo.application.qos-enable", "false");
         properties.put("dubbo.application.metadata-type", "local");
         properties.put("dubbo.application.register-mode", "interface");
-        // 使用原生配置解析及 FactoryBean 生命周期，不在本地测试中建立外部 RPC 连接。
         properties.put("dubbo.consumer.init", "false");
         properties.put("dubbo.consumer.check", "false");
         return properties;
@@ -125,6 +189,27 @@ class MarketDataRpcConfigurationTest {
 
     private static List<String> registryIds(ReferenceBean<?> bean) {
         return bean.getReferenceConfig().getRegistries().stream().map(RegistryConfig::getId).sorted().toList();
+    }
+
+    private static String dumpRegistries(ApplicationModel applicationModel) {
+        return applicationModel.getApplicationConfigManager().getRegistries().stream()
+                .map(registry -> registry.getId() + "/default=" + registry.isDefault()
+                        + "/address=" + registry.getAddress())
+                .toList()
+                .toString();
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class SingularRegistryTestConfiguration {
+        @Bean
+        RegistryConfig testSingularRegistry(Environment environment) {
+            RegistryConfig config = new RegistryConfig();
+            config.setAddress(environment.getProperty("dubbo.registry.address"));
+            config.setRegister(false);
+            config.setUseAsConfigCenter(false);
+            config.setUseAsMetadataCenter(false);
+            return config;
+        }
     }
 
     @Configuration(proxyBeanMethods = false)
