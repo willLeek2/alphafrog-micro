@@ -45,7 +45,8 @@ class TaskControllerAdminAccessTest {
                 rabbitTemplate,
                 rateLimitingService,
                 fetchTaskStatusService,
-                adminUserAccessService);
+                adminUserAccessService,
+                new TaskProducerRabbitConfig());
         when(rateLimitingService.tryAcquire("task")).thenReturn(true);
     }
 

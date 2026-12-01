@@ -107,7 +107,7 @@ public class FetchTopicConsumer {
      * RabbitMQ 监听入口。收到消息后立刻 ACK，然后把实际处理逻辑提交到线程池。
      * 这样可以避免单条任务执行时间过长导致 RabbitMQ 消费者超时。
      */
-    @RabbitListener(queues = DomesticFetchRabbitConfig.FETCH_TASK_QUEUE)
+    @RabbitListener(queues = "#{@fetchTaskQueue.name}")
     public void listenFetchTask(String message,
                                 Channel channel,
                                 @Header(AmqpHeaders.DELIVERY_TAG) long tag){
