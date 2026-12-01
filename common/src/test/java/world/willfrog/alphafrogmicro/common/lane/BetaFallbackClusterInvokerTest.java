@@ -107,6 +107,54 @@ class BetaFallbackClusterInvokerTest {
     }
 
     @Test
+    void emptyBeta_nacosNamespaceSuffix_shouldCallProductionWithoutOfficialTag() {
+        Fixture fixture = fixture("beta:public", "production:public");
+        when(fixture.betaDirectory.list(any())).thenReturn(List.of());
+        LaneContext.setTrafficScopeId(LANE);
+        AtomicReference<String> invocationTag = new AtomicReference<>();
+        AtomicReference<String> clientTag = new AtomicReference<>();
+        AtomicReference<String> scopeDuringCall = new AtomicReference<>();
+        when(fixture.productionLeaf.invoke(any())).thenAnswer(invocation -> {
+            Invocation in = invocation.getArgument(0);
+            invocationTag.set(in.getAttachment(LaneContext.DUBBO_TAG_KEY));
+            clientTag.set(RpcContext.getClientAttachment().getAttachment(LaneContext.DUBBO_TAG_KEY));
+            scopeDuringCall.set(LaneContext.trafficScopeId());
+            return fixture.productionResult;
+        });
+
+        Result result = fixture.outer.invoke(new RpcInvocation());
+
+        assertThat(result).isSameAs(fixture.productionResult);
+        assertThat(invocationTag.get()).isNull();
+        assertThat(clientTag.get()).isNull();
+        assertThat(scopeDuringCall.get()).isNull();
+        assertThat(LaneContext.trafficScopeId()).isEqualTo(LANE);
+    }
+
+    @Test
+    void taggedBeta_nacosNamespaceSuffix_shouldStayOnBeta() {
+        Fixture fixture = fixture("beta:public", "production:public");
+        when(fixture.betaDirectory.list(any())).thenReturn(List.of(fixture.betaLeaf));
+        LaneContext.setTrafficScopeId(LANE);
+
+        Result result = fixture.outer.invoke(new RpcInvocation());
+
+        assertThat(result).isSameAs(fixture.betaResult);
+        verify(fixture.production, never()).invoke(any());
+        assertThat(LaneContext.trafficScopeId()).isEqualTo(LANE);
+    }
+
+    @Test
+    void registryIdOf_shouldReadIdBeforeColon() {
+        assertThat(BetaFallbackClusterInvoker.registryIdOf(null)).isNull();
+        assertThat(BetaFallbackClusterInvoker.registryIdOf("  ")).isNull();
+        assertThat(BetaFallbackClusterInvoker.registryIdOf("production")).isEqualTo("production");
+        assertThat(BetaFallbackClusterInvoker.registryIdOf("production:public")).isEqualTo("production");
+        assertThat(BetaFallbackClusterInvoker.registryIdOf("beta:public")).isEqualTo("beta");
+        assertThat(BetaFallbackClusterInvoker.registryIdOf(":public")).isNull();
+    }
+
+    @Test
     void emptyBeta_shouldCallProductionWithoutOfficialTag_andRestoreLaneContext() {
         Fixture fixture = fixture();
         when(fixture.betaDirectory.list(any())).thenReturn(List.of());
@@ -208,10 +256,14 @@ class BetaFallbackClusterInvokerTest {
     }
 
     private Fixture fixture() {
+        return fixture("beta", "production");
+    }
+
+    private Fixture fixture(String betaCluster, String productionCluster) {
         Directory<Object> betaDirectory = mock(Directory.class);
         Directory<Object> productionDirectory = mock(Directory.class);
-        ClusterInvoker<Object> beta = mockCluster("beta", betaDirectory);
-        ClusterInvoker<Object> production = mockCluster("production", productionDirectory);
+        ClusterInvoker<Object> beta = mockCluster(betaCluster, betaDirectory);
+        ClusterInvoker<Object> production = mockCluster(productionCluster, productionDirectory);
         Invoker<Object> betaLeaf = mock(Invoker.class);
         Invoker<Object> productionLeaf = mock(Invoker.class);
         Result betaResult = mock(Result.class);

@@ -93,7 +93,7 @@ public final class BetaFallbackClusterInvoker<T> extends AbstractClusterInvoker<
             if (cluster == null) {
                 continue;
             }
-            if (registryCluster.equals(registryClusterOf(cluster))) {
+            if (registryCluster.equals(registryIdOf(registryClusterOf(cluster)))) {
                 return cluster;
             }
         }
@@ -114,6 +114,19 @@ public final class BetaFallbackClusterInvoker<T> extends AbstractClusterInvoker<
             return fromRegistry;
         }
         return parameter(cluster.getUrl(), RegistryConstants.REGISTRY_CLUSTER_KEY);
+    }
+
+    /**
+     * 服务发现把注册中心 id 和 Nacos 命名空间拼成 {@code beta:public}、{@code production:public}。
+     * 选路只使用冒号前面的注册中心 id，没有冒号时整段就是 id。
+     */
+    static String registryIdOf(String registryCluster) {
+        if (registryCluster == null || registryCluster.isBlank()) {
+            return null;
+        }
+        int colon = registryCluster.indexOf(':');
+        String id = colon < 0 ? registryCluster : registryCluster.substring(0, colon);
+        return id.isBlank() ? null : id;
     }
 
     private static String parameter(URL url, String key) {
