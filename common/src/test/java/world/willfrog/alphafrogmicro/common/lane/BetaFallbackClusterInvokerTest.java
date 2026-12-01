@@ -12,6 +12,7 @@ import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.cluster.Directory;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -128,6 +130,49 @@ class BetaFallbackClusterInvokerTest {
         assertThat(invocationTag.get()).isNull();
         assertThat(clientTag.get()).isNull();
         assertThat(scopeDuringCall.get()).isNull();
+        assertThat(LaneContext.trafficScopeId()).isEqualTo(LANE);
+    }
+
+    @Test
+    void emptyBeta_directoryForbidden_shouldCallProductionWithoutOfficialTag() {
+        Fixture fixture = fixture("beta:public", "production:public");
+        when(fixture.betaDirectory.list(any())).thenThrow(new RpcException(
+                RpcException.FORBIDDEN_EXCEPTION,
+                "No provider available from registry RegistryDirectory(registry: 172.27.49.45:8848)"));
+        LaneContext.setTrafficScopeId(LANE);
+        AtomicReference<String> invocationTag = new AtomicReference<>();
+        AtomicReference<String> clientTag = new AtomicReference<>();
+        AtomicReference<String> scopeDuringCall = new AtomicReference<>();
+        when(fixture.productionLeaf.invoke(any())).thenAnswer(invocation -> {
+            Invocation in = invocation.getArgument(0);
+            invocationTag.set(in.getAttachment(LaneContext.DUBBO_TAG_KEY));
+            clientTag.set(RpcContext.getClientAttachment().getAttachment(LaneContext.DUBBO_TAG_KEY));
+            scopeDuringCall.set(LaneContext.trafficScopeId());
+            return fixture.productionResult;
+        });
+
+        Result result = fixture.outer.invoke(new RpcInvocation());
+
+        assertThat(result).isSameAs(fixture.productionResult);
+        verify(fixture.beta, never()).invoke(any());
+        assertThat(invocationTag.get()).isNull();
+        assertThat(clientTag.get()).isNull();
+        assertThat(scopeDuringCall.get()).isNull();
+        assertThat(LaneContext.trafficScopeId()).isEqualTo(LANE);
+    }
+
+    @Test
+    void betaDirectoryTimeout_shouldNotFallBackToProduction() {
+        Fixture fixture = fixture("beta:public", "production:public");
+        when(fixture.betaDirectory.list(any())).thenThrow(
+                new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+        LaneContext.setTrafficScopeId(LANE);
+
+        assertThatThrownBy(() -> fixture.outer.invoke(new RpcInvocation()))
+                .isInstanceOf(RpcException.class)
+                .extracting(exception -> ((RpcException) exception).isTimeout())
+                .isEqualTo(true);
+        verify(fixture.production, never()).invoke(any());
         assertThat(LaneContext.trafficScopeId()).isEqualTo(LANE);
     }
 

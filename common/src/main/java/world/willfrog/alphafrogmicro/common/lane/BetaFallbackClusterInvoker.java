@@ -76,7 +76,8 @@ public final class BetaFallbackClusterInvoker<T> extends AbstractClusterInvoker<
             List<Invoker<T>> listed = directory.list(invocation);
             return listed != null && !listed.isEmpty();
         } catch (RpcException exception) {
-            if (exception.isNoInvokerAvailableAfterFilter()) {
+            // DynamicDirectory 在测试分组无提供者时抛 FORBIDDEN_EXCEPTION，与空列表同义。
+            if (exception.isNoInvokerAvailableAfterFilter() || exception.isForbidden()) {
                 return false;
             }
             throw exception;
