@@ -2,6 +2,12 @@ package world.willfrog.alphafrogmicro.common.lane;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.constants.RegistryConstants;
+import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.ConsumerConfig;
+import org.apache.dubbo.config.ReferenceConfig;
+import org.apache.dubbo.config.RegistryConfig;
+import org.apache.dubbo.config.context.ConfigManager;
+import org.apache.dubbo.registry.client.migration.MigrationInvoker;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
@@ -11,6 +17,9 @@ import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.Cluster;
 import org.apache.dubbo.rpc.cluster.support.FailoverCluster;
+import org.apache.dubbo.rpc.cluster.support.FailoverClusterInvoker;
+import org.apache.dubbo.rpc.cluster.support.wrapper.MockClusterInvoker;
+import org.apache.dubbo.rpc.cluster.support.wrapper.ScopeClusterInvoker;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.junit.jupiter.api.AfterEach;
@@ -18,6 +27,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -121,6 +133,62 @@ class BetaFallbackClusterInvokerTest {
     }
 
     @Test
+    void liveForm_realJoin_stockOuterIsFailover_dualOuterIsBetaFallback_innersStayFailover() {
+        ConfigManager configManager = applicationModel.getApplicationConfigManager();
+        ApplicationConfig application = new ApplicationConfig("beta-fallback-join");
+        application.setQosEnable(false);
+        application.setMetadataType("local");
+        configManager.setApplication(application);
+        ConsumerConfig consumer = new ConsumerConfig();
+        consumer.setCheck(false);
+        consumer.setInit(true);
+        applicationModel.getDefaultModule().getConfigManager().addConsumer(consumer);
+
+        RegistryConfig singular = multicastRegistry(null, 2234);
+        RegistryConfig beta = multicastRegistry("beta", 2235);
+        RegistryConfig production = multicastRegistry("production", 2236);
+        configManager.addRegistries(List.of(singular, beta, production));
+        RegistryDefaultFlagRules.apply(configManager.getRegistries());
+        BetaFallbackRegistryClusterRules.apply(configManager.getRegistries());
+        assertThat(beta.getCluster()).isNull();
+        assertThat(production.getCluster()).isEqualTo(BetaFallbackCluster.NAME);
+
+        ReferenceConfig<JoinProbe> stock = reference("beta");
+        try {
+            stock.get();
+            Invoker<?> stockOuter = unwrap(invokerOf(stock));
+            assertThat(stockOuter).isNotInstanceOf(BetaFallbackClusterInvoker.class);
+            assertThat(stockOuter).isInstanceOf(FailoverClusterInvoker.class);
+            assertThat(FailoverCluster.NAME).isEqualTo("failover");
+        } finally {
+            stock.destroy();
+        }
+
+        ReferenceConfig<JoinProbe> dual = reference("beta,production");
+        try {
+            dual.get();
+            Invoker<?> dualOuter = unwrap(invokerOf(dual));
+            assertThat(dualOuter).isInstanceOf(BetaFallbackClusterInvoker.class);
+            List<Invoker<?>> inners = innerInvokers((ClusterInvoker<?>) dualOuter);
+            assertThat(inners).hasSize(2);
+            List<String> clusters = new ArrayList<>();
+            for (Invoker<?> inner : inners) {
+                ClusterInvoker<?> clusterInvoker = asClusterInvoker(inner);
+                assertThat(clusterInvoker).isNotNull();
+                Invoker<?> unwrapped = unwrap(clusterInvoker);
+                assertThat(unwrapped).isNotInstanceOf(BetaFallbackClusterInvoker.class);
+                assertThat(unwrapped).isInstanceOf(FailoverClusterInvoker.class);
+                String registryCluster = registryClusterOf(clusterInvoker);
+                assertThat(registryCluster).isIn("beta", "production");
+                clusters.add(registryCluster);
+            }
+            assertThat(clusters).containsExactlyInAnyOrder("beta", "production");
+        } finally {
+            dual.destroy();
+        }
+    }
+
+    @Test
     void leakyOuterInvoker_withHopFilter_shouldRewriteOfficialTagOntoProductionCall() {
         Fixture fixture = fixture();
         LaneContext.setTrafficScopeId(LANE);
@@ -197,6 +265,173 @@ class BetaFallbackClusterInvokerTest {
         when(invoker.getInterface()).thenReturn(Object.class);
         when(invoker.isAvailable()).thenReturn(true);
         return invoker;
+    }
+
+    private ReferenceConfig<JoinProbe> reference(String registryIds) {
+        ReferenceConfig<JoinProbe> reference = new ReferenceConfig<>();
+        reference.setScopeModel(applicationModel.getDefaultModule());
+        reference.setInterface(JoinProbe.class);
+        reference.setCheck(false);
+        reference.setInit(true);
+        reference.setInjvm(false);
+        reference.setRetries(0);
+        reference.setTimeout(1000);
+        reference.setRegistryIds(registryIds);
+        return reference;
+    }
+
+    private static RegistryConfig multicastRegistry(String id, int port) {
+        RegistryConfig registry = new RegistryConfig();
+        if (id != null) {
+            registry.setId(id);
+        }
+        registry.setAddress("multicast://224.0.0.1:" + port);
+        registry.setRegister(false);
+        registry.setCheck(false);
+        registry.setUseAsConfigCenter(false);
+        registry.setUseAsMetadataCenter(false);
+        return registry;
+    }
+
+    private static Invoker<?> invokerOf(ReferenceConfig<?> reference) {
+        return (Invoker<?>) readField(reference, "invoker");
+    }
+
+    private static Invoker<?> unwrap(Invoker<?> invoker) {
+        Invoker<?> current = invoker;
+        for (int depth = 0; depth < 12 && current != null; depth++) {
+            Invoker<?> unwrappedFilter = unwrapFilterInvoker(current);
+            if (unwrappedFilter != current) {
+                current = unwrappedFilter;
+                continue;
+            }
+            if (current instanceof BetaFallbackClusterInvoker<?> || current instanceof FailoverClusterInvoker<?>) {
+                return current;
+            }
+            if (current instanceof ScopeClusterInvoker<?> scope) {
+                current = scope.getInvoker();
+                continue;
+            }
+            if (current instanceof MockClusterInvoker<?>) {
+                current = (Invoker<?>) readField(current, "invoker");
+                continue;
+            }
+            if (current instanceof MigrationInvoker<?> migration) {
+                Invoker<?> inner = migration.getCurrentAvailableInvoker();
+                if (inner == null) {
+                    inner = migration.getInvoker();
+                }
+                if (inner == null) {
+                    inner = migration.getServiceDiscoveryInvoker();
+                }
+                current = inner;
+                continue;
+            }
+            return current;
+        }
+        return current;
+    }
+
+    private static List<Invoker<?>> innerInvokers(ClusterInvoker<?> outer) {
+        Directory<?> directory = outer.getDirectory();
+        if (directory == null || directory.getAllInvokers() == null) {
+            return List.of();
+        }
+        return new ArrayList<>(directory.getAllInvokers());
+    }
+
+    private static ClusterInvoker<?> asClusterInvoker(Invoker<?> invoker) {
+        Invoker<?> current = invoker;
+        for (int depth = 0; depth < 8 && current != null; depth++) {
+            if (current instanceof ClusterInvoker<?> cluster) {
+                return cluster;
+            }
+            if (current instanceof ScopeClusterInvoker<?> scope) {
+                current = scope.getInvoker();
+                continue;
+            }
+            if (current instanceof MockClusterInvoker<?>) {
+                current = (Invoker<?>) readField(current, "invoker");
+                continue;
+            }
+            if (current instanceof MigrationInvoker<?> migration) {
+                current = migration.getCurrentAvailableInvoker() != null
+                        ? migration.getCurrentAvailableInvoker()
+                        : migration.getInvoker();
+                continue;
+            }
+            break;
+        }
+        return current instanceof ClusterInvoker<?> cluster ? cluster : null;
+    }
+
+    private static String registryClusterOf(ClusterInvoker<?> cluster) {
+        String fromRegistry = parameter(cluster.getRegistryUrl(), RegistryConstants.REGISTRY_CLUSTER_KEY);
+        if (fromRegistry != null) {
+            return fromRegistry;
+        }
+        return parameter(cluster.getUrl(), RegistryConstants.REGISTRY_CLUSTER_KEY);
+    }
+
+    private static String parameter(URL url, String key) {
+        if (url == null) {
+            return null;
+        }
+        String value = url.getParameter(key);
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    private static Invoker<?> unwrapFilterInvoker(Invoker<?> invoker) {
+        Invoker<?> fromMethod = invokeInvokerMethod(invoker, "getOriginalInvoker", "getFilterInvoker");
+        if (fromMethod != null && fromMethod != invoker) {
+            return fromMethod;
+        }
+        for (String fieldName : List.of("nextNode", "filterInvoker", "originalInvoker", "invoker")) {
+            try {
+                Object nested = readField(invoker, fieldName);
+                if (nested instanceof Invoker<?> unwrapped && unwrapped != invoker) {
+                    return unwrapped;
+                }
+            } catch (IllegalStateException ignored) {
+                // 这个包装器没有该字段。
+            }
+        }
+        return invoker;
+    }
+
+    private static Invoker<?> invokeInvokerMethod(Invoker<?> invoker, String... names) {
+        for (String name : names) {
+            try {
+                Method method = invoker.getClass().getMethod(name);
+                Object next = method.invoke(invoker);
+                if (next instanceof Invoker<?> unwrapped && unwrapped != invoker) {
+                    return unwrapped;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // 没有这个方法。
+            }
+        }
+        return null;
+    }
+
+    private static Object readField(Object target, String name) {
+        Class<?> type = target.getClass();
+        while (type != null) {
+            try {
+                Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (NoSuchFieldException ignored) {
+                type = type.getSuperclass();
+            } catch (IllegalAccessException error) {
+                throw new IllegalStateException(error);
+            }
+        }
+        throw new IllegalStateException("missing field " + name + " on " + target.getClass().getName());
+    }
+
+    public interface JoinProbe {
+        String ping();
     }
 
     private record Fixture(

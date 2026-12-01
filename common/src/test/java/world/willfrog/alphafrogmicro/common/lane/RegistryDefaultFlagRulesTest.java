@@ -71,7 +71,7 @@ class RegistryDefaultFlagRulesTest {
             assertThat(defaults.get(0).getId()).isEqualTo("beta");
             assertThat(configManager.getRegistry("beta")).isPresent();
             assertThat(configManager.getRegistry("production")).isPresent();
-            assertThat(beta.getCluster()).isEqualTo(BetaFallbackCluster.NAME);
+            assertThat(beta.getCluster()).isNull();
             assertThat(production.getCluster()).isEqualTo(BetaFallbackCluster.NAME);
             assertThat(singular.getCluster()).isNull();
         } finally {

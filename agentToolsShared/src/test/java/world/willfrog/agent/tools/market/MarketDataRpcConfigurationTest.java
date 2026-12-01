@@ -68,9 +68,13 @@ class MarketDataRpcConfigurationTest {
                 assertEquals(List.of("beta", "production"), registryIds(bean));
                 assertNull(bean.getReferenceConfig().getCluster());
             }
+            RegistryConfig beta = applicationModel.getApplicationConfigManager()
+                    .getRegistry("beta")
+                    .orElseThrow();
             RegistryConfig production = applicationModel.getApplicationConfigManager()
                     .getRegistry("production")
                     .orElseThrow();
+            assertNull(beta.getCluster());
             assertEquals(BetaFallbackCluster.NAME, production.getCluster());
             assertEquals(Boolean.FALSE, production.isDefault());
         }
