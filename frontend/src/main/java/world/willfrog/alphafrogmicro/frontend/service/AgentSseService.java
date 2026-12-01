@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.frontend.service;
 
+import com.alibaba.ttl.threadpool.TtlExecutors;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -19,6 +20,7 @@ import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunStatusRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentRunEventsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentRunEventsResponse;
 import world.willfrog.alphafrogmicro.common.agent.AgentRunTerminalStatus;
+import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunEventResponse;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentEventEnvelopeMapper;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentExternalObservabilityMapper;
@@ -72,11 +74,7 @@ public class AgentSseService {
     private final ConcurrentHashMap<SseEmitter, SseSession> emitterSessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<SseEmitter, ScheduledFuture<?>> heartbeatTasks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<SseEmitter, ScheduledFuture<?>> statusTasks = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(4, runnable -> {
-        Thread thread = new Thread(runnable, "agent-sse");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private final ScheduledExecutorService scheduler = ttlScheduler();
     private final MessageListener globalRedisListener = this::onRedisMessage;
     private final AtomicBoolean redisFanoutRegistered = new AtomicBoolean(false);
 
@@ -172,7 +170,7 @@ public class AgentSseService {
     private void scheduleStatusWatcher(SseSession session) {
         ScheduledFuture<?> watcher = scheduler.scheduleWithFixedDelay(() -> {
             try {
-                AgentRunStatusMessage status = loadStatus(session.runId, session.userId);
+                AgentRunStatusMessage status = loadStatusForSession(session);
                 emitRunStatusIfChanged(session, status);
                 emitRunDoneIfTerminal(session, status);
             } catch (Exception e) {
@@ -180,6 +178,28 @@ public class AgentSseService {
             }
         }, STATUS_WATCH_INTERVAL_MS, STATUS_WATCH_INTERVAL_MS, TimeUnit.MILLISECONDS);
         statusTasks.put(session.emitter, watcher);
+    }
+
+    AgentRunStatusMessage loadStatusForSession(SseSession session) {
+        String previous = LaneContext.trafficScopeId();
+        try {
+            if (previous == null || previous.isBlank()) {
+                LaneContext.restore(session.trafficScopeId);
+            }
+            return loadStatus(session.runId, session.userId);
+        } finally {
+            LaneContext.restore(previous);
+        }
+    }
+
+    private static ScheduledExecutorService ttlScheduler() {
+        ScheduledExecutorService raw = Executors.newScheduledThreadPool(4, runnable -> {
+            Thread thread = new Thread(runnable, "agent-sse");
+            thread.setDaemon(true);
+            return thread;
+        });
+        ScheduledExecutorService ttl = TtlExecutors.getTtlScheduledExecutorService(raw);
+        return ttl != null ? ttl : raw;
     }
 
     void onRedisMessage(Message message, byte[] pattern) {
@@ -238,9 +258,10 @@ public class AgentSseService {
         }
     }
 
-    private final class SseSession {
+    final class SseSession {
         private final String runId;
         private final String userId;
+        private final String trafficScopeId;
         private final SseEmitter emitter;
         private final Object bufferLock = new Object();
         private final List<AgentRunEventResponse> liveBuffer = new ArrayList<>();
@@ -254,6 +275,7 @@ public class AgentSseService {
         private SseSession(String runId, String userId, SseEmitter emitter) {
             this.runId = runId;
             this.userId = userId;
+            this.trafficScopeId = LaneContext.trafficScopeId();
             this.emitter = emitter;
         }
 
