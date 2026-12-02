@@ -6,9 +6,9 @@ spring:
     name: external-info-service
   datasource:
     driver-class-name: org.postgresql.Driver
-    url: jdbc:postgresql://${AF_DB_MAIN_HOST}:${AF_DB_MAIN_PORT:5432}/${AF_DB_MAIN_DATABASE}
-    username: ${AF_DB_MAIN_USER}
-    password: ${AF_DB_MAIN_PASSWORD}
+    url: ${DB_RO_URL:jdbc:postgresql://${AF_DB_MAIN_HOST}:${AF_DB_MAIN_PORT:5432}/${AF_DB_MAIN_DATABASE}}
+    username: ${DB_RO_USER:${AF_DB_MAIN_USER}}
+    password: ${DB_RO_PASSWORD:${AF_DB_MAIN_PASSWORD}}
   data:
     redis:
       host: ${AF_REDIS_HOST:${SPRING_DATA_REDIS_HOST:redis}}

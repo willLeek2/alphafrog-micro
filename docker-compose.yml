@@ -177,6 +177,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       AF_REDIS_HOST: redis
       AF_REDIS_PASSWORD: ${AF_REDIS_PASSWORD:-Excited1s}
       AF_MEILI_HOST: http://meilisearch:7700
@@ -232,6 +235,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       AF_REDIS_HOST: redis
       AF_REDIS_PASSWORD: ${AF_REDIS_PASSWORD:-Excited1s}
       AF_MEILI_HOST: http://meilisearch:7700
@@ -286,6 +292,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       AF_REDIS_HOST: redis
       AF_REDIS_PASSWORD: ${AF_REDIS_PASSWORD:-Excited1s}
       AF_MEILI_HOST: http://meilisearch:7700
@@ -338,6 +347,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       AF_MEILI_HOST: http://meilisearch:7700
       AF_MEILI_API_KEY: ${AF_MEILI_API_KEY:-alphafrog_search_key}
       NACOS_ADDRESS: nacos
@@ -389,6 +401,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RW_URL: ${DB_RW_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RW_USER: ${DB_RW_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RW_PASSWORD: ${DB_RW_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       AF_RABBITMQ_HOST: rabbitmq
       AF_RABBITMQ_PORT: 5672
       AF_RABBITMQ_USER: ${AF_RABBITMQ_USER:-alphafrog}
@@ -455,6 +470,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RW_URL: ${DB_RW_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RW_USER: ${DB_RW_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RW_PASSWORD: ${DB_RW_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       NACOS_ADDRESS: nacos
       ADMIN_MAGIC_PASSWORD: ${ADMIN_MAGIC_PASSWORD:-frog20191127StartFromBelieving}
       # Memory Optimization (Compressed)
@@ -503,6 +521,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RW_URL: ${DB_RW_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RW_USER: ${DB_RW_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RW_PASSWORD: ${DB_RW_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       AF_RABBITMQ_HOST: rabbitmq
       AF_RABBITMQ_PORT: 5672
       AF_RABBITMQ_USER: ${AF_RABBITMQ_USER:-alphafrog}
@@ -558,6 +579,12 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RW_URL: ${DB_RW_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RW_USER: ${DB_RW_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RW_PASSWORD: ${DB_RW_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
+      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MARKET_HOST:-}:${AF_DB_MARKET_PORT:-5432}/${AF_DB_MARKET_DATABASE:-alphafrog-v3}}
+      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MARKET_USER:-}}
+      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MARKET_PASSWORD:-}}
       AF_REDIS_HOST: redis
       AF_REDIS_PORT: 6379
       AF_REDIS_PASSWORD: ${AF_REDIS_PASSWORD:-Excited1s}
@@ -670,6 +697,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       # 热点 WebSearch 缓存与统计使用 Redis；默认连接本 compose 内的 redis 服务
       AF_REDIS_HOST: redis
       AF_REDIS_PORT: 6379
@@ -907,6 +937,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
+      DB_RW_URL: ${DB_RW_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RW_USER: ${DB_RW_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RW_PASSWORD: ${DB_RW_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       AF_RABBITMQ_HOST: rabbitmq
       AF_RABBITMQ_PORT: 5672
       AF_RABBITMQ_USER: ${AF_RABBITMQ_USER:-alphafrog}

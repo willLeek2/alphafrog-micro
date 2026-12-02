@@ -5,16 +5,15 @@ import org.apache.dubbo.config.spring.reference.ReferenceBeanBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import world.willfrog.alphafrogmicro.common.lane.DualSubscribeSupport;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundService;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexService;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticListedAssetService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 
 /**
- * 基金、指数、场内资产和新闻读取的数据服务不在 Beta 部署。
- * 进程配了 production 注册中心地址时，这些引用只订阅 production；
- * 单注册中心部署不写注册中心编号，继续使用该部署的默认注册中心。
- * 页面基金查询没有单独超时，场内资产页的基金查询超时为 35000 毫秒，两处各保留一份引用。
+ * 页面资讯、指数、基金、场内资产在检测到生产注册中心地址时同时订阅 {@code beta}
+ * 与 {@code production}。页面基金与场内资产页基金仍是两份引用，超时保持原值。
  */
 @Configuration(proxyBeanMethods = false)
 public class ProductionDataRpcConfiguration {
@@ -53,8 +52,8 @@ public class ProductionDataRpcConfiguration {
         if (retries != null) {
             builder.setRetries(retries);
         }
-        if (environment.containsProperty("dubbo.registries.production.address")) {
-            builder.setRegistry(new String[] {"production"});
+        if (DualSubscribeSupport.enabled(environment)) {
+            builder.setRegistry(DualSubscribeSupport.REGISTRY_IDS);
         }
         return builder.build();
     }

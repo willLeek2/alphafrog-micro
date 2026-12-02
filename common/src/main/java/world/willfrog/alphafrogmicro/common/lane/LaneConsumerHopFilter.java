@@ -7,6 +7,8 @@ import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.cluster.filter.ClusterFilter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 
 /**
@@ -19,6 +21,8 @@ import org.slf4j.MDC;
  */
 @Activate(group = CommonConstants.CONSUMER, order = -10000)
 public final class LaneConsumerHopFilter implements ClusterFilter {
+
+    private static final Logger log = LoggerFactory.getLogger(LaneConsumerHopFilter.class);
 
     @Override
     public Result invoke(Invoker<?> invoker, Invocation invocation) {
@@ -40,7 +44,15 @@ public final class LaneConsumerHopFilter implements ClusterFilter {
             MDC.put(LaneContext.MDC_LANE_TAG, tag);
         }
         try {
-            return invoker.invoke(invocation);
+            Result result = invoker.invoke(invocation);
+            if (tag != null) {
+                log.info(
+                        "laneHop interface={} tag={} remote={}",
+                        invoker.getInterface() == null ? null : invoker.getInterface().getName(),
+                        tag,
+                        RpcContext.getServiceContext().getRemoteAddressString());
+            }
+            return result;
         } finally {
             restoreClientAttachment(LaneContext.DUBBO_TAG_KEY, previousClientTag);
             restoreInvocationAttachment(invocation, LaneContext.DUBBO_TAG_KEY, previousInvocationTag);
