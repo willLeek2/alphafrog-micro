@@ -11,7 +11,10 @@ import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.LoadBalance;
 import org.apache.dubbo.rpc.cluster.support.AbstractClusterInvoker;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -24,6 +27,8 @@ import java.util.List;
  */
 public final class BetaFallbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
 
+    private static final Logger log = LoggerFactory.getLogger(BetaFallbackClusterInvoker.class);
+
     public BetaFallbackClusterInvoker(Directory<T> directory) {
         super(directory);
     }
@@ -33,8 +38,11 @@ public final class BetaFallbackClusterInvoker<T> extends AbstractClusterInvoker<
             throws RpcException {
         ClusterInvoker<T> beta = findByRegistryCluster(invokers, RegistryDefaultFlagRules.BETA_ID);
         ClusterInvoker<T> production = findByRegistryCluster(invokers, RegistryDefaultFlagRules.PRODUCTION_ID);
+        String trafficScopeOnEntry = LaneContext.trafficScopeId();
+        String tagOnEntry = currentDubboTag(invocation);
         writeOfficialTag(invocation);
         if (beta != null && hasRoutedProviders(beta, invocation)) {
+            logRoutedCall(beta, "beta", trafficScopeOnEntry, tagOnEntry, invocation);
             return beta.invoke(invocation);
         }
         if (production == null) {
@@ -46,9 +54,65 @@ public final class BetaFallbackClusterInvoker<T> extends AbstractClusterInvoker<
         try {
             LaneContext.clear();
             writeOfficialTag(invocation);
+            if (beta != null) {
+                logRoutedCall(production, "production", trafficScopeOnEntry, tagOnEntry, invocation);
+            }
             return production.invoke(invocation);
         } finally {
             LaneContext.restore(previous);
+        }
+    }
+
+    private void logRoutedCall(
+            ClusterInvoker<T> chosen,
+            String side,
+            String trafficScopeOnEntry,
+            String tagOnEntry,
+            Invocation invocation) {
+        log.info(
+                "betaFallback interface={} side={} trafficScopeOnEntry={} tagOnEntry={} dubboTag={} addresses={}",
+                getInterface().getName(),
+                side,
+                trafficScopeOnEntry,
+                tagOnEntry,
+                currentDubboTag(invocation),
+                routedAddresses(chosen, invocation));
+    }
+
+    private static String currentDubboTag(Invocation invocation) {
+        String fromInvocation = invocation == null ? null : invocation.getAttachment(LaneContext.DUBBO_TAG_KEY);
+        if (fromInvocation != null) {
+            return fromInvocation;
+        }
+        return RpcContext.getClientAttachment().getAttachment(LaneContext.DUBBO_TAG_KEY);
+    }
+
+    static List<String> routedAddresses(ClusterInvoker<?> clusterInvoker, Invocation invocation) {
+        if (clusterInvoker == null) {
+            return List.of();
+        }
+        Directory<?> directory = clusterInvoker.getDirectory();
+        if (directory == null) {
+            return List.of();
+        }
+        try {
+            List<? extends Invoker<?>> listed = directory.list(invocation);
+            if (listed == null || listed.isEmpty()) {
+                return List.of();
+            }
+            List<String> addresses = new ArrayList<>(listed.size());
+            for (Invoker<?> invoker : listed) {
+                if (invoker == null || invoker.getUrl() == null) {
+                    continue;
+                }
+                addresses.add(invoker.getUrl().getAddress());
+            }
+            return addresses;
+        } catch (RpcException exception) {
+            if (exception.isNoInvokerAvailableAfterFilter() || exception.isForbidden()) {
+                return List.of();
+            }
+            throw exception;
         }
     }
 
