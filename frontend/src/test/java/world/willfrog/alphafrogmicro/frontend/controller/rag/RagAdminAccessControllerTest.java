@@ -7,6 +7,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 
 import java.util.Map;
@@ -20,6 +21,8 @@ class RagAdminAccessControllerTest {
     @Mock
     private AdminUserAccessService adminUserAccessService;
     @Mock
+    private ExternalInfoDubboService externalInfoDubboService;
+    @Mock
     private Authentication authentication;
 
     @BeforeEach
@@ -29,12 +32,12 @@ class RagAdminAccessControllerTest {
 
     @Test
     void allPublicRagFacadesRejectNonAdminJwt() {
-        assertForbidden(new RagIngestController(adminUserAccessService)
+        assertForbidden(new RagIngestController(adminUserAccessService, externalInfoDubboService)
                 .ingest(authentication, Map.of()));
-        assertForbidden(new RagUploadDocController(adminUserAccessService)
+        assertForbidden(new RagUploadDocController(adminUserAccessService, externalInfoDubboService)
                 .uploadDoc(authentication, Map.of()));
 
-        RagRecordController records = new RagRecordController(adminUserAccessService);
+        RagRecordController records = new RagRecordController(adminUserAccessService, externalInfoDubboService);
         assertForbidden(records.listUnprocessed(authentication, Map.of()));
         assertForbidden(records.markOssUploaded(authentication, Map.of()));
         assertForbidden(records.markVectorized(authentication, Map.of()));

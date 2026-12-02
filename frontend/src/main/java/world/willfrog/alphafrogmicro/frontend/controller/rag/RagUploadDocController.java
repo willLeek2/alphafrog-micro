@@ -2,18 +2,13 @@ package world.willfrog.alphafrogmicro.frontend.controller.rag;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.client.RestTemplate;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 
 import java.util.Map;
@@ -21,8 +16,7 @@ import java.util.Map;
 /**
  * OSS 文档上传入口（公网侧）。
  *
- * <p>校验当前 JWT 主体为启用状态的管理员用户，通过后将请求体
- * 转发给 externalInfoService 内部 HTTP 端点，由其经 VPC 内网上传到 OSS。
+ * <p>校验当前 JWT 主体为启用状态的管理员用户，通过后经注册中心调用资讯服务上传文档。
  */
 @RestController
 @RequestMapping("/rag")
@@ -31,19 +25,7 @@ import java.util.Map;
 public class RagUploadDocController {
 
     private final AdminUserAccessService adminUserAccessService;
-
-    @Value("${alphafrog.rag.ingest.external-info-service-url:http://alphafrog-external-info-service:18096}")
-    private String externalInfoServiceUrl;
-
-    private final RestTemplate restTemplate = buildRestTemplate();
-
-    private static RestTemplate buildRestTemplate() {
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(5_000);
-        // 上传大文件可能较慢，读取超时设置 60s
-        factory.setReadTimeout(60_000);
-        return new RestTemplate(factory);
-    }
+    private final ExternalInfoDubboService externalInfoDubboService;
 
     @PostMapping("/upload-doc")
     public ResponseEntity<?> uploadDoc(
@@ -55,19 +37,13 @@ public class RagUploadDocController {
             return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
         }
 
-        String forwardUrl = externalInfoServiceUrl.stripTrailing() + "/rag/upload-doc";
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        HttpEntity<Map<String, Object>> entity = new HttpEntity<>(body, headers);
-
         try {
-            ResponseEntity<Map> resp = restTemplate.postForEntity(forwardUrl, entity, Map.class);
-            log.info("[RagUploadDocController] Forwarded upload-doc, upstream status={}", resp.getStatusCode());
-            return ResponseEntity.status(resp.getStatusCode()).body(resp.getBody());
+            var response = externalInfoDubboService.ragUploadDoc(RagAdminDubboBodies.uploadRequest(body));
+            log.info("[RagUploadDocController] Dubbo upload-doc status={}", response.getHttpStatus());
+            return RagAdminDubboBodies.uploadResponse(response);
         } catch (Exception e) {
-            log.error("[RagUploadDocController] Failed to forward to {}: {}", forwardUrl, e.getMessage());
-            return ResponseEntity.internalServerError().body(Map.of("error", "Failed to reach externalInfoService"));
+            log.error("[RagUploadDocController] Failed to call ragUploadDoc: {}", e.getMessage());
+            return RagAdminDubboBodies.failedToReach();
         }
     }
-
 }

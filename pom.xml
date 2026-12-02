@@ -125,6 +125,7 @@
         </plugins>
     </build>
     <modules>
+        <module>lane-spi</module>
         <module>common</module>
         <module>agentApi</module>
         <module>externalInfoApi</module>
