@@ -1,7 +1,7 @@
 """存储包工作区事务的集成测试（需要本地临时 PostgreSQL）。
 
 运行条件：环境变量 AF_SANDBOX_STORE_TEST_DSN 指向一个测试库；setUpClass 会把
-migrate/migrations/upgrades/v1.5/026_sandbox_task_and_workspace.sql 的建表语句在
+migrate/migrations/upgrades/v1.5/027_sandbox_task_and_workspace.sql 的建表语句在
 库里执行一遍（全部 IF NOT EXISTS，可重复执行），setUp 把两张表清空。没设 DSN
 时整类跳过，不影响其他测试。
 
@@ -49,7 +49,7 @@ MIGRATION_PATH = (
     / "migrations"
     / "upgrades"
     / "v1.5"
-    / "026_sandbox_task_and_workspace.sql"
+    / "027_sandbox_task_and_workspace.sql"
 )
 
 
