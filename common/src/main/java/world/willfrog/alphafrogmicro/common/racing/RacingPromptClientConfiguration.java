@@ -24,7 +24,7 @@ public class RacingPromptClientConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public RacingPromptVersionCache racingPromptVersionCache() {
-        return new RacingPromptVersionCache();
+        return RacingPromptVersionCache.fromEnvironment(System::getenv);
     }
 
     @Bean
