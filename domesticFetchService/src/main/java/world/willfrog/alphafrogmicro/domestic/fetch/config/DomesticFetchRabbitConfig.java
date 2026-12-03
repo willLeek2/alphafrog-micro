@@ -12,6 +12,7 @@ import org.springframework.amqp.rabbit.config.SimpleRabbitListenerContainerFacto
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import world.willfrog.alphafrogmicro.common.lane.LaneQueueNames;
 
 @Configuration
 public class DomesticFetchRabbitConfig {
@@ -21,6 +22,9 @@ public class DomesticFetchRabbitConfig {
 
     @Value("${spring.rabbitmq.listener.simple.auto-startup:true}")
     private boolean listenerAutoStartup;
+
+    @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
+    private String trafficScopeId;
 
     public static final String FETCH_EXCHANGE = "fetch.exchange";
     public static final String FETCH_TASK_QUEUE = "fetch.task.queue.domesticFetchService";
@@ -36,12 +40,13 @@ public class DomesticFetchRabbitConfig {
 
     @Bean
     public Queue fetchTaskQueue() {
-        return QueueBuilder.durable(FETCH_TASK_QUEUE).build();
+        return QueueBuilder.durable(LaneQueueNames.qualify(FETCH_TASK_QUEUE, trafficScopeId)).build();
     }
 
     @Bean
     public Binding fetchTaskBinding(Queue fetchTaskQueue, DirectExchange fetchExchange) {
-        return BindingBuilder.bind(fetchTaskQueue).to(fetchExchange).with(FETCH_TASK_ROUTING_KEY);
+        return BindingBuilder.bind(fetchTaskQueue).to(fetchExchange)
+                .with(LaneQueueNames.qualify(FETCH_TASK_ROUTING_KEY, trafficScopeId));
     }
 
     @Bean

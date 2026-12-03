@@ -42,6 +42,7 @@ public class AdminFetchJobExpansionService {
     private final RateLimitingService rateLimitingService;
     private final Executor fetchJobDispatchExecutor;
     private final FetchCatalogConfigLoader catalogLoader;
+    private final TaskProducerRabbitConfig taskProducerRabbitConfig;
 
     @DubboReference
     private DomesticTradeCalendarFetchService domesticTradeCalendarFetchService;
@@ -891,7 +892,7 @@ public class AdminFetchJobExpansionService {
             try {
                 rabbitTemplate.convertAndSend(
                         TaskProducerRabbitConfig.FETCH_EXCHANGE,
-                        TaskProducerRabbitConfig.FETCH_TASK_ROUTING_KEY,
+                        taskProducerRabbitConfig.fetchTaskRoutingKey(),
                         leaf.dispatchPayload
                 );
                 adminFetchTaskDao.markRunning(leaf.taskUuid, OffsetDateTime.now());

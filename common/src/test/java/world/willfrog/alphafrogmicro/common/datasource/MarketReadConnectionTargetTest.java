@@ -25,10 +25,10 @@ class MarketReadConnectionTargetTest {
     }
 
     @Test
-    void verify_shouldRejectBetaDatabase() {
-        IllegalStateException ex = assertThrows(IllegalStateException.class, () ->
-                MarketReadConnectionTarget.verify("jdbc:postgresql://127.0.0.1:5432/alphafrog_beta"));
-        assertTrue(ex.getMessage().contains("alphafrog_beta"));
+    void verify_shouldAcceptDatabaseNameFromUrl() {
+        String url = "jdbc:postgresql://127.0.0.1:5432/alphafrog_beta";
+        MarketReadConnectionTarget.verify(url);
+        assertEquals("alphafrog_beta", MarketReadConnectionTarget.parse(url).database());
     }
 
     @Test
@@ -39,7 +39,8 @@ class MarketReadConnectionTargetTest {
 
     @Test
     void verify_shouldRejectMissingDatabase() {
-        assertThrows(IllegalStateException.class, () ->
+        IllegalStateException ex = assertThrows(IllegalStateException.class, () ->
                 MarketReadConnectionTarget.verify("jdbc:postgresql://10.0.0.101:5432/"));
+        assertTrue(ex.getMessage().contains("database"));
     }
 }

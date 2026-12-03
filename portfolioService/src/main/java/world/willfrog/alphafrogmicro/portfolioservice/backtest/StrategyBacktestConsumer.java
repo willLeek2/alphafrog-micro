@@ -22,7 +22,7 @@ public class StrategyBacktestConsumer {
         this.executor = executor;
     }
 
-    @RabbitListener(queues = "${portfolio.backtest.queue}")
+    @RabbitListener(queues = "#{@backtestQueue.name}")
     public void onMessage(String message,
                           Channel channel,
                           @Header(AmqpHeaders.DELIVERY_TAG) long tag) {
