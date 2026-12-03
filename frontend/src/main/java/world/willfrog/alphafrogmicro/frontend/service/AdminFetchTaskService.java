@@ -29,6 +29,7 @@ public class AdminFetchTaskService {
     private final AdminFetchTaskDao adminFetchTaskDao;
     private final RabbitTemplate rabbitTemplate;
     private final FetchQueueService fetchQueueService;
+    private final TaskProducerRabbitConfig taskProducerRabbitConfig;
 
     @DubboReference
     private DomesticTradeCalendarFetchService domesticTradeCalendarFetchService;
@@ -346,7 +347,7 @@ public class AdminFetchTaskService {
             try {
                 rabbitTemplate.convertAndSend(
                         TaskProducerRabbitConfig.FETCH_EXCHANGE,
-                        TaskProducerRabbitConfig.FETCH_TASK_ROUTING_KEY,
+                        taskProducerRabbitConfig.fetchTaskRoutingKey(),
                         payload.toJSONString()
                 );
                 adminFetchTaskDao.markRunning(taskUuid, OffsetDateTime.now());

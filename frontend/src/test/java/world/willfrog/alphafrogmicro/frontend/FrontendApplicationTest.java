@@ -14,6 +14,9 @@ import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityPro
         classes = FrontendApplicationTest.TestFrontendApplication.class,
         webEnvironment = SpringBootTest.WebEnvironment.MOCK,
         properties = {
+                "DB_RW_URL=jdbc:postgresql://127.0.0.1:5432/alphafrog_test",
+                "DB_RW_USER=alphafrog",
+                "DB_RW_PASSWORD=alphafrog",
                 "AF_DB_MAIN_HOST=127.0.0.1",
                 "AF_DB_MAIN_PORT=5432",
                 "AF_DB_MAIN_DATABASE=alphafrog_test",

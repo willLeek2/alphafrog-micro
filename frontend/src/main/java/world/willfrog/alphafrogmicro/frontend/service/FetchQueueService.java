@@ -13,14 +13,14 @@ import java.util.Properties;
 @Slf4j
 public class FetchQueueService {
 
-    private static final String FETCH_TASK_QUEUE = "fetch.task.queue.domesticFetchService";
-
     private final RabbitTemplate rabbitTemplate;
+    private final TaskProducerRabbitConfig taskProducerRabbitConfig;
 
     public FetchQueueStats getFetchQueueStats() {
+        String queueName = taskProducerRabbitConfig.fetchTaskQueueName();
         try {
             Properties props = rabbitTemplate.execute(channel -> {
-                var declareOk = channel.queueDeclarePassive(FETCH_TASK_QUEUE);
+                var declareOk = channel.queueDeclarePassive(queueName);
                 Properties p = new Properties();
                 p.put("messageCount", declareOk.getMessageCount());
                 p.put("consumerCount", declareOk.getConsumerCount());
@@ -28,7 +28,7 @@ public class FetchQueueService {
             });
             int messageCount = props != null ? (int) props.get("messageCount") : 0;
             int consumerCount = props != null ? (int) props.get("consumerCount") : 0;
-            return new FetchQueueStats(FETCH_TASK_QUEUE, messageCount, consumerCount);
+            return new FetchQueueStats(queueName, messageCount, consumerCount);
         } catch (Exception e) {
             log.error("Failed to fetch queue stats", e);
             throw new RuntimeException("Failed to fetch queue stats", e);

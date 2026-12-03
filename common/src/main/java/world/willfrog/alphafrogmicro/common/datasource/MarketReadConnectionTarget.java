@@ -1,14 +1,10 @@
 package world.willfrog.alphafrogmicro.common.datasource;
 
 /**
- * 核对行情只读连接指向生产库 {@code alphafrog-v3}，拒绝指到 Beta 库 {@code alphafrog} 或非 PostgreSQL URL。
- *
- * <p>Beta 实例跨机读生产库时，host 由 {@code AF_DB_MARKET_HOST} 注入；本类不写死 IP，
- * 只锁定协议、库名与 host 非空。</p>
+ * 核对行情只读连接是 PostgreSQL URL，并且主机、库名非空。库名由 URL 决定。
  */
 public final class MarketReadConnectionTarget {
 
-    public static final String REQUIRED_DATABASE = "alphafrog-v3";
     public static final String JDBC_PREFIX = "jdbc:postgresql://";
 
     private MarketReadConnectionTarget() {
@@ -16,13 +12,11 @@ public final class MarketReadConnectionTarget {
 
     public static void verify(String jdbcUrl) {
         Parsed parsed = parse(jdbcUrl);
-        if (!REQUIRED_DATABASE.equals(parsed.database())) {
-            throw new IllegalStateException(
-                    "market-read jdbc url must target database '" + REQUIRED_DATABASE
-                            + "', got '" + parsed.database() + "'");
-        }
         if (parsed.host().isEmpty()) {
             throw new IllegalStateException("market-read jdbc url host must not be empty");
+        }
+        if (parsed.database().isEmpty()) {
+            throw new IllegalStateException("market-read jdbc url database name must not be empty");
         }
     }
 
