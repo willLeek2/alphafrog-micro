@@ -35,6 +35,7 @@ public class TaskController {
     private final RateLimitingService rateLimitingService;
     private final FetchTaskStatusService fetchTaskStatusService;
     private final AdminUserAccessService adminUserAccessService;
+    private final TaskProducerRabbitConfig taskProducerRabbitConfig;
 
     @PostMapping("/create")
     public ResponseEntity<String> createTask(Authentication authentication,
@@ -127,7 +128,7 @@ public class TaskController {
     private String getRoutingKeyForTaskType(String taskType) {
         switch (taskType) {
             case "fetch":
-                return TaskProducerRabbitConfig.FETCH_TASK_ROUTING_KEY;
+                return taskProducerRabbitConfig.fetchTaskRoutingKey();
             case "analyze":
                 return "analyze_topic";
             default:

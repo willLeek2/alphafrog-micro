@@ -27,7 +27,9 @@ class ExternalInfoDubboServiceImplTest {
 
     @Test
     void getTodayMarketNews_shouldDelegateAndMapResponse() {
-        ExternalInfoDubboServiceImpl service = new ExternalInfoDubboServiceImpl(marketNewsService, ragSearchService, webSearchOrchestrator);
+        ExternalInfoDubboServiceImpl service = new ExternalInfoDubboServiceImpl(
+                marketNewsService, ragSearchService, webSearchOrchestrator,
+                null, null, null, null);
 
         when(marketNewsService.getTodayMarketNews(org.mockito.ArgumentMatchers.any())).thenReturn(
                 new MarketNewsService.MarketNewsResult(

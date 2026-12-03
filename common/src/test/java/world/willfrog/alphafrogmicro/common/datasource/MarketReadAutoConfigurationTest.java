@@ -65,10 +65,27 @@ class MarketReadAutoConfigurationTest {
     }
 
     @Test
-    void enabledTrue_shouldRejectBetaDatabaseUrl() {
+    void enabledTrue_shouldAcceptDatabaseNameFromUrl() {
         runner().withPropertyValues(
                 "alphafrog.market-read.enabled=true",
                 "alphafrog.datasource.market-read.url=jdbc:postgresql://127.0.0.1:5432/alphafrog_beta",
+                "alphafrog.datasource.market-read.username=alphafrog_market_reader",
+                "alphafrog.datasource.market-read.password=secret",
+                "alphafrog.datasource.market-read.hikari.initialization-fail-timeout=-1"
+        ).run(ctx -> {
+            assertThat(ctx).hasNotFailed();
+            HikariDataSource dataSource = ctx.getBean(
+                    MarketReadAutoConfiguration.DATA_SOURCE_BEAN_NAME, HikariDataSource.class);
+            assertThat(MarketReadConnectionTarget.parse(dataSource.getJdbcUrl()).database())
+                    .isEqualTo("alphafrog_beta");
+        });
+    }
+
+    @Test
+    void enabledTrue_shouldRejectNonPostgresUrl() {
+        runner().withPropertyValues(
+                "alphafrog.market-read.enabled=true",
+                "alphafrog.datasource.market-read.url=jdbc:h2:mem:alphafrog",
                 "alphafrog.datasource.market-read.username=alphafrog_market_reader",
                 "alphafrog.datasource.market-read.password=secret",
                 "alphafrog.datasource.market-read.hikari.initialization-fail-timeout=-1"
