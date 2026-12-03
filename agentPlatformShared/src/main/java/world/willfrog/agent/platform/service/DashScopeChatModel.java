@@ -513,37 +513,42 @@ public class DashScopeChatModel implements ChatModel {
             String thinkingContent,
             StreamingProgressTracker.StreamingProgressSnapshot streamingProgress,
             List<Map<String, Object>> attempts) {
-        if (observabilityService == null) {
-            return null;
-        }
-        if (shouldCapture) {
-            return reportLlmCall(
+        try {
+            if (observabilityService == null) {
+                return null;
+            }
+            if (shouldCapture) {
+                return reportLlmCall(
+                        llmCallId,
+                        request,
+                        response,
+                        curlCommand,
+                        startedAtMillis,
+                        durationMs,
+                        errorMessage,
+                        thinkingContent,
+                        streamingProgress,
+                        attempts);
+            }
+            boolean hasTokens = tokenUsage != null;
+            boolean hasError = errorMessage != null && !errorMessage.isBlank();
+            if (!hasTokens && !hasError) {
+                return null;
+            }
+            return recordBillingWithoutRawHttp(
                     llmCallId,
-                    request,
-                    response,
-                    curlCommand,
+                    tokenUsage,
+                    cachedTokens,
                     startedAtMillis,
                     durationMs,
                     errorMessage,
                     thinkingContent,
                     streamingProgress,
                     attempts);
-        }
-        boolean hasTokens = tokenUsage != null;
-        boolean hasError = errorMessage != null && !errorMessage.isBlank();
-        if (!hasTokens && !hasError) {
+        } catch (Exception e) {
+            log.warn("DashScope observability record failed (ignored): {}", e.getMessage());
             return null;
         }
-        return recordBillingWithoutRawHttp(
-                llmCallId,
-                tokenUsage,
-                cachedTokens,
-                startedAtMillis,
-                durationMs,
-                errorMessage,
-                thinkingContent,
-                streamingProgress,
-                attempts);
     }
 
     private String recordBillingWithoutRawHttp(

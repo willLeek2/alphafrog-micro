@@ -56,6 +56,16 @@ final class MigrationScripts {
         return scripts;
     }
 
+    /** 按文件名取一份脚本正文。 */
+    static String named(String fileName) {
+        for (Path path : pathsInOrder()) {
+            if (path.getFileName().toString().equals(fileName)) {
+                return read(path);
+            }
+        }
+        throw new IllegalStateException("找不到迁移脚本：" + fileName);
+    }
+
     /** 最后一份包含这个标记的脚本正文。 */
     static String lastContaining(String marker) {
         List<Path> paths = pathsInOrder();

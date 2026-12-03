@@ -241,15 +241,19 @@ class Stage3WaitGroupMigrationTest {
      */
     @Test
     void theRepairIndexIsBuiltWithoutConcurrentBuild() {
-        String script = MigrationScripts.lastContaining("idx_agent_run_event_received_created");
-        assertThat(script.toUpperCase())
+        String create = MigrationScripts.named("010_agent_run_event_received_repair_index.sql");
+        assertThat(create.toUpperCase())
                 .as("迁移工具一个脚本一个事务，并发建索引在事务块里跑不了")
                 .doesNotContain("CONCURRENTLY");
-        assertThat(script)
-                .as("建的必须是那条偏索引：只收接收事实，按（时间，编号）排序")
+        assertThat(create)
+                .as("010 建的是那条偏索引：只收接收事实，按（时间，编号）排序")
                 .contains("CREATE INDEX IF NOT EXISTS idx_agent_run_event_received_created")
                 .contains("(created_at, id)")
                 .contains("RUN_RECEIVED");
+        String drop = MigrationScripts.named("028_drop_agent_run_event_received_repair_index.sql");
+        assertThat(drop)
+                .as("修补任务下线后删掉这条已经没有查询使用的索引")
+                .contains("DROP INDEX IF EXISTS idx_agent_run_event_received_created");
     }
 
     /** 服务所有权租约表：主键就是 Run，换主人时令牌必须往前走，过期时间有索引好查。 */

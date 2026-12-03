@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -38,6 +39,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -87,8 +89,22 @@ class AgentRunCreditSettlementServiceDedupTest {
         lenient().when(llmCallCreditDao.insertIgnoreDuplicate(any()))
                 .thenAnswer(invocation -> {
                     AgentRunLlmCallCredit record = invocation.getArgument(0);
+                    boolean exists = persisted.stream()
+                            .anyMatch(existing -> record.getIdempotencyKey() != null
+                                    && record.getIdempotencyKey().equals(existing.getIdempotencyKey()));
+                    if (exists) {
+                        return 0;
+                    }
                     persisted.add(record);
                     return 1;
+                });
+        lenient().when(llmCallCreditDao.findByIdempotencyKey(anyString()))
+                .thenAnswer(invocation -> {
+                    String key = invocation.getArgument(0);
+                    return persisted.stream()
+                            .filter(existing -> key.equals(existing.getIdempotencyKey()))
+                            .findFirst()
+                            .orElse(null);
                 });
         lenient().when(llmCallCreditDao.listByRunId(anyString()))
                 .thenAnswer(invocation -> new ArrayList<>(persisted));
@@ -300,6 +316,20 @@ class AgentRunCreditSettlementServiceDedupTest {
                 .build();
     }
 
+    private String tracesJson(String... callIds) {
+        StringBuilder json = new StringBuilder("{\"diagnostics\":{\"llmTraces\":[");
+        for (int i = 0; i < callIds.length; i++) {
+            if (i > 0) {
+                json.append(',');
+            }
+            json.append("{\"traceId\":\"").append(callIds[i])
+                    .append("\",\"generationId\":\"").append(callIds[i])
+                    .append("\",\"endpoint\":\"openrouter\",\"model\":\"moonshotai/kimi-k2.6\",\"phase\":\"planning\"}");
+        }
+        json.append("]}}");
+        return json.toString();
+    }
+
     private String twoTraceObservabilityJson() {
         // observability.diagnostics.llmTraces[] 是 settlement 读取入口的固定结构。
         // 让 traceId == generationId，方便 LlmCallBillingContext.callId 与 per-call.llmCallId 都一致。
@@ -330,6 +360,113 @@ class AgentRunCreditSettlementServiceDedupTest {
         AgentRunCreditSummary summary = captureLatestSummary();
         assertEquals("PENDING_RETRY", summary.getSettlementStatus());
         verify(debitOperator, times(1)).debitAndWriteLedger(any(), any(), anyBoolean(), any());
+        verify(creditSettlementScheduler).schedule(any(Runnable.class), anyLong(), any());
+    }
+
+    @Test
+    void twoNewCallBatchesDebitSeparately() {
+        when(observabilityService.loadObservabilityJson(eq(RUN_ID), anyString()))
+                .thenReturn(tracesJson("call-a"), tracesJson("call-a", "call-b"));
+        when(adapterRegistry.quote(anyString(), argMatches("call-a"), eq(1)))
+                .thenReturn(settled("call-a", "0.100000"));
+        when(adapterRegistry.quote(anyString(), argMatches("call-b"), eq(1)))
+                .thenReturn(settled("call-b", "0.200000"));
+
+        service.settleOnce(RUN_ID, USER_ID, 1);
+        service.settleOnce(RUN_ID, USER_ID, 1);
+
+        assertEquals(2, persisted.size());
+        verify(debitOperator).debitAndWriteLedger(
+                argLedgerWithPrefix(RUN_ID + ":attempt-1:"),
+                eq(new BigDecimal("0.100000")), eq(false), eq(42L));
+        verify(debitOperator).debitAndWriteLedger(
+                argLedgerWithPrefix(RUN_ID + ":attempt-1:"),
+                eq(new BigDecimal("0.200000")), eq(false), eq(42L));
+        ArgumentCaptor<world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditLedger> ledgerCaptor =
+                ArgumentCaptor.forClass(world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditLedger.class);
+        verify(debitOperator, times(2)).debitAndWriteLedger(ledgerCaptor.capture(), any(), eq(false), eq(42L));
+        List<String> keys = ledgerCaptor.getAllValues().stream()
+                .map(world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditLedger::getIdempotencyKey)
+                .toList();
+        assertEquals(2, keys.stream().distinct().count(), "两批新调用必须写成两把不同的账本键");
+    }
+
+    @Test
+    void repeatingTheSameBatchDoesNotDebitTwice() {
+        when(observabilityService.loadObservabilityJson(eq(RUN_ID), anyString()))
+                .thenReturn(tracesJson("call-a", "call-b"));
+        when(adapterRegistry.quote(anyString(), argMatches("call-a"), eq(1)))
+                .thenReturn(settled("call-a", "0.100000"));
+        when(adapterRegistry.quote(anyString(), argMatches("call-b"), eq(1)))
+                .thenReturn(settled("call-b", "0.200000"));
+
+        service.settleOnce(RUN_ID, USER_ID, 1);
+        service.settleOnce(RUN_ID, USER_ID, 1);
+
+        assertEquals(2, persisted.size());
+        verify(debitOperator, times(1)).debitAndWriteLedger(
+                argLedgerWithPrefix(RUN_ID + ":attempt-1:"),
+                eq(new BigDecimal("0.300000")), eq(false), eq(42L));
+    }
+
+    @Test
+    void rerunAfterSettledStatusUpdateFailureReusesTheSameLedgerKey() {
+        when(observabilityService.loadObservabilityJson(eq(RUN_ID), anyString()))
+                .thenReturn(tracesJson("call-a"));
+        when(adapterRegistry.quote(anyString(), argMatches("call-a"), eq(1)))
+                .thenReturn(settled("call-a", "0.100000"));
+        AtomicInteger settledUpdates = new AtomicInteger();
+        when(llmCallCreditDao.updateStatusExtAndExpire(anyString(), anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    String key = invocation.getArgument(0);
+                    String status = invocation.getArgument(1);
+                    String ext = invocation.getArgument(2);
+                    if (AgentRunCreditSettlementService.SETTLEMENT_STATUS_SETTLED.equals(status)
+                            && settledUpdates.getAndIncrement() == 0) {
+                        throw new IllegalStateException("status update failed");
+                    }
+                    for (AgentRunLlmCallCredit record : persisted) {
+                        if (key.equals(record.getIdempotencyKey())) {
+                            record.setSettlementStatus(status);
+                            if (ext != null) {
+                                record.setExt(ext);
+                            }
+                            return 1;
+                        }
+                    }
+                    return 0;
+                });
+
+        assertThrows(IllegalStateException.class, () -> service.settleOnce(RUN_ID, USER_ID, 1));
+        assertEquals(AgentRunCreditSettlementService.SETTLEMENT_STATUS_PENDING_DEBIT,
+                persisted.get(0).getSettlementStatus());
+        service.settleOnce(RUN_ID, USER_ID, 1);
+
+        ArgumentCaptor<world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditLedger> ledgerCaptor =
+                ArgumentCaptor.forClass(world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditLedger.class);
+        verify(debitOperator, times(2)).debitAndWriteLedger(
+                ledgerCaptor.capture(), eq(new BigDecimal("0.100000")), eq(false), eq(42L));
+        String firstKey = ledgerCaptor.getAllValues().get(0).getIdempotencyKey();
+        String secondKey = ledgerCaptor.getAllValues().get(1).getIdempotencyKey();
+        assertEquals(firstKey, secondKey, "扣成后状态仍待扣时，再跑必须沿用同一把账本键");
+        assertEquals(1, persisted.size());
+        assertEquals(AgentRunCreditSettlementService.SETTLEMENT_STATUS_SETTLED,
+                persisted.get(0).getSettlementStatus());
+    }
+
+    @Test
+    void pendingRetrySchedulesDelayedRetryWithoutDebit() {
+        when(observabilityService.loadObservabilityJson(eq(RUN_ID), anyString()))
+                .thenReturn(tracesJson("call-pending"));
+        when(adapterRegistry.quote(anyString(), argMatches("call-pending"), eq(1)))
+                .thenReturn(pendingRetry("call-pending"));
+
+        service.settleOnce(RUN_ID, USER_ID, 1);
+
+        assertEquals(1, persisted.size());
+        assertEquals(AgentRunCreditSettlementService.SETTLEMENT_STATUS_PENDING_RETRY,
+                persisted.get(0).getSettlementStatus());
+        verify(debitOperator, never()).debitAndWriteLedger(any(), any(), anyBoolean(), any());
         verify(creditSettlementScheduler).schedule(any(Runnable.class), anyLong(), any());
     }
 

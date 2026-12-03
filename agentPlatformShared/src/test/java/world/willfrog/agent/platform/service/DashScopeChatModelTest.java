@@ -2,8 +2,11 @@ package world.willfrog.agent.platform.service;
 
 import world.willfrog.agent.platform.service.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
+import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.output.TokenUsage;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -11,6 +14,8 @@ import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
 
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -404,6 +409,62 @@ class DashScopeChatModelTest {
         assertThrows(IllegalStateException.class, () -> model.doChat(request));
         verify(budgetService).checkBeforeLlmCall();
         verify(budgetService, never()).checkHttpAttempt(anyInt());
+    }
+
+    @Test
+    void doChat_shouldReturnResponseWhenObservabilityWriteFails() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-obs-fail");
+        AgentContext.setUserId("user-obs-fail");
+        AgentContext.setPhase("execution");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        byte[] body = ("{\"id\":\"chatcmpl-obs\",\"choices\":[{\"index\":0,"
+                + "\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+                + "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}")
+                .getBytes(StandardCharsets.UTF_8);
+        server.createContext("/v1/chat/completions", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            AgentRunObservabilityService observabilityService = mock(AgentRunObservabilityService.class);
+            when(observabilityService.isCaptureLlmRequestsEnabled(any())).thenReturn(false);
+            when(observabilityService.recordLlmCallWithRawHttp(
+                    anyString(), anyString(), any(), any(), anyLong(), anyLong(), anyLong(),
+                    anyString(), anyString(), any(), any(), any(), any(), any(), any(), any(), anyString()
+            )).thenThrow(new IllegalStateException("redis write failed"));
+            DashScopeChatModel model = new DashScopeChatModel(
+                    new ObjectMapper(),
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                    "dashscope-key",
+                    "qwen-plus",
+                    0.6D,
+                    1024,
+                    mock(RawHttpLogger.class),
+                    observabilityService,
+                    "dashscope",
+                    true,
+                    mock(AgentLlmLocalConfigLoader.class),
+                    mock(AgentRunEventService.class),
+                    mock(LangchainLlmLatencyWindow.class)
+            );
+            ChatRequest request = ChatRequest.builder()
+                    .messages(List.of(new UserMessage("hello")))
+                    .toolSpecifications(List.of(
+                            ToolSpecification.builder().name("noop").description("noop").build()))
+                    .build();
+
+            ChatResponse response = model.doChat(request);
+
+            assertEquals("ok", response.aiMessage().text());
+            assertEquals(10, response.metadata().tokenUsage().totalTokenCount());
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
     }
 
     // ==================== structured output 禁 thinking 回归测试 ====================

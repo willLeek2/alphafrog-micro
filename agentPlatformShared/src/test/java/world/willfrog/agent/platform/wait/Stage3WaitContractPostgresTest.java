@@ -2221,70 +2221,6 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 修补的扫描要有自己的索引：事件表只增不减，每半分钟一轮的扫描不能全表翻一遍。
-     *
-     * <p>断言的是索引定义本身（列顺序与固定条件），不是「规划器在这一刻选了它」——表里只有几行时
-     * 全表扫更便宜，规划器选哪条路取决于数据量，那种断言会随数据量变。</p>
-     */
-    @Test
-    void theRepairScanHasItsOwnIndex() throws Exception {
-        assertThat(countRows("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema()"
-                + " AND tablename = 'alphafrog_agent_run_event'"
-                + " AND indexname = 'idx_agent_run_event_received_created'"
-                + " AND indexdef LIKE '%(created_at, id)%'"
-                + " AND indexdef LIKE '%RUN_RECEIVED%'"))
-                .as("接收事实修补的索引按（时间，编号）建好，且只收 RUN_RECEIVED 这一种事件")
-                .isEqualTo(1);
-    }
-
-    /**
-     * 表里塞满别的类型的事件之后，修补那条查询在真实规划器下也不做整表扫描。
-     *
-     * <p>上面那条只证明索引按对的列建好了；这条把库喂到「整表翻一遍明显更贵」的规模，再看规划器
-     * 给这条查询什么计划。断言只看一件事：事件表这一侧不被整表翻——这正是建这条索引的原因，
-     * 事件表只增不减，每半分钟一轮的扫描不能随着它一起变慢。计划全文放在失败消息里，
-     * 真跑出来不一样时能直接看到分歧在哪。</p>
-     */
-    @Test
-    void theRepairScanDoesNotWalkTheWholeEventTable() throws Exception {
-        String runId = "run-repair-plan";
-        createRun(runId, 0, 0L);
-        // 二十万条别的事件：它们不进偏索引，所以「整表翻」在这里看起来越来越划不来。
-        execute("INSERT INTO alphafrog_agent_run_event (run_id, seq, event_type, payload_json) "
-                + "SELECT '" + runId + "', seq, 'LLM_CALL_STARTED', '{}'::jsonb "
-                + "FROM generate_series(1, 200000) AS seq");
-        insertReceivedFact(runId, 200001);
-        execute("ANALYZE alphafrog_agent_run_event");
-
-        String plan = explain("SELECT e.id, e.run_id, e.seq, e.event_type, "
-                + "e.payload_json::text AS payload_json, e.created_at "
-                + "FROM alphafrog_agent_run_event e "
-                + "JOIN alphafrog_agent_run r ON r.id = e.run_id "
-                + "WHERE e.event_type = 'RUN_RECEIVED' "
-                + "AND e.created_at > now() - interval '7 days' "
-                + "AND (e.created_at, e.id) > (now() - interval '7 days', 0) "
-                + "AND r.deployment_id = 'stable' "
-                + "ORDER BY e.created_at ASC, e.id ASC LIMIT 200");
-
-        assertThat(plan)
-                .as("修补查询不能在事件表上整表扫描，实际计划：\n" + plan)
-                .doesNotContain("Seq Scan on alphafrog_agent_run_event");
-    }
-
-    /** 规划器怎么走这条查询：只要计划文本，不执行。 */
-    private static String explain(String sql) throws Exception {
-        StringBuilder plan = new StringBuilder();
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement();
-             var rows = statement.executeQuery("EXPLAIN (COSTS OFF) " + sql)) {
-            while (rows.next()) {
-                plan.append(rows.getString(1)).append('\n');
-            }
-        }
-        return plan.toString();
-    }
-
-    /**
      * 投射要用数据库实际保存的那一行：写入不写 {@code created_at}（用库自己的当前时间），
      * 负载又存成 jsonb。
      *
@@ -2313,35 +2249,6 @@ class Stage3WaitContractPostgresTest {
         assertThat(again.getSeq()).isEqualTo(persisted.getSeq());
         assertThat(again.getCreatedAt()).isEqualTo(persisted.getCreatedAt());
         assertThat(again.getPayloadJson()).isEqualTo(persisted.getPayloadJson());
-    }
-
-    /**
-     * 补投按部署取，不按构建代际：滚动替换时旧实例可能在「库里已提交、事件流还没投」的窗口里退场，
-     * 按当前代际过滤会把那道缺口永远关在门外。
-     */
-    @Test
-    void theRepairWindowSpansGenerationsWithinTheSameDeployment() throws Exception {
-        String otherGeneration = "gen-" + "b".repeat(64);
-        createRunFor("run-generation-a", "user-generation-a", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        createRunFor("run-generation-b", "user-generation-b", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        execute("UPDATE alphafrog_agent_run SET deployment_generation_id = '" + otherGeneration
-                + "' WHERE id = 'run-generation-b'");
-        insertReceivedFact("run-generation-a", 1);
-        insertReceivedFact("run-generation-b", 2);
-
-        AgentRunEventMapper eventMapper =
-                new SqlSessionTemplate(sqlSessionFactory).getMapper(AgentRunEventMapper.class);
-        java.time.OffsetDateTime retentionStart = java.time.OffsetDateTime.now().minusDays(7);
-        assertThat(eventMapper.listReceivedFactsForRepair("stable", retentionStart, 50))
-                .as("同一个部署下的两个代际都在扫描窗口里：只按部署收窄，代际不是过滤条件")
-                .extracting(AgentRunEvent::getRunId)
-                .contains("run-generation-a", "run-generation-b");
-    }
-
-    /** 直接插一条接收事实：这条用例只关心扫描窗口，不关心创建那条路。 */
-    private static void insertReceivedFact(String runId, int seq) throws Exception {
-        execute("INSERT INTO alphafrog_agent_run_event (run_id, seq, event_type, payload_json) "
-                + "VALUES ('" + runId + "', " + seq + ", 'RUN_RECEIVED', '{}'::jsonb)");
     }
 
     // ==================== Run 的服务所有权租约 ====================
