@@ -82,10 +82,10 @@ class MigrationStatementsTest {
     }
 
     /**
-     * 把「真库用例到底应用了哪些脚本」摊开核对：升级链（到 025）∪ 两遍重跑的 007…021 ∪ 026，
-     * 必须覆盖 upgrades 目录里排序不超过 026 的全部 SQL，且清单里每个名字都真实存在。
+     * 把「真库用例到底应用了哪些脚本」摊开核对：升级链（到 025）∪ 两遍重跑的 007…021 与 027 ∪ 026，
+     * 必须覆盖 upgrades 目录里排序不超过 027 的全部 SQL，且清单里每个名字都真实存在。
      *
-     * <p>不写成「等于目录里的全部文件」：以后新增 027 时，本用例还没有应用它，不该误报；
+     * <p>不写成「等于目录里的全部文件」：以后新增 028 时，本用例还没有应用它，不该误报；
      * 要管的是「已应用范围内不能有缺口」。</p>
      */
     @Test
@@ -93,19 +93,29 @@ class MigrationStatementsTest {
         List<String> ordered = MigrationScripts.pathsInOrder().stream()
                 .map(path -> path.getFileName().toString())
                 .toList();
-        int lastAppliedIndex = ordered.indexOf(Stage3MigrationPlan.ASYNC_TASK_SCRIPT);
-        assertThat(lastAppliedIndex).as("026 必须在 upgrades 目录里").isNotNegative();
+        String dropRepairIndex = "027_drop_agent_run_event_received_repair_index.sql";
+        int lastAppliedIndex = ordered.indexOf(dropRepairIndex);
+        assertThat(lastAppliedIndex).as("027 必须在 upgrades 目录里").isNotNegative();
         List<String> mustApply = ordered.subList(0, lastAppliedIndex + 1);
 
         assertThat(mustApply)
                 .as("计划里点名的脚本都要真实存在于 upgrades 目录")
                 .containsAll(Stage3MigrationPlan.rerunTwiceScripts())
                 .contains(Stage3MigrationPlan.CHAIN_LAST_SCRIPT,
-                        Stage3MigrationPlan.ASYNC_TASK_SCRIPT);
+                        Stage3MigrationPlan.ASYNC_TASK_SCRIPT,
+                        dropRepairIndex);
         assertThat(Stage3MigrationPlan.rerunTwiceScripts())
-                .as("两遍重跑的都是链里已经跑过、并且排在 025 之前的脚本")
-                .allSatisfy(name -> assertThat(mustApply.indexOf(name))
-                        .isLessThan(mustApply.indexOf(Stage3MigrationPlan.CHAIN_LAST_SCRIPT)));
+                .as("007…021 排在 025 之前；027 排在 026 之后，同一轮里 010 先建索引、027 再删")
+                .allSatisfy(name -> {
+                    int index = mustApply.indexOf(name);
+                    int chainLast = mustApply.indexOf(Stage3MigrationPlan.CHAIN_LAST_SCRIPT);
+                    if (dropRepairIndex.equals(name)) {
+                        assertThat(index).isGreaterThan(mustApply.indexOf(
+                                Stage3MigrationPlan.ASYNC_TASK_SCRIPT));
+                    } else {
+                        assertThat(index).isLessThan(chainLast);
+                    }
+                });
 
         Set<String> applied = new LinkedHashSet<>(Stage3MigrationPlan.upgradeChainScriptNames());
         applied.addAll(Stage3MigrationPlan.rerunTwiceScripts());

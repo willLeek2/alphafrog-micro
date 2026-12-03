@@ -9,10 +9,11 @@ import java.util.Set;
  * 阶段三真库用例实际应用的迁移脚本计划。
  *
  * <p>真库用例的升级路径分三段：先走真实升级链到 025（init 建表脚本加上 upgrades 里排到 025
- * 的全部 SQL），再把 007…021 整份重跑两遍验证脚本可重复执行，最后把 026 异步任务表迁移整份
- * 执行一次（它带一次性搬运行与自校验块，不能重跑）。把这份计划集中一处，真库用例和不需要
- * 数据库的单测读的是同一份事实——手写清单漏掉 022–025 这类脚本时，单测会先红，不会等到真库上
- * 才报「列不存在」。</p>
+ * 的全部 SQL），再把 007…021 与 027 整份重跑两遍验证脚本可重复执行（027 是删掉已无查询使用的
+ * 接收事实修补索引，{@code DROP INDEX IF EXISTS} 可重复执行；010 会在同一轮里把索引建回来，
+ * 所以 027 排在清单末尾），最后把 026 异步任务表迁移整份执行一次（它带一次性搬运行与自校验块，
+ * 不能重跑）。把这份计划集中一处，真库用例和不需要数据库的单测读的是同一份事实——手写清单漏掉
+ * 022–025 这类脚本时，单测会先红，不会等到真库上才报「列不存在」。</p>
  *
  * <p>排序规则以 {@code migrate/migrate.py} 为准：版本目录按目录名字典序
  * （{@code plan_current} 里的 {@code sorted(..., key=lambda d: d.name)}），目录内文件按文件名
@@ -31,7 +32,7 @@ public final class Stage3MigrationPlan {
     public static final String ASYNC_TASK_SCRIPT = "026_agent_async_tool_task.sql";
 
     /**
-     * 在升级链里已经跑过一遍、之后还要整份重跑两遍的脚本。
+     * 在升级链里已经跑过一遍、之后还要整份重跑两遍的脚本（007…021），以及 027 删索引脚本。
      *
      * <p>重跑本身量的是「脚本可以重复执行」；把它们列在这里而不是由真库用例手写，是为了让
      * 覆盖范围有一份可被单测核对的出处。</p>
@@ -51,7 +52,8 @@ public final class Stage3MigrationPlan {
             "018_agent_run_child_intent.sql",
             "019_agent_run_tree_budget.sql",
             "020_agent_run_wait_member_stop.sql",
-            "021_agent_run_tree_activity_gate.sql");
+            "021_agent_run_tree_activity_gate.sql",
+            "027_drop_agent_run_event_received_repair_index.sql");
 
     private Stage3MigrationPlan() {
     }

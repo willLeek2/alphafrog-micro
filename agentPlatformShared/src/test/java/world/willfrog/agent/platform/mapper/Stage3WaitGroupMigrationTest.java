@@ -250,10 +250,20 @@ class Stage3WaitGroupMigrationTest {
                 .contains("CREATE INDEX IF NOT EXISTS idx_agent_run_event_received_created")
                 .contains("(created_at, id)")
                 .contains("RUN_RECEIVED");
-        String drop = MigrationScripts.named("028_drop_agent_run_event_received_repair_index.sql");
+        String drop = MigrationScripts.named("027_drop_agent_run_event_received_repair_index.sql");
         assertThat(drop)
                 .as("修补任务下线后删掉这条已经没有查询使用的索引")
                 .contains("DROP INDEX IF EXISTS idx_agent_run_event_received_created");
+        String rollback = MigrationScripts.rollbackNamed(
+                "027_drop_agent_run_event_received_repair_index_down.sql");
+        assertThat(rollback)
+                .as("降级脚本把同一条偏索引建回来，列顺序和过滤条件与 010 一致")
+                .contains("CREATE INDEX IF NOT EXISTS idx_agent_run_event_received_created")
+                .contains("(created_at, id)")
+                .contains("RUN_RECEIVED");
+        assertThat(rollback.toUpperCase())
+                .as("回退脚本同样放在一个事务里，不能用并发建索引")
+                .doesNotContain("CONCURRENTLY");
     }
 
     /** 服务所有权租约表：主键就是 Run，换主人时令牌必须往前走，过期时间有索引好查。 */

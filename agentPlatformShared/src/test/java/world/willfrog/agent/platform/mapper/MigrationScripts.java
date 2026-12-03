@@ -56,7 +56,7 @@ final class MigrationScripts {
         return scripts;
     }
 
-    /** 按文件名取一份脚本正文。 */
+    /** 按文件名取一份升级脚本正文。 */
     static String named(String fileName) {
         for (Path path : pathsInOrder()) {
             if (path.getFileName().toString().equals(fileName)) {
@@ -64,6 +64,16 @@ final class MigrationScripts {
             }
         }
         throw new IllegalStateException("找不到迁移脚本：" + fileName);
+    }
+
+    /** 按文件名取一份降级脚本正文。 */
+    static String rollbackNamed(String fileName) {
+        Path rollbacks = findRollbacksDir();
+        Path script = rollbacks.resolve("v1.5").resolve(fileName);
+        if (!Files.isRegularFile(script)) {
+            throw new IllegalStateException("找不到降级脚本：" + script);
+        }
+        return read(script);
     }
 
     /** 最后一份包含这个标记的脚本正文。 */
@@ -164,4 +174,14 @@ final class MigrationScripts {
         throw new IllegalStateException("在 " + userDir + " 的各级父目录下都没有 migrate/migrations/upgrades");
     }
 
+    private static Path findRollbacksDir() {
+        Path userDir = Paths.get(System.getProperty("user.dir")).toAbsolutePath();
+        for (Path base = userDir; base != null; base = base.getParent()) {
+            Path candidate = base.resolve("migrate/rollbacks");
+            if (Files.isDirectory(candidate)) {
+                return candidate;
+            }
+        }
+        throw new IllegalStateException("在 " + userDir + " 的各级父目录下都没有 migrate/rollbacks");
+    }
 }
