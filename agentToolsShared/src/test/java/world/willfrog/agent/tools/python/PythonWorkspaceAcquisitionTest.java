@@ -170,7 +170,7 @@ class PythonWorkspaceAcquisitionTest {
         when(registry.snapshot("run-a")).thenReturn(AgentRunDatasetSnapshot.empty());
         AgentRun run = new AgentRun();
         run.setExt("{\"python_workspace_enabled\":" + enabled + "}");
-        when(runs.findByIdForDeployment("run-a", "stable", GENERATION)).thenReturn(run);
+        when(runs.findByIdForDeployment("run-a", "stable", null)).thenReturn(run);
         return new Fixture(tools, sandbox, runs, review);
     }
 

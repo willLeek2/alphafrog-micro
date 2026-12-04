@@ -11,9 +11,9 @@ import java.util.Set;
  * <p>真库用例的升级路径分三段：先走真实升级链到 025（init 建表脚本加上 upgrades 里排到 025
  * 的全部 SQL），再把 007…021 与 027 整份重跑两遍验证脚本可重复执行（027 是删掉已无查询使用的
  * 接收事实修补索引，{@code DROP INDEX IF EXISTS} 可重复执行；010 会在同一轮里把索引建回来，
- * 所以 027 排在清单末尾），最后把 026 异步任务表迁移整份执行一次（它带一次性搬运行与自校验块，
- * 不能重跑）。把这份计划集中一处，真库用例和不需要数据库的单测读的是同一份事实——手写清单漏掉
- * 022–025 这类脚本时，单测会先红，不会等到真库上才报「列不存在」。</p>
+ * 所以 027 排在清单末尾），最后把 026 异步任务表迁移与 028 子运行意图泳道列整份执行一次（它们
+ * 带一次性搬运行或回填，不能重跑）。把这份计划集中一处，真库用例和不需要数据库的单测读的是同一
+ * 份事实——手写清单漏掉 022–025 这类脚本时，单测会先红，不会等到真库上才报「列不存在」。</p>
  *
  * <p>排序规则以 {@code migrate/migrate.py} 为准：版本目录按目录名字典序
  * （{@code plan_current} 里的 {@code sorted(..., key=lambda d: d.name)}），目录内文件按文件名
@@ -30,6 +30,11 @@ public final class Stage3MigrationPlan {
 
     /** 异步任务表迁移：整份执行一次，不参与上面的两遍重跑。 */
     public static final String ASYNC_TASK_SCRIPT = "026_agent_async_tool_task.sql";
+
+    /** 子运行意图表新增父泳道列：在 026 之后整份执行一次。 */
+    public static final String CHILD_INTENT_LANE_SCRIPT = "028_agent_run_child_intent_lane_tag.sql";
+
+
 
     /**
      * 在升级链里已经跑过一遍、之后还要整份重跑两遍的脚本（007…021），以及 027 删索引脚本。
@@ -61,6 +66,27 @@ public final class Stage3MigrationPlan {
     /** 需要整份重跑两遍的脚本名，顺序固定。 */
     public static List<String> rerunTwiceScripts() {
         return RERUN_TWICE_SCRIPTS;
+    }
+
+    /**
+     * 升级链之后整份执行一次的脚本，按应用顺序排列。
+     *
+     * <p>从 025 之后取到 028（含）：以后中间插入的新迁移（例如需求 03 的 027）会自动进入候选
+     * 清单，真库用例不会漏执行；同时排除已列进重跑清单的脚本（027 只重跑两遍，不再整份执行
+     * 第三次）。如果目录顺序与计划对不上就报错，不静默跳过。</p>
+     */
+    public static List<String> oneShotScripts() {
+        List<String> ordered = MigrationScripts.pathsInOrder().stream()
+                .map(path -> path.getFileName().toString())
+                .toList();
+        int chainEnd = ordered.indexOf(CHAIN_LAST_SCRIPT);
+        int last = ordered.indexOf(CHILD_INTENT_LANE_SCRIPT);
+        if (chainEnd < 0 || last < 0 || last < chainEnd) {
+            throw new IllegalStateException("迁移目录顺序与阶段三计划不一致");
+        }
+        return ordered.subList(chainEnd + 1, last + 1).stream()
+                .filter(name -> !RERUN_TWICE_SCRIPTS.contains(name))
+                .toList();
     }
 
     /** 真实升级链：init 建表脚本按文件名升序，之后按 migrate.py 的排序规则升到 025。 */

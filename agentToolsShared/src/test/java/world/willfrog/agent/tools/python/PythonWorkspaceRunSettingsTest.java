@@ -32,11 +32,11 @@ class PythonWorkspaceRunSettingsTest {
         DeploymentIdentityProvider deployment = () -> new DeploymentIdentity("stable", GENERATION);
         ReflectionTestUtils.setField(tools, "agentRunMapper", runs);
         ReflectionTestUtils.setField(tools, "deploymentIdentityProvider", deployment);
-        when(runs.findByIdForDeployment("new-run", "stable", GENERATION))
+        when(runs.findByIdForDeployment("new-run", "stable", null))
                 .thenReturn(run("{\"python_workspace_enabled\":true}"));
-        when(runs.findByIdForDeployment("old-run", "stable", GENERATION))
+        when(runs.findByIdForDeployment("old-run", "stable", null))
                 .thenReturn(run("{}"));
-        when(runs.findByIdForDeployment("disabled-run", "stable", GENERATION))
+        when(runs.findByIdForDeployment("disabled-run", "stable", null))
                 .thenReturn(run("{\"python_workspace_enabled\":false}"));
 
         assertTrue(tools.pythonWorkspaceEnabledForRun("new-run"));

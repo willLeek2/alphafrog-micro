@@ -26,7 +26,8 @@ public class EnvironmentDeploymentIdentityProvider implements DeploymentIdentity
             if (resolved == null) {
                 resolved = new DeploymentIdentity(
                         environment.getProperty("AF_DEPLOYMENT_ID"),
-                        environment.getProperty("AF_DEPLOYMENT_GENERATION_ID"));
+                        environment.getProperty("AF_DEPLOYMENT_GENERATION_ID"),
+                        environment.getProperty("AF_LANE_TRAFFIC_SCOPE_ID"));
             }
             return resolved;
         }

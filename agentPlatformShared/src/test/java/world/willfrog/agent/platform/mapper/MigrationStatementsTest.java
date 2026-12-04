@@ -79,23 +79,27 @@ class MigrationStatementsTest {
         assertThat(chain).endsWith(Stage3MigrationPlan.CHAIN_LAST_SCRIPT);
         assertThat(chain).as("026 带一次性搬运行，必须由用例单独整份执行一次")
                 .doesNotContain(Stage3MigrationPlan.ASYNC_TASK_SCRIPT);
+        assertThat(chain).as("028 带一次性回填，必须由用例单独整份执行一次")
+                .doesNotContain(Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT);
     }
 
     /**
-     * 把「真库用例到底应用了哪些脚本」摊开核对：升级链（到 025）∪ 两遍重跑的 007…021 与 027 ∪ 026，
-     * 必须覆盖 upgrades 目录里排序不超过 027 的全部 SQL，且清单里每个名字都真实存在。
+     * 把「真库用例到底应用了哪些脚本」摊开核对：升级链（到 025）∪ 两遍重跑的 007…021 与 027 ∪
+     * 升级链之后一次性执行的脚本（当前是 026 与 028），必须覆盖 upgrades 目录里排序不超过 028
+     * 的全部 SQL，且清单里每个名字都真实存在。
      *
-     * <p>不写成「等于目录里的全部文件」：以后新增 028 时，本用例还没有应用它，不该误报；
+     * <p>不写成「等于目录里的全部文件」：以后 028 之后新增迁移时，本用例还没有应用它，不该误报；
      * 要管的是「已应用范围内不能有缺口」。</p>
      */
     @Test
-    void stage3PlanCoversEverySqlUpgradeThroughAsyncTaskWithoutGaps() {
+    void stage3PlanCoversEverySqlUpgradeThroughChildIntentLaneWithoutGaps() {
         List<String> ordered = MigrationScripts.pathsInOrder().stream()
                 .map(path -> path.getFileName().toString())
                 .toList();
         String dropRepairIndex = "027_drop_agent_run_event_received_repair_index.sql";
-        int lastAppliedIndex = ordered.indexOf(dropRepairIndex);
-        assertThat(lastAppliedIndex).as("027 必须在 upgrades 目录里").isNotNegative();
+        int lastAppliedIndex = ordered.indexOf(Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT);
+        assertThat(lastAppliedIndex).as("028 必须在 upgrades 目录里").isNotNegative();
+        assertThat(ordered).as("027 必须在 upgrades 目录里").contains(dropRepairIndex);
         List<String> mustApply = ordered.subList(0, lastAppliedIndex + 1);
 
         assertThat(mustApply)
@@ -103,7 +107,8 @@ class MigrationStatementsTest {
                 .containsAll(Stage3MigrationPlan.rerunTwiceScripts())
                 .contains(Stage3MigrationPlan.CHAIN_LAST_SCRIPT,
                         Stage3MigrationPlan.ASYNC_TASK_SCRIPT,
-                        dropRepairIndex);
+                        dropRepairIndex,
+                        Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT);
         assertThat(Stage3MigrationPlan.rerunTwiceScripts())
                 .as("007…021 排在 025 之前；027 排在 026 之后，同一轮里 010 先建索引、027 再删")
                 .allSatisfy(name -> {
@@ -119,10 +124,15 @@ class MigrationStatementsTest {
 
         Set<String> applied = new LinkedHashSet<>(Stage3MigrationPlan.upgradeChainScriptNames());
         applied.addAll(Stage3MigrationPlan.rerunTwiceScripts());
-        applied.add(Stage3MigrationPlan.ASYNC_TASK_SCRIPT);
+        applied.addAll(Stage3MigrationPlan.oneShotScripts());
         assertThat(applied)
                 .as("已应用范围内不能有缺口：漏掉的脚本就是真库上「表/列不存在」的来源")
                 .containsAll(mustApply);
+        assertThat(Stage3MigrationPlan.oneShotScripts())
+                .as("027 只重跑两遍，不再整份执行第三次")
+                .contains(Stage3MigrationPlan.ASYNC_TASK_SCRIPT,
+                        Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT)
+                .doesNotContain(dropRepairIndex);
     }
 
     @Test

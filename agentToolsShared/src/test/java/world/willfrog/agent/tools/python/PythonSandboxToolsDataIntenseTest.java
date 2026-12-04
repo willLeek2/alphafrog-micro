@@ -177,7 +177,7 @@ class PythonSandboxToolsDataIntenseTest {
         AgentRun run = new AgentRun();
         run.setExt("{\"python_workspace_enabled\":true}");
         String generation = "gen-" + "a".repeat(64);
-        when(runs.findByIdForDeployment(eq("run-test"), eq("stable"), eq(generation)))
+        when(runs.findByIdForDeployment(eq("run-test"), eq("stable"), isNull()))
                 .thenReturn(run);
         inject("agentRunMapper", runs);
         inject("deploymentIdentityProvider", (DeploymentIdentityProvider)
@@ -219,7 +219,7 @@ class PythonSandboxToolsDataIntenseTest {
         AgentRun run = new AgentRun();
         run.setExt("{\"python_workspace_enabled\":true}");
         String generation = "gen-" + "a".repeat(64);
-        when(runs.findByIdForDeployment(eq("run-test"), eq("stable"), eq(generation)))
+        when(runs.findByIdForDeployment(eq("run-test"), eq("stable"), isNull()))
                 .thenReturn(run);
         inject("agentRunMapper", runs);
         inject("deploymentIdentityProvider", (DeploymentIdentityProvider)

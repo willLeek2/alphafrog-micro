@@ -116,8 +116,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * {@code current_schema()} 确认写入落在这里）→ 走真实升级链（init 建表脚本加各版本升级脚本，按
  * migrate.py 的排序一路升到 025，见 {@link Stage3MigrationPlan}）→ 把 007…021 与 027 按顺序
  * 整份执行两遍（第二遍要一样通过，证明脚本可重复执行；027 删掉已无查询使用的接收事实修补索引）
- * → 逐条插反例确认被约束拒绝 → 第一步的 026 异步任务表迁移再整份执行一次（它带一次性搬运行
- * 与自校验块，不参与上面的两遍重跑）→ 再用真的
+ * → 逐条插反例确认被约束拒绝 → 026 异步任务表迁移与 028 子运行意图泳道列再各自整份执行一次
+ * （它们带一次性搬运行或回填，不参与上面的两遍重跑）→ 再用真的
  * MyBatis 语句跑并发用例（成员只结束一次、最后成员只产生一次恢复资格、组只齐备一次、旧领取提交
  * 为零、同一条恢复资格只被消费一次）→ 收尾删掉整个 schema。</p>
  *
@@ -169,7 +169,7 @@ class Stage3WaitContractPostgresTest {
         assertThat(currentSchema()).as("所有连接都必须落在本次随机临时 schema 里").isEqualTo(SCHEMA);
         applyUpgradeChain();
         applyStage3ScriptsTwice();
-        applyAsyncTaskScriptOnce();
+        applyOneShotScriptsOnce();
         // 空表与列形状的检查放在这里：这些用例共用同一个 schema，JUnit 又不保证方法顺序，
         // 放到某一条用例里断言「表还是空的」会变成顺序依赖。
         assertFreshlyMigratedSchema();
@@ -2884,19 +2884,21 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 异步任务表迁移整份执行一次。
+     * 升级链之后的一次性脚本按顺序整份执行一次。
      *
-     * <p>不参与两遍重跑：它带一段一次性的行数校验块，第二遍会重复插入并撞唯一约束；
-     * 脚本里的 {@code DO $tag$ ... $tag$} 也不能交给按分号切句的工具。</p>
+     * <p>不参与两遍重跑：026 带一段一次性的行数校验块，第二遍会重复插入并撞唯一约束；
+     * 028 的回填只该按当时的存量行做一次。脚本里的 {@code DO $tag$ ... $tag$} 也不能交给
+     * 按分号切句的工具。</p>
      */
-    private static void applyAsyncTaskScriptOnce() throws Exception {
-        String script = MigrationStatements.read(Stage3MigrationPlan.ASYNC_TASK_SCRIPT);
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement()) {
-            statement.execute(script);
-        } catch (SQLException e) {
-            throw new IllegalStateException(
-                    "异步任务表迁移执行失败：" + Stage3MigrationPlan.ASYNC_TASK_SCRIPT, e);
+    private static void applyOneShotScriptsOnce() throws Exception {
+        for (String name : Stage3MigrationPlan.oneShotScripts()) {
+            String script = MigrationStatements.read(name);
+            try (Connection connection = dataSource.getConnection();
+                 Statement statement = connection.createStatement()) {
+                statement.execute(script);
+            } catch (SQLException e) {
+                throw new IllegalStateException("一次性迁移执行失败：" + name, e);
+            }
         }
     }
 
