@@ -711,7 +711,11 @@ class SqlWaitMemberCancellationLifecycleTest {
             return world.willfrog.agent.platform.orchestration.CancelRunOutcome.TERMINAL_WRITTEN;
         }
 
-        /** 对齐真实 store：requestStopByRun 与 cancelAllUnfinishedWorkItems 在同一事务里收口。 */
+        /**
+         * 对齐真实 store：requestStopByRun 与 cancelAllUnfinishedWorkItems 在同一事务里收口。
+         * cancelWaitGroups 与 cancelRecoveryNotifications 在替身里并入 cancelChain：
+         * 内存模型里等待组已由 cancelChain 收口，恢复通知没有对应状态。
+         */
         void closeChildrenAfterPersist() {
             tasks.requestStopByRun(RUN);
             if (extraNode != null && !extraNode.stateEnum().isTerminal()) {

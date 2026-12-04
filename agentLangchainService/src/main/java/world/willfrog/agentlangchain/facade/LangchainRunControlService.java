@@ -3,6 +3,7 @@ package world.willfrog.agentlangchain.facade;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -106,10 +107,12 @@ public class LangchainRunControlService {
     private PlatformTransactionManager transactionManager;
 
     /**
-     * 取消提交后唤醒停机工人用的执行器。未注入时另开守护线程，避免把用户取消接口绑在沙箱调用上。
-     * 单测可注入同步执行器，便于断言 {@code runBatch} 已被调用。
+     * 取消提交后唤醒停机工人用的执行器。必须按名字注入：上下文里还有三个 {@code TaskExecutor}
+     * bean，按类型注入会在启动时抛出 {@code NoUniqueBeanDefinitionException}。
+     * 未注入时另开守护线程。单测可注入同步执行器，便于断言 {@code runBatch} 已被调用。
      */
     @Autowired(required = false)
+    @Qualifier("cancelPostCommitExecutor")
     private TaskExecutor cancelPostCommitExecutor;
 
     @Autowired
