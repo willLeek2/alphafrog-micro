@@ -408,6 +408,11 @@ public class SearchTools {
             return null;
         }
         Object assignment = prepared.experimentDetails().get("assignment_id");
+        Object sourceKind = prepared.experimentDetails().get("source_kind");
+        if ("ORDINARY_DEFAULT".equals(sourceKind)
+                && (!(assignment instanceof String assigned) || assigned.isBlank())) {
+            return null;
+        }
         String toolCallId = AgentContext.getToolCallId();
         return new ExperimentUsageReport(UUID.randomUUID().toString(), id,
                 assignment instanceof String text ? text : "", value,

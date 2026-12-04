@@ -23,7 +23,13 @@ public class RacingPromptClientConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public RacingPromptSetReader racingPromptSetReader(RacingPromptClient client) {
-        return new RacingPromptSetReader(client);
+    public RacingPromptVersionCache racingPromptVersionCache() {
+        return RacingPromptVersionCache.fromEnvironment(System::getenv);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public RacingPromptSetReader racingPromptSetReader(RacingPromptClient client, RacingPromptVersionCache cache) {
+        return new RacingPromptSetReader(client, cache);
     }
 }
