@@ -3278,15 +3278,21 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
-    /** 按给定工具名造等待组：普通同步工具也走同一条挂起路径，供 SYNC_TOOL 用例使用。 */
+    /**
+     * 按给定工具名造等待组：普通同步工具也走同一条挂起路径，供 SYNC_TOOL 用例使用。
+     *
+     * <p>成员身份带 {@code sync-} 前缀：本类共用一个临时 schema，而 026 给
+     * {@code external_operation_id} 建了整表唯一索引。若这里也用 {@code call-a}，
+     * 派发写下的 {@code op-call-a} 会和其它用例撞唯一索引，与被测行为无关。</p>
+     */
     private static GroupFixture suspendGroupWithTools(String runId, List<String> toolNames,
                                                        long runControlVersion) throws Exception {
         createRun(runId, 0, runControlVersion);
         createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, runControlVersion, "EXECUTING");
         List<WaitMemberDraft> members = new ArrayList<>();
         for (int index = 0; index < toolNames.size(); index++) {
-            members.add(new WaitMemberDraft(index, "call-" + (char) ('a' + index), toolNames.get(index),
-                    null));
+            members.add(new WaitMemberDraft(index, "sync-call-" + (char) ('a' + index),
+                    toolNames.get(index), null));
         }
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
