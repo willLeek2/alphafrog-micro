@@ -11,7 +11,6 @@ import world.willfrog.agent.platform.childrun.ChildRunIntentView;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
-import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.facade.LangchainRunControlService;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.agent.idl.CancelAgentRunRequest;
@@ -31,13 +30,6 @@ public class PersistentChildRunLifecycleReconciler {
     private final LangchainRunControlService controls;
     private final DualPoolRunAdmissionRegistry admissions;
     private final TransactionTemplate transactions;
-
-    @Autowired(required = false)
-    private DualPoolSchedulerSettings schedulerSettings;
-
-    private String processLaneTag() {
-        return schedulerSettings == null ? null : schedulerSettings.processLaneTag();
-    }
 
     public PersistentChildRunLifecycleReconciler(ChildRunIntentStore intents,
                                                  RunOwnershipGateway ownership,
@@ -59,7 +51,7 @@ public class PersistentChildRunLifecycleReconciler {
             try {
                 DeploymentIdentity identity = ownership.requireIdentity();
                 roots = intents.listReservedRootRunIdsForDeployment(afterRoot, PAGE_SIZE,
-                        identity.deploymentId(), processLaneTag());
+                        identity.deploymentId(), identity.laneTag());
             } catch (RuntimeException failure) {
                 log.error("子 Run 根树收尾扫描失败，保留持久容量待重试", failure);
                 return;

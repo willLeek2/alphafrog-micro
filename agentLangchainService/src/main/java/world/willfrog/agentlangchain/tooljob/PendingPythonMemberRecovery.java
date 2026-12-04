@@ -18,7 +18,6 @@ import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservationState;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.NodeWorkerProcessProof;
-import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
@@ -56,13 +55,6 @@ public class PendingPythonMemberRecovery {
     @Autowired
     private ToolJobAnchorService queryAdmission;
 
-    @Autowired(required = false)
-    private DualPoolSchedulerSettings schedulerSettings;
-
-    private String processLaneTag() {
-        return schedulerSettings == null ? null : schedulerSettings.processLaneTag();
-    }
-
     @Autowired
     public PendingPythonMemberRecovery(WaitGroupStore groups, NodeWorkItemStore workItems,
                                        PythonSandboxService sandbox, ObjectMapper objectMapper,
@@ -87,7 +79,7 @@ public class PendingPythonMemberRecovery {
     public void reconcile() {
         var identity = ownership.requireIdentity();
         var candidates = groups.scanPendingPythonMembersWithProof(
-                identity.deploymentId(), processLaneTag(), scanCursor, 100);
+                identity.deploymentId(), identity.laneTag(), scanCursor, 100);
         if (candidates.isEmpty()) {
             scanCursor = 0;
             return;

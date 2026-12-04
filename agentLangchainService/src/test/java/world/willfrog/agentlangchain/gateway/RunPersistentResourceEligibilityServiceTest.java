@@ -9,7 +9,10 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.alphafrogmicro.agent.idl.CheckRunPersistentResourceEligibilityRequest;
 import world.willfrog.alphafrogmicro.agent.idl.RunPersistentResourceEligibility;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
+
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
@@ -18,8 +21,9 @@ class RunPersistentResourceEligibilityServiceTest {
 
     private static final String GENERATION = "gen-" + "a".repeat(64);
     private final AgentRunMapper runs = mock(AgentRunMapper.class);
-    private final RunOwnershipGateway ownership = new RunOwnershipGateway(
-            GatewayTestFixtures.identityProvider("beta-test", GENERATION), runs);
+    private final AtomicReference<DeploymentIdentity> processIdentity =
+            new AtomicReference<>(new DeploymentIdentity("beta-test", GENERATION));
+    private final RunOwnershipGateway ownership = new RunOwnershipGateway(processIdentity::get, runs);
     private final RunPersistentResourceEligibilityService service =
             new RunPersistentResourceEligibilityService(ownership, runs);
 
@@ -28,12 +32,9 @@ class RunPersistentResourceEligibilityServiceTest {
         LaneContext.clear();
     }
 
-    /** 进程泳道由配置注入；用例里按当前场景直接放到网关上。 */
+    /** 进程泳道来自部署身份；用例里按当前场景替换本进程身份。 */
     private void setProcessLane(String laneTag) {
-        org.springframework.test.util.ReflectionTestUtils.setField(ownership, "schedulerSettings",
-                new world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings(null,
-                        new org.springframework.mock.env.MockEnvironment()
-                                .withProperty("AF_LANE_TRAFFIC_SCOPE_ID", laneTag)));
+        processIdentity.set(new DeploymentIdentity("beta-test", GENERATION, laneTag));
     }
 
     @Test

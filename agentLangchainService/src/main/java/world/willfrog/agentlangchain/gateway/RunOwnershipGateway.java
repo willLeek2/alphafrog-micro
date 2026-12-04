@@ -1,12 +1,10 @@
 package world.willfrog.agentlangchain.gateway;
 
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
-import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 
@@ -33,13 +31,6 @@ public class RunOwnershipGateway {
     private final DeploymentIdentityProvider identityProvider;
     private final AgentRunMapper runMapper;
 
-    @Autowired(required = false)
-    private DualPoolSchedulerSettings schedulerSettings;
-
-    private String processLaneTag() {
-        return schedulerSettings == null ? null : schedulerSettings.processLaneTag();
-    }
-
     public RunOwnershipGateway(DeploymentIdentityProvider identityProvider,
                                AgentRunMapper runMapper) {
         this.identityProvider = identityProvider;
@@ -64,21 +55,21 @@ public class RunOwnershipGateway {
         }
         DeploymentIdentity local = identityProvider.current();
         return Objects.equals(local.deploymentId(), run.getDeploymentId())
-                && Objects.equals(processLaneTag(), run.getLaneTag());
+                && Objects.equals(local.laneTag(), run.getLaneTag());
     }
 
     /** 本部署、本泳道的行；不属于本部署或本泳道、或不存在时返回 null。 */
     public AgentRun findOwnedRun(String runId) {
         DeploymentIdentity local = identityProvider.current();
         return runMapper.findByIdForDeployment(
-                runId, local.deploymentId(), processLaneTag());
+                runId, local.deploymentId(), local.laneTag());
     }
 
     /** 本部署、本泳道且属于该用户的行；否则返回 null。 */
     public AgentRun findOwnedRunForUser(String runId, String userId) {
         DeploymentIdentity local = identityProvider.current();
         return runMapper.findByIdAndUserForDeployment(
-                runId, userId, local.deploymentId(), processLaneTag());
+                runId, userId, local.deploymentId(), local.laneTag());
     }
 
     /**
@@ -99,7 +90,7 @@ public class RunOwnershipGateway {
     public List<AgentRun> listStartupRecoveryCandidates(OffsetDateTime startedBefore, int limit) {
         DeploymentIdentity local = identityProvider.current();
         return runMapper.listStartupRecoveryCandidatesForDeployment(
-                startedBefore, local.deploymentId(), processLaneTag(), limit);
+                startedBefore, local.deploymentId(), local.laneTag(), limit);
     }
 
     /**
@@ -111,7 +102,7 @@ public class RunOwnershipGateway {
                                    int maxRestartAttempts) {
         DeploymentIdentity local = identityProvider.current();
         return runMapper.claimStartupRestartForDeployment(
-                runId, local.deploymentId(), processLaneTag(),
+                runId, local.deploymentId(), local.laneTag(),
                 expectedStatus, expectedRestartAttempt, maxRestartAttempts);
     }
 
@@ -119,21 +110,21 @@ public class RunOwnershipGateway {
     public List<AgentRun> listActiveAnchors(int limit) {
         DeploymentIdentity local = identityProvider.current();
         return runMapper.listActiveToolJobAnchorsForDeployment(
-                local.deploymentId(), processLaneTag(), limit);
+                local.deploymentId(), local.laneTag(), limit);
     }
 
     /** 认领入口：本部署、本泳道 READY/超时 LAUNCHING 的恢复候选。 */
     public List<AgentRun> listResumeReadyAnchors(int limit) {
         DeploymentIdentity local = identityProvider.current();
         return runMapper.listResumeReadyAnchorsForDeployment(
-                local.deploymentId(), processLaneTag(), limit);
+                local.deploymentId(), local.laneTag(), limit);
     }
 
     /** 认领入口：本部署、本泳道 CAS_STATUS→RESUME_READY 半状态候选（只发现不推进）。 */
     public List<AgentRun> listStuckAtCasStatusAnchors(int limit) {
         DeploymentIdentity local = identityProvider.current();
         return runMapper.listStuckAtCasStatusAnchorsForDeployment(
-                local.deploymentId(), processLaneTag(), limit);
+                local.deploymentId(), local.laneTag(), limit);
     }
 
     /**
@@ -142,7 +133,7 @@ public class RunOwnershipGateway {
     public int admitFollowUp(String runId, String userId, OffsetDateTime ttlExpiresAt) {
         DeploymentIdentity local = identityProvider.current();
         return runMapper.admitFollowUpForDeployment(
-                runId, userId, local.deploymentId(), processLaneTag(), ttlExpiresAt);
+                runId, userId, local.deploymentId(), local.laneTag(), ttlExpiresAt);
     }
 
     /**
@@ -163,7 +154,7 @@ public class RunOwnershipGateway {
         return runMapper.claimResumeLauncher(
                 runId, anchor.toJson(), newStatus, expectedStatus, expectedResumeToken,
                 expectedLeaseVersion, launcherOwnerId, leaseSeconds,
-                local, processLaneTag()) == 1;
+                local, local.laneTag()) == 1;
     }
 
     /**
@@ -186,6 +177,6 @@ public class RunOwnershipGateway {
         return runMapper.takeoverExpiredResumeLauncher(
                 runId, anchor.toJson(), expectedStatus, expectedResumeToken,
                 expectedLeaseVersion, expectedLauncherOwnerId, launcherOwnerId,
-                leaseSeconds, legacyStaleSeconds, local, processLaneTag()) == 1;
+                leaseSeconds, legacyStaleSeconds, local, local.laneTag()) == 1;
     }
 }

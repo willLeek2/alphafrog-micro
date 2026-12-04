@@ -53,7 +53,7 @@ class RunOwnershipGatewayTest {
     }
 
     @Test
-    void userAdmissionRejectsForeignGenerationWithUserVisibleError() {
+    void userAdmissionRejectsForeignLaneWithUserVisibleError() {
         when(runMapper.findByIdAndUserForDeployment(
                 "run-other", "user-1", "beta-test", null)).thenReturn(null);
 

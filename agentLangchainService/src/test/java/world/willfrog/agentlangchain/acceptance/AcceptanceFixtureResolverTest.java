@@ -67,12 +67,30 @@ class AcceptanceFixtureResolverTest {
     }
 
     @Test
-    void aRunFromAnotherLaneIsRefused() throws Exception {
+    void aRunFromAnotherGenerationIsRefused() throws Exception {
         when(identityProvider.current()).thenReturn(new DeploymentIdentity(LANE, GENERATION));
         AgentRun run = fixtureRun("fx-1");
         run.setDeploymentGenerationId("gen-" + "b".repeat(64));
 
         assertThatThrownBy(() -> resolver.resolve(run))
+                .isInstanceOf(AcceptanceFixtureExecutionException.class)
+                .satisfies(e -> assertThat(code(e)).isEqualTo("acceptance_fixture_lane_mismatch"));
+    }
+
+    @Test
+    void aRunOnTheSameLaneAndGenerationResolvesButAnotherLaneIsRefused() throws Exception {
+        when(identityProvider.current())
+                .thenReturn(new DeploymentIdentity(LANE, GENERATION, "lane-a"));
+        when(store.find(LANE, GENERATION, "fx-1"))
+                .thenReturn(Optional.of(row(true, OffsetDateTime.now().plusHours(1))));
+
+        AgentRun sameLane = fixtureRun("fx-1");
+        sameLane.setLaneTag("lane-a");
+        assertThat(resolver.resolve(sameLane)).isPresent();
+
+        AgentRun otherLane = fixtureRun("fx-1");
+        otherLane.setLaneTag("lane-b");
+        assertThatThrownBy(() -> resolver.resolve(otherLane))
                 .isInstanceOf(AcceptanceFixtureExecutionException.class)
                 .satisfies(e -> assertThat(code(e)).isEqualTo("acceptance_fixture_lane_mismatch"));
     }

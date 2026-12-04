@@ -84,7 +84,7 @@ class LangchainRunControlServiceTest {
     }
 
     @Test
-    void cancelAndPauseRejectAnotherGenerationBeforeWritableRead() {
+    void cancelAndPauseRejectAnotherLaneBeforeWritableRead() {
         when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(null);
 

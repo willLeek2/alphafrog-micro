@@ -560,10 +560,9 @@ class SqlWaitMemberCancellationLifecycleTest {
             installRunMapperConditions(); installWaitMapperConditions();
             installAsyncTaskStoreConditions();
             anchors = new ToolJobAnchorService(runMapper);
-            var ownership = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION);
+            var ownership = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION, "lane-test");
             DualPoolSchedulerSettings laneSettings = new DualPoolSchedulerSettings(null,
                     new MockEnvironment().withProperty("AF_LANE_TRAFFIC_SCOPE_ID", "lane-test"));
-            ReflectionTestUtils.setField(ownership, "schedulerSettings", laneSettings);
             var groups = new MybatisWaitGroupStore(groupMapper);
             doAnswer(i -> { redisStatus.set(i.getArgument(1)); return null; })
                     .when(stateStore).markRunStatus(eq(RUN), anyString());
@@ -660,15 +659,11 @@ class SqlWaitMemberCancellationLifecycleTest {
         }
 
         ToolJobStartupRecovery startup() {
-            DualPoolSchedulerSettings laneSettings = new DualPoolSchedulerSettings(null,
-                    new MockEnvironment().withProperty("AF_LANE_TRAFFIC_SCOPE_ID", "lane-test"));
-            var gateway = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION);
-            ReflectionTestUtils.setField(gateway, "schedulerSettings", laneSettings);
+            var gateway = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION, "lane-test");
             var startup = new ToolJobStartupRecovery(anchors, cache, capacity, capacityConfig,
                     mock(ToolJobFinalizer.class), resume, new ToolJobConfig(),
                     gateway,
                     new MybatisWaitGroupStore(groupMapper));
-            ReflectionTestUtils.setField(startup, "schedulerSettings", laneSettings);
             ReflectionTestUtils.setField(startup, "canceledSqlWaitMemberRecovery", recovery);
             return startup;
         }

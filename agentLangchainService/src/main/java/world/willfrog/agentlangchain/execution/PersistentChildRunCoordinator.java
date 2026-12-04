@@ -18,7 +18,6 @@ import world.willfrog.agent.platform.wait.WaitGroup;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
-import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.control.dualpool.RunCoordinationHint;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
@@ -42,13 +41,6 @@ public class PersistentChildRunCoordinator {
     private final String owner = "child-run-outbox-" + UUID.randomUUID();
     private final int batchSize;
     private long launchScanCursor;
-
-    @Autowired(required = false)
-    private DualPoolSchedulerSettings schedulerSettings;
-
-    private String processLaneTag() {
-        return schedulerSettings == null ? null : schedulerSettings.processLaneTag();
-    }
 
     public PersistentChildRunCoordinator(ChildRunIntentStore intentStore,
                                          AgentRunEventService runEventService,
@@ -78,7 +70,7 @@ public class PersistentChildRunCoordinator {
                 DeploymentIdentity identity = ownership.requireIdentity();
                 claimed = transactions.execute(ignored -> intentStore.claimDueOutboxForDeployment(
                         owner, token, now, now.plusSeconds(30),
-                        identity.deploymentId(), processLaneTag()));
+                        identity.deploymentId(), identity.laneTag()));
             } catch (RuntimeException failure) {
                 log.error("子 Run 创建请求领取失败，保留数据库投递记录等待重试", failure);
                 return;
@@ -157,7 +149,7 @@ public class PersistentChildRunCoordinator {
         try {
             DeploymentIdentity identity = ownership.requireIdentity();
             page = intentStore.listAcceptedChildrenNeedingLaunchForDeployment(
-                    launchScanCursor, batchSize, identity.deploymentId(), processLaneTag());
+                    launchScanCursor, batchSize, identity.deploymentId(), identity.laneTag());
         } catch (RuntimeException failure) {
             log.error("已受理子 Run 补扫失败，保留持久记录重试", failure);
             return;

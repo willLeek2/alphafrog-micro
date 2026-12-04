@@ -825,7 +825,7 @@ class ToolJobAnchorMapperIntegrationTest {
         assertThat(mapper.listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, null, 10))
                 .extracting(AgentRun::getId)
                 .doesNotContain("run-resume-scan");
-        assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 10))
+        assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, null, 10))
                 .extracting(AgentRun::getId)
                 .doesNotContain("run-resume-scan");
     }
@@ -852,7 +852,7 @@ class ToolJobAnchorMapperIntegrationTest {
              "autoResume":false,"runDisposition":"CANCELED"}""");
 
         AgentRunMapper mapper = newMapper();
-        assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 10))
+        assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, null, 10))
                 .extracting(AgentRun::getId)
                 .doesNotContain("run-accepted-normal")
                 .contains("run-accepted-cancel");
@@ -941,7 +941,7 @@ class ToolJobAnchorMapperIntegrationTest {
         insertRun("run-dispatch-active", "EXECUTING", """
             {"operationId":"run-dispatch-active:call-1:1","anchorState":"PREPARING"}""");
 
-        assertThat(newMapper().listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 10))
+        assertThat(newMapper().listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, null, 10))
                 .extracting(run -> run.getId())
                 .contains("run-dispatch-active");
     }
@@ -1348,7 +1348,7 @@ class ToolJobAnchorMapperIntegrationTest {
              "finalizerStep":"RESUME_READY"}""");
 
         AgentRunMapper mapper = newMapper();
-        assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 50))
+        assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, null, 50))
                 .extracting(AgentRun::getId)
                 .contains("run-scan-ok-event", "run-scan-ok-cas-status",
                         "run-scan-ok-resume-ready", "run-scan-ok-canceled",
@@ -1382,7 +1382,7 @@ class ToolJobAnchorMapperIntegrationTest {
         }
 
         AgentRunMapper mapper = newMapper();
-        assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 100))
+        assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, null, 100))
                 .extracting(AgentRun::getId)
                 .contains("run-starve-valid")
                 .doesNotContain("run-starve-0", "run-starve-99");
@@ -1565,7 +1565,7 @@ class ToolJobAnchorMapperIntegrationTest {
                 AgentRunStatus.EXECUTING)).isEqualTo(1);
         updateLastError("run-refusal-dag", "cancel already won");
         assertThat(mapper.listActiveToolJobAnchorsForDeployment(
-                DEPLOYMENT_ID, GENERATION_ID, 100))
+                DEPLOYMENT_ID, null, 100))
                 .extracting(AgentRun::getId).contains("run-refusal-dag");
         DataAnalysisReservation released = new DataAnalysisReservation(
                 preparing.reservationId(), preparing.identity(), preparing.resourceClass(),
