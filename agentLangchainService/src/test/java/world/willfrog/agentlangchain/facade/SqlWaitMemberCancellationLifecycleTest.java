@@ -374,17 +374,16 @@ class SqlWaitMemberCancellationLifecycleTest {
     }
 
     @Test
-    void aChangedNodeClaimRejectsCancellationAndPreservesTheOriginalSqlSession() throws Exception {
+    void unfinishedWorkItemIsClosedEvenWhenClaimEpochChanged() throws Exception {
         Fixture f = new Fixture(); f.addExtraNode("RUNNABLE"); f.advanceNodeEpochOnCancel = true;
         f.cancel(); f.worker.runBatch();
-        assertThat(f.extraNode.getState()).isEqualTo("RUNNABLE");
+        assertThat(f.extraNode.getState()).isEqualTo("CANCELED");
         assertThat(f.extraNode.getClaimEpoch()).isEqualTo(4);
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
         assertThat(f.anchor()).isNotNull();
         assertThat(f.stop.getState()).isEqualTo("CONFIRMED");
         verifyNoInteractions(f.finalization);
-        f.advanceNodeEpochOnCancel = false; f.reconciler.reconcileFromDue();
-        assertThat(f.extraNode.getState()).isEqualTo("CANCELED");
+        f.reconciler.reconcileFromDue();
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
         assertThat(f.anchor()).isNull();
     }
@@ -704,16 +703,26 @@ class SqlWaitMemberCancellationLifecycleTest {
                     return world.willfrog.agent.platform.orchestration.CancelRunOutcome.STATE_CHANGED;
                 }
                 groups.cancelChain(group.getId());
-                if (extraNode != null && !extraNode.stateEnum().isTerminal()) {
-                    nodes.cancel(extraNode.identity(),
-                            extraNode.getRunControlVersion() == null ? 0L : extraNode.getRunControlVersion(),
-                            extraNode.getClaimEpoch() == null ? 0 : extraNode.getClaimEpoch(),
-                            "run_explicitly_canceled");
-                }
+                closeChildrenAfterPersist();
                 return world.willfrog.agent.platform.orchestration.CancelRunOutcome.CANCEL_INTENT_RECORDED;
             }
             groups.cancelChain(group.getId());
+            closeChildrenAfterPersist();
             return world.willfrog.agent.platform.orchestration.CancelRunOutcome.TERMINAL_WRITTEN;
+        }
+
+        /** 对齐真实 store：requestStopByRun 与 cancelAllUnfinishedWorkItems 在同一事务里收口。 */
+        void closeChildrenAfterPersist() {
+            tasks.requestStopByRun(RUN);
+            if (extraNode != null && !extraNode.stateEnum().isTerminal()) {
+                nodes.cancel(extraNode.identity(),
+                        extraNode.getRunControlVersion() == null ? 0L : extraNode.getRunControlVersion(),
+                        extraNode.getClaimEpoch() == null ? 0 : extraNode.getClaimEpoch(),
+                        "run_explicitly_canceled");
+            }
+            if (extraNode != null && !extraNode.stateEnum().isTerminal()) {
+                extraNode.setState("CANCELED");
+            }
         }
 
         String cancel() { return control.cancelRun(CancelAgentRunRequest.newBuilder()

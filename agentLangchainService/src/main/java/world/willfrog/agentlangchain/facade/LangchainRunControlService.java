@@ -3,7 +3,10 @@ package world.willfrog.agentlangchain.facade;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.task.TaskExecutor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.event.AgentRunFinalizationService;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
@@ -42,7 +45,7 @@ import java.util.Map;
  * <h2>状态机</h2>
  * <pre>
  * RECEIVED → PLANNING → EXECUTING → SUMMARIZING → COMPLETED
- *                     ↘ (cancel) → CANCELING → CANCELED
+ *                     ↘ (cancel) → CANCELED
  *                     ↘ (pause)  → WAITING   → (resume) → RECEIVED（重新执行）
  *                                                               (delete)  → （清除）
  * </pre>
@@ -53,8 +56,9 @@ import java.util.Map;
  *   <li>forceFlush observability，再拼取消快照</li>
  *   <li>{@code RunCancellationStore.cancelRunInTransaction} 同一笔 PostgreSQL
  *       事务改运行主记录、等待组、工作项、未完结异步任务与停机意图</li>
- *   <li>方法返回后追加 CANCELED 事件、写 Redis、唤醒停机工人、通知子运行意图；
- *       终态写入成功时再归档工作区并结算费用</li>
+ *   <li>方法返回后追加 CANCELED 事件、写 Redis、异步唤醒停机工人、在短事务里通知子运行意图；
+ *       {@code TERMINAL_WRITTEN} 与 {@code CANCEL_INTENT_RECORDED} 都结算费用，
+ *       只有终态写入成功时才归档工作区</li>
  * </ol>
  *
  * <h2>resume 的特殊处理</h2>
@@ -97,6 +101,16 @@ public class LangchainRunControlService {
 
     @Autowired(required = false)
     private ChildRunIntentStore childRunIntentStore;
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
+    /**
+     * 取消提交后唤醒停机工人用的执行器。未注入时另开守护线程，避免把用户取消接口绑在沙箱调用上。
+     * 单测可注入同步执行器，便于断言 {@code runBatch} 已被调用。
+     */
+    @Autowired(required = false)
+    private TaskExecutor cancelPostCommitExecutor;
 
     @Autowired
     private AgentRunFamilyDeletionService familyDeletionService;
@@ -210,17 +224,39 @@ public class LangchainRunControlService {
         } catch (RuntimeException e) {
             log.error("取消已提交后写入 Redis 运行状态失败: runId={}", runId, e);
         }
-        try {
-            if (canceledWaitMemberStopWorker != null) {
-                canceledWaitMemberStopWorker.runBatch();
-            }
-        } catch (RuntimeException e) {
-            log.error("取消已提交后唤醒停机工人失败: runId={}", runId, e);
-        }
+        wakeStopWorkerAfterCommit(runId);
         try {
             notifyChildRunsAfterParentCancel(runId);
         } catch (RuntimeException e) {
             log.error("取消已提交后通知子运行失败: runId={}", runId, e);
+        }
+    }
+
+    /**
+     * 停机工人会同步调用沙箱服务，不能占着用户取消请求的线程。
+     * 执行失败记日志，不把异常抛回取消接口。
+     */
+    private void wakeStopWorkerAfterCommit(String runId) {
+        if (canceledWaitMemberStopWorker == null) {
+            return;
+        }
+        Runnable wake = () -> {
+            try {
+                canceledWaitMemberStopWorker.runBatch();
+            } catch (RuntimeException e) {
+                log.error("取消已提交后唤醒停机工人失败: runId={}", runId, e);
+            }
+        };
+        try {
+            if (cancelPostCommitExecutor != null) {
+                cancelPostCommitExecutor.execute(wake);
+            } else {
+                Thread thread = new Thread(wake, "langchain-cancel-stop-worker");
+                thread.setDaemon(true);
+                thread.start();
+            }
+        } catch (RuntimeException e) {
+            log.error("取消已提交后提交停机工人任务失败: runId={}", runId, e);
         }
     }
 
@@ -238,12 +274,30 @@ public class LangchainRunControlService {
             for (ChildRunIntentView intent : page) {
                 afterIntentId = intent.intentId();
                 if (intent.acceptedAt() == null) {
-                    childRunIntentStore.cancelUnacceptedIfParentChanged(intent.intentId());
+                    runInShortTransaction(() ->
+                            childRunIntentStore.cancelUnacceptedIfParentChanged(intent.intentId()));
                 } else if (intent.childRunId() != null && !intent.childRunId().isBlank()) {
-                    childRunIntentStore.requestCancellation(intent.childRunId());
+                    runInShortTransaction(() ->
+                            childRunIntentStore.requestCancellation(intent.childRunId()));
                 }
             }
         }
+    }
+
+    /**
+     * {@code cancelUnacceptedIfParentChanged} 与 {@code requestCancellation} 标注了
+     * {@code MANDATORY}，必须已经处在事务里。这段短事务发生在取消事务提交之后，
+     * 写法与 {@code PersistentChildRunLifecycleReconciler} 相同。
+     */
+    private void runInShortTransaction(Runnable action) {
+        if (transactionManager == null) {
+            action.run();
+            return;
+        }
+        new TransactionTemplate(transactionManager).execute(status -> {
+            action.run();
+            return null;
+        });
     }
 
     private void settleCancelSafely(String runId, String userId) {

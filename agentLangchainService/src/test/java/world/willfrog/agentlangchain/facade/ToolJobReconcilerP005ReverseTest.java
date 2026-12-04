@@ -275,10 +275,8 @@ class ToolJobReconcilerP005ReverseTest {
                 mapper.updateSnapshotIfStatus(runId, userId, current.getStatus(), snapshot);
                 return CancelRunOutcome.CANCEL_INTENT_RECORDED;
             }
-            if (mapper.cancelTerminalSnapshotWithTtl(runId, userId, snapshot, expiresAt) != 1) {
-                return CancelRunOutcome.NOT_APPLIED;
-            }
-            return CancelRunOutcome.TERMINAL_WRITTEN;
+            throw new IllegalStateException(
+                    "P005 reverse fixture does not implement no-anchor terminal cancel");
         };
         controlService = new LangchainRunControlService(
                 readService, mapper, eventService, stateStore,

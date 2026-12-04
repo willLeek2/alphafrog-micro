@@ -2,8 +2,11 @@ package world.willfrog.agentlangchain.facade;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
+import org.springframework.core.task.TaskExecutor;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
@@ -76,6 +79,8 @@ class LangchainRunControlServiceTest {
         lenient().when(observabilityService.attachObservabilityToSnapshot(
                 eq("r1"), any(), eq(AgentRunStatus.CANCELED)))
                 .thenReturn("{\"observability\":{}}");
+        ReflectionTestUtils.setField(service, "cancelPostCommitExecutor",
+                (TaskExecutor) Runnable::run);
     }
 
     @Test
@@ -491,11 +496,29 @@ class LangchainRunControlServiceTest {
         when(runCancellationStore.cancelRunInTransaction(eq("r1"), eq("u1"), any(), any()))
                 .thenReturn(CancelRunOutcome.CANCEL_INTENT_RECORDED);
 
+        CanceledWaitMemberStopWorker stopWorker = mock(CanceledWaitMemberStopWorker.class);
+        ChildRunIntentStore children = mock(ChildRunIntentStore.class);
+        ReflectionTestUtils.setField(service, "canceledWaitMemberStopWorker", stopWorker);
+        ReflectionTestUtils.setField(service, "childRunIntentStore", children);
+        ChildRunIntentView unaccepted = new ChildRunIntentView(
+                1L, "r1", "r1", "child-unaccepted", "op-1", 7L, "m1", "tc-1",
+                0, 0, 0L, "RESERVED", null, null, null, null, null, null);
+        ChildRunIntentView accepted = new ChildRunIntentView(
+                2L, "r1", "r1", "child-accepted", "op-2", 8L, "m2", "tc-2",
+                0, 0, 0L, "ACCEPTED", "EXECUTING", null, OffsetDateTime.now(), null, null, null);
+        when(children.listUnsettledByParent(eq("r1"), eq(0L), eq(100)))
+                .thenReturn(List.of(unaccepted, accepted));
+        when(children.listUnsettledByParent(eq("r1"), eq(2L), eq(100)))
+                .thenReturn(List.of());
+
         var response = service.cancelRun(CancelAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
 
         assertEquals("CANCELED", response.getStatus());
         verify(eventService).append(eq("r1"), eq("u1"), eq("CANCELED"), anyMap());
         verify(stateStore).markRunStatus("r1", AgentRunStatus.CANCELED.name());
+        verify(stopWorker).runBatch();
+        verify(children).cancelUnacceptedIfParentChanged(1L);
+        verify(children).requestCancellation("child-accepted");
         verify(creditSettlementService).settleAsync("r1", "u1");
         verify(finalizationService, never()).publishFinalizedEvent(anyString(), anyString(), anyString());
     }
@@ -567,6 +590,69 @@ class LangchainRunControlServiceTest {
         assertEquals("CANCELED", response.getStatus());
         verify(runCancellationStore).cancelRunInTransaction(eq("r1"), eq("u1"), anyString(), any());
         verify(stateStore).markRunStatus("r1", AgentRunStatus.CANCELED.name());
+        verify(finalizationService).publishFinalizedEvent("r1", "u1", "CANCELED");
+        verify(creditSettlementService).settleAsync("r1", "u1");
+    }
+
+    @Test
+    void postCommitRedisFailureStillReturnsCanceled() {
+        AgentRun running = run(AgentRunStatus.EXECUTING);
+        AgentRun canceled = run(AgentRunStatus.CANCELED);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(running);
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(canceled);
+        doThrow(new RuntimeException("redis unavailable"))
+                .when(stateStore).markRunStatus("r1", AgentRunStatus.CANCELED.name());
+
+        var response = service.cancelRun(
+                CancelAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
+
+        assertEquals("CANCELED", response.getStatus());
+        verify(eventService).append(eq("r1"), eq("u1"), eq("CANCELED"), anyMap());
+        verify(finalizationService).publishFinalizedEvent("r1", "u1", "CANCELED");
+        verify(creditSettlementService).settleAsync("r1", "u1");
+    }
+
+    @Test
+    void postCommitStopWorkerFailureStillReturnsCanceled() {
+        AgentRun running = run(AgentRunStatus.EXECUTING);
+        AgentRun canceled = run(AgentRunStatus.CANCELED);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(running);
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(canceled);
+        CanceledWaitMemberStopWorker stopWorker = mock(CanceledWaitMemberStopWorker.class);
+        ReflectionTestUtils.setField(service, "canceledWaitMemberStopWorker", stopWorker);
+        doThrow(new RuntimeException("sandbox unavailable")).when(stopWorker).runBatch();
+
+        var response = service.cancelRun(
+                CancelAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
+
+        assertEquals("CANCELED", response.getStatus());
+        verify(stopWorker).runBatch();
+        verify(finalizationService).publishFinalizedEvent("r1", "u1", "CANCELED");
+        verify(creditSettlementService).settleAsync("r1", "u1");
+    }
+
+    @Test
+    void postCommitChildNotifyFailureStillReturnsCanceled() {
+        AgentRun running = run(AgentRunStatus.EXECUTING);
+        AgentRun canceled = run(AgentRunStatus.CANCELED);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(running);
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(canceled);
+        ChildRunIntentStore children = mock(ChildRunIntentStore.class);
+        ReflectionTestUtils.setField(service, "childRunIntentStore", children);
+        ChildRunIntentView unaccepted = new ChildRunIntentView(
+                1L, "r1", "r1", "child-unaccepted", "op-1", 7L, "m1", "tc-1",
+                0, 0, 0L, "RESERVED", null, null, null, null, null, null);
+        when(children.listUnsettledByParent(eq("r1"), eq(0L), eq(100)))
+                .thenReturn(List.of(unaccepted));
+        doThrow(new RuntimeException("child intent store unavailable"))
+                .when(children).cancelUnacceptedIfParentChanged(1L);
+
+        var response = service.cancelRun(
+                CancelAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
+
+        assertEquals("CANCELED", response.getStatus());
+        verify(children).cancelUnacceptedIfParentChanged(1L);
+        verify(finalizationService).publishFinalizedEvent("r1", "u1", "CANCELED");
         verify(creditSettlementService).settleAsync("r1", "u1");
     }
 
@@ -599,6 +685,36 @@ class LangchainRunControlServiceTest {
         verify(children).cancelUnacceptedIfParentChanged(1L);
         verify(children).requestCancellation("child-accepted");
         verify(children, never()).requestCancellation("child-unaccepted");
+    }
+
+    @Test
+    void childCancelIntentsRunInsideAShortTransaction() {
+        AgentRun running = run(AgentRunStatus.EXECUTING);
+        AgentRun canceled = run(AgentRunStatus.CANCELED);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(running);
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(canceled);
+        PlatformTransactionManager tm = mock(PlatformTransactionManager.class);
+        when(tm.getTransaction(any())).thenAnswer(i -> new SimpleTransactionStatus());
+        ChildRunIntentStore children = mock(ChildRunIntentStore.class);
+        ReflectionTestUtils.setField(service, "transactionManager", tm);
+        ReflectionTestUtils.setField(service, "childRunIntentStore", children);
+        ChildRunIntentView unaccepted = new ChildRunIntentView(
+                1L, "r1", "r1", "child-unaccepted", "op-1", 7L, "m1", "tc-1",
+                0, 0, 0L, "RESERVED", null, null, null, null, null, null);
+        ChildRunIntentView accepted = new ChildRunIntentView(
+                2L, "r1", "r1", "child-accepted", "op-2", 8L, "m2", "tc-2",
+                0, 0, 0L, "ACCEPTED", "EXECUTING", null, OffsetDateTime.now(), null, null, null);
+        when(children.listUnsettledByParent(eq("r1"), eq(0L), eq(100)))
+                .thenReturn(List.of(unaccepted, accepted));
+        when(children.listUnsettledByParent(eq("r1"), eq(2L), eq(100)))
+                .thenReturn(List.of());
+
+        service.cancelRun(CancelAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
+
+        verify(tm, times(2)).getTransaction(any());
+        verify(tm, times(2)).commit(any());
+        verify(children).cancelUnacceptedIfParentChanged(1L);
+        verify(children).requestCancellation("child-accepted");
     }
 
     private AgentRun run(AgentRunStatus status) {

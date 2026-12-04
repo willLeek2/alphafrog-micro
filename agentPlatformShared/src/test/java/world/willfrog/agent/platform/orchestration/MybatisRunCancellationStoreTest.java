@@ -12,7 +12,9 @@ import java.time.OffsetDateTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -94,6 +96,21 @@ class MybatisRunCancellationStoreTest {
         assertThat(store.cancelRunInTransaction(RUN, USER, SNAPSHOT, null))
                 .isEqualTo(CancelRunOutcome.NOT_APPLIED);
         verify(tasks, never()).requestStopByRun(any());
+    }
+
+    @Test
+    void persistCancelDispositionMissThrowsBeforeTouchingChildren() {
+        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("EXECUTING", "operation-1"));
+        when(mapper.persistCancelDisposition(RUN, "EXECUTING", "operation-1")).thenReturn(0);
+
+        assertThatThrownBy(() -> store.cancelRunInTransaction(RUN, USER, SNAPSHOT, null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cancel_anchor_cas_failed");
+
+        verify(mapper, never()).snapshotIfStatus(any(), any(), any(), any());
+        verify(groups, never()).cancelChain(anyLong());
+        verify(tasks, never()).requestStopByRun(any());
+        verify(mapper, never()).cancelAllUnfinishedWorkItems(any(), any());
     }
 
     @Test
