@@ -3,6 +3,7 @@ package world.willfrog.agentlangchain.control.dualpool;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
@@ -203,11 +204,7 @@ public class DualPoolSchedulerSettings {
      * 没有这个变量、或值为空白时返回 null。与 {@link #laneProcess()} 读的是同一个属性。
      */
     public String processLaneTag() {
-        String scopeId = environment.getProperty(LANE_TRAFFIC_SCOPE_ID);
-        if (scopeId == null || scopeId.isBlank()) {
-            return null;
-        }
-        return scopeId;
+        return DeploymentIdentity.normalizeLaneTag(environment.getProperty(LANE_TRAFFIC_SCOPE_ID));
     }
 
     /**

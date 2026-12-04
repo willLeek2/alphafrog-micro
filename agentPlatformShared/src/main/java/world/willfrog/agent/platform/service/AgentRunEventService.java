@@ -684,17 +684,7 @@ public class AgentRunEventService {
     }
 
     private static String normalizeLaneTag(String laneTag) {
-        if (laneTag == null || laneTag.isBlank()) {
-            return null;
-        }
-        String normalized = laneTag.trim();
-        if ("main-beta".equals(normalized)) {
-            return null;
-        }
-        if (!normalized.matches("[a-z0-9](?:[a-z0-9._-]{0,94}[a-z0-9])?")) {
-            throw new IllegalArgumentException("invalid lane tag");
-        }
-        return normalized;
+        return DeploymentIdentity.normalizeLaneTag(laneTag);
     }
 
     /**

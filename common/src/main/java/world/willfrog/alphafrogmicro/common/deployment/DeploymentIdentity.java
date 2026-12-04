@@ -31,8 +31,8 @@ public record DeploymentIdentity(String deploymentId, String generationId, Strin
         laneTag = normalizeLaneTag(laneTag);
     }
 
-    /** 泳道标签归一化：空白与 {@code main-beta} 都表示主泳道（空值）。 */
-    private static String normalizeLaneTag(String value) {
+    /** 泳道标签归一化：空白与 {@code main-beta} 都表示主泳道（空值），格式不合法直接拒绝。 */
+    public static String normalizeLaneTag(String value) {
         if (value == null || value.isBlank()) {
             return null;
         }
