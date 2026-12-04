@@ -142,6 +142,64 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
         }
     }
 
+    @Override
+    public DispatchOutcome dispatchInline(InlineDispatchRequest request) {
+        if (SUB_AGENT_TOOL_NAMES.contains(request.toolName())) {
+            // 子运行创建与等待都靠等待成员承载持久意图；创建改成同事务同步返回属于后续步骤，
+            // 在那之前这两类工具不能走内联路径，否则工具层会找不到可挂靠的成员行。
+            return failureData("sub_agent_tool_requires_wait_member:" + request.toolName());
+        }
+        ToolExecutor executor = executorFor(request.toolName());
+        if (executor == null) {
+            return failureData("unknown_tool:" + request.toolName());
+        }
+        ToolExecutionRequest executionRequest = ToolExecutionRequest.builder()
+                .id(request.toolCallId() == null || request.toolCallId().isBlank()
+                        ? "inlinecall-" + request.callIndex()
+                        : request.toolCallId())
+                .name(request.toolName())
+                .arguments(request.argumentsJson() == null || request.argumentsJson().isBlank()
+                        ? "{}" : request.argumentsJson())
+                .build();
+        if (rootTreeCallBudget != null && !"checkParallelLimits".equals(request.toolName())) {
+            rootTreeCallBudget.beforeInlineToolCall(request.segment(), request.modelTurn(),
+                    request.callIndex(), request.toolCallId());
+        }
+        try {
+            if (executor instanceof ToolRouterToolExecutor routerExecutor) {
+                ToolRouterToolExecutor.InvocationResult result =
+                        routerExecutor.executeWithPromptResult(executionRequest, null);
+                String output = result.output() == null ? "" : result.output();
+                return result.success() ? new DispatchOutcome.Completed(output, result.outputPrompt())
+                        : new DispatchOutcome.Failed(output, result.outputPrompt());
+            }
+            var result = executor.executeWithContext(executionRequest, null);
+            String output = result.resultText() == null ? "" : result.resultText();
+            var source = PromptMessageCodec.fromSourceAttributes(
+                    ToolExecutionResultMessage.from(executionRequest, output), result.attributes());
+            return new DispatchOutcome.Completed(output, source.origin() == PromptMessage.Origin.UNKNOWN
+                    ? null : new PromptText(output, source.sources()));
+        } catch (WaitGroupMemberPendingException pending) {
+            // 声明为当场返回的工具却想转后台，说明工具分类与实现不一致；不能静默改成背景作业。
+            throw new IllegalStateException("内联工具不能转后台作业：" + request.toolName(), pending);
+        } catch (RuntimeException e) {
+            ModelSendBlocks.rethrowIfBlocked(e);
+            if (e instanceof PythonRiskReplayEvidenceMissingException) {
+                throw e;
+            }
+            if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
+                // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
+                // 不能在这里变成一次普通的工具失败文本。
+                throw e;
+            }
+            log.warn("内联工具执行失败：tool={} call={} segment={}",
+                    request.toolName(), request.callIndex(), request.segment().describe(), e);
+            String message = e.getMessage();
+            return failureData(message == null || message.isBlank()
+                    ? e.getClass().getSimpleName() : message);
+        }
+    }
+
     /** 记录本次拒绝或异常的状态事实。 */
     private static DispatchOutcome.Failed failureData(String reason) {
         return new DispatchOutcome.Failed(reason, PromptText.runtimeData(reason));

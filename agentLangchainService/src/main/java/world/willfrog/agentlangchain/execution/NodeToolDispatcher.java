@@ -23,6 +23,35 @@ public interface NodeToolDispatcher {
     DispatchOutcome dispatch(DispatchRequest request);
 
     /**
+     * 当场执行一次普通工具调用。
+     *
+     * <p>内联调用不写等待成员、不切换分段，所以没有组与成员行。派发层只接受会当场返回的工具：
+     * 会转后台的工具在这里一律按失败闭合，不能悄悄改成背景作业；调用身份由分段身份、模型回合与
+     * 调用序号（或模型给出的调用编号）共同确定，用于预算去重。</p>
+     */
+    DispatchOutcome dispatchInline(InlineDispatchRequest request);
+
+    /**
+     * 一次内联工具调用的输入。
+     *
+     * @param runId         这条 Run
+     * @param segment       当前执行分段的五字段身份
+     * @param modelTurn     当前模型回合
+     * @param callIndex     它在这次模型回复里的原始序号
+     * @param toolCallId    模型给出的工具调用身份，可能为空
+     * @param toolName      工具名
+     * @param argumentsJson 模型给出的参数 JSON
+     */
+    record InlineDispatchRequest(String runId,
+                                 NodeWorkItemIdentity segment,
+                                 int modelTurn,
+                                 int callIndex,
+                                 String toolCallId,
+                                 String toolName,
+                                 String argumentsJson) {
+    }
+
+    /**
      * 会转后台的工具在派发之前的稳定外部作业身份；其他工具返回空。
      *
      * <p>整组落库时就把这个身份写进成员行，进程在任何时刻退出都能凭它找回同一个外部作业，不用等派发完成

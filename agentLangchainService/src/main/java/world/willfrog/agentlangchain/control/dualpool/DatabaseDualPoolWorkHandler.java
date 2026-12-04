@@ -1170,9 +1170,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         AgentContext.setMarketQueryVisible(
                 Boolean.TRUE.equals(context.workflowRequest().getMarketQueryVisible()));
         long startedAt = System.currentTimeMillis();
-        freshRunPipeline.emitDualPoolTodoNodeEvent(
-                identity.runId(), context.run().getUserId(), "TODO_NODE_STARTED", todo,
-                null, 0L, null, false, null);
+        // 内联执行之前，一个节点每挂起一次就换一段；节点开始事件只属于这个节点的第一段，
+        // 后续分段是同一次节点执行的继续，不能再发一次开始事件。
+        if (identity.segmentSequence() == 0) {
+            freshRunPipeline.emitDualPoolTodoNodeEvent(
+                    identity.runId(), context.run().getUserId(), "TODO_NODE_STARTED", todo,
+                    null, 0L, null, false, null);
+        }
         DualPoolWaitGroupNodeExecutor.Outcome outcome;
         // 这一段执行的工具调用事件要带上节点归属，与旧节点路径一致；跑完就清掉，不留在线程上。
         AgentContext.setTodoContext(todo.getId(), todo.getSequence());
@@ -1236,11 +1240,14 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         AgentContext.setPhase("dual_pool_node_execution");
         AgentContext.setStage("todo_execution");
         AgentContext.setWorkflow(payload.path("workflow").asText("linear").toLowerCase());
-        freshRunPipeline.emitDualPoolTodoNodeEvent(
-                runId, context.run().getUserId(), "TODO_NODE_STARTED", todo,
-                null, 0L, null, false, null);
-        long startedAt = System.currentTimeMillis();
         boolean resumingToolJob = toolJobCoordinator.isResumePayload(payload);
+        // 长工具结果接回来是同一次节点执行的继续，不再发一次节点开始事件。
+        if (!resumingToolJob) {
+            freshRunPipeline.emitDualPoolTodoNodeEvent(
+                    runId, context.run().getUserId(), "TODO_NODE_STARTED", todo,
+                    null, 0L, null, false, null);
+        }
+        long startedAt = System.currentTimeMillis();
         LangchainTodoNodeResult nodeResult;
         if (resumingToolJob) {
             LangchainTodoNodeResult terminal = toolJobCoordinator.resumeResult(payload);

@@ -32,6 +32,8 @@ import world.willfrog.agent.platform.wait.MemberCompletionRequest;
 import world.willfrog.agent.platform.wait.WaitGroupIdentity;
 import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
+import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
+import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemVersions;
 import world.willfrog.agent.workflow.TodoItem;
 import world.willfrog.agentlangchain.acceptance.FixtureCallIdentity;
@@ -249,9 +251,12 @@ class DualPoolWaitGroupNodeExecutorTest {
         try {
             executor.executeSegment(firstSegment(List.of()));
             long group = store.groupRows().get(0).id;
+            assertThat(store.memberRows(group)).as("普通工具内联完成，等待组里只剩异步作业")
+                    .hasSize(1);
             assertThat(store.memberRows(group).get(0).state).isEqualTo(committed ? "RUNNING" : "FAILED");
-            assertThat(store.memberRows(group).get(1).state).isEqualTo("SUCCEEDED");
-            assertThat(dispatcher.dispatched).hasSize(2);
+            assertThat(dispatcher.inlineDispatched).extracting(NodeToolDispatcher.InlineDispatchRequest::toolName)
+                    .containsExactly("lookup");
+            assertThat(dispatcher.dispatched).hasSize(1);
         } finally {
             Thread.interrupted();
         }
@@ -291,11 +296,12 @@ class DualPoolWaitGroupNodeExecutorTest {
 
     @Test
     void theWholeGroupIsPersistedBeforeTheFirstToolRuns() {
+        dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(
-                toolCall("call-a", "getStockDaily", "{\"asset\":\"000001.SZ\"}"),
-                toolCall("call-b", "searchWeb", "{\"q\":\"测试\"}"))));
-        dispatcher.outputs.put("getStockDaily", "日线数据");
-        dispatcher.outputs.put("searchWeb", "搜索结果");
+                toolCall("call-a", "executePython", "{\"code\":\"print(1)\"}"),
+                toolCall("call-b", "executeQuery", "{\"sql\":\"select 1\"}"))));
+        dispatcher.outputs.put("executePython", "日线数据");
+        dispatcher.outputs.put("executeQuery", "搜索结果");
         List<List<String>> eventsWhenDispatchStarts = new ArrayList<>();
         dispatcher.beforeDispatch = () -> eventsWhenDispatchStarts.add(store.events());
 
@@ -317,18 +323,19 @@ class DualPoolWaitGroupNodeExecutorTest {
                         NodeToolDispatcher.DispatchRequest::toolCallId,
                         NodeToolDispatcher.DispatchRequest::toolName)
                 .containsExactly(
-                        org.assertj.core.groups.Tuple.tuple(0, "call-a", "getStockDaily"),
-                        org.assertj.core.groups.Tuple.tuple(1, "call-b", "searchWeb"));
+                        org.assertj.core.groups.Tuple.tuple(0, "call-a", "executePython"),
+                        org.assertj.core.groups.Tuple.tuple(1, "call-b", "executeQuery"));
     }
 
     // ==================== 同步成员当场结束 ====================
 
     @Test
     void synchronousMembersFinishInPlaceAndTheNextSegmentIsPublished() {
+        dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(
-                toolCall("call-a", "getStockDaily", "{}"),
-                toolCall("call-b", "searchWeb", "{}"),
-                toolCall("call-c", "getIndexDaily", "{}"))));
+                toolCall("call-a", "executePython", "{}"),
+                toolCall("call-b", "executeQuery", "{}"),
+                toolCall("call-c", "executePython", "{}"))));
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
 
@@ -346,9 +353,10 @@ class DualPoolWaitGroupNodeExecutorTest {
 
     @Test
     void aJsonbRejectOnTheFirstWritePropagatesInsteadOfRewritingTheResult() {
-        dispatcher.outputs.put("searchIndex", "CANNOT_STORE_THIS_OUTPUT");
+        dispatcher.requiresOperationId = true;
+        dispatcher.outputs.put("executeQuery", "CANNOT_STORE_THIS_OUTPUT");
         store.rejectCompleteMemberJsonContaining = "CANNOT_STORE_THIS_OUTPUT";
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "searchIndex", "{\"keyword\":\"沪深300\"}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{\"sql\":\"select 1\"}"))));
 
         assertThatThrownBy(() -> executor.executeSegment(firstSegment(List.of())))
                 .hasMessageContaining("simulated jsonb reject");
@@ -370,7 +378,7 @@ class DualPoolWaitGroupNodeExecutorTest {
                 toolCall("call-b", "executePython", "{\"code\":\"print(1)\"}"))));
         dispatcher.requiresOperationId = true;
         dispatcher.beforeDispatch = () -> {
-            if (dispatcher.dispatched.size() == 1) {
+            if (dispatcher.inlineDispatched.size() == 1 && dispatcher.dispatched.isEmpty()) {
                 throw new PythonRiskReplayEvidenceMissingException(RUN_ID + ":call-b:1");
             }
         };
@@ -378,9 +386,10 @@ class DualPoolWaitGroupNodeExecutorTest {
         DualPoolWaitGroupNodeExecutor.Outcome first = executor.executeSegment(firstSegment(List.of()));
 
         long groupId = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) first).groupId();
-        assertThat(store.memberRows(groupId)).extracting(row -> row.state)
-                .containsExactly(WaitMemberState.SUCCEEDED.name(), WaitMemberState.FAILED.name());
-        assertThat(store.memberRows(groupId).get(1).resultRefJson)
+        assertThat(store.memberRows(groupId)).as("普通工具已经内联完成，等待组里只剩异步作业这一条")
+                .extracting(row -> row.state)
+                .containsExactly(WaitMemberState.FAILED.name());
+        assertThat(store.memberRows(groupId).get(0).resultRefJson)
                 .contains("python_risk_replay_evidence_missing");
         assertThat(publisher.published).hasSize(1);
 
@@ -391,15 +400,17 @@ class DualPoolWaitGroupNodeExecutorTest {
                         .containsEntry("success", false)
                         .containsEntry("failureReason", "python_risk_replay_evidence_missing"));
         assertThat(model.requests).as("风险决定缺少原请求时不再询问模型或重新派发脚本").hasSize(1);
-        assertThat(dispatcher.dispatched).hasSize(1);
+        assertThat(dispatcher.dispatched).as("异步作业的派发在写证明前中止").isEmpty();
+        assertThat(dispatcher.inlineDispatched).hasSize(1);
     }
 
     /** 夹具点名按失败收尾：工具当场成功，写进成员行的也是失败，并写清是场景点名的。 */
     @Test
     void aDesignatedMemberFailsEvenThoughItsToolSucceededInPlace() {
+        dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(
-                toolCall("call-a", "getStockDaily", "{}"),
-                toolCall("call-b", "searchWeb", "{}"))));
+                toolCall("call-a", "executePython", "{}"),
+                toolCall("call-b", "executeQuery", "{}"))));
         AcceptanceReleasePolicy policy =
                 AcceptanceReleasePolicy.parse("fx-1",
                                 "{\"rules\":[{\"for\":{\"planGeneration\":3,\"nodeId\":\"todo_1\",\"nodeAttempt\":0,\"segmentSequence\":0,\"modelTurn\":0,\"memberSeq\":0},"
@@ -464,12 +475,13 @@ class DualPoolWaitGroupNodeExecutorTest {
                            "fail":"这个场景要造一条失败成员"}]}
                 """, objectMapper).orElseThrow();
 
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+        dispatcher.requiresOperationId = true;
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
         long firstGroup = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) executor.executeSegment(
                 segment(segmentIdentity(0), startPayload(), List.of(), policy))).groupId();
 
         // 下一段：模型又用了同一个编号 call-a。
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
         long secondGroup = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) executor.executeSegment(
                 segment(segmentIdentity(1), startPayload(), List.of(), policy))).groupId();
 
@@ -490,7 +502,8 @@ class DualPoolWaitGroupNodeExecutorTest {
         AcceptanceReleasePolicy policy = AcceptanceReleasePolicy.parse("fx-1", """
                 {"rules":[{"for":{"planGeneration":3,"nodeId":"todo_1","nodeAttempt":0,"segmentSequence":0,"modelTurn":0,"memberSeq":0},"fail":"这个节点上这条按失败算"}]}
                 """, objectMapper).orElseThrow();
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+        dispatcher.requiresOperationId = true;
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
 
         long otherNode = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) executor.executeSegment(
                 segment(new NodeWorkItemIdentity(RUN_ID, GENERATION, "todo_2", 0, 0), startPayload(),
@@ -637,7 +650,8 @@ class DualPoolWaitGroupNodeExecutorTest {
      */
     @Test
     void aFailureRuleOnAnInPlaceMemberAppliesWhenTheMemberIsWritten() {
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+        dispatcher.requiresOperationId = true;
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
         AcceptanceReleasePolicy policy =
                 AcceptanceReleasePolicy.parse("fx-1",
                                 "{\"rules\":[{\"for\":{\"planGeneration\":3,\"nodeId\":\"todo_1\","
@@ -659,18 +673,19 @@ class DualPoolWaitGroupNodeExecutorTest {
 
     @Test
     void resumedSegmentReadsMemberResultsInOriginalOrder() {
-        // 第一段：三个工具，结果乱序到达（先 2、再 0、最后 1）。
+        // 第一段：三个异步工具，结果乱序到达（先 2、再 0、最后 1）。
+        dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(
-                toolCall("call-a", "getStockDaily", "{}"),
-                toolCall("call-b", "searchWeb", "{}"),
-                toolCall("call-c", "getIndexDaily", "{}"))));
-        dispatcher.pending.put("getStockDaily", new NodeToolDispatcher.DispatchOutcome.Pending(
+                toolCall("call-a", "executePython", "{}"),
+                toolCall("call-b", "executePython", "{}"),
+                toolCall("call-c", "executePython", "{}"))));
+        dispatcher.pendingByCallId.put("call-a", new NodeToolDispatcher.DispatchOutcome.Pending(
                 RUN_ID + ":call-a:1", "task-a",
                 dispatchProof(RUN_ID + ":call-a:1", "task-a")));
-        dispatcher.pending.put("searchWeb", new NodeToolDispatcher.DispatchOutcome.Pending(
+        dispatcher.pendingByCallId.put("call-b", new NodeToolDispatcher.DispatchOutcome.Pending(
                 RUN_ID + ":call-b:1", "task-b",
                 dispatchProof(RUN_ID + ":call-b:1", "task-b")));
-        dispatcher.pending.put("getIndexDaily", new NodeToolDispatcher.DispatchOutcome.Pending(
+        dispatcher.pendingByCallId.put("call-c", new NodeToolDispatcher.DispatchOutcome.Pending(
                 RUN_ID + ":call-c:1", "task-c",
                 dispatchProof(RUN_ID + ":call-c:1", "task-c")));
         DualPoolWaitGroupNodeExecutor.Outcome first = executor.executeSegment(firstSegment(List.of()));
@@ -718,8 +733,9 @@ class DualPoolWaitGroupNodeExecutorTest {
         when(budget.toolCallBudgetStatus(RUN_ID)).thenAnswer(invocation ->
                 new RootTreeCallBudget.ToolCallBudgetStatus(
                         "tool_calls", false, used[0], 10, 10L - used[0], "本运行"));
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
-        dispatcher.pending.put("getStockDaily", new NodeToolDispatcher.DispatchOutcome.Pending(
+        dispatcher.requiresOperationId = true;
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executePython", "{}"))));
+        dispatcher.pending.put("executePython", new NodeToolDispatcher.DispatchOutcome.Pending(
                 RUN_ID + ":call-a:1", "task-a",
                 dispatchProof(RUN_ID + ":call-a:1", "task-a")));
 
@@ -747,12 +763,13 @@ class DualPoolWaitGroupNodeExecutorTest {
 
     @Test
     void consecutiveWaitGroupsAdvanceTheSegmentSequence() {
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+        dispatcher.requiresOperationId = true;
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executePython", "{}"))));
         executor.executeSegment(firstSegment(List.of()));
         JsonNode nextPayload = nextPayload(0, 0);
-        // 第二段又把另一个工具请求交给后台，于是产生第二个等待组。
-        model.enqueue(AiMessage.from(List.of(toolCall("call-b", "searchWeb", "{}"))));
-        dispatcher.pending.put("searchWeb", new NodeToolDispatcher.DispatchOutcome.Pending(
+        // 第二段又把另一个异步工具请求交给后台，于是产生第二个等待组。
+        model.enqueue(AiMessage.from(List.of(toolCall("call-b", "executeQuery", "{}"))));
+        dispatcher.pending.put("executeQuery", new NodeToolDispatcher.DispatchOutcome.Pending(
                 RUN_ID + ":call-b:1", "task-b",
                 dispatchProof(RUN_ID + ":call-b:1", "task-b")));
 
@@ -801,8 +818,9 @@ class DualPoolWaitGroupNodeExecutorTest {
         for (int index = 0; index < 19; index++) {
             rejected.add(toolCall("rejected-" + index, "getStockDaily", "{}"));
         }
+        dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(rejected));
-        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "getStockDaily", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executeQuery", "{}"))));
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
 
@@ -882,8 +900,9 @@ class DualPoolWaitGroupNodeExecutorTest {
         for (int index = 0; index < 17; index++) {
             rejected.add(toolCall("rejected-" + index, "getStockDaily", "{}"));
         }
+        dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(rejected));
-        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "getStockDaily", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executeQuery", "{}"))));
         model.beforeReply = () -> {
             if (model.requests.size() == 2) {
                 store.expectedClaimEpoch = 99;
@@ -921,9 +940,10 @@ class DualPoolWaitGroupNodeExecutorTest {
         assertThat(store.groupRows()).isEmpty();
         assertThat(dispatcher.dispatched).isEmpty();
 
+        dispatcher.requiresOperationId = true;
         model.beforeReply = () -> { };
         model.enqueue(AiMessage.from(rejected));
-        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "getStockDaily", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executeQuery", "{}"))));
         DualPoolWaitGroupNodeExecutor.Outcome recovered = executor.executeSegment(firstSegment(List.of()));
 
         assertThat(recovered).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Suspended.class,
@@ -954,8 +974,9 @@ class DualPoolWaitGroupNodeExecutorTest {
 
     @Test
     void aSegmentThatIsNoLongerOursWritesNothing() {
+        dispatcher.requiresOperationId = true;
         store.expectedClaimEpoch = 99;
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
 
@@ -965,10 +986,181 @@ class DualPoolWaitGroupNodeExecutorTest {
         assertThat(publisher.published).isEmpty();
     }
 
+    // ==================== 普通工具内联执行 ====================
+
+    @Test
+    void ordinaryToolsRunInPlaceAndTheNodeFinishesWithoutAWaitGroup() {
+        model.enqueue(AiMessage.from(List.of(
+                toolCall("call-a", "getStockDaily", "{}"),
+                toolCall("call-b", "searchWeb", "{}"))));
+        dispatcher.outputs.put("getStockDaily", "日线数据");
+        dispatcher.outputs.put("searchWeb", "搜索结果");
+        model.enqueue(AiMessage.from("两个结果都拿到了"));
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> {
+                    assertThat(completed.resultPatch()).containsEntry("output", "两个结果都拿到了");
+                    assertThat(completed.resultPatch()).containsEntry("toolCallsUsed", 2);
+                });
+        assertThat(store.groupRows()).as("普通工具不写等待组、不切换分段").isEmpty();
+        assertThat(dispatcher.dispatched).as("异步派发入口没有被调用").isEmpty();
+        assertThat(dispatcher.inlineDispatched)
+                .extracting(NodeToolDispatcher.InlineDispatchRequest::toolCallId)
+                .containsExactly("call-a", "call-b");
+        List<ToolExecutionResultMessage> results = model.lastRequest().stream()
+                .filter(ToolExecutionResultMessage.class::isInstance)
+                .map(ToolExecutionResultMessage.class::cast).toList();
+        assertThat(results).extracting(ToolExecutionResultMessage::id).containsExactly("call-a", "call-b");
+        assertThat(results).extracting(ToolExecutionResultMessage::text)
+                .containsExactly("日线数据", "搜索结果");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"getStockDaily", "searchWeb"})
+    void eachOrdinaryToolFinishesInTheSameSegment(String toolName) {
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", toolName, "{}"))));
+        dispatcher.outputs.put(toolName, "结果正文");
+        model.enqueue(AiMessage.from("完成"));
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> assertThat(completed.resultPatch()).containsEntry("toolCallsUsed", 1));
+        assertThat(store.groupRows()).isEmpty();
+        assertThat(dispatcher.inlineDispatched).extracting(NodeToolDispatcher.InlineDispatchRequest::toolName)
+                .containsExactly(toolName);
+        assertThat(model.requests).as("同一分段内再问一次模型，不产生新的等待分段").hasSize(2);
+    }
+
+    @Test
+    void aMixedBatchRunsOrdinaryToolsFirstAndOnlySuspendsTheAsyncOne() {
+        dispatcher.requiresOperationId = true;
+        model.enqueue(AiMessage.from(List.of(
+                toolCall("call-a", "getStockDaily", "{}"),
+                toolCall("call-b", "executePython", "{}"))));
+        dispatcher.outputs.put("getStockDaily", "日线数据");
+        dispatcher.pending.put("executePython", new NodeToolDispatcher.DispatchOutcome.Pending(
+                RUN_ID + ":call-b:1", "task-b", dispatchProof(RUN_ID + ":call-b:1", "task-b")));
+
+        DualPoolWaitGroupNodeExecutor.Outcome first = executor.executeSegment(firstSegment(List.of()));
+
+        long groupId = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) first).groupId();
+        assertThat(store.memberRows(groupId)).as("等待组里只有异步作业一条").hasSize(1);
+        assertThat(store.memberRows(groupId).get(0).memberSeq)
+                .as("异步成员保留它在整批调用里的原始序号").isEqualTo(1);
+        assertThat(dispatcher.inlineDispatched).extracting(NodeToolDispatcher.InlineDispatchRequest::toolName)
+                .containsExactly("getStockDaily");
+
+        Long notificationId = completeMember(groupId, "call-b", "沙箱结果");
+        assertThat(notificationId).as("异步成员结束后整组齐备").isNotNull();
+        store.consumeRecovery(notificationId, "test-dispatcher", 0L, "test-owner", 1L);
+        model.enqueue(AiMessage.from("汇总完成"));
+        DualPoolWaitGroupNodeExecutor.Outcome second = executor.executeSegment(
+                segment(segmentIdentity(1), nextPayload(0, 0)));
+
+        assertThat(second).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> assertThat(completed.resultPatch()).containsEntry("output", "汇总完成"));
+        List<ToolExecutionResultMessage> results = model.lastRequest().stream()
+                .filter(ToolExecutionResultMessage.class::isInstance)
+                .map(ToolExecutionResultMessage.class::cast).toList();
+        assertThat(results).extracting(ToolExecutionResultMessage::id)
+                .as("普通工具结果随分段保存，恢复时与异步成员结果一起配对")
+                .containsExactly("call-a", "call-b");
+        assertThat(results).extracting(ToolExecutionResultMessage::text)
+                .containsExactly("日线数据", "沙箱结果");
+    }
+
+    @Test
+    void cancellationBetweenInlineToolCallsStopsBeforeTheNextTool() {
+        model.enqueue(AiMessage.from(List.of(
+                toolCall("call-a", "getStockDaily", "{}"),
+                toolCall("call-b", "searchWeb", "{}"))));
+        when(guard.stopReason(any(), any()))
+                .thenReturn(Optional.empty(), Optional.of("CANCELED"));
+
+        assertThatThrownBy(() -> executor.executeSegment(firstSegment(List.of())))
+                .isInstanceOf(RunInterruptedException.class)
+                .hasMessageContaining("CANCELED");
+
+        assertThat(dispatcher.inlineDispatched).as("只执行了取消之前的那一次调用").hasSize(1);
+        assertThat(store.groupRows()).isEmpty();
+    }
+
+    @Test
+    void anInlineBudgetRejectionIsFedBackAndTheModelSummarizesWhatAlreadyRan() {
+        model.enqueue(AiMessage.from(List.of(
+                toolCall("call-a", "getStockDaily", "{}"),
+                toolCall("call-b", "searchWeb", "{}"))));
+        dispatcher.outputs.put("getStockDaily", "日线数据");
+        dispatcher.beforeDispatch = () -> {
+            if (!dispatcher.inlineDispatched.isEmpty()) {
+                throw new RunBudgetException("tool_calls", 5, 5, false);
+            }
+        };
+        model.enqueue(AiMessage.from("基于已经拿到的日线数据作答"));
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> {
+                    assertThat(completed.resultPatch()).containsEntry("output", "基于已经拿到的日线数据作答");
+                    assertThat(completed.resultPatch()).containsEntry("toolCallsUsed", 2);
+                });
+        assertThat(store.groupRows()).as("额度拒绝不落等待组").isEmpty();
+        List<ToolExecutionResultMessage> results = model.lastRequest().stream()
+                .filter(ToolExecutionResultMessage.class::isInstance)
+                .map(ToolExecutionResultMessage.class::cast).toList();
+        assertThat(results).extracting(ToolExecutionResultMessage::id)
+                .as("每个调用都有配对结果").containsExactly("call-a", "call-b");
+        assertThat(results.get(0).text()).isEqualTo("日线数据");
+        assertThat(results.get(1).text()).contains("RUN_BUDGET_EXCEEDED");
+    }
+
+    @Test
+    void aRejectedClaimLeaseStopsTheSegmentBeforeAnyToolRuns() {
+        NodeWorkItemStore workItems = mock(NodeWorkItemStore.class);
+        when(workItems.renewLease(eq(segmentIdentity(0)), eq(1), eq(CLAIMANT), any()))
+                .thenReturn(NodeWorkItemMutationResult.rejected(null));
+        executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store,
+                workItems, dispatcher, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
+                        "agent.langchain.dual-pool.wait-group.max-members", "16"),
+                1024 * 1024, 2000L, new FrozenEffectiveSettings(), ruleHits));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.NotOwned.class,
+                notOwned -> assertThat(notOwned.detail()).startsWith("claim_lease_renewal_rejected"));
+        assertThat(model.requests).as("续租失败就不再问模型").isEmpty();
+        assertThat(dispatcher.inlineDispatched).isEmpty();
+        assertThat(store.events()).isEmpty();
+    }
+
+    @Test
+    void aClaimLeaseIsRenewedBeforeEveryModelTurn() {
+        NodeWorkItemStore workItems = mock(NodeWorkItemStore.class);
+        when(workItems.renewLease(eq(segmentIdentity(0)), eq(1), eq(CLAIMANT), any()))
+                .thenReturn(NodeWorkItemMutationResult.success());
+        executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store,
+                workItems, dispatcher, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
+                        "agent.langchain.dual-pool.wait-group.max-members", "16"),
+                1024 * 1024, 2000L, new FrozenEffectiveSettings(), ruleHits));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+        model.enqueue(AiMessage.from("完成"));
+
+        executor.executeSegment(firstSegment(List.of()));
+
+        verify(workItems, org.mockito.Mockito.times(2))
+                .renewLease(eq(segmentIdentity(0)), eq(1), eq(CLAIMANT), any());
+    }
+
     // ==================== 后台成员与工具目录 ====================
 
     @Test
     void anAsyncMemberIsMarkedDispatchedAndTheGroupKeepsWaiting() {
+        dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(
                 toolCall("call-a", "getStockDaily", "{}"),
                 toolCall("call-b", "executePython", "{}"))));
@@ -980,13 +1172,16 @@ class DualPoolWaitGroupNodeExecutorTest {
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
 
         long groupId = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) outcome).groupId();
-        assertThat(store.memberRows(groupId)).extracting(row -> row.state)
-                .containsExactly(WaitMemberState.SUCCEEDED.name(), WaitMemberState.RUNNING.name());
-        assertThat(store.memberRows(groupId).get(1).externalOperationId).isEqualTo(RUN_ID + ":call-b:1");
-        assertThat(store.memberRows(groupId).get(1).dispatchProofJson)
+        assertThat(store.memberRows(groupId)).as("普通工具已经内联完成，等待组里只剩异步作业这一条")
+                .extracting(row -> row.state)
+                .containsExactly(WaitMemberState.RUNNING.name());
+        assertThat(store.memberRows(groupId).get(0).memberSeq).as("成员保留它在整批调用里的原始序号")
+                .isEqualTo(1);
+        assertThat(store.memberRows(groupId).get(0).externalOperationId).isEqualTo(RUN_ID + ":call-b:1");
+        assertThat(store.memberRows(groupId).get(0).dispatchProofJson)
                 .as("派发证明原样写进成员行，结果接收方靠它收尾")
                 .isEqualTo(dispatchProof(RUN_ID + ":call-b:1", "task-b"));
-        assertThat(store.memberRows(groupId).get(1).nextPollAt)
+        assertThat(store.memberRows(groupId).get(0).nextPollAt)
                 .as("转后台的成员必须写下一次查询时间，否则接收方扫不到它")
                 .isNotNull();
         assertThat(publisher.published).as("还有一个成员没结束，不能放行下一段").isEmpty();
@@ -1085,10 +1280,10 @@ class DualPoolWaitGroupNodeExecutorTest {
         when(bridge.availableForRun(RUN_ID)).thenReturn(true);
         when(bridge.reserveSpawn(any())).thenReturn(PersistentSubAgentToolBridge.ReservationOutcome.RESERVED);
         when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
-        executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, dispatcher,
+        executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, null, dispatcher,
                 bridgeProvider, transactions, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
                 "agent.langchain.dual-pool.wait-group.max-members", "16"),
-                1024 * 1024, 2000L, new FrozenEffectiveSettings(), ruleHits));
+                1024 * 1024, 2000L, 300L, new FrozenEffectiveSettings(), ruleHits));
         dispatcher.subAgentOperationId = true;
         dispatcher.beforeDispatch = () -> verify(bridge).reserveSpawn(any());
         model.enqueue(AiMessage.from(List.of(toolCall("call-child", "spawnSubAgent",
@@ -1114,10 +1309,10 @@ class DualPoolWaitGroupNodeExecutorTest {
         when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
         when(bridge.availableForRun(RUN_ID)).thenReturn(true);
         when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
-        executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, dispatcher,
+        executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, null, dispatcher,
                 bridgeProvider, transactions, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
                 "agent.langchain.dual-pool.wait-group.max-members", "16"),
-                1024 * 1024, 2000L, new FrozenEffectiveSettings(), ruleHits));
+                1024 * 1024, 2000L, 300L, new FrozenEffectiveSettings(), ruleHits));
         ReflectionTestUtils.setField(executor, "rootTreeCallBudget", budget);
         doThrow(new RunBudgetException("tool_calls", 1, 1, false))
                 .when(budget).beforeToolCall(eq(RUN_ID), anyLong(), any());
@@ -1390,7 +1585,9 @@ class DualPoolWaitGroupNodeExecutorTest {
 
         final Map<String, String> outputs = new LinkedHashMap<>();
         final Map<String, DispatchOutcome> pending = new LinkedHashMap<>();
+        final Map<String, DispatchOutcome> pendingByCallId = new LinkedHashMap<>();
         final List<DispatchRequest> dispatched = new ArrayList<>();
+        final List<InlineDispatchRequest> inlineDispatched = new ArrayList<>();
         boolean requiresOperationId;
         boolean subAgentOperationId;
         Runnable beforeDispatch = () -> { };
@@ -1399,7 +1596,31 @@ class DualPoolWaitGroupNodeExecutorTest {
         public DispatchOutcome dispatch(DispatchRequest request) {
             beforeDispatch.run();
             dispatched.add(request);
-            DispatchOutcome outcome = pending.get(request.toolName());
+            DispatchOutcome outcome = request.toolCallId() == null ? null
+                    : pendingByCallId.get(request.toolCallId());
+            if (outcome == null) {
+                outcome = pending.get(request.toolName());
+            }
+            if (outcome != null) {
+                return outcome;
+            }
+            String output = outputs.getOrDefault(request.toolName(), "结果:" + request.toolName());
+            return new DispatchOutcome.Completed(output,
+                    world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(output));
+        }
+
+        @Override
+        public DispatchOutcome dispatchInline(InlineDispatchRequest request) {
+            beforeDispatch.run();
+            inlineDispatched.add(request);
+            DispatchOutcome outcome = request.toolCallId() == null ? null
+                    : pendingByCallId.get(request.toolCallId());
+            if (outcome == null) {
+                outcome = pending.get(request.toolName());
+            }
+            if (outcome instanceof DispatchOutcome.Pending) {
+                throw new IllegalStateException("内联工具不能转后台作业：" + request.toolName());
+            }
             if (outcome != null) {
                 return outcome;
             }

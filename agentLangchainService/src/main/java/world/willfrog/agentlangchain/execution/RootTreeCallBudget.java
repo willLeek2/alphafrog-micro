@@ -44,6 +44,28 @@ public class RootTreeCallBudget {
                 config.effectiveConfig().maxToolCalls(), "tool_calls");
     }
 
+    /**
+     * 当场返回的普通工具在分段内执行前计数。
+     *
+     * <p>内联调用没有等待组成员行，操作身份改由「分段身份 + 模型回合 + 调用序号/模型给的调用编号」
+     * 派生：同一分段同一回合的重放会得到同一个身份，额度不会因为一次重试被重复扣掉；模型换了调用
+     * 就是一次新的逻辑调用，按新身份计数。</p>
+     */
+    public void beforeInlineToolCall(NodeWorkItemIdentity segment, int modelTurn, int callIndex, String toolCallId) {
+        if (segment == null) {
+            throw new IllegalArgumentException("内联工具调用缺少分段身份");
+        }
+        if (modelTurn < 0 || callIndex < 0) {
+            throw new IllegalArgumentException("内联工具调用缺少回合或调用序号");
+        }
+        String callIdentity = toolCallId == null || toolCallId.isBlank()
+                ? "#" + callIndex : toolCallId.strip();
+        reserveAndConfirm(segment.runId(),
+                operationId("tool", segment.describe() + "|turn=" + modelTurn, callIdentity),
+                RootTreeBudgetStore.Kind.TOOL_CALL,
+                config.effectiveConfig().maxToolCalls(), "tool_calls");
+    }
+
     private void reserveAndConfirm(String runId, String operationId, RootTreeBudgetStore.Kind kind,
                                    long limit, String dimension) {
         AgentRun run = runs.findById(runId);

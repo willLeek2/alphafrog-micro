@@ -43,6 +43,8 @@ import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agent.platform.wait.WaitSuspensionRequest;
 import world.willfrog.agent.platform.wait.WaitSuspensionResult;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
+import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
+import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemVersions;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agent.workflow.TodoItem;
@@ -59,7 +61,9 @@ import world.willfrog.agentlangchain.tooljob.ToolResultRecordedEventPublisher;
 import world.willfrog.agentlangchain.control.LangchainRunExecutionGuard;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
 
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -117,6 +121,10 @@ public class DualPoolWaitGroupNodeExecutor {
     private ToolResultRecordedEventPublisher resultEvents;
     private final LangchainRunExecutionGuard executionGuard;
     private final WaitGroupStore waitGroupStore;
+    /** 工作项存储：内联执行期间每个模型回合前续租一次当前分段。测试未注入时跳过续租。 */
+    private final NodeWorkItemStore workItemStore;
+    /** 领取租约时长：与领取分段时用的是同一个配置值。 */
+    private final Duration claimLease;
     private final NodeToolDispatcher toolDispatcher;
     private final ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge;
     private final PlatformTransactionManager transactionManager;
@@ -133,6 +141,7 @@ public class DualPoolWaitGroupNodeExecutor {
     public DualPoolWaitGroupNodeExecutor(AgentPromptService promptService,
                                          LangchainRunExecutionGuard executionGuard,
                                          WaitGroupStore waitGroupStore,
+                                         NodeWorkItemStore workItemStore,
                                          NodeToolDispatcher toolDispatcher,
                                          ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge,
                                          PlatformTransactionManager transactionManager,
@@ -143,11 +152,15 @@ public class DualPoolWaitGroupNodeExecutor {
                                          int maxMemberResultChars,
                                          @Value("${agent.langchain.dual-pool.wait-group.member-poll-delay-ms:2000}")
                                          long memberPollDelayMs,
+                                         @Value("${agent.langchain.dual-pool.node-worker.claim-lease-seconds:300}")
+                                         long claimLeaseSeconds,
                                          FrozenEffectiveSettings frozenEffectiveSettings,
                                          FixtureRuleHitStore ruleHitStore) {
         this.promptService = promptService;
         this.executionGuard = executionGuard;
         this.waitGroupStore = waitGroupStore;
+        this.workItemStore = workItemStore;
+        this.claimLease = Duration.ofSeconds(Math.max(1L, claimLeaseSeconds));
         this.toolDispatcher = toolDispatcher;
         this.subAgentBridge = subAgentBridge;
         this.transactionManager = transactionManager;
@@ -177,9 +190,27 @@ public class DualPoolWaitGroupNodeExecutor {
                                   long memberPollDelayMs,
                                   FrozenEffectiveSettings frozenEffectiveSettings,
                                   FixtureRuleHitStore ruleHitStore) {
-        this(promptService, executionGuard, waitGroupStore, toolDispatcher, null, null,
+        this(promptService, executionGuard, waitGroupStore, null, toolDispatcher, null, null,
                 resumedSegmentPublisher, objectMapper, settings, maxMemberResultChars, memberPollDelayMs,
-                frozenEffectiveSettings, ruleHitStore);
+                300L, frozenEffectiveSettings, ruleHitStore);
+    }
+
+    /** 不含持久子代理、但要观察租约续租的节点测试。 */
+    DualPoolWaitGroupNodeExecutor(AgentPromptService promptService,
+                                  LangchainRunExecutionGuard executionGuard,
+                                  WaitGroupStore waitGroupStore,
+                                  NodeWorkItemStore workItemStore,
+                                  NodeToolDispatcher toolDispatcher,
+                                  ResumedSegmentPublisher resumedSegmentPublisher,
+                                  ObjectMapper objectMapper,
+                                  DualPoolSchedulerSettings settings,
+                                  int maxMemberResultChars,
+                                  long memberPollDelayMs,
+                                  FrozenEffectiveSettings frozenEffectiveSettings,
+                                  FixtureRuleHitStore ruleHitStore) {
+        this(promptService, executionGuard, waitGroupStore, workItemStore, toolDispatcher, null, null,
+                resumedSegmentPublisher, objectMapper, settings, maxMemberResultChars, memberPollDelayMs,
+                300L, frozenEffectiveSettings, ruleHitStore);
     }
 
     /**
@@ -297,6 +328,10 @@ public class DualPoolWaitGroupNodeExecutor {
         }
         for (int corrections = 0; ; corrections++) {
             ensureRunnable(input.request());
+            // 内联执行会让同一个分段连续跑多个模型回合，每个回合开始前续租一次领取；续不上就放弃写回。
+            if (!renewClaimLease(input)) {
+                return new Outcome.NotOwned("claim_lease_renewal_rejected:" + input.identity().describe());
+            }
             // 同一次请求的提示和准入使用同一个配置值，避免热更新使两者不一致。
             int maxMembers = settings.waitGroupMaxMembers().intValue();
             AiMessage reply;
@@ -310,18 +345,219 @@ public class DualPoolWaitGroupNodeExecutor {
             if (calls.isEmpty()) {
                 return new Outcome.Completed(turnResultPatch(input, checkpoint, reply.text()));
             }
-            if (calls.size() <= maxMembers) {
-                return suspendForToolCalls(input, checkpoint, messages, reply, calls);
+            if (calls.size() > maxMembers) {
+                if (corrections >= MAX_TOOL_ADMISSION_CORRECTIONS) {
+                    return new Outcome.Completed(failurePatch(input, checkpoint,
+                            "wait_group_member_limit_exceeded:" + calls.size() + "/" + maxMembers, null));
+                }
+                appendAdmissionRefusals(messages, reply, calls, maxMembers);
+                // 拒绝的调用没有执行，不计工具次数；模型修正仍使用新的回合身份和预算。
+                checkpoint = NodeSegmentCheckpoint.withPromptMessages(checkpoint.modelTurn() + 1, null,
+                        messages, checkpoint.toolCallsUsed());
+                continue;
             }
-            if (corrections >= MAX_TOOL_ADMISSION_CORRECTIONS) {
-                return new Outcome.Completed(failurePatch(input, checkpoint,
-                        "wait_group_member_limit_exceeded:" + calls.size() + "/" + maxMembers, null));
+            BatchResult batch = executeToolBatch(input, checkpoint, messages, reply, calls);
+            if (batch.outcome() != null) {
+                return batch.outcome();
             }
-            appendAdmissionRefusals(messages, reply, calls, maxMembers);
-            // 拒绝的调用没有执行，不计工具次数；模型修正仍使用新的回合身份和预算。
-            checkpoint = NodeSegmentCheckpoint.withPromptMessages(checkpoint.modelTurn() + 1, null,
-                    messages, checkpoint.toolCallsUsed());
+            checkpoint = batch.checkpoint();
         }
+    }
+
+    /** 一个模型回合的工具批结果：要么立即返回，要么带着新检查点继续下一回合。 */
+    private record BatchResult(Outcome outcome, NodeSegmentCheckpoint checkpoint) {
+        static BatchResult resumeLater(Outcome outcome) {
+            return new BatchResult(outcome, null);
+        }
+
+        static BatchResult nextTurn(NodeSegmentCheckpoint checkpoint) {
+            return new BatchResult(null, checkpoint);
+        }
+    }
+
+    /**
+     * 处理一个模型回合里的工具批。
+     *
+     * <p>普通工具当场执行，结果按模型回复里的原始顺序写回消息列表；只有异步作业才写等待组成员、
+     * 结束当前分段。混合批先执行完普通工具再挂起异步作业，恢复时只接回异步成员，普通工具的结果
+     * 已经随分段检查点保存，配对关系不丢。</p>
+     */
+    private BatchResult executeToolBatch(SegmentExecution input,
+                                         NodeSegmentCheckpoint checkpoint,
+                                         List<PromptMessage> messages,
+                                         AiMessage reply,
+                                         List<ToolExecutionRequest> calls) {
+        List<WaitMemberDraft> drafts = new ArrayList<>();
+        for (int index = 0; index < calls.size(); index++) {
+            ToolExecutionRequest call = calls.get(index);
+            String rawToolCallId = call.id() == null || call.id().isBlank() ? null : call.id();
+            if (rawToolCallId == null && toolDispatcher.requiresStableOperationId(call.name())) {
+                // 转后台的工具没有稳定身份就没法在进程退出后找回同一个外部作业，
+                // 与其存一组没人认得出来的成员，不如让这个节点按失败收场。
+                return BatchResult.resumeLater(new Outcome.Completed(failurePatch(input, checkpoint,
+                        "wait_group_async_tool_without_call_id:" + call.name(), null)));
+            }
+            String operationId = rawToolCallId == null ? null
+                    : toolDispatcher.stableOperationId(call.name(), rawToolCallId, input.identity()).orElse(null);
+            drafts.add(new WaitMemberDraft(index, rawToolCallId, call.name(), operationId));
+        }
+        List<WaitMemberDraft> inlineDrafts = new ArrayList<>();
+        List<WaitMemberDraft> asyncDrafts = new ArrayList<>();
+        for (WaitMemberDraft draft : drafts) {
+            (requiresWaitMember(draft.getToolName()) ? asyncDrafts : inlineDrafts).add(draft);
+        }
+        int modelTurn = checkpoint.modelTurn();
+        AcceptanceReleasePolicy policy = input.request().getAcceptanceReleasePolicy();
+        List<AcceptanceReleasePolicy.MemberFacts> facts = memberFacts(input, modelTurn, drafts, calls);
+        AcceptanceReleasePolicy.RuleMatches policyMatches = matchPolicyRules(policy, facts);
+        String unwaitable = unwaitableTargetReason(policy, policyMatches, drafts);
+        if (unwaitable != null) {
+            return BatchResult.resumeLater(new Outcome.Completed(failurePatch(input, checkpoint, unwaitable, null)));
+        }
+        // 助手消息先入列：后面每条工具结果（内联结果或恢复时接回的成员结果）都要与它配对。
+        messages.add(PromptMessage.runtimeData(withSyntheticCallIds(reply, calls)));
+        int nodeToolCalls = checkpoint.toolCallsUsed() + calls.size();
+        boolean budgetExhausted = false;
+        for (int position = 0; position < inlineDrafts.size(); position++) {
+            if (position > 0) {
+                // 每两次工具调用之间检查一次取消；收到取消就停止，不写任何结果。
+                ensureRunnable(input.request());
+            }
+            WaitMemberDraft draft = inlineDrafts.get(position);
+            ToolExecutionRequest call = calls.get(draft.getMemberSeq());
+            try {
+                NodeToolDispatcher.DispatchOutcome outcome = toolDispatcher.dispatchInline(
+                        new NodeToolDispatcher.InlineDispatchRequest(
+                                input.identity().runId(), input.identity(), modelTurn,
+                                draft.getMemberSeq(), inlineCallId(call, draft.getMemberSeq()),
+                                draft.getToolName(), call.arguments()));
+                messages.add(inlineResultMessage(draft, call, outcome));
+            } catch (RunBudgetException budget) {
+                // 额度用尽：当前与剩余调用都按预算拒绝信封交回模型，让模型基于已经完成的内联结果作答；
+                // 已经拿到的那部分结果留在消息列表里，不因为这一次拒绝丢掉。
+                messages.add(budgetRejectedMessage(draft, call, budget));
+                appendBudgetRejected(inlineDrafts.subList(position + 1, inlineDrafts.size()), calls, messages, budget);
+                appendBudgetRejected(asyncDrafts, calls, messages, budget);
+                budgetExhausted = true;
+                break;
+            }
+        }
+        if (budgetExhausted) {
+            // 不再挂起等待组：下一回合由模型汇总已经完成的部分。模型调用额度也耗尽时，
+            // 下一回合的 chatOnce 会抛 RunBudgetException，按原有预算失败路径收场。
+            return BatchResult.nextTurn(NodeSegmentCheckpoint.withPromptMessages(
+                    checkpoint.modelTurn() + 1, null, messages, nodeToolCalls));
+        }
+        if (!asyncDrafts.isEmpty()) {
+            return BatchResult.resumeLater(suspendForToolCalls(input, checkpoint, messages, asyncDrafts,
+                    calls, nodeToolCalls, policy, policyMatches));
+        }
+        // 只有普通工具：不写等待组、不切换分段，带着这一回合的结果继续问模型。
+        return BatchResult.nextTurn(NodeSegmentCheckpoint.withPromptMessages(
+                checkpoint.modelTurn() + 1, null, messages, nodeToolCalls));
+    }
+
+    /**
+     * 这一次调用是否必须写等待成员并挂起分段。
+     *
+     * <p>异步作业（沙箱长工具、等待子运行）需要；子运行创建在当前阶段也需要——它的持久创建意图
+     * 就挂在成员行上，等子运行改成同事务同步创建后再改为内联。其余工具都在当前分段当场执行。</p>
+     */
+    private static boolean requiresWaitMember(String toolName) {
+        // 挂起与否只看工具声明处的执行方式：第五步把 spawnSubAgent 的声明改回内联时，
+        // 这里不需要跟着改，也不会因为漏改而留下第二条按工具名的判断。
+        return AgentToolRegistry.executionMode(toolName) == AgentToolRegistry.ExecutionMode.ASYNC_JOB;
+    }
+
+    /**
+     * 续租当前分段的领取。返回 false 表示这一段已经不在本 Worker 手里，调用方必须放弃写回。
+     *
+     * <p>测试与不接工作项存储的调用点不续租，保持原有行为。</p>
+     */
+    private boolean renewClaimLease(SegmentExecution input) {
+        if (workItemStore == null) {
+            return true;
+        }
+        NodeWorkItemMutationResult result;
+        try {
+            result = workItemStore.renewLease(
+                    input.identity(), input.versions().claimEpoch(), input.claimant(), claimLease);
+        } catch (RuntimeException unavailable) {
+            // 续租写不进库时同样不能继续：此刻无法确认这一段还归本 Worker，先放弃写回，
+            // 让租约到期后由调度重新派发，比带着不确定的归属继续执行安全。
+            log.warn("分段领取续租失败，本 Worker 放弃这一段的结果：segment={} reason={}",
+                    input.identity().describe(), unavailable.getMessage());
+            return false;
+        }
+        if (result != null && result.applied()) {
+            return true;
+        }
+        log.warn("分段领取续租被拒，本 Worker 放弃这一段的结果：segment={} rejection={}",
+                input.identity().describe(), result == null ? null : result.rejection());
+        return false;
+    }
+
+    /** 把一次当场返回的工具结果写成与助手消息配对的结果消息。 */
+    private PromptMessage inlineResultMessage(WaitMemberDraft draft,
+                                              ToolExecutionRequest call,
+                                              NodeToolDispatcher.DispatchOutcome outcome) {
+        String callId = inlineCallId(call, draft.getMemberSeq());
+        if (outcome instanceof NodeToolDispatcher.DispatchOutcome.Completed completed) {
+            String output = completed.output() == null ? "" : completed.output();
+            if (WaitMemberResultPayload.tooLarge(output, maxMemberResultChars)) {
+                String detail = "结果正文 " + output.length() + " 字符，超过上限 "
+                        + maxMemberResultChars + "，没有保存";
+                return PromptMessage.runtimeData(ToolExecutionResultMessage.from(
+                        callId, draft.getToolName(), detail));
+            }
+            if (completed.outputPrompt() != null && !completed.outputPrompt().sources().isEmpty()) {
+                return PromptMessage.toolResult(callId, draft.getToolName(), completed.outputPrompt());
+            }
+            return PromptMessage.runtimeData(ToolExecutionResultMessage.from(
+                    callId, draft.getToolName(), output));
+        }
+        NodeToolDispatcher.DispatchOutcome.Failed failed =
+                (NodeToolDispatcher.DispatchOutcome.Failed) outcome;
+        String reason = failed.reason() == null ? "" : failed.reason();
+        if (failed.reasonPrompt() != null && !failed.reasonPrompt().sources().isEmpty()) {
+            return PromptMessage.toolResult(callId, draft.getToolName(), failed.reasonPrompt());
+        }
+        return PromptMessage.runtimeData(ToolExecutionResultMessage.from(
+                callId, draft.getToolName(), reason));
+    }
+
+    /** 一次内联调用的消息配对名：模型给了身份就用它，没给就按原始序号补一个。 */
+    private static String inlineCallId(ToolExecutionRequest call, int callIndex) {
+        return call.id() == null || call.id().isBlank()
+                ? SYNTHETIC_CALL_ID_PREFIX + callIndex : call.id();
+    }
+
+    /** 预算拒绝写成一条工具结果，与恢复路径渲染的是同一份结构化信封。 */
+    private PromptMessage budgetRejectedMessage(WaitMemberDraft draft,
+                                                ToolExecutionRequest call,
+                                                RunBudgetException budget) {
+        return PromptMessage.toolResult(inlineCallId(call, draft.getMemberSeq()), draft.getToolName(),
+                budgetRejection(budget));
+    }
+
+    private void appendBudgetRejected(List<WaitMemberDraft> drafts,
+                                      List<ToolExecutionRequest> calls,
+                                      List<PromptMessage> messages,
+                                      RunBudgetException budget) {
+        if (drafts.isEmpty()) {
+            return;
+        }
+        PromptText rejection = budgetRejection(budget);
+        for (WaitMemberDraft draft : drafts) {
+            ToolExecutionRequest call = calls.get(draft.getMemberSeq());
+            messages.add(PromptMessage.toolResult(inlineCallId(call, draft.getMemberSeq()),
+                    draft.getToolName(), rejection));
+        }
+    }
+
+    private PromptText budgetRejection(RunBudgetException budget) {
+        return ToolBudgetPromptRenderer.rejection(promptTexts, budget.getDimension(),
+                budget.getActual(), budget.getLimit(), objectMapper);
     }
 
     // ==================== 一次模型回合 ====================
@@ -552,37 +788,23 @@ public class DualPoolWaitGroupNodeExecutor {
 
     // ==================== 整组落库与派发 ====================
 
+    /**
+     * 把异步作业写成等待组成员并挂起当前分段。
+     *
+     * <p>调用方已经把助手消息与普通工具的结果放进 {@code messages}，这里只负责异步成员的落库、
+     * 派发和下一段检查点；下一段恢复时只接回这些成员。</p>
+     */
     private Outcome suspendForToolCalls(SegmentExecution input,
                                         NodeSegmentCheckpoint checkpoint,
                                         List<PromptMessage> messages,
-                                        AiMessage reply,
-                                        List<ToolExecutionRequest> calls) {
-        List<WaitMemberDraft> drafts = new ArrayList<>();
-        for (int index = 0; index < calls.size(); index++) {
-            ToolExecutionRequest call = calls.get(index);
-            String rawToolCallId = call.id() == null || call.id().isBlank() ? null : call.id();
-            if (rawToolCallId == null && toolDispatcher.requiresStableOperationId(call.name())) {
-                // 转后台的工具没有稳定身份就没法在进程退出后找回同一个外部作业，
-                // 与其存一组没人认得出来的成员，不如让这个节点按失败收场。
-                return new Outcome.Completed(failurePatch(input, checkpoint,
-                        "wait_group_async_tool_without_call_id:" + call.name(), null));
-            }
-            String operationId = rawToolCallId == null ? null
-                    : toolDispatcher.stableOperationId(call.name(), rawToolCallId, input.identity()).orElse(null);
-            drafts.add(new WaitMemberDraft(index, rawToolCallId, call.name(), operationId));
-        }
+                                        List<WaitMemberDraft> drafts,
+                                        List<ToolExecutionRequest> calls,
+                                        int nodeToolCalls,
+                                        AcceptanceReleasePolicy policy,
+                                        AcceptanceReleasePolicy.RuleMatches policyMatches) {
         int modelTurn = checkpoint.modelTurn();
-        AcceptanceReleasePolicy policy = input.request().getAcceptanceReleasePolicy();
-        List<AcceptanceReleasePolicy.MemberFacts> facts = memberFacts(input, modelTurn, drafts, calls);
-        AcceptanceReleasePolicy.RuleMatches policyMatches = matchPolicyRules(policy, facts);
-        String unwaitable = unwaitableTargetReason(policy, policyMatches, drafts);
-        if (unwaitable != null) {
-            return new Outcome.Completed(failurePatch(input, checkpoint, unwaitable, null));
-        }
         int nextSegmentSequence = input.identity().segmentSequence() + 1;
-        int nodeToolCalls = checkpoint.toolCallsUsed() + drafts.size();
         List<PromptMessage> history = new ArrayList<>(messages);
-        history.add(PromptMessage.runtimeData(withSyntheticCallIds(reply, calls)));
 
         NodeSegmentCheckpoint nextCheckpoint = NodeSegmentCheckpoint.withPromptMessages(
                 checkpoint.modelTurn() + 1, checkpoint.modelTurn(), history, nodeToolCalls);
@@ -837,16 +1059,16 @@ public class DualPoolWaitGroupNodeExecutor {
             return null;
         }
         for (AcceptanceReleasePolicy.Rule rule : policy.rules()) {
-            if (!rule.holds() && !rule.waitsForPeers()) {
-                continue;
-            }
             for (AcceptanceReleasePolicy.MemberFacts target : matches.targetsOf(rule.index())) {
-                String toolName = toolNameOf(drafts, target.memberSeq());
-                if (toolName == null || toolDispatcher.requiresStableOperationId(toolName)) {
-                    // 会转后台的工具就是那个需要稳定外部作业身份的工具（见 NodeToolDispatcher）：
-                    // 它的结果以后才回来，压住与等兄弟成员有可等的东西。
+                if (!rule.holds() && !rule.waitsForPeers()) {
                     continue;
                 }
+                String toolName = toolNameOf(drafts, target.memberSeq());
+                if (toolName == null || requiresWaitMember(toolName)) {
+                    // 会转后台的工具结果以后才回来，压住与等兄弟成员都有可等的东西。
+                    continue;
+                }
+                // 内联调用没有等待成员：压住与等兄弟成员没有可等的对象，配置在派发前就停下。
                 return "acceptance_fixture_rule_needs_waiting_member:" + rule.index() + ":" + toolName;
             }
         }
