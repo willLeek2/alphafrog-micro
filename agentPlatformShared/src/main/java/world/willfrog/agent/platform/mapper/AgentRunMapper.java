@@ -166,6 +166,15 @@ public interface AgentRunMapper {
                             @Param("expectedStatus") AgentRunStatus expectedStatus,
                             @Param("lastError") String lastError);
 
+    /**
+     * 运行期读到无法归属到存活运行的记录时，把所属运行按读到的原状态原子写成失败并留原因码。
+     * 状态在读取之后被控制面改过时影响 0 行，调用方不得重试、不得覆盖控制面的结果。
+     */
+    int failBadRecordRun(@Param("id") String id,
+                         @Param("userId") String userId,
+                         @Param("expectedStatus") AgentRunStatus expectedStatus,
+                         @Param("lastError") String lastError);
+
     /** 查询仍有未结束旧版 Run 的部署代际；可恢复的 V2 Run 不因实例暂时缺席而失败。 */
     List<DeploymentGenerationRecord> listNonTerminalDeploymentGenerations(
             @Param("excludedDeploymentId") String excludedDeploymentId,

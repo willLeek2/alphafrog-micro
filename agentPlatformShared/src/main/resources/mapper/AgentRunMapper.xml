@@ -747,6 +747,18 @@
           AND status = #{expectedStatus}
     </update>
 
+    <!-- 运行期坏记录：按读取时的原状态原子标失败并留原因码；控制面先改过状态时不覆盖。 -->
+    <update id="failBadRecordRun">
+        UPDATE alphafrog_agent_run
+        SET status = 'FAILED',
+            last_error = #{lastError},
+            completed_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+          AND status = #{expectedStatus}
+    </update>
+
     <select id="listNonTerminalDeploymentGenerations" resultMap="DeploymentGenerationResultMap">
         SELECT DISTINCT deployment_id,
                         deployment_generation_id

@@ -236,6 +236,27 @@ class WaitGroupRecoveryIntakeTest {
         verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
     }
 
+    /**
+     * 版本读不出来但 Run 读得回来：先交给坏记录处理（标失败、移出可领取集合），再把通知收口。
+     *
+     * <p>处理没成也照样收口——这条链没有任何执行层能接手，通知留着也不会被服务；区分「处理了」与
+     * 「没处理」的差别只在收口说明里，不改变结局。</p>
+     */
+    @Test
+    void anUnknownSchedulerVersionRunIsSettledBeforeTheNotificationIsClosed() {
+        AgentRun run = runningRun();
+        run.setSchedulerVersion("DUAL_POOL_V9");
+        when(admissionRegistry.settleUnreadableVersionRun(run)).thenReturn(true);
+        when(waitGroupStore.closeRecoveryNotification(9L, "unknown_scheduler_version")).thenReturn(true);
+
+        WaitGroupRecoveryIntake.IntakeResult result = intake.take(notification(), run, "test");
+
+        assertThat(result.outcome()).isEqualTo(WaitGroupRecoveryIntake.Outcome.CLOSED);
+        verify(admissionRegistry).settleUnreadableVersionRun(run);
+        verify(waitGroupStore).closeRecoveryNotification(9L, "unknown_scheduler_version");
+        verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
+    }
+
     /** 收口时别人先动手了（语句影响 0 行）：当成抢不到，不重复记收口。 */
     @Test
     void closingSomethingAlreadyTakenIsALostRace() {

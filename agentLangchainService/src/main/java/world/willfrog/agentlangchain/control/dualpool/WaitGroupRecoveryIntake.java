@@ -172,8 +172,10 @@ public class WaitGroupRecoveryIntake {
         SchedulerVersion version = versionOf(run);
         if (version == null) {
             // 这条通知指向一个读不回来或者版本不认识的 Run：等待链永远不会再往前，收口。
+            // 版本不认识但 Run 读得回来时，先把它标失败并移出可领取集合，再关通知。
+            boolean settled = run != null && admissionRegistry.settleUnreadableVersionRun(run);
             return close(notification, run == null ? "run_missing" : "unknown_scheduler_version",
-                    "run_unreadable", caller);
+                    settled ? "run_unreadable_settled" : "run_unreadable", caller);
         }
         if (!version.usesWaitGroups()) {
             return close(notification, "version_without_wait_groups", "version_without_wait_groups", caller);

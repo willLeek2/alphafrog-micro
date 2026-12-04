@@ -1,6 +1,7 @@
 package world.willfrog.agentlangchain.control.dualpool;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLayer;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
@@ -288,7 +289,7 @@ class DualPoolRunAdmissionRegistryTest {
         claimed.setContextVersion(7L);
         claimed.setRunControlVersion(2L);
         claimed.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(claimed));
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(claimed));
         fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
         when(fixture.leaseStore.find("run-2")).thenReturn(Optional.of(new RunServiceLease("run-2",
                 "test-instance", 1L, OffsetDateTime.now().minusMinutes(1), OffsetDateTime.now(),
@@ -299,9 +300,9 @@ class DualPoolRunAdmissionRegistryTest {
                         claimed.identity(), new NodeWorkItemVersions(7L, 2L, 2), null)));
         when(fixture.workItems.findByIdentity(claimed.identity())).thenReturn(Optional.of(claimed));
 
-        fixture.registry.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
 
-        assertThat(fixture.isolationReasonOf("run-2")).isEqualTo("claim_requeue_left_claimed");
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isEqualTo("claim_requeue_left_claimed");
         assertThat(fixture.registry.holdsOwnership("run-2"))
                 .as("服务所有权本来就在我们手上：这一轮不动它，凭据也留着").isTrue();
         verify(fixture.leaseStore, never()).release(eq("run-2"), anyString(), anyLong());
@@ -382,10 +383,16 @@ class DualPoolRunAdmissionRegistryTest {
         assertThat(permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
     }
 
-    // ==================== 完整 DAG（DUAL_POOL_V2）的启动恢复 ====================
+    // ==================== 完整 DAG（DUAL_POOL_V2）的运行期接管 ====================
 
+    /**
+     * 运行协调轮到一条完整 DAG 的 Run 时接手：先拿服务所有权，再把死在领取态的分段放回可领取，最后占业务名额。
+     *
+     * <p>第二版不再做启动扫描：悬挂事实由运行协调每轮读到这条 Run 时按分段行本身判定，与启动恢复同一套证明。
+     * 第二版现在只有这一条恢复路径，读数里的「已恢复的完整 DAG 运行」计的就是它。</p>
+     */
     @Test
-    void waitGroupResidueIsTakenOverWithLeaseThenRequeueThenAdmission() {
+    void waitGroupRunIsTakenOverWithLeaseThenRequeueThenAdmission() {
         Fixture fixture = new Fixture();
         NodeWorkItem executing = item("run-2", 3, "todo-1", 0, 1);
         executing.setState(NodeWorkItemState.EXECUTING.name());
@@ -399,11 +406,11 @@ class DualPoolRunAdmissionRegistryTest {
         waiting.setContextVersion(7L);
         waiting.setRunControlVersion(2L);
         waiting.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(executing, waiting));
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(executing, waiting));
         fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
         fixture.leaseAcquired();
 
-        fixture.registry.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isTrue();
 
         // 只有死在领取态的那一段被放回可领取；等待中的那一段由恢复通知那一套驱动，不动它。
         verify(fixture.workItems).requeueAbandonedClaim(
@@ -412,7 +419,6 @@ class DualPoolRunAdmissionRegistryTest {
         verify(fixture.workItems, never()).requeueAbandonedClaim(
                 eq(new NodeWorkItemIdentity("run-2", 3, "todo-2", 0, 0)), any(), any(), any());
         assertThat(fixture.registry.isAdmitted("run-2")).isTrue();
-        assertThat(fixture.registry.startupRecoveredWaitGroupRunIds()).containsExactly("run-2");
         assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name())).isFalse();
         assertThat(fixture.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isEqualTo(1);
         assertThat(fixture.registry.startupSnapshot())
@@ -430,17 +436,16 @@ class DualPoolRunAdmissionRegistryTest {
         claimed.setContextVersion(7L);
         claimed.setRunControlVersion(2L);
         claimed.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(claimed));
-        fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
         when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(claimed));
+        fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
         when(fixture.workItems.requeueAbandonedClaim(any(), any(), any(), any()))
                 .thenThrow(new world.willfrog.agent.platform.workitem.NodeWorkerExitUnconfirmedException("still running"))
                 .thenReturn(NodeWorkItemMutationResult.success());
 
-        fixture.registry.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
 
         assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
-        assertThat(fixture.isolationReasonOf("run-2")).isNull();
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
         verify(fixture.leaseStore).release(eq("run-2"), anyString(), anyLong());
 
         assertThat(fixture.registry.takeoverLegacyRun("run-2")).isTrue();
@@ -448,14 +453,15 @@ class DualPoolRunAdmissionRegistryTest {
     }
 
     /**
-     * 一条 V2 的 Run 下面混着一行 V1 的未完成分段：整条 Run 隔离，那一行也不会被别的版本领走。
+     * 一条完整 DAG 的 Run 下面混着一行别的版本的未完成分段：恢复事实自相矛盾，整条按坏记录处理。
      *
-     * <p>扫描按 Run 的版本取行（行自己的版本不参与筛选），所以这行读得出来；逐行比对时发现
-     * 版本不一致，就没法证明「这条 Run 的未完成分段都属于这一版」，只能隔离这一条 Run。</p>
+     * <p>处理分两步：先把运行按读到的原状态标失败并留原因码，再把它名下未完成分段全部取消。
+     * 不隔离，也不放回任何分段：这条 Run 从此不在可领取集合里，下一轮扫描不会再读到它。</p>
      */
     @Test
-    void aRunWhoseResidueCarriesAnotherVersionsRowIsIsolatedAsAWhole() {
+    void aRunWhoseResidueCarriesAnotherVersionsRowIsSettledAsABadRecord() {
         Fixture fixture = new Fixture();
+        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
         NodeWorkItem v2Row = item("run-2", 3, "todo-1", 0, 0);
         v2Row.setState(NodeWorkItemState.RUNNABLE.name());
         v2Row.setClaimEpoch(0);
@@ -468,99 +474,143 @@ class DualPoolRunAdmissionRegistryTest {
         v1Row.setContextVersion(7L);
         v1Row.setRunControlVersion(2L);
         v1Row.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V1.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(v2Row, v1Row));
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(v2Row, v1Row));
+        when(fixture.workItems.cancel(any(NodeWorkItemIdentity.class), anyLong(), anyInt(), anyString()))
+                .thenReturn(NodeWorkItemMutationResult.success());
         fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
+        when(fixture.runs.failBadRecordRun(anyString(), anyString(), any(), anyString())).thenReturn(1);
 
-        fixture.registry.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
 
-        assertThat(fixture.isolationReasonOf("run-2")).isEqualTo("item_scheduler_version_mismatch");
+        verify(fixture.runs).failBadRecordRun("run-2", "user-1", AgentRunStatus.EXECUTING,
+                "bad_record:item_scheduler_version_mismatch");
+        verify(fixture.workItems).cancel(v2Row.identity(), 2L, 0,
+                "bad_record:item_scheduler_version_mismatch");
+        verify(fixture.workItems).cancel(v1Row.identity(), 2L, 1,
+                "bad_record:item_scheduler_version_mismatch");
         assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
         assertThat(fixture.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
-        assertThat(fixture.registry.reserveForRecovery("run-2").admitted()).isFalse();
         verify(fixture.workItems, never()).requeueAbandonedClaim(any(), any(), any(), any());
-        verify(fixture.leaseStore, never()).acquire(anyString(), anyString(), any());
-        assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name()))
-                .as("说清不的是这一条 Run，不是整个版本：别的 Run 照常").isFalse();
+        verify(fixture.leaseStore).release("run-2", "test-instance", 1L);
     }
 
     /**
-     * 隔离结论不落表、也不靠内存传递：同一份库事实换一个进程实例再算一遍，答案必须一样。
-     *
-     * <p>第一个实例把「行自己的版本与 Run 版本不一致」这条 Run 判成整条隔离之后，第二个实例
-     * （新的进程身份、新的内存状态，与第一个共用同一份库事实）独立启动时要从同样的事实得出同样的
-     * 结论：隔离原因、版本阻断、以及它能不能被受理，三项都要一致。这一条量的是「重启之后结论重算」，
-     * 上一次进程记住了什么不参与判断。</p>
+     * 坏记录的处理权只在「没有别的进程在服务这条 Run」时才有：服务所有权在别人手上就什么都不做，
+     * 也不隔离——接手方会按同一套规则处理，隔离只会让本进程在对方退出后仍拒绝接手。
      */
     @Test
-    void aSecondInstanceReachesTheSameIsolationConclusionFromTheSameFacts() {
+    void anUnrecoverableRefusalWithOwnershipElsewhereIsLeftForItsOwner() {
         Fixture fixture = new Fixture();
-        NodeWorkItem v2Row = item("run-2", 3, "todo-1", 0, 0);
-        v2Row.setState(NodeWorkItemState.RUNNABLE.name());
-        v2Row.setClaimEpoch(0);
-        v2Row.setContextVersion(7L);
-        v2Row.setRunControlVersion(2L);
-        v2Row.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        NodeWorkItem v1Row = item("run-2", 3, "todo-2", 0, 0);
-        v1Row.setState(NodeWorkItemState.CLAIMED.name());
-        v1Row.setClaimEpoch(1);
-        v1Row.setContextVersion(7L);
-        v1Row.setRunControlVersion(2L);
-        v1Row.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V1.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(v2Row, v1Row));
+        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        NodeWorkItem stale = item("run-2", 2, "todo-1", 0, 0);
+        stale.setState(NodeWorkItemState.CLAIMED.name());
+        stale.setClaimEpoch(1);
+        stale.setContextVersion(7L);
+        stale.setRunControlVersion(2L);
+        stale.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(stale));
         fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
-        // 第二个实例：新的进程身份与内存，共用同一份库事实（同一个 workItems / runs 替身）。
-        DualPoolRunAdmissionRegistry secondInstance =
-                registryThatCanOwnRuns(fixture.permitLedger, fixture.workItems, fixture.runs);
+        when(fixture.leaseStore.acquire(eq("run-2"), anyString(), any())).thenReturn(Optional.empty());
 
-        fixture.registry.detectStartupResidue();
-        secondInstance.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
 
-        assertThat(isolationReasonOf(secondInstance, "run-2"))
-                .as("第二个实例从同一份库事实算出同一个隔离原因")
-                .isEqualTo(fixture.isolationReasonOf("run-2"))
-                .isEqualTo("item_scheduler_version_mismatch");
-        assertThat(secondInstance.isAdmitted("run-2"))
-                .as("隔离的 Run 在第二个实例上同样不被受理").isFalse();
-        assertThat(secondInstance.reserveForRecovery("run-2").admitted()).isFalse();
-        assertThat(secondInstance.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name()))
-                .as("阻断的是这一条 Run，不是整个版本：第二个实例的结论也一样").isFalse();
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
+        assertThat(fixture.registry.startupSnapshot()).containsEntry("leaseHeldElsewhereTotal", 1L);
+        verify(fixture.runs, never()).failBadRecordRun(anyString(), anyString(), any(), anyString());
+        verify(fixture.workItems, never()).cancel(any(NodeWorkItemIdentity.class), anyLong(), anyInt(), anyString());
         verify(fixture.workItems, never()).requeueAbandonedClaim(any(), any(), any(), any());
-        verify(fixture.leaseStore, never()).acquire(anyString(), anyString(), any());
     }
 
     /**
-     * 父 Run 已经进终态、收口又没能证明那些分段也已终结：隔离这一条，不许借恢复接回执行链。
-     *
-     * <p>终态 Run 没有执行权。收口失败时如果落进普通恢复流程，它会被当成「说得清的遗留」重新取得
-     * 服务所有权与业务名额，接回来继续跑一张已经结束的图。</p>
+     * 标失败的条件更新没命中（运行状态在读之后被控制面改过）：这一次什么都不写，也不隔离，
+     * 下一轮按库里的新状态重新判定。控制面的结果优先。
      */
     @Test
-    void terminalResidueThatCannotBeClosedIsIsolatedInsteadOfRecovered() {
+    void aBadRecordWhoseStatusChangedUnderSettlementIsLeftForTheNextScan() {
         Fixture fixture = new Fixture();
-        NodeWorkItem left = item("run-2", 3, "todo-1", 0, 0);
-        left.setState(NodeWorkItemState.CLAIMED.name());
-        left.setClaimEpoch(2);
-        left.setContextVersion(7L);
-        left.setRunControlVersion(2L);
-        left.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(left));
-        fixture.run(waitGroupRun(AgentRunStatus.FAILED));
-        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(left));
-        when(fixture.workItems.markStale(any(), anyLong(), anyLong(), anyString()))
-                .thenReturn(NodeWorkItemMutationResult.rejected(NodeWorkItemRejection.of(
-                        NodeWorkItemRejectionReason.CONDITION_MISMATCH, left.identity(),
-                        new NodeWorkItemVersions(7L, 2L, 2), null)));
-        when(fixture.workItems.findByIdentity(left.identity())).thenReturn(Optional.of(left));
+        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        NodeWorkItem stale = item("run-2", 2, "todo-1", 0, 0);
+        stale.setState(NodeWorkItemState.CLAIMED.name());
+        stale.setClaimEpoch(1);
+        stale.setContextVersion(7L);
+        stale.setRunControlVersion(2L);
+        stale.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(stale));
+        fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
+        when(fixture.runs.failBadRecordRun(anyString(), anyString(), any(), anyString())).thenReturn(0);
 
-        fixture.registry.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
 
-        assertThat(fixture.isolationReasonOf("run-2")).isEqualTo("run_status_not_recoverable");
-        assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
-        assertThat(fixture.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
-        verify(fixture.workItems, never()).requeueAbandonedClaim(any(), any(), any(), any());
-        verify(fixture.leaseStore, never()).acquire(anyString(), anyString(), any());
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
+        verify(fixture.workItems, never()).cancel(any(NodeWorkItemIdentity.class), anyLong(), anyInt(), anyString());
+        verify(fixture.leaseStore).release("run-2", "test-instance", 1L);
     }
 
+    /**
+     * 调度版本读不出来的 Run 没有任何执行层能接手：先确认没有别的进程在服务它，再标失败、移出可领取集合。
+     *
+     * <p>运行协调的候选扫描与恢复受理的通知入口都走这一个入口；这里是它成功的那一次。</p>
+     */
+    @Test
+    void anUnreadableVersionRunIsSettledOnceOwnershipIsOurs() {
+        Fixture fixture = new Fixture();
+        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
+        run.setSchedulerVersion("DUAL_POOL_V9");
+        NodeWorkItem row = item("run-2", 3, "todo-1", 0, 0);
+        row.setState(NodeWorkItemState.RUNNABLE.name());
+        row.setClaimEpoch(0);
+        row.setContextVersion(7L);
+        row.setRunControlVersion(2L);
+        row.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(row));
+        when(fixture.workItems.cancel(any(NodeWorkItemIdentity.class), anyLong(), anyInt(), anyString()))
+                .thenReturn(NodeWorkItemMutationResult.success());
+        when(fixture.runs.failBadRecordRun(anyString(), anyString(), any(), anyString())).thenReturn(1);
+
+        assertThat(fixture.registry.settleUnreadableVersionRun(run)).isTrue();
+
+        verify(fixture.runs).failBadRecordRun("run-2", "user-1", AgentRunStatus.EXECUTING,
+                "bad_record:unknown_scheduler_version");
+        verify(fixture.workItems).cancel(row.identity(), 2L, 0, "bad_record:unknown_scheduler_version");
+        verify(fixture.leaseStore).release("run-2", "test-instance", 1L);
+    }
+
+    /** 版本读不出来的 Run 在别人手上服务：这一次不处理，也不留下任何本进程的隔离结论。 */
+    @Test
+    void anUnreadableVersionRunWhoseOwnershipIsElsewhereIsNotTouched() {
+        Fixture fixture = new Fixture();
+        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
+        run.setSchedulerVersion("DUAL_POOL_V9");
+        when(fixture.leaseStore.acquire(eq("run-2"), anyString(), any())).thenReturn(Optional.empty());
+
+        assertThat(fixture.registry.settleUnreadableVersionRun(run)).isFalse();
+
+        assertThat(fixture.registry.startupSnapshot()).containsEntry("leaseHeldElsewhereTotal", 1L);
+        verify(fixture.runs, never()).failBadRecordRun(anyString(), anyString(), any(), anyString());
+        verify(fixture.workItems, never()).cancel(any(NodeWorkItemIdentity.class), anyLong(), anyInt(), anyString());
+    }
+
+    /** 没有装坏记录处理器（窄测试或装配缺失）：版本读不出来的 Run 保持失败关闭，不写任何东西。 */
+    @Test
+    void anUnreadableVersionRunIsNotSettledWithoutASettler() {
+        Fixture fixture = new Fixture();
+        AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
+        run.setSchedulerVersion("DUAL_POOL_V9");
+
+        assertThat(fixture.registry.settleUnreadableVersionRun(run)).isFalse();
+
+        verify(fixture.leaseStore, never()).acquire(anyString(), anyString(), any());
+        verify(fixture.runs, never()).failBadRecordRun(anyString(), anyString(), any(), anyString());
+    }
+
+    /**
+     * 恢复事实自相矛盾、又没有坏记录处理器时仍按旧口径只隔离这一条 Run：不占业务名额、不碰任何行。
+     *
+     * <p>这是处理器缺席时的保底：生产装配一定有处理器，窄测试不装时行为保持不变。</p>
+     */
     @Test
     void waitGroupRunWithStaleGenerationIsIsolatedWithoutTakingAPermit() {
         Fixture fixture = new Fixture();
@@ -570,12 +620,12 @@ class DualPoolRunAdmissionRegistryTest {
         stale.setContextVersion(7L);
         stale.setRunControlVersion(2L);
         stale.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(stale));
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(stale));
         fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
 
-        fixture.registry.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
 
-        // 证明不了就只隔离这一条：不占业务名额、不碰服务所有权、恢复受理一律拒绝，另一版本照常。
+        // 证明不了就只隔离这一条：不占业务名额、不碰服务所有权、恢复受理一律拒绝，别的 Run 照常。
         assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name())).isFalse();
         assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
         assertThat(fixture.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
@@ -583,11 +633,17 @@ class DualPoolRunAdmissionRegistryTest {
         verify(fixture.workItems, never()).requeueAbandonedClaim(
                 any(), any(), any(), any());
         verify(fixture.leaseStore, never()).acquire(anyString(), anyString(), any());
-        assertThat(fixture.isolationReasonOf("run-2")).isEqualTo("item_plan_generation_stale");
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isEqualTo("item_plan_generation_stale");
     }
 
+    /**
+     * 第二版不再有启动扫描：库里躺着归不到 Run 的 V2 记录，也不再拦住 V2 的新建准入。
+     *
+     * <p>这类记录在运行协调读到所属 Run 时就地处理（见坏记录那一组用例），不再拿启动这一刻的扫描结论
+     * 拦住整个版本的新建。</p>
+     */
     @Test
-    void unattributableResidueBlocksOnlyItsOwnVersion() {
+    void v2StartupResidueNoLongerBlocksNewRuns() {
         Fixture fixture = new Fixture();
         NodeWorkItem orphan = item("run-2", 3, "todo-1", 0, 0);
         orphan.setState(NodeWorkItemState.RUNNABLE.name());
@@ -601,15 +657,12 @@ class DualPoolRunAdmissionRegistryTest {
 
         fixture.registry.detectStartupResidue();
 
-        assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name())).isTrue();
+        assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name())).isFalse();
         assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V1.name())).isFalse();
-        assertThat(fixture.registry.startupResidueBlocked()).isTrue();
-        fixture.thisProcessOwns("run-new-v1");
+        assertThat(fixture.registry.startupResidueBlocked()).isFalse();
         fixture.thisProcessOwns("run-new-v2");
-        assertThat(fixture.registry.admitNewRun("run-new-v1", SchedulerVersion.DUAL_POOL_V1.name())).isTrue();
-        assertThat(fixture.registry.admitNewRun("run-new-v2", SchedulerVersion.DUAL_POOL_V2.name())).isFalse();
+        assertThat(fixture.registry.admitNewRun("run-new-v2", SchedulerVersion.DUAL_POOL_V2.name())).isTrue();
     }
-
 
     @Test
     void waitGroupRunServedByAnotherProcessIsLeftAlone() {
@@ -620,11 +673,11 @@ class DualPoolRunAdmissionRegistryTest {
         claimed.setContextVersion(7L);
         claimed.setRunControlVersion(2L);
         claimed.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(claimed));
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(claimed));
         fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
         when(fixture.leaseStore.acquire(eq("run-2"), anyString(), any())).thenReturn(Optional.empty());
 
-        fixture.registry.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
 
         // 别的进程正活着服务它：不是失败，也不是证明不了，只是不归我们动。
         assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name())).isFalse();
@@ -645,7 +698,7 @@ class DualPoolRunAdmissionRegistryTest {
         claimed.setContextVersion(7L);
         claimed.setRunControlVersion(2L);
         claimed.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(claimed));
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(claimed));
         fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
         fixture.leaseAcquired();
         when(fixture.workItems.requeueAbandonedClaim(any(), any(), any(), any()))
@@ -654,36 +707,12 @@ class DualPoolRunAdmissionRegistryTest {
                         claimed.identity(), new NodeWorkItemVersions(7L, 2L, 2), null)));
         when(fixture.workItems.findByIdentity(claimed.identity())).thenReturn(Optional.of(claimed));
 
-        fixture.registry.detectStartupResidue();
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
 
-        assertThat(fixture.isolationReasonOf("run-2")).isEqualTo("claim_requeue_left_claimed");
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isEqualTo("claim_requeue_left_claimed");
         assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
         assertThat(fixture.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
         verify(fixture.leaseStore).release("run-2", "test-instance", 1L);
-    }
-
-    @Test
-    void terminalRunResidueIsClosedWithoutAdmission() {
-        Fixture fixture = new Fixture();
-        NodeWorkItem left = item("run-2", 3, "todo-1", 0, 0);
-        left.setState(NodeWorkItemState.WAITING.name());
-        left.setClaimEpoch(0);
-        left.setContextVersion(7L);
-        left.setRunControlVersion(2L);
-        left.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        fixture.residue(SchedulerVersion.DUAL_POOL_V2, List.of(left));
-        fixture.run(waitGroupRun(AgentRunStatus.COMPLETED));
-        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(left));
-        when(fixture.workItems.markStale(any(), anyLong(), anyLong(), anyString()))
-                .thenReturn(NodeWorkItemMutationResult.success());
-
-        fixture.registry.detectStartupResidue();
-
-        assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name())).isFalse();
-        assertThat(fixture.registry.startupSnapshot()).containsEntry("isolatedRunCount", 0);
-        assertThat(fixture.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
-        verify(fixture.workItems).markStale(eq(left.identity()), anyLong(), anyLong(),
-                eq("parent_run_terminal_at_startup:COMPLETED"));
     }
 
     /** 一次启动扫描的替身：两版残留都按最省事的方式答「没有」，用到哪条再单独放宽。 */
@@ -746,23 +775,32 @@ class DualPoolRunAdmissionRegistryTest {
                     .thenReturn(NodeWorkItemMutationResult.success());
         }
 
+        /** 装上真实的坏记录处理器：它读的 Run 表与工作项存储就是本替身的两个替身。 */
         @SuppressWarnings("unchecked")
-        private String isolationReasonOf(String runId) {
-            return DualPoolRunAdmissionRegistryTest.isolationReasonOf(registry, runId);
+        private void installSettler(BadRecordRunSettler settler) {
+            ObjectProvider<BadRecordRunSettler> provider = mock(ObjectProvider.class);
+            when(provider.getIfAvailable()).thenReturn(settler);
+            registry.setBadRecordSettlerProvider(provider);
+        }
+
+        /** 运行期（遗留接管）也会隔离：读数在顶层那一栏，版本分栏只记旧版启动扫描的结论。 */
+        private String runtimeIsolationReasonOf(String runId) {
+            return DualPoolRunAdmissionRegistryTest.runtimeIsolationReasonOf(registry, runId);
         }
     }
 
     /** 某个实例在这条 Run 上给出的隔离原因；没有隔离就是 null。 */
     @SuppressWarnings("unchecked")
-    private static String isolationReasonOf(DualPoolRunAdmissionRegistry registry, String runId) {
-        Map<String, Object> versions = (Map<String, Object>) registry.startupSnapshot().get("versions");
-        Map<String, Object> one = (Map<String, Object>) versions.get(SchedulerVersion.DUAL_POOL_V2.name());
-        return ((Map<String, String>) one.get("isolatedReasons")).get(runId);
+    private static String runtimeIsolationReasonOf(DualPoolRunAdmissionRegistry registry, String runId) {
+        Map<String, String> reasons =
+                (Map<String, String>) registry.startupSnapshot().get("isolatedRunReasons");
+        return reasons.get(runId);
     }
 
     private static AgentRun waitGroupRun(AgentRunStatus status) {
         AgentRun run = new AgentRun();
         run.setId("run-2");
+        run.setUserId("user-1");
         run.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
         run.setStatus(status);
         run.setPlanGeneration(3);

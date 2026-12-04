@@ -1340,10 +1340,14 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             try {
                 version = SchedulerVersion.fromWire(run.getSchedulerVersion());
             } catch (RuntimeException unknownVersion) {
-                // 冻结版本读不出来：这条 Run 归哪套执行层都不知道，谁都不许动它的状态。
+                // 冻结版本读不出来：没有执行层能接手这条 Run。按坏记录处理——确认本进程能拿到
+                // 服务所有权后，把所属运行标失败并移出可领取集合；所有权在别人手上时保持失败关闭。
                 isolatedThisRound++;
                 long isolated = routingIsolated.incrementAndGet();
-                if (isolated == 1L || isolated % 1000L == 0L) {
+                if (admissionRegistry.settleUnreadableVersionRun(run)) {
+                    log.error("协调候选里的调度器版本读不出来，已把所属运行标为失败: runId={} version={} 累计{}条",
+                            due.getRunId(), run.getSchedulerVersion(), isolated);
+                } else if (isolated == 1L || isolated % 1000L == 0L) {
                     log.error("协调候选里的调度器版本读不出来，保持失败关闭: runId={} version={} 累计{}条",
                             due.getRunId(), run.getSchedulerVersion(), isolated);
                 }

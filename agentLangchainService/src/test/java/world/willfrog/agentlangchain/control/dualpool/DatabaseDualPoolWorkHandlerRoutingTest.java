@@ -339,6 +339,53 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 .containsEntry("routingIsolatedLastRound", 1L);
     }
 
+    /**
+     * 调度版本读不出来的候选：交给坏记录处理，把所属运行标失败并移出可领取集合。
+     * 处理没成（所有权在别人手上或处理器不在）时上一组用例量的是失败关闭。
+     */
+    @Test
+    void anUnknownVersionCandidateIsSettledAsABadRecord() {
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-unknown", "DUAL_POOL_V9")));
+        AgentRun run = run("run-unknown", "DUAL_POOL_V9");
+        when(runMapper.findById("run-unknown")).thenReturn(run);
+        when(admissionRegistry.settleUnreadableVersionRun(run)).thenReturn(true);
+
+        assertThat(handler.scanRunnableRuns(10)).isEmpty();
+        verify(admissionRegistry).settleUnreadableVersionRun(run);
+        assertThat(handler.routingSnapshot()).containsEntry("routingIsolatedTotal", 1L);
+    }
+
+    /**
+     * 运行已经是终态、却还有未完成分段：运行协调每轮扫到这类 Run 时取消残留分段，
+     * 不借恢复把它接回执行链。这是「终态残留」那一类记录在运行期的唯一收口路径。
+     */
+    @Test
+    void aTerminalRunWithResidueIsClosedAtRuntime() {
+        AgentRun run = run("run-terminal", "DUAL_POOL_V2");
+        run.setStatus(AgentRunStatus.COMPLETED);
+        when(runMapper.findById("run-terminal")).thenReturn(run);
+        ownedByThisProcess("run-terminal");
+        NodeWorkItem left = new NodeWorkItem();
+        left.setRunId("run-terminal");
+        left.setPlanGeneration(0);
+        left.setNodeId("todo-1");
+        left.setNodeAttempt(0);
+        left.setSegmentSequence(0);
+        left.setState(NodeWorkItemState.WAITING.name());
+        left.setSchedulerVersion("DUAL_POOL_V2");
+        left.setContextVersion(0L);
+        left.setRunControlVersion(0L);
+        left.setClaimEpoch(0);
+        when(workItemStore.listUnfinishedByRun("run-terminal")).thenReturn(List.of(left));
+        when(workItemStore.cancel(eq(left.identity()), anyLong(), anyInt(), eq("run_status_COMPLETED")))
+                .thenReturn(NodeWorkItemMutationResult.success());
+        when(workItemStore.countUnfinishedByRun("run-terminal")).thenReturn(0);
+
+        assertThat(handler.closeIfTerminal("run-terminal")).isTrue();
+
+        verify(workItemStore).cancel(left.identity(), 0L, 0, "run_status_COMPLETED");
+    }
+
     @Test
     void aCandidateWhoseRowDisagreesWithTheRunMasterIsRoutedByTheMaster() {
         // 资格行上写的是旧版本，Run 主表上冻结的是双池：按主表走，不按镜像。
