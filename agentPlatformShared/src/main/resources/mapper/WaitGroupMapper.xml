@@ -591,14 +591,14 @@
                 (job_kind, run_id, work_item_id, group_id, member_seq, member_identity,
                  tool_call_id, tool_name, external_operation_id, state, request_json,
                  schema_version, claim_epoch, next_poll_at, poll_count, stop_attempt_count)
-            -- 只登记已知的两类异步工具：以后新增异步工具却忘了登记时，把工具名本身写进种类列，
-            -- 会撞上任务表的种类检查约束让这一段落库直接失败（错误里带工具名），
-            -- 而不是被当成子智能体等待混进扫描。
+            -- 普通同步工具在第四步改成内联执行之前仍以等待成员的形态存在，种类记 SYNC_TOOL；
+            -- 它们由当前节点线程派发并当轮完成，不进沙箱停机扫描。沙箱作业与等待子运行仍按
+            -- 工具名登记为 SANDBOX_TOOL、CHILD_RUN_WAIT。
             SELECT CASE WHEN m.tool_name IN ('executePython', 'executeQuery')
                         THEN 'SANDBOX_TOOL'
                         WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')
                         THEN 'CHILD_RUN_WAIT'
-                        ELSE m.tool_name END,
+                        ELSE 'SYNC_TOOL' END,
                    g.run_id, s.work_item_id, g.id, m.member_seq, m.member_identity,
                    m.tool_call_id, m.tool_name, m.external_operation_id, 'PENDING',
                    '{}'::jsonb, 1, 0, CURRENT_TIMESTAMP, 0, 0

@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS alphafrog_agent_async_tool_task (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT agent_async_tool_task_kind_check
-        CHECK (job_kind IN ('SANDBOX_TOOL', 'CHILD_RUN_WAIT')),
+        CHECK (job_kind IN ('SANDBOX_TOOL', 'CHILD_RUN_WAIT', 'SYNC_TOOL')),
     CONSTRAINT agent_async_tool_task_state_check
         CHECK (state IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELED')),
     CONSTRAINT agent_async_tool_task_counter_check
@@ -114,7 +114,10 @@ INSERT INTO alphafrog_agent_async_tool_task (
 )
 SELECT
     CASE WHEN m.tool_name IN ('executePython', 'executeQuery')
-         THEN 'SANDBOX_TOOL' ELSE 'CHILD_RUN_WAIT' END,
+         THEN 'SANDBOX_TOOL'
+         WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')
+         THEN 'CHILD_RUN_WAIT'
+         ELSE 'SYNC_TOOL' END,
     m.run_id,
     NULL,
     m.group_id,
@@ -214,9 +217,9 @@ END
 $migration_check$;
 
 COMMENT ON TABLE alphafrog_agent_async_tool_task IS
-    '异步工具任务：一次异步工具调用一行，合并等待成员、停机记录与运行锚点里的任务状态。';
+    '异步工具任务：一次工具调用一行，合并等待成员、停机记录与运行锚点里的任务状态；第四步把同步工具改成内联执行前，普通同步工具也以 SYNC_TOOL 行存在。';
 COMMENT ON COLUMN alphafrog_agent_async_tool_task.job_kind IS
-    '任务种类：SANDBOX_TOOL 是沙箱作业，CHILD_RUN_WAIT 是等待子运行。';
+    '任务种类：SANDBOX_TOOL 是沙箱作业，CHILD_RUN_WAIT 是等待子运行，SYNC_TOOL 是仍在等待成员形态里的普通同步工具。';
 COMMENT ON COLUMN alphafrog_agent_async_tool_task.request_json IS
     '请求快照：保留创建请求、规范化规格与请求指纹，崩溃后按它原样重放。';
 COMMENT ON COLUMN alphafrog_agent_async_tool_task.task_id IS

@@ -37,6 +37,15 @@ class AsyncToolTaskMigrationSqlTest {
     }
 
     @Test
+    void upgradeClassifiesUnfinishedNormalToolsAsSyncTool() {
+        assertThat(UPGRADE).as("普通同步工具在第四步内联之前仍是未完结成员，不能被错标成等待子运行")
+                .contains("WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')")
+                .contains("ELSE 'SYNC_TOOL' END");
+        assertThat(UPGRADE).as("种类约束要同时接受三种任务")
+                .contains("CHECK (job_kind IN ('SANDBOX_TOOL', 'CHILD_RUN_WAIT', 'SYNC_TOOL'))");
+    }
+
+    @Test
     void upgradeChecksItsOwnResultAndCarriesTheStopTail() {
         assertThat(UPGRADE).as("迁移要自己对账并在不一致时中止整份脚本")
                 .contains("DO $migration_check$")

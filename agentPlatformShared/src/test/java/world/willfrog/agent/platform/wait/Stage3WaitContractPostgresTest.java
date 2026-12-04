@@ -1946,6 +1946,150 @@ class Stage3WaitContractPostgresTest {
                 .isZero();
     }
 
+    /**
+     * 普通同步工具在第四步内联之前也走挂起路径：任务行种类必须是 SYNC_TOOL，
+     * 由当前节点线程当轮写成 SUCCEEDED，不进入沙箱停机扫描。
+     */
+    @Test
+    void syncToolMemberGetsSyncKindAndCompletesInline() throws Exception {
+        GroupFixture fixture = suspendGroupWithTools("run-sync-kind", List.of("getStockInfo"), 0L);
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId() + " AND job_kind = 'SYNC_TOOL' AND state = 'PENDING'"))
+                .as("普通同步工具要落成一条 SYNC_TOOL 待执行行").isEqualTo(1);
+        String identity = queryString("SELECT member_identity FROM alphafrog_agent_async_tool_task"
+                + " WHERE group_id = " + fixture.groupId() + " AND job_kind = 'SYNC_TOOL'");
+
+        completeMember(fixture.groupId(), identity, WaitMemberState.SUCCEEDED, 0L);
+
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId() + " AND job_kind = 'SYNC_TOOL' AND state = 'SUCCEEDED'"
+                + " AND finished_at IS NOT NULL AND stop_state IS NULL"))
+                .as("同步工具由节点线程完成，不产生停机状态").isEqualTo(1);
+    }
+
+    /**
+     * 进程重启后恢复扫描要能重新看到 PENDING 的 SYNC_TOOL 行，并允许重新派发与完成。
+     */
+    @Test
+    void pendingSyncToolMemberSurvivesRestartAndReplays() throws Exception {
+        GroupFixture fixture = suspendGroupWithTools("run-sync-replay", List.of("getStockInfo"), 0L);
+        String identity;
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
+            List<WaitGroup> groups = store.listOpenGroupsByRun(fixture.runId(), 0L, 10);
+            assertThat(groups).as("重启后仍能列出未完结的等待组").hasSize(1);
+            List<WaitMember> members = store.listMembers(fixture.groupId());
+            assertThat(members).as("重启后仍能列出组内成员").hasSize(1);
+            assertThat(members.get(0).getToolName()).isEqualTo("getStockInfo");
+            assertThat(members.get(0).stateEnum()).isEqualTo(WaitMemberState.PENDING);
+            identity = members.get(0).getMemberIdentity();
+        }
+
+        String operationId = "op-sync-replay";
+        assertThat(dispatchMember(fixture.groupId(), identity, 0L)).isTrue();
+        completeMember(fixture.groupId(), identity, WaitMemberState.SUCCEEDED, 0L,
+                "op-" + identity);
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId() + " AND member_identity = '" + identity + "'"
+                + " AND state = 'SUCCEEDED' AND external_operation_id = 'op-" + identity + "'"))
+                .as("恢复后重新派发并使用同一个外部作业身份完成").isEqualTo(1);
+    }
+
+    /**
+     * 取消运行会连 PENDING 的 SYNC_TOOL 行一起收成 CANCELED，但不产生停机状态：
+     * 普通同步工具没有沙箱作业可停。
+     */
+    @Test
+    void cancelingGroupCancelsPendingSyncToolWithoutStopState() throws Exception {
+        GroupFixture fixture = suspendGroupWithTools("run-sync-cancel", List.of("getStockInfo"), 0L);
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
+            WaitChainCancelResult canceled = store.cancelChain(fixture.groupId());
+            assertThat(canceled.canceled()).isTrue();
+            assertThat(canceled.membersCanceled()).as("同组未完结成员一起取消").isEqualTo(1);
+        }
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId() + " AND state = 'CANCELED' AND finished_at IS NOT NULL"
+                + " AND stop_state IS NULL"))
+                .as("SYNC_TOOL 行收成取消终态且没有停机状态").isEqualTo(1);
+    }
+
+    /**
+     * 一次性迁移把未完结的普通工具成员标成 SYNC_TOOL，沙箱与子代理仍按各自种类迁移。
+     *
+     * <p>在单独的临时 schema 里先升到 025、造三条未完结旧成员，再整份执行 026；
+     * 不碰共用 schema 里的数据。</p>
+     */
+    @Test
+    void migrationMapsUnfinishedNormalToolsToSyncKind() throws Exception {
+        String schema = SCHEMA + "_mig";
+        try (Connection connection = dataSource.getConnection()) {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE SCHEMA " + schema);
+                statement.execute("SET search_path TO " + schema);
+            }
+            for (java.nio.file.Path path : Stage3MigrationPlan.upgradeChain()) {
+                for (String sql : MigrationStatements.split(MigrationStatements.read(path))) {
+                    try (Statement statement = connection.createStatement()) {
+                        statement.execute(sql);
+                    }
+                }
+            }
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("INSERT INTO alphafrog_agent_run"
+                        + " (id, user_id, deployment_id, deployment_generation_id, status,"
+                        + " current_step, max_steps, plan_json, snapshot_json, ext, tool_job_anchor_json)"
+                        + " VALUES ('run-mig', 'user-mig', 'stable', 'gen-" + "a".repeat(64)
+                        + "', 'EXECUTING', 0, 12, '{}', '{}', '{}', '{}')");
+                statement.execute("INSERT INTO alphafrog_agent_run_work_item"
+                        + " (run_id, plan_generation, node_id, node_attempt, segment_sequence, state,"
+                        + " context_version, run_control_version, claim_epoch, scheduler_version,"
+                        + " claimed_by, lease_expires_at, payload_json)"
+                        + " VALUES ('run-mig', 0, 'n1', 0, 0, 'EXECUTING', 2, 0, 1, 'DUAL_POOL_V2',"
+                        + " 'worker-1', CURRENT_TIMESTAMP + INTERVAL '5 minutes', '{}'),"
+                        + " ('run-mig', 0, 'n1', 0, 1, 'WAITING', 2, 0, 0, 'DUAL_POOL_V2',"
+                        + " NULL, NULL, '{}')");
+            }
+            long groupId;
+            try (Statement statement = connection.createStatement();
+                 var rows = statement.executeQuery("INSERT INTO alphafrog_agent_run_wait_group"
+                         + " (run_id, plan_generation, node_id, node_attempt, segment_sequence,"
+                         + " model_turn, scheduler_version, next_segment_sequence, state, expected_members)"
+                         + " VALUES ('run-mig', 0, 'n1', 0, 0, 0, 'DUAL_POOL_V2', 1, 'WAITING', 3)"
+                         + " RETURNING id")) {
+                rows.next();
+                groupId = rows.getLong(1);
+            }
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("INSERT INTO alphafrog_agent_run_wait_member"
+                        + " (group_id, run_id, member_seq, member_identity, tool_call_id, tool_name, state)"
+                        + " VALUES (" + groupId + ", 'run-mig', 0, 'call-a', 'call-a', 'executePython', 'PENDING'),"
+                        + " (" + groupId + ", 'run-mig', 1, 'call-b', 'call-b', 'waitForSubAgent', 'PENDING'),"
+                        + " (" + groupId + ", 'run-mig', 2, 'call-c', 'call-c', 'getStockInfo', 'PENDING')");
+            }
+            try (Statement statement = connection.createStatement()) {
+                statement.execute(MigrationStatements.read(Stage3MigrationPlan.ASYNC_TASK_SCRIPT));
+            }
+            try (Statement statement = connection.createStatement();
+                 var rows = statement.executeQuery("SELECT tool_name, job_kind"
+                         + " FROM alphafrog_agent_async_tool_task ORDER BY member_seq")) {
+                List<String> mappings = new ArrayList<>();
+                while (rows.next()) {
+                    mappings.add(rows.getString(1) + "=" + rows.getString(2));
+                }
+                assertThat(mappings).containsExactly(
+                        "executePython=SANDBOX_TOOL",
+                        "waitForSubAgent=CHILD_RUN_WAIT",
+                        "getStockInfo=SYNC_TOOL");
+            } finally {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("SET search_path TO public");
+                    statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+                }
+            }
+        }
+    }
+
     // ==================== 恢复通知的消费方 ====================
 
     /**
@@ -3119,6 +3263,29 @@ class Stage3WaitContractPostgresTest {
         List<WaitMemberDraft> members = new ArrayList<>();
         for (int index = 0; index < memberCount; index++) {
             members.add(new WaitMemberDraft(index, "call-" + (char) ('a' + index), "executePython",
+                    null));
+        }
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
+            WaitSuspensionResult result = store.suspendSegment(new WaitSuspensionRequest(
+                    new NodeWorkItemIdentity(runId, 0, "node-1", 0, 0),
+                    new NodeWorkItemVersions(2L, runControlVersion, 3),
+                    "worker-1", 0, SchedulerVersion.DUAL_POOL_V2, members,
+                    "{\"waitSuspension\":true}", "{\"checkpoint\":\"c-1\"}"));
+            assertThat(result.suspended()).as("等待组要真的建起来：" + result).isTrue();
+            assertThat(result.groupId()).isNotNull();
+            return new GroupFixture(runId, result.groupId(), runControlVersion);
+        }
+    }
+
+    /** 按给定工具名造等待组：普通同步工具也走同一条挂起路径，供 SYNC_TOOL 用例使用。 */
+    private static GroupFixture suspendGroupWithTools(String runId, List<String> toolNames,
+                                                       long runControlVersion) throws Exception {
+        createRun(runId, 0, runControlVersion);
+        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, runControlVersion, "EXECUTING");
+        List<WaitMemberDraft> members = new ArrayList<>();
+        for (int index = 0; index < toolNames.size(); index++) {
+            members.add(new WaitMemberDraft(index, "call-" + (char) ('a' + index), toolNames.get(index),
                     null));
         }
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
