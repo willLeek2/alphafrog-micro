@@ -214,7 +214,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
             return null;
         }).when(workItemStore).acknowledgeWorkerExit(identity, 3);
         try {
-            handler.executeNode(identity);
+            handlerWithClaimIdentity().executeNode(identity);
             verify(workItemStore, Mockito.times(2)).acknowledgeWorkerExit(identity, 3);
             verify(workItemStore, never()).acknowledgeWorkerExit(identity, 4);
             verify(workItemStore, never()).reportExecutionFailure(any(), anyInt(), anyString(), anyString());
@@ -401,7 +401,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         caller.setLaneTag("caller-lane");
 
         LaneScopeGateway.wrap(caller, () -> {
-            handler.executeNode(workIdentity);
+            handlerWithClaimIdentity().executeNode(workIdentity);
             assertThat(LaneScopeGateway.currentLaneTag()).isEqualTo("caller-lane");
         }).run();
 
@@ -478,6 +478,19 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
     private ChildRunIntentStore childRunIntents;
     private AgentRunStateStore runStateStore;
     private AgentRunFinalizationService finalizationService;
+
+    /**
+     * 走到真实节点领取的用例要注入部署归属：领取者标签由部署标识加本进程启动令牌组成，
+     * 部署标识从 {@code RunOwnershipGateway.requireIdentity()} 取。上面那份窄构造器不注入
+     * 归属，只用于量路由与扫描的用例。
+     */
+    private DatabaseDualPoolWorkHandler handlerWithClaimIdentity() {
+        RunOwnershipGateway ownership = Mockito.mock(RunOwnershipGateway.class);
+        Mockito.when(ownership.requireIdentity())
+                .thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION));
+        return handlerWith(ownership, Mockito.mock(AgentRunEventService.class),
+                TestSchedulerSettings.propertyOnly());
+    }
 
     @SuppressWarnings("unchecked")
     private DatabaseDualPoolWorkHandler handlerWith(RunOwnershipGateway ownership,

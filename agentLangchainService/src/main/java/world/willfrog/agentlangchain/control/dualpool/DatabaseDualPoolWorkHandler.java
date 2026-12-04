@@ -31,8 +31,8 @@ import world.willfrog.agent.platform.event.AgentRunFinalizationService;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.treebudget.RootTreeActivityLimitException;
+import world.willfrog.agent.platform.workitem.NodeClaimantIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
-import world.willfrog.agent.platform.workitem.NodeWorkerProcessProof;
 import world.willfrog.agent.platform.workitem.NodeDispatchDeferReason;
 import world.willfrog.agent.platform.workitem.NodeWorkItemClaim;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
@@ -1106,10 +1106,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         if (ready != null) return ready;
         synchronized (this) {
             if (claimant == null) {
-                claimant = NodeWorkerProcessProof.claimant(processIdentity.value());
-                if (!NodeWorkerProcessProof.canConfirmSameContainerRestart()) {
-                    log.warn("当前 Agent 缺少可核验的 Docker 容器身份；节点仍可执行，进程重启后旧节点额度需停机确认才能回收");
-                }
+                claimant = NodeClaimantIdentity.claimant(ownership.requireIdentity().deploymentId());
             }
             return claimant;
         }

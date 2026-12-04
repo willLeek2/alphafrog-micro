@@ -17,7 +17,6 @@ import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservationState;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
-import world.willfrog.agent.platform.workitem.NodeWorkerProcessProof;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
@@ -29,17 +28,17 @@ import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.OperationCancelTarget;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
 
-import java.util.function.Predicate;
-
 /**
  * 旧派发调用栈退出后，把创建前已落库、但还没记下 createTask 结果的成员接回。
  *
  * <p>新版成员证明带有完整创建请求，先按原操作号查询，未找到才原样重发。
  * 旧版证明没有完整参数，仍以固定取消身份在 Sandbox 建立同一 operationId 的持久墓碑，
  * 拦住旧 createTask 的迟到请求，再由普通结果接收器收到取消终态。
- * 只有原执行者的持久领取身份属于当前容器，且该代 ACTIVE_NODE 额度已经归还时才发取消请求。
- * 额度的归还只发生在 Java 工具调用栈退出后，或旧进程的退出被证实后；RPC 结果不确定时保留
- * PENDING 和容量，下一轮使用相同 cancelRequestId 重试。</p>
+ * 所属运行必须属于当前进程的部署与泳道：扫描语句按这两项过滤运行主表，逐条恢复前再经
+ * {@code ownership.findOwnedRun} 判一次，返回空就不恢复。只有该代 ACTIVE_NODE 额度已经归还
+ * 时才发取消请求，归还在工作线程退出回执、对账器扫描、重排或接管这几条路径之后才可用。
+ * 同一部署里的另一个副本因此也能接回原副本遗留的成员，不再要求领取者标签属于本容器。
+ * RPC 结果不确定时保留 PENDING 和容量，下一轮使用相同 cancelRequestId 重试。</p>
  */
 @Component
 @Slf4j
@@ -49,7 +48,6 @@ public class PendingPythonMemberRecovery {
     private final PythonSandboxService sandbox;
     private final ObjectMapper objectMapper;
     private final RunOwnershipGateway ownership;
-    private final Predicate<String> recognizedClaimant;
     private long scanCursor;
 
     @Autowired
@@ -59,19 +57,11 @@ public class PendingPythonMemberRecovery {
     public PendingPythonMemberRecovery(WaitGroupStore groups, NodeWorkItemStore workItems,
                                        PythonSandboxService sandbox, ObjectMapper objectMapper,
                                        RunOwnershipGateway ownership) {
-        this(groups, workItems, sandbox, objectMapper, ownership,
-                NodeWorkerProcessProof::recognizesClaimant);
-    }
-
-    PendingPythonMemberRecovery(WaitGroupStore groups, NodeWorkItemStore workItems,
-                                PythonSandboxService sandbox, ObjectMapper objectMapper,
-                                RunOwnershipGateway ownership, Predicate<String> recognizedClaimant) {
         this.groups = groups;
         this.workItems = workItems;
         this.sandbox = sandbox;
         this.objectMapper = objectMapper;
         this.ownership = ownership;
-        this.recognizedClaimant = recognizedClaimant;
     }
 
     @Scheduled(initialDelayString = "${agent.langchain.wait-member.pending-recovery-initial-ms:10000}",
@@ -128,8 +118,9 @@ public class PendingPythonMemberRecovery {
         }
         NodeWorkItem item = workItems.findByIdentity(group.identity().segment()).orElse(null);
         if (item == null || item.getId() == null || item.getClaimEpoch() == null
-                || item.getClaimedBy() == null
-                || !recognizedClaimant.test(item.getClaimedBy())) return;
+                || item.getClaimedBy() == null) return;
+        // 「原派发调用栈已退出」由下面这条语句自己核对：领取者标签与领取代际必须还是读到的
+        // 那一代，且该代 ACTIVE_NODE 额度已归还。不再按标签推断领取者在哪台机器上。
         if (!groups.safeToRecoverPendingPython(member.getId(), item.getId(),
                 item.getClaimEpoch(), item.getClaimedBy(), proof.operationId(),
                 proof.requestFingerprint())) return;

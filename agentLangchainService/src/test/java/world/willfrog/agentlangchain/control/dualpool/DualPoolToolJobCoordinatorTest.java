@@ -139,7 +139,7 @@ class DualPoolToolJobCoordinatorTest {
         ToolJobAnchor anchor = anchor(3);
         anchor.setResumeState(DualPoolToolJobCoordinator.RESUME_STATE);
         NodeWorkItem claimed = item("CLAIMED", 4);
-        claimed.setClaimedBy(world.willfrog.agent.platform.workitem.NodeWorkerProcessProof.claimant("test-process"));
+        claimed.setClaimedBy(world.willfrog.agent.platform.workitem.NodeClaimantIdentity.claimant("beta-test"));
         when(store.findByIdentity(claimed.identity())).thenReturn(Optional.of(claimed));
         when(store.requeueInterruptedToolJob(any(), any(), any()))
                 .thenReturn(NodeWorkItemMutationResult.success());
@@ -156,7 +156,7 @@ class DualPoolToolJobCoordinatorTest {
         ToolJobAnchor anchor = anchor(3);
         anchor.setResumeState(DualPoolToolJobCoordinator.RESUME_STATE);
         NodeWorkItem firstClaim = item("EXECUTING", 4);
-        firstClaim.setClaimedBy(world.willfrog.agent.platform.workitem.NodeWorkerProcessProof.claimant("test-process"));
+        firstClaim.setClaimedBy(world.willfrog.agent.platform.workitem.NodeClaimantIdentity.claimant("beta-test"));
         when(store.findByIdentity(firstClaim.identity())).thenReturn(Optional.of(firstClaim));
         when(store.requeueInterruptedToolJob(any(), any(), any()))
                 .thenReturn(NodeWorkItemMutationResult.success());
@@ -176,15 +176,37 @@ class DualPoolToolJobCoordinatorTest {
                 "run-1:call-1:1", "{\"segmentResult\":{\"success\":true}}", null);
     }
 
+    /**
+     * 退出证明退役后，启动恢复只看领取者标签是不是本进程写下的：不是就重排，
+     * 不再要求先证实旧执行者已退出。旧领取者之后的提交由领取代际条件拒绝。
+     */
     @Test
-    void unknownOldWorkerStaysClaimedUntilItsExitCanBeConfirmed() {
+    void startupRecoveryRequeuesAClaimWrittenByAnotherProcess() {
         ToolJobAnchor anchor = anchor(3);
         anchor.setResumeState(DualPoolToolJobCoordinator.RESUME_STATE);
         NodeWorkItem claimed = item("CLAIMED", 4);
-        claimed.setClaimedBy("unknown-old-worker");
+        claimed.setClaimedBy("dual-pool-node:v5@beta-test@" + "b".repeat(32));
+        when(store.findByIdentity(claimed.identity())).thenReturn(Optional.of(claimed));
+        when(store.requeueInterruptedToolJob(any(), any(), any()))
+                .thenReturn(NodeWorkItemMutationResult.success());
+
+        assertThat(coordinator.recoverResumableAtStartup("run-1", anchor)).isTrue();
+
+        verify(store).requeueInterruptedToolJob(
+                claimed.identity(), new NodeWorkItemVersions(7, 9, 4), "run-1:call-1:1");
+        verify(dispatcher).offerNode(claimed.identity());
+    }
+
+    /** 本进程已经领取时启动恢复保持现状，避免同一 JVM 内出现两个领取代际。 */
+    @Test
+    void startupRecoveryKeepsTheClaimThisProcessAlreadyTook() {
+        ToolJobAnchor anchor = anchor(3);
+        anchor.setResumeState(DualPoolToolJobCoordinator.RESUME_STATE);
+        NodeWorkItem claimed = item("CLAIMED", 4);
+        claimed.setClaimedBy(world.willfrog.agent.platform.workitem.NodeClaimantIdentity.claimant("beta-test"));
         when(store.findByIdentity(claimed.identity())).thenReturn(Optional.of(claimed));
 
-        assertThat(coordinator.recoverResumableAtStartup("run-1", anchor)).isFalse();
+        assertThat(coordinator.recoverResumableAtStartup("run-1", anchor)).isTrue();
 
         verify(store, never()).requeueInterruptedToolJob(any(), any(), any());
         verify(dispatcher, never()).offerNode(any());

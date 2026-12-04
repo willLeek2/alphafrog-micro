@@ -174,10 +174,10 @@ class DockerComposeContainerRuntimeTest {
                 .path("stop_grace_period").asText());
         assertEquals("unless-stopped", mapper.readTree(content).path("services").path("app")
                 .path("restart").asText());
-        assertEquals("host", mapper.readTree(content).path("services").path("app")
-                .path("pid").asText());
+        // 退出证明退役后不再共享宿主进程空间，也不再挂宿主机机器标识。
+        assertFalse(mapper.readTree(content).path("services").path("app").has("pid"));
         JsonNode volumes = mapper.readTree(content).path("services").path("app").path("volumes");
-        assertTrue(containsVolume(volumes, "/etc/machine-id:/run/alphafrog/host-machine-id:ro"));
+        assertFalse(containsVolume(volumes, "/etc/machine-id:/run/alphafrog/host-machine-id:ro"));
         assertTrue(containsVolume(volumes, properties.getObservability().getJavaAgentJar()
                 + ":/otel/javaagent.jar:ro"));
         assertTrue(containsVolume(volumes, temporary.resolve("state/data/logs/agent-service") + ":/app/logs"));

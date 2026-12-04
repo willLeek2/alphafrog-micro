@@ -12,8 +12,8 @@ import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.dataanalysis.ToolJobFaultInjector;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.agent.platform.workitem.NodeClaimantIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
-import world.willfrog.agent.platform.workitem.NodeWorkerProcessProof;
 import world.willfrog.agent.platform.workitem.NodeWorkItemClaim;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
@@ -204,14 +204,8 @@ public class DualPoolToolJobCoordinator {
         // worker 同时执行恢复分段；旧 worker 最终虽会被提交栅栏拒绝，但模型调用已经重复。
         // 只有领取者属于上一进程时才执行重排；当前进程的领取说明恢复已经在进行。
         if (preserveCurrentProcessClaim
-                && NodeWorkerProcessProof.isCurrentProcess(current.getClaimedBy())) {
+                && NodeClaimantIdentity.isCurrentProcess(current.getClaimedBy())) {
             return true;
-        }
-        if (!NodeWorkerProcessProof.isCurrentProcess(current.getClaimedBy())
-                && !NodeWorkerProcessProof.definitelyExited(current.getClaimedBy())) {
-            log.info("旧节点执行者尚未确认退出，保留长工具恢复分段等待下轮恢复: identity={}",
-                    identity.describe());
-            return false;
         }
         NodeWorkItemMutationResult requeued = workItemStore.requeueInterruptedToolJob(
                 identity,
