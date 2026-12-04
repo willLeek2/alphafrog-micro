@@ -156,7 +156,7 @@ public class RunServiceLeaseKeeper {
 
         ServiceOwnershipScope scope = currentScope();
         // 这一页之外的服务所有权靠整批续期活着：清点是有界的，本进程手上可能还有更多条。
-        // 部署、代际、泳道对不上的不会被续上。
+        // 部署、泳道对不上的不会被续上。
         leaseStore.renewOwned(owner, serviceTtl, scope);
 
         List<RunServiceLease> lost = new ArrayList<>();
@@ -190,11 +190,11 @@ public class RunServiceLeaseKeeper {
         return renewed;
     }
 
-    /** 本进程的部署、代际、泳道。续期语句用这份去核对运行主表。 */
+    /** 本进程的部署与泳道。续期语句用这份去核对运行主表。 */
     private ServiceOwnershipScope currentScope() {
         DeploymentIdentity identity = ownership.requireIdentity();
         return new ServiceOwnershipScope(
-                identity.deploymentId(), identity.generationId(), settings.processLaneTag());
+                identity.deploymentId(), settings.processLaneTag());
     }
 
     /** 续期的读数：续了多少轮、手上该有多少条、续上多少条、丢了多少条。 */

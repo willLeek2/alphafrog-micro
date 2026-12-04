@@ -311,9 +311,10 @@ public class WaitGroupRecoveryIntake {
     }
 
     /**
-     * 这条 Run 是不是本进程该服务的部署代际与泳道。
+     * 这条 Run 是不是本进程该服务的部署与泳道。
      *
-     * <p>部署归属还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。</p>
+     * <p>部署归属还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。
+     * 部署代际不再参与归属判断：同一部署、同一泳道里跨代际的运行也归本进程。</p>
      */
     private boolean matchesThisProcess(AgentRun run) {
         if (run == null) {
@@ -324,7 +325,6 @@ public class WaitGroupRecoveryIntake {
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         return Objects.equals(identity.deploymentId(), run.getDeploymentId())
-                && Objects.equals(identity.generationId(), run.getDeploymentGenerationId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 

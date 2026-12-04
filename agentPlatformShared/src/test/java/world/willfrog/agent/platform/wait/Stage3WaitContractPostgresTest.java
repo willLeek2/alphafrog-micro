@@ -2408,7 +2408,7 @@ class Stage3WaitContractPostgresTest {
 
 
     private static ServiceOwnershipScope testScope() {
-        return new ServiceOwnershipScope("stable", "gen-" + "a".repeat(64), null);
+        return new ServiceOwnershipScope("stable", null);
     }
 
     /**

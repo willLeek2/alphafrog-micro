@@ -249,6 +249,83 @@ class WaitGroupRecoveryIntakeTest {
                 .containsEntry("recoveryIntakeLostRaceTotal", 1L);
     }
 
+    // ===== 归属判据：部署 + 泳道，不再看部署代际 =====
+
+    /** 同一部署、同一泳道（主 Beta）、部署代际不同：仍归本进程，照常取得所有权并消费。 */
+    @Test
+    void sameDeploymentAndLaneWithADifferentGenerationIsStillOwned() {
+        WaitGroupRecoveryIntake scoped = scopedIntake("beta-test", "gen-" + "b".repeat(64), null);
+        AgentRun run = runningRun();
+        run.setDeploymentId("beta-test");
+        run.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        run.setLaneTag(null);
+        givenFreshlyTakenLease();
+        givenConsume(new RecoveryConsumptionResult(true, true, 77L, NEXT_SEGMENT, null, null));
+
+        assertThat(scoped.take(notification(), run, "test").consumed()).isTrue();
+    }
+
+    /** 进程在泳道里，运行在同一条泳道、同一部署但代际不同：仍归本进程。 */
+    @Test
+    void sameDeploymentAndLaneInALaneWithADifferentGenerationIsStillOwned() {
+        WaitGroupRecoveryIntake scoped = scopedIntake("beta-test", "gen-" + "b".repeat(64), "lane-x");
+        AgentRun run = runningRun();
+        run.setDeploymentId("beta-test");
+        run.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        run.setLaneTag("lane-x");
+        givenFreshlyTakenLease();
+        givenConsume(new RecoveryConsumptionResult(true, true, 77L, NEXT_SEGMENT, null, null));
+
+        assertThat(scoped.take(notification(), run, "test").consumed()).isTrue();
+    }
+
+    /** 泳道不同：不归本进程，不取得服务所有权、不消费、不动通知。 */
+    @Test
+    void aRunInADifferentLaneIsNotOwned() {
+        WaitGroupRecoveryIntake scoped = scopedIntake("beta-test", "gen-" + "a".repeat(64), null);
+        AgentRun run = runningRun();
+        run.setDeploymentId("beta-test");
+        run.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        run.setLaneTag("other-lane");
+
+        WaitGroupRecoveryIntake.IntakeResult result = scoped.take(notification(), run, "test");
+
+        assertThat(result.outcome()).isEqualTo(WaitGroupRecoveryIntake.Outcome.DEFERRED);
+        assertThat(result.rejection()).isEqualTo(RecoveryRejection.LEASE_NOT_OWNED);
+        verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
+        verify(waitGroupStore, never()).consumeRecovery(anyLong(), anyString(), anyLong(), anyString(), anyLong());
+    }
+
+    /** 部署不同：不归本进程，即便泳道与代际都一致。 */
+    @Test
+    void aRunInADifferentDeploymentIsNotOwned() {
+        WaitGroupRecoveryIntake scoped = scopedIntake("beta-test", "gen-" + "a".repeat(64), null);
+        AgentRun run = runningRun();
+        run.setDeploymentId("other-deployment");
+        run.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        run.setLaneTag(null);
+
+        WaitGroupRecoveryIntake.IntakeResult result = scoped.take(notification(), run, "test");
+
+        assertThat(result.outcome()).isEqualTo(WaitGroupRecoveryIntake.Outcome.DEFERRED);
+        assertThat(result.rejection()).isEqualTo(RecoveryRejection.LEASE_NOT_OWNED);
+        verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
+    }
+
+    /** 造一份注入部署归属与调度参数的受理层：进程部署、代际与泳道由这里给。 */
+    private WaitGroupRecoveryIntake scopedIntake(String deploymentId, String generation, String lane) {
+        RunOwnershipGateway ownership = Mockito.mock(RunOwnershipGateway.class);
+        Mockito.lenient().when(ownership.requireIdentity())
+                .thenReturn(new DeploymentIdentity(deploymentId, generation));
+        DualPoolSchedulerSettings settings = lane == null
+                ? TestSchedulerSettings.propertyOnly()
+                : TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", lane);
+        ProcessInstanceIdentity instanceIdentity = Mockito.mock(ProcessInstanceIdentity.class);
+        Mockito.lenient().when(instanceIdentity.value()).thenReturn(OWNER);
+        return new WaitGroupRecoveryIntake(waitGroupStore, leaseStore, instanceIdentity,
+                admissionRegistry, settings, ownership, 120L, new FrozenEffectiveSettings());
+    }
+
     // ===== 造数据 =====
 
     /** 这条 Run 本来没有服务所有权：这一次是刚取得的，没接手就该让出去。 */

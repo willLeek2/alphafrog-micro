@@ -1522,7 +1522,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 processIdentity.value(),
                 serviceLeaseTtl,
                 new ServiceOwnershipScope(
-                        identity.deploymentId(), identity.generationId(), settings.processLaneTag()),
+                        identity.deploymentId(), settings.processLaneTag()),
                 existing.ownerInstanceId());
         if (taken.isEmpty()) {
             return false;
