@@ -18,6 +18,7 @@ import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agent.tools.python.DataAnalysisCapacityProperties;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
+import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
@@ -63,6 +64,9 @@ public class ToolJobStartupRecovery {
 
     @Autowired(required = false)
     private DualPoolRunAdmissionRegistry dualPoolRunAdmissionRegistry;
+
+    @Autowired(required = false)
+    private DualPoolSchedulerSettings schedulerSettings;
 
     @Autowired(required = false)
     private CanceledSqlWaitMemberRecovery canceledSqlWaitMemberRecovery;
@@ -430,6 +434,10 @@ public class ToolJobStartupRecovery {
         return true;
     }
 
+    private String processLaneTag() {
+        return schedulerSettings == null ? null : schedulerSettings.processLaneTag();
+    }
+
     private void appendUnresolvedWaitMemberReservations(List<DataAnalysisReservation> reservations,
                                                         List<String> quarantined) {
         if (waitGroupStore == null) {
@@ -443,7 +451,7 @@ public class ToolJobStartupRecovery {
             List<WaitMember> page;
             try {
                 page = waitGroupStore.scanUnresolvedPythonMembersForCapacity(
-                        identity.deploymentId(), identity.generationId(), afterId, pageSize);
+                        identity.deploymentId(), processLaneTag(), afterId, pageSize);
             } catch (RuntimeException scanFailure) {
                 log.error("Cannot scan unresolved Python wait members; capacity admission remains closed", scanFailure);
                 quarantined.add("wait-member-scan-after:" + afterId);

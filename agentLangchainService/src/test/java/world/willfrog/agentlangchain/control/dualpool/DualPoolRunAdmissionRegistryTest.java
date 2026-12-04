@@ -709,7 +709,7 @@ class DualPoolRunAdmissionRegistryTest {
                 when(workItems.countUnfinishedByRunSchedulerVersion(SchedulerVersion.DUAL_POOL_V2)).thenReturn(0);
             } else {
                 when(workItems.countUnfinishedByRunSchedulerVersionForDeployment(
-                        any(), any(), any(), any())).thenReturn(0);
+                        any(), any(), any())).thenReturn(0);
             }
             when(leaseStore.find(anyString())).thenReturn(Optional.empty());
             // 默认这条 Run 的服务所有权取得得到；「在别人手上」的用例再单独把这一条改掉。
@@ -727,9 +727,9 @@ class DualPoolRunAdmissionRegistryTest {
                 return;
             }
             when(workItems.countUnfinishedByRunSchedulerVersionForDeployment(
-                    eq(version), any(), any(), any())).thenReturn(items.size());
+                    eq(version), any(), any())).thenReturn(items.size());
             when(workItems.listUnfinishedByRunSchedulerVersionForDeployment(
-                    eq(version), any(), any(), any(), anyInt())).thenReturn(items);
+                    eq(version), any(), any(), anyInt())).thenReturn(items);
         }
 
         private void thisProcessOwns(String runId) {

@@ -112,7 +112,7 @@ class DualPoolRecoveryDispatcherTest {
     @Test
     void foreignNotificationCannotUseScanBudgetOrWakeupToReachIntake() {
         store.addNotification(10L, "foreign-run", OffsetDateTime.now().minusSeconds(60),
-                "other-deployment", GENERATION_ID);
+                "other-deployment", "lane-other");
         store.addNotification(11L, RUN_ID, OffsetDateTime.now().minusSeconds(30));
         when(ownership.findOwnedRun(RUN_ID)).thenReturn(runningRun());
         when(ownership.findOwnedRun("foreign-run")).thenReturn(null);
@@ -404,7 +404,10 @@ class DualPoolRecoveryDispatcherTest {
         }
 
         private final Map<Long, RecoveryNotification> notifications = new LinkedHashMap<>();
-        private final Map<Long, DeploymentIdentity> notificationOwners = new LinkedHashMap<>();
+        private final Map<Long, OwnerIdentity> notificationOwners = new LinkedHashMap<>();
+
+        private record OwnerIdentity(String deploymentId, String laneTag) {
+        }
         private final List<Long> consumed = new ArrayList<>();
         private final List<Long> deferred = new ArrayList<>();
         private final List<Long> closed = new ArrayList<>();
@@ -423,11 +426,11 @@ class DualPoolRecoveryDispatcherTest {
         }
 
         void addNotification(long id, String runId, OffsetDateTime nextVisibleAt) {
-            addNotification(id, runId, nextVisibleAt, DEPLOYMENT_ID, GENERATION_ID);
+            addNotification(id, runId, nextVisibleAt, DEPLOYMENT_ID, null);
         }
 
         void addNotification(long id, String runId, OffsetDateTime nextVisibleAt,
-                             String deploymentId, String generationId) {
+                             String deploymentId, String laneTag) {
             RecoveryNotification notification = new RecoveryNotification();
             notification.setId(id);
             notification.setGroupId(77L);
@@ -437,7 +440,7 @@ class DualPoolRecoveryDispatcherTest {
             notification.setNextVisibleAt(nextVisibleAt);
             notification.setCreatedAt(OffsetDateTime.now().minusSeconds(30));
             notifications.put(id, notification);
-            notificationOwners.put(id, new DeploymentIdentity(deploymentId, generationId));
+            notificationOwners.put(id, new OwnerIdentity(deploymentId, laneTag));
         }
 
         @Override
@@ -478,14 +481,14 @@ class DualPoolRecoveryDispatcherTest {
 
         @Override
         public List<RecoveryNotification> scanDueRecoveryNotifications(String deploymentId,
-                                                                         String deploymentGenerationId, int limit) {
+                                                                         String laneTag, int limit) {
             lastScanLimit = limit;
             OffsetDateTime now = OffsetDateTime.now();
             return notifications.values().stream()
                     .filter(notification -> {
-                        DeploymentIdentity owner = notificationOwners.get(notification.getId());
+                        OwnerIdentity owner = notificationOwners.get(notification.getId());
                         return owner != null && deploymentId.equals(owner.deploymentId())
-                                && deploymentGenerationId.equals(owner.generationId());
+                                && java.util.Objects.equals(laneTag, owner.laneTag());
                     })
                     .filter(RecoveryNotification::consumable)
                     .filter(notification -> notification.getNextVisibleAt() == null

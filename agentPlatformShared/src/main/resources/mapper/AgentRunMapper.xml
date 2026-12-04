@@ -157,7 +157,15 @@
         FROM alphafrog_agent_run
         WHERE id = #{id}
           AND deployment_id = #{deploymentId}
-          AND deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
         LIMIT 1
     </select>
 
@@ -404,7 +412,15 @@
         WHERE id = #{id}
           AND user_id = #{userId}
           AND deployment_id = #{deploymentId}
-          AND deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
         LIMIT 1
     </select>
 
@@ -663,7 +679,15 @@
         FROM alphafrog_agent_run
         WHERE started_at &lt; #{startedBefore}
           AND deployment_id = #{deploymentId}
-          AND deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
           AND status IN ('RECEIVED', 'PLANNING', 'EXECUTING', 'SUMMARIZING', 'WAITING_TOOL_JOB', 'CANCELING')
           AND NOT (
               status IN ('EXECUTING', 'WAITING_TOOL_JOB')
@@ -683,7 +707,15 @@
             updated_at = CURRENT_TIMESTAMP
         WHERE id = #{id}
           AND deployment_id = #{deploymentId}
-          AND deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
           AND status = #{expectedStatus}
           AND (
               #{expectedStatus} NOT IN ('EXECUTING', 'WAITING_TOOL_JOB')
@@ -935,7 +967,15 @@
           AND workspace_cleanup_started_at IS NULL
           AND workspace_expired_at IS NULL
           AND deployment_id = #{deploymentId}
-          AND deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
           AND status = 'COMPLETED'
     </update>
 
@@ -1879,7 +1919,15 @@
         FROM alphafrog_agent_run
         WHERE tool_job_anchor_json IS NOT NULL
           AND deployment_id = #{deploymentId}
-          AND deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
           AND tool_job_anchor_json &lt;&gt; '{}'::jsonb
           AND NOT (
                 status = 'EXECUTING'
@@ -1962,7 +2010,15 @@
         FROM alphafrog_agent_run
         WHERE tool_job_anchor_json IS NOT NULL
           AND deployment_id = #{deploymentId}
-          AND deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
           AND tool_job_anchor_json &lt;&gt; '{}'::jsonb
           <!-- 取消/暂停锚点不进入恢复补扫，由 listActiveToolJobAnchors
                保留并交给终态处理。 -->
@@ -2033,7 +2089,15 @@
         FROM alphafrog_agent_run
         WHERE tool_job_anchor_json IS NOT NULL
           AND deployment_id = #{deploymentId}
-          AND deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
           AND tool_job_anchor_json &lt;&gt; '{}'::jsonb
           AND status = 'RECEIVED'
           AND tool_job_anchor_json ->> 'finalizerStep' = 'CAS_STATUS'
@@ -2171,10 +2235,18 @@
           <!-- 取消写不轮换 token/version，必须在此数据库栅栏
                拒绝"旧 autoResume=true 对象覆盖已落取消标记"的竞态。 -->
           AND COALESCE((tool_job_anchor_json -&gt;&gt; 'autoResume')::boolean, true)
-          <!-- 认领入口的部署代际栅栏：由 gateway.RunOwnershipGateway 传入本进程身份，
+          <!-- 认领入口的部署与泳道栅栏：由 gateway.RunOwnershipGateway 传入本进程身份，
                不可省略（缺参数即报错，不存在静默跳过）。 -->
           AND deployment_id = #{deploymentIdentity.deploymentId}
-          AND deployment_generation_id = #{deploymentIdentity.generationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
     </update>
 
     <!--
@@ -2228,10 +2300,18 @@
                     )
                 )
               )
-          <!-- 认领入口的部署代际栅栏：由 gateway.RunOwnershipGateway 传入本进程身份，
+          <!-- 认领入口的部署与泳道栅栏：由 gateway.RunOwnershipGateway 传入本进程身份，
                不可省略（缺参数即报错，不存在静默跳过）。 -->
           AND deployment_id = #{deploymentIdentity.deploymentId}
-          AND deployment_generation_id = #{deploymentIdentity.generationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
     </update>
 
     <!-- 窄续租只更新 leaseUntil，避免覆盖 accepted handoff 或新 PREPARING checkpoint。 -->

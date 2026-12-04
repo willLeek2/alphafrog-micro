@@ -124,7 +124,7 @@ class CanceledSqlWaitMemberStopWorkerTest {
     }
 
     private void claimAgain() {
-        when(tasks.scanStopDue(any(), any(), any(), any(), anyLong(), anyInt()))
+        when(tasks.scanStopDue(any(), any(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(task), List.of());
         when(tasks.claimStop(anyLong(), anyString(), any(), any()))
                 .thenReturn(Optional.of(task), Optional.empty());

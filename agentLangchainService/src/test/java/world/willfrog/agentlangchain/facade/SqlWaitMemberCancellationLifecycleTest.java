@@ -246,7 +246,7 @@ class SqlWaitMemberCancellationLifecycleTest {
     void startupRereadsAStopCompletedAfterTheOldRunListWasTaken() throws Exception {
         Fixture f = new Fixture(); f.cancel();
         AgentRun stale = new AgentRun(); stale.setId(RUN); stale.setToolJobAnchorJson(f.run.getToolJobAnchorJson());
-        when(f.runMapper.listActiveToolJobAnchorsForDeployment(eq("stable"), eq(GENERATION), anyInt()))
+        when(f.runMapper.listActiveToolJobAnchorsForDeployment(eq("stable"), eq("lane-test"), anyInt()))
                 .thenAnswer(i -> { f.worker.runBatch(); return List.of(stale); });
         f.startup().onReady();
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
@@ -561,6 +561,9 @@ class SqlWaitMemberCancellationLifecycleTest {
             installAsyncTaskStoreConditions();
             anchors = new ToolJobAnchorService(runMapper);
             var ownership = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION);
+            DualPoolSchedulerSettings laneSettings = new DualPoolSchedulerSettings(null,
+                    new MockEnvironment().withProperty("AF_LANE_TRAFFIC_SCOPE_ID", "lane-test"));
+            ReflectionTestUtils.setField(ownership, "schedulerSettings", laneSettings);
             var groups = new MybatisWaitGroupStore(groupMapper);
             doAnswer(i -> { redisStatus.set(i.getArgument(1)); return null; })
                     .when(stateStore).markRunStatus(eq(RUN), anyString());
@@ -620,7 +623,7 @@ class SqlWaitMemberCancellationLifecycleTest {
             worker = new CanceledWaitMemberStopWorker(tasks, groups,
                     sandbox, settlement, json, ownership,
                     mock(DualPoolRunAdmissionRegistry.class),
-                    new DualPoolSchedulerSettings(null, new MockEnvironment()), 2, 120, 5, 30);
+                    laneSettings, 2, 120, 5, 30);
             ToolJobFinalizer finalizer = new ToolJobFinalizer(anchors, cache, capacity,
                     resume, config, mock(FinanceRecordChannelProcessor.class),
                     mock(FinanceRecordChannelConfigLoader.class), mock(FinanceToolResultFormatter.class),
@@ -657,10 +660,15 @@ class SqlWaitMemberCancellationLifecycleTest {
         }
 
         ToolJobStartupRecovery startup() {
+            DualPoolSchedulerSettings laneSettings = new DualPoolSchedulerSettings(null,
+                    new MockEnvironment().withProperty("AF_LANE_TRAFFIC_SCOPE_ID", "lane-test"));
+            var gateway = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION);
+            ReflectionTestUtils.setField(gateway, "schedulerSettings", laneSettings);
             var startup = new ToolJobStartupRecovery(anchors, cache, capacity, capacityConfig,
                     mock(ToolJobFinalizer.class), resume, new ToolJobConfig(),
-                    GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION),
+                    gateway,
                     new MybatisWaitGroupStore(groupMapper));
+            ReflectionTestUtils.setField(startup, "schedulerSettings", laneSettings);
             ReflectionTestUtils.setField(startup, "canceledSqlWaitMemberRecovery", recovery);
             return startup;
         }
@@ -770,8 +778,8 @@ class SqlWaitMemberCancellationLifecycleTest {
                     run.setTtlExpiresAt(i.getArgument(2)); run.setLastError(null); run.setCompletedAt(null); return 1;
                 } finally { runRowLock.unlock(); }
             });
-            when(runMapper.findByIdForDeployment(RUN, "stable", GENERATION)).thenAnswer(i -> run);
-            when(runMapper.listActiveToolJobAnchorsForDeployment(eq("stable"), eq(GENERATION), anyInt()))
+            when(runMapper.findByIdForDeployment(RUN, "stable", "lane-test")).thenAnswer(i -> run);
+            when(runMapper.listActiveToolJobAnchorsForDeployment(eq("stable"), eq("lane-test"), anyInt()))
                     .thenAnswer(i -> List.of(run));
             when(runMapper.casUpdateDataAnalysisObservability(eq(RUN), any(), anyString())).thenAnswer(i -> {
                 var root = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(run.getSnapshotJson());
@@ -782,7 +790,7 @@ class SqlWaitMemberCancellationLifecycleTest {
                 run.setSnapshotJson(root.toString()); return 1;
             });
             when(runMapper.findByIdAndUser(RUN, USER)).thenAnswer(i -> run);
-            when(runMapper.findByIdAndUserForDeployment(RUN, USER, "stable", GENERATION)).thenAnswer(i -> run);
+            when(runMapper.findByIdAndUserForDeployment(RUN, USER, "stable", "lane-test")).thenAnswer(i -> run);
             when(runMapper.persistCancelDisposition(eq(RUN), any(), eq(OPERATION))).thenAnswer(i -> {
                 ToolJobAnchor a = ToolJobAnchor.fromJson(run.getToolJobAnchorJson());
                 if (run.getStatus() != i.getArgument(1) || !OPERATION.equals(a.getOperationId())) return 0;
@@ -884,7 +892,7 @@ class SqlWaitMemberCancellationLifecycleTest {
             when(groupMapper.findMemberByOperation(RUN, OPERATION)).thenAnswer(i -> member);
             when(groupMapper.findGroupById(7L)).thenAnswer(i -> group);
             when(groupMapper.listMembers(7L)).thenAnswer(i -> List.of(member));
-            when(groupMapper.scanUnresolvedPythonMembersForCapacity(eq("stable"), eq(GENERATION), anyLong(), anyInt()))
+            when(groupMapper.scanUnresolvedPythonMembersForCapacity(eq("stable"), eq("lane-test"), anyLong(), anyInt()))
                     .thenAnswer(i -> stop != null && !"CONFIRMED".equals(stop.getState())
                             && member.getId() > (long) i.getArgument(2) ? List.of(member) : List.of());
             when(groupMapper.cancelChain(7L)).thenAnswer(i -> {
@@ -948,9 +956,9 @@ class SqlWaitMemberCancellationLifecycleTest {
             when(tasks.findByJobId(anyLong())).thenAnswer(i ->
                     stop != null && stop.getWaitMemberId() == (long) i.getArgument(0)
                             ? Optional.of(asyncStopTask()) : Optional.empty());
-            when(tasks.scanStopDue(any(), any(), any(), any(), anyLong(), anyInt())).thenAnswer(i -> {
-                OffsetDateTime now = i.getArgument(3);
-                long afterJobId = i.getArgument(4);
+            when(tasks.scanStopDue(any(), any(), any(), anyLong(), anyInt())).thenAnswer(i -> {
+                OffsetDateTime now = i.getArgument(2);
+                long afterJobId = i.getArgument(3);
                 return stopDue(now) && stop.getWaitMemberId() > afterJobId
                         ? List.of(asyncStopTask()) : List.of();
             });

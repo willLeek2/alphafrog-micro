@@ -51,7 +51,7 @@ public interface ChildRunIntentMapper {
 
     Long claimDueOutboxForDeployment(@Param("owner") String owner, @Param("claimToken") String claimToken,
                         @Param("now") OffsetDateTime now, @Param("leaseUntil") OffsetDateTime leaseUntil,
-                        @Param("deploymentId") String deploymentId, @Param("generationId") String generationId);
+                        @Param("deploymentId") String deploymentId, @Param("laneTag") String laneTag);
 
     int markIntentAccepted(@Param("intentId") long intentId);
 
@@ -78,14 +78,14 @@ public interface ChildRunIntentMapper {
 
     List<String> listReservedRootRunIdsForDeployment(@Param("afterRootRunId") String afterRootRunId,
                                         @Param("limit") int limit, @Param("deploymentId") String deploymentId,
-                                        @Param("generationId") String generationId);
+                                        @Param("laneTag") String laneTag);
 
     List<ChildRunIntentRow> listAcceptedChildrenNeedingLaunch(@Param("afterIntentId") long afterIntentId,
                                                               @Param("limit") int limit);
 
     List<ChildRunIntentRow> listAcceptedChildrenNeedingLaunchForDeployment(
             @Param("afterIntentId") long afterIntentId, @Param("limit") int limit,
-            @Param("deploymentId") String deploymentId, @Param("generationId") String generationId);
+            @Param("deploymentId") String deploymentId, @Param("laneTag") String laneTag);
 
     List<ChildRunIntentRow> listUnsettledByParent(@Param("parentRunId") String parentRunId,
                                                    @Param("afterIntentId") long afterIntentId,
@@ -100,7 +100,7 @@ public interface ChildRunIntentMapper {
 
     List<ChildRunIntentRow> listAcceptedSpawnMembersPendingForDeployment(
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
+            @Param("laneTag") String laneTag,
             @Param("afterIntentId") long afterIntentId,
             @Param("limit") int limit);
 }

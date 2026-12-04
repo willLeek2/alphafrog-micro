@@ -822,7 +822,7 @@ class ToolJobAnchorMapperIntegrationTest {
              "resultConsumed":true}""");
         AgentRunMapper mapper = newMapper();
 
-        assertThat(mapper.listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 10))
+        assertThat(mapper.listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, null, 10))
                 .extracting(AgentRun::getId)
                 .doesNotContain("run-resume-scan");
         assertThat(mapper.listActiveToolJobAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 10))
@@ -873,18 +873,18 @@ class ToolJobAnchorMapperIntegrationTest {
         assertThat(newMapper().claimResumeLauncher(
                 "run-resume-claim", launchingA,
                 AgentRunStatus.RECEIVED, AgentRunStatus.RECEIVED,
-                "ready-token", 1L, "owner-a", 30L, LOCAL_IDENTITY)).isEqualTo(1);
+                "ready-token", 1L, "owner-a", 30L, LOCAL_IDENTITY, null)).isEqualTo(1);
         assertThat(newMapper().claimResumeLauncher(
                 "run-resume-claim", launchingB,
                 AgentRunStatus.RECEIVED, AgentRunStatus.RECEIVED,
-                "ready-token", 1L, "owner-b", 30L, LOCAL_IDENTITY)).isZero();
+                "ready-token", 1L, "owner-b", 30L, LOCAL_IDENTITY, null)).isZero();
 
         ToolJobAnchor claimed = ToolJobAnchor.fromJson(
                 newMapper().findById("run-resume-claim").getToolJobAnchorJson());
         assertThat(claimed.getResumeLauncherOwnerId()).isEqualTo("owner-a");
         assertThat(claimed.getResumeLeaseVersion()).isEqualTo(2L);
         assertThat(claimed.getResumeLauncherLeaseUntil()).isNotNull();
-        assertThat(newMapper().listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 10))
+        assertThat(newMapper().listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, null, 10))
                 .extracting(AgentRun::getId)
                 .doesNotContain("run-resume-claim");
     }
@@ -899,7 +899,7 @@ class ToolJobAnchorMapperIntegrationTest {
         updateUserId("run-resume-takeover", "user-1");
 
         AgentRunMapper mapper = newMapper();
-        assertThat(mapper.listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 10))
+        assertThat(mapper.listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, null, 10))
                 .extracting(AgentRun::getId)
                 .contains("run-resume-takeover");
         assertThat(mapper.heartbeatResumeLauncher(
@@ -913,7 +913,7 @@ class ToolJobAnchorMapperIntegrationTest {
              "resumeLauncherOwnerId":"owner-new","resultConsumed":true}""";
         assertThat(mapper.takeoverExpiredResumeLauncher(
                 "run-resume-takeover", takeover, AgentRunStatus.EXECUTING,
-                "token-old", 6L, "owner-old", "owner-new", 30L, 120L, LOCAL_IDENTITY)).isEqualTo(1);
+                "token-old", 6L, "owner-old", "owner-new", 30L, 120L, LOCAL_IDENTITY, null)).isEqualTo(1);
 
         assertThat(mapper.updateResumedTerminal(
                 "run-resume-takeover", "user-1", AgentRunStatus.COMPLETED,
@@ -991,7 +991,7 @@ class ToolJobAnchorMapperIntegrationTest {
              "autoResume":true,"resumeLauncherLeaseUntil":"2000-01-01T00:00:00Z"}""";
         assertThat(mapper.takeoverExpiredResumeLauncher(
                 "run-race-takeover", staleTakeover, AgentRunStatus.EXECUTING,
-                "tok-t", 7L, "owner-old", "owner-new", 30L, 120L, LOCAL_IDENTITY)).isZero();
+                "tok-t", 7L, "owner-old", "owner-new", 30L, 120L, LOCAL_IDENTITY, null)).isZero();
         ToolJobAnchor afterTakeover = ToolJobAnchor.fromJson(
                 mapper.findById("run-race-takeover").getToolJobAnchorJson());
         assertThat(afterTakeover.getRunDisposition()).isEqualTo("CANCELED");
@@ -1006,7 +1006,7 @@ class ToolJobAnchorMapperIntegrationTest {
              "resumeLauncherOwnerId":"owner-new","autoResume":true}""";
         assertThat(mapper.claimResumeLauncher(
                 "run-race-claim", staleClaim, AgentRunStatus.RECEIVED, AgentRunStatus.RECEIVED,
-                "tok-r", 2L, "owner-new", 30L, LOCAL_IDENTITY)).isZero();
+                "tok-r", 2L, "owner-new", 30L, LOCAL_IDENTITY, null)).isZero();
         ToolJobAnchor afterClaim = ToolJobAnchor.fromJson(
                 mapper.findById("run-race-claim").getToolJobAnchorJson());
         assertThat(afterClaim.getRunDisposition()).isEqualTo("CANCELED");
@@ -1049,7 +1049,7 @@ class ToolJobAnchorMapperIntegrationTest {
              "autoResume":false,"runDisposition":"CANCELED"}""");
 
         AgentRunMapper mapper = newMapper();
-        assertThat(mapper.listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, GENERATION_ID, 10))
+        assertThat(mapper.listResumeReadyAnchorsForDeployment(DEPLOYMENT_ID, null, 10))
                 .extracting(AgentRun::getId)
                 .contains("run-scan-normal")
                 .doesNotContain("run-scan-cancel");

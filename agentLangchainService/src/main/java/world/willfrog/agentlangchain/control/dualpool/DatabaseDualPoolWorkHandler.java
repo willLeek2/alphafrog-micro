@@ -778,7 +778,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     }
 
     /**
-     * 每一轮协调开始时扫一次：本部署、本代际、本泳道里已经是终态、但还有未完成分段的运行。
+     * 每一轮协调开始时扫一次：本部署、本泳道里已经是终态、但还有未完成分段的运行。
      *
      * <p>部署身份还没注入时不扫。一条失败不影响后面的运行。</p>
      */
@@ -788,7 +788,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         List<String> runIds = workItemStore.listTerminalRunIdsWithUnfinishedWork(
-                identity.deploymentId(), identity.generationId(), settings.processLaneTag(), limit);
+                identity.deploymentId(), settings.processLaneTag(), limit);
         for (String runId : runIds) {
             try {
                 closeIfTerminal(runId);
@@ -1388,7 +1388,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             if (existing != null
                     && !existing.expiredAt(OffsetDateTime.now())
                     && !processIdentity.value().equals(existing.ownerInstanceId())) {
-                // 别人还握着服务所有权。创建时的到期时间已经过了，并且部署、代际、泳道一致时，
+                // 别人还握着服务所有权。创建时的到期时间已经过了，并且部署、泳道一致时，
                 // 强制接手后立刻收成过期。没到期、或状态不在可收口的几种里，这一轮仍不碰。
                 if (forceExpirePastDeadline(run, existing)) {
                     continue;
@@ -1497,7 +1497,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
 
     /**
      * 别人还握着服务所有权，但这条运行已经过了创建时写下的到期时间：
-     * 数据库语句核对部署、代际、泳道、状态，以及当前持有人仍是这一轮读到的那一位，
+     * 数据库语句核对部署、泳道、状态，以及当前持有人仍是这一轮读到的那一位，
      * 然后换持有人，再走现有的过期收口。语句没写进行，返回 false，调用方按这一轮不碰处理。
      */
     private boolean forceExpirePastDeadline(AgentRun run, RunServiceLease existing) {
@@ -1566,11 +1566,11 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         return coordinationStore.scanDueForDeployment(
-                identity.deploymentId(), identity.generationId(), settings.processLaneTag(), limit);
+                identity.deploymentId(), settings.processLaneTag(), limit);
     }
 
     /**
-     * 这条 Run 是不是本进程该服务的部署代际与泳道。
+     * 这条 Run 是不是本进程该服务的部署与泳道。
      *
      * <p>部署归属还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。</p>
      */
@@ -1583,7 +1583,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         return Objects.equals(identity.deploymentId(), run.getDeploymentId())
-                && Objects.equals(identity.generationId(), run.getDeploymentGenerationId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 

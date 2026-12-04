@@ -66,7 +66,7 @@ class LangchainRunControlServiceTest {
 
     @BeforeEach
     void defaultDeploymentOwnedRunAndPlainBusinessWrites() {
-        lenient().when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        lenient().when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(run(AgentRunStatus.EXECUTING));
         lenient().when(runMapper.pauseSnapshotWithTtl(
                 eq("r1"), eq("u1"), any(), anyString(), any()))
@@ -85,7 +85,7 @@ class LangchainRunControlServiceTest {
 
     @Test
     void cancelAndPauseRejectAnotherGenerationBeforeWritableRead() {
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(null);
 
         IllegalStateException cancelError = assertThrows(IllegalStateException.class, () ->
@@ -203,7 +203,7 @@ class LangchainRunControlServiceTest {
     void cancelPersistenceMismatchDoesNotPublish() {
         AgentRun running = run(AgentRunStatus.EXECUTING);
         AgentRun refreshed = run(AgentRunStatus.COMPLETED);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(running, refreshed, refreshed);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(running);
         when(runCancellationStore.cancelRunInTransaction(eq("r1"), eq("u1"), any(), any()))
@@ -226,7 +226,7 @@ class LangchainRunControlServiceTest {
         AgentRun waiting = run(AgentRunStatus.WAITING_TOOL_JOB);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(running);
         when(readService.requireReadableRun("r1", "u1")).thenReturn(waiting);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(running, waiting);
         when(runCancellationStore.cancelRunInTransaction(eq("r1"), eq("u1"), any(), any()))
                 .thenReturn(CancelRunOutcome.NOT_APPLIED, CancelRunOutcome.CANCEL_INTENT_RECORDED);
@@ -258,7 +258,7 @@ class LangchainRunControlServiceTest {
         AgentRun waiting = run(AgentRunStatus.WAITING);
         AgentRun received = run(AgentRunStatus.RECEIVED);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waiting);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(received);
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(received);
         when(eventService.nextTtlExpiresAt()).thenReturn(OffsetDateTime.now().plusHours(1));
@@ -278,7 +278,7 @@ class LangchainRunControlServiceTest {
         AgentRun waiting = run(AgentRunStatus.WAITING);
         waiting.setDeploymentGenerationId("gen-" + "b".repeat(64));
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waiting);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(null);
 
         IllegalStateException error = assertThrows(
@@ -305,7 +305,7 @@ class LangchainRunControlServiceTest {
     void resumeRejectsWhilePausedToolJobStillInFlight() {
         // 暂停时长工具还在跑（锚点没有终态字段）：拒绝恢复，不重置状态、不重新派发。
         AgentRun waiting = run(AgentRunStatus.WAITING);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(waiting);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waiting);
         when(anchorService.loadAnchor("r1")).thenReturn(pausedAnchor("op-1", null, null));
@@ -322,7 +322,7 @@ class LangchainRunControlServiceTest {
     @Test
     void resumeWaitsForWorkspaceRefusalToReleaseCapacityAndClearAnchor() {
         AgentRun waiting = run(AgentRunStatus.WAITING);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(waiting);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waiting);
         ToolJobAnchor anchor = new ToolJobAnchor();
@@ -341,7 +341,7 @@ class LangchainRunControlServiceTest {
     @Test
     void refusedResumeWithPlanOverrideDoesNotAlterStoredTasksOrPlan() {
         AgentRun waiting = run(AgentRunStatus.WAITING);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(waiting);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waiting);
         ToolJobAnchor anchor = new ToolJobAnchor();
@@ -361,7 +361,7 @@ class LangchainRunControlServiceTest {
     @Test
     void resumeWaitsForUnresolvedPreparingCallBeforeRefusalIsRecorded() {
         AgentRun failed = run(AgentRunStatus.FAILED);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(failed);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(failed);
         ToolJobAnchor anchor = new ToolJobAnchor();
@@ -381,7 +381,7 @@ class LangchainRunControlServiceTest {
     void resumeRejectsWhilePausedCleanupIncomplete() {
         // 工具终态已确认但清理链没走完（finalizerStep 未到 EVENT）：拒绝并提示稍后重试。
         AgentRun waiting = run(AgentRunStatus.WAITING);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(waiting);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waiting);
         when(anchorService.loadAnchor("r1")).thenReturn(pausedAnchor("op-1", "SUCCEEDED", "ENVELOPE"));
@@ -401,7 +401,7 @@ class LangchainRunControlServiceTest {
         AgentRun waiting = run(AgentRunStatus.WAITING);
         AgentRun received = run(AgentRunStatus.RECEIVED);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waiting);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(received);
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(received);
         when(eventService.nextTtlExpiresAt()).thenReturn(OffsetDateTime.now().plusHours(1));
@@ -424,7 +424,7 @@ class LangchainRunControlServiceTest {
     void resumeAbortsWhenPausedAnchorClearLostRace() {
         // 清锚点栅栏没抢到（并发处置已改变状态）：整个恢复失败关闭。
         AgentRun waiting = run(AgentRunStatus.WAITING);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(waiting);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waiting);
         when(anchorService.loadAnchor("r1")).thenReturn(pausedAnchor("op-1", "SUCCEEDED", "EVENT"));
@@ -526,7 +526,7 @@ class LangchainRunControlServiceTest {
     @Test
     void activeAnchorSnapshotRaceRestoresRedisFromCurrentGenerationState() {
         AgentRun waitingForTool = run(AgentRunStatus.WAITING_TOOL_JOB);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(waitingForTool);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(waitingForTool);
         when(runCancellationStore.cancelRunInTransaction(eq("r1"), eq("u1"), any(), any()))

@@ -326,7 +326,7 @@ public class DualPoolRunAdmissionRegistry {
         if (ownership != null && settings != null) {
             DeploymentIdentity identity = ownership.requireIdentity();
             return workItemStore.countUnfinishedByRunSchedulerVersionForDeployment(
-                    version, identity.deploymentId(), identity.generationId(), settings.processLaneTag());
+                    version, identity.deploymentId(), settings.processLaneTag());
         }
         return workItemStore.countUnfinishedByRunSchedulerVersion(version);
     }
@@ -335,14 +335,13 @@ public class DualPoolRunAdmissionRegistry {
         if (ownership != null && settings != null) {
             DeploymentIdentity identity = ownership.requireIdentity();
             return workItemStore.listUnfinishedByRunSchedulerVersionForDeployment(
-                    version, identity.deploymentId(), identity.generationId(),
-                    settings.processLaneTag(), limit);
+                    version, identity.deploymentId(), settings.processLaneTag(), limit);
         }
         return workItemStore.listUnfinishedByRunSchedulerVersion(version, limit);
     }
 
     /**
-     * 这条 Run 是不是本进程该服务的部署代际与泳道。
+     * 这条 Run 是不是本进程该服务的部署与泳道。
      *
      * <p>部署归属或调度参数还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。</p>
      */
@@ -355,7 +354,6 @@ public class DualPoolRunAdmissionRegistry {
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         return Objects.equals(identity.deploymentId(), run.getDeploymentId())
-                && Objects.equals(identity.generationId(), run.getDeploymentGenerationId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 

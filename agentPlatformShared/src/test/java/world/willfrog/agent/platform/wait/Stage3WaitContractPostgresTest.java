@@ -461,7 +461,7 @@ class Stage3WaitContractPostgresTest {
             assertThat(groups.listOpenGroupsByRun(runId, 0, 10)).isEmpty();
 
             // 入队时就到期：停机扫描必须立刻看得见它，不能等任务行原来的轮询退避。
-            assertThat(tasks.scanStopDue(deploymentId, deploymentGenerationId, null,
+            assertThat(tasks.scanStopDue(deploymentId, null,
                     OffsetDateTime.now(), 0, 1000))
                     .extracting(AsyncToolTask::getJobId).contains(memberId);
 
@@ -484,10 +484,10 @@ class Stage3WaitContractPostgresTest {
             assertThat(retried.getStopLastError()).isEqualTo("terminal unavailable");
             // 重试把租约还回去，但在下一次尝试时刻之前不会被停机扫描取走。
             OffsetDateTime retryAt = OffsetDateTime.now().plusMinutes(3);
-            assertThat(tasks.scanStopDue(deploymentId, deploymentGenerationId, null,
+            assertThat(tasks.scanStopDue(deploymentId, null,
                     OffsetDateTime.now(), 0, 1000))
                     .extracting(AsyncToolTask::getJobId).doesNotContain(memberId);
-            assertThat(tasks.scanStopDue(deploymentId, deploymentGenerationId, null,
+            assertThat(tasks.scanStopDue(deploymentId, null,
                     retryAt, 0, 1000))
                     .extracting(AsyncToolTask::getJobId).contains(memberId);
             // 到了重试时刻，别的实例可以接手，领取轮次随之前进一格。
@@ -538,17 +538,16 @@ class Stage3WaitContractPostgresTest {
         try (AnnotationConfigApplicationContext context = stopStoreContext()) {
             AsyncToolTaskStore tasks = context.getBean(AsyncToolTaskStore.class);
             OffsetDateTime now = OffsetDateTime.now();
-            // 本部署、本代际、主泳道：只看得到自己的待停任务。
-            assertThat(tasks.scanStopDue("stable", "gen-" + "a".repeat(64), null, now, 0, 1000))
+            // 本部署、主泳道：只看得到自己的待停任务。部署代际已不参与归属，
+            // 别的代际留下的待停任务归当前实例收拾，这正是切换归属判据要的行为。
+            assertThat(tasks.scanStopDue("stable", null, now, 0, 1000))
                     .extracting(AsyncToolTask::getJobId)
-                    .contains(ownedTask)
-                    .doesNotContain(otherDeploymentTask, otherGenerationTask, otherLaneTask);
-            // 三个反面条件各自换成对应的归属身份后都能扫到，证明任务确实已入队、只是被范围挡住。
-            assertThat(tasks.scanStopDue("beta", "gen-" + "a".repeat(64), null, now, 0, 1000))
+                    .contains(ownedTask, otherGenerationTask)
+                    .doesNotContain(otherDeploymentTask, otherLaneTask);
+            // 两个反面条件各自换成对应的归属身份后都能扫到，证明任务确实已入队、只是被范围挡住。
+            assertThat(tasks.scanStopDue("beta", null, now, 0, 1000))
                     .extracting(AsyncToolTask::getJobId).contains(otherDeploymentTask);
-            assertThat(tasks.scanStopDue("stable", "gen-" + "b".repeat(64), null, now, 0, 1000))
-                    .extracting(AsyncToolTask::getJobId).contains(otherGenerationTask);
-            assertThat(tasks.scanStopDue("stable", "gen-" + "a".repeat(64), "lane-other", now, 0, 1000))
+            assertThat(tasks.scanStopDue("stable", "lane-other", now, 0, 1000))
                     .extracting(AsyncToolTask::getJobId).contains(otherLaneTask);
         }
     }
@@ -584,7 +583,7 @@ class Stage3WaitContractPostgresTest {
             assertThat(task.getState()).isEqualTo("CANCELED");
             assertThat(task.getStopState()).isNull();
             assertThat(unconfirmedStopCount(runId)).isZero();
-            assertThat(groups.scanCanceledGroupsMissingStopTasks(0, 100))
+            assertThat(groups.scanCanceledGroupsMissingStopTasks("stable", null, 0, 100))
                     .extracting(WaitGroup::getId).doesNotContain(groupId);
         }
     }
@@ -613,12 +612,12 @@ class Stage3WaitContractPostgresTest {
             // 模拟旧进程在组已取消后没留下停机意图：补扫仍能从任务行找回责任，再补一次也只有一个。
             execute("UPDATE alphafrog_agent_async_tool_task SET stop_state = NULL, next_poll_at = NULL "
                     + "WHERE job_id = " + siblingId);
-            assertThat(groups.scanCanceledGroupsMissingStopTasks(0, 100))
+            assertThat(groups.scanCanceledGroupsMissingStopTasks("stable", null, 0, 100))
                     .extracting(WaitGroup::getId).contains(fixture.groupId());
             assertThat(groups.ensureCanceledMemberStopTasks(fixture.groupId())).isEqualTo(1);
             assertThat(groups.ensureCanceledMemberStopTasks(fixture.groupId())).isZero();
             assertThat(tasks.findByJobId(siblingId).orElseThrow().getStopState()).isEqualTo("PENDING");
-            assertThat(groups.scanCanceledGroupsMissingStopTasks(0, 100))
+            assertThat(groups.scanCanceledGroupsMissingStopTasks("stable", null, 0, 100))
                     .extracting(WaitGroup::getId).doesNotContain(fixture.groupId());
         }
     }

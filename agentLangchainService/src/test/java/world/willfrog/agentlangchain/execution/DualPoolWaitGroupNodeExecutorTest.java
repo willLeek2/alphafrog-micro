@@ -81,6 +81,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -152,7 +153,7 @@ class DualPoolWaitGroupNodeExecutorTest {
         AgentRun run = new AgentRun();
         run.setExt("{\"python_workspace_enabled\":true}");
         String deploymentGeneration = "gen-" + "a".repeat(64);
-        when(runs.findByIdForDeployment(eq(RUN_ID), eq("stable"), eq(deploymentGeneration)))
+        when(runs.findByIdForDeployment(eq(RUN_ID), eq("stable"), isNull()))
                 .thenReturn(run);
         ReflectionTestUtils.setField(pythonTools, "agentRunMapper", runs);
         ReflectionTestUtils.setField(pythonTools, "deploymentIdentityProvider", (DeploymentIdentityProvider)

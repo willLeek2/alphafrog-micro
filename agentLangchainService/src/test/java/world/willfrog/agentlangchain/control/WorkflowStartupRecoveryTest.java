@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -58,7 +59,7 @@ class WorkflowStartupRecoveryTest {
         AgentRun candidate = run(AgentRunStatus.EXECUTING, 0, "{\"items\":[]}");
         AgentRun claimed = run(AgentRunStatus.RECEIVED, 1, candidate.getPlanJson());
         when(runMapper.claimStartupRestartForDeployment(
-                "run-1", "stable", GENERATION, AgentRunStatus.EXECUTING, 0, 1)).thenReturn(1);
+                "run-1", "stable", null, AgentRunStatus.EXECUTING, 0, 1)).thenReturn(1);
         when(runMapper.findById("run-1")).thenReturn(claimed);
         when(pipeline.launchRestartedAsync(claimed)).thenReturn(true);
 
@@ -106,7 +107,7 @@ class WorkflowStartupRecoveryTest {
         recovery.recoverOne(candidate);
 
         verify(runMapper, never()).claimStartupRestartForDeployment(
-                anyString(), anyString(), anyString(), any(), anyInt(), anyInt());
+                anyString(), anyString(), nullable(String.class), any(), anyInt(), anyInt());
         verify(pipeline, never()).launchAsync(any());
         verify(pipeline, never()).launchRestartedAsync(any());
     }

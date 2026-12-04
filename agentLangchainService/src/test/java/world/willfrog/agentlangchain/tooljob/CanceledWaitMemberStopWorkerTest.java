@@ -83,7 +83,7 @@ class CanceledWaitMemberStopWorkerTest {
         task.setState("CANCELED");
         task.setClaimEpoch(1L);
         task.setRequestJson(proofJson("task-1"));
-        when(tasks.scanStopDue(any(), any(), any(), any(), anyLong(), anyInt()))
+        when(tasks.scanStopDue(any(), any(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(task));
         when(tasks.claimStop(eq(41L), any(), any(), any()))
                 .thenReturn(Optional.of(task), Optional.empty());

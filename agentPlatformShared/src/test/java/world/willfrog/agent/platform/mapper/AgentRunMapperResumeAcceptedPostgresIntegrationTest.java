@@ -161,7 +161,8 @@ class AgentRunMapperResumeAcceptedPostgresIntegrationTest {
                     AgentRunStatus.EXECUTING,
                     "tok-2", 7L, "owner-old",
                     "owner-new", 30L, 120L,
-                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable")))
+                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable"),
+                    null))
                     .as("takeoverExpiredResumeLauncher: ACCEPTED+过期lease 必须成功")
                     .isEqualTo(1);
 
@@ -203,7 +204,8 @@ class AgentRunMapperResumeAcceptedPostgresIntegrationTest {
                     AgentRunStatus.EXECUTING,
                     "tok-2b", 5L, "owner-old",
                     "owner-new", 30L, 120L,
-                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable")))
+                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable"),
+                    null))
                     .as("takeoverExpiredResumeLauncher: 未过期lease 必须返回0")
                     .isZero();
 
@@ -400,7 +402,8 @@ class AgentRunMapperResumeAcceptedPostgresIntegrationTest {
                     AgentRunStatus.EXECUTING,
                     "legacy-tok", 5L, "owner-legacy",
                     "owner-new", 30L, 120L,
-                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable")))
+                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable"),
+                    null))
                     .as("legacy EXECUTING+LAUNCHING+true 的 takeover 必须成功")
                     .isEqualTo(1);
 
@@ -436,12 +439,13 @@ class AgentRunMapperResumeAcceptedPostgresIntegrationTest {
                     "run-bad-1", claimAnchor.toJson(),
                     AgentRunStatus.RECEIVED, AgentRunStatus.RECEIVED,
                     "bad-tok", 1L, "owner-x", 30L,
-                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable")))
+                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable"),
+                    null))
                     .as("claimResumeLauncher: READY+true 必须返回0")
                     .isZero();
 
             // listResumeReadyAnchors 不包含矛盾行
-            assertThat(mapper.listResumeReadyAnchorsForDeployment("stable", "legacy-stable", 20).stream()
+            assertThat(mapper.listResumeReadyAnchorsForDeployment("stable", null, 20).stream()
                     .map(world.willfrog.agent.platform.entity.AgentRun::getId))
                     .as("listResumeReadyAnchors 必须排除 READY+true")
                     .doesNotContain("run-bad-1");
@@ -490,7 +494,8 @@ class AgentRunMapperResumeAcceptedPostgresIntegrationTest {
                     AgentRunStatus.RECEIVED,
                     "tok-launch", 3L, "owner-old",
                     "owner-new", 30L, 120L,
-                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable")))
+                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable"),
+                    null))
                     .as("takeoverExpiredResumeLauncher: LAUNCHING+过期lease 回归守卫必须成功")
                     .isEqualTo(1);
         }
@@ -556,7 +561,8 @@ class AgentRunMapperResumeAcceptedPostgresIntegrationTest {
                     AgentRunStatus.RECEIVED,
                     "tok-bad2", 1L, "owner-bad2",
                     "owner-new", 30L, 120L,
-                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable")))
+                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable"),
+                    null))
                     .as("takeover: RECEIVED+ACCEPTED 矛盾组合必须返回 0")
                     .isZero();
         }
@@ -587,7 +593,8 @@ class AgentRunMapperResumeAcceptedPostgresIntegrationTest {
                     AgentRunStatus.EXECUTING,
                     "tok-bad3", 1L, "owner-bad3",
                     "owner-new", 30L, 120L,
-                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable")))
+                    new world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity("stable", "legacy-stable"),
+                    null))
                     .as("takeover: EXECUTING+LAUNCHING+false 矛盾组合必须返回 0")
                     .isZero();
         }

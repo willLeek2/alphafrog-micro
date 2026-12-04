@@ -215,23 +215,20 @@ public interface NodeWorkItemStore {
     List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
             SchedulerVersion schedulerVersion,
             String deploymentId,
-            String deploymentGenerationId,
             String laneTag,
             int limit);
 
     /** 按 Run 的调度器版本统计未完成分段，再限定在本进程所属的部署身份与泳道。 */
     int countUnfinishedByRunSchedulerVersionForDeployment(SchedulerVersion schedulerVersion,
                                                           String deploymentId,
-                                                          String deploymentGenerationId,
                                                           String laneTag);
 
     /**
-     * 本部署、本代际、本泳道里，运行已经是终态、但还有未完成分段的运行编号。
+     * 本部署、本泳道里，运行已经是终态、但还有未完成分段的运行编号。
      *
      * <p>终态含完成、部分完成、失败、取消、过期。扫描条数必须为正数。同一条运行只出现一次。</p>
      */
     List<String> listTerminalRunIdsWithUnfinishedWork(String deploymentId,
-                                                      String deploymentGenerationId,
                                                       String laneTag,
                                                       int limit);
 

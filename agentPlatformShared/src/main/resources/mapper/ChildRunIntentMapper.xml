@@ -11,6 +11,7 @@
         <result property="schedulerVersion" column="scheduler_version"/>
         <result property="deploymentId" column="deployment_id"/>
         <result property="deploymentGenerationId" column="deployment_generation_id"/>
+        <result property="laneTag" column="lane_tag"/>
     </resultMap>
 
     <resultMap id="IntentRow" type="world.willfrog.agent.platform.childrun.ChildRunIntentRow">
@@ -34,6 +35,7 @@
         <result property="parentSchedulerVersion" column="parent_scheduler_version"/>
         <result property="parentDeploymentId" column="parent_deployment_id"/>
         <result property="parentDeploymentGenerationId" column="parent_deployment_generation_id"/>
+        <result property="parentLaneTag" column="parent_lane_tag"/>
         <result property="parentConfigSnapshotDigest" column="parent_config_snapshot_digest"/>
         <result property="parentControlVersion" column="parent_control_version"/>
         <result property="state" column="state"/>
@@ -53,6 +55,7 @@
         i.plan_generation, i.node_attempt, i.operation_id, i.goal, i.context_text,
         i.child_model_name, i.child_endpoint_name, i.child_max_steps,
         i.parent_scheduler_version, i.parent_deployment_id, i.parent_deployment_generation_id,
+        i.parent_lane_tag,
         i.parent_config_snapshot_digest, i.parent_control_version, i.state,
         o.claim_token, o.state AS outbox_state,
         i.accepted_at, i.child_terminal_at, i.physical_stopped_at, i.capacity_released_at
@@ -60,7 +63,7 @@
 
     <select id="lockParentRun" resultMap="ParentSnapshot">
         SELECT id, status, plan_generation, run_control_version, scheduler_version,
-               deployment_id, deployment_generation_id
+               deployment_id, deployment_generation_id, lane_tag
           FROM alphafrog_agent_run WHERE id = #{runId} FOR UPDATE
     </select>
 
@@ -163,13 +166,13 @@
             parent_node_id, tool_call_id, plan_generation, node_attempt, operation_id, goal, context_text,
             child_model_name, child_endpoint_name, child_max_steps,
             parent_scheduler_version, parent_deployment_id, parent_deployment_generation_id,
-            parent_config_snapshot_digest, parent_control_version)
+            parent_lane_tag, parent_config_snapshot_digest, parent_control_version)
         VALUES (#{request.rootRunId}, #{request.parentRunId}, #{childRunId},
                 #{request.parentWaitGroupId}, #{request.parentMemberIdentity}, #{request.parentNodeId},
                 #{request.toolCallId}, #{request.planGeneration}, #{request.nodeAttempt}, #{operationId},
                 #{request.goal}, #{request.context}, #{request.childModelName},
                 #{request.childEndpointName}, #{request.childMaxSteps}, #{parent.schedulerVersion},
-                #{parent.deploymentId}, #{parent.deploymentGenerationId},
+                #{parent.deploymentId}, #{parent.deploymentGenerationId}, #{parent.laneTag},
                 #{request.parentConfigSnapshotDigest}, #{request.parentControlVersion})
         RETURNING id
     </select>
@@ -208,9 +211,25 @@
                     OR (q.state = 'CLAIMED' AND q.lease_until &lt;= #{now}))
                AND i.state = 'PENDING'
                AND i.parent_deployment_id = #{deploymentId}
-               AND i.parent_deployment_generation_id = #{generationId}
+               AND
+               <choose>
+                 <when test="laneTag == null">
+                   i.parent_lane_tag IS NULL
+                 </when>
+                 <otherwise>
+                   i.parent_lane_tag = #{laneTag}
+                 </otherwise>
+               </choose>
                AND parent.deployment_id = #{deploymentId}
-               AND parent.deployment_generation_id = #{generationId}
+               AND
+               <choose>
+                 <when test="laneTag == null">
+                   parent.lane_tag IS NULL
+                 </when>
+                 <otherwise>
+                   parent.lane_tag = #{laneTag}
+                 </otherwise>
+               </choose>
              ORDER BY q.next_delivery_at, q.id
              LIMIT 1 FOR UPDATE OF q SKIP LOCKED)
         RETURNING o.id
@@ -404,7 +423,15 @@
         ) active
         JOIN alphafrog_agent_run root ON root.id = active.root_run_id
         WHERE root.deployment_id = #{deploymentId}
-          AND root.deployment_generation_id = #{generationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              root.lane_tag IS NULL
+            </when>
+            <otherwise>
+              root.lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
         <if test="afterRootRunId != null and afterRootRunId != ''">
             AND active.root_run_id &gt; #{afterRootRunId}
         </if>
@@ -432,11 +459,35 @@
          WHERE i.id &gt; #{afterIntentId}
            AND i.state = 'ACCEPTED'
            AND i.parent_deployment_id = #{deploymentId}
-           AND i.parent_deployment_generation_id = #{generationId}
+           AND
+           <choose>
+             <when test="laneTag == null">
+               i.parent_lane_tag IS NULL
+             </when>
+             <otherwise>
+               i.parent_lane_tag = #{laneTag}
+             </otherwise>
+           </choose>
            AND parent.deployment_id = #{deploymentId}
-           AND parent.deployment_generation_id = #{generationId}
+           AND
+           <choose>
+             <when test="laneTag == null">
+               parent.lane_tag IS NULL
+             </when>
+             <otherwise>
+               parent.lane_tag = #{laneTag}
+             </otherwise>
+           </choose>
            AND (child.id IS NULL OR (child.deployment_id = #{deploymentId}
-               AND child.deployment_generation_id = #{generationId}
+               AND
+               <choose>
+                 <when test="laneTag == null">
+                   child.lane_tag IS NULL
+                 </when>
+                 <otherwise>
+                   child.lane_tag = #{laneTag}
+                 </otherwise>
+               </choose>
                AND child.status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')))
          ORDER BY i.id LIMIT #{limit}
     </select>
@@ -489,7 +540,15 @@
            AND member.member_identity = i.parent_member_identity
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE parent.deployment_id = #{deploymentId}
-           AND parent.deployment_generation_id = #{deploymentGenerationId}
+           AND
+           <choose>
+             <when test="laneTag == null">
+               parent.lane_tag IS NULL
+             </when>
+             <otherwise>
+               parent.lane_tag = #{laneTag}
+             </otherwise>
+           </choose>
            AND i.id &gt; #{afterIntentId}
            AND i.accepted_at IS NOT NULL
            AND member.state IN ('PENDING', 'RUNNING')

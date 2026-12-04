@@ -233,7 +233,7 @@ public class DualPoolRecoveryDispatcher {
         }
         DeploymentIdentity deployment = ownership.requireIdentity();
         List<RecoveryNotification> due = waitGroupStore.scanDueRecoveryNotifications(
-                deployment.deploymentId(), deployment.generationId(), limit);
+                deployment.deploymentId(), settings.processLaneTag(), limit);
         scanned.addAndGet(due.size());
         int handled = 0;
         for (RecoveryNotification notification : due) {
@@ -267,8 +267,8 @@ public class DualPoolRecoveryDispatcher {
     /**
      * 试一条通知：交给受理层按「服务所有权 → 业务名额预留 → 消费」走一遍，按结局分流。
      *
-     * <p>先核对 Run 属于当前部署代际，避免另一个共享数据库的部署消费、推后或关闭这条通知。
-     * 属于本代际后的业务条件仍由受理层和消费语句核对。</p>
+     * <p>先核对 Run 属于当前部署与泳道，避免另一个共享数据库的部署或泳道消费、推后或关闭这条通知。
+     * 属于本部署、本泳道后的业务条件仍由受理层和消费语句核对。</p>
      */
     private void attempt(RecoveryNotification notification) {
         if (!notification.consumable()) {

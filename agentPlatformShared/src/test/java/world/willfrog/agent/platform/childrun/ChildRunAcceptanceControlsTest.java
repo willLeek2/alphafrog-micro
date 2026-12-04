@@ -69,7 +69,7 @@ class ChildRunAcceptanceControlsTest {
         ChildRunOutboxDelivery delivery = new ChildRunOutboxDelivery(9, 7, "token", "child", "op",
                 "root", "parent", 4, "member-a", "node-a", "call-a",
                 2, 1, 0, "goal", "", "model", "endpoint", 6,
-                "DUAL_POOL_V2", "lane", "generation", "digest");
+                "DUAL_POOL_V2", "lane", "generation", "lane", "digest");
         WaitGroup group = group(4, "parent", 2, "node-a", 1, 3, 4);
         WaitMember member = member(4, "parent", "member-a", 0, "call-a", "spawnSubAgent");
 

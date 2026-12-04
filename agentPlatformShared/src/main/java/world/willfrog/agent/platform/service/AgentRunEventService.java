@@ -420,7 +420,7 @@ public class AgentRunEventService {
 
         // 重新查询返回,保证字段(自增 id、created_at 等)是 DB 最终视图
         AgentRun persisted = runMapper.findByIdAndUserForDeployment(
-                runId, userId, run.getDeploymentId(), run.getDeploymentGenerationId());
+                runId, userId, run.getDeploymentId(), run.getLaneTag());
         if (persisted == null) {
             throw new IllegalStateException("Run 刚刚写入却读不回来：runId=" + runId);
         }

@@ -77,6 +77,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -346,7 +347,7 @@ class WaitMemberResultReceiverTest {
     void aChangedReceiverBatchSizeTakesEffectOnTheNextRound() {
         MockEnvironment environment = new MockEnvironment()
                 .withProperty("agent.langchain.wait-member.receiver.batch-size", "8");
-        Mockito.lenient().when(waitGroupStore.scanDueMembers(anyString(), anyString(), any(), anyInt()))
+        Mockito.lenient().when(waitGroupStore.scanDueMembers(anyString(), nullable(String.class), any(), anyInt()))
                 .thenReturn(List.of());
         WaitMemberResultReceiver live = new WaitMemberResultReceiver(waitGroupStore, ownership,
                 nodeWorkItemStore, sandboxService, pythonSandboxTools, settlement, recoveryDispatcher,
@@ -354,12 +355,12 @@ class WaitMemberResultReceiverTest {
                 new FrozenEffectiveSettings(), acceptancePolicies, releasePoints, ruleHits);
 
         live.round();
-        verify(waitGroupStore).scanDueMembers(eq("stage5a-test"), eq("gen-" + "a".repeat(64)),
+        verify(waitGroupStore).scanDueMembers(eq("stage5a-test"), isNull(),
                 any(), eq(8));
 
         environment.setProperty("agent.langchain.wait-member.receiver.batch-size", "3");
         live.round();
-        verify(waitGroupStore).scanDueMembers(eq("stage5a-test"), eq("gen-" + "a".repeat(64)),
+        verify(waitGroupStore).scanDueMembers(eq("stage5a-test"), isNull(),
                 any(), eq(3));
     }
 
@@ -921,7 +922,7 @@ class WaitMemberResultReceiverTest {
     /** 这一轮扫不动（库读不出来）：不带走调度线程，下一轮照跑。 */
     @Test
     void aFailingRoundIsSwallowedAndTheNextRoundStillRuns() {
-        when(waitGroupStore.scanDueMembers(anyString(), anyString(), any(), anyInt()))
+        when(waitGroupStore.scanDueMembers(anyString(), nullable(String.class), any(), anyInt()))
                 .thenThrow(new IllegalStateException("库读不了"))
                 .thenReturn(List.of());
 
@@ -1306,7 +1307,7 @@ class WaitMemberResultReceiverTest {
     }
 
     private void givenDue(WaitMember... members) {
-        Mockito.lenient().when(waitGroupStore.scanDueMembers(anyString(), anyString(), any(), anyInt()))
+        Mockito.lenient().when(waitGroupStore.scanDueMembers(anyString(), nullable(String.class), any(), anyInt()))
                 .thenReturn(List.of(members));
     }
 

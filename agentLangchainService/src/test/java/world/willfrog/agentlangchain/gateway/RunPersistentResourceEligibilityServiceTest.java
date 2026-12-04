@@ -28,10 +28,19 @@ class RunPersistentResourceEligibilityServiceTest {
         LaneContext.clear();
     }
 
+    /** 进程泳道由配置注入；用例里按当前场景直接放到网关上。 */
+    private void setProcessLane(String laneTag) {
+        org.springframework.test.util.ReflectionTestUtils.setField(ownership, "schedulerSettings",
+                new world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings(null,
+                        new org.springframework.mock.env.MockEnvironment()
+                                .withProperty("AF_LANE_TRAFFIC_SCOPE_ID", laneTag)));
+    }
+
     @Test
     void executingRunInItsOwnDeploymentAndLaneIsAllowed() {
         LaneContext.setTrafficScopeId("lane-a");
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION))
+        setProcessLane("lane-a");
+        when(runs.findByIdForDeployment("run-1", "beta-test", "lane-a"))
                 .thenReturn(run(AgentRunStatus.EXECUTING, "lane-a"));
 
         assertThat(verdict("run-1")).isEqualTo(allowed());
@@ -40,7 +49,7 @@ class RunPersistentResourceEligibilityServiceTest {
 
     @Test
     void mainBetaWithoutDubboTagCanReadOnlyMainBetaRun() {
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION))
+        when(runs.findByIdForDeployment("run-1", "beta-test", null))
                 .thenReturn(run(AgentRunStatus.EXECUTING, null));
 
         assertThat(verdict("run-1")).isEqualTo(allowed());
@@ -49,7 +58,7 @@ class RunPersistentResourceEligibilityServiceTest {
     @Test
     void wrongLaneOrDeploymentGenerationIsRefused() {
         LaneContext.setTrafficScopeId("lane-b");
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION))
+        when(runs.findByIdForDeployment("run-1", "beta-test", null))
                 .thenReturn(run(AgentRunStatus.EXECUTING, "lane-a"));
         assertThat(verdict("run-1")).isEqualTo(refused());
         verify(runs, never()).isDeletionStarted("run-1");
@@ -58,14 +67,14 @@ class RunPersistentResourceEligibilityServiceTest {
         LaneContext.setTrafficScopeId("lane-a");
         // 其他部署或旧代际即使持有相同 runId，也不会被归属查询返回。
         assertThat(verdict("run-1")).isEqualTo(refused());
-        verify(runs).findByIdForDeployment("run-1", "beta-test", GENERATION);
+        verify(runs).findByIdForDeployment("run-1", "beta-test", null);
         verify(runs, never()).isDeletionStarted("run-1");
     }
 
     @ParameterizedTest
     @EnumSource(value = AgentRunStatus.class, names = "EXECUTING", mode = EnumSource.Mode.EXCLUDE)
     void nonExecutingRunCannotCreatePersistentResources(AgentRunStatus status) {
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION))
+        when(runs.findByIdForDeployment("run-1", "beta-test", null))
                 .thenReturn(run(status, null));
 
         assertThat(verdict("run-1")).isEqualTo(refused());
@@ -74,18 +83,18 @@ class RunPersistentResourceEligibilityServiceTest {
 
     @Test
     void startedDeletionOrMalformedRunIdIsRefused() {
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION))
+        when(runs.findByIdForDeployment("run-1", "beta-test", null))
                 .thenReturn(run(AgentRunStatus.EXECUTING, null));
         when(runs.isDeletionStarted("run-1")).thenReturn(true);
 
         assertThat(verdict("run-1")).isEqualTo(refused());
         assertThat(verdict("  ")).isEqualTo(refused());
-        verify(runs, never()).findByIdForDeployment("", "beta-test", GENERATION);
+        verify(runs, never()).findByIdForDeployment("", "beta-test", null);
     }
 
     @Test
     void cleanupInProgressOrExpiredWorkspaceCannotBeReacquired() {
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION))
+        when(runs.findByIdForDeployment("run-1", "beta-test", null))
                 .thenReturn(run(AgentRunStatus.EXECUTING, null));
         when(runs.findWorkspaceLifecycleState("run-1")).thenReturn("CLEANING", "EXPIRED");
 
@@ -96,7 +105,7 @@ class RunPersistentResourceEligibilityServiceTest {
     @Test
     void onlyFrozenTrueWorkspaceSettingCanAcquirePersistentResources() {
         AgentRun run = run(AgentRunStatus.EXECUTING, null);
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION)).thenReturn(run);
+        when(runs.findByIdForDeployment("run-1", "beta-test", null)).thenReturn(run);
 
         run.setExt("{\"python_workspace_enabled\":false}");
         assertThat(verdict("run-1")).isEqualTo(refused());
@@ -112,7 +121,7 @@ class RunPersistentResourceEligibilityServiceTest {
     @Test
     void malformedOrAmbiguousFrozenSettingFailsClosed() {
         AgentRun run = run(AgentRunStatus.EXECUTING, null);
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION)).thenReturn(run);
+        when(runs.findByIdForDeployment("run-1", "beta-test", null)).thenReturn(run);
 
         run.setExt("{broken");
         assertThat(verdict("run-1")).isEqualTo(unavailable());
@@ -132,7 +141,7 @@ class RunPersistentResourceEligibilityServiceTest {
         assertThat(failedIdentity.check(request("run-1")).getEligibility())
                 .isEqualTo(unavailable());
 
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION))
+        when(runs.findByIdForDeployment("run-1", "beta-test", null))
                 .thenReturn(run(AgentRunStatus.EXECUTING, null));
         when(runs.isDeletionStarted("run-1")).thenThrow(new IllegalStateException("database unavailable"));
         assertThat(verdict("run-1")).isEqualTo(unavailable());
@@ -142,7 +151,7 @@ class RunPersistentResourceEligibilityServiceTest {
     void dedicatedDubboProviderOnlyDelegatesToReadOnlyEligibilityService() {
         AgentRunPersistentResourceEligibilityDubboService provider =
                 new AgentRunPersistentResourceEligibilityDubboService(service);
-        when(runs.findByIdForDeployment("run-1", "beta-test", GENERATION))
+        when(runs.findByIdForDeployment("run-1", "beta-test", null))
                 .thenReturn(run(AgentRunStatus.EXECUTING, null));
 
         assertThat(provider.checkEligibility(request("run-1")).getEligibility()).isEqualTo(allowed());

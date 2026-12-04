@@ -525,7 +525,6 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
     public List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
             SchedulerVersion schedulerVersion,
             String deploymentId,
-            String deploymentGenerationId,
             String laneTag,
             int limit) {
         requireVersion(schedulerVersion);
@@ -533,33 +532,30 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
             throw new IllegalArgumentException("扫描条数必须为正数：" + limit);
         }
         return mapper.listUnfinishedByRunSchedulerVersionForDeployment(
-                schedulerVersion.name(), deploymentId, deploymentGenerationId, laneTag, limit);
+                schedulerVersion.name(), deploymentId, laneTag, limit);
     }
 
     @Override
     public int countUnfinishedByRunSchedulerVersionForDeployment(SchedulerVersion schedulerVersion,
                                                                  String deploymentId,
-                                                                 String deploymentGenerationId,
                                                                  String laneTag) {
         requireVersion(schedulerVersion);
         return mapper.countUnfinishedByRunSchedulerVersionForDeployment(
-                schedulerVersion.name(), deploymentId, deploymentGenerationId, laneTag);
+                schedulerVersion.name(), deploymentId, laneTag);
     }
 
     @Override
     public List<String> listTerminalRunIdsWithUnfinishedWork(String deploymentId,
-                                                            String deploymentGenerationId,
                                                             String laneTag,
                                                             int limit) {
         if (limit <= 0) {
             throw new IllegalArgumentException("扫描条数必须为正数：" + limit);
         }
-        if (deploymentId == null || deploymentId.isBlank()
-                || deploymentGenerationId == null || deploymentGenerationId.isBlank()) {
+        if (deploymentId == null || deploymentId.isBlank()) {
             throw new IllegalArgumentException("部署身份不完整");
         }
         return mapper.listTerminalRunIdsWithUnfinishedWork(
-                deploymentId, deploymentGenerationId, laneTag, limit);
+                deploymentId, laneTag, limit);
     }
 
     /**

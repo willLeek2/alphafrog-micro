@@ -50,14 +50,18 @@ public interface WaitGroupMapper {
                                         @Param("afterGroupId") long afterGroupId,
                                         @Param("limit") int limit);
 
-    List<WaitGroup> scanOpenGroupsWithStoppedRun(@Param("afterGroupId") long afterGroupId,
+    List<WaitGroup> scanOpenGroupsWithStoppedRun(@Param("deploymentId") String deploymentId,
+                                                  @Param("laneTag") String laneTag,
+                                                  @Param("afterGroupId") long afterGroupId,
                                                   @Param("limit") int limit);
 
-    List<WaitGroup> scanCanceledGroupsMissingStopTasks(@Param("afterGroupId") long afterGroupId,
+    List<WaitGroup> scanCanceledGroupsMissingStopTasks(@Param("deploymentId") String deploymentId,
+                                                       @Param("laneTag") String laneTag,
+                                                       @Param("afterGroupId") long afterGroupId,
                                                        @Param("limit") int limit);
 
     List<WaitMember> scanPendingPythonMembersWithProof(@Param("deploymentId") String deploymentId,
-                                                        @Param("deploymentGenerationId") String deploymentGenerationId,
+                                                        @Param("laneTag") String laneTag,
                                                         @Param("afterMemberId") long afterMemberId,
                                                         @Param("limit") int limit);
 
@@ -98,7 +102,7 @@ public interface WaitGroupMapper {
 
     List<RecoveryNotification> scanDueRecoveryNotificationsForDeployment(
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
+            @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
     /**
@@ -226,12 +230,12 @@ public interface WaitGroupMapper {
                                    @Param("limit") int limit);
 
     List<WaitMember> scanDueMembersForDeployment(@Param("deploymentId") String deploymentId,
-                                                  @Param("deploymentGenerationId") String deploymentGenerationId,
+                                                  @Param("laneTag") String laneTag,
                                                   @Param("now") OffsetDateTime now,
                                                   @Param("limit") int limit);
 
     List<WaitMember> scanUnresolvedPythonMembersForCapacity(@Param("deploymentId") String deploymentId,
-                                                             @Param("deploymentGenerationId") String deploymentGenerationId,
+                                                             @Param("laneTag") String laneTag,
                                                              @Param("afterMemberId") long afterMemberId,
                                                              @Param("limit") int limit);
 
@@ -239,7 +243,7 @@ public interface WaitGroupMapper {
                                             @Param("limit") int limit);
 
     List<WaitMember> scanDueSubAgentMembersForDeployment(@Param("deploymentId") String deploymentId,
-                                                          @Param("deploymentGenerationId") String deploymentGenerationId,
+                                                          @Param("laneTag") String laneTag,
                                                           @Param("now") OffsetDateTime now,
                                                           @Param("limit") int limit);
 

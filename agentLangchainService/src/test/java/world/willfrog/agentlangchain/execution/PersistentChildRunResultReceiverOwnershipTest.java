@@ -35,12 +35,12 @@ class PersistentChildRunResultReceiverOwnershipTest {
         foreign.setGroupId(7L);
         foreign.setRunId("main-parent");
         foreign.setMemberIdentity("member");
-        when(waitGroups.scanDueSubAgentMembers(eq("candidate"), eq(GENERATION), any(), eq(64)))
+        when(waitGroups.scanDueSubAgentMembers(eq("candidate"), org.mockito.ArgumentMatchers.isNull(), any(), eq(64)))
                 .thenReturn(List.of(foreign));
         ChildRunIntentView foreignIntent = new ChildRunIntentView(1L, "main-parent", "main-parent",
                 "main-child", "operation", 7L, "member", "call", 0, 0, 0L,
                 "ACCEPTED", "EXECUTING", "RUNNING", OffsetDateTime.now(), null, null, null);
-        when(intents.listAcceptedSpawnMembersPending("candidate", GENERATION, 0L, 64))
+        when(intents.listAcceptedSpawnMembersPending("candidate", null, 0L, 64))
                 .thenReturn(List.of(foreignIntent));
 
         PersistentChildRunResultReceiver receiver = new PersistentChildRunResultReceiver(

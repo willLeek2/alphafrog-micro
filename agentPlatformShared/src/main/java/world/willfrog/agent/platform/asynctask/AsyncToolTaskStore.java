@@ -22,8 +22,9 @@ public interface AsyncToolTaskStore {
     /** 同一运行、同一工作项下某种工具的失败任务行，供修复判重与次数派生。 */
     List<AsyncToolTask> listFailedByWorkItem(String runId, Long workItemId, String toolName, int limit);
 
-    /** 扫描到期的未完结任务，按 job_id 稳定分页。 */
-    List<AsyncToolTask> scanDue(OffsetDateTime now, long afterJobId, int limit);
+    /** 扫描本部署、本泳道到期的未完结任务，按 job_id 稳定分页。 */
+    List<AsyncToolTask> scanDue(String deploymentId, String laneTag, OffsetDateTime now,
+                                long afterJobId, int limit);
 
     /** 抢占到期任务；返回空表示租约仍被别人持有。 */
     Optional<AsyncToolTask> claimDue(long jobId, String owner, OffsetDateTime now,
@@ -45,9 +46,8 @@ public interface AsyncToolTaskStore {
     /** 取消一笔运行：把该运行所有未完结任务标成已取消并留下待停止意图；时间取数据库时钟。 */
     int requestStopByRun(String runId);
 
-    /** 扫描本部署代际、本泳道的待停止或停机重试到期任务；泳道为空表示主泳道。 */
-    List<AsyncToolTask> scanStopDue(String deploymentId, String deploymentGenerationId,
-                                    String laneTag, OffsetDateTime now,
+    /** 扫描本部署、本泳道的待停止或停机重试到期任务；泳道为空表示主泳道。 */
+    List<AsyncToolTask> scanStopDue(String deploymentId, String laneTag, OffsetDateTime now,
                                     long afterJobId, int limit);
 
     /** 抢占停机动作；返回空表示别的实例已持有。 */

@@ -267,7 +267,6 @@
         WHERE r.scheduler_version = #{schedulerVersion}
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
           AND
           <choose>
             <when test="laneTag == null">
@@ -288,7 +287,6 @@
         WHERE r.scheduler_version = #{schedulerVersion}
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
           AND
           <choose>
             <when test="laneTag == null">
@@ -311,7 +309,6 @@
         WHERE r.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
           AND
           <choose>
             <when test="laneTag == null">

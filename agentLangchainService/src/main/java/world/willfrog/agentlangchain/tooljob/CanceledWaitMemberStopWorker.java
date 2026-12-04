@@ -111,10 +111,10 @@ public class CanceledWaitMemberStopWorker {
         long afterJobId = 0;
         while (processed < batchSize) {
             // 每轮扫描用自己的时刻：批内处理可能耗时，不能拿批开始时的时刻判断「到期」。
-            // 扫描范围与旧停机表扫描对齐：本部署、本代际、本泳道。少任何一项，
-            // 别的实例都会把行领走并在重试用尽后把停止状态写成已确认。
+            // 扫描范围与本泳道、本部署对齐。少部署这一项，别的实例会把行领走并在
+            // 重试用尽后把停止状态写成已确认。
             List<AsyncToolTask> due = tasks.scanStopDue(
-                    identity.deploymentId(), identity.generationId(), settings.processLaneTag(),
+                    identity.deploymentId(), settings.processLaneTag(),
                     OffsetDateTime.now(), afterJobId, batchSize);
             if (due.isEmpty()) {
                 break;

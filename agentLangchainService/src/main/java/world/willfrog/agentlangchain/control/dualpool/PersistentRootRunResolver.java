@@ -1,5 +1,6 @@
 package world.willfrog.agentlangchain.control.dualpool;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
@@ -12,6 +13,13 @@ import java.util.List;
 public class PersistentRootRunResolver implements RootRunResolver {
     private final ChildRunIntentStore childRunIntentStore;
     private final RunOwnershipGateway ownership;
+
+    @Autowired(required = false)
+    private DualPoolSchedulerSettings schedulerSettings;
+
+    private String processLaneTag() {
+        return schedulerSettings == null ? null : schedulerSettings.processLaneTag();
+    }
 
     public PersistentRootRunResolver(ChildRunIntentStore childRunIntentStore,
                                      RunOwnershipGateway ownership) {
@@ -34,6 +42,6 @@ public class PersistentRootRunResolver implements RootRunResolver {
     public List<String> listReservedRootRunIds(String afterRootRunId, int limit) {
         DeploymentIdentity identity = ownership.requireIdentity();
         return childRunIntentStore.listReservedRootRunIdsForDeployment(afterRootRunId, limit,
-                identity.deploymentId(), identity.generationId());
+                identity.deploymentId(), processLaneTag());
     }
 }

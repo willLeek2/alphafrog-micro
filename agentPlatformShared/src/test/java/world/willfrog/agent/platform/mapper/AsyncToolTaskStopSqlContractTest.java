@@ -39,12 +39,12 @@ class AsyncToolTaskStopSqlContractTest {
     }
 
     @Test
-    void stopScanOnlyTakesTasksOfThisDeploymentGenerationAndLane() {
-        assertThat(SCAN_STOP).as("停机扫描必须带部署标识、部署代际与泳道条件："
-                        + "缺少任何一项，别的实例都会把待停任务领走，重试用尽后把停止状态写成已确认，"
-                        + "真正归属的实例再也停不掉那个沙箱作业")
+    void stopScanOnlyTakesTasksOfThisDeploymentAndLane() {
+        assertThat(SCAN_STOP).as("停机扫描必须带部署标识与泳道条件："
+                        + "缺少部署标识，别的实例会把待停任务领走，重试用尽后把停止状态写成已确认，"
+                        + "真正归属的实例再也停不掉那个沙箱作业。部署代际已不参与归属。")
                 .contains("r.deployment_id = #{deploymentId}")
-                .contains("r.deployment_generation_id = #{deploymentGenerationId}")
+                .doesNotContain("deployment_generation_id")
                 .contains("r.lane_tag IS NULL")
                 .contains("r.lane_tag = #{laneTag}");
     }

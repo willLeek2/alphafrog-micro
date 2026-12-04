@@ -262,7 +262,7 @@ public class WaitMemberResultReceiver {
         OffsetDateTime now = OffsetDateTime.now();
         DeploymentIdentity deployment = ownership.requireIdentity();
         List<WaitMember> due = waitGroupStore.scanDueMembers(deployment.deploymentId(),
-                deployment.generationId(), now,
+                settings.processLaneTag(), now,
                 settings.memberReceiverBatchSize().intValue());
         scanned.addAndGet(due.size());
         int handled = 0;

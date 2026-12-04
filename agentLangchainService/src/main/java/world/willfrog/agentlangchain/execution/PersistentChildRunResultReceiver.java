@@ -21,6 +21,7 @@ import world.willfrog.agent.platform.wait.MemberCompletionResult;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberState;
+import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.tooljob.ToolResultRecordedEventPublisher;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
@@ -47,6 +48,13 @@ public class PersistentChildRunResultReceiver {
     private final int batchSize;
     private final int maxResultChars;
     private long spawnScanCursor;
+
+    @Autowired(required = false)
+    private DualPoolSchedulerSettings schedulerSettings;
+
+    private String processLaneTag() {
+        return schedulerSettings == null ? null : schedulerSettings.processLaneTag();
+    }
 
     public PersistentChildRunResultReceiver(WaitGroupStore waitGroups, ChildRunIntentStore intents,
                                             AgentRunMapper runs, RunOwnershipGateway ownership,
@@ -79,7 +87,7 @@ public class PersistentChildRunResultReceiver {
         try {
             DeploymentIdentity deployment = ownership.requireIdentity();
             due = waitGroups.scanDueSubAgentMembers(deployment.deploymentId(),
-                    deployment.generationId(), OffsetDateTime.now(), batchSize);
+                    processLaneTag(), OffsetDateTime.now(), batchSize);
         } catch (RuntimeException failure) {
             log.error("子代理等待成员补扫失败，保留持久成员待重试", failure);
             return;
@@ -114,7 +122,7 @@ public class PersistentChildRunResultReceiver {
         try {
             DeploymentIdentity deployment = ownership.requireIdentity();
             page = intents.listAcceptedSpawnMembersPending(deployment.deploymentId(),
-                    deployment.generationId(), spawnScanCursor, batchSize);
+                    processLaneTag(), spawnScanCursor, batchSize);
         } catch (RuntimeException failure) {
             log.error("已受理子 Run 的父工具结果补扫失败", failure);
             return;

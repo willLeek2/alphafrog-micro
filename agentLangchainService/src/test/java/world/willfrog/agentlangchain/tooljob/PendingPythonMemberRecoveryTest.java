@@ -91,7 +91,7 @@ class PendingPythonMemberRecoveryTest {
         run.setId("run-1");
         run.setLaneTag("lane-test");
         when(ownership.findOwnedRun("run-1")).thenReturn(run);
-        when(groups.scanPendingPythonMembersWithProof("beta-test", "gen-" + "1".repeat(64), 0, 100))
+        when(groups.scanPendingPythonMembersWithProof("beta-test", null, 0, 100))
                 .thenReturn(List.of(member));
         when(groups.findGroup(7L)).thenReturn(Optional.of(group));
         when(workItems.findByIdentity(group.identity().segment())).thenReturn(Optional.of(item));

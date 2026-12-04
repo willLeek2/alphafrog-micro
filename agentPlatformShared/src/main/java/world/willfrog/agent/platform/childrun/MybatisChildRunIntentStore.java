@@ -86,14 +86,13 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public Optional<ChildRunOutboxDelivery> claimDueOutboxForDeployment(String owner, String claimToken,
-            OffsetDateTime now, OffsetDateTime leaseUntil, String deploymentId, String generationId) {
+            OffsetDateTime now, OffsetDateTime leaseUntil, String deploymentId, String laneTag) {
         required(deploymentId, "部署编号");
-        required(generationId, "部署代际编号");
-        return claimDueOutboxInternal(owner, claimToken, now, leaseUntil, deploymentId, generationId);
+        return claimDueOutboxInternal(owner, claimToken, now, leaseUntil, deploymentId, laneTag);
     }
 
     private Optional<ChildRunOutboxDelivery> claimDueOutboxInternal(String owner, String claimToken,
-            OffsetDateTime now, OffsetDateTime leaseUntil, String deploymentId, String generationId) {
+            OffsetDateTime now, OffsetDateTime leaseUntil, String deploymentId, String laneTag) {
         required(owner, "领取者");
         required(claimToken, "领取令牌");
         if (now == null || leaseUntil == null || !leaseUntil.isAfter(now)) {
@@ -102,7 +101,7 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
         Long outboxId = deploymentId == null
                 ? mapper.claimDueOutbox(owner, claimToken, now, leaseUntil)
                 : mapper.claimDueOutboxForDeployment(owner, claimToken, now, leaseUntil,
-                        deploymentId, generationId);
+                        deploymentId, laneTag);
         if (outboxId == null) {
             return Optional.empty();
         }
@@ -118,7 +117,7 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
                 row.getGoal(), row.getContext(), row.getChildModelName(),
                 row.getChildEndpointName(), row.getChildMaxSteps(), row.getParentSchedulerVersion(),
                 row.getParentDeploymentId(), row.getParentDeploymentGenerationId(),
-                row.getParentConfigSnapshotDigest()));
+                row.getParentLaneTag(), row.getParentConfigSnapshotDigest()));
     }
 
     @Override
@@ -238,12 +237,11 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
     @Override
     @Transactional(readOnly = true)
     public List<String> listReservedRootRunIdsForDeployment(String afterRootRunId, int limit,
-            String deploymentId, String generationId) {
+            String deploymentId, String laneTag) {
         requirePageSize(limit);
         required(deploymentId, "部署编号");
-        required(generationId, "部署代际编号");
         return List.copyOf(mapper.listReservedRootRunIdsForDeployment(afterRootRunId, limit,
-                deploymentId, generationId));
+                deploymentId, laneTag));
     }
 
     @Override
@@ -257,12 +255,11 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
     @Override
     @Transactional(readOnly = true)
     public List<ChildRunIntentView> listAcceptedChildrenNeedingLaunchForDeployment(long afterIntentId,
-            int limit, String deploymentId, String generationId) {
+            int limit, String deploymentId, String laneTag) {
         requirePage(afterIntentId, limit);
         required(deploymentId, "部署编号");
-        required(generationId, "部署代际编号");
         return mapper.listAcceptedChildrenNeedingLaunchForDeployment(afterIntentId, limit,
-                deploymentId, generationId).stream().map(MybatisChildRunIntentStore::toView).toList();
+                deploymentId, laneTag).stream().map(MybatisChildRunIntentStore::toView).toList();
     }
 
     @Override
@@ -294,13 +291,12 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
     @Override
     @Transactional(readOnly = true)
     public List<ChildRunIntentView> listAcceptedSpawnMembersPending(String deploymentId,
-                                                                      String deploymentGenerationId,
+                                                                      String laneTag,
                                                                       long afterIntentId, int limit) {
         required(deploymentId, "部署编号");
-        required(deploymentGenerationId, "部署代际");
         requirePage(afterIntentId, limit);
         return mapper.listAcceptedSpawnMembersPendingForDeployment(
-                deploymentId, deploymentGenerationId, afterIntentId, limit).stream()
+                deploymentId, laneTag, afterIntentId, limit).stream()
                 .map(MybatisChildRunIntentStore::toView).toList();
     }
 

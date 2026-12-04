@@ -83,11 +83,13 @@ public class MybatisAsyncToolTaskStore implements AsyncToolTaskStore {
     }
 
     @Override
-    public List<AsyncToolTask> scanDue(OffsetDateTime now, long afterJobId, int limit) {
+    public List<AsyncToolTask> scanDue(String deploymentId, String laneTag, OffsetDateTime now,
+                                       long afterJobId, int limit) {
+        required(deploymentId, "部署标识");
         if (now == null || afterJobId < 0 || limit < 1 || limit > 1000) {
             throw new IllegalArgumentException("到期任务扫描参数无效");
         }
-        return mapper.scanDue(now, afterJobId, limit);
+        return mapper.scanDue(deploymentId, laneTag, now, afterJobId, limit);
     }
 
     @Override
@@ -149,16 +151,13 @@ public class MybatisAsyncToolTaskStore implements AsyncToolTaskStore {
     }
 
     @Override
-    public List<AsyncToolTask> scanStopDue(String deploymentId, String deploymentGenerationId,
-                                           String laneTag, OffsetDateTime now,
+    public List<AsyncToolTask> scanStopDue(String deploymentId, String laneTag, OffsetDateTime now,
                                            long afterJobId, int limit) {
         required(deploymentId, "部署标识");
-        required(deploymentGenerationId, "部署代际");
         if (now == null || afterJobId < 0 || limit < 1 || limit > 1000) {
             throw new IllegalArgumentException("停机扫描参数无效");
         }
-        return mapper.scanStopDue(deploymentId, deploymentGenerationId, laneTag,
-                now, afterJobId, limit);
+        return mapper.scanStopDue(deploymentId, laneTag, now, afterJobId, limit);
     }
 
     @Override
