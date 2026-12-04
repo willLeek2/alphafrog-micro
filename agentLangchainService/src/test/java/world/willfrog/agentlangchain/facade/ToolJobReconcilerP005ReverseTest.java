@@ -23,6 +23,8 @@ import world.willfrog.agent.tools.finance.FinanceResultModelAdapter;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.agent.platform.orchestration.CancelRunOutcome;
+import world.willfrog.agent.platform.orchestration.RunCancellationStore;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
 import world.willfrog.agent.platform.service.AgentRunCreditSettlementService;
@@ -257,11 +259,32 @@ class ToolJobReconcilerP005ReverseTest {
         world.willfrog.agentlangchain.gateway.RunOwnershipGateway ownershipGateway =
                 world.willfrog.agentlangchain.gateway.GatewayTestFixtures.permissive(
                         mapper);
+        RunCancellationStore cancellationStore = (runId, userId, snapshot, expiresAt) -> {
+            AgentRun current = mapper.findByIdAndUser(runId, userId);
+            if (current == null) {
+                throw new IllegalStateException("原测试部署已停用");
+            }
+            ToolJobAnchor currentAnchor = ToolJobAnchor.fromJson(current.getToolJobAnchorJson());
+            if (currentAnchor != null && currentAnchor.getOperationId() != null
+                    && !currentAnchor.getOperationId().isBlank()) {
+                if (mapper.persistCancelDisposition(
+                        runId, current.getStatus(), currentAnchor.getOperationId()) != 1) {
+                    throw new IllegalStateException(
+                            "cancel_anchor_cas_failed: unable to persist cancel disposition");
+                }
+                mapper.updateSnapshotIfStatus(runId, userId, current.getStatus(), snapshot);
+                return CancelRunOutcome.CANCEL_INTENT_RECORDED;
+            }
+            if (mapper.cancelTerminalSnapshotWithTtl(runId, userId, snapshot, expiresAt) != 1) {
+                return CancelRunOutcome.NOT_APPLIED;
+            }
+            return CancelRunOutcome.TERMINAL_WRITTEN;
+        };
         controlService = new LangchainRunControlService(
                 readService, mapper, eventService, stateStore,
                 observabilityService, pipeline, creditSettlementService, anchorService,
                 mock(world.willfrog.agent.platform.event.AgentRunFinalizationService.class),
-                ownershipGateway);
+                ownershipGateway, cancellationStore);
 
         ToolJobResumeService resumeService = new ToolJobResumeService(
                 anchorService, redisCache, config, om, ownershipGateway);

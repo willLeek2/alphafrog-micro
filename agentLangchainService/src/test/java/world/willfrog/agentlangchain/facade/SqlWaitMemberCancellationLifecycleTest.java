@@ -214,18 +214,15 @@ class SqlWaitMemberCancellationLifecycleTest {
     }
 
     @Test
-    void transientCancelChainFailureIsRepairedByTheExistingAnchorScan() throws Exception {
+    void transientCancelChainFailureRollsBackThenSucceedsOnRetry() throws Exception {
         Fixture f = new Fixture(); f.cancelChainFailures = 1;
-        assertThat(f.cancel()).isEqualTo("CANCELED");
+        assertThatThrownBy(f::cancel).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("database temporarily unavailable");
         assertThat(f.group.getState()).isEqualTo("WAITING");
         assertThat(f.member.getState()).isEqualTo("RUNNING");
         assertThat(f.stop).isNull();
-        f.reconciler.reconcileFromDue();
-        assertThat(f.member.getState()).isEqualTo("CANCELED");
-        assertThat(f.stop.getState()).isEqualTo("PENDING");
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
-        assertThat(f.capacity.restoreReservation(f.reservation))
-                .isEqualTo(DataAnalysisRestoreOutcome.ALREADY_PRESENT_SAME);
+        assertThat(f.cancel()).isEqualTo("CANCELED");
         f.worker.runBatch(); f.reconciler.reconcileFromDue();
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
         assertThat(f.anchor()).isNull();
@@ -346,11 +343,17 @@ class SqlWaitMemberCancellationLifecycleTest {
     }
 
     @Test
-    void failedApiNodeCancellationIsRepairedBeforeTheConfirmedSqlSessionCloses() throws Exception {
+    void transientNodeCancelFailureRollsBackThenSucceedsOnRetry() throws Exception {
         Fixture f = new Fixture(); f.addExtraNode("RUNNABLE"); f.nodeCancelFailures = 1;
-        f.cancel(); f.worker.runBatch();
-        assertThat(f.stop.getState()).isEqualTo("CONFIRMED");
-        f.reconciler.reconcileFromDue(); f.reconciler.reconcileFromDue();
+        assertThatThrownBy(f::cancel).isInstanceOf(IllegalStateException.class)
+                .hasMessage("node cancellation temporarily unavailable");
+        assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
+        assertThat(f.extraNode.getState()).isEqualTo("RUNNABLE");
+        assertThat(f.stop).isNull();
+        assertThat(f.anchor()).isNotNull();
+        assertThat(f.cancel()).isEqualTo("CANCELED");
+        f.worker.runBatch();
+        f.reconciler.reconcileFromDue();
         assertThat(f.extraNode.getState()).isEqualTo("CANCELED");
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
         assertThat(f.anchor()).isNull();
@@ -372,9 +375,8 @@ class SqlWaitMemberCancellationLifecycleTest {
 
     @Test
     void aChangedNodeClaimRejectsCancellationAndPreservesTheOriginalSqlSession() throws Exception {
-        Fixture f = new Fixture(); f.addExtraNode("RUNNABLE"); f.nodeCancelFailures = 1;
-        f.cancel(); f.worker.runBatch(); f.advanceNodeEpochOnCancel = true;
-        f.reconciler.reconcileFromDue();
+        Fixture f = new Fixture(); f.addExtraNode("RUNNABLE"); f.advanceNodeEpochOnCancel = true;
+        f.cancel(); f.worker.runBatch();
         assertThat(f.extraNode.getState()).isEqualTo("RUNNABLE");
         assertThat(f.extraNode.getClaimEpoch()).isEqualTo(4);
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
@@ -570,12 +572,14 @@ class SqlWaitMemberCancellationLifecycleTest {
             AgentRunObservabilityService observation = mock(AgentRunObservabilityService.class);
             when(observation.attachObservabilityToSnapshot(eq(RUN), any(), eq(AgentRunStatus.CANCELED)))
                     .thenReturn("{}");
+            when(events.nextInterruptedExpiresAt()).thenReturn(OffsetDateTime.now().plusDays(7));
+            world.willfrog.agent.platform.orchestration.RunCancellationStore cancellationStore =
+                    (runId, userId, snapshotJson, expiresAt) -> applyCancel(groups, snapshotJson);
             control = new LangchainRunControlService(reads, runMapper, events, stateStore, observation,
                     pipeline, mock(AgentRunCreditSettlementService.class),
-                    anchors, finalization, ownership);
+                    anchors, finalization, ownership, cancellationStore);
             SchedulerVersionPolicy policy = new SchedulerVersionPolicy(null);
             ReflectionTestUtils.setField(control, "schedulerVersionPolicy", policy);
-            ReflectionTestUtils.setField(control, "waitGroupStore", groups);
             when(nodes.listUnfinishedByRun(RUN)).thenAnswer(i -> {
                 if (beforeNodeRead != null) beforeNodeRead.run();
                 return extraNode != null && !extraNode.stateEnum().isTerminal()
@@ -599,7 +603,6 @@ class SqlWaitMemberCancellationLifecycleTest {
                         || extraNode.getClaimEpoch() != (int) i.getArgument(2)) return NodeWorkItemMutationResult.rejected(null);
                 extraNode.setState("CANCELED"); return NodeWorkItemMutationResult.success();
             });
-            ReflectionTestUtils.setField(control, "nodeWorkItemStore", nodes);
             DataAnalysisObservabilityService realRecorder = new DataAnalysisObservabilityService(
                     runMapper, stateStore, json);
             DataAnalysisTerminalRecorder recorder = envelope -> {
@@ -676,6 +679,41 @@ class SqlWaitMemberCancellationLifecycleTest {
             capacity.recover(List.of(preparing), capacityConfig.getMaxUnits(), capacityConfig.getMaxHeavyActive());
             when(sandbox.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
                     .setFound(false).build());
+        }
+
+        world.willfrog.agent.platform.orchestration.CancelRunOutcome applyCancel(
+                WaitGroupStore groups, String snapshotJson) {
+            if (cancelChainFailures > 0) {
+                cancelChainFailures--;
+                throw new IllegalStateException("database temporarily unavailable");
+            }
+            // 真实 store 在同一事务里取消工作项；抛错必须发生在任何本地变更之前，才能模拟回滚。
+            if (extraNode != null && !extraNode.stateEnum().isTerminal() && nodeCancelFailures > 0) {
+                nodes.cancel(extraNode.identity(),
+                        extraNode.getRunControlVersion() == null ? 0L : extraNode.getRunControlVersion(),
+                        extraNode.getClaimEpoch() == null ? 0 : extraNode.getClaimEpoch(),
+                        "run_explicitly_canceled");
+            }
+            ToolJobAnchor current = anchors.loadAnchor(RUN);
+            if (current != null && current.getOperationId() != null && !current.getOperationId().isBlank()) {
+                if (runMapper.persistCancelDisposition(RUN, run.getStatus(), current.getOperationId()) != 1) {
+                    throw new IllegalStateException(
+                            "cancel_anchor_cas_failed: unable to persist cancel disposition");
+                }
+                if (runMapper.updateSnapshotIfStatus(RUN, USER, run.getStatus(), snapshotJson) != 1) {
+                    return world.willfrog.agent.platform.orchestration.CancelRunOutcome.STATE_CHANGED;
+                }
+                groups.cancelChain(group.getId());
+                if (extraNode != null && !extraNode.stateEnum().isTerminal()) {
+                    nodes.cancel(extraNode.identity(),
+                            extraNode.getRunControlVersion() == null ? 0L : extraNode.getRunControlVersion(),
+                            extraNode.getClaimEpoch() == null ? 0 : extraNode.getClaimEpoch(),
+                            "run_explicitly_canceled");
+                }
+                return world.willfrog.agent.platform.orchestration.CancelRunOutcome.CANCEL_INTENT_RECORDED;
+            }
+            groups.cancelChain(group.getId());
+            return world.willfrog.agent.platform.orchestration.CancelRunOutcome.TERMINAL_WRITTEN;
         }
 
         String cancel() { return control.cancelRun(CancelAgentRunRequest.newBuilder()
