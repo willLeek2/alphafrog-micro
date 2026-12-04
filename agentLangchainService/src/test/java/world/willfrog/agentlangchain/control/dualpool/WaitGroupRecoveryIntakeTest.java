@@ -245,7 +245,7 @@ class WaitGroupRecoveryIntakeTest {
     @Test
     void anUnknownSchedulerVersionRunIsSettledBeforeTheNotificationIsClosed() {
         AgentRun run = runningRun();
-        run.setSchedulerVersion("DUAL_POOL_V9");
+        run.setSchedulerVersion("");
         when(admissionRegistry.settleUnreadableVersionRun(run)).thenReturn(true);
         when(waitGroupStore.closeRecoveryNotification(9L, "unknown_scheduler_version")).thenReturn(true);
 

@@ -345,14 +345,47 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
      */
     @Test
     void anUnknownVersionCandidateIsSettledAsABadRecord() {
-        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-unknown", "DUAL_POOL_V9")));
-        AgentRun run = run("run-unknown", "DUAL_POOL_V9");
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-unknown", "")));
+        AgentRun run = run("run-unknown", "");
         when(runMapper.findById("run-unknown")).thenReturn(run);
         when(admissionRegistry.settleUnreadableVersionRun(run)).thenReturn(true);
 
         assertThat(handler.scanRunnableRuns(10)).isEmpty();
         verify(admissionRegistry).settleUnreadableVersionRun(run);
         assertThat(handler.routingSnapshot()).containsEntry("routingIsolatedTotal", 1L);
+    }
+
+    /**
+     * 已终态的 Run 即使调度版本读不出来也不改写：先判终态，交给终态残留收口取消未完成分段，
+     * 不进入坏记录结算。这条用例覆盖「协调器分支先判断终态」那一步。
+     */
+    @Test
+    void aTerminalRunWithUnreadableVersionIsClosedInsteadOfRewritten() {
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-terminal-bad", "")));
+        AgentRun run = run("run-terminal-bad", "");
+        run.setStatus(AgentRunStatus.COMPLETED);
+        when(runMapper.findById("run-terminal-bad")).thenReturn(run);
+        ownedByThisProcess("run-terminal-bad");
+        NodeWorkItem left = new NodeWorkItem();
+        left.setRunId("run-terminal-bad");
+        left.setPlanGeneration(0);
+        left.setNodeId("todo-1");
+        left.setNodeAttempt(0);
+        left.setSegmentSequence(0);
+        left.setState(NodeWorkItemState.WAITING.name());
+        left.setSchedulerVersion("DUAL_POOL_V2");
+        left.setContextVersion(0L);
+        left.setRunControlVersion(0L);
+        left.setClaimEpoch(0);
+        when(workItemStore.listUnfinishedByRun("run-terminal-bad")).thenReturn(List.of(left));
+        when(workItemStore.cancel(eq(left.identity()), anyLong(), anyInt(), eq("run_status_COMPLETED")))
+                .thenReturn(NodeWorkItemMutationResult.success());
+        when(workItemStore.countUnfinishedByRun("run-terminal-bad")).thenReturn(0);
+
+        assertThat(handler.scanRunnableRuns(10)).isEmpty();
+
+        verify(admissionRegistry, never()).settleUnreadableVersionRun(any());
+        verify(workItemStore).cancel(left.identity(), 0L, 0, "run_status_COMPLETED");
     }
 
     /**

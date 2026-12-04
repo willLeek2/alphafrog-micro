@@ -747,7 +747,8 @@
           AND status = #{expectedStatus}
     </update>
 
-    <!-- 运行期坏记录：按读取时的原状态原子标失败并留原因码；控制面先改过状态时不覆盖。 -->
+    <!-- 运行期坏记录：按读取时的原状态原子标失败并留原因码；控制面先改过状态时不覆盖。
+         终态一律不改写：到期收口与正常结束的 Run 由各自路径收口，坏记录处理只碰非终态。 -->
     <update id="failBadRecordRun">
         UPDATE alphafrog_agent_run
         SET status = 'FAILED',
@@ -757,6 +758,7 @@
         WHERE id = #{id}
           AND user_id = #{userId}
           AND status = #{expectedStatus}
+          AND status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
     </update>
 
     <select id="listNonTerminalDeploymentGenerations" resultMap="DeploymentGenerationResultMap">

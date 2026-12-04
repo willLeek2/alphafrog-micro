@@ -2,8 +2,11 @@ package world.willfrog.agentlangchain.control.dualpool;
 
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.event.AgentRunFinalizationService;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.agent.platform.service.AgentRunEventService;
+import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
@@ -15,7 +18,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -35,7 +40,11 @@ class BadRecordRunSettlerTest {
 
     private final AgentRunMapper runMapper = mock(AgentRunMapper.class);
     private final NodeWorkItemStore workItemStore = mock(NodeWorkItemStore.class);
-    private final BadRecordRunSettler settler = new BadRecordRunSettler(runMapper, workItemStore);
+    private final AgentRunEventService eventService = mock(AgentRunEventService.class);
+    private final AgentRunStateStore runStateStore = mock(AgentRunStateStore.class);
+    private final AgentRunFinalizationService finalizationService = mock(AgentRunFinalizationService.class);
+    private final BadRecordRunSettler settler = new BadRecordRunSettler(
+            runMapper, workItemStore, eventService, runStateStore, finalizationService);
 
     /** 运行还是读到的状态：先标失败，再把未完成分段逐条取消，原因码一致。 */
     @Test
@@ -52,6 +61,25 @@ class BadRecordRunSettlerTest {
 
         verify(workItemStore).cancel(claimed.identity(), 2L, 2, REASON);
         verify(workItemStore).cancel(waiting.identity(), 2L, 0, REASON);
+        // 标失败后补齐到期收口的三步：运行事件、状态缓存、对外终态事件。
+        verify(eventService).append(eq(RUN_ID), eq(USER_ID), eq("WORKFLOW_FAILED"), anyMap());
+        verify(runStateStore).markRunStatus(RUN_ID, AgentRunStatus.FAILED.name());
+        verify(finalizationService).publishFinalizedEvent(
+                RUN_ID, USER_ID, AgentRunStatus.FAILED.name());
+    }
+
+    /** 已终态的 Run 即使状态与读取值一致也不改写：终态收口归 closeIfTerminal 与原有终态路径。 */
+    @Test
+    void aTerminalRunIsRefusedWithoutWriting() {
+        AgentRun run = run();
+        run.setStatus(AgentRunStatus.COMPLETED);
+
+        assertThat(settler.failRunAndCloseRecords(run, REASON)).isFalse();
+
+        verify(runMapper, never()).failBadRecordRun(anyString(), anyString(), any(), anyString());
+        verify(eventService, never()).append(anyString(), anyString(), anyString(), anyMap());
+        verify(runStateStore, never()).markRunStatus(anyString(), anyString());
+        verify(finalizationService, never()).publishFinalizedEvent(anyString(), anyString(), anyString());
     }
 
     /** 状态在读取之后被控制面改过：条件更新影响 0 行，不取消任何分段，也不重试。 */

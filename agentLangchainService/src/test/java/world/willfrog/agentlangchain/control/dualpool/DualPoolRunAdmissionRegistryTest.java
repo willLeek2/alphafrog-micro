@@ -6,11 +6,14 @@ import world.willfrog.agent.platform.capacity.SchedulerPermitLayer;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.event.AgentRunFinalizationService;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
 import world.willfrog.agent.platform.lease.RunServiceLease;
 import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.agent.platform.service.AgentRunEventService;
+import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
@@ -461,7 +464,7 @@ class DualPoolRunAdmissionRegistryTest {
     @Test
     void aRunWhoseResidueCarriesAnotherVersionsRowIsSettledAsABadRecord() {
         Fixture fixture = new Fixture();
-        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        fixture.installSettler(fixture.settler());
         NodeWorkItem v2Row = item("run-2", 3, "todo-1", 0, 0);
         v2Row.setState(NodeWorkItemState.RUNNABLE.name());
         v2Row.setClaimEpoch(0);
@@ -502,7 +505,7 @@ class DualPoolRunAdmissionRegistryTest {
     @Test
     void anUnrecoverableRefusalWithOwnershipElsewhereIsLeftForItsOwner() {
         Fixture fixture = new Fixture();
-        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        fixture.installSettler(fixture.settler());
         NodeWorkItem stale = item("run-2", 2, "todo-1", 0, 0);
         stale.setState(NodeWorkItemState.CLAIMED.name());
         stale.setClaimEpoch(1);
@@ -529,7 +532,7 @@ class DualPoolRunAdmissionRegistryTest {
     @Test
     void aBadRecordWhoseStatusChangedUnderSettlementIsLeftForTheNextScan() {
         Fixture fixture = new Fixture();
-        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        fixture.installSettler(fixture.settler());
         NodeWorkItem stale = item("run-2", 2, "todo-1", 0, 0);
         stale.setState(NodeWorkItemState.CLAIMED.name());
         stale.setClaimEpoch(1);
@@ -555,9 +558,9 @@ class DualPoolRunAdmissionRegistryTest {
     @Test
     void anUnreadableVersionRunIsSettledOnceOwnershipIsOurs() {
         Fixture fixture = new Fixture();
-        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        fixture.installSettler(fixture.settler());
         AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
-        run.setSchedulerVersion("DUAL_POOL_V9");
+        run.setSchedulerVersion("");
         NodeWorkItem row = item("run-2", 3, "todo-1", 0, 0);
         row.setState(NodeWorkItemState.RUNNABLE.name());
         row.setClaimEpoch(0);
@@ -581,9 +584,9 @@ class DualPoolRunAdmissionRegistryTest {
     @Test
     void anUnreadableVersionRunWhoseOwnershipIsElsewhereIsNotTouched() {
         Fixture fixture = new Fixture();
-        fixture.installSettler(new BadRecordRunSettler(fixture.runs, fixture.workItems));
+        fixture.installSettler(fixture.settler());
         AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
-        run.setSchedulerVersion("DUAL_POOL_V9");
+        run.setSchedulerVersion("");
         when(fixture.leaseStore.acquire(eq("run-2"), anyString(), any())).thenReturn(Optional.empty());
 
         assertThat(fixture.registry.settleUnreadableVersionRun(run)).isFalse();
@@ -598,7 +601,39 @@ class DualPoolRunAdmissionRegistryTest {
     void anUnreadableVersionRunIsNotSettledWithoutASettler() {
         Fixture fixture = new Fixture();
         AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
+        run.setSchedulerVersion("");
+
+        assertThat(fixture.registry.settleUnreadableVersionRun(run)).isFalse();
+
+        verify(fixture.leaseStore, never()).acquire(anyString(), anyString(), any());
+        verify(fixture.runs, never()).failBadRecordRun(anyString(), anyString(), any(), anyString());
+    }
+
+    /**
+     * 版本非空、只是本构建不认识：保持旧二进制不动新版本运行的规则，不写运行表。
+     * 灰度期间旧进程可能先看到新版本刚建、还没被新进程接手的 Run，这里不能把它标失败。
+     */
+    @Test
+    void anUnrecognizedNonBlankVersionRunIsNotSettled() {
+        Fixture fixture = new Fixture();
+        fixture.installSettler(fixture.settler());
+        AgentRun run = waitGroupRun(AgentRunStatus.EXECUTING);
         run.setSchedulerVersion("DUAL_POOL_V9");
+
+        assertThat(fixture.registry.settleUnreadableVersionRun(run)).isFalse();
+
+        verify(fixture.leaseStore, never()).acquire(anyString(), anyString(), any());
+        verify(fixture.runs, never()).failBadRecordRun(anyString(), anyString(), any(), anyString());
+        verify(fixture.workItems, never()).cancel(any(NodeWorkItemIdentity.class), anyLong(), anyInt(), anyString());
+    }
+
+    /** 已终态的 Run 即使版本空白也不改写：终态收口归 closeIfTerminal，不归坏记录结算。 */
+    @Test
+    void aTerminalRunWithBlankVersionIsNotSettled() {
+        Fixture fixture = new Fixture();
+        fixture.installSettler(fixture.settler());
+        AgentRun run = waitGroupRun(AgentRunStatus.COMPLETED);
+        run.setSchedulerVersion("");
 
         assertThat(fixture.registry.settleUnreadableVersionRun(run)).isFalse();
 
@@ -777,6 +812,13 @@ class DualPoolRunAdmissionRegistryTest {
 
         /** 装上真实的坏记录处理器：它读的 Run 表与工作项存储就是本替身的两个替身。 */
         @SuppressWarnings("unchecked")
+        private BadRecordRunSettler settler() {
+            return new BadRecordRunSettler(runs, workItems,
+                    mock(AgentRunEventService.class),
+                    mock(AgentRunStateStore.class),
+                    mock(AgentRunFinalizationService.class));
+        }
+
         private void installSettler(BadRecordRunSettler settler) {
             ObjectProvider<BadRecordRunSettler> provider = mock(ObjectProvider.class);
             when(provider.getIfAvailable()).thenReturn(settler);

@@ -4,10 +4,17 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.event.AgentRunFinalizationService;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.agent.platform.service.AgentRunEventService;
+import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
+
+import java.time.OffsetDateTime;
+import java.util.Map;
 
 /**
  * 运行期读到无法归属到存活运行的记录时，把所属运行标成失败并把它名下的未完成分段移出可领取集合。
@@ -28,6 +35,9 @@ public class BadRecordRunSettler {
 
     private final AgentRunMapper runMapper;
     private final NodeWorkItemStore workItemStore;
+    private final AgentRunEventService eventService;
+    private final AgentRunStateStore runStateStore;
+    private final AgentRunFinalizationService finalizationService;
 
     /**
      * 把所属运行标失败并取消它名下未完成的分段。
@@ -41,6 +51,10 @@ public class BadRecordRunSettler {
                 || run.getStatus() == null || reasonCode == null || reasonCode.isBlank()) {
             return false;
         }
+        if (isTerminal(run.getStatus())) {
+            // 终态运行由 closeIfTerminal / 原有终态收口路径处理，坏记录结算不改写终态。
+            return false;
+        }
         int failed = runMapper.failBadRecordRun(
                 run.getId(), run.getUserId(), run.getStatus(), reasonCode);
         if (failed != 1) {
@@ -48,6 +62,7 @@ public class BadRecordRunSettler {
                     run.getId(), run.getStatus(), reasonCode);
             return false;
         }
+        publishTerminalSideEffects(run, reasonCode);
         int closed = 0;
         var items = workItemStore.listUnfinishedByRun(run.getId());
         for (NodeWorkItem item : items) {
@@ -62,6 +77,48 @@ public class BadRecordRunSettler {
                         + "未完成分段={} 已取消={}",
                 run.getId(), reasonCode, items.size(), closed);
         return true;
+    }
+
+    /**
+     * 把运行标失败之后补齐到期收口同样做的三步：写运行事件、刷新状态缓存、发布对外终态事件。
+     *
+     * <p>这条 Run 已经离开协调轮转，之后没有扫描再替它收口；不补这三步，页面会一直停在执行中。
+     * 三步失败只记日志：数据库里的失败状态已经提交，读路径仍能看到，不因此回滚。</p>
+     */
+    private void publishTerminalSideEffects(AgentRun run, String reasonCode) {
+        try {
+            eventService.append(run.getId(), run.getUserId(), "WORKFLOW_FAILED", Map.of(
+                    "run_id", run.getId(),
+                    "engine", "agentLangchainService",
+                    "failure_reason", reasonCode,
+                    "failure_class", "UNKNOWN_DEFECT",
+                    "previous_status", run.getStatus().name(),
+                    "settled_at", OffsetDateTime.now().toString()));
+        } catch (RuntimeException failure) {
+            log.error("坏记录标失败后写运行事件失败: runId={}", run.getId(), failure);
+        }
+        if (runStateStore != null) {
+            try {
+                runStateStore.markRunStatus(run.getId(), AgentRunStatus.FAILED.name());
+            } catch (RuntimeException failure) {
+                log.warn("坏记录标失败后刷新状态缓存失败: runId={}", run.getId(), failure);
+            }
+        }
+        if (finalizationService != null) {
+            try {
+                finalizationService.publishFinalizedEvent(
+                        run.getId(), run.getUserId(), AgentRunStatus.FAILED.name());
+            } catch (RuntimeException failure) {
+                log.warn("坏记录标失败后发布终态事件失败，已提交的失败状态保留: runId={} err={}",
+                        run.getId(), failure.getMessage(), failure);
+            }
+        }
+    }
+
+    private static boolean isTerminal(AgentRunStatus status) {
+        return status == AgentRunStatus.COMPLETED || status == AgentRunStatus.PARTIAL
+                || status == AgentRunStatus.FAILED || status == AgentRunStatus.CANCELED
+                || status == AgentRunStatus.EXPIRED;
     }
 
     private static long value(Long raw) {

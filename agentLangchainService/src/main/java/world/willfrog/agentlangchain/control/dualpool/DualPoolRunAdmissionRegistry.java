@@ -511,11 +511,24 @@ public class DualPoolRunAdmissionRegistry {
     }
 
     /**
-     * 运行协调或租约接管读到一条调度版本读不出来的 Run：这类 Run 没有任何执行层能接手，
-     * 属于「无法归属到存活运行」。先确认没有别的进程在服务它，再标失败并移出可领取集合。
+     * 运行协调或租约接管读到一条调度版本为空的 Run：没有执行层能接手，属于「无法归属到存活运行」。
+     * 先确认没有别的进程在服务它，再标失败并移出可领取集合。
+     *
+     * <p>只处理版本为空白的 Run。版本非空、只是本构建不认识的，保持旧二进制不动新版本运行的规则：
+     * 灰度期间旧进程可能先看到新版本刚建、还没被新进程接手的 Run，这里写失败会把它直接打断，
+     * 所以不写、不隔离，只由调用方记录计数与日志。终态运行也不归这里，由 {@code closeIfTerminal} 收口。</p>
      */
     public boolean settleUnreadableVersionRun(AgentRun run) {
         if (run == null || run.getId() == null) {
+            return false;
+        }
+        String rawVersion = run.getSchedulerVersion();
+        if (rawVersion != null && !rawVersion.isBlank()) {
+            log.debug("调度版本非空但本构建不认识，保持旧行为不结算: runId={} version={}",
+                    run.getId(), rawVersion);
+            return false;
+        }
+        if (isTerminalStatus(run.getStatus())) {
             return false;
         }
         if (ownership != null && settings != null && !matchesThisProcess(run)) {
@@ -526,6 +539,12 @@ public class DualPoolRunAdmissionRegistry {
             return false;
         }
         return settleBadRecordRun(run, "unknown_scheduler_version", settler);
+    }
+
+    private static boolean isTerminalStatus(AgentRunStatus status) {
+        return status == AgentRunStatus.COMPLETED || status == AgentRunStatus.PARTIAL
+                || status == AgentRunStatus.FAILED || status == AgentRunStatus.CANCELED
+                || status == AgentRunStatus.EXPIRED;
     }
 
     /**
