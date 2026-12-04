@@ -562,7 +562,7 @@ class LangchainRunControlServiceTest {
     void secondNotAppliedWhileStillRunningThrows() {
         AgentRun running = run(AgentRunStatus.EXECUTING);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(running);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(running);
         when(runCancellationStore.cancelRunInTransaction(eq("r1"), eq("u1"), any(), any()))
                 .thenReturn(CancelRunOutcome.NOT_APPLIED);
