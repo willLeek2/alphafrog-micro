@@ -323,6 +323,55 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
+     * 租约仍在有效期内的行不被扫出，额度也不归还。
+     *
+     * <p>领取时租约写到一分钟之后，而 {@code commitSegmentResult} 不改租约列，所以「业务已交出节点、
+     * 线程还没回执」这一常态行的租约天然在未来，不需要人为把租约推到过去。两件事一起断言：扫描候选
+     * 里没有它，对账之后它的 ACTIVE_NODE 操作仍是 CONFIRMED、根树活跃节点计数不变。租约是否到期按
+     * 数据库服务端时钟判，与扫描语句用的是同一个时钟。</p>
+     */
+    @Test
+    void exitedWorkerReconcileLeavesARowWhoseLeaseHasNotExpired() throws Exception {
+        String run = "run-exit-lease-live";
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        NodeWorkItemMapper nodeMapper = template.getMapper(NodeWorkItemMapper.class);
+        RootTreeBudgetStore budget = new MybatisRootTreeBudgetStore(
+                template.getMapper(RootTreeBudgetMapper.class));
+        RootTreeActivityBudget activity = new RootTreeActivityBudget(
+                template.getMapper(RootTreeBudgetMapper.class),
+                new MybatisChildRunIntentStore(template.getMapper(ChildRunIntentMapper.class)),
+                budget, 8, 8);
+        MybatisNodeWorkItemStore nodes = new MybatisNodeWorkItemStore(nodeMapper, activity);
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        NodeWorkItemIdentity identity = new NodeWorkItemIdentity(run, 0, "node-1", 0, 0);
+        createRun(run, 0, 0L);
+        createSegment(run, 0, identity.nodeId(), 0, 0, 0, null, 2L, 0L, "RUNNABLE");
+
+        int epoch = claimAndStart(nodes, transaction, identity, fenceFor(run), 0);
+        transaction.executeWithoutResult(ignored -> assertThat(nodes.commitSegmentResult(
+                identity, new NodeWorkItemVersions(2L, 0L, epoch), "{}", null).applied()).isTrue());
+        NodeWorkItem before = nodes.findByIdentity(identity).orElseThrow();
+        assertThat(before.getState()).isEqualTo("RESULT_COMMITTED");
+        assertThat(before.getClaimedBy()).isNotNull();
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_work_item WHERE run_id = '" + run
+                + "' AND node_id = 'node-1' AND lease_expires_at > CURRENT_TIMESTAMP")).isEqualTo(1);
+        assertThat(budget.snapshot(run).activeNodes()).isEqualTo(1);
+
+        List<NodeWorkItem> candidates = nodeMapper.scanUnreleasedExitedCandidates("stable", null, 0, 1000);
+        assertThat(candidates).filteredOn(item -> run.equals(item.getRunId())).isEmpty();
+
+        ExitedNodeWorkerReconciler reconciler = new ExitedNodeWorkerReconciler(nodeMapper, nodes,
+                () -> new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
+        transaction.executeWithoutResult(ignored -> reconciler.reconcile());
+
+        assertThat(budget.snapshot(run).activeNodes()).isEqualTo(1);
+        assertThat(nodeQuotaReleased(before.getId(), epoch)).isFalse();
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_tree_budget_operation "
+                + "WHERE operation_id = 'active-node:" + before.getId() + ":" + epoch
+                + "' AND state = 'CONFIRMED'")).isEqualTo(1);
+    }
+
+    /**
      * 退出额度对账只在本部署、本泳道内归还：别的部署与别的泳道的残留照既定口径归一次性清理，
      * 运行期不碰。三条 Run 的泄漏状态造得一模一样，只有部署标识与泳道不同。
      */

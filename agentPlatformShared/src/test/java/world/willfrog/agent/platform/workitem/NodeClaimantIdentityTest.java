@@ -1,6 +1,7 @@
 package world.willfrog.agent.platform.workitem;
 
 import org.junit.jupiter.api.Test;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -59,12 +60,19 @@ class NodeClaimantIdentityTest {
                 "dual-pool-node:v5@beta-test@" + "a".repeat(32) + "@extra")).isFalse();
     }
 
-    /** 部署标识最长 63 字符时标签仍落在数据库列的 128 上限内。 */
+    /**
+     * 部署标识最长 64 字符时标签仍落在数据库列的 128 上限内。
+     *
+     * <p>上限取自 {@code DeploymentIdentity.requireDeploymentId} 的校验模式，所以这里先让那条
+     * 校验认下这个长度，再算标签长度，避免注释里的数字与真实校验各说各话。</p>
+     */
     @Test
     void longestDeploymentStillFitsTheColumn() {
-        String deployment = "b" + "a".repeat(61) + "c";
-        assertThat(deployment).hasSize(63);
+        String deployment = "b" + "a".repeat(62) + "c";
+        assertThat(deployment).hasSize(64);
+        assertThat(DeploymentIdentity.requireDeploymentId(deployment)).isEqualTo(deployment);
         String claimant = NodeClaimantIdentity.claimant(deployment);
+        assertThat(claimant).hasSize(115);
         assertThat(claimant.length()).isLessThanOrEqualTo(128);
         assertThat(NodeClaimantIdentity.isCurrentProcess(claimant)).isTrue();
     }

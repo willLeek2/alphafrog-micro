@@ -19,8 +19,8 @@ public final class NodeClaimantIdentity {
     private NodeClaimantIdentity() { }
 
     /**
-     * 本进程写下的领取者标签。部署标识最长 63 字符、令牌固定 32 字符，
-     * 加上前缀与分隔符不超过 114，落在数据库列的 128 上限内。
+     * 本进程写下的领取者标签。部署标识最长 64 字符、令牌固定 32 字符，
+     * 加上前缀与分隔符不超过 115，落在数据库列的 128 上限内。
      */
     public static String claimant(String deploymentId) {
         if (deploymentId == null || deploymentId.isBlank()) {
