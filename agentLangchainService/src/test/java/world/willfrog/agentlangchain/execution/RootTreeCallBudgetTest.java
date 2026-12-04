@@ -34,15 +34,15 @@ class RootTreeCallBudgetTest {
         when(config.effectiveConfig()).thenReturn(new AgentRunBudgetService.EffectiveRunBudget(
                 600000, 2, 1, 300000, 3));
         NodeWorkItemIdentity turn = new NodeWorkItemIdentity("child", 1, "todo", 0, 0);
-        when(store.reserve(eq("parent"), anyString(), eq(RootTreeBudgetStore.Kind.LLM_CALL), eq(2L)))
-                .thenReturn(RootTreeBudgetStore.State.RESERVED, RootTreeBudgetStore.State.CONFIRMED);
+        when(store.reserveConfirmed(eq("parent"), anyString(), eq(RootTreeBudgetStore.Kind.LLM_CALL), eq(2L)))
+                .thenReturn(RootTreeBudgetStore.State.CONFIRMED);
 
         budget.beforeModelCall(turn, "0");
         budget.beforeModelCall(turn, "0");
 
-        verify(store, times(2)).reserve(eq("parent"), anyString(),
+        verify(store, times(2)).reserveConfirmed(eq("parent"), anyString(),
                 eq(RootTreeBudgetStore.Kind.LLM_CALL), eq(2L));
-        verify(store, times(1)).confirm(anyString());
+        verify(store, times(0)).confirm(anyString());
     }
 
     @Test
@@ -53,7 +53,7 @@ class RootTreeCallBudgetTest {
         when(roots.rootRunId("child")).thenReturn("parent");
         when(config.effectiveConfig()).thenReturn(new AgentRunBudgetService.EffectiveRunBudget(
                 600000, 2, 1, 300000, 3));
-        when(store.reserve(eq("parent"), anyString(), eq(RootTreeBudgetStore.Kind.TOOL_CALL), eq(1L)))
+        when(store.reserveConfirmed(eq("parent"), anyString(), eq(RootTreeBudgetStore.Kind.TOOL_CALL), eq(1L)))
                 .thenReturn(RootTreeBudgetStore.State.REJECTED);
         when(store.snapshot("parent")).thenReturn(new RootTreeBudgetStore.Snapshot(1, 1, 0, 0));
 

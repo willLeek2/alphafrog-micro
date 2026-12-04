@@ -101,6 +101,67 @@ class RootTreeBudgetPostgresContractTest {
         }
     }
 
+    @Test
+    void reserveConfirmedAllowsExactlyTheLimitUnderConcurrency() throws Exception {
+        String dsn = System.getenv("AF_STAGE5A_PG_DSN");
+        assumeTrue(dsn != null && !dsn.isBlank(), "未提供 AF_STAGE5A_PG_DSN：根树额度真库合同尚未验证");
+        String schema = "tree_budget_confirmed_" + UUID.randomUUID().toString().replace("-", "");
+        PGSimpleDataSource admin = source(dsn, null);
+        try (var connection = admin.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA " + schema);
+        }
+        try {
+            PGSimpleDataSource scoped = source(dsn, schema);
+            installSchema(scoped);
+            sessions = sessions(scoped);
+            try (var connection = scoped.getConnection(); var statement = connection.createStatement()) {
+                statement.execute("INSERT INTO alphafrog_agent_run(id) VALUES ('root-a')");
+            }
+
+            ExecutorService pool = Executors.newFixedThreadPool(10);
+            try {
+                CountDownLatch start = new CountDownLatch(1);
+                var tasks = new java.util.ArrayList<java.util.concurrent.Future<RootTreeBudgetStore.State>>();
+                for (int i = 0; i < 10; i++) {
+                    String operationId = "tool-" + i;
+                    tasks.add(pool.submit(() -> {
+                        start.await();
+                        return tx(store -> store.reserveConfirmed("root-a", operationId,
+                                RootTreeBudgetStore.Kind.TOOL_CALL, 5));
+                    }));
+                }
+                start.countDown();
+                long confirmed = 0;
+                long rejected = 0;
+                for (var task : tasks) {
+                    RootTreeBudgetStore.State state = task.get(20, TimeUnit.SECONDS);
+                    if (state == RootTreeBudgetStore.State.CONFIRMED) {
+                        confirmed++;
+                    } else if (state == RootTreeBudgetStore.State.REJECTED) {
+                        rejected++;
+                    }
+                }
+                assertThat(confirmed).isEqualTo(5);
+                assertThat(rejected).isEqualTo(5);
+            } finally {
+                pool.shutdownNow();
+            }
+            assertThat(tx(store -> store.snapshot("root-a")).toolCalls()).isEqualTo(5);
+            assertThat((Object) tx(store -> store.reserveConfirmed("root-a", "tool-0",
+                    RootTreeBudgetStore.Kind.TOOL_CALL, 5)))
+                    .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
+            assertThat(tx(store -> store.snapshot("root-a")).toolCalls()).isEqualTo(5);
+            assertThat((Object) tx(store -> store.reserveConfirmed("root-a", "tool-10",
+                    RootTreeBudgetStore.Kind.TOOL_CALL, 0)))
+                    .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
+            assertThat(tx(store -> store.snapshot("root-a")).toolCalls()).isEqualTo(5);
+        } finally {
+            try (var connection = admin.getConnection(); var statement = connection.createStatement()) {
+                statement.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
     private <T> T tx(Function<RootTreeBudgetStore, T> action) {
         try (SqlSession session = sessions.openSession(false)) {
             RootTreeBudgetStore store = new MybatisRootTreeBudgetStore(session.getMapper(RootTreeBudgetMapper.class));

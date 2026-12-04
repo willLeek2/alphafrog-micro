@@ -58,6 +58,49 @@ public class MybatisRootTreeBudgetStore implements RootTreeBudgetStore {
 
     @Override
     @Transactional
+    public State reserveConfirmed(String rootRunId, String operationId, Kind kind, long limit) {
+        requireId(rootRunId, "rootRunId", 64);
+        requireId(operationId, "operationId", 512);
+        if (kind == null) {
+            throw new IllegalArgumentException("根树额度类别不能为空");
+        }
+        if (kind != Kind.LLM_CALL && kind != Kind.TOOL_CALL) {
+            throw new IllegalArgumentException("只有模型调用与工具调用可以预占并直接确认：" + kind);
+        }
+        if (limit <= 0) {
+            // 不设次数上限：调用方已经过预算服务检查，这里不读写额度表。
+            return State.CONFIRMED;
+        }
+        // 根树行必须先存在；与旧路径不同，这里不做 SELECT ... FOR UPDATE 预锁，
+        // 上限判断由下面带条件的自增语句在行锁内完成。
+        mapper.ensureRoot(rootRunId);
+        if (mapper.insertConfirmedOperation(operationId, rootRunId, kind.name()) == 1) {
+            if (mapper.tryIncrement(rootRunId, kind.name(), limit) == 1) {
+                return State.CONFIRMED;
+            }
+            // 上限已满：删掉这条刚插入的操作记录，保持「拒绝不留记录」的旧语义。
+            if (mapper.deleteOperation(operationId) != 1) {
+                throw new IllegalStateException("额度拒绝后清理操作记录失败：" + operationId);
+            }
+            return State.REJECTED;
+        }
+        // 操作身份已存在：可能是同一调用重放，也可能是旧路径留下的 RESERVED 记录。
+        RootTreeBudgetOperationRow existing = mapper.operation(operationId);
+        if (existing == null) {
+            throw new IllegalStateException("操作身份冲突但读不到记录：" + operationId);
+        }
+        if (!rootRunId.equals(existing.getRootRunId()) || !kind.name().equals(existing.getKind())) {
+            throw new IllegalStateException("操作身份已用于其他根树或额度类别：" + operationId);
+        }
+        State state = State.valueOf(existing.getState());
+        if (state == State.RESERVED && mapper.updateState(operationId, "RESERVED", "CONFIRMED") != 1) {
+            throw new IllegalStateException("旧预留记录不能确认为已发生调用：" + operationId);
+        }
+        return state == State.RESERVED ? State.CONFIRMED : state;
+    }
+
+    @Override
+    @Transactional
     public State confirm(String operationId) {
         RootTreeBudgetOperationRow row = lockOperationTree(operationId);
         State state = State.valueOf(row.getState());

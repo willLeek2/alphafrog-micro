@@ -59,16 +59,14 @@ public class RootTreeCallBudget {
             config.checkBeforeToolCall();
         }
         String rootRunId = roots.rootRunId(runId);
-        RootTreeBudgetStore.State state = store.reserve(rootRunId, operationId, kind,
-                limit <= 0 ? Long.MAX_VALUE : limit);
+        // 预占与确认在同一次数据库事务中完成，避免两次根树行锁；上限不大于 0 时不访问额度表。
+        RootTreeBudgetStore.State state = store.reserveConfirmed(rootRunId, operationId, kind, limit);
         if (state == RootTreeBudgetStore.State.REJECTED) {
             long used = kind == RootTreeBudgetStore.Kind.LLM_CALL
                     ? store.snapshot(rootRunId).llmCalls() : store.snapshot(rootRunId).toolCalls();
             throw new RunBudgetException(dimension, used, limit, false);
         }
-        if (state == RootTreeBudgetStore.State.RESERVED) {
-            store.confirm(operationId);
-        } else if (state != RootTreeBudgetStore.State.CONFIRMED) {
+        if (state != RootTreeBudgetStore.State.CONFIRMED) {
             throw new IllegalStateException("调用额度处于不可重放状态：" + state);
         }
     }

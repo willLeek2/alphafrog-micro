@@ -32,6 +32,13 @@ public interface RootTreeBudgetMapper {
     int insertOperation(@Param("operationId") String operationId,
                         @Param("rootRunId") String rootRunId, @Param("kind") String kind);
 
+    /** 直接以已确认状态插入操作记录；同一操作身份已存在时返回 0，不报错。 */
+    int insertConfirmedOperation(@Param("operationId") String operationId,
+                                 @Param("rootRunId") String rootRunId, @Param("kind") String kind);
+
+    /** 删除刚插入但被上限拒绝的操作记录，保持与旧语义一致：拒绝时不留记录。 */
+    int deleteOperation(@Param("operationId") String operationId);
+
     int updateState(@Param("operationId") String operationId,
                     @Param("expected") String expected, @Param("next") String next);
 }

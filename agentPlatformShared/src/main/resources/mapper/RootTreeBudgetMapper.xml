@@ -138,6 +138,16 @@
         VALUES (#{operationId}, #{rootRunId}, #{kind}, 'RESERVED')
     </insert>
 
+    <insert id="insertConfirmedOperation">
+        INSERT INTO alphafrog_agent_run_tree_budget_operation(operation_id, root_run_id, kind, state)
+        VALUES (#{operationId}, #{rootRunId}, #{kind}, 'CONFIRMED')
+        ON CONFLICT (operation_id) DO NOTHING
+    </insert>
+
+    <delete id="deleteOperation">
+        DELETE FROM alphafrog_agent_run_tree_budget_operation WHERE operation_id = #{operationId}
+    </delete>
+
     <update id="updateState">
         UPDATE alphafrog_agent_run_tree_budget_operation
            SET state = #{next}, updated_at = CURRENT_TIMESTAMP
