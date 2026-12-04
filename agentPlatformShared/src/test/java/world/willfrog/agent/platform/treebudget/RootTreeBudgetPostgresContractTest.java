@@ -133,23 +133,31 @@ class RootTreeBudgetPostgresContractTest {
                 start.countDown();
                 long confirmed = 0;
                 long rejected = 0;
-                for (var task : tasks) {
-                    RootTreeBudgetStore.State state = task.get(20, TimeUnit.SECONDS);
+                String winningOperationId = null;
+                for (int i = 0; i < tasks.size(); i++) {
+                    RootTreeBudgetStore.State state = tasks.get(i).get(20, TimeUnit.SECONDS);
                     if (state == RootTreeBudgetStore.State.CONFIRMED) {
                         confirmed++;
+                        if (winningOperationId == null) {
+                            winningOperationId = "tool-" + i;
+                        }
                     } else if (state == RootTreeBudgetStore.State.REJECTED) {
                         rejected++;
                     }
                 }
                 assertThat(confirmed).isEqualTo(5);
                 assertThat(rejected).isEqualTo(5);
+                // 重放必须挑一个真的抢到名额的操作：拒绝路径会删掉操作记录，
+                // 重放被拒绝过的编号会按当时的额度重新判定，不能用固定编号赌线程顺序。
+                String replayOperationId = winningOperationId;
+                assertThat(replayOperationId).isNotNull();
+                assertThat(tx(store -> store.snapshot("root-a")).toolCalls()).isEqualTo(5);
+                assertThat((Object) tx(store -> store.reserveConfirmed("root-a", replayOperationId,
+                        RootTreeBudgetStore.Kind.TOOL_CALL, 5)))
+                        .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
             } finally {
                 pool.shutdownNow();
             }
-            assertThat(tx(store -> store.snapshot("root-a")).toolCalls()).isEqualTo(5);
-            assertThat((Object) tx(store -> store.reserveConfirmed("root-a", "tool-0",
-                    RootTreeBudgetStore.Kind.TOOL_CALL, 5)))
-                    .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
             assertThat(tx(store -> store.snapshot("root-a")).toolCalls()).isEqualTo(5);
             assertThat((Object) tx(store -> store.reserveConfirmed("root-a", "tool-10",
                     RootTreeBudgetStore.Kind.TOOL_CALL, 0)))
