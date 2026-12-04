@@ -430,31 +430,6 @@ class DualPoolRunAdmissionRegistryTest {
                 .containsEntry("isolatedRunCount", 0);
     }
 
-    @Test
-    void unconfirmedOldWorkerWaitsForTheNextScanInsteadOfIsolatingTheRun() {
-        Fixture fixture = new Fixture();
-        NodeWorkItem claimed = item("run-2", 3, "todo-1", 0, 0);
-        claimed.setState(NodeWorkItemState.CLAIMED.name());
-        claimed.setClaimEpoch(2);
-        claimed.setContextVersion(7L);
-        claimed.setRunControlVersion(2L);
-        claimed.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(claimed));
-        fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
-        when(fixture.workItems.requeueAbandonedClaim(any(), any(), any(), any()))
-                .thenThrow(new world.willfrog.agent.platform.workitem.NodeWorkerExitUnconfirmedException("still running"))
-                .thenReturn(NodeWorkItemMutationResult.success());
-
-        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
-
-        assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
-        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
-        verify(fixture.leaseStore).release(eq("run-2"), anyString(), anyLong());
-
-        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isTrue();
-        assertThat(fixture.registry.isAdmitted("run-2")).isTrue();
-    }
-
     /**
      * 一条完整 DAG 的 Run 下面混着一行别的版本的未完成分段：恢复事实自相矛盾，整条按坏记录处理。
      *

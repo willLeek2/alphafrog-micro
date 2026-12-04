@@ -72,6 +72,7 @@ import world.willfrog.agent.platform.service.AgentMessageService;
 import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.service.AgentRunEventRedisStore;
 import world.willfrog.agent.platform.service.AgentRunEventService;
+import world.willfrog.agent.platform.workitem.ExitedNodeWorkerReconciler;
 import world.willfrog.agent.platform.workitem.MybatisNodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemClaim;
@@ -80,6 +81,7 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.ServiceOwnershipFence;
 import world.willfrog.agent.platform.workitem.NodeWorkItemVersions;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import javax.sql.DataSource;
 import java.io.InputStream;
@@ -252,6 +254,177 @@ class Stage3WaitContractPostgresTest {
         transaction.executeWithoutResult(ignored -> nodes.acknowledgeWorkerExit(second, secondClaim.claimEpoch()));
         assertThat(budget.snapshot(runId).activeNodes()).isZero();
         assertThat(activity.hasUnreleasedActiveNodesByRun(runId)).isFalse();
+    }
+
+    /**
+     * 退出证明退役后，崩溃丢失的节点额度按租约列补归还：终态行租约已到期、挂起行租约为空，
+     * 两种都带着 CONFIRMED 的 ACTIVE_NODE 操作，对账之后计数各减一、操作变 RELEASED。
+     *
+     * <p>第三条 Run 核健康挂起：同样挂起，但线程的退出回执已经归还额度，操作是 RELEASED，
+     * 扫描不选它，计数不变。这一条证实「挂起状态仍为 CONFIRMED 就是回执丢失」这个前提，
+     * 也就是按租约列判定所依赖的那件事。三条 Run 各一个节点，与生产里一条 Run 同时只有一个
+     * 长工具挂起一致；断言只看本用例造的这三条 Run。</p>
+     */
+    @Test
+    void exitedWorkerReconcileReturnsLeakedNodeQuotaForTerminalAndSuspendedRows() throws Exception {
+        String terminalRun = "run-exit-terminal";
+        String leakedRun = "run-exit-suspended";
+        String healthyRun = "run-exit-healthy";
+        List<String> runs = List.of(terminalRun, leakedRun, healthyRun);
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        NodeWorkItemMapper nodeMapper = template.getMapper(NodeWorkItemMapper.class);
+        RootTreeBudgetStore budget = new MybatisRootTreeBudgetStore(
+                template.getMapper(RootTreeBudgetMapper.class));
+        RootTreeActivityBudget activity = new RootTreeActivityBudget(
+                template.getMapper(RootTreeBudgetMapper.class),
+                new MybatisChildRunIntentStore(template.getMapper(ChildRunIntentMapper.class)),
+                budget, 8, 8);
+        MybatisNodeWorkItemStore nodes = new MybatisNodeWorkItemStore(nodeMapper, activity);
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        NodeWorkItemIdentity terminal = new NodeWorkItemIdentity(terminalRun, 0, "node-1", 0, 0);
+        NodeWorkItemIdentity leaked = new NodeWorkItemIdentity(leakedRun, 0, "node-1", 0, 0);
+        NodeWorkItemIdentity healthy = new NodeWorkItemIdentity(healthyRun, 0, "node-1", 0, 0);
+        for (NodeWorkItemIdentity identity : List.of(terminal, leaked, healthy)) {
+            createRun(identity.runId(), 0, 0L);
+            createSegment(identity.runId(), 0, identity.nodeId(), 0, 0, 0, null, 2L, 0L, "RUNNABLE");
+        }
+
+        // 终态行：结果已提交、进程在 finally 回执前崩溃，租约按服务端时钟推到已到期。
+        int terminalEpoch = leakTerminalNode(nodes, transaction, terminal, fenceFor(terminalRun));
+        // 挂起行：长工具挂起把租约写成空值，退出回执丢失，额度留在 CONFIRMED。
+        int leakedEpoch = claimAndStart(nodes, transaction, leaked, fenceFor(leakedRun), 0);
+        suspendForLongTool(nodes, transaction, leaked, leakedEpoch, "op-leaked", "call-leaked");
+        // 健康挂起：同样挂起，但线程正常退出，finally 回执已经归还这一代的额度。
+        int healthyEpoch = claimAndStart(nodes, transaction, healthy, fenceFor(healthyRun), 0);
+        suspendForLongTool(nodes, transaction, healthy, healthyEpoch, "op-healthy", "call-healthy");
+        transaction.executeWithoutResult(ignored -> nodes.acknowledgeWorkerExit(healthy, healthyEpoch));
+        assertThat(budget.snapshot(terminalRun).activeNodes()).isEqualTo(1);
+        assertThat(budget.snapshot(leakedRun).activeNodes()).isEqualTo(1);
+        assertThat(budget.snapshot(healthyRun).activeNodes()).isZero();
+        assertThat(nodes.findByIdentity(leaked).orElseThrow().getState()).isEqualTo("WAITING");
+        assertThat(nodes.findByIdentity(leaked).orElseThrow().getLeaseExpiresAt()).isNull();
+
+        List<NodeWorkItem> candidates = nodeMapper.scanUnreleasedExitedCandidates("stable", null, 0, 1000);
+        assertThat(candidates).filteredOn(item -> runs.contains(item.getRunId()))
+                .extracting(NodeWorkItem::getRunId)
+                .containsExactlyInAnyOrder(terminalRun, leakedRun);
+
+        ExitedNodeWorkerReconciler reconciler = new ExitedNodeWorkerReconciler(nodeMapper, nodes,
+                () -> new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
+        transaction.executeWithoutResult(ignored -> reconciler.reconcile());
+
+        assertThat(budget.snapshot(terminalRun).activeNodes()).isZero();
+        assertThat(budget.snapshot(leakedRun).activeNodes()).isZero();
+        assertThat(budget.snapshot(healthyRun).activeNodes()).isZero();
+        assertThat(nodeQuotaReleased(nodes.findByIdentity(terminal).orElseThrow().getId(), terminalEpoch)).isTrue();
+        assertThat(nodeQuotaReleased(nodes.findByIdentity(leaked).orElseThrow().getId(), leakedEpoch)).isTrue();
+        assertThat(nodeQuotaReleased(nodes.findByIdentity(healthy).orElseThrow().getId(), healthyEpoch)).isTrue();
+        assertThat(activity.hasUnreleasedActiveNodesByRun(healthyRun)).isFalse();
+    }
+
+    /**
+     * 退出额度对账只在本部署、本泳道内归还：别的部署与别的泳道的残留照既定口径归一次性清理，
+     * 运行期不碰。三条 Run 的泄漏状态造得一模一样，只有部署标识与泳道不同。
+     */
+    @Test
+    void exitedWorkerReconcileStaysInsideThisDeploymentAndLane() throws Exception {
+        String mine = "run-exit-scope-mine";
+        String otherDeployment = "run-exit-scope-deployment";
+        String otherLane = "run-exit-scope-lane";
+        List<String> runs = List.of(mine, otherDeployment, otherLane);
+        for (String runId : runs) {
+            createRun(runId, 0, 0L);
+            createSegment(runId, 0, "node-leak", 0, 0, 0, null, 2L, 0L, "RUNNABLE");
+        }
+        execute("UPDATE alphafrog_agent_run SET deployment_id = 'other-deployment' "
+                + "WHERE id = '" + otherDeployment + "'");
+        execute("UPDATE alphafrog_agent_run SET lane_tag = 'lane-other' WHERE id = '" + otherLane + "'");
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        NodeWorkItemMapper nodeMapper = template.getMapper(NodeWorkItemMapper.class);
+        RootTreeBudgetStore budget = new MybatisRootTreeBudgetStore(
+                template.getMapper(RootTreeBudgetMapper.class));
+        RootTreeActivityBudget activity = new RootTreeActivityBudget(
+                template.getMapper(RootTreeBudgetMapper.class),
+                new MybatisChildRunIntentStore(template.getMapper(ChildRunIntentMapper.class)),
+                budget, 8, 8);
+        MybatisNodeWorkItemStore nodes = new MybatisNodeWorkItemStore(nodeMapper, activity);
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        for (String runId : runs) {
+            leakTerminalNode(nodes, transaction, new NodeWorkItemIdentity(runId, 0, "node-leak", 0, 0),
+                    fenceFor(runId));
+            assertThat(budget.snapshot(runId).activeNodes()).isEqualTo(1);
+        }
+
+        List<NodeWorkItem> candidates = nodeMapper.scanUnreleasedExitedCandidates("stable", null, 0, 1000);
+        assertThat(candidates).filteredOn(item -> runs.contains(item.getRunId()))
+                .extracting(NodeWorkItem::getRunId).containsExactly(mine);
+
+        ExitedNodeWorkerReconciler reconciler = new ExitedNodeWorkerReconciler(nodeMapper, nodes,
+                () -> new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
+        transaction.executeWithoutResult(ignored -> reconciler.reconcile());
+
+        assertThat(budget.snapshot(mine).activeNodes()).isZero();
+        assertThat(budget.snapshot(otherDeployment).activeNodes()).isEqualTo(1);
+        assertThat(budget.snapshot(otherLane).activeNodes()).isEqualTo(1);
+        // 泳道非空时按泳道相等过滤：本进程服务 lane-other 时才轮到那条残留。
+        List<NodeWorkItem> laneCandidates = nodeMapper.scanUnreleasedExitedCandidates(
+                "stable", "lane-other", 0, 1000);
+        assertThat(laneCandidates).filteredOn(item -> runs.contains(item.getRunId()))
+                .extracting(NodeWorkItem::getRunId).containsExactly(otherLane);
+    }
+
+    /**
+     * 扫描之后、归还之前该工作项被重新领取：归还按领取代际比对跳过，新代际的额度操作不受影响。
+     *
+     * <p>时序按真实路径排：扫描选中旧代际（挂起链上租约为空、额度仍 CONFIRMED）→ 原线程的退出
+     * 回执迟到但落库，旧代际归还 → 恢复分段被重新领取，代际加一 → 对账器拿着旧代际来归还，
+     * 重读行时发现代际已前进，跳过。</p>
+     */
+    @Test
+    void exitedWorkerReconcileSkipsTheEpochThatWasClaimedAgainAfterTheScan() throws Exception {
+        String runId = "run-exit-epoch-race";
+        createRun(runId, 0, 0L);
+        createSegment(runId, 0, "node-race", 0, 0, 1, "exit-worker", 2L, 0L, "RESUMABLE");
+        execute("UPDATE alphafrog_agent_run_work_item SET lease_expires_at = NULL "
+                + "WHERE run_id = '" + runId + "' AND node_id = 'node-race'");
+        ServiceOwnershipFence fence = fenceFor(runId);
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        NodeWorkItemMapper nodeMapper = template.getMapper(NodeWorkItemMapper.class);
+        RootTreeBudgetStore budget = new MybatisRootTreeBudgetStore(
+                template.getMapper(RootTreeBudgetMapper.class));
+        RootTreeActivityBudget activity = new RootTreeActivityBudget(
+                template.getMapper(RootTreeBudgetMapper.class),
+                new MybatisChildRunIntentStore(template.getMapper(ChildRunIntentMapper.class)),
+                budget, 8, 8);
+        MybatisNodeWorkItemStore nodes = new MybatisNodeWorkItemStore(nodeMapper, activity);
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        NodeWorkItemIdentity identity = new NodeWorkItemIdentity(runId, 0, "node-race", 0, 0);
+        NodeWorkItem row = nodes.findByIdentity(identity).orElseThrow();
+        // 旧代际的额度操作按真实预算语句造成 CONFIRMED：回执丢失时就是这个状态。
+        transaction.executeWithoutResult(ignored -> {
+            String root = activity.lockForRun(runId);
+            assertThat(activity.reserveNode(root, row, 1)).isEqualTo(RootTreeBudgetStore.State.RESERVED);
+            activity.confirmNode(row, 1);
+        });
+        assertThat(budget.snapshot(runId).activeNodes()).isEqualTo(1);
+
+        List<NodeWorkItem> candidates = nodeMapper.scanUnreleasedExitedCandidates("stable", null, 0, 1000);
+        NodeWorkItem scanned = candidates.stream()
+                .filter(item -> runId.equals(item.getRunId())).findFirst().orElseThrow();
+        assertThat(scanned.getClaimEpoch()).isEqualTo(1);
+
+        // 扫描之后原线程的退出回执落库，随后恢复分段被重新领取。
+        transaction.executeWithoutResult(ignored -> nodes.acknowledgeWorkerExit(identity, 1));
+        int newEpoch = claimAndStart(nodes, transaction, identity, fence, 1);
+        assertThat(newEpoch).isEqualTo(2);
+        assertThat(budget.snapshot(runId).activeNodes()).isEqualTo(1);
+
+        boolean released = Boolean.TRUE.equals(transaction.execute(ignored ->
+                nodes.reconcileExitedWorker(identity, scanned.getClaimEpoch())));
+        assertThat(released).isFalse();
+        assertThat(budget.snapshot(runId).activeNodes()).isEqualTo(1);
+        assertThat(nodeQuotaReleased(row.getId(), newEpoch)).isFalse();
+        assertThat(nodeQuotaReleased(row.getId(), 1)).isTrue();
     }
 
     // ==================== 反例约束 ====================
@@ -2995,6 +3168,72 @@ class Stage3WaitContractPostgresTest {
             assertThat(session.getMapper(NodeWorkItemMapper.class)
                     .insert(item, fence.ownerInstanceId(), fence.fencingToken())).isEqualTo(1);
         }
+    }
+
+    /** 领取并进入执行中，返回新的领取代际：退出额度用例的前置都从这里开始。 */
+    private static int claimAndStart(MybatisNodeWorkItemStore nodes, TransactionTemplate transaction,
+                                     NodeWorkItemIdentity identity, ServiceOwnershipFence fence,
+                                     int expectedClaimEpoch) {
+        NodeWorkItemClaim claim = transaction.execute(ignored -> nodes.claim(identity,
+                new NodeWorkItemVersions(2L, 0L, expectedClaimEpoch), "exit-worker",
+                java.time.Duration.ofMinutes(1), SchedulerVersion.DUAL_POOL_V2, fence).orElseThrow());
+        assertThat(claim).isNotNull();
+        transaction.executeWithoutResult(ignored -> assertThat(nodes.startExecution(
+                identity, claim.claimEpoch(), "exit-worker").applied()).isTrue());
+        return claim.claimEpoch();
+    }
+
+    /**
+     * 长工具挂起，走真实的 {@code suspendForToolJob} 语句：分段进 WAITING、租约写成空值，
+     * 节点额度仍留在 CONFIRMED，等线程退出回执归还。
+     *
+     * <p>该语句要求 Run 已经原子切到 WAITING_TOOL_JOB 且锚点里冻结了工作项身份与四类版本
+     * （生产由长工具收尾那一步写），这里按同样的字段造好前置再调用。</p>
+     */
+    private static void suspendForLongTool(MybatisNodeWorkItemStore nodes, TransactionTemplate transaction,
+                                           NodeWorkItemIdentity identity, int claimEpoch,
+                                           String operationId, String toolCallId) throws Exception {
+        execute("UPDATE alphafrog_agent_run SET status = 'WAITING_TOOL_JOB', tool_job_anchor_json = '"
+                + longToolAnchor(identity, claimEpoch, operationId, toolCallId) + "'::jsonb "
+                + "WHERE id = '" + identity.runId() + "'");
+        transaction.executeWithoutResult(ignored -> assertThat(nodes.suspendForToolJob(
+                identity, new NodeWorkItemVersions(2L, 0L, claimEpoch), "exit-worker",
+                operationId, toolCallId, 1).applied()).isTrue());
+    }
+
+    /** 锚点里冻结的工作项身份与版本：与 suspendForToolJob 语句逐项比对的那几个字段。 */
+    private static String longToolAnchor(NodeWorkItemIdentity identity, int claimEpoch,
+                                         String operationId, String toolCallId) {
+        return "{\"operationId\":\"" + operationId + "\",\"toolCallId\":\"" + toolCallId
+                + "\",\"attempt\":1,\"workItemPlanGeneration\":" + identity.planGeneration()
+                + ",\"workItemNodeId\":\"" + identity.nodeId()
+                + "\",\"workItemNodeAttempt\":" + identity.nodeAttempt()
+                + ",\"workItemSegmentSequence\":" + identity.segmentSequence()
+                + ",\"workItemContextVersion\":2,\"workItemRunControlVersion\":0"
+                + ",\"workItemClaimEpoch\":" + claimEpoch + "}";
+    }
+
+    /**
+     * 造一条「结果已提交、退出回执丢失」的终态行：额度留在 CONFIRMED，租约按服务端时钟推到已到期。
+     * 返回这一代的领取代际。
+     */
+    private static int leakTerminalNode(MybatisNodeWorkItemStore nodes, TransactionTemplate transaction,
+                                        NodeWorkItemIdentity identity, ServiceOwnershipFence fence)
+            throws Exception {
+        int epoch = claimAndStart(nodes, transaction, identity, fence, 0);
+        transaction.executeWithoutResult(ignored -> assertThat(nodes.commitSegmentResult(
+                identity, new NodeWorkItemVersions(2L, 0L, epoch), "{}", null).applied()).isTrue());
+        execute("UPDATE alphafrog_agent_run_work_item SET lease_expires_at = "
+                + "CURRENT_TIMESTAMP - interval '1 minute' WHERE run_id = '" + identity.runId()
+                + "' AND node_id = '" + identity.nodeId() + "'");
+        return epoch;
+    }
+
+    /** 某一代节点额度操作是否已归还：操作编号由工作项行号与领取代际拼成。 */
+    private static boolean nodeQuotaReleased(long itemId, int claimEpoch) throws Exception {
+        return countRows("SELECT count(*) FROM alphafrog_agent_run_tree_budget_operation "
+                + "WHERE operation_id = 'active-node:" + itemId + ":" + claimEpoch
+                + "' AND state = 'RELEASED'") == 1;
     }
 
     /**

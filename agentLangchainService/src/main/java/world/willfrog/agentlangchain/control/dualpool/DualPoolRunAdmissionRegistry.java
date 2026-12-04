@@ -18,7 +18,6 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.observability.ObservabilityEvents;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
-import world.willfrog.agent.platform.workitem.NodeWorkerExitUnconfirmedException;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
 import world.willfrog.agent.platform.workitem.NodeWorkItemState;
@@ -575,15 +574,9 @@ public class DualPoolRunAdmissionRegistry {
             log.warn("这条 Run 的服务所有权在别人手上，本进程不接手: runId={}", runId);
             return null;
         }
-        try {
-            if (!requeueAbandonedClaims(run, items)) {
-                releaseFreshlyTaken(runId, acquired.get(), alreadyMine);
-                return "claim_requeue_left_claimed";
-            }
-        } catch (NodeWorkerExitUnconfirmedException waitingForExit) {
+        if (!requeueAbandonedClaims(run, items)) {
             releaseFreshlyTaken(runId, acquired.get(), alreadyMine);
-            log.info("旧节点执行者尚未确认退出，保留工作项和额度等待下轮恢复：runId={}", runId);
-            return null;
+            return "claim_requeue_left_claimed";
         }
         knownRunIds.add(runId);
         if (!admitExistingRun(runId)) {
@@ -601,9 +594,9 @@ public class DualPoolRunAdmissionRegistry {
     /**
      * 把死在领取态的分段放回可领取状态，并核对没有哪一条还留在领取态。
      *
-     * <p>服务所有权只证明本进程此刻有权修改这条 Run，不证明旧节点线程已经退出；
-     * 工作项存储会先核对旧执行者的退出事实，才放回并归还旧额度。放回时代际加一，
-     * 旧提交因代际不符被拒。服务所有权也进入更新条件，避免服务所有权换主后误改新主人的行。</p>
+     * <p>服务所有权只证明本进程此刻有权修改这条 Run。放回时代际加一，旧领取者之后的提交
+     * 因代际不符被拒，旧代际的额度在同一条语句的事务里归还，重复归还幂等。服务所有权也
+     * 进入更新条件，避免服务所有权换主后误改新主人的行。</p>
      *
      * @return true 表示这条 Run 已经没有留在领取态的分段
      */
