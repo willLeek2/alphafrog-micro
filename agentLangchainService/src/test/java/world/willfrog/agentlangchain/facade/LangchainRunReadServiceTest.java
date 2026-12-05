@@ -144,9 +144,9 @@ class LangchainRunReadServiceTest {
         verify(runMapper, never()).updateStatus(anyString(), anyString(), any(), any());
         verify(eventService, never()).append(eq("r1"), eq("u1"), eq("RUN_EXPIRED"), anyMap());
         verify(eventService).listByRunIdAfterSeqFromDatabase("r1", 0, 201);
-        verify(eventService).findLatestByRunIdFromDatabase("r1");
         verify(eventService).listByRunIdFromDatabase("r1");
-        verify(eventService).findMaxSeqFromDatabase("r1");
+        verify(eventService, never()).findLatestByRunIdFromDatabase(anyString());
+        verify(eventService, never()).findMaxSeqFromDatabase(anyString());
         verify(eventService, never()).listByRunIdAfterSeq(anyString(), anyInt(), anyInt());
         verify(eventService, never()).findLatestByRunId(anyString());
         verify(eventService, never()).listByRunId(anyString());
@@ -338,8 +338,7 @@ class LangchainRunReadServiceTest {
         when(stateStore.buildProgressJson("r1", run.getPlanJson())).thenReturn("{\"progress\":true}");
         when(observabilityService.loadObservabilitySummaryJson("r1", run.getSnapshotJson())).thenReturn("{\"summary\":true}");
         when(observabilityService.isFullObservabilityAvailable("r1", run.getSnapshotJson())).thenReturn(true);
-        when(eventService.listByRunId("r1")).thenReturn(List.of());
-        when(eventService.findMaxSeq("r1")).thenReturn(4);
+        when(eventService.listByRunIdFromDatabase("r1")).thenReturn(List.of());
 
         var status = service.getStatus(GetAgentRunStatusRequest.newBuilder()
                 .setUserId("u1")
@@ -350,6 +349,8 @@ class LangchainRunReadServiceTest {
         assertEquals("{\"summary\":true}", status.getObservabilitySummaryJson());
         assertTrue(status.getObservabilityFullAvailable());
         verify(observabilityService, never()).loadObservabilityJson(anyString(), any());
+        verify(runMapper, never()).updateStatus(anyString(), anyString(), any(), any());
+        verify(eventService, never()).append(anyString(), anyString(), anyString(), anyMap());
     }
 
     @Test
@@ -380,11 +381,9 @@ class LangchainRunReadServiceTest {
         AgentRun run = run("{\"run_provider\":\"legacy\"}");
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run);
         when(stateStore.loadPlan("r1")).thenReturn(Optional.empty());
-        when(eventService.findLatestByRunId("r1")).thenReturn(event(1, "EXECUTION_STARTED"));
         when(observabilityService.loadObservabilitySummaryJson(eq("r1"), any()))
                 .thenReturn("{\"existing\":true}");
-        when(eventService.listByRunId("r1")).thenReturn(List.of());
-        when(eventService.findMaxSeq("r1")).thenReturn(5);
+        when(eventService.listByRunIdFromDatabase("r1")).thenReturn(List.of(event(1, "EXECUTION_STARTED")));
         DataAnalysisObservabilitySnapshot snapshot = DataAnalysisObservabilityContractFixtures.canonicalV1();
         when(dataAnalysisQuery.findSummaryByRunId(
                 "r1", DataAnalysisObservabilityReadMode.TERMINAL_DB_ONLY))
@@ -431,11 +430,9 @@ class LangchainRunReadServiceTest {
         AgentRun run = run("{\"run_provider\":\"legacy\"}");
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run);
         when(stateStore.loadPlan("r1")).thenReturn(Optional.empty());
-        when(eventService.findLatestByRunId("r1")).thenReturn(event(1, "EXECUTION_STARTED"));
         when(observabilityService.loadObservabilitySummaryJson(eq("r1"), any()))
                 .thenReturn("{\"existing\":true}");
-        when(eventService.listByRunId("r1")).thenReturn(List.of());
-        when(eventService.findMaxSeq("r1")).thenReturn(5);
+        when(eventService.listByRunIdFromDatabase("r1")).thenReturn(List.of(event(1, "EXECUTION_STARTED")));
 
         var status = service.getStatus(GetAgentRunStatusRequest.newBuilder()
                 .setUserId("u1").setId("r1").build());
@@ -450,11 +447,9 @@ class LangchainRunReadServiceTest {
         AgentRun run = run("{\"run_provider\":\"legacy\"}");
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run);
         when(stateStore.loadPlan("r1")).thenReturn(Optional.empty());
-        when(eventService.findLatestByRunId("r1")).thenReturn(event(1, "EXECUTION_STARTED"));
         when(observabilityService.loadObservabilitySummaryJson(eq("r1"), any()))
                 .thenReturn("{\"existing\":true}");
-        when(eventService.listByRunId("r1")).thenReturn(List.of());
-        when(eventService.findMaxSeq("r1")).thenReturn(5);
+        when(eventService.listByRunIdFromDatabase("r1")).thenReturn(List.of(event(1, "EXECUTION_STARTED")));
         when(dataAnalysisQuery.findSummaryByRunId(
                 "r1", DataAnalysisObservabilityReadMode.TERMINAL_DB_ONLY))
                 .thenThrow(new RuntimeException("模拟查询失败"));
@@ -471,12 +466,10 @@ class LangchainRunReadServiceTest {
         AgentRun run = run("{\"run_provider\":\"legacy\"}");
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run);
         when(stateStore.loadPlan("r1")).thenReturn(Optional.empty());
-        when(eventService.findLatestByRunId("r1")).thenReturn(event(1, "EXECUTION_STARTED"));
         // 非法 JSON（非对象）
         when(observabilityService.loadObservabilitySummaryJson(eq("r1"), any()))
                 .thenReturn("\"not-an-object\"");
-        when(eventService.listByRunId("r1")).thenReturn(List.of());
-        when(eventService.findMaxSeq("r1")).thenReturn(5);
+        when(eventService.listByRunIdFromDatabase("r1")).thenReturn(List.of(event(1, "EXECUTION_STARTED")));
         DataAnalysisObservabilitySnapshot snapshot = DataAnalysisObservabilityContractFixtures.canonicalV1();
         when(dataAnalysisQuery.findSummaryByRunId(
                 "r1", DataAnalysisObservabilityReadMode.TERMINAL_DB_ONLY))
@@ -494,12 +487,10 @@ class LangchainRunReadServiceTest {
         AgentRun run = run("{\"run_provider\":\"legacy\"}");
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run);
         when(stateStore.loadPlan("r1")).thenReturn(Optional.empty());
-        when(eventService.findLatestByRunId("r1")).thenReturn(event(1, "EXECUTION_STARTED"));
         // 合法空对象带空白，必须以 isObject() 接受
         when(observabilityService.loadObservabilitySummaryJson(eq("r1"), any()))
                 .thenReturn("{ }");
-        when(eventService.listByRunId("r1")).thenReturn(List.of());
-        when(eventService.findMaxSeq("r1")).thenReturn(5);
+        when(eventService.listByRunIdFromDatabase("r1")).thenReturn(List.of(event(1, "EXECUTION_STARTED")));
         var snapshot = DataAnalysisObservabilityContractFixtures.canonicalV1();
         when(dataAnalysisQuery.findSummaryByRunId(
                 "r1", DataAnalysisObservabilityReadMode.TERMINAL_DB_ONLY))
@@ -519,7 +510,7 @@ class LangchainRunReadServiceTest {
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run);
         when(stateStore.loadPlan("r1")).thenReturn(Optional.empty());
         when(observabilityService.loadObservabilitySummaryJson(eq("r1"), any())).thenReturn("{}");
-        when(eventService.listByRunId("r1")).thenReturn(List.of());
+        when(eventService.listByRunIdFromDatabase("r1")).thenReturn(List.of());
         DataAnalysisObservabilitySnapshot snapshot = DataAnalysisObservabilityContractFixtures.canonicalV1();
         when(dataAnalysisQuery.findSummaryByRunId(
                 "r1", DataAnalysisObservabilityReadMode.RUNNING_CACHE_FIRST))
@@ -551,9 +542,9 @@ class LangchainRunReadServiceTest {
         verify(dataAnalysisQuery).findSummaryByRunId(
                 "r1", DataAnalysisObservabilityReadMode.DIAGNOSTIC_DB_ONLY);
         verify(dataAnalysisQuery, never()).findByRunId(anyString(), any());
-        verify(eventService).findLatestByRunIdFromDatabase("r1");
         verify(eventService).listByRunIdFromDatabase("r1");
-        verify(eventService).findMaxSeqFromDatabase("r1");
+        verify(eventService, never()).findLatestByRunIdFromDatabase(anyString());
+        verify(eventService, never()).findMaxSeqFromDatabase(anyString());
         verify(eventService, never()).findLatestByRunId(anyString());
         verify(eventService, never()).listByRunId(anyString());
         verify(eventService, never()).findMaxSeq(anyString());

@@ -20,6 +20,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 调度参数的取值顺序、来源与读数。
@@ -329,6 +330,20 @@ class DualPoolSchedulerSettingsTest {
 
         assertThat(pages.intValue()).isEqualTo(3);
         assertThat(pages.hotChangeable()).as("只在启动补扫那一刻读一次").isFalse();
+    }
+
+    /** 进程泳道与部署身份共用同一套归一化：空白与 main-beta 算主泳道，格式不合法直接拒绝。 */
+    @Test
+    void laneTagUsesTheSameNormalizationAsDeploymentIdentity() {
+        assertThat(TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", "main-beta")
+                .processLaneTag()).isNull();
+        assertThat(TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", " ")
+                .processLaneTag()).isNull();
+        assertThat(TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", "req01-step2")
+                .processLaneTag()).isEqualTo("req01-step2");
+        assertThatThrownBy(() -> TestSchedulerSettings.propertyOnly(
+                "AF_LANE_TRAFFIC_SCOPE_ID", "Lane_A").processLaneTag())
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     /** 环境属性写了个不是数字的值：用默认值，并把原因写清楚。 */

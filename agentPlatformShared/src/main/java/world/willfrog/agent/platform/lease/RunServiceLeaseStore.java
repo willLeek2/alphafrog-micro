@@ -23,7 +23,7 @@ public interface RunServiceLeaseStore {
 
     /**
      * 创建时写下的到期时间已经过了，运行还停在已接收、规划中、执行中或总结中：
-     * 部署、代际、泳道与 {@code scope} 一致时，换持有人并把代际号加一。
+     * 部署、泳道与 {@code scope} 一致时，换持有人并把代际号加一。
      *
      * <p>别人的服务所有权还没到期也接得走。等待外部工具作业和正在取消不在此列。
      * {@code expectedOwner} 是调用方这一轮读到的持有人；语句要求当前持有人仍是这一位。
@@ -32,14 +32,14 @@ public interface RunServiceLeaseStore {
     Optional<RunServiceLease> acquirePastDeadline(String runId, String ownerInstanceId, Duration ttl,
                                                   ServiceOwnershipScope scope, String expectedOwner);
 
-    /** 续期：还是这一位、这一代，并且运行的部署、代际、泳道与 scope 一致，才续得上。 */
+    /** 续期：还是这一位、这一代，并且运行的部署、泳道与 scope 一致，才续得上。 */
     boolean renew(String runId, String ownerInstanceId, long fencingToken, Duration ttl,
                   ServiceOwnershipScope scope);
 
     /**
-     * 把这一位持有的、对应运行还在进行、且部署代际泳道与 scope 一致的服务所有权续一遍，返回续上的行数。
+     * 把这一位持有的、对应运行还在进行、且部署泳道与 scope 一致的服务所有权续一遍，返回续上的行数。
      *
-     * <p>已经结束的运行不再续。部署、代际或泳道对不上的也不续，避免一个进程一直握住别的部署的运行。</p>
+     * <p>已经结束的运行不再续。部署或泳道对不上的也不续，避免一个进程一直握住别的部署的运行。</p>
      */
     int renewOwned(String ownerInstanceId, Duration ttl, ServiceOwnershipScope scope);
 

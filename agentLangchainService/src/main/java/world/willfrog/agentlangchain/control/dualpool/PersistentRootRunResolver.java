@@ -34,6 +34,6 @@ public class PersistentRootRunResolver implements RootRunResolver {
     public List<String> listReservedRootRunIds(String afterRootRunId, int limit) {
         DeploymentIdentity identity = ownership.requireIdentity();
         return childRunIntentStore.listReservedRootRunIdsForDeployment(afterRootRunId, limit,
-                identity.deploymentId(), identity.generationId());
+                identity.deploymentId(), identity.laneTag());
     }
 }

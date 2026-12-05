@@ -35,11 +35,9 @@ import world.willfrog.agent.platform.capacity.SchedulerPauseDecision;
 import world.willfrog.agent.platform.capacity.SchedulerStateStore;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
+import world.willfrog.agent.platform.experiment.ExperimentRunPreparation;
 import world.willfrog.agent.platform.mapper.AcceptanceReleasePointMapper;
 import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
-import world.willfrog.agent.platform.service.AgentRunEventProjectionRepair;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.ChildRunIntentMapper;
 import world.willfrog.agent.platform.coordination.MybatisRunCoordinationStore;
@@ -53,12 +51,16 @@ import world.willfrog.agent.platform.coordination.RunCoordination;
 import world.willfrog.agent.platform.coordination.RunCoordinationDeferReason;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
 import world.willfrog.agent.platform.mapper.MigrationStatements;
+import world.willfrog.agent.platform.mapper.Stage3MigrationPlan;
+import world.willfrog.agent.platform.asynctask.AsyncToolTask;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskStore;
+import world.willfrog.agent.platform.asynctask.MybatisAsyncToolTaskStore;
 import world.willfrog.agent.platform.mapper.NodeWorkItemMapper;
 import world.willfrog.agent.platform.mapper.RunCoordinationMapper;
 import world.willfrog.agent.platform.mapper.RootTreeBudgetMapper;
 import world.willfrog.agent.platform.mapper.SchedulerStateMapper;
 import world.willfrog.agent.platform.mapper.WaitGroupMapper;
-import world.willfrog.agent.platform.mapper.WaitMemberStopMapper;
+import world.willfrog.agent.platform.mapper.AsyncToolTaskMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.treebudget.MybatisRootTreeBudgetStore;
 import world.willfrog.agent.platform.treebudget.RootTreeActivityBudget;
@@ -70,6 +72,7 @@ import world.willfrog.agent.platform.service.AgentMessageService;
 import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.service.AgentRunEventRedisStore;
 import world.willfrog.agent.platform.service.AgentRunEventService;
+import world.willfrog.agent.platform.workitem.ExitedNodeWorkerReconciler;
 import world.willfrog.agent.platform.workitem.MybatisNodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemClaim;
@@ -78,6 +81,7 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.ServiceOwnershipFence;
 import world.willfrog.agent.platform.workitem.NodeWorkItemVersions;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import javax.sql.DataSource;
 import java.io.InputStream;
@@ -89,6 +93,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -109,10 +115,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 证据要在负责人授权的外部 PostgreSQL 上跑出来。</p>
  *
  * <p>做法：建一个临时 schema，用数据源自己的 schema 属性指到它（建表之前先读回
- * {@code current_schema()} 确认写入落在这里）→ 走真实升级链（init 建表脚本加各版本升级脚本，一路升到
- * 006）→ 把这一阶段的各份脚本按顺序整份执行两遍（第二遍要一样通过，证明脚本可重复执行）
- * → 逐条插反例确认被约束拒绝 → 再用真的 MyBatis 语句跑并发用例（成员只结束一次、最后成员只产生一次
- * 恢复资格、组只齐备一次、旧领取提交为零、同一条恢复资格只被消费一次）→ 收尾删掉整个 schema。</p>
+ * {@code current_schema()} 确认写入落在这里）→ 走真实升级链（init 建表脚本加各版本升级脚本，按
+ * migrate.py 的排序一路升到 025，见 {@link Stage3MigrationPlan}）→ 把 007…021 与 027 按顺序
+ * 整份执行两遍（第二遍要一样通过，证明脚本可重复执行；027 删掉已无查询使用的接收事实修补索引）
+ * → 逐条插反例确认被约束拒绝 → 026 异步任务表迁移与 028 子运行意图泳道列再各自整份执行一次
+ * （它们带一次性搬运行或回填，不参与上面的两遍重跑）→ 再用真的
+ * MyBatis 语句跑并发用例（成员只结束一次、最后成员只产生一次恢复资格、组只齐备一次、旧领取提交
+ * 为零、同一条恢复资格只被消费一次）→ 收尾删掉整个 schema。</p>
  *
  * <p>正式出证据时要同时置上 {@code AF_STAGE3_PG_DSN} 与 {@code AF_STAGE3_PG_REQUIRED}：后者让缺连接串
  * 变成一条失败用例，而不是一次「跳过」——跳过的报告照样能让 Maven 以 0 退出，光看退出码会把没跑当跑过。</p>
@@ -125,23 +134,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class Stage3WaitContractPostgresTest {
 
-    private static final String STAGE3_SCRIPT = "007_agent_run_dag_wait_group.sql";
-    private static final String DISPATCH_PROOF_SCRIPT = "008_agent_run_wait_member_dispatch_proof.sql";
-    private static final String CONSUMED_BY_SCRIPT = "009_agent_run_recovery_consumed_by_check.sql";
-    private static final String REPAIR_INDEX_SCRIPT = "010_agent_run_event_received_repair_index.sql";
-    private static final String SERVICE_LEASE_SCRIPT = "011_agent_run_service_lease.sql";
-    private static final String SHARED_CANDIDATE_SCRIPT = "012_agent_run_coordination_shared_candidate.sql";
-    private static final String RECOVERY_CLOSE_SCRIPT =
-            "013_agent_run_recovery_notification_close.sql";
-    private static final String ACCEPTANCE_FIXTURE_SCRIPT =
-            "014_agent_run_acceptance_fixture.sql";
-    private static final String RELEASE_POINT_SCRIPT = "015_agent_run_release_point.sql";
-    private static final String FIXTURE_CALL_SCRIPT = "016_agent_run_acceptance_fixture_call.sql";
-    private static final String FIXTURE_POLICY_SCRIPT = "017_agent_run_acceptance_fixture_policy.sql";
-    private static final String CHILD_INTENT_SCRIPT = "018_agent_run_child_intent.sql";
-    private static final String TREE_BUDGET_SCRIPT = "019_agent_run_tree_budget.sql";
-    private static final String WAIT_MEMBER_STOP_SCRIPT = "020_agent_run_wait_member_stop.sql";
-    private static final String TREE_ACTIVITY_SCRIPT = "021_agent_run_tree_activity_gate.sql";
     /** 轮转用例自己造的四条 Run：断言只看这几条，别的用例留下的行不参与。 */
     private static final List<String> ROTATION_RUNS =
             List.of("run-cold", "run-warm", "run-hot", "run-legacy");
@@ -179,6 +171,7 @@ class Stage3WaitContractPostgresTest {
         assertThat(currentSchema()).as("所有连接都必须落在本次随机临时 schema 里").isEqualTo(SCHEMA);
         applyUpgradeChain();
         applyStage3ScriptsTwice();
+        applyOneShotScriptsOnce();
         // 空表与列形状的检查放在这里：这些用例共用同一个 schema，JUnit 又不保证方法顺序，
         // 放到某一条用例里断言「表还是空的」会变成顺序依赖。
         assertFreshlyMigratedSchema();
@@ -263,6 +256,226 @@ class Stage3WaitContractPostgresTest {
         assertThat(activity.hasUnreleasedActiveNodesByRun(runId)).isFalse();
     }
 
+    /**
+     * 退出证明退役后，崩溃丢失的节点额度按租约列补归还：终态行租约已到期、挂起行租约为空，
+     * 两种都带着 CONFIRMED 的 ACTIVE_NODE 操作，对账之后计数各减一、操作变 RELEASED。
+     *
+     * <p>第三条 Run 核健康挂起：同样挂起，但线程的退出回执已经归还额度，操作是 RELEASED，
+     * 扫描不选它，计数不变。这一条证实「挂起状态仍为 CONFIRMED 就是回执丢失」这个前提，
+     * 也就是按租约列判定所依赖的那件事。三条 Run 各一个节点，与生产里一条 Run 同时只有一个
+     * 长工具挂起一致；断言只看本用例造的这三条 Run。</p>
+     */
+    @Test
+    void exitedWorkerReconcileReturnsLeakedNodeQuotaForTerminalAndSuspendedRows() throws Exception {
+        String terminalRun = "run-exit-terminal";
+        String leakedRun = "run-exit-suspended";
+        String healthyRun = "run-exit-healthy";
+        List<String> runs = List.of(terminalRun, leakedRun, healthyRun);
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        NodeWorkItemMapper nodeMapper = template.getMapper(NodeWorkItemMapper.class);
+        RootTreeBudgetStore budget = new MybatisRootTreeBudgetStore(
+                template.getMapper(RootTreeBudgetMapper.class));
+        RootTreeActivityBudget activity = new RootTreeActivityBudget(
+                template.getMapper(RootTreeBudgetMapper.class),
+                new MybatisChildRunIntentStore(template.getMapper(ChildRunIntentMapper.class)),
+                budget, 8, 8);
+        MybatisNodeWorkItemStore nodes = new MybatisNodeWorkItemStore(nodeMapper, activity);
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        NodeWorkItemIdentity terminal = new NodeWorkItemIdentity(terminalRun, 0, "node-1", 0, 0);
+        NodeWorkItemIdentity leaked = new NodeWorkItemIdentity(leakedRun, 0, "node-1", 0, 0);
+        NodeWorkItemIdentity healthy = new NodeWorkItemIdentity(healthyRun, 0, "node-1", 0, 0);
+        for (NodeWorkItemIdentity identity : List.of(terminal, leaked, healthy)) {
+            createRun(identity.runId(), 0, 0L);
+            createSegment(identity.runId(), 0, identity.nodeId(), 0, 0, 0, null, 2L, 0L, "RUNNABLE");
+        }
+
+        // 终态行：结果已提交、进程在 finally 回执前崩溃，租约按服务端时钟推到已到期。
+        int terminalEpoch = leakTerminalNode(nodes, transaction, terminal, fenceFor(terminalRun));
+        // 挂起行：长工具挂起把租约写成空值，退出回执丢失，额度留在 CONFIRMED。
+        int leakedEpoch = claimAndStart(nodes, transaction, leaked, fenceFor(leakedRun), 0);
+        suspendForLongTool(nodes, transaction, leaked, leakedEpoch, "op-leaked", "call-leaked");
+        // 健康挂起：同样挂起，但线程正常退出，finally 回执已经归还这一代的额度。
+        int healthyEpoch = claimAndStart(nodes, transaction, healthy, fenceFor(healthyRun), 0);
+        suspendForLongTool(nodes, transaction, healthy, healthyEpoch, "op-healthy", "call-healthy");
+        transaction.executeWithoutResult(ignored -> nodes.acknowledgeWorkerExit(healthy, healthyEpoch));
+        assertThat(budget.snapshot(terminalRun).activeNodes()).isEqualTo(1);
+        assertThat(budget.snapshot(leakedRun).activeNodes()).isEqualTo(1);
+        assertThat(budget.snapshot(healthyRun).activeNodes()).isZero();
+        assertThat(nodes.findByIdentity(leaked).orElseThrow().getState()).isEqualTo("WAITING");
+        assertThat(nodes.findByIdentity(leaked).orElseThrow().getLeaseExpiresAt()).isNull();
+
+        List<NodeWorkItem> candidates = nodeMapper.scanUnreleasedExitedCandidates("stable", null, 0, 1000);
+        assertThat(candidates).filteredOn(item -> runs.contains(item.getRunId()))
+                .extracting(NodeWorkItem::getRunId)
+                .containsExactlyInAnyOrder(terminalRun, leakedRun);
+
+        ExitedNodeWorkerReconciler reconciler = new ExitedNodeWorkerReconciler(nodeMapper, nodes,
+                () -> new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
+        transaction.executeWithoutResult(ignored -> reconciler.reconcile());
+
+        assertThat(budget.snapshot(terminalRun).activeNodes()).isZero();
+        assertThat(budget.snapshot(leakedRun).activeNodes()).isZero();
+        assertThat(budget.snapshot(healthyRun).activeNodes()).isZero();
+        assertThat(nodeQuotaReleased(nodes.findByIdentity(terminal).orElseThrow().getId(), terminalEpoch)).isTrue();
+        assertThat(nodeQuotaReleased(nodes.findByIdentity(leaked).orElseThrow().getId(), leakedEpoch)).isTrue();
+        assertThat(nodeQuotaReleased(nodes.findByIdentity(healthy).orElseThrow().getId(), healthyEpoch)).isTrue();
+        assertThat(activity.hasUnreleasedActiveNodesByRun(healthyRun)).isFalse();
+    }
+
+    /**
+     * 租约仍在有效期内的行不被扫出，额度也不归还。
+     *
+     * <p>领取时租约写到一分钟之后，而 {@code commitSegmentResult} 不改租约列，所以「业务已交出节点、
+     * 线程还没回执」这一常态行的租约天然在未来，不需要人为把租约推到过去。两件事一起断言：扫描候选
+     * 里没有它，对账之后它的 ACTIVE_NODE 操作仍是 CONFIRMED、根树活跃节点计数不变。租约是否到期按
+     * 数据库服务端时钟判，与扫描语句用的是同一个时钟。</p>
+     */
+    @Test
+    void exitedWorkerReconcileLeavesARowWhoseLeaseHasNotExpired() throws Exception {
+        String run = "run-exit-lease-live";
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        NodeWorkItemMapper nodeMapper = template.getMapper(NodeWorkItemMapper.class);
+        RootTreeBudgetStore budget = new MybatisRootTreeBudgetStore(
+                template.getMapper(RootTreeBudgetMapper.class));
+        RootTreeActivityBudget activity = new RootTreeActivityBudget(
+                template.getMapper(RootTreeBudgetMapper.class),
+                new MybatisChildRunIntentStore(template.getMapper(ChildRunIntentMapper.class)),
+                budget, 8, 8);
+        MybatisNodeWorkItemStore nodes = new MybatisNodeWorkItemStore(nodeMapper, activity);
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        NodeWorkItemIdentity identity = new NodeWorkItemIdentity(run, 0, "node-1", 0, 0);
+        createRun(run, 0, 0L);
+        createSegment(run, 0, identity.nodeId(), 0, 0, 0, null, 2L, 0L, "RUNNABLE");
+
+        int epoch = claimAndStart(nodes, transaction, identity, fenceFor(run), 0);
+        transaction.executeWithoutResult(ignored -> assertThat(nodes.commitSegmentResult(
+                identity, new NodeWorkItemVersions(2L, 0L, epoch), "{}", null).applied()).isTrue());
+        NodeWorkItem before = nodes.findByIdentity(identity).orElseThrow();
+        assertThat(before.getState()).isEqualTo("RESULT_COMMITTED");
+        assertThat(before.getClaimedBy()).isNotNull();
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_work_item WHERE run_id = '" + run
+                + "' AND node_id = 'node-1' AND lease_expires_at > CURRENT_TIMESTAMP")).isEqualTo(1);
+        assertThat(budget.snapshot(run).activeNodes()).isEqualTo(1);
+
+        List<NodeWorkItem> candidates = nodeMapper.scanUnreleasedExitedCandidates("stable", null, 0, 1000);
+        assertThat(candidates).filteredOn(item -> run.equals(item.getRunId())).isEmpty();
+
+        ExitedNodeWorkerReconciler reconciler = new ExitedNodeWorkerReconciler(nodeMapper, nodes,
+                () -> new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
+        transaction.executeWithoutResult(ignored -> reconciler.reconcile());
+
+        assertThat(budget.snapshot(run).activeNodes()).isEqualTo(1);
+        assertThat(nodeQuotaReleased(before.getId(), epoch)).isFalse();
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_tree_budget_operation "
+                + "WHERE operation_id = 'active-node:" + before.getId() + ":" + epoch
+                + "' AND state = 'CONFIRMED'")).isEqualTo(1);
+    }
+
+    /**
+     * 退出额度对账只在本部署、本泳道内归还：别的部署与别的泳道的残留照既定口径归一次性清理，
+     * 运行期不碰。三条 Run 的泄漏状态造得一模一样，只有部署标识与泳道不同。
+     */
+    @Test
+    void exitedWorkerReconcileStaysInsideThisDeploymentAndLane() throws Exception {
+        String mine = "run-exit-scope-mine";
+        String otherDeployment = "run-exit-scope-deployment";
+        String otherLane = "run-exit-scope-lane";
+        List<String> runs = List.of(mine, otherDeployment, otherLane);
+        for (String runId : runs) {
+            createRun(runId, 0, 0L);
+            createSegment(runId, 0, "node-leak", 0, 0, 0, null, 2L, 0L, "RUNNABLE");
+        }
+        execute("UPDATE alphafrog_agent_run SET deployment_id = 'other-deployment' "
+                + "WHERE id = '" + otherDeployment + "'");
+        execute("UPDATE alphafrog_agent_run SET lane_tag = 'lane-other' WHERE id = '" + otherLane + "'");
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        NodeWorkItemMapper nodeMapper = template.getMapper(NodeWorkItemMapper.class);
+        RootTreeBudgetStore budget = new MybatisRootTreeBudgetStore(
+                template.getMapper(RootTreeBudgetMapper.class));
+        RootTreeActivityBudget activity = new RootTreeActivityBudget(
+                template.getMapper(RootTreeBudgetMapper.class),
+                new MybatisChildRunIntentStore(template.getMapper(ChildRunIntentMapper.class)),
+                budget, 8, 8);
+        MybatisNodeWorkItemStore nodes = new MybatisNodeWorkItemStore(nodeMapper, activity);
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        for (String runId : runs) {
+            leakTerminalNode(nodes, transaction, new NodeWorkItemIdentity(runId, 0, "node-leak", 0, 0),
+                    fenceFor(runId));
+            assertThat(budget.snapshot(runId).activeNodes()).isEqualTo(1);
+        }
+
+        List<NodeWorkItem> candidates = nodeMapper.scanUnreleasedExitedCandidates("stable", null, 0, 1000);
+        assertThat(candidates).filteredOn(item -> runs.contains(item.getRunId()))
+                .extracting(NodeWorkItem::getRunId).containsExactly(mine);
+
+        ExitedNodeWorkerReconciler reconciler = new ExitedNodeWorkerReconciler(nodeMapper, nodes,
+                () -> new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
+        transaction.executeWithoutResult(ignored -> reconciler.reconcile());
+
+        assertThat(budget.snapshot(mine).activeNodes()).isZero();
+        assertThat(budget.snapshot(otherDeployment).activeNodes()).isEqualTo(1);
+        assertThat(budget.snapshot(otherLane).activeNodes()).isEqualTo(1);
+        // 泳道非空时按泳道相等过滤：本进程服务 lane-other 时才轮到那条残留。
+        List<NodeWorkItem> laneCandidates = nodeMapper.scanUnreleasedExitedCandidates(
+                "stable", "lane-other", 0, 1000);
+        assertThat(laneCandidates).filteredOn(item -> runs.contains(item.getRunId()))
+                .extracting(NodeWorkItem::getRunId).containsExactly(otherLane);
+    }
+
+    /**
+     * 扫描之后、归还之前该工作项被重新领取：归还按领取代际比对跳过，新代际的额度操作不受影响。
+     *
+     * <p>时序按真实路径排：扫描选中旧代际（挂起链上租约为空、额度仍 CONFIRMED）→ 原线程的退出
+     * 回执迟到但落库，旧代际归还 → 恢复分段被重新领取，代际加一 → 对账器拿着旧代际来归还，
+     * 重读行时发现代际已前进，跳过。</p>
+     */
+    @Test
+    void exitedWorkerReconcileSkipsTheEpochThatWasClaimedAgainAfterTheScan() throws Exception {
+        String runId = "run-exit-epoch-race";
+        createRun(runId, 0, 0L);
+        createSegment(runId, 0, "node-race", 0, 0, 1, "exit-worker", 2L, 0L, "RESUMABLE");
+        execute("UPDATE alphafrog_agent_run_work_item SET lease_expires_at = NULL "
+                + "WHERE run_id = '" + runId + "' AND node_id = 'node-race'");
+        ServiceOwnershipFence fence = fenceFor(runId);
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        NodeWorkItemMapper nodeMapper = template.getMapper(NodeWorkItemMapper.class);
+        RootTreeBudgetStore budget = new MybatisRootTreeBudgetStore(
+                template.getMapper(RootTreeBudgetMapper.class));
+        RootTreeActivityBudget activity = new RootTreeActivityBudget(
+                template.getMapper(RootTreeBudgetMapper.class),
+                new MybatisChildRunIntentStore(template.getMapper(ChildRunIntentMapper.class)),
+                budget, 8, 8);
+        MybatisNodeWorkItemStore nodes = new MybatisNodeWorkItemStore(nodeMapper, activity);
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        NodeWorkItemIdentity identity = new NodeWorkItemIdentity(runId, 0, "node-race", 0, 0);
+        NodeWorkItem row = nodes.findByIdentity(identity).orElseThrow();
+        // 旧代际的额度操作按真实预算语句造成 CONFIRMED：回执丢失时就是这个状态。
+        transaction.executeWithoutResult(ignored -> {
+            String root = activity.lockForRun(runId);
+            assertThat(activity.reserveNode(root, row, 1)).isEqualTo(RootTreeBudgetStore.State.RESERVED);
+            activity.confirmNode(row, 1);
+        });
+        assertThat(budget.snapshot(runId).activeNodes()).isEqualTo(1);
+
+        List<NodeWorkItem> candidates = nodeMapper.scanUnreleasedExitedCandidates("stable", null, 0, 1000);
+        NodeWorkItem scanned = candidates.stream()
+                .filter(item -> runId.equals(item.getRunId())).findFirst().orElseThrow();
+        assertThat(scanned.getClaimEpoch()).isEqualTo(1);
+
+        // 扫描之后原线程的退出回执落库，随后恢复分段被重新领取。
+        transaction.executeWithoutResult(ignored -> nodes.acknowledgeWorkerExit(identity, 1));
+        int newEpoch = claimAndStart(nodes, transaction, identity, fence, 1);
+        assertThat(newEpoch).isEqualTo(2);
+        assertThat(budget.snapshot(runId).activeNodes()).isEqualTo(1);
+
+        boolean released = Boolean.TRUE.equals(transaction.execute(ignored ->
+                nodes.reconcileExitedWorker(identity, scanned.getClaimEpoch())));
+        assertThat(released).isFalse();
+        assertThat(budget.snapshot(runId).activeNodes()).isEqualTo(1);
+        assertThat(nodeQuotaReleased(row.getId(), newEpoch)).isFalse();
+        assertThat(nodeQuotaReleased(row.getId(), 1)).isTrue();
+    }
+
     // ==================== 反例约束 ====================
 
     @Test
@@ -306,8 +519,11 @@ class Stage3WaitContractPostgresTest {
                 assertThat(store.markAccepted(delivery.outboxId(), delivery.claimToken())).isFalse();
                 assertThat(store.cancelUnacceptedIfParentChanged(delivery.intentId())).isTrue();
             });
-            assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'")).isZero();
+            // 取消未受理子运行会先归还容量、再把空的容量行删掉；行不存在等价于占用为 0，
+            // 用标量子查询加 COALESCE 取值，断言的仍是「根树不再占容量」。
+            assertThat(countRows("SELECT COALESCE((SELECT active_child_count "
+                    + "FROM alphafrog_agent_run_tree_capacity "
+                    + "WHERE root_run_id = '" + runId + "'), 0)")).isZero();
             assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox "
                     + "WHERE id = " + delivery.outboxId() + " AND state = 'CANCELED'")).isEqualTo(1);
             assertThat(store.hasUnsettledDescendants(runId)).isFalse();
@@ -372,7 +588,9 @@ class Stage3WaitContractPostgresTest {
                 child.setPlanJson("{}");
                 child.setSnapshotJson("{}");
                 child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
-                child.setExt("{}");
+                // 产品创建子运行时会写 ext.child_run=true；rootRunIdOf 靠这个标记决定
+                // 是否去子运行意图表查根运行，夹具少了它就会把子运行自己的编号当成根。
+                child.setExt("{\"child_run\": true}");
                 child.setToolJobAnchorJson("{}");
                 child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
                 child.setPlanGeneration(-1);
@@ -391,18 +609,24 @@ class Stage3WaitContractPostgresTest {
                     .extracting("childRunId").contains(delivery.childRunId());
             assertThat(store.listAcceptedSpawnMembersPending(0, 1000))
                     .extracting("childRunId").contains(delivery.childRunId());
+            // 子运行还没到终态时，物理停机不能记账：产品只在子运行终态后才允许写这个事实。
+            transaction.executeWithoutResult(ignored ->
+                    assertThat(store.markPhysicalStopped(delivery.childRunId())).isFalse());
+            // 产品由子运行生命周期巡检先把子运行写成终态，再记账子运行终态与物理停机；
+            // 夹具按同一顺序走，两个事实都记录之后才归还容量。
+            execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP "
+                    + "WHERE id = '" + delivery.childRunId() + "'");
             transaction.executeWithoutResult(ignored ->
                     assertThat(store.markChildTerminal(delivery.childRunId())).isTrue());
             assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
                     + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
             transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markPhysicalStopped(delivery.childRunId())).isFalse());
-            execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP "
-                    + "WHERE id = '" + delivery.childRunId() + "'");
-            transaction.executeWithoutResult(ignored ->
                     assertThat(store.markPhysicalStopped(delivery.childRunId())).isTrue());
-            assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'")).isZero();
+            // 物理停机记录成功后，产品把计数减到 0 并删掉这一行；行不存在等价于占用为 0，
+            // 用标量子查询加 COALESCE 取值（与本文件前面的姊妹用例同一个写法）。
+            assertThat(countRows("SELECT COALESCE((SELECT active_child_count "
+                    + "FROM alphafrog_agent_run_tree_capacity "
+                    + "WHERE root_run_id = '" + runId + "'), 0)")).isZero();
             assertThat(store.hasUnsettledDescendants(runId)).isFalse();
             assertThat(store.listUnsettledByParent(runId, 0, 1000)).isEmpty();
             assertThat(store.listUnsettledByRoot(runId, 0, 1000)).isEmpty();
@@ -414,6 +638,8 @@ class Stage3WaitContractPostgresTest {
     @Test
     void canceledExternalMemberCreatesDurableStopTaskAndRequiresTerminalEvidence() throws Exception {
         String runId = "run-external-stop";
+        String deploymentId = "stable";
+        String deploymentGenerationId = "gen-" + "a".repeat(64);
         createRun(runId, 0, 0L);
         createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
         WaitGroupStore groups = new MybatisWaitGroupStore(
@@ -421,70 +647,143 @@ class Stage3WaitContractPostgresTest {
         long groupId = suspendExternalGroup(runId);
         assertThat(groups.listOpenGroupsByRun(runId, 0, 10))
                 .extracting(WaitGroup::getId).contains(groupId);
-        String proof = "{\"operationId\":\"run:call:1\",\"taskId\":\"task-1\","
-                + "\"requestFingerprint\":\"sha256:" + "a".repeat(64) + "\"}";
-        assertThat(groups.markMemberDispatched(groupId, "call-a", "run:call:1", proof,
+        String fingerprint = "sha256:" + "a".repeat(64);
+        // 外部作业身份在整张任务表上全局唯一，用例之间共用同一个 schema：每条用例用自己的编号，
+        // 否则前一条留下的行会让这一条撞 uq_agent_async_tool_task_operation。
+        String proof = "{\"operationId\":\"run-extstop:call:1\",\"taskId\":\"task-1\","
+                + "\"requestFingerprint\":\"" + fingerprint + "\"}";
+        assertThat(groups.markMemberDispatched(groupId, "call-a", "run-extstop:call:1", proof,
                 OffsetDateTime.now(), 0L)).isTrue();
         long memberId = groups.listMembers(groupId).get(0).getId();
         try (AnnotationConfigApplicationContext context = stopStoreContext()) {
-            WaitMemberStopStore stops = context.getBean(WaitMemberStopStore.class);
+            AsyncToolTaskStore tasks = context.getBean(AsyncToolTaskStore.class);
             TransactionTemplate transaction = new TransactionTemplate(
                     context.getBean(PlatformTransactionManager.class));
+            // 取消与停机意图写在同一个事务里：回滚时两者都不留。
             assertThatThrownBy(() -> transaction.executeWithoutResult(ignored -> {
                 assertThat(groups.cancelChain(groupId).canceled()).isTrue();
-                assertThat(stops.findByWaitMemberId(memberId)).isPresent();
+                assertThat(tasks.findByJobId(memberId)).isPresent();
                 throw new IllegalStateException("roll back cancellation");
             })).isInstanceOf(IllegalStateException.class);
             assertThat(groups.listOpenGroupsByRun(runId, 0, 10))
                     .extracting(WaitGroup::getId).contains(groupId);
-            assertThat(stops.findByWaitMemberId(memberId)).isEmpty();
+            assertThat(tasks.findByJobId(memberId).orElseThrow().getStopState()).isNull();
             transaction.executeWithoutResult(ignored -> {
                 assertThat(groups.cancelChain(groupId).canceled()).isTrue();
-                assertThat(stops.findByWaitMemberId(memberId)).isPresent();
+                assertThat(tasks.findByJobId(memberId)).isPresent();
             });
-            WaitMemberStopTask first = stops.findByWaitMemberId(memberId).orElseThrow();
-            assertThat(first.getState()).isEqualTo("PENDING");
-            assertThat(first.getCancelRequestId()).isEqualTo("wait-member-" + memberId);
-            assertThat(first.getRequestFingerprint()).isEqualTo("sha256:" + "a".repeat(64));
+            AsyncToolTask first = tasks.findByJobId(memberId).orElseThrow();
+            assertThat(first.getState()).isEqualTo("CANCELED");
+            assertThat(first.getStopState()).isEqualTo("PENDING");
+            assertThat(first.getTaskId()).isEqualTo("task-1");
+            assertThat(first.getExternalOperationId()).isEqualTo("run-extstop:call:1");
+            assertThat(readJsonText(first.getRequestJson(), "requestFingerprint")).isEqualTo(fingerprint);
             assertThat(groups.cancelChain(groupId).canceled()).isFalse();
-            assertThat(stops.listUnconfirmedByRun(runId, 0, 10)).hasSize(1);
-            assertThat(stops.hasUnconfirmedByRootRunId(runId)).isTrue();
+            assertThat(unconfirmedStopCount(runId)).isEqualTo(1);
             assertThat(groups.listOpenGroupsByRun(runId, 0, 10)).isEmpty();
 
-            WaitMemberStopTask claimed = transaction.execute(ignored -> stops.claimDue(
-                    "stable", "gen-" + "a".repeat(64), "worker-a", "token-a", OffsetDateTime.now(),
+            // 入队时就到期：停机扫描必须立刻看得见它，不能等任务行原来的轮询退避。
+            assertThat(tasks.scanStopDue(deploymentId, null,
+                    OffsetDateTime.now(), 0, 1000))
+                    .extracting(AsyncToolTask::getJobId).contains(memberId);
+
+            AsyncToolTask claimed = transaction.execute(ignored -> tasks.claimStop(
+                    memberId, "worker-a", OffsetDateTime.now(),
                     OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            assertThat(claimed.getId()).isEqualTo(first.getId());
+            long claimedEpoch = claimed.getClaimEpoch();
             transaction.executeWithoutResult(ignored -> {
-                assertThat(stops.confirmSandboxTerminal(first.getId(), "token-a", "task-1", "CANCELED"))
-                        .isFalse();
-                assertThat(stops.retry(first.getId(), "wrong-token", OffsetDateTime.now().plusMinutes(2),
-                        "terminal unavailable")).isFalse();
-                assertThat(stops.retry(first.getId(), "token-a", OffsetDateTime.now().plusMinutes(2),
-                        "terminal unavailable")).isTrue();
+                // 持有实例与领取轮次都要对上：别的实例或旧轮次写不进停机结果。
+                assertThat(tasks.finishStop(memberId, "worker-b", claimedEpoch, "task-1")).isFalse();
+                assertThat(tasks.finishStop(memberId, "worker-a", claimedEpoch - 1, "task-1")).isFalse();
+                assertThat(tasks.retryStop(memberId, "worker-b", claimedEpoch,
+                        OffsetDateTime.now().plusMinutes(2), "terminal unavailable")).isFalse();
+                assertThat(tasks.retryStop(memberId, "worker-a", claimedEpoch,
+                        OffsetDateTime.now().plusMinutes(2), "terminal unavailable")).isTrue();
             });
-            assertThat(stops.findByWaitMemberId(memberId).orElseThrow().getState()).isEqualTo("PENDING");
-            WaitMemberStopTask reclaimed = transaction.execute(ignored -> stops.claimDue(
-                    "stable", "gen-" + "a".repeat(64), "worker-b", "token-b", OffsetDateTime.now().plusMinutes(3),
-                    OffsetDateTime.now().plusMinutes(4)).orElseThrow());
-            assertThat(reclaimed.getCancelRequestId()).isEqualTo(first.getCancelRequestId());
-            execute("UPDATE alphafrog_agent_run SET snapshot_json = "
-                    + "'{\"data_analysis_observability\":{\"calls\":[{\"operationId\":\"run:call:1\","
-                    + "\"taskId\":\"task-1\",\"terminalStatus\":\"CANCELED\","
-                    + "\"terminalAt\":\"2026-01-01T00:00:00Z\","
-                    + "\"reservation\":{\"state\":\"TERMINAL_CONFIRMED\"}}]}}'::jsonb "
-                    + "WHERE id = '" + runId + "'");
-            transaction.executeWithoutResult(ignored -> {
-                assertThat(stops.confirmSandboxTerminal(first.getId(), "token-b", "other-task", "CANCELED"))
-                        .isFalse();
-                assertThat(stops.confirmSandboxTerminal(first.getId(), "token-b", "task-1", "CANCELED"))
-                        .isTrue();
-            });
-            assertThat(stops.listUnconfirmedByRun(runId, 0, 10)).isEmpty();
-            assertThat(stops.hasUnconfirmedByRootRunId(runId)).isFalse();
-            assertThat(stops.findByWaitMemberId(memberId).orElseThrow().getTerminalStatus())
-                    .isEqualTo("CANCELED");
+            AsyncToolTask retried = tasks.findByJobId(memberId).orElseThrow();
+            assertThat(retried.getStopState()).isEqualTo("PENDING");
+            assertThat(retried.getStopAttemptCount()).isEqualTo(1);
+            assertThat(retried.getStopLastError()).isEqualTo("terminal unavailable");
+            // 重试把租约还回去，但在下一次尝试时刻之前不会被停机扫描取走。
+            OffsetDateTime retryAt = OffsetDateTime.now().plusMinutes(3);
+            assertThat(tasks.scanStopDue(deploymentId, null,
+                    OffsetDateTime.now(), 0, 1000))
+                    .extracting(AsyncToolTask::getJobId).doesNotContain(memberId);
+            assertThat(tasks.scanStopDue(deploymentId, null,
+                    retryAt, 0, 1000))
+                    .extracting(AsyncToolTask::getJobId).contains(memberId);
+            // 到了重试时刻，别的实例可以接手，领取轮次随之前进一格。
+            AsyncToolTask reclaimed = transaction.execute(ignored -> tasks.claimStop(
+                    memberId, "worker-b", retryAt, retryAt.plusMinutes(1)).orElseThrow());
+            assertThat(reclaimed.getClaimEpoch()).isEqualTo(claimedEpoch + 1);
+            assertThat(tasks.finishStop(memberId, "worker-a", claimedEpoch, "task-1")).isFalse();
+            transaction.executeWithoutResult(ignored ->
+                    assertThat(tasks.finishStop(memberId, "worker-b",
+                            reclaimed.getClaimEpoch(), "task-1")).isTrue());
+            assertThat(unconfirmedStopCount(runId)).isZero();
+            AsyncToolTask confirmed = tasks.findByJobId(memberId).orElseThrow();
+            assertThat(confirmed.getStopState()).isEqualTo("CONFIRMED");
+            assertThat(confirmed.getStopLastError()).isNull();
+            assertThat(confirmed.getTaskId()).isEqualTo("task-1");
         }
+    }
+
+    @Test
+    void stopScanSkipsTasksOfAnotherDeploymentGenerationOrLane() throws Exception {
+        String ownedRun = "run-stop-scope-owned";
+        String otherDeploymentRun = "run-stop-scope-other-deployment";
+        String otherGenerationRun = "run-stop-scope-other-generation";
+        String otherLaneRun = "run-stop-scope-other-lane";
+        createRun(ownedRun, 0, 0L);
+        createSegment(ownedRun, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
+        createRun(otherDeploymentRun, 0, 0L);
+        execute("UPDATE alphafrog_agent_run SET deployment_id = 'beta' "
+                + "WHERE id = '" + otherDeploymentRun + "'");
+        createSegment(otherDeploymentRun, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
+        createRun(otherGenerationRun, 0, 0L);
+        execute("UPDATE alphafrog_agent_run SET deployment_generation_id = 'gen-" + "b".repeat(64) + "' "
+                + "WHERE id = '" + otherGenerationRun + "'");
+        createSegment(otherGenerationRun, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
+        createRun(otherLaneRun, 0, 0L);
+        execute("UPDATE alphafrog_agent_run SET lane_tag = 'lane-other' "
+                + "WHERE id = '" + otherLaneRun + "'");
+        createSegment(otherLaneRun, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
+        WaitGroupStore groups = new MybatisWaitGroupStore(
+                new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitGroupMapper.class));
+        long ownedTask = queueStopForScanScope(groups, ownedRun, "run-stop-scope-owned:call:1");
+        long otherDeploymentTask = queueStopForScanScope(groups, otherDeploymentRun,
+                "run-stop-scope-other-deployment:call:1");
+        long otherGenerationTask = queueStopForScanScope(groups, otherGenerationRun,
+                "run-stop-scope-other-generation:call:1");
+        long otherLaneTask = queueStopForScanScope(groups, otherLaneRun,
+                "run-stop-scope-other-lane:call:1");
+        try (AnnotationConfigApplicationContext context = stopStoreContext()) {
+            AsyncToolTaskStore tasks = context.getBean(AsyncToolTaskStore.class);
+            OffsetDateTime now = OffsetDateTime.now();
+            // 本部署、主泳道：只看得到自己的待停任务。部署代际已不参与归属，
+            // 别的代际留下的待停任务归当前实例收拾，这正是切换归属判据要的行为。
+            assertThat(tasks.scanStopDue("stable", null, now, 0, 1000))
+                    .extracting(AsyncToolTask::getJobId)
+                    .contains(ownedTask, otherGenerationTask)
+                    .doesNotContain(otherDeploymentTask, otherLaneTask);
+            // 两个反面条件各自换成对应的归属身份后都能扫到，证明任务确实已入队、只是被范围挡住。
+            assertThat(tasks.scanStopDue("beta", null, now, 0, 1000))
+                    .extracting(AsyncToolTask::getJobId).contains(otherDeploymentTask);
+            assertThat(tasks.scanStopDue("stable", "lane-other", now, 0, 1000))
+                    .extracting(AsyncToolTask::getJobId).contains(otherLaneTask);
+        }
+    }
+
+    /** 造一条已派发、随后取消的等待组，返回任务行编号（停机扫描要看的行）。 */
+    private static long queueStopForScanScope(WaitGroupStore groups, String runId, String operationId) {
+        long groupId = suspendExternalGroup(runId);
+        String proof = "{\"operationId\":\"" + operationId + "\",\"taskId\":\"task-scope\","
+                + "\"requestFingerprint\":\"sha256:" + "a".repeat(64) + "\"}";
+        assertThat(groups.markMemberDispatched(groupId, "call-a", operationId, proof,
+                OffsetDateTime.now(), 0L)).isTrue();
+        long memberId = groups.listMembers(groupId).get(0).getId();
+        assertThat(groups.cancelChain(groupId).canceled()).isTrue();
+        return memberId;
     }
 
     @Test
@@ -495,15 +794,18 @@ class Stage3WaitContractPostgresTest {
         WaitGroupStore groups = new MybatisWaitGroupStore(
                 new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitGroupMapper.class));
         long groupId = suspendExternalGroup(runId);
-        execute("UPDATE alphafrog_agent_run_wait_member SET external_operation_id = 'run:call:2' "
-                + "WHERE group_id = " + groupId);
+        // 外部作业身份已经落下，但请求快照是空的：这个作业从来没有被创建过，没有可停的对象。
+        execute("UPDATE alphafrog_agent_async_tool_task SET external_operation_id = "
+                + "'run-proof-missing:call:2' WHERE group_id = " + groupId);
         long memberId = groups.listMembers(groupId).get(0).getId();
         assertThat(groups.cancelChain(groupId).canceled()).isTrue();
         try (AnnotationConfigApplicationContext context = stopStoreContext()) {
-            WaitMemberStopStore stops = context.getBean(WaitMemberStopStore.class);
-            assertThat(stops.findByWaitMemberId(memberId)).isEmpty();
-            assertThat(stops.listUnconfirmedByRun(runId, 0, 10)).isEmpty();
-            assertThat(groups.scanCanceledGroupsMissingStopTasks(0, 100))
+            AsyncToolTaskStore tasks = context.getBean(AsyncToolTaskStore.class);
+            AsyncToolTask task = tasks.findByJobId(memberId).orElseThrow();
+            assertThat(task.getState()).isEqualTo("CANCELED");
+            assertThat(task.getStopState()).isNull();
+            assertThat(unconfirmedStopCount(runId)).isZero();
+            assertThat(groups.scanCanceledGroupsMissingStopTasks("stable", null, 0, 100))
                     .extracting(WaitGroup::getId).doesNotContain(groupId);
         }
     }
@@ -522,54 +824,60 @@ class Stage3WaitContractPostgresTest {
         MemberCompletionResult late = groups.reportLateMember(new LateMemberRequest(
                 fixture.groupId(), "call-a", "{\"note\":\"late\"}", null,
                 fixture.runControlVersion()));
-        assertThat(late.memberState()).isEqualTo(WaitMemberState.LATE);
+        // 026 之后异步任务表没有「迟到」这个状态：结果晚于取消到达时，任务留在取消终态，
+        // 结果引用就是审计事实。所以这里读回来的成员状态是 CANCELED，不是 LATE。
+        assertThat(late.memberState()).isEqualTo(WaitMemberState.CANCELED);
         assertThat(memberByIdentity(fixture.groupId(), "call-b").getState()).isEqualTo("CANCELED");
         try (AnnotationConfigApplicationContext context = stopStoreContext()) {
-            WaitMemberStopStore stops = context.getBean(WaitMemberStopStore.class);
-            assertThat(stops.findByWaitMemberId(siblingId).orElseThrow().getState()).isEqualTo("PENDING");
-            // 模拟旧进程在组已取消后未留下停机任务：补扫仍能从成员派发证明找回责任。
-            execute("DELETE FROM alphafrog_agent_run_wait_member_stop WHERE wait_member_id = " + siblingId);
-            assertThat(groups.scanCanceledGroupsMissingStopTasks(0, 100))
+            AsyncToolTaskStore tasks = context.getBean(AsyncToolTaskStore.class);
+            assertThat(tasks.findByJobId(siblingId).orElseThrow().getStopState()).isEqualTo("PENDING");
+            // 模拟旧进程在组已取消后没留下停机意图：补扫仍能从任务行找回责任，再补一次也只有一个。
+            execute("UPDATE alphafrog_agent_async_tool_task SET stop_state = NULL, next_poll_at = NULL "
+                    + "WHERE job_id = " + siblingId);
+            assertThat(groups.scanCanceledGroupsMissingStopTasks("stable", null, 0, 100))
                     .extracting(WaitGroup::getId).contains(fixture.groupId());
             assertThat(groups.ensureCanceledMemberStopTasks(fixture.groupId())).isEqualTo(1);
             assertThat(groups.ensureCanceledMemberStopTasks(fixture.groupId())).isZero();
-            assertThat(stops.findByWaitMemberId(siblingId).orElseThrow().getState()).isEqualTo("PENDING");
-            assertThat(groups.scanCanceledGroupsMissingStopTasks(0, 100))
+            assertThat(tasks.findByJobId(siblingId).orElseThrow().getStopState()).isEqualTo("PENDING");
+            assertThat(groups.scanCanceledGroupsMissingStopTasks("stable", null, 0, 100))
                     .extracting(WaitGroup::getId).doesNotContain(fixture.groupId());
         }
     }
 
     @Test
-    void stopWorkerCanBlockAnIdentityMismatchWithoutReclaimingTheTask() throws Exception {
+    void stopWorkerCanAbandonAnIdentityMismatchWithoutReclaimingTheTask() throws Exception {
         String runId = "run-external-stop-mismatch";
         createRun(runId, 0, 0L);
         createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
         WaitGroupStore groups = new MybatisWaitGroupStore(
                 new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitGroupMapper.class));
         long groupId = suspendExternalGroup(runId);
-        String proof = "{\"operationId\":\"run:call:1\",\"taskId\":\"task-1\","
+        String proof = "{\"operationId\":\"run-extstop-mismatch:call:1\",\"taskId\":\"task-1\","
                 + "\"requestFingerprint\":\"sha256:" + "a".repeat(64) + "\"}";
-        assertThat(groups.markMemberDispatched(groupId, "call-a", "run:call:1", proof,
-                OffsetDateTime.now(), 0L)).isTrue();
+        assertThat(groups.markMemberDispatched(groupId, "call-a", "run-extstop-mismatch:call:1",
+                proof, OffsetDateTime.now(), 0L)).isTrue();
+        long memberId = groups.listMembers(groupId).get(0).getId();
         assertThat(groups.cancelChain(groupId).canceled()).isTrue();
         try (AnnotationConfigApplicationContext context = stopStoreContext()) {
-            WaitMemberStopStore stops = context.getBean(WaitMemberStopStore.class);
+            AsyncToolTaskStore tasks = context.getBean(AsyncToolTaskStore.class);
             TransactionTemplate transaction = new TransactionTemplate(
                     context.getBean(PlatformTransactionManager.class));
-            WaitMemberStopTask claimed = transaction.execute(ignored -> stops.claimDue(
-                    "stable", "gen-" + "a".repeat(64), "worker-a", "token-a", OffsetDateTime.now(),
+            AsyncToolTask claimed = transaction.execute(ignored -> tasks.claimStop(
+                    memberId, "worker-a", OffsetDateTime.now(),
                     OffsetDateTime.now().plusMinutes(1)).orElseThrow());
             transaction.executeWithoutResult(ignored -> {
-                assertThat(stops.blockProof(claimed.getId(), "wrong-token", "identity_mismatch"))
-                        .isFalse();
-                assertThat(stops.blockProof(claimed.getId(), "token-a", "identity_mismatch"))
-                        .isTrue();
+                assertThat(tasks.abandonStop(memberId, "worker-b", claimed.getClaimEpoch(),
+                        "identity_mismatch")).isFalse();
+                assertThat(tasks.abandonStop(memberId, "worker-a", claimed.getClaimEpoch(),
+                        "identity_mismatch")).isTrue();
             });
-            assertThat(stops.findByWaitMemberId(claimed.getWaitMemberId()).orElseThrow().getState())
-                    .isEqualTo("BLOCKED_PROOF");
-            Optional<WaitMemberStopTask> reclaimed = transaction.execute(ignored -> stops.claimDue(
-                    "stable", "gen-" + "a".repeat(64), "worker-b", "token-b", OffsetDateTime.now().plusMinutes(2),
-                    OffsetDateTime.now().plusMinutes(3)));
+            AsyncToolTask abandoned = tasks.findByJobId(memberId).orElseThrow();
+            assertThat(abandoned.getStopState()).isEqualTo("CONFIRMED");
+            assertThat(abandoned.getStopLastError()).isEqualTo("identity_mismatch");
+            // 收过尾的行不再回到停机队列，别的实例也不会重复领取。
+            Optional<AsyncToolTask> reclaimed = transaction.execute(ignored -> tasks.claimStop(
+                    memberId, "worker-b", OffsetDateTime.now(),
+                    OffsetDateTime.now().plusMinutes(1)));
             assertThat(reclaimed).isEmpty();
         }
     }
@@ -599,16 +907,43 @@ class Stage3WaitContractPostgresTest {
         WaitGroupStore groups = new MybatisWaitGroupStore(
                 new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitGroupMapper.class));
         long groupId = suspendExternalGroup(childRunId);
-        String proof = "{\"operationId\":\"run:call:1\",\"taskId\":\"task-1\","
+        String proof = "{\"operationId\":\"run-childstop:call:1\",\"taskId\":\"task-1\","
                 + "\"requestFingerprint\":\"sha256:" + "a".repeat(64) + "\"}";
-        assertThat(groups.markMemberDispatched(groupId, "call-a", "run:call:1", proof,
+        assertThat(groups.markMemberDispatched(groupId, "call-a", "run-childstop:call:1", proof,
                 OffsetDateTime.now(), 0L)).isTrue();
         assertThat(groups.cancelChain(groupId).canceled()).isTrue();
-        try (AnnotationConfigApplicationContext context = stopStoreContext()) {
-            WaitMemberStopStore stops = context.getBean(WaitMemberStopStore.class);
-            assertThat(stops.hasUnconfirmedByRootRunId(rootRunId)).isTrue();
-            assertThat(stops.hasUnconfirmedByRootRunId("unrelated-root")).isFalse();
-        }
+        assertThat(unconfirmedStopCount(childRunId)).isEqualTo(1);
+        // 与 hasUnsettledDescendants 和 listReservedRootRunIds 里的条件同一口径：
+        // 子运行名下还有未确认的停机任务时，根 Run 的树保留不能被放开。
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task t "
+                + "LEFT JOIN alphafrog_agent_run_child_intent i ON i.child_run_id = t.run_id "
+                + "WHERE t.stop_state IS NOT NULL AND t.stop_state <> 'CONFIRMED' "
+                + "AND (t.run_id = '" + rootRunId + "' OR i.root_run_id = '" + rootRunId + "')"))
+                .as("根 Run 名下还有子运行的停机尾巴").isEqualTo(1);
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task t "
+                + "LEFT JOIN alphafrog_agent_run_child_intent i ON i.child_run_id = t.run_id "
+                + "WHERE t.stop_state IS NOT NULL AND t.stop_state <> 'CONFIRMED' "
+                + "AND (t.run_id = 'unrelated-root' OR i.root_run_id = 'unrelated-root')"))
+                .as("不相干的根 Run 不受影响").isZero();
+    }
+
+    /**
+     * 删运行要一次走完：等待组与任务行各自按运行编号级联删除，两者之间的复合外键
+     * 在语句末尾检查时两边都已经不在，不会互相挡住，也不会留下没有组或没有运行的任务行。
+     */
+    @Test
+    void deletingARunRemovesItsWaitGroupAndTaskRowsTogether() throws Exception {
+        GroupFixture fixture = suspendSimpleGroup("run-cascade-delete", 2, 0L);
+        execute("UPDATE alphafrog_agent_async_tool_task SET state = 'RUNNING', "
+                + "external_operation_id = 'op-cascade', next_poll_at = NULL WHERE group_id = "
+                + fixture.groupId() + " AND member_seq = 0");
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId())).isEqualTo(2);
+        execute("DELETE FROM alphafrog_agent_run WHERE id = '" + fixture.runId() + "'");
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_wait_group WHERE id = "
+                + fixture.groupId())).as("等待组随运行一起走").isZero();
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId())).as("任务行随运行一起走").isZero();
     }
 
     @Test
@@ -751,13 +1086,20 @@ class Stage3WaitContractPostgresTest {
                 .as("成员先要真的转成执行中").isTrue();
         WaitMember before = memberByIdentity(fixture.groupId(), "call-a");
         assertThat(before.getState()).isEqualTo(WaitMemberState.RUNNING.name());
+        // 建组时新表会给所有成员写入初始查询时间；「没被点名」的意思是压住前后这一行不变，
+        // 不是「这一列一定是空」——先记下基线，再比压住后的值。
+        OffsetDateTime siblingPollBefore = memberByIdentity(fixture.groupId(), "call-b").getNextPollAt();
 
-        OffsetDateTime heldUntil = OffsetDateTime.now().plusSeconds(5);
+        // PostgreSQL 的 timestamptz 只存到微秒，驱动对多出来的纳秒做四舍五入；
+        // 先把要写入的时刻截到微秒，库里的值才能和断言里的期望值逐微秒相等。
+        OffsetDateTime heldUntil = OffsetDateTime.now().plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
         assertThat(holdMember(fixture.groupId(), "call-a", heldUntil)).as("压住要写进去").isTrue();
 
         WaitMember after = memberByIdentity(fixture.groupId(), "call-a");
-        assertThat(after.getNextPollAt().toInstant()).as("下次查询时间按压住给的那一刻走")
-                .isEqualTo(heldUntil.toInstant());
+        // 写入前已经截到微秒，这里再统一截一次，断言的仍是「按压住给的那一刻走」。
+        assertThat(after.getNextPollAt().truncatedTo(ChronoUnit.MICROS).toInstant())
+                .as("下次查询时间按压住给的那一刻走")
+                .isEqualTo(heldUntil.truncatedTo(ChronoUnit.MICROS).toInstant());
         assertThat(after.getPollCount()).as("被压住不算「问过一轮」")
                 .isEqualTo(before.getPollCount());
         assertThat(after.getBackoffStep()).as("被压住与「问不到结论」是两回事，退避步数不涨")
@@ -766,15 +1108,20 @@ class Stage3WaitContractPostgresTest {
 
         // 另外一个成员一点都不受影响：压住的写法只落在被点名的那一行。
         assertThat(memberByIdentity(fixture.groupId(), "call-b").getNextPollAt())
-                .as("没被点名的成员下次查询时间不变").isNull();
+                .as("没被点名的成员下次查询时间不变")
+                .isEqualTo(siblingPollBefore);
 
-        // 已经落终态的成员压不住：这时它已经在别人手里收尾了。
+        // 已经落终态的成员压不住：这时它已经在别人手里收尾了。成员派发时写下的外部作业身份
+        // 是「op-call-a」，完成上报要带上同一个值，产品的完成语句按它逐字核对。
         assertThat(completeMember(fixture.groupId(), "call-a", WaitMemberState.SUCCEEDED,
-                fixture.runControlVersion()).applied()).isTrue();
+                fixture.runControlVersion(), "op-call-a").applied()).isTrue();
+        // 完成上报会把这一行的下次查询时间清空（已终态的成员不再轮询），所以「不变」要和
+        // 完成之后的值比较，不能再和压住时写入的时刻比较。
+        OffsetDateTime finishedPollAt = memberByIdentity(fixture.groupId(), "call-a").getNextPollAt();
         assertThat(holdMember(fixture.groupId(), "call-a", heldUntil.plusSeconds(60)))
                 .as("落终态之后压住写不进去").isFalse();
-        assertThat(memberByIdentity(fixture.groupId(), "call-a").getNextPollAt().toInstant())
-                .as("没写进去就不能改已经落定的那一行").isEqualTo(heldUntil.toInstant());
+        assertThat(memberByIdentity(fixture.groupId(), "call-a").getNextPollAt())
+                .as("没写进去就不能改已经落定的那一行").isEqualTo(finishedPollAt);
     }
 
     @Test
@@ -790,8 +1137,12 @@ class Stage3WaitContractPostgresTest {
         // 同一个逻辑节点被重做过一次：最新尝试里的最新分段才算数。
         createSegment(runId, 2, "node-1", 1, 0, 0, null, 3L, 0L, "RUNNABLE");
         createSegment(runId, 2, "node-2", 0, 0, 0, null, 3L, 0L, "RUNNABLE");
-        // 另一个计划代际的行不属于这一次读取。
+        // 另一个计划代际的行不属于这一次读取。产品插入语句只让写 Run 当前计划代际的行，
+        // 要造「上一代留下的行」，先把父 Run 抬到第 3 代插进去，再降回第 2 代：
+        // 读取按第 2 代过滤，这一行就不该出现。
+        execute("UPDATE alphafrog_agent_run SET plan_generation = 3 WHERE id = '" + runId + "'");
         createSegment(runId, 3, "node-1", 0, 0, 0, null, 3L, 0L, "RUNNABLE");
+        execute("UPDATE alphafrog_agent_run SET plan_generation = 2 WHERE id = '" + runId + "'");
 
         List<NodeWorkItem> latest = latestSegments(runId, 2);
         assertThat(latest).extracting(NodeWorkItem::getNodeId)
@@ -1095,10 +1446,12 @@ class Stage3WaitContractPostgresTest {
         expectRejected(String.format(insert, "DUAL_POOL_V2", 2, "WAITING", 0, "NULL"),
                 "alphafrog_agent_run_wait_group_counter_check");
         // 下一段必须是一行真实工作项：给它一个没有对应行的分段序号（0+1 存在，所以换一个身份不存在的前置段）。
+        // 这两行只当外键目标用，造在可领取态：EXECUTING 按 004 的 owner_check 必须带领取者，
+        // 这里不需要那个事实，写一个空领取者的执行中行只会被约束挡住。
         execute("INSERT INTO alphafrog_agent_run_work_item "
                 + "(run_id, plan_generation, node_id, node_attempt, segment_sequence, state, "
                 + "context_version, run_control_version, scheduler_version) "
-                + "VALUES ('" + runId + "', 4, 'node-2', 0, 0, 'EXECUTING', 3, 0, 'DUAL_POOL_V2')");
+                + "VALUES ('" + runId + "', 4, 'node-2', 0, 0, 'RUNNABLE', 3, 0, 'DUAL_POOL_V2')");
         execute("INSERT INTO alphafrog_agent_run_work_item "
                 + "(run_id, plan_generation, node_id, node_attempt, segment_sequence, state, "
                 + "context_version, run_control_version, scheduler_version) "
@@ -1129,28 +1482,31 @@ class Stage3WaitContractPostgresTest {
         String otherRun = "run-other";
         createRun(otherRun, 0, 0L);
 
-        String memberInsert = "INSERT INTO alphafrog_agent_run_wait_member "
-                + "(group_id, run_id, member_seq, member_identity, tool_name, state) VALUES ";
-        expectRejected(memberInsert + "(" + groupId + ", '" + otherRun + "', 99, "
+        String taskInsert = "INSERT INTO alphafrog_agent_async_tool_task "
+                + "(job_kind, group_id, run_id, member_seq, member_identity, tool_name, state) VALUES ";
+        // 任务行只能挂在组的同一个 Run 上：组在 A 运行、成员却写在 B 运行，会让结果接收方找不到主人。
+        expectRejected(taskInsert + "('SANDBOX_TOOL', " + groupId + ", '" + otherRun + "', 99, "
                 + "'foreign-member', 'tool', 'PENDING')",
-                "alphafrog_agent_run_wait_member_group_fk");
+                "agent_async_tool_task_group_fk");
         // 终态与结束时间要一一对应，两个方向都要管住。
-        expectRejected(memberInsert + "(" + groupId + ", '" + fixture.runId() + "', 99, "
+        expectRejected(taskInsert + "('SANDBOX_TOOL', " + groupId + ", '" + fixture.runId() + "', 99, "
                 + "'done-no-time', 'tool', 'SUCCEEDED')",
-                "alphafrog_agent_run_wait_member_finished_check");
-        expectRejected("INSERT INTO alphafrog_agent_run_wait_member "
-                + "(group_id, run_id, member_seq, member_identity, tool_name, state, finished_at) "
-                + "VALUES (" + groupId + ", '" + fixture.runId() + "', 99, 'time-no-done', 'tool', "
-                + "'RUNNING', CURRENT_TIMESTAMP)",
-                "alphafrog_agent_run_wait_member_finished_check");
+                "agent_async_tool_task_finished_check");
+        expectRejected("INSERT INTO alphafrog_agent_async_tool_task "
+                + "(job_kind, group_id, run_id, member_seq, member_identity, tool_name, state, finished_at) "
+                + "VALUES ('SANDBOX_TOOL', " + groupId + ", '" + fixture.runId() + "', 99, "
+                + "'time-no-done', 'tool', 'RUNNING', CURRENT_TIMESTAMP)",
+                "agent_async_tool_task_finished_check");
         // 通知的 run_id 也要等于组的 run_id。
         expectRejected("INSERT INTO alphafrog_agent_run_recovery_notification "
                 + "(group_id, run_id, recovery_generation) VALUES (" + groupId + ", '" + otherRun + "', 9)",
                 "alphafrog_agent_run_recovery_notification_group_fk");
+        // 状态写着已消费却没写消费方：009 的 consumed_by_check 先把它挡住（007 的 consumed_check
+        // 管的是「状态与消费时刻成对」，这里消费时刻为空，两条都看不过去时按约束的触发顺序报名字）。
         expectRejected("INSERT INTO alphafrog_agent_run_recovery_notification "
                 + "(group_id, run_id, recovery_generation, state) "
                 + "VALUES (" + groupId + ", '" + fixture.runId() + "', 9, 'CONSUMED')",
-                "alphafrog_agent_run_recovery_notification_consumed_check");
+                "alphafrog_agent_run_recovery_notification_consumed_by_check");
         expectRejected("INSERT INTO alphafrog_agent_run_recovery_notification "
                 + "(group_id, run_id, recovery_generation, state, consumed_at) "
                 + "VALUES (" + groupId + ", '" + fixture.runId() + "', 9, 'WAITING', CURRENT_TIMESTAMP)",
@@ -1161,14 +1517,14 @@ class Stage3WaitContractPostgresTest {
     void externalOperationIdentityIsUniqueAcrossRuns() throws Exception {
         GroupFixture first = suspendSimpleGroup("run-op-a", 2, 0L);
         GroupFixture second = suspendSimpleGroup("run-op-b", 2, 0L);
-        execute("UPDATE alphafrog_agent_run_wait_member SET external_operation_id = 'op-shared' "
+        execute("UPDATE alphafrog_agent_async_tool_task SET external_operation_id = 'op-shared' "
                 + "WHERE group_id = " + first.groupId() + " AND member_seq = 0");
         // 另一个 Run 的成员用同一个外部作业身份必须被拒：范围是全局，不是 Run 内。
-        expectRejected("INSERT INTO alphafrog_agent_run_wait_member "
-                + "(group_id, run_id, member_seq, member_identity, tool_name, external_operation_id, state) "
-                + "VALUES (" + second.groupId() + ", '" + second.runId() + "', 99, 'op-member', 'tool', "
-                + "'op-shared', 'PENDING')",
-                "uq_agent_run_wait_member_operation");
+        expectRejected("INSERT INTO alphafrog_agent_async_tool_task "
+                + "(job_kind, group_id, run_id, member_seq, member_identity, tool_name, "
+                + "external_operation_id, state) VALUES ('SANDBOX_TOOL', " + second.groupId() + ", '"
+                + second.runId() + "', 99, 'op-member', 'tool', 'op-shared', 'PENDING')",
+                "uq_agent_async_tool_task_operation");
     }
 
     @Test
@@ -1450,6 +1806,10 @@ class Stage3WaitContractPostgresTest {
             assertThat(mapper.handOverClaim(runId, 0, "node-1", 0, 0, 1, "worker-2",
                     java.time.OffsetDateTime.now().plusMinutes(1)))
                     .as("显式转交把代际推到 2").isEqualTo(2);
+            // 转交只把行放回「已领取」；要测「新代际能不能提交」，新领取者得先走到执行中，
+            // 否则 commitSegmentResult 的 state = 'EXECUTING' 条件会先把它挡住，量到的就不是代际。
+            assertThat(mapper.startExecution(runId, 0, "node-1", 0, 0, 2, "worker-2"))
+                    .as("新领取者开始执行").isEqualTo(1);
             assertThat(mapper.commitSegmentResult(runId, 0, "node-1", 0, 0, 1L, 0L, 1, "{}"))
                     .as("旧领取者拿着旧代际提交，一行都写不进去").isZero();
             assertThat(mapper.commitSegmentResult(runId, 0, "node-1", 0, 0, 1L, 0L, 2, "{\"ok\":1}"))
@@ -1766,9 +2126,9 @@ class Stage3WaitContractPostgresTest {
     void afterCancelALateResultOnlyLeavesAudit() throws Exception {
         GroupFixture fixture = suspendSimpleGroup("run-cancel", 2, 0L);
         // 一个成员看起来已经在外面跑：结果到达时它是要留审计的那一个。
-        execute("UPDATE alphafrog_agent_run_wait_member SET state = 'RUNNING', "
-                + "external_operation_id = 'op-late' WHERE group_id = " + fixture.groupId()
-                + " AND member_seq = 0");
+        execute("UPDATE alphafrog_agent_async_tool_task SET state = 'RUNNING', "
+                + "external_operation_id = 'op-late', next_poll_at = NULL WHERE group_id = "
+                + fixture.groupId() + " AND member_seq = 0");
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
             WaitChainCancelResult canceled = store.cancelChain(fixture.groupId());
@@ -1779,7 +2139,9 @@ class Stage3WaitContractPostgresTest {
 
             MemberCompletionResult late = store.reportLateMember(new LateMemberRequest(fixture.groupId(),
                     "call-a", "{\"note\":\"late-1\"}", "op-late", fixture.runControlVersion()));
-            assertThat(late.memberState()).isEqualTo(WaitMemberState.LATE);
+            // 026 把等待成员并进异步任务表之后没有 LATE 状态：迟到结果只补审计，
+            // 任务保持在取消终态，所以这里读回的是 CANCELED。
+            assertThat(late.memberState()).isEqualTo(WaitMemberState.CANCELED);
             assertThat(groupById(fixture.groupId()).getState())
                     .as("迟到结果不重新激活组")
                     .isEqualTo(WaitGroupState.CANCELED.name());
@@ -1787,13 +2149,13 @@ class Stage3WaitContractPostgresTest {
             // 再报一次：审计字段只写一次，后到的不能覆盖先到的。
             store.reportLateMember(new LateMemberRequest(fixture.groupId(), "call-a",
                     "{\"note\":\"late-2\"}", "op-late", fixture.runControlVersion()));
-            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_wait_member WHERE group_id = "
+            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
                     + fixture.groupId() + " AND member_identity = 'call-a' "
                     + "AND result_ref_json->>'note' = 'late-1'"))
                     .as("第一次留下的引子不许被后来的上报覆盖")
                     .isEqualTo(1);
         }
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_wait_member WHERE group_id = "
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
                 + fixture.groupId() + " AND state IN ('PENDING', 'RUNNING')"))
                 .as("取消之后没有成员还留在待派发或执行中的状态，不会有下一次派发")
                 .isZero();
@@ -1801,6 +2163,150 @@ class Stage3WaitContractPostgresTest {
                 + fixture.runId() + "' AND state = 'RESUMABLE'"))
                 .as("下一段没有被放行")
                 .isZero();
+    }
+
+    /**
+     * 普通同步工具在第四步内联之前也走挂起路径：任务行种类必须是 SYNC_TOOL，
+     * 由当前节点线程当轮写成 SUCCEEDED，不进入沙箱停机扫描。
+     */
+    @Test
+    void syncToolMemberGetsSyncKindAndCompletesInline() throws Exception {
+        GroupFixture fixture = suspendGroupWithTools("run-sync-kind", List.of("getStockInfo"), 0L);
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId() + " AND job_kind = 'SYNC_TOOL' AND state = 'PENDING'"))
+                .as("普通同步工具要落成一条 SYNC_TOOL 待执行行").isEqualTo(1);
+        String identity = queryString("SELECT member_identity FROM alphafrog_agent_async_tool_task"
+                + " WHERE group_id = " + fixture.groupId() + " AND job_kind = 'SYNC_TOOL'");
+
+        completeMember(fixture.groupId(), identity, WaitMemberState.SUCCEEDED, 0L);
+
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId() + " AND job_kind = 'SYNC_TOOL' AND state = 'SUCCEEDED'"
+                + " AND finished_at IS NOT NULL AND stop_state IS NULL"))
+                .as("同步工具由节点线程完成，不产生停机状态").isEqualTo(1);
+    }
+
+    /**
+     * 进程重启后恢复扫描要能重新看到 PENDING 的 SYNC_TOOL 行，并允许重新派发与完成。
+     */
+    @Test
+    void pendingSyncToolMemberSurvivesRestartAndReplays() throws Exception {
+        GroupFixture fixture = suspendGroupWithTools("run-sync-replay", List.of("getStockInfo"), 0L);
+        String identity;
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
+            List<WaitGroup> groups = store.listOpenGroupsByRun(fixture.runId(), 0L, 10);
+            assertThat(groups).as("重启后仍能列出未完结的等待组").hasSize(1);
+            List<WaitMember> members = store.listMembers(fixture.groupId());
+            assertThat(members).as("重启后仍能列出组内成员").hasSize(1);
+            assertThat(members.get(0).getToolName()).isEqualTo("getStockInfo");
+            assertThat(members.get(0).stateEnum()).isEqualTo(WaitMemberState.PENDING);
+            identity = members.get(0).getMemberIdentity();
+        }
+
+        String operationId = "op-sync-replay";
+        assertThat(dispatchMember(fixture.groupId(), identity, 0L)).isTrue();
+        completeMember(fixture.groupId(), identity, WaitMemberState.SUCCEEDED, 0L,
+                "op-" + identity);
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId() + " AND member_identity = '" + identity + "'"
+                + " AND state = 'SUCCEEDED' AND external_operation_id = 'op-" + identity + "'"))
+                .as("恢复后重新派发并使用同一个外部作业身份完成").isEqualTo(1);
+    }
+
+    /**
+     * 取消运行会连 PENDING 的 SYNC_TOOL 行一起收成 CANCELED，但不产生停机状态：
+     * 普通同步工具没有沙箱作业可停。
+     */
+    @Test
+    void cancelingGroupCancelsPendingSyncToolWithoutStopState() throws Exception {
+        GroupFixture fixture = suspendGroupWithTools("run-sync-cancel", List.of("getStockInfo"), 0L);
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
+            WaitChainCancelResult canceled = store.cancelChain(fixture.groupId());
+            assertThat(canceled.canceled()).isTrue();
+            assertThat(canceled.membersCanceled()).as("同组未完结成员一起取消").isEqualTo(1);
+        }
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
+                + fixture.groupId() + " AND state = 'CANCELED' AND finished_at IS NOT NULL"
+                + " AND stop_state IS NULL"))
+                .as("SYNC_TOOL 行收成取消终态且没有停机状态").isEqualTo(1);
+    }
+
+    /**
+     * 一次性迁移把未完结的普通工具成员标成 SYNC_TOOL，沙箱与子代理仍按各自种类迁移。
+     *
+     * <p>在单独的临时 schema 里先升到 025、造三条未完结旧成员，再整份执行 026；
+     * 不碰共用 schema 里的数据。</p>
+     */
+    @Test
+    void migrationMapsUnfinishedNormalToolsToSyncKind() throws Exception {
+        String schema = SCHEMA + "_mig";
+        try (Connection connection = dataSource.getConnection()) {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE SCHEMA " + schema);
+                statement.execute("SET search_path TO " + schema);
+            }
+            for (java.nio.file.Path path : Stage3MigrationPlan.upgradeChain()) {
+                for (String sql : MigrationStatements.split(MigrationStatements.read(path))) {
+                    try (Statement statement = connection.createStatement()) {
+                        statement.execute(sql);
+                    }
+                }
+            }
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("INSERT INTO alphafrog_agent_run"
+                        + " (id, user_id, deployment_id, deployment_generation_id, status,"
+                        + " current_step, max_steps, plan_json, snapshot_json, ext, tool_job_anchor_json)"
+                        + " VALUES ('run-mig', 'user-mig', 'stable', 'gen-" + "a".repeat(64)
+                        + "', 'EXECUTING', 0, 12, '{}', '{}', '{}', '{}')");
+                statement.execute("INSERT INTO alphafrog_agent_run_work_item"
+                        + " (run_id, plan_generation, node_id, node_attempt, segment_sequence, state,"
+                        + " context_version, run_control_version, claim_epoch, scheduler_version,"
+                        + " claimed_by, lease_expires_at, payload_json)"
+                        + " VALUES ('run-mig', 0, 'n1', 0, 0, 'EXECUTING', 2, 0, 1, 'DUAL_POOL_V2',"
+                        + " 'worker-1', CURRENT_TIMESTAMP + INTERVAL '5 minutes', '{}'),"
+                        + " ('run-mig', 0, 'n1', 0, 1, 'WAITING', 2, 0, 0, 'DUAL_POOL_V2',"
+                        + " NULL, NULL, '{}')");
+            }
+            long groupId;
+            try (Statement statement = connection.createStatement();
+                 var rows = statement.executeQuery("INSERT INTO alphafrog_agent_run_wait_group"
+                         + " (run_id, plan_generation, node_id, node_attempt, segment_sequence,"
+                         + " model_turn, scheduler_version, next_segment_sequence, state, expected_members)"
+                         + " VALUES ('run-mig', 0, 'n1', 0, 0, 0, 'DUAL_POOL_V2', 1, 'WAITING', 3)"
+                         + " RETURNING id")) {
+                rows.next();
+                groupId = rows.getLong(1);
+            }
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("INSERT INTO alphafrog_agent_run_wait_member"
+                        + " (group_id, run_id, member_seq, member_identity, tool_call_id, tool_name, state)"
+                        + " VALUES (" + groupId + ", 'run-mig', 0, 'call-a', 'call-a', 'executePython', 'PENDING'),"
+                        + " (" + groupId + ", 'run-mig', 1, 'call-b', 'call-b', 'waitForSubAgent', 'PENDING'),"
+                        + " (" + groupId + ", 'run-mig', 2, 'call-c', 'call-c', 'getStockInfo', 'PENDING')");
+            }
+            try (Statement statement = connection.createStatement()) {
+                statement.execute(MigrationStatements.read(Stage3MigrationPlan.ASYNC_TASK_SCRIPT));
+            }
+            try (Statement statement = connection.createStatement();
+                 var rows = statement.executeQuery("SELECT tool_name, job_kind"
+                         + " FROM alphafrog_agent_async_tool_task ORDER BY member_seq")) {
+                List<String> mappings = new ArrayList<>();
+                while (rows.next()) {
+                    mappings.add(rows.getString(1) + "=" + rows.getString(2));
+                }
+                assertThat(mappings).containsExactly(
+                        "executePython=SANDBOX_TOOL",
+                        "waitForSubAgent=CHILD_RUN_WAIT",
+                        "getStockInfo=SYNC_TOOL");
+            } finally {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("SET search_path TO public");
+                    statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+                }
+            }
+        }
     }
 
     // ==================== 恢复通知的消费方 ====================
@@ -1817,22 +2323,25 @@ class Stage3WaitContractPostgresTest {
         Long notificationId = completeMember(fixture.groupId(), "call-a", WaitMemberState.SUCCEEDED,
                 fixture.runControlVersion()).notificationId();
         assertThat(notificationId).isNotNull();
-        String notification = "alphafrog_agent_run_recovery_notification WHERE id = " + notificationId;
+        String table = "alphafrog_agent_run_recovery_notification";
+        // UPDATE 的 SET 必须写在 WHERE 前面；把「表名 + 条件」拼成一整段交给 UPDATE 会直接语法错，
+        // 那样测到的不是约束，而是 SQL 拼写。SELECT 与 UPDATE 各自拼各自的条件。
+        String whereId = " WHERE id = " + notificationId;
 
-        expectRejected("UPDATE " + notification + " SET consumed_by = '   '",
+        expectRejected("UPDATE " + table + " SET consumed_by = '   '" + whereId,
                 "alphafrog_agent_run_recovery_notification_consumed_by_check");
-        expectRejected("UPDATE " + notification + " SET consumed_by = ''",
+        expectRejected("UPDATE " + table + " SET consumed_by = ''" + whereId,
                 "alphafrog_agent_run_recovery_notification_consumed_by_check");
-        expectRejected("UPDATE " + notification + " SET state = 'CONSUMED', "
-                        + "consumed_at = CURRENT_TIMESTAMP",
+        expectRejected("UPDATE " + table + " SET state = 'CONSUMED', "
+                        + "consumed_at = CURRENT_TIMESTAMP" + whereId,
                 "alphafrog_agent_run_recovery_notification_consumed_by_check");
 
         // 还没被取走时留空是常态，约束不许把它当成错的。
-        execute("UPDATE " + notification + " SET consumed_by = NULL");
+        execute("UPDATE " + table + " SET consumed_by = NULL" + whereId);
         // 正常取走：状态、时刻、消费方三样齐全，写进去。
-        execute("UPDATE " + notification + " SET state = 'CONSUMED', "
-                + "consumed_at = CURRENT_TIMESTAMP, consumed_by = 'dispatcher-1'");
-        assertThat(countRows("SELECT count(*) FROM " + notification
+        execute("UPDATE " + table + " SET state = 'CONSUMED', "
+                + "consumed_at = CURRENT_TIMESTAMP, consumed_by = 'dispatcher-1'" + whereId);
+        assertThat(countRows("SELECT count(*) FROM " + table + whereId
                 + " AND state = 'CONSUMED' AND consumed_by = 'dispatcher-1'"))
                 .isEqualTo(1);
     }
@@ -1934,115 +2443,6 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 补投：库里有接收事实、事件流里没有时，周期修补按数据库那一行再投一次。
-     *
-     * <p>用的是行里原来的序号、时间与负载：事件流按 seq 记成员，重投要让成员与分数和当初那条逐字一致，
-     * 否则同一条事实会在流里变成两条。这一条就是「谁是那个消费者」的真库证据——不靠重试运气，
-     * 靠一个按数据库事实重扫的修补。</p>
-     */
-    @Test
-    void theRepairReappendsThePersistedReceivedFactVerbatim() throws Exception {
-        AgentRunEventRedisStore broken = Mockito.mock(AgentRunEventRedisStore.class);
-        Mockito.doThrow(new IllegalStateException("事件流写不进去")).when(broken).append(Mockito.any());
-        AgentRunEventService service = admissionService(broken);
-        AgentRunEventService.RunCreation creation = createNewRun(service, "user-repair", "key-repair-1");
-        assertThat(creation.created()).as("投射失败不影响创建").isTrue();
-
-        AgentRunEventMapper eventMapper =
-                new SqlSessionTemplate(sqlSessionFactory).getMapper(AgentRunEventMapper.class);
-        AgentRunEvent persisted = eventMapper.findFirstByRunIdAndType(creation.run().getId(), "RUN_RECEIVED");
-        assertThat(persisted).as("接收事实在库里").isNotNull();
-
-        AgentRunEventRedisStore healed = Mockito.mock(AgentRunEventRedisStore.class);
-        Mockito.lenient().when(healed.repairMissing(Mockito.any())).thenReturn(true);
-        // 保留期只有一份出处：回扫窗口读的就是事件流自己那份 TTL。
-        Mockito.lenient().when(healed.retention()).thenReturn(java.time.Duration.ofDays(7));
-        DeploymentIdentityProvider identityProvider = Mockito.mock(DeploymentIdentityProvider.class);
-        Mockito.lenient().when(identityProvider.current())
-                .thenReturn(new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
-        AgentRunEventProjectionRepair repair =
-                new AgentRunEventProjectionRepair(eventMapper, healed, identityProvider, 200, 16, 2000);
-
-        assertThat(repair.repair()).as("保留期内至少读到刚建的那一条").isGreaterThanOrEqualTo(1);
-
-        ArgumentCaptor<AgentRunEvent> appended = ArgumentCaptor.forClass(AgentRunEvent.class);
-        Mockito.verify(healed, Mockito.atLeastOnce()).repairMissing(appended.capture());
-        AgentRunEvent repaired = appended.getAllValues().stream()
-                .filter(event -> creation.run().getId().equals(event.getRunId()))
-                .findFirst().orElseThrow();
-        assertThat(repaired.getSeq())
-                .as("序号取自行里的原值，不重新生成").isEqualTo(persisted.getSeq());
-        assertThat(repaired.getCreatedAt())
-                .as("时间也取自行里的原值").isEqualTo(persisted.getCreatedAt());
-        assertThat(repaired.getPayloadJson())
-                .as("负载逐字一致：事件流的成员必须和当初那条一样").isEqualTo(persisted.getPayloadJson());
-    }
-
-    /**
-     * 修补的扫描要有自己的索引：事件表只增不减，每半分钟一轮的扫描不能全表翻一遍。
-     *
-     * <p>断言的是索引定义本身（列顺序与固定条件），不是「规划器在这一刻选了它」——表里只有几行时
-     * 全表扫更便宜，规划器选哪条路取决于数据量，那种断言会随数据量变。</p>
-     */
-    @Test
-    void theRepairScanHasItsOwnIndex() throws Exception {
-        assertThat(countRows("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema()"
-                + " AND tablename = 'alphafrog_agent_run_event'"
-                + " AND indexname = 'idx_agent_run_event_received_created'"
-                + " AND indexdef LIKE '%(created_at, id)%'"
-                + " AND indexdef LIKE '%RUN_RECEIVED%'"))
-                .as("接收事实修补的索引按（时间，编号）建好，且只收 RUN_RECEIVED 这一种事件")
-                .isEqualTo(1);
-    }
-
-    /**
-     * 表里塞满别的类型的事件之后，修补那条查询在真实规划器下也不做整表扫描。
-     *
-     * <p>上面那条只证明索引按对的列建好了；这条把库喂到「整表翻一遍明显更贵」的规模，再看规划器
-     * 给这条查询什么计划。断言只看一件事：事件表这一侧不被整表翻——这正是建这条索引的原因，
-     * 事件表只增不减，每半分钟一轮的扫描不能随着它一起变慢。计划全文放在失败消息里，
-     * 真跑出来不一样时能直接看到分歧在哪。</p>
-     */
-    @Test
-    void theRepairScanDoesNotWalkTheWholeEventTable() throws Exception {
-        String runId = "run-repair-plan";
-        createRun(runId, 0, 0L);
-        // 二十万条别的事件：它们不进偏索引，所以「整表翻」在这里看起来越来越划不来。
-        execute("INSERT INTO alphafrog_agent_run_event (run_id, seq, event_type, payload_json) "
-                + "SELECT '" + runId + "', seq, 'LLM_CALL_STARTED', '{}'::jsonb "
-                + "FROM generate_series(1, 200000) AS seq");
-        insertReceivedFact(runId, 200001);
-        execute("ANALYZE alphafrog_agent_run_event");
-
-        String plan = explain("SELECT e.id, e.run_id, e.seq, e.event_type, "
-                + "e.payload_json::text AS payload_json, e.created_at "
-                + "FROM alphafrog_agent_run_event e "
-                + "JOIN alphafrog_agent_run r ON r.id = e.run_id "
-                + "WHERE e.event_type = 'RUN_RECEIVED' "
-                + "AND e.created_at > now() - interval '7 days' "
-                + "AND (e.created_at, e.id) > (now() - interval '7 days', 0) "
-                + "AND r.deployment_id = 'stable' "
-                + "ORDER BY e.created_at ASC, e.id ASC LIMIT 200");
-
-        assertThat(plan)
-                .as("修补查询不能在事件表上整表扫描，实际计划：\n" + plan)
-                .doesNotContain("Seq Scan on alphafrog_agent_run_event");
-    }
-
-    /** 规划器怎么走这条查询：只要计划文本，不执行。 */
-    private static String explain(String sql) throws Exception {
-        StringBuilder plan = new StringBuilder();
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement();
-             var rows = statement.executeQuery("EXPLAIN (COSTS OFF) " + sql)) {
-            while (rows.next()) {
-                plan.append(rows.getString(1)).append('\n');
-            }
-        }
-        return plan.toString();
-    }
-
-    /**
      * 投射要用数据库实际保存的那一行：写入不写 {@code created_at}（用库自己的当前时间），
      * 负载又存成 jsonb。
      *
@@ -2073,35 +2473,6 @@ class Stage3WaitContractPostgresTest {
         assertThat(again.getPayloadJson()).isEqualTo(persisted.getPayloadJson());
     }
 
-    /**
-     * 补投按部署取，不按构建代际：滚动替换时旧实例可能在「库里已提交、事件流还没投」的窗口里退场，
-     * 按当前代际过滤会把那道缺口永远关在门外。
-     */
-    @Test
-    void theRepairWindowSpansGenerationsWithinTheSameDeployment() throws Exception {
-        String otherGeneration = "gen-" + "b".repeat(64);
-        createRunFor("run-generation-a", "user-generation-a", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        createRunFor("run-generation-b", "user-generation-b", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        execute("UPDATE alphafrog_agent_run SET deployment_generation_id = '" + otherGeneration
-                + "' WHERE id = 'run-generation-b'");
-        insertReceivedFact("run-generation-a", 1);
-        insertReceivedFact("run-generation-b", 2);
-
-        AgentRunEventMapper eventMapper =
-                new SqlSessionTemplate(sqlSessionFactory).getMapper(AgentRunEventMapper.class);
-        java.time.OffsetDateTime retentionStart = java.time.OffsetDateTime.now().minusDays(7);
-        assertThat(eventMapper.listReceivedFactsForRepair("stable", retentionStart, 50))
-                .as("同一个部署下的两个代际都在扫描窗口里：只按部署收窄，代际不是过滤条件")
-                .extracting(AgentRunEvent::getRunId)
-                .contains("run-generation-a", "run-generation-b");
-    }
-
-    /** 直接插一条接收事实：这条用例只关心扫描窗口，不关心创建那条路。 */
-    private static void insertReceivedFact(String runId, int seq) throws Exception {
-        execute("INSERT INTO alphafrog_agent_run_event (run_id, seq, event_type, payload_json) "
-                + "VALUES ('" + runId + "', " + seq + ", 'RUN_RECEIVED', '{}'::jsonb)");
-    }
-
     // ==================== Run 的服务所有权租约 ====================
 
     /**
@@ -2115,38 +2486,42 @@ class Stage3WaitContractPostgresTest {
         createRun("run-lease", 0, 0L);
         RunServiceLeaseStore store = leaseStore();
         java.time.Duration ttl = java.time.Duration.ofMinutes(2);
+        // 整个用例类共用一个 schema，持有者名字必须独占：别的用例也用 owner-a/owner-b 持过租约，
+        // renewOwned 按名字扫全表，会把别人还活着的行一起续上。
+        String ownerA = "lease-case-owner-a";
+        String ownerB = "lease-case-owner-b";
 
-        RunServiceLease first = store.acquire("run-lease", "owner-a", ttl).orElseThrow();
+        RunServiceLease first = store.acquire("run-lease", ownerA, ttl).orElseThrow();
         assertThat(first.fencingToken()).as("第一次领取代际从 1 开始").isEqualTo(1L);
-        assertThat(first.ownerInstanceId()).isEqualTo("owner-a");
+        assertThat(first.ownerInstanceId()).isEqualTo(ownerA);
 
-        assertThat(store.acquire("run-lease", "owner-a", ttl).orElseThrow().fencingToken())
+        assertThat(store.acquire("run-lease", ownerA, ttl).orElseThrow().fencingToken())
                 .as("同一位主人重复领取是续上，不是换代：换号会把自己在飞的操作一起作废")
                 .isEqualTo(1L);
-        assertThat(store.acquire("run-lease", "owner-b", ttl))
+        assertThat(store.acquire("run-lease", ownerB, ttl))
                 .as("别人正活着持有：领不到，也不该领到").isEmpty();
-        assertThat(store.renew("run-lease", "owner-b", 1L, ttl, testScope()))
+        assertThat(store.renew("run-lease", ownerB, 1L, ttl, testScope()))
                 .as("续期要核对主人").isFalse();
-        assertThat(store.renew("run-lease", "owner-a", 1L, ttl, testScope())).isTrue();
-        assertThat(store.renew("run-lease", "owner-a", 2L, ttl, testScope()))
+        assertThat(store.renew("run-lease", ownerA, 1L, ttl, testScope())).isTrue();
+        assertThat(store.renew("run-lease", ownerA, 2L, ttl, testScope()))
                 .as("续期要核对代际：号对不上说明这条已经换了主人").isFalse();
-        assertThat(store.renewOwned("owner-a", ttl, testScope())).as("这位主人名下的租约都在续").isGreaterThanOrEqualTo(1);
-        assertThat(store.renewOwned("owner-b", ttl, testScope())).as("别人的租约一条都不动").isZero();
+        assertThat(store.renewOwned(ownerA, ttl, testScope())).as("这位主人名下的租约都在续").isGreaterThanOrEqualTo(1);
+        assertThat(store.renewOwned(ownerB, ttl, testScope())).as("别人的租约一条都不动").isZero();
 
         // 到期之后可以被接手：代际加一，旧主人手里那个号立刻写不动。
         execute("UPDATE alphafrog_agent_run_service_lease SET expires_at = CURRENT_TIMESTAMP, "
                 + "renewed_at = CURRENT_TIMESTAMP - INTERVAL '1 minute' WHERE run_id = 'run-lease'");
-        RunServiceLease takenOver = store.acquire("run-lease", "owner-b", ttl).orElseThrow();
-        assertThat(takenOver.ownerInstanceId()).isEqualTo("owner-b");
+        RunServiceLease takenOver = store.acquire("run-lease", ownerB, ttl).orElseThrow();
+        assertThat(takenOver.ownerInstanceId()).isEqualTo(ownerB);
         assertThat(takenOver.fencingToken()).as("接手要换代，旧主人的号从此作废").isEqualTo(2L);
-        assertThat(store.renew("run-lease", "owner-a", 1L, ttl, testScope()))
+        assertThat(store.renew("run-lease", ownerA, 1L, ttl, testScope()))
                 .as("旧主人迟到的续期写不动").isFalse();
-        assertThat(store.release("run-lease", "owner-a", 1L))
+        assertThat(store.release("run-lease", ownerA, 1L))
                 .as("旧主人迟到的让出也写不动").isFalse();
 
         // 让出：立刻变成可以接手，但代际号留着继续往上涨，不会回到 1。
-        assertThat(store.release("run-lease", "owner-b", 2L)).isTrue();
-        RunServiceLease reacquired = store.acquire("run-lease", "owner-a", ttl).orElseThrow();
+        assertThat(store.release("run-lease", ownerB, 2L)).isTrue();
+        RunServiceLease reacquired = store.acquire("run-lease", ownerA, ttl).orElseThrow();
         assertThat(reacquired.fencingToken())
                 .as("让出不删行：号要是回到 1，旧主人手里那个号有可能正好对上")
                 .isEqualTo(3L);
@@ -2255,7 +2630,7 @@ class Stage3WaitContractPostgresTest {
 
 
     private static ServiceOwnershipScope testScope() {
-        return new ServiceOwnershipScope("stable", "gen-" + "a".repeat(64), null);
+        return new ServiceOwnershipScope("stable", null);
     }
 
     /**
@@ -2295,6 +2670,7 @@ class Stage3WaitContractPostgresTest {
      */
     private static AgentRunEventService admissionService(AgentRunEventRedisStore eventRedisStore) {
         SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        ObjectMapper objectMapper = new ObjectMapper();
         StringRedisTemplate redisTemplate = Mockito.mock(StringRedisTemplate.class);
         @SuppressWarnings("unchecked")
         ValueOperations<String, String> valueOperations = Mockito.mock(ValueOperations.class);
@@ -2319,20 +2695,31 @@ class Stage3WaitContractPostgresTest {
                         OffsetDateTime.now(),
                         OffsetDateTime.now(),
                         OffsetDateTime.now().plusMinutes(2))));
+        // 创建路径会把这个结果原样写进 ext；本用例量的是事务、唯一约束与候选资格，不看它的内容，
+        // 所以这里用替身，只要求它不为空——产品后来加的这个依赖曾经让创建在真库上直接空指针。
+        ExperimentRunPreparation experimentRunPreparation =
+                Mockito.mock(ExperimentRunPreparation.class);
+        Mockito.lenient().when(experimentRunPreparation.freezeContext(Mockito.anyString()))
+                .thenAnswer(invocation -> objectMapper.createObjectNode());
+
         AgentRunEventService service = new AgentRunEventService(
-                template.getMapper(AgentRunMapper.class),
-                template.getMapper(AgentRunEventMapper.class),
-                eventRedisStore,
-                new ObjectMapper(),
-                redisTemplate,
-                Mockito.mock(AgentLlmLocalConfigLoader.class),
-                Mockito.mock(AgentMessageService.class),
-                promptService,
-                new DataSourceTransactionManager(dataSource),
+                required(template.getMapper(AgentRunMapper.class), "Run 主表映射"),
+                required(template.getMapper(AgentRunEventMapper.class), "Run 事件表映射"),
+                required(eventRedisStore, "事件流投射端"),
+                required(objectMapper, "JSON 序列化工具"),
+                required(redisTemplate, "Redis 客户端"),
+                required(Mockito.mock(AgentLlmLocalConfigLoader.class), "本地模型配置加载器"),
+                required(Mockito.mock(AgentMessageService.class), "消息服务"),
+                required(promptService, "提示词服务"),
+                required(new DataSourceTransactionManager(dataSource), "事务管理器"),
                 // 创建那条事务里会往共享候选里排队：用真的资格表，量的才是「Run 一出生就在候选里」。
-                coordinationStore(),
-                leaseStore,
-                instanceIdentity);
+                required(coordinationStore(), "共享候选资格存储"),
+                required(leaseStore, "服务所有权租约存储"),
+                required(instanceIdentity, "本进程身份"));
+        // 这个依赖是字段注入、不在构造器参数里，漏了只会在真库上表现成空指针；装配点直接断言它，
+        // 缺依赖时本机就报出缺的是哪一个。
+        ReflectionTestUtils.setField(service, "experimentRunPreparation",
+                required(experimentRunPreparation, "实验运行准备"));
         // 这些值平时由配置注入，直接 new 出来是 0/空；显式给上，免得量的是个退化配置。
         ReflectionTestUtils.setField(service, "ttlMinutes", 60);
         ReflectionTestUtils.setField(service, "checkpointVersion", "v2");
@@ -2340,6 +2727,16 @@ class Stage3WaitContractPostgresTest {
         ReflectionTestUtils.setField(service, "payloadPreviewChars", 4096);
         ReflectionTestUtils.setField(service, "serviceLeaseTtlSeconds", 120L);
         return service;
+    }
+
+    /**
+     * 手工装配产品服务时的必需依赖：缺一个就在装配点报错，并说清缺的是哪一个。
+     *
+     * <p>不这样做的话，漏掉的依赖只有在真库上跑到某条分支时才会变成空指针，失败信息里只有
+     * 字段名，很难看出是测试装配漏了还是产品真的没注入。</p>
+     */
+    private static <T> T required(T dependency, String name) {
+        return Objects.requireNonNull(dependency, () -> "AgentRunEventService 装配缺少必需依赖：" + name);
     }
 
     /** 一次正常的创建请求：内容固定，便于同键请求算出同一份请求摘要。 */
@@ -2466,7 +2863,9 @@ class Stage3WaitContractPostgresTest {
                 + "WHERE run_id = '" + runId + "' AND node_id = 'node-v1'");
 
         NodeWorkItemStore store = workItemStore();
-        assertThat(store.listUnfinishedByRunSchedulerVersion(SchedulerVersion.DUAL_POOL_V2, 10))
+        // 整个用例类共用一个 schema，前面用例留下的未完成分段会把小页占满：这里取足够大的一页，
+        // 再按本 Run 过滤；断言的是「这条 Run 的两行都在结果里」，不是别处有多少行。
+        assertThat(store.listUnfinishedByRunSchedulerVersion(SchedulerVersion.DUAL_POOL_V2, 1000))
                 .filteredOn(item -> runId.equals(item.getRunId()))
                 .as("按 Run 的调度器版本取行时，行自己的版本不参与筛选：混在里面的 V1 行也看得见")
                 .extracting(NodeWorkItem::getNodeId)
@@ -2496,7 +2895,9 @@ class Stage3WaitContractPostgresTest {
         createRun(runId, 0, 0L);
         RunCoordinationStore store = coordinationStore();
         assertThat(store.ensure(runId)).as("第一条资格记录建出来").isTrue();
-        assertThat(store.ensure(runId)).as("再调一次不重复建行").isTrue();
+        // ensure 是 INSERT ... ON CONFLICT DO NOTHING：行已经在时影响 0 行，返回 false。
+        // 不重复建行看的是下面的行数，不是这次调用的返回值。
+        assertThat(store.ensure(runId)).as("再调一次不重复建行：影响 0 行").isFalse();
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_coordination WHERE run_id = '"
                 + runId + "'")).as("一个 Run 一条资格记录").isEqualTo(1);
 
@@ -2666,10 +3067,14 @@ class Stage3WaitContractPostgresTest {
 
     // ==================== 语句与工具 ====================
 
-    /** 真实升级链：先建表脚本，再按版本顺序升到 006；这样验证的是部署时真正会走的路径。 */
+    /**
+     * 真实升级链：init 建表脚本加 upgrades 里排序到 025 的全部脚本，验证的是部署时真正会走的路径。
+     *
+     * <p>链不再手工停在 006 再补几份：022–025 这些后续脚本一旦漏掉，产品映射语句会在真库上报
+     * 「列不存在」。同样的缺口由 {@code MigrationStatementsTest} 在无数据库时先拦住。</p>
+     */
     private static void applyUpgradeChain() throws Exception {
-        List<java.nio.file.Path> chain = MigrationStatements.upgradeChainUpTo(
-                "006_agent_tool_job_test_control.sql");
+        List<java.nio.file.Path> chain = Stage3MigrationPlan.upgradeChain();
         assertThat(chain).as("升级链不能是手工摆的简化前置表").hasSizeGreaterThan(30);
         for (java.nio.file.Path path : chain) {
             for (String statement : MigrationStatements.split(MigrationStatements.read(path))) {
@@ -2685,11 +3090,7 @@ class Stage3WaitContractPostgresTest {
     /** 每份脚本整份执行两遍：第二遍必须一样通过，证明脚本可以重复执行。 */
     private static void applyStage3ScriptsTwice() throws Exception {
         for (int round = 1; round <= 2; round++) {
-            for (String script : List.of(STAGE3_SCRIPT, DISPATCH_PROOF_SCRIPT, CONSUMED_BY_SCRIPT,
-                    REPAIR_INDEX_SCRIPT, SERVICE_LEASE_SCRIPT, SHARED_CANDIDATE_SCRIPT,
-                    RECOVERY_CLOSE_SCRIPT, ACCEPTANCE_FIXTURE_SCRIPT, RELEASE_POINT_SCRIPT,
-                    FIXTURE_CALL_SCRIPT, FIXTURE_POLICY_SCRIPT, CHILD_INTENT_SCRIPT,
-                    TREE_BUDGET_SCRIPT, WAIT_MEMBER_STOP_SCRIPT, TREE_ACTIVITY_SCRIPT)) {
+            for (String script : Stage3MigrationPlan.rerunTwiceScripts()) {
                 List<String> statements = MigrationStatements.split(MigrationStatements.read(script));
                 assertThat(statements).as("脚本要能被切成可执行语句：" + script).isNotEmpty();
                 for (String statement : statements) {
@@ -2700,6 +3101,25 @@ class Stage3WaitContractPostgresTest {
                                 "第 " + round + " 遍执行 " + script + " 失败：" + statement, e);
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * 升级链之后的一次性脚本按顺序整份执行一次。
+     *
+     * <p>不参与两遍重跑：026 带一段一次性的行数校验块，第二遍会重复插入并撞唯一约束；
+     * 028 的回填只该按当时的存量行做一次。脚本里的 {@code DO $tag$ ... $tag$} 也不能交给
+     * 按分号切句的工具。</p>
+     */
+    private static void applyOneShotScriptsOnce() throws Exception {
+        for (String name : Stage3MigrationPlan.oneShotScripts()) {
+            String script = MigrationStatements.read(name);
+            try (Connection connection = dataSource.getConnection();
+                 Statement statement = connection.createStatement()) {
+                statement.execute(script);
+            } catch (SQLException e) {
+                throw new IllegalStateException("一次性迁移执行失败：" + name, e);
             }
         }
     }
@@ -2716,7 +3136,7 @@ class Stage3WaitContractPostgresTest {
                 "mapper/RunServiceLeaseMapper.xml",
                 "mapper/SchedulerStateMapper.xml",
                 "mapper/AcceptanceReleasePointMapper.xml",
-                "mapper/ChildRunIntentMapper.xml", "mapper/WaitMemberStopMapper.xml",
+                "mapper/ChildRunIntentMapper.xml", "mapper/AsyncToolTaskMapper.xml",
                 "mapper/RootTreeBudgetMapper.xml")) {
             try (InputStream xml = Resources.getResourceAsStream(resource)) {
                 new XMLMapperBuilder(xml, configuration, resource, configuration.getSqlFragments()).parse();
@@ -2799,6 +3219,72 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
+    /** 领取并进入执行中，返回新的领取代际：退出额度用例的前置都从这里开始。 */
+    private static int claimAndStart(MybatisNodeWorkItemStore nodes, TransactionTemplate transaction,
+                                     NodeWorkItemIdentity identity, ServiceOwnershipFence fence,
+                                     int expectedClaimEpoch) {
+        NodeWorkItemClaim claim = transaction.execute(ignored -> nodes.claim(identity,
+                new NodeWorkItemVersions(2L, 0L, expectedClaimEpoch), "exit-worker",
+                java.time.Duration.ofMinutes(1), SchedulerVersion.DUAL_POOL_V2, fence).orElseThrow());
+        assertThat(claim).isNotNull();
+        transaction.executeWithoutResult(ignored -> assertThat(nodes.startExecution(
+                identity, claim.claimEpoch(), "exit-worker").applied()).isTrue());
+        return claim.claimEpoch();
+    }
+
+    /**
+     * 长工具挂起，走真实的 {@code suspendForToolJob} 语句：分段进 WAITING、租约写成空值，
+     * 节点额度仍留在 CONFIRMED，等线程退出回执归还。
+     *
+     * <p>该语句要求 Run 已经原子切到 WAITING_TOOL_JOB 且锚点里冻结了工作项身份与四类版本
+     * （生产由长工具收尾那一步写），这里按同样的字段造好前置再调用。</p>
+     */
+    private static void suspendForLongTool(MybatisNodeWorkItemStore nodes, TransactionTemplate transaction,
+                                           NodeWorkItemIdentity identity, int claimEpoch,
+                                           String operationId, String toolCallId) throws Exception {
+        execute("UPDATE alphafrog_agent_run SET status = 'WAITING_TOOL_JOB', tool_job_anchor_json = '"
+                + longToolAnchor(identity, claimEpoch, operationId, toolCallId) + "'::jsonb "
+                + "WHERE id = '" + identity.runId() + "'");
+        transaction.executeWithoutResult(ignored -> assertThat(nodes.suspendForToolJob(
+                identity, new NodeWorkItemVersions(2L, 0L, claimEpoch), "exit-worker",
+                operationId, toolCallId, 1).applied()).isTrue());
+    }
+
+    /** 锚点里冻结的工作项身份与版本：与 suspendForToolJob 语句逐项比对的那几个字段。 */
+    private static String longToolAnchor(NodeWorkItemIdentity identity, int claimEpoch,
+                                         String operationId, String toolCallId) {
+        return "{\"operationId\":\"" + operationId + "\",\"toolCallId\":\"" + toolCallId
+                + "\",\"attempt\":1,\"workItemPlanGeneration\":" + identity.planGeneration()
+                + ",\"workItemNodeId\":\"" + identity.nodeId()
+                + "\",\"workItemNodeAttempt\":" + identity.nodeAttempt()
+                + ",\"workItemSegmentSequence\":" + identity.segmentSequence()
+                + ",\"workItemContextVersion\":2,\"workItemRunControlVersion\":0"
+                + ",\"workItemClaimEpoch\":" + claimEpoch + "}";
+    }
+
+    /**
+     * 造一条「结果已提交、退出回执丢失」的终态行：额度留在 CONFIRMED，租约按服务端时钟推到已到期。
+     * 返回这一代的领取代际。
+     */
+    private static int leakTerminalNode(MybatisNodeWorkItemStore nodes, TransactionTemplate transaction,
+                                        NodeWorkItemIdentity identity, ServiceOwnershipFence fence)
+            throws Exception {
+        int epoch = claimAndStart(nodes, transaction, identity, fence, 0);
+        transaction.executeWithoutResult(ignored -> assertThat(nodes.commitSegmentResult(
+                identity, new NodeWorkItemVersions(2L, 0L, epoch), "{}", null).applied()).isTrue());
+        execute("UPDATE alphafrog_agent_run_work_item SET lease_expires_at = "
+                + "CURRENT_TIMESTAMP - interval '1 minute' WHERE run_id = '" + identity.runId()
+                + "' AND node_id = '" + identity.nodeId() + "'");
+        return epoch;
+    }
+
+    /** 某一代节点额度操作是否已归还：操作编号由工作项行号与领取代际拼成。 */
+    private static boolean nodeQuotaReleased(long itemId, int claimEpoch) throws Exception {
+        return countRows("SELECT count(*) FROM alphafrog_agent_run_tree_budget_operation "
+                + "WHERE operation_id = 'active-node:" + itemId + ":" + claimEpoch
+                + "' AND state = 'RELEASED'") == 1;
+    }
+
     /**
      * 按给定版本造一条分段，返回语句实际影响的行数。
      *
@@ -2849,24 +3335,41 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
-    /** 让这条 Run 的服务所有权归某个持有者，返回代际号；恢复消费必须先有这条事实。 */
+    /**
+     * 让这条 Run 的服务所有权归某个持有者，返回代际号；恢复消费必须先有这条事实。
+     *
+     * <p>夹具在前面造分段时，为了让插入语句的所有权条件成立，已经用固定身份
+     * {@code stage3-fence-owner} 领过一次租约。用例接下来要换成另一个身份持有时，先把这条
+     * 仍然活着的旧租约让出（等价于它到期），否则「别人正活着持有」会挡住领取，夹具自己先失败。
+     * 让出之后再领取会按产品语义换代，旧代际照样立刻作废。</p>
+     */
     private static long ownRun(String runId, String owner) {
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
-            return new MybatisRunServiceLeaseStore(session.getMapper(RunServiceLeaseMapper.class))
-                    .acquire(runId, owner, java.time.Duration.ofMinutes(2))
+            RunServiceLeaseMapper mapper = session.getMapper(RunServiceLeaseMapper.class);
+            MybatisRunServiceLeaseStore store = new MybatisRunServiceLeaseStore(mapper);
+            RunServiceLease existing = mapper.find(runId);
+            if (existing != null && !existing.expiredAt(OffsetDateTime.now())
+                    && !owner.equals(existing.ownerInstanceId())) {
+                store.release(runId, existing.ownerInstanceId(), existing.fencingToken());
+            }
+            return store.acquire(runId, owner, java.time.Duration.ofMinutes(2))
                     .orElseThrow(() -> new IllegalStateException("没能取得服务所有权：" + runId))
                     .fencingToken();
         }
     }
 
     private static RunServiceLeaseStore leaseStore() {
-        SqlSession session = sqlSessionFactory.openSession(true);
-        return new MybatisRunServiceLeaseStore(session.getMapper(RunServiceLeaseMapper.class));
+        // 与 coordinationStore 同理：会话按调用取，避免事务回滚关闭连接后缓存到已关闭的连接。
+        return new MybatisRunServiceLeaseStore(
+                new SqlSessionTemplate(sqlSessionFactory).getMapper(RunServiceLeaseMapper.class));
     }
 
     private static RunCoordinationStore coordinationStore() {
-        SqlSession session = sqlSessionFactory.openSession(true);
-        return new MybatisRunCoordinationStore(session.getMapper(RunCoordinationMapper.class));
+        // 用 SqlSessionTemplate 而不是长期持有的 openSession：事务回滚时事务管理器会关闭连接，
+        // 长期持有的会话会把那条已关闭的连接缓存下来，下一次调用就报 “This connection has been closed”。
+        // 生产里这个存储拿的也是 SqlSessionTemplate 的 mapper，会话按调用取、随事务走。
+        return new MybatisRunCoordinationStore(
+                new SqlSessionTemplate(sqlSessionFactory).getMapper(RunCoordinationMapper.class));
     }
 
     private static NodeWorkItemStore workItemStore() {
@@ -2924,12 +3427,51 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
+    /**
+     * 按给定工具名造等待组：普通同步工具也走同一条挂起路径，供 SYNC_TOOL 用例使用。
+     *
+     * <p>成员身份带 {@code sync-} 前缀：本类共用一个临时 schema，而 026 给
+     * {@code external_operation_id} 建了整表唯一索引。若这里也用 {@code call-a}，
+     * 派发写下的 {@code op-call-a} 会和其它用例撞唯一索引，与被测行为无关。</p>
+     */
+    private static GroupFixture suspendGroupWithTools(String runId, List<String> toolNames,
+                                                       long runControlVersion) throws Exception {
+        createRun(runId, 0, runControlVersion);
+        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, runControlVersion, "EXECUTING");
+        List<WaitMemberDraft> members = new ArrayList<>();
+        for (int index = 0; index < toolNames.size(); index++) {
+            members.add(new WaitMemberDraft(index, "sync-call-" + (char) ('a' + index),
+                    toolNames.get(index), null));
+        }
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
+            WaitSuspensionResult result = store.suspendSegment(new WaitSuspensionRequest(
+                    new NodeWorkItemIdentity(runId, 0, "node-1", 0, 0),
+                    new NodeWorkItemVersions(2L, runControlVersion, 3),
+                    "worker-1", 0, SchedulerVersion.DUAL_POOL_V2, members,
+                    "{\"waitSuspension\":true}", "{\"checkpoint\":\"c-1\"}"));
+            assertThat(result.suspended()).as("等待组要真的建起来：" + result).isTrue();
+            assertThat(result.groupId()).isNotNull();
+            return new GroupFixture(runId, result.groupId(), runControlVersion);
+        }
+    }
+
     private static MemberCompletionResult completeMember(long groupId, String memberIdentity,
                                                          WaitMemberState state, long runControlVersion) {
+        return completeMember(groupId, memberIdentity, state, runControlVersion, null);
+    }
+
+    /**
+     * 完成上报要带上成员派发时写下的外部作业身份：产品语句要求两边的值逐字一致，
+     * 派发过的成员传 null 会匹配不到任何行。
+     */
+    private static MemberCompletionResult completeMember(long groupId, String memberIdentity,
+                                                         WaitMemberState state, long runControlVersion,
+                                                         String externalOperationId) {
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
             return store.completeMember(new MemberCompletionRequest(groupId, memberIdentity, state,
-                    "{\"result\":\"ok\"}", null, 0, 2L, runControlVersion));
+                    "{\"result\":\"ok\"}", externalOperationId, 0, 2L, runControlVersion));
         }
     }
 
@@ -2976,8 +3518,20 @@ class Stage3WaitContractPostgresTest {
     }
 
     private static long memberCount(long groupId, String memberIdentity, String state) throws Exception {
-        return countRows("SELECT count(*) FROM alphafrog_agent_run_wait_member WHERE group_id = "
+        return countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
                 + groupId + " AND member_identity = '" + memberIdentity + "' AND state = '" + state + "'");
+    }
+
+    /** 这个 Run 名下还没确认停机的任务行数：与树保留判定用的是同一个条件。 */
+    private static long unconfirmedStopCount(String runId) throws Exception {
+        return countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task "
+                + "WHERE run_id = '" + runId + "' AND stop_state IS NOT NULL "
+                + "AND stop_state <> 'CONFIRMED'");
+    }
+
+    /** 从库里的 JSONB 文本取一个字段；直接用字符串包含判断会被键顺序和空白干扰。 */
+    private static String readJsonText(String json, String field) throws Exception {
+        return new ObjectMapper().readTree(json).path(field).asText();
     }
 
     /** 多线程同时做同一件事；每次调用各自开一个连接，和线上并发走的是同一条路。 */
@@ -3056,6 +3610,39 @@ class Stage3WaitContractPostgresTest {
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_wait_group")).isZero();
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_scheduler_round")).isEqualTo(2);
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_scheduler_capacity_state")).isEqualTo(1);
+        // 026 建的第一批异步任务表：只加结构与索引，不写业务数据（源表为空，搬运行也是零行）。
+        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task")).isZero();
+        assertThat(countRows("SELECT count(*) FROM information_schema.columns "
+                + "WHERE table_schema = current_schema() "
+                + "AND table_name = 'alphafrog_agent_async_tool_task' "
+                + "AND column_name IN ('request_json', 'reservation_json', 'result_ref_json') "
+                + "AND data_type = 'jsonb'"))
+                .as("任务表的三份内容列都应当是 JSONB").isEqualTo(3);
+        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = "
+                + "current_schema()::regnamespace AND conname IN ("
+                + "'agent_async_tool_task_kind_check', "
+                + "'agent_async_tool_task_state_check', "
+                + "'agent_async_tool_task_stop_state_check', "
+                + "'agent_async_tool_task_finished_check', "
+                + "'agent_async_tool_task_group_fk')"))
+                .as("任务表的种类、状态、停机、终态与组归属五条约束都要在").isEqualTo(5);
+        assertThat(countRows("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() "
+                + "AND indexname IN ('uq_agent_async_tool_task_operation', "
+                + "'idx_agent_async_tool_task_stop_due')"))
+                .as("外部作业唯一索引与停机到期索引都要在").isEqualTo(2);
+        // 024/025 给 Run 补的三列：产品映射语句按它们判断「这条运行还能不能再建子运行、
+        // 工作区是不是正在清理或已过期」。升级链漏掉这两份脚本时，这里先失败。
+        assertThat(countRows("SELECT count(*) FROM information_schema.columns "
+                + "WHERE table_schema = current_schema() AND table_name = 'alphafrog_agent_run' "
+                + "AND column_name IN ('deletion_started_at', 'workspace_cleanup_started_at', "
+                + "'workspace_expired_at')"))
+                .as("删除意图与工作区保留三列都要在").isEqualTo(3);
+        // 子运行意图原来有一条外键指向旧等待成员表；026 之后新成员只写新表，这条外键必须已经删除，
+        // 否则每一条新建的子运行意图都会在事务提交时被拒。应用层的 matchesParentWaitMember 改查新表。
+        assertThat(countRows("SELECT count(*) FROM information_schema.table_constraints "
+                + "WHERE table_schema = current_schema() "
+                + "AND constraint_name = 'agent_run_child_intent_member_fk'"))
+                .as("指向旧等待成员表的外键要随 026 删除").isZero();
         // 008 加的那一列：重复执行两遍之后仍然只有一列，且类型就是 JSONB。
         assertThat(countRows("SELECT count(*) FROM information_schema.columns "
                 + "WHERE table_schema = current_schema() "
@@ -3183,9 +3770,9 @@ class Stage3WaitContractPostgresTest {
         AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
         context.registerBean("probeDataSource", DataSource.class, () -> dataSource);
         context.registerBean(PlatformTransactionManager.class, () -> new DataSourceTransactionManager(dataSource));
-        context.registerBean(WaitMemberStopMapper.class,
-                () -> new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitMemberStopMapper.class));
-        context.registerBean(MybatisWaitMemberStopStore.class);
+        context.registerBean(AsyncToolTaskMapper.class,
+                () -> new SqlSessionTemplate(sqlSessionFactory).getMapper(AsyncToolTaskMapper.class));
+        context.registerBean(MybatisAsyncToolTaskStore.class);
         context.register(TransactionManagementEnablement.class);
         context.refresh();
         return context;

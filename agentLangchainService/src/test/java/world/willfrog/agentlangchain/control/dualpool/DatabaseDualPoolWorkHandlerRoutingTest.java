@@ -132,8 +132,29 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
      * <p>读数里这几项报的是这里登记的数，不是属性请求值；服务所有权有效期至少 1 秒。</p>
      */
     @Test
+    void preparingInterruptedExitStopsAfterThirtyAttemptsAndRestoresInterrupt() {
+        NodeWorkItemIdentity original = new NodeWorkItemIdentity("run", 2, "node", 1, 0);
+        handler.preparingExitRetrySleepMs = 0L;
+        org.mockito.Mockito.doThrow(new IllegalStateException("DB unavailable"))
+                .when(workItemStore).acknowledgeWorkerExit(original, 3);
+        Thread.currentThread().interrupt();
+        try {
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> handler.acknowledgePreparingInterruptedWorkerExit(original, 3))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("DB unavailable");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            verify(workItemStore, org.mockito.Mockito.times(30)).acknowledgeWorkerExit(original, 3);
+        } finally {
+            Thread.interrupted();
+            world.willfrog.agent.platform.dataanalysis.MemberPreparingInterruption.consume();
+        }
+    }
+
+    @Test
     void preparingInterruptedExitRetriesOriginalClaimEpochAndRestoresInterrupt() {
         NodeWorkItemIdentity original = new NodeWorkItemIdentity("run", 2, "node", 1, 0);
+        handler.preparingExitRetrySleepMs = 0L;
         java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
         org.mockito.Mockito.doAnswer(call -> {
             if (attempts.incrementAndGet() == 1) throw new IllegalStateException("DB unavailable");
@@ -193,7 +214,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
             return null;
         }).when(workItemStore).acknowledgeWorkerExit(identity, 3);
         try {
-            handler.executeNode(identity);
+            handlerWithClaimIdentity().executeNode(identity);
             verify(workItemStore, Mockito.times(2)).acknowledgeWorkerExit(identity, 3);
             verify(workItemStore, never()).acknowledgeWorkerExit(identity, 4);
             verify(workItemStore, never()).reportExecutionFailure(any(), anyInt(), anyString(), anyString());
@@ -318,6 +339,86 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 .containsEntry("routingIsolatedLastRound", 1L);
     }
 
+    /**
+     * 调度版本读不出来的候选：交给坏记录处理，把所属运行标失败并移出可领取集合。
+     * 处理没成（所有权在别人手上或处理器不在）时上一组用例量的是失败关闭。
+     */
+    @Test
+    void anUnknownVersionCandidateIsSettledAsABadRecord() {
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-unknown", "")));
+        AgentRun run = run("run-unknown", "");
+        when(runMapper.findById("run-unknown")).thenReturn(run);
+        when(admissionRegistry.settleUnreadableVersionRun(run)).thenReturn(true);
+
+        assertThat(handler.scanRunnableRuns(10)).isEmpty();
+        verify(admissionRegistry).settleUnreadableVersionRun(run);
+        assertThat(handler.routingSnapshot()).containsEntry("routingIsolatedTotal", 1L);
+    }
+
+    /**
+     * 已终态的 Run 即使调度版本读不出来也不改写：先判终态，交给终态残留收口取消未完成分段，
+     * 不进入坏记录结算。这条用例覆盖「协调器分支先判断终态」那一步。
+     */
+    @Test
+    void aTerminalRunWithUnreadableVersionIsClosedInsteadOfRewritten() {
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-terminal-bad", "")));
+        AgentRun run = run("run-terminal-bad", "");
+        run.setStatus(AgentRunStatus.COMPLETED);
+        when(runMapper.findById("run-terminal-bad")).thenReturn(run);
+        ownedByThisProcess("run-terminal-bad");
+        NodeWorkItem left = new NodeWorkItem();
+        left.setRunId("run-terminal-bad");
+        left.setPlanGeneration(0);
+        left.setNodeId("todo-1");
+        left.setNodeAttempt(0);
+        left.setSegmentSequence(0);
+        left.setState(NodeWorkItemState.WAITING.name());
+        left.setSchedulerVersion("DUAL_POOL_V2");
+        left.setContextVersion(0L);
+        left.setRunControlVersion(0L);
+        left.setClaimEpoch(0);
+        when(workItemStore.listUnfinishedByRun("run-terminal-bad")).thenReturn(List.of(left));
+        when(workItemStore.cancel(eq(left.identity()), anyLong(), anyInt(), eq("run_status_COMPLETED")))
+                .thenReturn(NodeWorkItemMutationResult.success());
+        when(workItemStore.countUnfinishedByRun("run-terminal-bad")).thenReturn(0);
+
+        assertThat(handler.scanRunnableRuns(10)).isEmpty();
+
+        verify(admissionRegistry, never()).settleUnreadableVersionRun(any());
+        verify(workItemStore).cancel(left.identity(), 0L, 0, "run_status_COMPLETED");
+    }
+
+    /**
+     * 运行已经是终态、却还有未完成分段：运行协调每轮扫到这类 Run 时取消残留分段，
+     * 不借恢复把它接回执行链。这是「终态残留」那一类记录在运行期的唯一收口路径。
+     */
+    @Test
+    void aTerminalRunWithResidueIsClosedAtRuntime() {
+        AgentRun run = run("run-terminal", "DUAL_POOL_V2");
+        run.setStatus(AgentRunStatus.COMPLETED);
+        when(runMapper.findById("run-terminal")).thenReturn(run);
+        ownedByThisProcess("run-terminal");
+        NodeWorkItem left = new NodeWorkItem();
+        left.setRunId("run-terminal");
+        left.setPlanGeneration(0);
+        left.setNodeId("todo-1");
+        left.setNodeAttempt(0);
+        left.setSegmentSequence(0);
+        left.setState(NodeWorkItemState.WAITING.name());
+        left.setSchedulerVersion("DUAL_POOL_V2");
+        left.setContextVersion(0L);
+        left.setRunControlVersion(0L);
+        left.setClaimEpoch(0);
+        when(workItemStore.listUnfinishedByRun("run-terminal")).thenReturn(List.of(left));
+        when(workItemStore.cancel(eq(left.identity()), anyLong(), anyInt(), eq("run_status_COMPLETED")))
+                .thenReturn(NodeWorkItemMutationResult.success());
+        when(workItemStore.countUnfinishedByRun("run-terminal")).thenReturn(0);
+
+        assertThat(handler.closeIfTerminal("run-terminal")).isTrue();
+
+        verify(workItemStore).cancel(left.identity(), 0L, 0, "run_status_COMPLETED");
+    }
+
     @Test
     void aCandidateWhoseRowDisagreesWithTheRunMasterIsRoutedByTheMaster() {
         // 资格行上写的是旧版本，Run 主表上冻结的是双池：按主表走，不按镜像。
@@ -380,7 +481,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         caller.setLaneTag("caller-lane");
 
         LaneScopeGateway.wrap(caller, () -> {
-            handler.executeNode(workIdentity);
+            handlerWithClaimIdentity().executeNode(workIdentity);
             assertThat(LaneScopeGateway.currentLaneTag()).isEqualTo("caller-lane");
         }).run();
 
@@ -457,6 +558,19 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
     private ChildRunIntentStore childRunIntents;
     private AgentRunStateStore runStateStore;
     private AgentRunFinalizationService finalizationService;
+
+    /**
+     * 走到真实节点领取的用例要注入部署归属：领取者标签由部署标识加本进程启动令牌组成，
+     * 部署标识从 {@code RunOwnershipGateway.requireIdentity()} 取。上面那份窄构造器不注入
+     * 归属，只用于量路由与扫描的用例。
+     */
+    private DatabaseDualPoolWorkHandler handlerWithClaimIdentity() {
+        RunOwnershipGateway ownership = Mockito.mock(RunOwnershipGateway.class);
+        Mockito.when(ownership.requireIdentity())
+                .thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION));
+        return handlerWith(ownership, Mockito.mock(AgentRunEventService.class),
+                TestSchedulerSettings.propertyOnly());
+    }
 
     @SuppressWarnings("unchecked")
     private DatabaseDualPoolWorkHandler handlerWith(RunOwnershipGateway ownership,

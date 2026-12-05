@@ -16,7 +16,6 @@ import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunContextFactory;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
-import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClientConfiguration;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
@@ -28,7 +27,6 @@ import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 import world.willfrog.racing.idl.PromptSetMember;
-import world.willfrog.racing.idl.ReadPromptSetVersionRequest;
 import world.willfrog.racing.idl.RuntimeCallContext;
 
 /** 正文只按持久根集合读取；日期和数据时效也来自同一个根记录。 */
@@ -39,15 +37,13 @@ public final class AgentPromptTextReader {
     private final ExperimentRunContextFactory contexts;
     private final AgentRunMapper runs;
     private final ObjectMapper json;
-    private final RacingPromptClient prompts;
     private final RacingPromptSetReader reader;
 
     public AgentPromptTextReader(ExperimentRunContextFactory contexts, AgentRunMapper runs, ObjectMapper json,
-                                 RacingPromptClient prompts, RacingPromptSetReader reader) {
+                                 RacingPromptSetReader reader) {
         this.contexts = contexts;
         this.runs = runs;
         this.json = json;
-        this.prompts = prompts;
         this.reader = reader;
     }
 
@@ -94,8 +90,8 @@ public final class AgentPromptTextReader {
     public List<PromptVersionBody> requirements(RootPrompts root) {
         try {
             require(root != null, "要求读取缺少原根上下文");
-            var set = prompts.readSet(ReadPromptSetVersionRequest.newBuilder().setContext(root.context())
-                    .setVersion(root.selection().racingSelection().getSelectedTarget().getPromptSetVersion()).build());
+            var set = reader.readSet(root.context(),
+                    root.selection().racingSelection().getSelectedTarget().getPromptSetVersion());
             List<PromptSetMember> members = new ArrayList<>();
             for (PromptSetMember member : set.getMembersList()) {
                 if (member.getFragmentName().startsWith(REQUIREMENTS_PREFIX)) {
@@ -163,8 +159,7 @@ public final class AgentPromptTextReader {
                                       world.willfrog.racing.idl.TargetIdentity right) {
         return left.getEnvironment().equals(right.getEnvironment())
                 && left.getTargetScopeInstanceId().equals(right.getTargetScopeInstanceId())
-                && left.getTargetRouteTag().equals(right.getTargetRouteTag())
-                && left.getTargetDeploymentId().equals(right.getTargetDeploymentId());
+                && left.getTargetRouteTag().equals(right.getTargetRouteTag());
     }
 
     private static RuntimeException blocked(RuntimeException failure) {

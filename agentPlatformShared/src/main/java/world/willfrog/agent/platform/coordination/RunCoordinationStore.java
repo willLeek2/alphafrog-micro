@@ -89,7 +89,7 @@ public interface RunCoordinationStore {
      *
      * <p>排序与存活状态与 {@link #scanDue} 相同。扫描条数必须为正数。</p>
      */
-    List<RunCoordination> scanDueForDeployment(String deploymentId, String deploymentGenerationId,
+    List<RunCoordination> scanDueForDeployment(String deploymentId,
                                                String laneTag, int limit);
 
     /**

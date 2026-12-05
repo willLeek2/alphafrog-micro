@@ -38,8 +38,16 @@ public interface NodeWorkItemMapper {
                                 @Param("nodeAttempt") int nodeAttempt,
                                 @Param("segmentSequence") int segmentSequence);
 
-    /** 业务状态已交出节点、但退出回执可能随进程崩溃丢失的领取代际。 */
-    List<NodeWorkItem> scanUnreleasedExitedCandidates(@Param("afterId") long afterId,
+    /**
+     * 业务状态已交出节点、但退出回执可能随进程崩溃丢失的领取代际，限本部署、本泳道。
+     *
+     * <p>「旧执行者已退出」的凭据是租约列：按数据库服务端时钟已到期，或为空值（挂起链与
+     * 从等待中取消的行，这一段已不再由任何执行者持有）。状态范围保持四种终态加两种挂起状态，
+     * 不收窄成「仍非终态」，否则终态里泄漏的节点额度没有归还路径。</p>
+     */
+    List<NodeWorkItem> scanUnreleasedExitedCandidates(@Param("deploymentId") String deploymentId,
+                                                      @Param("laneTag") String laneTag,
+                                                      @Param("afterId") long afterId,
                                                       @Param("limit") int limit);
 
     /**
@@ -294,7 +302,6 @@ public interface NodeWorkItemMapper {
     List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
             @Param("schedulerVersion") String schedulerVersion,
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
             @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
@@ -302,15 +309,13 @@ public interface NodeWorkItemMapper {
     int countUnfinishedByRunSchedulerVersionForDeployment(
             @Param("schedulerVersion") String schedulerVersion,
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
             @Param("laneTag") String laneTag);
 
     /**
-     * 本部署、本代际、本泳道里，运行已经是终态、但还有未完成分段的运行编号。同一条运行只返回一次。
+     * 本部署、本泳道里，运行已经是终态、但还有未完成分段的运行编号。同一条运行只返回一次。
      */
     List<String> listTerminalRunIdsWithUnfinishedWork(
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
             @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 }

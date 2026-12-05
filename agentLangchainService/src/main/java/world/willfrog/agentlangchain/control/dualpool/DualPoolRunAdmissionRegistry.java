@@ -2,6 +2,7 @@ package world.willfrog.agentlangchain.control.dualpool;
 
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -17,7 +18,6 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.observability.ObservabilityEvents;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
-import world.willfrog.agent.platform.workitem.NodeWorkerExitUnconfirmedException;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
 import world.willfrog.agent.platform.workitem.NodeWorkItemState;
@@ -48,10 +48,12 @@ import java.util.function.Predicate;
 /**
  * 当前进程明确接纳的双池 Run 集合。
  *
- * <p>普通遗留工作项仍然失败关闭；只有能从持久事实里证明「这条 Run 本该由本进程接着跑」的记录会在
- * 启动时重新取得业务许可。两个版本的证明各有一套：旧骨架（DUAL_POOL_V1）认 Run 级长工具锚点，
- * 完整 DAG（DUAL_POOL_V2）认分段行本身——它没有 Run 级锚点，悬挂事实散在分段、等待组与恢复通知里。
- * 两个版本的阻断标志各记各的：一个版本的来历不明不该把另一个版本一起停掉。</p>
+ * <p>普通遗留工作项仍然失败关闭；只有能从持久事实里证明「这条 Run 本该由本进程接着跑」的记录会重新
+ * 取得业务许可。两个版本的证明各有一套：旧骨架（DUAL_POOL_V1）在启动时认 Run 级长工具锚点；
+ * 完整 DAG（DUAL_POOL_V2）没有 Run 级锚点，悬挂事实散在分段、等待组与恢复通知里，所以它不在启动时
+ * 扫描，而是在运行协调轮到这条 Run 时按分段行本身逐条核对——证明不了就当场把运行标失败、把分段移出
+ * 可领取集合（见 {@link BadRecordRunSettler}）。启动阻断标志仍按版本各记各的：旧骨架的来历不明不该
+ * 把完整 DAG 的新建一起停掉。</p>
  */
 @Component
 @Slf4j
@@ -165,6 +167,21 @@ public class DualPoolRunAdmissionRegistry {
     private final Duration serviceLeaseTtl;
     private final RunOwnershipGateway ownership;
     private final DualPoolSchedulerSettings settings;
+    /**
+     * 运行期坏记录处理：运行协调或租约接管确认没有别的进程服务这条 Run 之后才调用。
+     * 窄测试不装这个 bean，此时只保留原有的隔离行为。
+     */
+    @Autowired
+    private ObjectProvider<BadRecordRunSettler> badRecordSettlerProvider;
+
+    private BadRecordRunSettler badRecordSettler() {
+        return badRecordSettlerProvider == null ? null : badRecordSettlerProvider.getIfAvailable();
+    }
+
+    /** 窄测试入口：不经过 Spring 容器直接指定坏记录处理器的来源。 */
+    void setBadRecordSettlerProvider(ObjectProvider<BadRecordRunSettler> provider) {
+        this.badRecordSettlerProvider = provider;
+    }
 
     @Autowired
     public DualPoolRunAdmissionRegistry(SchedulerPermitLedger permitLedger,
@@ -218,16 +235,17 @@ public class DualPoolRunAdmissionRegistry {
     }
 
     /**
-     * 两个双池版本的启动残留处理，一个版本一遍。
+     * 启动残留处理：只保留第一版的巡检，第二版不再做启动扫描。
      *
-     * <p>版本之间互不牵连：一个版本被阻断时另一个照常服务，读数里分别能看到各自的状态。</p>
+     * <p>第二版此前会在启动时扫一遍未完成分段，归不到具体运行就整版关闭新建准入。现在坏记录改为
+     * 运行协调或租约接管读到时就地处理（见 {@link BadRecordRunSettler}）：所属运行非终态但恢复
+     * 事实自相矛盾时把运行标失败、把分段移出可领取集合，不再拿启动这一刻的扫描结论拦住整版的新建。
+     * 第一版的启动处理按第零步盘点结果另行处置，本次原样保留。</p>
      */
     @PostConstruct
     void detectStartupResidue() {
         restorePersistedRootPermits();
-        for (SchedulerVersion version : List.of(SchedulerVersion.DUAL_POOL_V1, SchedulerVersion.DUAL_POOL_V2)) {
-            detectResidueFor(version);
-        }
+        detectResidueFor(SchedulerVersion.DUAL_POOL_V1);
     }
 
     /**
@@ -290,31 +308,15 @@ public class DualPoolRunAdmissionRegistry {
                             items.size());
                     continue;
                 }
-                if (version == SchedulerVersion.DUAL_POOL_V1) {
-                    // 旧骨架的恢复事实只有 Run 级锚点一种。锚点说不通就没法证明这条 Run 该怎么接着跑，
-                    // 维持这一版整体的失败关闭——它没有第二套可核对的持久事实，不能只隔离这一条。
-                    if (!recoverAnchoredToolJobRun(run, identities)) {
-                        unattributable = true;
-                    }
-                    continue;
-                }
-                String refusal = waitGroupRunRecoveryRefusal(run, items);
-                if (refusal != null) {
-                    isolate(runId, version, refusal, isolated);
-                    continue;
-                }
-                String recoveryRefusal = recoverWaitGroupRun(run, items);
-                if (recoveryRefusal != null) {
-                    isolate(runId, version, recoveryRefusal, isolated);
+                // 旧骨架的恢复事实只有 Run 级锚点一种。锚点说不通就没法证明这条 Run 该怎么接着跑，
+                // 维持这一版整体的失败关闭——它没有第二套可核对的持久事实，不能只隔离这一条。
+                if (!recoverAnchoredToolJobRun(run, identities)) {
+                    unattributable = true;
                 }
             } catch (RuntimeException e) {
                 // 单条 Run 读不动、行上的取值认不出来，都不该让整个进程起不来：
-                // 旧骨架维持失败关闭，完整 DAG 只隔离这一条。
-                if (version == SchedulerVersion.DUAL_POOL_V1) {
-                    unattributable = true;
-                } else {
-                    isolate(runId, version, "residue_check_failed:" + e.getClass().getSimpleName(), isolated);
-                }
+                // 旧骨架维持失败关闭。
+                unattributable = true;
                 log.error("启动残留处理在一条 Run 上出错: version={} runId={}", version, runId, e);
             }
         }
@@ -326,7 +328,7 @@ public class DualPoolRunAdmissionRegistry {
         if (ownership != null && settings != null) {
             DeploymentIdentity identity = ownership.requireIdentity();
             return workItemStore.countUnfinishedByRunSchedulerVersionForDeployment(
-                    version, identity.deploymentId(), identity.generationId(), settings.processLaneTag());
+                    version, identity.deploymentId(), settings.processLaneTag());
         }
         return workItemStore.countUnfinishedByRunSchedulerVersion(version);
     }
@@ -335,14 +337,13 @@ public class DualPoolRunAdmissionRegistry {
         if (ownership != null && settings != null) {
             DeploymentIdentity identity = ownership.requireIdentity();
             return workItemStore.listUnfinishedByRunSchedulerVersionForDeployment(
-                    version, identity.deploymentId(), identity.generationId(),
-                    settings.processLaneTag(), limit);
+                    version, identity.deploymentId(), settings.processLaneTag(), limit);
         }
         return workItemStore.listUnfinishedByRunSchedulerVersion(version, limit);
     }
 
     /**
-     * 这条 Run 是不是本进程该服务的部署代际与泳道。
+     * 这条 Run 是不是本进程该服务的部署与泳道。
      *
      * <p>部署归属或调度参数还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。</p>
      */
@@ -355,7 +356,6 @@ public class DualPoolRunAdmissionRegistry {
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         return Objects.equals(identity.deploymentId(), run.getDeploymentId())
-                && Objects.equals(identity.generationId(), run.getDeploymentGenerationId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 
@@ -457,6 +457,96 @@ public class DualPoolRunAdmissionRegistry {
     }
 
     /**
+     * 恢复事实自相矛盾、这条 Run 凭现有持久事实永远接不回来的拒绝原因。
+     *
+     * <p>不在这里面的三种拒绝各有各的收口方：部署或泳道不匹配不是本进程的事；取消中的 Run 由取消
+     * 那一套推进；已终态的 Run 由运行协调每轮的终态残留收口处理。</p>
+     */
+    private static final Set<String> UNRECOVERABLE_RECOVERY_REFUSALS = Set.of(
+            "run_version_fields_missing",
+            "item_scheduler_version_mismatch",
+            "item_plan_generation_stale",
+            "item_run_control_version_stale",
+            "item_identity_incomplete",
+            "same_node_conflicting_segments");
+
+    private static boolean isUnrecoverableRecoveryRefusal(String refusal) {
+        return UNRECOVERABLE_RECOVERY_REFUSALS.contains(refusal);
+    }
+
+    /**
+     * 把「恢复事实自相矛盾」的 Run 标失败并移出可领取集合。
+     *
+     * <p>先拿服务所有权：拿得到说明没有别的进程在服务这条 Run，判断权才在本进程；拿不到就什么都不做，
+     * 别人可能还能推进它。拿到之后调用 {@link BadRecordRunSettler} 写失败与原因码、取消未完成分段，
+     * 本次只是判断，不接手这条 Run，处理完就把刚取得的服务所有权让出去。</p>
+     *
+     * @return true 表示这一次确实把运行标成了失败；false 表示没处理成，调用方不得重复尝试
+     */
+    private boolean settleBadRecordRun(AgentRun run, String refusal, BadRecordRunSettler settler) {
+        Optional<RunServiceLease> acquired = acquireOwnership(run.getId());
+        if (acquired.isEmpty()) {
+            startupLeaseHeldElsewhere.incrementAndGet();
+            log.warn("恢复事实自相矛盾，但服务所有权在别人手上，先不处理: runId={} reason={}",
+                    run.getId(), refusal);
+            return false;
+        }
+        boolean settled;
+        try {
+            settled = settler.failRunAndCloseRecords(run, "bad_record:" + refusal);
+        } finally {
+            releaseOwnershipIfFreshlyTaken(run.getId(),
+                    new ServiceOwnershipFence(acquired.get().ownerInstanceId(),
+                            acquired.get().fencingToken()), false);
+        }
+        if (settled) {
+            log.error("运行协调读到无法归属到存活运行的记录，已把所属运行标为失败: runId={} reason={}",
+                    run.getId(), refusal);
+        } else {
+            log.warn("恢复事实自相矛盾，但所属运行的状态在读之后被改过，留到下一轮按新状态判定: "
+                    + "runId={} reason={}", run.getId(), refusal);
+        }
+        return settled;
+    }
+
+    /**
+     * 运行协调或租约接管读到一条调度版本为空的 Run：没有执行层能接手，属于「无法归属到存活运行」。
+     * 先确认没有别的进程在服务它，再标失败并移出可领取集合。
+     *
+     * <p>只处理版本为空白的 Run。版本非空、只是本构建不认识的，保持旧二进制不动新版本运行的规则：
+     * 灰度期间旧进程可能先看到新版本刚建、还没被新进程接手的 Run，这里写失败会把它直接打断，
+     * 所以不写、不隔离，只由调用方记录计数与日志。终态运行也不归这里，由 {@code closeIfTerminal} 收口。</p>
+     */
+    public boolean settleUnreadableVersionRun(AgentRun run) {
+        if (run == null || run.getId() == null) {
+            return false;
+        }
+        String rawVersion = run.getSchedulerVersion();
+        if (rawVersion != null && !rawVersion.isBlank()) {
+            log.debug("调度版本非空但本构建不认识，保持旧行为不结算: runId={} version={}",
+                    run.getId(), rawVersion);
+            return false;
+        }
+        if (isTerminalStatus(run.getStatus())) {
+            return false;
+        }
+        if (ownership != null && settings != null && !matchesThisProcess(run)) {
+            return false;
+        }
+        BadRecordRunSettler settler = badRecordSettler();
+        if (settler == null) {
+            return false;
+        }
+        return settleBadRecordRun(run, "unknown_scheduler_version", settler);
+    }
+
+    private static boolean isTerminalStatus(AgentRunStatus status) {
+        return status == AgentRunStatus.COMPLETED || status == AgentRunStatus.PARTIAL
+                || status == AgentRunStatus.FAILED || status == AgentRunStatus.CANCELED
+                || status == AgentRunStatus.EXPIRED;
+    }
+
+    /**
      * 接手一条能证明的完整 DAG Run：先拿服务所有权，再把死在领取态的分段放回可领取，最后占业务名额。
      *
      * <p>顺序不能反。拿不到服务所有权说明别的进程正活着服务这条 Run，这一轮什么都别做——它不是失败，
@@ -484,15 +574,9 @@ public class DualPoolRunAdmissionRegistry {
             log.warn("这条 Run 的服务所有权在别人手上，本进程不接手: runId={}", runId);
             return null;
         }
-        try {
-            if (!requeueAbandonedClaims(run, items)) {
-                releaseFreshlyTaken(runId, acquired.get(), alreadyMine);
-                return "claim_requeue_left_claimed";
-            }
-        } catch (NodeWorkerExitUnconfirmedException waitingForExit) {
+        if (!requeueAbandonedClaims(run, items)) {
             releaseFreshlyTaken(runId, acquired.get(), alreadyMine);
-            log.info("旧节点执行者尚未确认退出，保留工作项和额度等待下轮恢复：runId={}", runId);
-            return null;
+            return "claim_requeue_left_claimed";
         }
         knownRunIds.add(runId);
         if (!admitExistingRun(runId)) {
@@ -510,9 +594,9 @@ public class DualPoolRunAdmissionRegistry {
     /**
      * 把死在领取态的分段放回可领取状态，并核对没有哪一条还留在领取态。
      *
-     * <p>服务所有权只证明本进程此刻有权修改这条 Run，不证明旧节点线程已经退出；
-     * 工作项存储会先核对旧执行者的退出事实，才放回并归还旧额度。放回时代际加一，
-     * 旧提交因代际不符被拒。服务所有权也进入更新条件，避免服务所有权换主后误改新主人的行。</p>
+     * <p>服务所有权只证明本进程此刻有权修改这条 Run。放回时代际加一，旧领取者之后的提交
+     * 因代际不符被拒，旧代际的额度在同一条语句的事务里归还，重复归还幂等。服务所有权也
+     * 进入更新条件，避免服务所有权换主后误改新主人的行。</p>
      *
      * @return true 表示这条 Run 已经没有留在领取态的分段
      */
@@ -1319,6 +1403,17 @@ public class DualPoolRunAdmissionRegistry {
         }
         String refusal = waitGroupRunRecoveryRefusal(run, items);
         if (refusal != null) {
+            if (isUnrecoverableRecoveryRefusal(refusal)) {
+                // 所属运行非终态、但恢复事实自相矛盾：这条 Run 自己永远走不到可恢复状态。
+                // 装了坏记录处理器时先确认没有别的进程在服务它，再把它标失败、把分段移出可领取集合。
+                // 不隔离：隔离只挡本进程的恢复受理，挡不住每一轮扫描反复读到同一条记录；
+                // 所有权在别人手上或状态刚被改过时也什么都不留，下一轮按库里的新事实重新判定。
+                BadRecordRunSettler settler = badRecordSettler();
+                if (settler != null) {
+                    settleBadRecordRun(run, refusal, settler);
+                    return false;
+                }
+            }
             isolate(runId, version, refusal, new LinkedHashMap<>());
             return false;
         }

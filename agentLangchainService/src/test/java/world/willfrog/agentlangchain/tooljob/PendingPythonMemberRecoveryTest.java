@@ -91,25 +91,55 @@ class PendingPythonMemberRecoveryTest {
         run.setId("run-1");
         run.setLaneTag("lane-test");
         when(ownership.findOwnedRun("run-1")).thenReturn(run);
-        when(groups.scanPendingPythonMembersWithProof("beta-test", "gen-" + "1".repeat(64), 0, 100))
+        when(groups.scanPendingPythonMembersWithProof("beta-test", null, 0, 100))
                 .thenReturn(List.of(member));
         when(groups.findGroup(7L)).thenReturn(Optional.of(group));
         when(workItems.findByIdentity(group.identity().segment())).thenReturn(Optional.of(item));
     }
 
+    /** 所属运行不在本部署、本泳道时不恢复：findOwnedRun 返回空就不进入 recover。 */
     @Test
-    void neverSendsCancelForUnknownOrForeignClaimant() {
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership,
-                ignored -> false).reconcile();
+    void neverRecoversARunOutsideThisDeploymentAndLane() {
+        when(ownership.findOwnedRun("run-1")).thenReturn(null);
+
+        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+
         verify(sandbox, never()).cancelTask(any());
+        verify(groups, never()).recoverPendingPythonMember(anyLong(), anyLong(), anyInt(),
+                any(), any(), any());
+    }
+
+    /**
+     * 同一部署的另一个副本接手：领取者标签不是本进程写下的，只要该代 ACTIVE_NODE 额度已归还，
+     * 就按同一操作号与同一取消身份把成员接回，不再要求标签属于本容器。
+     */
+    @Test
+    void anotherReplicaInTheSameDeploymentTakesOverThePendingMember() {
+        item.setClaimedBy("dual-pool-node:v5@beta-test@" + "c".repeat(32));
+        when(groups.safeToRecoverPendingPython(41L, 12L, 2, item.getClaimedBy(), OPERATION_ID, FINGERPRINT))
+                .thenReturn(true);
+        when(sandbox.cancelTask(any())).thenReturn(CancelTaskResponse.newBuilder()
+                .setOutcome(CancelOutcome.CANCELED).setTaskId("tombstone-2")
+                .setStatus("CANCELED").build());
+        when(sandbox.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
+                .setFound(true).setTaskId("tombstone-2")
+                .setRequestFingerprint(FINGERPRINT).setStatus("CANCELED").build());
+        when(groups.recoverPendingPythonMember(41L, 12L, 2, item.getClaimedBy(), OPERATION_ID, FINGERPRINT))
+                .thenReturn(true);
+
+        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+
+        verify(sandbox).cancelTask(org.mockito.ArgumentMatchers.argThat(request ->
+                request.getCancelRequestId().equals("wait-member-41")
+                        && request.getByOperation().getOperationId().equals(OPERATION_ID)));
+        verify(groups).recoverPendingPythonMember(41L, 12L, 2, item.getClaimedBy(), OPERATION_ID, FINGERPRINT);
     }
 
     @Test
     void neverSendsCancelUntilOriginalActiveNodeBudgetIsReleased() {
         when(groups.safeToRecoverPendingPython(41L, 12L, 2, "old-process", OPERATION_ID, FINGERPRINT))
                 .thenReturn(false);
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership,
-                ignored -> true).reconcile();
+        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
         verify(sandbox, never()).cancelTask(any());
     }
 
@@ -119,8 +149,7 @@ class PendingPythonMemberRecoveryTest {
                 .thenReturn(true);
         when(sandbox.cancelTask(any())).thenReturn(CancelTaskResponse.newBuilder()
                 .setOutcome(CancelOutcome.CANCEL_OUTCOME_UNSPECIFIED).build());
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership,
-                ignored -> true).reconcile();
+        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
         verify(groups, never()).recoverPendingPythonMember(anyLong(), anyLong(), anyInt(),
                 any(), any(), any());
     }
@@ -138,8 +167,7 @@ class PendingPythonMemberRecoveryTest {
         when(groups.recoverPendingPythonMember(41L, 12L, 2, "old-process", OPERATION_ID, FINGERPRINT))
                 .thenReturn(true);
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership,
-                ignored -> true).reconcile();
+        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
 
         verify(sandbox).cancelTask(org.mockito.ArgumentMatchers.argThat(request ->
                 request.getCancelRequestId().equals("wait-member-41")
@@ -161,8 +189,7 @@ class PendingPythonMemberRecoveryTest {
         when(groups.recoverPendingPythonMember(41L, 12L, 2, "old-process", OPERATION_ID, FINGERPRINT))
                 .thenReturn(true);
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership,
-                ignored -> true).reconcile();
+        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
 
         verify(sandbox).createTask(original);
         verify(sandbox, never()).cancelTask(any());
@@ -178,8 +205,7 @@ class PendingPythonMemberRecoveryTest {
                 .setFound(true).setTaskId("already-accepted")
                 .setRequestFingerprint(FINGERPRINT).build());
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership,
-                ignored -> true).reconcile();
+        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
 
         verify(sandbox, never()).createTask(any());
         verify(sandbox, never()).cancelTask(any());
@@ -195,8 +221,7 @@ class PendingPythonMemberRecoveryTest {
                 .thenReturn(GetTaskByOperationIdResponse.getDefaultInstance());
         when(sandbox.createTask(any())).thenThrow(new IllegalStateException("response lost"));
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership,
-                ignored -> true).reconcile();
+        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
 
         verify(groups, never()).recoverPendingPythonMember(anyLong(), anyLong(), anyInt(),
                 any(), any(), any());
@@ -229,7 +254,7 @@ class PendingPythonMemberRecoveryTest {
         var proof = WaitMemberDispatchProof.fromJson(json, originalProof).orElseThrow();
         when(mapper.renewExecuteQueryReplayClaim("run-1", 7L, "member-1", OPERATION_ID,
                 FINGERPRINT, proof.createRequestJson(), 1, 5L)).thenReturn(renewed);
-        var recovery = new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership, ignored -> true);
+        var recovery = new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership);
         org.springframework.test.util.ReflectionTestUtils.setField(recovery, "queryAdmission", new ToolJobAnchorService(mapper));
         when(sandbox.getTaskByOperationId(any())).thenAnswer(call -> {
             if (renewed == 0) run.setStatus(world.willfrog.agent.platform.model.AgentRunStatus.CANCELED);
@@ -257,7 +282,7 @@ class PendingPythonMemberRecoveryTest {
         when(sandbox.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
                 .setFound(true).setTaskId("accepted-query").setRequestFingerprint(FINGERPRINT).build());
         var admission = mock(ToolJobAnchorService.class);
-        var recovery = new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership, ignored -> true);
+        var recovery = new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership);
         org.springframework.test.util.ReflectionTestUtils.setField(recovery, "queryAdmission", admission);
 
         recovery.reconcile();

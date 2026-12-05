@@ -62,6 +62,17 @@ public final class AgentToolRegistry {
         NONE, MARKET_ADVANCED, PARALLEL_LIMITS, MANUAL_FINANCE, MANUAL_SUB_AGENT
     }
 
+    /**
+     * 工具调用在执行层里的执行方式。
+     *
+     * <p>{@link #ASYNC_JOB} 是登记外部作业、挂起当前分段、结果以后再接回的工具（沙箱长工具与等待子运行）；
+     * {@link #INLINE} 是当前节点线程里当场执行、当场返回的工具。分类只按工具类型固定登记，不按耗时阈值
+     * 动态判断，避免同一工具在不同输入下走两条不同的持久化路径。</p>
+     */
+    public enum ExecutionMode {
+        INLINE, ASYNC_JOB
+    }
+
     /** 检查依据和实际引用目标；没有检查入口的类别明确保留未知。 */
     public enum Dependency {
         MARKET_STOCK("market.stock.reference", "股票服务引用", "DomesticStockService", "marketDomesticStockService"),
@@ -112,7 +123,8 @@ public final class AgentToolRegistry {
             BatchCountKeys batchCountKeys,
             CanonicalSpec canonicalSpec,
             String beanClassName,
-            Set<Dependency> dependencies) {
+            Set<Dependency> dependencies,
+            ExecutionMode executionMode) {
 
         public ToolDeclaration {
             if (name == null || name.isBlank()) {
@@ -125,9 +137,23 @@ public final class AgentToolRegistry {
             if (compression != Compression.EXEMPT && compressionExemptionReason != null) {
                 throw new IllegalArgumentException("compressionExemptionReason only allowed for EXEMPT: " + name);
             }
+            if (executionMode == null) {
+                throw new IllegalArgumentException("tool execution mode must not be null: " + name);
+            }
             parallelGroups = parallelGroups == null ? Set.of() : Set.copyOf(parallelGroups);
             dependencies = dependencies == null ? Set.of()
                     : Collections.unmodifiableSet(new LinkedHashSet<>(dependencies));
+        }
+
+        /** 未声明执行方式的登记一律按当场返回的普通工具处理。 */
+        public ToolDeclaration(String name, Domain domain, CapabilityGate capabilityGate,
+                               Compression compression, String compressionExemptionReason,
+                               CacheFamily cacheFamily, Set<ParallelGroup> parallelGroups,
+                               BatchCountKeys batchCountKeys, CanonicalSpec canonicalSpec,
+                               String beanClassName, Set<Dependency> dependencies) {
+            this(name, domain, capabilityGate, compression, compressionExemptionReason,
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
+                    dependencies, ExecutionMode.INLINE);
         }
 
         /** 保留已有登记和消费者的十参数构造；未声明依赖不表示检查通过。 */
@@ -137,7 +163,8 @@ public final class AgentToolRegistry {
                                BatchCountKeys batchCountKeys, CanonicalSpec canonicalSpec,
                                String beanClassName) {
             this(name, domain, capabilityGate, compression, compressionExemptionReason,
-                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName, Set.of());
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName, Set.of(),
+                    ExecutionMode.INLINE);
         }
     }
 
@@ -210,12 +237,14 @@ public final class AgentToolRegistry {
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SearchTools", Set.of(Dependency.EXTERNAL_INFO, Dependency.SEARCH_BACKEND)),
             new ToolDeclaration("executePython", Domain.PYTHON_SANDBOX, CapabilityGate.CODE_INTERPRETER,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PythonSandboxTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR)),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PythonSandboxTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
+                    ExecutionMode.ASYNC_JOB),
             // executeQuery 是沙箱内固定 DuckDB 运行器的 SQL 取数工具：SQL 取数不是代码执行，
             // 不跟随代码解释器开关（NONE 常开）；输出随档位可达千行，同 executePython 不参与压缩。
             new ToolDeclaration("executeQuery", Domain.SQL_SANDBOX, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SqlQueryTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR)),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SqlQueryTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
+                    ExecutionMode.ASYNC_JOB),
             new ToolDeclaration("resolveFinanceMethods", Domain.FINANCE, CapabilityGate.NONE,
                     Compression.EXEMPT, "返回方法建议卡/结构化清单，体量小；现状未纳入压缩白名单",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_FINANCE, "FinanceMethodTools"),
@@ -228,15 +257,25 @@ public final class AgentToolRegistry {
             new ToolDeclaration("listMyData", Domain.DATASET, CapabilityGate.NONE,
                     Compression.EXEMPT, "run 级数据集/清单注册查询，响应体量小；现状未纳入压缩白名单",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "ListMyDataTool"),
+                    // 这是内联类里唯一的业务写工具：登记接口不幂等（数据平台每次生成新的对象标识，
+                    // 名称不强制唯一），进程在分段重跑时重复登记会给用户产生第二个同名对象。
+                    // 第四步继续走等待成员路径；最终去向（平台侧按名称幂等，或工具侧先查再登记）
+                    // 在第七步之前确定，届时再改回内联。
                     new ToolDeclaration("promoteDatasetToPlatform", Domain.DATASET, CapabilityGate.NONE,
                             Compression.EXEMPT, "登记成功应答很小；登记失败的报文要原样留给模型，不进压缩（与 listMyData 同档）",
-                            CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool"),
+                            CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool",
+                            Set.of(), ExecutionMode.ASYNC_JOB),
+            // 第四步期间子运行创建意图仍必须挂在等待成员行上，所以暂时与等待工具同属异步作业；
+            // 第五步改成同事务创建子运行后，这一处声明改回 INLINE，并同步修改派发器里按子代理
+            // 工具名分岔的三处判断与 WaitGroupMapper.xml 的 CASE 映射。
             new ToolDeclaration("spawnSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler"),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler",
+                    Set.of(), ExecutionMode.ASYNC_JOB),
             new ToolDeclaration("waitForSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler")
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler",
+                    Set.of(), ExecutionMode.ASYNC_JOB)
     );
 
     private static final Map<String, ToolDeclaration> BY_NAME;
@@ -338,6 +377,30 @@ public final class AgentToolRegistry {
         Set<String> names = new LinkedHashSet<>();
         for (ToolDeclaration declaration : DECLARATIONS) {
             if (declaration.capabilityGate() == gate) {
+                names.add(declaration.name());
+            }
+        }
+        return Collections.unmodifiableSet(names);
+    }
+
+    /**
+     * 工具的执行方式。
+     *
+     * <p>未登记的工具按普通工具返回：执行层随后会按「不认识的工具」把它当一次失败结果交给模型，
+     * 不会把它当成异步作业去登记成员行。挂起与内联的分岔以这份声明为准；派发器里按子代理工具名
+     * 分岔的三处判断与 {@code WaitGroupMapper.xml} 的 CASE 映射目前各自保留，翻转工具的执行方式时
+     * 要一并修改。</p>
+     */
+    public static ExecutionMode executionMode(String name) {
+        ToolDeclaration declaration = BY_NAME.get(name);
+        return declaration == null ? ExecutionMode.INLINE : declaration.executionMode();
+    }
+
+    /** 指定执行方式的工具名集合。 */
+    public static Set<String> namesWithExecutionMode(ExecutionMode mode) {
+        Set<String> names = new LinkedHashSet<>();
+        for (ToolDeclaration declaration : DECLARATIONS) {
+            if (declaration.executionMode() == mode) {
                 names.add(declaration.name());
             }
         }

@@ -101,6 +101,166 @@ class RootTreeBudgetPostgresContractTest {
         }
     }
 
+    @Test
+    void reserveConfirmedAllowsExactlyTheLimitUnderConcurrency() throws Exception {
+        String dsn = System.getenv("AF_STAGE5A_PG_DSN");
+        assumeTrue(dsn != null && !dsn.isBlank(), "未提供 AF_STAGE5A_PG_DSN：根树额度真库合同尚未验证");
+        String schema = "tree_budget_confirmed_" + UUID.randomUUID().toString().replace("-", "");
+        PGSimpleDataSource admin = source(dsn, null);
+        try (var connection = admin.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA " + schema);
+        }
+        try {
+            PGSimpleDataSource scoped = source(dsn, schema);
+            installSchema(scoped);
+            sessions = sessions(scoped);
+            try (var connection = scoped.getConnection(); var statement = connection.createStatement()) {
+                statement.execute("INSERT INTO alphafrog_agent_run(id) VALUES ('root-a')");
+            }
+
+            long confirmed = 0;
+            long rejected = 0;
+            ExecutorService pool = Executors.newFixedThreadPool(10);
+            try {
+                CountDownLatch start = new CountDownLatch(1);
+                var tasks = new java.util.ArrayList<java.util.concurrent.Future<RootTreeBudgetStore.State>>();
+                for (int i = 0; i < 10; i++) {
+                    String operationId = "tool-" + i;
+                    tasks.add(pool.submit(() -> {
+                        start.await();
+                        return tx(store -> store.reserveConfirmed("root-a", operationId,
+                                RootTreeBudgetStore.Kind.TOOL_CALL, 5));
+                    }));
+                }
+                start.countDown();
+                String winningOperationId = null;
+                for (int i = 0; i < tasks.size(); i++) {
+                    RootTreeBudgetStore.State state = tasks.get(i).get(20, TimeUnit.SECONDS);
+                    if (state == RootTreeBudgetStore.State.CONFIRMED) {
+                        confirmed++;
+                        if (winningOperationId == null) {
+                            winningOperationId = "tool-" + i;
+                        }
+                    } else if (state == RootTreeBudgetStore.State.REJECTED) {
+                        rejected++;
+                    }
+                }
+                assertThat(confirmed).isEqualTo(5);
+                assertThat(rejected).isEqualTo(5);
+                // 重放必须挑一个真的抢到名额的操作：拒绝路径会删掉操作记录，
+                // 重放被拒绝过的编号会按当时的额度重新判定，不能用固定编号赌线程顺序。
+                String replayOperationId = winningOperationId;
+                assertThat(replayOperationId).isNotNull();
+                assertThat(tx(store -> store.snapshot("root-a")).toolCalls()).isEqualTo(5);
+                assertThat((Object) tx(store -> store.reserveConfirmed("root-a", replayOperationId,
+                        RootTreeBudgetStore.Kind.TOOL_CALL, 5)))
+                        .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
+            } finally {
+                pool.shutdownNow();
+            }
+            long snapshotCount = tx(store -> store.snapshot("root-a")).toolCalls();
+            assertThat(snapshotCount).isEqualTo(5);
+            assertThat((Object) tx(store -> store.reserveConfirmed("root-a", "tool-10",
+                    RootTreeBudgetStore.Kind.TOOL_CALL, 0)))
+                    .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
+            assertThat(tx(store -> store.snapshot("root-a")).toolCalls()).isEqualTo(5);
+            long confirmedOperations = countConfirmedToolCalls(scoped, "root-a");
+            assertThat(confirmedOperations).isEqualTo(5);
+            // 给第三节点装配 BUDGET_CONCURRENCY 记录留一行机器可读的实测值。
+            System.out.println("P7_CONCURRENCY attempts=10 limit=5 succeeded=" + confirmed
+                    + " rejected=" + rejected + " confirmed_operations=" + confirmedOperations
+                    + " snapshot_count=" + snapshotCount + " error_count=0");
+        } finally {
+            try (var connection = admin.getConnection(); var statement = connection.createStatement()) {
+                statement.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    @Test
+    void budgetsOfTwoRootTreesAreIndependent() throws Exception {
+        String dsn = System.getenv("AF_STAGE5A_PG_DSN");
+        assumeTrue(dsn != null && !dsn.isBlank(), "未提供 AF_STAGE5A_PG_DSN：根树额度真库合同尚未验证");
+        String schema = "tree_budget_isolated_" + UUID.randomUUID().toString().replace("-", "");
+        PGSimpleDataSource admin = source(dsn, null);
+        try (var connection = admin.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA " + schema);
+        }
+        try {
+            PGSimpleDataSource scoped = source(dsn, schema);
+            installSchema(scoped);
+            sessions = sessions(scoped);
+            try (var connection = scoped.getConnection(); var statement = connection.createStatement()) {
+                statement.execute("INSERT INTO alphafrog_agent_run(id) VALUES ('root-x'), ('root-y')");
+            }
+
+            long confirmed = 0;
+            long rejected = 0;
+            ExecutorService pool = Executors.newFixedThreadPool(10);
+            try {
+                CountDownLatch start = new CountDownLatch(1);
+                var tasks = new java.util.ArrayList<java.util.concurrent.Future<RootTreeBudgetStore.State>>();
+                for (int i = 0; i < 10; i++) {
+                    String rootRunId = i % 2 == 0 ? "root-x" : "root-y";
+                    String operationId = rootRunId + "-tool-" + (i / 2);
+                    tasks.add(pool.submit(() -> {
+                        start.await();
+                        return tx(store -> store.reserveConfirmed(rootRunId, operationId,
+                                RootTreeBudgetStore.Kind.TOOL_CALL, 5));
+                    }));
+                }
+                start.countDown();
+                for (var task : tasks) {
+                    RootTreeBudgetStore.State state = task.get(20, TimeUnit.SECONDS);
+                    if (state == RootTreeBudgetStore.State.CONFIRMED) {
+                        confirmed++;
+                    } else if (state == RootTreeBudgetStore.State.REJECTED) {
+                        rejected++;
+                    }
+                }
+                // 两棵根树各发 5 个调用、各带额度 5：10 个调用全部成功。
+                assertThat(confirmed).isEqualTo(10);
+                assertThat(rejected).isZero();
+            } finally {
+                pool.shutdownNow();
+            }
+            assertThat(tx(store -> store.snapshot("root-x")).toolCalls()).isEqualTo(5);
+            assertThat(tx(store -> store.snapshot("root-y")).toolCalls()).isEqualTo(5);
+
+            // 每棵树再加一个调用，只被自己的上限拒绝，另一棵树的额度与计数不受影响。
+            assertThat((Object) tx(store -> store.reserveConfirmed("root-x", "root-x-tool-5",
+                    RootTreeBudgetStore.Kind.TOOL_CALL, 5)))
+                    .isEqualTo(RootTreeBudgetStore.State.REJECTED);
+            assertThat((Object) tx(store -> store.reserveConfirmed("root-y", "root-y-tool-5",
+                    RootTreeBudgetStore.Kind.TOOL_CALL, 5)))
+                    .isEqualTo(RootTreeBudgetStore.State.REJECTED);
+            long rootXCount = tx(store -> store.snapshot("root-x")).toolCalls();
+            long rootYCount = tx(store -> store.snapshot("root-y")).toolCalls();
+            assertThat(rootXCount).isEqualTo(5);
+            assertThat(rootYCount).isEqualTo(5);
+            System.out.println("P7_TWO_ROOTS root_x_tool_calls=" + rootXCount
+                    + " root_y_tool_calls=" + rootYCount
+                    + " root_x_extra_rejected=true root_y_extra_rejected=true isolated=true");
+        } finally {
+            try (var connection = admin.getConnection(); var statement = connection.createStatement()) {
+                statement.execute("DROP SCHEMA " + schema + " CASCADE");
+            }
+        }
+    }
+
+    private static long countConfirmedToolCalls(PGSimpleDataSource source, String rootRunId) throws Exception {
+        try (var connection = source.getConnection();
+             var statement = connection.prepareStatement(
+                     "SELECT count(*) FROM alphafrog_agent_run_tree_budget_operation"
+                             + " WHERE root_run_id = ? AND kind = 'TOOL_CALL' AND state = 'CONFIRMED'")) {
+            statement.setString(1, rootRunId);
+            try (var rows = statement.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
+    }
+
     private <T> T tx(Function<RootTreeBudgetStore, T> action) {
         try (SqlSession session = sessions.openSession(false)) {
             RootTreeBudgetStore store = new MybatisRootTreeBudgetStore(session.getMapper(RootTreeBudgetMapper.class));

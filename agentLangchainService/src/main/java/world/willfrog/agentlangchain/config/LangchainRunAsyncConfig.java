@@ -96,6 +96,23 @@ public class LangchainRunAsyncConfig {
     }
 
     /**
+     * 取消提交后唤醒停机工人。批次会同步等待沙箱远程调用，必须与协调池、节点池分开；
+     * 也不能用零队列，否则池忙时 {@code AbortPolicy} 会拒绝这次唤醒。
+     */
+    @Bean(name = "cancelPostCommitExecutor")
+    public ThreadPoolTaskExecutor cancelPostCommitExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(2);
+        executor.setQueueCapacity(100);
+        executor.setThreadNamePrefix("agent-cancel-stop-worker-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(false);
+        executor.setAwaitTerminationSeconds(0);
+        return executor;
+    }
+
+    /**
      * 把线程池构造完之后真正在用的值登记到读数里。
      *
      * <p>取的是线程池自己的字段，不是刚才传进来的那几个数：这里做过归一化（核心数不超过上限、名字

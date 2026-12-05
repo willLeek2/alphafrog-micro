@@ -21,12 +21,11 @@ import static org.mockito.Mockito.when;
 class ToolJobFinalizerDeploymentIdentityTest {
 
     private static final String GENERATION_A = "gen-" + "a".repeat(64);
-    private static final String GENERATION_B = "gen-" + "b".repeat(64);
 
     @Test
-    void terminalHandlerRejectsRunOwnedByAnotherGenerationBeforeSideEffects() {
+    void terminalHandlerRejectsRunOwnedByAnotherLaneBeforeSideEffects() {
         AgentRunMapper runMapper = mock(AgentRunMapper.class);
-        when(runMapper.findById("run-old")).thenReturn(runOwnedBy(GENERATION_B));
+        when(runMapper.findById("run-old")).thenReturn(runOwnedBy(GENERATION_A, "lane-b"));
         ToolJobAnchorService anchorService = mock(ToolJobAnchorService.class);
         ToolJobFinalizer finalizer = finalizer(
                 anchorService, runMapper,
@@ -41,9 +40,9 @@ class ToolJobFinalizerDeploymentIdentityTest {
     }
 
     @Test
-    void terminalHandlerAdmitsRunOwnedByThisGeneration() {
+    void terminalHandlerAdmitsRunOwnedByThisLane() {
         AgentRunMapper runMapper = mock(AgentRunMapper.class);
-        when(runMapper.findById("run-old")).thenReturn(runOwnedBy(GENERATION_A));
+        when(runMapper.findById("run-old")).thenReturn(runOwnedBy(GENERATION_A, null));
         ToolJobAnchorService anchorService = mock(ToolJobAnchorService.class);
         ToolJobFinalizer finalizer = finalizer(
                 anchorService, runMapper,
@@ -52,16 +51,17 @@ class ToolJobFinalizerDeploymentIdentityTest {
         ToolJobFinalizer.FinalizerOutcome outcome = finalizer.handleTerminal(
                 "run-old", new ToolJobAnchor(), "SUCCEEDED", null, true);
 
-        // 同一行、同样的业务字段，只把部署代际换成本代际：认领入口放行，进入业务路径。
+        // 同一行、同样的业务字段，泳道与当前进程一致：认领入口放行，进入业务路径。
         assertThat(outcome.reason()).isNotEqualTo("deployment_generation_inactive");
     }
 
-    private static AgentRun runOwnedBy(String generationId) {
+    private static AgentRun runOwnedBy(String generationId, String laneTag) {
         AgentRun run = new AgentRun();
         run.setId("run-old");
         run.setUserId("user-1");
         run.setDeploymentId("beta-a");
         run.setDeploymentGenerationId(generationId);
+        run.setLaneTag(laneTag);
         return run;
     }
 

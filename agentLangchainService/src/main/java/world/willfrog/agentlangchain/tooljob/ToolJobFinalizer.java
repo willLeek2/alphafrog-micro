@@ -173,7 +173,7 @@ public class ToolJobFinalizer {
                                 String terminalStatus, TaskResultResponse resultResp,
                                 boolean autoResume) {
         if (!belongsToLocalDeployment(runId)) {
-            log.warn("拒绝由非所属部署代际处理工具终态: runId={}", runId);
+            log.warn("拒绝由非所属部署或泳道处理工具终态: runId={}", runId);
             return FinalizerOutcome.incomplete("DEPLOYMENT_IDENTITY", "deployment_generation_inactive");
         }
         if (isStepDone(anchor, STEP_ENVELOPE)) {

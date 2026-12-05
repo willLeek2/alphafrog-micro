@@ -7,7 +7,6 @@ import org.springframework.context.annotation.Import;
 import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
 import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
-import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClientConfiguration;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
@@ -19,20 +18,18 @@ import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
 import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
-import world.willfrog.racing.idl.GetPromptSelectionRequest;
 import world.willfrog.racing.idl.PromptSelection;
 import world.willfrog.racing.idl.RuntimeCallContext;
+import world.willfrog.racing.idl.TargetIdentity;
 
 /** 网页搜索显式接收原根绑定；正文与保存客户端继续由平台核对权限及目标。 */
 @Component
 @Import(RacingPromptClientConfiguration.class)
 public final class SearchPromptPreparation {
-    private final RacingPromptClient prompts;
     private final RacingPromptSetReader reader;
     private final RacingInputClient inputs;
 
-    public SearchPromptPreparation(RacingPromptClient prompts, RacingPromptSetReader reader, RacingInputClient inputs) {
-        this.prompts = prompts;
+    public SearchPromptPreparation(RacingPromptSetReader reader, RacingInputClient inputs) {
         this.reader = reader;
         this.inputs = inputs;
     }
@@ -47,13 +44,12 @@ public final class SearchPromptPreparation {
             if (!context.hasRoot() || !context.hasTarget() || context.getRoot().getRootId().isBlank()
                     || context.getCurrentRunId().isBlank() || !context.getCurrentRunId().equals(request.getRunId())
                     || !selection.hasRoot() || !selection.getRoot().equals(context.getRoot())
-                    || selection.getSelectionId().isBlank()) {
+                    || !selection.hasTarget()
+                    || !sameLogicalTarget(selection.getTarget(), context.getTarget())
+                    || selection.getSelectionId().isBlank()
+                    || !selection.hasSelectedTarget() || !selection.getSelectedTarget().hasPromptSetVersion()
+                    || selection.getSelectedTarget().getPromptSetVersion().getVersion() <= 0) {
                 throw missing("网页搜索运行身份与原根选择不一致");
-            }
-            PromptSelection saved = prompts.getSelection(GetPromptSelectionRequest.newBuilder()
-                    .setContext(context).setSelectionId(selection.getSelectionId()).build());
-            if (!stable(saved).equals(stable(selection))) {
-                throw missing("网页搜索选择与平台保存的原选择不一致");
             }
             return new Binding(context, selection, reader, inputs);
         } catch (Exception failure) {
@@ -66,9 +62,10 @@ public final class SearchPromptPreparation {
         }
     }
 
-    private static PromptSelection stable(PromptSelection selection) {
-        return selection.toBuilder().clearConfirmedAt().setTarget(selection.getTarget().toBuilder()
-                .clearExpectedTargetGenerationId()).build();
+    private static boolean sameLogicalTarget(TargetIdentity left, TargetIdentity right) {
+        return left.getEnvironment().equals(right.getEnvironment())
+                && left.getTargetScopeInstanceId().equals(right.getTargetScopeInstanceId())
+                && left.getTargetRouteTag().equals(right.getTargetRouteTag());
     }
 
     public static ModelSendBlockedException missing(String reason) {

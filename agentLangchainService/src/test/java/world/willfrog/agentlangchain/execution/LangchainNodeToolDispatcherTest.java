@@ -279,6 +279,84 @@ class LangchainNodeToolDispatcherTest {
                 failed -> assertThat(failed.reason()).isEqualTo("unknown_tool:notInCatalog"));
     }
 
+    // ==================== 当场返回的内联路径 ====================
+
+    @Test
+    void anInlineToolRunsWithoutWaitGroupContextAndSpendsOneTreeToolCall() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        ReflectionTestUtils.setField(dispatcher, "rootTreeCallBudget", treeBudget);
+        AtomicReference<WaitGroupMemberExecutionContext.Snapshot> seen = new AtomicReference<>();
+        executors.put("getStockDaily", (request, memoryId) -> {
+            seen.set(WaitGroupMemberExecutionContext.current());
+            return "{\"ok\":true}";
+        });
+
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatchInline(inlineRequest(
+                0, "call-a", "getStockDaily"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Completed.class,
+                completed -> assertThat(completed.output()).isEqualTo("{\"ok\":true}"));
+        assertThat(seen.get()).as("内联工具不该看到等待成员上下文").isNull();
+        verify(treeBudget).beforeInlineToolCall(SEGMENT, 0, 0, "call-a");
+    }
+
+    @Test
+    void anInlineToolWithoutACallIdGetsATurnScopedSyntheticRequestId() {
+        executors.put("getStockDaily", (request, memoryId) -> request.id());
+
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatchInline(inlineRequest(
+                2, null, "getStockDaily"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Completed.class,
+                completed -> assertThat(completed.output()).isEqualTo("inlinecall-2"));
+    }
+
+    @Test
+    void subAgentToolsCannotRunOnTheInlinePathBeforeSameTransactionCreation() {
+        executors.put("spawnSubAgent", (request, memoryId) -> "不该走到这里");
+
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatchInline(inlineRequest(
+                0, "call-a", "spawnSubAgent"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
+                failed -> assertThat(failed.reason())
+                        .isEqualTo("sub_agent_tool_requires_wait_member:spawnSubAgent"));
+    }
+
+    @Test
+    void anInlineToolThatTriesToGoBackgroundIsRejectedLoudly() {
+        executors.put("getStockDaily", (request, memoryId) -> {
+            throw new WaitGroupMemberPendingException(proof("op-1", "task-1"), "想转后台");
+        });
+
+        assertThatThrownBy(() -> dispatcher.dispatchInline(inlineRequest(0, "call-a", "getStockDaily")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("内联工具不能转后台作业：getStockDaily");
+    }
+
+    @Test
+    void checkParallelLimitsStaysOutsideTheTreeToolBudgetOnTheInlinePath() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        ReflectionTestUtils.setField(dispatcher, "rootTreeCallBudget", treeBudget);
+        executors.put("checkParallelLimits", (request, memoryId) -> "{}");
+        executors.put("getStockDaily", (request, memoryId) -> "done");
+
+        dispatcher.dispatchInline(inlineRequest(0, "limit-call", "checkParallelLimits"));
+        verifyNoInteractions(treeBudget);
+
+        dispatcher.dispatchInline(inlineRequest(1, "call-a", "getStockDaily"));
+        verify(treeBudget).beforeInlineToolCall(SEGMENT, 0, 1, "call-a");
+    }
+
+    @Test
+    void anUnknownInlineToolIsReportedByName() {
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatchInline(inlineRequest(
+                0, "call-a", "notInCatalog"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
+                failed -> assertThat(failed.reason()).isEqualTo("unknown_tool:notInCatalog"));
+    }
+
     // ==================== 测试脚手架 ====================
 
     private NodeToolDispatcher.DispatchRequest queryRequest() {
@@ -290,6 +368,11 @@ class LangchainNodeToolDispatcherTest {
         String durableCallId = DurableToolCallIds.forTool(
                 ToolJobAnchor.EXECUTE_QUERY_TOOL, "call-q", SEGMENT);
         return new DataAnalysisOperationIdentity(RUN_ID, durableCallId, 1).operationId();
+    }
+
+    private NodeToolDispatcher.InlineDispatchRequest inlineRequest(int callIndex, String callId, String toolName) {
+        return new NodeToolDispatcher.InlineDispatchRequest(RUN_ID, SEGMENT, 0, callIndex, callId,
+                toolName, "{}");
     }
 
     private NodeToolDispatcher.DispatchRequest asyncRequest() {

@@ -24,7 +24,7 @@ public final class RacingTransport {
         this.settings = Objects.requireNonNull(settings);
     }
 
-    /** 回调使用本次已核对的上下文构造请求；身份读取器先保留业务错误再返回实际目标。 */
+    /** 回调使用当前配置的目标构造请求；身份读取器先保留业务错误并核对回执完整。 */
     public <T> T call(RuntimeCallContext context,
                       BiFunction<RacingService, RuntimeCallContext, T> invocation,
                       Function<T, RuntimeIdentity> identityReader) {
@@ -33,7 +33,6 @@ public final class RacingTransport {
         Objects.requireNonNull(identityReader);
         TargetIdentity configured = settings.target();
         requireSameLogicalTarget(context.getTarget(), configured);
-        // 普通发布可变化构建代际；根绑定的创建编号、部署与标签保持原值。
         RuntimeCallContext current = context.toBuilder().setTarget(configured)
                 .setCallerGenerationId(settings.callerGenerationId()).build();
         RacingClientSettings.Credentials credentials = settings.credentials();
@@ -47,7 +46,7 @@ public final class RacingTransport {
             setAttachment(TOKEN_ATTACHMENT, credentials.token());
             setAttachment(FORCE_TAG_ATTACHMENT, LaneContext.officialDubboTag() == null ? null : "true");
             T reply = invocation.apply(service, current);
-            requireActualTarget(configured, Objects.requireNonNull(identityReader.apply(reply)));
+            Objects.requireNonNull(identityReader.apply(reply));
             return reply;
         } finally {
             LaneContext.restore(previousScope);
@@ -60,19 +59,8 @@ public final class RacingTransport {
     private static void requireSameLogicalTarget(TargetIdentity saved, TargetIdentity configured) {
         if (!saved.getEnvironment().equals(configured.getEnvironment())
                 || !saved.getTargetScopeInstanceId().equals(configured.getTargetScopeInstanceId())
-                || !saved.getTargetRouteTag().equals(configured.getTargetRouteTag())
-                || !saved.getTargetDeploymentId().equals(configured.getTargetDeploymentId())) {
+                || !saved.getTargetRouteTag().equals(configured.getTargetRouteTag())) {
             throw RacingCallException.failure("SCOPE_MISMATCH", "根运行保存的平台目标与当前部署映射不一致");
-        }
-    }
-
-    private static void requireActualTarget(TargetIdentity expected, RuntimeIdentity actual) {
-        if (!expected.getEnvironment().equals(actual.getEnvironment())
-                || !expected.getTargetScopeInstanceId().equals(actual.getScopeInstanceId())
-                || !expected.getTargetRouteTag().equals(actual.getRouteTag())
-                || !expected.getTargetDeploymentId().equals(actual.getDeploymentId())
-                || !expected.getExpectedTargetGenerationId().equals(actual.getActualTargetGenerationId())) {
-            throw RacingCallException.failure("SCOPE_MISMATCH", "平台实际处理实例与本次预期目标不一致");
         }
     }
 

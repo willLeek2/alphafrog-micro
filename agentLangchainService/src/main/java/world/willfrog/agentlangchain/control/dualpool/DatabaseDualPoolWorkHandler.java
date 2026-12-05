@@ -31,8 +31,8 @@ import world.willfrog.agent.platform.event.AgentRunFinalizationService;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.treebudget.RootTreeActivityLimitException;
+import world.willfrog.agent.platform.workitem.NodeClaimantIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
-import world.willfrog.agent.platform.workitem.NodeWorkerProcessProof;
 import world.willfrog.agent.platform.workitem.NodeDispatchDeferReason;
 import world.willfrog.agent.platform.workitem.NodeWorkItemClaim;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
@@ -118,6 +118,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     /** 已受理子运行意图：创建已经完成、只是还没启动。协调扫描不把这类记录收成创建失败。 */
     private final ChildRunIntentStore childRunIntents;
     private volatile String claimant;
+    /** 准备阶段退出回执重试间隔。测试里改成 0，避免等满 30 秒。 */
+    volatile long preparingExitRetrySleepMs = 1000L;
     private final RunServiceLeaseStore leaseStore;
     private final AgentRunStateStore runStateStore;
     private final AgentRunFinalizationService finalizationService;
@@ -776,7 +778,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     }
 
     /**
-     * 每一轮协调开始时扫一次：本部署、本代际、本泳道里已经是终态、但还有未完成分段的运行。
+     * 每一轮协调开始时扫一次：本部署、本泳道里已经是终态、但还有未完成分段的运行。
      *
      * <p>部署身份还没注入时不扫。一条失败不影响后面的运行。</p>
      */
@@ -786,7 +788,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         List<String> runIds = workItemStore.listTerminalRunIdsWithUnfinishedWork(
-                identity.deploymentId(), identity.generationId(), settings.processLaneTag(), limit);
+                identity.deploymentId(), settings.processLaneTag(), limit);
         for (String runId : runIds) {
             try {
                 closeIfTerminal(runId);
@@ -1079,12 +1081,15 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                     workItemStore.acknowledgeWorkerExit(identity, claimEpoch);
                     return;
                 } catch (RuntimeException unavailable) {
-                    if (++attempts == 1 || attempts % 30 == 0) {
+                    if (++attempts >= 30) {
+                        throw unavailable;
+                    }
+                    if (attempts == 1 || attempts % 30 == 0) {
                         log.warn("SQL裁决后原worker退出回执暂未确认，保留原领取代际重试: identity={} claimEpoch={}",
                                 identity.describe(), claimEpoch);
                     }
                     try {
-                        Thread.sleep(1000);
+                        Thread.sleep(preparingExitRetrySleepMs);
                     } catch (InterruptedException repeatedStop) {
                         interrupted = true;
                     }
@@ -1101,10 +1106,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         if (ready != null) return ready;
         synchronized (this) {
             if (claimant == null) {
-                claimant = NodeWorkerProcessProof.claimant(processIdentity.value());
-                if (!NodeWorkerProcessProof.canConfirmSameContainerRestart()) {
-                    log.warn("当前 Agent 缺少可核验的 Docker 容器身份；节点仍可执行，进程重启后旧节点额度需停机确认才能回收");
-                }
+                claimant = NodeClaimantIdentity.claimant(ownership.requireIdentity().deploymentId());
             }
             return claimant;
         }
@@ -1168,9 +1170,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         AgentContext.setMarketQueryVisible(
                 Boolean.TRUE.equals(context.workflowRequest().getMarketQueryVisible()));
         long startedAt = System.currentTimeMillis();
-        freshRunPipeline.emitDualPoolTodoNodeEvent(
-                identity.runId(), context.run().getUserId(), "TODO_NODE_STARTED", todo,
-                null, 0L, null, false, null);
+        // 内联执行之前，一个节点每挂起一次就换一段；节点开始事件只属于这个节点的第一段，
+        // 后续分段是同一次节点执行的继续，不能再发一次开始事件。
+        if (identity.segmentSequence() == 0) {
+            freshRunPipeline.emitDualPoolTodoNodeEvent(
+                    identity.runId(), context.run().getUserId(), "TODO_NODE_STARTED", todo,
+                    null, 0L, null, false, null);
+        }
         DualPoolWaitGroupNodeExecutor.Outcome outcome;
         // 这一段执行的工具调用事件要带上节点归属，与旧节点路径一致；跑完就清掉，不留在线程上。
         AgentContext.setTodoContext(todo.getId(), todo.getSequence());
@@ -1234,11 +1240,14 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         AgentContext.setPhase("dual_pool_node_execution");
         AgentContext.setStage("todo_execution");
         AgentContext.setWorkflow(payload.path("workflow").asText("linear").toLowerCase());
-        freshRunPipeline.emitDualPoolTodoNodeEvent(
-                runId, context.run().getUserId(), "TODO_NODE_STARTED", todo,
-                null, 0L, null, false, null);
-        long startedAt = System.currentTimeMillis();
         boolean resumingToolJob = toolJobCoordinator.isResumePayload(payload);
+        // 长工具结果接回来是同一次节点执行的继续，不再发一次节点开始事件。
+        if (!resumingToolJob) {
+            freshRunPipeline.emitDualPoolTodoNodeEvent(
+                    runId, context.run().getUserId(), "TODO_NODE_STARTED", todo,
+                    null, 0L, null, false, null);
+        }
+        long startedAt = System.currentTimeMillis();
         LangchainTodoNodeResult nodeResult;
         if (resumingToolJob) {
             LangchainTodoNodeResult terminal = toolJobCoordinator.resumeResult(payload);
@@ -1335,10 +1344,20 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             try {
                 version = SchedulerVersion.fromWire(run.getSchedulerVersion());
             } catch (RuntimeException unknownVersion) {
-                // 冻结版本读不出来：这条 Run 归哪套执行层都不知道，谁都不许动它的状态。
+                // 冻结版本读不出来。先看终态：已经是终态的不能改写，交给终态残留收口。
+                if (isTerminal(run.getStatus())) {
+                    closeIfTerminal(run.getId());
+                    continue;
+                }
+                // 非终态：只有版本空白才按坏记录结算——没有执行层能接手这条 Run。确认本进程能拿到
+                // 服务所有权后，把所属运行标失败并移出可领取集合；所有权在别人手上时保持失败关闭。
+                // 版本非空但本构建不认识的保持旧行为：不写，只记录计数与日志。
                 isolatedThisRound++;
                 long isolated = routingIsolated.incrementAndGet();
-                if (isolated == 1L || isolated % 1000L == 0L) {
+                if (admissionRegistry.settleUnreadableVersionRun(run)) {
+                    log.error("协调候选里的调度器版本读不出来，已把所属运行标为失败: runId={} version={} 累计{}条",
+                            due.getRunId(), run.getSchedulerVersion(), isolated);
+                } else if (isolated == 1L || isolated % 1000L == 0L) {
                     log.error("协调候选里的调度器版本读不出来，保持失败关闭: runId={} version={} 累计{}条",
                             due.getRunId(), run.getSchedulerVersion(), isolated);
                 }
@@ -1383,7 +1402,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             if (existing != null
                     && !existing.expiredAt(OffsetDateTime.now())
                     && !processIdentity.value().equals(existing.ownerInstanceId())) {
-                // 别人还握着服务所有权。创建时的到期时间已经过了，并且部署、代际、泳道一致时，
+                // 别人还握着服务所有权。创建时的到期时间已经过了，并且部署、泳道一致时，
                 // 强制接手后立刻收成过期。没到期、或状态不在可收口的几种里，这一轮仍不碰。
                 if (forceExpirePastDeadline(run, existing)) {
                     continue;
@@ -1492,7 +1511,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
 
     /**
      * 别人还握着服务所有权，但这条运行已经过了创建时写下的到期时间：
-     * 数据库语句核对部署、代际、泳道、状态，以及当前持有人仍是这一轮读到的那一位，
+     * 数据库语句核对部署、泳道、状态，以及当前持有人仍是这一轮读到的那一位，
      * 然后换持有人，再走现有的过期收口。语句没写进行，返回 false，调用方按这一轮不碰处理。
      */
     private boolean forceExpirePastDeadline(AgentRun run, RunServiceLease existing) {
@@ -1517,7 +1536,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 processIdentity.value(),
                 serviceLeaseTtl,
                 new ServiceOwnershipScope(
-                        identity.deploymentId(), identity.generationId(), settings.processLaneTag()),
+                        identity.deploymentId(), settings.processLaneTag()),
                 existing.ownerInstanceId());
         if (taken.isEmpty()) {
             return false;
@@ -1561,11 +1580,11 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         return coordinationStore.scanDueForDeployment(
-                identity.deploymentId(), identity.generationId(), settings.processLaneTag(), limit);
+                identity.deploymentId(), settings.processLaneTag(), limit);
     }
 
     /**
-     * 这条 Run 是不是本进程该服务的部署代际与泳道。
+     * 这条 Run 是不是本进程该服务的部署与泳道。
      *
      * <p>部署归属还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。</p>
      */
@@ -1578,7 +1597,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         return Objects.equals(identity.deploymentId(), run.getDeploymentId())
-                && Objects.equals(identity.generationId(), run.getDeploymentGenerationId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 

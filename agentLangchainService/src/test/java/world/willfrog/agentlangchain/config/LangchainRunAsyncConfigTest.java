@@ -39,6 +39,19 @@ class LangchainRunAsyncConfigTest {
     }
 
     @Test
+    void cancelPostCommitPoolUsesAQueueAndDoesNotShareTheCoordinationPool() throws Exception {
+        ThreadPoolTaskExecutor executor = new LangchainRunAsyncConfig().cancelPostCommitExecutor();
+        executor.initialize();
+        String label = beanNameOf("cancelPostCommitExecutor");
+
+        assertThat(label).isEqualTo("cancelPostCommitExecutor");
+        assertThat(executor.getCorePoolSize()).isEqualTo(1);
+        assertThat(executor.getMaxPoolSize()).isEqualTo(2);
+        assertThat(executor.getQueueCapacity()).isEqualTo(100);
+        assertThat(executor.getThreadNamePrefix()).isEqualTo("agent-cancel-stop-worker-");
+    }
+
+    @Test
     void theNodePoolRegistersTheValuesItActuallyUses() throws Exception {
         FrozenEffectiveSettings inUse = new FrozenEffectiveSettings();
 

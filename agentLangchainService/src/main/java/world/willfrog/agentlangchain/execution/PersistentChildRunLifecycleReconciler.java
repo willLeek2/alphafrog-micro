@@ -1,6 +1,7 @@
 package world.willfrog.agentlangchain.execution;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -50,7 +51,7 @@ public class PersistentChildRunLifecycleReconciler {
             try {
                 DeploymentIdentity identity = ownership.requireIdentity();
                 roots = intents.listReservedRootRunIdsForDeployment(afterRoot, PAGE_SIZE,
-                        identity.deploymentId(), identity.generationId());
+                        identity.deploymentId(), identity.laneTag());
             } catch (RuntimeException failure) {
                 log.error("子 Run 根树收尾扫描失败，保留持久容量待重试", failure);
                 return;

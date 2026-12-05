@@ -171,9 +171,12 @@ public class WaitGroupRecoveryIntake {
     private IntakeResult doTake(RecoveryNotification notification, AgentRun run, String caller) {
         SchedulerVersion version = versionOf(run);
         if (version == null) {
-            // 这条通知指向一个读不回来或者版本不认识的 Run：等待链永远不会再往前，收口。
+            // 这条通知指向一个读不回来或者版本读不出来的 Run：等待链永远不会再往前，收口。
+            // 版本空白且 Run 读得回来时，先把它标失败并移出可领取集合，再关通知；
+            // 版本非空但本构建不认识的保持旧行为，不写运行表。
+            boolean settled = run != null && admissionRegistry.settleUnreadableVersionRun(run);
             return close(notification, run == null ? "run_missing" : "unknown_scheduler_version",
-                    "run_unreadable", caller);
+                    settled ? "run_unreadable_settled" : "run_unreadable", caller);
         }
         if (!version.usesWaitGroups()) {
             return close(notification, "version_without_wait_groups", "version_without_wait_groups", caller);
@@ -311,9 +314,10 @@ public class WaitGroupRecoveryIntake {
     }
 
     /**
-     * 这条 Run 是不是本进程该服务的部署代际与泳道。
+     * 这条 Run 是不是本进程该服务的部署与泳道。
      *
-     * <p>部署归属还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。</p>
+     * <p>部署归属还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。
+     * 部署代际不再参与归属判断：同一部署、同一泳道里跨代际的运行也归本进程。</p>
      */
     private boolean matchesThisProcess(AgentRun run) {
         if (run == null) {
@@ -324,7 +328,6 @@ public class WaitGroupRecoveryIntake {
         }
         DeploymentIdentity identity = ownership.requireIdentity();
         return Objects.equals(identity.deploymentId(), run.getDeploymentId())
-                && Objects.equals(identity.generationId(), run.getDeploymentGenerationId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 

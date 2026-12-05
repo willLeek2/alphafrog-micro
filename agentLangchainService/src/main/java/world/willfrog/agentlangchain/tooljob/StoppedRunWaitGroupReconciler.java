@@ -6,6 +6,9 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.wait.WaitGroup;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
+import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
+import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.util.List;
 
@@ -19,17 +22,23 @@ import java.util.List;
 @Slf4j
 public class StoppedRunWaitGroupReconciler {
     private final WaitGroupStore groups;
+    private final RunOwnershipGateway ownership;
+    private final DualPoolSchedulerSettings settings;
     private final int batchSize;
     private long afterGroupId;
     private long afterCanceledGroupId;
 
     public StoppedRunWaitGroupReconciler(
             WaitGroupStore groups,
+            RunOwnershipGateway ownership,
+            DualPoolSchedulerSettings settings,
             @Value("${agent.langchain.wait-member.stop.reconcile-batch-size:100}") int batchSize) {
         if (batchSize < 1 || batchSize > 1000) {
             throw new IllegalArgumentException("已停止 Run 等待组补扫批量无效");
         }
         this.groups = groups;
+        this.ownership = ownership;
+        this.settings = settings;
         this.batchSize = batchSize;
     }
 
@@ -44,7 +53,10 @@ public class StoppedRunWaitGroupReconciler {
 
     /** 两类待补事实各处理至多一批；游标走到末尾后从头扫描，失败的组不会永久被跳过。 */
     public synchronized int runBatch() {
-        List<WaitGroup> candidates = groups.scanOpenGroupsWithStoppedRun(afterGroupId, batchSize);
+        DeploymentIdentity identity = ownership.requireIdentity();
+        String laneTag = settings.processLaneTag();
+        List<WaitGroup> candidates = groups.scanOpenGroupsWithStoppedRun(
+                identity.deploymentId(), laneTag, afterGroupId, batchSize);
         int processed = 0;
         for (WaitGroup group : candidates) {
             if (group == null || group.getId() == null || group.getId() <= afterGroupId) {
@@ -63,7 +75,8 @@ public class StoppedRunWaitGroupReconciler {
         if (candidates.size() < batchSize) {
             afterGroupId = 0;
         }
-        List<WaitGroup> canceled = groups.scanCanceledGroupsMissingStopTasks(afterCanceledGroupId, batchSize);
+        List<WaitGroup> canceled = groups.scanCanceledGroupsMissingStopTasks(
+                identity.deploymentId(), laneTag, afterCanceledGroupId, batchSize);
         for (WaitGroup group : canceled) {
             if (group == null || group.getId() == null || group.getId() <= afterCanceledGroupId) {
                 throw new IllegalStateException("已取消等待组停机补扫返回无效编号");

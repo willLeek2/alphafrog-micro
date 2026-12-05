@@ -68,7 +68,7 @@ class PersistentChildRunLifecycleReconcilerTest {
         DeploymentIdentity identity = new DeploymentIdentity("stable", "gen-" + "a".repeat(64));
         when(ownership.requireIdentity()).thenReturn(identity);
         when(intents.listReservedRootRunIdsForDeployment(null, 100,
-                identity.deploymentId(), identity.generationId())).thenReturn(List.of("parent"));
+                identity.deploymentId(), null)).thenReturn(List.of("parent"));
     }
 
     private static ChildRunIntentView child(long id, String childRunId, OffsetDateTime acceptedAt) {

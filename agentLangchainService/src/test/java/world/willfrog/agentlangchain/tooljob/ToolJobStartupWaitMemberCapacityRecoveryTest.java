@@ -51,7 +51,7 @@ class ToolJobStartupWaitMemberCapacityRecoveryTest {
         DataAnalysisReservation attached = reservation(attachedId, DataAnalysisReservationState.TASK_ATTACHED, "task-b");
         WaitMember first = member(1, preparing, "PENDING");
         WaitMember second = member(2, attached, "RUNNING");
-        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", GENERATION, 0, 200)).thenReturn(List.of(first, second));
+        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", null, 0, 200)).thenReturn(List.of(first, second));
         when(capacity.recover(anyList(), anyInt(), anyInt())).thenReturn(emptyReport());
 
         recovery().onReady();
@@ -71,7 +71,7 @@ class ToolJobStartupWaitMemberCapacityRecoveryTest {
         DataAnalysisReservation late = reservation(lateId, DataAnalysisReservationState.TASK_ATTACHED, "task-l");
         WaitMember canceledMember = member(3, attached, "CANCELED");
         WaitMember lateMember = member(4, late, "LATE");
-        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", GENERATION, 0, 200))
+        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", null, 0, 200))
                 .thenReturn(List.of(canceledMember, lateMember));
         when(capacity.recover(anyList(), anyInt(), anyInt())).thenReturn(emptyReport());
 
@@ -85,7 +85,7 @@ class ToolJobStartupWaitMemberCapacityRecoveryTest {
         DataAnalysisOperationIdentity id = operation("run-q", "call-q", "executeQuery");
         DataAnalysisReservation attached = reservation(id, DataAnalysisReservationState.TASK_ATTACHED, "task-q");
         WaitMember member = member(5, attached, "RUNNING", "executeQuery");
-        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", GENERATION, 0, 200))
+        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", null, 0, 200))
                 .thenReturn(List.of(member));
         when(capacity.recover(anyList(), anyInt(), anyInt())).thenReturn(emptyReport());
 
@@ -101,7 +101,7 @@ class ToolJobStartupWaitMemberCapacityRecoveryTest {
         member.setRunId("run-d");
         member.setToolName("executePython");
         member.setState("CANCELED");
-        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", GENERATION, 0, 200)).thenReturn(List.of(member));
+        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", null, 0, 200)).thenReturn(List.of(member));
 
         recovery().onReady();
 
@@ -110,7 +110,7 @@ class ToolJobStartupWaitMemberCapacityRecoveryTest {
 
     @Test
     void failedScanKeepsAdmissionClosed() {
-        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", GENERATION, 0, 200))
+        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", null, 0, 200))
                 .thenThrow(new IllegalStateException("database unavailable"));
 
         recovery().onReady();
@@ -152,7 +152,7 @@ class ToolJobStartupWaitMemberCapacityRecoveryTest {
         when(ownership.listActiveAnchors(200)).thenReturn(List.of(run));
         when(groups.findMemberByOperation("run-q", id.operationId())).thenReturn(Optional.of(member));
         when(groups.hasUnresolvedMember("run-q", id.operationId())).thenReturn(true);
-        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", GENERATION, 0, 200)).thenReturn(List.of(member));
+        when(groups.scanUnresolvedPythonMembersForCapacity("deployment", null, 0, 200)).thenReturn(List.of(member));
         when(capacity.recover(anyList(), anyInt(), anyInt())).thenReturn(emptyReport());
         var recovery = recovery(anchors, redis);
         var sandbox = mock(world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService.class);

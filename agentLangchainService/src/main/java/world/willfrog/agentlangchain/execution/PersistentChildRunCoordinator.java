@@ -1,6 +1,7 @@
 package world.willfrog.agentlangchain.execution;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -69,7 +70,7 @@ public class PersistentChildRunCoordinator {
                 DeploymentIdentity identity = ownership.requireIdentity();
                 claimed = transactions.execute(ignored -> intentStore.claimDueOutboxForDeployment(
                         owner, token, now, now.plusSeconds(30),
-                        identity.deploymentId(), identity.generationId()));
+                        identity.deploymentId(), identity.laneTag()));
             } catch (RuntimeException failure) {
                 log.error("子 Run 创建请求领取失败，保留数据库投递记录等待重试", failure);
                 return;
@@ -94,7 +95,7 @@ public class PersistentChildRunCoordinator {
     private AgentRun acceptAndCreate(ChildRunOutboxDelivery delivery) {
         AgentRun parent = ownership.findOwnedRun(delivery.parentRunId());
         if (parent == null) {
-            throw new IllegalStateException("子 Run 创建时父 Run 不属于当前部署代际");
+            throw new IllegalStateException("子 Run 创建时父 Run 不属于当前部署、当前泳道");
         }
         if (!intentStore.markAccepted(delivery.outboxId(), delivery.claimToken())) {
             intentStore.cancelUnacceptedIfParentChanged(delivery.intentId());
@@ -102,7 +103,7 @@ public class PersistentChildRunCoordinator {
         }
         if (!delivery.parentSchedulerVersion().equals(parent.getSchedulerVersion())
                 || !delivery.parentDeploymentId().equals(parent.getDeploymentId())
-                || !delivery.parentDeploymentGenerationId().equals(parent.getDeploymentGenerationId())) {
+                || !java.util.Objects.equals(delivery.parentLaneTag(), parent.getLaneTag())) {
             throw new IllegalStateException("子 Run 创建时父级冻结身份不一致");
         }
         WaitGroup group = waitGroups.findGroup(delivery.parentWaitGroupId())
@@ -119,7 +120,7 @@ public class PersistentChildRunCoordinator {
 
     private void launch(AgentRun child) {
         if (ownership.findOwnedRun(child.getId()) == null) {
-            log.warn("子 Run 不属于当前部署代际，停止投递: runId={}", child.getId());
+            log.warn("子 Run 不属于当前部署、当前泳道，停止投递: runId={}", child.getId());
             return;
         }
         if (!admissionRegistry.isAdmitted(child.getId())) {
@@ -148,7 +149,7 @@ public class PersistentChildRunCoordinator {
         try {
             DeploymentIdentity identity = ownership.requireIdentity();
             page = intentStore.listAcceptedChildrenNeedingLaunchForDeployment(
-                    launchScanCursor, batchSize, identity.deploymentId(), identity.generationId());
+                    launchScanCursor, batchSize, identity.deploymentId(), identity.laneTag());
         } catch (RuntimeException failure) {
             log.error("已受理子 Run 补扫失败，保留持久记录重试", failure);
             return;
@@ -167,7 +168,7 @@ public class PersistentChildRunCoordinator {
             AgentRun parent = ownership.findOwnedRun(intent.parentRunId());
             AgentRun child = ownership.findOwnedRun(intent.childRunId());
             if (parent == null || child == null) {
-                log.warn("父或子 Run 不属于当前部署代际，停止补投: intentId={}", intent.intentId());
+                log.warn("父或子 Run 不属于当前部署、当前泳道，停止补投: intentId={}", intent.intentId());
                 continue;
             }
             if (!admissionRegistry.isAdmitted(child.getId())

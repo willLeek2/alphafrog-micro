@@ -25,14 +25,28 @@ public final class GatewayTestFixtures {
     }
 
     public static DeploymentIdentityProvider identityProvider(String deploymentId, String generationId) {
-        return () -> new DeploymentIdentity(deploymentId, generationId);
+        return identityProvider(deploymentId, generationId, null);
+    }
+
+    public static DeploymentIdentityProvider identityProvider(String deploymentId,
+                                                              String generationId,
+                                                              String laneTag) {
+        return () -> new DeploymentIdentity(deploymentId, generationId, laneTag);
     }
 
     /** 真实判定 + 固定身份：用于覆盖「本代际放行、他代际拒绝」的用例。 */
     public static RunOwnershipGateway withIdentity(AgentRunMapper runMapper,
                                                    String deploymentId,
                                                    String generationId) {
-        return new RunOwnershipGateway(identityProvider(deploymentId, generationId), runMapper);
+        return withIdentity(runMapper, deploymentId, generationId, null);
+    }
+
+    /** 真实判定 + 固定部署、代际与泳道：泳道参与归属判定。 */
+    public static RunOwnershipGateway withIdentity(AgentRunMapper runMapper,
+                                                   String deploymentId,
+                                                   String generationId,
+                                                   String laneTag) {
+        return new RunOwnershipGateway(identityProvider(deploymentId, generationId, laneTag), runMapper);
     }
 
     /** 放行判定：单测聚焦业务语义时使用，不额外校验 Run 上的部署身份。 */

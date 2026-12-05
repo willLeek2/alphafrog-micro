@@ -14,7 +14,6 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
-import java.util.function.Predicate;
 
 /**
  * {@link NodeWorkItemStore} 的 MyBatis 实现。
@@ -29,23 +28,16 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
 
     private final NodeWorkItemMapper mapper;
     private final RootTreeActivityBudget activityBudget;
-    private final Predicate<String> processExited;
 
     @Autowired
     public MybatisNodeWorkItemStore(NodeWorkItemMapper mapper, RootTreeActivityBudget activityBudget) {
-        this(mapper, activityBudget, NodeWorkerProcessProof::definitelyExited);
-    }
-
-    MybatisNodeWorkItemStore(NodeWorkItemMapper mapper, RootTreeActivityBudget activityBudget,
-                             Predicate<String> processExited) {
         this.mapper = mapper;
         this.activityBudget = activityBudget;
-        this.processExited = processExited;
     }
 
     /** 旧合同测试的窄构造器；生产只注入带根树额度的构造器。 */
     public MybatisNodeWorkItemStore(NodeWorkItemMapper mapper) {
-        this(mapper, null, NodeWorkerProcessProof::definitelyExited);
+        this(mapper, null);
     }
 
     @Override
@@ -237,10 +229,6 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
         requireVersion(schedulerVersion);
         requireFence(fence);
         NodeWorkItem before = activityBefore(identity);
-        if (activityBudget != null && before != null
-                && !processExited.test(before.getClaimedBy())) {
-            throw new NodeWorkerExitUnconfirmedException("原节点进程尚未确认退出，不能重新领取或归还额度：" + identity.describe());
-        }
         int rows = mapper.requeueAbandonedClaim(identity.runId(), identity.planGeneration(),
                 identity.nodeId(), identity.nodeAttempt(), identity.segmentSequence(),
                 versions.contextVersion(), versions.runControlVersion(), versions.claimEpoch(),
@@ -260,21 +248,15 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
                                                                 NodeWorkItemVersions versions,
                                                                 String operationId) {
         NodeWorkItem before = activityBefore(identity);
-        boolean previousProcessExited = activityBudget != null && before != null
-                && processExited.test(before.getClaimedBy());
-        if (activityBudget != null && before != null && !previousProcessExited
-                && !NodeWorkerProcessProof.isCurrentProcess(before.getClaimedBy())) {
-            throw new NodeWorkerExitUnconfirmedException("原节点进程尚未确认退出，不能重新开放长工具分段："
-                    + identity.describe());
-        }
         int rows = mapper.requeueInterruptedToolJob(
                 identity.runId(), identity.planGeneration(), identity.nodeId(),
                 identity.nodeAttempt(), identity.segmentSequence(), versions.contextVersion(),
                 versions.runControlVersion(), versions.claimEpoch(), operationId);
         if (rows == 1) {
-            // 旧 JVM 已退出时，重排与旧代际归还必须在同一事务；否则新领取会抬高行上的
-            // claim_epoch，周期对账再也找不到旧代际。当前 JVM 的额度由 worker 的 finally 归还。
-            if (previousProcessExited) {
+            // 重排与旧代际归还必须在同一事务：新领取会抬高行上的 claim_epoch，
+            // 周期对账再也找不到旧代际。归还按 (工作项 ID, 领取代际) 幂等，
+            // 原执行者若仍在 finally 里再归还一次也是空操作。
+            if (activityBudget != null && before != null) {
                 activityBudget.releaseNode(before, versions.claimEpoch());
             }
             return NodeWorkItemMutationResult.success();
@@ -375,10 +357,6 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
                     || before.getClaimEpoch() != expectedClaimEpoch) {
                 return Optional.empty();
             }
-            if (!processExited.test(before.getClaimedBy())) {
-                throw new NodeWorkerExitUnconfirmedException("原节点线程尚未确认退出，不能转交领取代际："
-                        + identity.describe());
-            }
             releaseIfActive(before);
             RootTreeBudgetStore.State reserved = activityBudget.reserveNode(
                     rootRunId, before, expectedClaimEpoch + 1);
@@ -420,15 +398,21 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
         activityBudget.releaseNode(current, claimEpoch);
     }
 
-    /** 崩溃可能发生在业务交出节点之后、finally 回执之前；证实旧进程退出后补回执。 */
+    /**
+     * 崩溃可能发生在业务交出节点之后、finally 回执之前，这里补回执。
+     *
+     * <p>「旧执行者已退出」的凭据由 {@code scanUnreleasedExitedCandidates} 给出：租约按数据库
+     * 服务端时钟已到期，或租约为空（挂起链与从等待中取消的行，这一段已不再由任何执行者持有）。
+     * 本方法在同一事务里重读行并比对领取代际（与领取共用 Run 行锁），代际已前进就跳过，
+     * 新领取者的额度操作带新代际、不会被碰到；归还按 (工作项 ID, 领取代际) 幂等。</p>
+     */
     @Transactional
     public boolean reconcileExitedWorker(NodeWorkItemIdentity identity, int claimEpoch) {
         if (activityBudget == null) return false;
         NodeWorkItem current = activityBefore(identity);
         if (current == null || current.getClaimEpoch() == null || current.getClaimEpoch() != claimEpoch
                 || !(current.terminal() || current.stateEnum() == NodeWorkItemState.WAITING
-                        || current.stateEnum() == NodeWorkItemState.RESUMABLE)
-                || !processExited.test(current.getClaimedBy())) return false;
+                        || current.stateEnum() == NodeWorkItemState.RESUMABLE)) return false;
         activityBudget.releaseNode(current, claimEpoch);
         return true;
     }
@@ -525,7 +509,6 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
     public List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
             SchedulerVersion schedulerVersion,
             String deploymentId,
-            String deploymentGenerationId,
             String laneTag,
             int limit) {
         requireVersion(schedulerVersion);
@@ -533,33 +516,30 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
             throw new IllegalArgumentException("扫描条数必须为正数：" + limit);
         }
         return mapper.listUnfinishedByRunSchedulerVersionForDeployment(
-                schedulerVersion.name(), deploymentId, deploymentGenerationId, laneTag, limit);
+                schedulerVersion.name(), deploymentId, laneTag, limit);
     }
 
     @Override
     public int countUnfinishedByRunSchedulerVersionForDeployment(SchedulerVersion schedulerVersion,
                                                                  String deploymentId,
-                                                                 String deploymentGenerationId,
                                                                  String laneTag) {
         requireVersion(schedulerVersion);
         return mapper.countUnfinishedByRunSchedulerVersionForDeployment(
-                schedulerVersion.name(), deploymentId, deploymentGenerationId, laneTag);
+                schedulerVersion.name(), deploymentId, laneTag);
     }
 
     @Override
     public List<String> listTerminalRunIdsWithUnfinishedWork(String deploymentId,
-                                                            String deploymentGenerationId,
                                                             String laneTag,
                                                             int limit) {
         if (limit <= 0) {
             throw new IllegalArgumentException("扫描条数必须为正数：" + limit);
         }
-        if (deploymentId == null || deploymentId.isBlank()
-                || deploymentGenerationId == null || deploymentGenerationId.isBlank()) {
+        if (deploymentId == null || deploymentId.isBlank()) {
             throw new IllegalArgumentException("部署身份不完整");
         }
         return mapper.listTerminalRunIdsWithUnfinishedWork(
-                deploymentId, deploymentGenerationId, laneTag, limit);
+                deploymentId, laneTag, limit);
     }
 
     /**

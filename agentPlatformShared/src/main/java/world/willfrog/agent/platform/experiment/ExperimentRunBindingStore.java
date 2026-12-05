@@ -123,8 +123,7 @@ public final class ExperimentRunBindingStore {
         if (!saved.getRoot().equals(current.getRoot())
                 || !left.getEnvironment().equals(right.getEnvironment())
                 || !left.getTargetScopeInstanceId().equals(right.getTargetScopeInstanceId())
-                || !left.getTargetRouteTag().equals(right.getTargetRouteTag())
-                || !left.getTargetDeploymentId().equals(right.getTargetDeploymentId())) {
+                || !left.getTargetRouteTag().equals(right.getTargetRouteTag())) {
             throw failure("SCOPE_MISMATCH", "提示词准备上下文与持久根绑定不一致");
         }
     }

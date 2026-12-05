@@ -3,7 +3,11 @@ package world.willfrog.agentlangchain.facade;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.TaskExecutor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.event.AgentRunFinalizationService;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
@@ -12,17 +16,17 @@ import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.dataanalysis.ToolJobRunDisposition;
+import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
+import world.willfrog.agent.platform.childrun.ChildRunIntentView;
+import world.willfrog.agent.platform.orchestration.CancelRunOutcome;
+import world.willfrog.agent.platform.orchestration.RunCancellationStore;
 import world.willfrog.agent.platform.service.AgentRunCreditSettlementService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
-import world.willfrog.agent.platform.workitem.NodeWorkItem;
-import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
-import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
-import world.willfrog.agent.platform.wait.WaitGroup;
-import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
 import world.willfrog.agentlangchain.control.scheduler.LangchainSchedulerMetrics;
+import world.willfrog.agentlangchain.tooljob.CanceledWaitMemberStopWorker;
 import world.willfrog.agentlangchain.tooljob.ToolJobAnchorService;
 import world.willfrog.agentlangchain.tooljob.ToolJobFinalizer;
 import world.willfrog.alphafrogmicro.agent.idl.AgentEmpty;
@@ -32,6 +36,7 @@ import world.willfrog.alphafrogmicro.agent.idl.PauseAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ResumeAgentRunRequest;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 
@@ -41,20 +46,20 @@ import java.util.Map;
  * <h2>状态机</h2>
  * <pre>
  * RECEIVED → PLANNING → EXECUTING → SUMMARIZING → COMPLETED
- *                     ↘ (cancel) → CANCELING → CANCELED
+ *                     ↘ (cancel) → CANCELED
  *                     ↘ (pause)  → WAITING   → (resume) → RECEIVED（重新执行）
  *                                                               (delete)  → （清除）
  * </pre>
  *
  * <h2>cancel 的主要步骤</h2>
  * <ol>
- *   <li>写 Redis 状态为 CANCELING —— 执行中的 todo loop 通过
- *       {@code LangchainRunExecutionGuard} 检测到后停止工具调用</li>
- *   <li>sleep 200ms 给执行器一个窗口感知 CANCELING 状态</li>
- *   <li>forceFlush observability —— 把当前观测数据刷新到 Redis</li>
- *   <li>attachObservabilityToSnapshot —— 最终观测写入 snapshot JSON</li>
- *   <li>updateSnapshot + updateStatusWithTtl —— 写 DB 并设中断 TTL</li>
- *   <li>agentEventService.append —— 写入 CANCELED 事件</li>
+ *   <li>部署归属经 {@code RunOwnershipGateway.requireOwnedRunForUser} 校验</li>
+ *   <li>forceFlush observability，再拼取消快照</li>
+ *   <li>{@code RunCancellationStore.cancelRunInTransaction} 同一笔 PostgreSQL
+ *       事务改运行主记录、等待组、工作项、未完结异步任务与停机意图</li>
+ *   <li>方法返回后追加 CANCELED 事件、写 Redis、异步唤醒停机工人、在短事务里通知子运行意图；
+ *       {@code TERMINAL_WRITTEN} 与 {@code CANCEL_INTENT_RECORDED} 都结算费用，
+ *       只有终态写入成功时才归档工作区</li>
  * </ol>
  *
  * <h2>resume 的特殊处理</h2>
@@ -81,6 +86,7 @@ public class LangchainRunControlService {
     private final ToolJobAnchorService anchorService;
     private final AgentRunFinalizationService finalizationService;
     private final RunOwnershipGateway ownershipGateway;
+    private final RunCancellationStore runCancellationStore;
 
     @Autowired(required = false)
     private LangchainSchedulerMetrics schedulerMetrics;
@@ -92,10 +98,22 @@ public class LangchainRunControlService {
     private DualPoolRunAdmissionRegistry dualPoolRunAdmissionRegistry;
 
     @Autowired(required = false)
-    private NodeWorkItemStore nodeWorkItemStore;
+    private CanceledWaitMemberStopWorker canceledWaitMemberStopWorker;
 
     @Autowired(required = false)
-    private WaitGroupStore waitGroupStore;
+    private ChildRunIntentStore childRunIntentStore;
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
+    /**
+     * 取消提交后唤醒停机工人用的执行器。必须按名字注入：上下文里还有三个 {@code TaskExecutor}
+     * bean，按类型注入会在启动时抛出 {@code NoUniqueBeanDefinitionException}。
+     * 未注入时另开守护线程。单测可注入同步执行器，便于断言 {@code runBatch} 已被调用。
+     */
+    @Autowired(required = false)
+    @Qualifier("cancelPostCommitExecutor")
+    private TaskExecutor cancelPostCommitExecutor;
 
     @Autowired
     private AgentRunFamilyDeletionService familyDeletionService;
@@ -131,6 +149,8 @@ public class LangchainRunControlService {
     /**
      * 取消正在进行的 run。终态不可恢复。
      * 已在终态的 run 直接返回当前状态（幂等）。
+     * 本方法没有 Spring 事务；数据库写入由 {@link RunCancellationStore#cancelRunInTransaction}
+     * 提交后再做事件、Redis、停机与子运行通知。
      */
     public world.willfrog.alphafrogmicro.agent.idl.AgentRunMessage cancelRun(CancelAgentRunRequest request) {
         return cancelRunWhileActive(request);
@@ -138,149 +158,55 @@ public class LangchainRunControlService {
 
     private world.willfrog.alphafrogmicro.agent.idl.AgentRunMessage cancelRunWhileActive(
             CancelAgentRunRequest request) {
-        return cancelRunWhileActive(request, true);
-    }
-
-    private world.willfrog.alphafrogmicro.agent.idl.AgentRunMessage cancelRunWhileActive(
-            CancelAgentRunRequest request, boolean retryAfterConcurrentChange) {
-        // 认领/受理入口的归属判定在 gateway：只允许控制本部署代际的 Run。
         ownershipGateway.requireOwnedRunForUser(request.getId(), request.getUserId());
         AgentRun run = runReadService.requireWritableRun(request.getId(), request.getUserId());
-        boolean dualPoolRun = schedulerVersionPolicy != null && schedulerVersionPolicy.isDualPoolFamily(run);
         if (isTerminal(run.getStatus())) {
             return AgentLangchainRunMessageMapper.toRunMessage(run);
         }
         String runId = run.getId();
         String userId = run.getUserId();
-
-        // 0. 先写取消标记：取消一个正在等待长工具的 Run 时，不能直接把数据库状态改成 CANCELED。
-        //    收尾组件后续还要以「等待长工具」状态为前提接管终态结果、释放沙箱容量并走完终态流程，
-        //    所以这里只在进度记录里关闭自动恢复开关、记下取消意图。V2 同一语句递增控制版本，
-        //    子执行的创建与收尾因此能从数据库识别父级取消。任何进度记录读写失败都保持
-        //    Run 原状，让恢复扫描未来仍能处理；顺序必须是数据库先于 Redis。
-        boolean hasActiveAnchor = false;
-        try {
-            ToolJobAnchor toolAnchor = anchorService.loadAnchor(runId);
-            if (toolAnchor != null && toolAnchor.getOperationId() != null
-                    && !toolAnchor.getOperationId().isBlank()) {
-                // 窄合并写：绝不整份写回内存里的旧进度记录，防止把并发开始的第二个
-                // 长工具的 PREPARING（准备中）状态和新 operationId 抹掉。operationId
-                // 已变时先重读当前任务重试一次，仍失败则按既有语义拒绝执行。
-                boolean persisted = anchorService.persistCancelDisposition(
-                        runId, toolAnchor.getOperationId(), run.getStatus());
-                if (!persisted) {
-                    ToolJobAnchor current = anchorService.loadAnchor(runId);
-                    if (current != null && current.getOperationId() != null
-                            && !current.getOperationId().isBlank()
-                            && !current.getOperationId().equals(toolAnchor.getOperationId())) {
-                        persisted = anchorService.persistCancelDisposition(
-                                runId, current.getOperationId(), run.getStatus());
-                    }
-                }
-                if (!persisted) {
-                    log.warn("Cancel CAS failed for run={}: unable to persist anchor disposition — "
-                            + "run left untouched to prevent capacity leak. "
-                            + "The reconciler will process when sandbox terminal arrives.", runId);
-                    throw new IllegalStateException(
-                            "cancel_anchor_cas_failed: unable to persist cancel disposition");
-                }
-                hasActiveAnchor = true;
-                log.info("Cancel run={} with active tool-job anchor: persisted cancel disposition", runId);
-            }
-        } catch (IllegalStateException e) {
-            throw e;
-        } catch (Exception e) {
-            // 失败即关闭（条件不满足就拒绝执行）：不能退化到普通取消路径；否则
-            // WAITING_TOOL_JOB 被提前覆盖后，finalizer 的条件更新永远失败，
-            // 外部工具的资源名额也就失去唯一的释放责任人。
-            log.error("Failed to persist cancel disposition on tool-job anchor for run={} — "
-                    + "cancel aborted to prevent capacity leak: {}", runId, e.getMessage());
-            throw new IllegalStateException(
-                    "cancel_anchor_disposition_failed: " + e.getMessage(), e);
-        }
-
-        // 1. 先写 Redis 状态为 CANCELING —— todo loop 中的 ExecutionGuard 通过轮询 Redis 检测到这个状态后自行停止
-        stateStore.markRunStatus(runId, AgentRunStatus.CANCELING.name());
-        // 2. sleep 200ms 给正在执行的 todo loop 一个窗口去感知并响应 CANCELING 状态。
-        //    这比硬 kill 线程更安全——正在执行的工具调用可以自然完成当前轮，避免留下半成品状态
-        try {
-            Thread.sleep(200);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.warn("Cancel langchain run {} interrupted during observability flush wait", runId);
-        }
-        // 3. 把当前 Redis 中的 observability 数据强制刷新（运行中的累积数据可能在内存缓冲区）
         agentObservabilityService.forceFlush(runId);
-        // 4. 从 Redis 读取最新 observability → scrub 敏感信息 → 写回 DB snapshot 字段作为终态存档
         String snapshot = agentObservabilityService.attachObservabilityToSnapshot(
                 runId, run.getSnapshotJson(), AgentRunStatus.CANCELED);
-        // 5. 更新 DB：snapshot、status、TTL（中断的 run 过期时间比正常完成的短）
-        boolean canceledPersisted = false;
-        if (hasActiveAnchor) {
-            // 有活跃进度记录时保留数据库现状，给 finalizer 留住条件更新的前提；这里只更新可观测快照。
-            // 终态事件与容量释放完成后，finalizer 才把数据库状态改成 CANCELED。
-            if (runMapper.updateSnapshotIfStatus(
-                    runId, userId, run.getStatus(), snapshot) != 1) {
-                log.warn("取消快照写入时 Run 状态已经变化: runId={}", runId);
-                return AgentLangchainRunMessageMapper.toRunMessage(
-                        restoreRedisAfterLostCancelWrite(runId, userId));
-            }
-        } else {
-            // 快照+状态+TTL 一条原子写入，并要求锚点仍为空。执行线程若在读取锚点后
-            // 已抢到长工具所有权，本次条件更新返回 0；重读后改走有锚点取消，保留
-            // Sandbox 任务与容量的收尾责任。已写入的业务终态仍由先提交者决定。
-            canceledPersisted = runMapper.cancelTerminalSnapshotWithTtl(
-                    runId, userId, snapshot, agentEventService.nextInterruptedExpiresAt()) == 1;
-            if (!canceledPersisted) {
-                AgentRun current = ownershipGateway.requireOwnedRunForUser(runId, userId);
-                if (!isTerminal(current.getStatus()) && retryAfterConcurrentChange) {
-                    // 状态或锚点在读取后改变；最多重新选择一次取消路径，防止新锚点
-                    // 被当成普通 Run 直接终结，也避免持续竞争时无界重试。
-                    log.warn("Cancel state changed during terminal write; rechecking current "
-                                    + "anchor: runId={} status={}", runId, current.getStatus());
-                    return cancelRunWhileActive(request, false);
-                }
-                AgentRun restored = restoreRedisAfterLostCancelWrite(runId, userId);
-                if (!isTerminal(restored.getStatus())) {
-                    log.warn("Cancel state changed again; caller must retry: runId={} status={}",
-                            runId, restored.getStatus());
-                    throw new IllegalStateException(
-                            "cancel_state_changed: unable to persist cancel after concurrent change");
-                }
-                return AgentLangchainRunMessageMapper.toRunMessage(restored);
+        OffsetDateTime interruptedExpiresAt = agentEventService.nextInterruptedExpiresAt();
+        CancelRunOutcome outcome = runCancellationStore.cancelRunInTransaction(
+                runId, userId, snapshot, interruptedExpiresAt);
+        if (outcome == CancelRunOutcome.NOT_APPLIED) {
+            AgentRun current = ownershipGateway.requireOwnedRunForUser(runId, userId);
+            if (!isTerminal(current.getStatus())) {
+                log.warn("Cancel state changed during terminal write; retrying once: runId={} status={}",
+                        runId, current.getStatus());
+                String retrySnapshot = agentObservabilityService.attachObservabilityToSnapshot(
+                        runId, current.getSnapshotJson(), AgentRunStatus.CANCELED);
+                outcome = runCancellationStore.cancelRunInTransaction(
+                        runId, userId, retrySnapshot, agentEventService.nextInterruptedExpiresAt());
             }
         }
-        if (canceledPersisted && schedulerMetrics != null) {
+        if (outcome == CancelRunOutcome.STATE_CHANGED) {
+            log.warn("取消快照写入时 Run 状态已经变化: runId={}", runId);
+            return AgentLangchainRunMessageMapper.toRunMessage(
+                    restoreRedisAfterLostCancelWrite(runId, userId));
+        }
+        if (outcome == CancelRunOutcome.NOT_APPLIED) {
+            AgentRun restored = restoreRedisAfterLostCancelWrite(runId, userId);
+            if (!isTerminal(restored.getStatus())) {
+                log.warn("Cancel state changed again; caller must retry: runId={} status={}",
+                        runId, restored.getStatus());
+                throw new IllegalStateException(
+                        "cancel_state_changed: unable to persist cancel after concurrent change");
+            }
+            return AgentLangchainRunMessageMapper.toRunMessage(restored);
+        }
+        if (outcome == CancelRunOutcome.TERMINAL_WRITTEN && schedulerMetrics != null) {
             schedulerMetrics.recordCompletion(AgentRunStatus.CANCELED);
         }
-        // 双池工作项保存的是节点级执行责任，必须在用户取消生效时立即收口。
-        // 活跃长工具只需要把 Run 主记录留给 finalizer 完成容量释放和终态 CAS；
-        // 它不需要、也不应该让节点工作项继续停在 WAITING 等待下次进程启动清理。
-        if (dualPoolRun) {
-            cancelDualPoolWorkItems(runId);
-        }
-        // 6. 发 CANCELED 事件 → 前端 SSE 收到后更新 UI 为已取消
-        agentEventService.append(runId, userId, "CANCELED", Map.of(
-                "run_id", runId,
-                "engine", "agentLangchainService"));
-        // 7. 最后再把 Redis 状态从 CANCELING 改成 CANCELED（终态）
-        stateStore.markRunStatus(runId, AgentRunStatus.CANCELED.name());
-        // 活跃长工具仍由 ToolJobFinalizer 持有终态 CAS 责任；这里只给已经真正写入 DB CANCELED
-        // 的普通取消发布 workspace dump 事件，不能把 WAITING_TOOL_JOB 提前伪装成持久终态。
-        if (!hasActiveAnchor && canceledPersisted) {
+        runPostCommitCancelActions(runId, userId);
+        if (outcome == CancelRunOutcome.TERMINAL_WRITTEN) {
             publishFinalizedEventSafely(runId, userId, AgentRunStatus.CANCELED);
         }
-        // 8. 取消也要结算本次已产生的模型调用费用。
-        try {
-            creditSettlementService.settleAsync(runId, userId);
-        } catch (Exception settleEx) {
-            log.warn("Failed to schedule settlement on langchain cancel: runId={} err={}", runId, settleEx.getMessage());
-        }
+        settleCancelSafely(runId, userId);
         AgentRun refreshed = runReadService.requireReadableRun(runId, userId);
-        if (hasActiveAnchor) {
-            // API 立即展示 CANCELED 以响应用户，但数据库暂时仍是 WAITING_TOOL_JOB：
-            // 展示给用户的状态先变了，数据库里的最终状态要等 finalizer 释放容量后才写入；
-            // 执行线程此时早已释放，这里只是展示态先行、持久态随后跟上。
+        if (outcome == CancelRunOutcome.CANCEL_INTENT_RECORDED) {
             return AgentLangchainRunMessageMapper.toRunMessage(refreshed).toBuilder()
                     .setStatus(AgentRunStatus.CANCELED.name())
                     .build();
@@ -288,52 +214,101 @@ public class LangchainRunControlService {
         return AgentLangchainRunMessageMapper.toRunMessage(refreshed);
     }
 
-    /**
-     * 显式取消必须同时收口数据库里的双池工作项。尤其在服务重启后，这条 Run 不会重新加入
-     * 当前进程的自动扫描集合；如果这里只改 Run 主记录，遗留工作项会一直阻塞后续双池准入。
-     */
-    private void cancelDualPoolWorkItems(String runId) {
-        if (waitGroupStore == null) {
-            log.error("双池 Run 已取消，但等待组存储不可用，外部任务无法排队停机: runId={}", runId);
-        } else {
-            // 等待组取消会同时落 Sandbox 停机记录。先留下外部任务责任，再关闭节点工作项。
-            try {
-                long afterGroupId = 0;
-                while (true) {
-                    java.util.List<WaitGroup> groups = waitGroupStore.listOpenGroupsByRun(
-                            runId, afterGroupId, 100);
-                    if (groups.isEmpty()) {
-                        break;
-                    }
-                    for (WaitGroup group : groups) {
-                        waitGroupStore.cancelChain(group.getId());
-                        afterGroupId = group.getId();
-                    }
-                }
-            } catch (RuntimeException e) {
-                log.error("双池 Run 已取消，但等待组及外部任务停机记录收口失败: runId={}", runId, e);
-            }
-        }
-        if (nodeWorkItemStore == null) {
-            log.error("双池 Run 已取消，但工作项存储不可用，无法同步收口: runId={}", runId);
-            return;
+    private void runPostCommitCancelActions(String runId, String userId) {
+        try {
+            agentEventService.append(runId, userId, "CANCELED", Map.of(
+                    "run_id", runId,
+                    "engine", "agentLangchainService"));
+        } catch (RuntimeException e) {
+            log.error("取消已提交后追加取消事件失败: runId={}", runId, e);
         }
         try {
-            for (NodeWorkItem item : nodeWorkItemStore.listUnfinishedByRun(runId)) {
-                NodeWorkItemMutationResult result = nodeWorkItemStore.cancel(
-                        item.identity(),
-                        item.getRunControlVersion() == null ? 0L : item.getRunControlVersion(),
-                        item.getClaimEpoch() == null ? 0 : item.getClaimEpoch(),
-                        "run_explicitly_canceled");
-                if (!result.applied()) {
-                    log.warn("双池 Run 已取消，但工作项条件取消未命中: runId={} identity={}",
-                            runId, item.identity().describe());
-                }
+            stateStore.markRunStatus(runId, AgentRunStatus.CANCELED.name());
+        } catch (RuntimeException e) {
+            log.error("取消已提交后写入 Redis 运行状态失败: runId={}", runId, e);
+        }
+        wakeStopWorkerAfterCommit(runId);
+        try {
+            notifyChildRunsAfterParentCancel(runId);
+        } catch (RuntimeException e) {
+            log.error("取消已提交后通知子运行失败: runId={}", runId, e);
+        }
+    }
+
+    /**
+     * 停机工人会同步调用沙箱服务，不能占着用户取消请求的线程。
+     * 执行失败记日志，不把异常抛回取消接口。
+     */
+    private void wakeStopWorkerAfterCommit(String runId) {
+        if (canceledWaitMemberStopWorker == null) {
+            return;
+        }
+        Runnable wake = () -> {
+            try {
+                canceledWaitMemberStopWorker.runBatch();
+            } catch (RuntimeException e) {
+                log.error("取消已提交后唤醒停机工人失败: runId={}", runId, e);
+            }
+        };
+        try {
+            if (cancelPostCommitExecutor != null) {
+                cancelPostCommitExecutor.execute(wake);
+            } else {
+                Thread thread = new Thread(wake, "langchain-cancel-stop-worker");
+                thread.setDaemon(true);
+                thread.start();
             }
         } catch (RuntimeException e) {
-            // 取消意图已经生效，不能因为节点清理失败把 API 伪装成未取消。
-            // 遗留行会继续留作可观测事实，并由启动恢复再次收口。
-            log.error("双池 Run 已取消，但工作项收口失败: runId={}", runId, e);
+            log.error("取消已提交后提交停机工人任务失败: runId={}", runId, e);
+        }
+    }
+
+    private void notifyChildRunsAfterParentCancel(String parentRunId) {
+        if (childRunIntentStore == null) {
+            return;
+        }
+        long afterIntentId = 0;
+        while (true) {
+            List<ChildRunIntentView> page = childRunIntentStore.listUnsettledByParent(
+                    parentRunId, afterIntentId, 100);
+            if (page.isEmpty()) {
+                break;
+            }
+            for (ChildRunIntentView intent : page) {
+                afterIntentId = intent.intentId();
+                if (intent.acceptedAt() == null) {
+                    runInShortTransaction(() ->
+                            childRunIntentStore.cancelUnacceptedIfParentChanged(intent.intentId()));
+                } else if (intent.childRunId() != null && !intent.childRunId().isBlank()) {
+                    runInShortTransaction(() ->
+                            childRunIntentStore.requestCancellation(intent.childRunId()));
+                }
+            }
+        }
+    }
+
+    /**
+     * {@code cancelUnacceptedIfParentChanged} 与 {@code requestCancellation} 标注了
+     * {@code MANDATORY}，必须已经处在事务里。这段短事务发生在取消事务提交之后，
+     * 写法与 {@code PersistentChildRunLifecycleReconciler} 相同。
+     */
+    private void runInShortTransaction(Runnable action) {
+        if (transactionManager == null) {
+            action.run();
+            return;
+        }
+        new TransactionTemplate(transactionManager).execute(status -> {
+            action.run();
+            return null;
+        });
+    }
+
+    private void settleCancelSafely(String runId, String userId) {
+        try {
+            creditSettlementService.settleAsync(runId, userId);
+        } catch (Exception settleEx) {
+            log.warn("Failed to schedule settlement on langchain cancel: runId={} err={}",
+                    runId, settleEx.getMessage());
         }
     }
 
@@ -560,8 +535,7 @@ public class LangchainRunControlService {
     }
 
     /**
-     * 取消请求已经写过 Redis 的 CANCELING，但数据库条件更新输给并发写者时，
-     * 用数据库现状恢复 Redis，避免把已完成或仍执行的 Run 长期显示为取消中。
+     * 取消事务没有写入成功时，用数据库现状恢复 Redis，避免调用方看到过期的取消中状态。
      */
     private AgentRun restoreRedisAfterLostCancelWrite(String runId, String userId) {
         AgentRun current = ownershipGateway.requireOwnedRunForUser(runId, userId);

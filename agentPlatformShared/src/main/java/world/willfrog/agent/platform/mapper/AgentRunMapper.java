@@ -23,7 +23,7 @@ public interface AgentRunMapper {
     AgentRun findByIdForDeployment(
             @Param("id") String id,
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId);
+            @Param("laneTag") String laneTag);
 
     AgentRun findByIdAndUser(@Param("id") String id, @Param("userId") String userId);
 
@@ -83,7 +83,7 @@ public interface AgentRunMapper {
             @Param("id") String id,
             @Param("userId") String userId,
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId);
+            @Param("laneTag") String laneTag);
 
     List<AgentRun> listByUser(@Param("userId") String userId,
                               @Param("status") AgentRunStatus status,
@@ -142,7 +142,7 @@ public interface AgentRunMapper {
     List<AgentRun> listStartupRecoveryCandidatesForDeployment(
             @Param("startedBefore") OffsetDateTime startedBefore,
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
+            @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
     /**
@@ -151,7 +151,7 @@ public interface AgentRunMapper {
      */
     int claimStartupRestartForDeployment(@Param("id") String id,
                             @Param("deploymentId") String deploymentId,
-                            @Param("deploymentGenerationId") String deploymentGenerationId,
+                            @Param("laneTag") String laneTag,
                             @Param("expectedStatus") AgentRunStatus expectedStatus,
                             @Param("expectedRestartAttempt") int expectedRestartAttempt,
                             @Param("maxRestartAttempts") int maxRestartAttempts);
@@ -165,6 +165,15 @@ public interface AgentRunMapper {
                             @Param("userId") String userId,
                             @Param("expectedStatus") AgentRunStatus expectedStatus,
                             @Param("lastError") String lastError);
+
+    /**
+     * 运行期读到无法归属到存活运行的记录时，把所属运行按读到的原状态原子写成失败并留原因码。
+     * 状态在读取之后被控制面改过时影响 0 行，调用方不得重试、不得覆盖控制面的结果。
+     */
+    int failBadRecordRun(@Param("id") String id,
+                         @Param("userId") String userId,
+                         @Param("expectedStatus") AgentRunStatus expectedStatus,
+                         @Param("lastError") String lastError);
 
     /** 查询仍有未结束旧版 Run 的部署代际；可恢复的 V2 Run 不因实例暂时缺席而失败。 */
     List<DeploymentGenerationRecord> listNonTerminalDeploymentGenerations(
@@ -261,7 +270,7 @@ public interface AgentRunMapper {
             @Param("id") String id,
             @Param("userId") String userId,
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
+            @Param("laneTag") String laneTag,
             @Param("ttlExpiresAt") OffsetDateTime ttlExpiresAt);
 
     /**
@@ -549,7 +558,6 @@ public interface AgentRunMapper {
                                      @Param("operationId") String operationId,
                                      @Param("requestFingerprint") String requestFingerprint,
                                      @Param("waitMemberId") long waitMemberId,
-                                     @Param("dispatchProofJson") String dispatchProofJson,
                                      @Param("reservationJson") String reservationJson,
                                      @Param("terminalReservationJson") String terminalReservationJson);
 
@@ -654,7 +662,7 @@ public interface AgentRunMapper {
      */
     List<AgentRun> listActiveToolJobAnchorsForDeployment(
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
+            @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
 
@@ -664,7 +672,7 @@ public interface AgentRunMapper {
      */
     List<AgentRun> listResumeReadyAnchorsForDeployment(
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
+            @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
 
@@ -674,7 +682,7 @@ public interface AgentRunMapper {
      */
     List<AgentRun> listStuckAtCasStatusAnchorsForDeployment(
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
+            @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
 
@@ -716,7 +724,7 @@ public interface AgentRunMapper {
             @Param("expectedResumeToken") String expectedResumeToken,
             @Param("expectedLeaseVersion") long expectedLeaseVersion);
 
-    /** 认领入口：由 gateway.RunOwnershipGateway 传入本进程部署身份，只允许本代际赢下 claim。 */
+    /** 认领入口：由 gateway.RunOwnershipGateway 传入本进程部署身份与泳道，只允许本部署、本泳道的调用者赢下 claim。 */
     int claimResumeLauncher(
             @Param("id") String id,
             @Param("toolJobAnchorJson") String toolJobAnchorJson,
@@ -726,9 +734,10 @@ public interface AgentRunMapper {
             @Param("expectedLeaseVersion") long expectedLeaseVersion,
             @Param("launcherOwnerId") String launcherOwnerId,
             @Param("leaseSeconds") long leaseSeconds,
-            @Param("deploymentIdentity") DeploymentIdentity deploymentIdentity);
+            @Param("deploymentIdentity") DeploymentIdentity deploymentIdentity,
+            @Param("laneTag") String laneTag);
 
-    /** 认领入口：由 gateway.RunOwnershipGateway 传入本进程部署身份，只允许本代际赢下 claim。 */
+    /** 认领入口：由 gateway.RunOwnershipGateway 传入本进程部署身份与泳道，只允许本部署、本泳道的调用者赢下 claim。 */
     int takeoverExpiredResumeLauncher(
             @Param("id") String id,
             @Param("toolJobAnchorJson") String toolJobAnchorJson,
@@ -739,7 +748,8 @@ public interface AgentRunMapper {
             @Param("launcherOwnerId") String launcherOwnerId,
             @Param("leaseSeconds") long leaseSeconds,
             @Param("legacyStaleSeconds") long legacyStaleSeconds,
-            @Param("deploymentIdentity") DeploymentIdentity deploymentIdentity);
+            @Param("deploymentIdentity") DeploymentIdentity deploymentIdentity,
+            @Param("laneTag") String laneTag);
 
     /** 仅当前 owner/token/version 可以窄更新 launcher lease，不能覆盖 handoff/checkpoint 字段。 */
     int heartbeatResumeLauncher(

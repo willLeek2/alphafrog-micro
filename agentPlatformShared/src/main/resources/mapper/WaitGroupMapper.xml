@@ -189,6 +189,16 @@
           FROM alphafrog_agent_run_wait_group g
           JOIN alphafrog_agent_run r ON r.id = g.run_id
          WHERE g.id &gt; #{afterGroupId}
+           AND r.deployment_id = #{deploymentId}
+           AND
+           <choose>
+             <when test="laneTag == null">
+               r.lane_tag IS NULL
+             </when>
+             <otherwise>
+               r.lane_tag = #{laneTag}
+             </otherwise>
+           </choose>
            AND g.state IN ('WAITING', 'READY')
            AND (
                r.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED', 'CANCELING')
@@ -206,87 +216,89 @@
                g.completed_members, g.recovery_generation, g.ready_at,
                g.created_at, g.updated_at
           FROM alphafrog_agent_run_wait_group g
+          JOIN alphafrog_agent_run r ON r.id = g.run_id
          WHERE g.id &gt; #{afterGroupId}
+           AND r.deployment_id = #{deploymentId}
+           AND
+           <choose>
+             <when test="laneTag == null">
+               r.lane_tag IS NULL
+             </when>
+             <otherwise>
+               r.lane_tag = #{laneTag}
+             </otherwise>
+           </choose>
            AND g.state = 'CANCELED'
            AND EXISTS (
-               SELECT 1 FROM alphafrog_agent_run_wait_member m
-                WHERE m.group_id = g.id AND m.state = 'CANCELED'
-                  AND m.tool_name IN ('executePython', 'executeQuery')
-                  AND m.external_operation_id IS NOT NULL
-                  AND m.dispatch_proof_json IS NOT NULL
-                  AND NOT EXISTS (
-                      SELECT 1 FROM alphafrog_agent_run_wait_member_stop s
-                       WHERE s.wait_member_id = m.id))
+               SELECT 1 FROM alphafrog_agent_async_tool_task t
+                WHERE t.group_id = g.id AND t.state = 'CANCELED'
+                  AND t.job_kind = 'SANDBOX_TOOL'
+                  AND t.external_operation_id IS NOT NULL
+                  AND t.request_json &lt;&gt; '{}'::jsonb
+                  AND t.result_ref_json = '{}'::jsonb
+                  AND t.stop_state IS NULL)
          ORDER BY g.id LIMIT #{limit}
     </select>
 
-    <select id="listMembers" resultMap="WaitMemberResultMap">
-        SELECT id,
-               group_id,
-               run_id,
-               member_seq,
-               member_identity,
-               tool_call_id,
-               tool_name,
-               external_operation_id,
-               state,
-               result_ref_json::text AS result_ref_json,
-               dispatch_proof_json::text AS dispatch_proof_json,
-               next_poll_at,
-               poll_count,
-               backoff_step,
-               finished_at,
-               created_at,
-               updated_at
-        FROM alphafrog_agent_run_wait_member
-        WHERE group_id = #{groupId}
-        ORDER BY member_seq
+    <!--
+      迁移期读取适配：新表一行就是旧模型里的一个等待成员。派发证明不按旧列保存，
+      由请求快照、任务编号与名额凭证现拼成旧形状，调用方不用同时改两套模型。
+    -->
+    <sql id="TaskAsWaitMemberColumns">
+        t.job_id AS id,
+        t.group_id,
+        t.run_id,
+        t.member_seq,
+        t.member_identity,
+        t.tool_call_id,
+        t.tool_name,
+        t.external_operation_id,
+        t.state,
+        t.result_ref_json::text AS result_ref_json,
+        CASE WHEN t.request_json &lt;&gt; '{}'::jsonb
+                  OR t.task_id IS NOT NULL
+                  OR t.reservation_json IS NOT NULL
+             THEN (
+                      t.request_json
+                      -- 子智能体证明里的 schemaVersion 是字符串（sub_agent_wait_v1），
+                      -- 已有就原样保留；只有沙箱证明被拆成独立列之后才需要拼回来。
+                      || CASE WHEN t.request_json ->> 'schemaVersion' IS NOT NULL
+                              THEN '{}'::jsonb
+                              ELSE jsonb_build_object('schemaVersion', t.schema_version) END
+                      || CASE WHEN t.task_id IS NOT NULL
+                              THEN jsonb_build_object('taskId', t.task_id)
+                              ELSE '{}'::jsonb END
+                      || CASE WHEN t.reservation_json IS NOT NULL
+                              THEN jsonb_build_object('reservationJson', t.reservation_json::text)
+                              ELSE '{}'::jsonb END)::text
+        END AS dispatch_proof_json,
+        t.next_poll_at,
+        t.poll_count,
+        t.backoff_step,
+        t.finished_at,
+        t.created_at,
+        t.updated_at
+    </sql>
+
+        <select id="listMembers" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.group_id = #{groupId}
+        ORDER BY t.member_seq
     </select>
 
-    <select id="findMemberByOperation" resultMap="WaitMemberResultMap">
-        SELECT id,
-               group_id,
-               run_id,
-               member_seq,
-               member_identity,
-               tool_call_id,
-               tool_name,
-               external_operation_id,
-               state,
-               result_ref_json::text AS result_ref_json,
-               dispatch_proof_json::text AS dispatch_proof_json,
-               next_poll_at,
-               poll_count,
-               backoff_step,
-               finished_at,
-               created_at,
-               updated_at
-        FROM alphafrog_agent_run_wait_member
-        WHERE run_id = #{runId}
-          AND external_operation_id = #{externalOperationId}
+        <select id="findMemberByOperation" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.run_id = #{runId}
+          AND t.external_operation_id = #{externalOperationId}
     </select>
 
-    <select id="findMemberByIdentity" resultMap="WaitMemberResultMap">
-        SELECT id,
-               group_id,
-               run_id,
-               member_seq,
-               member_identity,
-               tool_call_id,
-               tool_name,
-               external_operation_id,
-               state,
-               result_ref_json::text AS result_ref_json,
-               dispatch_proof_json::text AS dispatch_proof_json,
-               next_poll_at,
-               poll_count,
-               backoff_step,
-               finished_at,
-               created_at,
-               updated_at
-        FROM alphafrog_agent_run_wait_member
-        WHERE group_id = #{groupId}
-          AND member_identity = #{memberIdentity}
+        <select id="findMemberByIdentity" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.group_id = #{groupId}
+          AND t.member_identity = #{memberIdentity}
     </select>
 
     <!--
@@ -295,105 +307,98 @@
       一轮只取一批候选：每个成员要打一次外部查询，一轮能查多少由调用方给的上限说了算。
       按 next_poll_at 的偏索引取（那张索引只收执行中的成员），不扫整张成员表。
     -->
-    <select id="scanDueMembers" resultMap="WaitMemberResultMap">
-        SELECT id,
-               group_id,
-               run_id,
-               member_seq,
-               member_identity,
-               tool_call_id,
-               tool_name,
-               external_operation_id,
-               state,
-               result_ref_json::text AS result_ref_json,
-               dispatch_proof_json::text AS dispatch_proof_json,
-               next_poll_at,
-               poll_count,
-               backoff_step,
-               finished_at,
-               created_at,
-               updated_at
-        FROM alphafrog_agent_run_wait_member
-        WHERE state = 'RUNNING'
-          AND tool_name IN ('executePython', 'executeQuery')
-          AND next_poll_at IS NOT NULL
-          AND next_poll_at &lt;= #{now}
-        ORDER BY next_poll_at, id
+        <select id="scanDueMembers" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.job_kind = 'SANDBOX_TOOL'
+          AND t.state = 'RUNNING'
+          AND t.next_poll_at IS NOT NULL
+          AND t.next_poll_at &lt;= #{now}
+        ORDER BY t.next_poll_at, t.job_id
         LIMIT #{limit}
     </select>
 
-    <select id="scanDueMembersForDeployment" resultMap="WaitMemberResultMap">
-        SELECT m.id, m.group_id, m.run_id, m.member_seq, m.member_identity,
-               m.tool_call_id, m.tool_name, m.external_operation_id, m.state,
-               m.result_ref_json::text AS result_ref_json,
-               m.dispatch_proof_json::text AS dispatch_proof_json,
-               m.next_poll_at, m.poll_count, m.backoff_step, m.finished_at,
-               m.created_at, m.updated_at
-          FROM alphafrog_agent_run_wait_member m
-          JOIN alphafrog_agent_run r ON r.id = m.run_id
-         WHERE r.deployment_id = #{deploymentId}
-           AND r.deployment_generation_id = #{deploymentGenerationId}
-           AND m.state = 'RUNNING'
-           AND m.tool_name IN ('executePython', 'executeQuery')
-           AND m.next_poll_at IS NOT NULL
-           AND m.next_poll_at &lt;= #{now}
-         ORDER BY m.next_poll_at, m.id
-         LIMIT #{limit}
+        <select id="scanDueMembersForDeployment" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run r ON r.id = t.run_id
+        WHERE r.deployment_id = #{deploymentId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              r.lane_tag IS NULL
+            </when>
+            <otherwise>
+              r.lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
+          AND t.job_kind = 'SANDBOX_TOOL'
+          AND t.state = 'RUNNING'
+          AND t.next_poll_at IS NOT NULL
+          AND t.next_poll_at &lt;= #{now}
+        ORDER BY t.next_poll_at, t.job_id
+        LIMIT #{limit}
     </select>
 
     <!-- 启动时恢复容量账本：未决成员，以及已取消/迟到但停机尚未确认的 Python 成员。 -->
-    <select id="scanUnresolvedPythonMembersForCapacity" resultMap="WaitMemberResultMap">
-        SELECT m.id, m.group_id, m.run_id, m.member_seq, m.member_identity, m.tool_call_id,
-               m.tool_name, m.external_operation_id, m.state,
-               m.result_ref_json::text AS result_ref_json,
-               m.dispatch_proof_json::text AS dispatch_proof_json,
-               m.next_poll_at, m.poll_count, m.backoff_step, m.finished_at, m.created_at, m.updated_at
-          FROM alphafrog_agent_run_wait_member m
-          JOIN alphafrog_agent_run r ON r.id = m.run_id
-         WHERE m.id &gt; #{afterMemberId}
-           AND r.deployment_id = #{deploymentId}
-           AND r.deployment_generation_id = #{deploymentGenerationId}
-           AND m.tool_name IN ('executePython', 'executeQuery')
-           AND (m.state IN ('PENDING', 'RUNNING')
-                OR (m.state IN ('CANCELED', 'LATE') AND (
-                    m.dispatch_proof_json IS NOT NULL
-                    OR EXISTS (
-                        SELECT 1 FROM alphafrog_agent_run_wait_member_stop s
-                         WHERE s.wait_member_id = m.id AND s.state &lt;&gt; 'CONFIRMED'))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM alphafrog_agent_run_wait_member_stop confirmed
-                         WHERE confirmed.wait_member_id = m.id AND confirmed.state = 'CONFIRMED')))
-         ORDER BY m.id LIMIT #{limit}
+        <select id="scanUnresolvedPythonMembersForCapacity" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run r ON r.id = t.run_id
+        WHERE t.job_id &gt; #{afterMemberId}
+          AND r.deployment_id = #{deploymentId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              r.lane_tag IS NULL
+            </when>
+            <otherwise>
+              r.lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
+          AND t.job_kind = 'SANDBOX_TOOL'
+          AND (t.state IN ('PENDING', 'RUNNING')
+               OR (t.state = 'CANCELED'
+                   AND (t.request_json &lt;&gt; '{}'::jsonb OR t.task_id IS NOT NULL)
+                   AND (t.stop_state IS NULL OR t.stop_state &lt;&gt; 'CONFIRMED')))
+        ORDER BY t.job_id
+        LIMIT #{limit}
     </select>
 
     <!-- 创建前请求身份已落库、但旧派发线程退出前未记录 createTask 结论的成员。 -->
-    <select id="scanPendingPythonMembersWithProof" resultMap="WaitMemberResultMap">
-        SELECT m.id, m.group_id, m.run_id, m.member_seq, m.member_identity, m.tool_call_id,
-               m.tool_name, m.external_operation_id, m.state,
-               m.result_ref_json::text AS result_ref_json,
-               m.dispatch_proof_json::text AS dispatch_proof_json,
-               m.next_poll_at, m.poll_count, m.backoff_step, m.finished_at, m.created_at, m.updated_at
-          FROM alphafrog_agent_run_wait_member m
-          JOIN alphafrog_agent_run_wait_group g ON g.id = m.group_id AND g.state = 'WAITING'
-          JOIN alphafrog_agent_run r ON r.id = g.run_id AND r.status = 'EXECUTING'
-         WHERE m.id &gt; #{afterMemberId}
-           AND r.deployment_id = #{deploymentId}
-           AND r.deployment_generation_id = #{deploymentGenerationId}
-           AND m.tool_name IN ('executePython', 'executeQuery') AND m.state = 'PENDING'
-           AND m.external_operation_id IS NOT NULL
-           AND m.dispatch_proof_json IS NOT NULL
-           AND m.dispatch_proof_json -&gt;&gt; 'taskId' IS NULL
-         ORDER BY m.id LIMIT #{limit}
+        <select id="scanPendingPythonMembersWithProof" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run_wait_group g ON g.id = t.group_id AND g.state = 'WAITING'
+        JOIN alphafrog_agent_run r ON r.id = g.run_id AND r.status = 'EXECUTING'
+        WHERE t.job_id &gt; #{afterMemberId}
+          AND r.deployment_id = #{deploymentId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              r.lane_tag IS NULL
+            </when>
+            <otherwise>
+              r.lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
+          AND t.job_kind = 'SANDBOX_TOOL'
+          AND t.state = 'PENDING'
+          AND t.external_operation_id IS NOT NULL
+          AND t.request_json &lt;&gt; '{}'::jsonb
+          AND t.task_id IS NULL
+        ORDER BY t.job_id
+        LIMIT #{limit}
     </select>
 
     <sql id="safePendingPythonRecovery">
-        m.id = #{memberId}
-           AND m.tool_name IN ('executePython', 'executeQuery') AND m.state = 'PENDING'
-        AND m.external_operation_id = #{operationId}
-        AND m.dispatch_proof_json -&gt;&gt; 'operationId' = #{operationId}
-        AND m.dispatch_proof_json -&gt;&gt; 'requestFingerprint' = #{requestFingerprint}
-        AND m.dispatch_proof_json -&gt;&gt; 'taskId' IS NULL
-        AND g.id = m.group_id AND g.state = 'WAITING'
+        t.job_id = #{memberId}
+           AND t.job_kind = 'SANDBOX_TOOL' AND t.state = 'PENDING'
+        AND t.external_operation_id = #{operationId}
+        AND t.request_json -&gt;&gt; 'operationId' = #{operationId}
+        AND t.request_json -&gt;&gt; 'requestFingerprint' = #{requestFingerprint}
+        AND t.task_id IS NULL
+        AND g.id = t.group_id AND g.state = 'WAITING'
         AND r.id = g.run_id AND r.status = 'EXECUTING'
         AND wi.id = #{workItemId}
         AND wi.run_id = g.run_id AND wi.plan_generation = g.plan_generation
@@ -407,7 +412,7 @@
 
     <select id="countSafePendingPythonRecovery" resultType="int">
         SELECT count(*)
-          FROM alphafrog_agent_run_wait_member m,
+          FROM alphafrog_agent_async_tool_task t,
                alphafrog_agent_run_wait_group g,
                alphafrog_agent_run r,
                alphafrog_agent_run_work_item wi,
@@ -417,7 +422,7 @@
 
     <!-- 旧证明已确认取消墓碑，或新版证明已按原操作号接回任务，才开放轮询；再次核对原 worker 的额度已归还。 -->
     <update id="recoverPendingPythonMember">
-        UPDATE alphafrog_agent_run_wait_member m
+        UPDATE alphafrog_agent_async_tool_task t
            SET state = 'RUNNING', next_poll_at = CURRENT_TIMESTAMP,
                updated_at = CURRENT_TIMESTAMP
           FROM alphafrog_agent_run_wait_group g,
@@ -427,38 +432,37 @@
          WHERE <include refid="safePendingPythonRecovery"/>
     </update>
 
-    <select id="scanDueSubAgentMembers" resultMap="WaitMemberResultMap">
-        SELECT id, group_id, run_id, member_seq, member_identity, tool_call_id,
-               tool_name, external_operation_id, state,
-               result_ref_json::text AS result_ref_json,
-               dispatch_proof_json::text AS dispatch_proof_json,
-               next_poll_at, poll_count, backoff_step, finished_at, created_at, updated_at
-        FROM alphafrog_agent_run_wait_member
-        WHERE state = 'RUNNING'
-          AND tool_name IN ('spawnSubAgent', 'waitForSubAgent')
-          AND next_poll_at IS NOT NULL
-          AND next_poll_at &lt;= #{now}
-        ORDER BY next_poll_at, id
+        <select id="scanDueSubAgentMembers" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.job_kind = 'CHILD_RUN_WAIT'
+          AND t.state = 'RUNNING'
+          AND t.next_poll_at IS NOT NULL
+          AND t.next_poll_at &lt;= #{now}
+        ORDER BY t.next_poll_at, t.job_id
         LIMIT #{limit}
     </select>
 
-    <select id="scanDueSubAgentMembersForDeployment" resultMap="WaitMemberResultMap">
-        SELECT m.id, m.group_id, m.run_id, m.member_seq, m.member_identity,
-               m.tool_call_id, m.tool_name, m.external_operation_id, m.state,
-               m.result_ref_json::text AS result_ref_json,
-               m.dispatch_proof_json::text AS dispatch_proof_json,
-               m.next_poll_at, m.poll_count, m.backoff_step, m.finished_at,
-               m.created_at, m.updated_at
-          FROM alphafrog_agent_run_wait_member m
-          JOIN alphafrog_agent_run r ON r.id = m.run_id
-         WHERE r.deployment_id = #{deploymentId}
-           AND r.deployment_generation_id = #{deploymentGenerationId}
-           AND m.state = 'RUNNING'
-           AND m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')
-           AND m.next_poll_at IS NOT NULL
-           AND m.next_poll_at &lt;= #{now}
-         ORDER BY m.next_poll_at, m.id
-         LIMIT #{limit}
+        <select id="scanDueSubAgentMembersForDeployment" resultMap="WaitMemberResultMap">
+        SELECT <include refid="TaskAsWaitMemberColumns"/>
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run r ON r.id = t.run_id
+        WHERE r.deployment_id = #{deploymentId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              r.lane_tag IS NULL
+            </when>
+            <otherwise>
+              r.lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
+          AND t.job_kind = 'CHILD_RUN_WAIT'
+          AND t.state = 'RUNNING'
+          AND t.next_poll_at IS NOT NULL
+          AND t.next_poll_at &lt;= #{now}
+        ORDER BY t.next_poll_at, t.job_id
+        LIMIT #{limit}
     </select>
 
     <select id="listNotifications" resultMap="RecoveryNotificationResultMap">
@@ -531,7 +535,15 @@
           FROM alphafrog_agent_run_recovery_notification n
           JOIN alphafrog_agent_run r ON r.id = n.run_id
          WHERE r.deployment_id = #{deploymentId}
-           AND r.deployment_generation_id = #{deploymentGenerationId}
+           AND
+           <choose>
+             <when test="laneTag == null">
+               r.lane_tag IS NULL
+             </when>
+             <otherwise>
+               r.lane_tag = #{laneTag}
+             </otherwise>
+           </choose>
            AND n.state = 'WAITING'
            AND n.next_visible_at &lt;= CURRENT_TIMESTAMP
          ORDER BY n.next_visible_at, n.id
@@ -621,7 +633,8 @@
               AND wi.context_version = #{contextVersion}
               AND wi.run_control_version = #{runControlVersion}
               AND EXISTS (SELECT 1 FROM run_fence)
-            RETURNING wi.run_id, wi.plan_generation, wi.node_id, wi.node_attempt, wi.segment_sequence
+            RETURNING wi.id AS work_item_id, wi.run_id, wi.plan_generation, wi.node_id,
+                      wi.node_attempt, wi.segment_sequence
         ),
         group_created AS (
             INSERT INTO alphafrog_agent_run_wait_group
@@ -635,13 +648,30 @@
                       next_segment_sequence
         ),
         members_written AS (
-            INSERT INTO alphafrog_agent_run_wait_member
-                (group_id, run_id, member_seq, member_identity, tool_call_id, tool_name,
-                 external_operation_id, state)
-            SELECT g.id, g.run_id, m.member_seq, m.member_identity, m.tool_call_id, m.tool_name,
-                   m.external_operation_id, 'PENDING'
+            INSERT INTO alphafrog_agent_async_tool_task
+                (job_kind, run_id, work_item_id, group_id, member_seq, member_identity,
+                 tool_call_id, tool_name, external_operation_id, state, request_json,
+                 schema_version, claim_epoch, next_poll_at, poll_count, stop_attempt_count)
+            -- 第四步之后普通只读工具不再写等待成员；promoteDatasetToPlatform 是登记数据对象的
+            -- 业务写工具，第四步仍走等待成员路径、种类记 SYNC_TOOL，由当前节点线程派发并当轮完成，
+            -- 不进沙箱停机扫描；它的最终去向（平台侧按名称幂等或工具侧先查再登记）在第七步前确定。
+            -- 沙箱作业与等待子运行仍按工具名登记为 SANDBOX_TOOL、CHILD_RUN_WAIT。
+            SELECT CASE WHEN m.tool_name IN ('executePython', 'executeQuery')
+                        THEN 'SANDBOX_TOOL'
+                        WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')
+                        THEN 'CHILD_RUN_WAIT'
+                        ELSE 'SYNC_TOOL' END,
+                   g.run_id, s.work_item_id, g.id, m.member_seq, m.member_identity,
+                   m.tool_call_id, m.tool_name, m.external_operation_id, 'PENDING',
+                   '{}'::jsonb, 1, 0, CURRENT_TIMESTAMP, 0, 0
             FROM group_created g
             CROSS JOIN member_input m
+            JOIN segment_closed s
+              ON s.run_id = g.run_id
+             AND s.plan_generation = g.plan_generation
+             AND s.node_id = g.node_id
+             AND s.node_attempt = g.node_attempt
+             AND s.segment_sequence = g.segment_sequence
             RETURNING 1
         ),
         next_segment_created AS (
@@ -719,29 +749,28 @@
             FOR UPDATE OF r
         ),
         member_done AS (
-            UPDATE alphafrog_agent_run_wait_member m SET
+            UPDATE alphafrog_agent_async_tool_task t SET
                 state = #{memberState}::varchar,
                 result_ref_json = CAST(#{resultRefJson} AS jsonb),
-                external_operation_id = COALESCE(m.external_operation_id, #{externalOperationId}::varchar),
+                external_operation_id = COALESCE(t.external_operation_id,
+                                                 #{externalOperationId}::varchar),
                 finished_at = CURRENT_TIMESTAMP,
+                next_poll_at = NULL,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE m.group_id = #{groupId}
-              AND m.member_identity = #{memberIdentity}
-              -- 外部作业身份必须逐字对上，包括「两边都是空」这一种：
-              -- 允许空值覆盖会把「不是这次作业的结果」也算成它的结果。
-              AND ((m.external_operation_id IS NULL AND #{externalOperationId}::varchar IS NULL)
-                   OR m.external_operation_id = #{externalOperationId}::varchar)
-              AND m.state IN ('PENDING', 'RUNNING')
-              -- 同项已保存发送阻止时，持旧快照的普通完成不得把它覆盖。
-              AND (NOT (jsonb_exists(COALESCE(m.dispatch_proof_json, '{}'::jsonb), 'terminalModelSendBlock'))
+            WHERE t.group_id = #{groupId}
+              AND t.member_identity = #{memberIdentity}
+              AND ((t.external_operation_id IS NULL AND #{externalOperationId}::varchar IS NULL)
+                   OR t.external_operation_id = #{externalOperationId}::varchar)
+              AND t.state IN ('PENDING', 'RUNNING')
+              AND (NOT (jsonb_exists(COALESCE(t.request_json, '{}'::jsonb),
+                                     'terminalModelSendBlock'))
                    OR (#{memberState}::varchar = 'FAILED'
-                       AND CAST(#{resultRefJson} AS jsonb) @&gt; (m.dispatch_proof_json -&gt; 'terminalModelSendBlock')))
-              -- 沙箱创建请求已落库但尚未转 RUNNING 时，旧/重跑线程不能把它写成普通
-              -- 工具终态；只有原请求恢复并转 RUNNING 后才允许结果接收器结算。
-              AND NOT (m.state = 'PENDING' AND m.tool_name IN ('executePython', 'executeQuery')
-                       AND m.dispatch_proof_json IS NOT NULL)
+                       AND CAST(#{resultRefJson} AS jsonb)
+                           @&gt; (t.request_json -&gt; 'terminalModelSendBlock')))
+              AND NOT (t.state = 'PENDING' AND t.tool_name IN ('executePython', 'executeQuery')
+                       AND t.request_json &lt;&gt; '{}'::jsonb)
               AND EXISTS (SELECT 1 FROM run_fence)
-            RETURNING m.id, m.group_id, m.member_seq, m.state
+            RETURNING t.job_id AS id, t.group_id, t.member_seq, t.state
         ),
         -- 完成数和齐备状态必须在同一次 UPDATE 里写完。同一语句里对这一行再 UPDATE
         -- 一次时，后一次按原行快照写 READY，完成数仍是 0，齐备约束会拒收整句，成员也回滚。
@@ -787,13 +816,13 @@
         SELECT
             COALESCE(
                 (SELECT id FROM member_done),
-                (SELECT id FROM alphafrog_agent_run_wait_member
+                (SELECT job_id FROM alphafrog_agent_async_tool_task
                   WHERE group_id = #{groupId} AND member_identity = #{memberIdentity})
             ) AS member_id,
             (SELECT member_seq FROM member_done) AS member_seq,
             COALESCE(
                 (SELECT state FROM member_done),
-                (SELECT state FROM alphafrog_agent_run_wait_member
+                (SELECT state FROM alphafrog_agent_async_tool_task
                   WHERE group_id = #{groupId} AND member_identity = #{memberIdentity})
             ) AS member_state,
             (SELECT id FROM alphafrog_agent_run_wait_group WHERE id = #{groupId}) AS group_id,
@@ -819,11 +848,13 @@
     <!--
       迟到结果留档。
 
+      新表没有迟到状态：结果晚于取消到达时，任务留在取消终态，结果引用就是审计事实。
+
       三种情况一次说清：
 
-      1. 成员还在等（待派发/执行中）：改成迟到，并停掉这条链。链停不下来时兄弟成员会一直等在
+      1. 成员还在等（待派发/执行中）：改成取消并停掉这条链。链停不下来时兄弟成员会一直等在
          等待态，最后谁也不推进。
-      2. 成员已经被取消（取消先落地、结果随后才回来）：只补审计字段，状态迁到迟到。
+      2. 成员已经被取消（取消先落地、结果随后才回来）：只补审计字段，状态保持取消。
          `result_ref_json`、外部作业身份、结束时间都只在还是空的时候写一次——
          重复上报不能把第一次留下的审计结果覆盖掉。
       3. 报上来的身份与这一行对不上（组号或成员身份传错）：什么都不做。错的身份不该有权停掉
@@ -832,7 +863,7 @@
       停链只在 Run 还在这一代执行、控制版本没变时发生；版本已经变了的旧链由它自己的终结路径
       处理，这里只留审计。
     -->
-    <select id="reportLateMember" resultMap="WaitMemberCompletionResultMap"
+        <select id="reportLateMember" resultMap="WaitMemberCompletionResultMap"
             affectData="true" flushCache="true">
         WITH run_fence AS (
             -- 先锁 Run 行，再动任何子行：这条语句自带一段「取消之后再补审计」的成员更新，
@@ -845,21 +876,25 @@
             FOR UPDATE OF r
         ),
         member_late AS (
-            UPDATE alphafrog_agent_run_wait_member m SET
-                state = 'LATE',
-                result_ref_json = COALESCE(m.result_ref_json, CAST(#{resultRefJson} AS jsonb)),
-                external_operation_id = COALESCE(m.external_operation_id, #{externalOperationId}::varchar),
-                finished_at = COALESCE(m.finished_at, CURRENT_TIMESTAMP),
+            -- 新表没有迟到状态：结果在取消之后才到时，任务落到取消终态，结果引用就是审计事实。
+            UPDATE alphafrog_agent_async_tool_task t SET
+                state = 'CANCELED',
+                result_ref_json = CASE WHEN t.result_ref_json = '{}'::jsonb
+                                       THEN CAST(#{resultRefJson} AS jsonb)
+                                       ELSE t.result_ref_json END,
+                external_operation_id = COALESCE(t.external_operation_id, #{externalOperationId}::varchar),
+                finished_at = COALESCE(t.finished_at, CURRENT_TIMESTAMP),
+                next_poll_at = NULL,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE m.group_id = #{groupId}
-              AND m.member_identity = #{memberIdentity}
+            WHERE t.group_id = #{groupId}
+              AND t.member_identity = #{memberIdentity}
               -- 外部作业身份逐字对上才算这个成员的结果；两边都是空也只在同一成员上成立。
-              AND ((m.external_operation_id IS NULL AND #{externalOperationId}::varchar IS NULL)
-                   OR m.external_operation_id = #{externalOperationId}::varchar)
+              AND ((t.external_operation_id IS NULL AND #{externalOperationId}::varchar IS NULL)
+                   OR t.external_operation_id = #{externalOperationId}::varchar)
               -- 已经落过终态的不再改：迟到结果只补审计，重复上报不许覆盖先到的那一份。
-              AND m.state IN ('PENDING', 'RUNNING', 'CANCELED')
+              AND t.state IN ('PENDING', 'RUNNING', 'CANCELED')
               AND EXISTS (SELECT 1 FROM run_fence)
-            RETURNING m.id, m.group_id, m.member_seq, m.state
+            RETURNING t.job_id AS id, t.group_id, t.member_seq, t.state
         ),
         group_stopped AS (
             UPDATE alphafrog_agent_run_wait_group g SET
@@ -879,36 +914,24 @@
                       g.next_segment_sequence
         ),
         siblings_canceled AS (
-            UPDATE alphafrog_agent_run_wait_member m SET
+            -- 兄弟成员一并取消；有外部作业的沙箱任务同时置成待停止，停在任务行自己的停机字段上。
+            UPDATE alphafrog_agent_async_tool_task t SET
                 state = 'CANCELED',
-                finished_at = COALESCE(m.finished_at, CURRENT_TIMESTAMP),
+                finished_at = COALESCE(t.finished_at, CURRENT_TIMESTAMP),
+                next_poll_at = CASE WHEN t.job_kind = 'SANDBOX_TOOL'
+                                         AND t.external_operation_id IS NOT NULL
+                                         AND t.request_json &lt;&gt; '{}'::jsonb
+                                    THEN CURRENT_TIMESTAMP END,
+                stop_state = CASE WHEN t.job_kind = 'SANDBOX_TOOL'
+                                       AND t.external_operation_id IS NOT NULL
+                                       AND t.request_json &lt;&gt; '{}'::jsonb
+                                  THEN 'PENDING' END,
                 updated_at = CURRENT_TIMESTAMP
             FROM group_stopped s
-            WHERE m.group_id = s.id
-              AND m.state IN ('PENDING', 'RUNNING')
-              AND m.id &lt;&gt; (SELECT id FROM member_late)
-            RETURNING m.id, m.run_id, m.group_id, m.tool_name,
-                      m.external_operation_id, m.dispatch_proof_json
-        ),
-        stop_queued AS (
-            INSERT INTO alphafrog_agent_run_wait_member_stop (
-                wait_member_id, run_id, group_id, operation_id, task_id,
-                request_fingerprint, cancel_request_id, state)
-            SELECT m.id, m.run_id, m.group_id, m.external_operation_id,
-                   NULLIF(m.dispatch_proof_json -&gt;&gt; 'taskId', ''),
-                   NULLIF(m.dispatch_proof_json -&gt;&gt; 'requestFingerprint', ''),
-                   'wait-member-' || m.id::text,
-                   CASE WHEN m.dispatch_proof_json -&gt;&gt; 'operationId' = m.external_operation_id
-                             AND m.external_operation_id ~ '^[^:\s]+:[^:\s]+:[1-9][0-9]*$'
-                             AND m.dispatch_proof_json -&gt;&gt; 'requestFingerprint'
-                                 ~ '^sha256:[0-9a-f]{64}$'
-                        THEN 'PENDING' ELSE 'BLOCKED_PROOF' END
-              FROM siblings_canceled m
-             WHERE m.tool_name IN ('executePython', 'executeQuery')
-               AND m.external_operation_id IS NOT NULL
-               AND m.dispatch_proof_json IS NOT NULL
-            ON CONFLICT (wait_member_id) DO NOTHING
-            RETURNING 1
+            WHERE t.group_id = s.id
+              AND t.state IN ('PENDING', 'RUNNING')
+              AND t.job_id &lt;&gt; (SELECT id FROM member_late)
+            RETURNING t.job_id, t.stop_state
         ),
         segment_canceled AS (
             UPDATE alphafrog_agent_run_work_item wi SET
@@ -947,7 +970,7 @@
             NULL::bigint AS notification_id,
             (SELECT count(*) FROM member_late) AS written_members,
             (SELECT count(*) FROM siblings_canceled) AS written_siblings,
-            (SELECT count(*) FROM stop_queued) AS stop_tasks_queued
+            (SELECT count(*) FROM siblings_canceled WHERE stop_state = 'PENDING') AS stop_tasks_queued
     </select>
 
     <!-- ==================== 恢复消费 ==================== -->
@@ -1125,7 +1148,7 @@
       取消一条等待链：组、还没结束的成员、下一段和还没被取走的通知一起停。
       已经结束的成员保持原样，好让「谁先拿到结果」这件事留痕。
     -->
-    <select id="cancelChain" resultMap="WaitChainCancelResultMap" affectData="true" flushCache="true">
+        <select id="cancelChain" resultMap="WaitChainCancelResultMap" affectData="true" flushCache="true">
         WITH run_fence AS (
             SELECT r.id AS run_id
             FROM alphafrog_agent_run r
@@ -1143,36 +1166,25 @@
                       g.next_segment_sequence
         ),
         members_canceled AS (
-            UPDATE alphafrog_agent_run_wait_member m SET
+            -- 还没结束的成员一起取消；有外部作业的沙箱任务同时置成待停止。
+            UPDATE alphafrog_agent_async_tool_task t SET
                 state = 'CANCELED',
                 finished_at = CURRENT_TIMESTAMP,
+                -- 停机扫描按 next_poll_at 到期取行：入队时立刻到期，没进停机队列的行不再被扫描。
+                next_poll_at = CASE WHEN t.job_kind = 'SANDBOX_TOOL'
+                                         AND t.external_operation_id IS NOT NULL
+                                         AND t.request_json &lt;&gt; '{}'::jsonb
+                                    THEN CURRENT_TIMESTAMP END,
+                stop_state = CASE WHEN t.job_kind = 'SANDBOX_TOOL'
+                                       AND t.external_operation_id IS NOT NULL
+                                       AND t.request_json &lt;&gt; '{}'::jsonb
+                                  THEN 'PENDING' END,
                 updated_at = CURRENT_TIMESTAMP
             FROM group_stopped s
-            WHERE m.group_id = s.id
-              AND m.state IN ('PENDING', 'RUNNING')
-            RETURNING m.id, m.run_id, m.group_id, m.tool_name,
-                      m.external_operation_id, m.dispatch_proof_json
-        ),
-        stop_queued AS (
-            INSERT INTO alphafrog_agent_run_wait_member_stop (
-                wait_member_id, run_id, group_id, operation_id, task_id,
-                request_fingerprint, cancel_request_id, state)
-            SELECT m.id, m.run_id, m.group_id, m.external_operation_id,
-                   NULLIF(m.dispatch_proof_json -&gt;&gt; 'taskId', ''),
-                   NULLIF(m.dispatch_proof_json -&gt;&gt; 'requestFingerprint', ''),
-                   'wait-member-' || m.id::text,
-                   CASE WHEN m.dispatch_proof_json -&gt;&gt; 'operationId' = m.external_operation_id
-                             AND m.external_operation_id ~ '^[^:\s]+:[^:\s]+:[1-9][0-9]*$'
-                             AND m.dispatch_proof_json -&gt;&gt; 'requestFingerprint'
-                                 ~ '^sha256:[0-9a-f]{64}$'
-                        THEN 'PENDING' ELSE 'BLOCKED_PROOF' END
-             FROM members_canceled m
-             WHERE m.tool_name IN ('executePython', 'executeQuery')
-               AND m.external_operation_id IS NOT NULL
-               -- 创建 Sandbox 作业之前必须先写派发证明；这里没有证明表示请求尚未发出。
-               AND m.dispatch_proof_json IS NOT NULL
-            ON CONFLICT (wait_member_id) DO NOTHING
-            RETURNING 1
+            WHERE t.group_id = s.id
+              AND t.state IN ('PENDING', 'RUNNING')
+            RETURNING t.job_id, t.run_id, t.group_id, t.tool_name,
+                      t.external_operation_id, t.request_json, t.stop_state
         ),
         segment_canceled AS (
             UPDATE alphafrog_agent_run_work_item wi SET
@@ -1199,7 +1211,7 @@
         SELECT
             (SELECT count(*) FROM group_stopped) AS groups_canceled,
             (SELECT count(*) FROM members_canceled) AS members_canceled,
-            (SELECT count(*) FROM stop_queued) AS stop_tasks_queued,
+            (SELECT count(*) FROM members_canceled WHERE stop_state = 'PENDING') AS stop_tasks_queued,
             (SELECT count(*) FROM segment_canceled) AS segments_canceled,
             (SELECT count(*) FROM notification_canceled) AS notifications_canceled
     </select>
@@ -1207,7 +1219,7 @@
     <!-- ==================== 成员派发 ==================== -->
 
     <!-- 取消组内已有派发证明但尚无停机任务的 Python 成员；唯一约束使重复补扫无副作用。 -->
-    <select id="ensureCanceledMemberStopTasks" resultType="java.lang.Integer"
+        <select id="ensureCanceledMemberStopTasks" resultType="java.lang.Integer"
             affectData="true" flushCache="true">
         WITH run_fence AS (
             SELECT r.id AS run_id, g.id AS group_id
@@ -1217,25 +1229,19 @@
              FOR UPDATE OF r
         ),
         stop_queued AS (
-            INSERT INTO alphafrog_agent_run_wait_member_stop (
-                wait_member_id, run_id, group_id, operation_id, task_id,
-                request_fingerprint, cancel_request_id, state)
-            SELECT m.id, m.run_id, m.group_id, m.external_operation_id,
-                   NULLIF(m.dispatch_proof_json -&gt;&gt; 'taskId', ''),
-                   NULLIF(m.dispatch_proof_json -&gt;&gt; 'requestFingerprint', ''),
-                   'wait-member-' || m.id::text,
-                   CASE WHEN m.dispatch_proof_json -&gt;&gt; 'operationId' = m.external_operation_id
-                             AND m.external_operation_id ~ '^[^:\s]+:[^:\s]+:[1-9][0-9]*$'
-                             AND m.dispatch_proof_json -&gt;&gt; 'requestFingerprint'
-                                 ~ '^sha256:[0-9a-f]{64}$'
-                        THEN 'PENDING' ELSE 'BLOCKED_PROOF' END
+            UPDATE alphafrog_agent_async_tool_task t SET
+                stop_state = 'PENDING',
+                next_poll_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
               FROM run_fence f
-              JOIN alphafrog_agent_run_wait_member m ON m.group_id = f.group_id
-             WHERE m.state = 'CANCELED'
-               AND m.tool_name IN ('executePython', 'executeQuery')
-               AND m.external_operation_id IS NOT NULL
-               AND m.dispatch_proof_json IS NOT NULL
-            ON CONFLICT (wait_member_id) DO NOTHING
+             WHERE t.group_id = f.group_id
+               AND t.state = 'CANCELED'
+               AND t.job_kind = 'SANDBOX_TOOL'
+               AND t.external_operation_id IS NOT NULL
+               AND t.request_json &lt;&gt; '{}'::jsonb
+               -- 结果已经回来的任务不再需要停机；停机字段为空才补。
+               AND t.result_ref_json = '{}'::jsonb
+               AND t.stop_state IS NULL
             RETURNING 1
         )
         SELECT count(*) FROM stop_queued
@@ -1252,7 +1258,7 @@
     <!-- 请求发往 Sandbox 前先落完整身份。取消先赢时成员已非 PENDING，不能再创建外部任务。 -->
     <select id="lockPreparingSqlMemberContext" resultType="java.lang.String">
         SELECT wi.state FROM alphafrog_agent_run_wait_group g
-        JOIN alphafrog_agent_run_wait_member m ON m.group_id = g.id AND m.run_id = g.run_id
+        JOIN alphafrog_agent_async_tool_task m ON m.group_id = g.id AND m.run_id = g.run_id
         JOIN alphafrog_agent_run_work_item wi ON wi.run_id = g.run_id
           AND wi.plan_generation = g.plan_generation AND wi.node_id = g.node_id
           AND wi.node_attempt = g.node_attempt AND wi.segment_sequence = g.segment_sequence
@@ -1263,7 +1269,7 @@
     <select id="countPreparingSqlMemberOwner" resultType="int">
         SELECT COUNT(*) FROM alphafrog_agent_run r
         JOIN alphafrog_agent_run_wait_group g ON g.run_id = r.id
-        JOIN alphafrog_agent_run_wait_member m ON m.group_id = g.id AND m.run_id = r.id
+        JOIN alphafrog_agent_async_tool_task m ON m.group_id = g.id AND m.run_id = r.id
         JOIN alphafrog_agent_run_work_item wi ON wi.run_id = r.id
           AND wi.plan_generation = g.plan_generation AND wi.node_id = g.node_id
           AND wi.node_attempt = g.node_attempt AND wi.segment_sequence = g.segment_sequence
@@ -1276,7 +1282,7 @@
           AND m.member_identity = #{memberIdentity} AND m.state = 'PENDING'
           AND m.tool_name = 'executeQuery'
           AND m.external_operation_id = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'operationId'
-          AND (m.dispatch_proof_json IS NULL OR m.dispatch_proof_json = CAST(#{proofJson} AS jsonb))
+          AND (m.request_json = '{}'::jsonb OR m.request_json = CAST(#{proofJson} AS jsonb))
           AND g.plan_generation = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemPlanGeneration')::int
           AND g.node_id = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemNodeId'
           AND g.node_attempt = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemNodeAttempt')::int
@@ -1290,41 +1296,45 @@
     </select>
 
     <update id="recordMemberPreparing">
-        UPDATE alphafrog_agent_run_wait_member m SET
-            dispatch_proof_json = CAST(#{dispatchProofJson} AS jsonb),
+        UPDATE alphafrog_agent_async_tool_task t SET
+            request_json = CAST(#{dispatchProofJson} AS jsonb),
+            schema_version = COALESCE(
+                CASE WHEN jsonb_typeof(CAST(#{dispatchProofJson} AS jsonb) -> 'schemaVersion') = 'number'
+                     THEN (CAST(#{dispatchProofJson} AS jsonb) ->> 'schemaVersion')::int END,
+                t.schema_version),
             updated_at = CURRENT_TIMESTAMP
-        WHERE m.group_id = #{groupId}
-          AND m.member_identity = #{memberIdentity}
-          AND m.state = 'PENDING'
-          AND m.external_operation_id = #{externalOperationId}
+        WHERE t.group_id = #{groupId}
+          AND t.member_identity = #{memberIdentity}
+          AND t.state = 'PENDING'
+          AND t.external_operation_id = #{externalOperationId}
           -- 第一次落库的完整请求不可被重试线程换掉；它必须交由恢复器原样重放。
-          AND m.dispatch_proof_json IS NULL
+          AND t.request_json = '{}'::jsonb
           AND EXISTS (
               SELECT 1 FROM alphafrog_agent_run_wait_group g
               JOIN alphafrog_agent_run r ON r.id = g.run_id
-              WHERE g.id = m.group_id AND g.state = 'WAITING' AND r.status = 'EXECUTING')
+              WHERE g.id = t.group_id AND g.state = 'WAITING' AND r.status = 'EXECUTING')
     </update>
 
     <!-- 权威未找到后保存拒绝事实；原完整请求逐字保留，恢复者不能再重放它。 -->
     <update id="recordMemberWorkspaceRefusal">
-        UPDATE alphafrog_agent_run_wait_member m SET
+        UPDATE alphafrog_agent_async_tool_task t SET
             state = 'RUNNING',
-            dispatch_proof_json = CAST(#{proofJson} AS jsonb),
+            request_json = CAST(#{proofJson} AS jsonb),
             next_poll_at = CURRENT_TIMESTAMP,
             updated_at = CURRENT_TIMESTAMP
-        WHERE m.group_id = #{groupId}
-          AND m.member_identity = #{memberIdentity}
-          AND m.state IN ('PENDING', 'RUNNING')
-          AND m.tool_name = 'executePython'
-          AND m.external_operation_id = #{operationId}
-          AND m.dispatch_proof_json -&gt;&gt; 'operationId' = #{operationId}
-          AND m.dispatch_proof_json -&gt;&gt; 'requestFingerprint' = #{expectedFingerprint}
-          AND m.dispatch_proof_json -&gt;&gt; 'taskId' IS NULL
-          AND m.dispatch_proof_json -&gt;&gt; 'workspaceRefusalCode' IS NULL
-          AND m.dispatch_proof_json -&gt;&gt; 'createRequestJson' IS NOT NULL
-          AND m.dispatch_proof_json -&gt;&gt; 'createRequestJson'
+        WHERE t.group_id = #{groupId}
+          AND t.member_identity = #{memberIdentity}
+          AND t.state IN ('PENDING', 'RUNNING')
+          AND t.tool_name = 'executePython'
+          AND t.external_operation_id = #{operationId}
+          AND t.request_json -&gt;&gt; 'operationId' = #{operationId}
+          AND t.request_json -&gt;&gt; 'requestFingerprint' = #{expectedFingerprint}
+          AND t.request_json -&gt;&gt; 'taskId' IS NULL
+          AND t.request_json -&gt;&gt; 'workspaceRefusalCode' IS NULL
+          AND t.request_json -&gt;&gt; 'createRequestJson' IS NOT NULL
+          AND t.request_json -&gt;&gt; 'createRequestJson'
               = CAST(#{proofJson} AS jsonb) -&gt;&gt; 'createRequestJson'
-          AND m.dispatch_proof_json - 'workspaceRefusalCode'
+          AND t.request_json - 'workspaceRefusalCode'
               = CAST(#{proofJson} AS jsonb) - 'workspaceRefusalCode'
           AND CAST(#{proofJson} AS jsonb) -&gt;&gt; 'operationId' = #{operationId}
           AND CAST(#{proofJson} AS jsonb) -&gt;&gt; 'requestFingerprint' = #{expectedFingerprint}
@@ -1332,28 +1342,38 @@
           AND EXISTS (
               SELECT 1 FROM alphafrog_agent_run_wait_group g
               JOIN alphafrog_agent_run r ON r.id = g.run_id
-              WHERE g.id = m.group_id AND g.state = 'WAITING' AND r.status = 'EXECUTING')
+              WHERE g.id = t.group_id AND g.state = 'WAITING' AND r.status = 'EXECUTING')
     </update>
 
     <update id="markMemberDispatched">
-        UPDATE alphafrog_agent_run_wait_member m SET
+        UPDATE alphafrog_agent_async_tool_task t SET
             state = 'RUNNING',
-            external_operation_id = COALESCE(#{externalOperationId}::varchar, m.external_operation_id),
-            dispatch_proof_json = COALESCE(CAST(#{dispatchProofJson} AS jsonb), m.dispatch_proof_json),
-            next_poll_at = COALESCE(#{nextPollAt}, m.next_poll_at),
+            external_operation_id = COALESCE(#{externalOperationId}::varchar, t.external_operation_id),
+            request_json = COALESCE(CAST(#{dispatchProofJson} AS jsonb), t.request_json),
+            schema_version = COALESCE(
+                CASE WHEN jsonb_typeof(CAST(#{dispatchProofJson} AS jsonb) -> 'schemaVersion') = 'number'
+                     THEN (CAST(#{dispatchProofJson} AS jsonb) ->> 'schemaVersion')::int END,
+                t.schema_version),
+            -- 任务编号与名额凭证从派发证明里拆到独立列，扫描与停机都按列判断。
+            task_id = COALESCE(
+                NULLIF(CAST(#{dispatchProofJson} AS jsonb) ->> 'taskId', ''), t.task_id),
+            reservation_json = COALESCE(
+                NULLIF(CAST(#{dispatchProofJson} AS jsonb) ->> 'reservationJson', '')::jsonb,
+                t.reservation_json),
+            next_poll_at = COALESCE(#{nextPollAt}, t.next_poll_at),
             updated_at = CURRENT_TIMESTAMP
-        WHERE m.group_id = #{groupId}
-          AND m.member_identity = #{memberIdentity}
-          AND m.state = 'PENDING'
+        WHERE t.group_id = #{groupId}
+          AND t.member_identity = #{memberIdentity}
+          AND t.state = 'PENDING'
           -- 已经在库里的外部作业身份不能被另一个值换掉：整组落库时写下的身份是结果接收方
           -- 找回这个成员的唯一凭据，派发阶段只能沿用同一个值。
-          AND (m.external_operation_id IS NULL
+          AND (t.external_operation_id IS NULL
                OR #{externalOperationId}::varchar IS NULL
-               OR m.external_operation_id = #{externalOperationId}::varchar)
+               OR t.external_operation_id = #{externalOperationId}::varchar)
           AND EXISTS (
               SELECT 1
               FROM alphafrog_agent_run r
-              WHERE r.id = m.run_id
+              WHERE r.id = t.run_id
                 AND r.status = 'EXECUTING'
                 AND r.run_control_version = #{runControlVersion})
     </update>
@@ -1366,25 +1386,25 @@
     -->
     <!-- 保存原成员已确认的终态事实；暂停后仍允许清理，取消先完成时返回0。 -->
     <update id="recordMemberTerminalBlock">
-        UPDATE alphafrog_agent_run_wait_member m SET
-            dispatch_proof_json = CAST(#{blockedProofJson} AS jsonb),
+        UPDATE alphafrog_agent_async_tool_task t SET
+            request_json = CAST(#{blockedProofJson} AS jsonb),
             updated_at = CURRENT_TIMESTAMP
-        WHERE m.group_id = #{groupId}
-          AND m.member_identity = #{memberIdentity}
-          AND m.state = 'RUNNING'
-          AND m.external_operation_id = #{operationId}
-          AND m.dispatch_proof_json = CAST(#{expectedProofJson} AS jsonb)
-          AND NOT (jsonb_exists(m.dispatch_proof_json, 'terminalModelSendBlock'))
+        WHERE t.group_id = #{groupId}
+          AND t.member_identity = #{memberIdentity}
+          AND t.state = 'RUNNING'
+          AND t.external_operation_id = #{operationId}
+          AND t.request_json = CAST(#{expectedProofJson} AS jsonb)
+          AND NOT (jsonb_exists(t.request_json, 'terminalModelSendBlock'))
           AND CAST(#{blockedProofJson} AS jsonb) - 'terminalModelSendBlock' - 'terminalCleanup'
-              = m.dispatch_proof_json
-          AND CAST(#{blockedProofJson} AS jsonb) #>> '{terminalModelSendBlock,model_send_blocked}' = 'true'
+              = t.request_json
+          AND CAST(#{blockedProofJson} AS jsonb) #&gt;&gt; '{terminalModelSendBlock,model_send_blocked}' = 'true'
           AND jsonb_typeof(CAST(#{blockedProofJson} AS jsonb) -&gt; 'terminalCleanup') = 'object'
           AND EXISTS (SELECT 1 FROM alphafrog_agent_run_wait_group g
-                      WHERE g.id = m.group_id AND g.run_id = m.run_id)
+                      WHERE g.id = t.group_id AND g.run_id = t.run_id)
     </update>
 
     <update id="rescheduleMember">
-        UPDATE alphafrog_agent_run_wait_member SET
+        UPDATE alphafrog_agent_async_tool_task SET
             next_poll_at = #{nextPollAt},
             poll_count = poll_count + 1,
             backoff_step = LEAST(backoff_step + 1, #{maxBackoffStep}::int),
@@ -1400,7 +1420,7 @@
       只对还在执行中的成员生效：已经落终态的成员不会被改。
     -->
     <update id="holdMember">
-        UPDATE alphafrog_agent_run_wait_member SET
+        UPDATE alphafrog_agent_async_tool_task SET
             next_poll_at = #{nextPollAt},
             updated_at = CURRENT_TIMESTAMP
         WHERE group_id = #{groupId}
@@ -1410,23 +1430,19 @@
 
     <!-- 仅在 Run 已永久过期、成员已结清且停机任务完成后压缩正文；保留其余派发证明。 -->
     <update id="compactExpiredWaitMemberProofs">
-        UPDATE alphafrog_agent_run_wait_member m
-           SET dispatch_proof_json = (m.dispatch_proof_json - 'createRequestJson')
+        UPDATE alphafrog_agent_async_tool_task t
+           SET request_json = (t.request_json - 'createRequestJson')
                    || jsonb_build_object('createRequestExpired', true),
                updated_at = CURRENT_TIMESTAMP
           FROM alphafrog_agent_run r
-         WHERE r.id = #{runId} AND m.run_id = r.id
+         WHERE r.id = #{runId} AND t.run_id = r.id
            AND r.workspace_expired_at IS NOT NULL
-           AND m.tool_name = 'executePython'
-           AND (m.state IN ('SUCCEEDED', 'FAILED', 'LATE')
-                OR (m.state = 'CANCELED' AND EXISTS (
-                    SELECT 1 FROM alphafrog_agent_run_wait_member_stop confirmed
-                     WHERE confirmed.wait_member_id = m.id AND confirmed.state = 'CONFIRMED')))
-           AND m.dispatch_proof_json -&gt;&gt; 'schemaVersion' = CAST(2 AS TEXT)
-           AND m.dispatch_proof_json -&gt;&gt; 'createRequestJson' IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1 FROM alphafrog_agent_run_wait_member_stop s
-                WHERE s.wait_member_id = m.id AND s.state &lt;&gt; 'CONFIRMED')
+           AND t.tool_name = 'executePython'
+           -- 终态且没有未确认的停机尾巴，才允许丢掉请求正文。
+           AND t.state IN ('SUCCEEDED', 'FAILED', 'CANCELED')
+           AND (t.stop_state IS NULL OR t.stop_state = 'CONFIRMED')
+           AND t.schema_version = 2
+           AND t.request_json -&gt;&gt; 'createRequestJson' IS NOT NULL
     </update>
 
 </mapper>

@@ -5,9 +5,12 @@ import world.willfrog.agentlangchain.tooljob.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.protobuf.util.JsonFormat;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
+import world.willfrog.agent.platform.asynctask.AsyncToolTask;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
@@ -30,6 +33,7 @@ import world.willfrog.agent.tools.python.DataAnalysisCapacityProperties;
 import world.willfrog.agent.tools.python.DataAnalysisCapacityServiceImpl;
 import world.willfrog.agentlangchain.control.LangchainRunExecutionGuard;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
+import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
 import world.willfrog.agentlangchain.control.scheduler.LangchainSchedulerMetrics;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
@@ -180,7 +184,7 @@ class SqlWaitMemberCancellationLifecycleTest {
         f.run.setToolJobAnchorJson(a.toJson());
         f.reconciler.reconcileFromDue();
         assertThat(f.anchor()).isNotNull(); assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
-        verify(f.runMapper, never()).completeCanceledSqlWaitMember(any(), any(), any(), anyLong(), any(), any(), any());
+        verify(f.runMapper, never()).completeCanceledSqlWaitMember(any(), any(), any(), anyLong(), any(), any());
         assertThat(f.finalizerWriteRejected).isZero();
         f.startup().onReady();
         assertThat(f.anchor()).isNotNull(); verifyNoInteractions(f.finalization);
@@ -210,18 +214,15 @@ class SqlWaitMemberCancellationLifecycleTest {
     }
 
     @Test
-    void transientCancelChainFailureIsRepairedByTheExistingAnchorScan() throws Exception {
+    void transientCancelChainFailureRollsBackThenSucceedsOnRetry() throws Exception {
         Fixture f = new Fixture(); f.cancelChainFailures = 1;
-        assertThat(f.cancel()).isEqualTo("CANCELED");
+        assertThatThrownBy(f::cancel).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("database temporarily unavailable");
         assertThat(f.group.getState()).isEqualTo("WAITING");
         assertThat(f.member.getState()).isEqualTo("RUNNING");
         assertThat(f.stop).isNull();
-        f.reconciler.reconcileFromDue();
-        assertThat(f.member.getState()).isEqualTo("CANCELED");
-        assertThat(f.stop.getState()).isEqualTo("PENDING");
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
-        assertThat(f.capacity.restoreReservation(f.reservation))
-                .isEqualTo(DataAnalysisRestoreOutcome.ALREADY_PRESENT_SAME);
+        assertThat(f.cancel()).isEqualTo("CANCELED");
         f.worker.runBatch(); f.reconciler.reconcileFromDue();
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
         assertThat(f.anchor()).isNull();
@@ -245,7 +246,7 @@ class SqlWaitMemberCancellationLifecycleTest {
     void startupRereadsAStopCompletedAfterTheOldRunListWasTaken() throws Exception {
         Fixture f = new Fixture(); f.cancel();
         AgentRun stale = new AgentRun(); stale.setId(RUN); stale.setToolJobAnchorJson(f.run.getToolJobAnchorJson());
-        when(f.runMapper.listActiveToolJobAnchorsForDeployment(eq("stable"), eq(GENERATION), anyInt()))
+        when(f.runMapper.listActiveToolJobAnchorsForDeployment(eq("stable"), eq("lane-test"), anyInt()))
                 .thenAnswer(i -> { f.worker.runBatch(); return List.of(stale); });
         f.startup().onReady();
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
@@ -322,7 +323,7 @@ class SqlWaitMemberCancellationLifecycleTest {
         assertThat(f.stop.getState()).isEqualTo("PENDING");
         assertThat(f.stop.getLastError()).isEqualTo("sandbox_settlement_incomplete");
         assertThat(f.calls).isEmpty();
-        verify(f.stopMapper, never()).confirmSandboxTerminal(anyLong(), any(), any(), any());
+        verify(f.tasks, never()).finishStop(anyLong(), any(), anyLong(), any());
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
         assertThat(f.anchor()).isNotNull();
         f.startup().onReady();
@@ -342,11 +343,17 @@ class SqlWaitMemberCancellationLifecycleTest {
     }
 
     @Test
-    void failedApiNodeCancellationIsRepairedBeforeTheConfirmedSqlSessionCloses() throws Exception {
+    void transientNodeCancelFailureRollsBackThenSucceedsOnRetry() throws Exception {
         Fixture f = new Fixture(); f.addExtraNode("RUNNABLE"); f.nodeCancelFailures = 1;
-        f.cancel(); f.worker.runBatch();
-        assertThat(f.stop.getState()).isEqualTo("CONFIRMED");
-        f.reconciler.reconcileFromDue(); f.reconciler.reconcileFromDue();
+        assertThatThrownBy(f::cancel).isInstanceOf(IllegalStateException.class)
+                .hasMessage("node cancellation temporarily unavailable");
+        assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
+        assertThat(f.extraNode.getState()).isEqualTo("RUNNABLE");
+        assertThat(f.stop).isNull();
+        assertThat(f.anchor()).isNotNull();
+        assertThat(f.cancel()).isEqualTo("CANCELED");
+        f.worker.runBatch();
+        f.reconciler.reconcileFromDue();
         assertThat(f.extraNode.getState()).isEqualTo("CANCELED");
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
         assertThat(f.anchor()).isNull();
@@ -367,18 +374,16 @@ class SqlWaitMemberCancellationLifecycleTest {
     }
 
     @Test
-    void aChangedNodeClaimRejectsCancellationAndPreservesTheOriginalSqlSession() throws Exception {
-        Fixture f = new Fixture(); f.addExtraNode("RUNNABLE"); f.nodeCancelFailures = 1;
-        f.cancel(); f.worker.runBatch(); f.advanceNodeEpochOnCancel = true;
-        f.reconciler.reconcileFromDue();
-        assertThat(f.extraNode.getState()).isEqualTo("RUNNABLE");
+    void unfinishedWorkItemIsClosedEvenWhenClaimEpochChanged() throws Exception {
+        Fixture f = new Fixture(); f.addExtraNode("RUNNABLE"); f.advanceNodeEpochOnCancel = true;
+        f.cancel(); f.worker.runBatch();
+        assertThat(f.extraNode.getState()).isEqualTo("CANCELED");
         assertThat(f.extraNode.getClaimEpoch()).isEqualTo(4);
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.EXECUTING);
         assertThat(f.anchor()).isNotNull();
         assertThat(f.stop.getState()).isEqualTo("CONFIRMED");
         verifyNoInteractions(f.finalization);
-        f.advanceNodeEpochOnCancel = false; f.reconciler.reconcileFromDue();
-        assertThat(f.extraNode.getState()).isEqualTo("CANCELED");
+        f.reconciler.reconcileFromDue();
         assertThat(f.run.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
         assertThat(f.anchor()).isNull();
     }
@@ -476,9 +481,14 @@ class SqlWaitMemberCancellationLifecycleTest {
         final WaitGroup group = new WaitGroup();
         final WaitMember member = new WaitMember();
         WaitMemberStopTask stop;
+        /**
+         * 停机意图的持久替身：旧停机记录承载测试里直接断言的字段，
+         * 这个存储把同一份事实映射成工人与 CanceledSqlWaitMemberRecovery 读取的异步任务行。
+         */
+        final AsyncToolTaskStore tasks = mock(AsyncToolTaskStore.class);
+        long taskClaimEpoch;
         final AgentRunMapper runMapper = mock(AgentRunMapper.class);
         final WaitGroupMapper groupMapper = mock(WaitGroupMapper.class);
-        final WaitMemberStopMapper stopMapper = mock(WaitMemberStopMapper.class);
         final AgentRunStateStore stateStore = mock(AgentRunStateStore.class);
         final NodeWorkItemStore nodes = mock(NodeWorkItemStore.class);
         NodeWorkItem extraNode;
@@ -547,9 +557,12 @@ class SqlWaitMemberCancellationLifecycleTest {
                     JsonFormat.printer().print(ExecuteRequest.newBuilder().setOperationId(OPERATION)
                             .setRequestFingerprint(FINGERPRINT).setCode("print('query')").build()))));
             if (!coldStart) capacity.recover(List.of(reservation), capacityConfig.getMaxUnits(), capacityConfig.getMaxHeavyActive());
-            installRunMapperConditions(); installWaitMapperConditions(); installStopMapperConditions();
+            installRunMapperConditions(); installWaitMapperConditions();
+            installAsyncTaskStoreConditions();
             anchors = new ToolJobAnchorService(runMapper);
-            var ownership = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION);
+            var ownership = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION, "lane-test");
+            DualPoolSchedulerSettings laneSettings = new DualPoolSchedulerSettings(null,
+                    new MockEnvironment().withProperty("AF_LANE_TRAFFIC_SCOPE_ID", "lane-test"));
             var groups = new MybatisWaitGroupStore(groupMapper);
             doAnswer(i -> { redisStatus.set(i.getArgument(1)); return null; })
                     .when(stateStore).markRunStatus(eq(RUN), anyString());
@@ -560,12 +573,14 @@ class SqlWaitMemberCancellationLifecycleTest {
             AgentRunObservabilityService observation = mock(AgentRunObservabilityService.class);
             when(observation.attachObservabilityToSnapshot(eq(RUN), any(), eq(AgentRunStatus.CANCELED)))
                     .thenReturn("{}");
+            when(events.nextInterruptedExpiresAt()).thenReturn(OffsetDateTime.now().plusDays(7));
+            world.willfrog.agent.platform.orchestration.RunCancellationStore cancellationStore =
+                    (runId, userId, snapshotJson, expiresAt) -> applyCancel(groups, snapshotJson);
             control = new LangchainRunControlService(reads, runMapper, events, stateStore, observation,
                     pipeline, mock(AgentRunCreditSettlementService.class),
-                    anchors, finalization, ownership);
+                    anchors, finalization, ownership, cancellationStore);
             SchedulerVersionPolicy policy = new SchedulerVersionPolicy(null);
             ReflectionTestUtils.setField(control, "schedulerVersionPolicy", policy);
-            ReflectionTestUtils.setField(control, "waitGroupStore", groups);
             when(nodes.listUnfinishedByRun(RUN)).thenAnswer(i -> {
                 if (beforeNodeRead != null) beforeNodeRead.run();
                 return extraNode != null && !extraNode.stateEnum().isTerminal()
@@ -589,7 +604,6 @@ class SqlWaitMemberCancellationLifecycleTest {
                         || extraNode.getClaimEpoch() != (int) i.getArgument(2)) return NodeWorkItemMutationResult.rejected(null);
                 extraNode.setState("CANCELED"); return NodeWorkItemMutationResult.success();
             });
-            ReflectionTestUtils.setField(control, "nodeWorkItemStore", nodes);
             DataAnalysisObservabilityService realRecorder = new DataAnalysisObservabilityService(
                     runMapper, stateStore, json);
             DataAnalysisTerminalRecorder recorder = envelope -> {
@@ -605,10 +619,10 @@ class SqlWaitMemberCancellationLifecycleTest {
             ToolJobConfig config = new ToolJobConfig();
             settlement.setDispatchStore(new PythonSandboxDispatchStoreImpl(anchors, cache, config,
                     mock(ObjectProvider.class), mock(LangchainSchedulerMetrics.class)));
-            PlatformTransactionManager tx = mock(PlatformTransactionManager.class);
-            when(tx.getTransaction(any())).thenAnswer(i -> new SimpleTransactionStatus());
-            worker = new CanceledWaitMemberStopWorker(new MybatisWaitMemberStopStore(stopMapper), groups,
-                    sandbox, settlement, json, tx, ownership, mock(DualPoolRunAdmissionRegistry.class), 2, 120, 5);
+            worker = new CanceledWaitMemberStopWorker(tasks, groups,
+                    sandbox, settlement, json, ownership,
+                    mock(DualPoolRunAdmissionRegistry.class),
+                    laneSettings, 2, 120, 5, 30);
             ToolJobFinalizer finalizer = new ToolJobFinalizer(anchors, cache, capacity,
                     resume, config, mock(FinanceRecordChannelProcessor.class),
                     mock(FinanceRecordChannelConfigLoader.class), mock(FinanceToolResultFormatter.class),
@@ -624,7 +638,7 @@ class SqlWaitMemberCancellationLifecycleTest {
             doAnswer(i -> { finishRecoveryTransaction(); return null; }).when(recoveryTx).commit(any());
             doAnswer(i -> { finishRecoveryTransaction(); return null; }).when(recoveryTx).rollback(any());
             recovery = new CanceledSqlWaitMemberRecovery(runMapper, groups,
-                    new MybatisWaitMemberStopStore(stopMapper), nodes, finalization, json, recoveryTx);
+                    tasks, nodes, finalization, json, recoveryTx);
             ReflectionTestUtils.setField(reconciler, "canceledSqlWaitMemberRecovery", recovery);
             when(cache.fetchDue(20)).thenReturn(Set.of(RUN));
             when(sandbox.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
@@ -645,9 +659,10 @@ class SqlWaitMemberCancellationLifecycleTest {
         }
 
         ToolJobStartupRecovery startup() {
+            var gateway = GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION, "lane-test");
             var startup = new ToolJobStartupRecovery(anchors, cache, capacity, capacityConfig,
                     mock(ToolJobFinalizer.class), resume, new ToolJobConfig(),
-                    GatewayTestFixtures.withIdentity(runMapper, "stable", GENERATION),
+                    gateway,
                     new MybatisWaitGroupStore(groupMapper));
             ReflectionTestUtils.setField(startup, "canceledSqlWaitMemberRecovery", recovery);
             return startup;
@@ -666,6 +681,55 @@ class SqlWaitMemberCancellationLifecycleTest {
             capacity.recover(List.of(preparing), capacityConfig.getMaxUnits(), capacityConfig.getMaxHeavyActive());
             when(sandbox.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
                     .setFound(false).build());
+        }
+
+        world.willfrog.agent.platform.orchestration.CancelRunOutcome applyCancel(
+                WaitGroupStore groups, String snapshotJson) {
+            if (cancelChainFailures > 0) {
+                cancelChainFailures--;
+                throw new IllegalStateException("database temporarily unavailable");
+            }
+            // 真实 store 在同一事务里取消工作项；抛错必须发生在任何本地变更之前，才能模拟回滚。
+            if (extraNode != null && !extraNode.stateEnum().isTerminal() && nodeCancelFailures > 0) {
+                nodes.cancel(extraNode.identity(),
+                        extraNode.getRunControlVersion() == null ? 0L : extraNode.getRunControlVersion(),
+                        extraNode.getClaimEpoch() == null ? 0 : extraNode.getClaimEpoch(),
+                        "run_explicitly_canceled");
+            }
+            ToolJobAnchor current = anchors.loadAnchor(RUN);
+            if (current != null && current.getOperationId() != null && !current.getOperationId().isBlank()) {
+                if (runMapper.persistCancelDisposition(RUN, run.getStatus(), current.getOperationId()) != 1) {
+                    throw new IllegalStateException(
+                            "cancel_anchor_cas_failed: unable to persist cancel disposition");
+                }
+                if (runMapper.updateSnapshotIfStatus(RUN, USER, run.getStatus(), snapshotJson) != 1) {
+                    return world.willfrog.agent.platform.orchestration.CancelRunOutcome.STATE_CHANGED;
+                }
+                groups.cancelChain(group.getId());
+                closeChildrenAfterPersist();
+                return world.willfrog.agent.platform.orchestration.CancelRunOutcome.CANCEL_INTENT_RECORDED;
+            }
+            groups.cancelChain(group.getId());
+            closeChildrenAfterPersist();
+            return world.willfrog.agent.platform.orchestration.CancelRunOutcome.TERMINAL_WRITTEN;
+        }
+
+        /**
+         * 对齐真实 store：requestStopByRun 与 cancelAllUnfinishedWorkItems 在同一事务里收口。
+         * cancelWaitGroups 与 cancelRecoveryNotifications 在替身里并入 cancelChain：
+         * 内存模型里等待组已由 cancelChain 收口，恢复通知没有对应状态。
+         */
+        void closeChildrenAfterPersist() {
+            tasks.requestStopByRun(RUN);
+            if (extraNode != null && !extraNode.stateEnum().isTerminal()) {
+                nodes.cancel(extraNode.identity(),
+                        extraNode.getRunControlVersion() == null ? 0L : extraNode.getRunControlVersion(),
+                        extraNode.getClaimEpoch() == null ? 0 : extraNode.getClaimEpoch(),
+                        "run_explicitly_canceled");
+            }
+            if (extraNode != null && !extraNode.stateEnum().isTerminal()) {
+                extraNode.setState("CANCELED");
+            }
         }
 
         String cancel() { return control.cancelRun(CancelAgentRunRequest.newBuilder()
@@ -709,8 +773,8 @@ class SqlWaitMemberCancellationLifecycleTest {
                     run.setTtlExpiresAt(i.getArgument(2)); run.setLastError(null); run.setCompletedAt(null); return 1;
                 } finally { runRowLock.unlock(); }
             });
-            when(runMapper.findByIdForDeployment(RUN, "stable", GENERATION)).thenAnswer(i -> run);
-            when(runMapper.listActiveToolJobAnchorsForDeployment(eq("stable"), eq(GENERATION), anyInt()))
+            when(runMapper.findByIdForDeployment(RUN, "stable", "lane-test")).thenAnswer(i -> run);
+            when(runMapper.listActiveToolJobAnchorsForDeployment(eq("stable"), eq("lane-test"), anyInt()))
                     .thenAnswer(i -> List.of(run));
             when(runMapper.casUpdateDataAnalysisObservability(eq(RUN), any(), anyString())).thenAnswer(i -> {
                 var root = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(run.getSnapshotJson());
@@ -721,7 +785,7 @@ class SqlWaitMemberCancellationLifecycleTest {
                 run.setSnapshotJson(root.toString()); return 1;
             });
             when(runMapper.findByIdAndUser(RUN, USER)).thenAnswer(i -> run);
-            when(runMapper.findByIdAndUserForDeployment(RUN, USER, "stable", GENERATION)).thenAnswer(i -> run);
+            when(runMapper.findByIdAndUserForDeployment(RUN, USER, "stable", "lane-test")).thenAnswer(i -> run);
             when(runMapper.persistCancelDisposition(eq(RUN), any(), eq(OPERATION))).thenAnswer(i -> {
                 ToolJobAnchor a = ToolJobAnchor.fromJson(run.getToolJobAnchorJson());
                 if (run.getStatus() != i.getArgument(1) || !OPERATION.equals(a.getOperationId())) return 0;
@@ -750,7 +814,7 @@ class SqlWaitMemberCancellationLifecycleTest {
                         || "CANCELED".equals(a.getRunDisposition())) { clearRejected++; return 0; }
                 run.setToolJobAnchorJson("{}"); return 1;
             });
-            when(runMapper.completeCanceledSqlWaitMember(eq(RUN), any(), any(), anyLong(), any(), any(), any()))
+            when(runMapper.completeCanceledSqlWaitMember(eq(RUN), any(), any(), anyLong(), any(), any()))
                     .thenAnswer(i -> {
                         if (corruptUsageOnClose) {
                             var root = json.readTree(run.getSnapshotJson());
@@ -771,12 +835,11 @@ class SqlWaitMemberCancellationLifecycleTest {
                                 || !"executeQuery".equals(a.getToolName()) || !"CANCELED".equals(a.getRunDisposition())
                                 || a.isAutoResume() || !a.getOperationId().equals(i.getArgument(1))
                                 || !a.getRequestFingerprint().equals(i.getArgument(2))
-                                || !a.getReservationJson().equals(i.getArgument(5))
+                                || !a.getReservationJson().equals(i.getArgument(4))
                                 || member.getId() != (long) i.getArgument(3)
                                 || !"executeQuery".equals(member.getToolName())
                                 || !Set.of("CANCELED", "LATE").contains(member.getState())
                                 || !member.getExternalOperationId().equals(i.getArgument(1))
-                                || !json.readTree(member.getDispatchProofJson()).equals(json.readTree((String) i.getArgument(4)))
                                 || stop == null || !"CONFIRMED".equals(stop.getState())
                                 || !stop.getOperationId().equals(i.getArgument(1))
                                 || !stop.getRequestFingerprint().equals(i.getArgument(2))
@@ -797,7 +860,7 @@ class SqlWaitMemberCancellationLifecycleTest {
                                     && stop.getTerminalStatus().equals(call.path("terminalStatus").asText())
                                     && call.path("reservation").path("state").asText().equals("TERMINAL_CONFIRMED")
                                     && !call.path("terminalAt").asText().isBlank()
-                                    && call.path("reservation").equals(json.readTree((String) i.getArgument(6)))) terminalPresent = true;
+                                    && call.path("reservation").equals(json.readTree((String) i.getArgument(5)))) terminalPresent = true;
                         }
                         if (!terminalPresent) return 0;
                         if (!Set.of(AgentRunStatus.FAILED, AgentRunStatus.CANCELED, AgentRunStatus.COMPLETED,
@@ -824,7 +887,7 @@ class SqlWaitMemberCancellationLifecycleTest {
             when(groupMapper.findMemberByOperation(RUN, OPERATION)).thenAnswer(i -> member);
             when(groupMapper.findGroupById(7L)).thenAnswer(i -> group);
             when(groupMapper.listMembers(7L)).thenAnswer(i -> List.of(member));
-            when(groupMapper.scanUnresolvedPythonMembersForCapacity(eq("stable"), eq(GENERATION), anyLong(), anyInt()))
+            when(groupMapper.scanUnresolvedPythonMembersForCapacity(eq("stable"), eq("lane-test"), anyLong(), anyInt()))
                     .thenAnswer(i -> stop != null && !"CONFIRMED".equals(stop.getState())
                             && member.getId() > (long) i.getArgument(2) ? List.of(member) : List.of());
             when(groupMapper.cancelChain(7L)).thenAnswer(i -> {
@@ -853,38 +916,90 @@ class SqlWaitMemberCancellationLifecycleTest {
             });
         }
 
-        void installStopMapperConditions() {
-            when(stopMapper.claimDue(any(), any(), any(), any(), any(), any())).thenAnswer(i -> {
-                OffsetDateTime now = i.getArgument(4);
-                if (stop == null || !run.getDeploymentId().equals(i.getArgument(0))
-                        || !run.getDeploymentGenerationId().equals(i.getArgument(1))
-                        || !("PENDING".equals(stop.getState()) && !stop.getNextAttemptAt().isAfter(now)
-                        || "CLAIMED".equals(stop.getState()) && !stop.getLeaseUntil().isAfter(now))) return null;
-                stop.setState("CLAIMED"); stop.setClaimedBy(i.getArgument(2)); stop.setClaimToken(i.getArgument(3));
-                stop.setLeaseUntil(i.getArgument(5)); stop.setAttemptCount(stop.getAttemptCount() + 1); return stop.getId();
+        /**
+         * 把停机意图映射成异步任务行：任务行编号就是原等待成员编号（41），
+         * 外部操作号、分组、沙箱任务号和停机状态取同一份事实。工人负责推进停机状态，
+         * 收口组件据此判断能否关闭取消会话。
+         */
+        AsyncToolTask asyncStopTask() {
+            if (stop == null) return null;
+            AsyncToolTask task = new AsyncToolTask();
+            task.setJobId(stop.getWaitMemberId());
+            task.setRunId(stop.getRunId());
+            task.setGroupId(stop.getGroupId());
+            task.setMemberIdentity(member.getMemberIdentity());
+            task.setExternalOperationId(stop.getOperationId());
+            task.setTaskId(stop.getTaskId());
+            task.setState("RUNNING");
+            task.setStopState(stop.getState());
+            task.setStopAttemptCount(stop.getAttemptCount());
+            task.setStopLastError(stop.getLastError());
+            task.setClaimEpoch(taskClaimEpoch);
+            // 工人只区分「请求快照为空／非空」；非空代表创建请求可能已经发出。
+            task.setRequestJson("{\"create_request\":\"persisted\"}");
+            return task;
+        }
+
+        /** 新表扫描口径：待停止或已领取且下次处理时刻已到、租约已过期。 */
+        boolean stopDue(OffsetDateTime now) {
+            return stop != null && Set.of("PENDING", "CLAIMED").contains(stop.getState())
+                    && stop.getNextAttemptAt() != null && !stop.getNextAttemptAt().isAfter(now)
+                    && (stop.getLeaseUntil() == null || !stop.getLeaseUntil().isAfter(now));
+        }
+
+        void installAsyncTaskStoreConditions() {
+            when(tasks.findByJobId(anyLong())).thenAnswer(i ->
+                    stop != null && stop.getWaitMemberId() == (long) i.getArgument(0)
+                            ? Optional.of(asyncStopTask()) : Optional.empty());
+            when(tasks.scanStopDue(any(), any(), any(), anyLong(), anyInt())).thenAnswer(i -> {
+                OffsetDateTime now = i.getArgument(2);
+                long afterJobId = i.getArgument(3);
+                return stopDue(now) && stop.getWaitMemberId() > afterJobId
+                        ? List.of(asyncStopTask()) : List.of();
             });
-            when(stopMapper.findById(9L)).thenAnswer(i -> stop);
-            when(stopMapper.findByWaitMemberId(41L)).thenAnswer(i -> stop);
-            when(stopMapper.retry(eq(9L), any(), any(), any())).thenAnswer(i -> {
-                if (stop == null || !"CLAIMED".equals(stop.getState())
-                        || !stop.getClaimToken().equals(i.getArgument(1))
-                        || !stop.getLeaseUntil().isAfter(OffsetDateTime.now())) return 0;
-                stop.setState("PENDING"); stop.setClaimToken(null); stop.setLeaseUntil(null);
-                stop.setNextAttemptAt(i.getArgument(2)); stop.setLastError(i.getArgument(3)); return 1;
+            when(tasks.claimStop(anyLong(), anyString(), any(), any())).thenAnswer(i -> {
+                if (stop == null || stop.getWaitMemberId() != (long) i.getArgument(0)
+                        || !stopDue(i.getArgument(2))) return Optional.empty();
+                stop.setState("CLAIMED");
+                stop.setClaimedBy(i.getArgument(1));
+                stop.setLeaseUntil(i.getArgument(3));
+                stop.setAttemptCount(stop.getAttemptCount() == null ? 1 : stop.getAttemptCount() + 1);
+                taskClaimEpoch++;
+                return Optional.of(asyncStopTask());
             });
-            when(stopMapper.confirmSandboxTerminal(eq(9L), any(), any(), any())).thenAnswer(i -> {
-                DataAnalysisObservabilityCall call = null;
-                var persisted = json.readTree(run.getSnapshotJson()).path("data_analysis_observability").path("calls");
-                for (var item : persisted) if (OPERATION.equals(item.path("operationId").asText())) {
-                    call = json.treeToValue(item, DataAnalysisObservabilityCall.class);
-                }
+            when(tasks.finishStop(anyLong(), anyString(), anyLong(), any())).thenAnswer(i -> {
                 if (stop == null || !"CLAIMED".equals(stop.getState())
-                        || !stop.getClaimToken().equals(i.getArgument(1)) || !stop.getLeaseUntil().isAfter(OffsetDateTime.now())
-                        || stop.getTaskId() != null && !stop.getTaskId().equals(i.getArgument(2)) || call == null || !TASK.equals(call.taskId())
-                        || !call.terminalStatus().equals(i.getArgument(3)) || call.terminalAt() == null
-                        || call.reservation().state() != DataAnalysisReservationState.TERMINAL_CONFIRMED) return 0;
-                stop.setState("CONFIRMED"); stop.setTaskId(TASK); stop.setTerminalTaskId(TASK); stop.setTerminalStatus(i.getArgument(3));
-                stop.setClaimToken(null); stop.setLeaseUntil(null); return 1;
+                        || taskClaimEpoch != (long) i.getArgument(2)) return false;
+                // 停机确认把回查到的任务编号写回任务行（真实语句 task_id = COALESCE(NULLIF(...), task_id)）。
+                String confirmedTaskId = i.getArgument(3);
+                if (confirmedTaskId != null && !confirmedTaskId.isBlank()) stop.setTaskId(confirmedTaskId);
+                // 停机确认不携带终态；终态事实来自刚写入的用量信封，和旧语句从快照核对等价。
+                String terminalTaskId = recordedEnvelope == null ? stop.getTaskId() : recordedEnvelope.taskId();
+                String terminalStatus = recordedEnvelope == null ? "CANCELED" : recordedEnvelope.terminalStatus();
+                stop.setState("CONFIRMED");
+                stop.setTaskId(stop.getTaskId() == null ? terminalTaskId : stop.getTaskId());
+                stop.setTerminalTaskId(terminalTaskId);
+                stop.setTerminalStatus(terminalStatus);
+                stop.setTerminalConfirmedAt(OffsetDateTime.now());
+                stop.setClaimedBy(null); stop.setClaimToken(null); stop.setLeaseUntil(null);
+                stop.setLastError(null);
+                return true;
+            });
+            when(tasks.retryStop(anyLong(), anyString(), anyLong(), any(), anyString())).thenAnswer(i -> {
+                if (stop == null || !"CLAIMED".equals(stop.getState())
+                        || taskClaimEpoch != (long) i.getArgument(2)) return false;
+                stop.setState("PENDING");
+                stop.setNextAttemptAt(i.getArgument(3));
+                stop.setLastError(i.getArgument(4));
+                stop.setClaimedBy(null); stop.setClaimToken(null); stop.setLeaseUntil(null);
+                return true;
+            });
+            when(tasks.abandonStop(anyLong(), anyString(), anyLong(), anyString())).thenAnswer(i -> {
+                if (stop == null || !"CLAIMED".equals(stop.getState())) return false;
+                stop.setState("CONFIRMED");
+                stop.setLastError(i.getArgument(3));
+                stop.setClaimedBy(null); stop.setClaimToken(null); stop.setLeaseUntil(null);
+                return true;
             });
         }
     }

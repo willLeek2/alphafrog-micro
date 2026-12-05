@@ -2,11 +2,18 @@ package world.willfrog.agentlangchain.execution;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.langchain4j.model.ModelProvider;
+import dev.langchain4j.model.chat.Capability;
 import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.listener.ChatModelListener;
+import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.request.ChatRequestParameters;
+import dev.langchain4j.model.chat.response.ChatResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.RunStageConfig;
 import world.willfrog.agent.platform.config.StageLlmConfig;
+import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.service.AgentAiServiceFactory;
 import world.willfrog.agent.platform.service.AgentRunEventService;
@@ -20,6 +27,7 @@ import world.willfrog.agentlangchain.acceptance.AcceptanceRunPolicyRegistry;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * 为一次 agent run 解析 planning（规划）、execution（执行）、final-answer（最终答案）三个阶段各自使用的 ChatModel。
@@ -108,8 +116,10 @@ public class LangchainRunStageModelResolver {
                 firstNonBlank(execStageCfg.getModelName(), requestedModelName));
         var providerOrder = mergeProviderOrder(
                 resolveStageProviderOrder(execStageCfg, userProviderOrder), resolvedLlm.validProviders());
-        ChatModel executionModel = aiServiceFactory.buildArchivedChatModelWithProviderOrder(
-                resolvedLlm, providerOrder, execStageCfg.getMaxTokens());
+        ChatModel executionModel = wrapStageReasoning(
+                aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                        resolvedLlm, providerOrder, execStageCfg.getTemperature(), execStageCfg.getMaxTokens()),
+                execStageCfg.getReasoningEffort());
 
         StageLlmConfig planningStageCfg = chooseEffectiveStageConfig(
                 requestedEndpointName, requestedModelName, stageConfig.getPlanning(), run.getExt(), "planning");
@@ -122,8 +132,11 @@ public class LangchainRunStageModelResolver {
                     planningStageCfg.getEndpointName(), planningStageCfg.getModelName());
             planningProviderOrder = mergeProviderOrder(
                     resolveStageProviderOrder(planningStageCfg, userProviderOrder), planningResolved.validProviders());
-            planningModel = aiServiceFactory.buildArchivedChatModelWithProviderOrder(
-                    planningResolved, planningProviderOrder, planningStageCfg.getMaxTokens());
+            planningModel = wrapStageReasoning(
+                    aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                            planningResolved, planningProviderOrder, planningStageCfg.getTemperature(),
+                            planningStageCfg.getMaxTokens()),
+                    planningStageCfg.getReasoningEffort());
             planningEndpointName = planningResolved.endpointName();
             planningModelName = planningResolved.modelName();
         }
@@ -137,8 +150,11 @@ public class LangchainRunStageModelResolver {
                     finalAnswerStageCfg.getEndpointName(), finalAnswerStageCfg.getModelName());
             var finalProviderOrder = mergeProviderOrder(
                     resolveStageProviderOrder(finalAnswerStageCfg, userProviderOrder), finalResolved.validProviders());
-            finalAnswerModel = aiServiceFactory.buildArchivedChatModelWithProviderOrder(
-                    finalResolved, finalProviderOrder, finalAnswerStageCfg.getMaxTokens());
+            finalAnswerModel = wrapStageReasoning(
+                    aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                            finalResolved, finalProviderOrder, finalAnswerStageCfg.getTemperature(),
+                            finalAnswerStageCfg.getMaxTokens()),
+                    finalAnswerStageCfg.getReasoningEffort());
             finalAnswerEndpointName = finalResolved.endpointName();
         }
 
@@ -433,5 +449,66 @@ public class LangchainRunStageModelResolver {
     /** 判断字符串是否为 null 或仅含空白字符。 */
     private boolean isBlank(String value) {
         return value == null || value.trim().isEmpty();
+    }
+
+    private ChatModel wrapStageReasoning(ChatModel model, String reasoningEffort) {
+        if (model == null) {
+            return null;
+        }
+        return new StageReasoningChatModel(model, reasoningEffort);
+    }
+
+    /**
+     * 阶段模型包装：请求开始时把该阶段 reasoningEffort 写入 AgentContext，结束后恢复原值。
+     */
+    static final class StageReasoningChatModel implements ChatModel {
+        private final ChatModel delegate;
+        private final String reasoningEffort;
+
+        StageReasoningChatModel(ChatModel delegate, String reasoningEffort) {
+            this.delegate = delegate;
+            this.reasoningEffort = reasoningEffort;
+        }
+
+        ChatModel delegate() {
+            return delegate;
+        }
+
+        @Override
+        public ChatResponse doChat(ChatRequest request) {
+            String previous = AgentContext.getReasoningEffort();
+            try {
+                if (reasoningEffort != null && !reasoningEffort.isBlank()) {
+                    AgentContext.setReasoningEffort(reasoningEffort);
+                }
+                return delegate.doChat(request);
+            } finally {
+                if (previous == null || previous.isBlank()) {
+                    AgentContext.clearReasoningEffort();
+                } else {
+                    AgentContext.setReasoningEffort(previous);
+                }
+            }
+        }
+
+        @Override
+        public ChatRequestParameters defaultRequestParameters() {
+            return delegate.defaultRequestParameters();
+        }
+
+        @Override
+        public List<ChatModelListener> listeners() {
+            return delegate.listeners();
+        }
+
+        @Override
+        public ModelProvider provider() {
+            return delegate.provider();
+        }
+
+        @Override
+        public Set<Capability> supportedCapabilities() {
+            return delegate.supportedCapabilities();
+        }
     }
 }

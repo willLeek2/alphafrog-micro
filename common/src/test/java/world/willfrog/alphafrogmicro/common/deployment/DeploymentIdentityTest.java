@@ -29,6 +29,16 @@ class DeploymentIdentityTest {
     }
 
     @Test
+    void laneTagIsNormalizedAndBlankMeansMainLane() {
+        assertEquals(null, new DeploymentIdentity("beta-test", GENERATION, " ").laneTag());
+        assertEquals(null, new DeploymentIdentity("beta-test", GENERATION, "main-beta").laneTag());
+        assertEquals("lane-a", new DeploymentIdentity("beta-test", GENERATION, "lane-a").laneTag());
+        assertEquals(null, new DeploymentIdentity("beta-test", GENERATION).laneTag());
+        assertThrows(IllegalArgumentException.class,
+                () -> new DeploymentIdentity("beta-test", GENERATION, "Lane_A"));
+    }
+
+    @Test
     void legacyGenerationIsOnlyValidAsPersistedHistory() {
         assertEquals(DeploymentIdentity.LEGACY_GENERATION_ID,
                 DeploymentIdentity.requirePersistedGenerationId("legacy-stable"));

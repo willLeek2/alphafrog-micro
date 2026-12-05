@@ -2,11 +2,13 @@ package world.willfrog.agentlangchain.tooljob;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.dataanalysis.DagBlockingWorkerLease;
 import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.dataanalysis.ToolJobRunDisposition;
+import world.willfrog.agent.platform.mapper.AsyncToolTaskMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agent.platform.workitem.UnknownSchedulerVersionException;
@@ -14,6 +16,7 @@ import world.willfrog.agentlangchain.control.scheduler.LangchainSchedulerMetrics
 import world.willfrog.agentlangchain.control.dualpool.DualPoolToolJobExecutionContext;
 
 import java.time.Instant;
+import java.time.ZoneOffset;
 
 /**
  * executePython 分发阶段的 PostgreSQL 真相源实现。
@@ -29,6 +32,13 @@ public class PythonSandboxDispatchStoreImpl implements PythonSandboxDispatchStor
     private final ToolJobConfig config;
     private final ObjectProvider<ToolJobContinuationTracker> trackerProvider;
     private final LangchainSchedulerMetrics metrics;
+
+    /**
+     * 沙箱任务编号与轮询时刻写进异步工具任务表。测试里没有这个依赖时跳过；
+     * 第四步轮询迁到新表后这是唯一写入目标，不再允许为空。
+     */
+    @Autowired(required = false)
+    private AsyncToolTaskMapper asyncToolTaskMapper;
 
     public PythonSandboxDispatchStoreImpl(ToolJobAnchorService anchorService,
                                           ToolJobRedisCache redisCache,
@@ -99,6 +109,7 @@ public class PythonSandboxDispatchStoreImpl implements PythonSandboxDispatchStor
                                                String resumeToken, Long resumeVersion) {
         if (!applyDualPoolIdentity(runId, anchor)) return false;
         try {
+            // 完整请求由 claimPreparingWaitMember 直接写进任务行的请求快照，这里不再补写第二次。
             return anchorService.claimPreparingWaitMember(runId, anchor, groupId, memberIdentity,
                     proofJson, resumeToken, resumeVersion);
         } catch (world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException admission) {
@@ -132,7 +143,10 @@ public class PythonSandboxDispatchStoreImpl implements PythonSandboxDispatchStor
                     } catch (world.willfrog.agent.platform.wait.WaitGroupMemberPendingException pending) {
                         throw pending;
                     } catch (RuntimeException unavailable) {
-                        if (++attempts == 1 || attempts % 30 == 0) {
+                        if (++attempts >= 30) {
+                            throw unavailable;
+                        }
+                        if (attempts == 1 || attempts % 30 == 0) {
                             log.warn("SQL提交暂不能锁定读回，原线程保留预约并等待: run={} operation={} attempts={}",
                                     runId, anchor.getOperationId(), attempts);
                         }
@@ -189,17 +203,44 @@ public class PythonSandboxDispatchStoreImpl implements PythonSandboxDispatchStor
                 && !"TERMINAL".equals(anchor.getAnchorState())) {
             return false;
         }
+        boolean updated;
         if (ToolJobRunDisposition.isLiveDagBlocking(anchor.getRunDisposition())) {
-            return anchorService.updateLiveDagBlocking(
+            updated = anchorService.updateLiveDagBlocking(
                     runId,
                     anchor,
                     AgentRunStatus.EXECUTING,
                     anchor.getOperationId(),
                     anchor.getBlockingOwnerId(),
                     anchor.getBlockingLeaseUntil());
+        } else {
+            updated = anchorService.updateActive(
+                    runId, anchor, AgentRunStatus.EXECUTING, anchor.getOperationId());
         }
-        return anchorService.updateActive(
-                runId, anchor, AgentRunStatus.EXECUTING, anchor.getOperationId());
+        if (updated) {
+            recordAttachedTask(anchor);
+        }
+        return updated;
+    }
+
+    /** 沙箱任务编号证实后写任务行：编号、执行中状态、下次查询与超时时刻。 */
+    private void recordAttachedTask(ToolJobAnchor anchor) {
+        if (asyncToolTaskMapper == null || anchor.getOperationId() == null
+                || anchor.getTaskId() == null || anchor.getNextPollAt() == null) {
+            return;
+        }
+        try {
+            int rows = asyncToolTaskMapper.updateAttachedByOperation(
+                    anchor.getOperationId(), anchor.getTaskId(),
+                    anchor.getNextPollAt().atOffset(ZoneOffset.UTC),
+                    anchor.getTimeoutAt() == null ? null
+                            : anchor.getTimeoutAt().atOffset(ZoneOffset.UTC));
+            if (rows != 1) {
+                log.warn("新任务表未命中 attach 行: operation={} rows={}",
+                        anchor.getOperationId(), rows);
+            }
+        } catch (RuntimeException e) {
+            log.error("新任务表 attach 行写入失败: operation={}", anchor.getOperationId(), e);
+        }
     }
 
     @Override

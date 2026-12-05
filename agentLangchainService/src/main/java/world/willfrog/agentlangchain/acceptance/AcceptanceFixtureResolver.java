@@ -130,7 +130,8 @@ public class AcceptanceFixtureResolver {
     private DeploymentIdentity laneOf(AgentRun run, String laneUnknownCode, String laneMismatchCode) {
         DeploymentIdentity stored;
         try {
-            stored = new DeploymentIdentity(run.getDeploymentId(), run.getDeploymentGenerationId());
+            stored = new DeploymentIdentity(
+                    run.getDeploymentId(), run.getDeploymentGenerationId(), run.getLaneTag());
         } catch (RuntimeException e) {
             throw refuse(laneUnknownCode,
                     "这条 Run 的部署身份读不出来（" + e.getMessage() + "），认不出它在哪个泳道哪个代际下跑");

@@ -15,7 +15,7 @@ public interface ChildRunIntentStore {
                                                     OffsetDateTime now, OffsetDateTime leaseUntil);
 
     Optional<ChildRunOutboxDelivery> claimDueOutboxForDeployment(String owner, String claimToken,
-            OffsetDateTime now, OffsetDateTime leaseUntil, String deploymentId, String generationId);
+            OffsetDateTime now, OffsetDateTime leaseUntil, String deploymentId, String laneTag);
 
     /** 校验父控制版本与取消状态并确认受理；失败时调用方不得创建子 Run。 */
     boolean markAccepted(long outboxId, String claimToken);
@@ -46,13 +46,13 @@ public interface ChildRunIntentStore {
     List<String> listReservedRootRunIds(String afterRootRunId, int limit);
 
     List<String> listReservedRootRunIdsForDeployment(String afterRootRunId, int limit,
-            String deploymentId, String generationId);
+            String deploymentId, String laneTag);
 
     /** 启动后按意图编号扫描已受理但子 Run 尚未终态的记录；调用方需核工作项后补投。 */
     List<ChildRunIntentView> listAcceptedChildrenNeedingLaunch(long afterIntentId, int limit);
 
     List<ChildRunIntentView> listAcceptedChildrenNeedingLaunchForDeployment(long afterIntentId, int limit,
-            String deploymentId, String generationId);
+            String deploymentId, String laneTag);
 
     /** 按父 Run 扫描仍占根树容量的子执行，供取消传播与收尾。 */
     List<ChildRunIntentView> listUnsettledByParent(String parentRunId, long afterIntentId, int limit);
@@ -63,9 +63,9 @@ public interface ChildRunIntentStore {
     /** 子执行已受理但原 spawn 工具成员还未收到结果时，按意图编号补扫。 */
     List<ChildRunIntentView> listAcceptedSpawnMembersPending(long afterIntentId, int limit);
 
-    /** 仅补扫本部署代际的父 Run，避免共享库里其他部署的意图占满分页。 */
+    /** 仅补扫本部署、本泳道的父 Run，避免共享库里其他部署或泳道的意图占满分页。 */
     default List<ChildRunIntentView> listAcceptedSpawnMembersPending(String deploymentId,
-                                                                       String deploymentGenerationId,
+                                                                       String laneTag,
                                                                        long afterIntentId, int limit) {
         throw new UnsupportedOperationException("deployment-scoped spawn member scan is not implemented");
     }

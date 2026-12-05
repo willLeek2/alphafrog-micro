@@ -208,7 +208,10 @@ public class AgentRunStateStore {
         } catch (Exception e) {
             recordRedisMetric("get", false);
             log.warn("loadObservability redis get failed: runId={}, key={}, error={}", runId, key, e.getMessage());
-            return Optional.empty();
+            if (e instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new IllegalStateException("loadObservability redis get failed: runId=" + runId, e);
         }
     }
 

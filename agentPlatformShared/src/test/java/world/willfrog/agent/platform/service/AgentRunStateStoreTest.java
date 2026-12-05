@@ -85,14 +85,12 @@ class AgentRunStateStoreTest {
     }
 
     @Test
-    void loadObservability_whenGetThrows_shouldReturnEmpty() {
+    void loadObservability_whenGetThrows_shouldPropagate() {
         String runId = "run-test-3";
 
         doThrow(new RedisConnectionFailureException("connection refused"))
                 .when(valueOperations).get(anyString());
 
-        Optional<String> result = store.loadObservability(runId);
-
-        assertTrue(result.isEmpty());
+        assertThrows(RedisConnectionFailureException.class, () -> store.loadObservability(runId));
     }
 }

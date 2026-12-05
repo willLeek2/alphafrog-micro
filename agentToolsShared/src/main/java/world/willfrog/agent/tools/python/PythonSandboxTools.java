@@ -353,7 +353,7 @@ public class PythonSandboxTools {
         }
         DeploymentIdentity identity = deploymentIdentityProvider.current();
         AgentRun run = agentRunMapper.findByIdForDeployment(
-                runId, identity.deploymentId(), identity.generationId());
+                runId, identity.deploymentId(), identity.laneTag());
         if (run == null) {
             throw new IllegalStateException("当前部署找不到 Python 调用所属的 Run");
         }
@@ -393,7 +393,7 @@ public class PythonSandboxTools {
         try {
             DeploymentIdentity identity = deploymentIdentityProvider.current();
             AgentRun run = agentRunMapper.findByIdForDeployment(
-                    runId, identity.deploymentId(), identity.generationId());
+                    runId, identity.deploymentId(), identity.laneTag());
             if (run == null || run.getExt() == null || run.getExt().isBlank()) {
                 return false;
             }
@@ -930,7 +930,7 @@ public class PythonSandboxTools {
             } else {
                 DeploymentIdentity deployment = deploymentIdentityProvider.current();
                 AgentRun run = agentRunMapper.findByIdForDeployment(
-                        runId, deployment.deploymentId(), deployment.generationId());
+                        runId, deployment.deploymentId(), deployment.laneTag());
                 if (run == null || run.getToolJobAnchorJson() == null
                         || run.getToolJobAnchorJson().isBlank()) {
                     return false;

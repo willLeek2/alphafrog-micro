@@ -326,7 +326,7 @@ class ToolJobFinalizerP002Test {
         // ('EXECUTING', 'WAITING_TOOL_JOB', 'WAITING', 'CANCELED')
         AgentRunMapper mapper = newMapper();
         java.util.List<AgentRun> active = mapper.listActiveToolJobAnchorsForDeployment(
-                DEPLOYMENT_ID, GENERATION_ID, 10);
+                DEPLOYMENT_ID, null, 10);
         assertThat(active).isNotEmpty();
         assertThat(active.stream().anyMatch(r -> r.getId().equals(runId))).isTrue();
     }

@@ -79,7 +79,7 @@ public class PersistentChildRunResultReceiver {
         try {
             DeploymentIdentity deployment = ownership.requireIdentity();
             due = waitGroups.scanDueSubAgentMembers(deployment.deploymentId(),
-                    deployment.generationId(), OffsetDateTime.now(), batchSize);
+                    deployment.laneTag(), OffsetDateTime.now(), batchSize);
         } catch (RuntimeException failure) {
             log.error("子代理等待成员补扫失败，保留持久成员待重试", failure);
             return;
@@ -114,7 +114,7 @@ public class PersistentChildRunResultReceiver {
         try {
             DeploymentIdentity deployment = ownership.requireIdentity();
             page = intents.listAcceptedSpawnMembersPending(deployment.deploymentId(),
-                    deployment.generationId(), spawnScanCursor, batchSize);
+                    deployment.laneTag(), spawnScanCursor, batchSize);
         } catch (RuntimeException failure) {
             log.error("已受理子 Run 的父工具结果补扫失败", failure);
             return;

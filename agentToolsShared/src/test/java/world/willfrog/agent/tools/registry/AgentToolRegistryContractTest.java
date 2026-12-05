@@ -215,4 +215,23 @@ class AgentToolRegistryContractTest {
                 () -> AgentToolRegistry.require("nonExistentTool"));
         assertTrue(ex.getMessage().contains("nonExistentTool"));
     }
+
+    @Test
+    void asyncJobTools_matchFrozenGroundTruth() {
+        // 第四步期间 spawnSubAgent 仍要把子运行创建意图挂在等待成员行上，promoteDatasetToPlatform
+        // 是登记数据对象的业务写工具（登记接口不幂等），两者暂时列入异步作业；第五步与后续步骤
+        // 各自处理后，它们会从这里移出。
+        Set<String> expected = Set.of("executePython", "executeQuery", "spawnSubAgent",
+                "waitForSubAgent", "promoteDatasetToPlatform");
+        Set<String> actual = AgentToolRegistry.namesWithExecutionMode(
+                AgentToolRegistry.ExecutionMode.ASYNC_JOB);
+        assertEquals(expected, actual, "第四步期间异步作业是五个：两个沙箱工具、两个子智能体工具与一个业务写工具");
+    }
+
+    @Test
+    void unknownToolIsTreatedAsInline() {
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("nonExistentTool"),
+                "未登记工具不按异步作业处理，执行层会把它当一次失败结果");
+    }
 }

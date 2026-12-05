@@ -103,13 +103,13 @@ class AgentRunMapperWorkflowRestartBindingTest {
         String sql = normalizedSql(statement.getBoundSql(Map.of(
                 "startedBefore", OffsetDateTime.now(),
                 "deploymentId", "stable",
-                "deploymentGenerationId", "gen-" + "a".repeat(64),
+                "laneTag", "lane-a",
                 "limit", 100)));
         assertThat(sql)
                 .contains("started_at < ?")
                 .contains("LIMIT ?")
                 .contains("deployment_id = ?")
-                .contains("deployment_generation_id = ?")
+                .contains("lane_tag = ?")
                 .contains("'WAITING_TOOL_JOB'")
                 .contains("'CANCELING'")
                 .contains("COALESCE(tool_job_anchor_json, '{}'::jsonb) <> '{}'::jsonb")
@@ -122,7 +122,7 @@ class AgentRunMapperWorkflowRestartBindingTest {
         String recovery = normalizedSql(statement("listStartupRecoveryCandidatesForDeployment").getBoundSql(Map.of(
                 "startedBefore", OffsetDateTime.now(),
                 "deploymentId", "stable",
-                "deploymentGenerationId", "gen-" + "a".repeat(64),
+                "laneTag", "lane-a",
                 "limit", 100)));
         assertThat(insert).contains("lane_tag");
         assertThat(recovery).contains("lane_tag");
@@ -157,7 +157,7 @@ class AgentRunMapperWorkflowRestartBindingTest {
         String sql = normalizedSql(statement("claimStartupRestartForDeployment").getBoundSql(Map.of(
                 "id", "run-1",
                 "deploymentId", "stable",
-                "deploymentGenerationId", "gen-" + "a".repeat(64),
+                "laneTag", "lane-a",
                 "expectedStatus", AgentRunStatus.EXECUTING,
                 "expectedRestartAttempt", 0,
                 "maxRestartAttempts", 1)));
@@ -169,7 +169,8 @@ class AgentRunMapperWorkflowRestartBindingTest {
                 .contains("restart_attempt = ?")
                 .contains("restart_attempt < ?")
                 .contains("deployment_id = ?")
-                .contains("deployment_generation_id = ?")
+                .contains("lane_tag = ?")
+                .doesNotContain("deployment_generation_id = ?")
                 .contains("COALESCE(tool_job_anchor_json, '{}'::jsonb) = '{}'::jsonb")
                 .doesNotContain("execution_checkpoint_json = '{}'::jsonb");
     }
@@ -226,7 +227,7 @@ class AgentRunMapperWorkflowRestartBindingTest {
     }
 
     @Test
-    void admissionClaimAndDiscoveryQueriesAlwaysCompareDeploymentIdentity() {
+    void admissionClaimAndDiscoveryQueriesAlwaysCompareDeploymentAndLane() {
         for (String id : List.of(
                 "findByIdForDeployment",
                 "findByIdAndUserForDeployment",
@@ -242,7 +243,8 @@ class AgentRunMapperWorkflowRestartBindingTest {
             String sql = normalizedSql(statement(id).getBoundSql(parameters));
             assertThat(sql).as(id)
                     .contains("deployment_id = ?")
-                    .contains("deployment_generation_id = ?");
+                    .contains("lane_tag = ?")
+                    .doesNotContain("deployment_generation_id = ?");
         }
     }
 
@@ -267,7 +269,7 @@ class AgentRunMapperWorkflowRestartBindingTest {
             assertThat(sql).as(id)
                     .contains("status = ?")
                     .doesNotContain("deployment_id")
-                    .doesNotContain("deployment_generation_id")
+                    .doesNotContain("deployment_generation_id = ?")
                     .doesNotContain("status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')");
         }
 
@@ -331,15 +333,17 @@ class AgentRunMapperWorkflowRestartBindingTest {
 
     @Test
     void onlyResumeLauncherClaimsKeepTheDeploymentFence() {
-        // 认领入口（README/清单里的 claim 点）保留部署代际栅栏：只允许本代际赢下。
+        // 认领入口（README/清单里的 claim 点）保留部署与泳道栅栏：只允许本部署、本泳道赢下。
         for (String id : List.of("claimResumeLauncher", "takeoverExpiredResumeLauncher")) {
             Map<String, Object> parameters = new HashMap<>();
             parameters.put("deploymentIdentity",
                     new DeploymentIdentity("beta-a", "gen-" + "a".repeat(64)));
+            parameters.put("laneTag", "lane-a");
             String sql = normalizedSql(statement(id).getBoundSql(parameters));
             assertThat(sql).as(id)
                     .contains("deployment_id = ?")
-                    .contains("deployment_generation_id = ?");
+                    .contains("lane_tag = ?")
+                    .doesNotContain("deployment_generation_id = ?");
         }
 
         // 认领之后的业务 CAS 只用业务字段（operationId、token、leaseVersion、owner、status）。
@@ -369,7 +373,7 @@ class AgentRunMapperWorkflowRestartBindingTest {
             String sql = normalizedSql(statement(id).getBoundSql(Map.of()));
             assertThat(sql).as(id)
                     .doesNotContain("deployment_id")
-                    .doesNotContain("deployment_generation_id");
+                    .doesNotContain("deployment_generation_id = ?");
         }
     }
 
@@ -425,7 +429,7 @@ class AgentRunMapperWorkflowRestartBindingTest {
                 case "startedBefore" -> OffsetDateTime.now();
                 case "ttlExpiresAt" -> OffsetDateTime.now();
                 case "deploymentId" -> "stable";
-                case "deploymentGenerationId" -> "gen-" + "a".repeat(64);
+                case "laneTag" -> "lane-a";
                 case "status" -> AgentRunStatus.EXECUTING;
                 case "expectedStatus" -> AgentRunStatus.EXECUTING;
                 case "limit", "expectedRestartAttempt", "maxRestartAttempts" -> 1;

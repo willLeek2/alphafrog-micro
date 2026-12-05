@@ -443,7 +443,8 @@ class NodeWorkItemMapperBindingTest {
     @Test
     void columnsAreAliasedWhenTheQueryJoinsTheRunTable() {
         for (String id : List.of("listUnfinishedByRunSchedulerVersion",
-                "listUnfinishedByRunSchedulerVersionForDeployment")) {
+                "listUnfinishedByRunSchedulerVersionForDeployment",
+                "scanUnreleasedExitedCandidates")) {
             String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
                     .getSqlSource().getBoundSql(dummyParams(id)).getSql());
             assertThat(sql).as(id + " 连了 Run 主表，才需要这条保护").contains("JOIN alphafrog_agent_run");
@@ -502,6 +503,41 @@ class NodeWorkItemMapperBindingTest {
                 .contains("ORDER BY COALESCE((SELECT c.dispatch_served_round");
         assertThat(sql).as("还没有协调资格记录的图按 0 处理，不因此被跳过")
                 .contains("), 0)");
+    }
+
+    /**
+     * 退出额度对账的候选扫描：退出依据只剩租约列，状态范围仍是四种终态加两种挂起状态，
+     * 并且限本部署、本泳道。
+     *
+     * <p>租约为空是合法凭据：挂起链两条语句与从等待中取消都会把租约写成空值，只等「租约已到期」
+     * 会让这些行永远扫不出来。状态范围收窄成「仍非终态」同样会让终态里泄漏的额度没有归还路径。
+     * 这两件事在只跑单测的机器上看不出来，所以按渲染出来的 SQL 逐项核。</p>
+     */
+    @Test
+    void exitedCandidateScanUsesTheLeaseColumnAndStaysInsideThisDeployment() {
+        String id = "scanUnreleasedExitedCandidates";
+        String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
+                .getSqlSource().getBoundSql(dummyParams(id)).getSql());
+        assertThat(sql).as("四种终态加两种挂起状态，一条都不能少")
+                .contains("wi.state IN ('RESULT_COMMITTED', 'EXECUTION_FAILED', 'CANCELED', 'STALE', "
+                        + "'WAITING', 'RESUMABLE')");
+        assertThat(sql).as("退出依据是租约列：按服务端时钟已到期，或为空")
+                .contains("(wi.lease_expires_at IS NULL OR wi.lease_expires_at <= CURRENT_TIMESTAMP)");
+        assertThat(sql).as("只归还 CONFIRMED 的 ACTIVE_NODE 额度，操作编号带旧领取代际")
+                .contains("o.operation_id = 'active-node:' || wi.id || ':' || wi.claim_epoch")
+                .contains("o.kind = 'ACTIVE_NODE' AND o.state = 'CONFIRMED'");
+        assertThat(sql).as("限本部署、本泳道，写法与 listTerminalRunIdsWithUnfinishedWork 一致")
+                .contains("JOIN alphafrog_agent_run r ON r.id = wi.run_id")
+                .contains("r.deployment_id = ?")
+                .contains("r.lane_tag IS NULL");
+
+        Map<String, Object> laneParams = dummyParams(id);
+        laneParams.put("laneTag", "lane-a");
+        String laneSql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
+                .getSqlSource().getBoundSql(laneParams).getSql());
+        assertThat(laneSql).as("泳道非空时按泳道相等过滤，不再取空泳道的行")
+                .contains("r.lane_tag = ?")
+                .doesNotContain("r.lane_tag IS NULL");
     }
 
     // ===== 参数绑定 =====

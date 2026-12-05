@@ -13,7 +13,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.data.redis.core.ZSetOperations;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.childrun.ChildRunAcceptanceControls;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -262,14 +261,12 @@ class AgentRunEventServiceTest {
         assertEquals(7, realService.findMaxSeqFromDatabase("r1"));
         verify(redisTemplate, never()).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
 
-        @SuppressWarnings("unchecked")
-        ZSetOperations<String, String> zSetOperations = org.mockito.Mockito.mock(ZSetOperations.class);
-        when(redisTemplate.opsForZSet()).thenReturn(zSetOperations);
-        when(zSetOperations.rangeByScoreWithScores(anyString(), any(Double.class), any(Double.class), eq(0L), eq(20L)))
-                .thenReturn(Set.of());
-
-        assertTrue(realService.listByRunIdAfterSeq("r1", 2, 20).isEmpty());
-        verify(redisTemplate).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
+        assertEquals(List.of(pending), realService.listByRunIdAfterSeq("r1", 2, 20));
+        assertEquals(List.of(pending), realService.listLatestByRunId("r1", 5));
+        assertEquals(List.of(pending), realService.listByRunId("r1"));
+        assertEquals(pending, realService.findLatestByRunId("r1"));
+        assertEquals(7, realService.findMaxSeq("r1"));
+        verify(redisTemplate, never()).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
     }
 
     @Test
@@ -470,7 +467,8 @@ class AgentRunEventServiceTest {
         // 创建这条路不再回头读一次 Run：接收事实直接跟在刚插入的那一行后面写。
         AgentRun run = run("r-test", "u-test");
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString())).thenReturn(run);
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run);
 
         service.createRun("u-test", "hello", "{\"executionMode\":\" dag \"}",
                 "idem", "m", "e", false, "openrouter", 2, false, "{}",
@@ -502,7 +500,7 @@ class AgentRunEventServiceTest {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.increment(anyString())).thenReturn(1L);
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString()))
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
                 .thenReturn(run("r-workspace", "u-workspace"));
 
         service.createRun("u-workspace", "hello", "{}", "workspace-idem", "m", "e",
@@ -538,7 +536,7 @@ class AgentRunEventServiceTest {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.increment(anyString())).thenReturn(1L);
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString()))
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
                 .thenReturn(run("r-workspace-hot", "u-workspace-hot"));
 
         createWorkspaceTestRun("disabled");
@@ -573,7 +571,8 @@ class AgentRunEventServiceTest {
         when(valueOperations.increment(anyString())).thenReturn(1L);
         AgentRun run = run("r-candidate", "u-candidate");
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString())).thenReturn(run);
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run);
 
         service.createRun("u-candidate", "hello", "{}",
                 "idem-candidate", "m", "e", false, "openrouter", 2, false, "{}",
@@ -592,7 +591,8 @@ class AgentRunEventServiceTest {
 
         AgentRun run = run("r-test2", "u-test2");
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString())).thenReturn(run);
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run);
 
         service.createRun("u-test2", "hello", "{}", "idem", "m", "e", false,
                 "openrouter", 2, false, "{}", DEPLOYMENT_ID,
@@ -610,7 +610,7 @@ class AgentRunEventServiceTest {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.increment(anyString())).thenReturn(1L);
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString()))
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
                 .thenReturn(run("r-artifact", "u-artifact"));
 
         service.createRun("u-artifact", "hello", "{}", "idem", "m", "e",

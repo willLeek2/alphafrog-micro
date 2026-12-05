@@ -69,7 +69,7 @@ class PythonRiskPreflightTest {
                 .setOperationId("run:durable-tool:1").setCode("print(1)").build()));
         AgentRun run = new AgentRun();
         run.setToolJobAnchorJson(anchor.toJson());
-        when(runs.findByIdForDeployment("run", "deployment", generation)).thenReturn(run);
+        when(runs.findByIdForDeployment("run", "deployment", null)).thenReturn(run);
 
         assertNull(ReflectionTestUtils.invokeMethod(tools,
                 "reviewPythonBeforeWorkspace", "run", "print(1)"));

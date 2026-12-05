@@ -114,9 +114,8 @@ public class MybatisRunServiceLeaseStore implements RunServiceLeaseStore {
 
     private static void requireScope(ServiceOwnershipScope scope) {
         if (scope == null
-                || scope.deploymentId() == null || scope.deploymentId().isBlank()
-                || scope.deploymentGenerationId() == null || scope.deploymentGenerationId().isBlank()) {
-            throw new IllegalArgumentException("续期和强制接手必须带上部署和代际");
+                || scope.deploymentId() == null || scope.deploymentId().isBlank()) {
+            throw new IllegalArgumentException("续期和强制接手必须带上部署");
         }
     }
 

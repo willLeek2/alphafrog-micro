@@ -89,15 +89,33 @@
         AND segment_sequence = #{segmentSequence}
     </sql>
 
+    <!--
+      业务已交出节点、退出回执可能随进程崩溃丢失的领取代际，限本部署、本泳道。
+      「旧执行者已退出」只看租约列：按数据库服务端时钟已到期，或为空值（挂起链两条语句与
+      从等待中取消都会把租约写成空值，空租约表示这一段已不再由任何执行者持有）。
+      状态范围是四种终态加两种挂起状态，不能收窄成「仍非终态」，否则终态里泄漏的额度没有归还路径。
+    -->
     <select id="scanUnreleasedExitedCandidates" resultMap="NodeWorkItemResultMap">
         SELECT <include refid="workItemColumnsAliased"/>
           FROM alphafrog_agent_run_work_item wi
+          JOIN alphafrog_agent_run r ON r.id = wi.run_id
           JOIN alphafrog_agent_run_tree_budget_operation o
             ON o.operation_id = 'active-node:' || wi.id || ':' || wi.claim_epoch
            AND o.kind = 'ACTIVE_NODE' AND o.state = 'CONFIRMED'
          WHERE wi.state IN ('RESULT_COMMITTED', 'EXECUTION_FAILED', 'CANCELED', 'STALE',
                             'WAITING', 'RESUMABLE')
            AND wi.claimed_by IS NOT NULL
+           AND (wi.lease_expires_at IS NULL OR wi.lease_expires_at &lt;= CURRENT_TIMESTAMP)
+           AND r.deployment_id = #{deploymentId}
+           AND
+           <choose>
+             <when test="laneTag == null">
+               r.lane_tag IS NULL
+             </when>
+             <otherwise>
+               r.lane_tag = #{laneTag}
+             </otherwise>
+           </choose>
            AND wi.id &gt; #{afterId}
          ORDER BY wi.id
          LIMIT #{limit}
@@ -267,7 +285,6 @@
         WHERE r.scheduler_version = #{schedulerVersion}
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
           AND
           <choose>
             <when test="laneTag == null">
@@ -288,7 +305,6 @@
         WHERE r.scheduler_version = #{schedulerVersion}
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
           AND
           <choose>
             <when test="laneTag == null">
@@ -311,7 +327,6 @@
         WHERE r.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
           AND
           <choose>
             <when test="laneTag == null">

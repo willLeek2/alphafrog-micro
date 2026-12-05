@@ -18,8 +18,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 认领/受理入口的归属判定：本代际放行、他代际拒绝、部署身份缺失 fail-closed。
- * 业务包不再自己比对部署身份，全部经由本类。
+ * 认领/受理入口的归属判定：本部署本泳道放行、别的泳道拒绝、部署身份缺失 fail-closed。
+ * 业务包不再自己比对部署身份与泳道，全部经由本类。
  */
 class RunOwnershipGatewayTest {
 
@@ -31,10 +31,10 @@ class RunOwnershipGatewayTest {
             GatewayTestFixtures.identityProvider("beta-test", GENERATION), runMapper);
 
     @Test
-    void ownsAdmitsSameGenerationRowAndRejectsAnotherGenerationOrMissingRow() {
-        when(runMapper.findById("run-mine")).thenReturn(run("run-mine", "beta-test", GENERATION));
+    void ownsAdmitsSameLaneRowAndRejectsAnotherLaneOrMissingRow() {
+        when(runMapper.findById("run-mine")).thenReturn(run("run-mine", "beta-test", null));
         when(runMapper.findById("run-other"))
-                .thenReturn(run("run-other", "beta-test", OTHER_GENERATION));
+                .thenReturn(run("run-other", "beta-test", "lane-other"));
 
         assertThat(gateway.owns("run-mine")).isTrue();
         assertThat(gateway.owns("run-other")).isFalse();
@@ -47,15 +47,15 @@ class RunOwnershipGatewayTest {
             throw new IllegalStateException("AF_DEPLOYMENT_ID is required");
         }, runMapper);
 
-        assertThatThrownBy(() -> failClosed.owns(run("run-mine", "beta-test", GENERATION)))
+        assertThatThrownBy(() -> failClosed.owns(run("run-mine", "beta-test", null)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("AF_DEPLOYMENT_ID");
     }
 
     @Test
-    void userAdmissionRejectsForeignGenerationWithUserVisibleError() {
+    void userAdmissionRejectsForeignLaneWithUserVisibleError() {
         when(runMapper.findByIdAndUserForDeployment(
-                "run-other", "user-1", "beta-test", GENERATION)).thenReturn(null);
+                "run-other", "user-1", "beta-test", null)).thenReturn(null);
 
         assertThatThrownBy(() -> gateway.requireOwnedRunForUser("run-other", "user-1"))
                 .isInstanceOf(IllegalStateException.class)
@@ -64,9 +64,9 @@ class RunOwnershipGatewayTest {
 
     @Test
     void userAdmissionReturnsOwnedRow() {
-        AgentRun mine = run("run-mine", "beta-test", GENERATION);
+        AgentRun mine = run("run-mine", "beta-test", null);
         when(runMapper.findByIdAndUserForDeployment(
-                "run-mine", "user-1", "beta-test", GENERATION)).thenReturn(mine);
+                "run-mine", "user-1", "beta-test", null)).thenReturn(mine);
 
         assertThat(gateway.requireOwnedRunForUser("run-mine", "user-1")).isSameAs(mine);
     }
@@ -78,11 +78,11 @@ class RunOwnershipGatewayTest {
         gateway.listStuckAtCasStatusAnchors(20);
         gateway.listStartupRecoveryCandidates(OffsetDateTime.now(), 30);
 
-        verify(runMapper).listActiveToolJobAnchorsForDeployment("beta-test", GENERATION, 100);
-        verify(runMapper).listResumeReadyAnchorsForDeployment("beta-test", GENERATION, 50);
-        verify(runMapper).listStuckAtCasStatusAnchorsForDeployment("beta-test", GENERATION, 20);
+        verify(runMapper).listActiveToolJobAnchorsForDeployment("beta-test", null, 100);
+        verify(runMapper).listResumeReadyAnchorsForDeployment("beta-test", null, 50);
+        verify(runMapper).listStuckAtCasStatusAnchorsForDeployment("beta-test", null, 20);
         verify(runMapper).listStartupRecoveryCandidatesForDeployment(
-                any(OffsetDateTime.class), eq("beta-test"), eq(GENERATION), eq(30));
+                any(OffsetDateTime.class), eq("beta-test"), org.mockito.ArgumentMatchers.isNull(), eq(30));
     }
 
     @Test
@@ -90,11 +90,11 @@ class RunOwnershipGatewayTest {
         when(runMapper.claimResumeLauncher(
                 eq("run-mine"), any(String.class), eq(AgentRunStatus.EXECUTING),
                 eq(AgentRunStatus.WAITING_TOOL_JOB), eq("token-1"), eq(3L), eq("owner-a"), eq(30L),
-                any(DeploymentIdentity.class))).thenReturn(1);
+                any(DeploymentIdentity.class), org.mockito.ArgumentMatchers.isNull())).thenReturn(1);
         when(runMapper.claimResumeLauncher(
                 eq("run-other"), any(String.class), eq(AgentRunStatus.EXECUTING),
                 eq(AgentRunStatus.WAITING_TOOL_JOB), eq("token-1"), eq(3L), eq("owner-a"), eq(30L),
-                any(DeploymentIdentity.class))).thenReturn(0);
+                any(DeploymentIdentity.class), org.mockito.ArgumentMatchers.isNull())).thenReturn(0);
 
         assertThat(gateway.claimResumeLauncher(
                 "run-mine", anchor(), AgentRunStatus.EXECUTING, AgentRunStatus.WAITING_TOOL_JOB,
@@ -120,12 +120,12 @@ class RunOwnershipGatewayTest {
         assertThat(gateway.requireIdentity().generationId()).isEqualTo(GENERATION);
     }
 
-    private static AgentRun run(String id, String deploymentId, String generationId) {
+    private static AgentRun run(String id, String deploymentId, String laneTag) {
         AgentRun run = new AgentRun();
         run.setId(id);
         run.setUserId("user-1");
         run.setDeploymentId(deploymentId);
-        run.setDeploymentGenerationId(generationId);
+        run.setLaneTag(laneTag);
         run.setStatus(AgentRunStatus.WAITING_TOOL_JOB);
         return run;
     }

@@ -43,7 +43,7 @@ class LangchainFollowUpServiceTest {
     @Test
     void sendMessageRejectsNonCompletedRun() {
         AgentRun running = run(AgentRunStatus.EXECUTING);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(running);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(running);
 
@@ -67,7 +67,7 @@ class LangchainFollowUpServiceTest {
         userMessage.setId(99L);
         userMessage.setSeq(2);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(completed);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(received);
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(received);
         when(eventService.shouldMarkExpired(completed)).thenReturn(false);
@@ -75,7 +75,7 @@ class LangchainFollowUpServiceTest {
         when(messageService.createUserMessage(eq("r1"), eq("follow up"), any())).thenReturn(userMessage);
         when(eventService.nextTtlExpiresAt()).thenReturn(OffsetDateTime.now().plusHours(1));
         when(runMapper.admitFollowUpForDeployment(
-                eq("r1"), eq("u1"), eq("stable"), eq(GENERATION), any())).thenReturn(1);
+                eq("r1"), eq("u1"), eq("stable"), isNull(), any())).thenReturn(1);
 
         var response = service.sendMessage(SendAgentMessageRequest.newBuilder()
                 .setUserId("u1")
@@ -87,7 +87,7 @@ class LangchainFollowUpServiceTest {
 
         assertEquals("accepted", response.getStatus());
         verify(runMapper).admitFollowUpForDeployment(
-                eq("r1"), eq("u1"), eq("stable"), eq(GENERATION), any());
+                eq("r1"), eq("u1"), eq("stable"), isNull(), any());
         verify(pipeline).launchAsync(received);
     }
 
@@ -142,7 +142,7 @@ class LangchainFollowUpServiceTest {
         userMessage.setId(99L);
         userMessage.setSeq(2);
         when(readService.requireWritableRun("r1", "u1")).thenReturn(completed);
-        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", GENERATION))
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
                 .thenReturn(completed);
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(received);
         when(eventService.shouldMarkExpired(completed)).thenReturn(false);
@@ -151,7 +151,7 @@ class LangchainFollowUpServiceTest {
                 .thenReturn(userMessage);
         when(eventService.nextTtlExpiresAt()).thenReturn(OffsetDateTime.now().plusHours(1));
         when(runMapper.admitFollowUpForDeployment(
-                eq("r1"), eq("u1"), eq("stable"), eq(GENERATION), any())).thenReturn(1);
+                eq("r1"), eq("u1"), eq("stable"), isNull(), any())).thenReturn(1);
 
         PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
         TransactionStatus transactionStatus = mock(TransactionStatus.class);

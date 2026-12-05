@@ -343,7 +343,7 @@ public class LangchainRunReadService {
     public AgentRunStatusMessage getStatus(GetAgentRunStatusRequest request) {
         AgentRun run = request.getIsAdmin()
                 ? requireReadableRunForAdmin(request.getId())
-                : requireReadableRun(request.getId(), request.getUserId());
+                : requireOwnedRunForStatus(request.getId(), request.getUserId());
         return statusReadModel().build(run, request.getIsAdmin());
     }
 
@@ -513,6 +513,16 @@ public class LangchainRunReadService {
 
     AgentRun requireReadableRun(String id, String userId) {
         return requireRun(id, userId);
+    }
+
+    private AgentRun requireOwnedRunForStatus(String id, String userId) {
+        String safeId = requireId(id, "id");
+        String safeUserId = requireUserId(userId);
+        AgentRun run = runMapper.findByIdAndUser(safeId, safeUserId);
+        if (run == null) {
+            throw new IllegalArgumentException("run not found");
+        }
+        return run;
     }
 
     AgentRun requireReadableRunForAdmin(String id) {

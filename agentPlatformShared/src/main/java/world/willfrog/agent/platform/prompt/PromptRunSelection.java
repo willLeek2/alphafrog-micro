@@ -184,9 +184,7 @@ public record PromptRunSelection(
         checkText(selection.getRoot().getRootId());
         checkText(selection.getTarget().getEnvironment());
         checkText(selection.getTarget().getTargetScopeInstanceId());
-        checkText(selection.getTarget().getTargetDeploymentId());
-        // 逻辑目标由创建身份确定，主范围允许空路由标签。
-        checkText(selection.getTarget().getExpectedTargetGenerationId());
+        // 环境名与平台实例编号必填；主范围允许空路由标签。部署编号和构建代际可随请求携带。
         checkText(selection.getSelectionId());
         checkText(selection.getSelectionKey());
         check(selection.hasSelectedTarget() && selection.getSelectedTarget().hasPromptSetVersion(),
@@ -228,8 +226,6 @@ public record PromptRunSelection(
                 check(selection.getOrigin().getDefaultRevision() == 0, "结束固定集合不能使用普通默认修订");
             }
             case ORDINARY_DEFAULT -> {
-                check(experiment.hasAssignmentId(), "实验普通默认缺少分配编号");
-                checkText(experiment.getAssignmentId());
                 validateExperimentDefault(selection, source);
             }
             default -> throw blocked("整组提示词实验的实际来源种类无效");

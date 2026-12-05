@@ -90,18 +90,20 @@ public interface WaitGroupStore {
      * 找出父 Run 已经终止或留下持久取消意图、但等待链仍开放的组。
      * 按组编号分页，供进程重启和取消收尾失败后继续排入外部停机任务。
      */
-    default List<WaitGroup> scanOpenGroupsWithStoppedRun(long afterGroupId, int limit) {
+    default List<WaitGroup> scanOpenGroupsWithStoppedRun(String deploymentId, String laneTag,
+                                                          long afterGroupId, int limit) {
         throw new UnsupportedOperationException("stopped run wait-group scan is not implemented");
     }
 
     /** 按组编号分页找出已取消、但有已派发 Python 成员缺少停机任务的组。 */
-    default List<WaitGroup> scanCanceledGroupsMissingStopTasks(long afterGroupId, int limit) {
+    default List<WaitGroup> scanCanceledGroupsMissingStopTasks(String deploymentId, String laneTag,
+                                                               long afterGroupId, int limit) {
         throw new UnsupportedOperationException("canceled member stop scan is not implemented");
     }
 
     /** 旧派发线程退出后，找到仍保留创建前请求证明的 Python 成员。 */
     default List<WaitMember> scanPendingPythonMembersWithProof(String deploymentId,
-                                                                String deploymentGenerationId,
+                                                                String laneTag,
                                                                 long afterMemberId, int limit) {
         throw new UnsupportedOperationException("pending Python recovery scan is not implemented");
     }
@@ -141,13 +143,13 @@ public interface WaitGroupStore {
      */
     List<WaitMember> scanDueMembers(OffsetDateTime now, int limit);
 
-    /** 只返回本部署代际到期的 Python 成员，避免共享队列中的其他部署占满分页。 */
-    List<WaitMember> scanDueMembers(String deploymentId, String deploymentGenerationId,
+    /** 只返回本部署、本泳道到期的 Python 成员，避免共享队列中的其他部署或泳道占满分页。 */
+    List<WaitMember> scanDueMembers(String deploymentId, String laneTag,
                                     OffsetDateTime now, int limit);
 
     /** 启动恢复容量账本时分页核对尚未收尾的 Python 成员。 */
     default List<WaitMember> scanUnresolvedPythonMembersForCapacity(String deploymentId,
-                                                                      String deploymentGenerationId,
+                                                                      String laneTag,
                                                                       long afterMemberId, int limit) {
         throw new UnsupportedOperationException("Python capacity member scan is not implemented");
     }
@@ -157,8 +159,8 @@ public interface WaitGroupStore {
         throw new UnsupportedOperationException("sub-agent member scan is not implemented");
     }
 
-    /** 只返回本部署代际到期的子代理成员，避免共享队列中的其他部署占满分页。 */
-    default List<WaitMember> scanDueSubAgentMembers(String deploymentId, String deploymentGenerationId,
+    /** 只返回本部署、本泳道到期的子代理成员，避免共享队列中的其他部署或泳道占满分页。 */
+    default List<WaitMember> scanDueSubAgentMembers(String deploymentId, String laneTag,
                                                      OffsetDateTime now, int limit) {
         throw new UnsupportedOperationException("deployment-scoped sub-agent member scan is not implemented");
     }
@@ -230,9 +232,9 @@ public interface WaitGroupStore {
      */
     List<RecoveryNotification> scanDueRecoveryNotifications(int limit);
 
-    /** 只扫描本部署代际的到期通知，防止共享数据库中其他部署的通知占满批次。 */
+    /** 只扫描本部署、本泳道的到期通知，防止共享数据库中其他部署或泳道的通知占满批次。 */
     default List<RecoveryNotification> scanDueRecoveryNotifications(String deploymentId,
-                                                                    String deploymentGenerationId, int limit) {
+                                                                    String laneTag, int limit) {
         throw new UnsupportedOperationException("deployment-scoped recovery scan is not implemented");
     }
 

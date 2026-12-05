@@ -84,7 +84,7 @@ public final class WebSearchPromptTestFixture {
         });
         RacingTransport transport = new RacingTransport(service, new RacingClientSettings(settings::get));
         RacingPromptClient prompts = new RacingPromptClient(transport);
-        preparation = new SearchPromptPreparation(prompts, new RacingPromptSetReader(prompts), new RacingInputClient(transport));
+        preparation = new SearchPromptPreparation(new RacingPromptSetReader(prompts), new RacingInputClient(transport));
     }
 
     public WebSearchRequest request(String query) {

@@ -443,7 +443,7 @@ public class ToolJobStartupRecovery {
             List<WaitMember> page;
             try {
                 page = waitGroupStore.scanUnresolvedPythonMembersForCapacity(
-                        identity.deploymentId(), identity.generationId(), afterId, pageSize);
+                        identity.deploymentId(), identity.laneTag(), afterId, pageSize);
             } catch (RuntimeException scanFailure) {
                 log.error("Cannot scan unresolved Python wait members; capacity admission remains closed", scanFailure);
                 quarantined.add("wait-member-scan-after:" + afterId);

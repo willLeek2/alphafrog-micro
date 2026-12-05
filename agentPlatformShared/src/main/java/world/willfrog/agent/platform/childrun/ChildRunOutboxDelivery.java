@@ -9,6 +9,6 @@ public record ChildRunOutboxDelivery(
         String goal, String context, String childModelName, String childEndpointName,
         int childMaxSteps,
         String parentSchedulerVersion,
-        String parentDeploymentId, String parentDeploymentGenerationId,
+        String parentDeploymentId, String parentDeploymentGenerationId, String parentLaneTag,
         String parentConfigSnapshotDigest) {
 }

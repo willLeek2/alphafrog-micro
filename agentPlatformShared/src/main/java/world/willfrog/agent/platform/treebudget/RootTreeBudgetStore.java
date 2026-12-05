@@ -17,6 +17,14 @@ public interface RootTreeBudgetStore {
     /** 原子占用一个额度；同一操作身份重放返回原状态，不重复占用。 */
     State reserve(String rootRunId, String operationId, Kind kind, long limit);
 
+    /**
+     * 预占并确认一次已经发生的调用（只用于 LLM_CALL 与 TOOL_CALL）。
+     *
+     * <p>在一个事务里完成「按操作身份去重 + 条件自增 + 置为已确认」：同一操作身份重放不重复计数，
+     * 上限写满时返回拒绝且不留下操作记录。上限不大于 0 表示不设次数上限，直接返回已确认，不读写额度表。</p>
+     */
+    State reserveConfirmed(String rootRunId, String operationId, Kind kind, long limit);
+
     /** 确认一次已经发生的调用，或确认节点/等待已进入对应状态。 */
     State confirm(String operationId);
 

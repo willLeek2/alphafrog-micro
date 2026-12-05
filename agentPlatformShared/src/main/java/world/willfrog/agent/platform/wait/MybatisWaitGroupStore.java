@@ -323,19 +323,23 @@ public class MybatisWaitGroupStore implements WaitGroupStore {
     }
 
     @Override
-    public List<WaitGroup> scanOpenGroupsWithStoppedRun(long afterGroupId, int limit) {
-        if (afterGroupId < 0 || limit < 1 || limit > 1000) {
+    public List<WaitGroup> scanOpenGroupsWithStoppedRun(String deploymentId, String laneTag,
+                                                         long afterGroupId, int limit) {
+        if (deploymentId == null || deploymentId.isBlank()
+                || afterGroupId < 0 || limit < 1 || limit > 1000) {
             throw new IllegalArgumentException("已停止 Run 的等待组分页参数无效");
         }
-        return mapper.scanOpenGroupsWithStoppedRun(afterGroupId, limit);
+        return mapper.scanOpenGroupsWithStoppedRun(deploymentId, laneTag, afterGroupId, limit);
     }
 
     @Override
-    public List<WaitGroup> scanCanceledGroupsMissingStopTasks(long afterGroupId, int limit) {
-        if (afterGroupId < 0 || limit < 1 || limit > 1000) {
+    public List<WaitGroup> scanCanceledGroupsMissingStopTasks(String deploymentId, String laneTag,
+                                                               long afterGroupId, int limit) {
+        if (deploymentId == null || deploymentId.isBlank()
+                || afterGroupId < 0 || limit < 1 || limit > 1000) {
             throw new IllegalArgumentException("已取消组停机补扫分页参数无效");
         }
-        return mapper.scanCanceledGroupsMissingStopTasks(afterGroupId, limit);
+        return mapper.scanCanceledGroupsMissingStopTasks(deploymentId, laneTag, afterGroupId, limit);
     }
 
     @Override
@@ -400,42 +404,39 @@ public class MybatisWaitGroupStore implements WaitGroupStore {
     }
 
     @Override
-    public List<WaitMember> scanDueMembers(String deploymentId, String deploymentGenerationId,
+    public List<WaitMember> scanDueMembers(String deploymentId, String laneTag,
                                            OffsetDateTime now, int limit) {
-        if (deploymentId == null || deploymentId.isBlank()
-                || deploymentGenerationId == null || deploymentGenerationId.isBlank()) {
+        if (deploymentId == null || deploymentId.isBlank()) {
             throw new IllegalArgumentException("部署身份不能为空");
         }
         if (now == null || limit < 1 || limit > 1000) {
             throw new IllegalArgumentException("成员扫描参数无效");
         }
-        return mapper.scanDueMembersForDeployment(deploymentId, deploymentGenerationId, now, limit);
+        return mapper.scanDueMembersForDeployment(deploymentId, laneTag, now, limit);
     }
 
     @Override
     public List<WaitMember> scanUnresolvedPythonMembersForCapacity(String deploymentId,
-                                                                     String deploymentGenerationId,
+                                                                     String laneTag,
                                                                      long afterMemberId, int limit) {
         if (deploymentId == null || deploymentId.isBlank()
-                || deploymentGenerationId == null || deploymentGenerationId.isBlank()
                 || afterMemberId < 0 || limit < 1 || limit > 1000) {
             throw new IllegalArgumentException("Python 容量恢复成员分页参数无效");
         }
         return mapper.scanUnresolvedPythonMembersForCapacity(
-                deploymentId, deploymentGenerationId, afterMemberId, limit);
+                deploymentId, laneTag, afterMemberId, limit);
     }
 
     @Override
     public List<WaitMember> scanPendingPythonMembersWithProof(String deploymentId,
-                                                                String deploymentGenerationId,
+                                                                String laneTag,
                                                                 long afterMemberId, int limit) {
         if (deploymentId == null || deploymentId.isBlank()
-                || deploymentGenerationId == null || deploymentGenerationId.isBlank()
                 || afterMemberId < 0 || limit < 1 || limit > 1000) {
             throw new IllegalArgumentException("待派发 Python 成员分页参数无效");
         }
         return mapper.scanPendingPythonMembersWithProof(
-                deploymentId, deploymentGenerationId, afterMemberId, limit);
+                deploymentId, laneTag, afterMemberId, limit);
     }
 
     @Override
@@ -461,14 +462,13 @@ public class MybatisWaitGroupStore implements WaitGroupStore {
     }
 
     @Override
-    public List<WaitMember> scanDueSubAgentMembers(String deploymentId, String deploymentGenerationId,
+    public List<WaitMember> scanDueSubAgentMembers(String deploymentId, String laneTag,
                                                     OffsetDateTime now, int limit) {
         if (deploymentId == null || deploymentId.isBlank()
-                || deploymentGenerationId == null || deploymentGenerationId.isBlank()
                 || now == null || limit <= 0) {
             throw new IllegalArgumentException("sub-agent scan requires deployment identity, now and a positive limit");
         }
-        return mapper.scanDueSubAgentMembersForDeployment(deploymentId, deploymentGenerationId, now, limit);
+        return mapper.scanDueSubAgentMembersForDeployment(deploymentId, laneTag, now, limit);
     }
 
     @Override
@@ -578,15 +578,14 @@ public class MybatisWaitGroupStore implements WaitGroupStore {
 
     @Override
     public List<RecoveryNotification> scanDueRecoveryNotifications(String deploymentId,
-                                                                     String deploymentGenerationId, int limit) {
-        if (deploymentId == null || deploymentId.isBlank()
-                || deploymentGenerationId == null || deploymentGenerationId.isBlank()) {
-            throw new IllegalArgumentException("扫描恢复通知必须给出部署及代际");
+                                                                     String laneTag, int limit) {
+        if (deploymentId == null || deploymentId.isBlank()) {
+            throw new IllegalArgumentException("扫描恢复通知必须给出部署");
         }
         if (limit <= 0) {
             throw new IllegalArgumentException("扫描条数必须为正数：" + limit);
         }
-        return mapper.scanDueRecoveryNotificationsForDeployment(deploymentId, deploymentGenerationId, limit);
+        return mapper.scanDueRecoveryNotificationsForDeployment(deploymentId, laneTag, limit);
     }
 
     @Override
