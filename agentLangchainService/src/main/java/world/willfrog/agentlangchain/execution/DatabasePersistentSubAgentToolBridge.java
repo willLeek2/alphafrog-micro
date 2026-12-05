@@ -39,6 +39,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -219,7 +220,7 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             String childRunId = proof.path("childRunId").asText("");
             Optional<ChildRunIntentView> view = childIntentStore.findByChildRunId(childRunId);
             if (view.isEmpty() || !request.runId().equals(view.get().parentRunId())
-                    || view.get().parentWaitGroupId() != request.groupId()
+                    || !Objects.equals(view.get().parentWaitGroupId(), request.groupId())
                     || !request.memberIdentity().equals(view.get().parentMemberIdentity())) {
                 return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_creation_intent_missing", PromptText.runtimeData("sub_agent_creation_intent_missing"));
             }

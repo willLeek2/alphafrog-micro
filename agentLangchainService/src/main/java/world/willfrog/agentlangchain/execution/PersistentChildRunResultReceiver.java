@@ -134,8 +134,12 @@ public class PersistentChildRunResultReceiver {
                 if (ownership.findOwnedRun(view.parentRunId()) == null) {
                     continue;
                 }
+                Long groupId = view.parentWaitGroupId();
+                if (groupId == null) {
+                    throw new IllegalStateException("accepted spawn member intent has no wait group");
+                }
                 WaitMember member = waitGroups.findMemberByIdentity(
-                        view.parentWaitGroupId(), view.parentMemberIdentity())
+                        groupId, view.parentMemberIdentity())
                         .orElseThrow(() -> new IllegalStateException("accepted spawn member missing"));
                 if (!view.parentRunId().equals(member.getRunId())
                         || member.stateEnum() != WaitMemberState.RUNNING) {
@@ -175,7 +179,7 @@ public class PersistentChildRunResultReceiver {
         String childId = proof.path("childRunId").asText("");
         ChildRunIntentView intent = intents.findByChildRunId(childId).orElse(null);
         if (intent == null || !intent.parentRunId().equals(member.getRunId())
-                || intent.parentWaitGroupId() != member.getGroupId()
+                || !Objects.equals(intent.parentWaitGroupId(), member.getGroupId())
                 || !intent.parentMemberIdentity().equals(member.getMemberIdentity())) {
             throw new IllegalStateException("spawn wait member has no matching child intent");
         }
