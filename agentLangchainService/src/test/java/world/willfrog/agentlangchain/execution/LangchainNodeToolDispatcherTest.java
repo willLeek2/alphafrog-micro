@@ -223,16 +223,24 @@ class LangchainNodeToolDispatcherTest {
     }
 
     @Test
-    void spawnOnTheWaitMemberPathIsRejectedBeforeTouchingTheCatalog() {
-        executors.put("spawnSubAgent", (request, memoryId) -> "不该走到这里");
+    @SuppressWarnings("unchecked")
+    void legacySpawnMemberStillUsesThePersistentBridge() {
+        PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
+        ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
+        when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
+        when(bridge.availableForRun(RUN_ID)).thenReturn(true);
+        NodeToolDispatcher.DispatchRequest request = new NodeToolDispatcher.DispatchRequest(
+                RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY, "call-a", "spawnSubAgent", "{}");
+        when(bridge.dispatch(request)).thenReturn(
+                new NodeToolDispatcher.DispatchOutcome.Completed("{\"subAgentId\":\"child-1\"}"));
+        executors.put("spawnSubAgent", (toolRequest, memoryId) -> {
+            throw new AssertionError("旧创建成员不得落到进程内工具目录");
+        });
 
-        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatch(
-                new NodeToolDispatcher.DispatchRequest(RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY,
-                        "call-a", "spawnSubAgent", "{}"));
+        NodeToolDispatcher.DispatchOutcome outcome =
+                new LangchainNodeToolDispatcher(toolProvider(), objectMapper, bridgeProvider).dispatch(request);
 
-        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
-                failed -> assertThat(failed.reason())
-                        .isEqualTo("sub_agent_spawn_requires_inline:spawnSubAgent"));
+        assertThat(outcome).isInstanceOf(NodeToolDispatcher.DispatchOutcome.Completed.class);
     }
 
     @Test
@@ -293,9 +301,9 @@ class LangchainNodeToolDispatcherTest {
     }
 
     @Test
-    void subAgentOperationIdentityOnlyRemainsForTheWaitTool() {
+    void onlyTheWaitToolRequiresAStableOperationIdentity() {
         assertThat(dispatcher.requiresStableOperationId("spawnSubAgent")).isFalse();
-        assertThat(dispatcher.stableOperationId("spawnSubAgent", "call-a", SEGMENT)).isEmpty();
+        assertThat(dispatcher.stableOperationId("spawnSubAgent", "call-a", SEGMENT)).isPresent();
         assertThat(dispatcher.requiresStableOperationId("waitForSubAgent")).isTrue();
         String waitId = dispatcher.stableOperationId("waitForSubAgent", "call-a", SEGMENT).orElseThrow();
         assertThat(dispatcher.stableOperationId("waitForSubAgent", "call-a",
