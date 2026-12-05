@@ -28,7 +28,7 @@ MIGRATION = (
     / "migrations"
     / "upgrades"
     / "v1.5"
-    / "027_sandbox_task_and_workspace.sql"
+    / "029_sandbox_task_and_workspace.sql"
 )
 FINGERPRINT_A = "sha256:" + "a" * 64
 FINGERPRINT_B = "sha256:" + "b" * 64

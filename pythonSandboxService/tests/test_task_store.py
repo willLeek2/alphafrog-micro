@@ -2,7 +2,7 @@
 
 本文件对应改造前的 tests/test_task_store.py（当时存储包是单个 state.json 文件）。
 改造后任务状态持久在 PostgreSQL 主库里（表由 migrate/migrations/upgrades/v1.5/
-027_sandbox_task_and_workspace.sql 建出，幂等），所以这里保留的是旧测试对可观察
+029_sandbox_task_and_workspace.sql 建出，幂等），所以这里保留的是旧测试对可观察
 行为（登记结论、返回的任务记录、抛出的异常）的断言，删掉的是只因旧实现存在的
 断言（内存字典 store.tasks、state.json 重开模拟重启）。
 
