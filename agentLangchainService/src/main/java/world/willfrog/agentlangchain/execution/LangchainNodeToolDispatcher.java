@@ -152,6 +152,12 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
             if (bridge == null || !bridge.availableForRun(request.runId())) {
                 return failureData("sub_agent_tool_not_available:" + request.toolName());
             }
+            // 创建子运行也要计入根树工具调用预算：它同样是一次工具调用，
+            // 预算用尽时由执行器把 RunBudgetException 翻成预算拒绝信封交回模型。
+            if (rootTreeCallBudget != null) {
+                rootTreeCallBudget.beforeInlineToolCall(request.segment(), request.modelTurn(),
+                        request.callIndex(), request.toolCallId());
+            }
             return bridge.dispatchInlineSpawn(request);
         }
         if (WAIT_SUB_AGENT.equals(request.toolName())) {

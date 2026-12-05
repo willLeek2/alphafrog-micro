@@ -483,12 +483,15 @@ public class AgentRunEventService {
                                    int maxSteps,
                                    ChildRunAcceptanceControls.MemberIdentity bindingIdentity) {
         return createChildRun(parent, childRunId, rootRunId, goal, context, modelName, endpointName,
-                maxSteps, bindingIdentity, null, null, null, null);
+                maxSteps, bindingIdentity, null, null, null);
     }
 
     /**
-     * 第五步：父分段事务内直接创建子 Run。工作项与分段字段为空时保持旧调用口径；
-     * 非空时把父分段序号、模型回合、工具调用序号与工作项编号写进子 Run 的 ext。
+     * 第五步：创建子 Run 的调用方必须已经开好事务。分段字段为空时保持旧调用口径；
+     * 非空时把父分段序号、模型回合与工具调用序号写进子 Run 的 ext。
+     *
+     * <p>内联创建时事务由桥在创建调用当场开一个短事务；它不是父分段的事务，因为执行模型的
+     * 那一段本来就不在数据库事务里。子运行、协调行与服务租约在这个短事务里一起提交。</p>
      */
     public AgentRun createChildRun(AgentRun parent,
                                    String childRunId,
@@ -499,13 +502,12 @@ public class AgentRunEventService {
                                    String endpointName,
                                    int maxSteps,
                                    ChildRunAcceptanceControls.MemberIdentity bindingIdentity,
-                                   Long workItemId,
                                    Integer segmentSequence,
                                    Integer modelTurn,
                                    Integer memberSeq) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()
                 || !TransactionSynchronizationManager.isSynchronizationActive()) {
-            throw new IllegalStateException("Child Run creation requires the parent transaction");
+            throw new IllegalStateException("Child Run creation requires an active transaction");
         }
         if (parent == null || parent.getId() == null || childRunId == null || childRunId.isBlank()
                 || rootRunId == null || rootRunId.isBlank() || goal == null || goal.isBlank()
@@ -538,9 +540,6 @@ public class AgentRunEventService {
         ext.put("parent_run_id", parent.getId());
         ext.put("root_run_id", rootRunId);
         ext.put("sub_agent_depth", 1);
-        if (workItemId != null) {
-            ext.put("work_item_id", workItemId);
-        }
         if (segmentSequence != null) {
             ext.put("segment_sequence", segmentSequence);
         }

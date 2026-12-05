@@ -13,6 +13,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
+import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
@@ -26,6 +27,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -298,6 +300,49 @@ class LangchainNodeToolDispatcherTest {
         org.mockito.Mockito.verify(bridge).dispatchInlineSpawn(
                 org.mockito.ArgumentMatchers.argThat(request ->
                         RUN_ID.equals(request.runId()) && "spawnSubAgent".equals(request.toolName())));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void spawnOnTheInlinePathSpendsOneTreeToolCall() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
+        ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
+        when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
+        when(bridge.availableForRun(RUN_ID)).thenReturn(true);
+        when(bridge.dispatchInlineSpawn(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new NodeToolDispatcher.DispatchOutcome.Completed("{}"));
+        LangchainNodeToolDispatcher dispatcherWithBridge =
+                new LangchainNodeToolDispatcher(toolProvider(), objectMapper, bridgeProvider);
+        ReflectionTestUtils.setField(dispatcherWithBridge, "rootTreeCallBudget", treeBudget);
+
+        dispatcherWithBridge.dispatchInline(inlineRequest(2, "call-a", "spawnSubAgent"));
+
+        verify(treeBudget).beforeInlineToolCall(SEGMENT, 0, 2, "call-a");
+        org.mockito.Mockito.verify(bridge)
+                .dispatchInlineSpawn(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void spawnOnTheInlinePathStopsWhenTheTreeToolBudgetIsSpent() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        doThrow(new RunBudgetException("tool_calls", 31, 30, false))
+                .when(treeBudget).beforeInlineToolCall(SEGMENT, 0, 0, "call-a");
+        PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
+        ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
+        when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
+        when(bridge.availableForRun(RUN_ID)).thenReturn(true);
+        LangchainNodeToolDispatcher dispatcherWithBridge =
+                new LangchainNodeToolDispatcher(toolProvider(), objectMapper, bridgeProvider);
+        ReflectionTestUtils.setField(dispatcherWithBridge, "rootTreeCallBudget", treeBudget);
+
+        assertThatThrownBy(() -> dispatcherWithBridge.dispatchInline(
+                inlineRequest(0, "call-a", "spawnSubAgent")))
+                .isInstanceOf(RunBudgetException.class);
+
+        org.mockito.Mockito.verify(bridge, org.mockito.Mockito.never())
+                .dispatchInlineSpawn(org.mockito.ArgumentMatchers.any());
     }
 
     @Test

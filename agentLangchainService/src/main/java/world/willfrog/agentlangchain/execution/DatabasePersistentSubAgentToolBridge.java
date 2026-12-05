@@ -42,7 +42,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
-/** 父等待成员与持久子 Run 意图之间的适配层；创建和等待都在父挂起事务内留下可扫描的事实。 */
+/** 父等待成员与持久子 Run 意图之间的适配层；创建和等待都留下可被巡检扫描到的持久事实。 */
 @Component
 public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentToolBridge {
 
@@ -274,7 +274,7 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
                 request.toolCallId() == null || request.toolCallId().isBlank()
                         ? "inlinecall-" + request.callIndex() : request.toolCallId());
         ChildRunInlineRequest inline = new ChildRunInlineRequest(
-                rootRunId, parent.getId(), childRunId, null, request.segment().nodeId(),
+                rootRunId, parent.getId(), childRunId, request.segment().nodeId(),
                 binding.toolCallId(), request.segment().planGeneration(), request.segment().nodeAttempt(),
                 request.segment().segmentSequence(), request.modelTurn(), request.callIndex(),
                 parent.getRunControlVersion() == null ? 0L : parent.getRunControlVersion(),
@@ -286,10 +286,13 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             if (reserved.outcome() == ChildRunReservation.Outcome.LIMIT_EXCEEDED) {
                 return reserved;
             }
-            if (runMapper.findById(childRunId) == null) {
-                runEventService.createChildRun(parent, childRunId, rootRunId, arguments.goal(),
+            // 账本行才是子运行编号的最终依据：它不是这次算出来的编号时（同一幂等键的
+            // 并发创建或重放），按账本里的编号创建子运行，不再各算各的。
+            String ledgerChildRunId = reserved.childRunId();
+            if (runMapper.findById(ledgerChildRunId) == null) {
+                runEventService.createChildRun(parent, ledgerChildRunId, rootRunId, arguments.goal(),
                         arguments.context(), modelName, endpointName, inline.childMaxSteps(), binding,
-                        null, request.segment().segmentSequence(), request.modelTurn(), request.callIndex());
+                        request.segment().segmentSequence(), request.modelTurn(), request.callIndex());
             }
             return reserved;
         });
@@ -301,22 +304,24 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
                     PromptText.runtimeData("sub_agent_limit_exceeded"));
         }
         String output = json(Map.of("ok", true, "tool", SPAWN,
-                "data", Map.of("subAgentId", childRunId, "runId", parent.getId(),
+                "data", Map.of("subAgentId", reservation.childRunId(), "runId", parent.getId(),
                         "status", "ACCEPTED"), "error", Map.of()));
         return new NodeToolDispatcher.DispatchOutcome.Completed(output, PromptText.runtimeData(output));
     }
 
     /**
-     * 子 Run 标识由父运行、分段身份与这次工具调用确定性派生。
+     * 子 Run 标识由父运行、分段身份、模型回合与这次工具调用确定性派生。
      *
      * <p>分段身份的五元组（运行、计划代际、节点、节点尝试、第几段）就是节点工作项的业务主键，
-     * 所以这里用分段身份代替工作项代理编号参与派生；父事务重试拿到的是同一个标识。
-     * 模型没给工具调用编号时用本次回复里的原始序号，同一分段同一回合同样稳定。</p>
+     * 所以这里用分段身份代替工作项代理编号参与派生；模型回合与账本的幂等索引用的是同一组列。
+     * 父事务重试拿到的是同一个标识；模型没给工具调用编号时用本次回复里的原始序号，
+     * 同一分段同一回合同样稳定。</p>
      */
     private String inlineChildRunId(String parentRunId, NodeToolDispatcher.InlineDispatchRequest request) {
         String callId = request.toolCallId() == null || request.toolCallId().isBlank()
                 ? "#" + request.callIndex() : request.toolCallId().strip();
-        String source = "child-run:" + parentRunId + "|" + request.segment().describe() + "|" + callId;
+        String source = "child-run:" + parentRunId + "|" + request.segment().describe()
+                + "|turn=" + request.modelTurn() + "|" + callId;
         return UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8)).toString();
     }
 

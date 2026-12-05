@@ -190,7 +190,7 @@
             child_model_name, child_endpoint_name, child_max_steps,
             parent_scheduler_version, parent_deployment_id, parent_deployment_generation_id,
             parent_lane_tag, parent_config_snapshot_digest, parent_control_version,
-            work_item_id, segment_sequence, model_turn, member_seq, state, accepted_at)
+            segment_sequence, model_turn, member_seq, state, accepted_at)
         SELECT #{request.rootRunId}, #{request.parentRunId}, #{request.childRunId}, NULL, NULL,
                #{request.parentNodeId}, #{request.toolCallId}, #{request.planGeneration},
                #{request.nodeAttempt}, CONCAT('child-run:', #{request.childRunId}),
@@ -198,7 +198,7 @@
                #{request.childEndpointName}, #{request.childMaxSteps},
                r.scheduler_version, r.deployment_id, r.deployment_generation_id,
                r.lane_tag, #{request.parentConfigSnapshotDigest}, #{request.parentControlVersion},
-               #{request.workItemId}, #{request.segmentSequence}, #{request.modelTurn},
+               #{request.segmentSequence}, #{request.modelTurn},
                #{request.memberSeq}, 'ACCEPTED', CURRENT_TIMESTAMP
           FROM alphafrog_agent_run r
          WHERE r.id = #{request.parentRunId}

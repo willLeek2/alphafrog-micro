@@ -642,15 +642,20 @@ class Stage3WaitContractPostgresTest {
      * <p>这条用例盯的是查询写法本身。旧读法用内连接关联投递表，内联行会整条消失：
      * 子运行补投扫描看不到它，就永远停在 RECEIVED；巡检看不到它，父运行取消不会传导；
      * 终态记账看不到它，根树容量不归还。单元测试都用 mock 替身，只有真库能暴露连接方式。</p>
+     *
+     * <p>幂等键必须同时包含分段与模型回合：同一节点尝试的不同分段、同一分段的下一个模型回合
+     * 都是另一次创建；同一分段同一回合里编号相同但目标不同则要当场报错，不能把第一次的结果
+     * 当成第二次的答案。</p>
      */
     @Test
     void inlineChildIntentWorksWithoutAnOutboxRow() throws Exception {
         String runId = "run-child-inline";
-        String childRunId = "child-run-inline-1";
+        String firstChild = "child-run-inline-1";
+        String secondChild = "child-run-inline-2";
         createRun(runId, 0, 0L);
         createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        ChildRunInlineRequest request = new ChildRunInlineRequest(
-                runId, runId, childRunId, 7L, "node-1", "call-inline", 0, 0, 0, 1, 0, 0L,
+        ChildRunInlineRequest first = new ChildRunInlineRequest(
+                runId, runId, firstChild, "node-1", "call-inline", 0, 0, 0, 1, 0, 0L,
                 "分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
         try (AnnotationConfigApplicationContext context = childStoreContext()) {
             ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
@@ -658,95 +663,120 @@ class Stage3WaitContractPostgresTest {
                     context.getBean(PlatformTransactionManager.class));
 
             ChildRunReservation created = transaction.execute(
-                    ignored -> store.reserveInlineIntent(request, 1));
+                    ignored -> store.reserveInlineIntent(first, 2));
             assertThat(created.outcome()).isEqualTo(ChildRunReservation.Outcome.CREATED);
             assertThat(created.outboxId()).as("内联账本不写投递行").isNull();
             assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox o "
                     + "JOIN alphafrog_agent_run_child_intent i ON i.id = o.intent_id "
                     + "WHERE i.parent_run_id = '" + runId + "'")).isZero();
             assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_intent "
-                    + "WHERE child_run_id = '" + childRunId + "' AND state = 'ACCEPTED' "
+                    + "WHERE child_run_id = '" + firstChild + "' AND state = 'ACCEPTED' "
                     + "AND parent_wait_group_id IS NULL AND parent_member_identity IS NULL "
-                    + "AND work_item_id = 7 AND segment_sequence = 0 AND model_turn = 1 "
-                    + "AND member_seq = 0 AND accepted_at IS NOT NULL")).isEqualTo(1);
+                    + "AND segment_sequence = 0 AND model_turn = 1 AND member_seq = 0 "
+                    + "AND accepted_at IS NOT NULL")).isEqualTo(1);
             assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
                     + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
 
             // 巡检与补投都按「未结清 / 已受理未启动」读意图；内联行必须出现在这两类候选里。
             assertThat(store.listUnsettledByRoot(runId, 0, 1000))
-                    .extracting("childRunId").contains(childRunId);
+                    .extracting("childRunId").contains(firstChild);
             assertThat(store.listAcceptedChildrenNeedingLaunch(0, 1000))
-                    .extracting("childRunId").contains(childRunId);
+                    .extracting("childRunId").contains(firstChild);
             assertThat(store.listAcceptedChildrenNeedingLaunchForDeployment(0, 1000, "stable", null))
-                    .extracting("childRunId").contains(childRunId);
-            assertThat(store.findByChildRunId(childRunId)).isPresent();
+                    .extracting("childRunId").contains(firstChild);
+            assertThat(store.findByChildRunId(firstChild)).isPresent();
 
             // 同一个工具调用再来一次：读回已有行，不重复占容量。
             ChildRunReservation replayed = transaction.execute(
-                    ignored -> store.reserveInlineIntent(request, 1));
+                    ignored -> store.reserveInlineIntent(first, 2));
             assertThat(replayed.outcome()).isEqualTo(ChildRunReservation.Outcome.REPLAYED);
-            assertThat(replayed.childRunId()).isEqualTo(childRunId);
+            assertThat(replayed.childRunId()).isEqualTo(firstChild);
             assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_intent "
                     + "WHERE parent_run_id = '" + runId + "'")).isEqualTo(1);
             assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
                     + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
 
-            // 五元组相同、子运行编号不同：撞的是内联幂等索引。按幂等键读回第一次的子运行，
-            // 不抛异常、不重复占容量。
-            ChildRunInlineRequest sameKeyNewChild = new ChildRunInlineRequest(
-                    runId, runId, "child-run-inline-2", null, "node-1", "call-inline", 0, 0, 2, 2, 1, 0L,
+            // 同一编号、同一分段与回合，但目标变了：这是两件不同的事，要报错而不是重放。
+            ChildRunInlineRequest changedGoal = new ChildRunInlineRequest(
+                    runId, runId, firstChild, "node-1", "call-inline", 0, 0, 0, 1, 0, 0L,
+                    "另一个分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
+            assertThatThrownBy(() -> transaction.execute(
+                    ignored -> store.reserveInlineIntent(changedGoal, 2)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("同一父工具调用对应了不同的子执行创建内容");
+
+            // 同一节点尝试的另一分段、另一个模型回合：编号与幂等键都应当是新的创建。
+            ChildRunInlineRequest nextSegment = new ChildRunInlineRequest(
+                    runId, runId, secondChild, "node-1", "call-inline", 0, 0, 2, 2, 1, 0L,
                     "分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
-            ChildRunReservation keyReplay = transaction.execute(
-                    ignored -> store.reserveInlineIntent(sameKeyNewChild, 2));
-            assertThat(keyReplay.outcome()).isEqualTo(ChildRunReservation.Outcome.REPLAYED);
-            assertThat(keyReplay.childRunId()).isEqualTo(childRunId);
+            ChildRunReservation second = transaction.execute(
+                    ignored -> store.reserveInlineIntent(nextSegment, 2));
+            assertThat(second.outcome()).as("分段与模型回合不同，不能并成一次创建")
+                    .isEqualTo(ChildRunReservation.Outcome.CREATED);
+            assertThat(second.childRunId()).isEqualTo(secondChild);
             assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_intent "
-                    + "WHERE parent_run_id = '" + runId + "'")).isEqualTo(1);
+                    + "WHERE parent_run_id = '" + runId + "'")).isEqualTo(2);
             assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
+                    + "WHERE root_run_id = '" + runId + "'")).isEqualTo(2);
+            assertThat(transaction.execute(ignored -> store.reserveInlineIntent(nextSegment, 2)).outcome())
+                    .as("同一分段的同一回合再次创建仍然是重放")
+                    .isEqualTo(ChildRunReservation.Outcome.REPLAYED);
 
-            // 生产里子运行与账本同事务创建；这里按同一形状补一条终态子运行，验证记账路径。
-            AgentRun child = new AgentRun();
-            child.setId(childRunId);
-            child.setUserId("user-1");
-            child.setDeploymentId("stable");
-            child.setDeploymentGenerationId("gen-" + "a".repeat(64));
-            child.setStatus(AgentRunStatus.RECEIVED);
-            child.setCurrentStep(0);
-            child.setMaxSteps(6);
-            child.setPlanJson("{}");
-            child.setSnapshotJson("{}");
-            child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
-            child.setExt("{\"child_run\":true,\"parent_run_id\":\"" + runId + "\"}");
-            child.setToolJobAnchorJson("{}");
-            child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-            child.setPlanGeneration(-1);
-            child.setRunControlVersion(0L);
-            try (SqlSession session = sqlSessionFactory.openSession(true)) {
-                assertThat(session.getMapper(AgentRunMapper.class).insert(child)).isEqualTo(1);
-            }
-            execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', "
-                    + "completed_at = CURRENT_TIMESTAMP WHERE id = '" + childRunId + "'");
+            // 生产里子运行与账本同事务创建；这里按同一形状补两条终态子运行，验证记账路径。
+            insertTerminalChildRun(firstChild, runId);
+            insertTerminalChildRun(secondChild, runId);
 
             // 父运行版本没变时不允许请求取消；版本前进之后，只凭内联行也能写取消意图。
             transaction.executeWithoutResult(ignored ->
-                    assertThat(store.requestCancellation(childRunId)).isFalse());
+                    assertThat(store.requestCancellation(firstChild)).isFalse());
             execute("UPDATE alphafrog_agent_run SET run_control_version = 1 WHERE id = '" + runId + "'");
-            transaction.executeWithoutResult(ignored ->
-                    assertThat(store.requestCancellation(childRunId)).isTrue());
+            transaction.executeWithoutResult(ignored -> {
+                assertThat(store.requestCancellation(firstChild)).isTrue();
+                assertThat(store.requestCancellation(secondChild)).isTrue();
+            });
 
-            transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markChildTerminal(childRunId)).isTrue());
+            transaction.executeWithoutResult(ignored -> {
+                assertThat(store.markChildTerminal(firstChild)).isTrue();
+                assertThat(store.markPhysicalStopped(firstChild)).isTrue();
+            });
             assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
-            transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markPhysicalStopped(childRunId)).isTrue());
+                    + "WHERE root_run_id = '" + runId + "'")).as("另一条子运行还没结清")
+                    .isEqualTo(1);
+            transaction.executeWithoutResult(ignored -> {
+                assertThat(store.markChildTerminal(secondChild)).isTrue();
+                assertThat(store.markPhysicalStopped(secondChild)).isTrue();
+            });
             assertThat(countRows("SELECT COALESCE((SELECT active_child_count "
                     + "FROM alphafrog_agent_run_tree_capacity "
                     + "WHERE root_run_id = '" + runId + "'), 0)")).isZero();
             assertThat(store.hasUnsettledDescendants(runId)).isFalse();
             assertThat(store.listUnsettledByRoot(runId, 0, 1000)).isEmpty();
         }
+    }
+
+    /** 造一条终态子运行主记录：内联账本的终态记账按子运行状态与锚点判断。 */
+    private static void insertTerminalChildRun(String childRunId, String parentRunId) throws Exception {
+        AgentRun child = new AgentRun();
+        child.setId(childRunId);
+        child.setUserId("user-1");
+        child.setDeploymentId("stable");
+        child.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        child.setStatus(AgentRunStatus.RECEIVED);
+        child.setCurrentStep(0);
+        child.setMaxSteps(6);
+        child.setPlanJson("{}");
+        child.setSnapshotJson("{}");
+        child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
+        child.setExt("{\"child_run\":true,\"parent_run_id\":\"" + parentRunId + "\"}");
+        child.setToolJobAnchorJson("{}");
+        child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        child.setPlanGeneration(-1);
+        child.setRunControlVersion(0L);
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            assertThat(session.getMapper(AgentRunMapper.class).insert(child)).isEqualTo(1);
+        }
+        execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', "
+                + "completed_at = CURRENT_TIMESTAMP WHERE id = '" + childRunId + "'");
     }
 
     @Test

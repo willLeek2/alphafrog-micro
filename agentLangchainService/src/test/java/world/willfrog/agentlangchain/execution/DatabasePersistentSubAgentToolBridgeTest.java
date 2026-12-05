@@ -5,6 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
 import world.willfrog.agent.platform.childrun.ChildRunReservation;
@@ -12,6 +17,7 @@ import world.willfrog.agent.platform.childrun.ChildRunReserveRequest;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentPromptService;
+import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberState;
@@ -29,6 +35,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class DatabasePersistentSubAgentToolBridgeTest {
@@ -124,6 +131,77 @@ class DatabasePersistentSubAgentToolBridgeTest {
 
         verify(children, never()).reserveIntent(any(), anyInt());
         verify(waits, never()).markMemberDispatched(anyLong(), any(), any(), any(), any(), anyLong());
+    }
+
+    @Test
+    void inlineSpawnUsesTheLedgerChildRunIdOnReplayAndDoesNotCreateAgain() {
+        AgentRunEventService events = mock(AgentRunEventService.class);
+        DatabasePersistentSubAgentToolBridge replaying = inlineBridge(events);
+        when(prompts.selectSubAgentModelName(any(), any())).thenReturn("child-model");
+        when(prompts.subAgentEndpointName()).thenReturn("child-endpoint");
+        when(children.reserveInlineIntent(any(), eq(3))).thenReturn(new ChildRunReservation(
+                ChildRunReservation.Outcome.REPLAYED, 11L, "child-from-ledger",
+                "child-run:child-from-ledger", null));
+        when(runs.findById("child-from-ledger")).thenReturn(childRun("child-from-ledger"));
+
+        NodeToolDispatcher.DispatchOutcome outcome =
+                replaying.dispatchInlineSpawn(inlineSpawnRequest());
+
+        assertThat(outcome).isInstanceOfSatisfying(
+                NodeToolDispatcher.DispatchOutcome.Completed.class,
+                completed -> assertThat(completed.output()).contains("child-from-ledger"));
+        ArgumentCaptor<ChildRunInlineRequest> inline =
+                ArgumentCaptor.forClass(ChildRunInlineRequest.class);
+        verify(children).reserveInlineIntent(inline.capture(), eq(3));
+        assertThat(inline.getValue().modelTurn()).isEqualTo(1);
+        assertThat(inline.getValue().segmentSequence()).isEqualTo(0);
+        verifyNoInteractions(events);
+    }
+
+    @Test
+    void inlineSpawnReportsTheConfiguredLimitWithoutCreating() {
+        AgentRunEventService events = mock(AgentRunEventService.class);
+        DatabasePersistentSubAgentToolBridge replaying = inlineBridge(events);
+        when(prompts.selectSubAgentModelName(any(), any())).thenReturn("child-model");
+        when(prompts.subAgentEndpointName()).thenReturn("child-endpoint");
+        when(children.reserveInlineIntent(any(), eq(3)))
+                .thenReturn(ChildRunReservation.limitExceeded());
+
+        NodeToolDispatcher.DispatchOutcome outcome =
+                replaying.dispatchInlineSpawn(inlineSpawnRequest());
+
+        assertThat(outcome).isInstanceOfSatisfying(
+                NodeToolDispatcher.DispatchOutcome.Failed.class,
+                failed -> assertThat(failed.reason()).isEqualTo("sub_agent_limit_exceeded"));
+        verifyNoInteractions(events);
+    }
+
+    private DatabasePersistentSubAgentToolBridge inlineBridge(AgentRunEventService events) {
+        return new DatabasePersistentSubAgentToolBridge(runs, children, waits, prompts, events, json,
+                inlineTransactions(), 30_000L, 5_000L);
+    }
+
+    private static PlatformTransactionManager inlineTransactions() {
+        return new PlatformTransactionManager() {
+            @Override
+            public TransactionStatus getTransaction(TransactionDefinition definition) {
+                return new SimpleTransactionStatus();
+            }
+
+            @Override
+            public void commit(TransactionStatus status) {
+            }
+
+            @Override
+            public void rollback(TransactionStatus status) {
+            }
+        };
+    }
+
+    private static NodeToolDispatcher.InlineDispatchRequest inlineSpawnRequest() {
+        return new NodeToolDispatcher.InlineDispatchRequest("run-parent",
+                new NodeWorkItemIdentity("run-parent", 3, "todo-1", 1, 0), 1, 0, "call-a",
+                "spawnSubAgent", "{\"goal\":\"检查资料\",\"context\":\"只读\"}");
     }
 
     private void pendingMember(PersistentSubAgentToolBridge.ReservationRequest request, String tool) {

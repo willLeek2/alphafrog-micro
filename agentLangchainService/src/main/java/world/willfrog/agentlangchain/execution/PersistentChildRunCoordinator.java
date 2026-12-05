@@ -181,6 +181,11 @@ public class PersistentChildRunCoordinator {
                 log.warn("父或子 Run 不属于当前部署、当前泳道，停止补投: intentId={}", intent.intentId());
                 continue;
             }
+            if (parentStopped(parent, intent)) {
+                // 父运行已终止、取消中或版本已前进：这一条不再准入，
+                // 留给同一轮后面的父运行终止处理发起取消与名额归还。
+                continue;
+            }
             if (!admissionRegistry.isAdmitted(child.getId())
                     || child.getStatus() == world.willfrog.agent.platform.model.AgentRunStatus.RECEIVED) {
                 try {
@@ -193,5 +198,23 @@ public class PersistentChildRunCoordinator {
         if (page.size() < batchSize) {
             launchScanCursor = 0L;
         }
+    }
+
+    /**
+     * 父运行是否已经不该再启动新的子运行：终止或取消中，或者控制版本、计划代际已经前进。
+     *
+     * <p>判定口径与 {@link PersistentChildRunLifecycleReconciler} 的父运行终止处理一致，
+     * 这样补投不会抢在取消之前把子运行启动起来。</p>
+     */
+    private static boolean parentStopped(AgentRun parent,
+                                         world.willfrog.agent.platform.childrun.ChildRunIntentView intent) {
+        if (parent.getStatus() == null) {
+            return true;
+        }
+        return switch (parent.getStatus()) {
+            case CANCELING, CANCELED, COMPLETED, PARTIAL, FAILED, EXPIRED -> true;
+            default -> !java.util.Objects.equals(parent.getRunControlVersion(), intent.parentControlVersion())
+                    || !java.util.Objects.equals(parent.getPlanGeneration(), intent.planGeneration());
+        };
     }
 }

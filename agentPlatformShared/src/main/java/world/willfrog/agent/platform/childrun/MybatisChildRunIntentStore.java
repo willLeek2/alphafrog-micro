@@ -86,6 +86,7 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
         }
         ChildRunIntentRow existing = mapper.findByChildRunId(request.childRunId());
         if (existing != null) {
+            requireSameInlineRequest(existing, request);
             return reservation(existing, ChildRunReservation.Outcome.REPLAYED);
         }
         if (parentStopped(parent)
@@ -108,13 +109,14 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
             mapper.pruneEmptyTreeCapacity(request.rootRunId());
             ChildRunIntentRow replay = mapper.findByChildRunId(request.childRunId());
             if (replay == null) {
-                // 子运行标识的派生方式变了、或模型在后续分段重复了同一个工具调用编号时，
-                // 冲突的是五元组的幂等索引而不是子运行编号；按幂等键读回第一次创建的账本。
+                // 子运行标识的派生方式变了、或两次创建算出的编号不同但幂等键相同，
+                // 冲突的是幂等索引而不是子运行编号；按幂等键读回第一次创建的账本。
                 replay = mapper.findInlineByCallKey(request);
             }
             if (replay == null) {
                 throw new IllegalStateException("子 Run 创建请求冲突但读不回原行: " + request.childRunId());
             }
+            requireSameInlineRequest(replay, request);
             return reservation(replay, ChildRunReservation.Outcome.REPLAYED);
         }
         return new ChildRunReservation(ChildRunReservation.Outcome.CREATED, intentId,
@@ -399,6 +401,29 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
             case "CANCELING", "CANCELED", "COMPLETED", "PARTIAL", "FAILED", "EXPIRED" -> true;
             default -> false;
         };
+    }
+
+    /**
+     * 重放时必须确认「同一次创建」的语义没有变：只比编号不够，
+     * 同一编号对应了不同目标或不同冻结配置时要报错，而不是把第一次的结果交给第二次。
+     */
+    private static void requireSameInlineRequest(ChildRunIntentRow row, ChildRunInlineRequest request) {
+        boolean same = Objects.equals(row.getRootRunId(), request.rootRunId())
+                && Objects.equals(row.getParentRunId(), request.parentRunId())
+                && Objects.equals(row.getParentNodeId(), request.parentNodeId())
+                && Objects.equals(row.getPlanGeneration(), request.planGeneration())
+                && Objects.equals(row.getNodeAttempt(), request.nodeAttempt())
+                && Objects.equals(row.getToolCallId(), request.toolCallId())
+                && Objects.equals(row.getGoal(), request.goal())
+                && Objects.equals(row.getContext(), request.context())
+                && Objects.equals(row.getChildModelName(), request.childModelName())
+                && Objects.equals(row.getChildEndpointName(), request.childEndpointName())
+                && Objects.equals(row.getChildMaxSteps(), request.childMaxSteps())
+                && Objects.equals(row.getParentConfigSnapshotDigest(), request.parentConfigSnapshotDigest())
+                && Objects.equals(row.getParentControlVersion(), request.parentControlVersion());
+        if (!same) {
+            throw new IllegalStateException("同一父工具调用对应了不同的子执行创建内容");
+        }
     }
 
     private static boolean sameRequest(ChildRunIntentRow row, ChildRunReserveRequest request) {
