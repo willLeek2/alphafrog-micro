@@ -48,7 +48,7 @@ class ChildIntentInlineMigrationSqlTest {
 
     @Test
     void rollbackRestoresOnlyTheConstraintsThatExistedBeforeThisStep() {
-        assertThat(DOWNGRADE).as("025 之前没有这条外键，补回来会让旧代码写入失败")
+        assertThat(DOWNGRADE).as("026 之后、029 之前的库里没有这条外键，补回来会让旧代码写入失败")
                 .doesNotContain("agent_run_child_intent_member_fk")
                 .doesNotContain("alphafrog_agent_run_wait_member");
         assertThat(DOWNGRADE).as("这两条约束是 029 删除的，回退要恢复")
