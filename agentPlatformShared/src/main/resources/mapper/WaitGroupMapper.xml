@@ -652,9 +652,10 @@
                 (job_kind, run_id, work_item_id, group_id, member_seq, member_identity,
                  tool_call_id, tool_name, external_operation_id, state, request_json,
                  schema_version, claim_epoch, next_poll_at, poll_count, stop_attempt_count)
-            -- 普通同步工具在第四步改成内联执行之前仍以等待成员的形态存在，种类记 SYNC_TOOL；
-            -- 它们由当前节点线程派发并当轮完成，不进沙箱停机扫描。沙箱作业与等待子运行仍按
-            -- 工具名登记为 SANDBOX_TOOL、CHILD_RUN_WAIT。
+            -- 第四步之后普通只读工具不再写等待成员；promoteDatasetToPlatform 是登记数据对象的
+            -- 业务写工具，第四步仍走等待成员路径、种类记 SYNC_TOOL，由当前节点线程派发并当轮完成，
+            -- 不进沙箱停机扫描；它的最终去向（平台侧按名称幂等或工具侧先查再登记）在第七步前确定。
+            -- 沙箱作业与等待子运行仍按工具名登记为 SANDBOX_TOOL、CHILD_RUN_WAIT。
             SELECT CASE WHEN m.tool_name IN ('executePython', 'executeQuery')
                         THEN 'SANDBOX_TOOL'
                         WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')

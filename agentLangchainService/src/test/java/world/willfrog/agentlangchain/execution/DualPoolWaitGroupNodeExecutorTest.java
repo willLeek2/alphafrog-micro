@@ -1156,6 +1156,28 @@ class DualPoolWaitGroupNodeExecutorTest {
                 .renewLease(eq(segmentIdentity(0)), eq(1), eq(CLAIMANT), any());
     }
 
+    @Test
+    void inlineRoundsDoNotConsumeAdmissionCorrectionChances() {
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-b", "searchWeb", "{}"))));
+        List<ToolExecutionRequest> tooMany = new ArrayList<>();
+        for (int index = 0; index < 17; index++) {
+            tooMany.add(toolCall("over-" + index, "getStockDaily", "{}"));
+        }
+        model.enqueue(AiMessage.from(tooMany));
+        model.enqueue(AiMessage.from("按上限修正后完成"));
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> {
+                    assertThat(completed.resultPatch()).containsEntry("output", "按上限修正后完成");
+                    assertThat(completed.resultPatch()).containsEntry("toolCallsUsed", 2);
+                });
+        assertThat(model.requests).as("两个内联回合之后，超限批仍有一次修正机会，共四次模型请求").hasSize(4);
+        assertThat(store.groupRows()).isEmpty();
+    }
+
     // ==================== 后台成员与工具目录 ====================
 
     @Test

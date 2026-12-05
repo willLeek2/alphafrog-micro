@@ -257,11 +257,17 @@ public final class AgentToolRegistry {
             new ToolDeclaration("listMyData", Domain.DATASET, CapabilityGate.NONE,
                     Compression.EXEMPT, "run 级数据集/清单注册查询，响应体量小；现状未纳入压缩白名单",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "ListMyDataTool"),
+                    // 这是内联类里唯一的业务写工具：登记接口不幂等（数据平台每次生成新的对象标识，
+                    // 名称不强制唯一），进程在分段重跑时重复登记会给用户产生第二个同名对象。
+                    // 第四步继续走等待成员路径；最终去向（平台侧按名称幂等，或工具侧先查再登记）
+                    // 在第七步之前确定，届时再改回内联。
                     new ToolDeclaration("promoteDatasetToPlatform", Domain.DATASET, CapabilityGate.NONE,
                             Compression.EXEMPT, "登记成功应答很小；登记失败的报文要原样留给模型，不进压缩（与 listMyData 同档）",
-                            CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool"),
+                            CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool",
+                            Set.of(), ExecutionMode.ASYNC_JOB),
             // 第四步期间子运行创建意图仍必须挂在等待成员行上，所以暂时与等待工具同属异步作业；
-            // 第五步改成同事务创建子运行后，这一处声明改回 INLINE 即可，执行层不另设工具名名单。
+            // 第五步改成同事务创建子运行后，这一处声明改回 INLINE，并同步修改派发器里按子代理
+            // 工具名分岔的三处判断与 WaitGroupMapper.xml 的 CASE 映射。
             new ToolDeclaration("spawnSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler",
@@ -381,7 +387,9 @@ public final class AgentToolRegistry {
      * 工具的执行方式。
      *
      * <p>未登记的工具按普通工具返回：执行层随后会按「不认识的工具」把它当一次失败结果交给模型，
-     * 不会把它当成异步作业去登记成员行。异步作业的名单只能由声明表给出，执行层不再另写一份工具名清单。</p>
+     * 不会把它当成异步作业去登记成员行。挂起与内联的分岔以这份声明为准；派发器里按子代理工具名
+     * 分岔的三处判断与 {@code WaitGroupMapper.xml} 的 CASE 映射目前各自保留，翻转工具的执行方式时
+     * 要一并修改。</p>
      */
     public static ExecutionMode executionMode(String name) {
         ToolDeclaration declaration = BY_NAME.get(name);

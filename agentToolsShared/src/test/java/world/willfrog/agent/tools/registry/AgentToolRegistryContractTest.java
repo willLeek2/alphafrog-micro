@@ -218,12 +218,14 @@ class AgentToolRegistryContractTest {
 
     @Test
     void asyncJobTools_matchFrozenGroundTruth() {
-        // 第四步期间 spawnSubAgent 仍要把子运行创建意图挂在等待成员行上，所以暂时列入异步作业；
-        // 第五步改成同事务创建子运行后，它会从这里移出，只剩下面三个。
-        Set<String> expected = Set.of("executePython", "executeQuery", "spawnSubAgent", "waitForSubAgent");
+        // 第四步期间 spawnSubAgent 仍要把子运行创建意图挂在等待成员行上，promoteDatasetToPlatform
+        // 是登记数据对象的业务写工具（登记接口不幂等），两者暂时列入异步作业；第五步与后续步骤
+        // 各自处理后，它们会从这里移出。
+        Set<String> expected = Set.of("executePython", "executeQuery", "spawnSubAgent",
+                "waitForSubAgent", "promoteDatasetToPlatform");
         Set<String> actual = AgentToolRegistry.namesWithExecutionMode(
                 AgentToolRegistry.ExecutionMode.ASYNC_JOB);
-        assertEquals(expected, actual, "第四步期间异步作业是四个：两个沙箱工具与两个子智能体工具");
+        assertEquals(expected, actual, "第四步期间异步作业是五个：两个沙箱工具、两个子智能体工具与一个业务写工具");
     }
 
     @Test

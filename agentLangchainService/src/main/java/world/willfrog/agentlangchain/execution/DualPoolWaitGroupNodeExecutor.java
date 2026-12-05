@@ -326,7 +326,10 @@ public class DualPoolWaitGroupNodeExecutor {
             return new Outcome.Completed(failurePatch(input, checkpoint,
                     RISK_REPLAY_EVIDENCE_MISSING_CODE, null));
         }
-        for (int corrections = 0; ; corrections++) {
+        // 准入修正计数独立于循环轮次：纯内联回合会让同一分段连续跑多个模型回合，
+        // 不能把正常的模型回合算成一次修正机会。
+        int admissionCorrections = 0;
+        for (;;) {
             ensureRunnable(input.request());
             // 内联执行会让同一个分段连续跑多个模型回合，每个回合开始前续租一次领取；续不上就放弃写回。
             if (!renewClaimLease(input)) {
@@ -346,11 +349,12 @@ public class DualPoolWaitGroupNodeExecutor {
                 return new Outcome.Completed(turnResultPatch(input, checkpoint, reply.text()));
             }
             if (calls.size() > maxMembers) {
-                if (corrections >= MAX_TOOL_ADMISSION_CORRECTIONS) {
+                if (admissionCorrections >= MAX_TOOL_ADMISSION_CORRECTIONS) {
                     return new Outcome.Completed(failurePatch(input, checkpoint,
                             "wait_group_member_limit_exceeded:" + calls.size() + "/" + maxMembers, null));
                 }
                 appendAdmissionRefusals(messages, reply, calls, maxMembers);
+                admissionCorrections++;
                 // 拒绝的调用没有执行，不计工具次数；模型修正仍使用新的回合身份和预算。
                 checkpoint = NodeSegmentCheckpoint.withPromptMessages(checkpoint.modelTurn() + 1, null,
                         messages, checkpoint.toolCallsUsed());
