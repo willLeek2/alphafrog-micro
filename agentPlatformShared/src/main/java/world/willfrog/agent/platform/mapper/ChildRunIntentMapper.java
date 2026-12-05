@@ -26,7 +26,13 @@ public interface ChildRunIntentMapper {
 
     ChildRunIntentRow findByChildRunId(@Param("childRunId") String childRunId);
 
+    /** 内联路径按「父运行、计划代际、节点、节点尝试、工具调用编号」读回同一次创建。 */
+    ChildRunIntentRow findInlineByCallKey(@Param("request") ChildRunInlineRequest request);
+
     ChildRunIntentRow lockIntent(@Param("intentId") long intentId);
+
+    /** 第五步内联账本没有投递行，只锁意图行本身。 */
+    ChildRunIntentRow lockInlineIntent(@Param("intentId") long intentId);
 
     int matchesParentWaitMember(@Param("request") ChildRunReserveRequest request);
 

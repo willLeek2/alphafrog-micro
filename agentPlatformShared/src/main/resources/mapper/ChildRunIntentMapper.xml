@@ -101,9 +101,23 @@
     <select id="findByChildRunId" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
+          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.child_run_id = #{childRunId}
+    </select>
+
+    <!-- 内联路径的幂等键：同一父运行、同一分段与同一工具调用编号只对应一个子运行。 -->
+    <select id="findInlineByCallKey" resultMap="IntentRow">
+        SELECT <include refid="intentColumns"/>, child.status AS child_run_status
+          FROM alphafrog_agent_run_child_intent i
+          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
+          LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
+         WHERE i.parent_run_id = #{request.parentRunId}
+           AND i.plan_generation = #{request.planGeneration}
+           AND i.parent_node_id = #{request.parentNodeId}
+           AND i.node_attempt = #{request.nodeAttempt}
+           AND i.tool_call_id = #{request.toolCallId}
+           AND i.parent_wait_group_id IS NULL
     </select>
 
     <select id="lockIntent" resultMap="IntentRow">
@@ -112,6 +126,15 @@
           JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
          WHERE i.id = #{intentId}
          FOR UPDATE OF i, o
+    </select>
+
+    <!-- 第五步的内联账本没有投递行：只锁意图行本身，不碰旧路径按投递行加锁的写法。 -->
+    <select id="lockInlineIntent" resultMap="IntentRow">
+        SELECT <include refid="intentColumns"/>
+          FROM alphafrog_agent_run_child_intent i
+          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
+         WHERE i.id = #{intentId}
+         FOR UPDATE OF i
     </select>
 
     <select id="matchesParentWaitMember" resultType="java.lang.Integer">
@@ -464,7 +487,7 @@
     <select id="listAcceptedChildrenNeedingLaunch" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
+          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.id &gt; #{afterIntentId}
            AND i.state = 'ACCEPTED'
@@ -476,7 +499,7 @@
     <select id="listAcceptedChildrenNeedingLaunchForDeployment" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
+          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           JOIN alphafrog_agent_run parent ON parent.id = i.parent_run_id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.id &gt; #{afterIntentId}
@@ -518,7 +541,7 @@
     <select id="listUnsettledByParent" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
+          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.parent_run_id = #{parentRunId}
            AND i.id &gt; #{afterIntentId}
@@ -529,7 +552,7 @@
     <select id="listUnsettledByRoot" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
+          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.root_run_id = #{rootRunId}
            AND i.id &gt; #{afterIntentId}

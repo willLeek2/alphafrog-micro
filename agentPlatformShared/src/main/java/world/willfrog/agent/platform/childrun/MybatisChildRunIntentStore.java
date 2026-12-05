@@ -108,6 +108,11 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
             mapper.pruneEmptyTreeCapacity(request.rootRunId());
             ChildRunIntentRow replay = mapper.findByChildRunId(request.childRunId());
             if (replay == null) {
+                // 子运行标识的派生方式变了、或模型在后续分段重复了同一个工具调用编号时，
+                // 冲突的是五元组的幂等索引而不是子运行编号；按幂等键读回第一次创建的账本。
+                replay = mapper.findInlineByCallKey(request);
+            }
+            if (replay == null) {
                 throw new IllegalStateException("子 Run 创建请求冲突但读不回原行: " + request.childRunId());
             }
             return reservation(replay, ChildRunReservation.Outcome.REPLAYED);
@@ -218,7 +223,7 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
             return false;
         }
         ChildRunParentSnapshot parent = requireParent(candidate.getParentRunId());
-        ChildRunIntentRow row = mapper.lockIntent(candidate.getId());
+        ChildRunIntentRow row = lockIntentRow(candidate.getId());
         if (row == null || !"ACCEPTED".equals(row.getState())
                 || (!parentStopped(parent)
                     && Objects.equals(parent.getRunControlVersion(), row.getParentControlVersion()))) {
@@ -351,7 +356,15 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
     private ChildRunIntentRow lockChild(String childRunId) {
         required(childRunId, "子 Run 编号");
         ChildRunIntentRow candidate = mapper.findByChildRunId(childRunId);
-        return candidate == null ? null : mapper.lockIntent(candidate.getId());
+        return candidate == null ? null : lockIntentRow(candidate.getId());
+    }
+
+    /**
+     * 旧路径的意图按投递行加锁；第五步的内联账本没有投递行，退回只锁意图行。
+     */
+    private ChildRunIntentRow lockIntentRow(long intentId) {
+        ChildRunIntentRow row = mapper.lockIntent(intentId);
+        return row != null ? row : mapper.lockInlineIntent(intentId);
     }
 
     private void releaseIfReady(long intentId, String rootRunId) {
