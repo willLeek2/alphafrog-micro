@@ -55,7 +55,10 @@ import java.util.UUID;
 @Slf4j
 public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
-    private static final List<String> SUB_AGENT_TOOL_NAMES = List.of("spawnSubAgent", "waitForSubAgent");
+    private static final String SPAWN_SUB_AGENT = "spawnSubAgent";
+    private static final String WAIT_SUB_AGENT = "waitForSubAgent";
+    /** 仍要靠等待成员承载意图的子代理工具；创建子运行已改为父事务内联。 */
+    private static final List<String> WAIT_MEMBER_SUB_AGENT_TOOLS = List.of(WAIT_SUB_AGENT);
     /** 长工具后台任务的尝试轮次：与 {@code PythonSandboxTools} 建任务时用的值保持一致。 */
     private static final int DURABLE_ATTEMPT = 1;
 
@@ -80,7 +83,11 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
     @Override
     public DispatchOutcome dispatch(DispatchRequest request) {
-        if (SUB_AGENT_TOOL_NAMES.contains(request.toolName())) {
+        if (SPAWN_SUB_AGENT.equals(request.toolName())) {
+            // 创建子运行必须在父节点的模型回合事务里当场完成；走到等待成员路径说明执行方式分派有误。
+            return failureData("sub_agent_spawn_requires_inline:" + request.toolName());
+        }
+        if (WAIT_MEMBER_SUB_AGENT_TOOLS.contains(request.toolName())) {
             PersistentSubAgentToolBridge bridge = subAgentBridge == null ? null : subAgentBridge.getIfAvailable();
             if (bridge == null || !bridge.availableForRun(request.runId())) {
                 return failureData("sub_agent_tool_not_available:" + request.toolName());
@@ -144,10 +151,16 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
     @Override
     public DispatchOutcome dispatchInline(InlineDispatchRequest request) {
-        if (SUB_AGENT_TOOL_NAMES.contains(request.toolName())) {
-            // 子运行创建与等待都靠等待成员承载持久意图；创建改成同事务同步返回属于后续步骤，
-            // 在那之前这两类工具不能走内联路径，否则工具层会找不到可挂靠的成员行。
-            return failureData("sub_agent_tool_requires_wait_member:" + request.toolName());
+        if (SPAWN_SUB_AGENT.equals(request.toolName())) {
+            PersistentSubAgentToolBridge bridge = subAgentBridge == null ? null : subAgentBridge.getIfAvailable();
+            if (bridge == null || !bridge.availableForRun(request.runId())) {
+                return failureData("sub_agent_tool_not_available:" + request.toolName());
+            }
+            return bridge.dispatchInlineSpawn(request);
+        }
+        if (WAIT_MEMBER_SUB_AGENT_TOOLS.contains(request.toolName())) {
+            // 等待子运行要等外部结果，必须靠等待成员承载持久意图；走到内联路径说明执行方式分派有误。
+            return failureData("sub_agent_wait_requires_wait_member:" + request.toolName());
         }
         ToolExecutor executor = executorFor(request.toolName());
         if (executor == null) {
@@ -254,7 +267,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
     @Override
     public Optional<String> stableOperationId(String toolName, String rawToolCallId, NodeWorkItemIdentity segment) {
-        if (SUB_AGENT_TOOL_NAMES.contains(toolName)) {
+        if (WAIT_MEMBER_SUB_AGENT_TOOLS.contains(toolName)) {
             if (rawToolCallId == null || rawToolCallId.isBlank() || segment == null) {
                 return Optional.empty();
             }
@@ -273,7 +286,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
     @Override
     public boolean requiresStableOperationId(String toolName) {
         return DurableSandboxTool.fromToolName(toolName).isPresent()
-                || SUB_AGENT_TOOL_NAMES.contains(toolName);
+                || WAIT_MEMBER_SUB_AGENT_TOOLS.contains(toolName);
     }
 
     private ToolExecutor executorFor(String toolName) {

@@ -210,8 +210,8 @@ public class LangchainSubAgentLifecycleService implements SubAgentControlHandler
                         () -> timeOut(handle),
                         Math.max(1L, taskTimeoutMillis),
                         TimeUnit.MILLISECONDS);
-                handle.controlMonitorFuture = timeoutScheduler.scheduleWithFixedDelay(
-                        () -> monitorParent(handle), 100L, 100L, TimeUnit.MILLISECONDS);
+                // 不再为每个子代理起 100 毫秒一次的父控制轮询：持久子 Run 的取消由父 Run
+                // 取消事务沿子 Run 行传播，进程内 Future 只保留超时检查。
                 if (handle.terminal.isDone()) {
                     cancelScheduledChecks(handle);
                 }
@@ -392,31 +392,6 @@ public class LangchainSubAgentLifecycleService implements SubAgentControlHandler
         }
     }
 
-    private void monitorParent(LiveHandle handle) {
-        if (handle.terminal.isDone()) {
-            cancelScheduledChecks(handle);
-            return;
-        }
-        Optional<String> stop;
-        try {
-            stop = executionGuard.stopReason(handle.runId, handle.userId);
-        } catch (RuntimeException transientFailure) {
-            // scheduleWithFixedDelay 会在任务抛异常后永久停止后续轮询。这里保留监控任务，
-            // 让一次短暂的存储读取失败不会令子代理永远失去父 Run 的取消传播。
-            log.warn("Sub-agent parent control check failed and will retry: runId={}, subAgentId={}",
-                    handle.runId, handle.subAgentId, transientFailure);
-            return;
-        }
-        if (stop.isEmpty()) {
-            return;
-        }
-        completeTerminal(handle, Status.CANCELED, "", "RUN_INTERRUPTED:" + stop.get(), 0);
-        Future<?> future = handle.future;
-        if (future != null) {
-            future.cancel(true);
-        }
-    }
-
     private void completeTerminal(LiveHandle handle,
                                   Status status,
                                   String result,
@@ -480,10 +455,6 @@ public class LangchainSubAgentLifecycleService implements SubAgentControlHandler
         ScheduledFuture<?> timeout = handle.timeoutFuture;
         if (timeout != null) {
             timeout.cancel(false);
-        }
-        ScheduledFuture<?> monitor = handle.controlMonitorFuture;
-        if (monitor != null) {
-            monitor.cancel(false);
         }
     }
 
@@ -827,7 +798,6 @@ public class LangchainSubAgentLifecycleService implements SubAgentControlHandler
         private final CompletableFuture<TerminalState> terminal = new CompletableFuture<>();
         private volatile Future<?> future;
         private volatile ScheduledFuture<?> timeoutFuture;
-        private volatile ScheduledFuture<?> controlMonitorFuture;
 
         private LiveHandle(String runId, String userId, String subAgentId) {
             this.runId = runId;

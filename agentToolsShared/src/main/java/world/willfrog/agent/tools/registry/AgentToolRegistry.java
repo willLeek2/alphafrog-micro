@@ -265,13 +265,12 @@ public final class AgentToolRegistry {
                             Compression.EXEMPT, "登记成功应答很小；登记失败的报文要原样留给模型，不进压缩（与 listMyData 同档）",
                             CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool",
                             Set.of(), ExecutionMode.ASYNC_JOB),
-            // 第四步期间子运行创建意图仍必须挂在等待成员行上，所以暂时与等待工具同属异步作业；
-            // 第五步改成同事务创建子运行后，这一处声明改回 INLINE，并同步修改派发器里按子代理
-            // 工具名分岔的三处判断与 WaitGroupMapper.xml 的 CASE 映射。
+            // 第五步：子运行在父节点的模型回合事务里直接创建，当场返回 ACCEPTED，不再挂等待成员，
+            // 所以登记为内联工具。等待子运行仍然要等外部结果，保持异步作业。
             new ToolDeclaration("spawnSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler",
-                    Set.of(), ExecutionMode.ASYNC_JOB),
+                    Set.of(), ExecutionMode.INLINE),
             new ToolDeclaration("waitForSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler",

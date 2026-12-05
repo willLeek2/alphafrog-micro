@@ -4,6 +4,7 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import world.willfrog.agent.platform.childrun.ChildRunIntentRow;
 import world.willfrog.agent.platform.childrun.ChildRunParentSnapshot;
+import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunReserveRequest;
 
 import java.time.OffsetDateTime;
@@ -38,6 +39,8 @@ public interface ChildRunIntentMapper {
     int releaseTreeCapacity(@Param("rootRunId") String rootRunId);
 
     int pruneEmptyTreeCapacity(@Param("rootRunId") String rootRunId);
+
+    Long insertInlineIntent(@Param("request") ChildRunInlineRequest request);
 
     Long insertIntent(@Param("request") ChildRunReserveRequest request,
                       @Param("childRunId") String childRunId,

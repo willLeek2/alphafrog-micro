@@ -656,6 +656,7 @@
             -- 业务写工具，第四步仍走等待成员路径、种类记 SYNC_TOOL，由当前节点线程派发并当轮完成，
             -- 不进沙箱停机扫描；它的最终去向（平台侧按名称幂等或工具侧先查再登记）在第七步前确定。
             -- 沙箱作业与等待子运行仍按工具名登记为 SANDBOX_TOOL、CHILD_RUN_WAIT。
+            -- spawnSubAgent 分支只为第五步上线前已经挂起的旧成员保留；新创建路径不写成员行。
             SELECT CASE WHEN m.tool_name IN ('executePython', 'executeQuery')
                         THEN 'SANDBOX_TOOL'
                         WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')

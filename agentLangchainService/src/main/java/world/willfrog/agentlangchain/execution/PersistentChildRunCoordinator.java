@@ -60,6 +60,12 @@ public class PersistentChildRunCoordinator {
         this.batchSize = Math.max(1, Math.min(batchSize, 256));
     }
 
+    /**
+     * 第五步上线前已经写入投递队列的子运行创建请求，仍按租期投递完成。
+     *
+     * <p>新路径不再写这张队列；等旧行排空并经过一个发布周期后，本方法与投递队列一起删除。
+     * 保留它是为了让升级瞬间仍在途的第四步运行按原路径收尾，而不是永久挂起。</p>
+     */
     @Scheduled(fixedDelayString = "${agent.langchain.child-run.outbox-poll-ms:1000}")
     public void deliverDueChildren() {
         for (int index = 0; index < batchSize; index++) {
@@ -142,8 +148,12 @@ public class PersistentChildRunCoordinator {
         }
     }
 
-    /** Covers a crash after child creation committed but before in-memory admission or hinting. */
-    @Scheduled(fixedDelayString = "${agent.langchain.child-run.reconcile-poll-ms:1000}")
+    /**
+     * 补投已受理但还没启动的子运行。
+     *
+     * <p>第五步由 {@link PersistentChildRunLifecycleReconciler} 的每秒巡检调用，不再单独注册定时任务；
+     * 这样「待启动」与「父运行终止」只占一个持久扫描。</p>
+     */
     public synchronized void restoreAcceptedChildren() {
         List<ChildRunIntentView> page;
         try {

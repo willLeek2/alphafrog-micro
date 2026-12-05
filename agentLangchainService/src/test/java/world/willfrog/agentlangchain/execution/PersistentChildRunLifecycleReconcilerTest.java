@@ -28,9 +28,10 @@ class PersistentChildRunLifecycleReconcilerTest {
     private final LangchainRunControlService controls = mock(LangchainRunControlService.class);
     private final DualPoolRunAdmissionRegistry admissions = mock(DualPoolRunAdmissionRegistry.class);
     private final PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
+    private final PersistentChildRunCoordinator coordinator = mock(PersistentChildRunCoordinator.class);
     private final PersistentChildRunLifecycleReconciler reconciler =
             new PersistentChildRunLifecycleReconciler(intents, ownership, controls, admissions,
-                    transactionManager);
+                    coordinator, transactionManager);
 
     @Test
     void anchoredParentCancelVersionStopsBothPendingAndAcceptedChildren() {

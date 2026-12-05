@@ -107,7 +107,12 @@ public class PersistentChildRunResultReceiver {
         }
     }
 
-    /** Covers accepted outbox commits even if a member's poll hint was lost. */
+    /**
+     * 第五步上线前已经挂起的 {@code spawnSubAgent} 等待成员，按子运行是否已创建直接收尾。
+     *
+     * <p>新版本不再产生这类成员；本方法只为升级窗口内的旧成员保留一个发布周期，
+     * 旧成员排空后与创建意图表、投递表一起删除。</p>
+     */
     @Scheduled(fixedDelayString = "${agent.langchain.child-run.spawn-repair-ms:5000}")
     public synchronized void repairAcceptedSpawnResults() {
         List<ChildRunIntentView> page;
@@ -204,18 +209,15 @@ public class PersistentChildRunResultReceiver {
         List<Map<String, Object>> results = new ArrayList<>();
         for (JsonNode idNode : requested) {
             String childId = idNode.asText("");
-            ChildRunIntentView intent = intents.findByChildRunId(childId).orElse(null);
-            if (intent == null || !member.getRunId().equals(intent.parentRunId())) {
+            // 第五步：等待目标的存在性与父身份都直接读子 Run 主记录。内联创建的
+            // 子 Run 没有创建意图行，靠意图判断会把它们误判成不存在。
+            AgentRun child = runs.findById(childId);
+            if (child == null || !member.getRunId().equals(childParentRunId(child))) {
                 finish(member, proof, false, error("waitForSubAgent", "SUB_AGENT_NOT_FOUND"),
                         "SUB_AGENT_NOT_FOUND");
                 return;
             }
-            AgentRun child = runs.findById(childId);
-            if (child == null) {
-                allTerminal = false;
-                results.add(Map.of("subAgentId", childId,
-                        "status", expired ? "WAIT_TIMEOUT" : "ACCEPTED"));
-            } else if (terminal(child.getStatus())) {
+            if (terminal(child.getStatus())) {
                 Map<?, ?> metadata = childFailureMetadata(child);
                 var blocked = ModelSendBlocks.fromFailureMetadata(metadata);
                 if (blocked.isPresent()) {
@@ -320,6 +322,15 @@ public class PersistentChildRunResultReceiver {
             return json.writeValueAsString(value);
         } catch (Exception failure) {
             throw new IllegalStateException("child tool response could not be serialized", failure);
+        }
+    }
+
+    private String childParentRunId(AgentRun child) {
+        try {
+            JsonNode ext = json.readTree(child.getExt());
+            return ext == null ? "" : ext.path("parent_run_id").asText("");
+        } catch (Exception malformed) {
+            return "";
         }
     }
 

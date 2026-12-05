@@ -211,7 +211,7 @@ class LangchainSubAgentLifecycleServiceTest {
     }
 
     @Test
-    void parentCancellationStopsChildEvenWhenParentDoesNotCallWait() throws Exception {
+    void parentCancellationStopsChildWhenWaitObservesIt() throws Exception {
         AtomicBoolean stopped = new AtomicBoolean(false);
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch interrupted = new CountDownLatch(1);
@@ -236,13 +236,14 @@ class LangchainSubAgentLifecycleServiceTest {
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             stopped.set(true);
 
-            assertTrue(interrupted.await(5, TimeUnit.SECONDS),
-                    "主 Run 取消后，不调用 wait 也必须中断在途子代理");
-            stopped.set(false);
+            // 第五步删掉了每个子代理 100 毫秒一次的父控制轮询：父 Run 取消由持久子 Run
+            // 的取消事务传播，进程内等待只在 waitFor 观察控制信号时终止在途 Future。
             JsonNode terminal = json(service.waitFor(Map.of(
                     "subAgentIds", List.of(id), "timeoutMillis", 5_000)));
-            assertEquals("CANCELED",
-                    terminal.path("data").path("results").get(0).path("status").asText());
+            assertTrue(interrupted.await(5, TimeUnit.SECONDS),
+                    "waitFor 观察到父 Run 取消后必须中断在途子代理");
+            assertEquals("CANCELED", terminal.path("error").path("details")
+                    .path("results").get(0).path("status").asText());
         }
     }
 

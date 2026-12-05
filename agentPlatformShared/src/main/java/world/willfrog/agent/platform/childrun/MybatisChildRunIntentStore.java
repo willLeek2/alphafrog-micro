@@ -78,6 +78,46 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
+    public ChildRunReservation reserveInlineIntent(ChildRunInlineRequest request, int maxActiveChildren) {
+        validateInline(request, maxActiveChildren);
+        ChildRunParentSnapshot parent = requireParent(request.parentRunId());
+        if (mapper.isParentDeletionStarted(request.parentRunId())) {
+            throw new IllegalStateException("父 Run 正在删除，不能受理新的子 Run");
+        }
+        ChildRunIntentRow existing = mapper.findByChildRunId(request.childRunId());
+        if (existing != null) {
+            return reservation(existing, ChildRunReservation.Outcome.REPLAYED);
+        }
+        if (parentStopped(parent)
+                || !"DUAL_POOL_V2".equals(parent.getSchedulerVersion())
+                || !Objects.equals(parent.getPlanGeneration(), request.planGeneration())
+                || !Objects.equals(parent.getRunControlVersion(), request.parentControlVersion())) {
+            throw new IllegalStateException("父 Run 版本或状态与子 Run 创建请求不一致");
+        }
+        mapper.ensureTreeCapacity(request.rootRunId());
+        if (mapper.reserveTreeCapacity(request.rootRunId(), maxActiveChildren) != 1) {
+            mapper.ensureTreeCapacity(request.rootRunId());
+            if (mapper.reserveTreeCapacity(request.rootRunId(), maxActiveChildren) != 1) {
+                return ChildRunReservation.limitExceeded();
+            }
+        }
+        Long intentId = mapper.insertInlineIntent(request);
+        if (intentId == null) {
+            // 并发的同一次父工具调用已经插入；归还本次多占的容量并读回原行。
+            mapper.releaseTreeCapacity(request.rootRunId());
+            mapper.pruneEmptyTreeCapacity(request.rootRunId());
+            ChildRunIntentRow replay = mapper.findByChildRunId(request.childRunId());
+            if (replay == null) {
+                throw new IllegalStateException("子 Run 创建请求冲突但读不回原行: " + request.childRunId());
+            }
+            return reservation(replay, ChildRunReservation.Outcome.REPLAYED);
+        }
+        return new ChildRunReservation(ChildRunReservation.Outcome.CREATED, intentId,
+                request.childRunId(), "child-run:" + request.childRunId(), null);
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
     public Optional<ChildRunOutboxDelivery> claimDueOutbox(String owner, String claimToken,
                                                            OffsetDateTime now, OffsetDateTime leaseUntil) {
         return claimDueOutboxInternal(owner, claimToken, now, leaseUntil, null, null);
@@ -394,6 +434,27 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
 
     private static void appendIdentityField(StringBuilder target, String value) {
         target.append(value.length()).append(':').append(value).append(';');
+    }
+
+    private static void validateInline(ChildRunInlineRequest request, int maxActiveChildren) {
+        if (request == null || request.planGeneration() < 0 || request.nodeAttempt() < 0
+                || request.segmentSequence() < 0 || request.modelTurn() < 0 || request.memberSeq() < 0
+                || request.parentControlVersion() < 0 || maxActiveChildren < 1) {
+            throw new IllegalArgumentException("子 Run 内联创建请求缺少有效身份或容量上限");
+        }
+        required(request.rootRunId(), "根 Run 编号");
+        required(request.parentRunId(), "父 Run 编号");
+        required(request.childRunId(), "子 Run 编号");
+        required(request.parentNodeId(), "父节点编号");
+        required(request.toolCallId(), "工具调用编号");
+        required(request.goal(), "子 Run 目标");
+        required(request.parentConfigSnapshotDigest(), "父配置快照摘要");
+        if (request.context() == null) {
+            throw new IllegalArgumentException("子 Run 上下文不能为 null");
+        }
+        if (request.childMaxSteps() < 1 || request.childMaxSteps() > 12) {
+            throw new IllegalArgumentException("子 Run 的冻结步骤上限必须在 1 到 12 之间");
+        }
     }
 
     private static void validate(ChildRunReserveRequest request, int maxActiveChildren) {

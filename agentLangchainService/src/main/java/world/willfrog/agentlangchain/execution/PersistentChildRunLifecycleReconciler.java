@@ -29,22 +29,37 @@ public class PersistentChildRunLifecycleReconciler {
     private final RunOwnershipGateway ownership;
     private final LangchainRunControlService controls;
     private final DualPoolRunAdmissionRegistry admissions;
+    private final PersistentChildRunCoordinator coordinator;
     private final TransactionTemplate transactions;
 
     public PersistentChildRunLifecycleReconciler(ChildRunIntentStore intents,
                                                  RunOwnershipGateway ownership,
                                                  LangchainRunControlService controls,
                                                  DualPoolRunAdmissionRegistry admissions,
+                                                 PersistentChildRunCoordinator coordinator,
                                                  PlatformTransactionManager transactionManager) {
         this.intents = intents;
         this.ownership = ownership;
         this.controls = controls;
         this.admissions = admissions;
+        this.coordinator = coordinator;
         this.transactions = new TransactionTemplate(transactionManager);
     }
 
-    @Scheduled(fixedDelayString = "${agent.langchain.child-run.lifecycle-poll-ms:2000}")
+    /**
+     * 第五步唯一的子运行巡检：先补投已受理但还没启动的子运行，再处理父运行终止与容量收尾。
+     *
+     * <p>设计把「待启动」与「父运行终止」合成一个持久扫描。这里复用协调器的补投实现，
+     * 由本任务每秒调用一次，避免再保留第二个补扫定时器；旧的投递与创建成员修复定时器
+     * 只为第五步上线前已经挂起的行保留一个发布周期。</p>
+     */
+    @Scheduled(fixedDelayString = "${agent.langchain.child-run.lifecycle-poll-ms:1000}")
     public void reconcile() {
+        try {
+            coordinator.restoreAcceptedChildren();
+        } catch (RuntimeException failure) {
+            log.error("子 Run 待启动补投失败，保留持久记录重试", failure);
+        }
         String afterRoot = null;
         for (int rootPage = 0; rootPage < 10; rootPage++) {
             List<String> roots;

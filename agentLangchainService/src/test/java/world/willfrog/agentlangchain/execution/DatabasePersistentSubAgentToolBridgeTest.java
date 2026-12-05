@@ -91,8 +91,8 @@ class DatabasePersistentSubAgentToolBridgeTest {
         PersistentSubAgentToolBridge.ReservationRequest request = request("waitForSubAgent",
                 "{\"subAgentIds\":[\"child-2\",\"child-1\",\"child-2\"],\"timeoutMillis\":2500}");
         pendingMember(request, "waitForSubAgent");
-        when(children.findByChildRunId("child-1")).thenReturn(Optional.of(child("child-1")));
-        when(children.findByChildRunId("child-2")).thenReturn(Optional.of(child("child-2")));
+        when(runs.findById("child-1")).thenReturn(childRun("child-1"));
+        when(runs.findById("child-2")).thenReturn(childRun("child-2"));
         when(waits.markMemberDispatched(eq(42L), eq("call-1"), eq("member-operation-1"),
                 any(), any(), eq(1L))).thenReturn(true);
         OffsetDateTime before = OffsetDateTime.now();
@@ -144,6 +144,13 @@ class DatabasePersistentSubAgentToolBridgeTest {
                 "run-parent", new NodeWorkItemIdentity("run-parent", 3, "todo-1", 1, 0),
                 new NodeWorkItemVersions(0L, 1L, 1), 42L, 0,
                 "call-1", "call-1", "member-operation-1", arguments);
+    }
+
+    private static AgentRun childRun(String id) {
+        AgentRun child = new AgentRun();
+        child.setId(id);
+        child.setExt("{\"parent_run_id\":\"run-parent\",\"root_run_id\":\"run-parent\",\"child_run\":true}");
+        return child;
     }
 
     private static ChildRunIntentView child(String id) {

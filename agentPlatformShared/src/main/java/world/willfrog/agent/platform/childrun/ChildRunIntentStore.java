@@ -11,6 +11,12 @@ import java.util.Optional;
 public interface ChildRunIntentStore {
     ChildRunReservation reserveIntent(ChildRunReserveRequest request, int maxActiveChildren);
 
+    /**
+     * 第五步：在父分段事务内直接创建一条已受理的子运行账本行，不写投递队列、不要求父等待成员。
+     * 子 Run 主记录由调用方在同一事务内用返回的 childRunId 创建；重复调用返回同一 childRunId。
+     */
+    ChildRunReservation reserveInlineIntent(ChildRunInlineRequest request, int maxActiveChildren);
+
     Optional<ChildRunOutboxDelivery> claimDueOutbox(String owner, String claimToken,
                                                     OffsetDateTime now, OffsetDateTime leaseUntil);
 

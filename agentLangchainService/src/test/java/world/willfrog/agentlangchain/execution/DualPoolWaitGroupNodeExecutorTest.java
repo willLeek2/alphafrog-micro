@@ -1294,67 +1294,57 @@ class DualPoolWaitGroupNodeExecutorTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void childCreationIsReservedBeforeItsToolMemberIsDispatched() {
+    void childCreationRunsInlineAndNeverWritesAWaitMember() {
         PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
         ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
-        PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
         when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
         when(bridge.availableForRun(RUN_ID)).thenReturn(true);
-        when(bridge.reserveSpawn(any())).thenReturn(PersistentSubAgentToolBridge.ReservationOutcome.RESERVED);
-        when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, null, dispatcher,
-                bridgeProvider, transactions, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
+                bridgeProvider, null, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
                 "agent.langchain.dual-pool.wait-group.max-members", "16"),
                 1024 * 1024, 2000L, 300L, new FrozenEffectiveSettings(), ruleHits));
-        dispatcher.subAgentOperationId = true;
-        dispatcher.beforeDispatch = () -> verify(bridge).reserveSpawn(any());
         model.enqueue(AiMessage.from(List.of(toolCall("call-child", "spawnSubAgent",
                 "{\"goal\":\"查资料\"}"))));
+        model.enqueue(AiMessage.from("子代理已在后台创建"));
 
         executor.executeSegment(firstSegment(List.of(ToolSpecification.builder()
                 .name("spawnSubAgent").description("创建子代理").build())));
 
         assertThat(model.lastSpecifications()).extracting(ToolSpecification::name)
                 .containsExactly("spawnSubAgent");
-        assertThat(store.memberRows(store.groupRows().get(0).id).get(0).externalOperationId)
-                .isEqualTo("sub-agent-tool:test-call-child");
-        verify(transactions).commit(any());
+        assertThat(dispatcher.inlineDispatched).extracting(NodeToolDispatcher.InlineDispatchRequest::toolName)
+                .containsExactly("spawnSubAgent");
+        assertThat(store.groupRows()).as("创建子 Run 不再写等待组").isEmpty();
+        assertThat(model.lastRequest()).anySatisfy(message -> {
+            assertThat(message).isInstanceOfSatisfying(ToolExecutionResultMessage.class,
+                    result -> assertThat(result.text()).contains("结果:spawnSubAgent"));
+        });
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    void toolBudgetFailureNeverCreatesAChildIntent() {
+    void toolBudgetFailureNeverCreatesAChildRun() {
         PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
         ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
-        PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
-        RootTreeCallBudget budget = mock(RootTreeCallBudget.class);
         when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
         when(bridge.availableForRun(RUN_ID)).thenReturn(true);
-        when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, null, dispatcher,
-                bridgeProvider, transactions, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
+                bridgeProvider, null, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
                 "agent.langchain.dual-pool.wait-group.max-members", "16"),
                 1024 * 1024, 2000L, 300L, new FrozenEffectiveSettings(), ruleHits));
-        ReflectionTestUtils.setField(executor, "rootTreeCallBudget", budget);
-        doThrow(new RunBudgetException("tool_calls", 1, 1, false))
-                .when(budget).beforeToolCall(eq(RUN_ID), anyLong(), any());
-        dispatcher.subAgentOperationId = true;
+        dispatcher.beforeDispatch = () -> {
+            throw new RunBudgetException("tool_calls", 1, 1, false);
+        };
         model.enqueue(AiMessage.from(List.of(toolCall("call-child", "spawnSubAgent",
                 "{\"goal\":\"查资料\"}"))));
-
-        executor.executeSegment(firstSegment(List.of(ToolSpecification.builder()
-                .name("spawnSubAgent").description("创建子代理").build())));
-
-        org.mockito.Mockito.verify(bridge, never()).reserveSpawn(any());
-        long groupId = store.groupRows().get(0).id;
-        assertThat(store.memberRows(groupId).get(0).state)
-                .isEqualTo(WaitMemberState.FAILED.name());
-        assertThat(publisher.published).hasSize(1);
-        JsonNode nextPayload = nextPayload(0, 0);
         model.enqueue(AiMessage.from("子代理额度已满，我直接说明现有信息"));
-        DualPoolWaitGroupNodeExecutor.Outcome resumed = executor.executeSegment(
-                segment(segmentIdentity(1), nextPayload));
-        assertThat(resumed).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of(
+                ToolSpecification.builder().name("spawnSubAgent").description("创建子代理").build())));
+
+        assertThat(store.groupRows()).as("预算拒绝时不写等待组").isEmpty();
+        assertThat(dispatcher.inlineDispatched).isEmpty();
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
                 completed -> assertThat(completed.resultPatch())
                         .containsEntry("output", "子代理额度已满，我直接说明现有信息"));
         assertThat(model.lastRequest().stream()

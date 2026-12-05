@@ -482,9 +482,30 @@ public class AgentRunEventService {
                                    String endpointName,
                                    int maxSteps,
                                    ChildRunAcceptanceControls.MemberIdentity bindingIdentity) {
+        return createChildRun(parent, childRunId, rootRunId, goal, context, modelName, endpointName,
+                maxSteps, bindingIdentity, null, null, null, null);
+    }
+
+    /**
+     * 第五步：父分段事务内直接创建子 Run。工作项与分段字段为空时保持旧调用口径；
+     * 非空时把父分段序号、模型回合、工具调用序号与工作项编号写进子 Run 的 ext。
+     */
+    public AgentRun createChildRun(AgentRun parent,
+                                   String childRunId,
+                                   String rootRunId,
+                                   String goal,
+                                   String context,
+                                   String modelName,
+                                   String endpointName,
+                                   int maxSteps,
+                                   ChildRunAcceptanceControls.MemberIdentity bindingIdentity,
+                                   Long workItemId,
+                                   Integer segmentSequence,
+                                   Integer modelTurn,
+                                   Integer memberSeq) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()
                 || !TransactionSynchronizationManager.isSynchronizationActive()) {
-            throw new IllegalStateException("Child Run creation requires the outbox acceptance transaction");
+            throw new IllegalStateException("Child Run creation requires the parent transaction");
         }
         if (parent == null || parent.getId() == null || childRunId == null || childRunId.isBlank()
                 || rootRunId == null || rootRunId.isBlank() || goal == null || goal.isBlank()
@@ -517,6 +538,19 @@ public class AgentRunEventService {
         ext.put("parent_run_id", parent.getId());
         ext.put("root_run_id", rootRunId);
         ext.put("sub_agent_depth", 1);
+        if (workItemId != null) {
+            ext.put("work_item_id", workItemId);
+        }
+        if (segmentSequence != null) {
+            ext.put("segment_sequence", segmentSequence);
+        }
+        if (modelTurn != null) {
+            ext.put("model_turn", modelTurn);
+        }
+        if (memberSeq != null) {
+            ext.put("member_seq", memberSeq);
+            ext.put("tool_name", "spawnSubAgent");
+        }
         ext.remove("acceptanceFixtureId");
         ext.remove("acceptanceControlId");
         ext.remove(ChildRunAcceptanceControls.CONTEXT_FIELD);

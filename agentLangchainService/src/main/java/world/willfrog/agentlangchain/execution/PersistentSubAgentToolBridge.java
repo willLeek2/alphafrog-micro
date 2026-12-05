@@ -33,6 +33,12 @@ public interface PersistentSubAgentToolBridge {
      */
     NodeToolDispatcher.DispatchOutcome dispatch(NodeToolDispatcher.DispatchRequest request);
 
+    /**
+     * 第五步：在当前节点分段内直接创建子 Run，返回 ACCEPTED 与子 Run 编号。
+     * 不再要求父等待成员，也不挂起当前分段。
+     */
+    NodeToolDispatcher.DispatchOutcome dispatchInlineSpawn(NodeToolDispatcher.InlineDispatchRequest request);
+
     enum ReservationOutcome {
         RESERVED,
         LIMIT_EXCEEDED,
