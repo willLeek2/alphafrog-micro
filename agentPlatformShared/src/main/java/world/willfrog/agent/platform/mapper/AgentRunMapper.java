@@ -274,6 +274,23 @@ public interface AgentRunMapper {
             @Param("ttlExpiresAt") OffsetDateTime ttlExpiresAt);
 
     /**
+     * 接管一条停在规划阶段的 Run：把「执行中」写回「已接收」，让它走现有的「已接收」规划路径。
+     *
+     * <p>只改状态与更新时间，计划代际、控制版本、调度器版本、部署泳道、存活期与计划正文都不动。
+     * 语句内同时核对运行版本字段、当前代际的规划分段还没有提交结果、以及服务所有权仍属于调用方；
+     * 任何一项不成立都影响 0 行，调用方回读后决定继续受理还是让出所有权留到下一轮。</p>
+     */
+    int restorePlanningForTakeover(@Param("id") String id,
+                                   @Param("userId") String userId,
+                                   @Param("deploymentId") String deploymentId,
+                                   @Param("laneTag") String laneTag,
+                                   @Param("planGeneration") int planGeneration,
+                                   @Param("runControlVersion") long runControlVersion,
+                                   @Param("schedulerVersion") String schedulerVersion,
+                                   @Param("ownerInstanceId") String ownerInstanceId,
+                                   @Param("fencingToken") long fencingToken);
+
+    /**
      * 仅在当前 data-analysis observability 子树仍等于 expectedJson 时写入下一版。
      * expectedJson 为 null 表示该子树尚不存在；该 CAS 避免并发 recorder 丢失 attempt。
      */

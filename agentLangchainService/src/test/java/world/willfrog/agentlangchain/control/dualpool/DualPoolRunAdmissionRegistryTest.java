@@ -43,6 +43,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -428,6 +429,114 @@ class DualPoolRunAdmissionRegistryTest {
                 .containsEntry("recoveredWaitGroupRunCount", 1)
                 .containsEntry("requeuedAbandonedClaimTotal", 1L)
                 .containsEntry("isolatedRunCount", 0);
+    }
+
+    /**
+     * 规划阶段中断的运行：接管时在放回分段之后、占业务名额之前，把运行写回「已接收」。
+     *
+     * <p>写回语句带上当前代际、控制版本、调度器版本与服务所有权凭据；之后走现有的「已接收」
+     * 规划路径，领取检查与执行入口都不用改。</p>
+     */
+    @Test
+    void aPlanningPhaseTakeoverWritesTheRunBackToReceivedBeforeAdmission() {
+        Fixture fixture = new Fixture();
+        when(fixture.workItems.listUnfinishedByRun("run-2"))
+                .thenReturn(List.of(planningItem("run-2", NodeWorkItemState.CLAIMED)));
+        fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
+        fixture.leaseAcquired();
+        when(fixture.runs.restorePlanningForTakeover(
+                anyString(), anyString(), any(), any(), anyInt(), anyLong(), anyString(), anyString(), anyLong()))
+                .thenReturn(1);
+
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isTrue();
+
+        verify(fixture.runs).restorePlanningForTakeover(
+                eq("run-2"), eq("user-1"), isNull(), isNull(),
+                eq(3), eq(2L), eq("DUAL_POOL_V2"), eq("test-instance"), eq(1L));
+        assertThat(fixture.registry.isAdmitted("run-2")).isTrue();
+    }
+
+    /** 计划已经提交、节点分段在跑：不回退运行状态，接管后按现有流程直接接着执行。 */
+    @Test
+    void aTakeoverWithACommittedPlanDoesNotRollTheRunBack() {
+        Fixture fixture = new Fixture();
+        NodeWorkItem todo = item("run-2", 3, "todo-1", 0, 0);
+        todo.setState(NodeWorkItemState.CLAIMED.name());
+        todo.setClaimEpoch(2);
+        todo.setContextVersion(7L);
+        todo.setRunControlVersion(2L);
+        todo.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(todo));
+        fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
+        fixture.leaseAcquired();
+
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isTrue();
+
+        verify(fixture.runs, never()).restorePlanningForTakeover(
+                anyString(), anyString(), any(), any(), anyInt(), anyLong(), anyString(), anyString(), anyLong());
+    }
+
+    /** 规划分段和别的分段同时未完成：不是「只停在规划阶段」，不回退运行状态。 */
+    @Test
+    void aTakeoverWithOtherUnfinishedSegmentsDoesNotRollTheRunBack() {
+        Fixture fixture = new Fixture();
+        NodeWorkItem planning = planningItem("run-2", NodeWorkItemState.CLAIMED);
+        NodeWorkItem todo = item("run-2", 3, "todo-1", 0, 0);
+        todo.setState(NodeWorkItemState.EXECUTING.name());
+        todo.setClaimEpoch(1);
+        todo.setContextVersion(7L);
+        todo.setRunControlVersion(2L);
+        todo.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(planning, todo));
+        fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
+        fixture.leaseAcquired();
+
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isTrue();
+
+        verify(fixture.runs, never()).restorePlanningForTakeover(
+                anyString(), anyString(), any(), any(), anyInt(), anyLong(), anyString(), anyString(), anyLong());
+    }
+
+    /**
+     * 写回影响 0 行、回读运行仍是执行中：这一轮不受理，让出刚取得的所有权，也不隔离。
+     *
+     * <p>返回拒绝原因会让调用方把这条 Run 隔离，之后不再接手；这里只让这一轮落空，下一轮重新判定。</p>
+     */
+    @Test
+    void aTakeoverWhosePlanningResetAffectsNoRowIsDeferredWithoutIsolation() {
+        Fixture fixture = new Fixture();
+        when(fixture.workItems.listUnfinishedByRun("run-2"))
+                .thenReturn(List.of(planningItem("run-2", NodeWorkItemState.CLAIMED)));
+        fixture.run(waitGroupRun(AgentRunStatus.EXECUTING));
+        fixture.leaseAcquired();
+        when(fixture.runs.restorePlanningForTakeover(
+                anyString(), anyString(), any(), any(), anyInt(), anyLong(), anyString(), anyString(), anyLong()))
+                .thenReturn(0);
+
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isFalse();
+
+        assertThat(fixture.registry.isAdmitted("run-2")).isFalse();
+        assertThat(fixture.registry.holdsOwnership("run-2")).isFalse();
+        assertThat(fixture.runtimeIsolationReasonOf("run-2")).isNull();
+        verify(fixture.leaseStore).release("run-2", "test-instance", 1L);
+    }
+
+    /** 写回影响 0 行但回读发现运行已经离开执行中：继续按现有流程受理。 */
+    @Test
+    void aTakeoverWhosePlanningResetFindsTheRunAdvancedStillAdmits() {
+        Fixture fixture = new Fixture();
+        when(fixture.workItems.listUnfinishedByRun("run-2"))
+                .thenReturn(List.of(planningItem("run-2", NodeWorkItemState.CLAIMED)));
+        when(fixture.runs.findById("run-2")).thenReturn(
+                waitGroupRun(AgentRunStatus.EXECUTING), waitGroupRun(AgentRunStatus.COMPLETED));
+        fixture.leaseAcquired();
+        when(fixture.runs.restorePlanningForTakeover(
+                anyString(), anyString(), any(), any(), anyInt(), anyLong(), anyString(), anyString(), anyLong()))
+                .thenReturn(0);
+
+        assertThat(fixture.registry.takeoverLegacyRun("run-2")).isTrue();
+
+        assertThat(fixture.registry.isAdmitted("run-2")).isTrue();
     }
 
     /**
@@ -823,6 +932,17 @@ class DualPoolRunAdmissionRegistryTest {
         run.setPlanGeneration(3);
         run.setRunControlVersion(2L);
         return run;
+    }
+
+    /** 当前代际的规划分段：除状态外，版本与领取身份都齐全，能通过恢复事实核对。 */
+    private static NodeWorkItem planningItem(String runId, NodeWorkItemState state) {
+        NodeWorkItem item = item(runId, 3, "__dual_pool_planning__", 0, 0);
+        item.setState(state.name());
+        item.setClaimEpoch(1);
+        item.setContextVersion(7L);
+        item.setRunControlVersion(2L);
+        item.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        return item;
     }
 
     private static NodeWorkItem item(String runId, int generation, String nodeId,

@@ -131,6 +131,13 @@ public class DualPoolRunAdmissionRegistry {
     /** 启动时已用分段行事实证明可恢复的完整 DAG Run。 */
     private final Set<String> startupRecoveredWaitGroupRunIds = ConcurrentHashMap.newKeySet();
     /**
+     * 规划分段的节点标识，与 {@link DatabaseDualPoolWorkHandler} 里的同名常量同值。
+     *
+     * <p>接管时用它判断这条运行是不是「只停在规划阶段」：没有其他未完成分段、只有当前代际的
+     * 规划分段还没提交结果，才把运行状态写回「已接收」走重新规划。</p>
+     */
+    private static final String PLANNING_NODE_ID = "__dual_pool_planning__";
+    /**
      * 本进程此刻服务哪些 Run、每个各是哪一代：凭据、准入令牌、预留都在一个 {@link RunState} 里。
      *
      * <p>只有凭据在手才能推进这条 Run——协调、领取、Run 级写入都先看这里。服务所有权本身在数据库里，
@@ -578,6 +585,14 @@ public class DualPoolRunAdmissionRegistry {
             releaseFreshlyTaken(runId, acquired.get(), alreadyMine);
             return "claim_requeue_left_claimed";
         }
+        if (planningPhaseInterrupted(run, items)
+                && !restorePlanningForTakeover(run, acquired.get())) {
+            // 写回语句影响 0 行、回读运行仍是执行中：这一轮不受理，让出刚取得的服务所有权，
+            // 下一轮重新判定。这里不能返回非空原因——调用方会据此把这条 Run 隔离。
+            releaseFreshlyTaken(runId, acquired.get(), alreadyMine);
+            log.warn("规划阶段的运行没能写回已接收，这一轮不接手，留到下一轮再判定: runId={}", runId);
+            return null;
+        }
         knownRunIds.add(runId);
         if (!admitExistingRun(runId)) {
             startupAdmissionUnavailable.incrementAndGet();
@@ -589,6 +604,54 @@ public class DualPoolRunAdmissionRegistry {
         log.warn("启动恢复接手了一条完整 DAG 的 Run: runId={} 未完成分段={} 服务所有权={}",
                 runId, items.size(), acquired.get().describe());
         return null;
+    }
+
+    /**
+     * 这条 Run 是不是「只停在规划阶段」：运行在执行中，未完成分段只有当前代际的规划分段，
+     * 而且这个规划分段还没有提交结果（状态属于可再领取或可恢复的四种）。
+     *
+     * <p>只要还有别的未完成分段，就说明不是规划阶段中断，不做状态回退——那种运行由扫描接管后
+     * 读取冻结计划继续，重新规划会覆盖已经提交的计划。规划分段处于等待外部结果时也不在此列：
+     * 挂起链由等待组恢复推进，不走重新规划。</p>
+     */
+    private boolean planningPhaseInterrupted(AgentRun run, List<NodeWorkItem> items) {
+        if (run.getStatus() != AgentRunStatus.EXECUTING) {
+            return false;
+        }
+        boolean planning = false;
+        for (NodeWorkItem item : items) {
+            if (!PLANNING_NODE_ID.equals(item.getNodeId())
+                    || !Objects.equals(item.getPlanGeneration(), run.getPlanGeneration())) {
+                return false;
+            }
+            NodeWorkItemState state = item.stateEnum();
+            if (state == NodeWorkItemState.WAITING || planning) {
+                return false;
+            }
+            planning = true;
+        }
+        return planning;
+    }
+
+    /**
+     * 把停在规划阶段的运行从「执行中」写回「已接收」，让它走现有的「已接收」规划路径。
+     *
+     * <p>写回语句是条件更新：运行状态、版本字段、当前代际的规划分段与服务所有权都在语句里核对。
+     * 影响 0 行说明事实在读取之后变了：运行已经离开执行中就继续受理；仍然是执行中就让出所有权、
+     * 留到下一轮重新判定。</p>
+     *
+     * @return true 表示写回成功，或者运行已经离开执行中，可以继续受理
+     */
+    private boolean restorePlanningForTakeover(AgentRun run, RunServiceLease lease) {
+        int rows = runMapper.restorePlanningForTakeover(
+                run.getId(), run.getUserId(), run.getDeploymentId(), run.getLaneTag(),
+                value(run.getPlanGeneration()), value(run.getRunControlVersion()),
+                run.getSchedulerVersion(), lease.ownerInstanceId(), lease.fencingToken());
+        if (rows == 1) {
+            return true;
+        }
+        AgentRun latest = runMapper.findById(run.getId());
+        return latest != null && latest.getStatus() != AgentRunStatus.EXECUTING;
     }
 
     /**

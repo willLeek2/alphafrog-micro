@@ -491,8 +491,7 @@
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.id &gt; #{afterIntentId}
            AND i.state = 'ACCEPTED'
-           AND (child.id IS NULL OR child.status NOT IN
-                ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED'))
+           AND (child.id IS NULL OR child.status = 'RECEIVED')
          ORDER BY i.id LIMIT #{limit}
     </select>
 
@@ -534,7 +533,7 @@
                    child.lane_tag = #{laneTag}
                  </otherwise>
                </choose>
-               AND child.status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')))
+               AND child.status = 'RECEIVED'))
          ORDER BY i.id LIMIT #{limit}
     </select>
 

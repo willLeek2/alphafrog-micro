@@ -754,6 +754,139 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
+    /**
+     * 补投只接「还没开始跑」的子运行：子运行行还没建出来（补投创建之前）或停在已接收，才进候选；
+     * 已经开始跑的交给常规双池扫描，补投不能再伸手。
+     *
+     * <p>这两条查询是补投唯一的入口，条件写在 SQL 里。单元测试用替身看不出连接与状态过滤，
+     * 真库上才能确认「已接收」与「没有子运行行」两类都被读到、已经开始跑的那条确实被排除。</p>
+     */
+    @Test
+    void acceptedLaunchQueriesSkipChildrenThatAlreadyStartedButKeepMissingChildRows() throws Exception {
+        String runId = "run-child-launch-filter";
+        String notStartedChild = "child-launch-received";
+        String missingChild = "child-launch-missing";
+        String startedChild = "child-launch-started";
+        createRun(runId, 0, 0L);
+        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
+        try (AnnotationConfigApplicationContext context = childStoreContext()) {
+            ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
+            TransactionTemplate transaction = new TransactionTemplate(
+                    context.getBean(PlatformTransactionManager.class));
+            // 三条内联子运行意图：一条子运行行还没建、一条停在已接收、一条已经开跑。
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, missingChild, "call-missing", 0), 4));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, notStartedChild, "call-received", 1), 4));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, startedChild, "call-started", 2), 4));
+            insertChildRun(notStartedChild, runId);
+            insertChildRun(startedChild, runId);
+            execute("UPDATE alphafrog_agent_run SET status = 'EXECUTING' "
+                    + "WHERE id = '" + startedChild + "'");
+
+            assertThat(store.listAcceptedChildrenNeedingLaunch(0, 1000))
+                    .extracting("childRunId")
+                    .contains(missingChild, notStartedChild)
+                    .doesNotContain(startedChild);
+            assertThat(store.listAcceptedChildrenNeedingLaunchForDeployment(0, 1000, "stable", null))
+                    .extracting("childRunId")
+                    .contains(missingChild, notStartedChild)
+                    .doesNotContain(startedChild);
+        }
+    }
+
+    /**
+     * 规划阶段接管的写回语句：当前代际的规划分段还没提交、服务所有权还在调用方手里、运行仍是
+     * 执行中，三个条件同时在语句里核对；任何一条不成立就影响 0 行、运行状态一个字节都不动。
+     */
+    @Test
+    void planningTakeoverWritesTheRunBackOnlyWhilePlanningIsUncommittedAndLeaseIsOurs() throws Exception {
+        AgentRunMapper runs = new SqlSessionTemplate(sqlSessionFactory).getMapper(AgentRunMapper.class);
+
+        // 正例：停在规划阶段，写回已接收，交给现有的「已接收」规划路径。
+        String runId = "run-planning-restore";
+        createRun(runId, 3, 2L);
+        createSegment(runId, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        ServiceOwnershipFence fence = ownershipForInsert(runId);
+        assertThat(runs.restorePlanningForTakeover(runId, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), fence.ownerInstanceId(), fence.fencingToken()))
+                .isEqualTo(1);
+        assertThat(runStatus(runId)).isEqualTo("RECEIVED");
+
+        // 计划已经提交：规划分段不在可直接再领取的四种状态里，不回退运行状态。
+        String committedRun = "run-planning-restore-committed";
+        createRun(committedRun, 3, 2L);
+        createSegment(committedRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        execute("UPDATE alphafrog_agent_run_work_item SET state = 'WAITING' "
+                + "WHERE run_id = '" + committedRun + "' AND node_id = '__dual_pool_planning__'");
+        ServiceOwnershipFence committedFence = ownershipForInsert(committedRun);
+        assertThat(runs.restorePlanningForTakeover(committedRun, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), committedFence.ownerInstanceId(),
+                committedFence.fencingToken())).isZero();
+        assertThat(runStatus(committedRun)).isEqualTo("EXECUTING");
+
+        // 旧代际的规划分段：不是当前计划的那一段，不写回。
+        String staleRun = "run-planning-restore-stale";
+        createRun(staleRun, 3, 2L);
+        createSegment(staleRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        execute("UPDATE alphafrog_agent_run_work_item SET plan_generation = 2 "
+                + "WHERE run_id = '" + staleRun + "' AND node_id = '__dual_pool_planning__'");
+        ServiceOwnershipFence staleFence = ownershipForInsert(staleRun);
+        assertThat(runs.restorePlanningForTakeover(staleRun, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), staleFence.ownerInstanceId(),
+                staleFence.fencingToken())).isZero();
+        assertThat(runStatus(staleRun)).isEqualTo("EXECUTING");
+
+        // 服务所有权不是调用方这一代：写不进去，也不能按「影响 0 行」就当成已经写成功。
+        String leaseRun = "run-planning-restore-lease";
+        createRun(leaseRun, 3, 2L);
+        createSegment(leaseRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        ServiceOwnershipFence leaseFence = ownershipForInsert(leaseRun);
+        assertThat(runs.restorePlanningForTakeover(leaseRun, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), leaseFence.ownerInstanceId(),
+                leaseFence.fencingToken() + 1)).isZero();
+        assertThat(runStatus(leaseRun)).isEqualTo("EXECUTING");
+    }
+
+    /** 内联子运行意图：同一条父运行下用不同的工具调用编号与成员序号分开。 */
+    private static ChildRunInlineRequest inlineChild(String runId, String childRunId,
+                                                     String toolCallId, int memberSeq) {
+        return new ChildRunInlineRequest(runId, runId, childRunId, "node-1", toolCallId,
+                0, 0, 0, 1, memberSeq, 0L,
+                "分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
+    }
+
+    /** 造一条已接收的子运行主记录：补投候选按它的状态判断补不补。 */
+    private static void insertChildRun(String childRunId, String parentRunId) throws Exception {
+        AgentRun child = new AgentRun();
+        child.setId(childRunId);
+        child.setUserId("user-1");
+        child.setDeploymentId("stable");
+        child.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        child.setStatus(AgentRunStatus.RECEIVED);
+        child.setCurrentStep(0);
+        child.setMaxSteps(6);
+        child.setPlanJson("{}");
+        child.setSnapshotJson("{}");
+        child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
+        child.setExt("{\"child_run\":true,\"parent_run_id\":\"" + parentRunId + "\"}");
+        child.setToolJobAnchorJson("{}");
+        child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        child.setPlanGeneration(-1);
+        child.setRunControlVersion(0L);
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            assertThat(session.getMapper(AgentRunMapper.class).insert(child)).isEqualTo(1);
+        }
+    }
+
+    /** 读一条运行的状态原文；恢复写回用例断言「不成立时一个字节都不动」。 */
+    private static String runStatus(String runId) {
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            return session.getMapper(AgentRunMapper.class).findById(runId).getStatus().name();
+        }
+    }
+
     /** 造一条终态子运行主记录：内联账本的终态记账按子运行状态与锚点判断。 */
     private static void insertTerminalChildRun(String childRunId, String parentRunId) throws Exception {
         AgentRun child = new AgentRun();

@@ -993,6 +993,51 @@
           AND status = 'COMPLETED'
     </update>
 
+    <!--
+      接管一条停在规划阶段的 Run：把「执行中」写回「已接收」，让它走现有的「已接收」规划路径。
+      三个条件缺一不可：运行仍是执行中、当前代际的规划分段还没有提交结果、服务所有权仍在调用方
+      手里。服务所有权条件必须写在这条语句里，不能在调用方先查后写——查与写之间租约可能到期并
+      被别的进程接管，那个时间窗里旧所有者不该还能改运行状态。规划分段用 EXISTS 再核一遍，是
+      防止「读取时还没提交结果、写入前刚好提交」的竞态：计划已经提交的运行不能回退。
+    -->
+    <update id="restorePlanningForTakeover">
+        UPDATE alphafrog_agent_run
+        SET status = 'RECEIVED',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND user_id = #{userId}
+          AND status = 'EXECUTING'
+          AND deployment_id = #{deploymentId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              lane_tag IS NULL
+            </when>
+            <otherwise>
+              lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
+          AND plan_generation = #{planGeneration}
+          AND run_control_version = #{runControlVersion}
+          AND scheduler_version = #{schedulerVersion}
+          AND EXISTS (
+              SELECT 1
+              FROM alphafrog_agent_run_service_lease lease_row
+              WHERE lease_row.run_id = #{id}
+                AND lease_row.owner_instance_id = #{ownerInstanceId}
+                AND lease_row.fencing_token = #{fencingToken}
+                AND lease_row.expires_at &gt; CURRENT_TIMESTAMP
+          )
+          AND EXISTS (
+              SELECT 1
+              FROM alphafrog_agent_run_work_item wi
+              WHERE wi.run_id = #{id}
+                AND wi.node_id = '__dual_pool_planning__'
+                AND wi.plan_generation = #{planGeneration}
+                AND wi.state IN ('RUNNABLE', 'CLAIMED', 'EXECUTING', 'RESUMABLE')
+          )
+    </update>
+
     <update id="casUpdateDataAnalysisObservability">
         UPDATE alphafrog_agent_run
         SET snapshot_json = jsonb_set(
