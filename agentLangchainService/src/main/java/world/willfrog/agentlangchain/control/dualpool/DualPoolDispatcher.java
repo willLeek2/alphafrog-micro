@@ -239,9 +239,10 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
                     } catch (RuntimeException e) {
                         log.error("Run 协调回合失败: runId={} reason={}", hint.runId(), hint.reason(), e);
                     } finally {
-                        coordinationTurnProbe.record(System.nanoTime() - turnStartNanos);
+                        // 先归还运行计数与许可，再记观测：观测代码将来即使抛异常，也挡不住释放。
                         runInFlight.decrementAndGet();
                         permitLedger.release(SchedulerPermitLayer.RUN_COORDINATION_TURN);
+                        coordinationTurnProbe.record(System.nanoTime() - turnStartNanos);
                     }
                 });
             } catch (RejectedExecutionException e) {
