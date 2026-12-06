@@ -3,6 +3,7 @@ package world.willfrog.agentlangchain.control.dualpool;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
@@ -50,7 +51,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import world.willfrog.agentlangchain.control.dualpool.TestSchedulerSettings;
@@ -82,6 +85,9 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
 
     private DatabaseDualPoolWorkHandler handler;
     private FreshRunPipeline freshRunPipeline;
+    private ProcessInstanceIdentity identity;
+    @SuppressWarnings("rawtypes")
+    private ObjectProvider<LegacyRunHandoff> handoffProvider;
 
     @BeforeEach
     @SuppressWarnings("unchecked")
@@ -94,8 +100,8 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         versionPolicy = Mockito.mock(SchedulerVersionPolicy.class);
         leaseStore = Mockito.mock(RunServiceLeaseStore.class);
         legacyHandoff = Mockito.mock(LegacyRunHandoff.class);
-        ProcessInstanceIdentity identity = Mockito.mock(ProcessInstanceIdentity.class);
-        ObjectProvider<LegacyRunHandoff> handoffProvider = Mockito.mock(ObjectProvider.class);
+        identity = Mockito.mock(ProcessInstanceIdentity.class);
+        handoffProvider = Mockito.mock(ObjectProvider.class);
         Mockito.lenient().when(admissionRegistry.snapshotRunIds()).thenReturn(Set.of());
         Mockito.lenient().when(stateStore.currentRound(any())).thenReturn(1L);
         Mockito.lenient().when(identity.value()).thenReturn(TEST_INSTANCE);
@@ -103,7 +109,14 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         Mockito.lenient().when(versionPolicy.isDualPoolFamily(any(world.willfrog.agent.platform.entity.AgentRun.class)))
                 .thenReturn(true);
         freshRunPipeline = Mockito.mock(FreshRunPipeline.class);
-        handler = new DatabaseDualPoolWorkHandler(
+        // 上限与水位按默认值；这一份用例量的是路由，不是参数解析。
+        handler = handlerWith(TestSchedulerSettings.propertyOnly(), null);
+    }
+
+    /** 同一组替身换一份调度参数或部署归属再建一个处理器：扫描门与容量判定的用例各取所需。 */
+    private DatabaseDualPoolWorkHandler handlerWith(DualPoolSchedulerSettings settings,
+                                                    RunOwnershipGateway ownership) {
+        return new DatabaseDualPoolWorkHandler(
                 runMapper,
                 freshRunPipeline,
                 workItemStore,
@@ -121,8 +134,8 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 leaseStore,
                 identity,
                 handoffProvider,
-                // 上限与水位按默认值；这一份用例量的是路由，不是参数解析。
-                TestSchedulerSettings.propertyOnly(),
+                settings,
+                ownership,
                 null,
                 300, 1000, 5000, 120, frozenEffectiveSettings);
     }
@@ -703,6 +716,66 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
 
         assertThat(scannable).extracting(NodeWorkItemIdentity::runId).containsExactly("run-mine");
         verify(stateStore).advanceRound(SchedulerRoundScope.NODE_DISPATCH);
+    }
+
+    /**
+     * 空闲路径上收口查询仍然执行：所有权在场时，到期候选与本地受理集合都为空，连续三轮也只跳过
+     * 轮次推进，不跳过收口。
+     */
+    @Test
+    void anIdleRoundStillSweepsTerminalResidueBeforeSkippingTheRound() {
+        RunOwnershipGateway ownership = Mockito.mock(RunOwnershipGateway.class);
+        when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION));
+        DatabaseDualPoolWorkHandler withOwnership =
+                handlerWith(TestSchedulerSettings.propertyOnly(), ownership);
+        when(coordinationStore.scanDueForDeployment(eq(DEPLOYMENT_ID), nullable(String.class), anyInt()))
+                .thenReturn(List.of());
+
+        for (int round = 0; round < 3; round++) {
+            assertThat(withOwnership.scanRunnableRuns(10)).isEmpty();
+        }
+
+        verify(workItemStore, times(3)).listTerminalRunIdsWithUnfinishedWork(
+                eq(DEPLOYMENT_ID), nullable(String.class), anyInt());
+        verify(coordinationStore, never()).refreshCoordinationMissedRounds(anyLong());
+        verify(stateStore, never()).advanceRound(SchedulerRoundScope.RUN_COORDINATION);
+        verify(stateStore, never()).currentRound(any());
+    }
+
+    /**
+     * 不限模式的直接用例：两个水位都是 −1 时，走一个真正会做容量判定的协调回合（收到规划节点之前
+     * 经过 newNodesAllowed），断言判定语句一次都没有被调用，节点照常创建。
+     */
+    @Test
+    void unlimitedModeSkipsTheCapacityStatementAndStillCreatesThePlanningNode() {
+        String runId = "run-unlimited";
+        AgentRun run = run(runId, "DUAL_POOL_V2");
+        run.setStatus(AgentRunStatus.RECEIVED);
+        run.setDeploymentId(DEPLOYMENT_ID);
+        when(runMapper.findById(runId)).thenReturn(run);
+        when(admissionRegistry.currentAdmissionEpoch(runId)).thenReturn(1L);
+        when(admissionRegistry.holdsOwnership(runId)).thenReturn(true);
+        when(admissionRegistry.currentOwnershipFence(runId))
+                .thenReturn(Optional.of(new ServiceOwnershipFence(TEST_INSTANCE, 1L)));
+        when(coordinationStore.find(runId)).thenReturn(Optional.of(candidate(runId, "DUAL_POOL_V2")));
+        when(workItemStore.maxPlanGenerationByRun(runId)).thenReturn(0);
+        when(runMapper.advancePlanGeneration(eq(runId), eq("user-routing"),
+                eq(AgentRunStatus.RECEIVED), eq(0), eq(0), eq(TEST_INSTANCE), eq(1L))).thenReturn(1);
+        when(workItemStore.countUnfinishedByRun(runId)).thenReturn(0);
+        when(workItemStore.create(any(), any())).thenReturn(NodeWorkItemMutationResult.success());
+        when(coordinationStore.markCoordinationServed(anyString(), anyLong(), anyInt(), any()))
+                .thenReturn(true);
+
+        DatabaseDualPoolWorkHandler unlimited = handlerWith(
+                TestSchedulerSettings.propertyOnly(
+                        DualPoolSchedulerSettings.KEY_GLOBAL_HIGH_WATERMARK, "-1",
+                        DualPoolSchedulerSettings.KEY_GLOBAL_LOW_WATERMARK, "-1"), null);
+        unlimited.coordinateRun(new RunCoordinationHint(runId, null));
+
+        verify(stateStore, never()).decideAndRecord(anyString(), any(), anyInt(), anyInt());
+        ArgumentCaptor<NodeWorkItem> created = ArgumentCaptor.forClass(NodeWorkItem.class);
+        verify(workItemStore).create(created.capture(), any());
+        assertThat(created.getValue().getNodeId()).isEqualTo("__dual_pool_planning__");
     }
 
     private static NodeWorkItem nodeItem(String runId, String nodeId) {

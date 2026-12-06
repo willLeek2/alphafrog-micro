@@ -24,6 +24,7 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -151,6 +152,49 @@ class AgentLangchainHealthControllerTest {
                 .andExpect(jsonPath("$.corePoolSize", is(50)))
                 .andExpect(jsonPath("$.oldestQueuedAgeMs", is(45000)))
                 .andExpect(jsonPath("$.hardCorePoolSize", is(100)));
+    }
+
+    @Test
+    void schedulerReportsHikariPoolAndCoordinationTurnReadings() throws Exception {
+        com.zaxxer.hikari.HikariDataSource hikari = mock(com.zaxxer.hikari.HikariDataSource.class);
+        com.zaxxer.hikari.HikariPoolMXBean pool = mock(com.zaxxer.hikari.HikariPoolMXBean.class);
+        when(dataSource.unwrap(com.zaxxer.hikari.HikariDataSource.class)).thenReturn(hikari);
+        when(hikari.getHikariPoolMXBean()).thenReturn(pool);
+        when(hikari.getMaximumPoolSize()).thenReturn(10);
+        when(pool.getActiveConnections()).thenReturn(3);
+        when(pool.getIdleConnections()).thenReturn(7);
+        when(pool.getTotalConnections()).thenReturn(10);
+        when(pool.getThreadsAwaitingConnection()).thenReturn(2);
+        when(coordinationTurnProbe.snapshot()).thenReturn(Map.ofEntries(
+                Map.entry("turns", 12L),
+                Map.entry("totalMs", 34.5),
+                Map.entry("maxMs", 9.0),
+                Map.entry("lastMs", 1.5),
+                Map.entry("avgMs", 2.875)));
+
+        mockMvc.perform(get("/agent-langchain/scheduler"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.dualPool.runtime.connectionPool.available", is(true)))
+                .andExpect(jsonPath("$.dualPool.runtime.connectionPool.maxPoolSize", is(10)))
+                .andExpect(jsonPath("$.dualPool.runtime.connectionPool.active", is(3)))
+                .andExpect(jsonPath("$.dualPool.runtime.connectionPool.idle", is(7)))
+                .andExpect(jsonPath("$.dualPool.runtime.connectionPool.total", is(10)))
+                .andExpect(jsonPath("$.dualPool.runtime.connectionPool.awaiting", is(2)))
+                .andExpect(jsonPath("$.dualPool.runtime.coordinationTurns.turns", is(12)))
+                .andExpect(jsonPath("$.dualPool.runtime.coordinationTurns.avgMs", notNullValue()));
+    }
+
+    @Test
+    void schedulerReportsPoolUnavailableWithReasonWhenTheDataSourceIsNotHikari() throws Exception {
+        when(dataSource.unwrap(com.zaxxer.hikari.HikariDataSource.class))
+                .thenThrow(new java.sql.SQLException("not a hikari data source"));
+        when(coordinationTurnProbe.snapshot()).thenReturn(Map.of());
+
+        mockMvc.perform(get("/agent-langchain/scheduler"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.dualPool.runtime.connectionPool.available", is(false)))
+                .andExpect(jsonPath("$.dualPool.runtime.connectionPool.reason", is("SQLException")))
+                .andExpect(jsonPath("$.dualPool.runtime.coordinationTurns", notNullValue()));
     }
 
     @Test

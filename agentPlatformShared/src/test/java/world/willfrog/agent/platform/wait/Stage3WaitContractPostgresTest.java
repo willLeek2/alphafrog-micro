@@ -1617,6 +1617,66 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
+     * 复合公平性：一张图一直在候选里排队却轮不到，另一张图主动延期。
+     *
+     * <p>把「连续未获协调轮数」与候选顺序放在同一份数据上看。延期的那张不在候选里，
+     * 它没参与竞争的那几轮一轮都不加；一直在排队的那张连续三轮没被服务，轮数就是三轮。
+     * 延期结束、它重新到期回来时，等得更久的那张仍然排在它前面——等得久的先被服务。</p>
+     */
+    @Test
+    void aDeferredRunLeavesTheCandidatesWhileTheStillWaitingOneKeepsItsTurnOrder() throws Exception {
+        createRunFor("run-still-waiting", "user-fair", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
+        createRunFor("run-later-visible", "user-fair", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
+        List<String> mine = List.of("run-still-waiting", "run-later-visible");
+        RunCoordinationStore store = coordinationStore();
+        assertThat(store.ensure("run-still-waiting")).isTrue();
+        assertThat(store.ensure("run-later-visible")).isTrue();
+        // 造出明确的先后：一直在排队的那张五分钟后到期时刻之前就在等，另一张之后才回来。
+        execute("UPDATE alphafrog_agent_run_coordination "
+                + "SET next_visible_at = CURRENT_TIMESTAMP - INTERVAL '5 minutes' "
+                + "WHERE run_id = 'run-still-waiting'");
+
+        // 第二张图主动延期一小时：这一小时里它根本没在排队。
+        assertThat(store.deferFor("run-later-visible", RunCoordinationDeferReason.PER_RUN_UNFINISHED_LIMIT,
+                OffsetDateTime.now().plusHours(1), 0, 0L, fenceFor("run-later-visible"))).isTrue();
+        assertThat(dueRunIds(store, mine))
+                .as("延期等待中的那张不在候选里")
+                .containsExactly("run-still-waiting");
+
+        // 连续三轮：一直排队的那张每轮加一，延期的那张一轮都不加。
+        for (long round = 1; round <= 3; round++) {
+            store.refreshCoordinationMissedRounds(round);
+        }
+        assertThat(store.find("run-still-waiting").orElseThrow().getCoordinationMissedRounds())
+                .as("连续三轮站在候选里都没被服务")
+                .isEqualTo(3);
+        assertThat(store.find("run-later-visible").orElseThrow().getCoordinationMissedRounds())
+                .as("延期等待的那段没有参与竞争，一轮都不加")
+                .isZero();
+
+        // 延期结束、重新到期：它回到候选里，但等得更久的那张排在它前面。
+        execute("UPDATE alphafrog_agent_run_coordination SET next_visible_at = CURRENT_TIMESTAMP "
+                + "WHERE run_id = 'run-later-visible'");
+        assertThat(dueRunIds(store, mine))
+                .as("服务顺序按等待先后：一直在排队的那张先被服务")
+                .containsExactly("run-still-waiting", "run-later-visible");
+
+        // 回来之后的这一轮它才开始竞争：只加它自己这一轮。
+        store.refreshCoordinationMissedRounds(4);
+        assertThat(store.find("run-still-waiting").orElseThrow().getCoordinationMissedRounds()).isEqualTo(4);
+        assertThat(store.find("run-later-visible").orElseThrow().getCoordinationMissedRounds())
+                .as("重新具备资格的第一轮只加一轮，不按全局轮次差补算")
+                .isEqualTo(1);
+
+        // 一直在排队的那张被服务：轮数清零并排到后面，延期回来的那张成为下一个。
+        assertThat(store.markCoordinationServed("run-still-waiting", 5, 0, fenceFor("run-still-waiting"))).isTrue();
+        assertThat(store.find("run-still-waiting").orElseThrow().getCoordinationMissedRounds()).isZero();
+        assertThat(dueRunIds(store, mine))
+                .as("服务过的排到后面，公平轮转继续")
+                .containsExactly("run-later-visible", "run-still-waiting");
+    }
+
+    /**
      * 成功写与延期写都要核这一回合开始时读到的计划代际，父 Run 与资格记录上任一已经变了就不写。
      *
      * <p>旧回合拿着旧代际去写成功，会把延期原因清掉、把轮转位置往前挪，等于拿旧回合冒充新回合；

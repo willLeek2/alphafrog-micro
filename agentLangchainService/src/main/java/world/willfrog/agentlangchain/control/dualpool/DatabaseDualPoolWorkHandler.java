@@ -94,7 +94,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private static final int INITIAL_SEGMENT = 0;
     private static final int RUN_LOCK_STRIPES = 256;
     /** 两个水位都是 −1 时才表示「不限」；只写一个 −1 由配置解析按错误处理。 */
-    private static final int UNLIMITED_WATERMARK = -1;
+    private static final int UNLIMITED_WATERMARK = DualPoolSchedulerSettings.UNLIMITED_WATERMARK;
 
     private final AgentRunMapper runMapper;
     private final FreshRunPipeline freshRunPipeline;
@@ -241,6 +241,40 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 objectMapper, dispatcher, admissionRegistry, schedulerVersionPolicy, toolJobCoordinator,
                 waitGroupNodeExecutor, coordinationStore, stateStore, leaseStore, processIdentity,
                 legacyHandoff, settings, null, childRunIntents, null, null, claimLeaseSeconds,
+                coordinationDeferRetryMs, hintQueueFullRetryMs, serviceLeaseTtlSeconds, frozenEffectiveSettings);
+    }
+
+    /** 窄测试入口：注入部署归属，扫描与收口都按部署与泳道限定；其余依赖可空。 */
+    DatabaseDualPoolWorkHandler(
+            AgentRunMapper runMapper,
+            FreshRunPipeline freshRunPipeline,
+            NodeWorkItemStore workItemStore,
+            NodeWorkPlanAdapter planAdapter,
+            LangchainTodoNodeExecutor todoNodeExecutor,
+            AgentRunEventService eventService,
+            ObjectMapper objectMapper,
+            DualPoolDispatcher dispatcher,
+            DualPoolRunAdmissionRegistry admissionRegistry,
+            SchedulerVersionPolicy schedulerVersionPolicy,
+            DualPoolToolJobCoordinator toolJobCoordinator,
+            DualPoolWaitGroupNodeExecutor waitGroupNodeExecutor,
+            RunCoordinationStore coordinationStore,
+            SchedulerStateStore stateStore,
+            RunServiceLeaseStore leaseStore,
+            ProcessInstanceIdentity processIdentity,
+            ObjectProvider<LegacyRunHandoff> legacyHandoff,
+            DualPoolSchedulerSettings settings,
+            RunOwnershipGateway ownership,
+            ChildRunIntentStore childRunIntents,
+            long claimLeaseSeconds,
+            long coordinationDeferRetryMs,
+            long hintQueueFullRetryMs,
+            long serviceLeaseTtlSeconds,
+            FrozenEffectiveSettings frozenEffectiveSettings) {
+        this(runMapper, freshRunPipeline, workItemStore, planAdapter, todoNodeExecutor, eventService,
+                objectMapper, dispatcher, admissionRegistry, schedulerVersionPolicy, toolJobCoordinator,
+                waitGroupNodeExecutor, coordinationStore, stateStore, leaseStore, processIdentity,
+                legacyHandoff, settings, ownership, childRunIntents, null, null, claimLeaseSeconds,
                 coordinationDeferRetryMs, hintQueueFullRetryMs, serviceLeaseTtlSeconds, frozenEffectiveSettings);
     }
 

@@ -28,12 +28,16 @@ class SchedulerCapacityLaneMigrationSqlTest {
 
     @Test
     void upgradeWidensBothScopeKeysAndAddsTheFlipFlag() {
-        assertThat(UPGRADE).as("两张调度状态表的作用域键都要放宽，泳道键才装得下")
-                .contains("ALTER TABLE alphafrog_agent_scheduler_capacity_state")
-                .contains("ALTER TABLE alphafrog_agent_scheduler_round")
-                .contains("ALTER COLUMN scope_key TYPE VARCHAR(128)");
+        // 表名与它自己的 ALTER 语句在同一段脚本文本里配对断言：脚本只改一张表时这里会失败。
+        assertThat(UPGRADE).as("容量表的作用域键要放宽到 128")
+                .containsPattern("(?s)ALTER TABLE alphafrog_agent_scheduler_capacity_state\\s+"
+                        + "ALTER COLUMN scope_key TYPE VARCHAR\\(128\\);");
+        assertThat(UPGRADE).as("轮次表的作用域键也要放宽到 128，不能只改一张表")
+                .containsPattern("(?s)ALTER TABLE alphafrog_agent_scheduler_round\\s+"
+                        + "ALTER COLUMN scope_key TYPE VARCHAR\\(128\\);");
         assertThat(UPGRADE).as("容量表要有本次判定是否翻转的日志列")
-                .contains("ADD COLUMN last_flip BOOLEAN NOT NULL DEFAULT FALSE");
+                .containsPattern("(?s)ALTER TABLE alphafrog_agent_scheduler_capacity_state\\s+"
+                        + "ADD COLUMN last_flip BOOLEAN NOT NULL DEFAULT FALSE;");
     }
 
     @Test
@@ -45,12 +49,18 @@ class SchedulerCapacityLaneMigrationSqlTest {
 
     @Test
     void downgradeNarrowsTheKeysAndRemovesTheFlipFlag() {
-        assertThat(DOWNGRADE).as("回退要删掉本步增加的列")
-                .contains("DROP COLUMN IF EXISTS last_flip");
-        assertThat(DOWNGRADE).as("两张表都要收窄回 32 字符")
-                .contains("ALTER COLUMN scope_key TYPE VARCHAR(32)");
+        assertThat(DOWNGRADE).as("回退要删掉容量表上本步增加的列")
+                .containsPattern("(?s)ALTER TABLE alphafrog_agent_scheduler_capacity_state\\s+"
+                        + "DROP COLUMN IF EXISTS last_flip;");
+        assertThat(DOWNGRADE).as("容量表要收窄回 32 字符")
+                .containsPattern("(?s)ALTER TABLE alphafrog_agent_scheduler_capacity_state\\s+"
+                        + "ALTER COLUMN scope_key TYPE VARCHAR\\(32\\);");
+        assertThat(DOWNGRADE).as("轮次表也要收窄回 32 字符，不能只改一张表")
+                .containsPattern("(?s)ALTER TABLE alphafrog_agent_scheduler_round\\s+"
+                        + "ALTER COLUMN scope_key TYPE VARCHAR\\(32\\);");
         assertThat(DOWNGRADE).as("存在泳道行或超长键时直接报错，不静默截断")
-                .contains("RAISE EXCEPTION");
+                .contains("RAISE EXCEPTION")
+                .containsPattern("(?s)FROM alphafrog_agent_scheduler_round.*?length\\(scope_key\\) > 32");
         assertThat(DOWNGRADE).as("升级时加的列注释也要清掉")
                 .contains("COMMENT ON COLUMN alphafrog_agent_scheduler_capacity_state.scope_key IS NULL");
     }
