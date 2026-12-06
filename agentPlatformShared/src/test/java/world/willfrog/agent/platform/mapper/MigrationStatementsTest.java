@@ -83,24 +83,26 @@ class MigrationStatementsTest {
                 .doesNotContain(Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT);
         assertThat(chain).as("029 带一次性的约束调整，必须由用例单独整份执行一次")
                 .doesNotContain(Stage3MigrationPlan.CHILD_INTENT_INLINE_SCRIPT);
+        assertThat(chain).as("030 带一次性的列宽调整，必须由用例单独整份执行一次")
+                .doesNotContain(Stage3MigrationPlan.SCHEDULER_CAPACITY_LANE_SCRIPT);
     }
 
     /**
      * 把「真库用例到底应用了哪些脚本」摊开核对：升级链（到 025）∪ 两遍重跑的 007…021 与 027 ∪
-     * 升级链之后一次性执行的脚本（当前是 026、028 与 029），必须覆盖 upgrades 目录里排序不超过
+     * 升级链之后一次性执行的脚本（当前是 026、028、029 与 030），必须覆盖 upgrades 目录里排序不超过
      * 029 的全部 SQL，且清单里每个名字都真实存在。
      *
      * <p>不写成「等于目录里的全部文件」：以后 029 之后新增迁移时，本用例还没有应用它，不该误报；
      * 要管的是「已应用范围内不能有缺口」。</p>
      */
     @Test
-    void stage3PlanCoversEverySqlUpgradeThroughChildIntentInlineWithoutGaps() {
+    void stage3PlanCoversEverySqlUpgradeThroughSchedulerCapacityLaneWithoutGaps() {
         List<String> ordered = MigrationScripts.pathsInOrder().stream()
                 .map(path -> path.getFileName().toString())
                 .toList();
         String dropRepairIndex = "027_drop_agent_run_event_received_repair_index.sql";
-        int lastAppliedIndex = ordered.indexOf(Stage3MigrationPlan.CHILD_INTENT_INLINE_SCRIPT);
-        assertThat(lastAppliedIndex).as("029 必须在 upgrades 目录里").isNotNegative();
+        int lastAppliedIndex = ordered.indexOf(Stage3MigrationPlan.SCHEDULER_CAPACITY_LANE_SCRIPT);
+        assertThat(lastAppliedIndex).as("030 必须在 upgrades 目录里").isNotNegative();
         assertThat(ordered).as("027 必须在 upgrades 目录里").contains(dropRepairIndex);
         List<String> mustApply = ordered.subList(0, lastAppliedIndex + 1);
 
@@ -111,7 +113,8 @@ class MigrationStatementsTest {
                         Stage3MigrationPlan.ASYNC_TASK_SCRIPT,
                         dropRepairIndex,
                         Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT,
-                        Stage3MigrationPlan.CHILD_INTENT_INLINE_SCRIPT);
+                        Stage3MigrationPlan.CHILD_INTENT_INLINE_SCRIPT,
+                        Stage3MigrationPlan.SCHEDULER_CAPACITY_LANE_SCRIPT);
         assertThat(Stage3MigrationPlan.rerunTwiceScripts())
                 .as("007…021 排在 025 之前；027 排在 026 之后，同一轮里 010 先建索引、027 再删")
                 .allSatisfy(name -> {
@@ -135,7 +138,8 @@ class MigrationStatementsTest {
                 .as("027 只重跑两遍，不再整份执行第三次")
                 .contains(Stage3MigrationPlan.ASYNC_TASK_SCRIPT,
                         Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT,
-                        Stage3MigrationPlan.CHILD_INTENT_INLINE_SCRIPT)
+                        Stage3MigrationPlan.CHILD_INTENT_INLINE_SCRIPT,
+                        Stage3MigrationPlan.SCHEDULER_CAPACITY_LANE_SCRIPT)
                 .doesNotContain(dropRepairIndex);
     }
 

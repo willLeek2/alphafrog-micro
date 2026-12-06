@@ -457,6 +457,14 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
     }
 
     @Override
+    public int countUnfinishedByDeployment(String deploymentId, String laneTag) {
+        if (deploymentId == null || deploymentId.isBlank()) {
+            throw new IllegalArgumentException("部署标识不能为空");
+        }
+        return mapper.countUnfinishedByDeployment(deploymentId, laneTag);
+    }
+
+    @Override
     public int countUnfinishedByRun(String runId) {
         return mapper.countUnfinishedByRun(runId);
     }

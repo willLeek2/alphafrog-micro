@@ -7,6 +7,7 @@ import org.mockito.Mockito;
 import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
+import world.willfrog.agent.platform.capacity.SchedulerRoundScope;
 import world.willfrog.agent.platform.capacity.SchedulerStateStore;
 import world.willfrog.agent.platform.coordination.RunCoordination;
 import world.willfrog.agent.platform.coordination.RunCoordinationDeferReason;
@@ -606,6 +607,70 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 runStateStore,
                 finalizationService,
                 300, 1000, 5000, 120, new FrozenEffectiveSettings());
+    }
+
+    @Test
+    void anEmptyScanDoesNotAdvanceTheRoundWhenNothingIsLocallyAdmitted() {
+        when(coordinationStore.scanDue(10)).thenReturn(List.of());
+        when(admissionRegistry.snapshotRunIds()).thenReturn(Set.of());
+
+        assertThat(handler.scanRunnableRuns(10)).isEmpty();
+
+        verify(coordinationStore, never()).refreshCoordinationMissedRounds(anyLong());
+        verify(stateStore, never()).advanceRound(any());
+        verify(stateStore, never()).currentRound(any());
+    }
+
+    @Test
+    void anEmptyScanStillAdvancesTheRoundWhenSomethingIsLocallyAdmitted() {
+        when(coordinationStore.scanDue(10)).thenReturn(List.of());
+        when(admissionRegistry.snapshotRunIds()).thenReturn(Set.of("run-local"));
+        when(runMapper.findById("run-local")).thenReturn(null);
+
+        assertThat(handler.scanRunnableRuns(10)).isEmpty();
+
+        verify(coordinationStore).refreshCoordinationMissedRounds(anyLong());
+        verify(stateStore).advanceRound(SchedulerRoundScope.RUN_COORDINATION);
+    }
+
+    @Test
+    void aNonEmptyScanAdvancesTheRound() {
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-legacy", "LEGACY")));
+        when(runMapper.findById("run-legacy")).thenReturn(run("run-legacy", "LEGACY"));
+        ownedByThisProcess("run-legacy");
+        when(legacyHandoff.handOff("run-legacy")).thenReturn(true);
+
+        handler.scanRunnableRuns(10);
+
+        verify(stateStore).advanceRound(SchedulerRoundScope.RUN_COORDINATION);
+    }
+
+    @Test
+    void anEmptyNodeScanDoesNotAdvanceTheDispatchRound() {
+        when(workItemStore.scanClaimableAcrossDualPool(10)).thenReturn(List.of());
+
+        assertThat(handler.scanRunnableNodes(10)).isEmpty();
+
+        verify(coordinationStore, never()).refreshDispatchMissedRounds(anyLong());
+        verify(stateStore, never()).advanceRound(SchedulerRoundScope.NODE_DISPATCH);
+    }
+
+    @Test
+    void aNonEmptyNodeScanAdvancesTheDispatchRound() {
+        NodeWorkItem item = new NodeWorkItem();
+        item.setRunId("run-node");
+        item.setPlanGeneration(0);
+        item.setNodeId("todo_1");
+        item.setNodeAttempt(0);
+        item.setSegmentSequence(0);
+        item.setState("RUNNABLE");
+        item.setSchedulerVersion("DUAL_POOL_V2");
+        when(workItemStore.scanClaimableAcrossDualPool(10)).thenReturn(List.of(item));
+        when(admissionRegistry.isAdmitted("run-node")).thenReturn(true);
+
+        assertThat(handler.scanRunnableNodes(10)).hasSize(1);
+
+        verify(stateStore).advanceRound(SchedulerRoundScope.NODE_DISPATCH);
     }
 
     private static RunCoordination candidate(String runId, String version) {

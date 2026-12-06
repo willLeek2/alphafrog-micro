@@ -7,7 +7,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
@@ -94,6 +93,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private static final int INITIAL_ATTEMPT = 0;
     private static final int INITIAL_SEGMENT = 0;
     private static final int RUN_LOCK_STRIPES = 256;
+    /** 两个水位都是 −1 时才表示「不限」；只写一个 −1 由配置解析按错误处理。 */
+    private static final int UNLIMITED_WATERMARK = -1;
 
     private final AgentRunMapper runMapper;
     private final FreshRunPipeline freshRunPipeline;
@@ -261,7 +262,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private static final String COMPONENT = "DatabaseDualPoolWorkHandler";
 
     @Override
-    @Transactional
     public void coordinateRun(RunCoordinationHint hint) {
         if (hint == null) {
             return;
@@ -600,9 +600,21 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             turn.defer(RunCoordinationDeferReason.PER_RUN_UNFINISHED_LIMIT);
             return 0;
         }
-        SchedulerPauseDecision pause = stateStore.decideAndRecord(
-                workItemStore.countUnfinished(), turn.round.globalUnfinishedHighWatermark().intValue(),
-                turn.round.globalUnfinishedLowWatermark().intValue());
+        int highWatermark = turn.round.globalUnfinishedHighWatermark().intValue();
+        int lowWatermark = turn.round.globalUnfinishedLowWatermark().intValue();
+        if (capacityUnlimited(highWatermark, lowWatermark)) {
+            // 两个阈值都是 −1 才表示不限；判定与容量行都跳过，本回合当作未暂停。
+            log.debug("调度容量配置为不限，跳过暂停判定: runId={}", runId);
+            return perRunRoom;
+        }
+        SchedulerPauseDecision pause = turn.pauseDecision;
+        if (pause == null) {
+            // 一回合只有一份判定：第一次需要建节点的调用执行语句，结果缓存在回合对象上；
+            // 后续调用只读缓存，不再访问存储层。
+            pause = stateStore.decideAndRecord(
+                    turn.deploymentId, settings.processLaneTag(), highWatermark, lowWatermark);
+            turn.pauseDecision = pause;
+        }
         if (pause.paused()) {
             // 暂停标记是持久事实：进程重启后也只按库里那一条继续判断，不拿当前数量重新起算。
             turn.defer(RunCoordinationDeferReason.GLOBAL_UNFINISHED_PAUSED);
@@ -610,6 +622,16 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             return 0;
         }
         return perRunRoom;
+    }
+
+    /**
+     * 两个水位是否都配置为 −1（不限）。
+     *
+     * <p>只有两个都为 −1 才算；只写一个 −1 由 {@code resolvePair} 按配置错误整对跳过，
+     * 到不了这里。单独提出来是为了让这条判断有一个直接的单元测试。</p>
+     */
+    static boolean capacityUnlimited(int highWatermark, int lowWatermark) {
+        return highWatermark == UNLIMITED_WATERMARK && lowWatermark == UNLIMITED_WATERMARK;
     }
 
     /** 这一行是不是「整组工具交出去」的挂起分段：它已提交但不是完成。 */
@@ -1320,6 +1342,12 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             return List.of();
         }
         sweepTerminalResidue(limit);
+        List<RunCoordination> dueCandidates = scanDueCandidates(limit);
+        if (dueCandidates.isEmpty() && admissionRegistry.snapshotRunIds().isEmpty()) {
+            // 空闲：既没有到期候选，也没有本地已受理的 Run。刷新与推进轮次表都是空操作，
+            // 整轮直接返回，P5 要的「空闲期不写调度轮次表」就在这里兑现。
+            return List.of();
+        }
         refreshRoundCounters();
         long round = stateStore.currentRound(SchedulerRoundScope.RUN_COORDINATION);
         LinkedHashMap<String, AgentRun> candidates = new LinkedHashMap<>();
@@ -1328,7 +1356,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         long isolatedThisRound = 0L;
         // 一次全局扫描：三个调度器版本排在同一份候选顺序里，选出来之后按每一行冻结的版本路由。
         // 候选是共享的，谁能被接手不共享：能不能动这条 Run，由它自己的服务所有权说了算。
-        for (RunCoordination due : scanDueCandidates(limit)) {
+        for (RunCoordination due : dueCandidates) {
             AgentRun run = runMapper.findById(due.getRunId());
             if (run == null) {
                 // 资格行指向一条读不回来的 Run：不动它的状态，也不接手。
@@ -1635,10 +1663,15 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         if (limit <= 0) {
             return List.of();
         }
-        refreshDispatchRound();
         // 新旧版本共用同一个节点池：一次全局扫描取回所有双池版本的到期分段，顺序按这张图最近
         // 被派发的轮次排。按版本各扫一次会让每种版本各占一份名额，轮转就散了。
-        return workItemStore.scanClaimableAcrossDualPool(limit).stream()
+        List<NodeWorkItem> claimable = workItemStore.scanClaimableAcrossDualPool(limit);
+        if (claimable.isEmpty()) {
+            // 空闲：没有可领取的节点。刷新与推进派发轮次都是空操作，这一轮不写轮次表。
+            return List.of();
+        }
+        refreshDispatchRound();
+        return claimable.stream()
                 .map(NodeWorkItem::identity)
                 .filter(identity -> admissionRegistry.isAdmitted(identity.runId()))
                 .toList();
@@ -2020,6 +2053,10 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
          * 那一份走，不会出现「高水位是新版本、低水位是旧版本」这种谁都没配过的组合。</p>
          */
         private final DualPoolSchedulerSettings.RoundSettings round;
+        /** 这条 Run 的部署标识：容量判定按它与本进程泳道计数，同一回合只判定一次。 */
+        private final String deploymentId;
+        /** 本回合第一次需要判断新增时得到的容量判定；为空表示还没判定过。 */
+        private SchedulerPauseDecision pauseDecision;
         private RunCoordinationDeferReason deferReason;
         private boolean progressed;
 
@@ -2030,6 +2067,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             this.coordinationServedRound = value(coordination.getCoordinationServedRound());
             this.turnRound = turnRound;
             this.round = round;
+            this.deploymentId = run.getDeploymentId();
         }
 
         private void served() {

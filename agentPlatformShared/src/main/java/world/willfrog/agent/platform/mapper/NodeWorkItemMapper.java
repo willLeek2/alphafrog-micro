@@ -311,6 +311,11 @@ public interface NodeWorkItemMapper {
             @Param("deploymentId") String deploymentId,
             @Param("laneTag") String laneTag);
 
+    /** 本部署、本泳道下的未完成分段数，不按调度器版本过滤。 */
+    int countUnfinishedByDeployment(
+            @Param("deploymentId") String deploymentId,
+            @Param("laneTag") String laneTag);
+
     /**
      * 本部署、本泳道里，运行已经是终态、但还有未完成分段的运行编号。同一条运行只返回一次。
      */

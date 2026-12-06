@@ -144,6 +144,55 @@ class DualPoolSchedulerSettingsTest {
         assertThat(low.rejection()).isNull();
     }
 
+    /** 两个水位都写 −1：表示不限，整对采用，不翻成 0 的「一直暂停」。 */
+    @Test
+    void bothWatermarksMinusOneMeanUnlimited() {
+        AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
+        scheduler.setGlobalUnfinishedHighWatermark(-1);
+        scheduler.setGlobalUnfinishedLowWatermark(-1);
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.hot(scheduler, HIGH, "128", LOW, "96");
+
+        DualPoolSchedulerSettings.Setting high = settings.globalUnfinishedHighWatermark();
+        DualPoolSchedulerSettings.Setting low = settings.globalUnfinishedLowWatermark();
+
+        assertThat(high.intValue()).isEqualTo(-1);
+        assertThat(low.intValue()).isEqualTo(-1);
+        assertThat(high.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_HOT_CONFIG);
+        assertThat(low.rejection()).isNull();
+    }
+
+    /** 只写一个 −1：整对按配置错误处理，回落下一层并写清原因。 */
+    @Test
+    void aSingleMinusOneIsAConfigurationErrorNotUnlimited() {
+        AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
+        scheduler.setGlobalUnfinishedHighWatermark(-1);
+        scheduler.setGlobalUnfinishedLowWatermark(96);
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.hot(scheduler, HIGH, "128", LOW, "96");
+
+        DualPoolSchedulerSettings.Setting high = settings.globalUnfinishedHighWatermark();
+        DualPoolSchedulerSettings.Setting low = settings.globalUnfinishedLowWatermark();
+
+        assertThat(high.intValue()).as("只写一个 −1 不能触发不限").isEqualTo(128);
+        assertThat(low.intValue()).isEqualTo(96);
+        assertThat(high.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_PROPERTY);
+        assertThat(high.rejection()).contains("热配置").contains("不成立");
+    }
+
+    /** 写 −2：值本身不合法，整对跳过并回落下一层。 */
+    @Test
+    void aValueBelowMinusOneIsRejected() {
+        AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
+        scheduler.setGlobalUnfinishedHighWatermark(-2);
+        scheduler.setGlobalUnfinishedLowWatermark(-2);
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.hot(scheduler, HIGH, "128", LOW, "96");
+
+        assertThat(settings.globalUnfinishedHighWatermark().intValue()).isEqualTo(128);
+        assertThat(settings.globalUnfinishedHighWatermark().source())
+                .isEqualTo(DualPoolSchedulerSettings.SOURCE_PROPERTY);
+        assertThat(settings.globalUnfinishedHighWatermark().rejection())
+                .contains("热配置").contains("不合法");
+    }
+
     /** 热配置里的退避上限小于初值：整对跳过，用下一层那一对，并把原因写清楚。 */
     @Test
     void aHotBackoffPairThatDoesNotHoldIsSkippedAsAWhole() {

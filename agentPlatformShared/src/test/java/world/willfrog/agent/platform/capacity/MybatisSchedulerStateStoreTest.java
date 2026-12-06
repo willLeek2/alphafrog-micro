@@ -9,26 +9,23 @@ import world.willfrog.agent.platform.mapper.SchedulerStateMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * {@link MybatisSchedulerStateStore} 的判定接线：暂停标记从库里锁定读出来当输入，写进去的是判定结果。
+ * {@link MybatisSchedulerStateStore} 的判定接线：调用一条原子语句，按返回行报暂停标记与翻转标记。
  *
- * <p>这里只能证明「取哪个值当输入、把哪几个值交给写入语句」。两个线程同时跨越水位时最终状态等于
- * 库里当前值，靠真库场景验。</p>
+ * <p>这里只能证明「参数怎么传、返回值怎么读」。两个线程同时跨越水位时最终状态等于库里当前值，
+ * 靠真库场景验。作用域行缺失由语句的插入分支自动建行，不再失败关闭。</p>
  */
 @ExtendWith(MockitoExtension.class)
 class MybatisSchedulerStateStoreTest {
 
     private static final int HIGH = 128;
     private static final int LOW = 96;
+    private static final String DEPLOYMENT = "beta-test";
 
     @Mock
     private SchedulerStateMapper mapper;
@@ -40,58 +37,74 @@ class MybatisSchedulerStateStoreTest {
         store = new MybatisSchedulerStateStore(mapper);
     }
 
-    private SchedulerCapacityState state(boolean paused) {
+    private SchedulerCapacityState state(boolean paused, boolean flipped, int unfinished) {
         SchedulerCapacityState state = new SchedulerCapacityState();
         state.setScopeKey(MybatisSchedulerStateStore.GLOBAL_SCOPE);
-        state.setUnfinishedCount(10);
+        state.setUnfinishedCount(unfinished);
         state.setAddPaused(paused);
         state.setHighWatermark(HIGH);
         state.setLowWatermark(LOW);
+        state.setLastFlip(flipped);
         return state;
     }
 
     @Test
-    void pausedStateFromDatabaseIsTheInputOfTheDecision() {
-        when(mapper.lockCapacityState(anyString())).thenReturn(state(true));
-        when(mapper.applyCapacityDecision(anyString(), anyLong(), anyBoolean(), anyInt(), anyInt()))
-                .thenReturn(state(true));
-        SchedulerPauseDecision decision = store.decideAndRecord(100, HIGH, LOW);
-        assertThat(decision.paused())
-                .as("库里已经暂停且数量还在高低水位之间，必须保持暂停")
-                .isTrue();
+    void decisionComesFromTheReturnedRowAndOnlyFlipsAreReportedAsChanged() {
+        when(mapper.loadCapacityState(MybatisSchedulerStateStore.GLOBAL_SCOPE)).thenReturn(state(false, false, 10));
+        when(mapper.decideAndRecord(MybatisSchedulerStateStore.GLOBAL_SCOPE, DEPLOYMENT, null, HIGH, LOW))
+                .thenReturn(state(true, true, 100));
+
+        SchedulerPauseDecision decision = store.decideAndRecord(DEPLOYMENT, null, HIGH, LOW);
+
+        assertThat(decision.paused()).isTrue();
+        assertThat(decision.changed()).as("返回行的 last_flip 为真，这一次判定翻转了标记").isTrue();
+        assertThat(decision.unfinishedCount()).isEqualTo(100L);
+        verify(mapper).decideAndRecord(MybatisSchedulerStateStore.GLOBAL_SCOPE, DEPLOYMENT, null, HIGH, LOW);
+    }
+
+    @Test
+    void returnedPauseMarkWithoutFlipIsNotReportedAsChanged() {
+        when(mapper.loadCapacityState(MybatisSchedulerStateStore.GLOBAL_SCOPE)).thenReturn(state(true, false, 100));
+        when(mapper.decideAndRecord(MybatisSchedulerStateStore.GLOBAL_SCOPE, DEPLOYMENT, null, HIGH, LOW))
+                .thenReturn(state(true, false, 100));
+
+        SchedulerPauseDecision decision = store.decideAndRecord(DEPLOYMENT, null, HIGH, LOW);
+
+        assertThat(decision.paused()).isTrue();
         assertThat(decision.changed()).isFalse();
-        verify(mapper).lockCapacityState(MybatisSchedulerStateStore.GLOBAL_SCOPE);
-        verify(mapper).applyCapacityDecision(MybatisSchedulerStateStore.GLOBAL_SCOPE, 100L, true, HIGH, LOW);
     }
 
     @Test
-    void fallingToLowWatermarkResumesAndWritesTheFlag() {
-        when(mapper.lockCapacityState(anyString())).thenReturn(state(true));
-        when(mapper.applyCapacityDecision(anyString(), anyLong(), anyBoolean(), anyInt(), anyInt()))
-                .thenReturn(state(false));
-        SchedulerPauseDecision decision = store.decideAndRecord(10, HIGH, LOW);
+    void missingScopeRowIsAutoCreatedByTheStatementInsteadOfFailingClosed() {
+        when(mapper.loadCapacityState(SchedulerCapacityScope.GLOBAL)).thenReturn(null);
+        when(mapper.decideAndRecord(SchedulerCapacityScope.GLOBAL, DEPLOYMENT, null, HIGH, LOW))
+                .thenReturn(state(false, false, 0));
+
+        SchedulerPauseDecision decision = store.decideAndRecord(DEPLOYMENT, null, HIGH, LOW);
+
         assertThat(decision.paused()).isFalse();
-        assertThat(decision.changed()).isTrue();
-        verify(mapper).applyCapacityDecision(MybatisSchedulerStateStore.GLOBAL_SCOPE, 10L, false, HIGH, LOW);
+        verify(mapper).decideAndRecord(SchedulerCapacityScope.GLOBAL, DEPLOYMENT, null, HIGH, LOW);
     }
 
     @Test
-    void missingGlobalRowFailsClosed() {
-        when(mapper.lockCapacityState(anyString())).thenReturn(null);
-        assertThatThrownBy(() -> store.decideAndRecord(1, HIGH, LOW))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("GLOBAL");
-        verify(mapper, never()).applyCapacityDecision(anyString(), anyLong(), anyBoolean(), anyInt(), anyInt());
+    void laneDecisionUsesTheLaneScopeKeyAndKeepsTheLaneInTheCountFilter() {
+        String scopeKey = SchedulerCapacityScope.scopeKey("req01-step6");
+        when(mapper.loadCapacityState(scopeKey)).thenReturn(state(false, false, 0));
+        SchedulerCapacityState laneState = state(false, false, 0);
+        laneState.setScopeKey(scopeKey);
+        when(mapper.decideAndRecord(scopeKey, DEPLOYMENT, "req01-step6", HIGH, LOW)).thenReturn(laneState);
+
+        SchedulerPauseDecision decision = store.decideAndRecord(DEPLOYMENT, "req01-step6", HIGH, LOW);
+
+        assertThat(decision.paused()).isFalse();
+        verify(mapper).decideAndRecord(scopeKey, DEPLOYMENT, "req01-step6", HIGH, LOW);
     }
 
     @Test
-    void storedValueDisagreeingWithTheDecisionFailsClosed() {
-        when(mapper.lockCapacityState(anyString())).thenReturn(state(false));
-        when(mapper.applyCapacityDecision(anyString(), anyLong(), anyBoolean(), anyInt(), anyInt()))
-                .thenReturn(state(false));
-        assertThatThrownBy(() -> store.decideAndRecord(200, HIGH, LOW))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("不一致");
+    void missingDeploymentIsRejectedBeforeTheStatement() {
+        assertThatThrownBy(() -> store.decideAndRecord(" ", null, HIGH, LOW))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("部署标识");
     }
 
     @Test

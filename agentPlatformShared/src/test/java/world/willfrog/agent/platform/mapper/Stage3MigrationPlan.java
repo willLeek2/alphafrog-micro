@@ -11,8 +11,8 @@ import java.util.Set;
  * <p>真库用例的升级路径分三段：先走真实升级链到 025（init 建表脚本加上 upgrades 里排到 025
  * 的全部 SQL），再把 007…021 与 027 整份重跑两遍验证脚本可重复执行（027 是删掉已无查询使用的
  * 接收事实修补索引，{@code DROP INDEX IF EXISTS} 可重复执行；010 会在同一轮里把索引建回来，
- * 所以 027 排在清单末尾），最后把 026 异步任务表迁移、028 子运行意图泳道列与 029 内联账本
- * 整份执行一次（它们带一次性搬运行或回填，不能重跑）。把这份计划集中一处，真库用例和不需要数据库的单测读的是同一
+ * 所以 027 排在清单末尾），最后把 026 异步任务表迁移、028 子运行意图泳道列、029 内联账本
+ * 与 030 调度容量泳道列整份执行一次（它们带一次性搬运行、回填或列宽调整，不能重跑）。把这份计划集中一处，真库用例和不需要数据库的单测读的是同一
  * 份事实——手写清单漏掉 022–025 这类脚本时，单测会先红，不会等到真库上才报「列不存在」。</p>
  *
  * <p>排序规则以 {@code migrate/migrate.py} 为准：版本目录按目录名字典序
@@ -36,6 +36,10 @@ public final class Stage3MigrationPlan {
 
     /** 第五步子运行改为父分段事务内创建：补内联账本四列与幂等索引，整份执行一次。 */
     public static final String CHILD_INTENT_INLINE_SCRIPT = "029_agent_run_child_intent_inline.sql";
+
+    /** 第六步调度容量按泳道分开：放宽作用域键并增加 last_flip 列，整份执行一次。 */
+    public static final String SCHEDULER_CAPACITY_LANE_SCRIPT =
+            "030_agent_run_scheduler_capacity_lane.sql";
 
 
 
@@ -74,7 +78,7 @@ public final class Stage3MigrationPlan {
     /**
      * 升级链之后整份执行一次的脚本，按应用顺序排列。
      *
-     * <p>从 025 之后取到 029（含）：以后中间插入的新迁移（例如需求 03 的 027）会自动进入候选
+     * <p>从 025 之后取到 030（含）：以后中间插入的新迁移（例如需求 03 的 027）会自动进入候选
      * 清单，真库用例不会漏执行；同时排除已列进重跑清单的脚本（027 只重跑两遍，不再整份执行
      * 第三次）。如果目录顺序与计划对不上就报错，不静默跳过。</p>
      */
@@ -83,7 +87,7 @@ public final class Stage3MigrationPlan {
                 .map(path -> path.getFileName().toString())
                 .toList();
         int chainEnd = ordered.indexOf(CHAIN_LAST_SCRIPT);
-        int last = ordered.indexOf(CHILD_INTENT_INLINE_SCRIPT);
+        int last = ordered.indexOf(SCHEDULER_CAPACITY_LANE_SCRIPT);
         if (chainEnd < 0 || last < 0 || last < chainEnd) {
             throw new IllegalStateException("迁移目录顺序与阶段三计划不一致");
         }

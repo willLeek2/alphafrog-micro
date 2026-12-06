@@ -3060,30 +3060,88 @@ class Stage3WaitContractPostgresTest {
     /**
      * 两个线程同时跨越水位：最终暂停状态必须等于库里的值，而不是各写各的。
      *
-     * <p>这里用一小段 Spring 上下文把存储层包起来跑：{@code @Transactional} 与行锁只有在真实的代理
-     * 后面才成立，直接 new 一个存储对象是量不出并发行为的。</p>
+     * <p>新判定语句按本部署与本泳道计数，所以用例先造出本用例专用的运行行与 132 条未完成分段
+     * （高水位 128、低水位 96，正好覆盖暂停与恢复两侧），并给本用例专用的部署标识与泳道；
+     * 测试类共用一个库，前后都要清场，避免别的用例留下的未完成分段计入本用例。</p>
+     *
+     * <p>这里用一小段 Spring 上下文把存储层包起来跑：{@code @Transactional} 只有在真实的代理
+     * 后面才成立，直接 new 一个存储对象是量不出并发行为的。两个线程的计数落在同一侧，
+     * 所以「同一判定输入下只有一次翻转」成立。</p>
      */
     @Test
     void twoThreadsCrossingTheWatermarkEndWithTheDatabaseValue() throws Exception {
-        SchedulerStateStore store = proxiedCapacityStore();
-        execute("UPDATE alphafrog_agent_scheduler_capacity_state SET add_paused = FALSE, paused_since = NULL, "
-                + "unfinished_count = 0 WHERE scope_key = 'GLOBAL'");
+        String deploymentId = "capacity-contract-deployment";
+        String laneTag = "capacity-contract-lane";
+        String runId = "run-capacity-contract";
+        String scopeKey = "LANE:" + laneTag;
+        cleanupCapacityContract(deploymentId, runId, scopeKey);
+        try {
+            createRunForCapacityContract(runId, deploymentId, laneTag);
+            for (int i = 0; i < HIGH_WATERMARK + 4; i++) {
+                createSegment(runId, 0, "capacity-node-" + i, 0, 0, 0,
+                        "capacity-worker", 0L, 0L, "RUNNABLE");
+            }
+            SchedulerStateStore store = proxiedCapacityStore();
 
-        List<SchedulerPauseDecision> pausing = runConcurrently(2,
-                ignored -> store.decideAndRecord(HIGH_WATERMARK + 4, HIGH_WATERMARK, LOW_WATERMARK));
-        assertThat(pausing).allSatisfy(decision -> assertThat(decision.paused()).isTrue());
-        assertThat(pausing.stream().filter(SchedulerPauseDecision::changed).count())
-                .as("两个线程同时判「该停」，只有一个能把标记真的从没停改成停")
-                .isEqualTo(1);
-        assertThat(globalPaused()).as("库里留下的就是最终状态").isTrue();
+            List<SchedulerPauseDecision> pausing = runConcurrently(2,
+                    ignored -> store.decideAndRecord(deploymentId, laneTag,
+                            HIGH_WATERMARK, LOW_WATERMARK));
+            assertThat(pausing).allSatisfy(decision -> assertThat(decision.paused()).isTrue());
+            assertThat(pausing.stream().filter(SchedulerPauseDecision::changed).count())
+                    .as("两个线程同时判「该停」，只有一个能把标记真的从没停改成停")
+                    .isEqualTo(1);
+            assertThat(capacityPaused(scopeKey)).as("库里留下的就是最终状态").isTrue();
 
-        List<SchedulerPauseDecision> resuming = runConcurrently(2,
-                ignored -> store.decideAndRecord(LOW_WATERMARK - 4, HIGH_WATERMARK, LOW_WATERMARK));
-        assertThat(resuming).allSatisfy(decision -> assertThat(decision.paused()).isFalse());
-        assertThat(resuming.stream().filter(SchedulerPauseDecision::changed).count())
-                .as("回落到底水位以下时，也只有一次是真的恢复")
-                .isEqualTo(1);
-        assertThat(globalPaused()).isFalse();
+            execute("UPDATE alphafrog_agent_run_work_item SET state = 'STALE' "
+                    + "WHERE id IN (SELECT id FROM alphafrog_agent_run_work_item "
+                    + "WHERE run_id = '" + runId + "' ORDER BY id LIMIT 40)");
+
+            List<SchedulerPauseDecision> resuming = runConcurrently(2,
+                    ignored -> store.decideAndRecord(deploymentId, laneTag,
+                            HIGH_WATERMARK, LOW_WATERMARK));
+            assertThat(resuming).allSatisfy(decision -> assertThat(decision.paused()).isFalse());
+            assertThat(resuming.stream().filter(SchedulerPauseDecision::changed).count())
+                    .as("回落到底水位以下时，也只有一次是真的恢复")
+                    .isEqualTo(1);
+            assertThat(capacityPaused(scopeKey)).isFalse();
+        } finally {
+            cleanupCapacityContract(deploymentId, runId, scopeKey);
+        }
+    }
+
+    /** 造一条本用例专用的运行行：部署标识与泳道都不与别的用例共用。 */
+    private static void createRunForCapacityContract(String runId, String deploymentId,
+                                                     String laneTag) {
+        AgentRun run = new AgentRun();
+        run.setId(runId);
+        run.setUserId("capacity-user");
+        run.setDeploymentId(deploymentId);
+        run.setDeploymentGenerationId("gen-" + "c".repeat(64));
+        run.setLaneTag(laneTag);
+        run.setStatus(AgentRunStatus.EXECUTING);
+        run.setCurrentStep(0);
+        run.setMaxSteps(20);
+        run.setPlanJson("{}");
+        run.setSnapshotJson("{}");
+        run.setTtlExpiresAt(java.time.OffsetDateTime.now().plusHours(1));
+        run.setExt("{}");
+        run.setToolJobAnchorJson("{}");
+        run.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        run.setPlanGeneration(0);
+        run.setRunControlVersion(0L);
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            assertThat(session.getMapper(AgentRunMapper.class).insert(run)).isEqualTo(1);
+        }
+    }
+
+    /** 删掉本用例造的行与容量作用域，避免影响别的用例。 */
+    private static void cleanupCapacityContract(String deploymentId, String runId,
+                                                String scopeKey) throws Exception {
+        execute("DELETE FROM alphafrog_agent_run_work_item WHERE run_id = '" + runId + "'");
+        execute("DELETE FROM alphafrog_agent_run_service_lease WHERE run_id = '" + runId + "'");
+        execute("DELETE FROM alphafrog_agent_run WHERE id = '" + runId + "'");
+        execute("DELETE FROM alphafrog_agent_scheduler_capacity_state WHERE scope_key = '"
+                + scopeKey + "'");
     }
 
     // ==================== 服务所有权闸门 ====================
@@ -4040,10 +4098,10 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
-    /** 库里全局那一行的暂停标记：并发判定的最终状态以它为准。 */
-    private static boolean globalPaused() throws Exception {
+    /** 库里指定作用域那一行的暂停标记：并发判定的最终状态以它为准。 */
+    private static boolean capacityPaused(String scopeKey) throws Exception {
         return countRows("SELECT count(*) FROM alphafrog_agent_scheduler_capacity_state "
-                + "WHERE scope_key = 'GLOBAL' AND add_paused") == 1;
+                + "WHERE scope_key = '" + scopeKey + "' AND add_paused") == 1;
     }
 
     /**

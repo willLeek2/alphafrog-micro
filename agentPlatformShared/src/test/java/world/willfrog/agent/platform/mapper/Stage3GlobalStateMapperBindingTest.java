@@ -272,16 +272,26 @@ class Stage3GlobalStateMapperBindingTest {
     // ===== 全局暂停状态与轮次 =====
 
     @Test
-    void capacityDecisionWritesPausedSinceOnlyWhenPausing() {
-        String sql = sql("SchedulerStateMapper", "applyCapacityDecision");
-        assertThat(sql).contains("add_paused = ?::boolean")
-                .contains("paused_since = CASE")
-                .contains("COALESCE(paused_since, CURRENT_TIMESTAMP)")
-                .contains("ELSE NULL")
-                .contains("RETURNING");
-        assertThat(sql).as("水位值跟着判定一起落库，便于回看当时用的是哪组数")
-                .contains("high_watermark = ?")
-                .contains("low_watermark = ?");
+    void capacityDecisionCountsScopedRowsAndReturnsTheFlipFlag() {
+        String sql = sql("SchedulerStateMapper", "decideAndRecord");
+        assertThat(sql).as("计数按本部署与本泳道过滤，写在判定语句里")
+                .contains("WITH scoped AS ( SELECT COUNT(*) AS unfinished_count")
+                .contains("FROM alphafrog_agent_run_work_item wi")
+                .contains("JOIN alphafrog_agent_run r ON r.id = wi.run_id")
+                .contains("r.deployment_id = ?")
+                .contains("r.lane_tag IS NULL");
+        assertThat(sql).as("一条语句完成插入或更新")
+                .contains("INSERT INTO alphafrog_agent_scheduler_capacity_state")
+                .contains("ON CONFLICT (scope_key) DO UPDATE");
+        assertThat(sql).as("翻转标记与暂停起始时刻在同一条语句里算好")
+                .contains("last_flip = (alphafrog_agent_scheduler_capacity_state.add_paused "
+                        + "IS DISTINCT FROM")
+                .contains("COALESCE(alphafrog_agent_scheduler_capacity_state.paused_since, "
+                        + "CURRENT_TIMESTAMP)")
+                .contains("RETURNING scope_key, unfinished_count, add_paused, paused_since")
+                .contains("last_flip");
+        assertThat(sql).as("不再先锁行再写，旧的两步写法已删除")
+                .doesNotContain("FOR UPDATE");
     }
 
     @Test
@@ -292,7 +302,8 @@ class Stage3GlobalStateMapperBindingTest {
 
     @Test
     void migrationSeedsBothRoundScopes() {
-        String migration = MigrationScripts.lastContaining("alphafrog_agent_scheduler_round");
+        // 种子行在 007 建立；后来的 030 只改列宽、不写业务行，不能再用「最后一份提到这张表的脚本」来找。
+        String migration = MigrationScripts.named("007_agent_run_dag_wait_group.sql");
         String normalize = migration.replaceAll("\\s+", " ");
         for (String scope : SchedulerRoundScope.allWireValues()) {
             assertThat(normalize)

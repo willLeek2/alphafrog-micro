@@ -352,8 +352,13 @@ public class DualPoolSchedulerSettings {
                 AgentLlmProperties.Scheduler::getGlobalUnfinishedLowWatermark,
                 KEY_GLOBAL_HIGH_WATERMARK, KEY_GLOBAL_LOW_WATERMARK,
                 128L, 96L,
-                value -> value >= 0L, (high, low) -> low <= high,
-                "不能是负数", "低水位不能高于高水位");
+                // 只有 −1 是特殊值：两个都写 −1 表示不限。其余负值不合法；
+                // 0 的含义保持不变（未完成数 ≥ 0 恒成立，等于一直暂停）。
+                value -> value >= 0L || value == -1L,
+                (high, low) -> (high == -1L && low == -1L)
+                        || (high >= 0L && low >= 0L && low <= high),
+                "只能是不小于 0 的整数，或两个都写 −1 表示不限",
+                "两个值都为 −1，或都不小于 0 且低水位不高于高水位");
         Pair recoveryBackoff = resolvePair(resolver, "恢复退避",
                 AgentLlmProperties.Scheduler::getRecoveryBackoffBaseMs,
                 AgentLlmProperties.Scheduler::getRecoveryBackoffMaxMs,

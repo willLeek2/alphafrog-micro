@@ -23,6 +23,9 @@ class SchedulerBackpressureProbeTest {
     @Mock
     private NodeWorkItemStore store;
 
+    @Mock
+    private SchedulerStateStore stateStore;
+
     private static HintQueueDepthSource queue(int depth, int reserved) {
         return new HintQueueDepthSource() {
             @Override
@@ -105,5 +108,34 @@ class SchedulerBackpressureProbeTest {
     void aMissingPerRunLimitSourceIsRejected() {
         assertThatThrownBy(() -> new SchedulerBackpressureProbe(store, queue(0, 0), null))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void laneFieldsComeFromTheDeploymentAndLaneScope() {
+        when(store.countUnfinishedByDeployment("beta-test", "lane-a")).thenReturn(5);
+        SchedulerCapacityState paused = new SchedulerCapacityState();
+        paused.setScopeKey(SchedulerCapacityScope.scopeKey("lane-a"));
+        paused.setAddPaused(true);
+        when(stateStore.loadCapacity(SchedulerCapacityScope.scopeKey("lane-a"))).thenReturn(paused);
+
+        SchedulerBackpressureProbe probe = new SchedulerBackpressureProbe(store, stateStore,
+                () -> "beta-test", () -> "lane-a", queue(0, 0), () -> 4);
+        SchedulerBackpressureSnapshot snapshot = probe.snapshot();
+
+        assertThat(snapshot.laneUnfinished()).isEqualTo(5);
+        assertThat(snapshot.laneAddPaused()).isTrue();
+        assertThat(snapshot.describe()).contains("本泳道未完成 5（暂停标记 暂停）");
+    }
+
+    @Test
+    void laneFieldsAreUnknownWhenNoCapacityStoreIsWired() {
+        when(store.countUnfinished()).thenReturn(0);
+        when(store.maxUnfinishedPerRun()).thenReturn(0);
+        SchedulerBackpressureProbe probe = new SchedulerBackpressureProbe(store, queue(0, 0), () -> 4);
+
+        SchedulerBackpressureSnapshot snapshot = probe.snapshot();
+
+        assertThat(snapshot.laneUnfinished()).isNull();
+        assertThat(snapshot.laneAddPaused()).isNull();
     }
 }

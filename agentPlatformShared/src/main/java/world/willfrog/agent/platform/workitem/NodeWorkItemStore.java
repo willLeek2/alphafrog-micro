@@ -180,6 +180,14 @@ public interface NodeWorkItemStore {
     /** 数据库里未完成的工作项总数：背压四个数之一。 */
     int countUnfinished();
 
+    /**
+     * 本部署、本泳道下的未完成工作项数。
+     *
+     * <p>容量判定与背压的本泳道读数用它：按运行表的部署标识与泳道过滤，泳道为空时只取
+     * 主表 {@code lane_tag} 为空的行。</p>
+     */
+    int countUnfinishedByDeployment(String deploymentId, String laneTag);
+
     int countUnfinishedByRun(String runId);
 
     /**
