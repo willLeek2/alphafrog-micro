@@ -3109,6 +3109,106 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
+    /**
+     * 计数落在两个水位之间时，保持库里原来的暂停标记：暂停的继续暂停，没暂停的继续放行。
+     *
+     * <p>这一条只靠两线程用例覆盖不到：那条用例走的是达到高水位暂停、降到低水位恢复两侧，
+     * 中间地带的「保持原样」是三条判定规则里最容易写错的一条（两个 CASE 分支各少一个 ELSE
+     * 就会在一侧翻转标记）。用例先造 110 条未完成分段（高水位 128、低水位 96 之间），
+     * 再分别构造暂停与未暂停两种旧状态，各判一次。</p>
+     */
+    @Test
+    void aCountBetweenTheWatermarksKeepsTheExistingPauseFlag() throws Exception {
+        String deploymentId = "capacity-hold-deployment";
+        String laneTag = "capacity-hold-lane";
+        String runId = "run-capacity-hold";
+        String scopeKey = "LANE:" + laneTag;
+        cleanupCapacityContract(deploymentId, runId, scopeKey);
+        try {
+            createRunForCapacityContract(runId, deploymentId, laneTag);
+            for (int i = 0; i < 110; i++) {
+                createSegment(runId, 0, "capacity-hold-node-" + i, 0, 0, 0,
+                        "capacity-worker", 0L, 0L, "RUNNABLE");
+            }
+            SchedulerStateStore store = proxiedCapacityStore();
+
+            SchedulerPauseDecision inserted = store.decideAndRecord(deploymentId, laneTag,
+                    HIGH_WATERMARK, LOW_WATERMARK);
+            assertThat(inserted.paused()).as("缺行时按插入分支算：110 低于高水位").isFalse();
+            assertThat(inserted.changed()).as("新行没有翻转").isFalse();
+
+            execute("UPDATE alphafrog_agent_scheduler_capacity_state SET add_paused = TRUE, "
+                    + "paused_since = CURRENT_TIMESTAMP WHERE scope_key = '" + scopeKey + "'");
+            SchedulerPauseDecision held = store.decideAndRecord(deploymentId, laneTag,
+                    HIGH_WATERMARK, LOW_WATERMARK);
+            assertThat(held.paused()).as("旧状态是暂停，计数在中间，保持暂停").isTrue();
+            assertThat(held.changed()).as("保持不算翻转").isFalse();
+            assertThat(capacityPaused(scopeKey)).isTrue();
+
+            execute("UPDATE alphafrog_agent_scheduler_capacity_state SET add_paused = FALSE, "
+                    + "paused_since = NULL WHERE scope_key = '" + scopeKey + "'");
+            SchedulerPauseDecision stillOpen = store.decideAndRecord(deploymentId, laneTag,
+                    HIGH_WATERMARK, LOW_WATERMARK);
+            assertThat(stillOpen.paused()).as("旧状态是放行，计数在中间，保持放行").isFalse();
+            assertThat(stillOpen.changed()).as("保持不算翻转").isFalse();
+        } finally {
+            cleanupCapacityContract(deploymentId, runId, scopeKey);
+        }
+    }
+
+    /**
+     * 未完成计数只算本部署与本泳道：A 泳道塞到高水位以上，B 泳道的计数与判定不受影响。
+     *
+     * <p>这是 P5c「一侧打满、另一侧仍可派发」的读数基础。判定语句里的计数子查询与背压探针的
+     * 计数用的是同一条过滤口径；只要泳道条件漏一处，A 泳道的未完成项就会把 B 泳道一起按住。</p>
+     */
+    @Test
+    void unfinishedCountsStayInsideTheirOwnLane() throws Exception {
+        String deploymentId = "capacity-lane-deployment";
+        String laneA = "capacity-lane-a";
+        String laneB = "capacity-lane-b";
+        String runA = "run-capacity-lane-a";
+        String runB = "run-capacity-lane-b";
+        String scopeA = "LANE:" + laneA;
+        String scopeB = "LANE:" + laneB;
+        cleanupCapacityContract(deploymentId, runA, scopeA);
+        cleanupCapacityContract(deploymentId, runB, scopeB);
+        try {
+            createRunForCapacityContract(runA, deploymentId, laneA);
+            createRunForCapacityContract(runB, deploymentId, laneB);
+            for (int i = 0; i < HIGH_WATERMARK + 4; i++) {
+                createSegment(runA, 0, "capacity-lane-a-node-" + i, 0, 0, 0,
+                        "capacity-worker", 0L, 0L, "RUNNABLE");
+            }
+            for (int i = 0; i < 3; i++) {
+                createSegment(runB, 0, "capacity-lane-b-node-" + i, 0, 0, 0,
+                        "capacity-worker", 0L, 0L, "RUNNABLE");
+            }
+
+            NodeWorkItemStore items = workItemStore();
+            assertThat(items.countUnfinishedByDeployment(deploymentId, laneA))
+                    .as("A 泳道按自己的未完成项计数").isEqualTo(HIGH_WATERMARK + 4);
+            assertThat(items.countUnfinishedByDeployment(deploymentId, laneB))
+                    .as("B 泳道只看到自己的三条").isEqualTo(3);
+
+            SchedulerStateStore store = proxiedCapacityStore();
+            assertThat(store.decideAndRecord(deploymentId, laneA, HIGH_WATERMARK, LOW_WATERMARK).paused())
+                    .as("A 打到高水位以上，暂停").isTrue();
+            assertThat(store.decideAndRecord(deploymentId, laneB, HIGH_WATERMARK, LOW_WATERMARK).paused())
+                    .as("B 只有三条，照常放行").isFalse();
+            assertThat(capacityPaused(scopeA)).isTrue();
+            assertThat(capacityPaused(scopeB)).isFalse();
+
+            assertThat(items.countUnfinishedByDeployment(deploymentId, laneB))
+                    .as("A 暂停之后 B 的计数不变").isEqualTo(3);
+            assertThat(store.decideAndRecord(deploymentId, laneB, HIGH_WATERMARK, LOW_WATERMARK).paused())
+                    .as("再判一次仍然放行").isFalse();
+        } finally {
+            cleanupCapacityContract(deploymentId, runA, scopeA);
+            cleanupCapacityContract(deploymentId, runB, scopeB);
+        }
+    }
+
     /** 造一条本用例专用的运行行：部署标识与泳道都不与别的用例共用。 */
     private static void createRunForCapacityContract(String runId, String deploymentId,
                                                      String laneTag) {

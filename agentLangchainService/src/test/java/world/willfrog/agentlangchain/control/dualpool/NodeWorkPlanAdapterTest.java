@@ -58,6 +58,22 @@ class NodeWorkPlanAdapterTest {
     }
 
     @Test
+    void dagCreatesOnlyTheMissingNodesWhenPartOfTheReadySetAlreadyExists() {
+        LangchainTodoPlan plan = plan(
+                todo("root", 1, List.of()),
+                todo("left", 2, List.of("root")),
+                todo("right", 3, List.of("root")),
+                todo("join", 4, List.of("left", "right")));
+
+        // root 已完成、left 已建过工作项：这一回合只应补建缺失的 right。
+        List<NodeWorkDraft> drafts = adapter.runnableDag(
+                "run-1", 4, plan, Set.of("root"), Set.of("left"), 8, 10, VERSION);
+
+        assertThat(drafts).extracting(draft -> draft.identity().nodeId())
+                .containsExactly("right");
+    }
+
+    @Test
     void draftCarriesTheRunsSchedulerVersion() {
         LangchainTodoPlan plan = plan(todo("todo-1", 1, List.of()));
 

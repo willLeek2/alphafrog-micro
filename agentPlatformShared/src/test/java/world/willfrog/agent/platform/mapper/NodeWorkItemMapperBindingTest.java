@@ -422,6 +422,7 @@ class NodeWorkItemMapperBindingTest {
                 NodeWorkItemState.terminalWireValues().stream().map(v -> "'" + v + "'").toList());
         for (String id : List.of("listUnfinishedByRun", "listUnfinishedBySchedulerVersion",
                 "countUnfinished", "countUnfinishedByRun", "countUnfinishedBySchedulerVersion",
+                "countUnfinishedByDeployment",
                 "listUnfinishedByRunSchedulerVersion", "countUnfinishedByRunSchedulerVersion",
                 "listUnfinishedByRunSchedulerVersionForDeployment",
                 "countUnfinishedByRunSchedulerVersionForDeployment")) {
@@ -536,6 +537,32 @@ class NodeWorkItemMapperBindingTest {
         String laneSql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
                 .getSqlSource().getBoundSql(laneParams).getSql());
         assertThat(laneSql).as("泳道非空时按泳道相等过滤，不再取空泳道的行")
+                .contains("r.lane_tag = ?")
+                .doesNotContain("r.lane_tag IS NULL");
+    }
+
+    /**
+     * 按部署与泳道计的未完成数：连接运行表过滤部署，泳道为空时只取空泳道，非空时按相等过滤。
+     *
+     * <p>背压探针与容量判定都读这一条，泳道条件漏掉就会把别的泳道的未完成项算进来，
+     * P5c 的「一侧打满不影响另一侧」在读数上就看不出来。</p>
+     */
+    @Test
+    void unfinishedCountStaysInsideThisDeploymentAndLane() {
+        String id = "countUnfinishedByDeployment";
+        String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
+                .getSqlSource().getBoundSql(dummyParams(id)).getSql());
+        assertThat(sql).as("连接运行表并按部署过滤")
+                .contains("JOIN alphafrog_agent_run r ON r.id = wi.run_id")
+                .contains("r.deployment_id = ?");
+        assertThat(sql).as("泳道为空时只取空泳道的行")
+                .contains("r.lane_tag IS NULL");
+
+        Map<String, Object> laneParams = dummyParams(id);
+        laneParams.put("laneTag", "lane-a");
+        String laneSql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
+                .getSqlSource().getBoundSql(laneParams).getSql());
+        assertThat(laneSql).as("泳道非空时按泳道相等过滤")
                 .contains("r.lane_tag = ?")
                 .doesNotContain("r.lane_tag IS NULL");
     }
