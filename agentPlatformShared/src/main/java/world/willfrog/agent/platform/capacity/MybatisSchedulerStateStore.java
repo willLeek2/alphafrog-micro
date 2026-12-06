@@ -63,15 +63,18 @@ public class MybatisSchedulerStateStore implements SchedulerStateStore {
     }
 
     /**
-     * 作用域行第一次缺失时留一条告警：迁移里已经写好 GLOBAL 行，缺了说明库被改过。
+     * 作用域第一次出现时预读一次容量行，缺行就告警：迁移里已经写好 GLOBAL 行，缺了说明库被改过。
      * 判定语句会自动建行继续工作，但这条日志要让人能发现。
+     *
+     * <p>不论行是否存在，第一次预读之后都把这个作用域记为已见过，以后不再预读：稳态每个回合
+     * 只有判定语句一条。代价是作用域行在本进程第一次判定之后被删除时，本进程不会再告警
+     * （下一次判定自动建行），重启后的进程会再告警一次；这条边界写在预审包的限制清单里。</p>
      */
     private void warnIfScopeMissing(String scopeKey) {
-        if (missingScopeWarned.contains(scopeKey)) {
+        if (!missingScopeWarned.add(scopeKey)) {
             return;
         }
         if (mapper.loadCapacityState(scopeKey) == null) {
-            missingScopeWarned.add(scopeKey);
             log.warn("调度容量状态行不存在，判定语句将自动按默认值建行: scope={}", scopeKey);
         }
     }

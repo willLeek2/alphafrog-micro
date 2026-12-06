@@ -4,6 +4,7 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
@@ -31,6 +32,8 @@ public class SchedulerBackpressureProbe {
     private final HintQueueDepthSource hintQueue;
     /** 每个 Run 的未完成工作项上限：按需取，不在这里冻结——这个值允许在运行期改。 */
     private final IntSupplier perRunUnfinishedLimit;
+    /** 当前是否不限模式（两个水位都是 −1）：阈值可以热改，所以按需取，不在构造时定死。 */
+    private final BooleanSupplier capacityUnlimited;
     private final Duration cacheTtl;
 
     private volatile SchedulerBackpressureSnapshot cached;
@@ -73,6 +76,36 @@ public class SchedulerBackpressureProbe {
                                       HintQueueDepthSource hintQueue,
                                       IntSupplier perRunUnfinishedLimit,
                                       Duration cacheTtl) {
+        this(store, stateStore, deploymentId, laneTag, hintQueue, perRunUnfinishedLimit,
+                () -> false, cacheTtl);
+    }
+
+    /** 带本泳道读数与「当前是否不限」运行期供应器的默认缓存构造。 */
+    public SchedulerBackpressureProbe(NodeWorkItemStore store,
+                                      SchedulerStateStore stateStore,
+                                      Supplier<String> deploymentId,
+                                      Supplier<String> laneTag,
+                                      HintQueueDepthSource hintQueue,
+                                      IntSupplier perRunUnfinishedLimit,
+                                      BooleanSupplier capacityUnlimited) {
+        this(store, stateStore, deploymentId, laneTag, hintQueue, perRunUnfinishedLimit,
+                capacityUnlimited, DEFAULT_CACHE_TTL);
+    }
+
+    /**
+     * 完整构造：带本泳道读数与「当前是否不限」的运行期供应器。
+     *
+     * @param capacityUnlimited 当前两个水位是否都为 −1；不限时本泳道暂停标记显示为空（未知），
+     *                          不拿容量行里留下的旧值冒充当前判定
+     */
+    public SchedulerBackpressureProbe(NodeWorkItemStore store,
+                                      SchedulerStateStore stateStore,
+                                      Supplier<String> deploymentId,
+                                      Supplier<String> laneTag,
+                                      HintQueueDepthSource hintQueue,
+                                      IntSupplier perRunUnfinishedLimit,
+                                      BooleanSupplier capacityUnlimited,
+                                      Duration cacheTtl) {
         if (store == null) {
             throw new IllegalArgumentException("工作项存储不能为空");
         }
@@ -85,6 +118,7 @@ public class SchedulerBackpressureProbe {
         this.laneTag = laneTag;
         this.hintQueue = hintQueue == null ? HintQueueDepthSource.empty() : hintQueue;
         this.perRunUnfinishedLimit = perRunUnfinishedLimit;
+        this.capacityUnlimited = capacityUnlimited == null ? () -> false : capacityUnlimited;
         this.cacheTtl = cacheTtl == null ? DEFAULT_CACHE_TTL : cacheTtl;
     }
 
@@ -105,7 +139,9 @@ public class SchedulerBackpressureProbe {
         String deployment = deploymentId == null ? null : deploymentId.get();
         if (deployment != null && !deployment.isBlank()) {
             laneUnfinished = store.countUnfinishedByDeployment(deployment, lane);
-            if (stateStore != null) {
+            // 不限模式下判定语句与容量行都不再更新，行里留着的是上一次判定时的旧值；
+            // 这时本泳道暂停标记报空（未知），不拿旧值冒充当前状态。
+            if (stateStore != null && !capacityUnlimited.getAsBoolean()) {
                 SchedulerCapacityState capacity = stateStore.loadCapacity(
                         SchedulerCapacityScope.scopeKey(lane));
                 laneAddPaused = capacity == null ? null : capacity.paused();

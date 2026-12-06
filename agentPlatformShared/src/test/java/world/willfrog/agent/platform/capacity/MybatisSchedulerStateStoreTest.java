@@ -11,6 +11,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -98,6 +99,20 @@ class MybatisSchedulerStateStoreTest {
 
         assertThat(decision.paused()).isFalse();
         verify(mapper).decideAndRecord(scopeKey, DEPLOYMENT, "req01-step6", HIGH, LOW);
+    }
+
+    @Test
+    void theScopeRowIsReadAtMostOncePerProcessBeforeTheDecision() {
+        when(mapper.loadCapacityState(MybatisSchedulerStateStore.GLOBAL_SCOPE)).thenReturn(state(false, false, 0));
+        when(mapper.decideAndRecord(MybatisSchedulerStateStore.GLOBAL_SCOPE, DEPLOYMENT, null, HIGH, LOW))
+                .thenReturn(state(false, false, 0));
+
+        store.decideAndRecord(DEPLOYMENT, null, HIGH, LOW);
+        store.decideAndRecord(DEPLOYMENT, null, HIGH, LOW);
+
+        verify(mapper, times(1)).loadCapacityState(MybatisSchedulerStateStore.GLOBAL_SCOPE);
+        verify(mapper, times(2)).decideAndRecord(
+                MybatisSchedulerStateStore.GLOBAL_SCOPE, DEPLOYMENT, null, HIGH, LOW);
     }
 
     @Test

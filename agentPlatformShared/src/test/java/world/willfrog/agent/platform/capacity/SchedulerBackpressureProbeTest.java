@@ -10,6 +10,8 @@ import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -125,6 +127,30 @@ class SchedulerBackpressureProbeTest {
         assertThat(snapshot.laneUnfinished()).isEqualTo(5);
         assertThat(snapshot.laneAddPaused()).isTrue();
         assertThat(snapshot.describe()).contains("本泳道未完成 5（暂停标记 暂停）");
+    }
+
+    @Test
+    void unlimitedModeHidesTheStalePauseFlagAndKeepsTheLaneCount() {
+        when(store.countUnfinishedByDeployment("beta-test", "lane-a")).thenReturn(5);
+        boolean[] unlimited = {true};
+        SchedulerBackpressureProbe probe = new SchedulerBackpressureProbe(store, stateStore,
+                () -> "beta-test", () -> "lane-a", queue(0, 0), () -> 4,
+                () -> unlimited[0], Duration.ZERO);
+
+        SchedulerBackpressureSnapshot snapshot = probe.snapshot();
+
+        assertThat(snapshot.laneUnfinished()).as("不限只影响暂停标记，未完成数照常报").isEqualTo(5);
+        assertThat(snapshot.laneAddPaused()).as("不限模式下容量行里的旧标记不能当作当前状态").isNull();
+        verify(stateStore, never()).loadCapacity(anyString());
+
+        SchedulerCapacityState paused = new SchedulerCapacityState();
+        paused.setScopeKey(SchedulerCapacityScope.scopeKey("lane-a"));
+        paused.setAddPaused(true);
+        when(stateStore.loadCapacity(SchedulerCapacityScope.scopeKey("lane-a"))).thenReturn(paused);
+        unlimited[0] = false;
+
+        assertThat(probe.refresh().laneAddPaused())
+                .as("不限期过去之后，读数回到容量行里的真实标记").isTrue();
     }
 
     @Test

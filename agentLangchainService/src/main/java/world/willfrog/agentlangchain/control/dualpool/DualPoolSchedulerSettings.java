@@ -46,6 +46,8 @@ public class DualPoolSchedulerSettings {
     public static final String SOURCE_DEFAULT = "default";
     /** 三层都拿不出一个成立的组合时用的保守回退：值来自别的参数，来源如实标成这一种。 */
     public static final String SOURCE_FALLBACK = "fallback";
+    /** 两个水位都写这个值才表示不限；只写一个由成对解析按配置错误处理。 */
+    public static final int UNLIMITED_WATERMARK = -1;
 
     public static final String KEY_NEW_RUN_SCHEDULER_VERSION = "agent.langchain.dual-pool.new-run-scheduler-version";
     public static final String KEY_PER_TURN_NEW_NODE_LIMIT = "agent.langchain.dual-pool.per-turn-new-node-limit";
@@ -279,6 +281,19 @@ public class DualPoolSchedulerSettings {
     /** 全局未完成工作项的低水位：暂停之后要降到这儿才恢复新增。 */
     public Setting globalUnfinishedLowWatermark() {
         return round().globalUnfinishedLowWatermark();
+    }
+
+    /**
+     * 当前是否不限模式：只有两个水位都是 −1 才算。
+     *
+     * <p>阈值可以在运行期改，所以这是每次调用现读的一份解析，不在构造时定死。读数组件用它
+     * 决定本泳道暂停标记要不要显示：不限模式下判定与容量行都跳过，行里的旧标记不能当作当前状态。</p>
+     */
+    public boolean capacityUnlimited() {
+        // 一次调用只解析一份热配置：两次 round() 之间热配置正好改过时，不拿两个版本的值拼组合。
+        RoundSettings current = round();
+        return current.globalUnfinishedHighWatermark().intValue() == UNLIMITED_WATERMARK
+                && current.globalUnfinishedLowWatermark().intValue() == UNLIMITED_WATERMARK;
     }
 
     /** 一个等待组最多几个成员；只影响之后新建的等待组。 */

@@ -149,7 +149,9 @@ public class LangchainRunAsyncConfig {
                 },
                 settings::processLaneTag,
                 dispatcher,
-                () -> settings.perRunUnfinishedLimit().intValue());
+                () -> settings.perRunUnfinishedLimit().intValue(),
+                // 不限模式下判定与容量行都跳过，读数里的本泳道暂停标记要报空，不能拿旧值冒充。
+                () -> settings.capacityUnlimited());
     }
 
     @Bean
