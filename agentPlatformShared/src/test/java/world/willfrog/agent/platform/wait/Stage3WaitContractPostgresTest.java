@@ -756,10 +756,11 @@ class Stage3WaitContractPostgresTest {
 
     /**
      * 补投只接「还没开始跑」的子运行：子运行行还没建出来（补投创建之前）或停在已接收，才进候选；
-     * 已经开始跑的交给常规双池扫描，补投不能再伸手。
+     * 已经开始跑的和已经结束的都交给常规双池扫描或生命周期巡检，补投不能再伸手。
      *
      * <p>这两条查询是补投唯一的入口，条件写在 SQL 里。单元测试用替身看不出连接与状态过滤，
-     * 真库上才能确认「已接收」与「没有子运行行」两类都被读到、已经开始跑的那条确实被排除。</p>
+     * 真库上才能确认「已接收」与「没有子运行行」两类都被读到，执行中、终态与两个中间状态
+     * （等待长工具结果、取消中）确实都被排除。</p>
      */
     @Test
     void acceptedLaunchQueriesSkipChildrenThatAlreadyStartedButKeepMissingChildRows() throws Exception {
@@ -767,32 +768,50 @@ class Stage3WaitContractPostgresTest {
         String notStartedChild = "child-launch-received";
         String missingChild = "child-launch-missing";
         String startedChild = "child-launch-started";
+        String completedChild = "child-launch-completed";
+        String waitingToolJobChild = "child-launch-waiting-tool-job";
+        String cancelingChild = "child-launch-canceling";
         createRun(runId, 0, 0L);
         createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
         try (AnnotationConfigApplicationContext context = childStoreContext()) {
             ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
             TransactionTemplate transaction = new TransactionTemplate(
                     context.getBean(PlatformTransactionManager.class));
-            // 三条内联子运行意图：一条子运行行还没建、一条停在已接收、一条已经开跑。
+            // 六条内联子运行意图：行缺失、已接收各一条，其余四条是补投不该接手的各种状态。
             transaction.execute(ignored -> store.reserveInlineIntent(
-                    inlineChild(runId, missingChild, "call-missing", 0), 4));
+                    inlineChild(runId, missingChild, "call-missing", 0), 8));
             transaction.execute(ignored -> store.reserveInlineIntent(
-                    inlineChild(runId, notStartedChild, "call-received", 1), 4));
+                    inlineChild(runId, notStartedChild, "call-received", 1), 8));
             transaction.execute(ignored -> store.reserveInlineIntent(
-                    inlineChild(runId, startedChild, "call-started", 2), 4));
+                    inlineChild(runId, startedChild, "call-started", 2), 8));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, completedChild, "call-completed", 3), 8));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, waitingToolJobChild, "call-waiting-tool-job", 4), 8));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, cancelingChild, "call-canceling", 5), 8));
             insertChildRun(notStartedChild, runId);
             insertChildRun(startedChild, runId);
+            insertChildRun(completedChild, runId);
+            insertChildRun(waitingToolJobChild, runId);
+            insertChildRun(cancelingChild, runId);
             execute("UPDATE alphafrog_agent_run SET status = 'EXECUTING' "
                     + "WHERE id = '" + startedChild + "'");
+            execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', "
+                    + "completed_at = CURRENT_TIMESTAMP WHERE id = '" + completedChild + "'");
+            execute("UPDATE alphafrog_agent_run SET status = 'WAITING_TOOL_JOB' "
+                    + "WHERE id = '" + waitingToolJobChild + "'");
+            execute("UPDATE alphafrog_agent_run SET status = 'CANCELING' "
+                    + "WHERE id = '" + cancelingChild + "'");
 
             assertThat(store.listAcceptedChildrenNeedingLaunch(0, 1000))
                     .extracting("childRunId")
                     .contains(missingChild, notStartedChild)
-                    .doesNotContain(startedChild);
+                    .doesNotContain(startedChild, completedChild, waitingToolJobChild, cancelingChild);
             assertThat(store.listAcceptedChildrenNeedingLaunchForDeployment(0, 1000, "stable", null))
                     .extracting("childRunId")
                     .contains(missingChild, notStartedChild)
-                    .doesNotContain(startedChild);
+                    .doesNotContain(startedChild, completedChild, waitingToolJobChild, cancelingChild);
         }
     }
 
@@ -814,17 +833,29 @@ class Stage3WaitContractPostgresTest {
                 .isEqualTo(1);
         assertThat(runStatus(runId)).isEqualTo("RECEIVED");
 
-        // 计划已经提交：规划分段不在可直接再领取的四种状态里，不回退运行状态。
+        // 计划已经提交：规划分段是结果已提交，EXISTS 条件不成立，不回退运行状态。
         String committedRun = "run-planning-restore-committed";
         createRun(committedRun, 3, 2L);
         createSegment(committedRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
-        execute("UPDATE alphafrog_agent_run_work_item SET state = 'WAITING' "
+        execute("UPDATE alphafrog_agent_run_work_item SET state = 'RESULT_COMMITTED' "
                 + "WHERE run_id = '" + committedRun + "' AND node_id = '__dual_pool_planning__'");
         ServiceOwnershipFence committedFence = ownershipForInsert(committedRun);
         assertThat(runs.restorePlanningForTakeover(committedRun, "user-1", "stable", null, 3, 2L,
                 SchedulerVersion.DUAL_POOL_V2.name(), committedFence.ownerInstanceId(),
                 committedFence.fencingToken())).isZero();
         assertThat(runStatus(committedRun)).isEqualTo("EXECUTING");
+
+        // 规划分段在等待外部结果：这条由等待组恢复推进，不按重新规划处理，也不回退运行状态。
+        String waitingRun = "run-planning-restore-waiting";
+        createRun(waitingRun, 3, 2L);
+        createSegment(waitingRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        execute("UPDATE alphafrog_agent_run_work_item SET state = 'WAITING' "
+                + "WHERE run_id = '" + waitingRun + "' AND node_id = '__dual_pool_planning__'");
+        ServiceOwnershipFence waitingFence = ownershipForInsert(waitingRun);
+        assertThat(runs.restorePlanningForTakeover(waitingRun, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), waitingFence.ownerInstanceId(),
+                waitingFence.fencingToken())).isZero();
+        assertThat(runStatus(waitingRun)).isEqualTo("EXECUTING");
 
         // 旧代际的规划分段：不是当前计划的那一段，不写回。
         String staleRun = "run-planning-restore-stale";
