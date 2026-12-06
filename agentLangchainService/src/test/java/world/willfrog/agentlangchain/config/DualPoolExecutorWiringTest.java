@@ -8,6 +8,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import world.willfrog.agent.platform.capacity.PermitUsage;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
+import world.willfrog.agentlangchain.control.dualpool.CoordinationTurnProbe;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
@@ -84,6 +85,11 @@ class DualPoolExecutorWiringTest {
         @Bean
         FrozenEffectiveSettings frozenEffectiveSettings() {
             return new FrozenEffectiveSettings();
+        }
+
+        @Bean
+        CoordinationTurnProbe coordinationTurnProbe() {
+            return new CoordinationTurnProbe();
         }
 
         @Bean
