@@ -1666,15 +1666,19 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         // 新旧版本共用同一个节点池：一次全局扫描取回所有双池版本的到期分段，顺序按这张图最近
         // 被派发的轮次排。按版本各扫一次会让每种版本各占一份名额，轮转就散了。
         List<NodeWorkItem> claimable = workItemStore.scanClaimableAcrossDualPool(limit);
-        if (claimable.isEmpty()) {
-            // 空闲：没有可领取的节点。刷新与推进派发轮次都是空操作，这一轮不写轮次表。
-            return List.of();
-        }
-        refreshDispatchRound();
-        return claimable.stream()
+        // 扫描是全局的，结果里可能有别的部署留下的可领取行。只有通过准入、本进程真正能服务的
+        // 候选才算「有事可做」：准入过滤后为空说明本进程空闲，这一轮不刷新、不推进派发轮次，
+        // 也不写轮次表。先前用扫描的原始结果做门，只要库里有别的部署的遗留行，轮次表就会
+        // 每个扫描周期推进一次，空闲期仍在写库。
+        List<NodeWorkItemIdentity> serviceable = claimable.stream()
                 .map(NodeWorkItem::identity)
                 .filter(identity -> admissionRegistry.isAdmitted(identity.runId()))
                 .toList();
+        if (serviceable.isEmpty()) {
+            return List.of();
+        }
+        refreshDispatchRound();
+        return serviceable;
     }
 
     /**

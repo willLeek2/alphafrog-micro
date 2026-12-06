@@ -673,6 +673,50 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         verify(stateStore).advanceRound(SchedulerRoundScope.NODE_DISPATCH);
     }
 
+    /**
+     * 扫描有结果、但都是别的部署留下的行：本进程没有可服务的候选，算空闲。
+     *
+     * <p>扫描是全局的，库里只要有一条谁也服务不了的遗留行，用扫描原始结果做门就会每个周期推进一次
+     * 轮次表。这里要求准入过滤后为空时不刷新、不推进，接口也返回空。</p>
+     */
+    @Test
+    void aNodeScanWithNoServiceableCandidateDoesNotAdvanceTheDispatchRound() {
+        when(workItemStore.scanClaimableAcrossDualPool(10))
+                .thenReturn(List.of(nodeItem("run-other-deployment", "todo_1")));
+        when(admissionRegistry.isAdmitted("run-other-deployment")).thenReturn(false);
+
+        assertThat(handler.scanRunnableNodes(10)).isEmpty();
+
+        verify(coordinationStore, never()).refreshDispatchMissedRounds(anyLong());
+        verify(stateStore, never()).advanceRound(SchedulerRoundScope.NODE_DISPATCH);
+    }
+
+    /** 扫描结果里有人能服务也有人不能：只返回能服务的，轮次照常推进一次。 */
+    @Test
+    void aNodeScanReturnsOnlyServiceableCandidates() {
+        when(workItemStore.scanClaimableAcrossDualPool(10)).thenReturn(List.of(
+                nodeItem("run-mine", "todo_1"), nodeItem("run-other-deployment", "todo_2")));
+        when(admissionRegistry.isAdmitted("run-mine")).thenReturn(true);
+        when(admissionRegistry.isAdmitted("run-other-deployment")).thenReturn(false);
+
+        List<NodeWorkItemIdentity> scannable = handler.scanRunnableNodes(10);
+
+        assertThat(scannable).extracting(NodeWorkItemIdentity::runId).containsExactly("run-mine");
+        verify(stateStore).advanceRound(SchedulerRoundScope.NODE_DISPATCH);
+    }
+
+    private static NodeWorkItem nodeItem(String runId, String nodeId) {
+        NodeWorkItem item = new NodeWorkItem();
+        item.setRunId(runId);
+        item.setPlanGeneration(0);
+        item.setNodeId(nodeId);
+        item.setNodeAttempt(0);
+        item.setSegmentSequence(0);
+        item.setState("RUNNABLE");
+        item.setSchedulerVersion("DUAL_POOL_V2");
+        return item;
+    }
+
     private static RunCoordination candidate(String runId, String version) {
         RunCoordination coordination = new RunCoordination();
         coordination.setRunId(runId);
