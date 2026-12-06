@@ -1,5 +1,7 @@
 package world.willfrog.agentlangchain.health;
 
+import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -13,6 +15,7 @@ import world.willfrog.agentlangchain.config.LangchainServiceProperties;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
 import world.willfrog.agentlangchain.control.AgentLangchainOrchestrator;
 import world.willfrog.agentlangchain.control.LangchainRunConcurrencyScheduler;
+import world.willfrog.agentlangchain.control.dualpool.CoordinationTurnProbe;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRecoveryDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
@@ -20,6 +23,7 @@ import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
 import world.willfrog.agentlangchain.tooljob.WaitMemberResultReceiver;
 import world.willfrog.agentlangchain.workspace.PythonWorkspaceRetentionCoordinator;
 
+import javax.sql.DataSource;
 import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -41,6 +45,8 @@ public class AgentLangchainHealthController {
     private final WaitMemberResultReceiver waitMemberResultReceiver;
     private final PythonWorkspaceRetentionCoordinator retentionCoordinator;
     private final AgentRunEventService runEventService;
+    private final CoordinationTurnProbe coordinationTurnProbe;
+    private final DataSource dataSource;
 
     @Value("${agent.langchain.service.version:UNKNOWN}")
     private String serviceVersion;
@@ -77,8 +83,40 @@ public class AgentLangchainHealthController {
         // 同一个值，两处对得上说明读数就是系统在用的东西。
         dualPool.put("settingsInUse", frozenEffectiveSettings.all());
         dualPool.put("settingsSampledAt", OffsetDateTime.now().toString());
+        // 运行期读数：协调回合的进出计时与数据库连接池占用。P5d 的应用侧读数从这里取。
+        dualPool.put("runtime", runtimeSnapshot());
         snapshot.put("dualPool", dualPool);
         return snapshot;
+    }
+
+    /** 协调回合计时与数据库连接池占用；连接池不是 Hikari 时只报 available=false。 */
+    private Map<String, Object> runtimeSnapshot() {
+        Map<String, Object> runtime = new LinkedHashMap<>();
+        runtime.put("coordinationTurns", coordinationTurnProbe.snapshot());
+        runtime.put("connectionPool", connectionPoolSnapshot());
+        return runtime;
+    }
+
+    private Map<String, Object> connectionPoolSnapshot() {
+        Map<String, Object> body = new LinkedHashMap<>();
+        try {
+            HikariDataSource hikari = dataSource.unwrap(HikariDataSource.class);
+            if (hikari == null || hikari.getHikariPoolMXBean() == null) {
+                body.put("available", false);
+                return body;
+            }
+            HikariPoolMXBean pool = hikari.getHikariPoolMXBean();
+            body.put("available", true);
+            body.put("maxPoolSize", hikari.getMaximumPoolSize());
+            body.put("active", pool.getActiveConnections());
+            body.put("idle", pool.getIdleConnections());
+            body.put("total", pool.getTotalConnections());
+            body.put("awaiting", pool.getThreadsAwaitingConnection());
+        } catch (Exception unavailable) {
+            body.put("available", false);
+            body.put("reason", unavailable.getClass().getSimpleName());
+        }
+        return body;
     }
 
     /**
