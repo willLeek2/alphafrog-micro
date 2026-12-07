@@ -13,10 +13,10 @@ import world.willfrog.agent.platform.workitem.SchedulerVersion;
  *
  * <p>「配置写的是什么、实际生效的是什么」由设置解析组件一起算出来（热配置 → 环境属性 → 代码默认，
  * 以及进程终止演练开关对默认值的覆盖），这里只负责认出这个版本名并把认不出的当场拒掉。演练开关
- * 只覆盖代码默认值：显式配置的版本（包括显式写的 LEGACY）是操作人的选择，不被别的开关改写。</p>
+ * 只覆盖代码默认值：显式配置的版本是操作人的选择，不被别的开关改写。</p>
  *
  * <p>泳道进程（容器里有 {@code AF_LANE_TRAFFIC_SCOPE_ID}）再加一条：新 Run 的版本必须来自
- * agent-llm 热配置。环境属性里的 LEGACY 默认值不能在覆盖尚未进入内存快照时冻进库。</p>
+ * agent-llm 热配置。环境属性里的历史版本默认值不能在覆盖尚未进入内存快照时冻进库。</p>
  */
 @Component
 public class SchedulerVersionPolicy {
@@ -30,7 +30,7 @@ public class SchedulerVersionPolicy {
     }
 
     public String versionForNewRun() {
-        // Nacos 打开时，本地种子文件和环境属性里的 LEGACY 都不能抢在覆盖生效之前冻结版本。
+        // Nacos 打开时，本地种子文件和环境属性里的历史版本都不能抢在覆盖生效之前冻结版本。
         if (!settings.hotConfigIsAuthoritative()) {
             throw new AgentLlmHotConfigNotSyncedException(
                     "agent-llm Nacos 尚未写入本地缓存，拒绝用种子文件或环境默认值冻结新 Run 的调度器版本");

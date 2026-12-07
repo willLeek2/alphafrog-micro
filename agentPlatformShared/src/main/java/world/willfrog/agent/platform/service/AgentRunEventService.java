@@ -277,7 +277,7 @@ public class AgentRunEventService {
      * <p>调用方在创建入口读「此后新 Run 用哪个版本」的开关，把这个值传进来。取值在这里用
      * {@link SchedulerVersion#fromWire(String)} 解析：认不出的取值直接抛
      * {@link world.willfrog.agent.platform.workitem.UnknownSchedulerVersionException}，失败关闭，
-     * 不落回 LEGACY。这个值只影响此后新建的 Run；存量 Run 与追问始终按库里已经冻结的取值路由。</p>
+     * 不落回历史版本。这个值只影响此后新建的 Run；存量 Run 与追问始终按库里已经冻结的取值路由。</p>
      *
      * <p>带幂等键时按用户范围内的键去重：同一个键配同一个请求摘要读回原来那条 Run，配不同摘要抛
      * {@link RunIdempotencyConflictException}，两种情况都不会新建第二条 Run。读回发生在写任何东西之前，
