@@ -29,9 +29,7 @@ import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.platform.capacity.MybatisSchedulerStateStore;
 import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
-import world.willfrog.agent.platform.childrun.ChildRunOutboxDelivery;
 import world.willfrog.agent.platform.childrun.ChildRunReservation;
-import world.willfrog.agent.platform.childrun.ChildRunReserveRequest;
 import world.willfrog.agent.platform.childrun.MybatisChildRunIntentStore;
 import world.willfrog.agent.platform.capacity.SchedulerPauseDecision;
 import world.willfrog.agent.platform.capacity.SchedulerStateStore;
@@ -479,163 +477,6 @@ class Stage3WaitContractPostgresTest {
     }
 
     // ==================== 反例约束 ====================
-
-    @Test
-    void childIntentSharesParentSuspensionTransactionAndCancelStopsUnacceptedDelivery() throws Exception {
-        String runId = "run-child-intent-cancel";
-        createRun(runId, 0, 0L);
-        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        try (AnnotationConfigApplicationContext context = childStoreContext()) {
-            ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
-            TransactionTemplate transaction = new TransactionTemplate(
-                    context.getBean(PlatformTransactionManager.class));
-            ChildRunReservation reservation = transaction.execute(ignored -> {
-                long groupId = suspendChildGroup(runId, List.of("call-a", "call-b"));
-                ChildRunReserveRequest first = childRequest(runId, groupId, "call-a");
-                ChildRunReservation created = store.reserveIntent(first, 1);
-                assertThat(created.outcome()).isEqualTo(ChildRunReservation.Outcome.CREATED);
-                ChildRunReservation replayed = store.reserveIntent(first, 1);
-                assertThat(replayed.outcome()).isEqualTo(ChildRunReservation.Outcome.REPLAYED);
-                assertThat(replayed.childRunId()).isEqualTo(created.childRunId());
-                assertThat(replayed.operationId()).isEqualTo(created.operationId());
-                assertThat(replayed.outboxId()).isEqualTo(created.outboxId());
-                assertThat(store.reserveIntent(childRequest(runId, groupId, "call-b"), 1).outcome())
-                        .isEqualTo(ChildRunReservation.Outcome.LIMIT_EXCEEDED);
-                return created;
-            });
-            assertThat(reservation).isNotNull();
-            assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
-            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox "
-                    + "WHERE intent_id = " + reservation.intentId())).isEqualTo(1);
-            assertThat(store.hasUnsettledDescendants(runId)).isTrue();
-            assertThat(store.listReservedRootRunIds(null, 1000)).contains(runId);
-
-            ChildRunOutboxDelivery delivery = transaction.execute(ignored -> store.claimDueOutbox(
-                    "dispatcher-a", "claim-a", OffsetDateTime.now(),
-                    OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            assertThat(delivery.childRunId()).isEqualTo(reservation.childRunId());
-            execute("UPDATE alphafrog_agent_run SET run_control_version = 1, status = 'CANCELING' "
-                    + "WHERE id = '" + runId + "'");
-            transaction.executeWithoutResult(ignored -> {
-                assertThat(store.markAccepted(delivery.outboxId(), delivery.claimToken())).isFalse();
-                assertThat(store.cancelUnacceptedIfParentChanged(delivery.intentId())).isTrue();
-            });
-            // 取消未受理子运行会先归还容量、再把空的容量行删掉；行不存在等价于占用为 0，
-            // 用标量子查询加 COALESCE 取值，断言的仍是「根树不再占容量」。
-            assertThat(countRows("SELECT COALESCE((SELECT active_child_count "
-                    + "FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'), 0)")).isZero();
-            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox "
-                    + "WHERE id = " + delivery.outboxId() + " AND state = 'CANCELED'")).isEqualTo(1);
-            assertThat(store.hasUnsettledDescendants(runId)).isFalse();
-            assertThat(store.listReservedRootRunIds(null, 1000)).doesNotContain(runId);
-        }
-    }
-
-    @Test
-    void closedParentWaitMemberCancelsUnacceptedChildEvenWhenRunVersionIsUnchanged() throws Exception {
-        String runId = "run-child-member-closed";
-        createRun(runId, 0, 0L);
-        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        try (AnnotationConfigApplicationContext context = childStoreContext()) {
-            ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
-            TransactionTemplate transaction = new TransactionTemplate(
-                    context.getBean(PlatformTransactionManager.class));
-            ChildRunReservation reservation = transaction.execute(ignored -> store.reserveIntent(
-                    childRequest(runId, suspendChildGroup(runId, List.of("call-a")), "call-a"), 1));
-            assertThat(reservation).isNotNull();
-            ChildRunOutboxDelivery delivery = transaction.execute(ignored -> store.claimDueOutbox(
-                    "dispatcher-c", "claim-c", OffsetDateTime.now(),
-                    OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            try (SqlSession session = sqlSessionFactory.openSession(true)) {
-                new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class))
-                        .cancelChain(delivery.parentWaitGroupId());
-            }
-            transaction.executeWithoutResult(ignored -> {
-                assertThat(store.markAccepted(delivery.outboxId(), delivery.claimToken())).isFalse();
-                assertThat(store.cancelUnacceptedIfParentChanged(delivery.intentId())).isTrue();
-            });
-            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox "
-                    + "WHERE id = " + delivery.outboxId() + " AND state = 'CANCELED'")).isEqualTo(1);
-            assertThat(store.hasUnsettledDescendants(runId)).isFalse();
-        }
-    }
-
-    @Test
-    void acceptedChildKeepsRootCapacityUntilTerminalAndPhysicalStopAreBothRecorded() throws Exception {
-        String runId = "run-child-intent-terminal";
-        createRun(runId, 0, 0L);
-        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        try (AnnotationConfigApplicationContext context = childStoreContext()) {
-            ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
-            TransactionTemplate transaction = new TransactionTemplate(
-                    context.getBean(PlatformTransactionManager.class));
-            ChildRunReservation reservation = transaction.execute(ignored -> store.reserveIntent(
-                    childRequest(runId, suspendChildGroup(runId, List.of("call-a")), "call-a"), 2));
-            assertThat(reservation).isNotNull();
-            ChildRunOutboxDelivery delivery = transaction.execute(ignored -> store.claimDueOutbox(
-                    "dispatcher-b", "claim-b", OffsetDateTime.now(),
-                    OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            transaction.executeWithoutResult(ignored -> {
-                assertThat(store.markAccepted(delivery.outboxId(), delivery.claimToken())).isTrue();
-                AgentRun child = new AgentRun();
-                child.setId(delivery.childRunId());
-                child.setUserId("user-1");
-                child.setDeploymentId("stable");
-                child.setDeploymentGenerationId("gen-" + "a".repeat(64));
-                child.setStatus(AgentRunStatus.RECEIVED);
-                child.setCurrentStep(0);
-                child.setMaxSteps(20);
-                child.setPlanJson("{}");
-                child.setSnapshotJson("{}");
-                child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
-                // 产品创建子运行时会写 ext.child_run=true；rootRunIdOf 靠这个标记决定
-                // 是否去子运行意图表查根运行，夹具少了它就会把子运行自己的编号当成根。
-                child.setExt("{\"child_run\": true}");
-                child.setToolJobAnchorJson("{}");
-                child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-                child.setPlanGeneration(-1);
-                child.setRunControlVersion(0L);
-                assertThat(new SqlSessionTemplate(sqlSessionFactory).getMapper(AgentRunMapper.class)
-                        .insert(child)).isEqualTo(1);
-            });
-            assertThat(store.rootRunIdOf(delivery.childRunId())).contains(runId);
-            assertThat(store.findByChildRunId(delivery.childRunId()).orElseThrow()
-                    .parentMemberIdentity()).isEqualTo("call-a");
-            assertThat(store.listAcceptedChildrenNeedingLaunch(0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
-            assertThat(store.listUnsettledByParent(runId, 0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
-            assertThat(store.listUnsettledByRoot(runId, 0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
-            assertThat(store.listAcceptedSpawnMembersPending(0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
-            // 子运行还没到终态时，物理停机不能记账：产品只在子运行终态后才允许写这个事实。
-            transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markPhysicalStopped(delivery.childRunId())).isFalse());
-            // 产品由子运行生命周期巡检先把子运行写成终态，再记账子运行终态与物理停机；
-            // 夹具按同一顺序走，两个事实都记录之后才归还容量。
-            execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP "
-                    + "WHERE id = '" + delivery.childRunId() + "'");
-            transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markChildTerminal(delivery.childRunId())).isTrue());
-            assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
-            transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markPhysicalStopped(delivery.childRunId())).isTrue());
-            // 物理停机记录成功后，产品把计数减到 0 并删掉这一行；行不存在等价于占用为 0，
-            // 用标量子查询加 COALESCE 取值（与本文件前面的姊妹用例同一个写法）。
-            assertThat(countRows("SELECT COALESCE((SELECT active_child_count "
-                    + "FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'), 0)")).isZero();
-            assertThat(store.hasUnsettledDescendants(runId)).isFalse();
-            assertThat(store.listUnsettledByParent(runId, 0, 1000)).isEmpty();
-            assertThat(store.listUnsettledByRoot(runId, 0, 1000)).isEmpty();
-            assertThat(store.listAcceptedSpawnMembersPending(0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
-        }
-    }
 
     /**
      * 第五步的内联账本没有投递行：读取、重放、取消与容量归还都要能只凭意图行工作。
@@ -1189,51 +1030,6 @@ class Stage3WaitContractPostgresTest {
                     OffsetDateTime.now().plusMinutes(1)));
             assertThat(reclaimed).isEmpty();
         }
-    }
-
-    @Test
-    void unconfirmedChildSandboxStopKeepsTheRootTreeReserved() throws Exception {
-        String rootRunId = "run-child-external-stop-root";
-        createRun(rootRunId, 0, 0L);
-        createSegment(rootRunId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        String childRunId;
-        try (AnnotationConfigApplicationContext context = childStoreContext()) {
-            ChildRunIntentStore children = context.getBean(ChildRunIntentStore.class);
-            TransactionTemplate transaction = new TransactionTemplate(
-                    context.getBean(PlatformTransactionManager.class));
-            transaction.executeWithoutResult(ignored -> children.reserveIntent(
-                    childRequest(rootRunId, suspendChildGroup(rootRunId, List.of("call-a")), "call-a"), 2));
-            ChildRunOutboxDelivery delivery = transaction.execute(ignored -> children.claimDueOutbox(
-                    "dispatcher", "claim", OffsetDateTime.now(),
-                    OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            childRunId = delivery.childRunId();
-            transaction.executeWithoutResult(ignored -> {
-                createRun(childRunId, 0, 0L);
-                assertThat(children.markAccepted(delivery.outboxId(), delivery.claimToken())).isTrue();
-            });
-        }
-        createSegment(childRunId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        WaitGroupStore groups = new MybatisWaitGroupStore(
-                new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitGroupMapper.class));
-        long groupId = suspendExternalGroup(childRunId);
-        String proof = "{\"operationId\":\"run-childstop:call:1\",\"taskId\":\"task-1\","
-                + "\"requestFingerprint\":\"sha256:" + "a".repeat(64) + "\"}";
-        assertThat(groups.markMemberDispatched(groupId, "call-a", "run-childstop:call:1", proof,
-                OffsetDateTime.now(), 0L)).isTrue();
-        assertThat(groups.cancelChain(groupId).canceled()).isTrue();
-        assertThat(unconfirmedStopCount(childRunId)).isEqualTo(1);
-        // 与 hasUnsettledDescendants 和 listReservedRootRunIds 里的条件同一口径：
-        // 子运行名下还有未确认的停机任务时，根 Run 的树保留不能被放开。
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task t "
-                + "LEFT JOIN alphafrog_agent_run_child_intent i ON i.child_run_id = t.run_id "
-                + "WHERE t.stop_state IS NOT NULL AND t.stop_state <> 'CONFIRMED' "
-                + "AND (t.run_id = '" + rootRunId + "' OR i.root_run_id = '" + rootRunId + "')"))
-                .as("根 Run 名下还有子运行的停机尾巴").isEqualTo(1);
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task t "
-                + "LEFT JOIN alphafrog_agent_run_child_intent i ON i.child_run_id = t.run_id "
-                + "WHERE t.stop_state IS NOT NULL AND t.stop_state <> 'CONFIRMED' "
-                + "AND (t.run_id = 'unrelated-root' OR i.root_run_id = 'unrelated-root')"))
-                .as("不相干的根 Run 不受影响").isZero();
     }
 
     /**
@@ -4333,11 +4129,6 @@ class Stage3WaitContractPostgresTest {
                 "{\"waitSuspension\":true}", "{\"checkpoint\":\"child\"}"));
         assertThat(result.suspended()).isTrue();
         return result.groupId();
-    }
-
-    private static ChildRunReserveRequest childRequest(String runId, long groupId, String toolCallId) {
-        return new ChildRunReserveRequest(runId, runId, groupId, toolCallId, "node-1",
-                toolCallId, 0, 0, 0L, "分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
     }
 
     /** 只为了给上面那段上下文打开注解事务管理。 */

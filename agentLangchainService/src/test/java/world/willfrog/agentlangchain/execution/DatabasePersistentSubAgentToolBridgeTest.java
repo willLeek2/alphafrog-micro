@@ -13,7 +13,6 @@ import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
 import world.willfrog.agent.platform.childrun.ChildRunReservation;
-import world.willfrog.agent.platform.childrun.ChildRunReserveRequest;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentPromptService;
@@ -62,38 +61,6 @@ class DatabasePersistentSubAgentToolBridgeTest {
     }
 
     @Test
-    void spawnReservesChildAndMarksMemberRunnableWithFrozenIdentity() throws Exception {
-        PersistentSubAgentToolBridge.ReservationRequest request = request("spawnSubAgent",
-                "{\"goal\":\"检查资料\",\"context\":\"只读\"}");
-        pendingMember(request, "spawnSubAgent");
-        when(prompts.selectSubAgentModelName("检查资料", "只读")).thenReturn("child-model");
-        when(prompts.subAgentEndpointName()).thenReturn("child-endpoint");
-        when(children.reserveIntent(any(), eq(3))).thenReturn(new ChildRunReservation(
-                ChildRunReservation.Outcome.CREATED, 11L, "child-1", "child-operation-1", 12L));
-        when(waits.markMemberDispatched(eq(42L), eq("call-1"), eq("member-operation-1"),
-                any(), any(), eq(1L))).thenReturn(true);
-
-        assertThat(bridge.reserveSpawn(request)).isEqualTo(
-                PersistentSubAgentToolBridge.ReservationOutcome.RESERVED);
-
-        ArgumentCaptor<ChildRunReserveRequest> intent = ArgumentCaptor.forClass(ChildRunReserveRequest.class);
-        verify(children).reserveIntent(intent.capture(), eq(3));
-        assertThat(intent.getValue().goal()).isEqualTo("检查资料");
-        assertThat(intent.getValue().context()).isEqualTo("只读");
-        assertThat(intent.getValue().childModelName()).isEqualTo("child-model");
-        assertThat(intent.getValue().childEndpointName()).isEqualTo("child-endpoint");
-        assertThat(intent.getValue().childMaxSteps()).isEqualTo(5);
-        assertThat(intent.getValue().parentConfigSnapshotDigest()).startsWith("sha256:");
-        ArgumentCaptor<String> proof = ArgumentCaptor.forClass(String.class);
-        verify(waits).markMemberDispatched(eq(42L), eq("call-1"), eq("member-operation-1"),
-                proof.capture(), any(), eq(1L));
-        JsonNode saved = json.readTree(proof.getValue());
-        assertThat(saved.path("schemaVersion").asText()).isEqualTo("sub_agent_wait_v1");
-        assertThat(saved.path("childRunId").asText()).isEqualTo("child-1");
-        assertThat(saved.path("contextVersion").asLong()).isEqualTo(0L);
-    }
-
-    @Test
     void waitKeepsRequestedOrderAndOneAbsoluteDeadline() throws Exception {
         PersistentSubAgentToolBridge.ReservationRequest request = request("waitForSubAgent",
                 "{\"subAgentIds\":[\"child-2\",\"child-1\",\"child-2\"],\"timeoutMillis\":2500}");
@@ -118,19 +85,6 @@ class DatabasePersistentSubAgentToolBridgeTest {
         assertThat(deadline).isAfterOrEqualTo(before.plusNanos(2_500_000_000L));
         assertThat(deadline).isBeforeOrEqualTo(OffsetDateTime.now().plusNanos(2_500_000_000L));
         assertThat(saved.path("contextVersion").asLong()).isEqualTo(0L);
-    }
-
-    @Test
-    void invalidGoalDoesNotCreateAnIntentOrRunnableMember() {
-        PersistentSubAgentToolBridge.ReservationRequest request = request("spawnSubAgent",
-                "{\"goal\":\"  \"}");
-        pendingMember(request, "spawnSubAgent");
-
-        assertThat(bridge.reserveSpawn(request)).isEqualTo(
-                PersistentSubAgentToolBridge.ReservationOutcome.INVALID_REQUEST);
-
-        verify(children, never()).reserveIntent(any(), anyInt());
-        verify(waits, never()).markMemberDispatched(anyLong(), any(), any(), any(), any(), anyLong());
     }
 
     @Test

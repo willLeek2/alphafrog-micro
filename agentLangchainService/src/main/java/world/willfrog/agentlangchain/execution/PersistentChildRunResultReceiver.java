@@ -46,7 +46,6 @@ public class PersistentChildRunResultReceiver {
     private final ToolResultRecordedEventPublisher resultEventPublisher;
     private final int batchSize;
     private final int maxResultChars;
-    private long spawnScanCursor;
 
     public PersistentChildRunResultReceiver(WaitGroupStore waitGroups, ChildRunIntentStore intents,
                                             AgentRunMapper runs, RunOwnershipGateway ownership,
@@ -104,54 +103,6 @@ public class PersistentChildRunResultReceiver {
                     }
                 }
             }
-        }
-    }
-
-    /**
-     * 第五步上线前已经挂起的 {@code spawnSubAgent} 等待成员，按子运行是否已创建直接收尾。
-     *
-     * <p>新版本不再产生这类成员；本方法只为升级窗口内的旧成员保留一个发布周期，
-     * 旧成员排空后与创建意图表、投递表一起删除。</p>
-     */
-    @Scheduled(fixedDelayString = "${agent.langchain.child-run.spawn-repair-ms:5000}")
-    public synchronized void repairAcceptedSpawnResults() {
-        List<ChildRunIntentView> page;
-        try {
-            DeploymentIdentity deployment = ownership.requireIdentity();
-            page = intents.listAcceptedSpawnMembersPending(deployment.deploymentId(),
-                    deployment.laneTag(), spawnScanCursor, batchSize);
-        } catch (RuntimeException failure) {
-            log.error("已受理子 Run 的父工具结果补扫失败", failure);
-            return;
-        }
-        if (page.isEmpty()) {
-            spawnScanCursor = 0L;
-            return;
-        }
-        for (ChildRunIntentView view : page) {
-            spawnScanCursor = view.intentId();
-            try {
-                if (ownership.findOwnedRun(view.parentRunId()) == null) {
-                    continue;
-                }
-                Long groupId = view.parentWaitGroupId();
-                if (groupId == null) {
-                    throw new IllegalStateException("accepted spawn member intent has no wait group");
-                }
-                WaitMember member = waitGroups.findMemberByIdentity(
-                        groupId, view.parentMemberIdentity())
-                        .orElseThrow(() -> new IllegalStateException("accepted spawn member missing"));
-                if (!view.parentRunId().equals(member.getRunId())
-                        || member.stateEnum() != WaitMemberState.RUNNING) {
-                    throw new IllegalStateException("accepted spawn member is not dispatched");
-                }
-                collect(member);
-            } catch (RuntimeException failure) {
-                log.error("已受理子 Run 的父工具结果尚未接回: intentId={}", view.intentId(), failure);
-            }
-        }
-        if (page.size() < batchSize) {
-            spawnScanCursor = 0L;
         }
     }
 

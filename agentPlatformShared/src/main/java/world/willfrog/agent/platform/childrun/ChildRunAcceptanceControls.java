@@ -1,13 +1,10 @@
 package world.willfrog.agent.platform.childrun;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import world.willfrog.agent.platform.wait.WaitGroup;
-import world.willfrog.agent.platform.wait.WaitMember;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -81,30 +78,6 @@ public final class ChildRunAcceptanceControls {
     public static Optional<String> controlFor(JsonNode context, MemberIdentity member) {
         return parse(context).stream().filter(binding -> binding.member().equals(member))
                 .map(Binding::controlId).findFirst();
-    }
-
-    /** 用已落库的等待组和成员核对创建意图，核对通过才使用绑定目标。 */
-    public static MemberIdentity requireMemberIdentity(ChildRunOutboxDelivery delivery,
-                                                       WaitGroup group,
-                                                       WaitMember member) {
-        if (delivery == null || group == null || member == null
-                || !Objects.equals(group.getId(), delivery.parentWaitGroupId())
-                || !Objects.equals(group.getRunId(), delivery.parentRunId())
-                || !Objects.equals(group.getPlanGeneration(), delivery.planGeneration())
-                || !Objects.equals(group.getNodeId(), delivery.parentNodeId())
-                || !Objects.equals(group.getNodeAttempt(), delivery.nodeAttempt())
-                || !Objects.equals(member.getGroupId(), delivery.parentWaitGroupId())
-                || !Objects.equals(member.getRunId(), delivery.parentRunId())
-                || !Objects.equals(member.getMemberIdentity(), delivery.parentMemberIdentity())
-                || !Objects.equals(member.getToolCallId(), delivery.toolCallId())
-                || group.getSegmentSequence() == null || group.getModelTurn() == null
-                || member.getMemberSeq() == null
-                || !"spawnSubAgent".equals(member.getToolName())) {
-            throw new IllegalStateException("子 Run 创建意图与父等待组成员身份不一致");
-        }
-        return new MemberIdentity(group.getPlanGeneration(), group.getNodeId(),
-                group.getNodeAttempt(), group.getSegmentSequence(), group.getModelTurn(),
-                member.getMemberSeq(), member.getToolCallId());
     }
 
     private static void requireFields(JsonNode node, Set<String> expected, String label) {

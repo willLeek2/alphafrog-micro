@@ -18,7 +18,6 @@ import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
 import world.willfrog.agent.platform.childrun.ChildRunReservation;
-import world.willfrog.agent.platform.childrun.ChildRunReserveRequest;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentPromptService;
@@ -115,48 +114,6 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             throw new IllegalStateException("工具目录对应的 Run 不存在：" + runId);
         }
         return childFlag(run);
-    }
-
-    @Override
-    @Transactional(propagation = Propagation.MANDATORY)
-    public ReservationOutcome reserveSpawn(ReservationRequest request) {
-        requireReservation(request, SPAWN);
-        WaitMember member = requireMember(request, SPAWN);
-        if (member.stateEnum() == WaitMemberState.RUNNING) {
-            requireSameProof(member, request, SPAWN);
-            return ReservationOutcome.RESERVED;
-        }
-        if (member.stateEnum() != WaitMemberState.PENDING) {
-            throw new IllegalStateException("创建子 Run 的等待成员不在待派发状态");
-        }
-        SpawnArguments arguments = parseSpawn(request.argumentsJson());
-        if (arguments == null) {
-            return ReservationOutcome.INVALID_REQUEST;
-        }
-        AgentRun parent = requireEligibleParent(request);
-        JsonNode ext = parseExt(parent);
-        String rootRunId = childIntentStore.rootRunIdOf(parent.getId())
-                .orElseThrow(() -> new IllegalStateException("父 Run 的根调用树身份不存在"));
-        String selectedModel = promptService.selectSubAgentModelName(arguments.goal(), arguments.context());
-        String modelName = selectedModel == null || selectedModel.isBlank()
-                ? ext.path("model_name").asText("") : selectedModel.strip();
-        String selectedEndpoint = promptService.subAgentEndpointName();
-        String endpointName = selectedEndpoint == null || selectedEndpoint.isBlank()
-                ? ext.path("endpoint_name").asText("") : selectedEndpoint.strip();
-        ChildRunReservation reserved = childIntentStore.reserveIntent(new ChildRunReserveRequest(
-                rootRunId, parent.getId(), request.groupId(), request.memberIdentity(),
-                request.segment().nodeId(), request.toolCallId(), request.segment().planGeneration(),
-                request.segment().nodeAttempt(), request.versions().runControlVersion(),
-                arguments.goal(), arguments.context(), modelName, endpointName,
-                Math.max(1, Math.min(12, promptService.maxSubAgentSteps())), configDigest(ext)),
-                Math.max(1, promptService.maxSubAgentCount()));
-        if (reserved.outcome() == ChildRunReservation.Outcome.LIMIT_EXCEEDED) {
-            return ReservationOutcome.LIMIT_EXCEEDED;
-        }
-        ObjectNode proof = baseProof(request, SPAWN);
-        proof.put("childRunId", reserved.childRunId());
-        markRunningOrVerify(member, request, proof);
-        return ReservationOutcome.RESERVED;
     }
 
     @Override

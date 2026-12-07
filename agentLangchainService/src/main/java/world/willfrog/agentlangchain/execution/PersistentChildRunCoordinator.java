@@ -3,28 +3,17 @@ package world.willfrog.agentlangchain.execution;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
-import world.willfrog.agent.platform.childrun.ChildRunOutboxDelivery;
-import world.willfrog.agent.platform.childrun.ChildRunAcceptanceControls;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
-import world.willfrog.agent.platform.wait.WaitGroup;
-import world.willfrog.agent.platform.wait.WaitGroupStore;
-import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.RunCoordinationHint;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
-import java.time.OffsetDateTime;
-import java.util.Optional;
-import java.util.UUID;
 import java.util.List;
 
 /** Replays durable child creation requests and re-admits accepted child Runs after process exit. */
@@ -34,94 +23,23 @@ public class PersistentChildRunCoordinator {
     private final ChildRunIntentStore intentStore;
     private final AgentRunEventService runEventService;
     private final RunOwnershipGateway ownership;
-    private final WaitGroupStore waitGroups;
     private final DualPoolRunAdmissionRegistry admissionRegistry;
     private final DualPoolRunPipeline runPipeline;
-    private final TransactionTemplate transactions;
-    private final String owner = "child-run-outbox-" + UUID.randomUUID();
     private final int batchSize;
     private long launchScanCursor;
 
     public PersistentChildRunCoordinator(ChildRunIntentStore intentStore,
                                          AgentRunEventService runEventService,
                                          RunOwnershipGateway ownership,
-                                         WaitGroupStore waitGroups,
                                          DualPoolRunAdmissionRegistry admissionRegistry,
                                          DualPoolRunPipeline runPipeline,
-                                         PlatformTransactionManager transactionManager,
                                          @Value("${agent.langchain.child-run.outbox-batch-size:32}") int batchSize) {
         this.intentStore = intentStore;
         this.runEventService = runEventService;
         this.ownership = ownership;
-        this.waitGroups = waitGroups;
         this.admissionRegistry = admissionRegistry;
         this.runPipeline = runPipeline;
-        this.transactions = new TransactionTemplate(transactionManager);
         this.batchSize = Math.max(1, Math.min(batchSize, 256));
-    }
-
-    /**
-     * 第五步上线前已经写入投递队列的子运行创建请求，仍按租期投递完成。
-     *
-     * <p>新路径不再写这张队列；等旧行排空并经过一个发布周期后，本方法与投递队列一起删除。
-     * 保留它是为了让升级瞬间仍在途的第四步运行按原路径收尾，而不是永久挂起。</p>
-     */
-    @Scheduled(fixedDelayString = "${agent.langchain.child-run.outbox-poll-ms:1000}")
-    public void deliverDueChildren() {
-        for (int index = 0; index < batchSize; index++) {
-            Optional<ChildRunOutboxDelivery> claimed;
-            try {
-                OffsetDateTime now = OffsetDateTime.now();
-                String token = UUID.randomUUID().toString();
-                DeploymentIdentity identity = ownership.requireIdentity();
-                claimed = transactions.execute(ignored -> intentStore.claimDueOutboxForDeployment(
-                        owner, token, now, now.plusSeconds(30),
-                        identity.deploymentId(), identity.laneTag()));
-            } catch (RuntimeException failure) {
-                log.error("子 Run 创建请求领取失败，保留数据库投递记录等待重试", failure);
-                return;
-            }
-            if (claimed == null || claimed.isEmpty()) {
-                return;
-            }
-            ChildRunOutboxDelivery delivery = claimed.get();
-            try {
-                AgentRun child = transactions.execute(ignored -> acceptAndCreate(delivery));
-                if (child != null) {
-                    launch(child);
-                }
-            } catch (RuntimeException failure) {
-                // CLAIMED lease expires. The next delivery uses the same intent and child id.
-                log.error("子 Run 创建未完成，将按持久投递租期重试: intentId={} childRunId={}",
-                        delivery.intentId(), delivery.childRunId(), failure);
-            }
-        }
-    }
-
-    private AgentRun acceptAndCreate(ChildRunOutboxDelivery delivery) {
-        AgentRun parent = ownership.findOwnedRun(delivery.parentRunId());
-        if (parent == null) {
-            throw new IllegalStateException("子 Run 创建时父 Run 不属于当前部署、当前泳道");
-        }
-        if (!intentStore.markAccepted(delivery.outboxId(), delivery.claimToken())) {
-            intentStore.cancelUnacceptedIfParentChanged(delivery.intentId());
-            return null;
-        }
-        if (!delivery.parentSchedulerVersion().equals(parent.getSchedulerVersion())
-                || !delivery.parentDeploymentId().equals(parent.getDeploymentId())
-                || !java.util.Objects.equals(delivery.parentLaneTag(), parent.getLaneTag())) {
-            throw new IllegalStateException("子 Run 创建时父级冻结身份不一致");
-        }
-        WaitGroup group = waitGroups.findGroup(delivery.parentWaitGroupId())
-                .orElseThrow(() -> new IllegalStateException("子 Run 创建时父等待组不存在"));
-        WaitMember member = waitGroups.findMemberByIdentity(delivery.parentWaitGroupId(),
-                        delivery.parentMemberIdentity())
-                .orElseThrow(() -> new IllegalStateException("子 Run 创建时父工具成员不存在"));
-        ChildRunAcceptanceControls.MemberIdentity bindingIdentity =
-                ChildRunAcceptanceControls.requireMemberIdentity(delivery, group, member);
-        return runEventService.createChildRun(parent, delivery.childRunId(), delivery.rootRunId(),
-                delivery.goal(), delivery.context(), delivery.childModelName(),
-                delivery.childEndpointName(), delivery.childMaxSteps(), bindingIdentity);
     }
 
     private void launch(AgentRun child) {

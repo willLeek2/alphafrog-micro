@@ -908,9 +908,12 @@ public class DualPoolWaitGroupNodeExecutor {
                                 input.identity().runId(), input.identity(), input.versions(),
                                 suspended.groupId(), member.getMemberSeq(), member.getMemberIdentity(),
                                 member.getToolCallId(), member.getExternalOperationId(), call.arguments());
+                // 创建工具按内联方式执行，不会成为等待成员。历史数据里若出现创建成员，
+                // 按无效请求收尾，不再写新的创建意图或投递记录。
                 PersistentSubAgentToolBridge.ReservationOutcome outcome =
                         "spawnSubAgent".equals(member.getToolName())
-                                ? bridge.reserveSpawn(request) : bridge.reserveWait(request);
+                                ? PersistentSubAgentToolBridge.ReservationOutcome.INVALID_REQUEST
+                                : bridge.reserveWait(request);
                 if (outcome == null) {
                     throw new IllegalStateException("子代理预留没有返回结果：" + member.getMemberIdentity());
                 }

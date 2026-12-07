@@ -16,12 +16,6 @@ public interface PersistentSubAgentToolBridge {
     boolean isChildRun(String runId);
 
     /**
-     * 在父等待组挂起的同一数据库事务中预留子 Run 创建意图。
-     * 相同操作身份重复调用必须返回同一决定。基础设施失败应抛异常，使整组挂起回滚。
-     */
-    ReservationOutcome reserveSpawn(ReservationRequest request);
-
-    /**
      * 在父等待组挂起的同一数据库事务中持久化待等待的子 Run 顺序和绝对截止时间。
      * 相同操作身份重复调用必须返回同一决定。
      */

@@ -16,7 +16,6 @@
 
     <resultMap id="IntentRow" type="world.willfrog.agent.platform.childrun.ChildRunIntentRow">
         <id property="id" column="id"/>
-        <result property="outboxId" column="outbox_id"/>
         <result property="rootRunId" column="root_run_id"/>
         <result property="parentRunId" column="parent_run_id"/>
         <result property="childRunId" column="child_run_id"/>
@@ -39,8 +38,6 @@
         <result property="parentConfigSnapshotDigest" column="parent_config_snapshot_digest"/>
         <result property="parentControlVersion" column="parent_control_version"/>
         <result property="state" column="state"/>
-        <result property="claimToken" column="claim_token"/>
-        <result property="outboxState" column="outbox_state"/>
         <result property="childRunStatus" column="child_run_status"/>
         <result property="parentMemberState" column="parent_member_state"/>
         <result property="acceptedAt" column="accepted_at"/>
@@ -50,14 +47,13 @@
     </resultMap>
 
     <sql id="intentColumns">
-        i.id, o.id AS outbox_id, i.root_run_id, i.parent_run_id, i.child_run_id,
+        i.id, i.root_run_id, i.parent_run_id, i.child_run_id,
         i.parent_wait_group_id, i.parent_member_identity, i.parent_node_id, i.tool_call_id,
         i.plan_generation, i.node_attempt, i.operation_id, i.goal, i.context_text,
         i.child_model_name, i.child_endpoint_name, i.child_max_steps,
         i.parent_scheduler_version, i.parent_deployment_id, i.parent_deployment_generation_id,
         i.parent_lane_tag,
         i.parent_config_snapshot_digest, i.parent_control_version, i.state,
-        o.claim_token, o.state AS outbox_state,
         i.accepted_at, i.child_terminal_at, i.physical_stopped_at, i.capacity_released_at
     </sql>
 
@@ -76,32 +72,9 @@
                     OR workspace_expired_at IS NOT NULL))
     </select>
 
-    <select id="findByCall" resultMap="IntentRow">
-        SELECT <include refid="intentColumns"/>
-          FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
-         WHERE i.parent_wait_group_id = #{request.parentWaitGroupId}
-           AND i.parent_member_identity = #{request.parentMemberIdentity}
-    </select>
-
-    <select id="findByIntentId" resultMap="IntentRow">
-        SELECT <include refid="intentColumns"/>
-          FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
-         WHERE i.id = #{intentId}
-    </select>
-
-    <select id="findByOutboxId" resultMap="IntentRow">
-        SELECT <include refid="intentColumns"/>
-          FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
-         WHERE o.id = #{outboxId}
-    </select>
-
     <select id="findByChildRunId" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.child_run_id = #{childRunId}
     </select>
@@ -110,7 +83,6 @@
     <select id="findInlineByCallKey" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.parent_run_id = #{request.parentRunId}
            AND i.plan_generation = #{request.planGeneration}
@@ -120,45 +92,12 @@
            AND i.parent_wait_group_id IS NULL
     </select>
 
-    <select id="lockIntent" resultMap="IntentRow">
-        SELECT <include refid="intentColumns"/>
-          FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
-         WHERE i.id = #{intentId}
-         FOR UPDATE OF i, o
-    </select>
-
     <!-- 第五步的内联账本没有投递行：只锁意图行本身，不碰旧路径按投递行加锁的写法。 -->
     <select id="lockInlineIntent" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>
           FROM alphafrog_agent_run_child_intent i
-          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
          WHERE i.id = #{intentId}
          FOR UPDATE OF i
-    </select>
-
-    <select id="matchesParentWaitMember" resultType="java.lang.Integer">
-        SELECT count(*) FROM alphafrog_agent_run_wait_group g
-        JOIN alphafrog_agent_async_tool_task m ON m.group_id = g.id AND m.run_id = g.run_id
-        WHERE g.id = #{request.parentWaitGroupId}
-          AND g.run_id = #{request.parentRunId}
-          AND g.plan_generation = #{request.planGeneration}
-          AND g.node_id = #{request.parentNodeId}
-          AND g.node_attempt = #{request.nodeAttempt}
-          AND g.state = 'WAITING'
-          AND m.member_identity = #{request.parentMemberIdentity}
-          AND m.tool_call_id = #{request.toolCallId}
-          AND m.job_kind = 'CHILD_RUN_WAIT'
-    </select>
-
-    <select id="parentWaitMemberStillOpen" resultType="java.lang.Integer">
-        SELECT count(*) FROM alphafrog_agent_run_child_intent i
-        JOIN alphafrog_agent_run_wait_group g
-          ON g.id = i.parent_wait_group_id AND g.run_id = i.parent_run_id
-        JOIN alphafrog_agent_async_tool_task m
-          ON m.group_id = g.id AND m.member_identity = i.parent_member_identity
-        WHERE i.id = #{intentId} AND g.state = 'WAITING'
-          AND m.state IN ('PENDING', 'RUNNING')
     </select>
 
     <insert id="ensureTreeCapacity">
@@ -206,107 +145,12 @@
         RETURNING id
     </select>
 
-    <select id="insertIntent" resultType="java.lang.Long" affectData="true" flushCache="true">
-        INSERT INTO alphafrog_agent_run_child_intent (
-            root_run_id, parent_run_id, child_run_id, parent_wait_group_id, parent_member_identity,
-            parent_node_id, tool_call_id, plan_generation, node_attempt, operation_id, goal, context_text,
-            child_model_name, child_endpoint_name, child_max_steps,
-            parent_scheduler_version, parent_deployment_id, parent_deployment_generation_id,
-            parent_lane_tag, parent_config_snapshot_digest, parent_control_version)
-        VALUES (#{request.rootRunId}, #{request.parentRunId}, #{childRunId},
-                #{request.parentWaitGroupId}, #{request.parentMemberIdentity}, #{request.parentNodeId},
-                #{request.toolCallId}, #{request.planGeneration}, #{request.nodeAttempt}, #{operationId},
-                #{request.goal}, #{request.context}, #{request.childModelName},
-                #{request.childEndpointName}, #{request.childMaxSteps}, #{parent.schedulerVersion},
-                #{parent.deploymentId}, #{parent.deploymentGenerationId}, #{parent.laneTag},
-                #{request.parentConfigSnapshotDigest}, #{request.parentControlVersion})
-        RETURNING id
-    </select>
-
-    <select id="insertOutbox" resultType="java.lang.Long" affectData="true" flushCache="true">
-        INSERT INTO alphafrog_agent_run_child_outbox(intent_id)
-        VALUES (#{intentId}) RETURNING id
-    </select>
-
-    <select id="claimDueOutbox" resultType="java.lang.Long" affectData="true" flushCache="true">
-        UPDATE alphafrog_agent_run_child_outbox o
-           SET state = 'CLAIMED', claim_token = #{claimToken}, claimed_by = #{owner},
-               lease_until = #{leaseUntil}, delivery_attempts = delivery_attempts + 1,
-               updated_at = CURRENT_TIMESTAMP
-         WHERE o.id = (
-             SELECT q.id FROM alphafrog_agent_run_child_outbox q
-             JOIN alphafrog_agent_run_child_intent i ON i.id = q.intent_id
-             WHERE ((q.state = 'PENDING' AND q.next_delivery_at &lt;= #{now})
-                    OR (q.state = 'CLAIMED' AND q.lease_until &lt;= #{now}))
-               AND i.state = 'PENDING'
-             ORDER BY q.next_delivery_at, q.id
-             LIMIT 1 FOR UPDATE OF q SKIP LOCKED)
-        RETURNING o.id
-    </select>
-
-    <select id="claimDueOutboxForDeployment" resultType="java.lang.Long" affectData="true" flushCache="true">
-        UPDATE alphafrog_agent_run_child_outbox o
-           SET state = 'CLAIMED', claim_token = #{claimToken}, claimed_by = #{owner},
-               lease_until = #{leaseUntil}, delivery_attempts = delivery_attempts + 1,
-               updated_at = CURRENT_TIMESTAMP
-         WHERE o.id = (
-             SELECT q.id FROM alphafrog_agent_run_child_outbox q
-             JOIN alphafrog_agent_run_child_intent i ON i.id = q.intent_id
-             JOIN alphafrog_agent_run parent ON parent.id = i.parent_run_id
-             WHERE ((q.state = 'PENDING' AND q.next_delivery_at &lt;= #{now})
-                    OR (q.state = 'CLAIMED' AND q.lease_until &lt;= #{now}))
-               AND i.state = 'PENDING'
-               AND i.parent_deployment_id = #{deploymentId}
-               AND
-               <choose>
-                 <when test="laneTag == null">
-                   i.parent_lane_tag IS NULL
-                 </when>
-                 <otherwise>
-                   i.parent_lane_tag = #{laneTag}
-                 </otherwise>
-               </choose>
-               AND parent.deployment_id = #{deploymentId}
-               AND
-               <choose>
-                 <when test="laneTag == null">
-                   parent.lane_tag IS NULL
-                 </when>
-                 <otherwise>
-                   parent.lane_tag = #{laneTag}
-                 </otherwise>
-               </choose>
-             ORDER BY q.next_delivery_at, q.id
-             LIMIT 1 FOR UPDATE OF q SKIP LOCKED)
-        RETURNING o.id
-    </select>
-
-    <update id="markIntentAccepted">
-        UPDATE alphafrog_agent_run_child_intent
-           SET state = 'ACCEPTED', accepted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-         WHERE id = #{intentId} AND state = 'PENDING'
-    </update>
-
-    <update id="acknowledgeOutbox">
-        UPDATE alphafrog_agent_run_child_outbox
-           SET state = 'ACKED', claim_token = NULL, claimed_by = NULL, lease_until = NULL,
-               acked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-         WHERE id = #{outboxId} AND state = 'CLAIMED' AND claim_token = #{claimToken}
-    </update>
-
     <update id="cancelUnaccepted">
         UPDATE alphafrog_agent_run_child_intent
            SET state = 'CANCELED_BEFORE_ACCEPT', cancel_requested_at = CURRENT_TIMESTAMP,
                child_terminal_at = CURRENT_TIMESTAMP, physical_stopped_at = CURRENT_TIMESTAMP,
                capacity_released_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
          WHERE id = #{intentId} AND state = 'PENDING' AND capacity_released_at IS NULL
-    </update>
-
-    <update id="cancelOutbox">
-        UPDATE alphafrog_agent_run_child_outbox
-           SET state = 'CANCELED', claim_token = NULL, claimed_by = NULL, lease_until = NULL,
-               canceled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-         WHERE intent_id = #{intentId} AND state IN ('PENDING', 'CLAIMED')
     </update>
 
     <update id="requestCancellation">
@@ -486,7 +330,6 @@
     <select id="listAcceptedChildrenNeedingLaunch" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.id &gt; #{afterIntentId}
            AND i.state = 'ACCEPTED'
@@ -497,7 +340,6 @@
     <select id="listAcceptedChildrenNeedingLaunchForDeployment" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           JOIN alphafrog_agent_run parent ON parent.id = i.parent_run_id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.id &gt; #{afterIntentId}
@@ -539,7 +381,6 @@
     <select id="listUnsettledByParent" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.parent_run_id = #{parentRunId}
            AND i.id &gt; #{afterIntentId}
@@ -550,52 +391,10 @@
     <select id="listUnsettledByRoot" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
-          LEFT JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
           LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
          WHERE i.root_run_id = #{rootRunId}
            AND i.id &gt; #{afterIntentId}
            AND i.capacity_released_at IS NULL
-         ORDER BY i.id LIMIT #{limit}
-    </select>
-
-    <select id="listAcceptedSpawnMembersPending" resultMap="IntentRow">
-        SELECT <include refid="intentColumns"/>, child.status AS child_run_status,
-               member.state AS parent_member_state
-          FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
-          JOIN alphafrog_agent_async_tool_task member
-            ON member.group_id = i.parent_wait_group_id
-           AND member.member_identity = i.parent_member_identity
-          LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
-         WHERE i.id &gt; #{afterIntentId}
-           AND i.accepted_at IS NOT NULL
-           AND member.state IN ('PENDING', 'RUNNING')
-         ORDER BY i.id LIMIT #{limit}
-    </select>
-
-    <select id="listAcceptedSpawnMembersPendingForDeployment" resultMap="IntentRow">
-        SELECT <include refid="intentColumns"/>, child.status AS child_run_status,
-               member.state AS parent_member_state
-          FROM alphafrog_agent_run_child_intent i
-          JOIN alphafrog_agent_run_child_outbox o ON o.intent_id = i.id
-          JOIN alphafrog_agent_run parent ON parent.id = i.parent_run_id
-          JOIN alphafrog_agent_async_tool_task member
-            ON member.group_id = i.parent_wait_group_id
-           AND member.member_identity = i.parent_member_identity
-          LEFT JOIN alphafrog_agent_run child ON child.id = i.child_run_id
-         WHERE parent.deployment_id = #{deploymentId}
-           AND
-           <choose>
-             <when test="laneTag == null">
-               parent.lane_tag IS NULL
-             </when>
-             <otherwise>
-               parent.lane_tag = #{laneTag}
-             </otherwise>
-           </choose>
-           AND i.id &gt; #{afterIntentId}
-           AND i.accepted_at IS NOT NULL
-           AND member.state IN ('PENDING', 'RUNNING')
          ORDER BY i.id LIMIT #{limit}
     </select>
 </mapper>

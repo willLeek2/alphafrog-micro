@@ -2,8 +2,6 @@ package world.willfrog.agent.platform.childrun;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
-import world.willfrog.agent.platform.wait.WaitGroup;
-import world.willfrog.agent.platform.wait.WaitMember;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -64,26 +62,6 @@ class ChildRunAcceptanceControlsTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("字段必须恰好");
     }
 
-    @Test
-    void persistedIntentMustMatchItsWaitGroupAndSpawnMember() {
-        ChildRunOutboxDelivery delivery = new ChildRunOutboxDelivery(9, 7, "token", "child", "op",
-                "root", "parent", 4, "member-a", "node-a", "call-a",
-                2, 1, 0, "goal", "", "model", "endpoint", 6,
-                "DUAL_POOL_V2", "lane", "generation", "lane", "digest");
-        WaitGroup group = group(4, "parent", 2, "node-a", 1, 3, 4);
-        WaitMember member = member(4, "parent", "member-a", 0, "call-a", "spawnSubAgent");
-
-        assertThat(ChildRunAcceptanceControls.requireMemberIdentity(delivery, group, member))
-                .isEqualTo(identity(2, "node-a", 1, 3, 4, 0, "call-a"));
-        member.setToolCallId("another-call");
-        assertThatThrownBy(() -> ChildRunAcceptanceControls.requireMemberIdentity(delivery, group, member))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("身份不一致");
-        member.setToolCallId("call-a");
-        group.setSegmentSequence(null);
-        assertThatThrownBy(() -> ChildRunAcceptanceControls.requireMemberIdentity(delivery, group, member))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("身份不一致");
-    }
-
     private static ChildRunAcceptanceControls.MemberIdentity identity(int plan, String node,
                                                                         int attempt, int segment,
                                                                         int turn, int sequence,
@@ -92,28 +70,4 @@ class ChildRunAcceptanceControlsTest {
                 sequence, call);
     }
 
-    private static WaitGroup group(long id, String run, int plan, String node,
-                                   int attempt, int segment, int turn) {
-        WaitGroup group = new WaitGroup();
-        group.setId(id);
-        group.setRunId(run);
-        group.setPlanGeneration(plan);
-        group.setNodeId(node);
-        group.setNodeAttempt(attempt);
-        group.setSegmentSequence(segment);
-        group.setModelTurn(turn);
-        return group;
-    }
-
-    private static WaitMember member(long groupId, String run, String identity, int sequence,
-                                     String call, String tool) {
-        WaitMember member = new WaitMember();
-        member.setGroupId(groupId);
-        member.setRunId(run);
-        member.setMemberIdentity(identity);
-        member.setMemberSeq(sequence);
-        member.setToolCallId(call);
-        member.setToolName(tool);
-        return member;
-    }
 }
