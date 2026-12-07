@@ -36,7 +36,6 @@ import world.willfrog.agent.platform.capacity.SchedulerStateStore;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.platform.experiment.ExperimentRunPreparation;
-import world.willfrog.agent.platform.mapper.AcceptanceReleasePointMapper;
 import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.ChildRunIntentMapper;
@@ -1095,96 +1094,6 @@ class Stage3WaitContractPostgresTest {
     }
 
     @Test
-    void acceptanceFixturePairsEnablementUseAndIdentity() throws Exception {
-        String insert = "INSERT INTO alphafrog_agent_run_acceptance_fixture (fixture_id, lane_id, "
-                + "traffic_scope_id, deployment_version, scenario_id, model_script_json, expires_at, "
-                + "enabled, enabled_at, use_count, last_used_at) VALUES ";
-        String expires = "CURRENT_TIMESTAMP + interval '1 day'";
-        String ready = "'fx-1', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, " + expires
-                + ", TRUE, CURRENT_TIMESTAMP, 0, NULL";
-        execute(insert + "(" + ready + ")");
-        // 启用与启用时间成对：只写一个都会被拒，因为「这条夹具什么时候被打开的」必须说得清。
-        expectRejected(insert + "('fx-2', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                        + expires + ", TRUE, NULL, 0, NULL)",
-                "alphafrog_agent_run_acceptance_fixture_enablement_check");
-        expectRejected(insert + "('fx-3', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                        + expires + ", FALSE, CURRENT_TIMESTAMP, 0, NULL)",
-                "alphafrog_agent_run_acceptance_fixture_enablement_check");
-        // 使用次数与最后一次使用时间成对：证据里「用过几次、最后一次什么时候」不能只留一半。
-        expectRejected(insert + "('fx-4', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                        + expires + ", TRUE, CURRENT_TIMESTAMP, 0, CURRENT_TIMESTAMP)",
-                "alphafrog_agent_run_acceptance_fixture_use_check");
-        expectRejected(insert + "('fx-5', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                        + expires + ", TRUE, CURRENT_TIMESTAMP, 3, NULL)",
-                "alphafrog_agent_run_acceptance_fixture_use_check");
-        // 同一个泳道、同一个部署代际下，一个编号只能有一份夹具：查回来的内容必须唯一。
-        expectRejected(insert + "(" + ready + ")", "alphafrog_agent_run_acceptance_fixture_identity_key");
-        // 换个泳道或换个代际，同一个编号可以各有各的一份：作用域必须按泳道与代际分开。
-        execute(insert + "('fx-1', 'lane-b', 'lane-b', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                + expires + ", TRUE, CURRENT_TIMESTAMP, 0, NULL)");
-        execute(insert + "('fx-1', 'lane-a', 'lane-a', 'gen-2', 'scenario-a', '{}'::jsonb, "
-                + expires + ", TRUE, CURRENT_TIMESTAMP, 0, NULL)");
-    }
-
-    @Test
-    void aReleasePointIsOpenedOnlyByWritingTheTimeAndWhoOpenedItTogether() throws Exception {
-        String insert = "INSERT INTO alphafrog_agent_run_release_point (run_id, release_key, lane_id, "
-                + "deployment_version) VALUES ";
-        createRun("run-release", 0, 0L);
-        // 行还没建出来时按「没放行」处理：夹具策略点名的放行点必须先由控制面建出来。
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point "
-                + "WHERE run_id = 'run-release'")).isZero();
-        assertThat(openReleasePoints("run-release", "point-a"))
-                .as("还没有这一行时读回来是「没放行」").isZero();
-        execute(insert + "('run-release', 'point-a', 'lane-a', 'gen-1')");
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point "
-                + "WHERE run_id = 'run-release' AND release_key = 'point-a' AND opened_at IS NULL"))
-                .as("建出来但没标放行时仍是等待态").isEqualTo(1);
-        assertThat(openReleasePoints("run-release", "point-a"))
-                .as("建出来但没标放行：Agent 侧那条读语句也读成「没放行」").isZero();
-        // 放行时刻与放行人成对：只写一半都要被拒，放行的证据说不清就不算放行。
-        expectRejected("UPDATE alphafrog_agent_run_release_point SET opened_at = CURRENT_TIMESTAMP "
-                        + "WHERE run_id = 'run-release' AND release_key = 'point-a'",
-                "alphafrog_agent_run_release_point_open_check");
-        expectRejected("INSERT INTO alphafrog_agent_run_release_point (run_id, release_key, lane_id, "
-                        + "deployment_version, opened_by) VALUES ('run-release', 'point-c', 'lane-a', "
-                        + "'gen-1', 'control-plane')",
-                "alphafrog_agent_run_release_point_open_check");
-        // 同一个 Run 的同一个放行点只能有一行：查回来的是哪一行必须唯一。
-        expectRejected(insert + "('run-release', 'point-a', 'lane-b', 'gen-2')",
-                "alphafrog_agent_run_release_point_identity_key");
-        // 放行点挂在一条不存在的 Run 上要被外键拒掉。
-        expectRejected(insert + "('run-release-missing', 'point-a', 'lane-a', 'gen-1')",
-                "alphafrog_agent_run_release_point_run_id_fkey");
-        // 控制面把点标成已放行之后，Agent 侧那条读语句读到的就是已放行；重复读一样（按许可读）。
-        execute("UPDATE alphafrog_agent_run_release_point SET opened_at = CURRENT_TIMESTAMP, "
-                + "opened_by = 'control-plane' WHERE run_id = 'run-release' "
-                + "AND release_key = 'point-a'");
-        assertThat(openReleasePoints("run-release", "point-a"))
-                .as("标了放行时刻之后读成已放行").isEqualTo(1);
-        assertThat(openReleasePoints("run-release", "point-a"))
-                .as("按许可读：同一条读语句再读一次结果不变").isEqualTo(1);
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point "
-                + "WHERE run_id = 'run-release' AND release_key = 'point-a' "
-                + "AND opened_at IS NOT NULL AND opened_by = 'control-plane'"))
-                .as("放行之后这一行同时带着时刻与放行人").isEqualTo(1);
-        // 另一个放行点不受影响：一条策略点几个点，放哪个点由控制面一个一个决定。
-        execute(insert + "('run-release', 'point-b', 'lane-a', 'gen-1')");
-        assertThat(openReleasePoints("run-release", "point-b"))
-                .as("同一个 Run 的另一个点还没标，就是没放行").isZero();
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point "
-                + "WHERE run_id = 'run-release' AND opened_at IS NULL")).isEqualTo(1);
-    }
-
-    /** Agent 侧那条读语句：走真的映射语句，测试里不另写一份 SQL。 */
-    private static int openReleasePoints(String runId, String releaseKey) {
-        try (SqlSession session = sqlSessionFactory.openSession(true)) {
-            return session.getMapper(AcceptanceReleasePointMapper.class)
-                    .countOpened(runId, releaseKey);
-        }
-    }
-
-    @Test
     void holdingAMemberOnlyPushesItsNextQueryTime() throws Exception {
         GroupFixture fixture = suspendSimpleGroup("run-hold", 2, 0L);
         assertThat(dispatchMember(fixture.groupId(), "call-a", fixture.runControlVersion()))
@@ -1706,194 +1615,6 @@ class Stage3WaitContractPostgresTest {
                 + "(scope_key, unfinished_count, add_paused, paused_since, high_watermark, low_watermark) "
                 + "VALUES ('PROBE-BAD-WATERMARK', 0, FALSE, NULL, 90, 96)",
                 "alphafrog_agent_scheduler_capacity_state_counter_check");
-    }
-
-    // ==================== 夹具的调用身份与放行规则 ====================
-
-    /**
-     * 同一次调用重启后重领，拿回同一个回复。
-     *
-     * <p>这里执行的是夹具认领用的那一条语句（服务端 {@code FixtureCallStore} 发的是同一条）：两个唯一键
-     * 分别保证「一次调用只领一个回复」与「一个回复只被一次调用领走」。所以进程重启之后，同一个调用身份
-     * 再报一次也只读回原来那一行——这正是「停掉 Agent 再恢复」这类验收能测出来的依据。</p>
-     */
-    @Test
-    void aClaimBelongsToItsCallIdentitySoARestartGetsTheSameTurn() throws Exception {
-        String runId = "run-fixture-restart";
-        String firstCall = "stage=node;memberSeq=0;nodeId=n1";
-        String secondCall = "stage=node;memberSeq=1;nodeId=n1";
-
-        assertThat(insertClaim(runId, firstCall, 0)).isEqualTo(1);
-        // 重启之后：同一个身份又来领，即使这次想领下一个回合，也只会读回原来那一行。
-        assertThat(insertClaim(runId, firstCall, 1)).isZero();
-        assertThat(claimedTurnOf(runId, firstCall)).isZero();
-        // 另一个身份去领已经被领走的回合：领不到，只能换下一个声明的回合。
-        assertThat(insertClaim(runId, secondCall, 0)).isZero();
-        assertThat(insertClaim(runId, secondCall, 1)).isEqualTo(1);
-        assertThat(claimedTurnOf(runId, secondCall)).isEqualTo(1);
-        assertThat(claimRowCount(runId)).isEqualTo(2);
-    }
-
-    /** 四个线程同时用同一个身份领同一个回合：只有一条写得进去，读回来还是那个回合。 */
-    @Test
-    void oneIdentityClaimingUnderConcurrencyWritesExactlyOneRow() throws Exception {
-        String runId = "run-fixture-race";
-        String call = "stage=node;memberSeq=0;nodeId=n1";
-
-        List<Integer> inserted = runConcurrently(CONCURRENT_THREADS,
-                ignored -> insertClaimQuietly(runId, call, 0));
-
-        assertThat(inserted.stream().filter(rows -> rows == 1).count())
-                .as("四条并发写入里只有一条真的落库")
-                .isEqualTo(1);
-        assertThat(inserted).as("没写进去的那三条如实返回零")
-                .filteredOn(rows -> rows == 0).hasSize(CONCURRENT_THREADS - 1);
-        assertThat(claimRowCount(runId)).isEqualTo(1);
-        assertThat(claimedTurnOf(runId, call)).isZero();
-    }
-
-    /**
-     * 夹具写错字段名时，规则一条成员都打不中：命中的记录留在库里，终态核对按它点名。
-     *
-     * <p>一条规则在整条 Run 里只绑一个目标：同一个目标重复记只留一行，换个目标会撞唯一键；
-     * 被点名的动作有没有真的落到这条成员身上，是第二个时刻单独写的。</p>
-     */
-    @Test
-    void aRuleHitIsRecordedOnceAndTheRunEndVerdictCarriesTheCounts() throws Exception {
-        String runId = "run-fixture-policy";
-        insertScenario(runId);
-        assertThat(insertPolicy(runId)).isEqualTo(1);
-        assertThat(insertPolicy(runId)).as("同一条 Run 的策略快照只留一份").isZero();
-
-        assertThat(insertRuleHit(runId, 0, 0)).isEqualTo(1);
-        assertThat(insertRuleHit(runId, 0, 0)).as("同一个目标重复记只留一行").isZero();
-        assertThat(insertRuleHit(runId, 0, 1))
-                .as("同一条规则换一个目标：撞唯一键，写不进去").isZero();
-        expectRejected(insertRuleHitSql(runId, 0, 1),
-                "alphafrog_agent_run_acceptance_fixture_rule_hit_key");
-        assertThat(insertRuleHit(runId, 1, 1)).as("另一条规则可以有它自己的目标").isEqualTo(1);
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " WHERE run_id = '" + runId + "'")).isEqualTo(2);
-
-        // 第二个时刻：动作真的落到这条成员身上时才写结果与时刻，两者成对。
-        execute("UPDATE alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " SET action_settled_at = CURRENT_TIMESTAMP, action_outcome = 'hold_waiting',"
-                + " action_detail = '在放行点 point-a 上等'"
-                + " WHERE run_id = '" + runId + "' AND rule_index = 0");
-        assertThat(queryString("SELECT action_outcome FROM alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " WHERE run_id = '" + runId + "' AND rule_index = 0")).isEqualTo("hold_waiting");
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " SET action_outcome = 'unknown' WHERE run_id = '" + runId + "' AND rule_index = 1",
-                "alphafrog_agent_run_acceptance_fixture_rule_hit_outcome_check");
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " SET action_outcome = 'hold_waiting'"
-                + " WHERE run_id = '" + runId + "' AND rule_index = 1",
-                "alphafrog_agent_run_acceptance_fixture_rule_hit_settled_check");
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " SET action_settled_at = CURRENT_TIMESTAMP"
-                + " WHERE run_id = '" + runId + "' AND rule_index = 1",
-                "alphafrog_agent_run_acceptance_fixture_rule_hit_settled_check");
-
-        // 终态核对把结论写回场景行：脚本与规则两路都在这一行上，动作没生效的规则单独计数。
-        execute("UPDATE alphafrog_agent_run_acceptance_fixture_scenario"
-                + " SET verdict = 'script_incomplete', claimed_turn_count = 1, required_missing_count = 0,"
-                + " policy_rule_count = 2, policy_hit_rule_count = 1, policy_missing_count = 1,"
-                + " policy_unapplied_count = 0,"
-                + " policy_detail = '第 1 条规则（fail，选择器 memberSeq=5;nodeId=n9）'"
-                + " WHERE run_id = '" + runId + "'");
-        assertThat(queryString("SELECT policy_detail FROM alphafrog_agent_run_acceptance_fixture_scenario"
-                + " WHERE run_id = '" + runId + "'")).contains("memberSeq=5;nodeId=n9");
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_scenario"
-                + " SET policy_unapplied_count = '两条' WHERE run_id = '" + runId + "'",
-                null);
-
-        // 认不出的结论写不进去：以后加结论取值时，旧代码写出来的行不会悄悄混进证据里。
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_scenario"
-                + " SET verdict = 'unknown' WHERE run_id = '" + runId + "'",
-                "alphafrog_agent_run_acceptance_fixture_scenario_verdict_check");
-    }
-
-    /** 认领语句的写法：与服务端 {@code FixtureCallStore} 发出的那条完全一致。 */
-    private static String claimStatement(String runId, String callIdentity, int turnIndex) {
-        return "INSERT INTO alphafrog_agent_run_acceptance_fixture_call"
-                + " (run_id, fixture_id, scenario_id, call_identity, call_stage, turn_index,"
-                + " script_digest, declared_for, optional_turn)"
-                + " VALUES ('" + runId + "', 'fx-probe', 'scenario-probe', '" + callIdentity + "', 'NODE',"
-                + " " + turnIndex + ", '" + "d".repeat(64) + "', '声明的原文', FALSE)"
-                + " ON CONFLICT DO NOTHING";
-    }
-
-    private static int insertClaim(String runId, String callIdentity, int turnIndex) throws Exception {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement()) {
-            return statement.executeUpdate(claimStatement(runId, callIdentity, turnIndex));
-        }
-    }
-
-    /** 并发用例里用的那一份：`IntFunction` 不许抛受检异常，这里把失败包成运行时异常。 */
-    private static int insertClaimQuietly(String runId, String callIdentity, int turnIndex) {
-        try {
-            return insertClaim(runId, callIdentity, turnIndex);
-        } catch (Exception e) {
-            throw new IllegalStateException("并发认领时出错：" + e.getMessage(), e);
-        }
-    }
-
-    private static long claimRowCount(String runId) throws Exception {
-        return countRows("SELECT count(*) FROM alphafrog_agent_run_acceptance_fixture_call"
-                + " WHERE run_id = '" + runId + "'");
-    }
-
-    /** 这个调用身份当初领到的是哪一个回合。 */
-    private static long claimedTurnOf(String runId, String callIdentity) throws Exception {
-        return countRows("SELECT turn_index FROM alphafrog_agent_run_acceptance_fixture_call"
-                + " WHERE run_id = '" + runId + "' AND call_identity = '" + callIdentity + "'");
-    }
-
-    private static void insertScenario(String runId) throws Exception {
-        execute("INSERT INTO alphafrog_agent_run_acceptance_fixture_scenario"
-                + " (run_id, fixture_id, scenario_id, script_digest, script_size, declarations_json,"
-                + " required_turn_count, optional_turn_count)"
-                + " VALUES ('" + runId + "', 'fx-probe', 'scenario-probe', '" + "e".repeat(64) + "', 1,"
-                + " '[{\"turn\":0,\"stage\":\"answer\",\"optional\":false,\"scope\":{}}]'::jsonb, 1, 0)");
-    }
-
-    private static int insertPolicy(String runId) throws Exception {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement()) {
-            return statement.executeUpdate("INSERT INTO alphafrog_agent_run_acceptance_fixture_policy"
-                    + " (run_id, fixture_id, scenario_id, policy_digest, rules_json, rule_count)"
-                    + " VALUES ('" + runId + "', 'fx-probe', 'scenario-probe', '" + "f".repeat(64) + "',"
-                    + " '[{\"index\":0,\"action\":\"holdUntilPoint\",\"selector\":\"memberSeq=0;nodeId=n1\"}]'::jsonb,"
-                    + " 2) ON CONFLICT DO NOTHING");
-        }
-    }
-
-    private static int insertRuleHit(String runId, int ruleIndex, int memberSeq) throws Exception {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement()) {
-            return statement.executeUpdate(insertRuleHitSql(runId, ruleIndex, memberSeq)
-                    + " ON CONFLICT DO NOTHING");
-        }
-    }
-
-    /** 命中行的写入语句：与服务端 {@code FixtureRuleHitStore.recordMatch} 发出的那条列一致。 */
-    private static String insertRuleHitSql(String runId, int ruleIndex, int memberSeq) {
-        return "INSERT INTO alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " (run_id, rule_index, selector_text, action, group_id,"
-                + " plan_generation, node_id, node_attempt, segment_sequence, model_turn,"
-                + " member_seq, tool_call_id)"
-                + " VALUES ('" + runId + "', " + ruleIndex + ", 'memberSeq=0;nodeId=n1',"
-                + " 'holdUntilPoint', 9001, 7, 'n1', 1, 0, 0, " + memberSeq + ", 'call-" + memberSeq + "')";
-    }
-
-    private static String queryString(String sql) throws Exception {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement();
-             var rows = statement.executeQuery(sql)) {
-            rows.next();
-            return rows.getString(1);
-        }
     }
 
     // ==================== 并发用例 ====================
@@ -3458,7 +3179,6 @@ class Stage3WaitContractPostgresTest {
                 "mapper/RunCoordinationMapper.xml",
                 "mapper/RunServiceLeaseMapper.xml",
                 "mapper/SchedulerStateMapper.xml",
-                "mapper/AcceptanceReleasePointMapper.xml",
                 "mapper/ChildRunIntentMapper.xml", "mapper/AsyncToolTaskMapper.xml",
                 "mapper/RootTreeBudgetMapper.xml")) {
             try (InputStream xml = Resources.getResourceAsStream(resource)) {
@@ -3910,6 +3630,15 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
+    private static String queryString(String sql) throws Exception {
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement();
+             var rows = statement.executeQuery(sql)) {
+            rows.next();
+            return rows.getString(1);
+        }
+    }
+
     /** 插一条应当被约束拒绝的语句：报错里必须点名是那条约束，否则说明拒绝它的不是我们要证明的那条。 */
     private static void expectRejected(String sql, String constraintName) throws Exception {
         try (Connection connection = dataSource.getConnection();
@@ -3972,72 +3701,6 @@ class Stage3WaitContractPostgresTest {
                 + "AND table_name = 'alphafrog_agent_run_wait_member' "
                 + "AND column_name = 'dispatch_proof_json' AND data_type = 'jsonb'"))
                 .as("等待成员表要有后台派发证明列").isEqualTo(1);
-        // 014 那张验收夹具表：脚本只加结构不写数据；三份内容都是 JSONB（读取时要按 JSON 取文本）；
-        // 只对待用的行建索引，未启用的夹具不进索引。
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_acceptance_fixture")).isZero();
-        assertThat(countRows("SELECT count(*) FROM information_schema.columns "
-                + "WHERE table_schema = current_schema() "
-                + "AND table_name = 'alphafrog_agent_run_acceptance_fixture' "
-                + "AND column_name IN ('plan_json', 'model_script_json', 'dispatch_policy_json') "
-                + "AND data_type = 'jsonb'"))
-                .as("夹具表的三份内容列都应当是 JSONB").isEqualTo(3);
-        assertThat(countRows("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() "
-                + "AND indexname = 'idx_agent_run_acceptance_fixture_ready' "
-                + "AND indexdef LIKE '%enabled%'"))
-                .as("夹具表要有只含待用行的索引").isEqualTo(1);
-        // 015 那张放行点表：同样只加结构不写数据；放行的判断按「Run + 放行点」精确命中，
-        // 没放行的行不进索引。
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point")).isZero();
-        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = "
-                + "current_schema()::regnamespace AND conname IN ("
-                + "'alphafrog_agent_run_release_point_identity_key', "
-                + "'alphafrog_agent_run_release_point_open_check')"))
-                .as("放行点表要有「一个放行点一行」与「时刻与放行人成对」两条约束").isEqualTo(2);
-        assertThat(countRows("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() "
-                + "AND indexname = 'idx_agent_run_release_point_opened' "
-                + "AND indexdef LIKE '%opened_at IS NOT NULL%'"))
-                .as("放行点表要有只含已放行行的索引").isEqualTo(1);
-        // 016/017 那几张夹具表：认领、场景结论、策略快照与命中记录，都只加结构不写数据。
-        for (String table : List.of("alphafrog_agent_run_acceptance_fixture_call",
-                "alphafrog_agent_run_acceptance_fixture_scenario",
-                "alphafrog_agent_run_acceptance_fixture_policy",
-                "alphafrog_agent_run_acceptance_fixture_rule_hit")) {
-            assertThat(countRows("SELECT count(*) FROM " + table))
-                    .as("刚升级完的表里不该有数据：" + table).isZero();
-        }
-        // 一组唯一约束撑起「谁拿了哪个回复」这件事：一次调用一行、一个回合一行、一条规则打中一条成员一行、
-        // 每条 Run 的场景与策略各一份。少任何一条，两个进程同时跑同一条 Run 时就会出现重复消费或重复计账。
-        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace"
-                + " AND conname IN ("
-                + "'alphafrog_agent_run_acceptance_fixture_call_identity_key', "
-                + "'alphafrog_agent_run_acceptance_fixture_call_turn_key', "
-                + "'alphafrog_agent_run_acceptance_fixture_scenario_run_key', "
-                + "'alphafrog_agent_run_acceptance_fixture_policy_run_key', "
-                + "'alphafrog_agent_run_acceptance_fixture_rule_hit_key')"))
-                .as("夹具的认领、场景、策略与命中记录都要有各自的唯一约束").isEqualTo(5);
-        for (String table : List.of("alphafrog_agent_run_acceptance_fixture_scenario",
-                "alphafrog_agent_run_acceptance_fixture_policy")) {
-            String column = "alphafrog_agent_run_acceptance_fixture_scenario".equals(table)
-                    ? "declarations_json" : "rules_json";
-            assertThat(countRows("SELECT count(*) FROM information_schema.columns "
-                    + "WHERE table_schema = current_schema() AND table_name = '" + table + "'"
-                    + " AND column_name = '" + column + "' AND data_type = 'jsonb'"))
-                    .as("快照列要是 JSONB：" + table + "." + column).isEqualTo(1);
-        }
-        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace"
-                + " AND conname = 'alphafrog_agent_run_acceptance_fixture_scenario_verdict_check'"))
-                .as("结论列要有取值约束：以后加结论取值时旧代码写出来的行不会悄悄混进证据").isEqualTo(1);
-        // 命中记录这一张表分两个时刻写：打中了哪条成员、动作有没有真的落到它身上。
-        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace"
-                + " AND conname IN ("
-                + "'alphafrog_agent_run_acceptance_fixture_rule_hit_outcome_check', "
-                + "'alphafrog_agent_run_acceptance_fixture_rule_hit_settled_check')"))
-                .as("动作结果要有取值约束，且结果与时刻必须成对").isEqualTo(2);
-        assertThat(countRows("SELECT count(*) FROM information_schema.columns "
-                + "WHERE table_schema = current_schema()"
-                + " AND table_name = 'alphafrog_agent_run_acceptance_fixture_scenario'"
-                + " AND column_name = 'policy_unapplied_count' AND data_type = 'integer'"))
-                .as("结论里要有「打中了、动作没生效」的规则条数").isEqualTo(1);
     }
 
     /** 再报一次同一段的挂起：用来验「旧计划的挂起整条不生效」。 */
