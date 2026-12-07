@@ -6,6 +6,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.childrun.ChildRunAcceptanceControls;
+import world.willfrog.agent.platform.childrun.ChildRunBinding;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.workflow.PlanExecutionMode;
 import world.willfrog.agentlangchain.control.LangchainRunRejectedException;
@@ -67,7 +68,7 @@ public class AcceptanceControlGate {
             return Optional.empty();
         }
         JsonNode context = readContext(contextJson);
-        List<ChildRunAcceptanceControls.Binding> childBindings;
+        List<ChildRunBinding> childBindings;
         try {
             childBindings = ChildRunAcceptanceControls.parse(context);
         } catch (IllegalArgumentException invalid) {
@@ -95,7 +96,7 @@ public class AcceptanceControlGate {
             rows.put(parentControlId, usableRow(parentControlId, deploymentId, deploymentGenerationId));
             checkScenarioMatches(rows.get(parentControlId), context);
         }
-        for (ChildRunAcceptanceControls.Binding binding : childBindings) {
+        for (ChildRunBinding binding : childBindings) {
             rows.computeIfAbsent(binding.controlId(), id -> usableRow(id,
                     deploymentId, deploymentGenerationId));
         }

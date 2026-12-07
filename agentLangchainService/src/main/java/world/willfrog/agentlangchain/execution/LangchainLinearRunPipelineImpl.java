@@ -701,7 +701,7 @@ public class LangchainLinearRunPipelineImpl {
                 .finalAnswerEndpointName(stageModels.finalAnswerEndpointName())
                 .planningModelName(stageModels.planningModelName())
                 .planningProviderOrder(stageModels.planningProviderOrder())
-                .acceptanceReleasePolicy(stageModels.acceptanceReleasePolicy())
+                .releasePolicy(stageModels.releasePolicy())
                 .toolSpecifications(toolSpecifications)
                 .webSearchEnabled(runConfig.webSearchEnabled())
                 .codeInterpreterEnabled(runConfig.codeInterpreterEnabled())

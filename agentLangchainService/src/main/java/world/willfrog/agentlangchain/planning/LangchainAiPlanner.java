@@ -18,8 +18,8 @@ import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.service.ReactConversationContext;
 import world.willfrog.agent.workflow.PlanExecutionMode;
 import world.willfrog.agent.workflow.StructuredPlanningSupport;
-import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureModelRegistry;
-import world.willfrog.agentlangchain.acceptance.FixtureCallIdentity;
+import world.willfrog.agentlangchain.extension.ModelCallIdentity;
+import world.willfrog.agentlangchain.extension.StageModelExtension;
 import world.willfrog.agentlangchain.prompt.ToolCapabilityPromptRenderer;
 import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
@@ -64,6 +64,9 @@ public class LangchainAiPlanner {
     private RootTreeCallBudget rootTreeCallBudget;
     @Autowired
     private PlanningPromptPreparation promptPreparation;
+    /** 阶段模型扩展：普通构建里什么都不接管，带夹具的 Run 按调用身份拿脚本模型。 */
+    @Autowired(required = false)
+    private StageModelExtension stageModelExtension = StageModelExtension.NONE;
 
     /**
      * 执行一次完整的 agent 规划，返回 Todo 计划。
@@ -380,9 +383,9 @@ public class LangchainAiPlanner {
         return promptPreparation;
     }
 
-    private static ChatModel planningModel(LangchainPlanningRequest request, int attempt, String phase) {
-        return AcceptanceFixtureModelRegistry.forCall(request.getModel(),
-                () -> FixtureCallIdentity.planning(request.getRunId(),
+    private ChatModel planningModel(LangchainPlanningRequest request, int attempt, String phase) {
+        return stageModelExtension.bindCall(request.getModel(),
+                () -> ModelCallIdentity.planning(request.getRunId(),
                         request.getPlanGeneration() == null ? 0 : Math.max(0, request.getPlanGeneration()),
                         attempt, phase));
     }

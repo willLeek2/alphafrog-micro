@@ -1,12 +1,12 @@
 package world.willfrog.agent.platform.service;
 
-import world.willfrog.agent.platform.childrun.ChildRunAcceptanceControls;
+import world.willfrog.agent.platform.childrun.ChildRunMemberIdentity;
+import world.willfrog.agent.platform.childrun.ChildRunControlBinding;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PostConstruct;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -52,7 +52,6 @@ import java.util.Objects;
 import java.util.Optional;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 /**
  * Agent 运行事件服务。
@@ -128,6 +127,56 @@ public class AgentRunEventService {
     private final RunServiceLeaseStore leaseStore;
     /** 本进程的持有者标识：领取与让出服务所有权都用它认人。 */
     private final ProcessInstanceIdentity instanceIdentity;
+    /** 子运行控制编号的解析入口；生产默认实现永远返回空。 */
+    private final ChildRunControlBinding childRunControlBinding;
+
+    /**
+     * 旧参数构造重载：直接构造本类的测试与调用方不提供子运行控制绑定，按「普通请求」处理。
+     */
+    public AgentRunEventService(AgentRunMapper runMapper,
+                                AgentRunEventMapper eventMapper,
+                                AgentRunEventRedisStore eventRedisStore,
+                                ObjectMapper objectMapper,
+                                StringRedisTemplate redisTemplate,
+                                AgentLlmLocalConfigLoader llmLocalConfigLoader,
+                                AgentMessageService messageService,
+                                AgentPromptService agentPromptService,
+                                PlatformTransactionManager transactionManager,
+                                RunCoordinationStore coordinationStore,
+                                RunServiceLeaseStore leaseStore,
+                                ProcessInstanceIdentity instanceIdentity) {
+        this(runMapper, eventMapper, eventRedisStore, objectMapper, redisTemplate,
+                llmLocalConfigLoader, messageService, agentPromptService, transactionManager,
+                coordinationStore, leaseStore, instanceIdentity, ChildRunControlBinding.NONE);
+    }
+
+    public AgentRunEventService(AgentRunMapper runMapper,
+                                AgentRunEventMapper eventMapper,
+                                AgentRunEventRedisStore eventRedisStore,
+                                ObjectMapper objectMapper,
+                                StringRedisTemplate redisTemplate,
+                                AgentLlmLocalConfigLoader llmLocalConfigLoader,
+                                AgentMessageService messageService,
+                                AgentPromptService agentPromptService,
+                                PlatformTransactionManager transactionManager,
+                                RunCoordinationStore coordinationStore,
+                                RunServiceLeaseStore leaseStore,
+                                ProcessInstanceIdentity instanceIdentity,
+                                ChildRunControlBinding childRunControlBinding) {
+        this.runMapper = runMapper;
+        this.eventMapper = eventMapper;
+        this.eventRedisStore = eventRedisStore;
+        this.objectMapper = objectMapper;
+        this.redisTemplate = redisTemplate;
+        this.llmLocalConfigLoader = llmLocalConfigLoader;
+        this.messageService = messageService;
+        this.agentPromptService = agentPromptService;
+        this.transactionManager = transactionManager;
+        this.coordinationStore = coordinationStore;
+        this.leaseStore = leaseStore;
+        this.instanceIdentity = instanceIdentity;
+        this.childRunControlBinding = childRunControlBinding;
+    }
 
     /** Run 正常生命周期 TTL(分钟),默认 60 分钟,过期后视为 EXPIRED */
     @Value("${agent.run.ttl-minutes:60}")
@@ -480,7 +529,7 @@ public class AgentRunEventService {
                                    String modelName,
                                    String endpointName,
                                    int maxSteps,
-                                   ChildRunAcceptanceControls.MemberIdentity bindingIdentity) {
+                                   ChildRunMemberIdentity bindingIdentity) {
         return createChildRun(parent, childRunId, rootRunId, goal, context, modelName, endpointName,
                 maxSteps, bindingIdentity, null, null, null);
     }
@@ -500,7 +549,7 @@ public class AgentRunEventService {
                                    String modelName,
                                    String endpointName,
                                    int maxSteps,
-                                   ChildRunAcceptanceControls.MemberIdentity bindingIdentity,
+                                   ChildRunMemberIdentity bindingIdentity,
                                    Integer segmentSequence,
                                    Integer modelTurn,
                                    Integer memberSeq) {
@@ -551,7 +600,7 @@ public class AgentRunEventService {
         }
         ext.remove("acceptanceFixtureId");
         ext.remove("acceptanceControlId");
-        ext.remove(ChildRunAcceptanceControls.CONTEXT_FIELD);
+        ext.remove(ChildRunControlBinding.CONTEXT_FIELD);
         ext.remove("acceptance_fixture_id");
         ext.remove("acceptance_control_id");
         ext.remove("debug_observability");
@@ -616,7 +665,7 @@ public class AgentRunEventService {
     }
 
     private ObjectNode sanitizeChildContext(JsonNode raw,
-                                            ChildRunAcceptanceControls.MemberIdentity bindingIdentity) {
+                                            ChildRunMemberIdentity bindingIdentity) {
         ObjectNode context;
         if (raw.isTextual()) {
             String text = raw.asText();
@@ -637,10 +686,10 @@ public class AgentRunEventService {
         } else {
             throw new IllegalStateException("parent context must be a JSON object");
         }
-        String childControlId = ChildRunAcceptanceControls.controlFor(context, bindingIdentity).orElse(null);
+        String childControlId = childRunControlBinding.controlIdFor(context, bindingIdentity).orElse(null);
         context.remove("acceptanceFixtureId");
         context.remove("acceptanceControlId");
-        context.remove(ChildRunAcceptanceControls.CONTEXT_FIELD);
+        context.remove(ChildRunControlBinding.CONTEXT_FIELD);
         context.remove("acceptance_fixture_id");
         context.remove("acceptance_control_id");
         context.remove("executionMode");

@@ -22,22 +22,7 @@ public final class ChildRunAcceptanceControls {
     private ChildRunAcceptanceControls() {
     }
 
-    public record MemberIdentity(int planGeneration, String nodeId, int nodeAttempt,
-                                 int segmentSequence, int modelTurn, int memberSeq,
-                                 String toolCallId) {
-        public MemberIdentity {
-            if (planGeneration < 0 || nodeAttempt < 0 || segmentSequence < 0 || modelTurn < 0
-                    || memberSeq < 0 || nodeId == null || nodeId.isBlank()
-                    || toolCallId == null || toolCallId.isBlank()) {
-                throw new IllegalArgumentException("子 Run 控制目标的父工具成员身份不完整");
-            }
-        }
-    }
-
-    public record Binding(MemberIdentity member, String controlId) {
-    }
-
-    public static List<Binding> parse(JsonNode context) {
+    public static List<ChildRunBinding> parse(JsonNode context) {
         if (context == null || !context.isObject()) {
             throw new IllegalArgumentException("父请求上下文必须是 JSON 对象");
         }
@@ -48,14 +33,14 @@ public final class ChildRunAcceptanceControls {
         if (!raw.isArray() || raw.size() > MAX_BINDINGS) {
             throw new IllegalArgumentException(CONTEXT_FIELD + " 必须是至多 " + MAX_BINDINGS + " 项的数组");
         }
-        List<Binding> bindings = new ArrayList<>();
-        Set<MemberIdentity> seenMembers = new LinkedHashSet<>();
+        List<ChildRunBinding> bindings = new ArrayList<>();
+        Set<ChildRunMemberIdentity> seenMembers = new LinkedHashSet<>();
         Set<String> seenControls = new LinkedHashSet<>();
         for (JsonNode row : raw) {
             requireFields(row, BINDING_FIELDS, "子 Run 控制绑定");
             JsonNode selector = row.get("for");
             requireFields(selector, SELECTOR_FIELDS, "子 Run 控制目标");
-            MemberIdentity member = new MemberIdentity(
+            ChildRunMemberIdentity member = new ChildRunMemberIdentity(
                     nonnegativeInt(selector, "planGeneration"),
                     nonblankText(selector, "nodeId"),
                     nonnegativeInt(selector, "nodeAttempt"),
@@ -70,14 +55,14 @@ public final class ChildRunAcceptanceControls {
             if (!seenControls.add(controlId)) {
                 throw new IllegalArgumentException("同一控制编号不能绑定两个子 Run；请分别发布控制行");
             }
-            bindings.add(new Binding(member, controlId));
+            bindings.add(new ChildRunBinding(member, controlId));
         }
         return List.copyOf(bindings);
     }
 
-    public static Optional<String> controlFor(JsonNode context, MemberIdentity member) {
+    public static Optional<String> controlFor(JsonNode context, ChildRunMemberIdentity member) {
         return parse(context).stream().filter(binding -> binding.member().equals(member))
-                .map(Binding::controlId).findFirst();
+                .map(ChildRunBinding::controlId).findFirst();
     }
 
     private static void requireFields(JsonNode node, Set<String> expected, String label) {

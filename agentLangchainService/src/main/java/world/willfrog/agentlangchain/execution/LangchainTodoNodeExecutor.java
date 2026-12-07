@@ -29,8 +29,8 @@ import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureModelRegistry;
-import world.willfrog.agentlangchain.acceptance.FixtureCallIdentity;
+import world.willfrog.agentlangchain.extension.ModelCallIdentity;
+import world.willfrog.agentlangchain.extension.StageModelExtension;
 import world.willfrog.agentlangchain.tools.LangchainDatasetRefContext;
 import world.willfrog.agentlangchain.tools.LangchainRepeatedToolCallContext;
 import world.willfrog.agentlangchain.tooljob.ToolJobResumeContext;
@@ -195,6 +195,10 @@ public class LangchainTodoNodeExecutor {
      * 无记录或失败时原样返回模型文本。
      */
     private final world.willfrog.agentlangchain.finance.FinanceResultComposer financeResultComposer;
+
+    /** 阶段模型扩展：普通构建里什么都不接管，带夹具的 Run 按调用身份拿脚本模型。 */
+    @Autowired(required = false)
+    private StageModelExtension stageModelExtension = StageModelExtension.NONE;
 
     /** 工具修复目录；生产 Spring 装配，历史单元测试可保持为空并回落到默认 handler。 */
     @Autowired(required = false)
@@ -742,8 +746,9 @@ public class LangchainTodoNodeExecutor {
 
     private LangchainTodoPromptModel promptModel(LangchainWorkflowRequest request, PromptText system,
                                                  PromptText user, boolean finalAnswer, boolean tools) {
-        var model = finalAnswer ? AcceptanceFixtureModelRegistry.forCall(request.finalAnswerModelOrDefault(),
-                () -> FixtureCallIdentity.answer(request.getRunId(), request.planGenerationOrDefault()))
+        var model = finalAnswer
+                ? stageModelExtension.bindCall(request.finalAnswerModelOrDefault(),
+                        () -> ModelCallIdentity.answer(request.getRunId(), request.planGenerationOrDefault()))
                 : request.executionModelOrDefault();
         return new LangchainTodoPromptModel(model, system, user,
                 finalAnswer ? request.getFinalAnswerEndpointName() : request.getExecutionEndpointName(),

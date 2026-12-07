@@ -13,7 +13,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
-import world.willfrog.agent.platform.childrun.ChildRunAcceptanceControls;
+import world.willfrog.agent.platform.childrun.ChildRunMemberIdentity;
 import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
@@ -225,7 +225,7 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
         String endpointName = selectedEndpoint == null || selectedEndpoint.isBlank()
                 ? ext.path("endpoint_name").asText("") : selectedEndpoint.strip();
         String childRunId = inlineChildRunId(parent.getId(), request);
-        ChildRunAcceptanceControls.MemberIdentity binding = new ChildRunAcceptanceControls.MemberIdentity(
+        ChildRunMemberIdentity binding = new ChildRunMemberIdentity(
                 request.segment().planGeneration(), request.segment().nodeId(),
                 request.segment().nodeAttempt(), request.segment().segmentSequence(),
                 request.modelTurn(), request.callIndex(),

@@ -133,7 +133,8 @@ class DualPoolWaitGroupNodeExecutorTest {
         executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, dispatcher, publisher,
                 objectMapper, TestSchedulerSettings.propertyOnly(
                         "agent.langchain.dual-pool.wait-group.max-members", "16"),
-                1024 * 1024, 2000L, new FrozenEffectiveSettings(), ruleHits));
+                1024 * 1024, 2000L, new FrozenEffectiveSettings()));
+        executor.setStageModelExtension(new world.willfrog.agentlangchain.acceptance.AcceptanceStageModelExtension(null));
         when(guard.stopReason(any(), any())).thenReturn(Optional.empty());
     }
 
@@ -206,7 +207,7 @@ class DualPoolWaitGroupNodeExecutorTest {
         executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, actualDispatcher, publisher,
                 objectMapper, TestSchedulerSettings.propertyOnly(
                         "agent.langchain.dual-pool.wait-group.max-members", "16"),
-                1024 * 1024, 2000L, new FrozenEffectiveSettings(), ruleHits));
+                1024 * 1024, 2000L, new FrozenEffectiveSettings()));
         model.enqueue(AiMessage.from(List.of(toolCall("python-refusal", "executePython",
                 "{\"code\":\"print(1)\"}"))));
 
@@ -1126,7 +1127,7 @@ class DualPoolWaitGroupNodeExecutorTest {
         executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store,
                 workItems, dispatcher, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
                         "agent.langchain.dual-pool.wait-group.max-members", "16"),
-                1024 * 1024, 2000L, new FrozenEffectiveSettings(), ruleHits));
+                1024 * 1024, 2000L, new FrozenEffectiveSettings()));
         model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
@@ -1146,7 +1147,7 @@ class DualPoolWaitGroupNodeExecutorTest {
         executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store,
                 workItems, dispatcher, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
                         "agent.langchain.dual-pool.wait-group.max-members", "16"),
-                1024 * 1024, 2000L, new FrozenEffectiveSettings(), ruleHits));
+                1024 * 1024, 2000L, new FrozenEffectiveSettings()));
         model.enqueue(AiMessage.from(List.of(toolCall("call-a", "getStockDaily", "{}"))));
         model.enqueue(AiMessage.from("完成"));
 
@@ -1302,7 +1303,7 @@ class DualPoolWaitGroupNodeExecutorTest {
         executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, null, dispatcher,
                 bridgeProvider, null, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
                 "agent.langchain.dual-pool.wait-group.max-members", "16"),
-                1024 * 1024, 2000L, 300L, new FrozenEffectiveSettings(), ruleHits));
+                1024 * 1024, 2000L, 300L, new FrozenEffectiveSettings()));
         model.enqueue(AiMessage.from(List.of(toolCall("call-child", "spawnSubAgent",
                 "{\"goal\":\"查资料\"}"))));
         model.enqueue(AiMessage.from("子代理已在后台创建"));
@@ -1331,7 +1332,7 @@ class DualPoolWaitGroupNodeExecutorTest {
         executor = promptFixture.configureDualPool(new DualPoolWaitGroupNodeExecutor(promptService, guard, store, null, dispatcher,
                 bridgeProvider, null, publisher, objectMapper, TestSchedulerSettings.propertyOnly(
                 "agent.langchain.dual-pool.wait-group.max-members", "16"),
-                1024 * 1024, 2000L, 300L, new FrozenEffectiveSettings(), ruleHits));
+                1024 * 1024, 2000L, 300L, new FrozenEffectiveSettings()));
         dispatcher.beforeDispatch = () -> {
             throw new RunBudgetException("tool_calls", 1, 1, false);
         };
@@ -1512,7 +1513,7 @@ class DualPoolWaitGroupNodeExecutorTest {
                         .userGoal("把这件事做完")
                         .executionModel(segmentModel)
                         .executionEndpointName(world.willfrog.agentlangchain.support.LangchainTestFixtures.NODE_ENDPOINT)
-                        .acceptanceReleasePolicy(releasePolicy)
+                        .releasePolicy(releasePolicy == null ? null : new world.willfrog.agentlangchain.acceptance.AcceptanceRunReleasePolicy(RUN_ID, releasePolicy, store, null, ruleHits))
                         .toolSpecifications(new ArrayList<>(specifications))
                         .build(),
                 TodoItem.builder().id(NODE_ID).sequence(1).description("第一个待办").build(),
@@ -1536,7 +1537,7 @@ class DualPoolWaitGroupNodeExecutorTest {
                         .userGoal("把这件事做完")
                         .executionModel(world.willfrog.agentlangchain.support.LangchainTestFixtures.archivedNodeModel(model))
                         .executionEndpointName(world.willfrog.agentlangchain.support.LangchainTestFixtures.NODE_ENDPOINT)
-                        .acceptanceReleasePolicy(releasePolicy)
+                        .releasePolicy(releasePolicy == null ? null : new world.willfrog.agentlangchain.acceptance.AcceptanceRunReleasePolicy(RUN_ID, releasePolicy, store, null, ruleHits))
                         .toolSpecifications(new ArrayList<>(specifications))
                         .build(),
                 TodoItem.builder().id(NODE_ID).sequence(1).description("第一个待办").build(),

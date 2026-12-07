@@ -4,7 +4,7 @@ import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.model.chat.ChatModel;
 import lombok.Builder;
 import lombok.Data;
-import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePolicy;
+import world.willfrog.agentlangchain.extension.RunReleasePolicy;
 import world.willfrog.agent.workflow.PlanDependencyCheckReport;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 
@@ -52,12 +52,13 @@ public class LangchainWorkflowRequest {
     private String planningModelName;
     private List<String> planningProviderOrder;
     /**
-     * 验收夹具的结果放行策略；不带夹具编号的 Run 为空。
+     * 验收夹具的结果放行策略会话；不带夹具编号的 Run 为空。
      *
-     * <p>节点执行器在工具当场完成、直接给成员写终态那一步要用它（被点名的成员按失败收尾）。
-     * 走结果接收路径的后台成员自己按 Run 查策略，不依赖这个字段。</p>
+     * <p>这是一个不透明句柄：生产源码只知道它能在工具当场完成、直接给成员写终态那一步回答
+     * 「要不要改写这条成员的成败」。走结果接收路径的后台成员自己按 Run 取同一份会话，
+     * 不依赖这个字段。</p>
      */
-    private AcceptanceReleasePolicy acceptanceReleasePolicy;
+    private RunReleasePolicy releasePolicy;
 
     public ChatModel planningModelOrDefault() {
         return planningModel == null ? model : planningModel;

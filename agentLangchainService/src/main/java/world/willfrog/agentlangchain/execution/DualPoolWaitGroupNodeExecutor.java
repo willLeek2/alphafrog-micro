@@ -52,10 +52,12 @@ import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
-import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureModelRegistry;
-import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePolicy;
-import world.willfrog.agentlangchain.acceptance.FixtureCallIdentity;
-import world.willfrog.agentlangchain.acceptance.FixtureRuleHitStore;
+import world.willfrog.agentlangchain.extension.ImmediateOutcome;
+import world.willfrog.agentlangchain.extension.ModelCallIdentity;
+import world.willfrog.agentlangchain.extension.ReleaseBatch;
+import world.willfrog.agentlangchain.extension.ReleaseMemberFacts;
+import world.willfrog.agentlangchain.extension.RunReleasePolicy;
+import world.willfrog.agentlangchain.extension.StageModelExtension;
 import world.willfrog.agentlangchain.prompt.ToolCapabilityPromptRenderer;
 import world.willfrog.agentlangchain.tooljob.ToolResultRecordedEventPublisher;
 import world.willfrog.agentlangchain.control.LangchainRunExecutionGuard;
@@ -99,13 +101,6 @@ public class DualPoolWaitGroupNodeExecutor {
     private static final String SYNTHETIC_CALL_ID_PREFIX = "waitcall-";
     /** 只修正尚未执行的准入错误，避免模型反复违规长期占用节点线程。 */
     private static final int MAX_TOOL_ADMISSION_CORRECTIONS = 2;
-    /**
-     * 夹具点名的动作没有落到成员身上（这条成员没有进入等待）：这一条按失败收场，原因就是这个码。
-     *
-     * <p>派发之前已经按工具名拦过一类（点名的成员不是会转后台的工具）；这个是最后一道，
-     * 覆盖「工具在本次调用里当场出结果、或者被额度与控制信号中止」这些没有进入等待的情况。</p>
-     */
-    private static final String RULE_ACTION_NOT_APPLIED_CODE = "acceptance_fixture_rule_action_not_applied";
     private static final String RISK_REPLAY_EVIDENCE_MISSING_CODE = "python_risk_replay_evidence_missing";
 
     private final AgentPromptService promptService;
@@ -130,8 +125,8 @@ public class DualPoolWaitGroupNodeExecutor {
     private final PlatformTransactionManager transactionManager;
     private final ResumedSegmentPublisher resumedSegmentPublisher;
     private final ObjectMapper objectMapper;
-    /** 放行策略的规则命中记录：一条规则真的打中了哪一条成员，终态核对着它点名。 */
-    private final FixtureRuleHitStore ruleHitStore;
+    /** 阶段模型扩展：普通构建里什么都不接管，带夹具的 Run 按调用身份拿脚本模型。 */
+    private StageModelExtension stageModelExtension = StageModelExtension.NONE;
     /** 等待组成员上限按组读取：这个值允许在运行期改，改完只影响之后新建的等待组。 */
     private final DualPoolSchedulerSettings settings;
     private final int maxMemberResultChars;
@@ -154,8 +149,7 @@ public class DualPoolWaitGroupNodeExecutor {
                                          long memberPollDelayMs,
                                          @Value("${agent.langchain.dual-pool.node-worker.claim-lease-seconds:300}")
                                          long claimLeaseSeconds,
-                                         FrozenEffectiveSettings frozenEffectiveSettings,
-                                         FixtureRuleHitStore ruleHitStore) {
+                                         FrozenEffectiveSettings frozenEffectiveSettings) {
         this.promptService = promptService;
         this.executionGuard = executionGuard;
         this.waitGroupStore = waitGroupStore;
@@ -167,7 +161,6 @@ public class DualPoolWaitGroupNodeExecutor {
         this.resumedSegmentPublisher = resumedSegmentPublisher;
         this.objectMapper = objectMapper;
         this.settings = settings;
-        this.ruleHitStore = ruleHitStore;
         this.maxMemberResultChars = Math.max(1, maxMemberResultChars);
         this.memberPollDelayMs = Math.max(1L, memberPollDelayMs);
         // 登记归一化之后真正在用的值，读数才不会报出一个这里根本没有采用的数。
@@ -188,11 +181,10 @@ public class DualPoolWaitGroupNodeExecutor {
                                   DualPoolSchedulerSettings settings,
                                   int maxMemberResultChars,
                                   long memberPollDelayMs,
-                                  FrozenEffectiveSettings frozenEffectiveSettings,
-                                  FixtureRuleHitStore ruleHitStore) {
+                                  FrozenEffectiveSettings frozenEffectiveSettings) {
         this(promptService, executionGuard, waitGroupStore, null, toolDispatcher, null, null,
                 resumedSegmentPublisher, objectMapper, settings, maxMemberResultChars, memberPollDelayMs,
-                300L, frozenEffectiveSettings, ruleHitStore);
+                300L, frozenEffectiveSettings);
     }
 
     /** 不含持久子代理、但要观察租约续租的节点测试。 */
@@ -206,11 +198,15 @@ public class DualPoolWaitGroupNodeExecutor {
                                   DualPoolSchedulerSettings settings,
                                   int maxMemberResultChars,
                                   long memberPollDelayMs,
-                                  FrozenEffectiveSettings frozenEffectiveSettings,
-                                  FixtureRuleHitStore ruleHitStore) {
+                                  FrozenEffectiveSettings frozenEffectiveSettings) {
         this(promptService, executionGuard, waitGroupStore, workItemStore, toolDispatcher, null, null,
                 resumedSegmentPublisher, objectMapper, settings, maxMemberResultChars, memberPollDelayMs,
-                300L, frozenEffectiveSettings, ruleHitStore);
+                300L, frozenEffectiveSettings);
+    }
+
+    @Autowired(required = false)
+    public void setStageModelExtension(StageModelExtension stageModelExtension) {
+        this.stageModelExtension = stageModelExtension == null ? StageModelExtension.NONE : stageModelExtension;
     }
 
     /**
@@ -412,10 +408,11 @@ public class DualPoolWaitGroupNodeExecutor {
             (requiresWaitMember(draft.getToolName()) ? asyncDrafts : inlineDrafts).add(draft);
         }
         int modelTurn = checkpoint.modelTurn();
-        AcceptanceReleasePolicy policy = input.request().getAcceptanceReleasePolicy();
-        List<AcceptanceReleasePolicy.MemberFacts> facts = memberFacts(input, modelTurn, drafts, calls);
-        AcceptanceReleasePolicy.RuleMatches policyMatches = matchPolicyRules(policy, facts);
-        String unwaitable = unwaitableTargetReason(policy, policyMatches, drafts);
+        RunReleasePolicy releasePolicy = input.request().getReleasePolicy();
+        ReleaseBatch releaseBatch = releasePolicy == null
+                ? null
+                : releasePolicy.beginBatch(releaseMemberFacts(input, modelTurn, drafts, calls));
+        String unwaitable = releaseBatch == null ? null : releaseBatch.rejectionReason();
         if (unwaitable != null) {
             return BatchResult.resumeLater(new Outcome.Completed(failurePatch(input, checkpoint, unwaitable, null)));
         }
@@ -455,7 +452,7 @@ public class DualPoolWaitGroupNodeExecutor {
         }
         if (!asyncDrafts.isEmpty()) {
             return BatchResult.resumeLater(suspendForToolCalls(input, checkpoint, messages, asyncDrafts,
-                    calls, nodeToolCalls, policy, policyMatches));
+                    calls, nodeToolCalls, releaseBatch));
         }
         // 只有普通工具：不写等待组、不切换分段，带着这一回合的结果继续问模型。
         return BatchResult.nextTurn(NodeSegmentCheckpoint.withPromptMessages(
@@ -606,8 +603,8 @@ public class DualPoolWaitGroupNodeExecutor {
         ChatRequest chatRequest = ChatRequest.builder()
                 .messages(actualMessages.stream().map(PromptMessage::message).toList())
                 .toolSpecifications(tools.specifications()).build();
-        ChatModel model = AcceptanceFixtureModelRegistry.forCall(input.request().executionModelOrDefault(),
-                () -> FixtureCallIdentity.nodeSegment(identity.runId(), identity.planGeneration(),
+        ChatModel model = stageModelExtension.bindCall(input.request().executionModelOrDefault(),
+                () -> ModelCallIdentity.nodeSegment(identity.runId(), identity.planGeneration(),
                         identity.nodeId(), identity.nodeAttempt(), identity.segmentSequence(), modelTurn));
         var parentSpec = AgentContext.getStructuredOutputSpec();
         AgentContext.clearStructuredOutputSpec();
@@ -805,8 +802,7 @@ public class DualPoolWaitGroupNodeExecutor {
                                         List<WaitMemberDraft> drafts,
                                         List<ToolExecutionRequest> calls,
                                         int nodeToolCalls,
-                                        AcceptanceReleasePolicy policy,
-                                        AcceptanceReleasePolicy.RuleMatches policyMatches) {
+                                        ReleaseBatch releaseBatch) {
         int modelTurn = checkpoint.modelTurn();
         int nextSegmentSequence = input.identity().segmentSequence() + 1;
         List<PromptMessage> history = new ArrayList<>(messages);
@@ -832,9 +828,11 @@ public class DualPoolWaitGroupNodeExecutor {
             return new Outcome.NotOwned("segment_not_matched:" + input.identity().describe());
         }
         long groupId = reservation.suspended().groupId();
-        policyMatches = recordPolicyMatches(input.identity().runId(), policy, policyMatches, groupId);
+        if (releaseBatch != null) {
+            releaseBatch.attachGroup(groupId);
+        }
         Long notificationId = keepNotification(reservation.notificationId(),
-                dispatchMembers(groupId, input, modelTurn, policy, policyMatches, calls));
+                dispatchMembers(groupId, input, modelTurn, releaseBatch, calls));
         if (notificationId != null) {
             boolean published = resumedSegmentPublisher.publish(notificationId,
                     input.versions().runControlVersion(),
@@ -944,152 +942,42 @@ public class DualPoolWaitGroupNodeExecutor {
     }
 
     /**
-     * 这一批草稿在策略眼里的样子。
+     * 这一批草稿在放行策略眼里的样子。
      *
      * <p>等待组一级的身份来自分段身份与这一段的模型回合，成员一级的身份来自草稿的组内序号、模型给的
-     * 工具调用编号，以及派发时的外部作业身份与工具名。参数正文给 {@code uniqueExternalTask} 的
-     * {@code codeContains} 用，结果接收方没有这份正文，按派发时已经记下的命中找回。</p>
+     * 工具调用编号，以及派发时的外部作业身份与工具名。参数正文给按参数正文点名的规则用，结果接收方
+     * 没有这份正文，按派发时已经记下的命中找回。{@code waitsInBackground} 由工具名决定：会转后台的
+     * 工具结果以后才回来，压住与等兄弟成员都有可等的东西。</p>
      */
-    private static List<AcceptanceReleasePolicy.MemberFacts> memberFacts(SegmentExecution input,
-                                                                        int modelTurn,
-                                                                        List<WaitMemberDraft> drafts,
-                                                                        List<ToolExecutionRequest> calls) {
+    private static List<ReleaseMemberFacts> releaseMemberFacts(SegmentExecution input,
+                                                               int modelTurn,
+                                                               List<WaitMemberDraft> drafts,
+                                                               List<ToolExecutionRequest> calls) {
         NodeWorkItemIdentity identity = input.identity();
-        List<AcceptanceReleasePolicy.MemberFacts> facts = new ArrayList<>();
+        List<ReleaseMemberFacts> facts = new ArrayList<>();
         for (int index = 0; index < drafts.size(); index++) {
             WaitMemberDraft draft = drafts.get(index);
             String argumentText = index < calls.size() ? calls.get(index).arguments() : null;
-            facts.add(new AcceptanceReleasePolicy.MemberFacts(identity.planGeneration(), identity.nodeId(),
-                    identity.nodeAttempt(), identity.segmentSequence(), modelTurn,
-                    draft.getMemberSeq(), draft.getToolCallId(),
-                    draft.getExternalOperationId(), draft.getToolName(), argumentText));
+            facts.add(new ReleaseMemberFacts(0L, null,
+                    identity.planGeneration(), identity.nodeId(), identity.nodeAttempt(),
+                    identity.segmentSequence(), modelTurn, draft.getMemberSeq(), draft.getToolCallId(),
+                    draft.getExternalOperationId(), draft.getToolName(), argumentText,
+                    WaitMemberState.PENDING.name(), false, requiresWaitMember(draft.getToolName())));
         }
         return List.copyOf(facts);
     }
 
-    /** 一条已落库的成员在策略眼里的样子：派发与收尾两处都用它，免得两边凑的字段不一样。 */
-    private static AcceptanceReleasePolicy.MemberFacts memberFacts(SegmentExecution input,
-                                                                  int modelTurn,
-                                                                  WaitMember member,
-                                                                  String argumentText) {
+    /** 一条已落库的成员在放行策略眼里的样子：派发与收尾两处都用它，免得两边凑的字段不一样。 */
+    private static ReleaseMemberFacts releaseMemberFacts(SegmentExecution input,
+                                                         int modelTurn,
+                                                         WaitMember member,
+                                                         String argumentText) {
         NodeWorkItemIdentity identity = input.identity();
-        return new AcceptanceReleasePolicy.MemberFacts(identity.planGeneration(), identity.nodeId(),
-                identity.nodeAttempt(), identity.segmentSequence(), modelTurn,
-                member.getMemberSeq(), member.getToolCallId(),
-                member.getExternalOperationId(), member.getToolName(), argumentText);
-    }
-
-    /**
-     * 派发之前把策略核一遍：这一批里每条规则打中了谁，点名的兄弟成员在不在这一批里。
-     *
-     * <p>一个等待组的成员就是这一次模型回合里那几个工具调用，组建出来之后就定死了；规则点名了一个
-     * 不在这一批里的成员，这条等待永远等不到头（被压住的成员除了兜底时限没人会来放行）。所以核对放在
-     * 建组与派发之前：一个外部作业都还没建出来，夹具写错了当场停住，原因就是夹具自己的稳定错误码。</p>
-     *
-     * <p>选择器同时打中两条成员、两条规则点名同一条成员，这两类由策略匹配当场拒绝：点名对象
-     * 不确定，压住/放行/判失败的是谁就说不清。{@code allExternalTasks} 是例外，一条规则可以打中
-     * 这一批里多条外部作业。等自己、组内绕成圈这两类要看这一批到底有哪几条成员，所以在这里判：
-     * 绕成圈的那几条成员会一直压着，除了兜底时限没有别的出路。</p>
-     */
-    private AcceptanceReleasePolicy.RuleMatches matchPolicyRules(
-            AcceptanceReleasePolicy policy,
-            List<AcceptanceReleasePolicy.MemberFacts> facts) {
-        if (policy == null) {
-            return null;
-        }
-        AcceptanceReleasePolicy.RuleMatches matches = policy.match(facts);
-        policy.rejectCyclesInGroup(facts, matches);
-        return matches;
-    }
-
-    /**
-     * 这一批里命中的规则各记一笔「打中了谁」。
-     *
-     * <p>规则只写「点名某一次调用」时，字段名或序号写错不会报错，只会一条成员都打不中，那次验收看
-     * 起来像跑完了。所以命中要落库，跑到终态时按它核对。派发前与结果接收方都会记，重复记只留一行。
-     * 这里记的是「选择器打中了谁」；被点名的动作有没有真的落到这条成员身上，是动作真的发生时才记的
-     * （压住、等兄弟成员、按失败收尾各自在自己的那一刻写）。</p>
-     *
-     * <p>{@code uniqueExternalTask} 打中一个已经绑过别人的目标时，这一条从返回的命中里拿掉：
-     * 后面 {@link #completeMember} 不会再按这条规则改写它的业务结果。越界记在已经绑定的那一行上。
-     * {@code allExternalTasks} 的其余成员仍留在命中里，动作按内存生效。建组派发前能拦住的写错
-     * （点名组外成员、压住当场出结果的工具）仍然直接抛，那时还没有沙箱结果可销毁。</p>
-     */
-    private AcceptanceReleasePolicy.RuleMatches recordPolicyMatches(String runId,
-                                                                   AcceptanceReleasePolicy policy,
-                                                                   AcceptanceReleasePolicy.RuleMatches matches,
-                                                                   long groupId) {
-        if (policy == null || matches == null) {
-            return matches;
-        }
-        Map<Integer, List<AcceptanceReleasePolicy.MemberFacts>> kept = new LinkedHashMap<>();
-        for (AcceptanceReleasePolicy.Rule rule : policy.rules()) {
-            List<AcceptanceReleasePolicy.MemberFacts> keptTargets = new ArrayList<>();
-            for (AcceptanceReleasePolicy.MemberFacts target : matches.targetsOf(rule.index())) {
-                FixtureRuleHitStore.MatchBinding binding =
-                        ruleHitStore.recordMatch(runId, rule, groupId, target);
-                if (binding == FixtureRuleHitStore.MatchBinding.ALREADY_BOUND_OTHER) {
-                    if (AcceptanceReleasePolicy.MATCH_ALL_EXTERNAL_TASKS.equals(rule.match())) {
-                        // 命中表按规则序号只留第一行；其余成员的压住仍按内存里的命中生效。
-                        keptTargets.add(target);
-                        continue;
-                    }
-                    AcceptanceReleasePolicy.MemberFacts bound = ruleHitStore.hitOf(runId, rule.index())
-                            .map(FixtureRuleHitStore.RuleHit::target)
-                            .orElse(null);
-                    ruleHitStore.recordOverHit(runId, rule, target, bound);
-                    continue;
-                }
-                keptTargets.add(target);
-            }
-            if (!keptTargets.isEmpty()) {
-                kept.put(rule.index(), keptTargets);
-            }
-        }
-        return new AcceptanceReleasePolicy.RuleMatches(kept);
-    }
-
-    /**
-     * 点名的动作在这一批里做不做得到：做不到就在派发之前停下。
-     *
-     * <p>「压住等放行点」与「等兄弟成员先落终态」这两种动作，前提是这条成员的结果以后才回来
-     * ——它会转后台、留在执行中。点名的成员如果是一个当场就出结果的工具，这两种动作没有可等的东西，
-     * 系统只能把它照原样收成终态；那时命中的那一行已经在库里，终态核对会以为「压住过」「等过」，
-     * 一次本来没跑出目标控制流的验收会显示证据完整。所以这一类配置在派发之前就拒绝：一个外部作业
-     * 都还没建出来，夹具写错了当场停住，原因里写清是哪条规则、哪一条成员、什么工具。</p>
-     *
-     * @return 空表示这一批做得到；有值时是拒绝的原因
-     */
-    private String unwaitableTargetReason(AcceptanceReleasePolicy policy,
-                                          AcceptanceReleasePolicy.RuleMatches matches,
-                                          List<WaitMemberDraft> drafts) {
-        if (policy == null || matches == null) {
-            return null;
-        }
-        for (AcceptanceReleasePolicy.Rule rule : policy.rules()) {
-            for (AcceptanceReleasePolicy.MemberFacts target : matches.targetsOf(rule.index())) {
-                if (!rule.holds() && !rule.waitsForPeers()) {
-                    continue;
-                }
-                String toolName = toolNameOf(drafts, target.memberSeq());
-                if (toolName == null || requiresWaitMember(toolName)) {
-                    // 会转后台的工具结果以后才回来，压住与等兄弟成员都有可等的东西。
-                    continue;
-                }
-                // 内联调用没有等待成员：压住与等兄弟成员没有可等的对象，配置在派发前就停下。
-                return "acceptance_fixture_rule_needs_waiting_member:" + rule.index() + ":" + toolName;
-            }
-        }
-        return null;
-    }
-
-    private static String toolNameOf(List<WaitMemberDraft> drafts, int memberSeq) {
-        for (WaitMemberDraft draft : drafts) {
-            if (draft.getMemberSeq() == memberSeq) {
-                return draft.getToolName();
-            }
-        }
-        return null;
+        return new ReleaseMemberFacts(member.getGroupId(), member.getMemberIdentity(),
+                identity.planGeneration(), identity.nodeId(), identity.nodeAttempt(),
+                identity.segmentSequence(), modelTurn, member.getMemberSeq(), member.getToolCallId(),
+                member.getExternalOperationId(), member.getToolName(), argumentText,
+                member.stateEnum().name(), member.terminal(), requiresWaitMember(member.getToolName()));
     }
 
     /**
@@ -1101,8 +989,7 @@ public class DualPoolWaitGroupNodeExecutor {
     private Long dispatchMembers(long groupId,
                                  SegmentExecution input,
                                  int modelTurn,
-                                 AcceptanceReleasePolicy policy,
-                                 AcceptanceReleasePolicy.RuleMatches policyMatches,
+                                 ReleaseBatch releaseBatch,
                                  List<ToolExecutionRequest> calls) {
         List<WaitMember> members = waitGroupStore.listMembers(groupId);
         Long notificationId = null;
@@ -1119,8 +1006,8 @@ public class DualPoolWaitGroupNodeExecutor {
                 }
                 ToolExecutionRequest call = locateCall(member, calls);
                 if (call == null) {
-                    notificationId = keepNotification(notificationId, completeMember(input, modelTurn, policy,
-                            policyMatches, member, false, "",
+                    notificationId = keepNotification(notificationId, completeMember(input, modelTurn,
+                            releaseBatch, member, false, "",
                             frameworkFailure("wait_group_member_request_missing"), null));
                     continue;
                 }
@@ -1130,11 +1017,11 @@ public class DualPoolWaitGroupNodeExecutor {
                                 member.getMemberIdentity(), member.getToolCallId(), member.getToolName(),
                                 call.arguments()));
                 if (outcome instanceof NodeToolDispatcher.DispatchOutcome.Completed completed) {
-                    notificationId = keepNotification(notificationId, completeMember(input, modelTurn, policy,
-                            policyMatches, member, true, completed.output(), resultSources(completed.outputPrompt()), call.arguments()));
+                    notificationId = keepNotification(notificationId, completeMember(input, modelTurn,
+                            releaseBatch, member, true, completed.output(), resultSources(completed.outputPrompt()), call.arguments()));
                 } else if (outcome instanceof NodeToolDispatcher.DispatchOutcome.Failed failed) {
-                    notificationId = keepNotification(notificationId, completeMember(input, modelTurn, policy,
-                            policyMatches, member, false, failed.reason(), resultSources(failed.reasonPrompt()), call.arguments()));
+                    notificationId = keepNotification(notificationId, completeMember(input, modelTurn,
+                            releaseBatch, member, false, failed.reason(), resultSources(failed.reasonPrompt()), call.arguments()));
                 } else if (outcome instanceof NodeToolDispatcher.DispatchOutcome.Pending pending) {
                     // 后台作业已经建出来了。成员从「待派发」进入「执行中」，并把派发证明与下次查询
                     // 时间写上：证明留给结果接收方收尾，查询时间让接收方能找到这个成员。
@@ -1154,7 +1041,7 @@ public class DualPoolWaitGroupNodeExecutor {
             // 分段和整组已先于工具调用落库，原调用没有可信请求可以重放。
             // 将未派发成员写成明确失败，等整组齐备后下一分段直接让节点失败。
             notificationId = keepNotification(notificationId,
-                    abortRemainingMembers(groupId, input, modelTurn, policy, policyMatches, members,
+                    abortRemainingMembers(groupId, input, modelTurn, releaseBatch, members,
                             RISK_REPLAY_EVIDENCE_MISSING_CODE, null));
             log.warn("Python 风险审查决定缺少可重放请求，等待组成员按失败收尾：groupId={} segment={}",
                     groupId, input.identity().describe(), missing);
@@ -1164,7 +1051,7 @@ public class DualPoolWaitGroupNodeExecutor {
             // dimension/actual/limit 在捕获处最全，随成员载荷结构化透传，往后每跳只透传不重算，
             // 恢复时由 WaitMemberResultPayload 渲染成拒绝信封而不是「工具调用失败」。
             notificationId = keepNotification(notificationId,
-                    abortRemainingMembers(groupId, input, modelTurn, policy, policyMatches, members,
+                    abortRemainingMembers(groupId, input, modelTurn, releaseBatch, members,
                             "run_budget_exceeded", budget));
             log.warn("派发期间额度耗尽，未完成的成员按失败记：groupId={} segment={} dimension={} {}/{}",
                     groupId, input.identity().describe(), budget.getDimension(),
@@ -1174,7 +1061,7 @@ public class DualPoolWaitGroupNodeExecutor {
             if (blocked != null) {
                 // 挂起后以持久结果为准；阻止原因留给下一分段在模型调用前检查。
                 return keepNotification(notificationId,
-                        abortRemainingMembers(groupId, input, modelTurn, policy, policyMatches, members,
+                        abortRemainingMembers(groupId, input, modelTurn, releaseBatch, members,
                                 modelSendBlockPayload(blocked)));
             }
             if (!LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
@@ -1182,7 +1069,7 @@ public class DualPoolWaitGroupNodeExecutor {
             }
             // 取消、暂停这一类控制信号要求当前 Worker 松开调用栈。先把没拿到结果的成员记成失败，
             // 让等待链停在「组已齐备」而不是永远等不到人；随后原样抛出，交给上层收尾。
-            abortRemainingMembers(groupId, input, modelTurn, policy, policyMatches, members,
+            abortRemainingMembers(groupId, input, modelTurn, releaseBatch, members,
                     "member_dispatch_aborted", null);
             throw e;
         }
@@ -1192,22 +1079,20 @@ public class DualPoolWaitGroupNodeExecutor {
     private Long abortRemainingMembers(long groupId,
                                        SegmentExecution input,
                                        int modelTurn,
-                                       AcceptanceReleasePolicy policy,
-                                       AcceptanceReleasePolicy.RuleMatches policyMatches,
+                                       ReleaseBatch releaseBatch,
                                        List<WaitMember> members,
                                        String errorCode,
                                        RunBudgetException budget) {
         Map<String, Object> failure = budget != null
                 ? budgetFailure(errorCode, budget)
                 : Map.of("errorCode", errorCode);
-        return abortRemainingMembers(groupId, input, modelTurn, policy, policyMatches, members, failure);
+        return abortRemainingMembers(groupId, input, modelTurn, releaseBatch, members, failure);
     }
 
     private Long abortRemainingMembers(long groupId,
                                        SegmentExecution input,
                                        int modelTurn,
-                                       AcceptanceReleasePolicy policy,
-                                       AcceptanceReleasePolicy.RuleMatches policyMatches,
+                                       ReleaseBatch releaseBatch,
                                        List<WaitMember> members,
                                        Map<String, Object> failure) {
         Map<String, Object> attributedFailure = new LinkedHashMap<>(failure);
@@ -1218,8 +1103,8 @@ public class DualPoolWaitGroupNodeExecutor {
                     || awaitingPersistedSandboxDispatch(member)) {
                 continue;
             }
-            notificationId = keepNotification(notificationId, completeMember(input, modelTurn, policy,
-                    policyMatches, member, false, "", attributedFailure, null));
+            notificationId = keepNotification(notificationId, completeMember(input, modelTurn,
+                    releaseBatch, member, false, "", attributedFailure, null));
         }
         return notificationId;
     }
@@ -1262,21 +1147,17 @@ public class DualPoolWaitGroupNodeExecutor {
     /** 上报一个成员的终态；返回这一次刚好让整组齐备的那条恢复通知编号，没有就是空。 */
     private Long completeMember(SegmentExecution input,
                                 int modelTurn,
-                                AcceptanceReleasePolicy policy,
-                                AcceptanceReleasePolicy.RuleMatches policyMatches,
+                                ReleaseBatch releaseBatch,
                                 WaitMember member,
                                 boolean success,
                                 String output,
                                 Map<String, Object> extra,
                                 String argumentText) {
-        Optional<AcceptanceReleasePolicy.Rule> rule = policy == null || policyMatches == null
-                ? Optional.empty()
-                : policy.ruleAt(policyMatches, memberFacts(input, modelTurn, member, argumentText));
-        Optional<String> designated = rule.filter(AcceptanceReleasePolicy.Rule::fails)
-                .map(AcceptanceReleasePolicy.Rule::failureDetail);
-        AcceptanceReleasePolicy.Rule namedBy = rule.orElse(null);
-        AcceptanceReleasePolicy.Rule actionNotApplied = null;
-        if (designated.isPresent()) {
+        ReleaseMemberFacts facts = releaseMemberFacts(input, modelTurn, member, argumentText);
+        ImmediateOutcome outcome = releaseBatch == null
+                ? ImmediateOutcome.none()
+                : releaseBatch.immediateOutcome(facts);
+        if (outcome.designatedFailure()) {
             // 验收夹具点名这条成员按失败收尾：工具当场真的成功了也记成失败，这正是这个场景要造出来的
             // 「有一条成员失败、其余的照常」。工具的真实输出留在成员行里，失败原因单独写清楚。
             // 这条成员本来就是失败的（额度耗尽、控制信号中止、工具自己报错）时不覆盖真实原因：
@@ -1284,27 +1165,24 @@ public class DualPoolWaitGroupNodeExecutor {
             extra = new LinkedHashMap<>(extra);
             if (success) {
                 success = false;
-                extra.put("errorCode", AcceptanceReleasePolicy.DESIGNATED_FAILURE_CODE);
-                extra.put("errorDetail", designated.get());
+                extra.put("errorCode", outcome.designatedFailureCode());
+                extra.put("errorDetail", outcome.designatedFailureDetail());
             } else {
-                extra.put("designatedFailure", designated.get());
+                extra.put("designatedFailure", outcome.designatedFailureDetail());
             }
-        } else if (namedBy != null) {
+        } else if (outcome.actionNotApplied()) {
             // 压住结果与等兄弟成员先落终态这两种规则，针对的是「结果以后才回来」的成员。这条成员在
             // 本次调用里没有进入等待（当场出结果，或者被额度、控制信号按失败中止），那两条动作没有
             // 可作用的对象。派发之前已经按工具名拦过一次，这里是最后一道：动作没有落到它身上，就不
             // 能在终态核对里算成「压住过」或者「等过」，所以这一条按夹具自己的错误码收场，并把
             // 「动作没有生效」写进证据。
-            actionNotApplied = namedBy;
             extra = new LinkedHashMap<>(extra);
-            String detail = "放行策略 " + namedBy.describe() + " 点名的这条成员没有进入等待"
-                    + "（当场出结果，或者已经按失败中止），压住与等兄弟成员没有可等的东西";
             if (success) {
                 success = false;
-                extra.put("errorCode", RULE_ACTION_NOT_APPLIED_CODE);
-                extra.put("errorDetail", detail);
+                extra.put("errorCode", outcome.notAppliedCode());
+                extra.put("errorDetail", outcome.notAppliedDetail());
             } else {
-                extra.put("ruleActionNotApplied", detail);
+                extra.put("ruleActionNotApplied", outcome.notAppliedDetail());
             }
         }
         String resultJson;
@@ -1342,7 +1220,9 @@ public class DualPoolWaitGroupNodeExecutor {
             return result.notificationId();
         }
         publishMemberCompletion(input, member, result);
-        recordMemberAction(input, member, designated.isPresent() ? namedBy : null, actionNotApplied);
+        if (releaseBatch != null) {
+            releaseBatch.recordImmediateApplied(facts, outcome);
+        }
         return result.notificationId();
     }
 
@@ -1372,29 +1252,6 @@ public class DualPoolWaitGroupNodeExecutor {
      */
     private MemberCompletionResult persistMemberCompletion(MemberCompletionRequest request, WaitMember member) {
         return waitGroupStore.completeMember(request);
-    }
-
-    /**
-     * 这条成员的终态落定之后，把「被点名的动作有没有落到它身上」写进证据。
-     *
-     * <p>两种：指定失败的动作（终态按夹具说的落成失败）算生效；压住与等兄弟成员这两种在这条路上
-     * 没有可作用的对象，算没有生效。压住与等兄弟成员真正生效的那一刻在结果接收方（成员真的被留在
-     * 执行中、等放行点或者等兄弟成员），那里写的是另外两种结果。</p>
-     */
-    private void recordMemberAction(SegmentExecution input,
-                                    WaitMember member,
-                                    AcceptanceReleasePolicy.Rule designatedRule,
-                                    AcceptanceReleasePolicy.Rule notAppliedRule) {
-        String runId = input.identity().runId();
-        if (designatedRule != null) {
-            ruleHitStore.recordAction(runId, designatedRule.index(),
-                    FixtureRuleHitStore.APPLIED_FAILURE, "成员按夹具点名的原因收成失败");
-        }
-        if (notAppliedRule != null) {
-            ruleHitStore.recordAction(runId, notAppliedRule.index(), FixtureRuleHitStore.NOT_APPLIED,
-                    "这条成员（" + member.getMemberIdentity() + "，组内第 " + member.getMemberSeq()
-                            + " 条）没有进入等待，压住与等兄弟成员没有可等的东西");
-        }
     }
 
     /** 在这一次模型回合的请求里找回某个成员对应的那条工具请求。 */

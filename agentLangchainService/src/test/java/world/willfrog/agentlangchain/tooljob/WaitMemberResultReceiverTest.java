@@ -45,6 +45,7 @@ import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutionExcept
 import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePointStore;
 import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePolicy;
 import world.willfrog.agentlangchain.acceptance.FixtureRuleHitStore;
+import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePolicyExtension;
 import world.willfrog.agentlangchain.acceptance.AcceptanceRunPolicyRegistry;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRecoveryDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
@@ -113,6 +114,7 @@ class WaitMemberResultReceiverTest {
     private AcceptanceRunPolicyRegistry acceptancePolicies;
     private AcceptanceReleasePointStore releasePoints;
     private FixtureRuleHitStore ruleHits;
+    private AcceptanceReleasePolicyExtension releasePolicyExtension;
     private WaitMemberResultReceiver receiver;
 
     @BeforeEach
@@ -130,6 +132,8 @@ class WaitMemberResultReceiverTest {
         acceptancePolicies = Mockito.mock(AcceptanceRunPolicyRegistry.class);
         releasePoints = Mockito.mock(AcceptanceReleasePointStore.class);
         ruleHits = Mockito.mock(FixtureRuleHitStore.class);
+        releasePolicyExtension = new AcceptanceReleasePolicyExtension(
+                acceptancePolicies, waitGroupStore, releasePoints, ruleHits);
         receiver = new WaitMemberResultReceiver(waitGroupStore, ownership, nodeWorkItemStore,
                 sandboxService, pythonSandboxTools, settlement, recoveryDispatcher, objectMapper,
                 TestSchedulerSettings.propertyOnly(
@@ -137,7 +141,8 @@ class WaitMemberResultReceiverTest {
                         "agent.langchain.wait-member.receiver.backoff-base-ms", "1000",
                         "agent.langchain.wait-member.receiver.backoff-max-ms", "15000",
                         "agent.langchain.wait-member.receiver.max-backoff-step", "6"),
-                4096, 1000L, new FrozenEffectiveSettings(), acceptancePolicies, releasePoints, ruleHits);
+                4096, 1000L, new FrozenEffectiveSettings());
+        ReflectionTestUtils.setField(receiver, "releasePolicyExtension", releasePolicyExtension);
         Mockito.lenient().when(settlement.settlePrompt(any(), any(), any(), any(), any(), any()))
                 .thenReturn(new WaitMemberSettlement.Outcome(true, null));
 
@@ -353,7 +358,8 @@ class WaitMemberResultReceiverTest {
         WaitMemberResultReceiver live = new WaitMemberResultReceiver(waitGroupStore, ownership,
                 nodeWorkItemStore, sandboxService, pythonSandboxTools, settlement, recoveryDispatcher,
                 objectMapper, new DualPoolSchedulerSettings(null, environment), 4096, 1000L,
-                new FrozenEffectiveSettings(), acceptancePolicies, releasePoints, ruleHits);
+                new FrozenEffectiveSettings());
+        ReflectionTestUtils.setField(live, "releasePolicyExtension", releasePolicyExtension);
 
         live.round();
         verify(waitGroupStore).scanDueMembers(eq("stage5a-test"), isNull(),

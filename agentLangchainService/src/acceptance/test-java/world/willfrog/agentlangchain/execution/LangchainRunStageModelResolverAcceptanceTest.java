@@ -19,7 +19,9 @@ import world.willfrog.agent.platform.service.StageConfigValidator;
 import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutionException;
 import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureModelRegistry;
 import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePolicy;
+import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePolicyExtension;
 import world.willfrog.agentlangchain.acceptance.AcceptanceRunPolicyRegistry;
+import world.willfrog.agentlangchain.acceptance.AcceptanceStageModelExtension;
 import world.willfrog.agentlangchain.acceptance.FixtureCallIdentity;
 import world.willfrog.agentlangchain.acceptance.FixtureCallStore;
 import world.willfrog.agentlangchain.acceptance.FrozenModelScript;
@@ -54,8 +56,14 @@ class LangchainRunStageModelResolverAcceptanceTest {
             mock(AcceptanceRunPolicyRegistry.class);
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final LangchainRunStageModelResolver resolver = new LangchainRunStageModelResolver(
-            stageConfigResolver, stageConfigValidator, aiServiceFactory, eventService,
-            objectMapper, acceptanceFixtureModels, acceptancePolicies);
+            stageConfigResolver, stageConfigValidator, aiServiceFactory, eventService, objectMapper);
+
+    {
+        org.springframework.test.util.ReflectionTestUtils.setField(resolver, "stageModelExtension",
+                new AcceptanceStageModelExtension(acceptanceFixtureModels));
+        org.springframework.test.util.ReflectionTestUtils.setField(resolver, "releasePolicyExtension",
+                new AcceptanceReleasePolicyExtension(acceptancePolicies, null, null, null));
+    }
 
     @Test
     void aFixtureRunGetsTheScriptedModelForAllThreeStages() {
@@ -134,7 +142,7 @@ class LangchainRunStageModelResolverAcceptanceTest {
         assertThat(((LangchainRunStageModelResolver.StageReasoningChatModel) models.executionModel()).delegate())
                 .isSameAs(realModel);
         // 不是夹具 Run 就不该带任何放行策略：普通 Run 上不许出现「被压住的成员」。
-        assertThat(models.acceptanceReleasePolicy()).isNull();
+        assertThat(models.releasePolicy()).isNull();
         verifyNoInteractions(acceptancePolicies);
     }
 
@@ -180,8 +188,9 @@ class LangchainRunStageModelResolverAcceptanceTest {
 
         LangchainRunStageModelResolver.StageModels models = resolver.resolve(run());
 
-        // 节点执行器在「工具当场完成」那一步要用它给被点名的成员写失败，所以必须跟着模型一起带出来。
-        assertThat(models.acceptanceReleasePolicy()).isSameAs(policy);
+        // 节点执行器在「工具当场完成」那一步要用它给被点名的成员写失败，所以必须跟着模型一起带出来；
+        // 带给节点执行器的是会话句柄，不是策略原文。
+        assertThat(models.releasePolicy()).isNotNull();
     }
 
     @Test
@@ -191,7 +200,7 @@ class LangchainRunStageModelResolverAcceptanceTest {
 
         LangchainRunStageModelResolver.StageModels models = resolver.resolve(run());
 
-        assertThat(models.acceptanceReleasePolicy()).isNull();
+        assertThat(models.releasePolicy()).isNull();
     }
 
     @Test

@@ -31,11 +31,11 @@ import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResultAdapter;
 import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
-import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutionException;
-import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePointStore;
-import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePolicy;
-import world.willfrog.agentlangchain.acceptance.AcceptanceRunPolicyRegistry;
-import world.willfrog.agentlangchain.acceptance.FixtureRuleHitStore;
+import world.willfrog.agentlangchain.extension.ReleaseDecision;
+import world.willfrog.agentlangchain.extension.ReleaseMemberFacts;
+import world.willfrog.agentlangchain.extension.ReleasePolicyExtension;
+import world.willfrog.agentlangchain.extension.ReleasePolicyUnavailableException;
+import world.willfrog.agentlangchain.extension.RunReleasePolicy;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRecoveryDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
@@ -130,26 +130,17 @@ public class WaitMemberResultReceiver {
     private volatile long backoffMaxMs;
     private final int maxMemberResultChars;
     private final long pollIntervalMs;
-    /** 验收夹具的结果放行策略与放行点：不带夹具编号的 Run 拿到空，成员照原来的方式立刻收尾。 */
-    private final AcceptanceRunPolicyRegistry acceptancePolicies;
-    private final AcceptanceReleasePointStore releasePoints;
-    /** 放行策略的规则命中记录：一条规则真的打中了哪一条成员，终态核对着它点名。 */
-    private final FixtureRuleHitStore ruleHitStore;
-    /** 这个进程已经往库里记过的命中（Run|规则|组|成员）：同一件事不必每一轮都去问一次库。 */
-    private final Set<String> recordedRuleHits = ConcurrentHashMap.newKeySet();
     /**
-     * {@code uniqueExternalTask} 越界命中的成员键：已经记过越界之后每一轮都要照常接结果，
-     * 不能因为「命中已经记过」就回头去压住。
+     * 结果放行策略扩展：普通构建里对所有 Run 都返回空，成员照原来的方式立刻收尾。
      */
-    private final Set<String> overHitRuleMembers = ConcurrentHashMap.newKeySet();
+    @Autowired(required = false)
+    private ReleasePolicyExtension releasePolicyExtension = ReleasePolicyExtension.NONE;
 
     /** 每压住一轮记一次（同一条成员被压住多轮就记多笔），不是「压住过几条成员」。 */
     private final AtomicLong holdPushes = new AtomicLong();
     private final AtomicLong releasedOnHoldTimeout = new AtomicLong();
     private final AtomicLong designatedFailures = new AtomicLong();
     private final AtomicLong policyRefusals = new AtomicLong();
-    /** 被压住的成员从哪一刻起被压：兜底放行按这个时刻算；不再被压、成员落终态、Run 进终态时清掉。 */
-    private final Map<String, HeldSince> heldSinceByMember = new ConcurrentHashMap<>();
     /**
      * 连续写库失败的成员与次数。写不进数据库的失败（例如工具输出含 PostgreSQL 拒收的字符）
      * 不会自己变好；连续失败达到上限时保持成员原状态并报警，让人看见，而不是每轮安静重试。
@@ -171,11 +162,10 @@ public class WaitMemberResultReceiver {
             PythonSandboxService sandboxService, PythonSandboxTools pythonSandboxTools,
             WaitMemberSettlement settlement, DualPoolRecoveryDispatcher recoveryDispatcher, ObjectMapper objectMapper,
             DualPoolSchedulerSettings settings, int maxMemberResultChars, long pollIntervalMs,
-            FrozenEffectiveSettings frozenEffectiveSettings, AcceptanceRunPolicyRegistry acceptancePolicies,
-            AcceptanceReleasePointStore releasePoints, FixtureRuleHitStore ruleHitStore) {
+            FrozenEffectiveSettings frozenEffectiveSettings) {
         this(waitGroupStore, ownership, nodeWorkItemStore, sandboxService, pythonSandboxTools, settlement,
                 recoveryDispatcher, objectMapper, settings, maxMemberResultChars, pollIntervalMs,
-                frozenEffectiveSettings, acceptancePolicies, releasePoints, ruleHitStore, null);
+                frozenEffectiveSettings, null);
     }
 
     @Autowired
@@ -193,9 +183,6 @@ public class WaitMemberResultReceiver {
             int maxMemberResultChars,
             @Value("${agent.langchain.wait-member.receiver.poll-interval-ms:1000}") long pollIntervalMs,
             FrozenEffectiveSettings frozenEffectiveSettings,
-            AcceptanceRunPolicyRegistry acceptancePolicies,
-            AcceptanceReleasePointStore releasePoints,
-            FixtureRuleHitStore ruleHitStore,
             ToolResultRecordedEventPublisher resultEventPublisher) {
         this.waitGroupStore = waitGroupStore;
         this.ownership = ownership;
@@ -207,9 +194,6 @@ public class WaitMemberResultReceiver {
         this.objectMapper = objectMapper;
         this.resultEventPublisher = resultEventPublisher;
         this.settings = settings;
-        this.acceptancePolicies = acceptancePolicies;
-        this.releasePoints = releasePoints;
-        this.ruleHitStore = ruleHitStore;
         this.maxMemberResultChars = Math.max(1, maxMemberResultChars);
         this.pollIntervalMs = Math.max(1L, pollIntervalMs);
         // 登记归一化之后真正在用的值；轮询间隔与 @Scheduled 上那个属性名在启动时各解析一次，
@@ -340,22 +324,29 @@ public class WaitMemberResultReceiver {
 
         // 验收夹具的放行策略：被压住的成员这一轮不去接结果，放行点被控制面标成已放行之后才继续。
         // 放在问沙箱之前，免得压住的每一轮都去拉一次已经有结论的结果。
-        AcceptanceReleasePolicy policy = null;
-        PolicyOutcome outcome = PolicyOutcome.none();
+        RunReleasePolicy releasePolicy = null;
+        ReleaseDecision decision = null;
+        ReleaseMemberFacts memberFacts = null;
+        List<ReleaseMemberFacts> groupMemberFacts = List.of();
         try {
-            policy = acceptancePolicies.policyForRun(run).orElse(null);
-            if (policy != null) {
-                PolicyAction action = policyAction(policy, member, group);
-                if (action.hold()) {
+            releasePolicy = releasePolicyExtension.forRun(run).orElse(null);
+            if (releasePolicy != null) {
+                List<WaitMember> groupMembers = waitGroupStore.listMembers(group.getId());
+                memberFacts = memberFacts(group, member);
+                groupMemberFacts = groupFacts(group, groupMembers);
+                decision = releasePolicy.decideMember(memberFacts, groupMemberFacts);
+                if (decision.hold()) {
+                    if (decision.holdPushed()) {
+                        holdPushes.incrementAndGet();
+                    }
                     return;
                 }
-                outcome = action.outcome();
             }
-        } catch (AcceptanceFixtureExecutionException e) {
+        } catch (ReleasePolicyUnavailableException e) {
             // 策略读不出来：这条成员按失败收尾，原因写成夹具这一侧给的错误码。**照样走正常那条路**，
             // 先问沙箱拿到真实终态、把名额与用量收干净，再落失败——绕开真实终态收尾会让已经派发的
             // 名额永远还回去，这条成员也就永远停在这里。
-            outcome = PolicyOutcome.refused(new ForcedFailure(POLICY_UNREADABLE, e.getMessage()));
+            decision = ReleaseDecision.refuse(POLICY_UNREADABLE, e.getMessage());
             log.warn("夹具这一侧读不出来，这条成员按失败收尾：group={} member={} 原因={}",
                     group.getId(), memberKey(member), e.getMessage());
         }
@@ -429,7 +420,7 @@ public class WaitMemberResultReceiver {
         }
         finish(member, group, segment, run, proof,
                 new Terminal(taskId, statusName, result, status.getFinishedAt()),
-                policy, outcome);
+                releasePolicy, decision, memberFacts, groupMemberFacts);
     }
 
     private boolean renewQueryReplayClaim(WaitMember member, WaitGroup group, AgentRun run,
@@ -452,47 +443,6 @@ public class WaitMemberResultReceiver {
             log.info("查询原请求尚未重新准入：member={} code={}", member.getId(), busy.code());
         }
         return false;
-    }
-
-    /** 这一轮对一条成员的处置：压住、照常接结果、或者照常接结果但按策略拒绝收成失败。 */
-    private record PolicyAction(boolean hold, PolicyOutcome outcome) {
-
-        static PolicyAction proceed() {
-            return new PolicyAction(false, PolicyOutcome.none());
-        }
-
-        static PolicyAction held() {
-            return new PolicyAction(true, PolicyOutcome.none());
-        }
-
-        static PolicyAction refuse(String code, String detail) {
-            return new PolicyAction(false, PolicyOutcome.refused(new ForcedFailure(code, detail)));
-        }
-    }
-
-    /**
-     * 策略这一轮定下的事，等结果真的写进库里再记读数。
-     *
-     * <p>读数是给验收看板看的「发生过几次」，所以按落库成功计数：拒绝或压过时限之后如果收尾没成、
-     * 这条成员下一轮还会被同一条规则再判一次，决策处就计数会把一次事故记成好几次。</p>
-     */
-    private record PolicyOutcome(ForcedFailure refusal, boolean holdTimeoutRelease) {
-
-        static PolicyOutcome none() {
-            return new PolicyOutcome(null, false);
-        }
-
-        static PolicyOutcome refused(ForcedFailure refusal) {
-            return new PolicyOutcome(refusal, false);
-        }
-
-        static PolicyOutcome holdTimeout() {
-            return new PolicyOutcome(null, true);
-        }
-    }
-
-    /** 按策略把一条成员收成失败：错误码与说明由策略拒绝给出。 */
-    private record ForcedFailure(String code, String detail) {
     }
 
     private void finishWorkspaceRefusal(WaitMember member, WaitGroup group,
@@ -535,242 +485,31 @@ public class WaitMemberResultReceiver {
         return member.getGroupId() + "|" + member.getMemberIdentity();
     }
 
-    /**
-     * 这条成员这一轮该怎么办：压住、照常接结果、还是照常接结果但收成失败。
-     *
-     * <p>压住 = 这一轮不去接它的结果：成员保持执行中，只把下次查询时间推一小步，下一轮再看。
-     * 两种放行条件：等同一个等待组里的另外几条成员先落终态，或者等某个放行点被控制面标成已放行；
-     * 两种都受 {@code maxHoldSeconds} 兜底，压过时限还没人放行就照常接结果，读数里单独记一笔。</p>
-     *
-     * <p>策略点名一个在这个等待组里对不上的成员（选择器写错、组里没有这条成员、或者一个选择器同时
-     * 对上两条），说明夹具写错了：这条成员要按失败收尾并把原因写清楚，压住不动只会让人以为结果
-     * 还没回来。**它仍然要走「先问沙箱、再结算、再写终态」那条正常路**——已经派发的成员名额挂在沙箱
-     * 任务上，绕开真实终态去收尾会让名额永远还不回去，这条成员也就永远停在这里。所以这里只把
-     * 「要收成失败」这个决定交回调用方，真正的收尾还是那条正常路。</p>
-     *
-     * <p>点名对了就把这笔命中记下来：规则写错字段名时一声不响、一条成员都不打中，跑到终态核对时
-     * 要说得清是哪条规则。</p>
-     */
-    private PolicyAction policyAction(AcceptanceReleasePolicy policy, WaitMember member, WaitGroup group) {
-        String key = memberKey(member);
-        List<WaitMember> members = waitGroupStore.listMembers(group.getId());
-        List<AcceptanceReleasePolicy.MemberFacts> facts = groupFacts(group, members);
-        Optional<AcceptanceReleasePolicy.Rule> matched =
-                policy.ruleAt(policy.match(facts), memberFactsOf(group, member));
-        if (matched.isEmpty()) {
-            matched = recordedHitRule(policy, group, member);
-        }
-        if (matched.isEmpty()) {
-            heldSinceByMember.remove(key);
-            return PolicyAction.proceed();
-        }
-        AcceptanceReleasePolicy.Rule rule = matched.get();
-        if (!recordRuleHit(group, member, rule)) {
-            heldSinceByMember.remove(key);
-            return PolicyAction.proceed();
-        }
-        List<AcceptanceReleasePolicy.MemberFacts> peers;
-        try {
-            peers = policy.peersOf(rule, memberFactsOf(group, member), facts);
-        } catch (AcceptanceFixtureExecutionException e) {
-            log.warn("夹具策略点名的成员在这个等待组里对不上，这条成员按失败收尾：group={} member={} 原因={}",
-                    group.getId(), key, e.getMessage());
-            heldSinceByMember.remove(key);
-            return PolicyAction.refuse(POLICY_PEER_UNKNOWN, e.getMessage());
-        }
-        List<String> waitingFor = new ArrayList<>();
-        for (AcceptanceReleasePolicy.MemberFacts peer : peers) {
-            WaitMember peerMember = memberOf(group, members, peer);
-            if (peerMember != null && !peerMember.stateEnum().isTerminal()) {
-                // 「还会不会再变」与「算不算组的一次有效结束」是两个判据：这里问的是前者。
-                // 只看成功与失败会把已经取消、已经迟到的成员当成还在跑，那条等待就永远等不到头。
-                waitingFor.add(peer.describe());
-            }
-        }
-        String releaseKey = rule.holdReleaseKey() == null ? "<无>" : rule.holdReleaseKey();
-        boolean waitingForPeers = !waitingFor.isEmpty();
-        boolean waitingForPoint = false;
-        if (!waitingForPeers && rule.holds()) {
-            waitingForPoint = !releasePoints.isOpened(member.getRunId(), rule.holdReleaseKey());
-        }
-        if (waitingForPeers || waitingForPoint) {
-            if (heldTooLong(member, policy)) {
-                // 兜底：压过时限还没人放行就照常接结果，读数里单独记一笔，别把「没人放行」当成「被放行」。
-                heldSinceByMember.remove(key);
-                log.warn("夹具策略压住这条成员超过兜底时限，照常接结果：group={} member={} 等兄弟={} 等放行点={}",
-                        group.getId(), key, String.join(",", waitingFor), releaseKey);
-                return new PolicyAction(false, PolicyOutcome.holdTimeout());
-            }
-            String reason = waitingForPeers
-                    ? "waiting_for:" + String.join(",", waitingFor)
-                    : "waiting_release_point:" + releaseKey;
-            return hold(member, rule, waitingForPeers
-                    ? FixtureRuleHitStore.APPLIED_PEER : FixtureRuleHitStore.APPLIED_HOLD, reason);
-        }
-        heldSinceByMember.remove(key);
-        return PolicyAction.proceed();
+    /** 一条已落库成员在放行策略眼里的样子：组一级的身份来自等待组，成员一级来自成员记录。 */
+    private static ReleaseMemberFacts memberFacts(WaitGroup group, WaitMember member) {
+        return new ReleaseMemberFacts(member.getGroupId(), member.getMemberIdentity(),
+                group.getPlanGeneration(), group.getNodeId(), group.getNodeAttempt(),
+                group.getSegmentSequence(), group.getModelTurn(), member.getMemberSeq(),
+                member.getToolCallId(), member.getExternalOperationId(), member.getToolName(),
+                null, member.stateEnum().name(), member.terminal(), true);
     }
 
-    /** 这条成员身上的规则（按选择器匹配，一个等待组里一条成员最多被一条规则点名）。 */
-    private Optional<AcceptanceReleasePolicy.Rule> ruleFor(AcceptanceReleasePolicy policy,
-                                                          WaitGroup group,
-                                                          WaitMember member) {
-        List<WaitMember> members = waitGroupStore.listMembers(group.getId());
-        Optional<AcceptanceReleasePolicy.Rule> matched =
-                policy.ruleAt(policy.match(groupFacts(group, members)), memberFactsOf(group, member));
-        if (matched.isPresent()) {
-            return matched;
-        }
-        return recordedHitRule(policy, group, member);
-    }
-
-    /**
-     * 派发时已经按 {@code uniqueExternalTask} 绑过的命中：结果接收方没有参数正文，按命中行找回。
-     */
-    private Optional<AcceptanceReleasePolicy.Rule> recordedHitRule(AcceptanceReleasePolicy policy,
-                                                                  WaitGroup group,
-                                                                  WaitMember member) {
-        List<FixtureRuleHitStore.RuleHit> hits = ruleHitStore.hitsOf(member.getRunId());
-        if (hits == null || hits.isEmpty()) {
-            return Optional.empty();
-        }
-        for (FixtureRuleHitStore.RuleHit hit : hits) {
-            if (hit.groupId() != group.getId()) {
-                continue;
-            }
-            if (hit.target() == null || hit.target().memberSeq() != member.getMemberSeq()) {
-                continue;
-            }
-            for (AcceptanceReleasePolicy.Rule rule : policy.rules()) {
-                if (rule.index() == hit.ruleIndex()) {
-                    return Optional.of(rule);
-                }
-            }
-        }
-        return Optional.empty();
-    }
-
-    /** 这个等待组里的成员在策略眼里的样子：组一级的身份来自等待组，成员一级来自成员记录。 */
-    private static List<AcceptanceReleasePolicy.MemberFacts> groupFacts(WaitGroup group,
-                                                                       List<WaitMember> members) {
-        List<AcceptanceReleasePolicy.MemberFacts> facts = new ArrayList<>();
+    /** 这个等待组里的成员在放行策略眼里的样子。 */
+    private static List<ReleaseMemberFacts> groupFacts(WaitGroup group, List<WaitMember> members) {
+        List<ReleaseMemberFacts> facts = new ArrayList<>(members.size());
         for (WaitMember member : members) {
-            facts.add(memberFactsOf(group, member));
+            facts.add(memberFacts(group, member));
         }
-        return facts;
+        return List.copyOf(facts);
     }
 
-    private static AcceptanceReleasePolicy.MemberFacts memberFactsOf(WaitGroup group, WaitMember member) {
-        return new AcceptanceReleasePolicy.MemberFacts(group.getPlanGeneration(), group.getNodeId(),
-                group.getNodeAttempt(), group.getSegmentSequence(), group.getModelTurn(),
-                member.getMemberSeq(), member.getToolCallId(),
-                member.getExternalOperationId(), member.getToolName(), null);
-    }
-
-    /** 这个等待组里与某条成员身份对上的那一行；对不上时为空。 */
-    private static WaitMember memberOf(WaitGroup group,
-                                       List<WaitMember> members,
-                                       AcceptanceReleasePolicy.MemberFacts facts) {
-        for (WaitMember member : members) {
-            if (memberFactsOf(group, member).equals(facts)) {
-                return member;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * 记一笔「这条规则真的打中了这条成员」。
-     *
-     * <p>同一件事只往库里记一次：这条成员被压住时会一轮一轮地走到这里，每一轮都写一遍没有意义。
-     * 记失败时不留下「已经记过」的记号，下一轮再试。返回 false 表示这条规则已经绑了别人：
-     * {@code uniqueExternalTask} 越界命中，调用方应照常接结果，不要压住也不要改写成失败。
-     * {@code allExternalTasks} 的其余成员返回 true，动作仍按内存命中生效。</p>
-     */
-    private boolean recordRuleHit(WaitGroup group, WaitMember member, AcceptanceReleasePolicy.Rule rule) {
-        String key = member.getRunId() + "|" + rule.index() + "|" + group.getId() + "|" + member.getMemberSeq();
-        if (overHitRuleMembers.contains(key)) {
-            return false;
-        }
-        if (!recordedRuleHits.add(key)) {
-            return true;
-        }
-        try {
-            FixtureRuleHitStore.MatchBinding binding = ruleHitStore.recordMatch(member.getRunId(), rule,
-                    group.getId(), memberFactsOf(group, member));
-            if (binding == FixtureRuleHitStore.MatchBinding.ALREADY_BOUND_OTHER) {
-                if (AcceptanceReleasePolicy.MATCH_ALL_EXTERNAL_TASKS.equals(rule.match())) {
-                    return true;
-                }
-                AcceptanceReleasePolicy.MemberFacts bound = ruleHitStore.hitOf(member.getRunId(), rule.index())
-                        .map(FixtureRuleHitStore.RuleHit::target)
-                        .orElse(null);
-                ruleHitStore.recordOverHit(member.getRunId(), rule, memberFactsOf(group, member), bound);
-                overHitRuleMembers.add(key);
-                return false;
-            }
-            return true;
-        } catch (RuntimeException e) {
-            recordedRuleHits.remove(key);
-            throw e;
-        }
-    }
-
-    /**
-     * 压住这条成员：只推下次查询时间，不动退避计数；真的推后了就在读数里记一笔。
-     *
-     * <p>推后成功这一刻才算「点名的动作落到了这条成员身上」，所以证据也在这一刻写：成员已经不是
-     * 执行中时这条语句一行都不改，那次不算压住，动作结果也就不会记成生效。</p>
-     */
-    private PolicyAction hold(WaitMember member,
-                             AcceptanceReleasePolicy.Rule rule,
-                             String appliedKind,
-                             String reason) {
-        heldSinceByMember.putIfAbsent(memberKey(member),
-                new HeldSince(member.getRunId(), OffsetDateTime.now()));
-        boolean pushed = waitGroupStore.holdMember(member.getGroupId(), member.getMemberIdentity(),
-                OffsetDateTime.now().plus(Duration.ofMillis(HOLD_POLL_DELAY_MS)));
-        if (pushed) {
-            // 只记真的推后的那几次：成员已经不是执行中时这条语句一行都不改，那不是一次压住。
-            holdPushes.incrementAndGet();
-            ruleHitStore.recordAction(member.getRunId(), rule.index(), appliedKind, reason);
-        }
-        log.debug("夹具策略压住这条成员，等放行：group={} member={} reason={} pushed={}",
-                member.getGroupId(), member.getMemberIdentity(), reason, pushed);
-        return PolicyAction.held();
-    }
-
-    /** 一条被压住的成员：属于哪条 Run、从哪一刻起被压。 */
-    private record HeldSince(String runId, OffsetDateTime since) {
-    }
-
-    /**
-     * 压住的时间超过策略给的兜底时限了吗；策略没写兜底就一直压着。
-     *
-     * <p>计时从本进程第一次压住这条成员那一刻算起，压在库里的只有「下次查询时间」——进程重启会从零
-     * 重新计时。夹具的压住是一场验收里的短时行为，兜底是防止没人放行时整条链停在那里；真要卡
-     * 「压了多久」的硬上限，起点就得写进库里，那是另一件事。</p>
-     */
-    private boolean heldTooLong(WaitMember member, AcceptanceReleasePolicy policy) {
-        if (policy.maxHoldSeconds() <= 0) {
-            return false;
-        }
-        HeldSince held = heldSinceByMember.computeIfAbsent(memberKey(member),
-                key -> new HeldSince(member.getRunId(), OffsetDateTime.now()));
-        return held.since().plusSeconds(policy.maxHoldSeconds()).isBefore(OffsetDateTime.now());
-    }
-
-    /** Run 走到终态就把它的压住计时与「已经记过的命中」放掉；没有这条 Run 的记载就是空动作。 */
+    /** Run 走到终态：放掉这条 Run 的策略会话与进程内状态。 */
     @EventListener
     public void onRunFinalized(AgentRunFinalizedEvent event) {
         if (event == null) {
             return;
         }
-        heldSinceByMember.entrySet()
-                .removeIf(entry -> entry.getValue().runId().equals(event.runId()));
-        String prefix = event.runId() + "|";
-        recordedRuleHits.removeIf(key -> key.startsWith(prefix));
-        overHitRuleMembers.removeIf(key -> key.startsWith(prefix));
+        releasePolicyExtension.onRunFinalized(event.runId());
     }
 
     /**
@@ -790,9 +529,12 @@ public class WaitMemberResultReceiver {
                         AgentRun run,
                         WaitMemberDispatchProof proof,
                         Terminal terminal,
-                        AcceptanceReleasePolicy policy,
-                        PolicyOutcome outcome) {
-        ForcedFailure refusal = outcome == null ? null : outcome.refusal();
+                        RunReleasePolicy releasePolicy,
+                        ReleaseDecision decision,
+                        ReleaseMemberFacts memberFacts,
+                        List<ReleaseMemberFacts> groupMemberFacts) {
+        String refusalCode = decision != null && decision.refused() ? decision.refusalCode() : null;
+        String refusalDetail = decision != null && decision.refused() ? decision.refusalDetail() : null;
         SandboxJobAdapters adapters = SandboxJobAdapterRegistry.find(member.getToolName())
                 .orElseThrow(() -> new IllegalStateException("Sandbox result adapter is unavailable: "
                         + member.getToolName()));
@@ -834,16 +576,12 @@ public class WaitMemberResultReceiver {
         boolean designatedApplied = false;
         Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("taskId", terminal.taskId());
-        AcceptanceReleasePolicy.Rule designatedRule = policy == null
-                ? null
-                : ruleFor(policy, group, member)
-                        .filter(AcceptanceReleasePolicy.Rule::fails)
-                        .orElse(null);
-        String designated = designatedRule == null ? null : designatedRule.failureDetail();
-        if (refusal != null) {
+        String designatedCode = decision == null ? null : decision.designatedFailureCode();
+        String designated = decision == null ? null : decision.designatedFailureDetail();
+        if (refusalCode != null) {
             success = false;
-            extra.put("errorCode", refusal.code());
-            extra.put("errorDetail", refusal.detail());
+            extra.put("errorCode", refusalCode);
+            extra.put("errorDetail", refusalDetail);
         } else if (designated != null) {
             // 夹具点名这条成员按失败收尾：照常走失败路径（名额与用量照旧结算），
             // 已经把结果拿回来的话也把结果留在成员行里，失败原因单独写清楚。
@@ -853,7 +591,7 @@ public class WaitMemberResultReceiver {
                 extra.put("errorCode", failureCode);
                 extra.put("designatedFailure", designated);
             } else {
-                extra.put("errorCode", AcceptanceReleasePolicy.DESIGNATED_FAILURE_CODE);
+                extra.put("errorCode", designatedCode);
                 extra.put("errorDetail", designated);
             }
         } else if (failedAlready) {
@@ -884,9 +622,6 @@ public class WaitMemberResultReceiver {
                 group.getPlanGeneration(),
                 segment.getContextVersion(),
                 run.getRunControlVersion()), member, terminal.taskId());
-        // 这条成员有结论了，压住的计时不再需要。成员终态只落一次，这一条在上面那条语句返回 0 行时
-        // 也照样清掉：那时它已经在别处落过终态，计时留着只会白占内存。
-        heldSinceByMember.remove(memberKey(member));
         if (!result.applied()) {
             // 已经被别人写过（重复上报、或者这条成员已经落过终态）：不重复放行下一段。
             duplicates.incrementAndGet();
@@ -897,17 +632,18 @@ public class WaitMemberResultReceiver {
         publishRecordedResult(member, run);
         completed.incrementAndGet();
         // 策略定下的事到这里才真的发生过一次：决策处计数会把收尾失败后的重试也记成新的一次。
-        if (refusal != null) {
+        if (refusalCode != null) {
             policyRefusals.incrementAndGet();
         }
-        if (outcome != null && outcome.holdTimeoutRelease()) {
+        if (decision != null && decision.holdTimeoutReleased()) {
             releasedOnHoldTimeout.incrementAndGet();
         }
-        if (designatedApplied && designatedRule != null) {
+        if (designatedApplied) {
             designatedFailures.incrementAndGet();
             // 指定失败的终态真的写进去了：这一刻才算「这条规则的动作落到了点名的成员身上」。
-            ruleHitStore.recordAction(group.getRunId(), designatedRule.index(),
-                    FixtureRuleHitStore.APPLIED_FAILURE, "按失败收尾：" + designated);
+            if (releasePolicy != null && memberFacts != null) {
+                releasePolicy.recordDesignatedFailureApplied(memberFacts, groupMemberFacts);
+            }
         }
         log.info("等待成员结果已接回：group={} member={} seq={} state={} 报告={}",
                 member.getGroupId(), member.getMemberIdentity(), member.getMemberSeq(),
@@ -1028,7 +764,7 @@ public class WaitMemberResultReceiver {
                 member.getGroupId(), member.getMemberIdentity(), reason);
         // 这一轮没走到放行判断，压住计时就不会自己清；Run 被取消、组没了的成员以后也不会再进扫描，
         // 留着只会让「当前被压住几条」这个读数一直虚高，所以在隔离这一步也清一次。
-        heldSinceByMember.remove(memberKey(member));
+        releasePolicyExtension.forgetMember(member.getRunId(), member.getGroupId(), member.getMemberIdentity());
         defer(member, now, reason);
     }
 
@@ -1138,7 +874,7 @@ public class WaitMemberResultReceiver {
         snapshot.put("waitMemberReceiverPollIntervalMs", pollIntervalMs);
         snapshot.put("waitMemberReceiverBackoff", backoff().describe());
         snapshot.put("waitMemberReceiverHoldPushesTotal", holdPushes.get());
-        snapshot.put("waitMemberReceiverHeldNow", heldSinceByMember.size());
+        snapshot.put("waitMemberReceiverHeldNow", releasePolicyExtension.heldMemberCount());
         snapshot.put("waitMemberReceiverReleasedOnHoldTimeoutTotal", releasedOnHoldTimeout.get());
         snapshot.put("waitMemberReceiverDesignatedFailuresTotal", designatedFailures.get());
         snapshot.put("waitMemberReceiverPolicyRefusalsTotal", policyRefusals.get());

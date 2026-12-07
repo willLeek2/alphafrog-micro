@@ -15,6 +15,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.childrun.ChildRunAcceptanceControls;
+import world.willfrog.agent.platform.childrun.ChildRunMemberIdentity;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
@@ -105,7 +106,8 @@ class AgentRunEventServiceTest {
                 transactionManager,
                 coordinationStore,
                 leaseStore,
-                instanceIdentity
+                instanceIdentity,
+                ChildRunAcceptanceControls::controlFor
         );
         ReflectionTestUtils.setField(service, "serviceLeaseTtlSeconds", 120L);
         var experimentPreparation = org.mockito.Mockito.mock(
@@ -191,7 +193,7 @@ class AgentRunEventServiceTest {
     }
 
     private AgentRun createChild(AgentRun parent, String childId,
-                                 ChildRunAcceptanceControls.MemberIdentity identity) {
+                                 ChildRunMemberIdentity identity) {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.increment("agent:run:event_seq:" + childId)).thenReturn(1L);
         TransactionSynchronizationManager.setActualTransactionActive(true);
@@ -209,10 +211,10 @@ class AgentRunEventServiceTest {
         return objectMapper.readTree(objectMapper.readTree(run.getExt()).path("context_json").asText());
     }
 
-    private static ChildRunAcceptanceControls.MemberIdentity member(int plan, String node, int attempt,
+    private static ChildRunMemberIdentity member(int plan, String node, int attempt,
                                                                      int segment, int turn, int sequence,
                                                                      String call) {
-        return new ChildRunAcceptanceControls.MemberIdentity(plan, node, attempt, segment, turn,
+        return new ChildRunMemberIdentity(plan, node, attempt, segment, turn,
                 sequence, call);
     }
 
@@ -239,7 +241,8 @@ class AgentRunEventServiceTest {
                 transactionManager,
                 coordinationStore,
                 leaseStore,
-                instanceIdentity
+                instanceIdentity,
+                ChildRunAcceptanceControls::controlFor
         );
         AgentRunEvent pending = new AgentRunEvent();
         pending.setRunId("r1");

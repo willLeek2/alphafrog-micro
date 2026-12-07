@@ -62,11 +62,11 @@ class ChildRunAcceptanceControlsTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("字段必须恰好");
     }
 
-    private static ChildRunAcceptanceControls.MemberIdentity identity(int plan, String node,
+    private static ChildRunMemberIdentity identity(int plan, String node,
                                                                         int attempt, int segment,
                                                                         int turn, int sequence,
                                                                         String call) {
-        return new ChildRunAcceptanceControls.MemberIdentity(plan, node, attempt, segment, turn,
+        return new ChildRunMemberIdentity(plan, node, attempt, segment, turn,
                 sequence, call);
     }
 
