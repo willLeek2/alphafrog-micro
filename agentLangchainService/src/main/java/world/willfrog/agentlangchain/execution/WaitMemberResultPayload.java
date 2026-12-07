@@ -174,6 +174,39 @@ public final class WaitMemberResultPayload {
         return node == null ? "" : node.path("errorCode").asText("");
     }
 
+    /** 沙箱终态的资源结束分类；普通失败行会固定写下它，没有则为空。 */
+    public static String exitReason(String resultRefJson, ObjectMapper objectMapper) {
+        JsonNode node = parse(resultRefJson, objectMapper);
+        return node == null ? "" : node.path(EXIT_REASON).asText("");
+    }
+
+    /** 这一行是否带沙箱真实终态的结束分类；执行器当场写下的框架失败没有这个字段。 */
+    public static boolean hasExitReason(String resultRefJson, ObjectMapper objectMapper) {
+        JsonNode node = parse(resultRefJson, objectMapper);
+        return node != null && node.has(EXIT_REASON);
+    }
+
+    /** 沙箱明示的「可重试」标记；只有显式写下 false 的失败行才参与修复判定。 */
+    public static boolean retryableForbidden(String resultRefJson, ObjectMapper objectMapper) {
+        JsonNode node = parse(resultRefJson, objectMapper);
+        return node != null && node.has(RETRYABLE) && !node.get(RETRYABLE).asBoolean(true);
+    }
+
+    /** 这一行是否仍在修复回合里（可修复失败会在失败行上固定写下 true）。 */
+    public static boolean repairPending(String resultRefJson, ObjectMapper objectMapper) {
+        JsonNode node = parse(resultRefJson, objectMapper);
+        return node != null && node.path(REPAIR_PENDING).asBoolean(false);
+    }
+
+    /** 结果载荷里表示「沙箱按用户代码非零退出收尾」的结束分类，也是修复回合唯一认可的原因。 */
+    public static final String NON_ZERO_EXIT = "NON_ZERO_EXIT";
+    /** 结果载荷顶层的结束分类字段名。 */
+    public static final String EXIT_REASON = "exit_reason";
+    /** 结果载荷顶层的可重试字段名。 */
+    public static final String RETRYABLE = "retryable";
+    /** 结果载荷顶层的修复回合标记字段名。 */
+    public static final String REPAIR_PENDING = "repair_pending";
+
     /**
      * 恢复时交给模型的工具结果正文。
      *

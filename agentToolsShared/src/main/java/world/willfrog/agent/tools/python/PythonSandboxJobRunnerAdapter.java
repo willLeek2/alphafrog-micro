@@ -208,6 +208,7 @@ public final class PythonSandboxJobRunnerAdapter
     /** 把 proto 终态响应映射成工具中立视图；nativePayload 保留原响应供 finance 副作用使用。 */
     public SandboxTerminalResultView toTerminalView(TaskResultResponse result, String statusName) {
         String usageJson = null;
+        String exitReason = null;
         if (result.hasResourceUsage()) {
             try {
                 usageJson = JsonFormat.printer().omittingInsignificantWhitespace()
@@ -215,6 +216,8 @@ public final class PythonSandboxJobRunnerAdapter
             } catch (Exception e) {
                 throw new IllegalStateException("resource usage could not be serialized", e);
             }
+            exitReason = result.getResourceUsage().getExitReason().isBlank()
+                    ? null : result.getResourceUsage().getExitReason();
         }
         return new SandboxTerminalResultView(
                 statusName,
@@ -226,6 +229,7 @@ public final class PythonSandboxJobRunnerAdapter
                 usageJson,
                 result.getError(),
                 result.hasRetryable() ? result.getRetryable() : null,
+                exitReason,
                 result.getDatasetDir(),
                 result);
     }

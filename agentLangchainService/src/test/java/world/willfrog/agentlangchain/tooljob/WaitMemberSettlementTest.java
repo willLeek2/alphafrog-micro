@@ -490,6 +490,6 @@ class WaitMemberSettlementTest {
     private static SandboxTerminalResultView result(String taskId, String status, int exitCode, String stdout,
                                                     String error) {
         return new SandboxTerminalResultView(status, taskId, exitCode, stdout == null ? "" : stdout,
-                "", null, null, error, null, null, null);
+                "", null, null, error, null, null, null, null);
     }
 }

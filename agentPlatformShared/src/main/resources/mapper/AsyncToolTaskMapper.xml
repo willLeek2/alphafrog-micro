@@ -73,14 +73,21 @@
         WHERE job_id = #{jobId}
     </select>
 
-    <select id="listFailedByWorkItem" resultMap="AsyncToolTaskMap">
+    <!--
+      修复回合判定：同一次节点尝试下某种工具的任务行，最新在前。
+      工作项主键按分段自增，同一节点尝试的前序分段各有各的工作项，所以不能按工作项编号
+      查历史失败行；改为经等待组把运行、计划代际、节点与节点尝试四元组对上。
+    -->
+    <select id="listRecentByNodeAttempt" resultMap="AsyncToolTaskMap">
         SELECT <include refid="Columns"/>
-        FROM alphafrog_agent_async_tool_task
-        WHERE run_id = #{runId}
-          AND work_item_id IS NOT DISTINCT FROM #{workItemId}
-          AND tool_name = #{toolName}
-          AND state = 'FAILED'
-        ORDER BY job_id DESC
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run_wait_group g ON g.id = t.group_id AND g.run_id = t.run_id
+        WHERE t.run_id = #{runId}
+          AND g.plan_generation = #{planGeneration}
+          AND g.node_id = #{nodeId}
+          AND g.node_attempt = #{nodeAttempt}
+          AND t.tool_name = #{toolName}
+        ORDER BY t.job_id DESC
         LIMIT #{limit}
     </select>
 
