@@ -12,10 +12,8 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentCreditService;
 import world.willfrog.agent.platform.service.AgentRunEventService;
-import world.willfrog.agentlangchain.acceptance.AcceptanceControlGate;
-import world.willfrog.agentlangchain.acceptance.AcceptanceRunAdmissionExtension;
+import world.willfrog.agentlangchain.extension.AdmissionDecision;
 import world.willfrog.agentlangchain.extension.RunAdmissionExtension;
-import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureGate;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
 import world.willfrog.agentlangchain.control.LangchainRunConcurrencyScheduler;
 import world.willfrog.agentlangchain.control.LangchainRunRejectedException;
@@ -58,22 +56,22 @@ class AgentLangchainRunServiceTest {
     private SchedulerVersionPolicy schedulerVersionPolicy;
     @Mock
     private DualPoolRunAdmissionRegistry dualPoolRunAdmissionRegistry;
+    /** 创建前的受理入口用替身：默认构建里没有验收实现，这里按「请求原样放行、不带任何控制记录」回答。 */
     @Mock
-    private AcceptanceFixtureGate acceptanceFixtureGate;
-    @Mock
-    private AcceptanceControlGate acceptanceControlGate;
     private RunAdmissionExtension runAdmissionExtension;
 
     private AgentLangchainRunService runService;
 
     @BeforeEach
     void setUp() {
-        runAdmissionExtension = new AcceptanceRunAdmissionExtension(acceptanceFixtureGate, acceptanceControlGate);
         runService = new AgentLangchainRunService(eventServiceProvider, pipelineProvider, scheduler, runMapper,
                 creditService, userDao,
                 world.willfrog.agentlangchain.gateway.GatewayTestFixtures.
                         withIdentity(runMapper, "stable", GENERATION),
                 schedulerVersionPolicy, dualPoolRunAdmissionRegistry, runAdmissionExtension);
+        lenient().when(runAdmissionExtension.admitRequestContext(any(), any(), any())).thenAnswer(invocation ->
+                AdmissionDecision.admittedWithoutFixture(invocation.getArgument(0),
+                        invocation.getArgument(1), invocation.getArgument(2)));
         lenient().when(schedulerVersionPolicy.versionForNewRun())
                 .thenReturn(SchedulerVersionPolicy.LEGACY);
         // 版本家族判断按版本名如实回答：假的策略不能把双池版本说成不是双池，否则这里测的就不是创建路径了。
@@ -170,13 +168,13 @@ class AgentLangchainRunServiceTest {
     }
 
     /**
-     * 带了验收夹具编号但夹具用不了：当场报错，既不预留调度名额，也不创建 Run。
+     * 带了验收测试样例编号但样例用不了：受理入口当场拒绝，既不预留调度名额，也不创建 Run。
      * 「不创建」是硬要求——静默退回普通规划会让一次本该失败的验收看起来跑过了。
      */
     @Test
     void rejectedAcceptanceFixtureStopsBeforeAnyRunIsCreated() {
         when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
-        when(acceptanceFixtureGate.admitRequestContext(any(), any(), any()))
+        when(runAdmissionExtension.admitRequestContext(any(), any(), any()))
                 .thenThrow(new LangchainRunRejectedException("acceptance_fixture_expired: fx-1",
                         "acceptance_fixture_expired"));
 
@@ -187,6 +185,9 @@ class AgentLangchainRunServiceTest {
                 .build();
 
         assertThrows(LangchainRunRejectedException.class, () -> runService.createRun(request));
+        // 受理入口拿到的是请求带来的上下文原文，核对用不了就不能换一份上下文去受理。
+        verify(runAdmissionExtension).admitRequestContext(eq("{\"acceptanceFixtureId\":\"fx-1\"}"),
+                eq("stable"), eq(GENERATION));
         verify(scheduler, never()).reserve();
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
@@ -253,6 +254,8 @@ class AgentLangchainRunServiceTest {
         verify(eventService).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), eq("stable"), eq(GENERATION), isNull(),
                 eq(SchedulerVersionPolicy.LEGACY), anyBoolean(), anyBoolean());
+        // 受理入口核对用的也是本进程的部署标识与代际，不是请求里自报的那一对；请求没带上下文时传过去的就是空字符串。
+        verify(runAdmissionExtension).admitRequestContext(eq(""), eq("stable"), eq(GENERATION));
     }
 
     @Test
