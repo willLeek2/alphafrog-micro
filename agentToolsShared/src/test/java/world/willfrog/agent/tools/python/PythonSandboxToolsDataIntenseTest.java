@@ -316,6 +316,38 @@ class PythonSandboxToolsDataIntenseTest {
         verify(sandbox, never()).createTask(any());
     }
 
+    @Test
+    void aRepeatedFailedPythonRequestIsBlockedBeforeCapacityAndSandboxDispatch() throws Exception {
+        fixtureDataset();
+        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
+        when(sandbox.createTask(any())).thenAnswer(invocation -> {
+            ExecuteRequest request = invocation.getArgument(0);
+            return ExecuteResponse.newBuilder().setTaskId("task-wg")
+                    .setRequestFingerprint(request.getRequestFingerprint()).build();
+        });
+
+        WaitGroupMemberPendingException first = assertThrows(WaitGroupMemberPendingException.class,
+                () -> invokeAsWaitGroupMember("print(1)", "1"));
+        // 判重指纹排除操作标识，与派发器从 canonical 规格现算的方式一致。
+        CanonicalSandboxCreateSpec failedSpec = new ObjectMapper().readValue(
+                first.getProof().canonicalCreateSpecJson(), CanonicalSandboxCreateSpec.class);
+        String failedFingerprint = failedSpec.repairRequestFingerprint();
+        assertThat(failedFingerprint).startsWith("sha256:");
+
+        // 修复回合的判定把已失败请求的指纹装进线程上下文；原样重放在名额预留与建任务之前就被拦下。
+        AgentContext.setPythonRepairContext(new PythonRepairContext(1, List.of(failedFingerprint)));
+        String repeated = invokeAsWaitGroupMember("print(1)", "1");
+
+        assertThat(repeated)
+                .contains("\"ok\":false")
+                .contains("\"code\":\"REPEATED_FAILED_PYTHON_ATTEMPT\"")
+                .contains(failedFingerprint);
+        verify(capacity, times(1)).reserve(any(), any());
+        verify(sandbox, times(1)).createTask(any());
+        verify(waitGroupStore, times(1)).recordMemberPreparing(anyLong(), anyString(),
+                anyString(), anyString());
+    }
+
     /** 在成员上下文里调用工具：与派发器在真实链路里装上下文的方式一致。 */
     private String invokeAsWaitGroupMember(String code, String datasetIds) {
         return invokeAsWaitGroupMember(code, datasetIds, EXPECTED_MEMBER_OPERATION);
