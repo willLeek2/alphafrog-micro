@@ -18,6 +18,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
+import world.willfrog.agent.platform.dataanalysis.PythonRepairContext;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.wait.WaitGroupIdentity;
 import world.willfrog.agent.platform.wait.WaitMemberState;
@@ -228,6 +229,105 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
                     assertThat(completed.resultPatch()).containsEntry("failureReason",
                             "empty_todo_output:" + NODE_ID);
                 });
+    }
+
+    // ==================== 修复回合 ====================
+
+    @Test
+    void aRepairRoundThatNeverExecutesTheToolFailsWithExecuteRequired() {
+        model.enqueue(AiMessage.from("我把改好的代码说明一下，不再执行"));
+        PythonRepairRound.Repair repair = new PythonRepairRound.Repair(
+                1, repairInstruction(), new PythonRepairContext(1, List.of("sha256:failed")), Map.of());
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(segmentExecution(
+                segmentIdentity(0), startPayload(), request(model, null, List.of()), repair));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> {
+                    assertThat(completed.resultPatch()).containsEntry("success", false);
+                    assertThat(completed.resultPatch()).containsEntry("failureReason",
+                            "python_repair_execute_required");
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> metadata =
+                            (Map<String, Object>) completed.resultPatch().get("failureMetadata");
+                    assertThat(metadata)
+                            .containsEntry("python_repair_postcondition_failed", true)
+                            .containsEntry("required_tool", "executePython")
+                            .containsEntry("repair_attempt", 1);
+                });
+        assertThat(model.requests).as("修复回合仍会问模型一次").hasSize(1);
+        assertThat(model.lastRequest().stream().filter(UserMessage.class::isInstance)
+                .map(UserMessage.class::cast).map(UserMessage::singleText))
+                .as("修复说明作为用户消息追加在成员结果之后")
+                .anyMatch(text -> text.contains("修复轮次说明"));
+    }
+
+    @Test
+    void aRepairRoundThatExecutesOnlyOtherToolsFailsWithExecuteRequired() {
+        model.enqueue(AiMessage.from(List.of(toolCall("lookup-1", "lookup", "{}"))));
+        model.enqueue(AiMessage.from("数据已经看到了，就到这里"));
+        dispatcher.outputs.put("lookup", "{\"ok\":true}");
+        PythonRepairRound.Repair repair = new PythonRepairRound.Repair(
+                1, repairInstruction(), new PythonRepairContext(1, List.of("sha256:failed")), Map.of());
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(segmentExecution(
+                segmentIdentity(0), startPayload(), request(model, null, List.of()), repair));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> assertThat(completed.resultPatch())
+                        .containsEntry("failureReason", "python_repair_execute_required"));
+        assertThat(dispatcher.inlineDispatched).extracting(NodeToolDispatcher.InlineDispatchRequest::toolName)
+                .containsExactly("lookup");
+        assertThat(model.requests).as("普通工具的结果先交回模型，再在收尾时判后置条件").hasSize(2);
+    }
+
+    @Test
+    void anExhaustedRepairRoundFailsWithoutCallingTheModel() {
+        PythonRepairRound.Exhausted exhausted = new PythonRepairRound.Exhausted(
+                "python_repair_exhausted",
+                Map.of("python_repair_exhausted", true, "max_attempts", 3,
+                        "failed_request_count", 3, "python_repair_attempt", 2),
+                new PythonRepairContext(3, List.of("sha256:a", "sha256:b", "sha256:c")));
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(segmentExecution(
+                segmentIdentity(0), startPayload(), request(model, null, List.of()), exhausted));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> {
+                    assertThat(completed.resultPatch()).containsEntry("success", false);
+                    assertThat(completed.resultPatch()).containsEntry("failureReason", "python_repair_exhausted");
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> metadata =
+                            (Map<String, Object>) completed.resultPatch().get("failureMetadata");
+                    assertThat(metadata).containsEntry("python_repair_attempt", 2)
+                            .containsEntry("failed_request_count", 3);
+                });
+        assertThat(model.requests).as("修复次数用尽不再问模型").isEmpty();
+    }
+
+    @Test
+    void anUnrepairableTerminalFailureFailsWithoutCallingTheModel() {
+        PythonRepairRound.TerminalFailure terminal = new PythonRepairRound.TerminalFailure(
+                "external_tool_terminal_failure",
+                new PythonRepairContext(0, List.of("sha256:timeout")));
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(segmentExecution(
+                segmentIdentity(0), startPayload(), request(model, null, List.of()), terminal));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> assertThat(completed.resultPatch())
+                        .containsEntry("success", false)
+                        .containsEntry("failureReason", "external_tool_terminal_failure"));
+        assertThat(model.requests).as("不可修复失败不再问模型").isEmpty();
+    }
+
+    /** 带真实指令来源的修复说明：应用消息必须带来源，测试里用与主流程一致的结构造一份。 */
+    private static world.willfrog.alphafrogmicro.common.racing.prompt.PromptText repairInstruction() {
+        var source = new world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource(
+                "test", "scope", "pythonRepairStageInstruction", 1L, "purpose",
+                null, null, null, null, null, null, null);
+        return new world.willfrog.alphafrogmicro.common.racing.prompt.PromptText(
+                "修复轮次说明：请修改代码后重新执行", List.of(source));
     }
 
     // ==================== 先落库、再派发 ====================

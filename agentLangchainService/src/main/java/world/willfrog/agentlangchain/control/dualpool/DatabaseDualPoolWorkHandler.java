@@ -46,6 +46,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agentlangchain.control.LegacyRunHandoff;
 import world.willfrog.agentlangchain.execution.DualPoolWaitGroupNodeExecutor;
 import world.willfrog.agentlangchain.execution.ExecutionModeResolver;
+import world.willfrog.agentlangchain.execution.NodeSegmentCheckpoint;
+import world.willfrog.agentlangchain.execution.PythonRepairRound;
 import world.willfrog.agentlangchain.execution.LangchainCompletedTodo;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipelineImpl;
 import world.willfrog.agentlangchain.execution.LangchainTodoNodeExecutor;
@@ -1205,6 +1207,14 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                     identity.runId(), context.run().getUserId(), "TODO_NODE_STARTED", todo,
                     null, 0L, null, false, null);
         }
+        // 恢复分段开始前先判定修复回合：修复事件要发在模型回合之前，代表这一轮就是修复轮次。
+        // 判定只读任务行，不写状态；次数用尽与不可修复的失败仍由执行器按普通节点失败收尾。
+        PythonRepairRound pythonRepair = planPythonRepair(identity, payload);
+        if (pythonRepair instanceof PythonRepairRound.Repair repairing) {
+            dualPoolRunContext.emitDualPoolTodoNodeEvent(
+                    identity.runId(), context.run().getUserId(), "TODO_NODE_REPAIRING", todo,
+                    null, 0L, repairing.eventMetadata(), false, null);
+        }
         DualPoolWaitGroupNodeExecutor.Outcome outcome;
         // 这一段执行的工具调用事件要带上节点归属，与旧节点路径一致；跑完就清掉，不留在线程上。
         AgentContext.setTodoContext(todo.getId(), todo.getSequence());
@@ -1212,7 +1222,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             outcome = waitGroupNodeExecutor.executeSegment(
                     new DualPoolWaitGroupNodeExecutor.SegmentExecution(
                             identity, versions, claimant, context.workflowRequest(), todo, completed,
-                            datasetRefs, payload));
+                            datasetRefs, payload, pythonRepair));
         } finally {
             AgentContext.clearTodoContext();
         }
@@ -1236,6 +1246,17 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         log.warn("节点分段已经不在本 Worker 手里，没有提交任何结果：segment={} detail={}",
                 identity.describe(), notOwned.detail());
         return Optional.empty();
+    }
+
+    /**
+     * 恢复分段（载荷带等待组回合）才需要判定修复回合；首段与规划、汇总类工作项直接返回空判定。
+     */
+    private PythonRepairRound planPythonRepair(NodeWorkItemIdentity identity, JsonNode payload) {
+        NodeSegmentCheckpoint checkpoint = NodeSegmentCheckpoint.read(payload);
+        if (checkpoint == null || checkpoint.resumeGroupTurn() == null) {
+            return PythonRepairRound.none(null);
+        }
+        return waitGroupNodeExecutor.planPythonRepair(identity);
     }
 
     private Map<String, Object> failureMetadata(Map<String, Object> patch) {

@@ -598,6 +598,17 @@ public class WaitMemberResultReceiver {
         } else if (failedAlready) {
             extra.put("errorCode", failureCode);
         }
+        if (!success) {
+            // 修复回合的判定只从任务行的这三个顶层值派生：结束分类区分用户代码失败与基础设施故障，
+            // 可重试标记取沙箱明示值（没有就按不可重试），修复标记只在「用户代码非零退出且不可重试」
+            // 时为真。夹具点名失败照旧写真实终态值，判重集合包含它，但它不构成可修复失败。
+            String exitReason = terminal.result().exitReason() == null ? "" : terminal.result().exitReason();
+            boolean retryable = Boolean.TRUE.equals(terminal.result().retryable());
+            extra.put(WaitMemberResultPayload.EXIT_REASON, exitReason);
+            extra.put(WaitMemberResultPayload.RETRYABLE, retryable);
+            extra.put(WaitMemberResultPayload.REPAIR_PENDING,
+                    !retryable && WaitMemberResultPayload.NON_ZERO_EXIT.equalsIgnoreCase(exitReason));
+        }
         String resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
                 member.getToolCallId(), success, resolved.output(), extra, maxMemberResultChars);
 

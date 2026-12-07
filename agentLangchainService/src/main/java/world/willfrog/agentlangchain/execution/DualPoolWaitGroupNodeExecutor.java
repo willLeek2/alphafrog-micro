@@ -22,7 +22,9 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
+import world.willfrog.agent.platform.dataanalysis.PythonRepairContext;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
+import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.input.AgentModelInputs;
@@ -103,6 +105,8 @@ public class DualPoolWaitGroupNodeExecutor {
     /** 只修正尚未执行的准入错误，避免模型反复违规长期占用节点线程。 */
     private static final int MAX_TOOL_ADMISSION_CORRECTIONS = 2;
     private static final String RISK_REPLAY_EVIDENCE_MISSING_CODE = "python_risk_replay_evidence_missing";
+    /** 修复回合后置条件点名要求的工具：模型必须在修复回合里真的重新执行一次。 */
+    private static final String PYTHON_TOOL_NAME = ToolJobAnchor.EXECUTE_PYTHON_TOOL;
 
     private final AgentPromptService promptService;
     @Autowired
@@ -128,6 +132,8 @@ public class DualPoolWaitGroupNodeExecutor {
     private final ObjectMapper objectMapper;
     /** 阶段模型扩展：普通构建里什么都不接管，带夹具的 Run 按调用身份拿脚本模型。 */
     private StageModelExtension stageModelExtension = StageModelExtension.NONE;
+    /** 修复回合判定器：恢复分段开始前从任务行现算；测试与不接任务存储的调用点保持为空。 */
+    private PythonRepairRoundPlanner pythonRepairRoundPlanner;
     /** 等待组成员上限按组读取：这个值允许在运行期改，改完只影响之后新建的等待组。 */
     private final DualPoolSchedulerSettings settings;
     private final int maxMemberResultChars;
@@ -210,6 +216,25 @@ public class DualPoolWaitGroupNodeExecutor {
         this.stageModelExtension = stageModelExtension == null ? StageModelExtension.NONE : stageModelExtension;
     }
 
+    /** 修复回合判定器：从同一次节点尝试的任务行派生；测试与不接任务存储的调用点保持为空。 */
+    @Autowired(required = false)
+    public void setPythonRepairRoundPlanner(PythonRepairRoundPlanner pythonRepairRoundPlanner) {
+        this.pythonRepairRoundPlanner = pythonRepairRoundPlanner;
+    }
+
+    /**
+     * 恢复分段开始前的修复回合判定。
+     *
+     * <p>由调度侧在跑这一段之前调用：拿到修复回合时先发节点修复事件，再把判定随分段传入执行器。
+     * 不接任务存储时返回空判定，保持原有执行行为。</p>
+     */
+    public PythonRepairRound planPythonRepair(NodeWorkItemIdentity identity) {
+        if (pythonRepairRoundPlanner == null) {
+            return PythonRepairRound.none(null);
+        }
+        return pythonRepairRoundPlanner.plan(identity);
+    }
+
     /**
      * 成员刚转后台时的第一次查询时间。
      *
@@ -231,6 +256,7 @@ public class DualPoolWaitGroupNodeExecutor {
      * @param completedTodos 走到这个节点之前已经完成的节点
      * @param datasetRefs    跨节点数据引用
      * @param payload        当前分段载荷（首段由协调回合写入，后续段由上一次挂起写入）
+     * @param pythonRepair   恢复分段开始前的修复回合判定；不涉及修复时为空判定
      */
     public record SegmentExecution(NodeWorkItemIdentity identity,
                                    NodeWorkItemVersions versions,
@@ -239,7 +265,8 @@ public class DualPoolWaitGroupNodeExecutor {
                                    TodoItem todo,
                                    List<LangchainCompletedTodo> completedTodos,
                                    Map<String, String> datasetRefs,
-                                   JsonNode payload) {
+                                   JsonNode payload,
+                                   PythonRepairRound pythonRepair) {
 
         public SegmentExecution {
             if (identity == null || versions == null || request == null || todo == null) {
@@ -249,6 +276,19 @@ public class DualPoolWaitGroupNodeExecutor {
             datasetRefs = datasetRefs == null ? Map.of() : Map.copyOf(datasetRefs);
             payload = payload == null ? com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
                     : payload;
+            pythonRepair = pythonRepair == null ? PythonRepairRound.none(null) : pythonRepair;
+        }
+
+        /** 不涉及修复判定的分段：保持原有调用方式。 */
+        public SegmentExecution(NodeWorkItemIdentity identity,
+                                NodeWorkItemVersions versions,
+                                String claimant,
+                                LangchainWorkflowRequest request,
+                                TodoItem todo,
+                                List<LangchainCompletedTodo> completedTodos,
+                                Map<String, String> datasetRefs,
+                                JsonNode payload) {
+            this(identity, versions, claimant, request, todo, completedTodos, datasetRefs, payload, null);
         }
     }
 
@@ -300,6 +340,10 @@ public class DualPoolWaitGroupNodeExecutor {
                     ? new NodeSegmentCheckpoint(0, null, List.of(), 0) : stored;
             return new Outcome.Completed(failurePatch(input, checkpoint,
                     blocked.code(), ModelSendBlocks.failureMetadata(blocked)));
+        } finally {
+            // 修复上下文只属于这一个分段：线程接着去跑别的运行时不能带着上一条 Run 的失败指纹。
+            AgentContext.clearPythonRepairContext();
+            AgentContext.clearPythonRefineAttempt();
         }
     }
 
@@ -323,6 +367,29 @@ public class DualPoolWaitGroupNodeExecutor {
             return new Outcome.Completed(failurePatch(input, checkpoint,
                     RISK_REPLAY_EVIDENCE_MISSING_CODE, null));
         }
+        PythonRepairRound repairRound = input.pythonRepair() == null
+                ? PythonRepairRound.none(null) : input.pythonRepair();
+        boolean repairRoundActive = false;
+        int repairAttempt = 0;
+        if (repairRound instanceof PythonRepairRound.Exhausted exhausted) {
+            // 第三次可修复失败：不再请模型修改，直接按原因码结束节点。
+            return new Outcome.Completed(failurePatch(input, checkpoint,
+                    exhausted.reasonCode(), exhausted.failureMetadata()));
+        }
+        if (repairRound instanceof PythonRepairRound.TerminalFailure terminal) {
+            // 沙箱真实终态失败但不属可修复类型（超时、可重试、基础设施故障）：按普通失败结束节点。
+            return new Outcome.Completed(failurePatch(input, checkpoint, terminal.reasonCode(), null));
+        }
+        if (repairRound instanceof PythonRepairRound.Repair repair) {
+            repairRoundActive = true;
+            repairAttempt = repair.attempt();
+            messages.add(PromptMessage.user(repair.instruction()));
+            activateRepairContext(repair.context(), repair.attempt());
+        } else if (repairRound instanceof PythonRepairRound.None none) {
+            // 不在修复回合，但同一次节点尝试里已有失败时仍要装上指纹集合：拦住换调用标识原样重放。
+            activateRepairContext(none.context(), null);
+        }
+        boolean repairExecutionSatisfied = false;
         // 准入修正计数独立于循环轮次：纯内联回合会让同一分段连续跑多个模型回合，
         // 不能把正常的模型回合算成一次修正机会。
         int admissionCorrections = 0;
@@ -343,6 +410,16 @@ public class DualPoolWaitGroupNodeExecutor {
             }
             List<ToolExecutionRequest> calls = toolRequests(reply);
             if (calls.isEmpty()) {
+                if (repairRoundActive && !repairExecutionSatisfied) {
+                    // 修复回合要求模型真的重新执行一次工具验证修改。只给文字说明不算完成，
+                    // 按明确的失败原因结束节点，与第一版的修复后置条件口径一致。
+                    Map<String, Object> metadata = new LinkedHashMap<>();
+                    metadata.put("python_repair_postcondition_failed", true);
+                    metadata.put("required_tool", PYTHON_TOOL_NAME);
+                    metadata.put("repair_attempt", repairAttempt);
+                    return new Outcome.Completed(failurePatch(input, checkpoint,
+                            "python_repair_execute_required", metadata));
+                }
                 return new Outcome.Completed(turnResultPatch(input, checkpoint, reply.text()));
             }
             if (calls.size() > maxMembers) {
@@ -361,18 +438,47 @@ public class DualPoolWaitGroupNodeExecutor {
             if (batch.outcome() != null) {
                 return batch.outcome();
             }
+            repairExecutionSatisfied |= batch.pythonJobStarted();
             checkpoint = batch.checkpoint();
         }
     }
 
-    /** 一个模型回合的工具批结果：要么立即返回，要么带着新检查点继续下一回合。 */
-    private record BatchResult(Outcome outcome, NodeSegmentCheckpoint checkpoint) {
+    /**
+     * 一个模型回合的工具批结果：要么立即返回，要么带着新检查点继续下一回合。
+     *
+     * @param pythonJobStarted 本批是否真的向沙箱提交了新的 executePython 作业；修复回合用它判定后置条件
+     */
+    /**
+     * 把失败指纹集合装进当前线程的上下文，供工具侧在容量准入前拦住原样重放。
+     *
+     * <p>集合为空时不装：没有失败行就没什么可拦，反复设置只会给线程上下文留下无意义的对象。
+     * 修复回合同时写入当前修复次数；非修复回合只装指纹。</p>
+     */
+    private static void activateRepairContext(PythonRepairContext context, Integer attempt) {
+        AgentContext.clearPythonRepairContext();
+        AgentContext.clearPythonRefineAttempt();
+        if (context == null) {
+            return;
+        }
+        if (attempt != null) {
+            AgentContext.setPythonRefineAttempt(attempt);
+        }
+        if (!context.failedRequestFingerprints().isEmpty()) {
+            AgentContext.setPythonRepairContext(context);
+        }
+    }
+
+    private record BatchResult(Outcome outcome, NodeSegmentCheckpoint checkpoint, boolean pythonJobStarted) {
         static BatchResult resumeLater(Outcome outcome) {
-            return new BatchResult(outcome, null);
+            return new BatchResult(outcome, null, false);
+        }
+
+        static BatchResult resumeLater(Outcome outcome, boolean pythonJobStarted) {
+            return new BatchResult(outcome, null, pythonJobStarted);
         }
 
         static BatchResult nextTurn(NodeSegmentCheckpoint checkpoint) {
-            return new BatchResult(null, checkpoint);
+            return new BatchResult(null, checkpoint, false);
         }
     }
 
@@ -452,8 +558,8 @@ public class DualPoolWaitGroupNodeExecutor {
                     checkpoint.modelTurn() + 1, null, messages, nodeToolCalls));
         }
         if (!asyncDrafts.isEmpty()) {
-            return BatchResult.resumeLater(suspendForToolCalls(input, checkpoint, messages, asyncDrafts,
-                    calls, nodeToolCalls, releaseBatch));
+            return suspendForToolCalls(input, checkpoint, messages, asyncDrafts,
+                    calls, nodeToolCalls, releaseBatch);
         }
         // 只有普通工具：不写等待组、不切换分段，带着这一回合的结果继续问模型。
         return BatchResult.nextTurn(NodeSegmentCheckpoint.withPromptMessages(
@@ -797,7 +903,7 @@ public class DualPoolWaitGroupNodeExecutor {
      * <p>调用方已经把助手消息与普通工具的结果放进 {@code messages}，这里只负责异步成员的落库、
      * 派发和下一段检查点；下一段恢复时只接回这些成员。</p>
      */
-    private Outcome suspendForToolCalls(SegmentExecution input,
+    private BatchResult suspendForToolCalls(SegmentExecution input,
                                         NodeSegmentCheckpoint checkpoint,
                                         List<PromptMessage> messages,
                                         List<WaitMemberDraft> drafts,
@@ -826,14 +932,15 @@ public class DualPoolWaitGroupNodeExecutor {
                 nextSegmentPayloadJson);
         SuspensionReservation reservation = suspendAndReserveSubAgents(input, calls, suspension);
         if (!reservation.suspended().suspended()) {
-            return new Outcome.NotOwned("segment_not_matched:" + input.identity().describe());
+            return BatchResult.resumeLater(
+                    new Outcome.NotOwned("segment_not_matched:" + input.identity().describe()));
         }
         long groupId = reservation.suspended().groupId();
         if (releaseBatch != null) {
             releaseBatch.attachGroup(groupId);
         }
-        Long notificationId = keepNotification(reservation.notificationId(),
-                dispatchMembers(groupId, input, modelTurn, releaseBatch, calls));
+        DispatchedMembers dispatched = dispatchMembers(groupId, input, modelTurn, releaseBatch, calls);
+        Long notificationId = keepNotification(reservation.notificationId(), dispatched.notificationId());
         if (notificationId != null) {
             boolean published = resumedSegmentPublisher.publish(notificationId,
                     input.versions().runControlVersion(),
@@ -844,10 +951,21 @@ public class DualPoolWaitGroupNodeExecutor {
                         groupId, input.identity().describe());
             }
         }
-        return new Outcome.Suspended(groupId, checkpoint.modelTurn(), nextSegmentSequence, drafts.size());
+        return BatchResult.resumeLater(new Outcome.Suspended(
+                groupId, checkpoint.modelTurn(), nextSegmentSequence, drafts.size()),
+                dispatched.pythonJobStarted());
     }
 
     private record SuspensionReservation(WaitSuspensionResult suspended, Long notificationId) {
+    }
+
+    /**
+     * 一次派发的收尾结果。
+     *
+     * @param notificationId   刚好让整组齐备的那条恢复通知编号；没有则为空
+     * @param pythonJobStarted 本批是否真的向沙箱提交了新的 executePython 作业
+     */
+    private record DispatchedMembers(Long notificationId, boolean pythonJobStarted) {
     }
 
     /** 创建意图、等待请求与父节点挂起在同一事务中落库，进程退出后不会只留下其中一半。 */
@@ -987,13 +1105,14 @@ public class DualPoolWaitGroupNodeExecutor {
      * <p>只动还没派发的成员：同一次模型回合被重复执行时，已经落终态或已经在执行中的成员原样保留，
      * 不会第二次调用工具。返回这一次刚好让整组齐备的那条恢复通知编号。</p>
      */
-    private Long dispatchMembers(long groupId,
-                                 SegmentExecution input,
-                                 int modelTurn,
-                                 ReleaseBatch releaseBatch,
-                                 List<ToolExecutionRequest> calls) {
+    private DispatchedMembers dispatchMembers(long groupId,
+                                              SegmentExecution input,
+                                              int modelTurn,
+                                              ReleaseBatch releaseBatch,
+                                              List<ToolExecutionRequest> calls) {
         List<WaitMember> members = waitGroupStore.listMembers(groupId);
         Long notificationId = null;
+        boolean pythonJobStarted = false;
         try {
             for (WaitMember member : members) {
                 if (member.terminal() || member.stateEnum() == WaitMemberState.RUNNING) {
@@ -1029,6 +1148,9 @@ public class DualPoolWaitGroupNodeExecutor {
                     boolean marked = waitGroupStore.markMemberDispatched(groupId, member.getMemberIdentity(),
                             pending.operationId(), pending.dispatchProofJson(), firstPollAt(),
                             input.versions().runControlVersion());
+                    // 沙箱作业真的提交了才算修复回合满足「重新执行工具」的后置条件；
+                    // 拒绝、即时失败与身份不一致都不会建出作业。
+                    pythonJobStarted |= PYTHON_TOOL_NAME.equals(member.getToolName());
                     if (!marked) {
                         log.warn("成员已经在别处派发过，这一次不重复标记：group={} member={} task={}",
                                 groupId, member.getMemberIdentity(), pending.taskId());
@@ -1061,9 +1183,9 @@ public class DualPoolWaitGroupNodeExecutor {
             ModelSendBlocked blocked = ModelSendBlocks.find(e).orElse(null);
             if (blocked != null) {
                 // 挂起后以持久结果为准；阻止原因留给下一分段在模型调用前检查。
-                return keepNotification(notificationId,
+                return new DispatchedMembers(keepNotification(notificationId,
                         abortRemainingMembers(groupId, input, modelTurn, releaseBatch, members,
-                                modelSendBlockPayload(blocked)));
+                                modelSendBlockPayload(blocked))), pythonJobStarted);
             }
             if (!LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
                 throw e;
@@ -1074,7 +1196,7 @@ public class DualPoolWaitGroupNodeExecutor {
                     "member_dispatch_aborted", null);
             throw e;
         }
-        return notificationId;
+        return new DispatchedMembers(notificationId, pythonJobStarted);
     }
 
     private Long abortRemainingMembers(long groupId,

@@ -28,6 +28,9 @@ final class WaitMemberTerminalBlock {
             ObjectNode minimal = json.createObjectNode();
             minimal.put("taskId", result.taskId());
             minimal.put("status", result.statusName());
+            if (result.exitReason() != null) {
+                minimal.put("exitReason", result.exitReason());
+            }
             if (result.exitCode() != null) {
                 minimal.put("exitCode", result.exitCode());
             }
@@ -73,6 +76,7 @@ final class WaitMemberTerminalBlock {
                             ? resultNode.get("resourceUsage").toString() : null,
                     null,
                     resultNode.has("retryable") ? resultNode.get("retryable").asBoolean() : null,
+                    exitReason(resultNode),
                     null,
                     null);
             if (!member.getRunId().equals(saved.path("runId").asText()) || taskId.isBlank()
@@ -83,5 +87,19 @@ final class WaitMemberTerminalBlock {
         } catch (Exception failure) {
             throw new IllegalStateException("terminal block proof cannot be restored", failure);
         }
+    }
+
+    /** 结束分类优先读凭证顶层的显式字段；旧凭证没有它时从资源用量里补读。 */
+    private static String exitReason(JsonNode resultNode) {
+        if (resultNode.has("exitReason") && !resultNode.get("exitReason").isNull()) {
+            String explicit = resultNode.get("exitReason").asText("");
+            return explicit.isBlank() ? null : explicit;
+        }
+        JsonNode usage = resultNode.path("resourceUsage");
+        if (!usage.isObject()) {
+            return null;
+        }
+        String fromUsage = usage.path("exitReason").asText("");
+        return fromUsage.isBlank() ? null : fromUsage;
     }
 }

@@ -18,11 +18,18 @@ public interface AsyncToolTaskMapper {
 
     AsyncToolTask findByJobId(@Param("jobId") long jobId);
 
-    /** 同一运行、同一工作项下某种工具的失败任务行，供修复判重与次数派生使用。 */
-    List<AsyncToolTask> listFailedByWorkItem(@Param("runId") String runId,
-                                             @Param("workItemId") Long workItemId,
-                                             @Param("toolName") String toolName,
-                                             @Param("limit") int limit);
+    /**
+     * 同一次节点尝试下某种工具的任务行，最新在前，供修复回合与判重派生使用。
+     *
+     * <p>范围用运行、计划代际、节点与节点尝试四元组经等待组关联：工作项主键按分段自增，
+     * 用工作项编号查不到前序分段的任务行。</p>
+     */
+    List<AsyncToolTask> listRecentByNodeAttempt(@Param("runId") String runId,
+                                                @Param("planGeneration") int planGeneration,
+                                                @Param("nodeId") String nodeId,
+                                                @Param("nodeAttempt") int nodeAttempt,
+                                                @Param("toolName") String toolName,
+                                                @Param("limit") int limit);
 
     /** 沙箱任务编号已证实，按外部作业身份把任务推进到执行中。 */
     int updateAttachedByOperation(@Param("operationId") String operationId,

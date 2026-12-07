@@ -160,6 +160,14 @@ abstract class DualPoolWaitGroupNodeExecutorTestSupport {
     DualPoolWaitGroupNodeExecutor.SegmentExecution segmentExecution(NodeWorkItemIdentity identity,
                                                                     JsonNode payload,
                                                                     LangchainWorkflowRequest request) {
+        return segmentExecution(identity, payload, request, PythonRepairRound.none(null));
+    }
+
+    /** 带修复回合判定的分段输入：修复说明、次数与失败指纹由用例自己造。 */
+    DualPoolWaitGroupNodeExecutor.SegmentExecution segmentExecution(NodeWorkItemIdentity identity,
+                                                                    JsonNode payload,
+                                                                    LangchainWorkflowRequest request,
+                                                                    PythonRepairRound pythonRepair) {
         return new DualPoolWaitGroupNodeExecutor.SegmentExecution(
                 identity,
                 new NodeWorkItemVersions(0L, 0L, 1),
@@ -168,7 +176,8 @@ abstract class DualPoolWaitGroupNodeExecutorTestSupport {
                 TodoItem.builder().id(NODE_ID).sequence(1).description("第一个待办").build(),
                 List.of(),
                 Map.of(),
-                payload);
+                payload,
+                pythonRepair);
     }
 
     /** 协调回合写进首段的载荷：工具调用累计 2 次，表示这个 Run 前面的节点已经用过两次工具。 */
