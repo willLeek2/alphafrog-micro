@@ -624,6 +624,7 @@ public class MybatisWaitGroupStore implements WaitGroupStore {
                             draft.getToolCallId(), groupIdentity, draft.getMemberSeq()));
                     member.setToolCallId(draft.getToolCallId());
                     member.setToolName(draft.getToolName());
+                    member.setJobKind(draft.getJobKind() == null ? null : draft.getJobKind().name());
                     member.setExternalOperationId(draft.getExternalOperationId());
                     return member;
                 })

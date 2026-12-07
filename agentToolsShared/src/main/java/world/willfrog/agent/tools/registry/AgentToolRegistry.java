@@ -9,6 +9,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
+
 /**
  * 平台工具单一声明源（26Q3 Stage1 D05）。
  *
@@ -124,7 +126,9 @@ public final class AgentToolRegistry {
             CanonicalSpec canonicalSpec,
             String beanClassName,
             Set<Dependency> dependencies,
-            ExecutionMode executionMode) {
+            ExecutionMode executionMode,
+            AsyncToolTaskKind jobKind,
+            String sandboxPortKey) {
 
         public ToolDeclaration {
             if (name == null || name.isBlank()) {
@@ -140,6 +144,14 @@ public final class AgentToolRegistry {
             if (executionMode == null) {
                 throw new IllegalArgumentException("tool execution mode must not be null: " + name);
             }
+            if (executionMode == ExecutionMode.ASYNC_JOB && jobKind == null) {
+                throw new IllegalArgumentException(
+                        "async job tool must declare a task kind: " + name);
+            }
+            if (executionMode != ExecutionMode.ASYNC_JOB && jobKind != null) {
+                throw new IllegalArgumentException(
+                        "task kind is only allowed for async job tools: " + name);
+            }
             parallelGroups = parallelGroups == null ? Set.of() : Set.copyOf(parallelGroups);
             dependencies = dependencies == null ? Set.of()
                     : Collections.unmodifiableSet(new LinkedHashSet<>(dependencies));
@@ -154,6 +166,18 @@ public final class AgentToolRegistry {
             this(name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, ExecutionMode.INLINE);
+        }
+
+        /** 兼容只声明执行方式、不声明任务种类与端口键的旧调用；异步作业必须补两个新字段。 */
+        public ToolDeclaration(String name, Domain domain, CapabilityGate capabilityGate,
+                               Compression compression, String compressionExemptionReason,
+                               CacheFamily cacheFamily, Set<ParallelGroup> parallelGroups,
+                               BatchCountKeys batchCountKeys, CanonicalSpec canonicalSpec,
+                               String beanClassName, Set<Dependency> dependencies,
+                               ExecutionMode executionMode) {
+            this(name, domain, capabilityGate, compression, compressionExemptionReason,
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
+                    dependencies, executionMode, null, null);
         }
 
         /** 保留已有登记和消费者的十参数构造；未声明依赖不表示检查通过。 */
@@ -238,13 +262,13 @@ public final class AgentToolRegistry {
             new ToolDeclaration("executePython", Domain.PYTHON_SANDBOX, CapabilityGate.CODE_INTERPRETER,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PythonSandboxTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
-                    ExecutionMode.ASYNC_JOB),
+                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL, "python-sandbox"),
             // executeQuery 是沙箱内固定 DuckDB 运行器的 SQL 取数工具：SQL 取数不是代码执行，
             // 不跟随代码解释器开关（NONE 常开）；输出随档位可达千行，同 executePython 不参与压缩。
             new ToolDeclaration("executeQuery", Domain.SQL_SANDBOX, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SqlQueryTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
-                    ExecutionMode.ASYNC_JOB),
+                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL, "sql-sandbox"),
             new ToolDeclaration("resolveFinanceMethods", Domain.FINANCE, CapabilityGate.NONE,
                     Compression.EXEMPT, "返回方法建议卡/结构化清单，体量小；现状未纳入压缩白名单",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_FINANCE, "FinanceMethodTools"),
@@ -272,7 +296,7 @@ public final class AgentToolRegistry {
             new ToolDeclaration("waitForSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler",
-                    Set.of(), ExecutionMode.ASYNC_JOB)
+                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT, null)
     );
 
     private static final Map<String, ToolDeclaration> BY_NAME;
@@ -391,6 +415,22 @@ public final class AgentToolRegistry {
     public static ExecutionMode executionMode(String name) {
         ToolDeclaration declaration = BY_NAME.get(name);
         return declaration == null ? ExecutionMode.INLINE : declaration.executionMode();
+    }
+
+    /**
+     * 工具写异步任务行时的种类；内联工具没有种类，返回 null。
+     *
+     * <p>等待组挂起语句与任务表查询只读这一份声明，不在 SQL 或 Java 里再写工具名分支。</p>
+     */
+    public static AsyncToolTaskKind jobKind(String name) {
+        ToolDeclaration declaration = BY_NAME.get(name);
+        return declaration == null ? null : declaration.jobKind();
+    }
+
+    /** 沙箱工具的端口键；非沙箱工具返回 null。 */
+    public static String sandboxPortKey(String name) {
+        ToolDeclaration declaration = BY_NAME.get(name);
+        return declaration == null ? null : declaration.sandboxPortKey();
     }
 
     /** 指定执行方式的工具名集合。 */

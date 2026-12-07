@@ -403,7 +403,8 @@ public class DualPoolWaitGroupNodeExecutor {
             }
             String operationId = rawToolCallId == null ? null
                     : toolDispatcher.stableOperationId(call.name(), rawToolCallId, input.identity()).orElse(null);
-            drafts.add(new WaitMemberDraft(index, rawToolCallId, call.name(), operationId));
+            drafts.add(new WaitMemberDraft(index, rawToolCallId, call.name(),
+                    AgentToolRegistry.jobKind(call.name()), operationId));
         }
         List<WaitMemberDraft> inlineDrafts = new ArrayList<>();
         List<WaitMemberDraft> asyncDrafts = new ArrayList<>();

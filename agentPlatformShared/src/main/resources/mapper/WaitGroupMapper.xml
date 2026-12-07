@@ -599,9 +599,9 @@
             FROM (VALUES
             <foreach collection="members" item="m" separator=",">
                 (#{m.memberSeq}::int, #{m.memberIdentity}::varchar, #{m.toolCallId}::varchar,
-                 #{m.toolName}::varchar, #{m.externalOperationId}::varchar)
+                 #{m.toolName}::varchar, #{m.jobKind}::varchar, #{m.externalOperationId}::varchar)
             </foreach>
-            ) AS m(member_seq, member_identity, tool_call_id, tool_name, external_operation_id)
+            ) AS m(member_seq, member_identity, tool_call_id, tool_name, job_kind, external_operation_id)
         ),
         run_fence AS (
             SELECT r.id AS run_id, r.plan_generation, r.run_control_version
@@ -655,13 +655,9 @@
             -- 第四步之后普通只读工具不再写等待成员；promoteDatasetToPlatform 是登记数据对象的
             -- 业务写工具，第四步仍走等待成员路径、种类记 SYNC_TOOL，由当前节点线程派发并当轮完成，
             -- 不进沙箱停机扫描；它的最终去向（平台侧按名称幂等或工具侧先查再登记）在第七步前确定。
-            -- 沙箱作业与等待子运行仍按工具名登记为 SANDBOX_TOOL、CHILD_RUN_WAIT。
-            -- spawnSubAgent 分支只为第五步上线前已经挂起的旧成员保留；新创建路径不写成员行。
-            SELECT CASE WHEN m.tool_name IN ('executePython', 'executeQuery')
-                        THEN 'SANDBOX_TOOL'
-                        WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')
-                        THEN 'CHILD_RUN_WAIT'
-                        ELSE 'SYNC_TOOL' END,
+            -- 任务种类由工具声明随成员传入，SQL 不再按工具名分支。
+            -- spawnSubAgent 的历史成员保留 CHILD_RUN_WAIT；新创建路径不写成员行。
+            SELECT m.job_kind,
                    g.run_id, s.work_item_id, g.id, m.member_seq, m.member_identity,
                    m.tool_call_id, m.tool_name, m.external_operation_id, 'PENDING',
                    '{}'::jsonb, 1, 0, CURRENT_TIMESTAMP, 0, 0
@@ -768,7 +764,7 @@
                    OR (#{memberState}::varchar = 'FAILED'
                        AND CAST(#{resultRefJson} AS jsonb)
                            @&gt; (t.request_json -&gt; 'terminalModelSendBlock')))
-              AND NOT (t.state = 'PENDING' AND t.tool_name IN ('executePython', 'executeQuery')
+              AND NOT (t.state = 'PENDING' AND t.job_kind = 'SANDBOX_TOOL'
                        AND t.request_json &lt;&gt; '{}'::jsonb)
               AND EXISTS (SELECT 1 FROM run_fence)
             RETURNING t.job_id AS id, t.group_id, t.member_seq, t.state
