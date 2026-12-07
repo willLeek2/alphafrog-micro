@@ -53,8 +53,7 @@ class NodeWorkItemMapperBindingTest {
             List.of("runId", "planGeneration", "nodeId", "nodeAttempt", "segmentSequence");
     private static final List<String> TRANSITION_STATEMENTS = List.of(
             "claim", "handOverClaim", "startExecution", "commitSegmentResult",
-            "suspendForToolJob", "promoteToolJobResumable", "commitResumedToolJobResult",
-            "requeueInterruptedToolJob", "requeueAbandonedClaim", "reportExecutionFailure",
+            "requeueAbandonedClaim", "reportExecutionFailure",
             "renewLease", "cancel", "markStale");
 
     private Configuration configuration;
@@ -371,44 +370,6 @@ class NodeWorkItemMapperBindingTest {
         Set<String> stale = boundParamNames(configuration.getMappedStatement(NAMESPACE + ".markStale"),
                 dummyParams("markStale"));
         assertThat(stale).as("标过期带上下文版本与控制版本").contains("contextVersion", "runControlVersion");
-    }
-
-    @Test
-    void longToolTransitionsFenceRunAnchorAndClaimEpoch() {
-        String suspend = sql("suspendForToolJob");
-        assertThat(suspend)
-                .contains("owner_run.status = 'WAITING_TOOL_JOB'")
-                .contains("'{workItemClaimEpoch}'")
-                .contains("wi.claim_epoch = ?");
-
-        String promote = sql("promoteToolJobResumable");
-        assertThat(promote)
-                .contains("WITH run_locked AS")
-                .contains("item_locked AS")
-                .contains("FOR UPDATE")
-                .contains("run_advanced AS")
-                .contains("status = 'EXECUTING'")
-                .contains("state = 'RESUMABLE'")
-                .contains("EXISTS (SELECT 1 FROM run_advanced)");
-        assertThat(promote.indexOf("run_locked AS"))
-                .as("推进与提交必须统一为先锁 Run、再锁工作项")
-                .isLessThan(promote.indexOf("item_locked AS"));
-
-        String commit = sql("commitResumedToolJobResult");
-        assertThat(commit)
-                .contains("WITH run_locked AS")
-                .contains("FOR UPDATE")
-                .contains("item_committed AS")
-                .contains("state = 'RESULT_COMMITTED'")
-                .contains("tool_job_anchor_json = '{}'::jsonb")
-                .contains("'{resumeState}' = 'DUAL_POOL_READY'")
-                .contains("'{workItemClaimEpoch}')::int < ?");
-
-        String requeue = sql("requeueInterruptedToolJob");
-        assertThat(requeue)
-                .contains("state IN ('CLAIMED', 'EXECUTING')")
-                .contains("state = 'RESUMABLE'")
-                .contains("'{workItemClaimEpoch}')::int < ?");
     }
 
     private String sql(String id) {

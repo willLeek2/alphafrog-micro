@@ -65,7 +65,8 @@ public enum SchedulerVersion {
      * 是否属于双池家族（V1 与 V2）。
      *
      * <p>用来判断「这个 Run 走的是双池执行链、受 Run 协调名额与节点执行名额约束」。
-     * 它和 {@link #usesWaitGroups()} 不是一回事：V1 也在双池家族里，但它用的是 Run 级单工具锚点。</p>
+     * 它和 {@link #usesWaitGroups()} 不是一回事：V1 也在双池家族里，但它没有等待组，
+     * 长工具事实挂在第一版的运行级锚点上；该锚点列已随迁移 031 删除，V1 只作为历史行保留。</p>
      */
     public boolean isDualPoolFamily() {
         return this == DUAL_POOL_V1 || this == DUAL_POOL_V2;
@@ -75,19 +76,10 @@ public enum SchedulerVersion {
      * 是否用等待组与等待成员保存等待事实。
      *
      * <p>只有 {@link #DUAL_POOL_V2} 为真。为真的版本：节点分段挂起时写等待组、把下一段建成 WAITING，
-     * 结果齐备后按恢复通知把下一段改成 RESUMABLE；为假的版本继续读 Run 级工具锚点。</p>
+     * 结果齐备后按恢复通知把下一段改成 RESUMABLE。</p>
      */
     public boolean usesWaitGroups() {
         return this == DUAL_POOL_V2;
     }
 
-    /**
-     * 是否用 Run 级单工具锚点保存等待事实。
-     *
-     * <p>只有 {@link #DUAL_POOL_V1} 为真。同一时刻一条 Run 只能有一个这种锚点，所以它撑不起
-     * 一个分段里并列多个工具的等待组。</p>
-     */
-    public boolean usesRunLevelToolJobAnchor() {
-        return this == DUAL_POOL_V1;
-    }
 }

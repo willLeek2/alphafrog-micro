@@ -22,7 +22,6 @@ class AsyncToolTaskStopSqlContractTest {
     private static final String ENSURE_STOP = statement("WaitGroupMapper.xml", "ensureCanceledMemberStopTasks");
     private static final String SCAN_STOP = statement("AsyncToolTaskMapper.xml", "scanStopDue");
     private static final String FINISH_STOP = statement("AsyncToolTaskMapper.xml", "finishStop");
-    private static final String COMPLETE_CANCELED = statement("AgentRunMapper.xml", "completeCanceledSqlWaitMember");
     private static final String WAIT_GROUP_FILE = wholeFile("WaitGroupMapper.xml");
 
     @Test
@@ -67,14 +66,6 @@ class AsyncToolTaskStopSqlContractTest {
                 .contains("jsonb_typeof(");
         assertThat(statement("WaitGroupMapper.xml", "markMemberDispatched"))
                 .contains("jsonb_typeof(");
-    }
-
-    @Test
-    void canceledSqlMemberSettlementAcceptsTheNoTaskBranch() {
-        assertThat(COMPLETE_CANCELED).as("沙箱查无此作业的收口分支：没有任务编号、干净收尾、不带终态凭证")
-                .contains("t.task_id IS NULL")
-                .contains("t.stop_last_error IS NULL")
-                .contains("CAST(#{terminalReservationJson} AS jsonb) IS NULL");
     }
 
     private static String statement(String file, String id) {

@@ -186,7 +186,6 @@ class LangchainRunControlServiceTest {
         verify(observabilityService).forceFlush("r1");
         verify(runCancellationStore).cancelRunInTransaction(
                 eq("r1"), eq("u1"), anyString(), any());
-        verify(runMapper, never()).cancelTerminalSnapshotWithTtl(anyString(), anyString(), anyString(), any());
         verify(eventService).append(eq("r1"), eq("u1"), eq("CANCELED"), anyMap());
         verify(stateStore).markRunStatus("r1", AgentRunStatus.CANCELED.name());
         verify(finalizationService).publishFinalizedEvent("r1", "u1", "CANCELED");

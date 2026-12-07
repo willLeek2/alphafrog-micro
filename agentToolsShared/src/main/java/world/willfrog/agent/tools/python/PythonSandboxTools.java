@@ -807,34 +807,21 @@ public class PythonSandboxTools {
                                                 WaitGroupMemberExecutionContext.Snapshot member) {
         String requestJson;
         try {
-            if (member != null) {
-                if (waitGroupStore == null) {
-                    return false;
-                }
-                var stored = waitGroupStore.findMemberByOperation(runId, operationId).orElse(null);
-                if (stored == null) {
-                    return false;
-                }
-                WaitMemberDispatchProof proof = WaitMemberDispatchProof.fromJson(
-                        objectMapper, stored.getDispatchProofJson()).orElse(null);
-                if (proof == null || !proof.replayable() || !operationId.equals(proof.operationId())) {
-                    return false;
-                }
-                requestJson = proof.createRequestJson();
-            } else {
-                DeploymentIdentity deployment = deploymentIdentityProvider.current();
-                AgentRun run = agentRunMapper.findByIdForDeployment(
-                        runId, deployment.deploymentId(), deployment.laneTag());
-                if (run == null || run.getToolJobAnchorJson() == null
-                        || run.getToolJobAnchorJson().isBlank()) {
-                    return false;
-                }
-                ToolJobAnchor anchor = ToolJobAnchor.fromJson(run.getToolJobAnchorJson());
-                if (!operationId.equals(anchor.getOperationId())) {
-                    return false;
-                }
-                requestJson = anchor.getCreateRequestJson();
+            // 第二版长工具只在等待组成员上下文里执行；没有成员行就没有可核对的完整请求，
+            // 不能退回运行表锚点，那张表在迁移 031 之后已没有这一列。
+            if (member == null || waitGroupStore == null) {
+                return false;
             }
+            var stored = waitGroupStore.findMemberByOperation(runId, operationId).orElse(null);
+            if (stored == null) {
+                return false;
+            }
+            WaitMemberDispatchProof proof = WaitMemberDispatchProof.fromJson(
+                    objectMapper, stored.getDispatchProofJson()).orElse(null);
+            if (proof == null || !proof.replayable() || !operationId.equals(proof.operationId())) {
+                return false;
+            }
+            requestJson = proof.createRequestJson();
             if (requestJson == null || requestJson.isBlank()) {
                 return false;
             }
@@ -1408,41 +1395,8 @@ public class PythonSandboxTools {
         return resultAdapter().resolveTerminalText(runnerAdapter().toTerminalView(result, status), financeResult).output();
     }
 
-    private FinanceRecordExtractionResult processFinanceResult(
-            String runId,
-            DataAnalysisOperationIdentity identity,
-            ToolJobAnchor anchor,
-            String status,
-            TaskResultResponse result) {
-        if (result == null
-                || !FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-            return null;
-        }
-        if (financeRecordChannelProcessor == null || financeRecordChannelConfigLoader == null) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_PROCESSOR_UNAVAILABLE",
-                    "Finance record processor/config loader is unavailable");
-        }
-        if (anchor.getFinanceRecordLimitsJson() == null
-                || anchor.getFinanceRecordLimitsJson().isBlank()) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_CONFIG_SNAPSHOT_MISSING",
-                    "Finance record payload is present but the frozen configuration snapshot is missing");
-        }
-        return processFinanceWithSnapshot(
-                runId,
-                AgentContext.getUserId(),
-                anchor.getTodoId(),
-                identity.toolCallId(),
-                anchor.getTaskId(),
-                "sync",
-                status,
-                result,
-                anchor.getFinanceRecordLimitsJson());
-    }
-
     /**
-     * 等待组成员接回没有 Run 级锚点：stdout 或通道元数据带金融记录时，用当前冻结配置提取并落库。
+     * 等待组成员接回没有运行级锚点：stdout 或通道元数据带金融记录时，用当前冻结配置提取并落库。
      * 没有金融载荷时返回空，格式化仍走普通 stdout。
      */
     private FinanceRecordExtractionResult extractFinanceIfPresent(

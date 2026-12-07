@@ -6,7 +6,7 @@ import java.util.List;
 /**
  * 当前 todo 内 Python 代码修复的运行时保护上下文。
  *
- * <p>durable 真相保存在 {@link ToolJobAnchor}；恢复 worker 把它投影到
+ * <p>durable 真相保存在异步任务行的结果引用里；恢复路径把它投影到
  * {@code AgentContext}，供下一次 {@code executePython} 在容量准入和 Sandbox
  * 创建前拒绝已经失败过的相同请求。该对象本身不可变，不能作为跨进程真相源。</p>
  */

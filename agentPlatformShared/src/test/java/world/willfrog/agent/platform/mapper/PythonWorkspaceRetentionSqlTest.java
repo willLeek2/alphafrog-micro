@@ -36,12 +36,10 @@ class PythonWorkspaceRetentionSqlTest {
                     .contains("c.active_child_count > 0")
                     .contains("b.active_nodes > 0 OR b.external_waits > 0")
                     .contains("n.state = 'WAITING'")
-                    .contains("r.tool_job_anchor_json = '{}'::jsonb")
-                    .contains("'finalizerStep' = 'EVENT'")
-                    .contains("'reservationJson')::jsonb ->> 'state' = 'RELEASED'");
+                    .doesNotContain("tool_job_anchor_json");
         }
         assertThat(bound(configuration, AgentRunMapper.class, "markWorkspaceExpired"))
-                .contains("tool_job_anchor_json = r.tool_job_anchor_json - 'createRequestJson'");
+                .doesNotContain("tool_job_anchor_json");
     }
 
     @Test

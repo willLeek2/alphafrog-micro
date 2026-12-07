@@ -32,10 +32,7 @@ class SqlMemberPreparingMapperBindingTest {
         assertThat(firstWrite).contains("AND t.request_json = '{}'::jsonb").doesNotContain("OR t.request_json");
     }
 
-    @Test void lockedReadWaitsOnRunAndNormalCompletionCannotOverwriteSqlPreparingProof() throws Exception {
-        Configuration runs = mapper(AgentRunMapper.class, "mapper/AgentRunMapper.xml");
-        assertThat(runs.getMappedStatement(AgentRunMapper.class.getName() + ".findByIdForUpdate")
-                .getBoundSql(Map.of("id", "run")).getSql()).contains("FOR UPDATE");
+    @Test void normalCompletionCannotOverwriteSqlPreparingProof() throws Exception {
         Configuration members = mapper(WaitGroupMapper.class, "mapper/WaitGroupMapper.xml");
         var sql = members.getMappedStatement(WaitGroupMapper.class.getName() + ".completeMember")
                 .getBoundSql(Map.of()).getSql().replaceAll("\\s+", " ");

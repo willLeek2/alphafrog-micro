@@ -12,7 +12,6 @@ import java.time.OffsetDateTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -22,8 +21,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 取消事务的两条路由：有旧锚点时只记取消意图，终态留给旧版按锚点收尾；
- * 无旧锚点时本事务自己写运行终态，同一事务里把子行一起收口。
+ * 取消事务的终态写入与子行收口。
+ *
+ * <p>运行主表的长工具锚点列已随迁移 031 删除，取消不再有「只记意图、终态留给收尾器」的旧分支：
+ * 同一笔事务里写运行终态，并把等待组、任务行、工作项与恢复通知一起改成取消。</p>
  */
 class MybatisRunCancellationStoreTest {
 
@@ -49,30 +50,8 @@ class MybatisRunCancellationStoreTest {
     }
 
     @Test
-    void withActiveAnchorOnlyTheCancelIntentIsWritten() {
-        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("EXECUTING", "operation-1"));
-        when(mapper.persistCancelDisposition(RUN, "EXECUTING", "operation-1")).thenReturn(1);
-        when(mapper.snapshotIfStatus(eq(RUN), eq(USER), eq("EXECUTING"), eq(SNAPSHOT))).thenReturn(1);
-
-        assertThat(store.cancelRunInTransaction(RUN, USER, SNAPSHOT, null))
-                .isEqualTo(CancelRunOutcome.CANCEL_INTENT_RECORDED);
-
-        verify(mapper, never()).cancelTerminalNoActiveTask(any(), any(), any(), any());
-    }
-
-    @Test
-    void snapshotCasMissKeepsTheRunForAnotherRound() {
-        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("EXECUTING", "operation-1"));
-        when(mapper.persistCancelDisposition(RUN, "EXECUTING", "operation-1")).thenReturn(1);
-        when(mapper.snapshotIfStatus(eq(RUN), eq(USER), eq("EXECUTING"), eq(SNAPSHOT))).thenReturn(0);
-
-        assertThat(store.cancelRunInTransaction(RUN, USER, SNAPSHOT, null))
-                .isEqualTo(CancelRunOutcome.STATE_CHANGED);
-    }
-
-    @Test
-    void withoutAnchorTheSameTransactionWritesTheTerminalState() {
-        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("EXECUTING", null));
+    void terminalWriteAlsoClosesEveryChildRow() {
+        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("EXECUTING"));
         when(mapper.cancelTerminalNoActiveTask(eq(RUN), eq(USER), eq(SNAPSHOT), any())).thenReturn(1);
         WaitGroup group = new WaitGroup();
         group.setId(7L);
@@ -90,44 +69,29 @@ class MybatisRunCancellationStoreTest {
 
     @Test
     void terminalWriteMissIsReportedAsNotApplied() {
-        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("EXECUTING", null));
+        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("EXECUTING"));
         when(mapper.cancelTerminalNoActiveTask(eq(RUN), eq(USER), eq(SNAPSHOT), any())).thenReturn(0);
 
         assertThat(store.cancelRunInTransaction(RUN, USER, SNAPSHOT, null))
                 .isEqualTo(CancelRunOutcome.NOT_APPLIED);
         verify(tasks, never()).requestStopByRun(any());
-    }
-
-    @Test
-    void persistCancelDispositionMissThrowsBeforeTouchingChildren() {
-        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("EXECUTING", "operation-1"));
-        when(mapper.persistCancelDisposition(RUN, "EXECUTING", "operation-1")).thenReturn(0);
-
-        assertThatThrownBy(() -> store.cancelRunInTransaction(RUN, USER, SNAPSHOT, null))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("cancel_anchor_cas_failed");
-
-        verify(mapper, never()).snapshotIfStatus(any(), any(), any(), any());
         verify(groups, never()).cancelChain(anyLong());
-        verify(tasks, never()).requestStopByRun(any());
-        verify(mapper, never()).cancelAllUnfinishedWorkItems(any(), any());
     }
 
     @Test
     void alreadyTerminalRunIsLeftAlone() {
-        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("CANCELED", null));
+        when(mapper.lockRunForUser(RUN, USER)).thenReturn(run("CANCELED"));
 
         assertThat(store.cancelRunInTransaction(RUN, USER, SNAPSHOT, null))
                 .isEqualTo(CancelRunOutcome.NOT_APPLIED);
         verify(tasks, never()).requestStopByRun(any());
     }
 
-    private static CancelableRun run(String status, String anchorOperationId) {
+    private static CancelableRun run(String status) {
         CancelableRun run = new CancelableRun();
         run.setRunId(RUN);
         run.setUserId(USER);
         run.setStatus(status);
-        run.setAnchorOperationId(anchorOperationId);
         return run;
     }
 }

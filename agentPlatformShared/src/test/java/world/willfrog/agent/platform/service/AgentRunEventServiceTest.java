@@ -477,7 +477,6 @@ class AgentRunEventServiceTest {
         ArgumentCaptor<AgentRun> runCaptor = ArgumentCaptor.forClass(AgentRun.class);
         verify(runMapper).insert(runCaptor.capture());
         AgentRun captured = runCaptor.getValue();
-        assertEquals("{}", captured.getToolJobAnchorJson());
         assertEquals("{}", captured.getExecutionCheckpointJson());
         assertEquals(0, captured.getRestartAttempt());
         Map<?, ?> ext = objectMapper.readValue(captured.getExt(), Map.class);

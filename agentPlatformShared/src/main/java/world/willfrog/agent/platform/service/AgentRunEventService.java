@@ -347,7 +347,6 @@ public class AgentRunEventService {
         run.setExt(writeJson(ext));
         run.setExecutionCheckpointJson("{}");
         run.setRestartAttempt(0);
-        run.setToolJobAnchorJson("{}");
 
         run.setIdempotencyKey(normalizedIdempotencyKey);
         run.setRequestDigest(requestDigest);
@@ -582,7 +581,6 @@ public class AgentRunEventService {
         child.setExt(ext.toString());
         child.setExecutionCheckpointJson("{}");
         child.setRestartAttempt(0);
-        child.setToolJobAnchorJson("{}");
         child.setIdempotencyKey(null);
         child.setRequestDigest(null);
 

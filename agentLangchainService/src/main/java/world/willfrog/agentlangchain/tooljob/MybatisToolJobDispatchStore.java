@@ -19,7 +19,7 @@ import world.willfrog.agentlangchain.control.dualpool.DualPoolToolJobExecutionCo
 /**
  * 任务表上的长工具派发事实实现。
  *
- * <p>旧实现把派发事实写在运行表的 {@code tool_job_anchor_json} 上；第七步删掉该列之后，
+ * <p>旧实现把派发事实写在运行表的锚点列上；第七步删掉该列之后，
  * 事实只存在任务行：请求快照在 {@code request_json}、任务编号在 {@code task_id}、
  * 名额凭证在 {@code reservation_json}。本类只做三件事：调用前的能力与上下文检查、
  * executeQuery 会话准入加成员证明的同一事务提交、原样重放前的续占。</p>

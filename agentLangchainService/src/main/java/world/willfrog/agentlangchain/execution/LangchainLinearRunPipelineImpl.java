@@ -942,21 +942,6 @@ public class LangchainLinearRunPipelineImpl {
                 runId, userId, expectedStatus, status, snapshotJson, completed, lastError);
     }
 
-    private int updateResumedTerminalForLocal(String runId,
-                                              String userId,
-                                              AgentRunStatus status,
-                                              String planJson,
-                                              String snapshotJson,
-                                              boolean completed,
-                                              String lastError,
-                                              String expectedResumeToken,
-                                              long expectedLeaseVersion,
-                                              String expectedLauncherOwnerId) {
-        return runMapper.updateResumedTerminal(
-                runId, userId, status, planJson, snapshotJson, completed, lastError,
-                expectedResumeToken, expectedLeaseVersion, expectedLauncherOwnerId);
-    }
-
     private boolean persistPlan(String runId, String userId, LangchainTodoPlan plan) {
         String planJson = writeJson(plan);
         if (updatePlanForLocal(runId, userId, AgentRunStatus.EXECUTING, planJson) <= 0) {
@@ -1305,19 +1290,10 @@ public class LangchainLinearRunPipelineImpl {
                                        String snapshot,
                                        String lastError,
                                        ToolJobResumeContext resumeContext) {
-        if (resumeContext == null || resumeContext.getResumeToken() == null
-                || resumeContext.getResumeToken().isBlank()
-                || resumeContext.getResumeLeaseVersion() <= 0
-                || resumeContext.getResumeLauncherOwnerId() == null
-                || resumeContext.getResumeLauncherOwnerId().isBlank()) {
-            return 0;
-        }
-        String planJson = result == null || result.getPlan() == null
-                ? null : writeJson(result.getPlan());
-        return updateResumedTerminalForLocal(
-                runId, userId, status, planJson, snapshot, true, lastError,
-                resumeContext.getResumeToken(), resumeContext.getResumeLeaseVersion(),
-                resumeContext.getResumeLauncherOwnerId());
+        // 第一版恢复启动器与运行表锚点列都已随第七步删除，恢复执行的终态写入不再存在。
+        // 保留这个入口只为让尚未删除的恢复调用方失败关闭，而不是退回普通终态写入绕过恢复栅栏。
+        log.warn("恢复终态写入被忽略：第一版恢复路径已下线 run={} status={}", runId, status);
+        return 0;
     }
 
     private PreparedResumedTerminal prepareResumedTerminalObservability(

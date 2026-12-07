@@ -4,7 +4,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLayer;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
-import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.event.AgentRunFinalizationService;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
@@ -348,43 +347,6 @@ class DualPoolRunAdmissionRegistryTest {
         assertThat(fixture.registry.isAdmitted("run-1")).isFalse();
         assertThat(fixture.registry.isKnownInCurrentProcess("run-1")).isFalse();
         assertThat(fixture.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
-    }
-
-    @Test
-    void startupRecoveryRejectsRunWithUnrelatedUnfinishedWorkItem() {
-        SchedulerPermitLedger permitLedger = new SchedulerPermitLedger();
-        permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, 2);
-        NodeWorkItemStore workItems = mock(NodeWorkItemStore.class);
-        AgentRunMapper runs = mock(AgentRunMapper.class);
-
-        ToolJobAnchor anchor = new ToolJobAnchor();
-        anchor.setOperationId("run-1:call-1:1");
-        anchor.setWorkItemPlanGeneration(3);
-        anchor.setWorkItemNodeId("todo-1");
-        anchor.setWorkItemNodeAttempt(0);
-        anchor.setWorkItemSegmentSequence(1);
-        anchor.setWorkItemContextVersion(7L);
-        anchor.setWorkItemRunControlVersion(2L);
-        anchor.setWorkItemClaimEpoch(4);
-        AgentRun run = new AgentRun();
-        run.setId("run-1");
-        run.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V1.name());
-        run.setStatus(AgentRunStatus.WAITING_TOOL_JOB);
-        run.setToolJobAnchorJson(anchor.toJson());
-
-        NodeWorkItem owner = item("run-1", 3, "todo-1", 0, 1);
-        NodeWorkItem unrelated = item("run-1", 3, "todo-2", 0, 2);
-        when(workItems.countUnfinishedByRunSchedulerVersion(SchedulerVersion.DUAL_POOL_V1)).thenReturn(2);
-        when(workItems.listUnfinishedByRunSchedulerVersion(eq(SchedulerVersion.DUAL_POOL_V1), anyInt()))
-                .thenReturn(List.of(owner, unrelated));
-        when(runs.findById("run-1")).thenReturn(run);
-
-        DualPoolRunAdmissionRegistry registry = registryThatCanOwnRuns(permitLedger, workItems, runs);
-        registry.detectStartupResidue();
-
-        assertThat(registry.startupResidueBlocked()).isTrue();
-        assertThat(registry.isKnownInCurrentProcess("run-1")).isFalse();
-        assertThat(permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).inUse()).isZero();
     }
 
     // ==================== 完整 DAG（DUAL_POOL_V2）的运行期接管 ====================

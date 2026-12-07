@@ -22,16 +22,11 @@ public interface RunCancellationMapper {
                          @Param("expectedStatus") String expectedStatus,
                          @Param("snapshotJson") String snapshotJson);
 
-    /** 无活跃异步任务时把运行写成取消终态，并保持旧锚点为空。 */
+    /** 无活跃异步任务时把运行写成取消终态。 */
     int cancelTerminalNoActiveTask(@Param("runId") String runId,
                                    @Param("userId") String userId,
                                    @Param("snapshotJson") String snapshotJson,
                                    @Param("ttlExpiresAt") OffsetDateTime ttlExpiresAt);
-
-    /** 有旧锚点时写取消处置：关闭自动恢复并记账取消，第二版调度同时递增控制版本。 */
-    int persistCancelDisposition(@Param("runId") String runId,
-                                 @Param("expectedStatus") String expectedStatus,
-                                 @Param("expectedOperationId") String expectedOperationId);
 
     int cancelWaitGroups(@Param("runId") String runId);
 

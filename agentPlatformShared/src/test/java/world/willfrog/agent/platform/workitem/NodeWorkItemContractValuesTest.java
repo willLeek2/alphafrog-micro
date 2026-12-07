@@ -97,9 +97,6 @@ class NodeWorkItemContractValuesTest {
                 .isFalse();
         assertThat(SchedulerVersion.DUAL_POOL_V2.usesWaitGroups()).isTrue();
 
-        assertThat(SchedulerVersion.DUAL_POOL_V1.usesRunLevelToolJobAnchor()).isTrue();
-        assertThat(SchedulerVersion.DUAL_POOL_V2.usesRunLevelToolJobAnchor()).isFalse();
-        assertThat(SchedulerVersion.LEGACY.usesRunLevelToolJobAnchor()).isFalse();
     }
 
     @Test

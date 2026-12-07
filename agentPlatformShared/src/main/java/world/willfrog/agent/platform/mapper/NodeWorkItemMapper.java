@@ -120,52 +120,6 @@ public interface NodeWorkItemMapper {
                             @Param("claimEpoch") int claimEpoch,
                             @Param("payloadPatchJson") String payloadPatchJson);
 
-    int suspendForToolJob(@Param("runId") String runId,
-                          @Param("planGeneration") int planGeneration,
-                          @Param("nodeId") String nodeId,
-                          @Param("nodeAttempt") int nodeAttempt,
-                          @Param("segmentSequence") int segmentSequence,
-                          @Param("contextVersion") long contextVersion,
-                          @Param("runControlVersion") long runControlVersion,
-                          @Param("claimEpoch") int claimEpoch,
-                          @Param("claimedBy") String claimedBy,
-                          @Param("operationId") String operationId,
-                          @Param("toolCallId") String toolCallId,
-                          @Param("attempt") int attempt);
-
-    int promoteToolJobResumable(@Param("runId") String runId,
-                                @Param("planGeneration") int planGeneration,
-                                @Param("nodeId") String nodeId,
-                                @Param("nodeAttempt") int nodeAttempt,
-                                @Param("segmentSequence") int segmentSequence,
-                                @Param("contextVersion") long contextVersion,
-                                @Param("runControlVersion") long runControlVersion,
-                                @Param("claimEpoch") int claimEpoch,
-                                @Param("operationId") String operationId,
-                                @Param("anchorJson") String anchorJson,
-                                @Param("resumePayloadJson") String resumePayloadJson);
-
-    int commitResumedToolJobResult(@Param("runId") String runId,
-                                   @Param("planGeneration") int planGeneration,
-                                   @Param("nodeId") String nodeId,
-                                   @Param("nodeAttempt") int nodeAttempt,
-                                   @Param("segmentSequence") int segmentSequence,
-                                   @Param("contextVersion") long contextVersion,
-                                   @Param("runControlVersion") long runControlVersion,
-                                   @Param("claimEpoch") int claimEpoch,
-                                   @Param("operationId") String operationId,
-                                   @Param("payloadPatchJson") String payloadPatchJson);
-
-    int requeueInterruptedToolJob(@Param("runId") String runId,
-                                  @Param("planGeneration") int planGeneration,
-                                  @Param("nodeId") String nodeId,
-                                  @Param("nodeAttempt") int nodeAttempt,
-                                  @Param("segmentSequence") int segmentSequence,
-                                  @Param("contextVersion") long contextVersion,
-                                  @Param("runControlVersion") long runControlVersion,
-                                  @Param("claimEpoch") int claimEpoch,
-                                  @Param("operationId") String operationId);
-
     /**
      * 把一段死在「已领取/执行中」的分段放回可领取状态（启动恢复与遗留接管专用）。
      *

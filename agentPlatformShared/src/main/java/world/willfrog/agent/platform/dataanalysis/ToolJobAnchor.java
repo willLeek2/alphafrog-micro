@@ -15,15 +15,11 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 外部工具上下文切换的持久化锚点，存放在
- * {@code alphafrog_agent_run.tool_job_anchor_json}。
+ * 第一版调度的工具锚点数据形状。
  *
- * <p>数据库中的本对象是恢复真相源：Redis 只保存到期索引和热副本，丢失后可以
- * 从这里重建。对象同时冻结任务身份、挂起点、已完成 Todo、dataset 快照、
- * Sandbox 容量 reservation、终态结果、finalizer 进度和恢复租约。</p>
- *
- * <p>所有写入都必须带 operation/toolCall/attempt/checkpointVersion 等 CAS 条件，
- * 这样旧 worker、重复回调和进程重启后的扫描器不会覆盖新一轮恢复。</p>
+ * <p>运行表上的锚点列已随迁移 031 删除，第二版调度把可恢复事实放在等待组与异步任务行上。
+ * 本类不再作为任何持久化真相源；当前只剩两处用途：请求适配器引用的工具名常量，
+ * 以及历史测试对旧 JSON 形状的兼容读取。后续把工具名常量迁到工具声明后整体删除。</p>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class ToolJobAnchor {

@@ -9,7 +9,6 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLayer;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
-import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
 import world.willfrog.agent.platform.lease.RunServiceLease;
@@ -126,8 +125,6 @@ public class DualPoolRunAdmissionRegistry {
     }
 
     private final Set<String> knownRunIds = ConcurrentHashMap.newKeySet();
-    /** 启动时已用持久锚点和唯一工作项证明可恢复的 Run，供长工具恢复定向处理。 */
-    private final Set<String> startupRecoveredRunIds = ConcurrentHashMap.newKeySet();
     /** 启动时已用分段行事实证明可恢复的完整 DAG Run。 */
     private final Set<String> startupRecoveredWaitGroupRunIds = ConcurrentHashMap.newKeySet();
     /**
@@ -252,83 +249,6 @@ public class DualPoolRunAdmissionRegistry {
     @PostConstruct
     void detectStartupResidue() {
         restorePersistedRootPermits();
-        detectResidueFor(SchedulerVersion.DUAL_POOL_V1);
-    }
-
-    /**
-     * 一个版本的启动残留处理：把该版本未完成的工作项读出来，按 Run 分组，逐条 Run 判定。
-     *
-     * <p>扫描按「Run 的调度器版本」取行、行自己的版本不参与筛选：这一步读出来的就是这条 Run 的全部
-     * 未完成分段，逐条比对版本才有意义。按行版本先筛再分组会漏掉与 Run 版本不一致的那些行，
-     * 让「全部都属于这一版」这个判断永远为真。</p>
-     *
-     * <p>两种结局分得很清。能归到具体 Run、只是证明不了它该怎么恢复的，只隔离这一条 Run：不占业务
-     * 名额、不投递任何提示，恢复受理对它一律拒绝，其余 Run 照常。连归到哪条 Run 都做不到的（Run
-     * 读不回来、行上的版本与 Run 对不上、扫描没有把该版本的未完成行读全），这个版本失败关闭，
-     * 本进程不再接受该版本的新建。</p>
-     */
-    private void detectResidueFor(SchedulerVersion version) {
-        int residueCount = countResidue(version);
-        if (residueCount == 0) {
-            publishResidue(version, false, "no_residue", Map.of());
-            return;
-        }
-        if (runMapper == null) {
-            publishResidue(version, true, "run_mapper_unavailable", Map.of());
-            return;
-        }
-        List<NodeWorkItem> scanned = listResidue(version, Math.max(1, residueCount));
-        Map<String, List<NodeWorkItem>> itemsByRun = new LinkedHashMap<>();
-        Set<NodeWorkItemIdentity> allIdentities = new LinkedHashSet<>();
-        for (NodeWorkItem item : scanned) {
-            if (item == null || item.getRunId() == null) {
-                continue;
-            }
-            itemsByRun.computeIfAbsent(item.getRunId(), ignored -> new ArrayList<>()).add(item);
-            allIdentities.add(item.identity());
-        }
-        boolean unattributable = allIdentities.size() != residueCount;
-        if (unattributable) {
-            log.error("启动扫描没有把这一版的未完成工作项读全，这一版保持失败关闭: version={} 读到={} 计数={}",
-                    version, allIdentities.size(), residueCount);
-        }
-        Map<String, String> isolated = new LinkedHashMap<>();
-        for (Map.Entry<String, List<NodeWorkItem>> entry : itemsByRun.entrySet()) {
-            String runId = entry.getKey();
-            List<NodeWorkItem> items = entry.getValue();
-            Set<NodeWorkItemIdentity> identities = new LinkedHashSet<>();
-            for (NodeWorkItem item : items) {
-                identities.add(item.identity());
-            }
-            AgentRun run;
-            try {
-                run = runMapper.findById(runId);
-                if (closeTerminalResidue(run, version, identities)) {
-                    continue;
-                }
-                if (run == null || !version.name().equals(run.getSchedulerVersion())) {
-                    // 这一行属于哪条 Run、哪一版都说不清：这一版失败关闭。
-                    unattributable = true;
-                    log.error("启动时无法归属这一行遗留工作项: version={} runId={} runSchedulerVersion={} "
-                                    + "unfinishedItemCount={}",
-                            version, runId, run == null ? "<missing>" : run.getSchedulerVersion(),
-                            items.size());
-                    continue;
-                }
-                // 旧骨架的恢复事实只有 Run 级锚点一种。锚点说不通就没法证明这条 Run 该怎么接着跑，
-                // 维持这一版整体的失败关闭——它没有第二套可核对的持久事实，不能只隔离这一条。
-                if (!recoverAnchoredToolJobRun(run, identities)) {
-                    unattributable = true;
-                }
-            } catch (RuntimeException e) {
-                // 单条 Run 读不动、行上的取值认不出来，都不该让整个进程起不来：
-                // 旧骨架维持失败关闭。
-                unattributable = true;
-                log.error("启动残留处理在一条 Run 上出错: version={} runId={}", version, runId, e);
-            }
-        }
-        publishResidue(version, unattributable,
-                unattributable ? "unattributable_residue" : "residue_handled", isolated);
     }
 
     private int countResidue(SchedulerVersion version) {
@@ -376,42 +296,6 @@ public class DualPoolRunAdmissionRegistry {
                         && !lease.expiredAt(OffsetDateTime.now()))
                 .map(lease -> new ServiceOwnershipFence(lease.ownerInstanceId(), lease.fencingToken()))
                 .orElse(null);
-    }
-
-    /**
-     * 旧骨架那一版的恢复：只有「Run 级长工具锚点 + 唯一一条未完成工作项」能证明这条 Run 该被接着跑。
-     *
-     * <p>LINEAR 长工具挂起时只能有锚点指向的这一条未完成工作项。若同一 Run 还残留其他未完成行，
-     * 就无法证明它们也属于这次恢复，整个 Run 都保持失败关闭。</p>
-     *
-     * @return true 表示这条 Run 已经重新取得业务许可；false 表示证明不了，调用方按失败关闭处理
-     */
-    private boolean recoverAnchoredToolJobRun(AgentRun run, Set<NodeWorkItemIdentity> identities) {
-        String runId = run.getId();
-        ToolJobAnchor anchor = parseRecoverableAnchor(run);
-        if (anchor == null || identities.size() != 1
-                || !identities.contains(anchorIdentity(runId, anchor))) {
-            return false;
-        }
-        ServiceOwnershipFence before = currentOwnershipFence(runId).orElse(null);
-        Optional<RunServiceLease> acquired = acquireOwnership(runId);
-        if (acquired.isEmpty()) {
-            // 所有权在别的进程手上：这条 Run 已经有人在服务，本进程不接手，也不算证明不了。
-            startupLeaseHeldElsewhere.incrementAndGet();
-            log.warn("这条 Run 的服务所有权在别人手上，不接手: runId={}", runId);
-            return true;
-        }
-        knownRunIds.add(runId);
-        if (!activateNewRun(runId)) {
-            knownRunIds.remove(runId);
-            releaseOwnershipIfFreshlyTaken(runId,
-                    new ServiceOwnershipFence(acquired.get().ownerInstanceId(), acquired.get().fencingToken()),
-                    before != null);
-            log.error("恢复长工具 Run 时无法重新取得业务许可: runId={}", runId);
-            return false;
-        }
-        startupRecoveredRunIds.add(runId);
-        return true;
     }
 
     /**
@@ -852,42 +736,6 @@ public class DualPoolRunAdmissionRegistry {
         return value == null ? 0 : value;
     }
 
-    private ToolJobAnchor parseRecoverableAnchor(AgentRun run) {
-        if (run == null
-                || !SchedulerVersion.DUAL_POOL_V1.name().equals(run.getSchedulerVersion())
-                || (run.getStatus() != AgentRunStatus.EXECUTING
-                && run.getStatus() != AgentRunStatus.WAITING_TOOL_JOB)
-                || run.getToolJobAnchorJson() == null
-                || run.getToolJobAnchorJson().isBlank()) {
-            return null;
-        }
-        try {
-            ToolJobAnchor anchor = ToolJobAnchor.fromJson(run.getToolJobAnchorJson());
-            return hasWorkItemIdentity(anchor) ? anchor : null;
-        } catch (RuntimeException invalidAnchor) {
-            log.error("双池遗留 Run 的长工具锚点无法解析: runId={}", run.getId(), invalidAnchor);
-            return null;
-        }
-    }
-
-    private boolean hasWorkItemIdentity(ToolJobAnchor anchor) {
-        return anchor != null
-                && anchor.getWorkItemPlanGeneration() != null
-                && anchor.getWorkItemNodeId() != null
-                && !anchor.getWorkItemNodeId().isBlank()
-                && anchor.getWorkItemNodeAttempt() != null
-                && anchor.getWorkItemSegmentSequence() != null
-                && anchor.getWorkItemContextVersion() != null
-                && anchor.getWorkItemRunControlVersion() != null
-                && anchor.getWorkItemClaimEpoch() != null;
-    }
-
-    private NodeWorkItemIdentity anchorIdentity(String runId, ToolJobAnchor anchor) {
-        return new NodeWorkItemIdentity(runId, anchor.getWorkItemPlanGeneration(),
-                anchor.getWorkItemNodeId(), anchor.getWorkItemNodeAttempt(),
-                anchor.getWorkItemSegmentSequence());
-    }
-
     /**
      * 接纳一条刚建好的 Run。
      *
@@ -1252,17 +1100,6 @@ public class DualPoolRunAdmissionRegistry {
         return residueBlockedByVersion.getOrDefault(version, false);
     }
 
-    /**
-     * 返回本进程启动时已经严格核对过的长工具 Run。
-     *
-     * <p>通用工具锚点扫描有批次上限，不能用它证明所有双池遗留工作项都进入了本轮恢复。
-     * 这里的集合来自无批次遗漏的工作项扫描，只包含锚点身份与唯一未完成工作项完全一致、
-     * 且已经重新取得业务许可的 Run。</p>
-     */
-    public Set<String> startupRecoveredToolJobRunIds() {
-        return Set.copyOf(startupRecoveredRunIds);
-    }
-
     /** 启动时按分段行事实证明可恢复、且已经重新取得业务许可的完整 DAG Run。 */
     public Set<String> startupRecoveredWaitGroupRunIds() {
         return Set.copyOf(startupRecoveredWaitGroupRunIds);
@@ -1289,7 +1126,6 @@ public class DualPoolRunAdmissionRegistry {
             versions.put(version.name(), one);
         }
         snapshot.put("versions", versions);
-        snapshot.put("recoveredToolJobRunCount", startupRecoveredRunIds.size());
         snapshot.put("recoveredWaitGroupRunCount", startupRecoveredWaitGroupRunIds.size());
         snapshot.put("isolatedRunCount", isolatedRunReasons.size());
         // 运行期（遗留接管）也会隔离：这里报的是此刻全部被隔离的 Run 与原因，不只是启动时算出来的。
@@ -1457,12 +1293,9 @@ public class DualPoolRunAdmissionRegistry {
         }
         List<NodeWorkItem> items = workItemStore.listUnfinishedByRun(runId);
         if (version == SchedulerVersion.DUAL_POOL_V1) {
-            if (!recoverAnchoredToolJobRun(run, identitiesOf(items))) {
-                log.error("这条旧骨架 Run 的锚点证明不成立，普通扫描不接手: runId={} 未完成分段={}",
-                        runId, items.size());
-                return false;
-            }
-            return isAdmitted(runId);
+            // 旧骨架没有等待组分段事实，运行级锚点列已随迁移 031 删除，本进程不再接手。
+            log.warn("旧骨架 Run 不再恢复: runId={} 未完成分段={}", runId, items.size());
+            return false;
         }
         String refusal = waitGroupRunRecoveryRefusal(run, items);
         if (refusal != null) {

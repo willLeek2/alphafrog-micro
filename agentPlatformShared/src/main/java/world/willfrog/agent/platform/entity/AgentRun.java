@@ -7,9 +7,8 @@ import java.time.OffsetDateTime;
 /**
  * Agent Run 的数据库实体。
  *
- * <p>长工具上下文切换有两个持久化支点：{@link #status} 表示调度阶段，
- * {@link #toolJobAnchorJson} 保存可恢复的精确执行上下文。二者由 mapper 的条件更新共同维护；只改其中
- * 一个会产生“状态看似可恢复但没有上下文”或“旧 anchor 被新执行误用”的分裂状态。</p>
+ * <p>{@link #status} 表示调度阶段。第二版调度把长工具的可恢复上下文放在等待组与异步任务行上，
+ * 运行主表不再保存工具锚点；状态推进与任务事实由各自的表分别维护。</p>
  */
 @Data
 public class AgentRun {
@@ -22,7 +21,8 @@ public class AgentRun {
     /** 创建请求携带的泳道标签；主 Beta 和生产流量为 null。 */
     private String laneTag;
     /**
-     * 这个 Run 冻结的调度器版本，创建时一次写死、之后不再改；取值只有 LEGACY 与 DUAL_POOL_V1。
+     * 这个 Run 冻结的调度器版本，创建时一次写死、之后不再改。历史行可能是 {@code LEGACY}、
+     * {@code DUAL_POOL_V1} 或 {@code DUAL_POOL_V2}，新建一律 {@code DUAL_POOL_V2}。
      * 库里是原始字符串，读出来必须显式经过 {@code SchedulerVersion.fromWire}，未知取值失败关闭。
      */
     private String schedulerVersion;
@@ -63,18 +63,11 @@ public class AgentRun {
     private OffsetDateTime workspaceExpiredAt;
     private String ext; // JSON string
     /**
-     * 工作流级粗粒度恢复检查点。它只描述冻结 Plan 的执行边界，不保存长工具任务身份，
-     * 因此不能与 {@link #toolJobAnchorJson} 混用。
+     * 工作流级粗粒度恢复检查点。它只描述冻结 Plan 的执行边界，不保存长工具任务身份。
      */
     private String executionCheckpointJson;
     /** 服务重启后自动重新执行的次数；与 LLM HTTP retry、Todo retry 分开计数。 */
     private Integer restartAttempt;
-    /**
-     * 外部长工具的 durable anchor JSON。
-     * 包含 operation/toolCall/attempt 身份、todo 坐标、已完成结果、dataset snapshot、工具预算、
-     * terminal envelope、resume token/state/lease version；进程重启后仅凭数据库即可重建恢复流程。
-     */
-    private String toolJobAnchorJson;
 
     // List view metrics extracted from snapshot_json.observability.summary
     private Long durationMs;

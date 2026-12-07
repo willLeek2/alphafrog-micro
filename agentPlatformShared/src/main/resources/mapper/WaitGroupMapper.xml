@@ -200,11 +200,7 @@
              </otherwise>
            </choose>
            AND g.state IN ('WAITING', 'READY')
-           AND (
-               r.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED', 'CANCELING')
-               OR (r.status = 'WAITING_TOOL_JOB'
-                   AND r.tool_job_anchor_json -&gt;&gt; 'runDisposition' = 'CANCELED')
-           )
+           AND r.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED', 'CANCELING')
          ORDER BY g.id LIMIT #{limit}
     </select>
 

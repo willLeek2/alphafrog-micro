@@ -743,7 +743,6 @@ class Stage3WaitContractPostgresTest {
         child.setSnapshotJson("{}");
         child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
         child.setExt("{\"child_run\":true,\"parent_run_id\":\"" + parentRunId + "\"}");
-        child.setToolJobAnchorJson("{}");
         child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
         child.setPlanGeneration(-1);
         child.setRunControlVersion(0L);
@@ -773,7 +772,6 @@ class Stage3WaitContractPostgresTest {
         child.setSnapshotJson("{}");
         child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
         child.setExt("{\"child_run\":true,\"parent_run_id\":\"" + parentRunId + "\"}");
-        child.setToolJobAnchorJson("{}");
         child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
         child.setPlanGeneration(-1);
         child.setRunControlVersion(0L);
@@ -2803,7 +2801,6 @@ class Stage3WaitContractPostgresTest {
         run.setSnapshotJson("{}");
         run.setTtlExpiresAt(java.time.OffsetDateTime.now().plusHours(1));
         run.setExt("{}");
-        run.setToolJobAnchorJson("{}");
         run.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
         run.setPlanGeneration(0);
         run.setRunControlVersion(0L);
@@ -3226,7 +3223,6 @@ class Stage3WaitContractPostgresTest {
         run.setSnapshotJson("{}");
         run.setTtlExpiresAt(java.time.OffsetDateTime.now().plusHours(1));
         run.setExt("{}");
-        run.setToolJobAnchorJson("{}");
         run.setSchedulerVersion(schedulerVersion.name());
         run.setPlanGeneration(planGeneration);
         run.setRunControlVersion(runControlVersion);
@@ -3276,33 +3272,25 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 长工具挂起，走真实的 {@code suspendForToolJob} 语句：分段进 WAITING、租约写成空值，
+     * 长工具挂起后的持久状态：Run 切到 WAITING_TOOL_JOB，分段进 WAITING、租约写成空值，
      * 节点额度仍留在 CONFIRMED，等线程退出回执归还。
      *
-     * <p>该语句要求 Run 已经原子切到 WAITING_TOOL_JOB 且锚点里冻结了工作项身份与四类版本
-     * （生产由长工具收尾那一步写），这里按同样的字段造好前置再调用。</p>
+     * <p>旧的 {@code suspendForToolJob} 语句随运行表锚点列一起删除，这里用同样的列值直接造出
+     * 对账扫描关心的持久事实，不依赖已下线的语句。</p>
      */
     private static void suspendForLongTool(MybatisNodeWorkItemStore nodes, TransactionTemplate transaction,
                                            NodeWorkItemIdentity identity, int claimEpoch,
                                            String operationId, String toolCallId) throws Exception {
-        execute("UPDATE alphafrog_agent_run SET status = 'WAITING_TOOL_JOB', tool_job_anchor_json = '"
-                + longToolAnchor(identity, claimEpoch, operationId, toolCallId) + "'::jsonb "
-                + "WHERE id = '" + identity.runId() + "'");
-        transaction.executeWithoutResult(ignored -> assertThat(nodes.suspendForToolJob(
-                identity, new NodeWorkItemVersions(2L, 0L, claimEpoch), "exit-worker",
-                operationId, toolCallId, 1).applied()).isTrue());
-    }
-
-    /** 锚点里冻结的工作项身份与版本：与 suspendForToolJob 语句逐项比对的那几个字段。 */
-    private static String longToolAnchor(NodeWorkItemIdentity identity, int claimEpoch,
-                                         String operationId, String toolCallId) {
-        return "{\"operationId\":\"" + operationId + "\",\"toolCallId\":\"" + toolCallId
-                + "\",\"attempt\":1,\"workItemPlanGeneration\":" + identity.planGeneration()
-                + ",\"workItemNodeId\":\"" + identity.nodeId()
-                + "\",\"workItemNodeAttempt\":" + identity.nodeAttempt()
-                + ",\"workItemSegmentSequence\":" + identity.segmentSequence()
-                + ",\"workItemContextVersion\":2,\"workItemRunControlVersion\":0"
-                + ",\"workItemClaimEpoch\":" + claimEpoch + "}";
+        execute("UPDATE alphafrog_agent_run SET status = 'WAITING_TOOL_JOB' WHERE id = '"
+                + identity.runId() + "'");
+        execute("UPDATE alphafrog_agent_run_work_item SET state = 'WAITING', lease_expires_at = NULL, "
+                + "payload_json = payload_json || jsonb_build_object('toolJobWait', "
+                + "jsonb_build_object('operationId', '" + operationId + "', 'toolCallId', '"
+                + toolCallId + "', 'attempt', 1)) "
+                + "WHERE run_id = '" + identity.runId() + "' AND node_id = '" + identity.nodeId()
+                + "' AND plan_generation = " + identity.planGeneration()
+                + " AND node_attempt = " + identity.nodeAttempt()
+                + " AND segment_sequence = " + identity.segmentSequence());
     }
 
     /**
