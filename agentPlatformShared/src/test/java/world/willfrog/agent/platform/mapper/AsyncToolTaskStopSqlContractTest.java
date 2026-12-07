@@ -34,7 +34,7 @@ class AsyncToolTaskStopSqlContractTest {
         assertThat(ENSURE_STOP).as("补扫停机任务也要立刻到期")
                 .contains("next_poll_at = CURRENT_TIMESTAMP");
         assertThat(SCAN_STOP).as("到期时刻为空按立刻到期处理，停机意图不能因为少写一个时刻被跳过")
-                .contains("next_poll_at IS NULL OR next_poll_at");
+                .contains("t.next_poll_at IS NULL OR t.next_poll_at");
     }
 
     @Test

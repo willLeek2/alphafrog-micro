@@ -1049,6 +1049,28 @@ class Stage3WaitContractPostgresTest {
                 + fixture.groupId())).as("任务行随运行一起走").isZero();
     }
 
+    /**
+     * 修复回合判定要经等待组把运行、计划代际、节点与节点尝试四元组对上：任务行与等待组
+     * 都有 run_id、state、created_at，查询列不带表别名时 PostgreSQL 会报
+     * column reference "run_id" is ambiguous。这条用例真执行两条语句，防止只靠 Mockito
+     * 的单元测试再次放过同类问题。
+     */
+    @Test
+    void repairRoundLookupQueriesResolveAmbiguousColumnsAgainstWaitGroup() throws Exception {
+        GroupFixture fixture = suspendSimpleGroup("run-repair-lookup", 3, 0L);
+        execute("UPDATE alphafrog_agent_async_tool_task SET tool_name = 'otherTool' "
+                + "WHERE group_id = " + fixture.groupId() + " AND member_seq = 2");
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            AsyncToolTaskMapper mapper = session.getMapper(AsyncToolTaskMapper.class);
+            List<AsyncToolTask> pythonRows = mapper.listRecentByNodeAttempt(
+                    fixture.runId(), 0, "node-1", 0, "executePython", 10);
+            assertThat(pythonRows).as("按工具名过滤后应剩两条").hasSize(2);
+            List<AsyncToolTask> allRows = mapper.listRecentByNodeAttemptAllTools(
+                    fixture.runId(), 0, "node-1", 0, 10);
+            assertThat(allRows).as("不过滤工具名时应看到三条").hasSize(3);
+        }
+    }
+
     @Test
     void runIdempotencyColumnsArePairedAndUniquePerUser() throws Exception {
         createRunFor("run-idem-1", "user-idem", 0, 0L);
