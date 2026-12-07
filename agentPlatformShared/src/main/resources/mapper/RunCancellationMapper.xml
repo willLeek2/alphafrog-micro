@@ -53,7 +53,7 @@
                 ELSE COALESCE(CAST(#{snapshotJson} AS jsonb), '{}'::jsonb)
             END,
             run_control_version = CASE
-                WHEN scheduler_version IN ('DUAL_POOL_V1', 'DUAL_POOL_V2') THEN run_control_version + 1
+                WHEN scheduler_version = 'DUAL_POOL_V2' THEN run_control_version + 1
                 ELSE run_control_version
             END,
             ttl_expires_at = COALESCE(#{ttlExpiresAt}, ttl_expires_at),

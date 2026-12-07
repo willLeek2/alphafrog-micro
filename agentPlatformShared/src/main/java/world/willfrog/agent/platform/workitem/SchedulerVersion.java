@@ -27,8 +27,8 @@ public enum SchedulerVersion {
     /** 完整 DAG 与等待组：节点分段可挂整组工具，LINEAR 与 DAG 共用节点执行层。 */
     DUAL_POOL_V2;
 
-    /** 数据库列默认值与存量 Run 的回填值。 */
-    public static final SchedulerVersion DEFAULT_FOR_EXISTING_ROWS = LEGACY;
+    /** 新建 Run 的默认版本；存量历史行保留原值，不按这个常量回填。 */
+    public static final SchedulerVersion DEFAULT_FOR_EXISTING_ROWS = DUAL_POOL_V2;
 
     public static SchedulerVersion fromWire(String raw) {
         if (raw == null || raw.isBlank()) {

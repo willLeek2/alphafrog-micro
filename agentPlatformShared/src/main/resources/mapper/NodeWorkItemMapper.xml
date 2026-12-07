@@ -158,7 +158,7 @@
         SELECT
          #{item.runId}, #{item.planGeneration}, #{item.nodeId}, #{item.nodeAttempt}, #{item.segmentSequence},
          COALESCE(#{item.state}, 'RUNNABLE'), #{item.contextVersion}, #{item.runControlVersion},
-         COALESCE(#{item.claimEpoch}, 0), COALESCE(#{item.schedulerVersion}, 'DUAL_POOL_V1'),
+         COALESCE(#{item.claimEpoch}, 0), COALESCE(#{item.schedulerVersion}, 'DUAL_POOL_V2'),
          #{item.claimedBy}, #{item.leaseExpiresAt}, COALESCE(#{item.nextVisibleAt}, CURRENT_TIMESTAMP),
          COALESCE(#{item.runnableSince}, CURRENT_TIMESTAMP),
          COALESCE(CAST(#{item.payloadJson} AS jsonb), '{}'::jsonb)
@@ -174,7 +174,7 @@
               SELECT 1
               FROM alphafrog_agent_run owner_run
               WHERE owner_run.id = #{item.runId}
-                AND owner_run.scheduler_version = COALESCE(#{item.schedulerVersion}, 'DUAL_POOL_V1')
+                AND owner_run.scheduler_version = COALESCE(#{item.schedulerVersion}, 'DUAL_POOL_V2')
                 AND owner_run.plan_generation = #{item.planGeneration}
                 AND owner_run.run_control_version = #{item.runControlVersion}
                 AND owner_run.status IN (<include refid="liveRunStatuses"/>)
@@ -210,7 +210,7 @@
     <select id="scanClaimableAcrossDualPool" resultMap="NodeWorkItemResultMap">
         SELECT <include refid="workItemColumns"/>
         FROM alphafrog_agent_run_work_item
-        WHERE scheduler_version IN ('DUAL_POOL_V1', 'DUAL_POOL_V2')
+        WHERE scheduler_version = 'DUAL_POOL_V2'
           AND state IN ('RUNNABLE', 'RESUMABLE')
           AND next_visible_at &lt;= CURRENT_TIMESTAMP
         ORDER BY COALESCE((SELECT c.dispatch_served_round

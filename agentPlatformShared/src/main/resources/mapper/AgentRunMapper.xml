@@ -60,7 +60,7 @@
          CAST(#{planJson} AS jsonb), CAST(#{snapshotJson} AS jsonb), #{lastError}, #{ttlExpiresAt}, CAST(#{ext} AS jsonb),
          COALESCE(CAST(#{executionCheckpointJson} AS jsonb), '{}'::jsonb), COALESCE(#{restartAttempt}, 0),
          COALESCE(CAST(#{toolJobAnchorJson} AS jsonb), '{}'::jsonb),
-         COALESCE(#{schedulerVersion}, 'LEGACY'),
+         COALESCE(#{schedulerVersion}, 'DUAL_POOL_V2'),
          #{idempotencyKey}, #{requestDigest}, COALESCE(#{planGeneration}, -1),
          COALESCE(#{runControlVersion}, 0))
     </insert>
@@ -858,7 +858,7 @@
         SET status = 'CANCELED',
             snapshot_json = <include refid="snapshotPreservingDataAnalysisObservability"/>,
             run_control_version = CASE
-                WHEN scheduler_version IN ('DUAL_POOL_V1', 'DUAL_POOL_V2') THEN run_control_version + 1
+                WHEN scheduler_version = 'DUAL_POOL_V2' THEN run_control_version + 1
                 ELSE run_control_version
             END,
             ttl_expires_at = #{ttlExpiresAt},

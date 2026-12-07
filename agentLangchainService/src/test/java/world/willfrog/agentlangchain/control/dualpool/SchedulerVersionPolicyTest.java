@@ -22,12 +22,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * 新 Run 调度器版本的解析规则。
  *
- * <p>盯两件事：认不出的版本必须失败关闭；进程终止演练开关只能改默认值，不能改写显式配置的版本。</p>
+ * <p>盯一件事：认不出的版本必须失败关闭，没配置时使用第二版作为默认值。</p>
  */
 class SchedulerVersionPolicyTest {
 
     private static final String VERSION_KEY = "agent.langchain.dual-pool.new-run-scheduler-version";
-    private static final String HALT_KEY = "agent.tool-job.fault-injection.allow-process-halt";
 
     private static SchedulerVersionPolicy policy(MockEnvironment environment) {
         // 与生产同一条路：版本由设置解析组件按「热配置 → 环境属性 → 代码默认」取，这里只给环境属性。
@@ -35,57 +34,8 @@ class SchedulerVersionPolicyTest {
     }
 
     @Test
-    void unconfiguredFallsBackToLegacy() {
-        assertThat(policy(new MockEnvironment()).versionForNewRun()).isEqualTo("LEGACY");
-    }
-
-    @Test
-    void explicitDualPoolV1IsKept() {
-        MockEnvironment environment = new MockEnvironment().withProperty(VERSION_KEY, "DUAL_POOL_V1");
-        assertThat(policy(environment).versionForNewRun()).isEqualTo("DUAL_POOL_V1");
-    }
-
-    @Test
-    void haltSwitchOnlyMovesTheDefaultToDualPoolV1() {
-        MockEnvironment environment = new MockEnvironment().withProperty(HALT_KEY, "true");
-        assertThat(policy(environment).versionForNewRun())
-                .as("泳道显式授权进程终止演练时，没配置版本的新 Run 进双池")
-                .isEqualTo("DUAL_POOL_V1");
-    }
-
-    @Test
-    void haltSwitchDoesNotRewriteAnExplicitLegacy() {
-        MockEnvironment environment = new MockEnvironment()
-                .withProperty(HALT_KEY, "true")
-                .withProperty(VERSION_KEY, "LEGACY");
-        assertThat(policy(environment).versionForNewRun())
-                .as("显式写了 LEGACY 就是要在旧入口上跑：演练开关只改默认值，不改操作人写下的版本")
-                .isEqualTo("LEGACY");
-    }
-
-    /**
-     * 演练开关改了默认值时，读数里要能看出「配置没写、生效的是演练后的版本」。
-     *
-     * <p>健康接口显示配置值、新 Run 却落库另一个版本，操作人会按错的版本验收。</p>
-     */
-    @Test
-    void theSettingsReportBothTheConfiguredValueAndTheDrilledOne() {
-        MockEnvironment environment = new MockEnvironment().withProperty(HALT_KEY, "true");
-        DualPoolSchedulerSettings.Setting version =
-                new DualPoolSchedulerSettings(null, environment).newRunSchedulerVersion();
-
-        assertThat(version.textValue()).isEqualTo("DUAL_POOL_V1");
-        assertThat(version.requested()).as("请求值：一层都没配，用代码默认").isEqualTo("LEGACY");
-        assertThat(version.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_DEFAULT);
-        assertThat(version.rejection()).contains("演练开关");
-    }
-
-    @Test
-    void haltSwitchDoesNotRewriteAnExplicitDualPoolV1() {
-        MockEnvironment environment = new MockEnvironment()
-                .withProperty(HALT_KEY, "true")
-                .withProperty(VERSION_KEY, "DUAL_POOL_V1");
-        assertThat(policy(environment).versionForNewRun()).isEqualTo("DUAL_POOL_V1");
+    void unconfiguredFallsBackToDualPoolV2() {
+        assertThat(policy(new MockEnvironment()).versionForNewRun()).isEqualTo("DUAL_POOL_V2");
     }
 
     @Test
@@ -93,16 +43,6 @@ class SchedulerVersionPolicyTest {
         MockEnvironment environment = new MockEnvironment().withProperty(VERSION_KEY, "DUAL_POOL_V2");
         assertThat(policy(environment).versionForNewRun())
                 .as("显式配置的新版本要原样用上：执行链已接通，用不用由配置决定")
-                .isEqualTo("DUAL_POOL_V2");
-    }
-
-    @Test
-    void explicitDualPoolV2IsNotRewrittenByTheHaltSwitch() {
-        MockEnvironment environment = new MockEnvironment()
-                .withProperty(VERSION_KEY, "DUAL_POOL_V2")
-                .withProperty(HALT_KEY, "true");
-        assertThat(policy(environment).versionForNewRun())
-                .as("演练开关不得把显式配置的版本悄悄改成另一个版本")
                 .isEqualTo("DUAL_POOL_V2");
     }
 

@@ -169,8 +169,8 @@ public class AgentRunEventService {
     /**
      * 创建并冻结部署身份。调用方只能传入当前服务实例已经验证过的可信值。
      *
-     * <p>这个旧重载不接收调度器版本，固定按 {@link SchedulerVersion#DEFAULT_FOR_EXISTING_ROWS}（LEGACY）创建，
-     * 与存量 Run 的取值一致。要用新路径的调用方走带版本的重载。</p>
+     * <p>这个重载不接收调度器版本，固定按 {@link SchedulerVersion#DEFAULT_FOR_EXISTING_ROWS}
+     * （{@code DUAL_POOL_V2}）创建。读取了调度器版本开关的调用方走带版本的重载。</p>
      */
     public RunCreation createRun(String userId,
                               String message,

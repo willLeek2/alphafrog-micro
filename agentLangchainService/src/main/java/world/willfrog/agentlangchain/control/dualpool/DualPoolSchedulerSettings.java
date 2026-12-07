@@ -116,12 +116,9 @@ public class DualPoolSchedulerSettings {
     public static final String KEY_NODE_EXIT_RECONCILE_INITIAL_MS = "agent.langchain.dual-pool.node-exit-reconcile-initial-ms";
     public static final String KEY_NODE_EXIT_RECONCILE_INTERVAL_MS = "agent.langchain.dual-pool.node-exit-reconcile-interval-ms";
 
-    /** 演练开关：只在版本来自代码默认时把它推进双池，显式配置的版本不被它改写。 */
-    public static final String KEY_HALT_DRILL = "agent.tool-job.fault-injection.allow-process-halt";
-
     /**
      * 泳道容器由部署控制器写入。有值时，这一进程必须用 Nacos 覆盖里的调度器版本冻结新 Run，
-     * 不能回落到环境属性里的 LEGACY。
+     * 不能回落到环境属性里的默认值。
      */
     public static final String LANE_TRAFFIC_SCOPE_ID = "AF_LANE_TRAFFIC_SCOPE_ID";
 
@@ -199,15 +196,11 @@ public class DualPoolSchedulerSettings {
     }
 
     /**
-     * 新 Run 用哪个调度器版本：读到的配置值，加上演练开关之后的实际生效值。
+     * 新 Run 用哪个调度器版本：读到的配置值，没有配置时使用代码默认值。
      *
-     * <p>与其余参数不同，这里认不出的值**不往下一层落**：一个写错的版本名如果悄悄回落到旧版本，
+     * <p>与其余参数不同，这里认不出的值**不往下一层落**：一个写错的版本名如果悄悄回落到默认版本，
      * 看到的现象是「配了新版本，跑的还是旧版本」，那比明确报错更难查。所以生效值仍然是「配置了什么
      * 就是什么」，认不出时由版本解析那一处对新 Run 失败关闭；读数里会写明这个值不被认识。</p>
-     *
-     * <p>进程终止演练开关只覆盖**代码默认值**：只有一层都没配、停在内置的 LEGACY 上时，它才把新 Run
-     * 推进双池 V1。热配置或环境属性里显式写下的版本（包括显式写 LEGACY）是操作人的选择，不被它改写——
-     * 否则泳道没法用配置切回旧入口，读数里显示的版本也对不上新 Run 真正落库的那个。</p>
      */
     public Setting newRunSchedulerVersion() {
         return newRunSchedulerVersion(resolver());
@@ -247,26 +240,13 @@ public class DualPoolSchedulerSettings {
     /** 与上面同一个判断，只是复用调用方已经取好的那一份热配置快照（一次读数里只取一份）。 */
     private Setting newRunSchedulerVersion(Resolver resolver) {
         Setting configured = resolver.text(KEY_NEW_RUN_SCHEDULER_VERSION,
-                AgentLlmProperties.Scheduler::getNewRunSchedulerVersion, SchedulerVersion.LEGACY.name());
+                AgentLlmProperties.Scheduler::getNewRunSchedulerVersion, SchedulerVersion.DUAL_POOL_V2.name());
         String raw = configured.textValue();
         if (!knownVersion(raw)) {
             return new Setting(raw, configured.source(), true,
                     "认不出的调度器版本，新 Run 会被拒绝：" + raw);
         }
-        if (!SchedulerVersion.LEGACY.name().equals(raw)
-                || !SOURCE_DEFAULT.equals(configured.source())
-                || !haltDrillOn()) {
-            return configured;
-        }
-        return new Setting(SchedulerVersion.DUAL_POOL_V1.name(), configured.source(), true,
-                "没有配置新 Run 的调度器版本，进程终止演练开关把默认值改成了 "
-                        + SchedulerVersion.DUAL_POOL_V1.name(),
-                raw, null);
-    }
-
-    /** 进程终止演练开关：只有隔离的长工具验收泳道会显式打开它。 */
-    private boolean haltDrillOn() {
-        return environment.getProperty(KEY_HALT_DRILL, Boolean.class, false);
+        return configured;
     }
 
     /** 这个版本名是不是已知的四个取值之一；只做判断，不抛异常（读数要能把错的也读出来）。 */

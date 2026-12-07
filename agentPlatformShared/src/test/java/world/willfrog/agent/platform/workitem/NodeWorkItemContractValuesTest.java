@@ -77,7 +77,7 @@ class NodeWorkItemContractValuesTest {
 
     @Test
     void existingRowsDefaultToLegacy() {
-        assertThat(SchedulerVersion.DEFAULT_FOR_EXISTING_ROWS).isEqualTo(SchedulerVersion.LEGACY);
+        assertThat(SchedulerVersion.DEFAULT_FOR_EXISTING_ROWS).isEqualTo(SchedulerVersion.DUAL_POOL_V2);
         assertThat(SchedulerVersion.LEGACY.isDualPool()).isFalse();
         assertThat(SchedulerVersion.DUAL_POOL_V1.isDualPool()).isTrue();
         assertThat(SchedulerVersion.DUAL_POOL_V2.isDualPool())

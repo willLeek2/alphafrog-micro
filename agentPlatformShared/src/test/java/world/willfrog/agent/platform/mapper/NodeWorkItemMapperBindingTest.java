@@ -478,7 +478,7 @@ class NodeWorkItemMapperBindingTest {
                 .contains("expires_at > CURRENT_TIMESTAMP");
         assertThat(insert).as("父 Run 那一层：调度器版本、计划代际、控制版本逐项相等")
                 .contains("FROM alphafrog_agent_run owner_run")
-                .contains("owner_run.scheduler_version = COALESCE(?, 'DUAL_POOL_V1')")
+                .contains("owner_run.scheduler_version = COALESCE(?, 'DUAL_POOL_V2')")
                 .contains("owner_run.plan_generation = ?")
                 .contains("owner_run.run_control_version = ?");
         assertThat(insert).as("父 Run 还得停在能接着跑的状态上：与 requeueAbandonedClaim 用的是同一份清单")
@@ -494,8 +494,8 @@ class NodeWorkItemMapperBindingTest {
     void globalDispatchScanIsOneCandidateSetOrderedByDispatchRotation() {
         String sql = normalized(configuration.getMappedStatement(NAMESPACE + ".scanClaimableAcrossDualPool")
                 .getSqlSource().getBoundSql(dummyParams("scanClaimableAcrossDualPool")).getSql());
-        assertThat(sql).as("双池家族的版本列在同一份候选里，不是每种版本各扫一次")
-                .contains("scheduler_version IN ('DUAL_POOL_V1', 'DUAL_POOL_V2')")
+        assertThat(sql).as("派发扫描只取第二版的分段")
+                .contains("scheduler_version = 'DUAL_POOL_V2'")
                 .doesNotContain("scheduler_version = ?");
         assertThat(sql).as("只取到期可领取的分段")
                 .contains("state IN ('RUNNABLE', 'RESUMABLE')")
