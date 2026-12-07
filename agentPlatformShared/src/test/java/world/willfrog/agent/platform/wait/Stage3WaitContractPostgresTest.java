@@ -25,6 +25,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.platform.capacity.MybatisSchedulerStateStore;
 import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
@@ -227,7 +228,7 @@ class Stage3WaitContractPostgresTest {
         WaitSuspensionResult suspended = transaction.execute(ignored -> waits.suspendSegment(
                 new WaitSuspensionRequest(first, new NodeWorkItemVersions(2L, 0L, firstClaim.claimEpoch()),
                         "tree-worker", 0, SchedulerVersion.DUAL_POOL_V2,
-                        List.of(new WaitMemberDraft(0, "tree-call", "executePython", null)),
+                        List.of(new WaitMemberDraft(0, "tree-call", "executePython", AsyncToolTaskKind.SANDBOX_TOOL, null)),
                         "{\"waitSuspension\":true}", "{\"checkpoint\":\"tree\"}")));
         assertThat(suspended).isNotNull();
         assertThat(suspended.suspended()).isTrue();
@@ -3938,7 +3939,7 @@ class Stage3WaitContractPostgresTest {
         List<WaitMemberDraft> members = new ArrayList<>();
         for (int index = 0; index < memberCount; index++) {
             members.add(new WaitMemberDraft(index, "call-" + (char) ('a' + index), "executePython",
-                    null));
+                    AsyncToolTaskKind.SANDBOX_TOOL, null));
         }
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
@@ -4246,8 +4247,8 @@ class Stage3WaitContractPostgresTest {
     /** 再报一次同一段的挂起：用来验「旧计划的挂起整条不生效」。 */
     private static WaitSuspensionResult suspendAgain(String runId, int planGeneration, long runControlVersion) {
         List<WaitMemberDraft> members = List.of(
-                new WaitMemberDraft(0, "call-a", "executePython", null),
-                new WaitMemberDraft(1, "call-b", "executePython", null));
+                new WaitMemberDraft(0, "call-a", "executePython", AsyncToolTaskKind.SANDBOX_TOOL, null),
+                new WaitMemberDraft(1, "call-b", "executePython", AsyncToolTaskKind.SANDBOX_TOOL, null));
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
             return store.suspendSegment(new WaitSuspensionRequest(
@@ -4311,7 +4312,7 @@ class Stage3WaitContractPostgresTest {
                 new NodeWorkItemIdentity(runId, 0, "node-1", 0, 0),
                 new NodeWorkItemVersions(2L, 0L, 3), "worker-1", 0,
                 SchedulerVersion.DUAL_POOL_V2,
-                List.of(new WaitMemberDraft(0, "call-a", "executePython", null)),
+                List.of(new WaitMemberDraft(0, "call-a", "executePython", AsyncToolTaskKind.SANDBOX_TOOL, null)),
                 "{\"waitSuspension\":true}", "{\"checkpoint\":\"external\"}"));
         assertThat(result.suspended()).isTrue();
         return result.groupId();
@@ -4320,7 +4321,8 @@ class Stage3WaitContractPostgresTest {
     private static long suspendChildGroup(String runId, List<String> toolCallIds) {
         List<WaitMemberDraft> members = new ArrayList<>();
         for (int index = 0; index < toolCallIds.size(); index++) {
-            members.add(new WaitMemberDraft(index, toolCallIds.get(index), "spawnSubAgent", null));
+            members.add(new WaitMemberDraft(index, toolCallIds.get(index), "spawnSubAgent",
+                    AsyncToolTaskKind.CHILD_RUN_WAIT, null));
         }
         WaitGroupStore store = new MybatisWaitGroupStore(
                 new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitGroupMapper.class));

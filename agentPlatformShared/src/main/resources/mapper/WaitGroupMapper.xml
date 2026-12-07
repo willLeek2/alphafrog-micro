@@ -1277,7 +1277,7 @@
           AND r.plan_generation = g.plan_generation
           AND g.id = #{groupId} AND g.state = 'WAITING'
           AND m.member_identity = #{memberIdentity} AND m.state = 'PENDING'
-          AND m.tool_name = 'executeQuery'
+          AND m.job_kind = 'SANDBOX_TOOL'
           AND m.external_operation_id = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'operationId'
           AND (m.request_json = '{}'::jsonb OR m.request_json = CAST(#{proofJson} AS jsonb))
           AND g.plan_generation = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemPlanGeneration')::int
@@ -1322,7 +1322,7 @@
         WHERE t.group_id = #{groupId}
           AND t.member_identity = #{memberIdentity}
           AND t.state IN ('PENDING', 'RUNNING')
-          AND t.tool_name = 'executePython'
+          AND t.job_kind = 'SANDBOX_TOOL'
           AND t.external_operation_id = #{operationId}
           AND t.request_json -&gt;&gt; 'operationId' = #{operationId}
           AND t.request_json -&gt;&gt; 'requestFingerprint' = #{expectedFingerprint}
@@ -1434,7 +1434,7 @@
           FROM alphafrog_agent_run r
          WHERE r.id = #{runId} AND t.run_id = r.id
            AND r.workspace_expired_at IS NOT NULL
-           AND t.tool_name = 'executePython'
+           AND t.job_kind = 'SANDBOX_TOOL'
            -- 终态且没有未确认的停机尾巴，才允许丢掉请求正文。
            AND t.state IN ('SUCCEEDED', 'FAILED', 'CANCELED')
            AND (t.stop_state IS NULL OR t.stop_state = 'CONFIRMED')

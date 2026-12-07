@@ -148,7 +148,7 @@
           AND g.state = 'WAITING'
           AND m.member_identity = #{request.parentMemberIdentity}
           AND m.tool_call_id = #{request.toolCallId}
-          AND m.tool_name = 'spawnSubAgent'
+          AND m.job_kind = 'CHILD_RUN_WAIT'
     </select>
 
     <select id="parentWaitMemberStillOpen" resultType="java.lang.Integer">
@@ -335,13 +335,12 @@
            AND i.state IN ('ACCEPTED', 'TERMINAL')
            AND i.physical_stopped_at IS NULL
            AND child.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
-           AND COALESCE(child.tool_job_anchor_json, '{}'::jsonb) = '{}'::jsonb
             AND NOT EXISTS (
                 SELECT 1 FROM alphafrog_agent_async_tool_task t
                  WHERE t.run_id = child.id
                    AND NOT (
                      (t.state IN ('SUCCEEDED', 'FAILED')
-                      AND (t.tool_name &lt;&gt; 'executePython'
+                      AND (t.job_kind &lt;&gt; 'SANDBOX_TOOL'
                            OR (t.external_operation_id IS NULL AND t.request_json = '{}'::jsonb)
                            OR EXISTS (
                          SELECT 1
@@ -356,12 +355,12 @@
                             AND terminal.call #&gt;&gt; '{reservation,state}' = 'TERMINAL_CONFIRMED'
                             AND NULLIF(terminal.call -&gt;&gt; 'terminalStatus', '') IS NOT NULL
                             AND NULLIF(terminal.call -&gt;&gt; 'terminalAt', '') IS NOT NULL)))
-                     OR (t.state = 'FAILED' AND t.tool_name = 'executePython'
+                     OR (t.state = 'FAILED' AND t.job_kind = 'SANDBOX_TOOL'
                          AND t.request_json = '{}'::jsonb)
-                     OR (t.state = 'CANCELED' AND t.tool_name &lt;&gt; 'executePython')
-                     OR (t.state = 'CANCELED' AND t.tool_name = 'executePython'
+                     OR (t.state = 'CANCELED' AND t.job_kind &lt;&gt; 'SANDBOX_TOOL')
+                     OR (t.state = 'CANCELED' AND t.job_kind = 'SANDBOX_TOOL'
                          AND t.request_json = '{}'::jsonb)
-                     OR (t.state = 'CANCELED' AND t.tool_name = 'executePython'
+                     OR (t.state = 'CANCELED' AND t.job_kind = 'SANDBOX_TOOL'
                          AND t.external_operation_id IS NOT NULL
                          AND t.stop_state = 'CONFIRMED'
                          AND t.task_id IS NOT NULL

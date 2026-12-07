@@ -15,7 +15,7 @@ class SqlMemberPreparingMapperBindingTest {
         var owner = config.getMappedStatement(WaitGroupMapper.class.getName() + ".countPreparingSqlMemberOwner")
                 .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member", "anchorJson", "{}", "proofJson", "{}"));
         assertThat(owner.getSql()).contains("r.status = 'EXECUTING'", "g.state = 'WAITING'", "m.state = 'PENDING'",
-                "m.tool_name = 'executeQuery'", "b.state = 'CONFIRMED'", "wi.state = 'RESULT_COMMITTED'",
+                "m.job_kind = 'SANDBOX_TOOL'", "b.state = 'CONFIRMED'", "wi.state = 'RESULT_COMMITTED'",
                 "'workItemPlanGeneration'", "'workItemNodeId'", "'workItemNodeAttempt'", "'workItemSegmentSequence'",
                 "'workItemRunControlVersion'", "'workItemContextVersion'", "'workItemClaimEpoch'", "'workItemClaimedBy'");
         assertThat(config.getMappedStatement(WaitGroupMapper.class.getName() + ".lockPreparingSqlMemberContext")
@@ -38,7 +38,7 @@ class SqlMemberPreparingMapperBindingTest {
         Configuration members = mapper(WaitGroupMapper.class, "mapper/WaitGroupMapper.xml");
         var sql = members.getMappedStatement(WaitGroupMapper.class.getName() + ".completeMember")
                 .getBoundSql(Map.of()).getSql().replaceAll("\\s+", " ");
-        assertThat(sql).contains("t.state = 'PENDING' AND t.tool_name IN ('executePython', 'executeQuery')");
+        assertThat(sql).contains("t.state = 'PENDING' AND t.job_kind = 'SANDBOX_TOOL'");
     }
 
     private Configuration mapper(Class<?> type, String path) throws Exception {
