@@ -823,19 +823,23 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
      *
      * <p>部署身份还没注入时不扫。一条失败不影响后面的运行。</p>
      */
-    private void sweepTerminalResidue(int limit) {
+    private boolean sweepTerminalResidue(int limit) {
         if (ownership == null || settings == null || limit <= 0) {
-            return;
+            return false;
         }
         List<String> runIds = workItemStore.listTerminalRunIdsWithUnfinishedWork(
                 ownership.currentDeploymentId(), settings.processLaneTag(), limit);
+        boolean wrote = false;
         for (String runId : runIds) {
             try {
-                closeIfTerminal(runId);
+                if (closeIfTerminal(runId)) {
+                    wrote = true;
+                }
             } catch (RuntimeException failure) {
                 log.error("终态残留处理失败，本轮继续下一条: runId={}", runId, failure);
             }
         }
+        return wrote;
     }
 
     /**
@@ -1285,23 +1289,23 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
      * 这样进程重启后或者内存提示丢光时，图仍然会被重新发现；另一路是本进程记住的 Run，用于刚受理、
      * 还没写进轮转表的那些。两路都只出还活着的双池 Run，按第一次出现的顺序去重。</p>
      *
-     * <p>每一轮开始先推进全局轮次号，再把上一轮没被服务到的记录的「连续错过轮数」刷新一遍：
-     * 这两个数是公平性的观测事实，只在每轮结束处更新。</p>
+     * <p>推进轮次号与刷新「连续错过轮数」只在真有候选被服务、本地确有已受理的 Run，
+     * 或者本轮确实发生了收尾写库时执行。库里只剩已下线版本的历史行时，这一轮按空闲处理，
+     * 不写调度轮次表。</p>
      */
     @Override
     public List<RunCoordinationHint> scanRunnableRuns(int limit) {
         if (limit <= 0) {
             return List.of();
         }
-        sweepTerminalResidue(limit);
+        boolean wroteThisRound = sweepTerminalResidue(limit);
         List<RunCoordination> dueCandidates = scanDueCandidates(limit);
-        if (dueCandidates.isEmpty() && admissionRegistry.snapshotRunIds().isEmpty()) {
-            // 空闲：既没有到期候选，也没有本地已受理的 Run。刷新与推进轮次表都是空操作，
-            // 整轮直接返回，「空闲期不写调度轮次表」就在这里兑现。
+        Set<String> locallyAdmittedRunIds = admissionRegistry.snapshotRunIds();
+        if (dueCandidates.isEmpty() && locallyAdmittedRunIds.isEmpty() && !wroteThisRound) {
+            // 空闲：既没有到期候选，也没有本地已受理的 Run，本轮也没有收尾写库。刷新与推进
+            // 轮次表都是空操作，整轮直接返回，「空闲期不写调度轮次表」就在这里兑现。
             return List.of();
         }
-        refreshRoundCounters();
-        long round = stateStore.currentRound(SchedulerRoundScope.RUN_COORDINATION);
         LinkedHashMap<String, AgentRun> candidates = new LinkedHashMap<>();
         long leaseMissThisRound = 0L;
         long isolatedThisRound = 0L;
@@ -1325,7 +1329,9 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             } catch (RuntimeException unknownVersion) {
                 // 冻结版本读不出来。先看终态：已经是终态的不能改写，交给终态残留处理。
                 if (isTerminal(run.getStatus())) {
-                    closeIfTerminal(run.getId());
+                    if (closeIfTerminal(run.getId())) {
+                        wroteThisRound = true;
+                    }
                     continue;
                 }
                 if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
@@ -1345,6 +1351,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 isolatedThisRound++;
                 long isolated = routingIsolated.incrementAndGet();
                 if (admissionRegistry.settleUnreadableVersionRun(run)) {
+                    wroteThisRound = true;
                     log.error("协调候选里的调度器版本读不出来，已把所属运行标为失败: runId={} version={} 累计{}条",
                             due.getRunId(), run.getSchedulerVersion(), isolated);
                 } else if (isolated == 1L || isolated % 1000L == 0L) {
@@ -1379,6 +1386,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 }
                 try {
                     eventService.closeUnacceptedCreate(run.getId(), run.getUserId(), "create_incomplete");
+                    wroteThisRound = true;
                 } catch (RuntimeException failure) {
                     log.error("关闭未受理创建失败，本轮继续扫描下一条: runId={}", run.getId(), failure);
                 }
@@ -1390,6 +1398,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 // 别人还握着服务所有权。创建时的到期时间已经过了，并且部署、泳道一致时，
                 // 强制接手后立刻收成过期。没到期、或状态不在可处理的几种里，这一轮仍不碰。
                 if (forceExpirePastDeadline(run, existing)) {
+                    wroteThisRound = true;
                     continue;
                 }
                 leaseMissThisRound++;
@@ -1407,8 +1416,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         leaseNotAcquiredLastRound = leaseMissThisRound;
         routingIsolatedLastRound = isolatedThisRound;
 
-        for (String locallyAdmitted : admissionRegistry.snapshotRunIds()) {
+        for (String locallyAdmitted : locallyAdmittedRunIds) {
             candidates.computeIfAbsent(locallyAdmitted, runMapper::findById);
+        }
+        // 只有真有事情要服务时才推进轮次。候选全是已下线历史行、本地也没有已受理 Run 时，
+        // 这一轮什么也做不了，不能为了记账每秒写一次轮次表（P5 的空闲零写库）。
+        if (!candidates.isEmpty() || !locallyAdmittedRunIds.isEmpty() || wroteThisRound) {
+            refreshRoundCounters();
         }
 
         List<RunCoordinationHint> hints = new ArrayList<>();

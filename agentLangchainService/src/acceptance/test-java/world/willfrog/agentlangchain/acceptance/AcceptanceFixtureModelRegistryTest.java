@@ -153,17 +153,22 @@ class AcceptanceFixtureModelRegistryTest {
     }
 
     @Test
-    void aRunOnTheLegacySchedulerIsRefusedInsteadOfHandedTheScript() throws Exception {
-        AcceptanceFixtureModelRegistry registry = registry();
-        when(store.find(LANE, GENERATION, "fx-1"))
-                .thenReturn(Optional.of(row(true, future(), GOOD_SCRIPT)));
-        AgentRun run = fixtureRun("fx-1");
-        run.setSchedulerVersion(SchedulerVersion.LEGACY.name());
+    void aRunOnARetiredSchedulerIsRefusedInsteadOfHandedTheScript() throws Exception {
+        // 两个历史版本的原始字符串仍可能留在库里。枚举常量已经删除，这里按原始字符串造数据，
+        // 核对预置数据层对历史行的拒绝：认不出「一个分段一次模型调用」就不发脚本。
+        for (String retired : new String[]{"LEGACY", "DUAL_POOL_V1"}) {
+            AcceptanceFixtureModelRegistry registry = registry();
+            when(store.find(LANE, GENERATION, "fx-1"))
+                    .thenReturn(Optional.of(row(true, future(), GOOD_SCRIPT)));
+            AgentRun run = fixtureRun("fx-1");
+            run.setSchedulerVersion(retired);
 
-        assertThatThrownBy(() -> registry.stageForRun(run))
-                .isInstanceOf(AcceptanceFixtureExecutionException.class)
-                .satisfies(e -> assertThat(code(e)).isEqualTo("acceptance_fixture_scheduler_version_unusable"))
-                .hasMessageContaining("一个分段一次模型调用");
+            assertThatThrownBy(() -> registry.stageForRun(run))
+                    .as("历史版本 " + retired)
+                    .isInstanceOf(AcceptanceFixtureExecutionException.class)
+                    .satisfies(e -> assertThat(code(e)).isEqualTo("acceptance_fixture_scheduler_version_unusable"))
+                    .hasMessageContaining("一个分段一次模型调用");
+        }
     }
 
     @Test

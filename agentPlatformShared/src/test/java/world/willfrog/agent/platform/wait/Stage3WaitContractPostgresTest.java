@@ -3074,6 +3074,55 @@ class Stage3WaitContractPostgresTest {
                 + runId + "'")).as("提交之后恰好一条").isEqualTo(1);
     }
 
+    /**
+     * 暂停、恢复、追问三条控制写入只为当前可执行版本递增控制版本与计划代际。
+     *
+     * <p>版本分支只能认 {@code DUAL_POOL_V2}：写错成已下线版本时，当前运行会走 ELSE 分支，
+     * 控制版本不前进，暂停或恢复之前还没结束的旧工作项与等待组结果仍能写回，版本栅栏等于没有。</p>
+     */
+    @Test
+    void controlWritesBumpVersionsOnlyForDualPoolV2() throws Exception {
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        AgentRunMapper runs = template.getMapper(AgentRunMapper.class);
+
+        String paused = "run-version-pause";
+        createRun(paused, 0, 0L);
+        assertThat(runs.pauseSnapshotWithTtl(paused, "user-1", AgentRunStatus.EXECUTING, "{}",
+                OffsetDateTime.now().plusMinutes(5))).isEqualTo(1);
+        AgentRun pausedRow = runs.findById(paused);
+        assertThat(pausedRow.getStatus()).isEqualTo(AgentRunStatus.WAITING);
+        assertThat(pausedRow.getRunControlVersion()).isEqualTo(1L);
+
+        String resumed = "run-version-resume";
+        createRun(resumed, 2, 3L);
+        execute("UPDATE alphafrog_agent_run SET status = 'FAILED' WHERE id = '" + resumed + "'");
+        assertThat(runs.resetForResume(resumed, "user-1", OffsetDateTime.now().plusMinutes(5)))
+                .isEqualTo(1);
+        AgentRun resumedRow = runs.findById(resumed);
+        assertThat(resumedRow.getStatus()).isEqualTo(AgentRunStatus.RECEIVED);
+        assertThat(resumedRow.getPlanGeneration()).isEqualTo(3);
+        assertThat(resumedRow.getRunControlVersion()).isEqualTo(4L);
+
+        String followUp = "run-version-follow-up";
+        createRun(followUp, 2, 3L);
+        execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED' WHERE id = '" + followUp + "'");
+        assertThat(runs.admitFollowUpForDeployment(followUp, "user-1", "stable", null,
+                OffsetDateTime.now().plusMinutes(5))).isEqualTo(1);
+        AgentRun followUpRow = runs.findById(followUp);
+        assertThat(followUpRow.getStatus()).isEqualTo(AgentRunStatus.RECEIVED);
+        assertThat(followUpRow.getPlanGeneration()).isEqualTo(3);
+        assertThat(followUpRow.getRunControlVersion()).isEqualTo(4L);
+
+        // 历史版本留在库里：语句能执行，但两列都不前进，避免误改已下线版本的运行。
+        String retired = "run-version-retired";
+        createRun(retired, 2, 3L);
+        execute("UPDATE alphafrog_agent_run SET scheduler_version = 'LEGACY' WHERE id = '" + retired + "'");
+        assertThat(runs.pauseSnapshotWithTtl(retired, "user-1", AgentRunStatus.EXECUTING, "{}",
+                OffsetDateTime.now().plusMinutes(5))).isEqualTo(1);
+        AgentRun retiredRow = runs.findById(retired);
+        assertThat(retiredRow.getRunControlVersion()).isEqualTo(3L);
+    }
+
     // ==================== 语句与工具 ====================
 
     /**

@@ -439,7 +439,11 @@ public class LangchainLinearRunPipelineImpl {
                 }
             }
             String field = LangchainTodoNodeResult.routeFailureMetadataField(failureMetadata);
-            if (field != null && "TODO_NODE_FAILED".equals(eventType)) {
+            // 失败事件与修复事件都要带上结构化元数据：修复回合的 python_repair_attempt、
+            // failed_request_count、exit_reason 只在 TODO_NODE_REPAIRING 上出现，漏掉就会把
+            // 修复轮次和失败统计静默丢掉。
+            if (field != null
+                    && ("TODO_NODE_FAILED".equals(eventType) || "TODO_NODE_REPAIRING".equals(eventType))) {
                 payload.put(field, failureMetadata);
             }
         }

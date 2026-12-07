@@ -669,7 +669,7 @@
         SET status = 'WAITING',
             snapshot_json = <include refid="snapshotPreservingDataAnalysisObservability"/>,
             run_control_version = CASE
-                WHEN scheduler_version = 'DUAL_POOL_V1' THEN run_control_version + 1
+                WHEN scheduler_version = 'DUAL_POOL_V2' THEN run_control_version + 1
                 ELSE run_control_version
             END,
             ttl_expires_at = #{ttlExpiresAt},
@@ -707,11 +707,11 @@
         SET status = 'RECEIVED',
             current_step = 0,
             plan_generation = CASE
-                WHEN scheduler_version = 'DUAL_POOL_V1' THEN plan_generation + 1
+                WHEN scheduler_version = 'DUAL_POOL_V2' THEN plan_generation + 1
                 ELSE plan_generation
             END,
             run_control_version = CASE
-                WHEN scheduler_version = 'DUAL_POOL_V1' THEN run_control_version + 1
+                WHEN scheduler_version = 'DUAL_POOL_V2' THEN run_control_version + 1
                 ELSE run_control_version
             END,
             ttl_expires_at = #{ttlExpiresAt},
@@ -732,11 +732,11 @@
             current_step = 0,
             plan_json = '{}'::jsonb,
             plan_generation = CASE
-                WHEN scheduler_version = 'DUAL_POOL_V1' THEN plan_generation + 1
+                WHEN scheduler_version = 'DUAL_POOL_V2' THEN plan_generation + 1
                 ELSE plan_generation
             END,
             run_control_version = CASE
-                WHEN scheduler_version = 'DUAL_POOL_V1' THEN run_control_version + 1
+                WHEN scheduler_version = 'DUAL_POOL_V2' THEN run_control_version + 1
                 ELSE run_control_version
             END,
             ttl_expires_at = #{ttlExpiresAt},

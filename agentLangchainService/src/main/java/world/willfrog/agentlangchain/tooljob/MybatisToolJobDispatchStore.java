@@ -64,9 +64,9 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
                 return false;
             }
             if (!config.isDurableRecoveryEnabled()) {
-                // 当前版本把「有没有资格发起」交给等待成员那一层判定，这里不再用旧版的
-                // 持久恢复开关挡一道；成员校验本身失败关闭。
-                return false;
+                // 持久恢复开关关闭时对双池长工具失败关闭：没有启动恢复，就不让外部任务先创建、
+                // 后等着有人接手。由部署侧打开开关，配合启动恢复一起放开。
+                return true;
             }
             // 双池长工具只在节点执行上下文完整时开放。缺少任一工作项身份时继续失败关闭，
             // 避免外部任务已经创建，却没有可恢复的 WAITING/RESUMABLE 所有者。

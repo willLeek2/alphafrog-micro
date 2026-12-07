@@ -294,6 +294,24 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
     }
 
     @Test
+    void onlyRetiredCoordinationCandidatesDoNotAdvanceTheRound() {
+        // 库里只剩已下线版本的非终态行：没有可服务的候选，本地也没有已受理的 Run。
+        // 这一轮按空闲处理，不刷新连续错过轮数，也不推进 RUN_COORDINATION 轮次。
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(
+                candidate("run-retired-legacy", "LEGACY"),
+                candidate("run-retired-v1", "DUAL_POOL_V1")));
+        when(runMapper.findById("run-retired-legacy")).thenReturn(run("run-retired-legacy", "LEGACY"));
+        when(runMapper.findById("run-retired-v1")).thenReturn(run("run-retired-v1", "DUAL_POOL_V1"));
+        when(admissionRegistry.snapshotRunIds()).thenReturn(Set.of());
+
+        assertThat(handler.scanRunnableRuns(10)).isEmpty();
+
+        verify(coordinationStore, never()).refreshCoordinationMissedRounds(anyLong());
+        verify(stateStore, never()).advanceRound(any());
+        verify(stateStore, never()).currentRound(any());
+    }
+
+    @Test
     void unknownVersionCandidatesAreIsolated() {
         when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-unknown", "DUAL_POOL_V9")));
         when(runMapper.findById("run-unknown")).thenReturn(run("run-unknown", "DUAL_POOL_V9"));

@@ -221,6 +221,12 @@
               r.lane_tag = #{laneTag}
             </otherwise>
           </choose>
+          <!--
+            已下线版本（LEGACY、DUAL_POOL_V1）留在库里的非终态行不再由任何执行层接手。
+            从生产扫描的数据源头隔开：否则它们会一直排在候选首页、满页时挤占名额，
+            空闲短路也永远不会命中。空串等坏版本不在这里排除，仍交给坏记录结算。
+          -->
+          AND COALESCE(BTRIM(r.scheduler_version), '') NOT IN ('LEGACY', 'DUAL_POOL_V1')
         ORDER BY c.coordination_served_round, c.next_visible_at, c.run_id
         LIMIT #{limit}
     </select>
@@ -232,8 +238,8 @@
       一张图延期一百轮之后重新可见，差值是 99，可它这九十九轮根本没排队。按轮递增只数真正
       有资格却没拿到机会的轮数。
 
-      有资格的条件与扫描同一份：还活着、且已经到下次可见时间。这一轮里被服务过的
-      （服务轮次就是刚结束这一轮）不加，主动延期等待中的不加。计数只增不减。
+      有资格的条件与扫描同一份：还活着、且已经到下次可见时间，并且版本不是已下线的历史版本。
+      这一轮里被服务过的（服务轮次就是刚结束这一轮）不加，主动延期等待中的不加。计数只增不减。
     -->
     <update id="refreshCoordinationMissedRounds">
         UPDATE alphafrog_agent_run_coordination c SET
@@ -244,6 +250,7 @@
           AND r.status IN (<include refid="liveRunStatuses"/>)
           AND c.next_visible_at &lt;= CURRENT_TIMESTAMP
           AND c.coordination_served_round &lt; #{roundNumber}
+          AND COALESCE(BTRIM(r.scheduler_version), '') NOT IN ('LEGACY', 'DUAL_POOL_V1')
     </update>
 
     <!--

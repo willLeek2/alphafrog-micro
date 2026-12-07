@@ -251,11 +251,13 @@ class MybatisToolJobDispatchStoreTest {
     }
 
     @Test
-    void invocationIsOpenForDualPoolV2BecauseMemberCheckOwnsThatGate() {
+    void invocationIsBlockedForDualPoolV2WhenDurableRecoveryIsOff() {
+        // 开关关闭 = 没有启动恢复：外部任务先创建就会没人接手，所以这里必须失败关闭。
+        // 放开由部署侧打开开关完成，不在代码里默认放行。
         when(agentRunMapper.findById(RUN_ID)).thenReturn(runWithVersion("DUAL_POOL_V2"));
         config.setDurableRecoveryEnabled(false);
 
-        assertFalse(store.isInvocationBlocked(RUN_ID));
+        assertTrue(store.isInvocationBlocked(RUN_ID));
     }
 
     @Test
