@@ -12,7 +12,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.ExternalToolJobPendingException;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.tools.router.ToolRouter;
@@ -37,7 +37,7 @@ class ToolRouterToolExecutorTest {
     private AgentRunEventService eventService;
 
     @Mock
-    private PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private ToolJobDispatchStore pythonSandboxDispatchStore;
 
     private ObjectMapper objectMapper;
     private ToolRouterToolExecutor executor;
@@ -250,31 +250,6 @@ class ToolRouterToolExecutorTest {
 
         verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_STARTED"), any());
         verify(eventService, never()).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"), any());
-    }
-
-    @Test
-    void execute_synchronousPythonTerminalAppendsOnceBeforeClearingAnchor() {
-        ToolExecutionRequest request = ToolExecutionRequest.builder()
-                .id("call-python-1")
-                .name("executePython")
-                .arguments("{\"dataset_ids\":\"1\",\"code\":\"print(1)\"}")
-                .build();
-        when(toolRouter.invokeWithMeta(
-                "executePython", Map.of("dataset_ids", "1", "code", "print(1)")))
-                .thenReturn(ToolRouter.ToolInvocationResult.builder()
-                        .output("{\"ok\":true}").success(true).durationMs(1L).build());
-        when(pythonSandboxDispatchStore.clearSynchronouslyCompleted(
-                "run-123", "run-123:call-python-1:1")).thenReturn(true);
-
-        executor.execute(request, null);
-
-        var order = inOrder(eventService, pythonSandboxDispatchStore);
-        order.verify(eventService).appendOnce(
-                eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"),
-                eq("run-123:call-python-1:logical_terminal"), any());
-        order.verify(pythonSandboxDispatchStore).clearSynchronouslyCompleted(
-                "run-123", "run-123:call-python-1:1");
-        verify(pythonSandboxDispatchStore, never()).clearActive(anyString(), anyString());
     }
 
     @Test

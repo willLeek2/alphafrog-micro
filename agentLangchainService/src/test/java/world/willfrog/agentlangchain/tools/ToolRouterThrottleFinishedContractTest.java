@@ -10,7 +10,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
@@ -43,7 +43,7 @@ class ToolRouterThrottleFinishedContractTest {
     private AgentRunEventService eventService;
 
     @Mock
-    private PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private ToolJobDispatchStore pythonSandboxDispatchStore;
 
     @Mock
     private LangchainToolConcurrencyThrottle toolThrottle;
@@ -177,9 +177,6 @@ class ToolRouterThrottleFinishedContractTest {
                         .success(true)
                         .durationMs(80L)
                         .build());
-        when(pythonSandboxDispatchStore.clearSynchronouslyCompleted(anyString(), anyString()))
-                .thenReturn(false);
-
         ToolExecutionRequest request = ToolExecutionRequest.builder()
                 .id("tc-normal-py")
                 .name("executePython")

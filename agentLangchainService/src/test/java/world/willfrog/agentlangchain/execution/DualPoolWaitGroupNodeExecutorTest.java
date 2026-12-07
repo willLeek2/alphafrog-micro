@@ -46,7 +46,7 @@ import world.willfrog.agentlangchain.control.LangchainRunExecutionGuard;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StressTestProperties;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
@@ -196,7 +196,7 @@ class DualPoolWaitGroupNodeExecutorTest {
                 new world.willfrog.agent.tools.router.ToolRouterPromptPreparation(promptFixture.reader(), objectMapper));
         ToolRouterToolExecutor toolExecutor = new ToolRouterToolExecutor(router, objectMapper,
                 mock(AgentRunEventService.class), new LangchainToolConcurrencyThrottle(false, 20, 60),
-                mock(PythonSandboxDispatchStore.class),
+                mock(ToolJobDispatchStore.class),
                 new world.willfrog.agentlangchain.tools.ToolExecutorPromptPreparation(promptFixture.reader(), objectMapper));
         ToolSpecification spec = ToolSpecification.builder().name("executePython").build();
         ToolProvider provider = request -> new ToolProviderResult(Map.of(spec, toolExecutor));

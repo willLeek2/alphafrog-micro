@@ -13,11 +13,12 @@ class SqlMemberPreparingMapperBindingTest {
     @Test void ownerReadBindsFrozenIdentityAndNeverGrantsRepeatedCreate() throws Exception {
         Configuration config = mapper(WaitGroupMapper.class, "mapper/WaitGroupMapper.xml");
         var owner = config.getMappedStatement(WaitGroupMapper.class.getName() + ".countPreparingSqlMemberOwner")
-                .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member", "anchorJson", "{}", "proofJson", "{}"));
+                .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member",
+                        "operationId", "op", "proofJson", "{}"));
         assertThat(owner.getSql()).contains("r.status = 'EXECUTING'", "g.state = 'WAITING'", "m.state = 'PENDING'",
                 "m.job_kind = 'SANDBOX_TOOL'", "b.state = 'CONFIRMED'", "wi.state = 'RESULT_COMMITTED'",
-                "'workItemPlanGeneration'", "'workItemNodeId'", "'workItemNodeAttempt'", "'workItemSegmentSequence'",
-                "'workItemRunControlVersion'", "'workItemContextVersion'", "'workItemClaimEpoch'", "'workItemClaimedBy'");
+                "m.external_operation_id = ?", "wi.run_control_version = r.run_control_version")
+                .contains("m.request_json = '{}'::jsonb OR m.request_json = CAST(? AS jsonb)");
         assertThat(config.getMappedStatement(WaitGroupMapper.class.getName() + ".lockPreparingSqlMemberContext")
                 .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member")).getSql())
                 .contains("FOR UPDATE OF m, wi", "g.run_id = ?", "m.member_identity = ?");

@@ -51,7 +51,6 @@ class CanceledSqlWaitMemberStopWorkerTest {
     private PythonSandboxService sandbox;
     private DataAnalysisCapacityServiceImpl capacity;
     private DataAnalysisTerminalRecorder recorder;
-    private PythonSandboxDispatchStore sessions;
     private CanceledWaitMemberStopWorker worker;
     private AsyncToolTask task;
     private WaitMember member;
@@ -61,12 +60,10 @@ class CanceledSqlWaitMemberStopWorkerTest {
         tasks = mock(AsyncToolTaskStore.class);
         sandbox = mock(PythonSandboxService.class);
         recorder = mock(DataAnalysisTerminalRecorder.class);
-        sessions = mock(PythonSandboxDispatchStore.class);
         DataAnalysisCapacityProperties limits = new DataAnalysisCapacityProperties();
         limits.setMaxUnits(1); limits.setMaxActive(1);
         capacity = spy(new DataAnalysisCapacityServiceImpl(limits));
         WaitMemberSettlement settlement = new WaitMemberSettlement(capacity, recorder, json);
-        settlement.setDispatchStore(sessions);
         groups = mock(WaitGroupStore.class);
         RunOwnershipGateway ownership = mock(RunOwnershipGateway.class);
         when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity("beta", "gen-" + "a".repeat(64)));
@@ -223,7 +220,6 @@ class CanceledSqlWaitMemberStopWorkerTest {
         assertThat((Integer) ReflectionTestUtils.invokeMethod(capacity, "usedUnitsSnapshot")).isEqualTo(1);
         verify(capacity, never()).releaseReservation(argThat(request -> request.reservation().identity().equals(next.identity())));
         verify(tasks).finishStop(eq(JOB_ID), anyString(), eq(1L), any());
-        verify(sessions).clearActive(RUN, operation.operationId());
     }
 
     @Test void alreadyFinishedSqlBusinessFailureReleasesCapacityWithoutRevivingCanceledMember() throws Exception {

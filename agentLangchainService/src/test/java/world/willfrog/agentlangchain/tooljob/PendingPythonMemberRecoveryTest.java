@@ -17,6 +17,7 @@ import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
@@ -241,21 +242,20 @@ class PendingPythonMemberRecoveryTest {
         AgentRun run = ownership.findOwnedRun("run-1");
         run.setUserId("user-1");
         run.setRunControlVersion(5L);
-        var anchor = new world.willfrog.agent.platform.dataanalysis.ToolJobAnchor();
-        anchor.setToolName("executeQuery");
-        anchor.setOperationId(OPERATION_ID);
-        anchor.setRequestFingerprint(FINGERPRINT);
-        anchor.setAnchorState("PREPARING");
-        run.setToolJobAnchorJson(anchor.toJson());
-        var mapper = mock(world.willfrog.agent.platform.mapper.AgentRunMapper.class);
-        when(mapper.findById("run-1")).thenReturn(run);
-        when(mapper.countInFlightExecuteQueryByUser("user-1", "run-1", "executeQuery", 600))
-                .thenReturn(otherQueries);
         var proof = WaitMemberDispatchProof.fromJson(json, originalProof).orElseThrow();
-        when(mapper.renewExecuteQueryReplayClaim("run-1", 7L, "member-1", OPERATION_ID,
-                FINGERPRINT, proof.createRequestJson(), 1, 5L)).thenReturn(renewed);
+        var admission = mock(ToolJobDispatchStore.class);
+        if (otherQueries > 0) {
+            // 同一会话已有在途查询：准入守卫先拒绝，原请求不能被创建。
+            when(admission.renewExecuteQueryReplayClaim("run-1", 7L, "member-1", OPERATION_ID,
+                    FINGERPRINT, proof.createRequestJson(), 1, 5L))
+                    .thenThrow(new world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException(
+                            "SESSION_QUERY_IN_PROGRESS", "another executeQuery is already running", true));
+        } else {
+            when(admission.renewExecuteQueryReplayClaim("run-1", 7L, "member-1", OPERATION_ID,
+                    FINGERPRINT, proof.createRequestJson(), 1, 5L)).thenReturn(renewed == 1);
+        }
         var recovery = new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership);
-        org.springframework.test.util.ReflectionTestUtils.setField(recovery, "queryAdmission", new ToolJobAnchorService(mapper));
+        org.springframework.test.util.ReflectionTestUtils.setField(recovery, "queryAdmission", admission);
         when(sandbox.getTaskByOperationId(any())).thenAnswer(call -> {
             if (renewed == 0) run.setStatus(world.willfrog.agent.platform.model.AgentRunStatus.CANCELED);
             return GetTaskByOperationIdResponse.getDefaultInstance();
@@ -265,7 +265,6 @@ class PendingPythonMemberRecoveryTest {
 
         recovery.reconcile();
 
-        verify(mapper).lockExecuteQuerySession("user-1");
         verify(sandbox, created ? times(1) : never()).createTask(original);
         verify(sandbox, never()).cancelTask(any());
         verify(groups, created ? times(1) : never()).recoverPendingPythonMember(
@@ -281,7 +280,7 @@ class PendingPythonMemberRecoveryTest {
                 .thenReturn(true);
         when(sandbox.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
                 .setFound(true).setTaskId("accepted-query").setRequestFingerprint(FINGERPRINT).build());
-        var admission = mock(ToolJobAnchorService.class);
+        var admission = mock(ToolJobDispatchStore.class);
         var recovery = new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership);
         org.springframework.test.util.ReflectionTestUtils.setField(recovery, "queryAdmission", admission);
 

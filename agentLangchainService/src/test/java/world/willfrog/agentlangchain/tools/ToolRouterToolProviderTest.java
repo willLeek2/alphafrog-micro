@@ -109,7 +109,7 @@ class ToolRouterToolProviderTest {
                 objectMapper,
                 eventService,
                 new LangchainToolConcurrencyThrottle(false, 20, 60),
-                mock(world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore.class),
+                mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
                 null,
                 promptService
         );
@@ -193,7 +193,7 @@ class ToolRouterToolProviderTest {
                 toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper, eventService,
                 new LangchainToolConcurrencyThrottle(false, 20, 60),
-                mock(world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore.class),
+                mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
                 bridgeProvider, promptService);
 
         Set<String> names = childProvider.provideTools(request(Map.of())).tools().keySet().stream()

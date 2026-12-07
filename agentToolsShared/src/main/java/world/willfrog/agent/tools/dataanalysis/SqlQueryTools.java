@@ -288,16 +288,11 @@ public class SqlQueryTools {
                 return submitForWaitGroup(waitGroupMember, sql, tier, tierLimits,
                         resolvedDatasets, toolStartMs);
             }
-
-            if (waitGroupMember == null) {
-                // executeQuery 声明为异步工具，只能在等待成员派发上下文里执行；
-                // 没有成员上下文说明调用方走错了执行路径，不能悄悄改成同步查询。
-                return fail("WAIT_GROUP_MEMBER_REQUIRED",
-                        "executeQuery must be dispatched as a wait-group member",
-                        Map.of("retryable", false));
-            }
-            return submitForWaitGroup(waitGroupMember, sql, tier, tierLimits,
-                    resolvedDatasets, toolStartMs);
+            // executeQuery 声明为异步工具，只能在等待成员派发上下文里执行；
+            // 没有成员上下文说明调用方走错了执行路径，不能悄悄改成同步查询。
+            return fail("WAIT_GROUP_MEMBER_REQUIRED",
+                    "executeQuery must be dispatched as a wait-group member",
+                    Map.of("retryable", false));
         } catch (ToolJobInjectedInterruption interruption) {
             // 验收故障点表示当前 worker 必须立即退场，原样上抛。
             throw interruption;

@@ -8,6 +8,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
+import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
+import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
+import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservationState;
+import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
+import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
+import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
+import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
+import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
@@ -24,8 +33,11 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -50,7 +62,8 @@ class PythonSandboxToolsTest {
     private PythonSandboxTools tools;
     private PythonSandboxService sandboxService;
     private AgentRunDatasetRegistry registry;
-    private final ObjectMapper mapper = new ObjectMapper();
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir;
+    private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
 
     @BeforeEach
     void setUp() {
@@ -69,18 +82,65 @@ class PythonSandboxToolsTest {
             java.lang.reflect.Field f = PythonSandboxTools.class.getDeclaredField("pythonSandboxService");
             f.setAccessible(true);
             f.set(tools, sandboxService);
-            // 本测试类锁定的是旧的 run-level dataset/manifest 编号翻译，不验证 D13/D14 容量接线。
-            // 生产默认仍然 fail-closed；这里只在测试夹具中显式开启非生产兼容路径，
-            // 避免缺少容量组件时在调用 CSV/挂载断言之前被新门禁拒绝。
-            java.lang.reflect.Field legacy = PythonSandboxTools.class
-                    .getDeclaredField("allowLegacyWithoutCapacity");
-            legacy.setAccessible(true);
-            legacy.setBoolean(tools, true);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+        DataAnalysisCapacityService capacity = mock(DataAnalysisCapacityService.class);
+        WaitGroupStore members = mock(WaitGroupStore.class);
+        DataAnalysisOperationIdentity identity =
+                new DataAnalysisOperationIdentity("run-test", "legacy-fixture-call", 1);
+        when(capacity.reserve(any(), any())).thenReturn(new DataAnalysisReservation(
+                identity.reservationId(), identity, DataAnalysisResourceClass.STANDARD, 1,
+                DataAnalysisReservationState.PREPARING, null, java.time.Instant.now()));
+        when(members.recordMemberPreparing(anyLong(), anyString(), anyString(), anyString()))
+                .thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "dataAnalysisCapacityService", capacity);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "waitGroupStore", members);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "dataAnalysisTerminalRecorder", mock(DataAnalysisTerminalRecorder.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "dataAnalysisCapacityProperties", new DataAnalysisCapacityProperties());
         AgentContext.setRunId("run-test");
         AgentContext.setToolCallId("legacy-fixture-call");
+    }
+
+    /** 真数据集：容量规划需要行数/字节/列这些公开元数据，缺了会在建任务前被拒绝。 */
+    private AgentRunDatasetEntry datasetEntry(int number, String originalId, String fileName) throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createDirectories(tempDir.resolve(originalId));
+        java.nio.file.Path file = dir.resolve(fileName);
+        java.nio.file.Files.writeString(file, "id\n1\n");
+        String stem = fileName.substring(0, fileName.lastIndexOf('.'));
+        java.nio.file.Files.writeString(dir.resolve(stem + ".meta.json"),
+                "{\"rowCount\":1,\"bytes\":2,\"columns\":[\"id\"]}");
+        return AgentRunDatasetEntry.forDataset(number, originalId, file.toString(), "000300.SH", fileName);
+    }
+
+    private AgentRunDatasetEntry manifestEntry(int number, String originalId, String fileName,
+                                               java.util.List<String> related) throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createDirectories(tempDir.resolve("mf-" + originalId));
+        java.nio.file.Path file = dir.resolve(fileName);
+        java.nio.file.Files.writeString(file, "{}");
+        java.nio.file.Files.writeString(dir.resolve("meta.json"),
+                "{\"rowCount\":1,\"bytes\":2,\"columns\":[\"id\"]}");
+        return AgentRunDatasetEntry.forManifest(number, originalId, file.toString(), "UNCERTAIN", fileName, related);
+    }
+
+    /**
+     * 第二版只有成员派发这一条路：成功路径不再返回结果，而是把后台任务交出去并抛挂起信号。
+     * 这里装好成员上下文（身份与工具推导的一致），测试继续断言交给沙箱的请求内容。
+     */
+    private void executeAsMember(String code, String datasetIds, String manifestIds, Integer timeout) {
+        DataAnalysisOperationIdentity identity =
+                new DataAnalysisOperationIdentity("run-test", "legacy-fixture-call", 1);
+        WaitGroupMemberExecutionContext.Snapshot member = new WaitGroupMemberExecutionContext.Snapshot(
+                "run-test", 77L, "member-1", 0, "legacy-fixture-call", identity.operationId(), "segment");
+        try (WaitGroupMemberExecutionContext.Scope ignored =
+                     WaitGroupMemberExecutionContext.install(member)) {
+            assertThrows(WaitGroupMemberPendingException.class,
+                    () -> tools.executePython(code, datasetIds, manifestIds, null, timeout));
+        }
     }
 
     @AfterEach
@@ -147,10 +207,8 @@ class PythonSandboxToolsTest {
 
     @Test
     void validRunLevelNumbersShouldInjectCsvAndCallSandbox() throws Exception {
-        AgentRunDatasetEntry ds = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry mf = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1"));
+        AgentRunDatasetEntry ds = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry mf = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -176,8 +234,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
         // caller 传 dataset 编号 1 + manifest 编号 1（Q4 拍板：两个独立空间都从 1 开始）
-        String result = tools.executePython("print('hi')", "1", "1", null, 5);
-        assertNotNull(result);
+        executeAsMember("print('hi')", "1", "1", 5);
 
         // 抓 createTask 的入参验证 CSV 注入
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
@@ -247,10 +304,8 @@ class PythonSandboxToolsTest {
     void manifestIdsOnlyShouldResolveManifestAndItsRelatedDatasets() throws Exception {
         // round 4 (Option A 拍板): dataset_ids=null + manifest_ids="1" → manifest 1
         // 隐式带其 member dataset 1 (run-level number space, spec §A.4) 一同 mount + 写入 paths_dataset.csv
-        AgentRunDatasetEntry ds1 = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry mf1 = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1"));
+        AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -270,8 +325,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
         // 只传 manifest_ids="1", 不传 dataset_ids
-        String result = tools.executePython("print('m')", null, "1", null, null);
-        assertNotNull(result);
+        executeAsMember("print('m')", null, "1", null);
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());
@@ -298,10 +352,8 @@ class PythonSandboxToolsTest {
     @Test
     void bothDatasetAndManifestIdsShouldBeIndependent() throws Exception {
         // MF1: dataset_ids="1" + manifest_ids="1" 都传 → 两个空间独立解析
-        AgentRunDatasetEntry ds1 = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry mf1 = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1"));
+        AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -321,8 +373,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
         // dataset_ids="1" 和 manifest_ids="1" 都传
-        String result = tools.executePython("print('b')", "1", "1", null, null);
-        assertNotNull(result);
+        executeAsMember("print('b')", "1", "1", null);
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());
@@ -368,12 +419,9 @@ class PythonSandboxToolsTest {
     void manifestOnlyWithMultipleMembersShouldMountAll() throws Exception {
         // manifest 1 包含 2 个 member datasets (run-level number 1 + 2)，
         // pathsDatasetCsv 应该有 2 个数据行，datasetIds 包含全部
-        AgentRunDatasetEntry ds1 = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry ds2 = AgentRunDatasetEntry.forDataset(
-                2, "ds-b", "/p/ds-b", "000300.SH", "b.csv");
-        AgentRunDatasetEntry mf1 = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1", "2"));
+        AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry ds2 = datasetEntry(2, "ds-b", "b.csv");
+        AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1", "2"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1, 2));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -393,8 +441,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class))).thenReturn(doneStatus);
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
-        String result = tools.executePython("print('m')", null, "1", null, null);
-        assertNotNull(result);
+        executeAsMember("print('m')", null, "1", null);
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());
@@ -414,10 +461,8 @@ class PythonSandboxToolsTest {
     void datasetAndManifestIdsWithMemberOverlapShouldNotDoubleMount() throws Exception {
         // dataset_ids="1" 显式选 ds1; manifest_ids="1" 显式选 mf1, mf1.related_dataset_ids 含 "1"
         // → ds1 不能在 mount 列表出现两次
-        AgentRunDatasetEntry ds1 = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry mf1 = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1"));
+        AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -436,8 +481,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class))).thenReturn(doneStatus);
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
-        String result = tools.executePython("print('d')", "1", "1", null, null);
-        assertNotNull(result);
+        executeAsMember("print('d')", "1", "1", null);
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());

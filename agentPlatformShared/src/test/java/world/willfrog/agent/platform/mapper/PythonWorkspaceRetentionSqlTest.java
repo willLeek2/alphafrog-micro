@@ -90,7 +90,7 @@ class PythonWorkspaceRetentionSqlTest {
         assertThat(sql).contains("r.workspace_expired_at IS NOT NULL")
                 .contains("t.state IN ('SUCCEEDED', 'FAILED', 'CANCELED')")
                 .contains("t.stop_state IS NULL OR t.stop_state = 'CONFIRMED'")
-                .contains("t.tool_name = 'executePython'")
+                .contains("t.job_kind = 'SANDBOX_TOOL'")
                 .contains("t.request_json - 'createRequestJson'")
                 .contains("jsonb_build_object('createRequestExpired', true)");
     }

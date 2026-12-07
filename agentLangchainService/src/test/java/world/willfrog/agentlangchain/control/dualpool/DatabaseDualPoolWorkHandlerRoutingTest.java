@@ -31,7 +31,7 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.ServiceOwnershipFence;
 import world.willfrog.agentlangchain.control.LegacyRunHandoff;
 import world.willfrog.agentlangchain.execution.DualPoolWaitGroupNodeExecutor;
-import world.willfrog.agentlangchain.execution.FreshRunPipeline;
+import world.willfrog.agentlangchain.execution.LangchainLinearRunPipelineImpl;
 import world.willfrog.agentlangchain.execution.LangchainTodoNodeExecutor;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
@@ -84,7 +84,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
     private final FrozenEffectiveSettings frozenEffectiveSettings = new FrozenEffectiveSettings();
 
     private DatabaseDualPoolWorkHandler handler;
-    private FreshRunPipeline freshRunPipeline;
+    private LangchainLinearRunPipelineImpl dualPoolRunContext;
     private ProcessInstanceIdentity identity;
     @SuppressWarnings("rawtypes")
     private ObjectProvider<LegacyRunHandoff> handoffProvider;
@@ -108,7 +108,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         Mockito.lenient().when(handoffProvider.getIfAvailable()).thenReturn(legacyHandoff);
         Mockito.lenient().when(versionPolicy.isDualPoolFamily(any(world.willfrog.agent.platform.entity.AgentRun.class)))
                 .thenReturn(true);
-        freshRunPipeline = Mockito.mock(FreshRunPipeline.class);
+        dualPoolRunContext = Mockito.mock(LangchainLinearRunPipelineImpl.class);
         // 上限与水位按默认值；这一份用例量的是路由，不是参数解析。
         handler = handlerWith(TestSchedulerSettings.propertyOnly(), null);
     }
@@ -118,7 +118,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                                                     RunOwnershipGateway ownership) {
         return new DatabaseDualPoolWorkHandler(
                 runMapper,
-                freshRunPipeline,
+                dualPoolRunContext,
                 workItemStore,
                 Mockito.mock(NodeWorkPlanAdapter.class),
                 Mockito.mock(LangchainTodoNodeExecutor.class),
@@ -127,7 +127,6 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 Mockito.mock(DualPoolDispatcher.class),
                 admissionRegistry,
                 versionPolicy,
-                Mockito.mock(DualPoolToolJobCoordinator.class),
                 Mockito.mock(DualPoolWaitGroupNodeExecutor.class),
                 coordinationStore,
                 stateStore,
@@ -215,7 +214,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                         identity, call.getArgument(2), 3, OffsetDateTime.now().plusMinutes(1))));
         when(workItemStore.startExecution(eq(identity), eq(3), anyString()))
                 .thenReturn(world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult.success());
-        when(freshRunPipeline.prepareDualPoolRun(run)).thenAnswer(call -> {
+        when(dualPoolRunContext.prepareDualPoolRun(run)).thenAnswer(call -> {
             world.willfrog.agent.platform.dataanalysis.MemberPreparingInterruption.mark();
             Thread.currentThread().interrupt();
             return null;
@@ -232,7 +231,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
             verify(workItemStore, Mockito.times(2)).acknowledgeWorkerExit(identity, 3);
             verify(workItemStore, never()).acknowledgeWorkerExit(identity, 4);
             verify(workItemStore, never()).reportExecutionFailure(any(), anyInt(), anyString(), anyString());
-            verify(freshRunPipeline).clearDualPoolNodeContext(runId);
+            verify(dualPoolRunContext).clearDualPoolNodeContext(runId);
             assertThat(world.willfrog.agent.platform.dataanalysis.MemberPreparingInterruption.consume()).isFalse();
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
         } finally {
@@ -598,7 +597,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         finalizationService = Mockito.mock(AgentRunFinalizationService.class);
         return new DatabaseDualPoolWorkHandler(
                 runMapper,
-                freshRunPipeline,
+                dualPoolRunContext,
                 workItemStore,
                 Mockito.mock(NodeWorkPlanAdapter.class),
                 Mockito.mock(LangchainTodoNodeExecutor.class),
@@ -607,7 +606,6 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 Mockito.mock(DualPoolDispatcher.class),
                 admissionRegistry,
                 versionPolicy,
-                Mockito.mock(DualPoolToolJobCoordinator.class),
                 Mockito.mock(DualPoolWaitGroupNodeExecutor.class),
                 coordinationStore,
                 stateStore,

@@ -26,6 +26,7 @@ import world.willfrog.agent.tools.finance.FinanceResultModelProjector;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.wait.MemberCompletionRequest;
 import world.willfrog.agent.platform.wait.MemberCompletionResult;
@@ -616,22 +617,21 @@ class WaitMemberResultReceiverTest {
         WaitMember member = givenDueMemberWithProof(saved);
         member.setToolName("executeQuery");
         String originalProof = member.getDispatchProofJson();
-        var mapper = org.mockito.Mockito.mock(world.willfrog.agent.platform.mapper.AgentRunMapper.class);
         AgentRun owned = run(AgentRunStatus.EXECUTING);
         owned.setUserId("user-1");
-        var anchor = new world.willfrog.agent.platform.dataanalysis.ToolJobAnchor();
-        anchor.setToolName("executeQuery");
-        anchor.setOperationId("op-1");
-        anchor.setRequestFingerprint("sha256:fingerprint");
-        anchor.setAnchorState("PREPARING");
-        owned.setToolJobAnchorJson(anchor.toJson());
-        when(mapper.findById(RUN_ID)).thenReturn(owned);
-        when(mapper.countInFlightExecuteQueryByUser("user-1", RUN_ID, "executeQuery", 600))
-                .thenReturn(otherQueries);
-        Mockito.lenient().when(mapper.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
-                saved.operationId(), saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION))
-                .thenReturn(renewed);
-        ReflectionTestUtils.setField(receiver, "queryAdmission", new ToolJobAnchorService(mapper));
+        var admission = Mockito.mock(ToolJobDispatchStore.class);
+        if (otherQueries > 0) {
+            // 同一会话已有在途查询：准入守卫先拒绝，原请求不能被创建。
+            when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+                    saved.operationId(), saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION))
+                    .thenThrow(new world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException(
+                            "SESSION_QUERY_IN_PROGRESS", "another executeQuery is already running", true));
+        } else {
+            Mockito.lenient().when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+                    saved.operationId(), saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION))
+                    .thenReturn(renewed == 1);
+        }
+        ReflectionTestUtils.setField(receiver, "queryAdmission", admission);
         when(sandboxService.getTaskByOperationId(any())).thenAnswer(call -> {
             // 读取后、原操作重放前发生取消，数据库续占条件失效。
             if (renewed == 0) owned.setStatus(AgentRunStatus.CANCELED);
@@ -643,16 +643,14 @@ class WaitMemberResultReceiverTest {
 
         receiver.round();
 
-        verify(mapper).lockExecuteQuerySession("user-1");
         verify(sandboxService, created ? Mockito.times(1) : never()).createTask(original);
         verify(sandboxService, never()).cancelTask(any());
         verify(waitGroupStore, never()).completeMember(any());
         assertThat(member.getDispatchProofJson()).isEqualTo(originalProof);
         if (renewed == 0) assertThat(owned.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
         if (created) {
-            var order = Mockito.inOrder(mapper, sandboxService);
-            order.verify(mapper).lockExecuteQuerySession("user-1");
-            order.verify(mapper).renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+            var order = Mockito.inOrder(admission, sandboxService);
+            order.verify(admission).renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
                     saved.operationId(), saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION);
             order.verify(sandboxService).createTask(original);
         }
@@ -660,7 +658,7 @@ class WaitMemberResultReceiverTest {
 
 
     @Test
-    void staleSqlProofMustWaitForTheQueryAdmittedAfterSixHundredSecondsThenRenewItsOwnSlot() throws Exception {
+    void sqlReplayWaitsUntilTheSessionIsFreeThenRenewsItsOwnSlot() throws Exception {
         ExecuteRequest original = ExecuteRequest.newBuilder().setOperationId("op-1")
                 .setRequestFingerprint("sha256:fingerprint").setCode("print('original SQL')").build();
         var saved = new WaitMemberDispatchProof(WaitMemberDispatchProof.REPLAYABLE_SCHEMA_VERSION, "op-1", null,
@@ -669,48 +667,22 @@ class WaitMemberResultReceiverTest {
         WaitMember member = givenDueMemberWithProof(saved);
         member.setToolName("executeQuery");
         String originalProof = member.getDispatchProofJson();
-        var mapper = Mockito.mock(world.willfrog.agent.platform.mapper.AgentRunMapper.class);
-        AgentRun oldRun = run(AgentRunStatus.EXECUTING);
-        oldRun.setUserId("user-1");
-        oldRun.setUpdatedAt(OffsetDateTime.now().minusSeconds(601));
-        var oldAnchor = new world.willfrog.agent.platform.dataanalysis.ToolJobAnchor();
-        oldAnchor.setToolName("executeQuery"); oldAnchor.setOperationId("op-1"); oldAnchor.setAnchorState("PREPARING");
-        oldAnchor.setRequestFingerprint(saved.requestFingerprint());
-        oldRun.setToolJobAnchorJson(oldAnchor.toJson());
-        AgentRun otherRun = run(AgentRunStatus.EXECUTING);
-        otherRun.setId("other-run"); otherRun.setUserId("user-1"); otherRun.setToolJobAnchorJson(null);
-        otherRun.setUpdatedAt(OffsetDateTime.now());
-        java.util.Map<String, AgentRun> rows = new java.util.HashMap<>();
-        rows.put(RUN_ID, oldRun); rows.put("other-run", otherRun);
-        when(mapper.findById(anyString())).thenAnswer(call -> rows.get(call.getArgument(0)));
-        // 用实际行年龄驱动计数边界；本测试不连接 PostgreSQL，真实 SQL 绑定另有用例核对。
-        when(mapper.countInFlightExecuteQueryByUser(anyString(), anyString(), eq("executeQuery"), eq(600)))
-                .thenAnswer(call -> (int) rows.values().stream()
-                        .filter(row -> !row.getId().equals(call.getArgument(1)))
-                        .filter(row -> row.getStatus() == AgentRunStatus.EXECUTING)
-                        .filter(row -> row.getToolJobAnchorJson() != null)
-                        .filter(row -> row.getUpdatedAt().isAfter(OffsetDateTime.now().minusSeconds(call.<Integer>getArgument(3))))
-                        .count());
-        when(mapper.claimPreparingToolJobAnchor(eq("other-run"), anyString(), eq(AgentRunStatus.EXECUTING)))
-                .thenAnswer(call -> { otherRun.setToolJobAnchorJson(call.getArgument(1)); return 1; });
-        var admission = new ToolJobAnchorService(mapper);
-        var otherAnchor = new world.willfrog.agent.platform.dataanalysis.ToolJobAnchor();
-        otherAnchor.setToolName("executeQuery"); otherAnchor.setOperationId("other-op"); otherAnchor.setAnchorState("PREPARING");
-        assertThat(admission.claimPreparing("other-run", otherAnchor, AgentRunStatus.EXECUTING)).isTrue();
-        assertThat(oldRun.getUpdatedAt()).isBefore(OffsetDateTime.now().minusSeconds(600));
+        var admission = Mockito.mock(ToolJobDispatchStore.class);
+        when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, "op-1",
+                saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION))
+                .thenThrow(new world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException(
+                        "SESSION_QUERY_IN_PROGRESS", "another executeQuery is already running", true));
         ReflectionTestUtils.setField(receiver, "queryAdmission", admission);
         when(sandboxService.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.getDefaultInstance());
 
         receiver.round();
 
         verify(sandboxService, never()).createTask(any());
-        verify(mapper, never()).renewExecuteQueryReplayClaim(anyString(), anyLong(), anyString(), anyString(),
-                anyString(), anyString(), anyLong(), anyLong());
         assertThat(member.getDispatchProofJson()).isEqualTo(originalProof);
-        otherRun.setStatus(AgentRunStatus.COMPLETED);
-        when(mapper.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, "op-1",
-                saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION))
-                .thenAnswer(call -> { oldRun.setUpdatedAt(OffsetDateTime.now()); return 1; });
+
+        Mockito.doReturn(true).when(admission).renewExecuteQueryReplayClaim(
+                RUN_ID, GROUP_ID, MEMBER_IDENTITY, "op-1",
+                saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION);
         when(sandboxService.createTask(any())).thenReturn(ExecuteResponse.newBuilder()
                 .setTaskId("replayed-query").setRequestFingerprint(saved.requestFingerprint()).build());
         status("RUNNING");
@@ -718,18 +690,13 @@ class WaitMemberResultReceiverTest {
         receiver.round();
 
         verify(sandboxService).createTask(original);
-        assertThat(oldRun.getUpdatedAt()).isAfter(OffsetDateTime.now().minusSeconds(1));
-        otherRun.setStatus(AgentRunStatus.EXECUTING); otherRun.setToolJobAnchorJson(null);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> admission.claimPreparing(
-                "other-run", otherAnchor, AgentRunStatus.EXECUTING))
-                .isInstanceOf(world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException.class);
     }
 
     @Test
     void sqlTaskAlreadyAcceptedIsOnlyPolledEvenWhenNoReplayAdmissionIsAvailable() {
         WaitMember member = givenDueMemberWithProof(proof(null));
         member.setToolName("executeQuery");
-        var admission = Mockito.mock(ToolJobAnchorService.class);
+        var admission = Mockito.mock(ToolJobDispatchStore.class);
         ReflectionTestUtils.setField(receiver, "queryAdmission", admission);
         when(sandboxService.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
                 .setFound(true).setTaskId("accepted-query").setRequestFingerprint("sha256:fingerprint").build());

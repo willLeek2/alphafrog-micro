@@ -207,7 +207,7 @@ class SandboxToolJobLifecycleFaultInjectionTest {
                         storedProof = WaitMemberDispatchProof.fromJson(mapper, call.getArgument(3)).orElseThrow();
                         return true;
                     });
-            deps = new SandboxToolJobLifecycle.LifecycleDeps(null, capacity, null, members,
+            deps = new SandboxToolJobLifecycle.LifecycleDeps(capacity, null, members,
                     injectorPresent ? faults : null, new SandboxJobObservability(null), mapper, 1000, 500, 1500);
         }
 
