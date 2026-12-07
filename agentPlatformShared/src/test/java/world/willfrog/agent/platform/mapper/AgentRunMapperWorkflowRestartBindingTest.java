@@ -45,10 +45,7 @@ class AgentRunMapperWorkflowRestartBindingTest {
             "findByIdAndUserForDeployment",
             "listStartupRecoveryCandidatesForDeployment",
             "claimStartupRestartForDeployment",
-            "listNonTerminalDeploymentGenerations",
-            "failNonTerminalRunsForDeploymentGeneration",
-            "countNonTerminalRunsForDeploymentGeneration",
-            "failOrphanedNonTerminalRunsForDeploymentGeneration",
+            "countNonTerminalRunsForDeployment",
             "admitFollowUpForDeployment",
             "claimResumeLauncher",
             "takeoverExpiredResumeLauncher",
@@ -193,37 +190,14 @@ class AgentRunMapperWorkflowRestartBindingTest {
     }
 
     @Test
-    void shutdownAndOrphanCleanupUseGenerationFencesAndTheOrphanWriteIsBounded() {
-        Map<String, Object> parameters = Map.of(
-                "deploymentId", "beta-a",
-                "deploymentGenerationId", "gen-" + "a".repeat(64),
-                "lastError", "deadline_exceeded",
-                "limit", 32);
-        String shutdown = normalizedSql(statement("failNonTerminalRunsForDeploymentGeneration")
-                .getBoundSql(parameters));
-        String orphan = normalizedSql(statement("failOrphanedNonTerminalRunsForDeploymentGeneration")
-                .getBoundSql(parameters));
-        String candidates = normalizedSql(statement("listNonTerminalDeploymentGenerations")
-                .getBoundSql(Map.of(
-                        "excludedDeploymentId", "beta-a",
-                        "excludedDeploymentGenerationId", "gen-" + "b".repeat(64))));
+    void shutdownDrainCountIsScopedToDeploymentWithoutGenerationOrSchedulerFilters() {
+        String count = normalizedSql(statement("countNonTerminalRunsForDeployment")
+                .getBoundSql(Map.of("deploymentId", "beta-a")));
 
-        assertThat(shutdown)
-                .contains("deployment_id = ?", "deployment_generation_id = ?", "status = 'FAILED'")
+        assertThat(count)
+                .contains("SELECT COUNT(*)", "deployment_id = ?")
                 .contains("status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')")
-                .contains("scheduler_version IS DISTINCT FROM 'DUAL_POOL_V2'");
-        assertThat(orphan)
-                .contains("WITH candidates AS", "LIMIT ?", "FOR UPDATE SKIP LOCKED")
-                .contains("deployment_id <> 'stable'", "deployment_id = ?",
-                        "deployment_generation_id = ?", "status = 'FAILED'")
-                .contains("scheduler_version IS DISTINCT FROM 'DUAL_POOL_V2'",
-                        "run.scheduler_version IS DISTINCT FROM 'DUAL_POOL_V2'");
-        assertThat(candidates)
-                .contains("SELECT DISTINCT deployment_id")
-                .contains("deployment_id <> 'stable'")
-                .contains("scheduler_version IS DISTINCT FROM 'DUAL_POOL_V2'")
-                .contains("NOT (deployment_id = ? AND deployment_generation_id = ?)")
-                .doesNotContain("LIMIT ?", "(deployment_id, deployment_generation_id) > (?, ?)");
+                .doesNotContain("deployment_generation_id", "scheduler_version");
     }
 
     @Test

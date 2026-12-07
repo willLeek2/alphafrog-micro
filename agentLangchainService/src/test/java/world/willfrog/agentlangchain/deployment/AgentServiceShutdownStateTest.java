@@ -32,7 +32,7 @@ import world.willfrog.agentlangchain.control.LangchainRunConcurrencyScheduler;
 class AgentServiceShutdownStateTest {
 
     @Test
-    void deadlineClosesOnlyTheCurrentGenerationAndIsIdempotent() {
+    void deadlineStopsAcceptingNewRunsAndShutsDownExecutorOnce() {
         AgentRunMapper runMapper = mock(AgentRunMapper.class);
         DeploymentIdentityProvider identityProvider = mock(DeploymentIdentityProvider.class);
         LangchainRunConcurrencyScheduler scheduler = mock(LangchainRunConcurrencyScheduler.class);
@@ -46,11 +46,9 @@ class AgentServiceShutdownStateTest {
         state.onApplicationEvent(event);
         state.onApplicationEvent(event);
 
-        verify(runMapper).failNonTerminalRunsForDeploymentGeneration(
-                identity.deploymentId(), identity.generationId(),
-                "deployment_generation_shutdown_deadline_exceeded");
         verify(scheduler, times(1)).stopAcceptingNewRuns();
         verify(runExecutor, times(1)).shutdown();
+        verify(runMapper, never()).countNonTerminalRunsForDeployment(identity.deploymentId());
     }
 
     @Test
@@ -62,13 +60,12 @@ class AgentServiceShutdownStateTest {
         DeploymentIdentity identity = new DeploymentIdentity("beta-a", "gen-" + "a".repeat(64));
         CountDownLatch observing = new CountDownLatch(1);
         when(identityProvider.current()).thenReturn(identity);
-        when(runMapper.countNonTerminalRunsForDeploymentGeneration(
-                identity.deploymentId(), identity.generationId())).thenAnswer(ignored -> {
+        when(runMapper.countNonTerminalRunsForDeployment(identity.deploymentId())).thenAnswer(ignored -> {
             observing.countDown();
             return 1;
         });
         AgentServiceShutdownState state = new AgentServiceShutdownState(
-                runMapper, identityProvider, scheduler, runExecutor, 1, 5);
+                runMapper, identityProvider, scheduler, runExecutor, 1, 0);
         Thread shutdown = new Thread(() -> state.onApplicationEvent(mock(ContextClosedEvent.class)));
 
         shutdown.start();
@@ -76,14 +73,10 @@ class AgentServiceShutdownStateTest {
         shutdown.interrupt();
         Thread.sleep(100);
 
-        verify(runMapper, never()).failNonTerminalRunsForDeploymentGeneration(
-                identity.deploymentId(), identity.generationId(),
-                "deployment_generation_shutdown_deadline_exceeded");
+        verify(runExecutor, never()).shutdown();
         shutdown.join(2000);
         org.assertj.core.api.Assertions.assertThat(shutdown.isAlive()).isFalse();
-        verify(runMapper).failNonTerminalRunsForDeploymentGeneration(
-                identity.deploymentId(), identity.generationId(),
-                "deployment_generation_shutdown_deadline_exceeded");
+        verify(runExecutor).shutdown();
     }
 
     @Test
@@ -122,14 +115,7 @@ class AgentServiceShutdownStateTest {
         CountDownLatch taskStarted = new CountDownLatch(1);
         CountDownLatch taskInterrupted = new CountDownLatch(1);
         when(identityProvider.current()).thenReturn(identity);
-        when(runMapper.countNonTerminalRunsForDeploymentGeneration(
-                identity.deploymentId(), identity.generationId())).thenReturn(1);
-        org.mockito.Mockito.doAnswer(invocation -> {
-            org.assertj.core.api.Assertions.assertThat(taskInterrupted.await(1, TimeUnit.SECONDS)).isTrue();
-            return 1;
-        }).when(runMapper).failNonTerminalRunsForDeploymentGeneration(
-                identity.deploymentId(), identity.generationId(),
-                "deployment_generation_shutdown_deadline_exceeded");
+        when(runMapper.countNonTerminalRunsForDeployment(identity.deploymentId())).thenReturn(1);
 
         LangchainRunExecutorLimitsResolver limitsResolver = mock(LangchainRunExecutorLimitsResolver.class);
         when(limitsResolver.hardLimits()).thenReturn(
@@ -169,9 +155,8 @@ class AgentServiceShutdownStateTest {
                 .isGreaterThanOrEqualTo(totalTimeout.minus(finalizationMargin).toMillis() - 100)
                 .isLessThanOrEqualTo(totalTimeout.toMillis() + 350);
         org.assertj.core.api.Assertions.assertThat(taskInterrupted.await(1, TimeUnit.SECONDS)).isTrue();
-        verify(runMapper).failNonTerminalRunsForDeploymentGeneration(
-                identity.deploymentId(), identity.generationId(),
-                "deployment_generation_shutdown_deadline_exceeded");
+        verify(runMapper, org.mockito.Mockito.atLeastOnce())
+                .countNonTerminalRunsForDeployment(identity.deploymentId());
     }
 
     private static final class ConfiguredDubboShutdownListener
