@@ -453,8 +453,7 @@ public class LangchainTodoNodeExecutor {
         int currentPromptBudget = userMessage.text().length();
         String lastNonEmptyTodoId = lastNonEmptyTodoId(completedTodos);
 
-        try (LangchainSubAgentExecutionContext.Scope ignored =
-                     LangchainSubAgentExecutionContext.install(request, datasetRefs, toolCalls)) {
+        try {
             // 发 LLM 请求前先检查 run 是否已被取消
             ensureRunnable(request);
             String output = buildTodoAiService(
