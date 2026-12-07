@@ -43,7 +43,6 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.service.AgentPromptService;
-import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agentlangchain.control.LangchainRunExecutionGuard;
 import world.willfrog.agentlangchain.execution.LangchainTodoNodeExecutor;
 import world.willfrog.agentlangchain.planning.LangchainAiPlanner;
@@ -103,103 +102,6 @@ public final class LangchainTestFixtures {
                 new AgentPromptService(properties, loader),
                 new LangchainPlanningStructuredOutputSettings(properties, loader),
                 objectMapper);
-    }
-
-    public static LangchainTodoNodeExecutor todoNodeExecutor() {
-        ObjectProvider<dev.langchain4j.service.tool.ToolProvider> provider = new ObjectProvider<>() {
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getObject() {
-                return null;
-            }
-
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getObject(Object... args) {
-                return null;
-            }
-
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getIfAvailable() {
-                return null;
-            }
-
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getIfUnique() {
-                return null;
-            }
-        };
-        return new LangchainTodoNodeExecutor(promptService(), provider, noopExecutionGuard(), noopBudgetService(), noopStateStore(), noopFinanceResultComposer());
-    }
-
-    public static LangchainTodoNodeExecutor todoNodeExecutor(Optional<dev.langchain4j.service.tool.ToolProvider> toolProvider) {
-        ObjectProvider<dev.langchain4j.service.tool.ToolProvider> provider = new ObjectProvider<>() {
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getObject() {
-                return toolProvider.orElse(null);
-            }
-
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getObject(Object... args) {
-                return toolProvider.orElse(null);
-            }
-
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getIfAvailable() {
-                return toolProvider.orElse(null);
-            }
-
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getIfUnique() {
-                return toolProvider.orElse(null);
-            }
-        };
-        return new LangchainTodoNodeExecutor(promptService(), provider, noopExecutionGuard(), noopBudgetService(), noopStateStore(), noopFinanceResultComposer());
-    }
-
-    /**
-     * ccmax #59: noop budget service. effectiveConfig() returns all-zero (no limit) so shouldRecover() sees budgetHit=false.
-     */
-    public static world.willfrog.agent.platform.service.AgentRunBudgetService noopBudgetService() {
-        world.willfrog.agent.platform.service.AgentRunBudgetService budget = mock(world.willfrog.agent.platform.service.AgentRunBudgetService.class);
-        world.willfrog.agent.platform.service.AgentRunBudgetService.EffectiveRunBudget empty = new world.willfrog.agent.platform.service.AgentRunBudgetService.EffectiveRunBudget(0L, 0, 0, 0, 0);
-        when(budget.effectiveConfig()).thenReturn(empty);
-        return budget;
-    }
-
-    /**
-     * 默认 no-op 金融结果块组合器：原样返回模型文本（不写事件、不查记录）。
-     * 需要真实块行为的测试应自行构造 composer 并直接 new executor。
-     */
-    public static world.willfrog.agentlangchain.finance.FinanceResultComposer noopFinanceResultComposer() {
-        world.willfrog.agentlangchain.finance.FinanceResultComposer composer =
-                mock(world.willfrog.agentlangchain.finance.FinanceResultComposer.class);
-        when(composer.appendFinanceResultBlock(any(), any(), any())).thenAnswer(invocation -> invocation.getArgument(2));
-        return composer;
-    }
-
-    /**
-     * ccmax #59: noop state store. loadObservability() returns empty Optional so readBudgetStatus() fail-soft 为未命中。
-     */
-    public static world.willfrog.agent.platform.service.AgentRunStateStore noopStateStore() {
-        world.willfrog.agent.platform.service.AgentRunStateStore store = mock(world.willfrog.agent.platform.service.AgentRunStateStore.class);
-        when(store.loadObservability(any())).thenReturn(java.util.Optional.empty());
-        return store;
-    }
-
-    /** 现有工作流用例的真实正文组装；只替换持久根、远程版本读取和输入存储边界。 */
-    public static LangchainTodoNodeExecutor versionedTodoNodeExecutor() {
-        var fixture = new VersionedNodeInputs();
-        ObjectProvider<ToolProvider> provider = mock(ObjectProvider.class);
-        var executor = new LangchainTodoNodeExecutor(fixture.prompts, provider, noopExecutionGuard(),
-                noopBudgetService(), noopStateStore(), noopFinanceResultComposer());
-        org.springframework.test.util.ReflectionTestUtils.setField(executor, "promptReader", fixture.reader);
-        org.springframework.test.util.ReflectionTestUtils.setField(executor, "modelInputs", fixture.inputs);
-        org.springframework.test.util.ReflectionTestUtils.setField(executor, "toolPrompts",
-                new ToolPromptCatalog(fixture.reader));
-        return executor;
-    }
-
-    public static LangchainTodoNodeExecutor versionedTodoNodeExecutor(Optional<ToolProvider> tools) {
-        return versionedNode(todoNodeExecutor(tools));
     }
 
     public static LangchainTodoNodeExecutor versionedNode(LangchainTodoNodeExecutor executor) {

@@ -6,10 +6,7 @@ import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.service.AgentRunBudgetService;
-import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agentlangchain.finance.FinanceResultComposer;
 import world.willfrog.agentlangchain.support.LangchainTestFixtures;
 
@@ -130,22 +127,10 @@ class LangchainTodoNodeExecutorFinalAnswerComposerTest {
     }
 
     private static LangchainTodoNodeExecutor newExecutor(FinanceResultComposer composer) {
-        ObjectProvider<dev.langchain4j.service.tool.ToolProvider> provider = new ObjectProvider<>() {
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getObject() { return null; }
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getObject(Object... args) { return null; }
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getIfAvailable() { return null; }
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getIfUnique() { return null; }
-        };
         LangchainRunExecutionGuard guard = mock(LangchainRunExecutionGuard.class);
         when(guard.stopReason(any(), any())).thenReturn(Optional.empty());
-        AgentRunBudgetService budget = LangchainTestFixtures.noopBudgetService();
-        AgentRunStateStore stateStore = LangchainTestFixtures.noopStateStore();
         return LangchainTestFixtures.versionedNode(new LangchainTodoNodeExecutor(
-                LangchainTestFixtures.promptService(), provider, guard, budget, stateStore, composer));
+                LangchainTestFixtures.promptService(), guard, composer));
     }
 
     /** 固定文本 ChatModel：无论请求内容都返回同一最终答案；记录全部请求供 prompt 断言。 */
