@@ -150,6 +150,14 @@ public class AgentRunEventService {
                 coordinationStore, leaseStore, instanceIdentity, ChildRunControlBinding.NONE);
     }
 
+    /**
+     * 生产注入用的构造函数。
+     *
+     * <p>本类有两个公开构造函数（另一个是省略子运行控制绑定的旧参数重载），Spring 在
+     * 「多个构造函数又没标 @Autowired」时不会自己挑一个，启动会直接报「找不到默认构造函数」。
+     * 标在参数最全的这个上，让容器走 13 参数版本。</p>
+     */
+    @Autowired
     public AgentRunEventService(AgentRunMapper runMapper,
                                 AgentRunEventMapper eventMapper,
                                 AgentRunEventRedisStore eventRedisStore,
