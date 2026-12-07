@@ -41,6 +41,10 @@ public final class Stage3MigrationPlan {
     public static final String SCHEDULER_CAPACITY_LANE_SCRIPT =
             "030_agent_run_scheduler_capacity_lane.sql";
 
+    /** 第七步下线第一版业务存储与运行表锚点列，整份执行一次，不设下行重建。 */
+    public static final String STEP7_OLD_STORAGE_SCRIPT =
+            "031_agent_run_old_storage_cleanup.sql";
+
 
 
     /**
@@ -78,7 +82,7 @@ public final class Stage3MigrationPlan {
     /**
      * 升级链之后整份执行一次的脚本，按应用顺序排列。
      *
-     * <p>从 025 之后取到 030（含）：以后中间插入的新迁移（例如需求 03 的 027）会自动进入候选
+     * <p>从 025 之后取到 031（含）：以后中间插入的新迁移（例如需求 03 的 027）会自动进入候选
      * 清单，真库用例不会漏执行；同时排除已列进重跑清单的脚本（027 只重跑两遍，不再整份执行
      * 第三次）。如果目录顺序与计划对不上就报错，不静默跳过。</p>
      */
@@ -87,7 +91,7 @@ public final class Stage3MigrationPlan {
                 .map(path -> path.getFileName().toString())
                 .toList();
         int chainEnd = ordered.indexOf(CHAIN_LAST_SCRIPT);
-        int last = ordered.indexOf(SCHEDULER_CAPACITY_LANE_SCRIPT);
+        int last = ordered.indexOf(STEP7_OLD_STORAGE_SCRIPT);
         if (chainEnd < 0 || last < 0 || last < chainEnd) {
             throw new IllegalStateException("迁移目录顺序与阶段三计划不一致");
         }
