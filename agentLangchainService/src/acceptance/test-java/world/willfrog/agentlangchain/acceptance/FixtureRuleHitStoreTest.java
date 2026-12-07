@@ -144,7 +144,7 @@ class FixtureRuleHitStoreTest {
     /**
      * 「这条 Run 一开始就没有策略」也冻结成一个明确的值：与真有策略时一样，写完读回比对。
      *
-     * <p>不冻结的话漏掉一种改法：夹具一开始没写策略，跑到一半被改成带策略——前半段的成员结果当场
+     * <p>不冻结的话漏掉一种改法：预置数据一开始没写策略，跑到一半被改成带策略——前半段的成员结果当场
      * 收尾，后半段却按新策略压住或判失败。</p>
      */
     @Test
@@ -216,7 +216,7 @@ class FixtureRuleHitStoreTest {
         store.recordOverHit(RUN, rule(0), MEMBER_B, MEMBER_A);
     }
 
-    /** 传进来的是空 Run 或空身份时不写库：这条 Run 不是夹具 Run。 */
+    /** 传进来的是空 Run 或空身份时不写库：这条 Run 不是预置数据 Run。 */
     @Test
     void nothingIsWrittenWithoutARunOrATarget() {
         store.recordMatch(null, rule(0), 7L, MEMBER_A);

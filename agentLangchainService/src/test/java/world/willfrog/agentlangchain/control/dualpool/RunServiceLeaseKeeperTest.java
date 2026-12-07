@@ -63,6 +63,7 @@ class RunServiceLeaseKeeperTest {
         ownership = Mockito.mock(RunOwnershipGateway.class);
         Mockito.lenient().when(ownership.requireIdentity())
                 .thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION));
+        Mockito.lenient().when(ownership.currentDeploymentId()).thenReturn(DEPLOYMENT_ID);
         settings = TestSchedulerSettings.propertyOnly();
         frozenEffectiveSettings = new FrozenEffectiveSettings();
         keeper = new RunServiceLeaseKeeper(leaseStore, admissionRegistry, identity, ownership, settings,

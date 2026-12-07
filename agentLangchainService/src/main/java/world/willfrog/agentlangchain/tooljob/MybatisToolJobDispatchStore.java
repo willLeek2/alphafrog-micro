@@ -19,7 +19,7 @@ import world.willfrog.agentlangchain.control.dualpool.DualPoolToolJobExecutionCo
 /**
  * 任务表上的长工具派发事实实现。
  *
- * <p>旧实现把派发事实写在运行表的锚点列上；第七步删掉该列之后，
+ * <p>旧实现把派发事实写在运行表的锚点列上；本次改造删掉该列之后，
  * 事实只存在任务行：请求快照在 {@code request_json}、任务编号在 {@code task_id}、
  * 名额凭证在 {@code reservation_json}。本类只做三件事：调用前的能力与上下文检查、
  * executeQuery 会话准入加成员证明的同一事务提交、原样重放前的续占。</p>
@@ -51,13 +51,22 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
     public boolean isInvocationBlocked(String runId) {
         try {
             AgentRun run = agentRunMapper.findById(runId);
-            SchedulerVersion schedulerVersion = SchedulerVersion.fromWire(
-                    run == null ? null : run.getSchedulerVersion());
+            if (run == null) {
+                return true;
+            }
+            if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
+                // 已下线版本的行不会进入执行链。这里不替它们开门或关门，保持跳过：
+                // 真正的执行入口只受理当前可执行版本。
+                return false;
+            }
+            SchedulerVersion schedulerVersion = SchedulerVersion.fromWire(run.getSchedulerVersion());
             if (!schedulerVersion.isDualPool()) {
                 return false;
             }
             if (!config.isDurableRecoveryEnabled()) {
-                return true;
+                // 当前版本把「有没有资格发起」交给等待成员那一层判定，这里不再用旧版的
+                // 持久恢复开关挡一道；成员校验本身失败关闭。
+                return false;
             }
             // 双池长工具只在节点执行上下文完整时开放。缺少任一工作项身份时继续失败关闭，
             // 避免外部任务已经创建，却没有可恢复的 WAITING/RESUMABLE 所有者。

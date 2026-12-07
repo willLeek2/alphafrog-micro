@@ -209,20 +209,31 @@ class NodeWorkItemMapperBindingTest {
                 .containsExactlyElementsOf(NodeDispatchDeferReason.allWireValues());
     }
 
+    /**
+     * 库里的约束比代码枚举宽：代码只保留一个可执行版本，约束还要放得下历史行。
+     *
+     * <p>已下线版本的行仍然躺在库里，收窄约束会让这些行连读都读不出来。历史行由执行层识别后
+     * 安全跳过，不在数据库这一层删除。反过来，枚举里出现的每个版本都必须被约束放行，
+     * 否则新写的行会在入库时被挡住。</p>
+     */
     @Test
-    void migrationSchedulerVersionCheckMatchesEnum() {
-        List<String> expected = List.of(SchedulerVersion.values()).stream().map(Enum::name).toList();
+    void migrationSchedulerVersionCheckKeepsEveryLiveVersionAndStillAcceptsHistoricalRows() {
+        List<String> expected = java.util.Arrays.stream(SchedulerVersion.values()).map(Enum::name).toList();
         String workItemScript =
                 readLastMigrationContaining("alphafrog_agent_run_work_item_scheduler_version_check");
         assertThat(MigrationScripts.constraintValues(workItemScript,
                 "alphafrog_agent_run_work_item_scheduler_version_check"))
-                .as("工作项表的调度器版本约束应与枚举取值一致（含后续迁移的宽化）")
-                .containsExactlyElementsOf(expected);
+                .as("工作项表的约束必须放行代码里每个可执行版本")
+                .containsAll(expected)
+                .as("历史行的取值继续留在约束里，不能为了收窄枚举把它们变成读不出来的数据")
+                .contains("LEGACY", "DUAL_POOL_V1");
         String runScript = readLastMigrationContaining("alphafrog_agent_run_scheduler_version_check");
         assertThat(MigrationScripts.constraintValues(runScript,
                 "alphafrog_agent_run_scheduler_version_check"))
-                .as("Run 表的调度器版本约束应与枚举取值一致（含后续迁移的宽化）")
-                .containsExactlyElementsOf(expected);
+                .as("Run 表的约束必须放行代码里每个可执行版本")
+                .containsAll(expected)
+                .as("历史行的取值继续留在约束里")
+                .contains("LEGACY", "DUAL_POOL_V1");
     }
 
     @Test
@@ -385,8 +396,8 @@ class NodeWorkItemMapperBindingTest {
                 "countUnfinished", "countUnfinishedByRun", "countUnfinishedBySchedulerVersion",
                 "countUnfinishedByDeployment",
                 "listUnfinishedByRunSchedulerVersion", "countUnfinishedByRunSchedulerVersion",
-                "listUnfinishedByRunSchedulerVersionForDeployment",
-                "countUnfinishedByRunSchedulerVersionForDeployment")) {
+                "listUnfinishedByRunSchedulerVersionInScope",
+                "countUnfinishedByRunSchedulerVersionInScope")) {
             String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
                     .getSqlSource().getBoundSql(dummyParams(id)).getSql());
             assertThat(sql).as(id + " 未完成的范围就是「不在终态里」")
@@ -405,7 +416,7 @@ class NodeWorkItemMapperBindingTest {
     @Test
     void columnsAreAliasedWhenTheQueryJoinsTheRunTable() {
         for (String id : List.of("listUnfinishedByRunSchedulerVersion",
-                "listUnfinishedByRunSchedulerVersionForDeployment",
+                "listUnfinishedByRunSchedulerVersionInScope",
                 "scanUnreleasedExitedCandidates")) {
             String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
                     .getSqlSource().getBoundSql(dummyParams(id)).getSql());
@@ -506,7 +517,7 @@ class NodeWorkItemMapperBindingTest {
      * 按部署与泳道计的未完成数：连接运行表过滤部署，泳道为空时只取空泳道，非空时按相等过滤。
      *
      * <p>背压探针与容量判定都读这一条，泳道条件漏掉就会把别的泳道的未完成项算进来，
-     * P5c 的「一侧打满不影响另一侧」在读数上就看不出来。</p>
+     * 「一侧打满不影响另一侧」在读数上就看不出来。</p>
      */
     @Test
     void unfinishedCountStaysInsideThisDeploymentAndLane() {
@@ -600,7 +611,7 @@ class NodeWorkItemMapperBindingTest {
             case "runId" -> "run-1";
             case "nodeId" -> "node-1";
             case "claimedBy", "newOwner" -> "worker-1";
-            case "schedulerVersion" -> SchedulerVersion.DUAL_POOL_V1.name();
+            case "schedulerVersion" -> SchedulerVersion.DUAL_POOL_V2.name();
             case "deploymentId" -> "stable";
             case "deploymentGenerationId" -> "gen-1";
             case "laneTag" -> null;

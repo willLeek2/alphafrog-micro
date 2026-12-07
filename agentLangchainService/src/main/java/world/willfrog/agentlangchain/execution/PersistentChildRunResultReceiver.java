@@ -10,8 +10,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
-import world.willfrog.agent.platform.childrun.ChildRunIntentView;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
@@ -23,7 +21,6 @@ import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.tooljob.ToolResultRecordedEventPublisher;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -39,7 +36,6 @@ public class PersistentChildRunResultReceiver {
     private static final String PROOF_VERSION = "sub_agent_wait_v1";
 
     private final WaitGroupStore waitGroups;
-    private final ChildRunIntentStore intents;
     private final AgentRunMapper runs;
     private final RunOwnershipGateway ownership;
     private final ObjectMapper json;
@@ -47,15 +43,14 @@ public class PersistentChildRunResultReceiver {
     private final int batchSize;
     private final int maxResultChars;
 
-    public PersistentChildRunResultReceiver(WaitGroupStore waitGroups, ChildRunIntentStore intents,
+    public PersistentChildRunResultReceiver(WaitGroupStore waitGroups,
                                             AgentRunMapper runs, RunOwnershipGateway ownership,
                                             ObjectMapper json, int batchSize, int maxResultChars) {
-        this(waitGroups, intents, runs, ownership, json, batchSize, maxResultChars, null);
+        this(waitGroups, runs, ownership, json, batchSize, maxResultChars, null);
     }
 
     @Autowired
     public PersistentChildRunResultReceiver(WaitGroupStore waitGroups,
-                                            ChildRunIntentStore intents,
                                             AgentRunMapper runs,
                                             RunOwnershipGateway ownership,
                                             ObjectMapper json,
@@ -63,7 +58,6 @@ public class PersistentChildRunResultReceiver {
                                             @Value("${agent.langchain.dual-pool.wait-group.max-member-result-chars:1048576}") int maxResultChars,
                                             ToolResultRecordedEventPublisher resultEventPublisher) {
         this.waitGroups = waitGroups;
-        this.intents = intents;
         this.runs = runs;
         this.ownership = ownership;
         this.json = json;
@@ -76,9 +70,8 @@ public class PersistentChildRunResultReceiver {
     public void collectDueResults() {
         List<WaitMember> due;
         try {
-            DeploymentIdentity deployment = ownership.requireIdentity();
-            due = waitGroups.scanDueSubAgentMembers(deployment.deploymentId(),
-                    deployment.laneTag(), OffsetDateTime.now(), batchSize);
+                due = waitGroups.scanDueSubAgentMembers(ownership.currentDeploymentId(),
+                    ownership.currentLaneTag(), OffsetDateTime.now(), batchSize);
         } catch (RuntimeException failure) {
             log.error("子代理等待成员补扫失败，保留持久成员待重试", failure);
             return;
@@ -117,40 +110,11 @@ public class PersistentChildRunResultReceiver {
             throw new IllegalStateException("child wait proof identity mismatch");
         }
         String tool = member.getToolName();
-        if ("spawnSubAgent".equals(tool)) {
-            collectSpawn(member, proof);
-        } else if ("waitForSubAgent".equals(tool)) {
+        if ("waitForSubAgent".equals(tool)) {
             collectWait(member, proof);
         } else {
             throw new IllegalStateException("unexpected tool in child result receiver: " + tool);
         }
-    }
-
-    private void collectSpawn(WaitMember member, JsonNode proof) {
-        String childId = proof.path("childRunId").asText("");
-        ChildRunIntentView intent = intents.findByChildRunId(childId).orElse(null);
-        if (intent == null || !intent.parentRunId().equals(member.getRunId())
-                || !Objects.equals(intent.parentWaitGroupId(), member.getGroupId())
-                || !intent.parentMemberIdentity().equals(member.getMemberIdentity())) {
-            throw new IllegalStateException("spawn wait member has no matching child intent");
-        }
-        if (intent.acceptedAt() == null) {
-            if ("CANCELED_BEFORE_ACCEPT".equals(intent.intentState())) {
-                finish(member, proof, false, error("spawnSubAgent", "SUB_AGENT_CREATION_CANCELED"),
-                        "SUB_AGENT_CREATION_CANCELED");
-            } else {
-                later(member);
-            }
-            return;
-        }
-        if (intent.childRunStatus() == null) {
-            throw new IllegalStateException("accepted child intent has no Run record");
-        }
-        Map<String, Object> data = new LinkedHashMap<>();
-        data.put("subAgentId", childId);
-        data.put("runId", member.getRunId());
-        data.put("status", "ACCEPTED");
-        finish(member, proof, true, success("spawnSubAgent", data), null);
     }
 
     private void collectWait(WaitMember member, JsonNode proof) {
@@ -164,7 +128,7 @@ public class PersistentChildRunResultReceiver {
         List<Map<String, Object>> results = new ArrayList<>();
         for (JsonNode idNode : requested) {
             String childId = idNode.asText("");
-            // 第五步：等待目标的存在性与父身份都直接读子 Run 主记录。内联创建的
+            // 子运行内联改造：等待目标的存在性与父身份都直接读子 Run 主记录。内联创建的
             // 子 Run 没有创建意图行，靠意图判断会把它们误判成不存在。
             AgentRun child = runs.findById(childId);
             if (child == null || !member.getRunId().equals(childParentRunId(child))) {

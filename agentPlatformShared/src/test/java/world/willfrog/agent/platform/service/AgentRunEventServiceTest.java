@@ -330,7 +330,7 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         AgentRun parent = runCaptor.getValue();
         assertTrue(objectMapper.readTree(parent.getExt()).path("python_workspace_enabled").asBoolean());
 
-        // 新建 Run 的配置随后变化，已创建的父 Run 和由它派生的子 Run 仍保留原值。
+        // 新建 Run 的配置随后变化，已创建的父 Run 和由它计算的子 Run 仍保留原值。
         ReflectionTestUtils.setField(service, "pythonWorkspaceEnabled", false);
         parent.setSchedulerVersion("DUAL_POOL_V2");
         AgentRun child = createChild(parent, "workspace-child",

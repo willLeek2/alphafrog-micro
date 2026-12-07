@@ -2,7 +2,7 @@
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
         "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <!--
-  验收夹具的放行点是读的：被策略压住的成员结果，等这里对应的点被标成已放行才收尾。
+  验收预置数据的放行点是读的：被策略压住的成员结果，等这里对应的点被标成已放行才收尾。
   写入方是宿主机上的受限控制面，Agent 进程只有下面这一条读语句。
 -->
 <mapper namespace="world.willfrog.agent.platform.mapper.AcceptanceReleasePointMapper">

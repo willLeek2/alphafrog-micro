@@ -22,6 +22,7 @@ import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobPort;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryOutcome;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryRequest;
@@ -96,9 +97,10 @@ public class PendingPythonMemberRecovery {
         }
         WaitGroup group = groups.findGroup(member.getGroupId()).orElse(null);
         if (group == null || !group.getRunId().equals(member.getRunId())) return;
-        // 端口按成员自己携带的工具名取：这里不再认识具体是哪个沙箱工具。
-        SandboxJobPort port = SandboxJobAdapterRegistry.findPort(member.getToolName()).orElse(null);
-        if (port == null) {
+        // 端口与请求适配器按成员自己携带的工具名取：这里不再认识具体是哪个沙箱工具。
+        SandboxJobAdapters adapters = SandboxJobAdapterRegistry.find(member.getToolName()).orElse(null);
+        SandboxJobPort port = adapters == null ? null : adapters.port();
+        if (port == null || adapters.request() == null) {
             log.warn("待派发成员的沙箱作业端口没有登记：member={} tool={}",
                     member.getId(), member.getToolName());
             return;
@@ -137,9 +139,9 @@ public class PendingPythonMemberRecovery {
             return;
         }
 
-        if (WaitMemberDurableRequestResolver.hasValidRequest(proof)) {
+        if (WaitMemberDurableRequestResolver.hasValidRequest(proof, adapters.request())) {
             WaitMemberDurableRequestResolver.Resolution resolution =
-                    WaitMemberDurableRequestResolver.resolveOutcome(proof, port,
+                    WaitMemberDurableRequestResolver.resolveOutcome(proof, port, adapters.request(),
                             () -> renewQueryReplayClaim(member, group, run, proof));
             if (resolution.workspaceRefusalCode() != null) {
                 groups.recordMemberWorkspaceRefusal(member.getGroupId(), member.getMemberIdentity(),

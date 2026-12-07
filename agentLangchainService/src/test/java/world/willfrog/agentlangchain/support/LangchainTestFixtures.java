@@ -67,7 +67,7 @@ public final class LangchainTestFixtures {
         planning.setStructuredOutput(structuredOutput);
         runtime.setPlanning(planning);
         properties.setRuntime(runtime);
-        // Prompt 正文统一从 agentPlatformShared classpath 权威目录加载；测试夹具不再造第二份正文。
+        // Prompt 正文统一从 agentPlatformShared classpath 权威目录加载；测试预置数据不再造第二份正文。
         properties.setPrompts(new AgentLlmProperties.Prompts());
         return properties;
     }
@@ -93,7 +93,7 @@ public final class LangchainTestFixtures {
         return new LangchainAiPlanner(promptService(), structuredOutputSettings(), JsonMapper.builder().build());
     }
 
-    /** 仅供带 legacy/fallback 语义的用例使用，不能作为生产规划回归夹具。 */
+    /** 仅供带 legacy/fallback 语义的用例使用，不能作为生产规划回归预置数据。 */
     public static LangchainAiPlanner legacySingleStagePlanner() {
         AgentLlmProperties properties = legacySingleStageLlmProperties();
         ObjectMapper objectMapper = JsonMapper.builder().build();

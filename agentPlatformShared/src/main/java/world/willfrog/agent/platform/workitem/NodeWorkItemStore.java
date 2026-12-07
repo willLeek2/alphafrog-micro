@@ -8,7 +8,7 @@ import java.util.Optional;
 /**
  * 通用节点工作项的持久化与领取接口：节点侧拿结果、Run 协调回合派活，两边都经过它。
  *
- * <p>它的职责边界：只做「一行工作项的状态迁移与条件更新」，不解释编排语义。怎么算下一个节点、什么时候终结一张图，
+ * <p>它的职责范围：只做「一行工作项的状态迁移与条件更新」，不解释编排语义。怎么算下一个节点、什么时候终结一张图，
  * 由 Run 协调回合决定；节点池只按工作项上的内容干活。</p>
  *
  * <p>写入分工：节点侧只提交「带完整身份与版本的分段结果」；一个分段结果只有这一条路能写进去。Run 协调回合读到
@@ -186,14 +186,14 @@ public interface NodeWorkItemStore {
      *
      * <p>未完成状态过滤与 {@link #listUnfinishedByRunSchedulerVersion} 相同。扫描条数必须为正数。</p>
      */
-    List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
+    List<NodeWorkItem> listUnfinishedByRunSchedulerVersionInScope(
             SchedulerVersion schedulerVersion,
             String deploymentId,
             String laneTag,
             int limit);
 
     /** 按 Run 的调度器版本统计未完成分段，再限定在本进程所属的部署身份与泳道。 */
-    int countUnfinishedByRunSchedulerVersionForDeployment(SchedulerVersion schedulerVersion,
+    int countUnfinishedByRunSchedulerVersionInScope(SchedulerVersion schedulerVersion,
                                                           String deploymentId,
                                                           String laneTag);
 

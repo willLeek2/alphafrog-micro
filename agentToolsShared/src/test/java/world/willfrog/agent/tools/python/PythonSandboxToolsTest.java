@@ -233,7 +233,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class))).thenReturn(doneStatus);
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
-        // caller 传 dataset 编号 1 + manifest 编号 1（Q4 拍板：两个独立空间都从 1 开始）
+        // caller 传 dataset 编号 1 + manifest 编号 1（Q4 结论：两个独立空间都从 1 开始）
         executeAsMember("print('hi')", "1", "1", 5);
 
         // 抓 createTask 的入参验证 CSV 注入
@@ -302,7 +302,7 @@ class PythonSandboxToolsTest {
 
     @Test
     void manifestIdsOnlyShouldResolveManifestAndItsRelatedDatasets() throws Exception {
-        // round 4 (Option A 拍板): dataset_ids=null + manifest_ids="1" → manifest 1
+        // Option A: dataset_ids=null + manifest_ids="1" → manifest 1
         // 隐式带其 member dataset 1 (run-level number space, spec §A.4) 一同 mount + 写入 paths_dataset.csv
         AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
         AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
@@ -413,7 +413,7 @@ class PythonSandboxToolsTest {
         verify(sandboxService, never()).createTask(any());
     }
 
-    // ====== 260623-harness-optimization-02 round 4 (Option A 拍板) ======
+    // ====== 260623-harness-optimization-02 Option A ======
 
     @Test
     void manifestOnlyWithMultipleMembersShouldMountAll() throws Exception {

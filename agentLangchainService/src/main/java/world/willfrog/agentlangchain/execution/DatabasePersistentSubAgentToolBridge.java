@@ -139,8 +139,8 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             return ReservationOutcome.LIMIT_EXCEEDED;
         }
         for (String childRunId : arguments.childRunIds()) {
-            // 第五步：等待目标的存在性直接看子 Run 主记录，不再依赖创建意图。
-            // 父身份写在子 Run 的 ext 里，与创建路径同源；旧意图行只服务于第四步遗留的创建成员。
+            // 子运行内联改造：等待目标的存在性直接看子 Run 主记录，不再依赖创建意图。
+            // 父身份写在子 Run 的 ext 里，与创建路径同源；旧意图行只服务于只读工具内联改造遗留的创建成员。
             AgentRun child = runMapper.findById(childRunId);
             if (child == null || !request.parentRunId().equals(childParentRunId(child))) {
                 return ReservationOutcome.NOT_FOUND;
@@ -268,10 +268,10 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
     }
 
     /**
-     * 子 Run 标识由父运行、分段身份、模型回合与这次工具调用确定性派生。
+     * 子 Run 标识由父运行、分段身份、模型回合与这次工具调用确定性地计算得出。
      *
      * <p>分段身份的五元组（运行、计划代际、节点、节点尝试、第几段）就是节点工作项的业务主键，
-     * 所以这里用分段身份代替工作项代理编号参与派生；模型回合与账本的幂等索引用的是同一组列。
+     * 所以这里用分段身份代替工作项代理编号参与计算；模型回合与账本的幂等索引用的是同一组列。
      * 父事务重试拿到的是同一个标识；模型没给工具调用编号时用本次回复里的原始序号，
      * 同一分段同一回合同样稳定。</p>
      */

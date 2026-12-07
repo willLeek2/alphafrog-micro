@@ -24,7 +24,7 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * 从同一次节点尝试的异步任务行派生 Python 修复回合的判定。
+ * 从同一次节点尝试的异步任务行计算 Python 修复回合的判定。
  *
  * <p>第一版把修复状态写在运行级锚点里；第二版没有锚点，判定改成每次恢复分段时现算。判定事实全部
  * 来自任务行：结果接收方在失败行的结果载荷顶层固定写下 {@code exit_reason}、{@code retryable} 与
@@ -84,41 +84,49 @@ public class PythonRepairRoundPlanner {
             return PythonRepairRound.none(null);
         }
         Set<String> fingerprints = new LinkedHashSet<>();
-        List<AsyncToolTask> repairableRows = new ArrayList<>();
         for (AsyncToolTask row : rows) {
-            if (!"FAILED".equals(row.getState())) {
-                continue;
-            }
-            repairFingerprint(row.getRequestJson()).ifPresent(fingerprints::add);
-            if (repairable(row)) {
-                repairableRows.add(row);
+            if ("FAILED".equals(row.getState())) {
+                repairFingerprint(row.getRequestJson()).ifPresent(fingerprints::add);
             }
         }
-        int attempts = repairableRows.size();
-        PythonRepairContext context = fingerprints.isEmpty() && attempts == 0
-                ? null : new PythonRepairContext(attempts, List.copyOf(fingerprints));
-
-        AsyncToolTask latestDispatched = null;
-        for (AsyncToolTask row : rows) {
-            if (dispatched(row)) {
-                latestDispatched = row;
+        // 一轮修复的事实单位是等待组，不是单条任务行：同一组里并行发出的多个 executePython
+        // 属于同一批，不能按失败行数把次数加两次，也不能按 member_seq 的先后决定谁说了算。
+        List<AsyncToolTask> allRows = tasks.listRecentByNodeAttemptAllTools(
+                identity.runId(), identity.planGeneration(), identity.nodeId(), identity.nodeAttempt(),
+                ROW_LIMIT);
+        Long newestGroupId = newestGroupId(allRows, rows);
+        List<Batch> batches = batchesOf(rows);
+        if (batches.isEmpty()) {
+            return PythonRepairRound.none(contextOf(0, fingerprints));
+        }
+        int attempts = 0;
+        for (Batch batch : batches) {
+            if (batch.outcome() == BatchOutcome.REPAIRABLE) {
+                attempts++;
+            }
+        }
+        PythonRepairContext context = contextOf(attempts, fingerprints);
+        Batch current = null;
+        for (Batch batch : batches) {
+            if (batch.hasDispatched()) {
+                current = batch;
                 break;
             }
         }
-        if (latestDispatched == null) {
+        if (current == null) {
             return PythonRepairRound.none(context);
         }
-        // 轮次开始：最新一条任务行就是这次真实派发的行；否则这一分段只是修复回合中间的一次
-        // 原地拒绝（例如原样重放被拦下），仍属同一轮修复，但不重复追加说明与发事件。
-        boolean roundStart = rows.get(0) == latestDispatched;
-        if (!"FAILED".equals(latestDispatched.getState()) || !hasSandboxTerminalFacts(latestDispatched)) {
-            // 成功行，或缺少沙箱终态事实的派发行：都不是沙箱给出的可修复失败，照常交回模型。
-            return PythonRepairRound.none(context);
-        }
-        // 仍在修复回合的判据与附录口径一致：这一条是带 repair_pending 的可修复失败行。
-        if (!repairable(latestDispatched)
-                || !WaitMemberResultPayload.repairPending(latestDispatched.getResultRefJson(), objectMapper)) {
-            return new PythonRepairRound.TerminalFailure("external_tool_terminal_failure", context);
+        switch (current.outcome()) {
+            case NONE:
+                // 仍在执行或整批取消：都不是沙箱对用户代码给出的可修复失败，照常交回模型。
+                return PythonRepairRound.none(context);
+            case SUCCESS:
+                return PythonRepairRound.none(context);
+            case TERMINAL_FAILURE:
+                return new PythonRepairRound.TerminalFailure("external_tool_terminal_failure", context);
+            case REPAIRABLE:
+            default:
+                break;
         }
         if (attempts >= MAX_REPAIR_ATTEMPTS) {
             Map<String, Object> metadata = new LinkedHashMap<>();
@@ -128,14 +136,121 @@ public class PythonRepairRoundPlanner {
             metadata.put("python_repair_attempt", attempts - 1);
             return new PythonRepairRound.Exhausted("python_repair_exhausted", metadata, context);
         }
+        AsyncToolTask latest = current.latestRepairable();
         Map<String, Object> eventMetadata = new LinkedHashMap<>();
         eventMetadata.put("python_repair_attempt", attempts);
         eventMetadata.put("failed_request_count", fingerprints.size());
         eventMetadata.put("exit_reason", WaitMemberResultPayload.exitReason(
-                latestDispatched.getResultRefJson(), objectMapper));
+                latest.getResultRefJson(), objectMapper));
+        // 轮次开始：当前这一批就是整个节点尝试里最新的一批（含它与同批原地拒绝行）。若之后又
+        // 出现了只有原地拒绝的批次，或模型改调了别的异步工具，说明上一轮的修复说明已经交过，
+        // 这次只是同一轮里的续段，不重复发事件、不重复追加说明。
+        boolean roundStart = current.groupId() != null && current.groupId().equals(newestGroupId);
         return new PythonRepairRound.Repair(attempts, roundStart,
-                roundStart ? repairInstruction(latestDispatched, attempts) : null,
+                roundStart ? repairInstruction(latest, attempts) : null,
                 context, eventMetadata);
+    }
+
+    private PythonRepairContext contextOf(int attempts, Set<String> fingerprints) {
+        return fingerprints.isEmpty() && attempts == 0
+                ? null : new PythonRepairContext(attempts, List.copyOf(fingerprints));
+    }
+
+    /** 任务行按等待组切批：等待组是同一轮模型发出的工具调用的范围。 */
+    private static Long newestGroupId(List<AsyncToolTask> allRows, List<AsyncToolTask> pythonRows) {
+        List<AsyncToolTask> source = allRows == null || allRows.isEmpty() ? pythonRows : allRows;
+        return source.isEmpty() ? null : source.get(0).getGroupId();
+    }
+
+    private List<Batch> batchesOf(List<AsyncToolTask> rows) {
+        Map<Long, List<AsyncToolTask>> grouped = new LinkedHashMap<>();
+        for (AsyncToolTask row : rows) {
+            Long groupId = row.getGroupId() == null ? row.getJobId() : row.getGroupId();
+            grouped.computeIfAbsent(groupId, ignored -> new ArrayList<>()).add(row);
+        }
+        List<Batch> batches = new ArrayList<>(grouped.size());
+        for (List<AsyncToolTask> groupRows : grouped.values()) {
+            batches.add(Batch.of(groupRows, objectMapper));
+        }
+        return batches;
+    }
+
+    /**
+     * 一个等待组（一批并行工具调用）的终态结论。
+     *
+     * <p>优先级固定，与成员序号无关：只要有不可修复的沙箱终态失败，整批按不可修复失败收尾；
+     * 其次是可修复失败（整批算一次修复轮次）；再次是成功；全是取消或未完结时为无结论。</p>
+     */
+    private enum BatchOutcome { TERMINAL_FAILURE, REPAIRABLE, SUCCESS, NONE }
+
+    private static final class Batch {
+        private final Long groupId;
+        private final boolean hasDispatched;
+        private final BatchOutcome outcome;
+        private final AsyncToolTask latestRepairable;
+
+        private Batch(Long groupId, boolean hasDispatched, BatchOutcome outcome,
+                      AsyncToolTask latestRepairable) {
+            this.groupId = groupId;
+            this.hasDispatched = hasDispatched;
+            this.outcome = outcome;
+            this.latestRepairable = latestRepairable;
+        }
+
+        static Batch of(List<AsyncToolTask> rows, ObjectMapper objectMapper) {
+            boolean dispatched = false;
+            boolean repairable = false;
+            boolean terminalFailure = false;
+            boolean success = false;
+            AsyncToolTask latestRepairable = null;
+            for (AsyncToolTask row : rows) {
+                if (!dispatched(row)) {
+                    continue;
+                }
+                dispatched = true;
+                if ("FAILED".equals(row.getState())) {
+                    if (repairable(row, objectMapper)) {
+                        repairable = true;
+                        if (latestRepairable == null) {
+                            latestRepairable = row;
+                        }
+                    } else if (WaitMemberResultPayload.hasExitReason(
+                            row.getResultRefJson(), objectMapper)) {
+                        terminalFailure = true;
+                    }
+                } else if ("SUCCEEDED".equals(row.getState())) {
+                    success = true;
+                }
+            }
+            BatchOutcome outcome;
+            if (terminalFailure) {
+                outcome = BatchOutcome.TERMINAL_FAILURE;
+            } else if (repairable) {
+                outcome = BatchOutcome.REPAIRABLE;
+            } else if (success) {
+                outcome = BatchOutcome.SUCCESS;
+            } else {
+                outcome = BatchOutcome.NONE;
+            }
+            Long groupId = rows.isEmpty() ? null : rows.get(0).getGroupId();
+            return new Batch(groupId, dispatched, outcome, latestRepairable);
+        }
+
+        Long groupId() {
+            return groupId;
+        }
+
+        boolean hasDispatched() {
+            return hasDispatched;
+        }
+
+        BatchOutcome outcome() {
+            return outcome;
+        }
+
+        AsyncToolTask latestRepairable() {
+            return latestRepairable;
+        }
     }
 
     /** 这一行是否代表一次真正发给沙箱的派发：派发前被拒绝的行请求快照是空对象。 */
@@ -150,19 +265,15 @@ public class PythonRepairRoundPlanner {
     /**
      * 一条任务行是否算可修复失败：沙箱真实终态、状态失败、明示不可重试、结束分类是用户代码非零退出。
      */
-    private boolean repairable(AsyncToolTask row) {
+    private static boolean repairable(AsyncToolTask row, ObjectMapper objectMapper) {
         String result = row.getResultRefJson();
-        if (!hasSandboxTerminalFacts(row)) {
+        if (!WaitMemberResultPayload.hasExitReason(result, objectMapper)) {
             return false;
         }
         return WaitMemberResultPayload.retryableForbidden(result, objectMapper)
+                && WaitMemberResultPayload.repairPending(result, objectMapper)
                 && WaitMemberResultPayload.NON_ZERO_EXIT.equalsIgnoreCase(
                         WaitMemberResultPayload.exitReason(result, objectMapper));
-    }
-
-    /** 结果接收方写下的真实沙箱终态行才有结束分类字段；执行器当场写下的失败没有。 */
-    private boolean hasSandboxTerminalFacts(AsyncToolTask row) {
-        return WaitMemberResultPayload.hasExitReason(row.getResultRefJson(), objectMapper);
     }
 
     /**

@@ -21,8 +21,6 @@ import world.willfrog.agent.platform.workitem.SchedulerVersion;
 @Component
 public class SchedulerVersionPolicy {
 
-    public static final String LEGACY = SchedulerVersion.LEGACY.name();
-    public static final String DUAL_POOL_V1 = SchedulerVersion.DUAL_POOL_V1.name();
     public static final String DUAL_POOL_V2 = SchedulerVersion.DUAL_POOL_V2.name();
 
     private final DualPoolSchedulerSettings settings;
@@ -65,22 +63,12 @@ public class SchedulerVersionPolicy {
         return SchedulerVersion.fromWire(raw).name();
     }
 
-    public boolean isLegacy(AgentRun run) {
-        return LEGACY.equals(versionOf(run));
-    }
-
-    /**
-     * 这个 Run 是不是双池骨架（DUAL_POOL_V1）。
-     *
-     * <p>注意它不等于「属于双池家族」：完整 DAG 的 DUAL_POOL_V2 也走双池执行层，但它不用 Run 级单工具锚点。
-     * 判断「能不能按单工具锚点恢复」「要不要写 Run 级锚点」时用这个方法；判断「走不走双池入口」时用
-     * {@link #isDualPoolFamily(AgentRun)}。</p>
-     */
+    /** 这个 Run 是不是走双池执行层。 */
     public boolean isDualPool(AgentRun run) {
-        return DUAL_POOL_V1.equals(versionOf(run));
+        return isDualPoolFamily(run);
     }
 
-    /** 这个 Run 是不是走双池执行层（DUAL_POOL_V1 或 DUAL_POOL_V2）。 */
+    /** 这个 Run 是不是走双池执行层。 */
     public boolean isDualPoolFamily(AgentRun run) {
         return isDualPoolFamily(versionOf(run));
     }

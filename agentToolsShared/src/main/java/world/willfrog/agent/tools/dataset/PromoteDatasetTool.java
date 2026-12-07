@@ -221,7 +221,7 @@ public class PromoteDatasetTool {
                         Map.of());
             }
 
-            // 第七步：登记接口本身不幂等，分段重跑或模型重复调用会生成第二个同名对象。
+            // 本次改造：登记接口本身不幂等，分段重跑或模型重复调用会生成第二个同名对象。
             // 先按当前用户与名称查已有平台对象；命中就返回已有卡片，不再调用登记接口。
             DataObjectCard existing = dataFrogObjectClient.listMyDataObjects(userId).stream()
                     .filter(candidate -> safeName.equals(candidate.getName()))

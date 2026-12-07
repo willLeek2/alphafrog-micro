@@ -26,7 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 判断用到的策略、命中记录与放行点都在验收这一侧；生产源码只通过中立接口问结论。</p>
  *
  * <p>进程内状态（压住计时、已经记过的命中）按 Run 走：进程重启会从零重新计时，持久事实全部在库里。
- * 压住计时从本进程第一次压住这条成员那一刻算起，兜底是防止没人放行时整条链停在那里。</p>
+ * 压住计时从本进程第一次压住这条成员那一刻算起，超时保护是防止没人放行时整条链停在那里。</p>
  */
 public class AcceptanceRunReleasePolicy implements RunReleasePolicy {
 
@@ -56,7 +56,7 @@ public class AcceptanceRunReleasePolicy implements RunReleasePolicy {
     private final Set<String> recordedRuleHits = ConcurrentHashMap.newKeySet();
     /** 越界命中的成员键：已经记过越界之后每一轮都要照常接结果，不能回头去压住。 */
     private final Set<String> overHitRuleMembers = ConcurrentHashMap.newKeySet();
-    /** 被压住的成员从哪一刻起被压：兜底放行按这个时刻算；不再被压、成员落终态、Run 进终态时清掉。 */
+    /** 被压住的成员从哪一刻起被压：超时放行按这个时刻算；不再被压、成员落终态、Run 进终态时清掉。 */
     private final Map<String, HeldSince> heldSinceByMember = new ConcurrentHashMap<>();
 
     public AcceptanceRunReleasePolicy(String runId,
@@ -127,7 +127,7 @@ public class AcceptanceRunReleasePolicy implements RunReleasePolicy {
             }
             if (waitingForPeers || waitingForPoint) {
                 if (heldTooLong(member)) {
-                    // 兜底：压过时限还没人放行就照常接结果，读数里单独记一笔，别把「没人放行」当成「被放行」。
+                    // 超时保护：压过时限还没人放行就照常接结果，读数里单独记一笔，别把「没人放行」当成「被放行」。
                     heldSinceByMember.remove(key);
                     return ReleaseDecision.releasedOnHoldTimeout();
                 }
@@ -339,10 +339,10 @@ public class AcceptanceRunReleasePolicy implements RunReleasePolicy {
     }
 
     /**
-     * 压住的时间超过策略给的兜底时限了吗；策略没写兜底就一直压着。
+     * 压住的时间超过策略给的超时放行时限了吗；策略没写超时限制就一直压着。
      *
      * <p>计时从本进程第一次压住这条成员那一刻算起，压在库里的只有「下次查询时间」——进程重启会从零
-     * 重新计时。夹具的压住是一场验收里的短时行为，兜底是防止没人放行时整条链停在那里。</p>
+     * 重新计时。预置数据的压住是一场验收里的短时行为，超时保护是防止没人放行时整条链停在那里。</p>
      */
     private boolean heldTooLong(ReleaseMemberFacts member) {
         if (policy.maxHoldSeconds() <= 0) {
@@ -441,7 +441,7 @@ public class AcceptanceRunReleasePolicy implements RunReleasePolicy {
             policy.ruleAt(matches, toPolicyFacts(member)).ifPresent(rule -> {
                 if (outcome.designatedFailure()) {
                     ruleHitStore.recordAction(runId, rule.index(), FixtureRuleHitStore.APPLIED_FAILURE,
-                            "成员按夹具点名的原因收成失败");
+                            "成员按预置数据点名的原因收成失败");
                 } else if (outcome.actionNotApplied()) {
                     ruleHitStore.recordAction(runId, rule.index(), FixtureRuleHitStore.NOT_APPLIED,
                             "这条成员（" + member.memberIdentity() + "，组内第 " + member.memberSeq()

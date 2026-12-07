@@ -81,7 +81,7 @@
 
 
 
-    <!-- 取消收口：按状态清掉逐条条件取消没有命中的非终态工作项。 -->
+    <!-- 取消收尾：按状态清掉逐条条件取消没有命中的非终态工作项。 -->
     <update id="cancelAllUnfinishedWorkItems">
         UPDATE alphafrog_agent_run_work_item SET
             state = 'CANCELED',

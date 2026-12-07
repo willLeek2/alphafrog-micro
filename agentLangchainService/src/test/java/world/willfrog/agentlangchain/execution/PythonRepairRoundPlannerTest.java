@@ -143,6 +143,87 @@ class PythonRepairRoundPlannerTest {
         assertThat(((PythonRepairRound.None) round).context().failedRequestFingerprints()).hasSize(1);
     }
 
+    @Test
+    void twoParallelRepairableFailuresInOneWaitGroupCountAsOneRepairRound() {
+        stubPrompt();
+        when(tasks.listRecentByNodeAttempt(anyString(), anyInt(), anyString(), anyInt(), eq(TOOL), anyInt()))
+                .thenReturn(List.of(
+                        groupedFailedRow(4L, 80L, "NON_ZERO_EXIT"),
+                        groupedFailedRow(3L, 80L, "NON_ZERO_EXIT")));
+
+        PythonRepairRound round = planner.plan(IDENTITY);
+
+        assertThat(round).isInstanceOf(PythonRepairRound.Repair.class);
+        PythonRepairRound.Repair repair = (PythonRepairRound.Repair) round;
+        assertThat(repair.attempt()).as("同一等待组的一批并行调用只算一次修复").isEqualTo(1);
+        assertThat(repair.roundStart()).isTrue();
+    }
+
+    @Test
+    void threeParallelRepairableFailuresDoNotExhaustWithoutRepairRounds() {
+        stubPrompt();
+        when(tasks.listRecentByNodeAttempt(anyString(), anyInt(), anyString(), anyInt(), eq(TOOL), anyInt()))
+                .thenReturn(List.of(
+                        groupedFailedRow(5L, 80L, "NON_ZERO_EXIT"),
+                        groupedFailedRow(4L, 80L, "NON_ZERO_EXIT"),
+                        groupedFailedRow(3L, 80L, "NON_ZERO_EXIT")));
+
+        PythonRepairRound round = planner.plan(IDENTITY);
+
+        assertThat(round).isInstanceOf(PythonRepairRound.Repair.class);
+        assertThat(((PythonRepairRound.Repair) round).attempt()).isEqualTo(1);
+    }
+
+    @Test
+    void aMixedTimeoutAndSuccessBatchEndsTheNodeWhateverTheMemberOrder() {
+        when(tasks.listRecentByNodeAttempt(anyString(), anyInt(), anyString(), anyInt(), eq(TOOL), anyInt()))
+                .thenReturn(List.of(
+                        groupedRow(4L, 80L, "SUCCEEDED", resultJson(true, null, null, null)),
+                        groupedFailedRow(3L, 80L, "TIMEOUT")))
+                .thenReturn(List.of(
+                        groupedFailedRow(4L, 80L, "TIMEOUT"),
+                        groupedRow(3L, 80L, "SUCCEEDED", resultJson(true, null, null, null))));
+
+        assertThat(planner.plan(IDENTITY)).isInstanceOf(PythonRepairRound.TerminalFailure.class);
+        assertThat(planner.plan(IDENTITY)).isInstanceOf(PythonRepairRound.TerminalFailure.class);
+    }
+
+    @Test
+    void aNewFailingBatchWithAReplayRefusalInTheSameGroupStartsTheNextRepairRound() {
+        stubPrompt();
+        when(tasks.listRecentByNodeAttempt(anyString(), anyInt(), anyString(), anyInt(), eq(TOOL), anyInt()))
+                .thenReturn(List.of(
+                        groupedRefusedRow(5L, 81L),
+                        groupedFailedRow(4L, 81L, "NON_ZERO_EXIT"),
+                        groupedFailedRow(3L, 80L, "NON_ZERO_EXIT")));
+
+        PythonRepairRound round = planner.plan(IDENTITY);
+
+        assertThat(round).isInstanceOf(PythonRepairRound.Repair.class);
+        PythonRepairRound.Repair repair = (PythonRepairRound.Repair) round;
+        assertThat(repair.attempt()).isEqualTo(2);
+        assertThat(repair.roundStart()).as("新一批里有真实派发失败，就是新一轮修复").isTrue();
+        assertThat(repair.instruction()).isNotNull();
+    }
+
+    @Test
+    void aNewerNonPythonBatchKeepsTheRepairRoundFromRestarting() {
+        when(tasks.listRecentByNodeAttempt(anyString(), anyInt(), anyString(), anyInt(), eq(TOOL), anyInt()))
+                .thenReturn(List.of(groupedFailedRow(3L, 80L, "NON_ZERO_EXIT")));
+        AsyncToolTask queryRow = groupedRow(4L, 81L, "SUCCEEDED", resultJson(true, null, null, null));
+        queryRow.setToolName("executeQuery");
+        when(tasks.listRecentByNodeAttemptAllTools(anyString(), anyInt(), anyString(), anyInt(), anyInt()))
+                .thenReturn(List.of(queryRow));
+
+        PythonRepairRound round = planner.plan(IDENTITY);
+
+        assertThat(round).isInstanceOf(PythonRepairRound.Repair.class);
+        PythonRepairRound.Repair repair = (PythonRepairRound.Repair) round;
+        assertThat(repair.attempt()).isEqualTo(1);
+        assertThat(repair.roundStart()).as("之后又调过别的异步工具，说明这一轮修复说明已经交过").isFalse();
+        assertThat(repair.instruction()).isNull();
+    }
+
     private void stubPrompt() {
         PromptVersionSource source = new PromptVersionSource(
                 "test", "scope", "prompt", 1L, "purpose", null, null, null, null, null, null, null);
@@ -170,11 +251,30 @@ class PythonRepairRoundPlannerTest {
         return row;
     }
 
+    private AsyncToolTask groupedFailedRow(long jobId, long groupId, String exitReason) {
+        return groupedRow(jobId, groupId, "FAILED",
+                resultJson(false, "PYTHON_EXECUTION_FAILED", exitReason, false, true));
+    }
+
+    private AsyncToolTask groupedRefusedRow(long jobId, long groupId) {
+        AsyncToolTask row = groupedRow(jobId, groupId, "FAILED",
+                resultJson(false, "REPEATED_FAILED_PYTHON_ATTEMPT", null, null));
+        row.setRequestJson("{}");
+        return row;
+    }
+
+    private AsyncToolTask groupedRow(long jobId, long groupId, String state, String resultJson) {
+        AsyncToolTask row = row(jobId, state, resultJson);
+        row.setGroupId(groupId);
+        return row;
+    }
+
     private AsyncToolTask row(long jobId, String state, String resultJson) {
         AsyncToolTask row = new AsyncToolTask();
         row.setJobId(jobId);
         row.setState(state);
         row.setToolName(TOOL);
+        row.setGroupId(jobId);
         row.setResultRefJson(resultJson);
         row.setRequestJson(requestJson(jobId));
         return row;

@@ -200,6 +200,8 @@ public final class WaitMemberResultPayload {
 
     /** 结果载荷里表示「沙箱按用户代码非零退出收尾」的结束分类，也是修复回合唯一认可的原因。 */
     public static final String NON_ZERO_EXIT = "NON_ZERO_EXIT";
+    /** 工作区拒绝的结束分类：不是沙箱对用户代码的结论，永远不进入修复回合。 */
+    public static final String WORKSPACE_REFUSAL = "WORKSPACE_REFUSAL";
     /** 结果载荷顶层的结束分类字段名。 */
     public static final String EXIT_REASON = "exit_reason";
     /** 结果载荷顶层的可重试字段名。 */
@@ -284,7 +286,7 @@ public final class WaitMemberResultPayload {
                         world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING,
                         "预算拒绝的指令正文无法编码");
             }
-            // 序列化兜底：退回与 RunBudgetException 异常消息同款的可识别文本。
+            // 序列化失败时退回与 RunBudgetException 异常消息同款的可识别文本。
             return "RUN_BUDGET_EXCEEDED:" + (dimension == null ? "" : dimension) + ":" + used + "/" + limit;
         }
     }

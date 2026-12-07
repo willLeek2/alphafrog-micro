@@ -38,7 +38,7 @@ import org.springframework.mock.env.MockEnvironment;
 
 /**
  * 恢复分发器每一轮做什么：数据库补扫每轮都有固定名额、内存提醒只在剩下的预算里跑；
- * 每轮条数有上限；取不走的推后下次可见时间；不会再被服务的由受理层收口。
+ * 每轮条数有上限；取不走的推后下次可见时间；不会再被服务的由受理层处理。
  *
  * <p>这里验的是分发器的控制流：一轮怎么分预算、拿到的结局怎么记数、放行的下一段怎么投。
  * 一条通知能不能取走由 {@link WaitGroupRecoveryIntake} 判定，它自己的行为在它自己的用例里量；
@@ -69,6 +69,7 @@ class DualPoolRecoveryDispatcherTest {
         store = new FakeWaitGroupStore();
         lenient().when(dispatcher.isReady()).thenReturn(true);
         lenient().when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION_ID));
+        lenient().when(ownership.currentDeploymentId()).thenReturn(DEPLOYMENT_ID);
         // 默认每轮给数据库补扫留 1 个名额，其余预算给内存提醒。
         recovery = new DualPoolRecoveryDispatcher(store, ownership, dispatcher, intake,
                 recoverySettings(BATCH, 500L, 5_000L, 4, 1, 1024), 1000L, new FrozenEffectiveSettings());
@@ -165,7 +166,7 @@ class DualPoolRecoveryDispatcherTest {
         assertThat(recovery.snapshot()).containsEntry("recoveryDeferredTotal", 1L);
     }
 
-    /** 受理层收口了的通知：分发器不再推后、不再投递，只记一笔收口数。 */
+    /** 受理层处理了的通知：分发器不再推后、不再投递，只记一笔处理数。 */
     @Test
     void aNotificationThatWillNeverBeServedIsClosedAndNotDeferred() {
         store.addNotification(13L, "run-terminal", OffsetDateTime.now().minusSeconds(30));
@@ -445,7 +446,7 @@ class DualPoolRecoveryDispatcherTest {
 
         @Override
         public List<WaitMember> scanDueMembers(OffsetDateTime now, int limit) {
-            // 成员结果接收不在这一组的用例范围里：给一个空扫描，够这个替身用。
+            // 成员结果接收不在这一组的用例里：给一个空扫描，够这个替身用。
             return List.of();
         }
 

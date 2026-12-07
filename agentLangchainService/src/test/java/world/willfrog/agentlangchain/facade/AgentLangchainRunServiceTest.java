@@ -15,7 +15,6 @@ import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agentlangchain.extension.AdmissionDecision;
 import world.willfrog.agentlangchain.extension.RunAdmissionExtension;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
-import world.willfrog.agentlangchain.control.LangchainRunConcurrencyScheduler;
 import world.willfrog.agentlangchain.control.LangchainRunRejectedException;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
@@ -43,8 +42,6 @@ class AgentLangchainRunServiceTest {
     @Mock
     private LangchainLinearRunPipeline pipeline;
     @Mock
-    private LangchainRunConcurrencyScheduler scheduler;
-    @Mock
     private AgentRunMapper runMapper;
     @Mock
     private AgentCreditService creditService;
@@ -64,7 +61,7 @@ class AgentLangchainRunServiceTest {
 
     @BeforeEach
     void setUp() {
-        runService = new AgentLangchainRunService(eventServiceProvider, pipelineProvider, scheduler, runMapper,
+        runService = new AgentLangchainRunService(eventServiceProvider, pipelineProvider, runMapper,
                 creditService, userDao,
                 world.willfrog.agentlangchain.gateway.GatewayTestFixtures.
                         withIdentity(runMapper, "stable", GENERATION),
@@ -73,14 +70,14 @@ class AgentLangchainRunServiceTest {
                 AdmissionDecision.admittedWithoutFixture(invocation.getArgument(0),
                         invocation.getArgument(1), invocation.getArgument(2)));
         lenient().when(schedulerVersionPolicy.versionForNewRun())
-                .thenReturn(SchedulerVersionPolicy.LEGACY);
+                .thenReturn(SchedulerVersionPolicy.DUAL_POOL_V2);
         // 版本家族判断按版本名如实回答：假的策略不能把双池版本说成不是双池，否则这里测的就不是创建路径了。
         lenient().when(schedulerVersionPolicy.isDualPoolFamily(anyString()))
-                .thenAnswer(invocation -> {
-                    String version = invocation.getArgument(0);
-                    return SchedulerVersionPolicy.DUAL_POOL_V1.equals(version)
-                            || SchedulerVersionPolicy.DUAL_POOL_V2.equals(version);
-                });
+                .thenAnswer(invocation -> SchedulerVersionPolicy.DUAL_POOL_V2
+                        .equals(invocation.getArgument(0)));
+        // 创建成功后要过业务准入这一关：默认放行，专门测拒绝的用例再单独改这一条。
+        lenient().when(dualPoolRunAdmissionRegistry.admitNewRun(anyString(), anyString()))
+                .thenReturn(true);
         lenient().when(creditService.hasPositiveCredit(anyString())).thenReturn(true);
         lenient().when(deploymentIdentityProvider.current())
                 .thenReturn(new DeploymentIdentity("stable", GENERATION));
@@ -90,9 +87,6 @@ class AgentLangchainRunServiceTest {
     void createRunLaunchesLinearPipeline() {
         when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
         when(pipelineProvider.getIfAvailable()).thenReturn(pipeline);
-        LangchainRunConcurrencyScheduler.Reservation reservation =
-                mock(LangchainRunConcurrencyScheduler.Reservation.class);
-        when(scheduler.reserve()).thenReturn(reservation);
 
         AgentRun run = new AgentRun();
         run.setId("run123");
@@ -116,25 +110,23 @@ class AgentLangchainRunServiceTest {
         assertEquals("run123", message.getId());
         verify(eventService).createRun(eq("u1"), eq("analyze stocks"), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), eq("stable"), eq(GENERATION), eq("lane-a"),
-                eq(SchedulerVersionPolicy.LEGACY), eq(true), anyBoolean());
-        verify(pipeline).launchAsync(run, reservation);
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), eq(true), anyBoolean());
+        verify(pipeline).launchAsync(run);
     }
 
     @Test
-    void dualPoolRunFreezesVersionWithoutReservingLegacyScheduler() {
-        when(schedulerVersionPolicy.versionForNewRun())
-                .thenReturn(SchedulerVersionPolicy.DUAL_POOL_V1);
+    void dualPoolRunFreezesItsVersionAndLaunchesPipeline() {
         when(dualPoolRunAdmissionRegistry.admitNewRun(eq("run-dual"), anyString())).thenReturn(true);
         when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
         when(pipelineProvider.getIfAvailable()).thenReturn(pipeline);
         AgentRun run = new AgentRun();
         run.setId("run-dual");
         run.setUserId("u1");
-        run.setSchedulerVersion(SchedulerVersionPolicy.DUAL_POOL_V1);
+        run.setSchedulerVersion(SchedulerVersionPolicy.DUAL_POOL_V2);
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V1), anyBoolean(), anyBoolean())).thenReturn(
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
 
         runService.createRun(CreateAgentRunRequest.newBuilder()
@@ -142,16 +134,15 @@ class AgentLangchainRunServiceTest {
                 .setMessage("dual pool")
                 .build());
 
-        verify(scheduler, never()).reserve();
         verify(dualPoolRunAdmissionRegistry).admitNewRun(eq("run-dual"), anyString());
-        verify(pipeline).launchAsync(run, null);
+        verify(pipeline).launchAsync(run);
     }
 
     @Test
-    void createRunRejectedBeforeCreateRunDoesNotPersistRun() {
+    void startupResidueRejectionHappensBeforeAnyRunIsCreated() {
         when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
         when(pipelineProvider.getIfAvailable()).thenReturn(pipeline);
-        when(scheduler.reserve()).thenThrow(new LangchainRunRejectedException("agent_run_executor_queue_full"));
+        when(dualPoolRunAdmissionRegistry.startupResidueBlockedFor(anyString())).thenReturn(true);
 
         CreateAgentRunRequest request = CreateAgentRunRequest.newBuilder()
                 .setUserId("u1")
@@ -164,7 +155,7 @@ class AgentLangchainRunServiceTest {
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
                 anyString(), anyBoolean(), anyBoolean());
-        verify(pipeline, never()).launchAsync(any(), any());
+        verify(pipeline, never()).launchAsync(any());
     }
 
     /**
@@ -188,11 +179,10 @@ class AgentLangchainRunServiceTest {
         // 受理入口拿到的是请求带来的上下文原文，核对用不了就不能换一份上下文去受理。
         verify(runAdmissionExtension).admitRequestContext(eq("{\"acceptanceFixtureId\":\"fx-1\"}"),
                 eq("stable"), eq(GENERATION));
-        verify(scheduler, never()).reserve();
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
                 anyString(), anyBoolean(), anyBoolean());
-        verify(pipeline, never()).launchAsync(any(), any());
+        verify(pipeline, never()).launchAsync(any());
     }
 
     @Test
@@ -211,9 +201,6 @@ class AgentLangchainRunServiceTest {
     void idempotentReadBackNeverLaunchesThePipelineAgain() {
         when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
         when(pipelineProvider.getIfAvailable()).thenReturn(pipeline);
-        LangchainRunConcurrencyScheduler.Reservation reservation =
-                mock(LangchainRunConcurrencyScheduler.Reservation.class);
-        when(scheduler.reserve()).thenReturn(reservation);
         AgentRun existing = new AgentRun();
         existing.setId("run-original");
         existing.setUserId("u1");
@@ -228,9 +215,8 @@ class AgentLangchainRunServiceTest {
                 .build());
 
         assertEquals("run-original", message.getId());
-        verify(pipeline, never()).launchAsync(any(), any());
+        verify(pipeline, never()).launchAsync(any());
         verify(dualPoolRunAdmissionRegistry, never()).admitNewRun(anyString(), anyString());
-        verify(scheduler).release(reservation);
     }
 
     @Test
@@ -253,7 +239,7 @@ class AgentLangchainRunServiceTest {
         runService.createRun(request);
         verify(eventService).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), eq("stable"), eq(GENERATION), isNull(),
-                eq(SchedulerVersionPolicy.LEGACY), anyBoolean(), anyBoolean());
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean());
         // 受理入口核对用的也是本进程的部署标识与代际，不是请求里自报的那一对；请求没带上下文时传过去的就是空字符串。
         verify(runAdmissionExtension).admitRequestContext(eq(""), eq("stable"), eq(GENERATION));
     }
@@ -298,6 +284,6 @@ class AgentLangchainRunServiceTest {
         order.verify(dualPoolRunAdmissionRegistry).forgetFailedAdmission("run-v2");
         order.verify(eventService).closeUnacceptedCreate(eq("run-v2"), eq("u1"), argThat(reason ->
                 String.valueOf(reason).contains("argument type mismatch")));
-        verify(pipeline, never()).launchAsync(any(), any());
+        verify(pipeline, never()).launchAsync(any());
     }
 }

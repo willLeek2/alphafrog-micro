@@ -1,4 +1,4 @@
-# Beta 验收代码边界（agentLangchainService）
+# Beta 验收代码范围（agentLangchainService）
 
 本目录只放阶段三验收能力的代码，不属于默认构建，也不会进入默认的 Maven source roots。
 

@@ -26,7 +26,6 @@ import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobStopOutcom
 import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobStopRequest;
 import world.willfrog.agent.tools.sandboxjob.SandboxTerminalResultView;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -100,7 +99,6 @@ public class CanceledWaitMemberStopWorker {
     }
 
     public int runBatch() {
-        DeploymentIdentity identity = ownership.requireIdentity();
         int processed = 0;
         long afterJobId = 0;
         while (processed < batchSize) {
@@ -108,7 +106,7 @@ public class CanceledWaitMemberStopWorker {
             // 扫描范围与本泳道、本部署对齐。少部署这一项，别的实例会把行领走并在
             // 重试用尽后把停止状态写成已确认。
             List<AsyncToolTask> due = tasks.scanStopDue(
-                    identity.deploymentId(), settings.processLaneTag(),
+                    ownership.currentDeploymentId(), settings.processLaneTag(),
                     OffsetDateTime.now(), afterJobId, batchSize);
             if (due.isEmpty()) {
                 break;

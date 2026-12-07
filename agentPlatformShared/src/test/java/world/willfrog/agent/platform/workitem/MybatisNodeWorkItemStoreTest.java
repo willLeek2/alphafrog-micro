@@ -32,7 +32,7 @@ class MybatisNodeWorkItemStoreTest {
     private static final NodeWorkItemIdentity IDENTITY = new NodeWorkItemIdentity("run-1", 0, "node-1", 0, 0);
     /** Run 级写入要带的服务所有权凭据：这里只证明它被原样交给语句。 */
     private static final ServiceOwnershipFence FENCE = new ServiceOwnershipFence("instance-a", 7L);
-    private static final SchedulerVersion VERSION = SchedulerVersion.DUAL_POOL_V1;
+    private static final SchedulerVersion VERSION = SchedulerVersion.DUAL_POOL_V2;
 
     @Mock
     private NodeWorkItemMapper mapper;
@@ -55,7 +55,7 @@ class MybatisNodeWorkItemStoreTest {
         item.setClaimEpoch(claimEpoch);
         item.setContextVersion(7L);
         item.setRunControlVersion(3L);
-        item.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V1.name());
+        item.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
         return item;
     }
 
@@ -222,7 +222,7 @@ class MybatisNodeWorkItemStoreTest {
 
     @Test
     void scanRefusesNonPositiveLimitAndMissingVersion() {
-        assertThatThrownBy(() -> store.scanClaimable(SchedulerVersion.DUAL_POOL_V1, 0))
+        assertThatThrownBy(() -> store.scanClaimable(SchedulerVersion.DUAL_POOL_V2, 0))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> store.scanClaimable(null, 10))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -251,9 +251,9 @@ class MybatisNodeWorkItemStoreTest {
 
     @Test
     void residueCheckReadsCountForVersion() {
-        when(mapper.countUnfinishedBySchedulerVersion(eq(SchedulerVersion.DUAL_POOL_V1.name()))).thenReturn(3);
-        assertThat(store.hasResidueFor(SchedulerVersion.DUAL_POOL_V1)).isTrue();
-        when(mapper.countUnfinishedBySchedulerVersion(eq(SchedulerVersion.LEGACY.name()))).thenReturn(0);
-        assertThat(store.hasResidueFor(SchedulerVersion.LEGACY)).isFalse();
+        when(mapper.countUnfinishedBySchedulerVersion(eq(SchedulerVersion.DUAL_POOL_V2.name()))).thenReturn(3);
+        assertThat(store.hasResidueFor(SchedulerVersion.DUAL_POOL_V2)).isTrue();
+        when(mapper.countUnfinishedBySchedulerVersion(eq(SchedulerVersion.DUAL_POOL_V2.name()))).thenReturn(0);
+        assertThat(store.hasResidueFor(SchedulerVersion.DUAL_POOL_V2)).isFalse();
     }
 }

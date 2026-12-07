@@ -58,7 +58,7 @@ systemd 单元通过 `/etc/alphafrog-beta/controller.env` 注入开关、监听�
 
 服务需要额外的 JVM 参数时，在 `controller.yml` 的 `java-tool-options` 中配置；控制器会在其末尾添加 Java Agent 参数。Python Sandbox 把 `java-agent-enabled` 设为 `false`，仍保留轨迹导出变量和日志目录，但不注入 Java 参数或挂载 Java Agent。`volumes` 只放业务卷，不能重复挂载 `/app/logs` 或 `/otel/javaagent.jar`。
 
-八个业务服务使用到 PostgreSQL、Redis、RabbitMQ 或 Meilisearch 时，只连接 Beta 本机的对应依赖。Qdrant 同样只为以后进入 Beta 的服务预留本地实例，当前八个服务不使用它。Nacos/Dubbo 路由，以及 Jaeger 和 VictoriaLogs 观测后端由生产环境共用。每个服务环境文件都要按这个边界填写，不能把 Beta 业务数据连接到生产的同名依赖。
+八个业务服务使用到 PostgreSQL、Redis、RabbitMQ 或 Meilisearch 时，只连接 Beta 本机的对应依赖。Qdrant 同样只为以后进入 Beta 的服务预留本地实例，当前八个服务不使用它。Nacos/Dubbo 路由，以及 Jaeger 和 VictoriaLogs 观测后端由生产环境共用。每个服务环境文件都要按这个范围填写，不能把 Beta 业务数据连接到生产的同名依赖。
 
 ## 启动与检查
 

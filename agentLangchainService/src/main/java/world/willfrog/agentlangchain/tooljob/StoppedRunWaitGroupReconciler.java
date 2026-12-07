@@ -8,7 +8,6 @@ import world.willfrog.agent.platform.wait.WaitGroup;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.util.List;
 
@@ -53,10 +52,9 @@ public class StoppedRunWaitGroupReconciler {
 
     /** 两类待补事实各处理至多一批；游标走到末尾后从头扫描，失败的组不会永久被跳过。 */
     public synchronized int runBatch() {
-        DeploymentIdentity identity = ownership.requireIdentity();
         String laneTag = settings.processLaneTag();
         List<WaitGroup> candidates = groups.scanOpenGroupsWithStoppedRun(
-                identity.deploymentId(), laneTag, afterGroupId, batchSize);
+                ownership.currentDeploymentId(), laneTag, afterGroupId, batchSize);
         int processed = 0;
         for (WaitGroup group : candidates) {
             if (group == null || group.getId() == null || group.getId() <= afterGroupId) {
@@ -68,7 +66,7 @@ public class StoppedRunWaitGroupReconciler {
                 groups.cancelChain(group.getId());
                 processed++;
             } catch (RuntimeException e) {
-                log.warn("已停止 Run 等待链暂未收口，下轮继续补扫：run={} group={}",
+                log.warn("已停止 Run 等待链暂未处理，下轮继续补扫：run={} group={}",
                         group.getRunId(), group.getId(), e);
             }
         }
@@ -76,7 +74,7 @@ public class StoppedRunWaitGroupReconciler {
             afterGroupId = 0;
         }
         List<WaitGroup> canceled = groups.scanCanceledGroupsMissingStopTasks(
-                identity.deploymentId(), laneTag, afterCanceledGroupId, batchSize);
+                ownership.currentDeploymentId(), laneTag, afterCanceledGroupId, batchSize);
         for (WaitGroup group : canceled) {
             if (group == null || group.getId() == null || group.getId() <= afterCanceledGroupId) {
                 throw new IllegalStateException("已取消等待组停机补扫返回无效编号");

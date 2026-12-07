@@ -61,7 +61,7 @@ public class MybatisRunCancellationStore implements RunCancellationStore {
         return CancelRunOutcome.TERMINAL_WRITTEN;
     }
 
-    /** 等待组、异步任务、工作项与恢复通知在同一事务里一起收口。 */
+    /** 等待组、异步任务、工作项与恢复通知在同一事务里一起处理。 */
     private void cancelChildren(String runId) {
         long afterGroupId = 0;
         while (true) {
@@ -70,7 +70,7 @@ public class MybatisRunCancellationStore implements RunCancellationStore {
                 break;
             }
             for (WaitGroup group : groups) {
-                // 旧等待成员与停机记录的取消仍走原有语句；新表任务由下面这一条统一收口。
+                // 旧等待成员与停机记录的取消仍走原有语句；新表任务由下面这一条统一处理。
                 waitGroupStore.cancelChain(group.getId());
                 afterGroupId = group.getId();
             }
@@ -82,7 +82,7 @@ public class MybatisRunCancellationStore implements RunCancellationStore {
     }
 
     /**
-     * 逐条带运行控制版本与领取轮次做条件取消，不覆盖仍在执行的领取者；随后按状态收口。
+     * 逐条带运行控制版本与领取轮次做条件取消，不覆盖仍在执行的领取者；随后按状态处理。
      *
      * <p>任何一条语句失败都向外抛出，让整笔事务回滚：同一事务里语句失败后事务已中止，
      * 吞掉异常再提交等于让服务端回滚，却把「已提交」的结果交给控制层。</p>
@@ -94,11 +94,11 @@ public class MybatisRunCancellationStore implements RunCancellationStore {
             int claimEpoch = item.getClaimEpoch() == null ? 0 : item.getClaimEpoch();
             if (!nodeWorkItemStore.cancel(item.identity(), runControlVersion, claimEpoch,
                     reason).applied()) {
-                log.warn("取消运行时工作项条件更新未命中，交由同事务收口：runId={} identity={}",
+                log.warn("取消运行时工作项条件更新未命中，交由同事务处理：runId={} identity={}",
                         runId, item.identity().describe());
             }
         }
-        // 列候选之后才被领取的工作项会未命中上一条；运行行锁在本事务手上，按状态一次收口。
+        // 列候选之后才被领取的工作项会未命中上一条；运行行锁在本事务手上，按状态一次处理。
         mapper.cancelAllUnfinishedWorkItems(runId, reason);
     }
 

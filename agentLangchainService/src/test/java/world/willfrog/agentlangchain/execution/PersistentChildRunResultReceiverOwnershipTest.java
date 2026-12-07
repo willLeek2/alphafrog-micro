@@ -2,7 +2,6 @@ package world.willfrog.agentlangchain.execution;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
-import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
@@ -26,9 +25,10 @@ class PersistentChildRunResultReceiverOwnershipTest {
     @Test
     void foreignParentIsNeverCompletedByEitherBackgroundScan() {
         WaitGroupStore waitGroups = mock(WaitGroupStore.class);
-        ChildRunIntentStore intents = mock(ChildRunIntentStore.class);
         RunOwnershipGateway ownership = mock(RunOwnershipGateway.class);
         when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity("candidate", GENERATION));
+        when(ownership.currentDeploymentId()).thenReturn("candidate");
+        when(ownership.currentLaneTag()).thenReturn((String) null);
         WaitMember foreign = new WaitMember();
         foreign.setGroupId(7L);
         foreign.setRunId("main-parent");
@@ -36,7 +36,7 @@ class PersistentChildRunResultReceiverOwnershipTest {
         when(waitGroups.scanDueSubAgentMembers(eq("candidate"), org.mockito.ArgumentMatchers.isNull(), any(), eq(64)))
                 .thenReturn(List.of(foreign));
         PersistentChildRunResultReceiver receiver = new PersistentChildRunResultReceiver(
-                waitGroups, intents, mock(AgentRunMapper.class), ownership, new ObjectMapper(), 64, 4096);
+                waitGroups, mock(AgentRunMapper.class), ownership, new ObjectMapper(), 64, 4096);
         receiver.collectDueResults();
 
         verify(ownership).findOwnedRun("main-parent");

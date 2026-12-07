@@ -15,13 +15,13 @@ import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
  * 平台工具单一声明源（26Q3 Stage1 D05）。
  *
  * <p>可路由工具集、运行时 LC4j 目录、对外 API 目录、压缩/缓存/并行上限等能力白名单，
- * 全部由本注册表派生或经契约测试对照校验；新增工具在此登记一次，漏登记派生面会在
+ * 全部由本注册表计算或经契约测试对照校验；新增工具在此登记一次，漏登记计算面会在
  * 契约测试失败，不再依赖多处手工同步。</p>
  *
  * <p>不变量「声明 ⊆ 可路由」：本注册表出现的每个名字都必须在 {@code ToolRouter}
  * 有可执行分发（能力关闭返回 {@code CAPABILITY_DISABLED} 属已实现语义，允许；
  * 仅因未实现而 {@code UNSUPPORTED_TOOL} 不允许）。{@code spawnSubAgent} /
- * {@code waitForSubAgent} 由 D06 的 {@code SubAgentControlHandler} 提供真实路由，
+ * {@code waitForSubAgent} 由执行层的子运行桥提供真实路由，
  * 与声明面同生同灭。</p>
  *
  * <p>本表只承载「声明与能力归属」真相；限流拒绝是否计费、匿名缓存隔离等运行时治理
@@ -127,8 +127,7 @@ public final class AgentToolRegistry {
             String beanClassName,
             Set<Dependency> dependencies,
             ExecutionMode executionMode,
-            AsyncToolTaskKind jobKind,
-            String sandboxPortKey) {
+            AsyncToolTaskKind jobKind) {
 
         public ToolDeclaration {
             if (name == null || name.isBlank()) {
@@ -177,7 +176,7 @@ public final class AgentToolRegistry {
                                ExecutionMode executionMode) {
             this(name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
-                    dependencies, executionMode, null, null);
+                    dependencies, executionMode, null);
         }
 
         /** 保留已有登记和消费者的十参数构造；未声明依赖不表示检查通过。 */
@@ -262,13 +261,13 @@ public final class AgentToolRegistry {
             new ToolDeclaration("executePython", Domain.PYTHON_SANDBOX, CapabilityGate.CODE_INTERPRETER,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PythonSandboxTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
-                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL, "python-sandbox"),
+                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL),
             // executeQuery 是沙箱内固定 DuckDB 运行器的 SQL 取数工具：SQL 取数不是代码执行，
             // 不跟随代码解释器开关（NONE 常开）；输出随档位可达千行，同 executePython 不参与压缩。
             new ToolDeclaration("executeQuery", Domain.SQL_SANDBOX, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SqlQueryTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
-                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL, "sql-sandbox"),
+                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL),
             new ToolDeclaration("resolveFinanceMethods", Domain.FINANCE, CapabilityGate.NONE,
                     Compression.EXEMPT, "返回方法建议卡/结构化清单，体量小；现状未纳入压缩白名单",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_FINANCE, "FinanceMethodTools"),
@@ -281,22 +280,22 @@ public final class AgentToolRegistry {
             new ToolDeclaration("listMyData", Domain.DATASET, CapabilityGate.NONE,
                     Compression.EXEMPT, "run 级数据集/清单注册查询，响应体量小；现状未纳入压缩白名单",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "ListMyDataTool"),
-                    // 第七步改为内联：工具侧先按当前用户与名称查平台对象，命中就返回已有卡片，
+                    // 本次改造改为内联：工具侧先按当前用户与名称查平台对象，命中就返回已有卡片，
                     // 未命中才登记；登记接口本身不幂等，这个先查步骤负责吸收分段重跑与重复调用。
                     new ToolDeclaration("promoteDatasetToPlatform", Domain.DATASET, CapabilityGate.NONE,
                             Compression.EXEMPT, "登记成功应答很小；登记失败的报文要原样留给模型，不进压缩（与 listMyData 同档）",
                             CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool",
                             Set.of(), ExecutionMode.INLINE),
-            // 第五步：子运行在父节点的模型回合事务里直接创建，当场返回 ACCEPTED，不再挂等待成员，
+            // 子运行内联改造：子运行在父节点的模型回合事务里直接创建，当场返回 ACCEPTED，不再挂等待成员，
             // 所以登记为内联工具。等待子运行仍然要等外部结果，保持异步作业。
             new ToolDeclaration("spawnSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler",
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "PersistentSubAgentToolBridge",
                     Set.of(), ExecutionMode.INLINE),
             new ToolDeclaration("waitForSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "SubAgentControlHandler",
-                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT, null)
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "PersistentSubAgentToolBridge",
+                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT)
     );
 
     private static final Map<String, ToolDeclaration> BY_NAME;
@@ -425,12 +424,6 @@ public final class AgentToolRegistry {
     public static AsyncToolTaskKind jobKind(String name) {
         ToolDeclaration declaration = BY_NAME.get(name);
         return declaration == null ? null : declaration.jobKind();
-    }
-
-    /** 沙箱工具的端口键；非沙箱工具返回 null。 */
-    public static String sandboxPortKey(String name) {
-        ToolDeclaration declaration = BY_NAME.get(name);
-        return declaration == null ? null : declaration.sandboxPortKey();
     }
 
     /** 指定执行方式的工具名集合。 */

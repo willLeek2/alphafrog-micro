@@ -34,23 +34,23 @@ public final class Stage3MigrationPlan {
     /** 子运行意图表新增父泳道列：在 026 之后整份执行一次。 */
     public static final String CHILD_INTENT_LANE_SCRIPT = "028_agent_run_child_intent_lane_tag.sql";
 
-    /** 第五步子运行改为父分段事务内创建：补内联账本四列与幂等索引，整份执行一次。 */
+    /** 子运行内联改造子运行改为父分段事务内创建：补内联账本四列与幂等索引，整份执行一次。 */
     public static final String CHILD_INTENT_INLINE_SCRIPT = "029_agent_run_child_intent_inline.sql";
 
-    /** 第六步调度容量按泳道分开：放宽作用域键并增加 last_flip 列，整份执行一次。 */
+    /** 此前改造调度容量按泳道分开：放宽作用域键并增加 last_flip 列，整份执行一次。 */
     public static final String SCHEDULER_CAPACITY_LANE_SCRIPT =
             "030_agent_run_scheduler_capacity_lane.sql";
 
-    /** 第七步下线第一版业务存储与运行表锚点列，整份执行一次，不设下行重建。 */
-    public static final String STEP7_OLD_STORAGE_SCRIPT =
+    /** 本次改造下线第一版业务存储与运行表锚点列，整份执行一次，不设下行重建。 */
+    public static final String OLD_STORAGE_CLEANUP_SCRIPT =
             "031_agent_run_old_storage_cleanup.sql";
 
-    /** 第七步下线 7 张测试控制表，整份执行一次。 */
-    public static final String STEP7_TEST_TABLES_SCRIPT =
+    /** 本次改造下线 7 张测试控制表，整份执行一次。 */
+    public static final String TEST_CONTROL_TABLES_CLEANUP_SCRIPT =
             "032_agent_run_test_control_tables_cleanup.sql";
 
     /** 032 的下行重建空表脚本：不在自动迁移序列里，只由操作者用 psql 显式执行。 */
-    public static final String STEP7_TEST_TABLES_DOWNGRADE_SCRIPT =
+    public static final String TEST_CONTROL_TABLES_CLEANUP_DOWNGRADE_SCRIPT =
             "032_agent_run_test_control_tables_cleanup_down.sql";
 
 
@@ -90,7 +90,7 @@ public final class Stage3MigrationPlan {
     /**
      * 升级链之后整份执行一次的脚本，按应用顺序排列。
      *
-     * <p>从 025 之后取到 032（含）：以后中间插入的新迁移（例如需求 03 的 027）会自动进入候选
+     * <p>从 025 之后取到 032（含）：以后中间插入的新迁移（例如中间插入的 027）会自动进入候选
      * 清单，真库用例不会漏执行；同时排除已列进重跑清单的脚本（027 只重跑两遍，不再整份执行
      * 第三次）。如果目录顺序与计划对不上就报错，不静默跳过。</p>
      */
@@ -99,7 +99,7 @@ public final class Stage3MigrationPlan {
                 .map(path -> path.getFileName().toString())
                 .toList();
         int chainEnd = ordered.indexOf(CHAIN_LAST_SCRIPT);
-        int last = ordered.indexOf(STEP7_TEST_TABLES_SCRIPT);
+        int last = ordered.indexOf(TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
         if (chainEnd < 0 || last < 0 || last < chainEnd) {
             throw new IllegalStateException("迁移目录顺序与阶段三计划不一致");
         }
@@ -116,7 +116,7 @@ public final class Stage3MigrationPlan {
      */
     public static List<String> oneShotScriptsKeepingTestTables() {
         return oneShotScripts().stream()
-                .filter(name -> !STEP7_TEST_TABLES_SCRIPT.equals(name))
+                .filter(name -> !TEST_CONTROL_TABLES_CLEANUP_SCRIPT.equals(name))
                 .toList();
     }
 
@@ -125,7 +125,7 @@ public final class Stage3MigrationPlan {
      * 验收用例读它是为了在临时 schema 上演练「删除、重建、二次删除」。
      */
     public static String step7TestTablesDowngradeScript() {
-        return MigrationScripts.rollbackNamed(STEP7_TEST_TABLES_DOWNGRADE_SCRIPT);
+        return MigrationScripts.rollbackNamed(TEST_CONTROL_TABLES_CLEANUP_DOWNGRADE_SCRIPT);
     }
 
     /** 真实升级链：init 建表脚本按文件名升序，之后按 migrate.py 的排序规则升到 025。 */

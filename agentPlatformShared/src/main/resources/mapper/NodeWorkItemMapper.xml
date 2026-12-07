@@ -231,7 +231,7 @@
     <!--
       每个逻辑节点的最新分段：一个节点一次等待会把自己的分段写成已提交并建出下一段，
       所以「这个节点做完了没有」只能看最新那一行。取最大尝试次数、再取最大分段序号，
-      最后用 id 兜底，保证同一身份下排序稳定。
+      最后用 id 作为最后排序键，保证同一身份下排序稳定。
     -->
     <select id="listLatestSegments" resultMap="NodeWorkItemResultMap">
         SELECT DISTINCT ON (node_id) <include refid="workItemColumns"/>
@@ -278,7 +278,7 @@
       未完成状态过滤与 listUnfinishedByRunSchedulerVersion 相同；泳道标记为空时
       只取主表上 lane_tag 为空的行。
     -->
-    <select id="listUnfinishedByRunSchedulerVersionForDeployment" resultMap="NodeWorkItemResultMap">
+    <select id="listUnfinishedByRunSchedulerVersionInScope" resultMap="NodeWorkItemResultMap">
         SELECT <include refid="workItemColumnsAliased"/>
         FROM alphafrog_agent_run_work_item wi
         JOIN alphafrog_agent_run r ON r.id = wi.run_id
@@ -298,7 +298,7 @@
         LIMIT #{limit}
     </select>
 
-    <select id="countUnfinishedByRunSchedulerVersionForDeployment" resultType="int">
+    <select id="countUnfinishedByRunSchedulerVersionInScope" resultType="int">
         SELECT COUNT(*)
         FROM alphafrog_agent_run_work_item wi
         JOIN alphafrog_agent_run r ON r.id = wi.run_id

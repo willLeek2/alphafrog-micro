@@ -12,7 +12,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * 父节点挂起事务内预留身份、投递事实和根树名额。调用方控制事务边界，任何异常使整组写入回滚。
+ * 父节点挂起事务内预留身份、投递事实和根树名额。调用方控制事务范围，任何异常使整组写入回滚。
  * 领取后的子 Run 创建和受理确认也由调用方放进同一事务，不能先确认再异步另建 Run。
  */
 @Service
@@ -53,7 +53,7 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
             mapper.pruneEmptyTreeCapacity(request.rootRunId());
             ChildRunIntentRow replay = mapper.findByChildRunId(request.childRunId());
             if (replay == null) {
-                // 子运行标识的派生方式变了、或两次创建算出的编号不同但幂等键相同，
+                // 子运行标识的计算方式变了、或两次创建算出的编号不同但幂等键相同，
                 // 冲突的是幂等索引而不是子运行编号；按幂等键读回第一次创建的账本。
                 replay = mapper.findInlineByCallKey(request);
             }
@@ -154,11 +154,11 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
 
     @Override
     @Transactional(readOnly = true)
-    public List<String> listReservedRootRunIdsForDeployment(String afterRootRunId, int limit,
+    public List<String> listReservedRootRunIdsInScope(String afterRootRunId, int limit,
             String deploymentId, String laneTag) {
         requirePageSize(limit);
         required(deploymentId, "部署编号");
-        return List.copyOf(mapper.listReservedRootRunIdsForDeployment(afterRootRunId, limit,
+        return List.copyOf(mapper.listReservedRootRunIdsInScope(afterRootRunId, limit,
                 deploymentId, laneTag));
     }
 
@@ -172,11 +172,11 @@ public class MybatisChildRunIntentStore implements ChildRunIntentStore {
 
     @Override
     @Transactional(readOnly = true)
-    public List<ChildRunIntentView> listAcceptedChildrenNeedingLaunchForDeployment(long afterIntentId,
+    public List<ChildRunIntentView> listAcceptedChildrenNeedingLaunchInScope(long afterIntentId,
             int limit, String deploymentId, String laneTag) {
         requirePage(afterIntentId, limit);
         required(deploymentId, "部署编号");
-        return mapper.listAcceptedChildrenNeedingLaunchForDeployment(afterIntentId, limit,
+        return mapper.listAcceptedChildrenNeedingLaunchInScope(afterIntentId, limit,
                 deploymentId, laneTag).stream().map(MybatisChildRunIntentStore::toView).toList();
     }
 

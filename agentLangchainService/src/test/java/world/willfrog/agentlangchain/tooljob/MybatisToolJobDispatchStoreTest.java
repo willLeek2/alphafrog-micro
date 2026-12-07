@@ -31,9 +31,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 任务表派发事实实现的边界测试。
+ * 任务表派发事实实现的接口测试。
  *
- * <p>第七步把原来写在运行表锚点上的派发事实换成了任务行。这里锁住三件事：executeQuery
+ * <p>本次改造把原来写在运行表锚点上的派发事实换成了任务行。这里锁住三件事：executeQuery
  * 的会话锁与成员证明必须在同一个方法里按顺序完成；同一用户已有查询在途时必须在真正写库前拒绝；
  * 原样重放续占只允许续自己那一行。旧实现的行为已随锚点删除，本测试补上它留下的覆盖空缺。</p>
  */
@@ -243,15 +243,7 @@ class MybatisToolJobDispatchStoreTest {
     }
 
     @Test
-    void invocationIsBlockedOnlyForDualPoolV1WithDurableRecoveryOff() {
-        when(agentRunMapper.findById(RUN_ID)).thenReturn(runWithVersion("DUAL_POOL_V1"));
-        config.setDurableRecoveryEnabled(false);
-
-        assertTrue(store.isInvocationBlocked(RUN_ID));
-    }
-
-    @Test
-    void invocationIsOpenForRetiredVersionBecauseItsOldGateNeverApplied() {
+    void invocationIsOpenForRetiredVersionBecauseNoExecutionLayerUsesIt() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(runWithVersion("LEGACY"));
         config.setDurableRecoveryEnabled(false);
 
@@ -284,7 +276,7 @@ class MybatisToolJobDispatchStoreTest {
 
     @Test
     void invocationRequiresCompleteNodeContextWhenDurableRecoveryIsOn() {
-        when(agentRunMapper.findById(RUN_ID)).thenReturn(runWithVersion("DUAL_POOL_V1"));
+        when(agentRunMapper.findById(RUN_ID)).thenReturn(runWithVersion("DUAL_POOL_V2"));
         config.setDurableRecoveryEnabled(true);
 
         assertTrue(store.isInvocationBlocked(RUN_ID));

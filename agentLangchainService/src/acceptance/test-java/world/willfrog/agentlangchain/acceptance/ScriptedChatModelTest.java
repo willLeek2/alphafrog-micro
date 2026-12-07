@@ -133,7 +133,7 @@ class ScriptedChatModelTest {
     }
 
     /**
-     * 两次调用之间夹具被换成了另一份：第二次调用当场停住，不拿新夹具回答旧 Run 的问题。
+     * 两次调用之间预置数据被换成了另一份：第二次调用当场停住，不拿新预置数据回答旧 Run 的问题。
      */
     @Test
     void aFixtureSwappedBetweenTwoCallsIsRefused() {
@@ -153,7 +153,7 @@ class ScriptedChatModelTest {
     }
 
     /**
-     * 夹具内容被原位改过（编号没变、回复换了）：第二次调用拿去认领的是**新读到的那一份**。
+     * 预置数据内容被原位改过（编号没变、回复换了）：第二次调用拿去认领的是**新读到的那一份**。
      *
      * <p>认领表里存着这次验收第一次用到的内容摘要，拿新内容去认领时摘要对不上，那边会当场拒绝。
      * 如果这里仍然拿建对象时那一份去认领，这一次验收就会照着已经不存在的内容作答，而库里记下来的
@@ -182,7 +182,7 @@ class ScriptedChatModelTest {
 
     private ScriptedChatModel model(String scriptJson) {
         FrozenModelScript script = FrozenModelScript.parse("fx-1", scriptJson, objectMapper);
-        // 这个替身里的夹具内容不会变：每次调用前重读拿到的就是同一份，摘要与建对象时一致。
+        // 这个替身里的预置数据内容不会变：每次调用前重读拿到的就是同一份，摘要与建对象时一致。
         return new ScriptedChatModel("run-1", "fx-1", "scenario-a", script, callStore,
                 () -> new ScriptedChatModel.FixtureScript("fx-1", "scenario-a", script));
     }

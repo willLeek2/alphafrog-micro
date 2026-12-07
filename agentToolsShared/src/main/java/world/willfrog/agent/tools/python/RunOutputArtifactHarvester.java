@@ -25,7 +25,7 @@ import java.util.zip.GZIPInputStream;
  * 014-new-03：把沙箱收割回传的交付文件落盘并幂等登记为 run_output 运行产物。
  *
  * <p>三个终态出口共用这一个实现：生产同步路径（terminalSideEffect 回调）、等待组
- * 接回路径（TerminalFormatContextFactory）、挂起恢复路径（ToolJobFinalizer，与
+ * 接回路径（TerminalFormatContextFactory）、挂起恢复路径（WaitMemberResultReceiver，与
  * finance 同位处理）。任何一步失败只 warn 跳过该文件，不影响任务结果——与惰性
  * 注册（AgentArtifactService）的降级语义一致。</p>
  */

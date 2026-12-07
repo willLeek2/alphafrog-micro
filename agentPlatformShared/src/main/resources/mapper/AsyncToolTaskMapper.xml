@@ -91,16 +91,17 @@
         LIMIT #{limit}
     </select>
 
-    <update id="updateAttachedByOperation">
-        UPDATE alphafrog_agent_async_tool_task
-        SET task_id = #{taskId},
-            state = 'RUNNING',
-            next_poll_at = #{nextPollAt},
-            timeout_at = #{timeoutAt},
-            updated_at = CURRENT_TIMESTAMP
-        WHERE external_operation_id = #{operationId}
-          AND state IN ('PENDING', 'RUNNING')
-    </update>
+    <select id="listRecentByNodeAttemptAllTools" resultMap="AsyncToolTaskMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run_wait_group g ON g.id = t.group_id AND g.run_id = t.run_id
+        WHERE t.run_id = #{runId}
+          AND g.plan_generation = #{planGeneration}
+          AND g.node_id = #{nodeId}
+          AND g.node_attempt = #{nodeAttempt}
+        ORDER BY t.job_id DESC
+        LIMIT #{limit}
+    </select>
 
     <update id="requestStopByRun">
         UPDATE alphafrog_agent_async_tool_task
@@ -108,6 +109,7 @@
             finished_at = CURRENT_TIMESTAMP,
             stop_state = 'PENDING',
             next_poll_at = CURRENT_TIMESTAMP,
+            lease_expires_at = NULL,
             updated_at = CURRENT_TIMESTAMP
         WHERE run_id = #{runId}
           AND state IN ('PENDING', 'RUNNING')
@@ -159,7 +161,7 @@
         UPDATE alphafrog_agent_async_tool_task
         SET stop_state = 'CONFIRMED',
             -- 停机确认时把沙箱任务编号写回任务行：取消之后 attach 语句不再命中（它只认待执行/执行中），
-            -- 不在这里写，收口侧永远看不到「这次停的是哪个作业」。查无作业时保持原值（空）。
+            -- 不在这里写，处理侧永远看不到「这次停的是哪个作业」。查无作业时保持原值（空）。
             task_id = COALESCE(NULLIF(#{taskId}::varchar, ''), task_id),
             stop_last_error = NULL,
             updated_at = CURRENT_TIMESTAMP

@@ -14,7 +14,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 夹具里冻结的模型回合清单。
+ * 预置数据里冻结的模型回合清单。
  *
  * <p>每个回合都要用 {@code for} 声明它回答哪一次调用——{@code for} 是一个对象，里面写
  * {@code stage}（{@code planning} / {@code node} / {@code answer} / {@code judge}）以及这一阶段
@@ -30,16 +30,16 @@ import java.util.Set;
  * 第二个节点的同位回合会把同一份声明领完，再命中就报回合耗尽。要把 {@code nodeId} 写进 {@code for}，
  * 或者让执行器的计划形状检查挡住多节点。</p>
  *
- * <p>可以不发生的回合（例如「进程重启后重做这一段」这种情况夹具作者不打算造）写
+ * <p>可以不发生的回合（例如「进程重启后重做这一段」这种情况验收场景作者不打算造）写
  * {@code "optional": true}。必答回合没有被领走时，Run 走到终态那一刻会被点名报出来——
  * 一次验收里脚本写了、实际没发生的回合，不能算通过。</p>
  *
  * <p>一个回合里写什么有明确的口径：{@code text} 与 {@code toolCalls} 至少写一个，两个都写也可以
- * （真实模型的回复本来就可能既有话要说、又同时要调工具，夹具要能造出这种形态）；两个都不写就拒绝，
- * 因为读不出模型要说什么。工具调用的身份、工具名、参数与先后顺序都照夹具写的样子交出去，执行路径
+ * （真实模型的回复本来就可能既有话要说、又同时要调工具，预置数据要能造出这种形态）；两个都不写就拒绝，
+ * 因为读不出模型要说什么。工具调用的身份、工具名、参数与先后顺序都照预置数据写的样子交出去，执行路径
  * 该做的解析、校验、派发一件不少。</p>
  *
- * <p>要写几个回合、每个回合声明回答哪一次调用，取决于这条 Run 会问几次模型。夹具 Run 跑在
+ * <p>要写几个回合、每个回合声明回答哪一次调用，取决于这条 Run 会问几次模型。预置数据 Run 跑在
  * 「一个分段一次模型调用」的调度器版本上（见 {@code AcceptanceFixtureModelRegistry} 的前置核对），
  * 这条路上会发生的调用是：</p>
  * <ul>
@@ -48,20 +48,20 @@ import java.util.Set;
  *       所以最坏情况要声明四个回合。</li>
  *   <li>每个节点每一段一次：这一段里模型说的话就是这一段要干的工具调用；这一段因为长工具挂起、
  *       或者进程退出后重领，会带着自己的 {@code segmentSequence} / {@code modelTurn} 再要一次回复，
- *       夹具作者要把这种情况也声明出来。空回复不算一次补救，直接按节点失败收场。</li>
+ *       验收场景作者要把这种情况也声明出来。空回复不算一次补救，直接按节点失败收场。</li>
  *   <li>写答案一次：声明 {@code {"stage": "answer"}}，拿不到答案就是失败，不会重问。</li>
  *   <li>用了 {@code spawnSubAgent} 的话，子任务自己还有一轮工具循环，用的还是同一份脚本。</li>
  * </ul>
  *
  * <p>脚本 {@code for} 点名的回合发预录；没点名的规划、执行、写答案走该阶段真实模型。
- * 夹具管不到的还有：工具内部自己解析模型的那些路（搜索证据判定、金融方法解析、长输出压缩摘要）
+ * 预置数据管不到的还有：工具内部自己解析模型的那些路（搜索证据判定、金融方法解析、长输出压缩摘要）
  * 以及追问历史的摘要压缩，那些调用本来就不进认领表。</p>
  *
- * <p>读法上按「认不出的字段一律拒绝」处理：夹具是拿来验收的，把写错的字段名当成没写，
+ * <p>读法上按「认不出的字段一律拒绝」处理：预置数据是拿来验收的，把写错的字段名当成没写，
  * 跑出来的结果没法说清是哪一次验收。宁可当场报错，也要指出是哪个回合、哪个字段。</p>
  *
  * <p>工具参数 {@code argumentsJson} 两种写法都收：写成 JSON 对象，或者写成装着 JSON 对象的
- * 字符串。两种都归一成一段 JSON 对象文本，字段顺序照夹具写的顺序原样保留。</p>
+ * 字符串。两种都归一成一段 JSON 对象文本，字段顺序照预置数据写的顺序原样保留。</p>
  *
  * <p>本类只负责「读得懂、形状对」，不解释内容：文本怎么解析成计划、工具参数合不合法，
  * 都交给原来的解析与工具层。</p>
@@ -119,7 +119,7 @@ public final class FrozenModelScript {
     /**
      * 读一份脚本。
      *
-     * @param fixtureId    夹具编号，只用来在报错里指明是哪一条夹具
+     * @param fixtureId    预置数据编号，只用来在报错里指明是哪一条预置数据
      * @param scriptJson   {@code model_script_json} 列的原文
      * @param objectMapper 仓库里注入的 JSON 解析器
      * @return 解析好的有序回合清单与每个回合的声明，外加这份脚本的摘要
@@ -130,7 +130,7 @@ public final class FrozenModelScript {
      */
     public static FrozenModelScript parse(String fixtureId, String scriptJson, ObjectMapper objectMapper) {
         if (scriptJson == null || scriptJson.isBlank()) {
-            throw invalid(fixtureId, "夹具的模型脚本是空的");
+            throw invalid(fixtureId, "预置数据的模型脚本是空的");
         }
         JsonNode root = readJson(fixtureId, scriptJson, objectMapper, "模型脚本");
         if (!root.isObject()) {
@@ -161,7 +161,7 @@ public final class FrozenModelScript {
         return turns.size();
     }
 
-    /** 这份脚本的摘要（sha-256 十六进制）：夹具行被原位改过时，认领行里的摘要会对不上。 */
+    /** 这份脚本的摘要（sha-256 十六进制）：预置数据行被原位改过时，认领行里的摘要会对不上。 */
     public String digest() {
         return digest;
     }
@@ -275,7 +275,7 @@ public final class FrozenModelScript {
             }
             return hex.toString();
         } catch (NoSuchAlgorithmException missing) {
-            throw new IllegalStateException("这台机器上没有 SHA-256：夹具脚本摘要算不出来", missing);
+            throw new IllegalStateException("这台机器上没有 SHA-256：预置数据脚本摘要算不出来", missing);
         }
     }
 
@@ -336,7 +336,7 @@ public final class FrozenModelScript {
      *
      * <p>两种写法都收：直接写成 JSON 对象（读起来自然，也正是工具收到的形状），或者写成装着
      * JSON 对象的字符串（从别处整段搬过来的参数）。最终都归一成一段 JSON 对象文本，
-     * 字段顺序照夹具写的顺序原样保留。</p>
+     * 字段顺序照预置数据写的顺序原样保留。</p>
      */
     private static String readArguments(String fixtureId,
                                         JsonNode call,
@@ -407,6 +407,6 @@ public final class FrozenModelScript {
 
     private static AcceptanceFixtureExecutionException invalid(String fixtureId, String detail) {
         return new AcceptanceFixtureExecutionException("acceptance_fixture_script_invalid",
-                "夹具 " + fixtureId + " 的模型脚本读不出来，" + detail);
+                "预置数据 " + fixtureId + " 的模型脚本读不出来，" + detail);
     }
 }

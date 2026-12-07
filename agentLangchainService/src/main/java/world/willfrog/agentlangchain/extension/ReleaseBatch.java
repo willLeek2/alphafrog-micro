@@ -5,7 +5,7 @@ package world.willfrog.agentlangchain.extension;
  *
  * <p>批次在派发之前建立：先核对这一批里点名的成员做不做得到（例如点名压住一个当场就出结果的工具
  * 没有可等的对象），核对不通过时 {@link #rejectionReason()} 给出原因，一个外部作业都还没建出来，
- * 夹具写错了当场停住。等待组落库之后调用 {@link #attachGroup(long)} 把命中登记到组上；此后这一批
+ * 预置数据写错了当场停住。等待组落库之后调用 {@link #attachGroup(long)} 把命中登记到组上；此后这一批
  * 成员当场得到结果时，用 {@link #immediateOutcome(ReleaseMemberFacts)} 取要不要改写成败。</p>
  *
  * <p>批次只在这一段执行线程里使用，不跨进程，也不作为持久真相源。</p>

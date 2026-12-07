@@ -1,7 +1,10 @@
 package world.willfrog.agentlangchain.prompt;
 
 import dev.langchain4j.agent.tool.ToolSpecification;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.service.AgentPromptService;
@@ -17,6 +20,17 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class ToolCapabilityPromptRendererTest {
+
+    @BeforeEach
+    void makeMarketQueryVisibleForTheFullCapabilitySurface() {
+        // executeQuery 默认按运行级开关隐藏；这条用例要核对全部声明工具，必须显式打开。
+        AgentContext.setMarketQueryVisible(true);
+    }
+
+    @AfterEach
+    void restoreDefaultVisibility() {
+        AgentContext.clearMarketQueryVisible();
+    }
 
     @Test
     void render_shouldCoverEveryDeclaredRegistryTool() {

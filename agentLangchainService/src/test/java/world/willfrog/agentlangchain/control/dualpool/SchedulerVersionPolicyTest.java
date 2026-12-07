@@ -47,17 +47,21 @@ class SchedulerVersionPolicyTest {
     }
 
     @Test
-    void everyDualPoolVersionIsRecognisedAsTheSameExecutionLayer() {
+    void theOnlyLiveVersionIsRecognisedAsTheDualPoolLayer() {
         SchedulerVersionPolicy policy = policy(new MockEnvironment());
-        assertThat(policy.isDualPoolFamily("DUAL_POOL_V1")).isTrue();
         assertThat(policy.isDualPoolFamily("DUAL_POOL_V2"))
-                .as("完整 DAG 也在双池执行层里：创建路径按家族受理，不是只认旧骨架")
+                .as("代码里只剩一个可执行版本，创建路径按它受理")
                 .isTrue();
-        assertThat(policy.isDualPoolFamily("LEGACY")).isFalse();
         AgentRun v2 = new AgentRun();
         v2.setSchedulerVersion("DUAL_POOL_V2");
         assertThat(policy.isDualPoolFamily(v2)).isTrue();
-        assertThat(policy.isDualPool(v2)).as("但它不是旧骨架，没有 Run 级单工具锚点").isFalse();
+        assertThat(policy.isDualPool(v2)).isTrue();
+        assertThatThrownBy(() -> policy.isDualPoolFamily("DUAL_POOL_V1"))
+                .as("已下线的双池骨架不再被认成可执行版本")
+                .isInstanceOf(UnknownSchedulerVersionException.class);
+        assertThatThrownBy(() -> policy.isDualPoolFamily("LEGACY"))
+                .as("已下线的旧路径不再被认成可执行版本")
+                .isInstanceOf(UnknownSchedulerVersionException.class);
     }
 
     @Test

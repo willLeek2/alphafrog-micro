@@ -50,7 +50,7 @@ public interface WaitGroupStore {
                                               long fencingToken);
 
     /**
-     * 把一条不可能再被服务的通知收口成关闭态并写明原因；只对还在等待态的通知生效。
+     * 把一条不可能再被服务的通知处理成关闭态并写明原因；只对还在等待态的通知生效。
      *
      * <p>用于 Run 已经终态、计划或控制版本已经作废、下一段已经不在等待态这些情形：继续退避只会
      * 让它永久占用固定扫描名额。返回 false 表示这条通知已经被别人取走、关闭或取消。</p>
@@ -81,7 +81,7 @@ public interface WaitGroupStore {
         throw new UnsupportedOperationException("member workspace refusal is not implemented");
     }
 
-    /** 按组编号分页找一条 Run 尚未关闭的等待链，供取消与重启恢复逐组收口。 */
+    /** 按组编号分页找一条 Run 尚未关闭的等待链，供取消与重启恢复逐组处理。 */
     default List<WaitGroup> listOpenGroupsByRun(String runId, long afterGroupId, int limit) {
         throw new UnsupportedOperationException("open wait-group scan is not implemented");
     }
@@ -175,7 +175,7 @@ public interface WaitGroupStore {
     boolean rescheduleMember(long groupId, String memberIdentity, OffsetDateTime nextPollAt, int maxBackoffStep);
 
     /**
-     * 按验收夹具的放行策略压住一条成员：只推下次查询时间，不累加轮询次数与退避步数。
+     * 按验收预置数据的放行策略压住一条成员：只推下次查询时间，不累加轮询次数与退避步数。
      *
      * <p>被压住与「问不到结论」是两回事：退避步数只在真的问不到结论时才涨，被压住的成员放行之后
      * 最多等一个轮询间隔就会被接回来。只对还在执行中的成员生效。</p>

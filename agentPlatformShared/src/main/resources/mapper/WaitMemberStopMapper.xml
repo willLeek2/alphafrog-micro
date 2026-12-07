@@ -30,8 +30,8 @@
     </sql>
 
     <!--
-      第二步不改这一条：停机扫描已切到新表的 scanStopDue，这条旧语句没有生产调用方，
-      随第七步删除旧停机表时一起删除；运行时不存在跨范围风险。
+      此前改造不改这一条：停机扫描已切到新表的 scanStopDue，这条旧语句没有生产调用方，
+      随本次改造删除旧停机表时一起删除；运行时不存在跨范围风险。
     -->
     <select id="claimDue" resultType="java.lang.Long" affectData="true" flushCache="true">
         UPDATE alphafrog_agent_run_wait_member_stop s

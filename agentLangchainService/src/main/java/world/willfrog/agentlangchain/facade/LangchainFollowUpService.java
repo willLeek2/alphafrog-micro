@@ -72,7 +72,7 @@ public class LangchainFollowUpService {
         if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
             return SendAgentMessageResponse.newBuilder()
                     .setStatus("rejected")
-                    .setRejectReason("历史调度器版本的运行不再支持追问；请新建运行")
+                    .setRejectReason("历史版本运行不再支持该操作")
                     .setRunStatus(run.getStatus().name())
                     .build();
         }

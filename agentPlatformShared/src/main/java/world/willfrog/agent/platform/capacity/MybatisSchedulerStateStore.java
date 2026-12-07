@@ -26,8 +26,8 @@ public class MybatisSchedulerStateStore implements SchedulerStateStore {
 
     private final SchedulerStateMapper mapper;
 
-    /** 已经告警过「容量行不存在、判定语句自动建行」的作用域，避免每次判定都告警。 */
-    private final Set<String> missingScopeWarned = ConcurrentHashMap.newKeySet();
+    /** 已经做过一次预读的作用域：预读之后不再重复读，稳态每个回合只剩判定语句一条写库动作。 */
+    private final Set<String> scopePreReadDone = ConcurrentHashMap.newKeySet();
 
     @Override
     public SchedulerCapacityState loadCapacity() {
@@ -68,10 +68,10 @@ public class MybatisSchedulerStateStore implements SchedulerStateStore {
      *
      * <p>不论行是否存在，第一次预读之后都把这个作用域记为已见过，以后不再预读：稳态每个回合
      * 只有判定语句一条。代价是作用域行在本进程第一次判定之后被删除时，本进程不会再告警
-     * （下一次判定自动建行），重启后的进程会再告警一次；这条边界写在预审包的限制清单里。</p>
+     * （下一次判定自动建行），重启后的进程会再告警一次；这条限制写在预审包的限制清单里。</p>
      */
     private void warnIfScopeMissing(String scopeKey) {
-        if (!missingScopeWarned.add(scopeKey)) {
+        if (!scopePreReadDone.add(scopeKey)) {
             return;
         }
         if (mapper.loadCapacityState(scopeKey) == null) {

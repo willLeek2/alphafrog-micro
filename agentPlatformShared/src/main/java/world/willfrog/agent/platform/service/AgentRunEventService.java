@@ -543,7 +543,7 @@ public class AgentRunEventService {
     }
 
     /**
-     * 第五步：创建子 Run 的调用方必须已经开好事务。分段字段为空时保持旧调用口径；
+     * 子运行内联改造：创建子 Run 的调用方必须已经开好事务。分段字段为空时保持旧调用口径；
      * 非空时把父分段序号、模型回合与工具调用序号写进子 Run 的 ext。
      *
      * <p>内联创建时事务由桥在创建调用当场开一个短事务；它不是父分段的事务，因为执行模型的
@@ -1243,7 +1243,7 @@ public class AgentRunEventService {
     }
 
     /**
-     * 从 ext JSON 中提取每次 run 的 maxTodos 上限（可选，未传则返回 null，由服务端配置兜底）。
+     * 从 ext JSON 中提取每次 run 的 maxTodos 上限（可选，未传则返回 null，由服务端配置提供默认值）。
      *
      * <p>兼容两种命名,容错解析:</p>
      * <ul>
@@ -1628,7 +1628,7 @@ public class AgentRunEventService {
      * 计算中断状态(WAITING/FAILED/CANCELED)的延长 TTL。
      *
      * <p>失败/暂停的 run 保留较长时间(默认 7 天),便于用户事后查询失败原因或恢复执行。
-     * 优先从本地热加载配置读取,允许动态调整;否则用 application.yml 配置或硬编码 7 天兜底。</p>
+     * 优先从本地热加载配置读取,允许动态调整;否则用 application.yml 配置或硬编码 7 天默认值。</p>
      */
     public OffsetDateTime nextInterruptedExpiresAt() {
         return OffsetDateTime.now().plusDays(resolveInterruptedTtlDays());
@@ -1763,7 +1763,7 @@ public class AgentRunEventService {
      * <ol>
      *   <li>正常预览(payloadPreviewChars 字符):若摘要对象总长仍在限制内,直接落库。</li>
      *   <li>缩减预览(maxChars/4 字符):适用于摘要对象元数据加预览仍超长的极端场景。</li>
-     *   <li>最简标记 {@code {"truncated":true}}:兜底,确保任何情况下都能落库。</li>
+     *   <li>最简标记 {@code {"truncated":true}}:作为保护，确保任何情况下都能落库。</li>
      * </ol>
      *
      * @param eventType   事件类型
@@ -1807,7 +1807,7 @@ public class AgentRunEventService {
             return compactJson;
         }
 
-        // 第三级:最简标记兜底
+        // 第三级:最简标记作为保护
         log.warn("Event payload replaced by minimal marker: eventType={}, originalSize={}, maxSize={}",
                 eventType, normalized.length(), payloadMaxChars);
         return "{\"truncated\":true}";
@@ -1864,7 +1864,7 @@ public class AgentRunEventService {
      * <ol>
      *   <li>本地热加载配置 {@code agent.llm.runtime.resume.interruptedTtlDays}(支持热更新)</li>
      *   <li>application.yml 中 {@code agent.run.interrupted-ttl-days}</li>
-     *   <li>硬编码兜底 7 天</li>
+     *   <li>硬编码 7 天默认值</li>
      * </ol>
      */
     private int resolveInterruptedTtlDays() {
@@ -1927,7 +1927,7 @@ public class AgentRunEventService {
     ) {
         /**
          * 默认配置:webSearch 关、codeInterpreter 开(兼容历史)、smartRetrieval 关。
-         * 用于 ext 解析失败时的安全兜底。
+         * 用于 ext 解析失败时的安全保护。
          */
         public static RunConfig defaults() {
             return new RunConfig(false, AgentContext.WebSearchConfig.empty(), true, 0, false);

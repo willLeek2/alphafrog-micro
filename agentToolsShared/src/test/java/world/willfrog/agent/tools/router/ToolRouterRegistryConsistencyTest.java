@@ -24,7 +24,6 @@ import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.search.SearchTools;
-import world.willfrog.agent.tools.subagent.SubAgentControlHandler;
 
 import java.util.Map;
 import java.util.Set;
@@ -65,13 +64,19 @@ class ToolRouterRegistryConsistencyTest {
         AgentContext.clear();
     }
 
+    // 执行层子运行桥负责的这两件工具不进入本 Router 分发，别的声明都必须有可执行路由。
+    private static final Set<String> EXECUTION_LAYER_TOOLS =
+            Set.of("spawnSubAgent", "waitForSubAgent");
+
     // 直接以注册表声明面为数据源：新增声明若没有可执行路由，本参数化测试会立即失败
-    static Set<String> declaredToolNames() {
-        return AgentToolRegistry.declaredToolNames();
+    static Set<String> routedDeclaredToolNames() {
+        Set<String> routed = new java.util.LinkedHashSet<>(AgentToolRegistry.declaredToolNames());
+        routed.removeAll(EXECUTION_LAYER_TOOLS);
+        return routed;
     }
 
     @ParameterizedTest
-    @MethodSource("declaredToolNames")
+    @MethodSource("routedDeclaredToolNames")
     void everyDeclaredTool_doesNotReturnUnsupported(String toolName) throws Exception {
         ToolRouter.ToolInvocationResult result = invokeTool(toolName);
         JsonNode root = objectMapper.readTree(result.getOutput());
@@ -113,31 +118,16 @@ class ToolRouterRegistryConsistencyTest {
     }
 
     @Test
-    void subAgentControls_delegateToProductionHandler() throws Exception {
-        SubAgentControlHandler handler = new SubAgentControlHandler() {
-            @Override
-            public String spawn(Map<String, Object> params) {
-                return okJson("spawnSubAgent");
-            }
-
-            @Override
-            public String waitFor(Map<String, Object> params) {
-                return okJson("waitForSubAgent");
-            }
-        };
-
-        assertTrue(objectMapper.readTree(invokeTool("spawnSubAgent", handler).getOutput())
-                .path("ok").asBoolean());
-        assertTrue(objectMapper.readTree(invokeTool("waitForSubAgent", handler).getOutput())
-                .path("ok").asBoolean());
+    void subAgentControls_areNotRoutedByToolRouter() throws Exception {
+        // 这两件工具由执行层子运行桥在进入本 Router 之前分流；在这里再留一份分支，
+        // 等于把「同一件工具两处执行」重新引回来。
+        for (String tool : EXECUTION_LAYER_TOOLS) {
+            JsonNode root = objectMapper.readTree(invokeTool(tool).getOutput());
+            assertEquals("UNSUPPORTED_TOOL", root.path("error").path("code").asText(), tool);
+        }
     }
 
     private ToolRouter.ToolInvocationResult invokeTool(String toolName) throws Exception {
-        return invokeTool(toolName, null);
-    }
-
-    private ToolRouter.ToolInvocationResult invokeTool(String toolName,
-                                                       SubAgentControlHandler subAgentControlHandler) throws Exception {
         MarketDataTools marketDataTools = mock(MarketDataTools.class);
         when(marketDataTools.checkParallelLimits()).thenReturn(okJson("checkParallelLimits"));
         when(marketDataTools.getStockInfo(anyString())).thenReturn(okJson("getStockInfo"));
@@ -215,7 +205,6 @@ class ToolRouterRegistryConsistencyTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
-        ReflectionTestUtils.setField(router, "subAgentControlHandler", subAgentControlHandler);
         ReflectionTestUtils.setField(router, "promoteDatasetTool", new PromoteDatasetTool(new ObjectMapper()));
 
         Map<String, Object> params = toolSpecificParams(toolName);
@@ -251,8 +240,6 @@ class ToolRouterRegistryConsistencyTest {
                     "coverage_scope", "A股股票日线演示",
                     "coverage_start", "2024-01-01",
                     "coverage_end", "2024-01-31");
-            case "spawnSubAgent" -> Map.of("goal", "check one bounded fact");
-            case "waitForSubAgent" -> Map.of("subAgentIds", java.util.List.of("sa_1"));
             default -> Map.of();
         };
     }

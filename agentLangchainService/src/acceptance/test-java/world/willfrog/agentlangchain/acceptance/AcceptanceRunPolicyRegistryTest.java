@@ -23,10 +23,10 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 按 Run 取回放行策略：不带夹具编号的 Run 拿到空，带编号的按夹具里的那份策略走。
+ * 按 Run 取回放行策略：不带预置数据编号的 Run 拿到空，带编号的按预置数据里的那份策略走。
  *
  * <p>这里量三件事：普通 Run 一步都不查；同一份策略读两次拿到同一个对象（策略是不可变值，解析一次
- * 就够了）；夹具在跑的中途失效时读策略当场报错。控制 Run 第一次读过之后，行过期仍返回冻结的那一版。</p>
+ * 就够了）；预置数据在跑的中途失效时读策略当场报错。控制 Run 第一次读过之后，行过期仍返回冻结的那一版。</p>
  */
 class AcceptanceRunPolicyRegistryTest {
 
@@ -65,7 +65,7 @@ class AcceptanceRunPolicyRegistryTest {
         assertThat(first.rules()).singleElement()
                 .satisfies(rule -> assertThat(rule.holdReleaseKey()).isEqualTo(POLICY_HOLDING_POINT_A));
         verify(ruleHitStore).snapshotPolicy("run-1", "fx-1", "scenario-a", first);
-        // 每次取用仍然重新核对夹具还在、已启用、没过期；只有解析结果被记住。
+        // 每次取用仍然重新核对预置数据还在、已启用、没过期；只有解析结果被记住。
         verify(store, times(2)).find(LANE, GENERATION, "fx-1");
     }
 
@@ -76,12 +76,12 @@ class AcceptanceRunPolicyRegistryTest {
 
         assertThat(registry.policyForRun(fixtureRun("fx-1"))).isEmpty();
         assertThat(registry.policyForRun(fixtureRun("fx-1"))).isEmpty();
-        // 「没有策略」也冻结一次：之后夹具加了策略，这条 Run 就不能中途接受它。
+        // 「没有策略」也冻结一次：之后预置数据加了策略，这条 Run 就不能中途接受它。
         verify(ruleHitStore, times(1)).snapshotPolicyAbsent("run-1", "fx-1", "scenario-a");
     }
 
     /**
-     * 一开始没有策略、跑到一半夹具加了策略：停下。
+     * 一开始没有策略、跑到一半预置数据加了策略：停下。
      *
      * <p>前半段的成员结果是当场收尾的（没有策略可依），后半段按新加的策略压住或判失败，这一次验收
      * 就说不清按哪一版跑完。</p>
@@ -143,7 +143,7 @@ class AcceptanceRunPolicyRegistryTest {
         row("fx-1", POLICY);
         assertThat(registry.policyForRun(fixtureRun("fx-1"))).isPresent();
 
-        // 夹具在跑的中途被停用：下一次读策略必须停住，不能让被点名的成员照常收尾。
+        // 预置数据在跑的中途被停用：下一次读策略必须停住，不能让被点名的成员照常收尾。
         when(store.find(LANE, GENERATION, "fx-1"))
                 .thenReturn(Optional.of(new AcceptanceFixtureRow("fx-1", "scenario-a", false,
                         null, OffsetDateTime.now().plusHours(1), null, null, POLICY)));
@@ -158,7 +158,7 @@ class AcceptanceRunPolicyRegistryTest {
      * 控制 Run 第一次读过策略之后，行过期仍返回冻结的那一版。
      *
      * <p>创建门已经核过启用与过期。压住窗口可能比控制行 TTL 长：到期后继续核存活会把已经压住的
-     * 成员收成读失败。内容摘要仍要对上；夹具 Run 不走这条路。</p>
+     * 成员收成读失败。内容摘要仍要对上；预置数据 Run 不走这条路。</p>
      */
     @Test
     void aControlRunKeepsFrozenPolicyAfterTheRowExpires() throws Exception {
@@ -178,7 +178,7 @@ class AcceptanceRunPolicyRegistryTest {
     }
 
     /**
-     * 夹具行在跑的中途被原位改过（策略换成另一版）：缓存命中那一次也要停住。
+     * 预置数据行在跑的中途被原位改过（策略换成另一版）：缓存命中那一次也要停住。
      *
      * <p>进程里继续按旧策略跑，库里记下来的却是另一版的内容，执行记录与证据对不上：一条要求压住
      * 某条成员的规则，可能在新一版里已经被删掉，被压住的成员就会被放过去。</p>
@@ -189,7 +189,7 @@ class AcceptanceRunPolicyRegistryTest {
         row("fx-1", POLICY);
         assertThat(registry.policyForRun(fixtureRun("fx-1"))).isPresent();
 
-        // 只改了策略原文，摘要跟着变：夹具编号、场景、启用状态都没动。
+        // 只改了策略原文，摘要跟着变：预置数据编号、场景、启用状态都没动。
         row("fx-1", "{\"rules\":[{\"for\":{\"planGeneration\":7,\"nodeId\":\"n1\","
                 + "\"nodeAttempt\":1,\"segmentSequence\":0,\"modelTurn\":0,\"memberSeq\":0},"
                 + "\"fail\":\"换成判失败了\"}]}");
@@ -201,7 +201,7 @@ class AcceptanceRunPolicyRegistryTest {
                 .hasMessageContaining("说不清用的是哪一版");
     }
 
-    /** 策略被整段删掉（夹具行还在）：缓存命中那一次同样停住，不接着按旧策略跑。 */
+    /** 策略被整段删掉（预置数据行还在）：缓存命中那一次同样停住，不接着按旧策略跑。 */
     @Test
     void aPolicyRemovedMidRunIsRefusedOnTheCacheHit() throws Exception {
         AcceptanceRunPolicyRegistry registry = registry();
@@ -271,7 +271,7 @@ class AcceptanceRunPolicyRegistryTest {
                         .isEqualTo("acceptance_fixture_tracked_runs_full"));
     }
 
-    /** 只带控制编号、不带夹具编号：放行策略从这一行的 dispatchPolicyJson 读出来。 */
+    /** 只带控制编号、不带预置数据编号：放行策略从这一行的 dispatchPolicyJson 读出来。 */
     @Test
     void aControlOnlyRunLoadsDispatchPolicy() throws Exception {
         AcceptanceRunPolicyRegistry registry = registry();
@@ -285,7 +285,7 @@ class AcceptanceRunPolicyRegistryTest {
         verify(ruleHitStore).snapshotPolicy("run-1", "ctrl-1", "scenario-a", policy);
     }
 
-    /** 夹具编号和控制编号都在时，策略取夹具那一行，不把两行混在一起。 */
+    /** 预置数据编号和控制编号都在时，策略取预置数据那一行，不把两行混在一起。 */
     @Test
     void fixtureAndControlTogetherUseTheFixturePolicy() throws Exception {
         AcceptanceRunPolicyRegistry registry = registry();

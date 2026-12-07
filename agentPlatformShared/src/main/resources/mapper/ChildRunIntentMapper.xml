@@ -33,7 +33,6 @@
         <result property="childMaxSteps" column="child_max_steps"/>
         <result property="parentSchedulerVersion" column="parent_scheduler_version"/>
         <result property="parentDeploymentId" column="parent_deployment_id"/>
-        <result property="parentDeploymentGenerationId" column="parent_deployment_generation_id"/>
         <result property="parentLaneTag" column="parent_lane_tag"/>
         <result property="parentConfigSnapshotDigest" column="parent_config_snapshot_digest"/>
         <result property="parentControlVersion" column="parent_control_version"/>
@@ -51,7 +50,7 @@
         i.parent_wait_group_id, i.parent_member_identity, i.parent_node_id, i.tool_call_id,
         i.plan_generation, i.node_attempt, i.operation_id, i.goal, i.context_text,
         i.child_model_name, i.child_endpoint_name, i.child_max_steps,
-        i.parent_scheduler_version, i.parent_deployment_id, i.parent_deployment_generation_id,
+        i.parent_scheduler_version, i.parent_deployment_id,
         i.parent_lane_tag,
         i.parent_config_snapshot_digest, i.parent_control_version, i.state,
         i.accepted_at, i.child_terminal_at, i.physical_stopped_at, i.capacity_released_at
@@ -92,7 +91,7 @@
            AND i.parent_wait_group_id IS NULL
     </select>
 
-    <!-- 第五步的内联账本没有投递行：只锁意图行本身，不碰旧路径按投递行加锁的写法。 -->
+    <!-- 子运行内联改造的内联账本没有投递行：只锁意图行本身，不碰旧路径按投递行加锁的写法。 -->
     <select id="lockInlineIntent" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>
           FROM alphafrog_agent_run_child_intent i
@@ -127,7 +126,7 @@
             root_run_id, parent_run_id, child_run_id, parent_wait_group_id, parent_member_identity,
             parent_node_id, tool_call_id, plan_generation, node_attempt, operation_id, goal, context_text,
             child_model_name, child_endpoint_name, child_max_steps,
-            parent_scheduler_version, parent_deployment_id, parent_deployment_generation_id,
+            parent_scheduler_version, parent_deployment_id,
             parent_lane_tag, parent_config_snapshot_digest, parent_control_version,
             segment_sequence, model_turn, member_seq, state, accepted_at)
         SELECT #{request.rootRunId}, #{request.parentRunId}, #{request.childRunId}, NULL, NULL,
@@ -135,7 +134,7 @@
                #{request.nodeAttempt}, CONCAT('child-run:', #{request.childRunId}),
                #{request.goal}, #{request.context}, #{request.childModelName},
                #{request.childEndpointName}, #{request.childMaxSteps},
-               r.scheduler_version, r.deployment_id, r.deployment_generation_id,
+               r.scheduler_version, r.deployment_id,
                r.lane_tag, #{request.parentConfigSnapshotDigest}, #{request.parentControlVersion},
                #{request.segmentSequence}, #{request.modelTurn},
                #{request.memberSeq}, 'ACCEPTED', CURRENT_TIMESTAMP
@@ -297,7 +296,7 @@
         ORDER BY active.root_run_id LIMIT #{limit}
     </select>
 
-    <select id="listReservedRootRunIdsForDeployment" resultType="java.lang.String">
+    <select id="listReservedRootRunIdsInScope" resultType="java.lang.String">
         SELECT active.root_run_id FROM (
             SELECT root_run_id FROM alphafrog_agent_run_tree_capacity
              WHERE active_child_count &gt; 0
@@ -337,7 +336,7 @@
          ORDER BY i.id LIMIT #{limit}
     </select>
 
-    <select id="listAcceptedChildrenNeedingLaunchForDeployment" resultMap="IntentRow">
+    <select id="listAcceptedChildrenNeedingLaunchInScope" resultMap="IntentRow">
         SELECT <include refid="intentColumns"/>, child.status AS child_run_status
           FROM alphafrog_agent_run_child_intent i
           JOIN alphafrog_agent_run parent ON parent.id = i.parent_run_id

@@ -75,6 +75,7 @@ class CanceledWaitMemberStopWorkerTest {
         ownership = mock(RunOwnershipGateway.class);
         when(ownership.requireIdentity()).thenReturn(
                 new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
+        when(ownership.currentDeploymentId()).thenReturn("stable");
         AgentRun run = new AgentRun();
         run.setId("run-1");
         run.setLaneTag("lane-test");

@@ -150,7 +150,7 @@
     </build>
 
     <profiles>
-        <!-- beta-acceptance：第七步起验收代码只放在 src/acceptance 下，不进默认源码根；
+        <!-- beta-acceptance：本次改造起验收代码只放在 src/acceptance 下，不进默认源码根；
              只有点名带开关的泳道构建才编译它（af-beta lane start 的 build-profile 参数取 beta-acceptance）。
              默认构建不启用，生产 JAR 里不出现验收类。 -->
         <profile>

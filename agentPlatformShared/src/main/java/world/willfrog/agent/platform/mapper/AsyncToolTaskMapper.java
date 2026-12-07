@@ -19,7 +19,7 @@ public interface AsyncToolTaskMapper {
     AsyncToolTask findByJobId(@Param("jobId") long jobId);
 
     /**
-     * 同一次节点尝试下某种工具的任务行，最新在前，供修复回合与判重派生使用。
+     * 同一次节点尝试下某种工具的任务行，最新在前，供修复回合与判重计算使用。
      *
      * <p>范围用运行、计划代际、节点与节点尝试四元组经等待组关联：工作项主键按分段自增，
      * 用工作项编号查不到前序分段的任务行。</p>
@@ -31,11 +31,12 @@ public interface AsyncToolTaskMapper {
                                                 @Param("toolName") String toolName,
                                                 @Param("limit") int limit);
 
-    /** 沙箱任务编号已证实，按外部作业身份把任务推进到执行中。 */
-    int updateAttachedByOperation(@Param("operationId") String operationId,
-                                  @Param("taskId") String taskId,
-                                  @Param("nextPollAt") OffsetDateTime nextPollAt,
-                                  @Param("timeoutAt") OffsetDateTime timeoutAt);
+    /** 同一次节点尝试下全部工具的任务行，最新在前；修复回合判轮次用。 */
+    List<AsyncToolTask> listRecentByNodeAttemptAllTools(@Param("runId") String runId,
+                                                        @Param("planGeneration") int planGeneration,
+                                                        @Param("nodeId") String nodeId,
+                                                        @Param("nodeAttempt") int nodeAttempt,
+                                                        @Param("limit") int limit);
 
     /** 取消一笔运行时，把该运行所有未完结任务标成待停止；同一事务内调用。时间取数据库时钟。 */
     int requestStopByRun(@Param("runId") String runId);

@@ -21,7 +21,7 @@ public interface ChildRunIntentMapper {
     /** 内联路径按「父运行、计划代际、节点、节点尝试、工具调用编号」读回同一次创建。 */
     ChildRunIntentRow findInlineByCallKey(@Param("request") ChildRunInlineRequest request);
 
-    /** 第五步内联账本没有投递行，只锁意图行本身。 */
+    /** 子运行内联改造内联账本没有投递行，只锁意图行本身。 */
     ChildRunIntentRow lockInlineIntent(@Param("intentId") long intentId);
 
     int ensureTreeCapacity(@Param("rootRunId") String rootRunId);
@@ -51,14 +51,14 @@ public interface ChildRunIntentMapper {
     List<String> listReservedRootRunIds(@Param("afterRootRunId") String afterRootRunId,
                                         @Param("limit") int limit);
 
-    List<String> listReservedRootRunIdsForDeployment(@Param("afterRootRunId") String afterRootRunId,
+    List<String> listReservedRootRunIdsInScope(@Param("afterRootRunId") String afterRootRunId,
                                         @Param("limit") int limit, @Param("deploymentId") String deploymentId,
                                         @Param("laneTag") String laneTag);
 
     List<ChildRunIntentRow> listAcceptedChildrenNeedingLaunch(@Param("afterIntentId") long afterIntentId,
                                                               @Param("limit") int limit);
 
-    List<ChildRunIntentRow> listAcceptedChildrenNeedingLaunchForDeployment(
+    List<ChildRunIntentRow> listAcceptedChildrenNeedingLaunchInScope(
             @Param("afterIntentId") long afterIntentId, @Param("limit") int limit,
             @Param("deploymentId") String deploymentId, @Param("laneTag") String laneTag);
 

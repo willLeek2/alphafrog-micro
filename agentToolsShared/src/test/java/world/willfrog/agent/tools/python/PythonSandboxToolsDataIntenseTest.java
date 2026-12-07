@@ -32,7 +32,7 @@ import static org.mockito.Mockito.*;
 /**
  * 第二版等待成员的 Python 派发：用挂起时落库的身份建任务，不写运行级记录。
  *
- * <p>第一版的执行中/轮询/锚点用例随第七步删除；这里只覆盖成员上下文里的创建裁决、
+ * <p>第一版的执行中/轮询/锚点用例随本次改造删除；这里只覆盖成员上下文里的创建裁决、
  * 工作区拒绝与派发前落库失败。</p>
  */
 class PythonSandboxToolsDataIntenseTest {

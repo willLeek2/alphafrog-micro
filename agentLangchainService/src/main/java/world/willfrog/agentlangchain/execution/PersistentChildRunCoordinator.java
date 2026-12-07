@@ -12,7 +12,6 @@ import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.RunCoordinationHint;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.util.List;
 
@@ -69,15 +68,14 @@ public class PersistentChildRunCoordinator {
     /**
      * 补投已受理但还没启动的子运行。
      *
-     * <p>第五步由 {@link PersistentChildRunLifecycleReconciler} 的每秒巡检调用，不再单独注册定时任务；
+     * <p>子运行内联改造由 {@link PersistentChildRunLifecycleReconciler} 的每秒巡检调用，不再单独注册定时任务；
      * 这样「待启动」与「父运行终止」只占一个持久扫描。</p>
      */
     public synchronized void restoreAcceptedChildren() {
         List<ChildRunIntentView> page;
         try {
-            DeploymentIdentity identity = ownership.requireIdentity();
-            page = intentStore.listAcceptedChildrenNeedingLaunchForDeployment(
-                    launchScanCursor, batchSize, identity.deploymentId(), identity.laneTag());
+                page = intentStore.listAcceptedChildrenNeedingLaunchInScope(
+                    launchScanCursor, batchSize, ownership.currentDeploymentId(), ownership.currentLaneTag());
         } catch (RuntimeException failure) {
             log.error("已受理子 Run 补扫失败，保留持久记录重试", failure);
             return;

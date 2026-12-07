@@ -79,11 +79,8 @@ class NodeWorkPlanAdapterTest {
 
         List<NodeWorkDraft> v2 = adapter.runnableDag("run-1", 0, plan, Set.of(), Set.of(), 0, 0,
                 SchedulerVersionPolicy.DUAL_POOL_V2);
-        List<NodeWorkDraft> v1 = adapter.runnableDag("run-1", 0, plan, Set.of(), Set.of(), 0, 0,
-                SchedulerVersionPolicy.DUAL_POOL_V1);
 
         assertThat(v2.get(0).schedulerVersion()).isEqualTo(SchedulerVersionPolicy.DUAL_POOL_V2);
-        assertThat(v1.get(0).schedulerVersion()).isEqualTo(SchedulerVersionPolicy.DUAL_POOL_V1);
     }
 
     private LangchainTodoPlan plan(TodoItem... items) {

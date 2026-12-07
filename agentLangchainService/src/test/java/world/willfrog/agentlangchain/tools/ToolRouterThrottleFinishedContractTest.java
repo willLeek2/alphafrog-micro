@@ -67,7 +67,7 @@ class ToolRouterThrottleFinishedContractTest {
     }
 
     @Test
-    void lc4jRejection_executePython_emitsFinishedWithThrottleLayerLc4jSemaphore() {
+    void lc4jRejection_executePython_emitsFinishedWithThrottleLayerLc4jSemaphore() throws Exception {
         String failureReason = "TOOL_THROTTLE_TIMEOUT: tool=executePython waitMs=10 permits=0";
         when(toolThrottle.tryAcquire("executePython"))
                 .thenReturn(ToolThrottleResult.timeout("executePython", 10, 0));
@@ -80,7 +80,12 @@ class ToolRouterThrottleFinishedContractTest {
 
         String output = executor.execute(request, null);
 
-        assertEquals(failureReason, output);
+        // 限流等待超时按标准失败信封返回，限流类别放在 category 里；不把整条运行判失败。
+        com.fasterxml.jackson.databind.JsonNode envelope = objectMapper.readTree(output);
+        assertEquals("TOOL_WEIGHT_LIMIT_EXCEEDED", envelope.path("error").path("code").asText());
+        assertEquals(failureReason, envelope.path("error").path("message").asText());
+        assertEquals("RATE_LIMITED_OR_CAPACITY", envelope.path("error").path("category").asText());
+        assertFalse(envelope.path("ok").asBoolean(true));
 
         ArgumentCaptor<Map<String, Object>> payloadCaptor = ArgumentCaptor.forClass(Map.class);
         verify(eventService).appendOnce(

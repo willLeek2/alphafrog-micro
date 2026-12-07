@@ -11,9 +11,9 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * 验收夹具的读取与使用登记。
+ * 验收预置数据的读取与使用登记。
  *
- * <p>只做两件事：按「泳道 + 部署代际 + 编号」取回一条夹具，以及原子登记一次使用。
+ * <p>只做两件事：按「泳道 + 部署代际 + 编号」取回一条预置数据，以及原子登记一次使用。
  * 写入方是宿主机上的受限控制面，这里没有任何写内容的入口——Agent 进程只能读，
  * 所以业务请求里带一个编号就能影响执行，但带不了自己想要的计划或模型回合。</p>
  *
@@ -31,7 +31,7 @@ public class AcceptanceFixtureStore {
         this.jdbcTemplate = jdbcTemplate;
     }
 
-    /** 按泳道、部署代际与编号取一条夹具；没有就是没有，不猜也不回落。 */
+    /** 按泳道、部署代际与编号取一条预置数据；没有就是没有，不猜也不回落。 */
     public Optional<AcceptanceFixtureRow> find(String deploymentId,
                                               String deploymentGenerationId,
                                               String fixtureId) {
@@ -52,7 +52,7 @@ public class AcceptanceFixtureStore {
     /**
      * 原子登记一次使用：只有「已启用且未过期」的行才会被加一。
      *
-     * <p>返回 false 说明在读取与登记之间这条夹具被停用或过期了。调用方必须把它当成
+     * <p>返回 false 说明在读取与登记之间这条预置数据被停用或过期了。调用方必须把它当成
      * 「现在不能用」处理，不能因为前面读到过就继续。</p>
      */
     public boolean recordUse(String deploymentId, String deploymentGenerationId, String fixtureId) {

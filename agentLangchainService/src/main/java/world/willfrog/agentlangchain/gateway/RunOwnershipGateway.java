@@ -12,7 +12,7 @@ import java.util.Objects;
 /**
  * 受理入口的所有权判定：当前进程只允许处理本部署、本泳道（deployment + lane）的 Run。
  *
- * <p>这是流量分发与业务逻辑的解耦边界。分发相关的两类判定都收在本包：
+ * <p>这是流量分发与业务逻辑的分工范围。分发相关的两类判定都收在本包：
  * 入站恢复泳道见 {@link LaneScopeGateway}；「当前进程允许处理哪些行」在这里。
  * 用户入口（取消/暂停/恢复/追问的归属校验）都必须先经过本类；业务包只接收已经判定过归属的 Run，
  * 后续写入条件只用业务字段（run id、user、status、租约 token、operationId），不再按「有没有部署身份」分叉 SQL。</p>
@@ -36,6 +36,20 @@ public class RunOwnershipGateway {
     /** 受理入口一次性读取可信部署身份；缺失即失败。 */
     public DeploymentIdentity requireIdentity() {
         return identityProvider.current();
+    }
+
+    /**
+     * 当前进程的部署标识。业务代码只需要这个字符串，不把身份值本身带出 gateway 包。
+     *
+     * <p>与 {@link #requireIdentity()} 读的是同一份身份；缺失时同样直接抛异常。</p>
+     */
+    public String currentDeploymentId() {
+        return identityProvider.current().deploymentId();
+    }
+
+    /** 当前进程的泳道标识；主泳道为空。业务代码只拿这个字符串。 */
+    public String currentLaneTag() {
+        return identityProvider.current().laneTag();
     }
 
     /** 该行是否属于本部署、本泳道。行不存在时返回 false；部署身份缺失抛异常。 */

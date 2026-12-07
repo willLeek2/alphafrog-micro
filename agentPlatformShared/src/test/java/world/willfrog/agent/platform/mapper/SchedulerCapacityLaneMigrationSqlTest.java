@@ -7,11 +7,11 @@ import java.nio.file.Path;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 第六步调度容量泳道迁移与回退脚本的关键约束。
+ * 此前改造调度容量泳道迁移与回退脚本的关键约束。
  *
  * <p>升级脚本由迁移执行器整份交给一次 {@code cur.execute} 并在同一个事务里写台账行，
  * 脚本自己写事务控制语句会把表结构改动与台账行拆成两个事务，进程若在中间退出就无法重跑；
- * 回退脚本由操作者用 psql 显式执行，保留自己的事务边界。两条都要有自动断言，不能靠人看。</p>
+ * 回退脚本由操作者用 psql 显式执行，保留自己的事务范围。两条都要有自动断言，不能靠人看。</p>
  */
 class SchedulerCapacityLaneMigrationSqlTest {
 
@@ -67,7 +67,7 @@ class SchedulerCapacityLaneMigrationSqlTest {
 
     @Test
     void downgradeKeepsItsOwnTransactionBoundaryForTheOperator() {
-        assertThat(DOWNGRADE).as("回退脚本由操作者用 psql 显式执行，保留自己的事务边界")
+        assertThat(DOWNGRADE).as("回退脚本由操作者用 psql 显式执行，保留自己的事务范围")
                 .contains("BEGIN;")
                 .contains("COMMIT;")
                 .contains("必须由操作者显式执行");

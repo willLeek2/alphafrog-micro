@@ -77,6 +77,7 @@ class CanceledSqlWaitMemberStopWorkerTest {
         groups = mock(WaitGroupStore.class);
         RunOwnershipGateway ownership = mock(RunOwnershipGateway.class);
         when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity("beta", "gen-" + "a".repeat(64)));
+        when(ownership.currentDeploymentId()).thenReturn("beta");
         AgentRun run = new AgentRun(); run.setId(RUN); run.setStatus(AgentRunStatus.CANCELED); run.setLaneTag("sql-stop-lane");
         when(ownership.findOwnedRun(RUN)).thenReturn(run);
         worker = new CanceledWaitMemberStopWorker(tasks, groups, settlement, json,

@@ -11,15 +11,15 @@ import java.util.stream.Collectors;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 第七步测试控制表清理迁移与下行重建脚本的关键约束。
+ * 本次改造测试控制表清理迁移与下行重建脚本的关键约束。
  *
  * <p>升级脚本由迁移执行器整份交给一次 {@code cur.execute} 并在同一个事务里写台账行，
  * 脚本自己写事务控制语句会把表结构改动与台账行拆成两个事务；下行脚本由操作者用 psql 显式执行，
- * 保留自己的事务边界。两条都要有自动断言，不能靠人看。</p>
+ * 保留自己的事务范围。两条都要有自动断言，不能靠人看。</p>
  */
 class AcceptanceTablesCleanupMigrationSqlTest {
 
-    private static final String UPGRADE = MigrationStatements.read(Stage3MigrationPlan.STEP7_TEST_TABLES_SCRIPT);
+    private static final String UPGRADE = MigrationStatements.read(Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
     private static final String DOWNGRADE = Stage3MigrationPlan.step7TestTablesDowngradeScript();
 
     private static final String DROP_PREFIX = "DROP TABLE IF EXISTS ";
@@ -102,7 +102,7 @@ class AcceptanceTablesCleanupMigrationSqlTest {
 
     @Test
     void downgradeKeepsItsOwnTransactionBoundaryForTheOperator() {
-        assertThat(DOWNGRADE).as("下行脚本由操作者用 psql 显式执行，保留自己的事务边界")
+        assertThat(DOWNGRADE).as("下行脚本由操作者用 psql 显式执行，保留自己的事务范围")
                 .contains("BEGIN;")
                 .contains("COMMIT;")
                 .contains("必须由操作者显式执行")

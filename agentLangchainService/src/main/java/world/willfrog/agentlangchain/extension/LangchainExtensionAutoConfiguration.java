@@ -21,7 +21,7 @@ public class LangchainExtensionAutoConfiguration {
         return StageModelExtension.NONE;
     }
 
-    /** 普通创建请求原样受理，不带夹具与控制记录。 */
+    /** 普通创建请求原样受理，不带预置数据与控制记录。 */
     @Bean
     @ConditionalOnMissingBean(RunAdmissionExtension.class)
     public RunAdmissionExtension noneRunAdmissionExtension() {

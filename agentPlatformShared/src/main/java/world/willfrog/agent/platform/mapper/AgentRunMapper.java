@@ -131,7 +131,7 @@ public interface AgentRunMapper {
                                   @Param("expectedStatus") AgentRunStatus expectedStatus,
                                   @Param("executionCheckpointJson") String executionCheckpointJson);
 
-    /** CANCELING 遗留记录只收口到 CANCELED，不重新进入执行器（条件只用业务字段）。 */
+    /** CANCELING 遗留记录只处理到 CANCELED，不重新进入执行器（条件只用业务字段）。 */
     int completeStartupCancellation(@Param("id") String id,
                                     @Param("userId") String userId);
 
@@ -274,9 +274,6 @@ public interface AgentRunMapper {
      * 必须与后续计数、claim UPDATE 落在同一 Spring 事务里，否则语句一提交锁就释放。
      */
     int lockExecuteQuerySession(@Param("userId") String userId);
-
-    int clearToolJobCheckpointFailurePending(@Param("id") String id,
-                                             @Param("marker") String marker);
 
     /**
      * 条件更新 Run 状态：只有当前状态等于 expectedStatus 时才更新。

@@ -71,7 +71,7 @@ public class AgentLangchainHealthController {
         Map<String, Object> snapshot = new LinkedHashMap<>(concurrencyScheduler.schedulerSnapshot());
         Map<String, Object> dualPool = new LinkedHashMap<>(dualPoolDispatcher.snapshot());
         dualPool.putAll(dualPoolRecoveryDispatcher.snapshot());
-        // 结果接收方的读数：接回多少成员、推后多少、被夹具策略压住多少、被点名按失败收尾多少。
+        // 结果接收方的读数：接回多少成员、推后多少、被预置数据策略压住多少、被点名按失败收尾多少。
         // 验收看的就是这几个数，所以和双池其余读数放在同一棵树里。
         dualPool.putAll(waitMemberResultReceiver.snapshot());
         dualPool.put("backpressure", schedulerBackpressureProbe.snapshot());
@@ -83,7 +83,7 @@ public class AgentLangchainHealthController {
         // 同一个值，两处对得上说明读数就是系统在用的东西。
         dualPool.put("settingsInUse", frozenEffectiveSettings.all());
         dualPool.put("settingsSampledAt", OffsetDateTime.now().toString());
-        // 运行期读数：协调回合的进出计时与数据库连接池占用。P5d 的应用侧读数从这里取。
+        // 运行期读数：协调回合的进出计时与数据库连接池占用。协调回合的应用侧读数从这里取。
         dualPool.put("runtime", runtimeSnapshot());
         snapshot.put("dualPool", dualPool);
         return snapshot;

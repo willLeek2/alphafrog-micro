@@ -7,7 +7,7 @@ import java.nio.file.Path;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 第五步内联账本迁移与回退脚本的关键约束。
+ * 子运行内联改造内联账本迁移与回退脚本的关键约束。
  *
  * <p>这三条都是真库上才会暴露的问题：回退时补回一条 026 已经删除的外键，会让回退后的旧代码
  * 在提交新建子运行意图时被拒；幂等索引少了分段或模型回合，会把两次不同的创建并成一次；
@@ -39,7 +39,7 @@ class ChildIntentInlineMigrationSqlTest {
 
     @Test
     void inlineIdempotencyKeyMatchesTheChildRunIdDerivation() {
-        assertThat(UPGRADE).as("幂等索引必须包含派生里用到的分段与模型回合")
+        assertThat(UPGRADE).as("幂等索引必须包含计算时用到的分段与模型回合")
                 .contains("segment_sequence, model_turn, tool_call_id")
                 .contains("WHERE parent_wait_group_id IS NULL");
         assertThat(UPGRADE).as("工作项编号没有读者，列不再建立")

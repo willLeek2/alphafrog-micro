@@ -13,7 +13,7 @@ import java.util.List;
  * @param requestContextJson      收到的请求上下文原文
  * @param deploymentId            本进程所在泳道
  * @param deploymentGenerationId  本进程的部署代际
- * @param fixtureId               受理的夹具编号；没有就是 null
+ * @param fixtureId               受理的预置数据编号；没有就是 null
  * @param scenarioId              受理的场景名；没有就是 null
  * @param controlIds              这次请求带上的验收控制记录编号；没有就是空列表
  */
@@ -29,7 +29,7 @@ public record AdmissionDecision(boolean admitted,
         controlIds = controlIds == null ? List.of() : List.copyOf(controlIds);
     }
 
-    /** 普通请求的受理结论：原样放行，不带夹具也不带控制记录。 */
+    /** 普通请求的受理结论：原样放行，不带预置数据也不带控制记录。 */
     public static AdmissionDecision admittedWithoutFixture(String requestContextJson,
                                                            String deploymentId,
                                                            String deploymentGenerationId) {

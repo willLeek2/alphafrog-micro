@@ -14,7 +14,6 @@ import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegist
 import world.willfrog.agentlangchain.facade.LangchainRunControlService;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.agent.idl.CancelAgentRunRequest;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.util.List;
 import java.util.Objects;
@@ -47,11 +46,11 @@ public class PersistentChildRunLifecycleReconciler {
     }
 
     /**
-     * 第五步唯一的子运行巡检：先补投已受理但还没启动的子运行，再处理父运行终止与容量收尾。
+     * 子运行内联改造唯一的子运行巡检：先补投已受理但还没启动的子运行，再处理父运行终止与容量收尾。
      *
      * <p>设计把「待启动」与「父运行终止」合成一个持久扫描。这里复用协调器的补投实现，
      * 由本任务每秒调用一次，避免再保留第二个补扫定时器；旧的投递与创建成员修复定时器
-     * 只为第五步上线前已经挂起的行保留一个发布周期。</p>
+     * 只为子运行内联改造上线前已经挂起的行保留一个发布周期。</p>
      */
     @Scheduled(fixedDelayString = "${agent.langchain.child-run.lifecycle-poll-ms:1000}")
     public void reconcile() {
@@ -64,9 +63,8 @@ public class PersistentChildRunLifecycleReconciler {
         for (int rootPage = 0; rootPage < 10; rootPage++) {
             List<String> roots;
             try {
-                DeploymentIdentity identity = ownership.requireIdentity();
-                roots = intents.listReservedRootRunIdsForDeployment(afterRoot, PAGE_SIZE,
-                        identity.deploymentId(), identity.laneTag());
+                        roots = intents.listReservedRootRunIdsInScope(afterRoot, PAGE_SIZE,
+                        ownership.currentDeploymentId(), ownership.currentLaneTag());
             } catch (RuntimeException failure) {
                 log.error("子 Run 根树收尾扫描失败，保留持久容量待重试", failure);
                 return;

@@ -42,7 +42,7 @@ import static org.mockito.Mockito.when;
 import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutionException.refuse;
 
 /**
- * 阶段模型解析：带夹具的 Run 先拿到脚本模型，未声明调用才懒建真实客户端；普通 Run 照原样解析。
+ * 阶段模型解析：带预置数据的 Run 先拿到脚本模型，未声明调用才懒建真实客户端；普通 Run 照原样解析。
  */
 class LangchainRunStageModelResolverAcceptanceTest {
 
@@ -141,7 +141,7 @@ class LangchainRunStageModelResolverAcceptanceTest {
         assertThat(models.finalAnswerModel()).isSameAs(models.executionModel());
         assertThat(((LangchainRunStageModelResolver.StageReasoningChatModel) models.executionModel()).delegate())
                 .isSameAs(realModel);
-        // 不是夹具 Run 就不该带任何放行策略：普通 Run 上不许出现「被压住的成员」。
+        // 不是预置数据 Run 就不该带任何放行策略：普通 Run 上不许出现「被压住的成员」。
         assertThat(models.releasePolicy()).isNull();
         verifyNoInteractions(acceptancePolicies);
     }

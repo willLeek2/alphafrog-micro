@@ -49,7 +49,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
                 new AcceptanceReleasePolicyExtension(acceptancePolicies, waitGroupStore, releasePoints, ruleHits));
     }
 
-    /** 夹具点名要等放行点：这一轮连沙箱都不去问，只把下次查询时间推一小步。 */
+    /** 预置数据点名要等放行点：这一轮连沙箱都不去问，只把下次查询时间推一小步。 */
     @Test
     void aMemberHeldByAReleasePointIsNotCollectedYet() {
         givenGroupMembers(givenDueMember());
@@ -117,7 +117,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
         assertThat(capturedRequest().memberState()).isEqualTo(WaitMemberState.SUCCEEDED);
     }
 
-    /** 夹具点名按失败收尾：沙箱明明成功，成员也落失败，原因写清是这个场景点名的。 */
+    /** 预置数据点名按失败收尾：沙箱明明成功，成员也落失败，原因写清是这个场景点名的。 */
     @Test
     void aDesignatedMemberFailsEvenWhenTheSandboxSucceeded() {
         givenGroupMembers(givenDueMember());
@@ -142,7 +142,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
     }
 
     /**
-     * 策略点了这个等待组里没有的成员：夹具写错了，成员按失败收尾，不许压住干等。
+     * 策略点了这个等待组里没有的成员：预置数据写错了，成员按失败收尾，不许压住干等。
      *
      * <p>这条收尾还得走正常那条路：先把沙箱的真实终态取回来、按真实终态把名额与用量结算掉，再落失败。
      * 已经派发的成员名额挂在沙箱任务上，绕开真实终态去收尾（当成「作业从来没建出来」）会让名额永远
@@ -172,7 +172,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
     }
 
     /**
-     * 策略这一侧读不出来：这条成员按失败收尾，原因写清是夹具这一侧的问题，不推后重试。
+     * 策略这一侧读不出来：这条成员按失败收尾，原因写清是预置数据这一侧的问题，不推后重试。
      *
      * <p>照样先问沙箱、再结算：这条成员的外部作业可能真的在跑、真的占着名额，先结算再落失败，
      * 账才收得回来。</p>
@@ -182,7 +182,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
         givenDueMember();
         Mockito.lenient().when(acceptancePolicies.policyForRun(any()))
                 .thenThrow(AcceptanceFixtureExecutionException.refuse("acceptance_fixture_identity_changed",
-                        "这条 Run 的夹具身份中途换了"));
+                        "这条 Run 的预置数据身份中途换了"));
         status("SUCCEEDED");
         result("SUCCEEDED", 0, "done");
         completion(true, WaitMemberState.FAILED, null);
@@ -226,9 +226,9 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
     }
 
     /**
-     * 等兄弟成员这条规则也吃兜底时限：兄弟一直不落终态，压过时限就照常收尾。
+     * 等兄弟成员这条规则也吃超时放行时限：兄弟一直不落终态，压过时限就照常收尾。
      *
-     * <p>没有这条兜底，夹具写出一条等不出头的等待关系（比如等一个已经取消、再也不会有人碰的成员）
+     * <p>没有这条超时保护，预置数据写出一条等不出头的等待关系（比如等一个已经取消、再也不会有人碰的成员）
      * 会把这条成员永远压在那里。</p>
      */
     @Test
@@ -274,7 +274,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
         verify(waitGroupStore, never()).holdMember(anyLong(), anyString(), any());
     }
 
-    /** 压过兜底时限还没人放行：照常收尾，读数里单独记一笔，别把「没人放行」当成「被放行」。 */
+    /** 压过超时放行时限还没人放行：照常收尾，读数里单独记一笔，别把「没人放行」当成「被放行」。 */
     @Test
     void aMemberHeldTooLongIsReleased() throws Exception {
         givenGroupMembers(givenDueMember());
@@ -289,7 +289,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
         assertThat(receiver.round()).isEqualTo(1);
         verify(waitGroupStore, never()).completeMember(any());
 
-        // 兜底时限是秒级，这里只能真的等过去：压住的起点是上一轮第一次压住的那一刻。
+        // 超时放行时限是秒级，这里只能真的等过去：压住的起点是上一轮第一次压住的那一刻。
         Thread.sleep(1100L);
         assertThat(receiver.round()).isEqualTo(1);
 

@@ -76,7 +76,7 @@ class LangchainFollowUpServiceTest {
                 .build());
 
         assertEquals("rejected", response.getStatus());
-        assertEquals("历史调度器版本的运行不再支持追问；请新建运行", response.getRejectReason());
+        assertEquals("历史版本运行不再支持该操作", response.getRejectReason());
         verify(messageService, never()).createUserMessage(anyString(), anyString(), anyString());
         verify(runMapper, never()).admitFollowUpForDeployment(
                 anyString(), anyString(), anyString(), anyString(), any());

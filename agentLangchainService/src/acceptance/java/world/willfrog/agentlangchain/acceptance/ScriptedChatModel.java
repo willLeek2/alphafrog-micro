@@ -14,7 +14,7 @@ import java.util.function.Supplier;
 import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutionException.refuse;
 
 /**
- * 按夹具脚本作答的模型。
+ * 按预置数据脚本作答的模型。
  *
  * <p>它不按「第几次调用」发回合，而是按调用身份发：每种调用各自带上自己的身份（
  * {@link FixtureCallIdentity}），{@link FixtureCallStore} 找出声明回答这一次调用的回合、原子认领。
@@ -32,19 +32,19 @@ import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutio
  *
  * <p>脚本 {@code for} 点名的回合发预录。没点名的调用，若绑了该阶段真实模型，就把请求交给它；
  * 真实模型按第一次未声明调用再去建，纯预录 Run 碰不到供应商配置。声明匹配但回合都被领走、
- * 身份认不出、夹具中途换了，仍当场拒绝。</p>
+ * 身份认不出、预置数据中途换了，仍当场拒绝。</p>
  */
 public class ScriptedChatModel implements ChatModel {
 
     /**
-     * 这一段模型调用开始时重读回来的夹具内容。
+     * 这一段模型调用开始时重读回来的预置数据内容。
      *
      * <p>同一个阶段模型对象会承担这条 Run 上的多次模型调用（节点分段重做、挂起后接着跑、
      * 进程重启后重领）。每次都按「现在库里那一版」重读一次：建对象那一刻读到的内容只是当时的
-     * 事实，拿它当以后每一次调用的事实，会在夹具行被原位改过之后继续按旧内容作答，而库里记的
+     * 事实，拿它当以后每一次调用的事实，会在预置数据行被原位改过之后继续按旧内容作答，而库里记的
      * 摘要已经换成新的。</p>
      *
-     * @param fixtureId 重读到的夹具编号
+     * @param fixtureId 重读到的预置数据编号
      * @param scenarioId 重读到的场景编号
      * @param script    重读并解析出来的脚本
      */
@@ -96,7 +96,7 @@ public class ScriptedChatModel implements ChatModel {
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {
         throw refuse("acceptance_fixture_call_identity_missing",
-                "夹具 " + fixtureId + "（场景 " + scenarioId + "）的模型被调用时没有带调用身份："
+                "预置数据 " + fixtureId + "（场景 " + scenarioId + "）的模型被调用时没有带调用身份："
                         + "脚本按调用身份发回复，认不出这是哪一次调用就不能作答");
     }
 
@@ -109,11 +109,11 @@ public class ScriptedChatModel implements ChatModel {
     public ChatModel boundTo(FixtureCallIdentity identity) {
         if (identity == null) {
             throw refuse("acceptance_fixture_call_identity_missing",
-                    "夹具 " + fixtureId + "（场景 " + scenarioId + "）的调用身份是空的");
+                    "预置数据 " + fixtureId + "（场景 " + scenarioId + "）的调用身份是空的");
         }
         if (!runId.equals(identity.runId())) {
             throw refuse("acceptance_fixture_call_identity_missing",
-                    "夹具 " + fixtureId + " 绑的是 Run " + runId + "，调用身份写的是 " + identity.runId()
+                    "预置数据 " + fixtureId + " 绑的是 Run " + runId + "，调用身份写的是 " + identity.runId()
                             + "：模型只能服务自己那条 Run");
         }
         return new Bound(this, identity);
@@ -124,7 +124,7 @@ public class ScriptedChatModel implements ChatModel {
         return script.size();
     }
 
-    /** 这条 Run 用的是哪一条夹具的哪一个场景：事件与日志里直接看得出来。 */
+    /** 这条 Run 用的是哪一条预置数据的哪一个场景：事件与日志里直接看得出来。 */
     public String describe() {
         return "acceptance-fixture:" + fixtureId + "/" + scenarioId;
     }
@@ -150,7 +150,7 @@ public class ScriptedChatModel implements ChatModel {
     /**
      * 这一次调用用哪一个回合作答。
      *
-     * <p>先用现在这一版夹具内容认领：夹具行被原位改过时，认领那一步拿冻结的摘要一比就拒掉，
+     * <p>先用现在这一版预置数据内容认领：预置数据行被原位改过时，认领那一步拿冻结的摘要一比就拒掉，
      * 不会照着新内容作答、也不会把旧内容当成现在的事实。拿回来的回合再从这一次读到的脚本里取。
      * </p>
      */
@@ -158,9 +158,9 @@ public class ScriptedChatModel implements ChatModel {
         FixtureScript current = currentFixture.get();
         if (!fixtureId.equals(current.fixtureId()) || !scenarioId.equals(current.scenarioId())) {
             throw refuse("acceptance_fixture_identity_changed",
-                    "这条 Run 一开始用的是夹具 " + fixtureId + "/" + scenarioId + "，现在读到的是 "
+                    "这条 Run 一开始用的是预置数据 " + fixtureId + "/" + scenarioId + "，现在读到的是 "
                             + current.fixtureId() + "/" + current.scenarioId()
-                            + "：同一条 Run 的夹具身份不许中途换");
+                            + "：同一条 Run 的预置数据身份不许中途换");
         }
         FixtureCallStore.Claim claim = callStore.claim(runId, fixtureId, scenarioId,
                 current.script(), identity);

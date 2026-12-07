@@ -14,7 +14,7 @@ import java.util.function.Supplier;
  * 返回空，调用绑定原样返回调用方给的默认模型。所以普通请求走的是原来那条「按配置解析真实模型」的路，
  * 一分钱额外开销都没有。</p>
  *
- * <p>验收构建里的实现只在带夹具编号的 Run 上接管：三个阶段共用同一个脚本模型；脚本没点名的调用才
+ * <p>验收构建里的实现只在带预置数据编号的 Run 上接管：三个阶段共用同一个脚本模型；脚本没点名的调用才
  * 按阶段去取真实模型，真实模型由调用方以「要用的时候再算」的形式传进来，纯预录的 Run 因此不会提前
  * 解析供应商、也不会碰密钥。</p>
  */
@@ -24,7 +24,7 @@ public interface StageModelExtension {
      * 为一条 Run 选阶段模型。
      *
      * @param run            正在执行的 Run
-     * @param ordinaryModels 普通模型的取法；只有实现真的需要真实模型兜底时才调用它，调用次数不限
+     * @param ordinaryModels 普通模型的取法；只有实现真的需要真实模型时才调用它，调用次数不限
      * @return 空表示这条 Run 不归扩展管，调用方按原路径解析
      */
     Optional<StageModelSelection> stageModelsFor(AgentRun run, Supplier<StageModelSelection> ordinaryModels);

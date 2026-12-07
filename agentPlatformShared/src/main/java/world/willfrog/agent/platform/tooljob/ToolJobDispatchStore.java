@@ -5,7 +5,7 @@ import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 /**
  * 长工具派发事实的语义接口，属于编排调度存储包。
  *
- * <p>第七步之后异步工具的事实只存在任务表 {@code alphafrog_agent_async_tool_task} 上，
+ * <p>本次改造之后异步工具的事实只存在任务表 {@code alphafrog_agent_async_tool_task} 上，
  * 不再有运行级锚点。工具层与结果接收层通过本接口读写这些事实，不自己拼 SQL，也不直接
  * 依赖运行表的内部结构。</p>
  *

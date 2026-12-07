@@ -108,6 +108,7 @@ class SandboxToolJobLifecycleTest {
                 DataAnalysisEstimate estimate,
                 CanonicalSandboxCreateSpec spec) { return request; }
         @Override public String requestFingerprint(String request) { return "fp"; }
+        @Override public String operationId(String request) { return "op-" + request; }
         @Override public String parseStoredCreateRequest(String createRequestJson) { return createRequestJson; }
         @Override public String payloadPreview(String createRequestJson) { return ""; }
     }

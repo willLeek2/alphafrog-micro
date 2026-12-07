@@ -10,7 +10,6 @@ import world.willfrog.agent.platform.lease.RunServiceLease;
 import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
 import world.willfrog.agent.platform.lease.ServiceOwnershipScope;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -192,9 +191,8 @@ public class RunServiceLeaseKeeper {
 
     /** 本进程的部署与泳道。续期语句用这份去核对运行主表。 */
     private ServiceOwnershipScope currentScope() {
-        DeploymentIdentity identity = ownership.requireIdentity();
         return new ServiceOwnershipScope(
-                identity.deploymentId(), settings.processLaneTag());
+                ownership.currentDeploymentId(), settings.processLaneTag());
     }
 
     /** 续期的读数：续了多少轮、手上该有多少条、续上多少条、丢了多少条。 */

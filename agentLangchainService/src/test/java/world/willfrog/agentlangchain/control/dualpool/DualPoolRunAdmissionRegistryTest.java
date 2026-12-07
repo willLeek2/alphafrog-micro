@@ -213,7 +213,7 @@ class DualPoolRunAdmissionRegistryTest {
         DualPoolRunAdmissionRegistry registry = registryThatCanOwnRuns(
                 permitLedger, mock(NodeWorkItemStore.class), mock(AgentRunMapper.class));
 
-        assertThat(registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V1.name())).isTrue();
+        assertThat(registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V2.name())).isTrue();
         long oldEpoch = registry.currentAdmissionEpoch("run-1");
         assertThat(registry.admitExistingRun("run-1")).isTrue();
         long followUpEpoch = registry.currentAdmissionEpoch("run-1");
@@ -241,7 +241,7 @@ class DualPoolRunAdmissionRegistryTest {
         DualPoolRunAdmissionRegistry registry = registryThatCanOwnRuns(
                 permitLedger, mock(NodeWorkItemStore.class), mock(AgentRunMapper.class));
 
-        assertThat(registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V1.name())).isTrue();
+        assertThat(registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V2.name())).isTrue();
         DualPoolRunAdmissionRegistry.Admission earlier =
                 registry.admitExistingRunWithLease("run-1");
         DualPoolRunAdmissionRegistry.Admission later =
@@ -266,7 +266,7 @@ class DualPoolRunAdmissionRegistryTest {
         Fixture fixture = new Fixture();
         fixture.permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, 1);
         fixture.thisProcessOwns("run-1");
-        assertThat(fixture.registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V1.name())).isTrue();
+        assertThat(fixture.registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V2.name())).isTrue();
 
         assertThat(fixture.registry.reserveForRecovery("run-2").admitted()).isFalse();
 
@@ -322,7 +322,7 @@ class DualPoolRunAdmissionRegistryTest {
     void aRevocationCarryingAStaleTokenLeavesTheStateWeTookBackAlone() {
         Fixture fixture = new Fixture();
         fixture.thisProcessOwns("run-1");
-        assertThat(fixture.registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V1.name())).isTrue();
+        assertThat(fixture.registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V2.name())).isTrue();
         assertThat(fixture.registry.bindFence("run-1", new ServiceOwnershipFence("test-instance", 9L))).isTrue();
 
         assertThat(fixture.registry.revokeOwnership("run-1", 1L)).isFalse();
@@ -338,7 +338,7 @@ class DualPoolRunAdmissionRegistryTest {
     void aRevocationCarryingTheCurrentTokenDropsTheOwnershipAndThePermit() {
         Fixture fixture = new Fixture();
         fixture.thisProcessOwns("run-1");
-        assertThat(fixture.registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V1.name())).isTrue();
+        assertThat(fixture.registry.admitNewRun("run-1", SchedulerVersion.DUAL_POOL_V2.name())).isTrue();
         assertThat(fixture.registry.bindFence("run-1", new ServiceOwnershipFence("test-instance", 9L))).isTrue();
 
         assertThat(fixture.registry.revokeOwnership("run-1", 9L)).isTrue();
@@ -522,7 +522,7 @@ class DualPoolRunAdmissionRegistryTest {
         v1Row.setClaimEpoch(1);
         v1Row.setContextVersion(7L);
         v1Row.setRunControlVersion(2L);
-        v1Row.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V1.name());
+        v1Row.setSchedulerVersion("DUAL_POOL_V1");
         when(fixture.workItems.listUnfinishedByRun("run-2")).thenReturn(List.of(v2Row, v1Row));
         when(fixture.workItems.cancel(any(NodeWorkItemIdentity.class), anyLong(), anyInt(), anyString()))
                 .thenReturn(NodeWorkItemMutationResult.success());
@@ -673,7 +673,7 @@ class DualPoolRunAdmissionRegistryTest {
         verify(fixture.workItems, never()).cancel(any(NodeWorkItemIdentity.class), anyLong(), anyInt(), anyString());
     }
 
-    /** 已终态的 Run 即使版本空白也不改写：终态收口归 closeIfTerminal，不归坏记录结算。 */
+    /** 已终态的 Run 即使版本空白也不改写：终态处理归 closeIfTerminal，不归坏记录结算。 */
     @Test
     void aTerminalRunWithBlankVersionIsNotSettled() {
         Fixture fixture = new Fixture();
@@ -739,7 +739,6 @@ class DualPoolRunAdmissionRegistryTest {
         fixture.registry.detectStartupResidue();
 
         assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V2.name())).isFalse();
-        assertThat(fixture.registry.startupResidueBlockedFor(SchedulerVersion.DUAL_POOL_V1.name())).isFalse();
         assertThat(fixture.registry.startupResidueBlocked()).isFalse();
         fixture.thisProcessOwns("run-new-v2");
         assertThat(fixture.registry.admitNewRun("run-new-v2", SchedulerVersion.DUAL_POOL_V2.name())).isTrue();
@@ -815,10 +814,9 @@ class DualPoolRunAdmissionRegistryTest {
             permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, 4);
             when(identity.value()).thenReturn("test-instance");
             if (ownership == null) {
-                when(workItems.countUnfinishedByRunSchedulerVersion(SchedulerVersion.DUAL_POOL_V1)).thenReturn(0);
                 when(workItems.countUnfinishedByRunSchedulerVersion(SchedulerVersion.DUAL_POOL_V2)).thenReturn(0);
             } else {
-                when(workItems.countUnfinishedByRunSchedulerVersionForDeployment(
+                when(workItems.countUnfinishedByRunSchedulerVersionInScope(
                         any(), any(), any())).thenReturn(0);
             }
             when(leaseStore.find(anyString())).thenReturn(Optional.empty());
@@ -836,9 +834,9 @@ class DualPoolRunAdmissionRegistryTest {
                 when(workItems.listUnfinishedByRunSchedulerVersion(eq(version), anyInt())).thenReturn(items);
                 return;
             }
-            when(workItems.countUnfinishedByRunSchedulerVersionForDeployment(
+            when(workItems.countUnfinishedByRunSchedulerVersionInScope(
                     eq(version), any(), any())).thenReturn(items.size());
-            when(workItems.listUnfinishedByRunSchedulerVersionForDeployment(
+            when(workItems.listUnfinishedByRunSchedulerVersionInScope(
                     eq(version), any(), any(), anyInt())).thenReturn(items);
         }
 

@@ -17,7 +17,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 按 Run 找夹具：编号从请求上下文读，泳道代际两边一致，查回来还要现在能用。
+ * 按 Run 找预置数据：编号从请求上下文读，泳道代际两边一致，查回来还要现在能用。
  */
 class AcceptanceFixtureResolverTest {
 
@@ -139,7 +139,7 @@ class AcceptanceFixtureResolverTest {
         assertRefusedAsInvalid(ordinaryRun("{\"execution_mode\": \"DA"));
         assertRefusedAsInvalid(ordinaryRun("[1,2,3]"));
 
-        // 读得出来、里面确实没有夹具编号，才是普通 Run。
+        // 读得出来、里面确实没有预置数据编号，才是普通 Run。
         assertThat(resolver.resolve(ordinaryRun("{\"execution_mode\":\"DAG\"}"))).isEmpty();
         verifyNoInteractions(store);
     }
@@ -147,17 +147,17 @@ class AcceptanceFixtureResolverTest {
     /**
      * ext 自己读不出来时不按普通 Run 放过去。
      *
-     * <p>ext 里出现夹具编号这个词、而 ext 读不回来（不是合法 JSON、不是对象、context_json 不是字符串），
-     * 就判不出这条 Run 到底是不是夹具 Run。判不出来还往下跑，一次本该跑夹具的验收会悄悄连上真实模型，
-     * 结果看起来像跑过了——所以这里当场拒绝，连夹具表都不去查。</p>
+     * <p>ext 里出现预置数据编号这个词、而 ext 读不回来（不是合法 JSON、不是对象、context_json 不是字符串），
+     * 就判不出这条 Run 到底是不是预置数据 Run。判不出来还往下跑，一次本该跑预置数据的验收会悄悄连上真实模型，
+     * 结果看起来像跑过了——所以这里当场拒绝，连预置数据表都不去查。</p>
      */
     @Test
     void anExtThatCannotBeReadIsRefusedInsteadOfRunningAgainstTheRealModel() {
-        // ext 不是合法 JSON：夹具编号在正文里出现过，但整条 ext 读不回来。
+        // ext 不是合法 JSON：预置数据编号在正文里出现过，但整条 ext 读不回来。
         assertRefusedAsInvalid(rawRun("run-1", "{\"context_json\":\"{\\\"acceptanceFixtureId\\\":\\\"fx-1\\\"}\""));
         // ext 是合法 JSON 但不是对象。
         assertRefusedAsInvalid(rawRun("run-2", "[\"acceptanceFixtureId\"]"));
-        // ext 是对象，但 context_json 不是一个字符串（夹具编号写不到它里面）。
+        // ext 是对象，但 context_json 不是一个字符串（预置数据编号写不到它里面）。
         assertRefusedAsInvalid(rawRun("run-3", "{\"context_json\":{\"acceptanceFixtureId\":\"fx-1\"}}"));
 
         verifyNoInteractions(store);
@@ -195,8 +195,52 @@ class AcceptanceFixtureResolverTest {
         return run;
     }
 
+    @Test
+    void aControlRunResolvesToItsRowOnTheSameLaneAndGeneration() throws Exception {
+        when(identityProvider.current()).thenReturn(new DeploymentIdentity(LANE, GENERATION));
+        when(store.find(LANE, GENERATION, "ctrl-1"))
+                .thenReturn(Optional.of(row("ctrl-1", true, OffsetDateTime.now().plusHours(1))));
+
+        AcceptanceFixtureRow resolved =
+                resolver.resolveControl(ordinaryRun("{\"acceptanceControlId\":\"ctrl-1\"}")).orElseThrow();
+
+        assertThat(resolved.fixtureId()).isEqualTo("ctrl-1");
+        assertThat(resolved.scenarioId()).isEqualTo("scenario-a");
+    }
+
+    @Test
+    void aControlRunFromAnotherLaneIsRefused() throws Exception {
+        when(identityProvider.current())
+                .thenReturn(new DeploymentIdentity(LANE, GENERATION, "lane-a"));
+        AgentRun otherLane = ordinaryRun("{\"acceptanceControlId\":\"ctrl-1\"}");
+        otherLane.setLaneTag("lane-b");
+        otherLane.setDeploymentId(LANE);
+        otherLane.setDeploymentGenerationId(GENERATION);
+
+        assertThatThrownBy(() -> resolver.resolveControl(otherLane))
+                .isInstanceOf(AcceptanceFixtureExecutionException.class)
+                .satisfies(e -> assertThat(code(e)).isEqualTo("acceptance_control_lane_mismatch"));
+    }
+
+    @Test
+    void aControlRowThatIsNoLongerLiveCanStillBeReadBack() throws Exception {
+        when(identityProvider.current()).thenReturn(new DeploymentIdentity(LANE, GENERATION));
+        when(store.find(LANE, GENERATION, "ctrl-1"))
+                .thenReturn(Optional.of(row("ctrl-1", false, OffsetDateTime.now().minusSeconds(1))));
+
+        AcceptanceFixtureRow resolved = resolver.resolveControlIgnoringLiveness(
+                ordinaryRun("{\"acceptanceControlId\":\"ctrl-1\"}")).orElseThrow();
+
+        assertThat(resolved.fixtureId()).isEqualTo("ctrl-1");
+        assertThat(resolved.enabled()).isFalse();
+    }
+
     private static AcceptanceFixtureRow row(boolean enabled, OffsetDateTime expiresAt) {
-        return new AcceptanceFixtureRow("fx-1", "scenario-a", enabled,
+        return row("fx-1", enabled, expiresAt);
+    }
+
+    private static AcceptanceFixtureRow row(String fixtureId, boolean enabled, OffsetDateTime expiresAt) {
+        return new AcceptanceFixtureRow(fixtureId, "scenario-a", enabled,
                 enabled ? OffsetDateTime.now().minusMinutes(5) : null, expiresAt,
                 null, "{\"turns\":[{\"text\":\"计划\"}]}", null);
     }

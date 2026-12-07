@@ -48,7 +48,7 @@ public class RootTreeCallBudget {
      * 当场返回的普通工具在分段内执行前计数。
      *
      * <p>内联调用没有等待组成员行，操作身份改由「分段身份 + 模型回合 + 调用序号/模型给的调用编号」
-     * 派生：同一分段同一回合的重放会得到同一个身份，额度不会因为一次重试被重复扣掉；模型换了调用
+     * 计算：同一分段同一回合的重放会得到同一个身份，额度不会因为一次重试被重复扣掉；模型换了调用
      * 就是一次新的逻辑调用，按新身份计数。</p>
      */
     public void beforeInlineToolCall(NodeWorkItemIdentity segment, int modelTurn, int callIndex, String toolCallId) {

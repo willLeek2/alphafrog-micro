@@ -310,7 +310,7 @@ class ToolRouterToolExecutorTest {
         String preview = (String) finishedPayload.get("result_preview");
         assertTrue(preview.length() < largeOutput.length());
         assertTrue(preview.endsWith("... (truncated, length=2000)"));
-        // 核心边界：预览正文 + 截断后缀总长度不超过 OUTPUT_PREVIEW_MAX_CHARS + 后缀长度
+        // 核心范围：预览正文 + 截断后缀总长度不超过 OUTPUT_PREVIEW_MAX_CHARS + 后缀长度
         assertTrue(preview.length() <= 500 + "... (truncated, length=2000)".length(),
                 "Preview should not exceed OUTPUT_PREVIEW_MAX_CHARS + suffix");
     }

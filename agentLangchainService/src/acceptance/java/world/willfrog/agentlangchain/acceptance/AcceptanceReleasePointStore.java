@@ -4,9 +4,9 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.mapper.AcceptanceReleasePointMapper;
 
 /**
- * 放行点：夹具策略把某几条成员的结果压在这里，等受限控制面把点标成已放行。
+ * 放行点：预置数据策略把某几条成员的结果压在这里，等受限控制面把点标成已放行。
  *
- * <p>只读。写入方是宿主机上的受限控制面（与夹具同一套形状：只有它写，Agent 只读），业务请求里
+ * <p>只读。写入方是宿主机上的受限控制面（与预置数据同一套形状：只有它写，Agent 只读），业务请求里
  * 带不出这张表的任何写入能力。</p>
  *
  * <p>读法是「许可」：标成已放行之后每一轮读到的都是已放行，重复读不会有副作用，进程在两次读之间

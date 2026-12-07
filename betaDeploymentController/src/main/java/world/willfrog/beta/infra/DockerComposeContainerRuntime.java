@@ -396,7 +396,7 @@ public class DockerComposeContainerRuntime implements ContainerRuntime {
         environment.put("AF_DEPLOYMENT_GENERATION_ID", plan.generationId());
         environment.put("AF_LANE_TAG", plan.trafficScopeId());
         if (agentService) {
-            // 持久恢复、验收夹具门和一次性故障点只在隔离泳道打开。主 Beta 明确写 false，覆盖服务
+            // 持久恢复、验收预置数据校验和一次性故障点只在隔离泳道打开。主 Beta 明确写 false，覆盖服务
             // env-file 里的任何遗留值。进程终止还必须由部署清单单独授权。
             environment.put("AF_AGENT_TOOL_JOB_DURABLE_RECOVERY_ENABLED",
                     Boolean.toString(laneDeployment));
@@ -469,7 +469,7 @@ public class DockerComposeContainerRuntime implements ContainerRuntime {
         if ("SPRING_BOOT_DUBBO_V1".equals(shutdownProfile)
                 || "SPRING_BOOT_HTTP_DUBBO_V1".equals(shutdownProfile)) {
             // Agent 的 Dubbo 阶段只使用收尾余量；其它 Dubbo 服务继续使用公共处理
-            // 期限，Docker 仍是所有服务的最终强制停止边界。
+            // 期限，Docker 仍是所有服务的最终强制停止范围。
             int dubboWaitSeconds = coordinatedAgentShutdown
                     ? finalizationMarginSeconds
                     : applicationDrainSeconds;

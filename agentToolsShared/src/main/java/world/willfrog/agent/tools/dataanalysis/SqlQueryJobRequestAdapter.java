@@ -67,6 +67,11 @@ public final class SqlQueryJobRequestAdapter implements SandboxJobRequestAdapter
         return protoMechanics.parseStoredCreateRequest(createRequestJson);
     }
 
+    @Override
+    public String operationId(ExecuteRequest request) {
+        return protoMechanics.operationId(request);
+    }
+
     /**
      * 恢复注入给模型看的载荷预览：从冻存的渲染脚本里解出模型当初写的 SQL 再截断；
      * 解不出来（脚本形态异常）时退化为整段脚本的有界截断。

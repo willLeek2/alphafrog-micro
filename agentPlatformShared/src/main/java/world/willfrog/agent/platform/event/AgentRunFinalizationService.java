@@ -10,12 +10,12 @@ import world.willfrog.alphafrogmicro.common.agent.AgentRunTerminalStatus;
  * 终态发布收敛服务（agentPlatformShared 公共入口）。
  *
  * <p>挂载点（v0）：LangchainLinearRunPipelineImpl 发布成功、部分完成与失败；
- * LangchainRunControlService / ToolJobFinalizer 发布普通取消与长工具收口后的取消；
+ * LangchainRunControlService / WaitMemberResultReceiver 发布普通取消与长工具处理后的取消；
  * LangchainRunReadService 发布读时发现的过期。各路径都必须先持久化终态，再调用本服务。
  *
  * <p>放在 agentPlatformShared 是为了提供终态发布的共享入口。workspace 监听器已迁移到
  * agentLangchainService 侧，同 JVM 消费 langchain 主链路发布的终态事件；
- * 详见 {@link AgentRunFinalizedEvent} 的事件边界说明。
+ * 详见 {@link AgentRunFinalizedEvent} 的事件范围说明。
  *
  * <h3>PARTIAL schema blocker</h3>
  * <p>PARTIAL 状态在 alphafrog_agent_run.status CHECK 约束里默认未包含（migration v1.1/002 已加）；

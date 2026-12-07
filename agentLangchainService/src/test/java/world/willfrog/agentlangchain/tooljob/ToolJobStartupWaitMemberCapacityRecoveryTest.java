@@ -120,6 +120,8 @@ class ToolJobStartupWaitMemberCapacityRecoveryTest {
 
     private ToolJobStartupRecovery recovery() {
         when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity("deployment", GENERATION));
+        when(ownership.currentDeploymentId()).thenReturn("deployment");
+        when(ownership.currentLaneTag()).thenReturn((String) null);
         when(ownership.findOwnedRun(anyString())).thenAnswer(invocation -> {
             AgentRun run = new AgentRun();
             run.setId(invocation.getArgument(0));

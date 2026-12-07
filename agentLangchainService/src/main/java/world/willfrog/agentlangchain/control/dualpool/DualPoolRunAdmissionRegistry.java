@@ -25,7 +25,6 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemVersions;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agent.platform.workitem.ServiceOwnershipFence;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -253,18 +252,16 @@ public class DualPoolRunAdmissionRegistry {
 
     private int countResidue(SchedulerVersion version) {
         if (ownership != null && settings != null) {
-            DeploymentIdentity identity = ownership.requireIdentity();
-            return workItemStore.countUnfinishedByRunSchedulerVersionForDeployment(
-                    version, identity.deploymentId(), settings.processLaneTag());
+                return workItemStore.countUnfinishedByRunSchedulerVersionInScope(
+                    version, ownership.currentDeploymentId(), settings.processLaneTag());
         }
         return workItemStore.countUnfinishedByRunSchedulerVersion(version);
     }
 
     private List<NodeWorkItem> listResidue(SchedulerVersion version, int limit) {
         if (ownership != null && settings != null) {
-            DeploymentIdentity identity = ownership.requireIdentity();
-            return workItemStore.listUnfinishedByRunSchedulerVersionForDeployment(
-                    version, identity.deploymentId(), settings.processLaneTag(), limit);
+                return workItemStore.listUnfinishedByRunSchedulerVersionInScope(
+                    version, ownership.currentDeploymentId(), settings.processLaneTag(), limit);
         }
         return workItemStore.listUnfinishedByRunSchedulerVersion(version, limit);
     }
@@ -281,8 +278,7 @@ public class DualPoolRunAdmissionRegistry {
         if (ownership == null || settings == null) {
             return true;
         }
-        DeploymentIdentity identity = ownership.requireIdentity();
-        return Objects.equals(identity.deploymentId(), run.getDeploymentId())
+        return Objects.equals(ownership.currentDeploymentId(), run.getDeploymentId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 
@@ -311,11 +307,11 @@ public class DualPoolRunAdmissionRegistry {
             return "deployment_or_lane_mismatch";
         }
         if (run.getStatus() == AgentRunStatus.CANCELING) {
-            // 正在取消的图不该被接回来跑：它的分段由取消那一套收口。
+            // 正在取消的图不该被接回来跑：它的分段由取消那一套处理。
             return "run_canceling";
         }
         if (!recoverableStatus(run.getStatus())) {
-            // 终态（含父 Run 已终结但收口没成功那一种）不许借恢复重新拿到服务所有权与业务名额：
+            // 终态（含父 Run 已终结但处理没成功那一种）不许借恢复重新拿到服务所有权与业务名额：
             // 它已经没有执行权，接回来只会在被拒之后污染许可与观测。
             return "run_status_not_recoverable";
         }
@@ -350,8 +346,8 @@ public class DualPoolRunAdmissionRegistry {
     /**
      * 恢复事实自相矛盾、这条 Run 凭现有持久事实永远接不回来的拒绝原因。
      *
-     * <p>不在这里面的三种拒绝各有各的收口方：部署或泳道不匹配不是本进程的事；取消中的 Run 由取消
-     * 那一套推进；已终态的 Run 由运行协调每轮的终态残留收口处理。</p>
+     * <p>不在这里面的三种拒绝各有各的处理方：部署或泳道不匹配不是本进程的事；取消中的 Run 由取消
+     * 那一套推进；已终态的 Run 由运行协调每轮的终态残留处理处理。</p>
      */
     private static final Set<String> UNRECOVERABLE_RECOVERY_REFUSALS = Set.of(
             "run_version_fields_missing",
@@ -406,7 +402,7 @@ public class DualPoolRunAdmissionRegistry {
      *
      * <p>只处理版本为空白的 Run。版本非空、只是本构建不认识的，保持旧二进制不动新版本运行的规则：
      * 灰度期间旧进程可能先看到新版本刚建、还没被新进程接手的 Run，这里写失败会把它直接打断，
-     * 所以不写、不隔离，只由调用方记录计数与日志。终态运行也不归这里，由 {@code closeIfTerminal} 收口。</p>
+     * 所以不写、不隔离，只由调用方记录计数与日志。终态运行也不归这里，由 {@code closeIfTerminal} 处理。</p>
      */
     public boolean settleUnreadableVersionRun(AgentRun run) {
         if (run == null || run.getId() == null) {
@@ -616,39 +612,39 @@ public class DualPoolRunAdmissionRegistry {
     }
 
     /**
-     * 父 Run 已经提交终态后，遗留工作项不再具备任何执行权，可以在启动时按精确版本收口。
+     * 父 Run 已经提交终态后，遗留工作项不再具备任何执行权，可以在启动时按精确版本处理。
      *
      * <p>这条路径只处理本轮无遗漏扫描读到的、属于调用方这个版本的工作项。取消终态保留
      * {@code CANCELED} 语义；其他终态把工作项标成 {@code STALE}，表示父 Run 已经先结束。
      * 每一行仍使用五字段身份和当前版本做条件更新；取消还会核对领取代际。任何一行不能被
      * 证明已经进入终态，就返回 false，让启动保护继续失败关闭。启动扫描与准入阻断本来
-     * 就按调度器版本覆盖全部部署，因此终态收口使用相同范围；父 Run 已终结后不再拥有执行权。</p>
+     * 就按调度器版本覆盖全部部署，因此终态处理使用相同范围；父 Run 已终结后不再拥有执行权。</p>
      */
     private boolean closeTerminalResidue(AgentRun run, SchedulerVersion version,
                                          Set<NodeWorkItemIdentity> scannedIdentities) {
         int scannedCount = scannedIdentities == null ? 0 : scannedIdentities.size();
         String scannedRunId = scannedRunId(scannedIdentities);
         if (run == null) {
-            log.error("启动时无法收口双池遗留工作项: reason=run_missing runId={} unfinishedItemCount={} "
+            log.error("启动时无法处理双池遗留工作项: reason=run_missing runId={} unfinishedItemCount={} "
                             + "scannedIdentities={}",
                     scannedRunId, scannedCount, describeIdentities(scannedIdentities));
             return false;
         }
         if (!version.name().equals(run.getSchedulerVersion())) {
-            log.error("启动时无法收口双池遗留工作项: reason=scheduler_version_mismatch runId={} "
+            log.error("启动时无法处理双池遗留工作项: reason=scheduler_version_mismatch runId={} "
                             + "schedulerVersion={} unfinishedItemCount={} scannedIdentities={}",
                     run.getId(), run.getSchedulerVersion(), scannedCount,
                     describeIdentities(scannedIdentities));
             return false;
         }
         if (!terminal(run.getStatus())) {
-            log.error("启动时无法收口双池遗留工作项: reason=parent_run_nonterminal runId={} "
+            log.error("启动时无法处理双池遗留工作项: reason=parent_run_nonterminal runId={} "
                             + "runStatus={} unfinishedItemCount={} scannedIdentities={}",
                     run.getId(), run.getStatus(), scannedCount, describeIdentities(scannedIdentities));
             return false;
         }
         if (scannedIdentities == null || scannedIdentities.isEmpty()) {
-            log.error("启动时无法收口双池遗留工作项: reason=scanned_identity_set_empty runId={} "
+            log.error("启动时无法处理双池遗留工作项: reason=scanned_identity_set_empty runId={} "
                             + "runStatus={} unfinishedItemCount={}",
                     run.getId(), run.getStatus(), scannedCount);
             return false;
@@ -665,7 +661,7 @@ public class DualPoolRunAdmissionRegistry {
             missingFromCurrent.removeAll(itemsByIdentity.keySet());
             Set<NodeWorkItemIdentity> addedInCurrent = new LinkedHashSet<>(itemsByIdentity.keySet());
             addedInCurrent.removeAll(scannedIdentities);
-            log.error("启动时无法收口双池遗留工作项: reason=identity_set_mismatch runId={} "
+            log.error("启动时无法处理双池遗留工作项: reason=identity_set_mismatch runId={} "
                             + "runStatus={} unfinishedItemCount={} dualPoolItemCount={} scannedItemCount={} "
                             + "missingFromCurrent={} addedInCurrent={}",
                     run.getId(), run.getStatus(), unfinished.size(), itemsByIdentity.size(), scannedCount,
@@ -686,7 +682,7 @@ public class DualPoolRunAdmissionRegistry {
             if (result == null || !result.applied()) {
                 NodeWorkItem current = workItemStore.findByIdentity(item.identity()).orElse(null);
                 if (current == null || !current.terminal()) {
-                    log.error("启动时无法收口双池遗留工作项: reason=conditional_update_rejected "
+                    log.error("启动时无法处理双池遗留工作项: reason=conditional_update_rejected "
                                     + "runId={} runStatus={} identity={} previousState={} currentState={} "
                                     + "rejection={} unfinishedItemCount={}",
                             run.getId(), run.getStatus(), item.identity().describe(), item.getState(),
@@ -696,7 +692,7 @@ public class DualPoolRunAdmissionRegistry {
                 }
             }
         }
-        log.warn("启动时收口父 Run 已终结的双池工作项: runId={} status={} itemCount={}",
+        log.warn("启动时处理父 Run 已终结的双池工作项: runId={} status={} itemCount={}",
                 run.getId(), run.getStatus(), itemsByIdentity.size());
         return true;
     }
@@ -796,7 +792,7 @@ public class DualPoolRunAdmissionRegistry {
 
     /**
      * 工具作业那几条路径（提升、提交、中断）把一条 Run 重新接回执行链时用：它们手里有一条持久事实
-     * （工具锚点与工作项身份），但这不是「凭一次扫描就执行」的理由，所以仍然要过两道门——
+     * （工具锚点与工作项身份），但这不是「凭一次扫描就执行」的理由，所以仍然要过两道校验——
      * 这条 Run 没有被启动扫描隔离，以及本进程能取得它的服务所有权。
      *
      * <p>遗留 Run 的接管不走这里：普通扫描用的是 {@link #takeoverLegacyRun(String)}，
@@ -1080,23 +1076,19 @@ public class DualPoolRunAdmissionRegistry {
         return runId != null && knownRunIds.contains(runId);
     }
 
-    /** 任意一个双池版本被阻断都算阻断；要按版本分别看用 {@link #startupResidueBlockedFor(String)}。 */
+    /** 唯一在用的调度器版本是否被启动残留阻断；要按版本名看用 {@link #startupResidueBlockedFor(String)}。 */
     public boolean startupResidueBlocked() {
-        return residueBlockedByVersion.getOrDefault(SchedulerVersion.DUAL_POOL_V1, false)
-                || residueBlockedByVersion.getOrDefault(SchedulerVersion.DUAL_POOL_V2, false);
+        return residueBlockedByVersion.getOrDefault(SchedulerVersion.DUAL_POOL_V2, false);
     }
 
     /**
      * 这个版本的新建准入是不是被启动残留挡住了。
      *
      * <p>不认识的版本名照旧失败关闭：调用方已经用版本解析校验过一次，这里再让它失败，比默默放行安全。
-     * 旧路径（LEGACY）不走这套受理，永远返回 false。</p>
+     * 历史版本（LEGACY、DUAL_POOL_V1）的字符串解析会抛异常，调用方本来就不该拿它们来问准入。</p>
      */
     public boolean startupResidueBlockedFor(String versionName) {
         SchedulerVersion version = SchedulerVersion.fromWire(versionName);
-        if (!version.isDualPoolFamily()) {
-            return false;
-        }
         return residueBlockedByVersion.getOrDefault(version, false);
     }
 
@@ -1114,7 +1106,7 @@ public class DualPoolRunAdmissionRegistry {
         Map<String, Object> snapshot = new LinkedHashMap<>();
         snapshot.put("startupResidueBlocked", startupResidueBlocked());
         Map<String, Object> versions = new LinkedHashMap<>();
-        for (SchedulerVersion version : List.of(SchedulerVersion.DUAL_POOL_V1, SchedulerVersion.DUAL_POOL_V2)) {
+        for (SchedulerVersion version : List.of(SchedulerVersion.DUAL_POOL_V2)) {
             Map<String, Object> one = new LinkedHashMap<>();
             one.put("blocked", residueBlockedByVersion.getOrDefault(version, false));
             one.put("reason", residueReasonByVersion.getOrDefault(version, "not_checked"));
@@ -1283,20 +1275,11 @@ public class DualPoolRunAdmissionRegistry {
                     runId, run.getSchedulerVersion(), unknownVersion);
             return false;
         }
-        if (!version.isDualPoolFamily()) {
-            // 旧引擎的 Run 不归这套接管：它有自己的扫描与恢复。
-            return false;
-        }
         if (startupResidueBlockedFor(version.name())) {
             log.error("这一版在启动时被判为失败关闭，普通扫描不接管: runId={} version={}", runId, version);
             return false;
         }
         List<NodeWorkItem> items = workItemStore.listUnfinishedByRun(runId);
-        if (version == SchedulerVersion.DUAL_POOL_V1) {
-            // 旧骨架没有等待组分段事实，运行级锚点列已随迁移 031 删除，本进程不再接手。
-            log.warn("旧骨架 Run 不再恢复: runId={} 未完成分段={}", runId, items.size());
-            return false;
-        }
         String refusal = waitGroupRunRecoveryRefusal(run, items);
         if (refusal != null) {
             if (isUnrecoverableRecoveryRefusal(refusal)) {

@@ -63,7 +63,7 @@ public class AgentRun {
     private OffsetDateTime workspaceExpiredAt;
     private String ext; // JSON string
     /**
-     * 工作流级粗粒度恢复检查点。它只描述冻结 Plan 的执行边界，不保存长工具任务身份。
+     * 工作流级粗粒度恢复检查点。它只描述冻结 Plan 的执行范围，不保存长工具任务身份。
      */
     private String executionCheckpointJson;
     /** 服务重启后自动重新执行的次数；与 LLM HTTP retry、Todo retry 分开计数。 */

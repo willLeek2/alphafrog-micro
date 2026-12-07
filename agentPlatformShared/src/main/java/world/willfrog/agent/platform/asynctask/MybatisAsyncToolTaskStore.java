@@ -39,6 +39,17 @@ public class MybatisAsyncToolTaskStore implements AsyncToolTaskStore {
     }
 
     @Override
+    public List<AsyncToolTask> listRecentByNodeAttemptAllTools(String runId, int planGeneration,
+                                                               String nodeId, int nodeAttempt, int limit) {
+        required(runId, "运行编号");
+        required(nodeId, "节点标识");
+        if (planGeneration < 0 || nodeAttempt < 0 || limit < 1 || limit > 1000) {
+            throw new IllegalArgumentException("节点尝试任务行分页参数无效");
+        }
+        return mapper.listRecentByNodeAttemptAllTools(runId, planGeneration, nodeId, nodeAttempt, limit);
+    }
+
+    @Override
     public int requestStopByRun(String runId) {
         required(runId, "运行编号");
         return mapper.requestStopByRun(runId);

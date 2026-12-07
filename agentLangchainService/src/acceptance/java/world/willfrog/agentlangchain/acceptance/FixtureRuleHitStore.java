@@ -40,7 +40,7 @@ import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutio
  * 也读不回来时仍当场拒绝（错误码 {@code acceptance_fixture_policy_target_conflict}），因为那时
  * 「动作落到了谁身上」根本说不清。</p>
  *
- * <p>策略原文的摘要与全部规则也在第一次读到它的时候留一份快照：之后夹具行被改过、被停用或被删掉，
+ * <p>策略原文的摘要与全部规则也在第一次读到它的时候留一份快照：之后预置数据行被改过、被停用或被删掉，
  * 核对结论仍然说得清「这次验收要求点名哪些调用」。快照的写入是「插入后读回赢家」，两个进程同时
  * 第一次读到不同内容时，后写的那个会读回先写的摘要并比对，对不上就当场拒绝。</p>
  */
@@ -98,7 +98,7 @@ public class FixtureRuleHitStore {
     /**
      * 把这条 Run 用的策略快照写下来。
      *
-     * <p>第一次读到策略时写（那时夹具行一定还在），同一条 Run 只写一次；已经写过时要求摘要一致——
+     * <p>第一次读到策略时写（那时预置数据行一定还在），同一条 Run 只写一次；已经写过时要求摘要一致——
      * 内容被原位改过时当场拒绝，而不是让一次验收悄悄换一版策略。两个进程同时第一次写时读回赢家
      * 比对摘要：不读回的话，两边会各自按自己读到的那一版往下跑，而库里只留下其中一个版本的摘要。</p>
      */
@@ -116,7 +116,7 @@ public class FixtureRuleHitStore {
     /**
      * 把「这条 Run 一开始就没有放行策略」也冻结成一个明确的值。
      *
-     * <p>不冻结的话会漏掉一种改法：夹具一开始没写策略，跑到一半被改成带策略。这条 Run 在前半段
+     * <p>不冻结的话会漏掉一种改法：预置数据一开始没写策略，跑到一半被改成带策略。这条 Run 在前半段
      * 的成员结果是当场收尾的（没有策略可依），后半段却会按新加的策略压住或判失败，一次验收说不清
      * 它到底按哪一版跑完。两个进程第一次同时读时一个读到空、一个读到策略，同样由这里的读回比对
      * 定胜负：赢家是策略时这一次空读当场拒绝，赢家是空时读到策略的那一次会拒绝。</p>
@@ -149,7 +149,7 @@ public class FixtureRuleHitStore {
         if (!stored.equals(digest)) {
             throw refuse("acceptance_fixture_content_changed",
                     "这条 Run 一开始冻结的是 " + describe(stored) + "，现在读回来的是 " + describe(digest)
-                            + "：同一条 Run 跑的过程中夹具的放行策略被改过，这一次验收说不清用的是哪一版");
+                            + "：同一条 Run 跑的过程中预置数据的放行策略被改过，这一次验收说不清用的是哪一版");
         }
         if (inserted == 0) {
             log.info("这条 Run 的策略快照已经写过了，读回赢家核对一致: runId={} 冻结值={}",
@@ -311,7 +311,7 @@ public class FixtureRuleHitStore {
                 """, (rs, rowNum) -> mapHit(rs), runId);
     }
 
-    /** 这条 Run 用的策略快照；没写过（不是夹具 Run，或夹具没写策略）时为空。 */
+    /** 这条 Run 用的策略快照；没写过（不是预置数据 Run，或预置数据没写策略）时为空。 */
     public Optional<PolicySnapshot> policyOf(String runId) {
         if (runId == null || runId.isBlank()) {
             return Optional.empty();

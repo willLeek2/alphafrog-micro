@@ -27,7 +27,7 @@ public record ReleaseDecision(Kind kind,
         PROCEED,
         /** 这一轮不去接它的结果，成员保持执行中。 */
         HOLD,
-        /** 压过兜底时限还没人放行，照常接结果，读数里单独记一笔。 */
+        /** 压过超时放行时限还没人放行，照常接结果，读数里单独记一笔。 */
         PROCEED_HOLD_TIMEOUT,
         /** 照常接结果，但按策略给的原因收成失败。 */
         REFUSE
@@ -50,7 +50,7 @@ public record ReleaseDecision(Kind kind,
         return new ReleaseDecision(Kind.HOLD, pushed, null, null, null, null);
     }
 
-    /** 压过兜底时限，照常接结果。 */
+    /** 压过超时放行时限，照常接结果。 */
     public static ReleaseDecision releasedOnHoldTimeout() {
         return new ReleaseDecision(Kind.PROCEED_HOLD_TIMEOUT, false, null, null, null, null);
     }

@@ -10,9 +10,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 夹具的放行策略怎么读、怎么点名：三种动作各自的含义、点名要写清是哪一次调用、认不出的字段一律拒绝。
+ * 预置数据的放行策略怎么读、怎么点名：三种动作各自的含义、点名要写清是哪一次调用、认不出的字段一律拒绝。
  *
- * <p>这份策略是验收夹具里唯一能改成员收尾时机的输入，读法从严：写错了要在执行前就报出来，
+ * <p>这份策略是验收预置数据里唯一能改成员收尾时机的输入，读法从严：写错了要在执行前就报出来，
  * 不能悄悄按「没有这条规则」放过去——那会让一次本该被压住的结果直接落终态，验收看起来还是通过的。</p>
  *
  * <p>点名用选择器而不是光写工具调用编号：编号是模型给的，同一个编号在别的节点、别的分段里可以再出现
@@ -205,7 +205,7 @@ class AcceptanceReleasePolicyTest {
     void maxHoldSecondsIsOptionalAndMustBePositive() {
         assertThat(parse("""
                 {"rules":[{"for":{"planGeneration":7,"nodeId":"n1","nodeAttempt":1,"segmentSequence":0,"modelTurn":0,"memberSeq":0},"fail":"故意失败"}]}
-                """).orElseThrow().maxHoldSeconds()).as("没写兜底就是不设兜底").isZero();
+                """).orElseThrow().maxHoldSeconds()).as("没写超时限制就是不设超时限制").isZero();
         assertThatThrownBy(() -> parse("""
                 {"maxHoldSeconds":0,"rules":[{"for":{"planGeneration":7,"nodeId":"n1","nodeAttempt":1,"segmentSequence":0,"modelTurn":0,"memberSeq":0},"fail":"故意失败"}]}
                 """))
@@ -306,7 +306,7 @@ class AcceptanceReleasePolicyTest {
         assertThat(policy.match(List.of(member("n1", 0, 0, 0, "call_1"))).targetOf(0)).isPresent();
     }
 
-    /** 数值型的身份字段写数字也能对上：夹具作者写 0 或 "0" 是同一个意思。 */
+    /** 数值型的身份字段写数字也能对上：验收场景作者写 0 或 "0" 是同一个意思。 */
     @Test
     void numericSelectorValuesAreMatchedAsNumbers() {
         AcceptanceReleasePolicy policy = parse("""
@@ -398,7 +398,7 @@ class AcceptanceReleasePolicyTest {
                 .hasMessageContaining("memberSeq=9");
     }
 
-    /** 等谁的选择器对上两条成员（编号重了）：夹具写不清等的是哪一条。 */
+    /** 等谁的选择器对上两条成员（编号重了）：预置数据写不清等的是哪一条。 */
     @Test
     void anAmbiguousPeerIsRefused() {
         AcceptanceReleasePolicy policy = parse("""

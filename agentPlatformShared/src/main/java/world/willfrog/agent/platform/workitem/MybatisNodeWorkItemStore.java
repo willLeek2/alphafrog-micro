@@ -443,7 +443,7 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
     }
 
     @Override
-    public List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
+    public List<NodeWorkItem> listUnfinishedByRunSchedulerVersionInScope(
             SchedulerVersion schedulerVersion,
             String deploymentId,
             String laneTag,
@@ -452,16 +452,16 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
         if (limit <= 0) {
             throw new IllegalArgumentException("扫描条数必须为正数：" + limit);
         }
-        return mapper.listUnfinishedByRunSchedulerVersionForDeployment(
+        return mapper.listUnfinishedByRunSchedulerVersionInScope(
                 schedulerVersion.name(), deploymentId, laneTag, limit);
     }
 
     @Override
-    public int countUnfinishedByRunSchedulerVersionForDeployment(SchedulerVersion schedulerVersion,
+    public int countUnfinishedByRunSchedulerVersionInScope(SchedulerVersion schedulerVersion,
                                                                  String deploymentId,
                                                                  String laneTag) {
         requireVersion(schedulerVersion);
-        return mapper.countUnfinishedByRunSchedulerVersionForDeployment(
+        return mapper.countUnfinishedByRunSchedulerVersionInScope(
                 schedulerVersion.name(), deploymentId, laneTag);
     }
 

@@ -26,7 +26,7 @@ import java.util.Map;
  *
  * <p>两步都不重试：状态在读取之后被控制面改过（影响 0 行）就什么都不做，控制面的结果优先；
  * 取消分段逐条按各自的行身份与版本做条件更新，别人的更新优先。运行已终态却仍在途的记录不归这里，
- * 由运行协调每轮的 {@code sweepTerminalResidue} 与读状态时的 {@code closeIfTerminal} 收口。</p>
+ * 由运行协调每轮的 {@code sweepTerminalResidue} 与读状态时的 {@code closeIfTerminal} 处理。</p>
  */
 @Component
 @RequiredArgsConstructor
@@ -52,7 +52,7 @@ public class BadRecordRunSettler {
             return false;
         }
         if (isTerminal(run.getStatus())) {
-            // 终态运行由 closeIfTerminal / 原有终态收口路径处理，坏记录结算不改写终态。
+            // 终态运行由 closeIfTerminal / 原有终态处理路径处理，坏记录结算不改写终态。
             return false;
         }
         int failed = runMapper.failBadRecordRun(
@@ -80,9 +80,9 @@ public class BadRecordRunSettler {
     }
 
     /**
-     * 把运行标失败之后补齐到期收口同样做的三步：写运行事件、刷新状态缓存、发布对外终态事件。
+     * 把运行标失败之后补齐到期处理同样做的三步：写运行事件、刷新状态缓存、发布对外终态事件。
      *
-     * <p>这条 Run 已经离开协调轮转，之后没有扫描再替它收口；不补这三步，页面会一直停在执行中。
+     * <p>这条 Run 已经离开协调轮转，之后没有扫描再替它处理；不补这三步，页面会一直停在执行中。
      * 三步失败只记日志：数据库里的失败状态已经提交，读路径仍能看到，不因此回滚。</p>
      */
     private void publishTerminalSideEffects(AgentRun run, String reasonCode) {

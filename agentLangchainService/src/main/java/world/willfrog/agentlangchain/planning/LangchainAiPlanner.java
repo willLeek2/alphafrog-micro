@@ -64,7 +64,7 @@ public class LangchainAiPlanner {
     private RootTreeCallBudget rootTreeCallBudget;
     @Autowired
     private PlanningPromptPreparation promptPreparation;
-    /** 阶段模型扩展：普通构建里什么都不接管，带夹具的 Run 按调用身份拿脚本模型。 */
+    /** 阶段模型扩展：普通构建里什么都不接管，带预置数据的 Run 按调用身份拿脚本模型。 */
     @Autowired(required = false)
     private StageModelExtension stageModelExtension = StageModelExtension.NONE;
 
@@ -307,7 +307,7 @@ public class LangchainAiPlanner {
             List<PromptMessage> snapshot = List.of(PromptMessage.system(system), PromptMessage.user(userMessage));
             AgentContext.StructuredOutputSpec spec = AgentContext.getStructuredOutputSpec();
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-                // 每一次尝试单独建代理：模型要绑上这一轮的身份（夹具按调用身份发回合，身份里带尝试
+                // 每一次尝试单独建代理：模型要绑上这一轮的身份（预置数据按调用身份发回合，身份里带尝试
                 // 序号），第二次尝试才会拿到脚本里为它声明的那一份回复，而不是重放第一份。
                 LangchainPlannerAiService service =
                         ManagedPromptAiServices.withSystemMessage(
@@ -335,7 +335,7 @@ public class LangchainAiPlanner {
     }
 
     /**
-     * 这次规划调用的模型：验收夹具的 Run 绑上这次调用的身份，普通 Run 原样返回。
+     * 这次规划调用的模型：验收预置数据的 Run 绑上这次调用的身份，普通 Run 原样返回。
      *
      * <p>身份里带计划代际、尝试序号与阶段（{@code strategy} / {@code todos} / {@code single}）：
      * 重试是新一代调用，拿脚本里为它声明的那一份回复；同一轮重做（进程重启）身份不变，拿回同一份。</p>

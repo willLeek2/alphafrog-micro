@@ -86,9 +86,9 @@ class MigrationStatementsTest {
         assertThat(chain).as("030 带一次性的列宽调整，必须由用例单独整份执行一次")
                 .doesNotContain(Stage3MigrationPlan.SCHEDULER_CAPACITY_LANE_SCRIPT);
         assertThat(chain).as("031 删除第一版业务存储，必须由用例单独整份执行一次")
-                .doesNotContain(Stage3MigrationPlan.STEP7_OLD_STORAGE_SCRIPT);
+                .doesNotContain(Stage3MigrationPlan.OLD_STORAGE_CLEANUP_SCRIPT);
         assertThat(chain).as("032 删除 7 张测试控制表，必须由用例单独整份执行一次")
-                .doesNotContain(Stage3MigrationPlan.STEP7_TEST_TABLES_SCRIPT);
+                .doesNotContain(Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
     }
 
     /**
@@ -105,7 +105,7 @@ class MigrationStatementsTest {
                 .map(path -> path.getFileName().toString())
                 .toList();
         String dropRepairIndex = "027_drop_agent_run_event_received_repair_index.sql";
-        int lastAppliedIndex = ordered.indexOf(Stage3MigrationPlan.STEP7_TEST_TABLES_SCRIPT);
+        int lastAppliedIndex = ordered.indexOf(Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
         assertThat(lastAppliedIndex).as("032 必须在 upgrades 目录里").isNotNegative();
         assertThat(ordered).as("027 必须在 upgrades 目录里").contains(dropRepairIndex);
         List<String> mustApply = ordered.subList(0, lastAppliedIndex + 1);
@@ -119,8 +119,8 @@ class MigrationStatementsTest {
                         Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT,
                         Stage3MigrationPlan.CHILD_INTENT_INLINE_SCRIPT,
                         Stage3MigrationPlan.SCHEDULER_CAPACITY_LANE_SCRIPT,
-                        Stage3MigrationPlan.STEP7_OLD_STORAGE_SCRIPT,
-                        Stage3MigrationPlan.STEP7_TEST_TABLES_SCRIPT);
+                        Stage3MigrationPlan.OLD_STORAGE_CLEANUP_SCRIPT,
+                        Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
         assertThat(Stage3MigrationPlan.rerunTwiceScripts())
                 .as("007…021 排在 025 之前；027 排在 026 之后，同一轮里 010 先建索引、027 再删")
                 .allSatisfy(name -> {
@@ -146,13 +146,13 @@ class MigrationStatementsTest {
                         Stage3MigrationPlan.CHILD_INTENT_LANE_SCRIPT,
                         Stage3MigrationPlan.CHILD_INTENT_INLINE_SCRIPT,
                         Stage3MigrationPlan.SCHEDULER_CAPACITY_LANE_SCRIPT,
-                        Stage3MigrationPlan.STEP7_OLD_STORAGE_SCRIPT,
-                        Stage3MigrationPlan.STEP7_TEST_TABLES_SCRIPT)
+                        Stage3MigrationPlan.OLD_STORAGE_CLEANUP_SCRIPT,
+                        Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT)
                 .doesNotContain(dropRepairIndex);
         assertThat(Stage3MigrationPlan.oneShotScriptsKeepingTestTables())
                 .as("7 张测试控制表的真库用例停在 032 之前，其余一次性脚本一个不少")
                 .containsExactlyElementsOf(Stage3MigrationPlan.oneShotScripts().stream()
-                        .filter(name -> !Stage3MigrationPlan.STEP7_TEST_TABLES_SCRIPT.equals(name))
+                        .filter(name -> !Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT.equals(name))
                         .toList());
     }
 

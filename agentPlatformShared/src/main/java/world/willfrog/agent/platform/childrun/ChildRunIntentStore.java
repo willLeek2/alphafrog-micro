@@ -10,7 +10,7 @@ import java.util.Optional;
 public interface ChildRunIntentStore {
 
     /**
-     * 第五步：在父分段事务内直接创建一条已受理的子运行账本行，不写投递队列、不要求父等待成员。
+     * 子运行内联改造：在父分段事务内直接创建一条已受理的子运行账本行，不写投递队列、不要求父等待成员。
      * 子 Run 主记录由调用方在同一事务内用返回的 childRunId 创建；重复调用返回同一 childRunId。
      */
     ChildRunReservation reserveInlineIntent(ChildRunInlineRequest request, int maxActiveChildren);
@@ -40,13 +40,13 @@ public interface ChildRunIntentStore {
     /** 按根 Run 编号分页扫描仍占树级容量的根，供启动恢复重建业务准入。 */
     List<String> listReservedRootRunIds(String afterRootRunId, int limit);
 
-    List<String> listReservedRootRunIdsForDeployment(String afterRootRunId, int limit,
+    List<String> listReservedRootRunIdsInScope(String afterRootRunId, int limit,
             String deploymentId, String laneTag);
 
     /** 启动后按意图编号扫描已受理但子 Run 尚未终态的记录；调用方需核工作项后补投。 */
     List<ChildRunIntentView> listAcceptedChildrenNeedingLaunch(long afterIntentId, int limit);
 
-    List<ChildRunIntentView> listAcceptedChildrenNeedingLaunchForDeployment(long afterIntentId, int limit,
+    List<ChildRunIntentView> listAcceptedChildrenNeedingLaunchInScope(long afterIntentId, int limit,
             String deploymentId, String laneTag);
 
     /** 按父 Run 扫描仍占根树容量的子执行，供取消传播与收尾。 */

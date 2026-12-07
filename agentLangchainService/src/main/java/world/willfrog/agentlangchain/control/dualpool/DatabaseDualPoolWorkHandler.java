@@ -43,7 +43,6 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemVersions;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agent.workflow.TodoItem;
 import org.springframework.beans.factory.ObjectProvider;
-import world.willfrog.agentlangchain.control.LegacyRunHandoff;
 import world.willfrog.agentlangchain.execution.DualPoolWaitGroupNodeExecutor;
 import world.willfrog.agentlangchain.execution.ExecutionModeResolver;
 import world.willfrog.agentlangchain.execution.NodeSegmentCheckpoint;
@@ -56,7 +55,6 @@ import world.willfrog.agentlangchain.execution.WaitGroupSuspensionMarker;
 import world.willfrog.agentlangchain.execution.LangchainWorkflowResult;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.agentlangchain.planning.LangchainTodoPlan;
 
 import java.time.Duration;
@@ -124,19 +122,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private final AgentRunStateStore runStateStore;
     private final AgentRunFinalizationService finalizationService;
     private final ProcessInstanceIdentity processIdentity;
-    private final ObjectProvider<LegacyRunHandoff> legacyHandoff;
     private final Duration serviceLeaseTtl;
 
-    /** 交出去的旧版本 Run 累计条数（反复扫描同一行的重复命中也算，是「次数」不是「当前候选数」）。 */
-    private final AtomicLong legacyHandedOff = new AtomicLong();
-    /** 旧版本 Run 这一轮没接手、按所有权原因推后的累计次数。 */
-    private final AtomicLong legacyDeferred = new AtomicLong();
     /** 服务所有权在别的进程手上、这一轮不接手的累计次数（双池那一路）。 */
     private final AtomicLong leaseNotAcquired = new AtomicLong();
     /** 版本读不出来、或不属于任何已知执行层的候选累计次数：只记账，不动这些 Run 的任何状态。 */
     private final AtomicLong routingIsolated = new AtomicLong();
     /** 最近一轮的当前条数：与上面的累计值分开，读数里两个都要看得见。 */
-    private volatile long legacyCandidatesLastRound;
     private volatile long leaseNotAcquiredLastRound;
     private volatile long routingIsolatedLastRound;
     /** 固定条带锁不会按 runId 增长，也不会在旧协调回合仍等待时被删除并创建第二把锁。 */
@@ -159,7 +151,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             SchedulerStateStore stateStore,
             RunServiceLeaseStore leaseStore,
             ProcessInstanceIdentity processIdentity,
-            ObjectProvider<LegacyRunHandoff> legacyHandoff,
             DualPoolSchedulerSettings settings,
             RunOwnershipGateway ownership,
             ChildRunIntentStore childRunIntents,
@@ -193,7 +184,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         this.finalizationService = finalizationService;
         this.leaseStore = leaseStore;
         this.processIdentity = processIdentity;
-        this.legacyHandoff = legacyHandoff;
         this.serviceLeaseTtl = Duration.ofSeconds(
                 DualPoolSchedulerSettings.normalizeServiceLeaseTtlSeconds(serviceLeaseTtlSeconds));
         // 登记归一化之后真正在用的值：节点领取有效期、协调延期重试、提示队列满重试与服务所有权有效期
@@ -225,7 +215,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             SchedulerStateStore stateStore,
             RunServiceLeaseStore leaseStore,
             ProcessInstanceIdentity processIdentity,
-            ObjectProvider<LegacyRunHandoff> legacyHandoff,
             DualPoolSchedulerSettings settings,
             ChildRunIntentStore childRunIntents,
             long claimLeaseSeconds,
@@ -236,11 +225,11 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         this(runMapper, dualPoolRunContext, workItemStore, planAdapter, todoNodeExecutor, eventService,
                 objectMapper, dispatcher, admissionRegistry, schedulerVersionPolicy,
                 waitGroupNodeExecutor, coordinationStore, stateStore, leaseStore, processIdentity,
-                legacyHandoff, settings, null, childRunIntents, null, null, claimLeaseSeconds,
+                settings, null, childRunIntents, null, null, claimLeaseSeconds,
                 coordinationDeferRetryMs, hintQueueFullRetryMs, serviceLeaseTtlSeconds, frozenEffectiveSettings);
     }
 
-    /** 窄测试入口：注入部署归属，扫描与收口都按部署与泳道限定；其余依赖可空。 */
+    /** 窄测试入口：注入部署归属，扫描与处理都按部署与泳道限定；其余依赖可空。 */
     DatabaseDualPoolWorkHandler(
             AgentRunMapper runMapper,
             LangchainLinearRunPipelineImpl dualPoolRunContext,
@@ -257,7 +246,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             SchedulerStateStore stateStore,
             RunServiceLeaseStore leaseStore,
             ProcessInstanceIdentity processIdentity,
-            ObjectProvider<LegacyRunHandoff> legacyHandoff,
             DualPoolSchedulerSettings settings,
             RunOwnershipGateway ownership,
             ChildRunIntentStore childRunIntents,
@@ -269,7 +257,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         this(runMapper, dualPoolRunContext, workItemStore, planAdapter, todoNodeExecutor, eventService,
                 objectMapper, dispatcher, admissionRegistry, schedulerVersionPolicy,
                 waitGroupNodeExecutor, coordinationStore, stateStore, leaseStore, processIdentity,
-                legacyHandoff, settings, ownership, childRunIntents, null, null, claimLeaseSeconds,
+                settings, ownership, childRunIntents, null, null, claimLeaseSeconds,
                 coordinationDeferRetryMs, hintQueueFullRetryMs, serviceLeaseTtlSeconds, frozenEffectiveSettings);
     }
 
@@ -307,7 +295,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
         Object lock = runLockFor(hint.runId());
         synchronized (lock) {
-            // 提示可能在等待条带锁期间跨过终态与追问/恢复边界；旧 epoch 不能协调新一轮。
+            // 提示可能在等待条带锁期间跨过终态与追问/恢复范围；旧 epoch 不能协调新一轮。
             if (admissionRegistry.currentAdmissionEpoch(hint.runId()) != admissionEpoch
                     || !admissionRegistry.holdsOwnership(hint.runId())) {
                 return;
@@ -351,7 +339,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     /**
      * 确保这个 Run 有协调资格记录，并让记录上的计划代际跟着 Run 走；返回这一轮读到的资格记录。
      *
-     * <p>记录上的版本与计划代际都由存储层从 Run 主表派生，这里不传值：滚动部署期间同一条 Run 的
+     * <p>记录上的版本与计划代际都由存储层从 Run 主表计算，这里不传值：滚动部署期间同一条 Run 的
      * 冻结版本只有一个出处，传进去就会出现主记录与子记录各说一套。计划代际只同步前移的那一代，
      * 拿旧观察去写会让存储层拒掉（影响 0 行）。</p>
      */
@@ -839,14 +827,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         if (ownership == null || settings == null || limit <= 0) {
             return;
         }
-        DeploymentIdentity identity = ownership.requireIdentity();
         List<String> runIds = workItemStore.listTerminalRunIdsWithUnfinishedWork(
-                identity.deploymentId(), settings.processLaneTag(), limit);
+                ownership.currentDeploymentId(), settings.processLaneTag(), limit);
         for (String runId : runIds) {
             try {
                 closeIfTerminal(runId);
             } catch (RuntimeException failure) {
-                log.error("终态残留收口失败，本轮继续下一条: runId={}", runId, failure);
+                log.error("终态残留处理失败，本轮继续下一条: runId={}", runId, failure);
             }
         }
     }
@@ -862,13 +849,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             return false;
         }
         if (!holdsServiceOwnership(runId)) {
-            log.info("终态残留不收口，服务所有权不在本进程: runId={} status={}", runId, run.getStatus());
+            log.info("终态残留不处理，服务所有权不在本进程: runId={} status={}", runId, run.getStatus());
             return false;
         }
         boolean cleared = cancelUnfinished(runId, "run_status_" + run.getStatus().name());
         if (cleared) {
             releaseRun(runId);
-            log.info("终态残留已收口: runId={} status={}", runId, run.getStatus());
+            log.info("终态残留已处理: runId={} status={}", runId, run.getStatus());
         }
         return cleared;
     }
@@ -894,7 +881,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         try {
             int generation = run.getPlanGeneration() == null ? -1 : run.getPlanGeneration();
             int totalToolCalls = totalCommittedToolCalls(run.getId(), generation, plan);
-            // 写失败这条路不解析阶段模型：模型解析会因为「这条 Run 自己的配置有问题」而拒绝（夹具中途
+            // 写失败这条路不解析阶段模型：模型解析会因为「这条 Run 自己的配置有问题」而拒绝（预置数据中途
             // 失效、脚本位置重建不了、请求上下文读不出来都是这一类），拿它挡着写失败，Run 就停在执行中。
             LangchainLinearRunPipelineImpl.DualPoolNodeContext context = plan == null
                     ? null : dualPoolRunContext.rebuildDualPoolNodeContextForFailure(run.getId());
@@ -1299,7 +1286,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
      * 还没写进轮转表的那些。两路都只出还活着的双池 Run，按第一次出现的顺序去重。</p>
      *
      * <p>每一轮开始先推进全局轮次号，再把上一轮没被服务到的记录的「连续错过轮数」刷新一遍：
-     * 这两个数是公平性的观测事实，只在每轮边界上更新。</p>
+     * 这两个数是公平性的观测事实，只在每轮结束处更新。</p>
      */
     @Override
     public List<RunCoordinationHint> scanRunnableRuns(int limit) {
@@ -1310,13 +1297,12 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         List<RunCoordination> dueCandidates = scanDueCandidates(limit);
         if (dueCandidates.isEmpty() && admissionRegistry.snapshotRunIds().isEmpty()) {
             // 空闲：既没有到期候选，也没有本地已受理的 Run。刷新与推进轮次表都是空操作，
-            // 整轮直接返回，P5 要的「空闲期不写调度轮次表」就在这里兑现。
+            // 整轮直接返回，「空闲期不写调度轮次表」就在这里兑现。
             return List.of();
         }
         refreshRoundCounters();
         long round = stateStore.currentRound(SchedulerRoundScope.RUN_COORDINATION);
         LinkedHashMap<String, AgentRun> candidates = new LinkedHashMap<>();
-        long legacyThisRound = 0L;
         long leaseMissThisRound = 0L;
         long isolatedThisRound = 0L;
         // 一次全局扫描：三个调度器版本排在同一份候选顺序里，选出来之后按每一行冻结的版本路由。
@@ -1337,9 +1323,20 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             try {
                 version = SchedulerVersion.fromWire(run.getSchedulerVersion());
             } catch (RuntimeException unknownVersion) {
-                // 冻结版本读不出来。先看终态：已经是终态的不能改写，交给终态残留收口。
+                // 冻结版本读不出来。先看终态：已经是终态的不能改写，交给终态残留处理。
                 if (isTerminal(run.getStatus())) {
                     closeIfTerminal(run.getId());
+                    continue;
+                }
+                if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
+                    // 已经下线的旧版本（LEGACY、DUAL_POOL_V1）：执行链与存储列都随迁移删除了，
+                    // 这条 Run 不再由任何执行层接手。它不是坏记录，不改状态，只记录后跳过。
+                    isolatedThisRound++;
+                    long retired = routingIsolated.incrementAndGet();
+                    if (retired == 1L || retired % 1000L == 0L) {
+                        log.info("协调候选属于已下线的调度器版本，跳过: runId={} version={} 累计{}条",
+                                due.getRunId(), run.getSchedulerVersion(), retired);
+                    }
                     continue;
                 }
                 // 非终态：只有版本空白才按坏记录结算——没有执行层能接手这条 Run。确认本进程能拿到
@@ -1361,11 +1358,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 // 有人绕开写入路径改过，这里按主表走并留一条记录，不按镜像路由。
                 log.warn("资格行上的调度器版本与 Run 主表不一致，按主表路由: runId={} coordination={} run={}",
                         due.getRunId(), due.getSchedulerVersion(), run.getSchedulerVersion());
-            }
-            if (version == SchedulerVersion.LEGACY) {
-                legacyThisRound++;
-                handOffLegacyRun(run, due, round);
-                continue;
             }
             if (!version.isDualPoolFamily()) {
                 isolatedThisRound++;
@@ -1396,7 +1388,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                     && !existing.expiredAt(OffsetDateTime.now())
                     && !processIdentity.value().equals(existing.ownerInstanceId())) {
                 // 别人还握着服务所有权。创建时的到期时间已经过了，并且部署、泳道一致时，
-                // 强制接手后立刻收成过期。没到期、或状态不在可收口的几种里，这一轮仍不碰。
+                // 强制接手后立刻收成过期。没到期、或状态不在可处理的几种里，这一轮仍不碰。
                 if (forceExpirePastDeadline(run, existing)) {
                     continue;
                 }
@@ -1412,7 +1404,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             }
             candidates.put(run.getId(), run);
         }
-        legacyCandidatesLastRound = legacyThisRound;
         leaseNotAcquiredLastRound = leaseMissThisRound;
         routingIsolatedLastRound = isolatedThisRound;
 
@@ -1454,58 +1445,9 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     }
 
     /**
-     * 旧版本 Run 的处理：拿到服务所有权之后才交给旧入口，拿不到就按所有权原因推后。
-     *
-     * <p>三道都要过。第一道是所有权：候选是三个版本共用的，但「能不能动这条 Run」由它自己的
-     * 所有权决定——没有可跨进程核对、会过期、能原子转交的持久事实，凭一条候选就接手，会在滚动
-     * 部署新旧并存的窗口里对着旧进程正在跑的图再启动一次。第二道是旧入口在不在（它随配置开关）。
-     * 第三道是旧入口自己的领取条件（领取语句会核对状态与重试次数）。</p>
-     *
-     * <p>没接手的要推后：不推后它会一直停在候选页首，页数一满，排在它后面的双池 Run 永远看不见。</p>
-     */
-    private void handOffLegacyRun(AgentRun run, RunCoordination due, long round) {
-        String runId = run.getId();
-        if (!holdsServiceOwnership(runId)) {
-            deferLegacyRun(due, "所有权不在本进程");
-            return;
-        }
-        LegacyRunHandoff handoff = legacyHandoff.getIfAvailable();
-        if (handoff == null) {
-            deferLegacyRun(due, "旧入口没有启用");
-            return;
-        }
-        if (!handoff.handOff(runId)) {
-            deferLegacyRun(due, "旧入口没有接手");
-            return;
-        }
-        legacyHandedOff.incrementAndGet();
-        // 交出去了：记下这一轮服务过它，它从此排在别的候选后面。
-        boolean marked = coordinationStore.markHandoffServed(runId, round, planGeneration(due));
-        if (!marked) {
-            log.info("旧版本 Run 已经交给旧入口，但轮次位置没有写进去（可能刚换了计划代际）: runId={}", runId);
-        }
-    }
-
-    /** 按所有权原因推后一条旧版本候选，让它从页首让开。 */
-    private void deferLegacyRun(RunCoordination due, String why) {
-        legacyDeferred.incrementAndGet();
-        boolean deferred = coordinationStore.deferHandoff(due.getRunId(),
-                RunCoordinationDeferReason.SERVICE_OWNERSHIP_ELSEWHERE,
-                OffsetDateTime.now().plus(coordinationDeferRetry),
-                planGeneration(due), servedRound(due));
-        if (!deferred) {
-            log.debug("旧版本 Run 的推后没有生效（轮次或代际已经变了）: runId={}", due.getRunId());
-        }
-        if (legacyDeferred.get() == 1L || legacyDeferred.get() % 1000L == 0L) {
-            log.info("旧版本 Run 这一轮不接手（{}），按所有权原因推后: runId={} 累计{}次",
-                    why, due.getRunId(), legacyDeferred.get());
-        }
-    }
-
-    /**
      * 别人还握着服务所有权，但这条运行已经过了创建时写下的到期时间：
      * 数据库语句核对部署、泳道、状态，以及当前持有人仍是这一轮读到的那一位，
-     * 然后换持有人，再走现有的过期收口。语句没写进行，返回 false，调用方按这一轮不碰处理。
+     * 然后换持有人，再走现有的过期处理。语句没写进行，返回 false，调用方按这一轮不碰处理。
      */
     private boolean forceExpirePastDeadline(AgentRun run, RunServiceLease existing) {
         if (ownership == null || settings == null || run == null || existing == null
@@ -1523,13 +1465,12 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         if (!eventService.shouldMarkExpired(run)) {
             return false;
         }
-        DeploymentIdentity identity = ownership.requireIdentity();
         Optional<RunServiceLease> taken = leaseStore.acquirePastDeadline(
                 run.getId(),
                 processIdentity.value(),
                 serviceLeaseTtl,
                 new ServiceOwnershipScope(
-                        identity.deploymentId(), settings.processLaneTag()),
+                        ownership.currentDeploymentId(), settings.processLaneTag()),
                 existing.ownerInstanceId());
         if (taken.isEmpty()) {
             return false;
@@ -1571,9 +1512,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         if (ownership == null) {
             return coordinationStore.scanDue(limit);
         }
-        DeploymentIdentity identity = ownership.requireIdentity();
-        return coordinationStore.scanDueForDeployment(
-                identity.deploymentId(), settings.processLaneTag(), limit);
+        return coordinationStore.scanDueInScope(
+                ownership.currentDeploymentId(), settings.processLaneTag(), limit);
     }
 
     /**
@@ -1588,8 +1528,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         if (ownership == null || settings == null) {
             return true;
         }
-        DeploymentIdentity identity = ownership.requireIdentity();
-        return Objects.equals(identity.deploymentId(), run.getDeploymentId())
+        return Objects.equals(ownership.currentDeploymentId(), run.getDeploymentId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 
@@ -1605,7 +1544,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         return due.getCoordinationServedRound() == null ? 0L : due.getCoordinationServedRound();
     }
 
-    /** 每轮边界：把上一轮结束时该记的轮数刷新掉，再进到这一轮。刷新针对同一份全局候选集合。 */
+    /** 每轮范围：把上一轮结束时该记的轮数刷新掉，再进到这一轮。刷新针对同一份全局候选集合。 */
     private void refreshRoundCounters() {
         long round = stateStore.currentRound(SchedulerRoundScope.RUN_COORDINATION);
         coordinationStore.refreshCoordinationMissedRounds(round);
@@ -1613,7 +1552,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     }
 
     /**
-     * 节点派发那一组轮次的轮边界：刷新上一轮的「连续未获派发轮数」，再进到这一轮。
+     * 节点派发那一组轮次的轮范围：刷新上一轮的「连续未获派发轮数」，再进到这一轮。
      *
      * <p>它与 Run 协调各用一组计数器：两类轮转互不覆盖，「上一轮谁先拿到节点机会」才算得出来。</p>
      */
@@ -1932,8 +1871,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                                                AgentRun releaseCandidate,
                                                Integer expectedPlanGeneration,
                                                Long expectedRunControlVersion) {
-        if (releaseCandidate == null
-                || !SchedulerVersion.DUAL_POOL_V1.name().equals(releaseCandidate.getSchedulerVersion())) {
+        if (releaseCandidate == null) {
             return true;
         }
         final AgentRun current;
@@ -2072,11 +2010,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     @Override
     public Map<String, Object> routingSnapshot() {
         Map<String, Object> snapshot = new LinkedHashMap<>();
-        snapshot.put("legacyHandedOffTotal", legacyHandedOff.get());
-        snapshot.put("legacyDeferredTotal", legacyDeferred.get());
         snapshot.put("leaseNotAcquiredTotal", leaseNotAcquired.get());
         snapshot.put("routingIsolatedTotal", routingIsolated.get());
-        snapshot.put("legacyCandidatesLastRound", legacyCandidatesLastRound);
         snapshot.put("leaseNotAcquiredLastRound", leaseNotAcquiredLastRound);
         snapshot.put("routingIsolatedLastRound", routingIsolatedLastRound);
         return snapshot;

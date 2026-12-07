@@ -12,13 +12,13 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 验收构建里的放行策略扩展：按 Run 取夹具里的策略，同一个 Run 每次取到同一个会话。
+ * 验收构建里的放行策略扩展：按 Run 取预置数据里的策略，同一个 Run 每次取到同一个会话。
  *
- * <p>会话必须按 Run 固定：压住计时这类进程内状态挂在会话上，每次新造一个会让兜底时限永远从零
+ * <p>会话必须按 Run 固定：压住计时这类进程内状态挂在会话上，每次新造一个会让超时放行时限永远从零
  * 重新计时。策略本身由 {@link AcceptanceRunPolicyRegistry} 缓存并核对内容摘要，这里只负责把
  * 它包成中立接口要的会话。</p>
  *
- * <p>验收专用的异常在边界处翻译成 {@link ReleasePolicyUnavailableException}：生产源码不认识
+ * <p>验收专用的异常在交界处翻译成 {@link ReleasePolicyUnavailableException}：生产源码不认识
  * 验收异常，结果接收方按这个中立异常把成员按失败收尾。</p>
  */
 @Component

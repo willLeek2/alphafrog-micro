@@ -5,7 +5,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
-import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
 import world.willfrog.agent.platform.capacity.SchedulerRoundScope;
@@ -29,7 +28,6 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.workitem.NodeWorkItemState;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.ServiceOwnershipFence;
-import world.willfrog.agentlangchain.control.LegacyRunHandoff;
 import world.willfrog.agentlangchain.execution.DualPoolWaitGroupNodeExecutor;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipelineImpl;
 import world.willfrog.agentlangchain.execution.LangchainTodoNodeExecutor;
@@ -79,15 +77,12 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
     private DualPoolRunAdmissionRegistry admissionRegistry;
     private SchedulerVersionPolicy versionPolicy;
     private RunServiceLeaseStore leaseStore;
-    private LegacyRunHandoff legacyHandoff;
     /** 读数用的登记表：这一份用例顺带量「节点领取有效期、两次重试与服务所有权有效期」有没有登记在用的值。 */
     private final FrozenEffectiveSettings frozenEffectiveSettings = new FrozenEffectiveSettings();
 
     private DatabaseDualPoolWorkHandler handler;
     private LangchainLinearRunPipelineImpl dualPoolRunContext;
     private ProcessInstanceIdentity identity;
-    @SuppressWarnings("rawtypes")
-    private ObjectProvider<LegacyRunHandoff> handoffProvider;
 
     @BeforeEach
     @SuppressWarnings("unchecked")
@@ -99,13 +94,10 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         admissionRegistry = Mockito.mock(DualPoolRunAdmissionRegistry.class);
         versionPolicy = Mockito.mock(SchedulerVersionPolicy.class);
         leaseStore = Mockito.mock(RunServiceLeaseStore.class);
-        legacyHandoff = Mockito.mock(LegacyRunHandoff.class);
         identity = Mockito.mock(ProcessInstanceIdentity.class);
-        handoffProvider = Mockito.mock(ObjectProvider.class);
         Mockito.lenient().when(admissionRegistry.snapshotRunIds()).thenReturn(Set.of());
         Mockito.lenient().when(stateStore.currentRound(any())).thenReturn(1L);
         Mockito.lenient().when(identity.value()).thenReturn(TEST_INSTANCE);
-        Mockito.lenient().when(handoffProvider.getIfAvailable()).thenReturn(legacyHandoff);
         Mockito.lenient().when(versionPolicy.isDualPoolFamily(any(world.willfrog.agent.platform.entity.AgentRun.class)))
                 .thenReturn(true);
         dualPoolRunContext = Mockito.mock(LangchainLinearRunPipelineImpl.class);
@@ -132,7 +124,6 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 stateStore,
                 leaseStore,
                 identity,
-                handoffProvider,
                 settings,
                 ownership,
                 null,
@@ -261,83 +252,45 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         Mockito.lenient().when(leaseStore.find(runId)).thenReturn(Optional.of(lease));
     }
 
-    @Test
-    void aLegacyRunIsHandedOffOnceOwnershipIsOurs() {
-        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-legacy", "LEGACY")));
-        when(runMapper.findById("run-legacy")).thenReturn(run("run-legacy", "LEGACY"));
-        ownedByThisProcess("run-legacy");
-        when(legacyHandoff.handOff("run-legacy")).thenReturn(true);
-
-        assertThat(handler.scanRunnableRuns(10))
-                .as("旧版本不交给双池那两个池")
-                .isEmpty();
-        verify(legacyHandoff).handOff("run-legacy");
-        verify(coordinationStore).markHandoffServed(eq("run-legacy"), anyLong(), eq(0));
-        verify(coordinationStore, never()).deferHandoff(anyString(), any(), any(), anyInt(), anyLong());
-        assertThat(handler.routingSnapshot())
-                .containsEntry("legacyHandedOffTotal", 1L)
-                .containsEntry("legacyDeferredTotal", 0L)
-                .containsEntry("legacyCandidatesLastRound", 1L);
-    }
-
-    @Test
-    void aLegacyRunWhoseOwnershipIsElsewhereIsDeferredNotTaken() {
-        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-legacy-busy", "LEGACY")));
-        when(runMapper.findById("run-legacy-busy")).thenReturn(run("run-legacy-busy", "LEGACY"));
-        RunServiceLease peerLease = new RunServiceLease("run-legacy-busy", "other-instance", 3L,
-                OffsetDateTime.now().minusMinutes(1), OffsetDateTime.now(),
-                OffsetDateTime.now().plusMinutes(2));
-        when(leaseStore.find("run-legacy-busy")).thenReturn(Optional.of(peerLease));
-        when(leaseStore.acquire(eq("run-legacy-busy"), anyString(), any(Duration.class)))
-                .thenReturn(Optional.empty());
-
-        assertThat(handler.scanRunnableRuns(10)).isEmpty();
-        verify(legacyHandoff, never()).handOff(anyString());
-        verify(coordinationStore).deferHandoff(eq("run-legacy-busy"),
-                eq(RunCoordinationDeferReason.SERVICE_OWNERSHIP_ELSEWHERE), any(), eq(0), eq(0L));
-        assertThat(handler.routingSnapshot()).containsEntry("legacyDeferredTotal", 1L);
-    }
-
-    @Test
-    void aLegacyRunTheOldEntryRefusesIsDeferredToo() {
-        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-legacy-stuck", "LEGACY")));
-        when(runMapper.findById("run-legacy-stuck")).thenReturn(run("run-legacy-stuck", "LEGACY"));
-        ownedByThisProcess("run-legacy-stuck");
-        when(legacyHandoff.handOff("run-legacy-stuck")).thenReturn(false);
-
-        handler.scanRunnableRuns(10);
-        verify(coordinationStore).deferHandoff(eq("run-legacy-stuck"),
-                eq(RunCoordinationDeferReason.SERVICE_OWNERSHIP_ELSEWHERE), any(), eq(0), eq(0L));
-        assertThat(handler.routingSnapshot())
-                .containsEntry("legacyHandedOffTotal", 0L)
-                .containsEntry("legacyDeferredTotal", 1L);
-    }
-
     /**
      * 读到或领到的这一代要写回准入组件：只更新数据库不更新那里，本进程会带着旧代际去写，
      * 条件语句全部落空，看起来像「什么都没发生」。
      */
     @Test
     void theOwnershipThisRoundActuallyHasIsWrittenBackToTheAdmissionRegistry() {
-        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-legacy", "LEGACY")));
-        when(runMapper.findById("run-legacy")).thenReturn(run("run-legacy", "LEGACY"));
-        ownedByThisProcess("run-legacy");
-        when(legacyHandoff.handOff("run-legacy")).thenReturn(true);
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-owned", "DUAL_POOL_V2")));
+        when(runMapper.findById("run-owned")).thenReturn(run("run-owned", "DUAL_POOL_V2"));
+        ownedByThisProcess("run-owned");
 
         handler.scanRunnableRuns(10);
-        verify(admissionRegistry).bindFence("run-legacy", new ServiceOwnershipFence(TEST_INSTANCE, 1L));
+        verify(admissionRegistry).bindFence("run-owned", new ServiceOwnershipFence(TEST_INSTANCE, 1L));
 
         // 库里没有、这次现领一条：领到的代际（这里是 5）要写回，不能还留着上一轮的旧号。
-        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-fresh", "LEGACY")));
-        when(runMapper.findById("run-fresh")).thenReturn(run("run-fresh", "LEGACY"));
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-fresh", "DUAL_POOL_V2")));
+        when(runMapper.findById("run-fresh")).thenReturn(run("run-fresh", "DUAL_POOL_V2"));
         when(leaseStore.find("run-fresh")).thenReturn(Optional.empty());
         when(leaseStore.acquire(eq("run-fresh"), anyString(), any(Duration.class)))
                 .thenReturn(Optional.of(new RunServiceLease("run-fresh", TEST_INSTANCE, 5L,
                         OffsetDateTime.now(), OffsetDateTime.now(), OffsetDateTime.now().plusMinutes(2))));
-        when(legacyHandoff.handOff("run-fresh")).thenReturn(true);
 
         handler.scanRunnableRuns(10);
         verify(admissionRegistry).bindFence("run-fresh", new ServiceOwnershipFence(TEST_INSTANCE, 5L));
+    }
+
+    @Test
+    void retiredVersionCandidatesAreSkippedWithoutSettlingAsBadRecords() {
+        // 库里的历史行仍可能是 LEGACY 或 DUAL_POOL_V1：执行层已经不接手，但它们不是坏记录。
+        // 不改状态、不领服务所有权、不按坏记录结算，只记一次账后跳过。
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(
+                candidate("run-retired-legacy", "LEGACY"),
+                candidate("run-retired-v1", "DUAL_POOL_V1")));
+        when(runMapper.findById("run-retired-legacy")).thenReturn(run("run-retired-legacy", "LEGACY"));
+        when(runMapper.findById("run-retired-v1")).thenReturn(run("run-retired-v1", "DUAL_POOL_V1"));
+
+        assertThat(handler.scanRunnableRuns(10)).isEmpty();
+        verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
+        verify(admissionRegistry, never()).settleUnreadableVersionRun(any());
+        assertThat(handler.routingSnapshot()).containsEntry("routingIsolatedTotal", 2L);
     }
 
     @Test
@@ -369,7 +322,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
     }
 
     /**
-     * 已终态的 Run 即使调度版本读不出来也不改写：先判终态，交给终态残留收口取消未完成分段，
+     * 已终态的 Run 即使调度版本读不出来也不改写：先判终态，交给终态残留处理取消未完成分段，
      * 不进入坏记录结算。这条用例覆盖「协调器分支先判断终态」那一步。
      */
     @Test
@@ -403,7 +356,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
 
     /**
      * 运行已经是终态、却还有未完成分段：运行协调每轮扫到这类 Run 时取消残留分段，
-     * 不借恢复把它接回执行链。这是「终态残留」那一类记录在运行期的唯一收口路径。
+     * 不借恢复把它接回执行链。这是「终态残留」那一类记录在运行期的唯一处理路径。
      */
     @Test
     void aTerminalRunWithResidueIsClosedAtRuntime() {
@@ -445,7 +398,6 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 .as("按主表路由：它走双池那一路")
                 .extracting(RunCoordinationHint::runId)
                 .containsExactly("run-mirror");
-        verify(legacyHandoff, never()).handOff(anyString());
     }
 
     @Test
@@ -560,6 +512,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         when(coordinationStore.scanDue(10)).thenReturn(List.of());
         when(admissionRegistry.snapshotRunIds()).thenReturn(Set.of("run-replaced"));
         AgentRun run = run("run-replaced", "LEGACY");
+        run.setStatus(AgentRunStatus.COMPLETED);
         when(runMapper.findById("run-replaced")).thenReturn(run);
         when(versionPolicy.isDualPoolFamily(run)).thenReturn(false);
 
@@ -581,6 +534,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
         RunOwnershipGateway ownership = Mockito.mock(RunOwnershipGateway.class);
         Mockito.when(ownership.requireIdentity())
                 .thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION));
+        Mockito.when(ownership.currentDeploymentId()).thenReturn(DEPLOYMENT_ID);
         return handlerWith(ownership, Mockito.mock(AgentRunEventService.class),
                 TestSchedulerSettings.propertyOnly());
     }
@@ -590,9 +544,7 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                                                     AgentRunEventService events,
                                                     DualPoolSchedulerSettings settings) {
         ProcessInstanceIdentity identity = Mockito.mock(ProcessInstanceIdentity.class);
-        ObjectProvider<LegacyRunHandoff> handoffProvider = Mockito.mock(ObjectProvider.class);
         Mockito.lenient().when(identity.value()).thenReturn(TEST_INSTANCE);
-        Mockito.lenient().when(handoffProvider.getIfAvailable()).thenReturn(legacyHandoff);
         runStateStore = Mockito.mock(AgentRunStateStore.class);
         finalizationService = Mockito.mock(AgentRunFinalizationService.class);
         return new DatabaseDualPoolWorkHandler(
@@ -611,7 +563,6 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
                 stateStore,
                 leaseStore,
                 identity,
-                handoffProvider,
                 settings,
                 ownership,
                 childRunIntents = Mockito.mock(ChildRunIntentStore.class),
@@ -646,10 +597,9 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
 
     @Test
     void aNonEmptyScanAdvancesTheRound() {
-        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-legacy", "LEGACY")));
-        when(runMapper.findById("run-legacy")).thenReturn(run("run-legacy", "LEGACY"));
-        ownedByThisProcess("run-legacy");
-        when(legacyHandoff.handOff("run-legacy")).thenReturn(true);
+        when(coordinationStore.scanDue(10)).thenReturn(List.of(candidate("run-scan", "DUAL_POOL_V2")));
+        when(runMapper.findById("run-scan")).thenReturn(run("run-scan", "DUAL_POOL_V2"));
+        ownedByThisProcess("run-scan");
 
         handler.scanRunnableRuns(10);
 
@@ -717,16 +667,17 @@ class DatabaseDualPoolWorkHandlerRoutingTest {
     }
 
     /**
-     * 空闲路径上收口查询仍然执行：所有权在场时，到期候选与本地受理集合都为空，连续三轮也只跳过
-     * 轮次推进，不跳过收口。
+     * 空闲路径上收尾查询仍然执行：所有权在场时，到期候选与本地受理集合都为空，连续三轮也只跳过
+     * 轮次推进，不跳过处理。
      */
     @Test
     void anIdleRoundStillSweepsTerminalResidueBeforeSkippingTheRound() {
         RunOwnershipGateway ownership = Mockito.mock(RunOwnershipGateway.class);
         when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION));
+        when(ownership.currentDeploymentId()).thenReturn(DEPLOYMENT_ID);
         DatabaseDualPoolWorkHandler withOwnership =
                 handlerWith(TestSchedulerSettings.propertyOnly(), ownership);
-        when(coordinationStore.scanDueForDeployment(eq(DEPLOYMENT_ID), nullable(String.class), anyInt()))
+        when(coordinationStore.scanDueInScope(eq(DEPLOYMENT_ID), nullable(String.class), anyInt()))
                 .thenReturn(List.of());
 
         for (int round = 0; round < 3; round++) {

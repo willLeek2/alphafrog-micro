@@ -493,7 +493,7 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
     }
 
 
-    /** 实际接收器、请求解析器及用户准入守卫连用；数据库行更新由 mapper 边界模拟。 */
+    /** 实际接收器、请求解析器及用户准入守卫连用；数据库行更新由 mapper 范围模拟。 */
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"1,1,false", "0,0,false", "0,1,true"})
     void sqlReplayRequiresFreeSessionAndUnchangedOriginalClaim(int otherQueries, int renewed, boolean created)

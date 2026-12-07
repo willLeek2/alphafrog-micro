@@ -7,7 +7,7 @@ import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 
 /**
- * 业务单测的 gateway 夹具：给被测类一个固定部署身份，或按需放行归属判定。
+ * 业务单测的 gateway 预置数据：给被测类一个固定部署身份，或按需放行归属判定。
  *
  * <p>只用于测试。归属判定本身的真实行为（本代际放行、他代际拒绝、身份缺失抛错）由
  * {@link RunOwnershipGatewayTest} 覆盖。</p>

@@ -3,7 +3,6 @@ package world.willfrog.agentlangchain.control.dualpool;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.util.List;
 
@@ -32,8 +31,7 @@ public class PersistentRootRunResolver implements RootRunResolver {
 
     @Override
     public List<String> listReservedRootRunIds(String afterRootRunId, int limit) {
-        DeploymentIdentity identity = ownership.requireIdentity();
-        return childRunIntentStore.listReservedRootRunIdsForDeployment(afterRootRunId, limit,
-                identity.deploymentId(), identity.laneTag());
+        return childRunIntentStore.listReservedRootRunIdsInScope(afterRootRunId, limit,
+                ownership.currentDeploymentId(), ownership.currentLaneTag());
     }
 }

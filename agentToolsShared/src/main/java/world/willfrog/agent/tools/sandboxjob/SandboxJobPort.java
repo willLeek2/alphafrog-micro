@@ -5,7 +5,7 @@ import java.util.Objects;
 /**
  * 沙箱作业的统一窄接口：提交、查询、停止。
  *
- * <p>第七步之前，十多个类各自引用 `PythonSandboxService` 与两套请求/响应类型；新增一个
+ * <p>本次改造之前，十多个类各自引用 `PythonSandboxService` 与两套请求/响应类型；新增一个
  * 异步工具要改几十处。现在每个工具实现一份本接口，在 {@link SandboxJobAdapterRegistry}
  * 里按工具名（任务类型）登记；调用方只从注册表取端口，不直接依赖沙箱服务的 RPC 类型。</p>
  *

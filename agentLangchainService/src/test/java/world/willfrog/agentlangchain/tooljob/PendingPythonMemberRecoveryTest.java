@@ -94,6 +94,8 @@ class PendingPythonMemberRecoveryTest {
         item.setClaimedBy("old-process");
         when(ownership.requireIdentity()).thenReturn(
                 new DeploymentIdentity("beta-test", "gen-" + "1".repeat(64)));
+        when(ownership.currentDeploymentId()).thenReturn("beta-test");
+        when(ownership.currentLaneTag()).thenReturn((String) null);
         AgentRun run = new AgentRun();
         run.setId("run-1");
         run.setLaneTag("lane-test");

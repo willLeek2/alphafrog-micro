@@ -220,16 +220,17 @@ class Stage3GlobalStateMapperBindingTest {
     }
 
     /**
-     * 冻结合同：三个调度器版本共用一份候选，选出来之后按每一行自己冻结的版本交给对应入口。
+     * 冻结合同：建资格记录与收候选都不按版本分家，候选集合对历史版本的行同样开放。
      *
      * <p>给某一个版本单独开一份候选，等于让它在另一套轮次里插队：两边的先后没有可比性，
-     * 「谁等得更久」也就无从判断。所以建资格记录与收候选这两步都不按版本分家。</p>
+     * 「谁等得更久」也就无从判断。代码里只保留一个可执行版本，但库里的历史行仍走同一份候选，
+     * 由执行层读到后安全跳过。</p>
      */
     @Test
-    void theCandidateSetIsSharedByEverySchedulerVersion() {
+    void theCandidateSetDoesNotSplitBySchedulerVersion() {
         assertThat(java.util.Arrays.stream(SchedulerVersion.values()).map(Enum::name))
-                .as("合同里的三种版本；多出一种时这条断言会挡下来，路由要显式决定它走哪条路")
-                .contains("LEGACY", "DUAL_POOL_V1", "DUAL_POOL_V2");
+                .as("代码里只剩一个可执行版本；多出一个时要显式决定它走哪条执行链")
+                .containsExactly("DUAL_POOL_V2");
 
         String ensure = sql("RunCoordinationMapper", "ensure");
         assertThat(ensure)

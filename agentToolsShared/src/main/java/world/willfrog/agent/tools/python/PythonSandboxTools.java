@@ -151,7 +151,7 @@ public class PythonSandboxTools {
     /**
      * 014-new-03：收割产物落盘与幂等登记的公共实现。三个终态出口共用：
      * 本类的 terminalSideEffect 回调、TerminalFormatContextFactory、
-     * ToolJobFinalizer 挂起恢复路径；可选注入，纯单元测试未接 Spring 时为 null。
+     * WaitMemberResultReceiver 的挂起恢复路径；可选注入，纯单元测试未接 Spring 时为 null。
      */
     @Autowired(required = false)
     private RunOutputArtifactHarvester runOutputArtifactHarvester;
@@ -1490,7 +1490,7 @@ public class PythonSandboxTools {
         return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), null);
     }
 
-    /** 带失败类别的重载：构造点掌握具体原因（如容量准入的具体拒绝原因）时显式覆盖兜底映射。 */
+    /** 带失败类别的重载：构造点掌握具体原因（如容量准入的具体拒绝原因）时显式覆盖默认映射。 */
     private PromptText fail(String tool, String code, Object message, Map<String, Object> details,
                         ToolFailureCategory category) {
         return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), category);

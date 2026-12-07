@@ -24,7 +24,7 @@ import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutio
 /**
  * 认领表：哪一次模型调用拿走了哪一个脚本回合。
  *
- * <p>这张表是夹具唯一的消费位置。以前位置在进程内存里，进程一重启就没了，已经规划过的 Run
+ * <p>这张表是预置数据唯一的消费位置。以前位置在进程内存里，进程一重启就没了，已经规划过的 Run
  * 只能按失败处理；现在位置落库，而且是按「调用身份」落的：同一次调用（同一条 Run、同一个节点、
  * 同一段、同一模型回合）重启后重做时报同一个身份，拿回同一个回合；新的调用身份才会去领下一个
  * 声明回合。两件事因此同时成立：重启能接着跑，同一条 Run 上两个节点并行也各拿各的。</p>
@@ -35,7 +35,7 @@ import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutio
  * 拿同一个回合），要么换下一个声明回合再试。所以「谁先谁后」不影响结果，只影响重试次数。</p>
  *
  * <p>内容摘要在认领时一起核对：这条 Run 第一次领回合时把当时那份脚本的摘要写进认领行，之后每一次
- * 重放都要求当前脚本的摘要一致。夹具行被原位改过时会当场拒绝，而不是照着新内容跑出一次说不清是
+ * 重放都要求当前脚本的摘要一致。预置数据行被原位改过时会当场拒绝，而不是照着新内容跑出一次说不清是
  * 哪一版场景的验收。</p>
  */
 @Component
@@ -58,7 +58,7 @@ public class FixtureCallStore {
      * 认领一次调用的回合。
      *
      * @param runId     正在跑的那条 Run
-     * @param fixtureId 这条 Run 用的夹具编号（进证据）
+     * @param fixtureId 这条 Run 用的预置数据编号（进证据）
      * @param scenarioId 场景编号（进证据）
      * @param script    读回来的脚本
      * @param identity  这次调用的身份
@@ -72,25 +72,25 @@ public class FixtureCallStore {
                        FixtureCallIdentity identity) {
         if (runId == null || runId.isBlank() || fixtureId == null || script == null || identity == null) {
             throw refuse("acceptance_fixture_call_identity_missing",
-                    "认领模型回合时缺了 Run、夹具或调用身份，认不出这是哪一次调用");
+                    "认领模型回合时缺了 Run、预置数据或调用身份，认不出这是哪一次调用");
         }
         Optional<Claim> existing = findClaim(runId, identity.describe());
         if (existing.isPresent()) {
             return replayed(runId, script, existing.get());
         }
-        // 第一次为这条 Run 认领时把场景声明写下来：夹具行之后过期或被删，验收结论也还能核对。
+        // 第一次为这条 Run 认领时把场景声明写下来：预置数据行之后过期或被删，验收结论也还能核对。
         recordScenario(runId, fixtureId, scenarioId, script);
         List<FrozenModelScript.TurnDeclaration> candidates = script.candidatesFor(identity);
         if (candidates.isEmpty()) {
             throw refuse("acceptance_fixture_no_declared_turn",
-                    "夹具 " + fixtureId + "（场景 " + scenarioId + "）里没有任何回合声明回答这一次调用："
+                    "预置数据 " + fixtureId + "（场景 " + scenarioId + "）里没有任何回合声明回答这一次调用："
                             + "调用身份 " + identity.describe() + "，脚本声明的回合是 "
                             + script.declarationSummary());
         }
         for (FrozenModelScript.TurnDeclaration candidate : candidates) {
             int inserted = insertClaim(runId, fixtureId, scenarioId, script, identity, candidate);
             if (inserted == 1) {
-                log.info("验收夹具按调用身份发出一个回合: runId={} fixture={} 身份={} 回合={} 声明={}",
+                log.info("验收预置数据按调用身份发出一个回合: runId={} fixture={} 身份={} 回合={} 声明={}",
                         runId, fixtureId, identity.describe(), candidate.turnIndex(), candidate.describe());
                 return new Claim(candidate.turnIndex(), identity.describe(), candidate.describe(),
                         candidate.optional(), script.digest(), OffsetDateTime.now());
@@ -113,7 +113,7 @@ public class FixtureCallStore {
                                              String scenarioId,
                                              FixtureCallIdentity identity,
                                              List<FrozenModelScript.TurnDeclaration> candidates) {
-        String detail = "夹具 " + fixtureId + "（场景 " + scenarioId + "）里声明回答这一次调用的回合"
+        String detail = "预置数据 " + fixtureId + "（场景 " + scenarioId + "）里声明回答这一次调用的回合"
                 + "都已经被别的调用领走了：调用身份 " + identity.describe() + "，可以领的回合是 "
                 + candidates.stream().map(FrozenModelScript.TurnDeclaration::describe).toList();
         if (nodeWildcardHitMultipleNodes(identity, candidates)) {
@@ -143,7 +143,7 @@ public class FixtureCallStore {
     /**
      * 把这条 Run 用的场景声明写下来。
      *
-     * <p>第一次认领时写，写在夹具行还在的时候：之后夹具过期、被停用或被删掉，都不影响事后核对
+     * <p>第一次认领时写，写在预置数据行还在的时候：之后预置数据过期、被停用或被删掉，都不影响事后核对
      * 「这次验收要求哪些回复发生」。同一条 Run 只写一次；已经写过时要求摘要一致——内容被改过
      * 时这里也会拒绝，而不是让一次验收悄悄换一版场景。</p>
      *
@@ -168,7 +168,7 @@ public class FixtureCallStore {
         if (!script.digest().equals(recorded)) {
             throw refuse("acceptance_fixture_content_changed",
                     "这条 Run 一开始用的是脚本摘要 " + recorded + "，现在读回来的是 " + script.digest()
-                            + "：同一条 Run 跑的过程中夹具内容被改过，这一次验收说不清用的是哪一版");
+                            + "：同一条 Run 跑的过程中预置数据内容被改过，这一次验收说不清用的是哪一版");
         }
         if (inserted == 0) {
             log.info("这条 Run 的场景声明已经写过了，读回赢家核对摘要一致: runId={} 摘要={}", runId, recorded);
@@ -210,7 +210,7 @@ public class FixtureCallStore {
      * 规则点错了字段名或序号时一声不响，一条成员都打不中。两种情况下那次验收看起来都像跑完了。
      * 这个结论落在库里，验收执行器与排查都能按 Run 直接读，不必自己拼脚本、策略与执行记录。</p>
      *
-     * @return 核对结论；这条 Run 不是夹具 Run（没有场景快照）时返回空
+     * @return 核对结论；这条 Run 不是预置数据 Run（没有场景快照）时返回空
      */
     public Optional<Map<String, Object>> recordVerdict(String runId) {
         List<Map<String, Object>> scenarios = jdbcTemplate.query("""
@@ -241,11 +241,11 @@ public class FixtureCallStore {
         List<FixtureRuleHitStore.RuleHit> ruleHits = ruleHitStore.hitsOf(runId);
         FixtureScenarioVerdict verdict;
         try {
-            // 快照里存的是「这次要求发生哪些调用、点名哪些调用」；核对是对着它算，不再去读夹具行
+            // 快照里存的是「这次要求发生哪些调用、点名哪些调用」；核对是对着它算，不再去读预置数据行
             //（可能已经回收）。
             verdict = FixtureScenarioVerdict.evaluate(declarationsOf(scenario), ruleFacts, claimedTurns, ruleHits);
         } catch (Exception broken) {
-            log.error("夹具场景声明的快照读不出来，这条 Run 的必答回合没法核对: runId={} reason={}",
+            log.error("预置数据场景声明的快照读不出来，这条 Run 的必答回合没法核对: runId={} reason={}",
                     runId, broken.getMessage());
             return Optional.empty();
         }
@@ -273,20 +273,20 @@ public class FixtureCallStore {
                 ruleDetail,
                 runId);
         if (!verdict.missing().isEmpty()) {
-            log.error("验收夹具脚本有必答回合没有发生，这次验收不能算通过: runId={} fixture={} 没发生的回合={}",
+            log.error("验收预置数据脚本有必答回合没有发生，这次验收不能算通过: runId={} fixture={} 没发生的回合={}",
                     runId, scenario.get("fixtureId"), verdict.missing());
         }
         if (!verdict.missingRules().isEmpty()) {
-            log.error("验收夹具的放行策略有规则一次都没打中成员，这次验收不能算通过: runId={} fixture={} 没打中的规则={}",
+            log.error("验收预置数据的放行策略有规则一次都没打中成员，这次验收不能算通过: runId={} fixture={} 没打中的规则={}",
                     runId, scenario.get("fixtureId"), verdict.missingRules());
         }
         if (!verdict.unappliedRules().isEmpty()) {
-            log.error("验收夹具的放行策略有规则打中了成员但动作没有生效，这次验收不能算通过: "
+            log.error("验收预置数据的放行策略有规则打中了成员但动作没有生效，这次验收不能算通过: "
                             + "runId={} fixture={} 动作没生效的规则={}",
                     runId, scenario.get("fixtureId"), verdict.unappliedRules());
         }
         if (!verdict.overHitRules().isEmpty()) {
-            log.error("验收夹具的放行策略有规则越界打中了别的成员，这次验收不能算通过: "
+            log.error("验收预置数据的放行策略有规则越界打中了别的成员，这次验收不能算通过: "
                             + "runId={} fixture={} 越界命中的规则={}",
                     runId, scenario.get("fixtureId"), verdict.overHitRules());
         }
@@ -341,11 +341,11 @@ public class FixtureCallStore {
             }
             return objectMapper.writeValueAsString(declarations);
         } catch (Exception broken) {
-            throw new IllegalStateException("夹具场景声明写不成 JSON：" + broken.getMessage(), broken);
+            throw new IllegalStateException("预置数据场景声明写不成 JSON：" + broken.getMessage(), broken);
         }
     }
 
-    /** 把落库的声明快照读回成声明清单：核对用的是它，不是现在那份夹具内容。 */
+    /** 把落库的声明快照读回成声明清单：核对用的是它，不是现在那份预置数据内容。 */
     private List<FrozenModelScript.TurnDeclaration> declarationsOf(Map<String, Object> scenario) throws Exception {
         JsonNode declarations = objectMapper.readTree(String.valueOf(scenario.get("declarationsJson")));
         List<FrozenModelScript.TurnDeclaration> rebuilt = new ArrayList<>();
@@ -398,11 +398,11 @@ public class FixtureCallStore {
     private Claim replayed(String runId, FrozenModelScript script, Claim stored) {
         if (!script.digest().equals(stored.scriptDigest())) {
             throw refuse("acceptance_fixture_content_changed",
-                    "这条 Run 一开始用的是脚本摘要 " + stored.scriptDigest() + "，现在读回来的夹具脚本摘要是 "
-                            + script.digest() + "：同一条 Run 跑的过程中夹具内容被改过，这一次验收说不清用的是哪一版，"
+                    "这条 Run 一开始用的是脚本摘要 " + stored.scriptDigest() + "，现在读回来的预置数据脚本摘要是 "
+                            + script.digest() + "：同一条 Run 跑的过程中预置数据内容被改过，这一次验收说不清用的是哪一版，"
                             + "只能按失败处理");
         }
-        log.info("验收夹具按调用身份重放同一个回合: runId={} 身份={} 回合={}", runId, stored.callIdentity(),
+        log.info("验收预置数据按调用身份重放同一个回合: runId={} 身份={} 回合={}", runId, stored.callIdentity(),
                 stored.turnIndex());
         return new Claim(stored.turnIndex(), stored.callIdentity(), stored.declaredFor(),
                 stored.optional(), stored.scriptDigest(), stored.claimedAt());

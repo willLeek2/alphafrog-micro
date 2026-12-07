@@ -32,12 +32,12 @@ import java.util.Map;
 /**
  * 等待组沙箱调用的派发骨架。
  *
- * <p>第七步之后只剩第二版调度这一条路径：一次模型回复里的异步工具先由挂起语句整组落库，
+ * <p>本次改造之后只剩第二版调度这一条路径：一次模型回复里的异步工具先由挂起语句整组落库，
  * 派发线程再逐个建沙箱任务，把任务编号与完整证明交回成员行。这里承载与具体工具无关的
  * 部分：容量预留、请求装配、创建裁决、名额过户与派发证明的拼装；工具只提供请求、运行器、
  * 结果与计量四个适配器。</p>
  *
- * <p>第一版的运行级锚点路径（准备、附着、快路径轮询、DAG 租约与挂起移交）随第七步删除，
+ * <p>第一版的运行级锚点路径（准备、附着、快路径轮询、DAG 租约与挂起移交）随本次改造删除，
  * 不再保留兼容分支。</p>
  */
 public final class SandboxToolJobLifecycle {
@@ -136,7 +136,7 @@ public final class SandboxToolJobLifecycle {
                         ? "DATA_ANALYSIS_TASK_TOO_LARGE"
                         : "DATA_ANALYSIS_SERVER_BUSY";
                 // 名额不足与请求规模超限是明确的容量约束语义；其余 BUSY 原因（恢复中、预留身份冲突、
-                // 非法恢复）不猜类别，走码默认兜底，原码与具体原因文案保留。
+                // 非法恢复）不猜类别，走码默认映射，原码与具体原因文案保留。
                 ToolFailureCategory capacityCategory =
                         admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
                                 || admission.reason() == CapacityAdmissionException.Reason.SERVER_BUSY

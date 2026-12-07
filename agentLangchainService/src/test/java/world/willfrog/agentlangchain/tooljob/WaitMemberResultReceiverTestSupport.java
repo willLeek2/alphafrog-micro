@@ -80,6 +80,8 @@ abstract class WaitMemberResultReceiverTestSupport {
         ownership = Mockito.mock(RunOwnershipGateway.class);
         Mockito.lenient().when(ownership.requireIdentity()).thenReturn(
                 new DeploymentIdentity("stage5a-test", "gen-" + "a".repeat(64)));
+        Mockito.lenient().when(ownership.currentDeploymentId()).thenReturn("stage5a-test");
+        Mockito.lenient().when(ownership.currentLaneTag()).thenReturn((String) null);
         nodeWorkItemStore = Mockito.mock(NodeWorkItemStore.class);
         sandboxService = Mockito.mock(PythonSandboxService.class);
         pythonSandboxTools = Mockito.mock(PythonSandboxTools.class);

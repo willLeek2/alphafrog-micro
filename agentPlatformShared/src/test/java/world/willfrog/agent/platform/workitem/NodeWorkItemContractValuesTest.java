@@ -61,10 +61,14 @@ class NodeWorkItemContractValuesTest {
     }
 
     @Test
-    void unknownSchedulerVersionFailsClosedInsteadOfFallingBackToLegacy() {
-        assertThat(SchedulerVersion.fromWire("LEGACY")).isEqualTo(SchedulerVersion.LEGACY);
-        assertThat(SchedulerVersion.fromWire("DUAL_POOL_V1")).isEqualTo(SchedulerVersion.DUAL_POOL_V1);
+    void unknownAndRetiredSchedulerVersionsFailClosed() {
         assertThat(SchedulerVersion.fromWire("DUAL_POOL_V2")).isEqualTo(SchedulerVersion.DUAL_POOL_V2);
+        assertThatThrownBy(() -> SchedulerVersion.fromWire("LEGACY"))
+                .as("已下线的旧路径不再被解析成可执行版本")
+                .isInstanceOf(UnknownSchedulerVersionException.class);
+        assertThatThrownBy(() -> SchedulerVersion.fromWire("DUAL_POOL_V1"))
+                .as("已下线的双池骨架不再被解析成可执行版本")
+                .isInstanceOf(UnknownSchedulerVersionException.class);
         assertThatThrownBy(() -> SchedulerVersion.fromWire("DUAL_POOL_V3"))
                 .isInstanceOf(UnknownSchedulerVersionException.class)
                 .hasMessageContaining("DUAL_POOL_V3");
@@ -73,30 +77,19 @@ class NodeWorkItemContractValuesTest {
                 .isInstanceOf(UnknownSchedulerVersionException.class);
         assertThatThrownBy(() -> SchedulerVersion.fromWire(" "))
                 .isInstanceOf(UnknownSchedulerVersionException.class);
+
+        assertThat(SchedulerVersion.isRetiredRaw("LEGACY")).isTrue();
+        assertThat(SchedulerVersion.isRetiredRaw(" DUAL_POOL_V1 ")).isTrue();
+        assertThat(SchedulerVersion.isRetiredRaw("DUAL_POOL_V2")).isFalse();
+        assertThat(SchedulerVersion.isRetiredRaw(null)).isFalse();
     }
 
     @Test
-    void existingRowsDefaultToLegacy() {
+    void theOnlyLiveVersionIsAFullDualPoolVersion() {
         assertThat(SchedulerVersion.DEFAULT_FOR_EXISTING_ROWS).isEqualTo(SchedulerVersion.DUAL_POOL_V2);
-        assertThat(SchedulerVersion.LEGACY.isDualPool()).isFalse();
-        assertThat(SchedulerVersion.DUAL_POOL_V1.isDualPool()).isTrue();
-        assertThat(SchedulerVersion.DUAL_POOL_V2.isDualPool())
-                .as("V2 不是「单工具锚点」那个版本，不能拿它当 V1 用")
-                .isFalse();
-    }
-
-    @Test
-    void dualPoolFamilyAndWaitGroupCapabilityAreSeparateQuestions() {
-        assertThat(SchedulerVersion.LEGACY.isDualPoolFamily()).isFalse();
-        assertThat(SchedulerVersion.DUAL_POOL_V1.isDualPoolFamily()).isTrue();
+        assertThat(SchedulerVersion.DUAL_POOL_V2.isDualPool()).isTrue();
         assertThat(SchedulerVersion.DUAL_POOL_V2.isDualPoolFamily()).isTrue();
-
-        assertThat(SchedulerVersion.LEGACY.usesWaitGroups()).isFalse();
-        assertThat(SchedulerVersion.DUAL_POOL_V1.usesWaitGroups())
-                .as("V1 用 Run 级单工具锚点，撑不起一个分段里的多个工具")
-                .isFalse();
         assertThat(SchedulerVersion.DUAL_POOL_V2.usesWaitGroups()).isTrue();
-
     }
 
     @Test

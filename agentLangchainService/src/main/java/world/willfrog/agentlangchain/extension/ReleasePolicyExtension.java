@@ -8,7 +8,7 @@ import java.util.Optional;
  * 结果放行策略的扩展点。
  *
  * <p>生产源码只依赖这个接口。默认实现对所有 Run 都返回空：没有策略，成员照原来的方式立刻收尾。
- * 验收构建里的实现按 Run 取夹具里的策略，返回一个会话句柄；同一个 Run 每次取到的是同一个会话，
+ * 验收构建里的实现按 Run 取预置数据里的策略，返回一个会话句柄；同一个 Run 每次取到的是同一个会话，
  * 压住计时这类进程内状态才不会每一轮清零。Run 走到终态时清理会话，并在这里写下这次验收的核对结论。</p>
  */
 public interface ReleasePolicyExtension {
@@ -18,7 +18,7 @@ public interface ReleasePolicyExtension {
      *
      * @param run 正在执行的 Run
      * @return 没有策略时为 {@link Optional#empty()}
-     * @throws ReleasePolicyUnavailableException 带了夹具编号但策略现在读不出来、内容被改过
+     * @throws ReleasePolicyUnavailableException 带了预置数据编号但策略现在读不出来、内容被改过
      */
     Optional<RunReleasePolicy> forRun(AgentRun run);
 

@@ -17,7 +17,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * 夹具读取与使用登记：列名、类型与「只有一行被改到才算用上」这三件事。
+ * 预置数据读取与使用登记：列名、类型与「只有一行被改到才算用上」这三件事。
  *
  * <p>这里的库是替身，验的是映射关系（列名写错、类型取错会当场露馅），不是 SQL 在真库上的行为；
  * 真库上验的是迁移 014 的表结构与约束。</p>
@@ -85,7 +85,7 @@ class AcceptanceFixtureStoreTest {
         when(jdbcTemplate.update(anyString(), any(), any(), any())).thenReturn(1);
         assertThat(store.recordUse(LANE, GENERATION, "fx-1")).isTrue();
 
-        // 一行都没改到：夹具在这中间被停用或过期了，调用方必须当成不可用。
+        // 一行都没改到：预置数据在这中间被停用或过期了，调用方必须当成不可用。
         when(jdbcTemplate.update(anyString(), any(), any(), any())).thenReturn(0);
         assertThat(store.recordUse(LANE, GENERATION, "fx-1")).isFalse();
 

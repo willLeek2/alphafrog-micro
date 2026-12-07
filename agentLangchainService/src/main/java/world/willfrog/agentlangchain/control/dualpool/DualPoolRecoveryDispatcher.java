@@ -12,7 +12,6 @@ import world.willfrog.agent.platform.wait.RecoveryNotification;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -231,9 +230,8 @@ public class DualPoolRecoveryDispatcher {
         if (limit <= 0) {
             return 0;
         }
-        DeploymentIdentity deployment = ownership.requireIdentity();
         List<RecoveryNotification> due = waitGroupStore.scanDueRecoveryNotifications(
-                deployment.deploymentId(), settings.processLaneTag(), limit);
+                ownership.currentDeploymentId(), settings.processLaneTag(), limit);
         scanned.addAndGet(due.size());
         int handled = 0;
         for (RecoveryNotification notification : due) {

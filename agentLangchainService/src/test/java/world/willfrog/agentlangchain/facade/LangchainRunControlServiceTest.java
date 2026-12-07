@@ -101,13 +101,17 @@ class LangchainRunControlServiceTest {
         retired.setSchedulerVersion("DUAL_POOL_V1");
         when(readService.requireWritableRun("r1", "u1")).thenReturn(retired);
 
-        IllegalStateException pauseError = assertThrows(IllegalStateException.class, () ->
-                service.pauseRun(PauseAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build()));
-        IllegalStateException resumeError = assertThrows(IllegalStateException.class, () ->
-                service.resumeRun(resumeRequest()));
+        world.willfrog.agentlangchain.control.LangchainRunRejectedException pauseError =
+                assertThrows(world.willfrog.agentlangchain.control.LangchainRunRejectedException.class, () ->
+                        service.pauseRun(PauseAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build()));
+        world.willfrog.agentlangchain.control.LangchainRunRejectedException resumeError =
+                assertThrows(world.willfrog.agentlangchain.control.LangchainRunRejectedException.class, () ->
+                        service.resumeRun(resumeRequest()));
 
-        assertEquals("历史调度器版本的运行不再支持暂停；请新建运行", pauseError.getMessage());
-        assertEquals("历史调度器版本的运行不再支持恢复；请新建运行", resumeError.getMessage());
+        assertEquals("retired_scheduler_version", pauseError.getReason());
+        assertEquals("retired_scheduler_version", resumeError.getReason());
+        assertEquals("retired_scheduler_version: 历史版本运行不再支持该操作", pauseError.getMessage());
+        assertEquals("retired_scheduler_version: 历史版本运行不再支持该操作", resumeError.getMessage());
         verify(runMapper, never()).pauseSnapshotWithTtl(
                 anyString(), anyString(), any(), anyString(), any());
         verify(runMapper, never()).resetForResume(anyString(), anyString(), any());

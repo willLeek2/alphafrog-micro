@@ -253,14 +253,14 @@ public interface NodeWorkItemMapper {
      * <p>未完成状态过滤与 {@link #listUnfinishedByRunSchedulerVersion} 相同。泳道标记为空时
      * 只取主表上 {@code lane_tag} 为空的行。</p>
      */
-    List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
+    List<NodeWorkItem> listUnfinishedByRunSchedulerVersionInScope(
             @Param("schedulerVersion") String schedulerVersion,
             @Param("deploymentId") String deploymentId,
             @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
     /** 按 Run 的调度器版本统计未完成分段，再限定在本进程所属的部署身份与泳道。 */
-    int countUnfinishedByRunSchedulerVersionForDeployment(
+    int countUnfinishedByRunSchedulerVersionInScope(
             @Param("schedulerVersion") String schedulerVersion,
             @Param("deploymentId") String deploymentId,
             @Param("laneTag") String laneTag);

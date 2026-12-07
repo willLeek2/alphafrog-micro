@@ -339,7 +339,9 @@ public class LangchainRunControlService {
         AgentRun run = runReadService.requireWritableRun(request.getId(), request.getUserId());
         rejectDirectChildControl(run);
         if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
-            throw new IllegalStateException("历史调度器版本的运行不再支持暂停；请新建运行");
+            // 稳定英文标记放在前面：网关按它做异常映射；中文原句供日志与直接调用方阅读。
+            throw new world.willfrog.agentlangchain.control.LangchainRunRejectedException(
+                    "retired_scheduler_version: 历史版本运行不再支持该操作", "retired_scheduler_version");
         }
         if (schedulerVersionPolicy != null) {
             schedulerVersionPolicy.versionOf(run);
@@ -379,7 +381,8 @@ public class LangchainRunControlService {
         AgentRun run = runReadService.requireWritableRun(request.getId(), request.getUserId());
         rejectDirectChildControl(run);
         if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
-            throw new IllegalStateException("历史调度器版本的运行不再支持恢复；请新建运行");
+            throw new world.willfrog.agentlangchain.control.LangchainRunRejectedException(
+                    "retired_scheduler_version: 历史版本运行不再支持该操作", "retired_scheduler_version");
         }
         if (run.getStatus() == AgentRunStatus.EXPIRED) {
             throw new IllegalStateException("run expired");

@@ -29,7 +29,7 @@ import static org.mockito.Mockito.when;
 import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutionException.refuse;
 
 /**
- * 执行层按 Run 找夹具：不带编号的走原路，带编号的要么拿到脚本模型，要么当场报错。
+ * 执行层按 Run 找预置数据：不带编号的走原路，带编号的要么拿到脚本模型，要么当场报错。
  *
  * <p>消费位置不在这个组件里了（在数据库的认领表里），所以这里要核的是「给的是脚本模型、
  * 每次调用要自己带身份、旧调度版本与读不出来的脚本一律拒绝」。</p>
@@ -56,7 +56,7 @@ class AcceptanceFixtureModelRegistryTest {
                 registry.stageForRun(run("run-1", "{\"execution_mode\":\"DAG\"}"));
 
         assertThat(stage).isEmpty();
-        // 普通 Run 连夹具表与部署身份都不碰，行为与从前完全一致。
+        // 普通 Run 连预置数据表与部署身份都不碰，行为与从前完全一致。
         verifyNoInteractions(store);
         verifyNoInteractions(identityProvider);
     }
@@ -70,7 +70,7 @@ class AcceptanceFixtureModelRegistryTest {
         AcceptanceFixtureModelRegistry.ScriptedStage first = registry.stageForRun(fixtureRun("fx-1")).orElseThrow();
         AcceptanceFixtureModelRegistry.ScriptedStage second = registry.stageForRun(fixtureRun("fx-1")).orElseThrow();
 
-        // 每一次都按夹具行当场建：位置不在进程里，所以「换个实例/重启之后」与第一次没有区别。
+        // 每一次都按预置数据行当场建：位置不在进程里，所以「换个实例/重启之后」与第一次没有区别。
         assertThat(first.model()).isInstanceOf(ScriptedChatModel.class);
         assertThat(second.model()).isInstanceOf(ScriptedChatModel.class);
         assertThat(first.fixtureId()).isEqualTo("fx-1");
@@ -100,7 +100,7 @@ class AcceptanceFixtureModelRegistryTest {
             throw new AssertionError("普通 Run 上不该去拼调用身份");
         });
 
-        // 普通 Run 的调用点不用为夹具分叉：真实模型原样返回，脚本模型返回绑好身份的那一个。
+        // 普通 Run 的调用点不用为预置数据分叉：真实模型原样返回，脚本模型返回绑好身份的那一个。
         assertThat(boundReal).isSameAs(real);
         assertThat(boundScripted).isNotSameAs(scripted).isInstanceOf(ChatModel.class);
     }
@@ -225,7 +225,7 @@ class AcceptanceFixtureModelRegistryTest {
         run.setUserId("7");
         run.setDeploymentId(LANE);
         run.setDeploymentGenerationId(GENERATION);
-        // 夹具只在「一个分段一次模型调用」的调度器版本下跑：默认按那个版本造数据。
+        // 预置数据只在「一个分段一次模型调用」的调度器版本下跑：默认按那个版本造数据。
         run.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
         try {
             run.setExt(objectMapper.writeValueAsString(Map.of("context_json", contextJson)));

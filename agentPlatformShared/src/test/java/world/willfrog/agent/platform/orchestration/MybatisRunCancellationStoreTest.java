@@ -21,7 +21,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 取消事务的终态写入与子行收口。
+ * 取消事务的终态写入与子行处理。
  *
  * <p>运行主表的长工具锚点列已随迁移 031 删除，取消不再有「只记意图、终态留给收尾器」的旧分支：
  * 同一笔事务里写运行终态，并把等待组、任务行、工作项与恢复通知一起改成取消。</p>

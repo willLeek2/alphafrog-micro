@@ -25,7 +25,7 @@ import java.util.Optional;
 /**
  * 运行级最终回答的执行器。
  *
- * <p>第七步删掉了第一版的单 todo 工具循环与修复回合：节点的模型回合与工具派发现在都走
+ * <p>本次改造删掉了第一版的单 todo 工具循环与修复回合：节点的模型回合与工具派发现在都走
  * {@link DualPoolWaitGroupNodeExecutor}，这里只保留所有节点结束后生成最终回答这一条路径。</p>
  *
  * <p>最终回答使用专用模型与端点（可以与执行阶段不同），user message 由
@@ -45,7 +45,7 @@ public class LangchainTodoNodeExecutor {
 
     @Autowired
     private RootTreeCallBudget rootTreeCallBudget;
-    /** 阶段模型扩展：普通构建里什么都不接管，带夹具的 Run 按调用身份拿脚本模型。 */
+    /** 阶段模型扩展：普通构建里什么都不接管，带预置数据的 Run 按调用身份拿脚本模型。 */
     @Autowired(required = false)
     private StageModelExtension stageModelExtension = StageModelExtension.NONE;
     @Autowired
@@ -99,8 +99,8 @@ public class LangchainTodoNodeExecutor {
      */
     private LangchainFinalAnswerAiService buildFinalAnswerAiService(LangchainWorkflowRequest request,
                                                                     PromptText userPrompt) {
-        // 写答案这一次的调用身份：哪条运行、哪一代计划。夹具按身份发脚本回合，同一条运行重做这一次
-        // （进程重启后接着写）也拿回同一份回复；不带夹具编号的运行这一步原样返回真实模型。
+        // 写答案这一次的调用身份：哪条运行、哪一代计划。预置数据按身份发脚本回合，同一条运行重做这一次
+        // （进程重启后接着写）也拿回同一份回复；不带预置数据编号的运行这一步原样返回真实模型。
         PromptText system = promptService.reactSystemPromptText();
         return ManagedPromptAiServices.withSystemMessage(AiServices.builder(LangchainFinalAnswerAiService.class)
                 .chatModel(promptModel(request, system, userPrompt)), system)

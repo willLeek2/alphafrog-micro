@@ -1,4 +1,4 @@
--- 第七步：下线 7 张测试控制表。
+-- 本次改造：下线 7 张测试控制表。
 --
 -- 这 7 张表只服务阶段三的验收控制记录（脚本模型、放行策略、人工扣留、故障强退注入）。
 -- 验收能力已经迁到只在 beta-acceptance 构建里编译的 src/acceptance 目录，正式库不再需要这些表。
@@ -11,7 +11,7 @@
 -- 6. alphafrog_agent_run_acceptance_fixture_policy：017 建表。
 -- 7. alphafrog_agent_run_acceptance_fixture_rule_hit：017 建表。
 --
--- 执行条件：第七步启用 beta-acceptance 的泳道验收完成后，由 Beta 负责人确认没有其他在途泳道
+-- 执行条件：本次改造启用 beta-acceptance 的泳道验收完成后，由 Beta 负责人确认没有其他在途泳道
 -- 依赖这些表，并先导出归档。没有别的表通过外键引用这 7 张表，删除顺序无关。
 -- 下行重建空表脚本：migrate/rollbacks/v1.5/032_agent_run_test_control_tables_cleanup_down.sql。
 --

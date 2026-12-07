@@ -398,7 +398,7 @@ class SqlQueryToolsTest {
         JsonNode failed = objectMapper.readTree(resultAdapter.formatTerminalResult(
                 view("FAILED", 1, "", "engine died"), null));
         assertEquals("QUERY_SANDBOX_FAILED", failed.path("error").path("code").asText());
-        // 等待组成员失败映射的兜底码：非取消一律 QUERY_EXECUTION_FAILED
+        // 等待组成员失败映射的默认码：非取消一律 QUERY_EXECUTION_FAILED
         assertEquals("QUERY_SANDBOX_FAILED", resultAdapter.errorCodeOf(view("FAILED", 1, "", "engine died")));
     }
 

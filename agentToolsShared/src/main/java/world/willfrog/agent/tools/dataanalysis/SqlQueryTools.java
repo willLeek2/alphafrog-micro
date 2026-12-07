@@ -407,7 +407,7 @@ public class SqlQueryTools {
                     ? "DATA_ANALYSIS_TASK_TOO_LARGE"
                     : "DATA_ANALYSIS_SERVER_BUSY";
             // 名额不足与请求规模超限是明确的容量约束语义；其余 BUSY 原因（恢复中、预留身份冲突、
-            // 非法恢复）不猜类别，走码默认兜底，原码与具体原因文案保留。
+            // 非法恢复）不猜类别，走码默认值，原码与具体原因文案保留。
             ToolFailureCategory capacityCategory =
                     admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
                             || admission.reason() == CapacityAdmissionException.Reason.SERVER_BUSY
@@ -828,7 +828,7 @@ public class SqlQueryTools {
         return ProducerPromptTexts.failure(objectMapper, "executeQuery", code, message, details, Map.of(), null);
     }
 
-    /** 带失败类别的重载：构造点掌握具体原因（如容量准入的具体拒绝原因）时显式覆盖兜底映射。 */
+    /** 带失败类别的重载：构造点掌握具体原因（如容量准入的具体拒绝原因）时显式覆盖默认映射。 */
     private PromptText fail(String code, Object message, Map<String, Object> details,
                         ToolFailureCategory category) {
         return ProducerPromptTexts.failure(objectMapper, "executeQuery", code, message, details, Map.of(), category);

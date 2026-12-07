@@ -28,7 +28,7 @@ class AsyncToolTaskMigrationSqlTest {
 
     @Test
     void upgradeCopiesEveryProofShapeWithoutGuessingTheVersion() {
-        assertThat(UPGRADE).as("子智能体等待成员在第一步仍按等待成员推进，不能跳过")
+        assertThat(UPGRADE).as("子智能体等待成员在此前改造仍按等待成员推进，不能跳过")
                 .doesNotContain("tool_name <> 'spawnSubAgent'");
         assertThat(UPGRADE).as("结构版本是字符串时按 1 处理，不能直接转整数")
                 .contains("jsonb_typeof(m.dispatch_proof_json -> 'schemaVersion') = 'number'");
@@ -38,7 +38,7 @@ class AsyncToolTaskMigrationSqlTest {
 
     @Test
     void upgradeClassifiesUnfinishedNormalToolsAsSyncTool() {
-        assertThat(UPGRADE).as("普通同步工具在第四步内联之前仍是未完结成员，不能被错标成等待子运行")
+        assertThat(UPGRADE).as("普通同步工具在只读工具内联改造内联之前仍是未完结成员，不能被错标成等待子运行")
                 .contains("WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')")
                 .contains("ELSE 'SYNC_TOOL' END");
         assertThat(UPGRADE).as("种类约束要同时接受三种任务")
@@ -79,7 +79,7 @@ class AsyncToolTaskMigrationSqlTest {
 
     @Test
     void upgradeRetiresTheChildIntentForeignKeyToTheOldMemberTable() {
-        assertThat(UPGRADE).as("第一步之后新成员只写新表，指向旧表的外键会让新建子运行意图在提交时被拒")
+        assertThat(UPGRADE).as("此前改造之后新成员只写新表，指向旧表的外键会让新建子运行意图在提交时被拒")
                 .contains("DROP CONSTRAINT agent_run_child_intent_member_fk;")
                 .doesNotContain("DROP CONSTRAINT IF EXISTS agent_run_child_intent_member_fk");
         assertThat(UPGRADE).as("这条外键由 018 必然建立，缺失说明目标库不对，不能跳过")

@@ -86,7 +86,7 @@ class FixtureScenarioVerdictTest {
 
     @Test
     void theSnapshotDeclarationsAreWhatTheVerdictIsComputedFrom() {
-        // 终态核对读的是当初落库的声明快照（夹具行可能已经回收），所以这里直接用声明清单算。
+        // 终态核对读的是当初落库的声明快照（预置数据行可能已经回收），所以这里直接用声明清单算。
         FrozenModelScript script = parse("""
                 {"turns":[{"for":{"stage":"answer"},"text":"答案"}]}
                 """);
@@ -99,7 +99,7 @@ class FixtureScenarioVerdictTest {
         assertThat(fromDeclarations.consumed()).isEqualTo(List.of(script.declarationAt(0).describe()));
     }
 
-    /** 放行策略点了名、但一条成员都没打中：夹具写错了字段名时就是这样，同样算这次验收没跑全。 */
+    /** 放行策略点了名、但一条成员都没打中：预置数据写错了字段名时就是这样，同样算这次验收没跑全。 */
     @Test
     void aRuleThatNeverHitAnyMemberIsNamedInsteadOfBeingSilentlyIgnored() {
         FrozenModelScript script = parse("""

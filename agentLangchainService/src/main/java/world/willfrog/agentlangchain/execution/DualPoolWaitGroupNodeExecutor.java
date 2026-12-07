@@ -130,7 +130,7 @@ public class DualPoolWaitGroupNodeExecutor {
     private final PlatformTransactionManager transactionManager;
     private final ResumedSegmentPublisher resumedSegmentPublisher;
     private final ObjectMapper objectMapper;
-    /** 阶段模型扩展：普通构建里什么都不接管，带夹具的 Run 按调用身份拿脚本模型。 */
+    /** 阶段模型扩展：普通构建里什么都不接管，带预置数据的 Run 按调用身份拿脚本模型。 */
     private StageModelExtension stageModelExtension = StageModelExtension.NONE;
     /** 修复回合判定器：恢复分段开始前从任务行现算；测试与不接任务存储的调用点保持为空。 */
     private PythonRepairRoundPlanner pythonRepairRoundPlanner;
@@ -216,7 +216,7 @@ public class DualPoolWaitGroupNodeExecutor {
         this.stageModelExtension = stageModelExtension == null ? StageModelExtension.NONE : stageModelExtension;
     }
 
-    /** 修复回合判定器：从同一次节点尝试的任务行派生；测试与不接任务存储的调用点保持为空。 */
+    /** 修复回合判定器：从同一次节点尝试的任务行计算；测试与不接任务存储的调用点保持为空。 */
     @Autowired(required = false)
     public void setPythonRepairRoundPlanner(PythonRepairRoundPlanner pythonRepairRoundPlanner) {
         this.pythonRepairRoundPlanner = pythonRepairRoundPlanner;
@@ -573,11 +573,11 @@ public class DualPoolWaitGroupNodeExecutor {
     /**
      * 这一次调用是否必须写等待成员并挂起分段。
      *
-     * <p>异步作业（沙箱长工具、等待子运行）需要。子运行创建从第五步起在父节点的模型回合事务里
+     * <p>异步作业（沙箱长工具、等待子运行）需要。子运行创建从子运行内联改造起在父节点的模型回合事务里
      * 直接完成，登记为内联工具，不再写成员行。其余工具都在当前分段当场执行。</p>
      */
     private static boolean requiresWaitMember(String toolName) {
-        // 挂起与否只看工具声明处的执行方式：第五步把 spawnSubAgent 的声明改回内联时，
+        // 挂起与否只看工具声明处的执行方式：子运行内联改造把 spawnSubAgent 的声明改回内联时，
         // 这里不需要跟着改，也不会因为漏改而留下第二条按工具名的判断。
         return AgentToolRegistry.executionMode(toolName) == AgentToolRegistry.ExecutionMode.ASYNC_JOB;
     }
@@ -1285,10 +1285,10 @@ public class DualPoolWaitGroupNodeExecutor {
                 ? ImmediateOutcome.none()
                 : releaseBatch.immediateOutcome(facts);
         if (outcome.designatedFailure()) {
-            // 验收夹具点名这条成员按失败收尾：工具当场真的成功了也记成失败，这正是这个场景要造出来的
+            // 验收预置数据点名这条成员按失败收尾：工具当场真的成功了也记成失败，这正是这个场景要造出来的
             // 「有一条成员失败、其余的照常」。工具的真实输出留在成员行里，失败原因单独写清楚。
             // 这条成员本来就是失败的（额度耗尽、控制信号中止、工具自己报错）时不覆盖真实原因：
-            // 覆盖掉会让排查的人以为是夹具把它弄失败的，夹具那句另记一处。
+            // 覆盖掉会让排查的人以为是预置数据把它弄失败的，预置数据那句另记一处。
             extra = new LinkedHashMap<>(extra);
             if (success) {
                 success = false;
@@ -1301,7 +1301,7 @@ public class DualPoolWaitGroupNodeExecutor {
             // 压住结果与等兄弟成员先落终态这两种规则，针对的是「结果以后才回来」的成员。这条成员在
             // 本次调用里没有进入等待（当场出结果，或者被额度、控制信号按失败中止），那两条动作没有
             // 可作用的对象。派发之前已经按工具名拦过一次，这里是最后一道：动作没有落到它身上，就不
-            // 能在终态核对里算成「压住过」或者「等过」，所以这一条按夹具自己的错误码收场，并把
+            // 能在终态核对里算成「压住过」或者「等过」，所以这一条按预置数据自己的错误码收场，并把
             // 「动作没有生效」写进证据。
             extra = new LinkedHashMap<>(extra);
             if (success) {
@@ -1399,7 +1399,7 @@ public class DualPoolWaitGroupNodeExecutor {
     /**
      * 模型没有给出工具调用身份时，给助手消息里的这条请求补一个只在本组内使用的名字。
      *
-     * <p>补名字只影响消息配对：等待成员的稳定身份仍然按「组 + 原始序号」派生（见
+     * <p>补名字只影响消息配对：等待成员的稳定身份仍然按「组 + 原始序号」计算（见
      * {@code WaitMemberIdentity}），不会因为这个占位名字变成一个「有身份的调用」。</p>
      */
     private AiMessage withSyntheticCallIds(AiMessage reply, List<ToolExecutionRequest> calls) {

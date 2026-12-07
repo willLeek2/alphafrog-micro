@@ -18,7 +18,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 创建路径上那道夹具门：带了编号就只能是「按夹具跑」或「当场报错」，没有第三条路。
+ * 创建路径上那道预置数据校验：带了编号就只能是「按预置数据跑」或「当场报错」，没有第三条路。
  */
 class AcceptanceFixtureGateTest {
 
@@ -36,7 +36,7 @@ class AcceptanceFixtureGateTest {
                 gate.admitRequestContext("{\"execution_mode\":\"DAG\"}", LANE, GENERATION);
 
         assertThat(admitted).isEmpty();
-        // 不带编号的普通请求：连开关都不读、夹具表一次都不查，行为与从前完全一致。
+        // 不带编号的普通请求：连开关都不读、预置数据表一次都不查，行为与从前完全一致。
         verifyNoInteractions(store);
         verifyNoInteractions(environment);
     }
@@ -57,7 +57,7 @@ class AcceptanceFixtureGateTest {
         assertThatThrownBy(() -> gate.admitRequestContext(context("fx-1", "DAG"), LANE, GENERATION))
                 .isInstanceOf(LangchainRunRejectedException.class)
                 .satisfies(e -> assertThat(reason(e)).isEqualTo("acceptance_fixture_disabled"));
-        // 控制面没开就不查库：夹具存不存在都无关紧要，这次请求一律不创建。
+        // 控制面没开就不查库：预置数据存不存在都无关紧要，这次请求一律不创建。
         verifyNoInteractions(store);
     }
 

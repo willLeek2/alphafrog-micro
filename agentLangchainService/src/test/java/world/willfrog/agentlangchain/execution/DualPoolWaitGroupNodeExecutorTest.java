@@ -85,7 +85,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
     @ValueSource(strings = {"WORKSPACE_DIRTY", "PYTHON_RISK_REJECTED"})
     @SuppressWarnings("unchecked")
     void immediatePythonRefusalKeepsItsFullFailureThroughTheRealDispatchChain(String errorCode) throws Exception {
-        // 真工具生成拒绝正文，真路由器判定 ok=false；只替换数据库、风险评估与远端 RPC 边界。
+        // 真工具生成拒绝正文，真路由器判定 ok=false；只替换数据库、风险评估与远端 RPC 范围。
         PythonSandboxTools pythonTools = spy(new PythonSandboxTools(objectMapper));
         ReflectionTestUtils.setField(pythonTools, "promptTexts", new world.willfrog.agent.tools.prompt.ProducerPromptTexts(promptFixture.reader()));
         ReflectionTestUtils.setField(pythonTools, "terminalPromptTexts", new world.willfrog.agent.platform.prompt.TerminalResultPromptTexts(promptFixture.reader()));

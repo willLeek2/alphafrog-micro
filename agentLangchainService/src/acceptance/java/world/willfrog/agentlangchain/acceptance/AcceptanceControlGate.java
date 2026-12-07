@@ -20,12 +20,12 @@ import java.util.Optional;
 /**
  * 创建 Run 之前的那道验收控制门。
  *
- * <p>请求上下文里带 {@code acceptanceControlId} 时，这里要么确认夹具表里这一行现在能用，
+ * <p>请求上下文里带 {@code acceptanceControlId} 时，这里要么确认预置数据表里这一行现在能用，
  * 要么直接报错；不存在「这一行不可用就照普通请求跑一遍」这条路。这一行只提供放行策略，
  * 不接管整条 Run 的模型回复。</p>
  *
  * <p>父请求也可以用 {@code childAcceptanceControls} 点名特定的父工具成员，为对应子 Run 指定各自的
- * 控制行。没有编号和成员绑定的请求不查夹具表。夹具门已经处理过 {@code acceptanceFixtureId} 的请求，
+ * 控制行。没有编号和成员绑定的请求不查预置数据表。预置数据校验已经处理过 {@code acceptanceFixtureId} 的请求，
  * 这里仍会按自己的编号再查一次。</p>
  */
 @Component
@@ -35,10 +35,10 @@ public class AcceptanceControlGate {
     /** 请求上下文里的字段名；只带编号，带不了计划或模型内容。 */
     public static final String CONTEXT_FIELD = "acceptanceControlId";
 
-    /** 与夹具门同一套开关。 */
+    /** 与预置数据校验同一套开关。 */
     public static final String ENV_FLAG = AcceptanceFixtureGate.ENV_FLAG;
 
-    /** 与夹具门同一套泳道范围判断。 */
+    /** 与预置数据校验同一套泳道范围判断。 */
     public static final String LANE_SCOPE_PROPERTY = AcceptanceFixtureGate.LANE_SCOPE_PROPERTY;
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();

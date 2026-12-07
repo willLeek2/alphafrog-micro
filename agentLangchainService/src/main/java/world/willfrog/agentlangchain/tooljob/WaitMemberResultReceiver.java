@@ -47,7 +47,6 @@ import world.willfrog.agentlangchain.control.dualpool.RecoveryBackoff;
 import world.willfrog.agentlangchain.execution.WaitMemberResultPayload;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -86,17 +85,17 @@ public class WaitMemberResultReceiver {
     private static final String SUCCEEDED = "SUCCEEDED";
     private static final String CANCELED = "CANCELED";
     private static final String RESULT_LOST = "RESULT_LOST";
-    /** 夹具策略点了同一个等待组里不存在的成员时写的错误码。 */
+    /** 预置数据策略点了同一个等待组里不存在的成员时写的错误码。 */
     private static final String POLICY_PEER_UNKNOWN = "acceptance_fixture_policy_peer_unknown";
     /**
-     * 夹具这一侧读不出来（身份中途变了、本进程记住的夹具 Run 满了）时写的错误码。
+     * 预置数据这一侧读不出来（身份中途变了、本进程记住的预置数据 Run 满了）时写的错误码。
      *
      * <p>这类结论是「这次验收说不下去了」，不是「再等等就会好」：推后重试只会一轮一轮地重来，
      * 永远不给这条成员一个结论。按失败收尾、原因照实写，人和验收证据当场看得见。</p>
      */
     private static final String POLICY_UNREADABLE = "acceptance_fixture_policy_unreadable";
     /**
-     * 被夹具压住的成员，下一次查询时间往前推多少。
+     * 被预置数据压住的成员，下一次查询时间往前推多少。
      *
      * <p>比一轮的轮询间隔长：压住的成员每一轮都会被扫到，推得太短会让一批被压住的成员把每一轮的
      * 扫描名额占满，同一批里别的 Run 的成员就排不上（扫描按下次查询时间排序取一批）。推后这么久
@@ -231,8 +230,7 @@ public class WaitMemberResultReceiver {
     public int round() {
         rounds.incrementAndGet();
         OffsetDateTime now = OffsetDateTime.now();
-        DeploymentIdentity deployment = ownership.requireIdentity();
-        List<WaitMember> due = waitGroupStore.scanDueMembers(deployment.deploymentId(),
+        List<WaitMember> due = waitGroupStore.scanDueMembers(ownership.currentDeploymentId(),
                 settings.processLaneTag(), now,
                 settings.memberReceiverBatchSize().intValue());
         scanned.addAndGet(due.size());
@@ -308,7 +306,7 @@ public class WaitMemberResultReceiver {
             return;
         }
 
-        // 验收夹具的放行策略：被压住的成员这一轮不去接结果，放行点被控制面标成已放行之后才继续。
+        // 验收预置数据的放行策略：被压住的成员这一轮不去接结果，放行点被控制面标成已放行之后才继续。
         // 放在问沙箱之前，免得压住的每一轮都去拉一次已经有结论的结果。
         RunReleasePolicy releasePolicy = null;
         ReleaseDecision decision = null;
@@ -329,11 +327,11 @@ public class WaitMemberResultReceiver {
                 }
             }
         } catch (ReleasePolicyUnavailableException e) {
-            // 策略读不出来：这条成员按失败收尾，原因写成夹具这一侧给的错误码。**照样走正常那条路**，
+            // 策略读不出来：这条成员按失败收尾，原因写成预置数据这一侧给的错误码。**照样走正常那条路**，
             // 先问沙箱拿到真实终态、把名额与用量收干净，再落失败——绕开真实终态收尾会让已经派发的
             // 名额永远还回去，这条成员也就永远停在这里。
             decision = ReleaseDecision.refuse(POLICY_UNREADABLE, e.getMessage());
-            log.warn("夹具这一侧读不出来，这条成员按失败收尾：group={} member={} 原因={}",
+            log.warn("预置数据这一侧读不出来，这条成员按失败收尾：group={} member={} 原因={}",
                     group.getId(), memberKey(member), e.getMessage());
         }
 
@@ -342,9 +340,10 @@ public class WaitMemberResultReceiver {
             return;
         }
 
-        // 端口按成员自己携带的工具名取：结果接收不再认识具体是哪个沙箱工具。
-        SandboxJobPort port = SandboxJobAdapterRegistry.findPort(member.getToolName()).orElse(null);
-        if (port == null) {
+        // 端口与请求适配器都按成员自己携带的工具名取：结果接收不再认识具体是哪个沙箱工具。
+        SandboxJobAdapters adapters = SandboxJobAdapterRegistry.find(member.getToolName()).orElse(null);
+        SandboxJobPort port = adapters == null ? null : adapters.port();
+        if (port == null || adapters.request() == null) {
             defer(member, now, "sandbox_port_unavailable");
             return;
         }
@@ -354,11 +353,11 @@ public class WaitMemberResultReceiver {
             TaskLookup lookup = lookupByOperation(proof, port);
             if (lookup.taskId() == null) {
                 if (lookup.notFound()) {
-                    if (WaitMemberDurableRequestResolver.hasValidRequest(proof)) {
+                    if (WaitMemberDurableRequestResolver.hasValidRequest(proof, adapters.request())) {
                         // 新版证明已经在首次 RPC 前保存完整请求。按原编号再查并原样重发，
                         // 不能因为当前未找到就抢先写取消墓碑。
                         WaitMemberDurableRequestResolver.Resolution resolution =
-                                WaitMemberDurableRequestResolver.resolveOutcome(proof, port,
+                                WaitMemberDurableRequestResolver.resolveOutcome(proof, port, adapters.request(),
                                         () -> renewQueryReplayClaim(member, group, run, proof));
                         if (resolution.workspaceRefusalCode() != null) {
                             WaitMemberDispatchProof refused = proof.withWorkspaceRefusal(
@@ -460,7 +459,8 @@ public class WaitMemberResultReceiver {
         String resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
                 member.getToolCallId(), false, PromptText.runtimeData("Python workspace rejected the task: " + code),
                 Map.of("errorCode", code, "errorDetail", "Python workspace rejected the task: " + code,
-                        "retryable", false), maxMemberResultChars);
+                        WaitMemberResultPayload.EXIT_REASON, WaitMemberResultPayload.WORKSPACE_REFUSAL,
+                        "retryable", false, WaitMemberResultPayload.REPAIR_PENDING, false), maxMemberResultChars);
         MemberCompletionResult result = persistMemberCompletion(new MemberCompletionRequest(
                 member.getGroupId(), member.getMemberIdentity(), WaitMemberState.FAILED,
                 resultJson, member.getExternalOperationId(), group.getPlanGeneration(),
@@ -481,7 +481,7 @@ public class WaitMemberResultReceiver {
      * 一条被压住的成员在计时表里的键。
      *
      * <p>成员身份按现有合同只在同一个等待组内唯一，所以键要带上组：不同 Run、不同等待组复用同一个
-     * 工具调用编号时，只用成员身份做键会让两条成员的计时互相覆盖或互相删掉，兜底放行就会提前或延后。</p>
+     * 工具调用编号时，只用成员身份做键会让两条成员的计时互相覆盖或互相删掉，超时放行就会提前或延后。</p>
      */
     private static String memberKey(WaitMember member) {
         return member.getGroupId() + "|" + member.getMemberIdentity();
@@ -517,12 +517,12 @@ public class WaitMemberResultReceiver {
     /**
      * 写成员终态并把放行交给恢复分发器。
      *
-     * <p>三种「按失败记」的来源有先后：{@code refusal}（夹具策略拒绝，例如点名了组里没有的成员）
-     * 优先，其次是夹具点名按失败收尾，最后才是沙箱自己给的失败。夹具点名的是「这次调用按失败算」，
-     * 而这条成员本来就已经失败时留真实原因、把夹具那句另记一处——把真因覆盖掉，排查时会误以为是
-     * 夹具把它弄失败的。</p>
+     * <p>三种「按失败记」的来源有先后：{@code refusal}（预置数据策略拒绝，例如点名了组里没有的成员）
+     * 优先，其次是预置数据点名按失败收尾，最后才是沙箱自己给的失败。预置数据点名的是「这次调用按失败算」，
+     * 而这条成员本来就已经失败时留真实原因、把预置数据那句另记一处——把真因覆盖掉，排查时会误以为是
+     * 预置数据把它弄失败的。</p>
      *
-     * <p>用量记录按沙箱自己的终态写（见 {@link WaitMemberSettlement#settle}）：夹具点名失败只是
+     * <p>用量记录按沙箱自己的终态写（见 {@link WaitMemberSettlement#settle}）：预置数据点名失败只是
      * 验收要看的结果，这一次外部调用真的发生过、真的占了名额，账要照实记。</p>
      */
     private void finish(WaitMember member,
@@ -584,7 +584,7 @@ public class WaitMemberResultReceiver {
             extra.put("errorCode", refusalCode);
             extra.put("errorDetail", refusalDetail);
         } else if (designated != null) {
-            // 夹具点名这条成员按失败收尾：照常走失败路径（名额与用量照旧结算），
+            // 预置数据点名这条成员按失败收尾：照常走失败路径（名额与用量照旧结算），
             // 已经把结果拿回来的话也把结果留在成员行里，失败原因单独写清楚。
             success = false;
             designatedApplied = true;
@@ -599,15 +599,26 @@ public class WaitMemberResultReceiver {
             extra.put("errorCode", failureCode);
         }
         if (!success) {
-            // 修复回合的判定只从任务行的这三个顶层值派生：结束分类区分用户代码失败与基础设施故障，
-            // 可重试标记取沙箱明示值（没有就按不可重试），修复标记只在「用户代码非零退出且不可重试」
-            // 时为真。夹具点名失败照旧写真实终态值，判重集合包含它，但它不构成可修复失败。
-            String exitReason = terminal.result().exitReason() == null ? "" : terminal.result().exitReason();
-            boolean retryable = Boolean.TRUE.equals(terminal.result().retryable());
-            extra.put(WaitMemberResultPayload.EXIT_REASON, exitReason);
-            extra.put(WaitMemberResultPayload.RETRYABLE, retryable);
-            extra.put(WaitMemberResultPayload.REPAIR_PENDING,
-                    !retryable && WaitMemberResultPayload.NON_ZERO_EXIT.equalsIgnoreCase(exitReason));
+            // 修复回合的判定只从任务行的这几个顶层值计算。只有沙箱真实终态失败才写结束分类：
+            // 输出超长、验收策略改判失败、工作区拒绝都不是沙箱对用户代码下的结论，写进去会被
+            // 当成「沙箱真实失败」误判。可重试标记保留沙箱原值（没有就是 null，不补成 false），
+            // 修复标记只在「沙箱真实失败、沙箱显式说了不可重试、用户代码非零退出、且没有被验收
+            // 策略改判」时为真；预置数据点名或拒绝造成的失败不进入修复回合。
+            boolean sandboxFailure = !resolved.success() && !oversized;
+            String exitReason = terminal.result().exitReason();
+            Boolean retryable = terminal.result().retryable();
+            if (sandboxFailure) {
+                extra.put(WaitMemberResultPayload.EXIT_REASON,
+                        exitReason == null ? "" : exitReason);
+                if (retryable != null) {
+                    extra.put(WaitMemberResultPayload.RETRYABLE, retryable);
+                }
+                boolean policyOverride = refusalCode != null || designatedApplied;
+                extra.put(WaitMemberResultPayload.REPAIR_PENDING,
+                        !policyOverride
+                                && Boolean.FALSE.equals(retryable)
+                                && WaitMemberResultPayload.NON_ZERO_EXIT.equalsIgnoreCase(exitReason));
+            }
         }
         String resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
                 member.getToolCallId(), success, resolved.output(), extra, maxMemberResultChars);
@@ -686,7 +697,7 @@ public class WaitMemberResultReceiver {
      * 按工具原文写入成员终态。
      *
      * <p>写不进去就向外抛出，由工作项的租约与领取轮次决定下一次重试；不再用短失败载荷改写
-     * 一次已经成功的结果——那会把成功改写成失败，是这一步要消除的旧兜底。</p>
+     * 一次已经成功的结果——那会把成功改写成失败，是这一步要消除的旧做法。</p>
      */
     private MemberCompletionResult persistMemberCompletion(MemberCompletionRequest request, WaitMember member,
                                                            String taskId) {

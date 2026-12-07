@@ -36,7 +36,6 @@ import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissin
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.search.SearchTools;
-import world.willfrog.agent.tools.subagent.SubAgentControlHandler;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
@@ -57,9 +56,9 @@ import java.util.concurrent.TimeUnit;
 /**
  * 工具调用统一路由器，是 LLM 决定调用工具后，所有业务工具的执行入口。
  *
- * <p>可路由工具名集合由 {@link AgentToolRegistry#declaredToolNames()} 派生，
- * 本路由器只负责分发已在注册表中声明的工具。spawnSubAgent / waitForSubAgent
- * 由 D06 的 {@link SubAgentControlHandler} 提供控制语义；声明、目录与路由同时生效。</p>
+ * <p>可路由工具名集合由 {@link AgentToolRegistry#declaredToolNames()} 计算，
+ * 本路由器只负责分发已在注册表中声明的工具。spawnSubAgent 与 waitForSubAgent 由执行层的
+ * 子运行桥在进入本类之前分流，不在这里保留分支。</p>
  *
  * <p>agentLangchainService 的 {@code ToolRouterToolExecutor} 只负责把 LC4j 的 tool call
  * 接入本类；真正的业务语义在本类：是否允许调用、是否超预算、是否命中缓存、
@@ -178,13 +177,6 @@ public class ToolRouter {
     @Autowired(required = false)
     private ToolWeightedLimitService toolWeightedLimitService;
 
-    /**
-     * D06 子代理控制实现。共享 Router 不依赖 LangChain4j；生产实现由
-     * agentLangchainService 注入。缺少实现时返回稳定的不可用错误，绝不落到
-     * UNSUPPORTED_TOOL，也不会启动临时线程或使用进程内假实现。
-     */
-    @Autowired(required = false)
-    private SubAgentControlHandler subAgentControlHandler;
     /**
      * 014-data-04 promoteDatasetToPlatform 工具实现。可选注入（@Autowired(required = false)），
      * 与上面几个可选依赖同理：不改构造签名（既有 new ToolRouter 调用点不受影响）；Bean 不在
@@ -470,7 +462,7 @@ public class ToolRouter {
     /**
      * 返回路由器支持的全部工具名集合。
      *
-     * <p>集合内容由 {@link AgentToolRegistry#declaredToolNames()} 派生，代表平台的
+     * <p>集合内容由 {@link AgentToolRegistry#declaredToolNames()} 计算，代表平台的
      * 生产声明面，而不是当前 run 一定可用的工具列表。 capability gate 以注册表元数据
      * 为准；实际执行仍由 executeDirect 中的能力校验决定。</p>
      *
@@ -1016,14 +1008,6 @@ public class ToolRouter {
                         toIntOrNull(params.get("offset"), params.get("arg2")),
                         toIntOrNull(params.get("limit"), params.get("arg3"))
                 ));
-                case "spawnSubAgent" -> subAgentControlHandler == null
-                        ? PromptText.runtimeData(subAgentUnavailable(toolName))
-                        : selectOutput(classified, () -> subAgentControlHandler.spawn(params),
-                        () -> subAgentControlHandler.spawnPrompt(params));
-                case "waitForSubAgent" -> subAgentControlHandler == null
-                        ? PromptText.runtimeData(subAgentUnavailable(toolName))
-                        : selectOutput(classified, () -> subAgentControlHandler.waitFor(params),
-                        () -> subAgentControlHandler.waitForPrompt(params));
                 default -> PromptText.runtimeData(unsupported(toolName));
             };
         } catch (PythonRiskReplayEvidenceMissingException missing) {
@@ -1079,8 +1063,7 @@ public class ToolRouter {
 
     /**
      * promoteDatasetToPlatform 的稳定不可用应答：PromoteDatasetTool Bean 不在时使用，
-     * 形态与 {@link #subAgentUnavailable(String)} 一致，错误码为 TOOL_UNAVAILABLE，
-     * 不空指针、不落 UNSUPPORTED_TOOL。
+     * 错误码为 TOOL_UNAVAILABLE，不空指针、不落 UNSUPPORTED_TOOL。
      */
     private String promoteUnavailable(String toolName) {
         return writeJson(Map.of(
@@ -1090,17 +1073,6 @@ public class ToolRouter {
                 "error", Map.of(
                         "code", "TOOL_UNAVAILABLE",
                         "message", "promoteDatasetToPlatform is unavailable in this runtime",
-                        "details", Map.of())));
-    }
-
-    private String subAgentUnavailable(String toolName) {
-        return writeJson(Map.of(
-                "ok", false,
-                "tool", nvl(toolName),
-                "data", Map.of(),
-                "error", Map.of(
-                        "code", "SUB_AGENT_UNAVAILABLE",
-                        "message", "Sub-agent execution is unavailable in this runtime",
                         "details", Map.of())));
     }
 
@@ -1154,7 +1126,7 @@ public class ToolRouter {
      * 拼接为逗号分隔字符串供 {@code PythonStaticPrecheckService.check} 与
      * {@code PythonSandboxTools.executePython} 5 形参 overload 使用。</p>
      *
-     * <p><b>非对称契约（Cindy round 2 review cleanup 拍板）</b>：legacy 位置参数
+     * <p><b>非对称契约（）</b>：legacy 位置参数
      * {@code arg1} <b>不</b>进 manifest 命名空间 — 历史上 dataset / manifest 共用
      * {@code arg1} 时存在「同一 {@code arg1=1} 同时进 dataset_ids 和 manifest_ids」的
      * 歧义。修正后：
@@ -1417,7 +1389,7 @@ public class ToolRouter {
      * 序列化 payload 为 JSON 字符串。
      *
      * <p>若主序列化失败（极少见，例如循环引用），退化为返回包含
-     * JSON_SERIALIZE_ERROR 错误码的兜底 JSON；若兜底 JSON 也序列化失败，
+     * JSON_SERIALIZE_ERROR 错误码的默认 JSON；若默认 JSON 也序列化失败，
      * 最终返回硬编码字符串 {@code "{\"ok\":false}"}，确保始终返回合法 JSON。</p>
      */
     private String writeJson(Object payload) {
@@ -1447,7 +1419,7 @@ public class ToolRouter {
      * <p>优先按用户隔离（{@code user:<userId>}）；无用户上下文时按 run 隔离
      * （{@code run:<runId>}），不同匿名 run 互不命中；二者皆无则返回空串，
      * 由缓存层 fail-closed 跳过共享缓存读写，绝不退化为可跨租户串线的
-     * {@code global} 兜底。AgentContext 当前无 session 身份概念，run 即匿名隔离单元。</p>
+     * {@code global} 为默认范围。AgentContext 当前无 session 身份概念，run 即匿名隔离单元。</p>
      */
     private String resolveScope() {
         String userId = AgentContext.getUserId();

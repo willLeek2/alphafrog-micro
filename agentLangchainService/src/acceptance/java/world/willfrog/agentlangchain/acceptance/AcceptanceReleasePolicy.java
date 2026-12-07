@@ -17,7 +17,7 @@ import java.util.Set;
 import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutionException.refuse;
 
 /**
- * 夹具里冻结的结果放行与指定失败策略。
+ * 预置数据里冻结的结果放行与指定失败策略。
  *
  * <p>作用点是「外部任务的结果被接回来的那一步」：按选择器点名某一次调用，可以要求它的结果压到某个
  * 放行点被打开才落终态，可以要求它等同一个等待组里的别的成员先落终态，也可以点名让它按失败收尾。
@@ -29,11 +29,11 @@ import static world.willfrog.agentlangchain.acceptance.AcceptanceFixtureExecutio
  * 给的，同一个编号在别的节点、别的分段、别的模型回合里可以再出现一次（模型完全可能每次都从
  * {@code call_1} 开始编号）；少写任何一个组级字段，规则都会连带命中同一个 Run 里后面的某个等待组
  * （计划重建后有同名节点，同一个节点的后续分段里成员序号会重新从 0 开始）。写全之后，一条选择器在整条
- * Run 里只指得出一条成员，压住、等待、按失败收尾的对象才与夹具作者点名的那一条是同一个。</p>
+ * Run 里只指得出一条成员，压住、等待、按失败收尾的对象才与验收场景作者点名的那一条是同一个。</p>
  *
  * <p>匹配的结果按「一条成员最多被一条规则点名」核对：一条规则同时命中同一批里的两条以上成员、
  * 或者两条规则点名了同一条成员，都当场拒绝。{@code allExternalTasks} 是例外：这一条规则会打中
- * 本组里每一个对得上的外部作业。夹具写错了要当场说清哪一条规则对不上，不能让一次验收
+ * 本组里每一个对得上的外部作业。预置数据写错了要当场说清哪一条规则对不上，不能让一次验收
  * 跑出个说不清压住了谁的结果。</p>
  *
  * <p>放行点是一条由受限控制面写入的库记录（{@code alphafrog_agent_run_release_point}），
@@ -57,7 +57,7 @@ public final class AcceptanceReleasePolicy {
      *
      * <p>写全这一级才唯一：等待组就是「哪一次模型回合的那一批工具调用」，这一段里的每个字段都能
      * 在别的等待组里再出现一次（计划重建后有同名节点、同一个节点的下一段里分段号不同但节点号相同）。
-     * 少写一个，规则就可能连带命中同一 Run 里后面的某个等待组，压住、放行、判失败的对象就不是夹具
+     * 少写一个，规则就可能连带命中同一 Run 里后面的某个等待组，压住、放行、判失败的对象就不是预置数据
      * 作者点名的那一条。计划代际也算在里面：计划重建之后节点号会重新从同一个名字开始。</p>
      */
     public static final Set<String> GROUP_KEYS =
@@ -67,7 +67,7 @@ public final class AcceptanceReleasePolicy {
      * 选择器里「组里哪一条成员」这一级的字段：没写 {@code operationId} 时 {@code memberSeq} 要写，
      * {@code toolCallId} 可以再写。写了非空 {@code operationId} 时，组内序号可以不写。
      *
-     * <p>组内序号是夹具作者自己排出来的（这一批里第几个工具调用），与模型给不给编号无关；
+     * <p>组内序号是验收场景作者自己排出来的（这一批里第几个工具调用），与模型给不给编号无关；
      * 工具调用编号是模型给的，写了就一起比对，模型给出的编号与脚本写的不一样时这条规则不命中。
      * 外部作业身份是派发时按工具调用编出来的稳定编号，同一条 Run 里唯一。</p>
      */
@@ -280,10 +280,10 @@ public final class AcceptanceReleasePolicy {
     /**
      * 读一份放行策略。
      *
-     * @param fixtureId    夹具编号，报错与证据里都用它点名
+     * @param fixtureId    预置数据编号，报错与证据里都用它点名
      * @param policyJson   {@code dispatch_policy_json} 列的原文
      * @param objectMapper 仓库里注入的 JSON 解析器
-     * @return 解析好的策略；一条规则都没有时返回空（这条夹具不管放行）
+     * @return 解析好的策略；一条规则都没有时返回空（这条预置数据不管放行）
      * @throws AcceptanceFixtureExecutionException 策略读不出来：不是 JSON、有不认得的字段、
      *                                             选择器写不清点名的是哪一条成员、一条规则写了两种动作
      *                                             或什么都没写、放行点名字是空的、等兄弟成员的关系等不出头
@@ -339,7 +339,7 @@ public final class AcceptanceReleasePolicy {
             }
         }
         if (rules.isEmpty()) {
-            // 一条规则都没有的策略管不了任何事，当成「这条夹具不管放行」处理。
+            // 一条规则都没有的策略管不了任何事，当成「这条预置数据不管放行」处理。
             return Optional.empty();
         }
         rejectUnwaitableRules(fixtureId, rules);
@@ -351,7 +351,7 @@ public final class AcceptanceReleasePolicy {
         return fixtureId;
     }
 
-    /** 这份策略原文的 sha-256：同一条 Run 跑的过程中夹具行被原位改过时，重读会对不上。 */
+    /** 这份策略原文的 sha-256：同一条 Run 跑的过程中预置数据行被原位改过时，重读会对不上。 */
     public String digest() {
         return digest;
     }
@@ -364,7 +364,7 @@ public final class AcceptanceReleasePolicy {
         return rules.size();
     }
 
-    /** 兜底：压住多少秒还没人放行就照常收尾；0 表示不设兜底（一直压着）。 */
+    /** 超时保护：压住多少秒还没人放行就照常收尾；0 表示不设超时限制（一直压着）。 */
     public int maxHoldSeconds() {
         return maxHoldSeconds;
     }
@@ -387,7 +387,7 @@ public final class AcceptanceReleasePolicy {
             boolean allowsMany = MATCH_ALL_EXTERNAL_TASKS.equals(rule.match());
             if (!allowsMany && hits.size() > 1) {
                 throw refuse("acceptance_fixture_policy_ambiguous",
-                        "夹具 " + fixtureId + " 的放行策略里，" + rule.describe() + " 同时命中同一批里的 "
+                        "预置数据 " + fixtureId + " 的放行策略里，" + rule.describe() + " 同时命中同一批里的 "
                                 + hits.size() + " 条成员（"
                                 + hits.stream().map(MemberFacts::describe).toList()
                                 + "）：一条规则只该点名一条成员，写得更具体一点");
@@ -399,7 +399,7 @@ public final class AcceptanceReleasePolicy {
                 Rule other = claimedBy.putIfAbsent(hit.describe(), rule);
                 if (other != null) {
                     throw refuse("acceptance_fixture_policy_ambiguous",
-                            "夹具 " + fixtureId + " 的放行策略里，" + other.describe() + " 与 " + rule.describe()
+                            "预置数据 " + fixtureId + " 的放行策略里，" + other.describe() + " 与 " + rule.describe()
                                     + " 点名了同一条成员（" + hit.describe() + "）：同一条成员只该被一条规则点名，"
                                     + "两条规则会互相盖掉对方");
                 }
@@ -428,7 +428,7 @@ public final class AcceptanceReleasePolicy {
      * @param target 这条规则点名的成员（要等的成员不能是它自己）
      * @param group  这个等待组里的全部成员
      * @throws AcceptanceFixtureExecutionException 点名了组里没有的成员、一个选择器命中两条以上成员
-     *                                             （说明夹具写不清等的是哪一条），或者这条规则要等自己
+     *                                             （说明预置数据写不清等的是哪一条），或者这条规则要等自己
      *                                             ——等自己永远等不到头，写法一对上就当场说清
      */
     public List<MemberFacts> peersOf(Rule rule, MemberFacts target, List<MemberFacts> group) {
@@ -442,13 +442,13 @@ public final class AcceptanceReleasePolicy {
             }
             if (hits.isEmpty()) {
                 throw refuse("acceptance_fixture_policy_peer_unknown",
-                        "夹具 " + fixtureId + " 的放行策略里，" + rule.describe() + " 要等的成员 "
+                        "预置数据 " + fixtureId + " 的放行策略里，" + rule.describe() + " 要等的成员 "
                                 + selectorText(peerSelector) + " 不在这个等待组里（这一组是："
                                 + group.stream().map(MemberFacts::describe).toList() + "）");
             }
             if (hits.size() > 1) {
                 throw refuse("acceptance_fixture_policy_ambiguous",
-                        "夹具 " + fixtureId + " 的放行策略里，" + rule.describe() + " 要等的成员 "
+                        "预置数据 " + fixtureId + " 的放行策略里，" + rule.describe() + " 要等的成员 "
                                 + selectorText(peerSelector) + " 在这个等待组里对上了 "
                                 + hits.size() + " 条成员（"
                                 + hits.stream().map(MemberFacts::describe).toList()
@@ -457,7 +457,7 @@ public final class AcceptanceReleasePolicy {
             MemberFacts peer = hits.get(0);
             if (target != null && peer.equals(target)) {
                 throw refuse("acceptance_fixture_policy_peer_unknown",
-                        "夹具 " + fixtureId + " 的放行策略里，" + rule.describe() + " 要等自己（"
+                        "预置数据 " + fixtureId + " 的放行策略里，" + rule.describe() + " 要等自己（"
                                 + peer.describe() + "）先落终态，这条永远等不到头");
             }
             peers.add(peer);
@@ -471,7 +471,7 @@ public final class AcceptanceReleasePolicy {
      * <p>读策略时按选择器写法比对只能查出「写法一样的那类圈」；同一个组里两条成员互相等、写法却不同
      * （一条写 {@code {"nodeId":"n1","memberSeq":0}}，另一条写 {@code {"memberSeq":1}}）时，只有拿到
      * 这个组里到底有哪几条成员才判得出来。这件事必须在派发之前判：绕成圈的那几条成员会一直压着，
-     * 除了兜底时限没有别的出路，而一个外部作业都还没建出来时停住不用还任何账。</p>
+     * 除了超时放行时限没有别的出路，而一个外部作业都还没建出来时停住不用还任何账。</p>
      *
      * @param group   这个等待组里的全部成员
      * @param matches 这一批里每条规则打中了谁
@@ -493,7 +493,7 @@ public final class AcceptanceReleasePolicy {
             Set<MemberFacts> onPath = new LinkedHashSet<>();
             if (findCycleInGroup(start, waitingOn, onPath, path)) {
                 throw refuse("acceptance_fixture_policy_ambiguous",
-                        "夹具 " + fixtureId + " 的放行策略里，这个等待组内的等待关系绕成了一整圈："
+                        "预置数据 " + fixtureId + " 的放行策略里，这个等待组内的等待关系绕成了一整圈："
                                 + String.join(" → ", path.stream().map(MemberFacts::describe).toList())
                                 + "：这几条成员互相等，谁都等不到头");
             }
@@ -543,7 +543,7 @@ public final class AcceptanceReleasePolicy {
             List<MemberFacts> candidates = candidatesOf(rule, group);
             if (MATCH_UNIQUE_EXTERNAL_TASK.equals(rule.match()) && candidates.size() > 1) {
                 throw refuse("acceptance_control_bind_ambiguous",
-                        "夹具 " + fixtureId + " 的放行策略里，" + rule.describe()
+                        "预置数据 " + fixtureId + " 的放行策略里，" + rule.describe()
                                 + " 的 uniqueExternalTask 对上了 " + candidates.size()
                                 + " 条成员（operationId="
                                 + candidates.stream().map(MemberFacts::operationId).toList()
@@ -800,7 +800,7 @@ public final class AcceptanceReleasePolicy {
      * 点名的等待关系要等得出头：不许自己等自己，也不许绕成一圈。
      *
      * <p>这两类写法只从策略本身就能判出来，所以读策略这一步就拒绝，不等派发成员之后才发现：等不出头的
-     * 关系会让那几条成员一直压着，除了兜底时限或人来收拾，没有别的出路；夹具写错了就该当场说清是哪
+     * 关系会让那几条成员一直压着，除了超时放行时限或人来收拾，没有别的出路；预置数据写错了就该当场说清是哪
      * 几条成员绕住了，而不是让一次验收跑出个看不出原因的等待。</p>
      *
      * <p>判据用的是选择器的规范写法：两条规则的选择器写法一样时才算同一个点。也就是「写法一样的那类
@@ -909,6 +909,6 @@ public final class AcceptanceReleasePolicy {
 
     private static AcceptanceFixtureExecutionException invalid(String fixtureId, String detail) {
         return refuse("acceptance_fixture_policy_invalid",
-                "夹具 " + fixtureId + " 的放行策略读不出来，" + detail);
+                "预置数据 " + fixtureId + " 的放行策略读不出来，" + detail);
     }
 }

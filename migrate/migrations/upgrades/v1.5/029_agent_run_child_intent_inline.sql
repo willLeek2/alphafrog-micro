@@ -1,4 +1,4 @@
--- 第五步：子运行改为在创建调用当场开一个短事务直接创建。
+-- 子运行内联改造：子运行改为在创建调用当场开一个短事务直接创建。
 --
 -- 这张意图表不再承担「待投递队列」职责：新路径只在同一个短事务里写一行已受理的账本记录，
 -- 用来保持根树身份、子运行容量与取消收尾的既有读法；不再写 child_outbox，也不再要求
@@ -25,7 +25,7 @@ ALTER TABLE alphafrog_agent_run_child_intent
     CHECK ((parent_wait_group_id IS NULL) = (parent_member_identity IS NULL));
 
 -- 新路径的幂等键：同一个父运行、计划代际、节点、节点尝试、分段、模型回合与工具调用编号
--- 只对应一个子运行。分段与模型回合必须一起进索引：子运行编号的派生也用了它们，两者不一致时，
+-- 只对应一个子运行。分段与模型回合必须一起进索引：子运行编号的计算也用了它们，两者不一致时，
 -- 同一节点尝试的不同分段会被并成一次创建，同一分段的下一个模型回合会被误判成重放。
 -- 历史行（父等待组非空）不参与这条索引，仍由 operation_id 与 child_run_id 的唯一约束去重；
 -- 原先按父等待成员唯一的约束已删除，新路径不再按等待成员去重。
@@ -36,8 +36,8 @@ CREATE UNIQUE INDEX idx_agent_run_child_intent_inline_call
     WHERE parent_wait_group_id IS NULL;
 
 COMMENT ON COLUMN alphafrog_agent_run_child_intent.segment_sequence IS
-    '第五步子运行创建时的父分段序号；历史行为空。';
+    '子运行内联改造子运行创建时的父分段序号；历史行为空。';
 COMMENT ON COLUMN alphafrog_agent_run_child_intent.model_turn IS
-    '第五步子运行创建时的父模型回合；历史行为空。';
+    '子运行内联改造子运行创建时的父模型回合；历史行为空。';
 COMMENT ON COLUMN alphafrog_agent_run_child_intent.member_seq IS
-    '第五步子运行创建时在模型回复里的工具调用序号；历史行为空。';
+    '子运行内联改造子运行创建时在模型回复里的工具调用序号；历史行为空。';

@@ -48,7 +48,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
         executor.setStageModelExtension(new AcceptanceStageModelExtension(null));
     }
 
-    /** 夹具点名按失败收尾：工具当场成功，写进成员行的也是失败，并写清是场景点名的。 */
+    /** 预置数据点名按失败收尾：工具当场成功，写进成员行的也是失败，并写清是场景点名的。 */
     @Test
     void aDesignatedMemberFailsEvenThoughItsToolSucceededInPlace() {
         dispatcher.requiresOperationId = true;
@@ -79,9 +79,9 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
     }
 
     /**
-     * 策略要等的成员不在这一批里：夹具写错了，建组与派发之前就停住，一个外部作业都不建。
+     * 策略要等的成员不在这一批里：预置数据写错了，建组与派发之前就停住，一个外部作业都不建。
      *
-     * <p>这种等待关系永远等不到头（除了兜底时限没人会来放行），所以它不该等到成员派发出去、名字
+     * <p>这种等待关系永远等不到头（除了超时放行时限没人会来放行），所以它不该等到成员派发出去、名字
      * 对不上时才被发现。</p>
      */
     @Test
@@ -97,7 +97,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
                         .orElseThrow();
 
         assertThatThrownBy(() -> executor.executeSegment(firstSegment(List.of(), policy)))
-                .as("夹具自己写错了，错误码要能让验收证据直接引用")
+                .as("预置数据自己写错了，错误码要能让验收证据直接引用")
                 .hasMessageContaining("acceptance_fixture_policy_peer_unknown")
                 .hasMessageContaining("memberSeq=9");
         assertThat(store.groupRows()).as("停在这一步：一个等待组、一条成员、一个外部作业都没建")
@@ -110,7 +110,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
      * 同一个编号在下一段再出现时，只写「第 0 段」的规则不该打中它。
      *
      * <p>工具调用编号是模型给的，模型完全可能每一段都从 {@code call_1} 开始编号。规则只写编号时
-     * 会连带命中下一段的成员，点名对象就不是夹具作者想说的那一条。</p>
+     * 会连带命中下一段的成员，点名对象就不是验收场景作者想说的那一条。</p>
      */
     @Test
     void aRuleThatNamesOneSegmentDoesNotHitTheSameCallIdInTheNextSegment() {
@@ -162,7 +162,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
     /**
      * 这一批里两条成员互相等（写法还不同）：拿到这一批成员就判得出这一圈，派发之前停住。
      *
-     * <p>绕成圈的等待关系谁都等不到头，除了兜底时限没有别的出路；一个外部作业都还没建出来时停住，
+     * <p>绕成圈的等待关系谁都等不到头，除了超时放行时限没有别的出路；一个外部作业都还没建出来时停住，
      * 不用还任何账。</p>
      */
     @Test
@@ -289,7 +289,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
     /**
      * 策略点名按失败收尾的成员当场就出结果：这一条照失败落，动作真的落到它身上了。
      *
-     * <p>与压住那两条不同，指定失败不需要成员进入等待：工具的真实成功结果会被改写成夹具点名的
+     * <p>与压住那两条不同，指定失败不需要成员进入等待：工具的真实成功结果会被改写成预置数据点名的
      * 失败，落库之后才算「动作生效」。</p>
      */
     @Test
@@ -310,13 +310,13 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
         assertThat(store.memberRows(groupId)).extracting(row -> row.state)
                 .containsExactly(WaitMemberState.FAILED.name());
         verify(ruleHits).recordAction(RUN_ID, 0, FixtureRuleHitStore.APPLIED_FAILURE,
-                "成员按夹具点名的原因收成失败");
+                "成员按预置数据点名的原因收成失败");
     }
 
     /**
-     * 夹具 Run 上，分段执行器要把「这是哪一次调用」报给夹具。
+     * 预置数据 Run 上，分段执行器要把「这是哪一次调用」报给预置数据。
      *
-     * <p>报的身份必须含这条 Run、计划代际、节点、第几次尝试、第几段、段内第几次模型回合：夹具按身份
+     * <p>报的身份必须含这条 Run、计划代际、节点、第几次尝试、第几段、段内第几次模型回合：预置数据按身份
      * 发回复，身份报错或不报都会当场拒绝，不会换真实模型接着跑。</p>
      */
     @Test
@@ -352,7 +352,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
     @Test
     void eachSegmentGetsTheReplyDeclaredForItWhateverOrderTheyRunIn() {
         FixtureCallStore calls = mock(FixtureCallStore.class);
-        // 夹具按身份派发：这里把身份里的分段序号映射到给它声明的那一个回合。
+        // 预置数据按身份派发：这里把身份里的分段序号映射到给它声明的那一个回合。
         when(calls.claim(any(), any(), any(), any(), any())).thenAnswer(invocation -> {
             FixtureCallIdentity identity = invocation.getArgument(4);
             int sequence = Integer.parseInt(identity.scope().get("segmentSequence"));
@@ -374,7 +374,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
 
     private ScriptedChatModel scriptedModel(String scriptJson, FixtureCallStore calls) {
         FrozenModelScript script = FrozenModelScript.parse("fx-1", scriptJson, objectMapper);
-        // 这个替身里的夹具内容不会变：每次调用前重读拿到的就是同一份，摘要与建对象时一致。
+        // 这个替身里的预置数据内容不会变：每次调用前重读拿到的就是同一份，摘要与建对象时一致。
         return new ScriptedChatModel(RUN_ID, "fx-1", "scenario-a", script, calls,
                 () -> new ScriptedChatModel.FixtureScript("fx-1", "scenario-a", script));
     }

@@ -48,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code AF_STAGE3_PG_REQUIRED} 让缺连接串变成失败）。本机禁止起 Docker，证据要在负责人授权的外部
  * PostgreSQL 上执行。</p>
  *
- * <p>这些表只服务阶段三的验收控制记录，第七步起只有 {@code beta-acceptance} 构建里的代码还读写它们，
+ * <p>这些表只服务阶段三的验收控制记录，本次改造起只有 {@code beta-acceptance} 构建里的代码还读写它们，
  * 032 会把它们从正式库里删掉。所以本类运行在 032 之前的结构上：升级链到 025、007…021 与 027 整份重跑
  * 两遍、之后的一次性脚本只应用到 031（见 {@link Stage3MigrationPlan#oneShotScriptsKeepingTestTables()}），
  * 7 张表还在。默认构建的 {@link Stage3WaitContractPostgresTest} 应用到 032，不再带这些表的用例。</p>
@@ -426,7 +426,7 @@ class AcceptanceTablesPostgresTest {
             migrateKeepingTestTables(drill);
             assertTestTablesShape(drill);
 
-            drill.executeScript(Stage3MigrationPlan.STEP7_TEST_TABLES_SCRIPT);
+            drill.executeScript(Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
             assertThat(drill.count(TABLE_COUNT_SQL)).as("032 之后 7 张测试控制表都不在").isZero();
             assertThat(drill.count("SELECT count(*) FROM information_schema.tables "
                     + "WHERE table_schema = current_schema() AND table_name = 'alphafrog_agent_run'"))
@@ -435,7 +435,7 @@ class AcceptanceTablesPostgresTest {
             drill.executeWhole(Stage3MigrationPlan.step7TestTablesDowngradeScript(), "032 的下行重建空表脚本");
             assertTestTablesShape(drill);
 
-            drill.executeScript(Stage3MigrationPlan.STEP7_TEST_TABLES_SCRIPT);
+            drill.executeScript(Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
             assertThat(drill.count(TABLE_COUNT_SQL)).as("重建之后再执行一次 032，表再删一遍").isZero();
         } finally {
             dropSchema(drillSchema);
@@ -693,7 +693,7 @@ class AcceptanceTablesPostgresTest {
             executeWhole(MigrationStatements.read(name), name);
         }
 
-        /** 整份执行一段脚本文本（带自己的事务边界），报错时点名是哪一份。 */
+        /** 整份执行一段脚本文本（带自己的事务范围），报错时点名是哪一份。 */
         void executeWhole(String script, String label) throws Exception {
             try (Connection connection = source.getConnection();
                  Statement statement = connection.createStatement()) {

@@ -1,4 +1,4 @@
--- 第七步 032 的下行重建空表脚本：把被删除的 7 张测试控制表按原结构重建为空表。
+-- 本次改造 032 的下行重建空表脚本：把被删除的 7 张测试控制表按原结构重建为空表。
 --
 -- 使用方式：停服务，用 psql 执行本脚本（整份在一个事务里）：
 --     psql -v ON_ERROR_STOP=1 -f 032_agent_run_test_control_tables_cleanup_down.sql
@@ -8,6 +8,14 @@
 -- 只重建结构，不恢复数据：032 执行前归档的记录需要时另行导入。
 -- 建表语句不带 IF NOT EXISTS：某张表还在就说明 032 没有执行完，这里直接报错，不悄悄跳过。
 --
+-- 分两次交付（两阶段演练）：
+--   第一次：本脚本重建空表，并在同一个事务里删掉 032 的台账行；库回到「032 还没执行」的状态。
+--   第二次：按正常迁移流程再执行一次 032，确认删除脚本可以重复走通，演练到此结束。
+-- 台账行必须和建表在同一个事务里删除：只重建表不删台账，迁移工具会认为 032 已执行，
+-- 第二次执行就永远不会发生；只删台账不重建表，032 重跑时会因为表不存在而失败。
+-- schema_migrations 可能不存在（从未用过迁移工具的库）：用 to_regclass 判一下，不存在就跳过，
+-- 不在这里替操作者创建迁移工具的表。
+--
 -- 结构来源：005 建故障注入表，006 补 traffic_scope_id 非空列与 idx_agent_tool_job_fault_control_identity
 -- 索引；014 建验收控制记录表；015 建放行点表；016 建认领表与场景结论表；017 建策略快照表与
 -- 命中记录表，并给场景结论表补 5 个 policy_* 列。列、约束、索引与序列名都按原脚本；
@@ -15,7 +23,7 @@
 
 BEGIN;
 
--- 1. 故障注入表（005 + 006）。lane_id 实际保存部署标识；traffic_scope_id 是控制器派生的泳道标签。
+-- 1. 故障注入表（005 + 006）。lane_id 实际保存部署标识；traffic_scope_id 是控制器计算的泳道标签。
 CREATE TABLE alphafrog_agent_tool_job_fault_injection (
     id BIGSERIAL PRIMARY KEY,
     lane_id VARCHAR(128) NOT NULL,
@@ -61,7 +69,7 @@ COMMENT ON TABLE alphafrog_agent_tool_job_fault_injection IS
 COMMENT ON COLUMN alphafrog_agent_tool_job_fault_injection.lane_id IS
     'Agent 消费侧使用的 deployment_id；历史列名为 lane_id，暂时保留以兼容已发布代码。';
 COMMENT ON COLUMN alphafrog_agent_tool_job_fault_injection.traffic_scope_id IS
-    'Beta 控制器从部署状态派生的隔离泳道标签，用于阻止跨泳道写入和查询。';
+    'Beta 控制器从部署状态计算的隔离泳道标签，用于阻止跨泳道写入和查询。';
 
 -- 2. 验收控制记录表（014）：按泳道与部署代际提供冻结计划、冻结模型回合与结果放行策略。
 CREATE TABLE alphafrog_agent_run_acceptance_fixture (
@@ -278,5 +286,18 @@ COMMENT ON COLUMN alphafrog_agent_run_acceptance_fixture_rule_hit.selector_text 
 COMMENT ON COLUMN alphafrog_agent_run_acceptance_fixture_rule_hit.action_outcome IS
     '动作真的落到点名成员身上时的结果：hold_waiting（压住等放行点）、peer_waiting（等兄弟成员先落终态）、'
     'designated_failure（按失败收尾）；not_applied 表示点名了成员但动作没有生效。';
+
+-- 8. 删掉 032 的迁移台账行，让第二次交付可以重新执行 032。
+--    文件名精确匹配，避免误删别的模块同号迁移；迁移工具不存在时跳过。
+DO $$
+BEGIN
+    IF to_regclass('schema_migrations') IS NOT NULL THEN
+        DELETE FROM schema_migrations
+        WHERE version = '032'
+          AND filename = '032_agent_run_test_control_tables_cleanup.sql'
+          AND migration_type = 'sql';
+    END IF;
+END
+$$;
 
 COMMIT;

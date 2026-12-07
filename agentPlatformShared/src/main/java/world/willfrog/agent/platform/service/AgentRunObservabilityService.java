@@ -1078,13 +1078,13 @@ public class AgentRunObservabilityService {
     }
 
     /**
-     * 加载完整观测 JSON：优先从 Redis 取，失败时从 snapshotJson 的 observability 字段兜底。
+     * 加载完整观测 JSON：优先从 Redis 取，失败时从 snapshotJson 的 observability 字段作为替代。
      *
      * <p>这是查询接口的统一入口，被 run 详情查询、credits 计算等链路调用。
      * 若 Redis 中存在缓存，会顺便统计 traces 数量写入日志便于排查"trace 凭空消失"。</p>
      *
      * @param runId        Run ID
-     * @param snapshotJson DB 中的 snapshot JSON（作为 Redis 兜底来源）
+     * @param snapshotJson DB 中的 snapshot JSON（作为 Redis 替代来源）
      * @return 观测数据 JSON 字符串；都不存在时返回空字符串
      */
     public String loadObservabilityJson(String runId, String snapshotJson) {
@@ -1111,7 +1111,7 @@ public class AgentRunObservabilityService {
             return cached.get();
         }
 
-        // Redis miss：尝试从 snapshot.observability 字段读取（终态写回的最后一份兜底）
+        // Redis miss：尝试从 snapshot.observability 字段读取（终态写回的最后一份替代来源）
         Map<String, Object> snapshot = parseJsonObject(snapshotJson);
         Object observability = snapshot.get("observability");
         if (observability != null) {
@@ -1149,10 +1149,10 @@ public class AgentRunObservabilityService {
         try {
             ObservabilityState state = objectMapper.readValue(full, ObservabilityState.class);
             // summary 视图会保留 trace 数量和最新诊断状态，但移除完整 traces 列表。
-            // 这是 status/list 高频接口能承受的体积边界。
+            // 这是 status/list 高频接口能承受的体积范围。
             return safeWrite(buildSummaryMap(state));
         } catch (Exception e) {
-            // 反序列化失败时（可能是历史 schema 字段不匹配），按通用 Map 解析做兜底裁剪
+            // 反序列化失败时（可能是历史 schema 字段不匹配），按通用 Map 解析做替代裁剪
             Map<String, Object> parsed = parseJsonObject(full);
             return safeWrite(buildSummaryMap(parsed));
         }
@@ -1264,7 +1264,7 @@ public class AgentRunObservabilityService {
      * </ol>
      *
      * @param runId        Run ID
-     * @param snapshotJson 当前 snapshot JSON（可为 null 或非法 JSON，会自动兜底）
+     * @param snapshotJson 当前 snapshot JSON（可为 null 或非法 JSON，会自动使用默认值）
      * @param status       目标状态
      * @return 附加完观测数据后的 snapshot JSON
      */
@@ -1405,7 +1405,7 @@ public class AgentRunObservabilityService {
     }
 
     /**
-     * 原子地读取-修改-写回观测状态，是所有写入路径的统一收口。
+     * 原子地读取-修改-写回观测状态，是所有写入路径的统一处理。
      *
      * <p>使用 per-runId 锁保证同一 run 的并发写入串行化；
      * 每次 mutate 后都强制把 state 序列化为 JSON 写回 Redis，
@@ -1440,7 +1440,7 @@ public class AgentRunObservabilityService {
     }
 
     /**
-     * 从 Redis 加载观测状态，并对各种缺失字段做默认值兜底。
+     * 从 Redis 加载观测状态，并对各种缺失字段做默认值。
      *
      * <p>历史 run 可能产生时观测 schema 还没有某些字段，反序列化后需要把 null 字段
      * 设置为合理默认（空列表、0、false 等），以免后续 NPE。</p>
@@ -1599,7 +1599,7 @@ public class AgentRunObservabilityService {
     }
 
     /**
-     * 规范化 phase 字符串：转小写、限制为预定义五种之一，未知值兜底为 tool_execution。
+     * 规范化 phase 字符串：转小写、限制为预定义五种之一，未知值默认设为 tool_execution。
      *
      * <p>这层规范化保证 phaseMetrics 的 key 始终是固定枚举，便于前端按 key 取数。</p>
      */
@@ -1707,7 +1707,7 @@ public class AgentRunObservabilityService {
 
     /**
      * 同 {@link #buildSummaryMap(ObservabilityState)}，但接收已解析为 Map 的原始 JSON。
-     * 作为反序列化失败时的兜底路径，保证至少能输出可读的摘要视图。
+     * 作为反序列化失败时的替代路径，保证至少能输出可读的摘要视图。
      */
     private Map<String, Object> buildSummaryMap(Map<String, Object> full) {
         Map<String, Object> out = new LinkedHashMap<>();
@@ -2047,7 +2047,7 @@ public class AgentRunObservabilityService {
         // 只有写入成功才在 trace index 上标 detailBlobStored=true。否则保留 available summary，
         // 避免 Redis 写失败被前端误判为 expired。
         // trace index 留在 observability 列表中，detail blob 用 traceId 单独读取；
-        // 这就是“列表可扫、详情按需展开”的容量保护边界。
+        // 这就是“列表可扫、详情按需展开”的容量保护范围。
         boolean detailBlobStored = false;
         Map<String, Object> rawBlob = AgentCallDetailPersistence.toLlmRawContentBlob(runId, trace);
         if (AgentCallDetailPersistence.hasPersistableLlmRawContentBlob(rawBlob)) {

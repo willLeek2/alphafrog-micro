@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
@@ -29,8 +30,9 @@ class DubboRunWorkspaceResourceGatewayTest {
     private final PythonSandboxService sandbox = mock(PythonSandboxService.class);
     private final DeploymentIdentityProvider identity = () ->
             new DeploymentIdentity("beta-test", "gen-" + "a".repeat(64));
+    private final RunOwnershipGateway ownership = new RunOwnershipGateway(identity, runs);
     private final DubboRunWorkspaceResourceGateway gateway =
-            new DubboRunWorkspaceResourceGateway(runs, identity);
+            new DubboRunWorkspaceResourceGateway(runs, ownership);
 
     @BeforeEach
     void setUp() {

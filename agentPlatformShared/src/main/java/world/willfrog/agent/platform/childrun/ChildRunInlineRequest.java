@@ -1,6 +1,6 @@
 package world.willfrog.agent.platform.childrun;
 
-/** 第五步：创建调用当场开一个短事务直接创建一个子 Run 所需的稳定身份与账本字段。 */
+/** 子运行内联改造：创建调用当场开一个短事务直接创建一个子 Run 所需的稳定身份与账本字段。 */
 public record ChildRunInlineRequest(
         String rootRunId,
         String parentRunId,

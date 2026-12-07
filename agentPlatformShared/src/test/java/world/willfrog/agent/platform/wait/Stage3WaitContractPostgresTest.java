@@ -125,7 +125,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * <p>正式出证据时要同时置上 {@code AF_STAGE3_PG_DSN} 与 {@code AF_STAGE3_PG_REQUIRED}：后者让缺连接串
  * 变成一条失败用例，而不是一次「跳过」——跳过的报告照样能让 Maven 以 0 退出，光看退出码会把没跑当跑过。</p>
  *
- * <p>夹具（Run、节点分段、等待组）都走真实写入语句，不手写列清单：列集合与约束由映射文件保证，
+ * <p>预置数据（Run、节点分段、等待组）都走真实写入语句，不手写列清单：列集合与约束由映射文件保证，
  * 免得真库上一份手写的前置表把合同测成了另一回事。</p>
  *
  * <p>全程只碰临时 schema：所有连接都通过 {@code currentSchema} 落在它里面，既有库表一行都不动；
@@ -478,7 +478,7 @@ class Stage3WaitContractPostgresTest {
     // ==================== 反例约束 ====================
 
     /**
-     * 第五步的内联账本没有投递行：读取、重放、取消与容量归还都要能只凭意图行工作。
+     * 子运行内联改造的内联账本没有投递行：读取、重放、取消与容量归还都要能只凭意图行工作。
      *
      * <p>这条用例盯的是查询写法本身。旧读法用内连接关联投递表，内联行会整条消失：
      * 子运行补投扫描看不到它，就永远停在 RECEIVED；巡检看不到它，父运行取消不会传导；
@@ -507,9 +507,10 @@ class Stage3WaitContractPostgresTest {
                     ignored -> store.reserveInlineIntent(first, 2));
             assertThat(created.outcome()).isEqualTo(ChildRunReservation.Outcome.CREATED);
             assertThat(created.outboxId()).as("内联账本不写投递行").isNull();
-            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox o "
-                    + "JOIN alphafrog_agent_run_child_intent i ON i.id = o.intent_id "
-                    + "WHERE i.parent_run_id = '" + runId + "'")).isZero();
+            // 投递表已经随迁移 031 删除：内联账本从结构上就不存在写投递行这条路。
+            assertThat(countRows("SELECT count(*) FROM information_schema.tables "
+                    + "WHERE table_schema = current_schema() "
+                    + "AND table_name = 'alphafrog_agent_run_child_outbox'")).isZero();
             assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_intent "
                     + "WHERE child_run_id = '" + firstChild + "' AND state = 'ACCEPTED' "
                     + "AND parent_wait_group_id IS NULL AND parent_member_identity IS NULL "
@@ -523,7 +524,7 @@ class Stage3WaitContractPostgresTest {
                     .extracting("childRunId").contains(firstChild);
             assertThat(store.listAcceptedChildrenNeedingLaunch(0, 1000))
                     .extracting("childRunId").contains(firstChild);
-            assertThat(store.listAcceptedChildrenNeedingLaunchForDeployment(0, 1000, "stable", null))
+            assertThat(store.listAcceptedChildrenNeedingLaunchInScope(0, 1000, "stable", null))
                     .extracting("childRunId").contains(firstChild);
             assertThat(store.findByChildRunId(firstChild)).isPresent();
 
@@ -649,7 +650,7 @@ class Stage3WaitContractPostgresTest {
                     .extracting("childRunId")
                     .contains(missingChild, notStartedChild)
                     .doesNotContain(startedChild, completedChild, waitingToolJobChild, cancelingChild);
-            assertThat(store.listAcceptedChildrenNeedingLaunchForDeployment(0, 1000, "stable", null))
+            assertThat(store.listAcceptedChildrenNeedingLaunchInScope(0, 1000, "stable", null))
                     .extracting("childRunId")
                     .contains(missingChild, notStartedChild)
                     .doesNotContain(startedChild, completedChild, waitingToolJobChild, cancelingChild);
@@ -1166,18 +1167,20 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 三个版本在同一份候选里竞争，谁等得久谁先被服务。
+     * 候选按最近被服务的轮次排序，谁等得久谁先被服务。
      *
-     * <p>资格记录上的版本必须是从 Run 主表派生出来的：造数据时给父 Run 定版本，不再另外插一条
-     * 版本不一致的子记录，否则「父子一致」这件事根本没被测到。旧版本的行也在这一份候选里占一个
-     * 位置、跟着同一套轮次走；它能不能被接手是另一回事。</p>
+     * <p>资格记录上的版本必须是从 Run 主表计算出来的：造数据时给父 Run 定版本，不再另外插一条
+     * 版本不一致的子记录，否则「父子一致」这件事根本没被测到。库里还留着已下线版本的历史行，
+     * 它们仍按同一套轮次排队，只是执行层不再接手。</p>
      */
     @Test
-    void coordinationRotationServesTheLongestWaitingRunFirstAcrossEveryVersion() throws Exception {
+    void coordinationRotationServesTheLongestWaitingRunFirst() throws Exception {
         createRunFor("run-cold", "user-1", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        createRunFor("run-warm", "user-1", SchedulerVersion.DUAL_POOL_V1, 0, 0L);
+        createRunFor("run-warm", "user-1", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
         createRunFor("run-hot", "user-1", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        createRunFor("run-legacy", "user-1", SchedulerVersion.LEGACY, 0, 0L);
+        createRunFor("run-legacy", "user-1", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
+        // 历史行继续留在库里：把版本改成已下线的字符串，验证资格记录按主表原样记账。
+        execute("UPDATE alphafrog_agent_run SET scheduler_version = 'LEGACY' WHERE id = 'run-legacy'");
         RunCoordinationStore store = coordinationStore();
 
         assertThat(store.ensure("run-cold")).isTrue();
@@ -1195,20 +1198,22 @@ class Stage3WaitContractPostgresTest {
                 .as("记录上的版本取自 Run 主表，不由调用方指定")
                 .isEqualTo("DUAL_POOL_V2");
         assertThat(store.find("run-warm").orElseThrow().getSchedulerVersion())
-                .as("同一个双池家族里的另一个版本也一样，各记各的冻结版本")
-                .isEqualTo("DUAL_POOL_V1");
+                .isEqualTo("DUAL_POOL_V2");
+        assertThat(store.find("run-legacy").orElseThrow().getSchedulerVersion())
+                .as("历史行按库里的原始字符串记账，不猜成新版本")
+                .isEqualTo("LEGACY");
         assertThat(store.find("run-cold").orElseThrow().getPlanGeneration()).isZero();
 
         // 插入时间各自不同，抹平之后这一轮的所有图都在同一份候选里。
         execute("UPDATE alphafrog_agent_run_coordination SET next_visible_at = CURRENT_TIMESTAMP");
         assertThat(dueRunIds(store, ROTATION_RUNS))
-                .as("一次全局扫描：三个版本排在同一份候选里，按每行的冻结版本路由")
+                .as("一次全局扫描：所有行排在同一份候选里")
                 .containsExactlyInAnyOrder("run-cold", "run-warm", "run-hot", "run-legacy");
 
         store.markCoordinationServed("run-cold", 1, 0, fenceFor("run-cold"));
         store.markCoordinationServed("run-warm", 7, 0, fenceFor("run-warm"));
         store.markCoordinationServed("run-hot", 9, 0, fenceFor("run-hot"));
-        store.markHandoffServed("run-legacy", 10, 0);
+        store.markCoordinationServed("run-legacy", 10, 0, fenceFor("run-legacy"));
         assertThat(dueRunIds(store, ROTATION_RUNS))
                 .as("按最近被服务的轮次升序：越久没被服务的越靠前，旧版本一样排在里面")
                 .containsExactly("run-cold", "run-warm", "run-hot", "run-legacy");
@@ -1420,22 +1425,22 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 三个版本共用一份候选：旧版本的 Run 一样建得出资格记录，也一样按同一份排序参与竞争。
+     * 已下线版本的历史 Run 一样建得出资格记录，也一样按同一份排序参与竞争。
      *
-     * <p>选出来之后按每一行自己冻结的版本交给对应入口；候选这一步不按版本分家——给某一版单独开
-     * 一份候选，等于让它在另一套轮次里插队，「谁等得更久」就没有可比性了。旧版本的行进了候选，
-     * 只是共享分发器现在还不接手它：那要有能跨进程核对、会过期、能原子转交的所有权事实，
-     * 这件事留到持久所有权那一组。</p>
+     * <p>候选这一步不按版本分家：历史行留在库里，仍按同一套轮次排队；执行层读到历史版本时
+     * 安全跳过，不把它标成坏记录。</p>
      */
     @Test
-    void everySchedulerVersionSharesTheSameCoordinationCandidates() throws Exception {
+    void aHistoricalRetiredVersionStillSharesTheSameCoordinationCandidates() throws Exception {
         List<String> mine = List.of("run-legacy-scan", "run-v2-scan");
-        createRunFor("run-legacy-scan", "user-legacy-scan", SchedulerVersion.LEGACY, 0, 0L);
+        createRunFor("run-legacy-scan", "user-legacy-scan", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
+        execute("UPDATE alphafrog_agent_run SET scheduler_version = 'LEGACY' "
+                + "WHERE id = 'run-legacy-scan'");
         createRunFor("run-v2-scan", "user-v2-scan", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
         RunCoordinationStore store = coordinationStore();
 
         assertThat(store.ensure("run-legacy-scan"))
-                .as("旧版本的 Run 也建得出资格记录").isTrue();
+                .as("历史版本的 Run 也建得出资格记录").isTrue();
         assertThat(store.ensure("run-v2-scan")).isTrue();
         assertThat(store.find("run-legacy-scan").orElseThrow().getSchedulerVersion())
                 .as("记录上的版本取自 Run 主表，不由调用方指定").isEqualTo("LEGACY");
@@ -1450,43 +1455,6 @@ class Stage3WaitContractPostgresTest {
         assertThat(dueRunIds(store, mine))
                 .as("两条走同一份排序：先比服务轮次，再比下次可见时间，最后比 Run 编号")
                 .containsExactly("run-legacy-scan", "run-v2-scan");
-    }
-
-    /**
-     * 页首的旧版本行被推后之后，只剩下一条名额的扫描能轮到后面的双池 Run。
-     *
-     * <p>三个版本共用候选之后，旧版本的行也会被选出来。它接不了手（所有权不在本进程）时如果就
-     * 停在页首，页数一满，后面的双池 Run 永远看不见。这条量的是推后确实能把它移出页首：
-     * 名额只有一条，取到的必须是双池那一条。</p>
-     */
-    @Test
-    void aDeferredLegacyRowStopsBlockingTheSingleCandidateSlot() throws Exception {
-        createRunFor("run-legacy-blocking", "user-blocking", SchedulerVersion.LEGACY, 0, 0L);
-        createRunFor("run-v2-behind", "user-blocking", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        RunCoordinationStore store = coordinationStore();
-        assertThat(store.ensure("run-legacy-blocking")).isTrue();
-        assertThat(store.ensure("run-v2-behind")).isTrue();
-        // 整个用例类共用一个 schema：先把别的用例留下的候选推出一小时之外，这条只量本用例的两行。
-        execute("UPDATE alphafrog_agent_run_coordination SET next_visible_at = CURRENT_TIMESTAMP "
-                + "+ INTERVAL '1 hour' "
-                + "WHERE run_id NOT IN ('run-legacy-blocking', 'run-v2-behind')");
-        execute("UPDATE alphafrog_agent_run_coordination SET coordination_served_round = 0, "
-                + "next_visible_at = CURRENT_TIMESTAMP, defer_reason = NULL "
-                + "WHERE run_id IN ('run-legacy-blocking', 'run-v2-behind')");
-
-        // 旧版本排在前面（编号更小、轮次相同），名额只有一条时先取它。
-        assertThat(store.scanDue(1))
-                .extracting(RunCoordination::getRunId)
-                .containsExactly("run-legacy-blocking");
-
-        // 接不了手，按所有权原因推后：下一轮它让位，名额落到双池那条上。
-        assertThat(store.deferHandoff("run-legacy-blocking",
-                RunCoordinationDeferReason.SERVICE_OWNERSHIP_ELSEWHERE,
-                OffsetDateTime.now().plusMinutes(1), 0, 0L)).isTrue();
-        assertThat(store.scanDue(1))
-                .as("推后之后一条名额也能轮到后面的双池 Run")
-                .extracting(RunCoordination::getRunId)
-                .containsExactly("run-v2-behind");
     }
 
     @Test
@@ -1824,7 +1792,7 @@ class Stage3WaitContractPostgresTest {
                     .as("原因是计划代际已经推进，不是「还没轮到我」")
                     .isEqualTo(world.willfrog.agent.platform.wait.RecoveryRejection.PLAN_GENERATION_STALE);
             assertThat(result.permanent())
-                    .as("计划代际推进之后这条资格不会再有下一次：该收口，不该一直退避")
+                    .as("计划代际推进之后这条资格不会再有下一次：该处理，不该一直退避")
                     .isTrue();
         }
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_recovery_notification "
@@ -1907,7 +1875,7 @@ class Stage3WaitContractPostgresTest {
             assertThat(notMine.rejection())
                     .isEqualTo(world.willfrog.agent.platform.wait.RecoveryRejection.LEASE_NOT_OWNED);
             assertThat(notMine.permanent())
-                    .as("所有权在别人手上只是暂时取不走，不该收口").isFalse();
+                    .as("所有权在别人手上只是暂时取不走，不该处理").isFalse();
         }
 
         // 让租约过期，由另一个持有者接手：代际加一，旧代际立刻作废。
@@ -1961,12 +1929,12 @@ class Stage3WaitContractPostgresTest {
         }
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_recovery_notification "
                 + "WHERE id = " + notificationId + " AND state = 'WAITING'"))
-                .as("通知留在等待态：收口是调用方拿着原因去做的，语句本身不改状态")
+                .as("通知留在等待态：处理是调用方拿着原因去做的，语句本身不改状态")
                 .isEqualTo(1);
     }
 
     /**
-     * 收口成关闭态：只对等待态生效，原因与时刻都落库，重复收口影响 0 行。
+     * 处理成关闭态：只对等待态生效，原因与时刻都落库，重复处理影响 0 行。
      */
     @Test
     void closingANotificationWritesReasonAndStopsAtTerminalStates() throws Exception {
@@ -1977,16 +1945,16 @@ class Stage3WaitContractPostgresTest {
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
             assertThat(store.closeRecoveryNotification(notificationId, "run_terminal:COMPLETED"))
-                    .as("等待态的通知可以收口").isTrue();
+                    .as("等待态的通知可以处理").isTrue();
             assertThat(store.closeRecoveryNotification(notificationId, "run_terminal:COMPLETED"))
-                    .as("已经关闭的通知再收口影响 0 行").isFalse();
+                    .as("已经关闭的通知再处理影响 0 行").isFalse();
         }
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_recovery_notification "
                 + "WHERE id = " + notificationId + " AND state = 'CLOSED' "
                 + "AND close_reason = 'run_terminal:COMPLETED' AND closed_at IS NOT NULL"))
                 .as("关闭状态、原因与时刻一起落库").isEqualTo(1);
 
-        // 已经取走或随组取消的通知不能被收口改状态：收口是条件更新，不是覆盖。
+        // 已经取走或随组取消的通知不能被处理改状态：处理是条件更新，不是覆盖。
         GroupFixture consumed = suspendSimpleGroup("run-close-consumed", 1, 0L);
         long consumedId = completeMember(consumed.groupId(), "call-a", WaitMemberState.SUCCEEDED,
                 consumed.runControlVersion()).notificationId();
@@ -1996,11 +1964,11 @@ class Stage3WaitContractPostgresTest {
             assertThat(store.consumeRecovery(consumedId, "dispatcher-close",
                     consumed.runControlVersion(), "dispatcher-close", token).consumed()).isTrue();
             assertThat(store.closeRecoveryNotification(consumedId, "run_terminal:COMPLETED"))
-                    .as("已经取走的通知不会被收口改成关闭态").isFalse();
+                    .as("已经取走的通知不会被处理改成关闭态").isFalse();
         }
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_recovery_notification "
                 + "WHERE id = " + consumedId + " AND state = 'CONSUMED'"))
-                .as("取走就是取走，不能被后来的收口覆盖").isEqualTo(1);
+                .as("取走就是取走，不能被后来的处理覆盖").isEqualTo(1);
     }
 
     /**
@@ -2050,7 +2018,7 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 普通同步工具在第四步内联之前也走挂起路径：任务行种类必须是 SYNC_TOOL，
+     * 普通同步工具在只读工具内联改造内联之前也走挂起路径：任务行种类必须是 SYNC_TOOL，
      * 由当前节点线程当轮写成 SUCCEEDED，不进入沙箱停机扫描。
      */
     @Test
@@ -2452,7 +2420,7 @@ class Stage3WaitContractPostgresTest {
      * 批量续期只续「自己手上、Run 还在跑」的那些，别人手上的与已经结束的都不碰。
      *
      * <p>续期循环靠「清点几条、续上几条」对不对得上来发现租约被接手，两个数必须由同一份口径算出来：
-     * 清点少算一个状态，就会每轮都报一次假的「被接手」。这条把两种边界都放进真库：别人持有的、
+     * 清点少算一个状态，就会每轮都报一次假的「被接手」。这条把两种范围都放进真库：别人持有的、
      * 以及自己持有的但 Run 已结束的。</p>
      */
     @Test
@@ -2735,7 +2703,7 @@ class Stage3WaitContractPostgresTest {
     /**
      * 未完成计数只算本部署与本泳道：A 泳道塞到高水位以上，B 泳道的计数与判定不受影响。
      *
-     * <p>这是 P5c「一侧打满、另一侧仍可派发」的读数基础。判定语句里的计数子查询与背压探针的
+     * <p>这是「一侧打满、另一侧仍可派发」的读数基础。判定语句里的计数子查询与背压探针的
      * 计数用的是同一条过滤口径；只要泳道条件漏一处，A 泳道的未完成项就会把 B 泳道一起按住。</p>
      */
     @Test
@@ -3206,7 +3174,7 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 指定冻结版本的 Run：协调资格记录上的版本要从这里派生，不能由测试另外插一份子记录，
+     * 指定冻结版本的 Run：协调资格记录上的版本要从这里计算，不能由测试另外插一份子记录，
      * 否则「父子版本一致」这件事就测不到了。
      */
     private static void createRunFor(String runId, String userId, SchedulerVersion schedulerVersion,
@@ -3369,9 +3337,9 @@ class Stage3WaitContractPostgresTest {
     /**
      * 让这条 Run 的服务所有权归某个持有者，返回代际号；恢复消费必须先有这条事实。
      *
-     * <p>夹具在前面造分段时，为了让插入语句的所有权条件成立，已经用固定身份
+     * <p>预置数据在前面造分段时，为了让插入语句的所有权条件成立，已经用固定身份
      * {@code stage3-fence-owner} 领过一次租约。用例接下来要换成另一个身份持有时，先把这条
-     * 仍然活着的旧租约让出（等价于它到期），否则「别人正活着持有」会挡住领取，夹具自己先失败。
+     * 仍然活着的旧租约让出（等价于它到期），否则「别人正活着持有」会挡住领取，预置数据自己先失败。
      * 让出之后再领取会按产品语义换代，旧代际照样立刻作废。</p>
      */
     private static long ownRun(String runId, String owner) {
@@ -3683,12 +3651,26 @@ class Stage3WaitContractPostgresTest {
                 + "WHERE table_schema = current_schema() "
                 + "AND constraint_name = 'agent_run_child_intent_member_fk'"))
                 .as("指向旧等待成员表的外键要随 026 删除").isZero();
-        // 008 加的那一列：重复执行两遍之后仍然只有一列，且类型就是 JSONB。
+        // 031 的六项结构变更：三张旧表不存在、两列旧字段不存在、两张表的调度版本默认值
+        // 都改成 DUAL_POOL_V2。升级链漏掉 031 时这里先失败。
+        assertThat(countRows("SELECT count(*) FROM information_schema.tables "
+                + "WHERE table_schema = current_schema() "
+                + "AND table_name IN ('alphafrog_agent_run_wait_member', "
+                + "'alphafrog_agent_run_wait_member_stop', 'alphafrog_agent_run_child_outbox')"))
+                .as("031 删除的三张旧表都不应存在").isZero();
         assertThat(countRows("SELECT count(*) FROM information_schema.columns "
                 + "WHERE table_schema = current_schema() "
-                + "AND table_name = 'alphafrog_agent_run_wait_member' "
-                + "AND column_name = 'dispatch_proof_json' AND data_type = 'jsonb'"))
-                .as("等待成员表要有后台派发证明列").isEqualTo(1);
+                + "AND ((table_name = 'alphafrog_agent_run' AND column_name = 'tool_job_anchor_json') "
+                + "OR (table_name = 'alphafrog_agent_run_child_intent' "
+                + "AND column_name = 'parent_deployment_generation_id'))"))
+                .as("031 删除的两列都不应存在").isZero();
+        assertThat(countRows("SELECT count(*) FROM information_schema.columns "
+                + "WHERE table_schema = current_schema() "
+                + "AND ((table_name = 'alphafrog_agent_run' "
+                + "AND column_name = 'scheduler_version' AND column_default LIKE '%DUAL_POOL_V2%') "
+                + "OR (table_name = 'alphafrog_agent_run_work_item' "
+                + "AND column_name = 'scheduler_version' AND column_default LIKE '%DUAL_POOL_V2%'))"))
+                .as("运行表与工作项表的调度版本默认值都应为 DUAL_POOL_V2").isEqualTo(2);
     }
 
     /** 再报一次同一段的挂起：用来验「旧计划的挂起整条不生效」。 */
@@ -3849,7 +3831,7 @@ class Stage3WaitContractPostgresTest {
      * 连接串的查询参数里不许有账号口令。
      *
      * <p>参数按原始查询串拆，不先解码整串：先解码会把 {@code %26} 这类编码拆成新的分隔符，
-     * 参数边界就变了。参数名解码之后再比，大小写不同的 {@code USER=}/{@code Password=} 一样挡住。</p>
+     * 参数范围就变了。参数名解码之后再比，大小写不同的 {@code USER=}/{@code Password=} 一样挡住。</p>
      */
     private static void rejectCredentialParams(String rawQuery) {
         if (rawQuery == null || rawQuery.isEmpty()) {

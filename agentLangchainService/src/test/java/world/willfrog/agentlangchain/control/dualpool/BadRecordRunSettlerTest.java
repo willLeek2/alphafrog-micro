@@ -61,14 +61,14 @@ class BadRecordRunSettlerTest {
 
         verify(workItemStore).cancel(claimed.identity(), 2L, 2, REASON);
         verify(workItemStore).cancel(waiting.identity(), 2L, 0, REASON);
-        // 标失败后补齐到期收口的三步：运行事件、状态缓存、对外终态事件。
+        // 标失败后补齐到期处理的三步：运行事件、状态缓存、对外终态事件。
         verify(eventService).append(eq(RUN_ID), eq(USER_ID), eq("WORKFLOW_FAILED"), anyMap());
         verify(runStateStore).markRunStatus(RUN_ID, AgentRunStatus.FAILED.name());
         verify(finalizationService).publishFinalizedEvent(
                 RUN_ID, USER_ID, AgentRunStatus.FAILED.name());
     }
 
-    /** 已终态的 Run 即使状态与读取值一致也不改写：终态收口归 closeIfTerminal 与原有终态路径。 */
+    /** 已终态的 Run 即使状态与读取值一致也不改写：终态处理归 closeIfTerminal 与原有终态路径。 */
     @Test
     void aTerminalRunIsRefusedWithoutWriting() {
         AgentRun run = run();

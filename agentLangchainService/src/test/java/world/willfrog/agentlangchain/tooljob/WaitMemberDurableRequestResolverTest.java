@@ -32,7 +32,7 @@ class WaitMemberDurableRequestResolverTest {
                 .setWorkspaceResult(WorkspaceResult.WORKSPACE_DIRTY).build());
 
         WaitMemberDurableRequestResolver.Resolution resolved =
-                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox));
+                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox), adapter());
 
         assertThat(resolved.taskId()).isNull();
         assertThat(resolved.workspaceRefusalCode()).isEqualTo("WORKSPACE_DIRTY");
@@ -47,7 +47,7 @@ class WaitMemberDurableRequestResolverTest {
                 .setWorkspaceResult(WorkspaceResult.WORKSPACE_RUN_INELIGIBLE).build());
 
         WaitMemberDurableRequestResolver.Resolution resolved =
-                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox));
+                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox), adapter());
 
         assertThat(resolved.taskId()).isNull();
         assertThat(resolved.workspaceRefusalCode()).isEqualTo("WORKSPACE_RUN_INELIGIBLE");
@@ -65,7 +65,7 @@ class WaitMemberDurableRequestResolverTest {
                 .setWorkspaceResult(WorkspaceResult.WORKSPACE_DIRTY).build());
 
         WaitMemberDurableRequestResolver.Resolution resolved =
-                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox));
+                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox), adapter());
 
         assertThat(resolved.taskId()).isEqualTo("accepted-task");
         assertThat(resolved.workspaceRefusalCode()).isNull();
@@ -77,11 +77,15 @@ class WaitMemberDurableRequestResolverTest {
 
         WaitMemberDurableRequestResolver.Resolution resolved =
                 WaitMemberDurableRequestResolver.resolveOutcome(
-                        proof().withWorkspaceRefusal("WORKSPACE_DELETED"), port(sandbox));
+                        proof().withWorkspaceRefusal("WORKSPACE_DELETED"), port(sandbox), adapter());
 
         assertThat(resolved.workspaceRefusalCode()).isEqualTo("WORKSPACE_DELETED");
         verify(sandbox, never()).createTask(any());
         verify(sandbox, never()).getTaskByOperationId(any());
+    }
+
+    private static PythonSandboxJobRequestAdapter adapter() {
+        return new PythonSandboxJobRequestAdapter();
     }
 
     private static PythonSandboxJobPort port(PythonSandboxService sandbox) {

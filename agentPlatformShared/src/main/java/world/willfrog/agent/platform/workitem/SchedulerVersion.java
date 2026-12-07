@@ -4,25 +4,18 @@ package world.willfrog.agent.platform.workitem;
  * 调度器版本。
  *
  * <p>权威来源是 Run 主记录的 {@code scheduler_version} 列（{@code alphafrog_agent_run.scheduler_version}）；
- * 节点工作项行上只做冗余复制，用来按版本过滤。取值有三个：旧路径 {@link #LEGACY}、双池骨架
- * {@link #DUAL_POOL_V1}、完整 DAG 与等待组 {@link #DUAL_POOL_V2}。</p>
+ * 节点工作项行上只做冗余复制，用来按版本过滤。当前构建只认识 {@link #DUAL_POOL_V2}：完整 DAG 与等待组，
+ * 节点分段可以同时挂多个工具，LINEAR 与 DAG 共用同一套节点执行层。</p>
  *
- * <p>三个取值分工明确：{@link #LEGACY} 用旧的 DAG 子表；{@link #DUAL_POOL_V1} 用 Run 级单工具锚点，
- * 一个 Run 同时只能挂一个长工具；{@link #DUAL_POOL_V2} 用等待组与等待成员，一个节点分段可以同时挂
- * 多个工具，LINEAR 与 DAG 共用同一套节点执行层。因此「是不是双池」和「用不用等待组」是两件事：
- * 前者对 V1 与 V2 都成立，后者只对 V2 成立，判断时必须挑对方法，不能互相替代。</p>
+ * <p>旧路径 {@code LEGACY} 与双池骨架 {@code DUAL_POOL_V1} 已经下线：它们的执行器与存储列随
+ * 迁移 031 删除，历史行继续留在库里但不再被任何执行链接手。判断历史值时用
+ * {@link #isRetiredRaw(String)}，它只看原始字符串，不经过 {@link #fromWire(String)}。</p>
  *
  * <p>未知取值失败关闭：读到一个不认识的版本就抛 {@link UnknownSchedulerVersionException}，既不猜成旧路径
  * （会让旧二进制认领新版本的 Run），也不猜成新路径（会让新二进制接手旧路径的 Run）。MyBatis 只把原始字符串
  * 搬进来，不做默认值映射，解析必须显式经过 {@link #fromWire(String)}。</p>
  */
 public enum SchedulerVersion {
-
-    /** 旧路径：线性执行器在 Run 的线程里推进节点，长工具走落库与续跑。 */
-    LEGACY,
-
-    /** 双池骨架：Run 侧与节点侧两个池，长工具用 Run 级单工具锚点，一个 Run 同时只挂一个。 */
-    DUAL_POOL_V1,
 
     /** 完整 DAG 与等待组：节点分段可挂整组工具，LINEAR 与 DAG 共用节点执行层。 */
     DUAL_POOL_V2;
@@ -57,26 +50,30 @@ public enum SchedulerVersion {
         throw new UnknownSchedulerVersionException("未知的调度器版本：" + raw);
     }
 
+    /**
+     * 是否走双池执行层。
+     *
+     * <p>当前只剩 {@link #DUAL_POOL_V2} 一个版本，所以解析到这里的 Run 都走双池执行层。
+     * 历史版本根本解析不到这里，调用方先用 {@link #isRetiredRaw(String)} 挡掉或用 fromWire 的异常处理。</p>
+     */
     public boolean isDualPool() {
-        return this == DUAL_POOL_V1;
+        return this == DUAL_POOL_V2;
     }
 
     /**
-     * 是否属于双池家族（V1 与 V2）。
+     * 是否属于双池家族。
      *
-     * <p>用来判断「这个 Run 走的是双池执行链、受 Run 协调名额与节点执行名额约束」。
-     * 它和 {@link #usesWaitGroups()} 不是一回事：V1 也在双池家族里，但它没有等待组，
-     * 长工具事实挂在第一版的运行级锚点上；该锚点列已随迁移 031 删除，V1 只作为历史行保留。</p>
+     * <p>当前只有 {@link #DUAL_POOL_V2}，返回真。保留这个方法是为了让「走双池入口」和
+     * 「用不用等待组」两个判断继续分开写，将来新增版本时不必改所有调用方。</p>
      */
     public boolean isDualPoolFamily() {
-        return this == DUAL_POOL_V1 || this == DUAL_POOL_V2;
+        return this == DUAL_POOL_V2;
     }
 
     /**
      * 是否用等待组与等待成员保存等待事实。
      *
-     * <p>只有 {@link #DUAL_POOL_V2} 为真。为真的版本：节点分段挂起时写等待组、把下一段建成 WAITING，
-     * 结果齐备后按恢复通知把下一段改成 RESUMABLE。</p>
+     * <p>当前只有 {@link #DUAL_POOL_V2}，返回真。</p>
      */
     public boolean usesWaitGroups() {
         return this == DUAL_POOL_V2;

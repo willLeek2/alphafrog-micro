@@ -67,7 +67,7 @@ public class LangchainRunStageModelResolver {
     private final AgentAiServiceFactory aiServiceFactory;
     private final AgentRunEventService eventService;
     private final ObjectMapper objectMapper;
-    /** 阶段模型扩展：普通构建里什么都不接管，带夹具的 Run 由验收实现接管。 */
+    /** 阶段模型扩展：普通构建里什么都不接管，带预置数据的 Run 由验收实现接管。 */
     @Autowired(required = false)
     private StageModelExtension stageModelExtension = StageModelExtension.NONE;
     /** 放行策略扩展：普通构建里对所有 Run 都返回空。 */
@@ -98,7 +98,7 @@ public class LangchainRunStageModelResolver {
         Supplier<StageModelSelection> ordinaryModels = new LazySelection(() -> selectionOf(resolveOrdinaryModels(run)));
         Optional<StageModelSelection> selectedModels = stageModelExtension.stageModelsFor(run, ordinaryModels);
         // 放行策略只随接管的 Run 取：普通 Run 上一份「没有策略」的缓存在验收这一侧没有意义，
-        // 多问一次只会让普通的每一次执行都去碰夹具表。结果接收方自己按 Run 取同一份会话。
+        // 多问一次只会让普通的每一次执行都去碰预置数据表。结果接收方自己按 Run 取同一份会话。
         RunReleasePolicy releasePolicy = selectedModels.isPresent()
                 ? releasePolicyExtension.forRun(run).orElse(null)
                 : null;
@@ -118,7 +118,7 @@ public class LangchainRunStageModelResolver {
     /**
      * 普通模型的延迟取法：第一次未声明调用才解析，成功或失败都记下来，并行两次只建一次。
      *
-     * <p>纯预录的夹具 Run 一次都不会调用它，所以不会提前解析供应商、也不会碰密钥。</p>
+     * <p>纯预录的预置数据 Run 一次都不会调用它，所以不会提前解析供应商、也不会碰密钥。</p>
      */
     private static final class LazySelection implements Supplier<StageModelSelection> {
         private final Supplier<StageModelSelection> delegate;
@@ -163,7 +163,7 @@ public class LangchainRunStageModelResolver {
     }
 
     /**
-     * 按原路径建规划、执行、写答案三个真实模型。夹具 Run 第一次碰到未声明调用时才走这里，
+     * 按原路径建规划、执行、写答案三个真实模型。预置数据 Run 第一次碰到未声明调用时才走这里，
      * 纯预录 Run 不会解析供应商、也不会建客户端。
      */
     private StageModels resolveOrdinaryModels(AgentRun run) {
@@ -243,7 +243,7 @@ public class LangchainRunStageModelResolver {
      * 因为 observability 和 event 系统主要关注 planning 阶段的模型信息（它决定了计划的生成质量），
      * execution 和 final-answer 的模型信息可以在需要时从 run.ext 中重新提取。</p>
      *
-     * <p>最后的 {@code releasePolicy} 只有验收夹具 Run 会带上（夹具没写放行策略时也是空），
+     * <p>最后的 {@code releasePolicy} 只有验收预置数据 Run 会带上（预置数据没写放行策略时也是空），
      * 普通 Run 一律为空：它是放行策略会话的不透明句柄，决定「工具当场完成时被点名的那条成员要不要
      * 按失败收尾」，不参与模型解析。压住结果那种规则走的是结果接收方，读的是同一份策略，
      * 不经过这个字段。</p>

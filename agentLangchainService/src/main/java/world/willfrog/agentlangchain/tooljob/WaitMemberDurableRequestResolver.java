@@ -1,6 +1,5 @@
 package world.willfrog.agentlangchain.tooljob;
 
-import com.google.protobuf.util.JsonFormat;
 import lombok.extern.slf4j.Slf4j;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobPort;
@@ -8,7 +7,7 @@ import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryOutco
 import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryRequest;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobSubmitOutcome;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobSubmitRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobRequestAdapter;
 
 import java.util.function.BooleanSupplier;
 
@@ -24,12 +23,13 @@ final class WaitMemberDurableRequestResolver {
     private WaitMemberDurableRequestResolver() {
     }
 
-    static boolean hasValidRequest(WaitMemberDispatchProof proof) {
-        return proof != null && proof.replayable() && parseRequest(proof) != null;
+    static boolean hasValidRequest(WaitMemberDispatchProof proof, SandboxJobRequestAdapter<?> adapter) {
+        return proof != null && proof.replayable() && identityMatches(proof, adapter);
     }
 
-    static String resolve(WaitMemberDispatchProof proof, SandboxJobPort port) {
-        return resolveOutcome(proof, port).taskId();
+    static String resolve(WaitMemberDispatchProof proof, SandboxJobPort port,
+                          SandboxJobRequestAdapter<?> adapter) {
+        return resolveOutcome(proof, port, adapter).taskId();
     }
 
     record Resolution(String taskId, String workspaceRefusalCode) {
@@ -38,11 +38,13 @@ final class WaitMemberDurableRequestResolver {
         static Resolution refused(String code) { return new Resolution(null, code); }
     }
 
-    static Resolution resolveOutcome(WaitMemberDispatchProof proof, SandboxJobPort port) {
-        return resolveOutcome(proof, port, () -> true);
+    static Resolution resolveOutcome(WaitMemberDispatchProof proof, SandboxJobPort port,
+                                     SandboxJobRequestAdapter<?> adapter) {
+        return resolveOutcome(proof, port, adapter, () -> true);
     }
 
     static Resolution resolveOutcome(WaitMemberDispatchProof proof, SandboxJobPort port,
+                                     SandboxJobRequestAdapter<?> adapter,
                                      BooleanSupplier admitReplay) {
         if (proof == null || !proof.replayable()) {
             return Resolution.unavailable();
@@ -50,8 +52,7 @@ final class WaitMemberDurableRequestResolver {
         if (proof.workspaceRefused()) {
             return Resolution.refused(proof.workspaceRefusalCode());
         }
-        ExecuteRequest request = parseRequest(proof);
-        if (request == null) {
+        if (!identityMatches(proof, adapter)) {
             log.error("等待成员的完整创建请求与持久身份不一致: operation={}", proof.operationId());
             return Resolution.unavailable();
         }
@@ -108,18 +109,17 @@ final class WaitMemberDurableRequestResolver {
         return taskId;
     }
 
-    private static ExecuteRequest parseRequest(WaitMemberDispatchProof proof) {
+    /** 冻存请求的身份核对交给工具自己的适配器，本类不认识任何沙箱 RPC 类型。 */
+    private static boolean identityMatches(WaitMemberDispatchProof proof,
+                                           SandboxJobRequestAdapter<?> adapter) {
+        if (adapter == null) {
+            return false;
+        }
         try {
-            ExecuteRequest.Builder builder = ExecuteRequest.newBuilder();
-            JsonFormat.parser().merge(proof.createRequestJson(), builder);
-            ExecuteRequest request = builder.build();
-            if (!proof.operationId().equals(request.getOperationId())
-                    || !proof.requestFingerprint().equals(request.getRequestFingerprint())) {
-                return null;
-            }
-            return request;
-        } catch (Exception invalidRequest) {
-            return null;
+            return adapter.durableIdentityMatches(proof.createRequestJson(),
+                    proof.operationId(), proof.requestFingerprint());
+        } catch (RuntimeException invalidRequest) {
+            return false;
         }
     }
 }

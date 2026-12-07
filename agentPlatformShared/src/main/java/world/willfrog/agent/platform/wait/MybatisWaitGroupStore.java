@@ -610,7 +610,7 @@ public class MybatisWaitGroupStore implements WaitGroupStore {
     /**
      * 把整组请求里的成员转成待写入的行，并在这里一次算好稳定身份。
      *
-     * <p>身份只在服务端算一次：模型给了工具调用身份就用它，没给就按「等待组身份加原始序号」派生。
+     * <p>身份只在服务端算一次：模型给了工具调用身份就用它，没给就按「等待组身份加原始序号」计算。
      * 调用方拿不到也改不了这个值，重试时同一组同一序号算出来永远一样。</p>
      */
     private List<WaitMember> memberRows(WaitSuspensionRequest request) {

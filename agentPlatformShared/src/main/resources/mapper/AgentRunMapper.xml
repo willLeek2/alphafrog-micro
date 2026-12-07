@@ -590,7 +590,7 @@
     </update>
 
     <!-- 运行期坏记录：按读取时的原状态原子标失败并留原因码；控制面先改过状态时不覆盖。
-         终态一律不改写：到期收口与正常结束的 Run 由各自路径收口，坏记录处理只碰非终态。 -->
+         终态一律不改写：到期处理与正常结束的 Run 由各自路径处理，坏记录处理只碰非终态。 -->
     <update id="failBadRecordRun">
         UPDATE alphafrog_agent_run
         SET status = 'FAILED',
@@ -857,15 +857,6 @@
     <select id="lockExecuteQuerySession" resultType="int">
         SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(#{userId}, 0))) AS acquired
     </select>
-
-    <!-- compare-clear：只删除本次读取到的原 marker，不会误删随后写入的新错误。 -->
-    <update id="clearToolJobCheckpointFailurePending">
-        UPDATE alphafrog_agent_run
-        SET last_error = NULL,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = #{id}
-          AND last_error = #{marker}
-    </update>
 
     <update id="casUpdateStatus">
         UPDATE alphafrog_agent_run
