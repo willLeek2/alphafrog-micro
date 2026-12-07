@@ -15,6 +15,8 @@ import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
 import world.willfrog.agent.platform.dataanalysis.DagBlockingWorkerLease;
 import world.willfrog.agent.platform.dataanalysis.ToolJobFaultInjector;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
@@ -28,6 +30,8 @@ import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobObservability;
 import world.willfrog.agent.tools.sandboxjob.SandboxToolJobLifecycle;
 import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 import world.willfrog.alphafrogmicro.sandbox.idl.AcquireWorkspaceRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.AcquireWorkspaceResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
@@ -50,8 +54,9 @@ import java.util.Map;
  * {@code AgentToolRegistry} 登记一行，复用 {@code SandboxJobPort} 端口实现与适配器注册表，
  * 双池编排调度主流程类与全部 MyBatis XML 映射文件零修改。</p>
  *
- * <p>与 executePython 的差别只有两处工具语义：不挂载数据集（改用 Run 工作区身份，沙箱侧
- * 只要求数据集与工作区身份二选一），代码由工具按入参固定生成，不接受模型直接写代码。
+ * <p>与 executePython 的差别只有两处工具语义：不挂载数据集（Run 创建时冻结了 Python 工作区
+ * 开关时改用工作区身份，否则走不带工作区的既有派发路径），代码由工具按入参固定生成，不接受
+ * 模型直接写代码。
  * 请求指纹、canonical 规格、容量写入与恢复重放全部复用
  * {@link PythonSandboxJobRequestAdapter}，不在本类重复实现。</p>
  */
@@ -92,6 +97,12 @@ public class SandboxEchoTool {
 
     @Autowired(required = false)
     private DataAnalysisTerminalRecorder dataAnalysisTerminalRecorder;
+
+    @Autowired(required = false)
+    private AgentRunMapper agentRunMapper;
+
+    @Autowired(required = false)
+    private DeploymentIdentityProvider deploymentIdentityProvider;
 
     @Value("${agent.tool-job.fast-path-ms:1500}")
     private long fastPathMs = 1500L;
@@ -136,14 +147,19 @@ public class SandboxEchoTool {
         int timeoutSeconds = (timeout_seconds != null && timeout_seconds > 0)
                 ? timeout_seconds : DEFAULT_TIMEOUT_SECONDS;
         try {
-            WorkspaceInfo workspace = acquireWorkspace(runId);
-            ExecuteRequest baseRequest = ExecuteRequest.newBuilder()
+            // 与 executePython 同一规则：只有 Run 创建时冻结了 Python 工作区开关，才取得工作区
+            // 并把工作区身份写进沙箱请求；开关关闭时走不带工作区的既有派发路径。
+            boolean workspaceEnabled = workspaceEnabledForRun(runId);
+            ExecuteRequest.Builder requestBuilder = ExecuteRequest.newBuilder()
                     .setCode(echoScript(text))
-                    .setTimeoutSeconds(timeoutSeconds)
-                    .setRunId(runId)
-                    .setWorkspaceId(workspace.getWorkspaceId())
-                    .setWorkspaceGeneration(workspace.getWorkspaceGeneration())
-                    .build();
+                    .setTimeoutSeconds(timeoutSeconds);
+            if (workspaceEnabled) {
+                WorkspaceInfo workspace = acquireWorkspace(runId);
+                requestBuilder.setRunId(runId)
+                        .setWorkspaceId(workspace.getWorkspaceId())
+                        .setWorkspaceGeneration(workspace.getWorkspaceGeneration());
+            }
+            ExecuteRequest baseRequest = requestBuilder.build();
             DataAnalysisCapacityProperties.DataAnalysisResourceClassDecision decision =
                     resourceDecision();
             DataAnalysisEstimate estimate = new DataAnalysisEstimate(
@@ -178,6 +194,44 @@ public class SandboxEchoTool {
         } catch (RuntimeException failure) {
             log.warn("executeSandboxEcho 派发失败: run={} member={}", runId, member.describe(), failure);
             return fail("SANDBOX_ECHO_DISPATCH_FAILED", "异步回显任务派发失败：" + failure.getMessage());
+        }
+    }
+
+    /**
+     * 读取 Run 创建时冻结进 ext JSON 的 Python 工作区开关。
+     *
+     * <p>规则与生产工具 executePython 完全一致：没有接线（直接构造的旧单元测试）按关闭处理；
+     * 找不到运行属于接线错误；ext 里没有这个键按关闭处理。开关关闭时不取得工作区，也不向
+     * 沙箱请求写工作区身份，走既有的临时任务派发路径。</p>
+     */
+    private boolean workspaceEnabledForRun(String runId) {
+        if (agentRunMapper == null || deploymentIdentityProvider == null) {
+            return false;
+        }
+        DeploymentIdentity identity = deploymentIdentityProvider.current();
+        AgentRun run = agentRunMapper.findByIdForDeployment(
+                runId, identity.deploymentId(), identity.laneTag());
+        if (run == null) {
+            throw new IllegalStateException("当前部署找不到回显工具所属的运行");
+        }
+        if (run.getExt() == null || run.getExt().isBlank()) {
+            return false;
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode ext = objectMapper.readTree(run.getExt());
+            if (ext == null || !ext.isObject()) {
+                throw new IllegalStateException("运行的 Python 工作区配置不是 JSON 对象");
+            }
+            com.fasterxml.jackson.databind.JsonNode enabled = ext.path("python_workspace_enabled");
+            if (enabled.isMissingNode()) {
+                return false;
+            }
+            if (!enabled.isBoolean()) {
+                throw new IllegalStateException("运行的 Python 工作区开关快照格式无效");
+            }
+            return enabled.booleanValue();
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("运行的 Python 工作区开关快照无法读取", e);
         }
     }
 
