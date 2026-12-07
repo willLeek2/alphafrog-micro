@@ -11,32 +11,9 @@ import world.willfrog.beta.core.ContainerRuntime;
         name = "enabled", havingValue = "true")
 public class ToolJobTestControlService {
     private final BetaDeploymentService deployments;
-    private final ToolJobTestStore store;
 
-    public ToolJobTestControlService(BetaDeploymentService deployments, ToolJobTestStore store) {
+    public ToolJobTestControlService(BetaDeploymentService deployments) {
         this.deployments = deployments;
-        this.store = store;
-    }
-
-    public FaultEvidence arm(String deploymentId, String generationId, String runId,
-                             String checkpoint, String action, int ttlSeconds) {
-        ToolJobTestTarget target = deployments.toolJobTestTarget(deploymentId, generationId,
-                "PROCESS_HALT".equals(action));
-        return new FaultEvidence(store.armFault(target, runId, checkpoint, action, ttlSeconds), evidence(target));
-    }
-
-    public FaultEvidence read(String deploymentId, String generationId, String runId, String scenarioId) {
-        ToolJobTestTarget target = deployments.toolJobTestTarget(deploymentId, generationId, false);
-        return new FaultEvidence(store.readFault(target, runId, scenarioId), evidence(target));
-    }
-
-    public ToolJobTestStore.PlanInvalidation invalidatePlan(String deploymentId, String generationId,
-                                                            String runId, int expectedPlanGeneration,
-                                                            long expectedRunControlVersion,
-                                                            String expectedOperationId) {
-        ToolJobTestTarget target = deployments.toolJobTestTarget(deploymentId, generationId, false);
-        return store.invalidatePlan(target, runId, expectedPlanGeneration,
-                expectedRunControlVersion, expectedOperationId);
     }
 
     public RuntimeEvidence restartAgent(String deploymentId, String generationId) {
@@ -50,8 +27,6 @@ public class ToolJobTestControlService {
                 runtime.durableRecoveryEnabled(), runtime.faultInjectionEnabled(), runtime.processHaltEnabled(),
                 runtime.restartUnlessStopped(), runtime.restartCount(), runtime.startedAt());
     }
-
-    public record FaultEvidence(ToolJobTestStore.FaultRecord fault, RuntimeEvidence runtime) { }
 
     public record RuntimeEvidence(String deploymentId, String trafficScopeId, String generationId,
                                   String gitCommit, String containerId, boolean running, boolean healthy,
