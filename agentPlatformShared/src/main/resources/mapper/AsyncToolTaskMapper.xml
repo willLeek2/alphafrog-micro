@@ -67,33 +67,10 @@
         updated_at
     </sql>
 
-    <insert id="insert" parameterType="world.willfrog.agent.platform.asynctask.AsyncToolTask"
-            useGeneratedKeys="true" keyProperty="jobId" keyColumn="job_id">
-        INSERT INTO alphafrog_agent_async_tool_task (
-            job_kind, run_id, work_item_id, group_id, member_seq, member_identity,
-            tool_call_id, tool_name, external_operation_id, state, request_json,
-            task_id, reservation_json, result_ref_json, schema_version,
-            owner_instance_id, lease_expires_at, claim_epoch, next_poll_at, poll_count,
-            backoff_step, stop_state, stop_attempt_count, stop_last_error, timeout_at, finished_at
-        ) VALUES (
-            #{jobKind}, #{runId}, #{workItemId}, #{groupId}, #{memberSeq}, #{memberIdentity},
-            #{toolCallId}, #{toolName}, #{externalOperationId}, #{state}, #{requestJson}::jsonb,
-            #{taskId}, #{reservationJson}::jsonb, #{resultRefJson}::jsonb, #{schemaVersion},
-            #{ownerInstanceId}, #{leaseExpiresAt}, #{claimEpoch}, #{nextPollAt}, #{pollCount},
-            #{backoffStep}, #{stopState}, #{stopAttemptCount}, #{stopLastError}, #{timeoutAt}, #{finishedAt}
-        )
-    </insert>
-
     <select id="findByJobId" resultMap="AsyncToolTaskMap">
         SELECT <include refid="Columns"/>
         FROM alphafrog_agent_async_tool_task
         WHERE job_id = #{jobId}
-    </select>
-
-    <select id="findByOperationId" resultMap="AsyncToolTaskMap">
-        SELECT <include refid="Columns"/>
-        FROM alphafrog_agent_async_tool_task
-        WHERE external_operation_id = #{operationId}
     </select>
 
     <select id="listFailedByWorkItem" resultMap="AsyncToolTaskMap">
@@ -107,43 +84,6 @@
         LIMIT #{limit}
     </select>
 
-    <select id="scanDue" resultMap="AsyncToolTaskMap">
-        SELECT <include refid="Columns"/>
-        FROM alphafrog_agent_async_tool_task
-        WHERE state IN ('PENDING', 'RUNNING')
-          AND next_poll_at IS NOT NULL
-          AND next_poll_at &lt;= #{now}
-          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now})
-          AND job_id &gt; #{afterJobId}
-          AND EXISTS (
-              SELECT 1 FROM alphafrog_agent_run r
-               WHERE r.id = alphafrog_agent_async_tool_task.run_id
-                 AND r.deployment_id = #{deploymentId}
-                 AND
-                 <choose>
-                     <when test="laneTag == null">
-                         r.lane_tag IS NULL
-                     </when>
-                     <otherwise>
-                         r.lane_tag = #{laneTag}
-                     </otherwise>
-                 </choose>
-          )
-        ORDER BY job_id
-        LIMIT #{limit}
-    </select>
-
-    <update id="claimDue">
-        UPDATE alphafrog_agent_async_tool_task
-        SET owner_instance_id = #{owner},
-            lease_expires_at = #{leaseUntil},
-            claim_epoch = claim_epoch + 1,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE job_id = #{jobId}
-          AND state IN ('PENDING', 'RUNNING')
-          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now})
-    </update>
-
     <update id="updateAttachedByOperation">
         UPDATE alphafrog_agent_async_tool_task
         SET task_id = #{taskId},
@@ -152,45 +92,6 @@
             timeout_at = #{timeoutAt},
             updated_at = CURRENT_TIMESTAMP
         WHERE external_operation_id = #{operationId}
-          AND state IN ('PENDING', 'RUNNING')
-    </update>
-
-    <update id="attachTask">
-        UPDATE alphafrog_agent_async_tool_task
-        SET task_id = #{taskId},
-            state = 'RUNNING',
-            next_poll_at = #{nextPollAt},
-            timeout_at = #{timeoutAt},
-            lease_expires_at = #{leaseUntil},
-            updated_at = CURRENT_TIMESTAMP
-        WHERE job_id = #{jobId}
-          AND owner_instance_id = #{owner}
-          AND claim_epoch = #{claimEpoch}
-          AND state IN ('PENDING', 'RUNNING')
-    </update>
-
-    <update id="updateProgress">
-        UPDATE alphafrog_agent_async_tool_task
-        SET next_poll_at = #{nextPollAt},
-            poll_count = #{pollCount},
-            lease_expires_at = #{leaseUntil},
-            updated_at = CURRENT_TIMESTAMP
-        WHERE job_id = #{jobId}
-          AND owner_instance_id = #{owner}
-          AND claim_epoch = #{claimEpoch}
-          AND state = 'RUNNING'
-    </update>
-
-    <update id="markTerminal">
-        UPDATE alphafrog_agent_async_tool_task
-        SET state = #{state},
-            result_ref_json = #{resultRefJson}::jsonb,
-            finished_at = #{finishedAt},
-            next_poll_at = NULL,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE job_id = #{jobId}
-          AND owner_instance_id = #{owner}
-          AND claim_epoch = #{claimEpoch}
           AND state IN ('PENDING', 'RUNNING')
     </update>
 

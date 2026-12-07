@@ -21,54 +21,9 @@ public class MybatisAsyncToolTaskStore implements AsyncToolTaskStore {
     private final AsyncToolTaskMapper mapper;
 
     @Override
-    public AsyncToolTask register(AsyncToolTask task) {
-        if (task == null) {
-            throw new IllegalArgumentException("异步工具任务不能为空");
-        }
-        required(task.getJobKind(), "任务种类");
-        required(task.getRunId(), "运行编号");
-        required(task.getToolName(), "工具名");
-        if (task.getState() == null) {
-            task.setState(AsyncToolTaskState.PENDING.name());
-        }
-        if (task.getRequestJson() == null) {
-            task.setRequestJson("{}");
-        }
-        if (task.getResultRefJson() == null) {
-            task.setResultRefJson("{}");
-        }
-        if (task.getSchemaVersion() == null) {
-            task.setSchemaVersion(1);
-        }
-        if (task.getClaimEpoch() == null) {
-            task.setClaimEpoch(0L);
-        }
-        if (task.getPollCount() == null) {
-            task.setPollCount(0);
-        }
-        if (task.getStopAttemptCount() == null) {
-            task.setStopAttemptCount(0);
-        }
-        if (task.getNextPollAt() == null) {
-            task.setNextPollAt(OffsetDateTime.now());
-        }
-        mapper.insert(task);
-        if (task.getJobId() == null) {
-            throw new IllegalStateException("异步工具任务写入后没有返回任务编号");
-        }
-        return task;
-    }
-
-    @Override
     public Optional<AsyncToolTask> findByJobId(long jobId) {
         positive(jobId);
         return Optional.ofNullable(mapper.findByJobId(jobId));
-    }
-
-    @Override
-    public Optional<AsyncToolTask> findByOperationId(String operationId) {
-        required(operationId, "外部作业身份");
-        return Optional.ofNullable(mapper.findByOperationId(operationId));
     }
 
     @Override
@@ -80,68 +35,6 @@ public class MybatisAsyncToolTaskStore implements AsyncToolTaskStore {
             throw new IllegalArgumentException("失败任务分页参数无效");
         }
         return mapper.listFailedByWorkItem(runId, workItemId, toolName, limit);
-    }
-
-    @Override
-    public List<AsyncToolTask> scanDue(String deploymentId, String laneTag, OffsetDateTime now,
-                                       long afterJobId, int limit) {
-        required(deploymentId, "部署标识");
-        if (now == null || afterJobId < 0 || limit < 1 || limit > 1000) {
-            throw new IllegalArgumentException("到期任务扫描参数无效");
-        }
-        return mapper.scanDue(deploymentId, laneTag, now, afterJobId, limit);
-    }
-
-    @Override
-    public Optional<AsyncToolTask> claimDue(long jobId, String owner, OffsetDateTime now,
-                                            OffsetDateTime leaseUntil) {
-        positive(jobId);
-        required(owner, "持有实例");
-        requireLease(now, leaseUntil);
-        if (mapper.claimDue(jobId, owner, leaseUntil, now) != 1) {
-            return Optional.empty();
-        }
-        return findByJobId(jobId);
-    }
-
-    @Override
-    public boolean attachTask(long jobId, String owner, long claimEpoch, String taskId,
-                              OffsetDateTime nextPollAt, OffsetDateTime timeoutAt,
-                              OffsetDateTime leaseUntil) {
-        positive(jobId);
-        required(owner, "持有实例");
-        required(taskId, "沙箱任务编号");
-        if (nextPollAt == null || timeoutAt == null || leaseUntil == null
-                || !leaseUntil.isAfter(nextPollAt)) {
-            throw new IllegalArgumentException("任务时间参数无效");
-        }
-        return mapper.attachTask(jobId, owner, claimEpoch, taskId, nextPollAt, timeoutAt, leaseUntil) == 1;
-    }
-
-    @Override
-    public boolean updateProgress(long jobId, String owner, long claimEpoch,
-                                  OffsetDateTime nextPollAt, int pollCount,
-                                  OffsetDateTime leaseUntil) {
-        positive(jobId);
-        required(owner, "持有实例");
-        if (nextPollAt == null || leaseUntil == null || pollCount < 0
-                || !leaseUntil.isAfter(nextPollAt)) {
-            throw new IllegalArgumentException("轮询时间参数无效");
-        }
-        return mapper.updateProgress(jobId, owner, claimEpoch, nextPollAt, pollCount, leaseUntil) == 1;
-    }
-
-    @Override
-    public boolean markTerminal(long jobId, String owner, long claimEpoch,
-                                AsyncToolTaskState state, String resultRefJson,
-                                OffsetDateTime finishedAt) {
-        positive(jobId);
-        required(owner, "持有实例");
-        if (state == null || !state.isTerminal() || finishedAt == null) {
-            throw new IllegalArgumentException("终态参数无效");
-        }
-        String result = resultRefJson == null || resultRefJson.isBlank() ? "{}" : resultRefJson;
-        return mapper.markTerminal(jobId, owner, claimEpoch, state.name(), result, finishedAt) == 1;
     }
 
     @Override
