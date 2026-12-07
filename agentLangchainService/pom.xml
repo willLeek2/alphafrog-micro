@@ -28,6 +28,16 @@
             <groupId>world.willfrog</groupId>
             <artifactId>agentPlatformShared</artifactId>
         </dependency>
+        <!-- agentPlatformShared 测试源码构件（test-jar）：本模块的默认测试引用它测试源码里的
+             DataAnalysisObservabilityContractFixtures。同一轮构建加 -am 时从本轮产物取；
+             单独构建本模块前要先 install agentPlatformShared。 -->
+        <dependency>
+            <groupId>world.willfrog</groupId>
+            <artifactId>agentPlatformShared</artifactId>
+            <version>1.0.0-SNAPSHOT</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>world.willfrog</groupId>
             <artifactId>agentToolsShared</artifactId>
@@ -140,6 +150,47 @@
     </build>
 
     <profiles>
+        <!-- beta-acceptance：第七步起验收代码只放在 src/acceptance 下，不进默认源码根；
+             只有点名带开关的泳道构建才编译它（af-beta lane start 的 build-profile 参数取 beta-acceptance）。
+             默认构建不启用，生产 JAR 里不出现验收类。 -->
+        <profile>
+            <id>beta-acceptance</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>build-helper-maven-plugin</artifactId>
+                        <version>3.5.0</version>
+                        <executions>
+                            <execution>
+                                <id>add-beta-acceptance-sources</id>
+                                <phase>generate-sources</phase>
+                                <goals>
+                                    <goal>add-source</goal>
+                                </goals>
+                                <configuration>
+                                    <sources>
+                                        <source>src/acceptance/java</source>
+                                    </sources>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>add-beta-acceptance-test-sources</id>
+                                <phase>generate-test-sources</phase>
+                                <goals>
+                                    <goal>add-test-source</goal>
+                                </goals>
+                                <configuration>
+                                    <sources>
+                                        <source>src/acceptance/test-java</source>
+                                    </sources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
         <!-- P2-D: langchain4j-agentic beta; not on default compile/test classpath -->
         <profile>
             <id>agentic-poc</id>

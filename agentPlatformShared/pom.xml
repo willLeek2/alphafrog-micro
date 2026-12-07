@@ -113,6 +113,22 @@
                     </excludes>
                 </configuration>
             </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <!-- 测试源码构件：其它模块的测试要引用本模块测试源码里的共用类
+                             （DataAnalysisObservabilityContractFixtures）。显式绑定到 test-compile：
+                             同一轮跨模块构建走到下游模块的 test-compile 时就能取到它，不必等到 package。 -->
+                        <id>test-jar</id>
+                        <phase>test-compile</phase>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
 
