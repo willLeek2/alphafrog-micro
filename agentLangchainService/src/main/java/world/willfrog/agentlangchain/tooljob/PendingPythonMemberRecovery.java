@@ -7,6 +7,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException;
 import world.willfrog.agent.platform.wait.WaitGroup;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
@@ -51,7 +52,7 @@ public class PendingPythonMemberRecovery {
     private long scanCursor;
 
     @Autowired
-    private ToolJobAnchorService queryAdmission;
+    private ToolJobDispatchStore queryAdmission;
 
     @Autowired
     public PendingPythonMemberRecovery(WaitGroupStore groups, NodeWorkItemStore workItems,

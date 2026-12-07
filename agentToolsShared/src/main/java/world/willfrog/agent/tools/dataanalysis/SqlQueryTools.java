@@ -23,6 +23,7 @@ import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.platform.finance.FinanceRecordChannelConfigLoader;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
@@ -155,7 +156,7 @@ public class SqlQueryTools {
     private AgentRunBudgetService agentRunBudgetService;
 
     @Autowired(required = false)
-    private PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private ToolJobDispatchStore toolJobDispatchStore;
 
     @Autowired(required = false)
     private ToolJobFaultInjector toolJobFaultInjector;
@@ -288,216 +289,25 @@ public class SqlQueryTools {
                         resolvedDatasets, toolStartMs);
             }
 
-            // 等待策略必须来自 executor 已冻结的 effective workflow；未知值不能猜成 LINEAR。
-            Optional<SandboxJobWaitPolicy> resolvedWaitPolicy =
-                    SandboxJobWaitPolicy.fromWorkflow(AgentContext.getWorkflow());
-            if (resolvedWaitPolicy.isEmpty()) {
-                return fail("WORKFLOW_MODE_UNAVAILABLE",
-                        "executeQuery requires an effective workflow of linear or dag",
-                        Map.of("workflow", AgentContext.getWorkflow() == null
-                                ? "" : AgentContext.getWorkflow()));
-            }
-            SandboxJobWaitPolicy waitPolicy = resolvedWaitPolicy.get();
-
-            // toolCallId 来自当前 Todo 的 AgentContext，是跨 worker 恢复的稳定逻辑调用身份。
-            String toolCallId = AgentContext.getToolCallId();
-            if (toolCallId == null || toolCallId.isBlank()) {
-                return fail("TOOL_JOB_IDENTITY_UNAVAILABLE",
-                        "executeQuery requires a stable tool call id", Map.of("run_id", runId));
-            }
-            DataAnalysisOperationIdentity identity = new DataAnalysisOperationIdentity(
-                    runId, toolCallId, DATA_ANALYSIS_ATTEMPT);
-
-            // 本工具没有不带容量管理的老创建路径：接线不完整时直接在调用网关之前失败。
-            SandboxToolJobLifecycle.LifecycleDeps deps = lifecycleDeps();
-            if (!deps.wiringAvailable() || dataAnalysisCapacityProperties == null) {
-                log.error("sandbox.create.wiringIncomplete: executeQuery refuses create; "
-                        + "capacity/dispatch/recorder wiring is incomplete");
-                observability().emitToolTotal(toolStartMs, "ERROR", "SANDBOX_CAPACITY_WIRING_INCOMPLETE");
-                return fail("SANDBOX_CAPACITY_WIRING_INCOMPLETE",
-                        "Query sandbox wiring incomplete; refuses create without capacity reservation and operationId",
+            if (waitGroupMember == null) {
+                // executeQuery 声明为异步工具，只能在等待成员派发上下文里执行；
+                // 没有成员上下文说明调用方走错了执行路径，不能悄悄改成同步查询。
+                return fail("WAIT_GROUP_MEMBER_REQUIRED",
+                        "executeQuery must be dispatched as a wait-group member",
                         Map.of("retryable", false));
             }
-
-            // --- 先分类后渲染：引擎内存上限取决于容量档位，渲染必须拿到冻结结果；
-            // 而 canonical 规格的 codeHash 绑渲染后的脚本，所以规格在渲染之后才组装。 ---
-            AgentRunDatasetSnapshot subSnapshot = new AgentRunDatasetSnapshot(resolvedDatasets, List.of());
-            String pathsDatasetCsv = AgentRunDatasetCsvWriter.writePathsDatasetCsv(subSnapshot);
-            String pathManifestCsv = AgentRunDatasetCsvWriter.writePathManifestCsv(subSnapshot);
-            long remainingWallClockMs;
-            try {
-                if (agentRunBudgetService == null) {
-                    throw new RunStartedAtMissingException(runId);
-                }
-                remainingWallClockMs = agentRunBudgetService.remainingWallClockMs();
-            } catch (RunStartedAtMissingException missingStartedAt) {
-                return fail("RUN_STARTED_AT_MISSING", missingStartedAt.getMessage(),
-                        Map.of("run_id", runId, "retryable", false));
-            }
-            QueryTimeouts timeouts;
-            try {
-                timeouts = clampQueryTimeouts(tierLimits.statementTimeoutSeconds(), remainingWallClockMs);
-            } catch (DataIntenseRefusal wallClockRefusal) {
-                return fail(wallClockRefusal.code(), wallClockRefusal.getMessage(), wallClockRefusal.details());
-            }
-            int statementTimeoutSeconds = timeouts.statementTimeoutSeconds();
-            int taskTimeoutSeconds = timeouts.taskTimeoutSeconds();
-            CapacityPlan plan;
-            try {
-                plan = planCapacity(tier, resolvedDatasets);
-            } catch (DataIntenseRefusal refusal) {
-                return fail(refusal.code(), refusal.getMessage(), refusal.details());
-            }
-            DataAnalysisEstimate estimate = plan.estimate();
-            DataAnalysisCapacityProperties.DataAnalysisResourceClassDecision decision = plan.decision();
-
-            // --- 渲染固定运行器：模型 SQL 与挂载规格经 base64 内嵌，无引号转义问题。 ---
-            String runnerCode;
-            try {
-                long estimatedRowCap = "BACKGROUND".equals(tier)
-                        ? dataAnalysisCapacityProperties.getMaxRowsPerTask()
-                        : dataAnalysisCapacityProperties.getStandardRowsMax();
-                runnerCode = renderRunner(sql, tier,
-                        new ProductTier(statementTimeoutSeconds, tierLimits.rowCap()),
-                        resolvedDatasets,
-                        decision.memoryLimitBytes(), estimatedRowCap);
-            } catch (IllegalStateException renderFailure) {
-                return fail("RUNNER_RENDER_FAILED", renderFailure.getMessage(), Map.of("retryable", false));
-            }
-            CanonicalSandboxCreateSpec spec = new CanonicalSandboxCreateSpec(
-                    CanonicalSandboxCreateSpec.CURRENT_SCHEMA_VERSION,
-                    identity.operationId(),
-                    sha256(runnerCode),
-                    subSnapshot.immutableDigest(),
-                    decision.resourceClass(),
-                    decision.memoryLimitBytes(),
-                    taskTimeoutSeconds * 1000L,
-                    runtimeEnvironmentVersion,
-                    sha256(""),
-                    sha256(""));
-
-            // reservation 拿到手之后，任何退出路径都必须释放它或过户给后台任务。
-            DataAnalysisReservation reservation;
-            try {
-                reservation = dataAnalysisCapacityService.reserve(identity, estimate);
-            } catch (CapacityAdmissionException admission) {
-                String code = admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
-                        ? "DATA_ANALYSIS_TASK_TOO_LARGE"
-                        : "DATA_ANALYSIS_SERVER_BUSY";
-                // 名额不足与请求规模超限是明确的容量约束语义；其余 BUSY 原因（恢复中、预留身份冲突、
-                // 非法恢复）不猜类别，走码默认兜底，原码与具体原因文案保留。
-                ToolFailureCategory capacityCategory =
-                        admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
-                                || admission.reason() == CapacityAdmissionException.Reason.SERVER_BUSY
-                                ? ToolFailureCategory.RATE_LIMITED_OR_CAPACITY
-                                : null;
-                return fail(code, admission.getMessage(), Map.of("retryable",
-                        admission.reason() != CapacityAdmissionException.Reason.TASK_TOO_LARGE), capacityCategory);
-            }
-
-            ExecuteRequest baseRequest = buildBaseRequest(
-                    runnerCode, resolvedDatasets, taskTimeoutSeconds, pathsDatasetCsv, pathManifestCsv);
-            ExecuteRequest request = requestAdapter().enrichWithCapacity(baseRequest, reservation, estimate, spec);
-
-            String canonicalSpecJson = objectMapper.writeValueAsString(spec);
-            String createRequestJson = JsonFormat.printer()
-                    .omittingInsignificantWhitespace().print(request);
-            // executeQuery 没有修复计数；金融记录通道快照必须写：沙箱每个任务都会带通道元数据，
-            // 终态对账缺这份冻结配置会永远停在 finance_snapshot_missing。
-            SandboxToolJobLifecycle.PrepareDispatchResult dispatch;
-            try {
-                dispatch = SandboxToolJobLifecycle.prepareDispatch(
-                    pythonSandboxDispatchStore,
-                    new SandboxToolJobLifecycle.PrepareDispatchRequest(
-                            runId,
-                            ToolJobAnchor.EXECUTE_QUERY_TOOL,
-                            toolCallId,
-                            DATA_ANALYSIS_ATTEMPT,
-                            ANCHOR_SCHEMA_VERSION,
-                            identity.operationId(),
-                            spec.requestFingerprint(),
-                            canonicalSpecJson,
-                            createRequestJson,
-                            waitPolicy.runDisposition(),
-                            waitPolicy.autoResume(),
-                            waitPolicy.durableSuspend(),
-                            objectMapper.writeValueAsString(reservation),
-                            objectMapper.writeValueAsString(estimate),
-                            objectMapper.writeValueAsString(subSnapshot),
-                            subSnapshot.immutableDigest(),
-                            spec.timeoutMillis(),
-                            POLL_INTERVAL_MS),
-                    this::writeQueryAnchorExtras);
-            } catch (SessionQueryAdmissionException sessionBusy) {
-                SandboxToolJobLifecycle.releasePreDispatch(deps, reservation);
-                return fail(sessionBusy.code(), sessionBusy.getMessage(),
-                        Map.of("retryable", sessionBusy.retryable()));
-            }
-            if (!dispatch.persisted()) {
-                // 未取得 anchor owner 时释放尚未转交的容量；同一 Run 内立刻重试必然再次失败。
-                SandboxToolJobLifecycle.releasePreDispatch(deps, reservation);
-                return fail("TOOL_JOB_ANCHOR_INVALID",
-                        "Failed to persist PREPARING tool-job anchor",
-                        Map.of("operation_id", identity.operationId(), "retryable", false));
-            }
-            ToolJobAnchor anchor = dispatch.anchor();
-            hitFaultPoint(runId, ToolJobFaultInjector.BEFORE_SANDBOX_SUBMIT);
-
-            /*
-             * 从 PREPARING 抢占成功开始，DAG 线程的任何异常退场都必须先移交负责者。
-             * 创建裁决、墓碑、ATTACHED 持久化与两种等待策略的轮询全部在框架里，
-             * executeQuery 只提供适配器；没有 finance 终态副作用，钩子传 null。
-             */
-            try {
-                SandboxToolJobLifecycle.AttachOutcome attachOutcome = SandboxToolJobLifecycle.attachAfterCreate(
-                        deps,
-                        new SandboxToolJobLifecycle.AttachAfterCreateRequest<>(
-                                runId, identity, spec, request, runnerAdapter(),
-                                reservation, estimate, anchor,
-                                waitPolicy.durableSuspend(), toolStartMs));
-                if (attachOutcome instanceof SandboxToolJobLifecycle.AttachOutcome.FailureText failureText) {
-                    if (failureText.prompt() == null) throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
-                        world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING, "sandbox-attach");
-                return failureText.prompt();
-                }
-                SandboxToolJobLifecycle.AttachOutcome.Attached attached =
-                        (SandboxToolJobLifecycle.AttachOutcome.Attached) attachOutcome;
-                String taskId = attached.taskId();
-                reservation = attached.reservation();
-
-                // 两种策略先共享极短 fast-path；到期后 LINEAR 才让出 worker，DAG 改为阻塞轮询。
-                return SandboxToolJobLifecycle.pollFastPathText(
-                        deps,
-                        new SandboxToolJobLifecycle.PollRequest(
-                                runId, identity, estimate, reservation, anchor, taskId,
-                                waitPolicy.durableSuspend(), toolStartMs,
-                                runnerAdapter(), resultAdapter(), meteringAdapter(), null));
-            } catch (Exception lifecycleFailure) {
-                ModelSendBlocks.rethrowIfBlocked(lifecycleFailure);
-                if (!waitPolicy.durableSuspend()) {
-                    return SandboxToolJobLifecycle.promoteDagBlockingFailureText(
-                            deps,
-                            runId,
-                            anchor,
-                            "DAG_BLOCKING_LIFECYCLE_FAILED",
-                            "DAG Sandbox lifecycle failed after durable ownership claim",
-                            toolStartMs,
-                            Map.of("operation_id", identity.operationId(),
-                                    "task_id", anchor.getTaskId() == null ? "" : anchor.getTaskId(),
-                                    "message", lifecycleFailure.getMessage() == null
-                                            ? "" : lifecycleFailure.getMessage()));
-                }
-                throw lifecycleFailure;
-            }
+            return submitForWaitGroup(waitGroupMember, sql, tier, tierLimits,
+                    resolvedDatasets, toolStartMs);
         } catch (ToolJobInjectedInterruption interruption) {
             // 验收故障点表示当前 worker 必须立即退场，原样上抛。
             throw interruption;
         } catch (WaitGroupMemberPendingException pending) {
-            // 等待组成员：后台任务、名额与派发证明均已落库，原样上抛由派发器写进成员行。
+            // 后台任务、名额与派发证明均已落库，原样上抛由派发器写进成员行。
             throw pending;
-        } catch (ExternalToolJobPendingException pending) {
-            // 挂起信号：后台任务、名额与 Run 状态均已落库，原样上抛由上层释放线程。
-            throw pending;
+        } catch (SessionQueryAdmissionException admission) {
+            // 会话准入已确认未写入：明确告诉模型稍后重试，不创建外部任务。
+            return fail(admission.code(), admission.getMessage(),
+                    Map.of("retryable", admission.retryable()));
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
             log.error("Execute query tool error", e);
@@ -609,107 +419,30 @@ public class SqlQueryTools {
             return fail(code, admission.getMessage(), Map.of("retryable",
                     admission.reason() != CapacityAdmissionException.Reason.TASK_TOO_LARGE), capacityCategory);
         }
-        java.util.concurrent.atomic.AtomicReference<PreparedSqlMember> session =
-                new java.util.concurrent.atomic.AtomicReference<>();
-        java.util.concurrent.atomic.AtomicBoolean preparingInvoked = new java.util.concurrent.atomic.AtomicBoolean();
         try {
-            PromptText dispatched = SandboxToolJobLifecycle.dispatchWaitGroupMemberText(
+            return SandboxToolJobLifecycle.dispatchWaitGroupMemberText(
                     deps,
                     new SandboxToolJobLifecycle.WaitGroupDispatchRequest<>(
                             member, identity, spec, plan.estimate(), baseRequest,
                             requestAdapter(), runnerAdapter(),
-                            ToolJobAnchor.EXECUTE_QUERY_TOOL, toolStartMs, reservation),
-                    proof -> {
-                        SandboxToolJobLifecycle.PrepareDispatchResult dispatch =
-                                SandboxToolJobLifecycle.prepareDispatch(pythonSandboxDispatchStore,
-                                        new SandboxToolJobLifecycle.PrepareDispatchRequest(
-                                                member.runId(), ToolJobAnchor.EXECUTE_QUERY_TOOL,
-                                                member.durableToolCallId(), DATA_ANALYSIS_ATTEMPT,
-                                                ANCHOR_SCHEMA_VERSION, identity.operationId(),
-                                                spec.requestFingerprint(), proof.canonicalCreateSpecJson(),
-                                                proof.createRequestJson(), sessionClaimPolicy.runDisposition(),
-                                                sessionClaimPolicy.autoResume(), sessionClaimPolicy.durableSuspend(),
-                                                proof.reservationJson(), proof.estimateJson(),
-                                                snapshotJson, subSnapshot.immutableDigest(),
-                                                spec.timeoutMillis(), POLL_INTERVAL_MS),
-                                        this::writeQueryAnchorExtras,
-                                        (runId, anchor, token, version) -> {
-                                            String proofJson = proof.toJson(objectMapper);
-                                            preparingInvoked.set(true);
-                                            return pythonSandboxDispatchStore.persistPreparingWaitMember(
-                                                    runId, anchor, member.groupId(), member.memberIdentity(),
-                                                    proofJson, token, version);
-                                        });
-                        if (dispatch.persisted()) session.set(new PreparedSqlMember(dispatch.anchor(), proof));
-                        return dispatch.persisted();
-                    });
-            if (session.get() != null) {
-                pythonSandboxDispatchStore.clearActive(member.runId(), identity.operationId());
-            }
-            return dispatched;
+                            "executeQuery", toolStartMs, reservation),
+                    proof -> toolJobDispatchStore.prepareExecuteQueryMember(
+                            member.runId(), member.groupId(), member.memberIdentity(), proof));
         } catch (SessionQueryAdmissionException sessionBusy) {
+            // 会话准入已确认未写入：归还本地预约，把明确原因交回模型。
             SandboxToolJobLifecycle.releasePreDispatch(deps, reservation);
             return fail(sessionBusy.code(), sessionBusy.getMessage(),
                     Map.of("retryable", sessionBusy.retryable()));
         } catch (WaitGroupMemberPendingException pending) {
-            attachWaitGroupSessionAnchor(member.runId(), session.get() == null ? null : session.get().anchor(), pending);
+            // 后台任务、名额与派发证明均已落库，原样上抛由派发器写进成员行。
             throw pending;
         } catch (ToolJobInjectedInterruption interruption) {
             throw interruption;
         } catch (RuntimeException dispatchFailure) {
             ModelSendBlocks.rethrowIfBlocked(dispatchFailure);
-            if (!preparingInvoked.get()) {
-                SandboxToolJobLifecycle.releasePreDispatch(deps, reservation);
-            }
-            if (session.get() != null) {
-                // 创建前两项已提交，异常不再有权清掉原预约；按原操作回查并继续收尾。
-                throw new WaitGroupMemberPendingException(session.get().proof(),
-                        "SQL dispatch interrupted after durable preparation");
-            }
+            // 派发证明的提交结果不确定时不归还名额：恢复器会按成员行上的证明接回同一外部作业，
+            // 提前释放会让真实存在的任务占不到名额。
             throw dispatchFailure;
-        }
-    }
-
-    private record PreparedSqlMember(ToolJobAnchor anchor, world.willfrog.agent.platform.wait.WaitMemberDispatchProof proof) {}
-
-    /**
-     * 把派发时的金融记录通道冻结快照写进锚点。沙箱有界包装器对每个任务都产出通道元数据，
-     * 终态对账必须能还原这份快照；缺了会永远卡在 finance_snapshot_missing。
-     */
-    void writeQueryAnchorExtras(ToolJobAnchor extras) {
-        if (extras == null || financeRecordChannelConfigLoader == null) {
-            return;
-        }
-        extras.setFinanceRecordLimitsJson(financeRecordChannelConfigLoader.frozenSnapshotJson());
-    }
-
-    /**
-     * 等待组成员建好沙箱任务后，把 Run 级会话锚点从 PREPARING 推进到 ATTACHED，
-     * 写入与成员派发证明同一份 TASK_ATTACHED 预约。启动恢复才解析得出真实名额，
-     * 不会把空对象 "{}" 当成预约、也不会把已建任务再当「创建中途崩溃」重放。
-     * 任务编号尚未证实时保持 PREPARING，真实预约 JSON 已经在抢占锚点时写过。
-     */
-    private void attachWaitGroupSessionAnchor(String runId,
-                                              ToolJobAnchor preparing,
-                                              WaitGroupMemberPendingException pending) {
-        if (pythonSandboxDispatchStore == null || preparing == null || pending == null) {
-            return;
-        }
-        String taskId = pending.getTaskId();
-        if (taskId == null || taskId.isBlank()) {
-            return;
-        }
-        preparing.setTaskId(taskId);
-        preparing.setAnchorState("ATTACHED");
-        preparing.setReservationJson(pending.getProof().reservationJson());
-        try {
-            if (!pythonSandboxDispatchStore.persistAttached(runId, preparing)) {
-                log.warn("waitGroup.sessionAnchorAttachFailed: executeQuery 成员已派发，但 Run 级锚点未能推进到 ATTACHED runId={} operationId={} taskId={}",
-                        runId, pending.getOperationId(), taskId);
-            }
-        } catch (RuntimeException attachFailure) {
-            log.warn("waitGroup.sessionAnchorAttachFailed: executeQuery 成员已派发，推进 ATTACHED 时出错 runId={} operationId={} taskId={}",
-                    runId, pending.getOperationId(), taskId, attachFailure);
         }
     }
 
@@ -939,7 +672,7 @@ public class SqlQueryTools {
 
     private SandboxToolJobLifecycle.LifecycleDeps lifecycleDeps() {
         return new SandboxToolJobLifecycle.LifecycleDeps(
-                pythonSandboxDispatchStore, dataAnalysisCapacityService, dataAnalysisTerminalRecorder,
+                dataAnalysisCapacityService, dataAnalysisTerminalRecorder,
                 waitGroupStore, toolJobFaultInjector, observability(), objectMapper,
                 POLL_INTERVAL_MS, DAG_LEASE_RENEW_AHEAD_MILLIS, fastPathMs);
     }

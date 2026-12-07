@@ -46,7 +46,6 @@ import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agentlangchain.control.LegacyRunHandoff;
 import world.willfrog.agentlangchain.execution.DualPoolWaitGroupNodeExecutor;
 import world.willfrog.agentlangchain.execution.ExecutionModeResolver;
-import world.willfrog.agentlangchain.execution.FreshRunPipeline;
 import world.willfrog.agentlangchain.execution.LangchainCompletedTodo;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipelineImpl;
 import world.willfrog.agentlangchain.execution.LangchainTodoNodeExecutor;
@@ -69,7 +68,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -97,7 +95,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private static final int UNLIMITED_WATERMARK = DualPoolSchedulerSettings.UNLIMITED_WATERMARK;
 
     private final AgentRunMapper runMapper;
-    private final FreshRunPipeline freshRunPipeline;
+    private final LangchainLinearRunPipelineImpl dualPoolRunContext;
     private final NodeWorkItemStore workItemStore;
     private final NodeWorkPlanAdapter planAdapter;
     private final LangchainTodoNodeExecutor todoNodeExecutor;
@@ -106,7 +104,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private final DualPoolDispatcher dispatcher;
     private final DualPoolRunAdmissionRegistry admissionRegistry;
     private final SchedulerVersionPolicy schedulerVersionPolicy;
-    private final DualPoolToolJobCoordinator toolJobCoordinator;
     private final DualPoolWaitGroupNodeExecutor waitGroupNodeExecutor;
     private final RunCoordinationStore coordinationStore;
     private final SchedulerStateStore stateStore;
@@ -146,7 +143,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     @Autowired
     public DatabaseDualPoolWorkHandler(
             AgentRunMapper runMapper,
-            FreshRunPipeline freshRunPipeline,
+            LangchainLinearRunPipelineImpl dualPoolRunContext,
             NodeWorkItemStore workItemStore,
             NodeWorkPlanAdapter planAdapter,
             LangchainTodoNodeExecutor todoNodeExecutor,
@@ -155,7 +152,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             DualPoolDispatcher dispatcher,
             DualPoolRunAdmissionRegistry admissionRegistry,
             SchedulerVersionPolicy schedulerVersionPolicy,
-            DualPoolToolJobCoordinator toolJobCoordinator,
             DualPoolWaitGroupNodeExecutor waitGroupNodeExecutor,
             RunCoordinationStore coordinationStore,
             SchedulerStateStore stateStore,
@@ -173,7 +169,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             @Value("${agent.langchain.dual-pool.service-lease-ttl-seconds:120}") long serviceLeaseTtlSeconds,
             FrozenEffectiveSettings frozenEffectiveSettings) {
         this.runMapper = runMapper;
-        this.freshRunPipeline = freshRunPipeline;
+        this.dualPoolRunContext = dualPoolRunContext;
         this.workItemStore = workItemStore;
         this.planAdapter = planAdapter;
         this.todoNodeExecutor = todoNodeExecutor;
@@ -182,7 +178,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         this.dispatcher = dispatcher;
         this.admissionRegistry = admissionRegistry;
         this.schedulerVersionPolicy = schedulerVersionPolicy;
-        this.toolJobCoordinator = toolJobCoordinator;
         this.waitGroupNodeExecutor = waitGroupNodeExecutor;
         this.coordinationStore = coordinationStore;
         this.stateStore = stateStore;
@@ -214,7 +209,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     /** 窄测试入口：不注入部署归属时，扫描仍走未限定部署的候选。 */
     DatabaseDualPoolWorkHandler(
             AgentRunMapper runMapper,
-            FreshRunPipeline freshRunPipeline,
+            LangchainLinearRunPipelineImpl dualPoolRunContext,
             NodeWorkItemStore workItemStore,
             NodeWorkPlanAdapter planAdapter,
             LangchainTodoNodeExecutor todoNodeExecutor,
@@ -223,7 +218,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             DualPoolDispatcher dispatcher,
             DualPoolRunAdmissionRegistry admissionRegistry,
             SchedulerVersionPolicy schedulerVersionPolicy,
-            DualPoolToolJobCoordinator toolJobCoordinator,
             DualPoolWaitGroupNodeExecutor waitGroupNodeExecutor,
             RunCoordinationStore coordinationStore,
             SchedulerStateStore stateStore,
@@ -237,8 +231,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             long hintQueueFullRetryMs,
             long serviceLeaseTtlSeconds,
             FrozenEffectiveSettings frozenEffectiveSettings) {
-        this(runMapper, freshRunPipeline, workItemStore, planAdapter, todoNodeExecutor, eventService,
-                objectMapper, dispatcher, admissionRegistry, schedulerVersionPolicy, toolJobCoordinator,
+        this(runMapper, dualPoolRunContext, workItemStore, planAdapter, todoNodeExecutor, eventService,
+                objectMapper, dispatcher, admissionRegistry, schedulerVersionPolicy,
                 waitGroupNodeExecutor, coordinationStore, stateStore, leaseStore, processIdentity,
                 legacyHandoff, settings, null, childRunIntents, null, null, claimLeaseSeconds,
                 coordinationDeferRetryMs, hintQueueFullRetryMs, serviceLeaseTtlSeconds, frozenEffectiveSettings);
@@ -247,7 +241,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     /** 窄测试入口：注入部署归属，扫描与收口都按部署与泳道限定；其余依赖可空。 */
     DatabaseDualPoolWorkHandler(
             AgentRunMapper runMapper,
-            FreshRunPipeline freshRunPipeline,
+            LangchainLinearRunPipelineImpl dualPoolRunContext,
             NodeWorkItemStore workItemStore,
             NodeWorkPlanAdapter planAdapter,
             LangchainTodoNodeExecutor todoNodeExecutor,
@@ -256,7 +250,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             DualPoolDispatcher dispatcher,
             DualPoolRunAdmissionRegistry admissionRegistry,
             SchedulerVersionPolicy schedulerVersionPolicy,
-            DualPoolToolJobCoordinator toolJobCoordinator,
             DualPoolWaitGroupNodeExecutor waitGroupNodeExecutor,
             RunCoordinationStore coordinationStore,
             SchedulerStateStore stateStore,
@@ -271,8 +264,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             long hintQueueFullRetryMs,
             long serviceLeaseTtlSeconds,
             FrozenEffectiveSettings frozenEffectiveSettings) {
-        this(runMapper, freshRunPipeline, workItemStore, planAdapter, todoNodeExecutor, eventService,
-                objectMapper, dispatcher, admissionRegistry, schedulerVersionPolicy, toolJobCoordinator,
+        this(runMapper, dualPoolRunContext, workItemStore, planAdapter, todoNodeExecutor, eventService,
+                objectMapper, dispatcher, admissionRegistry, schedulerVersionPolicy,
                 waitGroupNodeExecutor, coordinationStore, stateStore, leaseStore, processIdentity,
                 legacyHandoff, settings, ownership, childRunIntents, null, null, claimLeaseSeconds,
                 coordinationDeferRetryMs, hintQueueFullRetryMs, serviceLeaseTtlSeconds, frozenEffectiveSettings);
@@ -439,11 +432,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             return;
         }
         String runId = run.getId();
-        if (status == AgentRunStatus.WAITING_TOOL_JOB && toolJobCoordinator.hasActiveWait(runId)) {
+        if (status == AgentRunStatus.WAITING_TOOL_JOB) {
+            // 第二版把长工具挂起与接回都交给等待组恢复入口；协调线程不再参与这类
+            // Run 的收尾，避免在成员尚未结清时把它误判为可取消。
             return;
         }
         if (isTerminal(status) || status == AgentRunStatus.WAITING
-                || status == AgentRunStatus.WAITING_TOOL_JOB || status == AgentRunStatus.CANCELING) {
+                || status == AgentRunStatus.CANCELING) {
             if (cancelUnfinished(runId, "run_status_" + (status == null ? "unknown" : status.name()))) {
                 releaseRun(runId);
             }
@@ -770,11 +765,11 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         }
         LangchainLinearRunPipelineImpl.DualPoolNodeContext context = null;
         try {
-            context = freshRunPipeline.rebuildDualPoolNodeContext(run.getId());
+            context = dualPoolRunContext.rebuildDualPoolNodeContext(run.getId());
             if (context == null) {
                 return;
             }
-            boolean durable = freshRunPipeline.persistDualPoolWorkflowResult(context,
+            boolean durable = dualPoolRunContext.persistDualPoolWorkflowResult(context,
                     LangchainWorkflowResult.builder()
                             .success(true)
                             .finalAnswer(finalAnswer)
@@ -788,7 +783,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         } catch (Exception e) {
             log.error("双池最终结果接入失败: runId={}", run.getId(), e);
         } finally {
-            freshRunPipeline.clearDualPoolNodeContext(run.getId());
+            dualPoolRunContext.clearDualPoolNodeContext(run.getId());
         }
     }
 
@@ -900,12 +895,12 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             // 写失败这条路不解析阶段模型：模型解析会因为「这条 Run 自己的配置有问题」而拒绝（夹具中途
             // 失效、脚本位置重建不了、请求上下文读不出来都是这一类），拿它挡着写失败，Run 就停在执行中。
             LangchainLinearRunPipelineImpl.DualPoolNodeContext context = plan == null
-                    ? null : freshRunPipeline.rebuildDualPoolNodeContextForFailure(run.getId());
+                    ? null : dualPoolRunContext.rebuildDualPoolNodeContextForFailure(run.getId());
             boolean durable = context == null
                     // 计划读不回来：按「没有计划」那条路把失败写出去，总比不写强。
-                    ? freshRunPipeline.persistDualPoolFailureWithoutPlan(
+                    ? dualPoolRunContext.persistDualPoolFailureWithoutPlan(
                             run, reason, failureMetadata, totalToolCalls)
-                    : freshRunPipeline.persistDualPoolWorkflowResult(context,
+                    : dualPoolRunContext.persistDualPoolWorkflowResult(context,
                             LangchainWorkflowResult.builder()
                                     .success(false)
                                     .failureReason(reason)
@@ -922,7 +917,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         } catch (Exception e) {
             log.error("双池失败结果接入失败: runId={} reason={}", run.getId(), reason, e);
         } finally {
-            freshRunPipeline.clearDualPoolNodeContext(run.getId());
+            dualPoolRunContext.clearDualPoolNodeContext(run.getId());
         }
     }
 
@@ -1035,11 +1030,14 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             JsonNode payload = objectMapper.readTree(item.getPayloadJson());
             String kind = payload.path("kind").asText("");
             Map<String, Object> resultPatch;
-            TodoExecution todoExecution = null;
             try (DualPoolToolJobExecutionContext.Scope ignored =
                          DualPoolToolJobExecutionContext.install(
                                  identity, submitted, claimant, item.getPayloadJson())) {
-                if (KIND_TODO.equals(kind) && waitGroupVersion) {
+                if (KIND_TODO.equals(kind)) {
+                    if (!waitGroupVersion) {
+                        // 第二版是唯一在跑的调度路径；历史版本的 TODO 分段不能在这里执行。
+                        throw new IllegalStateException("dual_pool_todo_requires_wait_group_version");
+                    }
                     Optional<Map<String, Object>> waitGroupPatch =
                             executeWaitGroupSegment(identity, submitted, claim, payload);
                     if (waitGroupPatch.isEmpty()) {
@@ -1048,17 +1046,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                         return;
                     }
                     resultPatch = waitGroupPatch.get();
-                } else if (KIND_TODO.equals(kind)) {
-                    todoExecution = executeTodo(identity.runId(), payload);
-                    if (todoExecution.result().isSuspended()) {
-                        NodeWorkItemMutationResult suspended = toolJobCoordinator.suspend(
-                                item, claim, payload, todoExecution.result(), todoExecution.totalToolCalls());
-                        if (!suspended.applied()) {
-                            reportRejection(identity.runId(), suspended);
-                        }
-                        return;
-                    }
-                    resultPatch = todoExecution.resultPatch();
                 } else {
                     resultPatch = switch (kind) {
                         case KIND_PLANNING -> executePlanning(identity.runId());
@@ -1068,12 +1055,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 }
             }
             String patchJson = objectMapper.writeValueAsString(Map.of("segmentResult", resultPatch));
-            NodeWorkItemMutationResult committed = toolJobCoordinator.isResumePayload(payload)
-                    ? toolJobCoordinator.commitResumedResult(
-                            identity, submitted, toolJobCoordinator.resumeOperationId(payload),
-                            patchJson, externalSideEffectRef(resultPatch))
-                    : workItemStore.commitSegmentResult(
-                            identity, submitted, patchJson, externalSideEffectRef(resultPatch));
+            NodeWorkItemMutationResult committed = workItemStore.commitSegmentResult(
+                    identity, submitted, patchJson, externalSideEffectRef(resultPatch));
             if (committed.applied()) {
                 dispatcher.offerRun(new RunCoordinationHint(identity.runId(), RunCoordinationHint.Reason.NODE_RESULT));
             } else {
@@ -1081,24 +1064,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             }
         } catch (ToolJobInjectedInterruption interruption) {
             // 这不是业务失败，而是 Beta 验收专门模拟“当前节点 worker 在持久写入后消失”。
-            // 保留 EXECUTING/锚点现场，交给长工具对账与恢复链继续推进；任何失败回写都会
+            // 保留持久现场，由等待组成员扫描与结果接收侧继续推进；任何失败回写都会
             // 把本来可恢复的 Run 提前终结，掩盖真实的进程退出语义。
             log.warn("双池节点命中一次性中断，保留持久现场等待恢复: identity={} reason={}",
                     identity.describe(), interruption.getMessage());
-            if (!toolJobCoordinator.recoverInterruptedWorker(identity, submitted)) {
-                log.warn("双池节点中断后未能立即补上恢复唤醒，保留持久现场等待周期补扫: identity={}",
-                        identity.describe());
-            }
             return;
         } catch (Exception e) {
-            if (toolJobCoordinator.hasActiveWait(identity.runId())) {
-                // 外部任务已经取得持久锚点并把 Run 切到等待态。此时不能把原工作项写成
-                // EXECUTION_FAILED，否则终态对账器将失去可推进的 WAITING/EXECUTING 所有者。
-                log.error("双池长工具已持久挂起，节点交接尚未完成，保留原状态等待恢复: identity={}",
-                        identity.describe(), e);
-                return;
-            }
-            if (waitGroupVersion && waitGroupSegmentAlreadyCommitted(identity)) {
+            if (waitGroupSegmentAlreadyCommitted(identity)) {
                 // 等待组挂起已经把当前分段写成 RESULT_COMMITTED。再走执行失败会打出
                 // TERMINAL_ALREADY，组里的成员却可能还停在 PENDING，下一段永远等不到放行。
                 log.error("等待组已经把当前分段写成结果已提交，节点异常不再改写成执行失败: identity={}",
@@ -1115,7 +1087,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             try {
                 acknowledgeNodeWorkerExit(identity, claim.claimEpoch());
             } finally {
-                freshRunPipeline.clearDualPoolNodeContext(identity.runId());
+                dualPoolRunContext.clearDualPoolNodeContext(identity.runId());
             }
         }
     }
@@ -1171,7 +1143,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
     private Map<String, Object> executePlanning(String runId) {
         AgentRun run = runMapper.findById(runId);
         LangchainLinearRunPipelineImpl.DualPoolPlanPreparation preparation =
-                freshRunPipeline.prepareDualPoolRun(run);
+                dualPoolRunContext.prepareDualPoolRun(run);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("kind", KIND_PLANNING);
         result.put("success", preparation != null);
@@ -1208,7 +1180,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                     payload.path("toolCallsUsed").asInt(0) + failure.getToolCallsUsed()));
         }
         LangchainLinearRunPipelineImpl.DualPoolNodeContext context =
-                freshRunPipeline.rebuildDualPoolNodeContext(identity.runId());
+                dualPoolRunContext.rebuildDualPoolNodeContext(identity.runId());
         if (context == null) {
             throw new IllegalStateException("dual_pool_run_not_executing");
         }
@@ -1229,7 +1201,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         // 内联执行之前，一个节点每挂起一次就换一段；节点开始事件只属于这个节点的第一段，
         // 后续分段是同一次节点执行的继续，不能再发一次开始事件。
         if (identity.segmentSequence() == 0) {
-            freshRunPipeline.emitDualPoolTodoNodeEvent(
+            dualPoolRunContext.emitDualPoolTodoNodeEvent(
                     identity.runId(), context.run().getUserId(), "TODO_NODE_STARTED", todo,
                     null, 0L, null, false, null);
         }
@@ -1247,7 +1219,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         if (outcome instanceof DualPoolWaitGroupNodeExecutor.Outcome.Completed completedOutcome) {
             Map<String, Object> patch = completedOutcome.resultPatch();
             boolean success = Boolean.TRUE.equals(patch.get("success"));
-            freshRunPipeline.emitDualPoolTodoNodeEvent(
+            dualPoolRunContext.emitDualPoolTodoNodeEvent(
                     identity.runId(), context.run().getUserId(),
                     success ? "TODO_NODE_COMPLETED" : "TODO_NODE_FAILED", todo,
                     success ? null : String.valueOf(patch.get("failureReason")),
@@ -1274,73 +1246,9 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         return null;
     }
 
-    private TodoExecution executeTodo(String runId, JsonNode payload) throws Exception {
-        if (toolJobCoordinator.isResumePayload(payload)) {
-            var terminal = toolJobCoordinator.resumeResult(payload);
-            if (terminal.getFailureMetadata() != null
-                    && Boolean.TRUE.equals(terminal.getFailureMetadata().get("model_send_blocked"))) {
-                int calls = toolJobCoordinator.resumeTotalToolCalls(payload);
-                return new TodoExecution(nodeResultPatch(KIND_TODO, terminal, calls), terminal, calls);
-            }
-        }
-        LangchainLinearRunPipelineImpl.DualPoolNodeContext context =
-                freshRunPipeline.rebuildDualPoolNodeContext(runId);
-        if (context == null) {
-            throw new IllegalStateException("dual_pool_run_not_executing");
-        }
-        TodoItem todo = objectMapper.treeToValue(payload.path("todo"), TodoItem.class);
-        List<LangchainCompletedTodo> completed = completedContext(payload.path("completedContext"));
-        Map<String, String> datasetRefs = objectMapper.convertValue(
-                payload.path("datasetRefs"), new TypeReference<Map<String, String>>() { });
-        AtomicInteger toolCalls = new AtomicInteger(payload.path("toolCallsUsed").asInt(0));
-        AgentContext.setPhase("dual_pool_node_execution");
-        AgentContext.setStage("todo_execution");
-        AgentContext.setWorkflow(payload.path("workflow").asText("linear").toLowerCase());
-        boolean resumingToolJob = toolJobCoordinator.isResumePayload(payload);
-        // 长工具结果接回来是同一次节点执行的继续，不再发一次节点开始事件。
-        if (!resumingToolJob) {
-            freshRunPipeline.emitDualPoolTodoNodeEvent(
-                    runId, context.run().getUserId(), "TODO_NODE_STARTED", todo,
-                    null, 0L, null, false, null);
-        }
-        long startedAt = System.currentTimeMillis();
-        LangchainTodoNodeResult nodeResult;
-        if (resumingToolJob) {
-            LangchainTodoNodeResult terminal = toolJobCoordinator.resumeResult(payload);
-            if (toolJobCoordinator.resumeTerminalSuccess(payload)) {
-                nodeResult = todoNodeExecutor.executeResumedToolResultPrompt(
-                        context.workflowRequest(), todo, completed, datasetRefs,
-                        toolJobCoordinator.resumeToolOutputPrompt(payload));
-                toolJobCoordinator.afterModelCompleted(runId);
-            } else {
-                nodeResult = terminal;
-            }
-        } else {
-            nodeResult = todoNodeExecutor.execute(
-                    context.workflowRequest(), todo, completed, datasetRefs, toolCalls);
-        }
-        if (resumingToolJob) {
-            toolCalls.set(toolJobCoordinator.resumeTotalToolCalls(payload));
-        }
-        if (nodeResult.isSuspended()) {
-            return new TodoExecution(Map.of(), nodeResult, toolCalls.get());
-        }
-        String eventType = nodeResult.isSuccess() ? "TODO_NODE_COMPLETED" : "TODO_NODE_FAILED";
-        freshRunPipeline.emitDualPoolTodoNodeEvent(
-                runId, context.run().getUserId(), eventType, todo,
-                nodeResult.isSuccess() ? null : firstNonBlank(
-                        nodeResult.getFailureReason(), nodeResult.getSummary()),
-                System.currentTimeMillis() - startedAt,
-                nodeResult.getFailureMetadata(), nodeResult.isRecovered(), nodeResult.getRecoveryOutcome());
-        return new TodoExecution(
-                nodeResultPatch(KIND_TODO, nodeResult, toolCalls.get()),
-                nodeResult,
-                toolCalls.get());
-    }
-
     private Map<String, Object> executeFinalAnswer(String runId, JsonNode payload) throws Exception {
         LangchainLinearRunPipelineImpl.DualPoolNodeContext context =
-                freshRunPipeline.rebuildDualPoolNodeContext(runId);
+                dualPoolRunContext.rebuildDualPoolNodeContext(runId);
         if (context == null) {
             throw new IllegalStateException("dual_pool_run_not_executing");
         }
@@ -1889,11 +1797,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         return patch;
     }
 
-    private record TodoExecution(Map<String, Object> resultPatch,
-                                 LangchainTodoNodeResult result,
-                                 int totalToolCalls) {
-    }
-
     private JsonNode segmentResult(NodeWorkItem row) {
         try {
             JsonNode root = objectMapper.readTree(row.getPayloadJson());
@@ -1976,7 +1879,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             }
             boolean released = admissionRegistry.releaseBusinessPermitIfCurrent(
                     runId, expectedAdmissionEpoch, () -> {
-                        freshRunPipeline.completeDualPoolRunCleanup(runId);
+                        dualPoolRunContext.completeDualPoolRunCleanup(runId);
                     });
             if (!released) {
                 // 新一轮准入已经换了生命周期令牌。旧回调不能清上下文或释放许可。
@@ -2135,10 +2038,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         String message = e.getMessage();
         String reason = e.getClass().getSimpleName() + (message == null || message.isBlank() ? "" : ":" + message);
         return reason.length() <= 1000 ? reason : reason.substring(0, 1000);
-    }
-
-    private static String firstNonBlank(String first, String second) {
-        return first != null && !first.isBlank() ? first : (second == null ? "" : second);
     }
 
     /**

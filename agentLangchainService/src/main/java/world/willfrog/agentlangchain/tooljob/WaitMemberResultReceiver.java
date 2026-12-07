@@ -11,6 +11,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException;
 import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
 import world.willfrog.agent.platform.model.AgentRunStatus;
@@ -237,7 +238,7 @@ public class WaitMemberResultReceiver {
     }
 
     @org.springframework.beans.factory.annotation.Autowired
-    private ToolJobAnchorService queryAdmission;
+    private ToolJobDispatchStore queryAdmission;
 
     /** 周期接结果：按成员行的下次查询时间取一批到点的成员。 */
     @Scheduled(fixedDelayString = "${agent.langchain.wait-member.receiver.poll-interval-ms:1000}")

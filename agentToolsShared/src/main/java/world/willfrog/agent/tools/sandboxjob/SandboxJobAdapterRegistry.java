@@ -55,6 +55,11 @@ public final class SandboxJobAdapterRegistry {
         }
     }
 
+    /** 按工具名（任务类型）取统一的沙箱作业端口；没有登记或没实现端口时返回空。 */
+    public static Optional<SandboxJobPort> findPort(String toolName) {
+        return find(toolName).map(SandboxJobAdapters::port).filter(java.util.Objects::nonNull);
+    }
+
     public static Optional<SandboxJobAdapters> find(String toolName) {
         if (toolName == null || toolName.isBlank()) {
             return Optional.empty();

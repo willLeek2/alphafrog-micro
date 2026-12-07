@@ -1263,13 +1263,16 @@
         FOR UPDATE OF m, wi
     </select>
 
+    <!--
+      首次提交的资格核对：成员仍待派发、请求快照为空或就是本次同一份证明、
+      所属工作项已经挂起（RESULT_COMMITTED）且该代 ACTIVE_NODE 额度已确认。
+      工作项直接从成员行的 work_item_id 取，不再从运行级锚点快照比对。
+    -->
     <select id="countPreparingSqlMemberOwner" resultType="int">
         SELECT COUNT(*) FROM alphafrog_agent_run r
         JOIN alphafrog_agent_run_wait_group g ON g.run_id = r.id
         JOIN alphafrog_agent_async_tool_task m ON m.group_id = g.id AND m.run_id = r.id
-        JOIN alphafrog_agent_run_work_item wi ON wi.run_id = r.id
-          AND wi.plan_generation = g.plan_generation AND wi.node_id = g.node_id
-          AND wi.node_attempt = g.node_attempt AND wi.segment_sequence = g.segment_sequence
+        JOIN alphafrog_agent_run_work_item wi ON wi.id = m.work_item_id
         JOIN alphafrog_agent_run_tree_budget_operation b
           ON b.operation_id = 'active-node:' || wi.id || ':' || wi.claim_epoch
           AND b.kind = 'ACTIVE_NODE' AND b.state = 'CONFIRMED'
@@ -1278,19 +1281,61 @@
           AND g.id = #{groupId} AND g.state = 'WAITING'
           AND m.member_identity = #{memberIdentity} AND m.state = 'PENDING'
           AND m.job_kind = 'SANDBOX_TOOL'
-          AND m.external_operation_id = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'operationId'
+          AND m.external_operation_id = #{operationId}
           AND (m.request_json = '{}'::jsonb OR m.request_json = CAST(#{proofJson} AS jsonb))
-          AND g.plan_generation = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemPlanGeneration')::int
-          AND g.node_id = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemNodeId'
-          AND g.node_attempt = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemNodeAttempt')::int
-          AND g.segment_sequence = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemSegmentSequence')::int
-          AND r.run_control_version = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemRunControlVersion')::bigint
           AND wi.run_control_version = r.run_control_version
-          AND wi.context_version = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemContextVersion')::bigint
-          AND wi.claim_epoch = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemClaimEpoch')::int
-          AND wi.claimed_by = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemClaimedBy'
           AND wi.state = 'RESULT_COMMITTED'
     </select>
+
+    <!--
+      同一用户同一时刻只允许一条 executeQuery 在途。
+      在途判断直接数任务行：其它非终态运行上的待派发或执行中查询、以及本运行里别的查询成员
+      都会命中；当前操作自己的行排除在外。既没有请求快照也没有任务编号的草稿行不算占用。
+      陈旧行按任务行的更新时刻排除，避免崩溃残留永久挡住会话。
+    -->
+    <select id="countInFlightExecuteQueryByUser" resultType="int">
+        SELECT COUNT(*)
+          FROM alphafrog_agent_async_tool_task t
+          JOIN alphafrog_agent_run r ON r.id = t.run_id
+         WHERE r.user_id = #{userId}
+           AND r.status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
+           AND t.tool_name = 'executeQuery'
+           AND t.state IN ('PENDING', 'RUNNING')
+           AND (t.request_json &lt;&gt; '{}'::jsonb OR t.task_id IS NOT NULL)
+           AND (t.external_operation_id IS NULL OR t.external_operation_id &lt;&gt; #{operationId})
+           AND t.updated_at IS NOT NULL
+           AND t.updated_at &gt;= CURRENT_TIMESTAMP - (#{staleSeconds} * INTERVAL '1 second')
+    </select>
+
+    <!--
+      原样重放必须重新取得用户查询名额，并且只续占原任务行。
+      运行与等待组的栅栏保持原状：计划代际、控制版本或组状态变化时一行都不写。
+    -->
+    <update id="renewExecuteQueryReplayClaim">
+        UPDATE alphafrog_agent_async_tool_task t SET updated_at = clock_timestamp()
+        WHERE t.run_id = #{runId}
+          AND t.group_id = #{groupId}
+          AND t.member_identity = #{memberIdentity}
+          AND t.tool_name = 'executeQuery'
+          AND t.state IN ('PENDING', 'RUNNING')
+          AND t.task_id IS NULL
+          AND t.external_operation_id = #{operationId}
+          AND t.request_json -&gt;&gt; 'operationId' = #{operationId}
+          AND t.request_json -&gt;&gt; 'requestFingerprint' = #{requestFingerprint}
+          AND t.request_json -&gt;&gt; 'createRequestJson' = #{createRequestJson}
+          AND t.request_json -&gt;&gt; 'workspaceRefusalCode' IS NULL
+          AND COALESCE((t.request_json -&gt;&gt; 'createRequestExpired')::boolean, false) = false
+          AND EXISTS (
+              SELECT 1 FROM alphafrog_agent_run r
+              WHERE r.id = t.run_id
+                AND r.status = 'EXECUTING'
+                AND r.plan_generation = #{planGeneration}
+                AND r.run_control_version = #{runControlVersion})
+          AND EXISTS (
+              SELECT 1 FROM alphafrog_agent_run_wait_group g
+              WHERE g.id = t.group_id AND g.run_id = t.run_id
+                AND g.state = 'WAITING' AND g.plan_generation = #{planGeneration})
+    </update>
 
     <update id="recordMemberPreparing">
         UPDATE alphafrog_agent_async_tool_task t SET

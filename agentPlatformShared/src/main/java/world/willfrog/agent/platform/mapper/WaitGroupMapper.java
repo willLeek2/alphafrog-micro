@@ -28,12 +28,27 @@ public interface WaitGroupMapper {
     String lockPreparingSqlMemberContext(@Param("runId") String runId, @Param("groupId") long groupId,
                                          @Param("memberIdentity") String memberIdentity);
 
-    /** 原SQL调用线程尚持有同一工作项/控制版本与节点容量，才可裁决首次提交。 */
+    /** 成员仍待派发、所属工作项已挂起且节点容量已确认，才可裁决首次提交。 */
     int countPreparingSqlMemberOwner(@Param("runId") String runId,
                                      @Param("groupId") long groupId,
                                      @Param("memberIdentity") String memberIdentity,
-                                     @Param("anchorJson") String anchorJson,
+                                     @Param("operationId") String operationId,
                                      @Param("proofJson") String proofJson);
+
+    /** 同一用户其它非终态运行上仍占用的 executeQuery 任务行数；当前操作排除在外。 */
+    int countInFlightExecuteQueryByUser(@Param("userId") String userId,
+                                        @Param("operationId") String operationId,
+                                        @Param("staleSeconds") int staleSeconds);
+
+    /** 原样重放前续占既有查询任务行；运行、等待组与成员证明任一变化时不得刷新。 */
+    int renewExecuteQueryReplayClaim(@Param("runId") String runId,
+                                     @Param("groupId") long groupId,
+                                     @Param("memberIdentity") String memberIdentity,
+                                     @Param("operationId") String operationId,
+                                     @Param("requestFingerprint") String requestFingerprint,
+                                     @Param("createRequestJson") String createRequestJson,
+                                     @Param("planGeneration") long planGeneration,
+                                     @Param("runControlVersion") long runControlVersion);
 
     // ===== 读 =====
 

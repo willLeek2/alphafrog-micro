@@ -12,7 +12,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentPromptService;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
@@ -88,7 +88,7 @@ public class ToolRouterToolProvider implements ToolProvider {
      */
     private final AgentRunEventService agentEventService;
     private final LangchainToolConcurrencyThrottle toolThrottle;
-    private final PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private final ToolJobDispatchStore pythonSandboxDispatchStore;
     private final ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge;
     private final AgentPromptService promptService;
     private final ToolExecutorPromptPreparation promptPreparation;
@@ -100,7 +100,7 @@ public class ToolRouterToolProvider implements ToolProvider {
                                   LoadToolGuideTool loadToolGuideTool, RereadToolHandler rereadToolHandler,
                                   ObjectMapper objectMapper, AgentRunEventService agentEventService,
                                   LangchainToolConcurrencyThrottle toolThrottle,
-                                  PythonSandboxDispatchStore pythonSandboxDispatchStore,
+                                  ToolJobDispatchStore pythonSandboxDispatchStore,
                                   ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge,
                                   AgentPromptService promptService) {
         this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools,
@@ -122,7 +122,7 @@ public class ToolRouterToolProvider implements ToolProvider {
                                   ObjectMapper objectMapper,
                                   AgentRunEventService agentEventService,
                                   LangchainToolConcurrencyThrottle toolThrottle,
-                                  PythonSandboxDispatchStore pythonSandboxDispatchStore) {
+                                  ToolJobDispatchStore pythonSandboxDispatchStore) {
         this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper, agentEventService,
                 toolThrottle, pythonSandboxDispatchStore, null, null);
