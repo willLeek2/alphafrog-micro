@@ -96,6 +96,26 @@ public class DualPoolSchedulerSettings {
     public static final String KEY_WAIT_GROUP_MEMBER_POLL_DELAY_MS = "agent.langchain.dual-pool.wait-group.member-poll-delay-ms";
     public static final String KEY_MEMBER_RECEIVER_POLL_INTERVAL_MS = "agent.langchain.wait-member.receiver.poll-interval-ms";
 
+    /**
+     * 由双池配套的后台组件读取的启动参数：动作组停止后的等待成员清理、等待成员恢复、
+     * 根树额度与节点退出收尾。读取它们的是 {@code tooljob} 下的维护任务和
+     * {@code agentPlatformShared} 里的对账组件，不在这个类里；这里只负责让健康读数把它们报出来，
+     * 免得同一组参数有两套读数口径。
+     */
+    public static final String KEY_WAIT_MEMBER_STOP_BATCH_SIZE = "agent.langchain.wait-member.stop.batch-size";
+    public static final String KEY_WAIT_MEMBER_STOP_LEASE_SECONDS = "agent.langchain.wait-member.stop.lease-seconds";
+    public static final String KEY_WAIT_MEMBER_STOP_RETRY_SECONDS = "agent.langchain.wait-member.stop.retry-seconds";
+    public static final String KEY_WAIT_MEMBER_STOP_MAX_ATTEMPTS = "agent.langchain.wait-member.stop.max-attempts";
+    public static final String KEY_WAIT_MEMBER_STOP_INTERVAL_MS = "agent.langchain.wait-member.stop.interval-ms";
+    public static final String KEY_WAIT_MEMBER_PENDING_RECOVERY_INITIAL_MS = "agent.langchain.wait-member.pending-recovery-initial-ms";
+    public static final String KEY_WAIT_MEMBER_PENDING_RECOVERY_INTERVAL_MS = "agent.langchain.wait-member.pending-recovery-interval-ms";
+    public static final String KEY_WAIT_MEMBER_STOP_RECONCILE_BATCH_SIZE = "agent.langchain.wait-member.stop.reconcile-batch-size";
+    public static final String KEY_WAIT_MEMBER_STOP_RECONCILE_INTERVAL_MS = "agent.langchain.wait-member.stop.reconcile-interval-ms";
+    public static final String KEY_ROOT_TREE_ACTIVE_NODE_LIMIT = "agent.langchain.dual-pool.root-tree.active-node-limit";
+    public static final String KEY_ROOT_TREE_EXTERNAL_WAIT_LIMIT = "agent.langchain.dual-pool.root-tree.external-wait-limit";
+    public static final String KEY_NODE_EXIT_RECONCILE_INITIAL_MS = "agent.langchain.dual-pool.node-exit-reconcile-initial-ms";
+    public static final String KEY_NODE_EXIT_RECONCILE_INTERVAL_MS = "agent.langchain.dual-pool.node-exit-reconcile-interval-ms";
+
     /** 演练开关：只在版本来自代码默认时把它推进双池，显式配置的版本不被它改写。 */
     public static final String KEY_HALT_DRILL = "agent.tool-job.fault-injection.allow-process-halt";
 
@@ -575,6 +595,30 @@ public class DualPoolSchedulerSettings {
         snapshot.put(KEY_WAIT_GROUP_MEMBER_POLL_DELAY_MS,
                 frozen(resolver, KEY_WAIT_GROUP_MEMBER_POLL_DELAY_MS, 2000));
         snapshot.put(KEY_MEMBER_RECEIVER_POLL_INTERVAL_MS, frozen(resolver, KEY_MEMBER_RECEIVER_POLL_INTERVAL_MS, 1000));
+
+        // 下面这些由双池配套的后台组件读取：等待成员清理与恢复的维护任务、根树额度、节点退出对账。
+        // 它们和上面的启动冻结参数一样只在启动时生效。这些组件目前都没有把在用的值登记进
+        // FrozenEffectiveSettings（跨模块的组件也拿不到这份登记表），所以这些行按请求值报出，
+        // 并在原因里写明这一点。
+        snapshot.put(KEY_WAIT_MEMBER_STOP_BATCH_SIZE, frozen(resolver, KEY_WAIT_MEMBER_STOP_BATCH_SIZE, 16));
+        snapshot.put(KEY_WAIT_MEMBER_STOP_LEASE_SECONDS, frozen(resolver, KEY_WAIT_MEMBER_STOP_LEASE_SECONDS, 120L));
+        snapshot.put(KEY_WAIT_MEMBER_STOP_RETRY_SECONDS, frozen(resolver, KEY_WAIT_MEMBER_STOP_RETRY_SECONDS, 5L));
+        snapshot.put(KEY_WAIT_MEMBER_STOP_MAX_ATTEMPTS, frozen(resolver, KEY_WAIT_MEMBER_STOP_MAX_ATTEMPTS, 30));
+        snapshot.put(KEY_WAIT_MEMBER_STOP_INTERVAL_MS, frozen(resolver, KEY_WAIT_MEMBER_STOP_INTERVAL_MS, 1000L));
+        snapshot.put(KEY_WAIT_MEMBER_PENDING_RECOVERY_INITIAL_MS,
+                frozen(resolver, KEY_WAIT_MEMBER_PENDING_RECOVERY_INITIAL_MS, 10000L));
+        snapshot.put(KEY_WAIT_MEMBER_PENDING_RECOVERY_INTERVAL_MS,
+                frozen(resolver, KEY_WAIT_MEMBER_PENDING_RECOVERY_INTERVAL_MS, 30000L));
+        snapshot.put(KEY_WAIT_MEMBER_STOP_RECONCILE_BATCH_SIZE,
+                frozen(resolver, KEY_WAIT_MEMBER_STOP_RECONCILE_BATCH_SIZE, 100));
+        snapshot.put(KEY_WAIT_MEMBER_STOP_RECONCILE_INTERVAL_MS,
+                frozen(resolver, KEY_WAIT_MEMBER_STOP_RECONCILE_INTERVAL_MS, 1000L));
+        snapshot.put(KEY_ROOT_TREE_ACTIVE_NODE_LIMIT, frozen(resolver, KEY_ROOT_TREE_ACTIVE_NODE_LIMIT, 64L));
+        snapshot.put(KEY_ROOT_TREE_EXTERNAL_WAIT_LIMIT, frozen(resolver, KEY_ROOT_TREE_EXTERNAL_WAIT_LIMIT, 64L));
+        snapshot.put(KEY_NODE_EXIT_RECONCILE_INITIAL_MS,
+                frozen(resolver, KEY_NODE_EXIT_RECONCILE_INITIAL_MS, 10000L));
+        snapshot.put(KEY_NODE_EXIT_RECONCILE_INTERVAL_MS,
+                frozen(resolver, KEY_NODE_EXIT_RECONCILE_INTERVAL_MS, 30000L));
         return snapshot;
     }
 

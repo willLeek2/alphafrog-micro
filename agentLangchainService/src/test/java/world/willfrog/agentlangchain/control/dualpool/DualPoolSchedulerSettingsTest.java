@@ -436,6 +436,31 @@ class DualPoolSchedulerSettingsTest {
     }
 
     /**
+     * 后台维护任务与对账组件读的启动参数也在读数里：值取配置，没有配置时取代码默认，
+     * 并标明只在启动时生效、没有组件登记在用的值。
+     */
+    @Test
+    void theSnapshotAlsoReportsThePropertiesReadByBackgroundMaintenanceComponents() {
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.propertyOnly(
+                "agent.langchain.wait-member.stop.batch-size", "32",
+                "agent.langchain.dual-pool.root-tree.active-node-limit", "128");
+
+        Map<String, DualPoolSchedulerSettings.Setting> snapshot = settings.snapshot();
+
+        assertThat(snapshot.get("agent.langchain.wait-member.stop.batch-size").intValue())
+                .as("等待成员清理的批大小取环境属性的值").isEqualTo(32);
+        assertThat(snapshot.get("agent.langchain.dual-pool.root-tree.active-node-limit").longValue())
+                .as("根树活跃节点上限取环境属性的值").isEqualTo(128L);
+        DualPoolSchedulerSettings.Setting recoveryInterval =
+                snapshot.get("agent.langchain.wait-member.pending-recovery-interval-ms");
+        assertThat(recoveryInterval.longValue()).as("没配就用代码默认 30000").isEqualTo(30000L);
+        DualPoolSchedulerSettings.Setting stopInterval =
+                snapshot.get("agent.langchain.wait-member.stop.interval-ms");
+        assertThat(stopInterval.hotChangeable()).as("定时任务的间隔只在启动时读一次").isFalse();
+        assertThat(stopInterval.rejection()).contains("没有组件登记它在用的值");
+    }
+
+    /**
      * 读数必须覆盖全部双池参数。
      *
      * <p>做法是拿源码里真正读过的属性名来核对：任何一处 {@code @Value} 读的双池参数，读数里必须有；
