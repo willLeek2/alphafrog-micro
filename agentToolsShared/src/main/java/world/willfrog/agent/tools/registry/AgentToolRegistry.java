@@ -257,14 +257,12 @@ public final class AgentToolRegistry {
             new ToolDeclaration("listMyData", Domain.DATASET, CapabilityGate.NONE,
                     Compression.EXEMPT, "run 级数据集/清单注册查询，响应体量小；现状未纳入压缩白名单",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "ListMyDataTool"),
-                    // 这是内联类里唯一的业务写工具：登记接口不幂等（数据平台每次生成新的对象标识，
-                    // 名称不强制唯一），进程在分段重跑时重复登记会给用户产生第二个同名对象。
-                    // 第四步继续走等待成员路径；最终去向（平台侧按名称幂等，或工具侧先查再登记）
-                    // 在第七步之前确定，届时再改回内联。
+                    // 第七步改为内联：工具侧先按当前用户与名称查平台对象，命中就返回已有卡片，
+                    // 未命中才登记；登记接口本身不幂等，这个先查步骤负责吸收分段重跑与重复调用。
                     new ToolDeclaration("promoteDatasetToPlatform", Domain.DATASET, CapabilityGate.NONE,
                             Compression.EXEMPT, "登记成功应答很小；登记失败的报文要原样留给模型，不进压缩（与 listMyData 同档）",
                             CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PromoteDatasetTool",
-                            Set.of(), ExecutionMode.ASYNC_JOB),
+                            Set.of(), ExecutionMode.INLINE),
             // 第五步：子运行在父节点的模型回合事务里直接创建，当场返回 ACCEPTED，不再挂等待成员，
             // 所以登记为内联工具。等待子运行仍然要等外部结果，保持异步作业。
             new ToolDeclaration("spawnSubAgent", Domain.META, CapabilityGate.NONE,

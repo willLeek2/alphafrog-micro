@@ -220,12 +220,18 @@ class AgentToolRegistryContractTest {
     void asyncJobTools_matchFrozenGroundTruth() {
         // 第五步起 spawnSubAgent 在父节点的模型回合事务里直接创建子 Run，当场返回 ACCEPTED，
         // 不再是异步作业；waitForSubAgent 仍要等子 Run 的外部结果，继续留在异步作业里。
-        // promoteDatasetToPlatform 是登记数据对象的业务写工具（登记接口不幂等），也仍留在异步作业。
-        Set<String> expected = Set.of("executePython", "executeQuery",
-                "waitForSubAgent", "promoteDatasetToPlatform");
+        // 第七步 promoteDatasetToPlatform 改为内联，由工具侧先查再登记吸收重复调用。
+        Set<String> expected = Set.of("executePython", "executeQuery", "waitForSubAgent");
         Set<String> actual = AgentToolRegistry.namesWithExecutionMode(
                 AgentToolRegistry.ExecutionMode.ASYNC_JOB);
-        assertEquals(expected, actual, "第五步期间异步作业是四个：两个沙箱工具、等待子运行与一个业务写工具");
+        assertEquals(expected, actual, "第七步起异步作业是三个：两个沙箱工具与等待子运行");
+    }
+
+    @Test
+    void promoteDatasetToPlatform_isInlineTool() {
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("promoteDatasetToPlatform"),
+                "第七步登记数据对象改为工具侧先查再登记，在当前节点线程内联完成");
     }
 
     @Test
