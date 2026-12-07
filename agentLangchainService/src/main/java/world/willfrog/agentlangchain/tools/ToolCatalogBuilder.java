@@ -11,6 +11,8 @@ import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.catalog.MarketDataAdvancedToolCatalog;
 import world.willfrog.agent.tools.catalog.ParallelLimitsToolCatalog;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
+import world.willfrog.agent.tools.demo.PlatformClockReadTool;
+import world.willfrog.agent.tools.demo.SandboxEchoTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
@@ -44,6 +46,8 @@ final class ToolCatalogBuilder {
                                                        PromoteDatasetTool promoteDatasetTool,
                                                        LoadToolGuideTool loadToolGuideTool,
                                                        RereadToolHandler rereadToolHandler,
+                                                       PlatformClockReadTool platformClockReadTool,
+                                                       SandboxEchoTool sandboxEchoTool,
                                                        boolean webSearchEnabled,
                                                        boolean codeInterpreterEnabled) {
         List<ToolSpecification> specifications = new ArrayList<>();
@@ -56,6 +60,9 @@ final class ToolCatalogBuilder {
         addSpecsIfPresent(specifications, promoteDatasetTool);
         addSpecsIfPresent(specifications, loadToolGuideTool);
         addSpecsIfPresent(specifications, rereadToolHandler);
+        // 需求 01 第七步 P9/P19 演示工具（演示补丁，不合入 v1.5）。
+        addSpecsIfPresent(specifications, platformClockReadTool);
+        addSpecsIfPresent(specifications, sandboxEchoTool);
 
         List<ToolSpecification> filtered = specifications.stream()
                 .filter(spec -> isCapabilityEnabled(AgentToolRegistry.require(spec.name()).capabilityGate(),

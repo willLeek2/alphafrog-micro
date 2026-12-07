@@ -295,7 +295,17 @@ public final class AgentToolRegistry {
             new ToolDeclaration("waitForSubAgent", Domain.META, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_SUB_AGENT, "PersistentSubAgentToolBridge",
-                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT)
+                    Set.of(), ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.CHILD_RUN_WAIT),
+            // 需求 01 第七步 P9/P19 演示：只读内联工具与异步工具各一个，演示补丁不合入 v1.5。
+            // 只读工具在需求 01 计数范围内只改这一行；异步工具同样只改这一行，端口与适配器注册复用既有实现。
+            new ToolDeclaration("getPlatformClock", Domain.META, CapabilityGate.NONE,
+                    Compression.EXEMPT, "演示用只读工具，返回体很小；演示补丁不合入 v1.5",
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PlatformClockReadTool"),
+            new ToolDeclaration("executeSandboxEcho", Domain.PYTHON_SANDBOX, CapabilityGate.NONE,
+                    Compression.EXCLUDED, null, CacheFamily.NONE,
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SandboxEchoTool",
+                    Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
+                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL)
     );
 
     private static final Map<String, ToolDeclaration> BY_NAME;

@@ -206,6 +206,15 @@ class ToolRouterRegistryConsistencyTest {
                 new StressTestProperties()
         );
         ReflectionTestUtils.setField(router, "promoteDatasetTool", new PromoteDatasetTool(new ObjectMapper()));
+        // 需求 01 第七步 P9/P19 演示工具（演示分支）：注册表声明必须都有可执行路由。
+        world.willfrog.agent.tools.demo.PlatformClockReadTool clockTool =
+                mock(world.willfrog.agent.tools.demo.PlatformClockReadTool.class);
+        when(clockTool.getPlatformClock(anyString())).thenReturn(okJson("getPlatformClock"));
+        ReflectionTestUtils.setField(router, "platformClockReadTool", clockTool);
+        world.willfrog.agent.tools.demo.SandboxEchoTool echoTool =
+                mock(world.willfrog.agent.tools.demo.SandboxEchoTool.class);
+        when(echoTool.executeSandboxEcho(anyString(), any())).thenReturn(okJson("executeSandboxEcho"));
+        ReflectionTestUtils.setField(router, "sandboxEchoTool", echoTool);
 
         Map<String, Object> params = toolSpecificParams(toolName);
         return router.invokeWithMeta(toolName, params);
@@ -214,6 +223,8 @@ class ToolRouterRegistryConsistencyTest {
     private Map<String, Object> toolSpecificParams(String toolName) {
         return switch (toolName) {
             case "executePython" -> Map.of("code", "print(1)");
+            case "getPlatformClock" -> Map.of("label", "demo");
+            case "executeSandboxEcho" -> Map.of("text", "hello", "timeout_seconds", 30);
             case "searchWeb" -> Map.of("query", "q");
             case "getStockDaily", "getIndexDaily", "getOffExchangeAssetDaily",
                  "getEtfAdj", "getListedAssetShareSize" -> Map.of("tsCode", "000001.SZ", "startDateStr", "20240101", "endDateStr", "20240105");

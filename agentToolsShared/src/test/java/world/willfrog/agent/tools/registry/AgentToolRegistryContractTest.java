@@ -17,10 +17,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AgentToolRegistryContractTest {
 
     @Test
-    void declaredToolNames_hasExactly30UniqueNames() {
+    void declaredToolNames_hasExactly32UniqueNames() {
+        // 需求 01 第七步 P9/P19 演示补丁新增 getPlatformClock 与 executeSandboxEcho 两个演示工具，
+        // 演示分支不合并回 v1.5；本分支上的声明面是 32 个。
         Set<String> names = AgentToolRegistry.declaredToolNames();
-        assertEquals(30, names.size(), "生产声明面应保持 30 个工具名");
-        assertEquals(30, names.stream().distinct().count(), "工具名必须唯一");
+        assertEquals(32, names.size(), "演示分支的声明面应为 32 个工具名");
+        assertEquals(32, names.stream().distinct().count(), "工具名必须唯一");
     }
 
     @Test
@@ -74,7 +76,8 @@ class AgentToolRegistryContractTest {
                 "executeQuery",
                 "searchWeb",
                 "spawnSubAgent",
-                "waitForSubAgent"
+                "waitForSubAgent",
+                "executeSandboxEcho"
         );
         Set<String> actual = AgentToolRegistry.namesWithCompression(AgentToolRegistry.Compression.EXCLUDED);
         assertEquals(expected, actual, "EXCLUDED 集合必须与注册表现状一致");
@@ -221,10 +224,11 @@ class AgentToolRegistryContractTest {
         // 子运行内联改造起 spawnSubAgent 在父节点的模型回合事务里直接创建子 Run，当场返回 ACCEPTED，
         // 不再是异步作业；waitForSubAgent 仍要等子 Run 的外部结果，继续留在异步作业里。
         // 本次改造 promoteDatasetToPlatform 改为内联，由工具侧先查再登记吸收重复调用。
-        Set<String> expected = Set.of("executePython", "executeQuery", "waitForSubAgent");
+        // 演示分支在三个之外再加一个演示用的异步沙箱工具 executeSandboxEcho。
+        Set<String> expected = Set.of("executePython", "executeQuery", "waitForSubAgent", "executeSandboxEcho");
         Set<String> actual = AgentToolRegistry.namesWithExecutionMode(
                 AgentToolRegistry.ExecutionMode.ASYNC_JOB);
-        assertEquals(expected, actual, "本次改造起异步作业是三个：两个沙箱工具与等待子运行");
+        assertEquals(expected, actual, "演示分支的异步作业是四个：两个沙箱工具、等待子运行与演示回显工具");
     }
 
     @Test

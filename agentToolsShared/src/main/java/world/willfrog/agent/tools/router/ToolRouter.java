@@ -188,6 +188,14 @@ public class ToolRouter {
     @Autowired(required = false)
     private ToolRouterPromptPreparation promptPreparation;
 
+    // 需求 01 第七步 P9/P19 演示工具（演示补丁，不合入 v1.5）。可选注入的理由与
+    // promoteDatasetToPlatform 相同：不改构造签名，纯单元测试上下文里分发返回 TOOL_UNAVAILABLE。
+    @Autowired(required = false)
+    private world.willfrog.agent.tools.demo.PlatformClockReadTool platformClockReadTool;
+
+    @Autowired(required = false)
+    private world.willfrog.agent.tools.demo.SandboxEchoTool sandboxEchoTool;
+
     /**
      * 简化入口：仅返回工具输出文本，丢弃成功标志、耗时、缓存元数据等。
      *
@@ -1008,6 +1016,25 @@ public class ToolRouter {
                         toIntOrNull(params.get("offset"), params.get("arg2")),
                         toIntOrNull(params.get("limit"), params.get("arg3"))
                 ));
+                // 需求 01 第七步 P9/P19 演示：只读工具与异步工具各一个（演示补丁，不合入 v1.5）。
+                case "getPlatformClock" -> platformClockReadTool == null
+                        ? PromptText.runtimeData(unsupported(toolName))
+                        : selectOutput(classified,
+                        () -> platformClockReadTool.getPlatformClock(
+                                str(params.get("label"), params.get("arg0"))),
+                        () -> PromptText.runtimeData(platformClockReadTool.getPlatformClock(
+                                str(params.get("label"), params.get("arg0")))));
+                case "executeSandboxEcho" -> sandboxEchoTool == null
+                        ? PromptText.runtimeData(unsupported(toolName))
+                        : selectOutput(classified,
+                        () -> sandboxEchoTool.executeSandboxEcho(
+                                str(params.get("text"), params.get("arg0")),
+                                toIntOrNull(params.get("timeout_seconds"),
+                                        params.get("timeoutSeconds"), params.get("arg1"))),
+                        () -> PromptText.runtimeData(sandboxEchoTool.executeSandboxEcho(
+                                str(params.get("text"), params.get("arg0")),
+                                toIntOrNull(params.get("timeout_seconds"),
+                                        params.get("timeoutSeconds"), params.get("arg1")))));
                 default -> PromptText.runtimeData(unsupported(toolName));
             };
         } catch (PythonRiskReplayEvidenceMissingException missing) {

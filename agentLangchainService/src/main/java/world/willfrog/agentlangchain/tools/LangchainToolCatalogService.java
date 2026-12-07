@@ -47,6 +47,13 @@ public class LangchainToolCatalogService {
     private final RereadToolHandler rereadToolHandler;
     private final ObjectMapper objectMapper;
 
+    // 需求 01 第七步 P9/P19 演示工具（演示补丁，不合入 v1.5）。可选注入，不改既有构造签名。
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private world.willfrog.agent.tools.demo.PlatformClockReadTool platformClockReadTool;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private world.willfrog.agent.tools.demo.SandboxEchoTool sandboxEchoTool;
+
     /**
      * 返回对外 API 可见的工具目录。
      *
@@ -69,6 +76,8 @@ public class LangchainToolCatalogService {
                 promoteDatasetTool,
                 loadToolGuideTool,
                 rereadToolHandler,
+                platformClockReadTool,
+                sandboxEchoTool,
                 true,
                 true
         );

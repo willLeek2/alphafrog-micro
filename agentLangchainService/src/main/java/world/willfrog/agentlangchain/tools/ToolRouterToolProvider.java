@@ -93,6 +93,13 @@ public class ToolRouterToolProvider implements ToolProvider {
     private final AgentPromptService promptService;
     private final ToolExecutorPromptPreparation promptPreparation;
 
+    // 需求 01 第七步 P9/P19 演示工具（演示补丁，不合入 v1.5）。可选注入，不改既有构造签名。
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private world.willfrog.agent.tools.demo.PlatformClockReadTool platformClockReadTool;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private world.willfrog.agent.tools.demo.SandboxEchoTool sandboxEchoTool;
+
     /** 兼容装配缺少正文准备组件，托管执行入口会停止发送。 */
     public ToolRouterToolProvider(ToolRouter toolRouter, MarketDataTools marketDataTools, RagTools ragTools,
                                   SearchTools searchTools, PythonSandboxTools pythonSandboxTools, SqlQueryTools sqlQueryTools,
@@ -162,6 +169,8 @@ public class ToolRouterToolProvider implements ToolProvider {
                 promoteDatasetTool,
                 loadToolGuideTool,
                 rereadToolHandler,
+                platformClockReadTool,
+                sandboxEchoTool,
                 webSearchEnabled,
                 codeInterpreterEnabled
         );

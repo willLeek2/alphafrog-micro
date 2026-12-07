@@ -37,6 +37,9 @@ public class ToolRetrySafetyCatalog {
         safety.put("spawnSubAgent", ToolRetrySafety.UNSAFE);
         // promoteDatasetToPlatform 在平台登记新数据对象，重复调用会重复登记，禁止自动重试与重放。
         safety.put("promoteDatasetToPlatform", ToolRetrySafety.UNSAFE);
+        // 需求 01 第七步 P9/P19 演示工具（演示分支）：只读时钟与沙箱内打印，重放安全。
+        safety.put("getPlatformClock", ToolRetrySafety.READ_ONLY);
+        safety.put("executeSandboxEcho", ToolRetrySafety.IDEMPOTENT);
         // getSpecialAssetDaily 原先没有这行，运行时按缺省 UNSAFE；本轮只把名字补进清单，重试资格不改
         // （仍禁止自动重试与崩溃重放）。若以后要改成和 getExchangeAssetDaily 一样允许重放，另开改动，不放这条分支。
         safety.put("getSpecialAssetDaily", ToolRetrySafety.UNSAFE);

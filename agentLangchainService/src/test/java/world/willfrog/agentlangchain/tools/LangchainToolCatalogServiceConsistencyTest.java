@@ -49,6 +49,9 @@ class LangchainToolCatalogServiceConsistencyTest {
     private LoadToolGuideTool loadToolGuideTool;
     private RereadToolHandler rereadToolHandler;
 
+    private world.willfrog.agent.tools.demo.PlatformClockReadTool demoClock;
+    private world.willfrog.agent.tools.demo.SandboxEchoTool demoEcho;
+
     @BeforeEach
     void setUp() {
         marketDataTools = new MarketDataTools(
@@ -67,6 +70,9 @@ class LangchainToolCatalogServiceConsistencyTest {
         promoteDatasetTool = new PromoteDatasetTool(objectMapper);
         loadToolGuideTool = new LoadToolGuideTool(objectMapper);
         rereadToolHandler = new RereadToolHandler(mock(ToolOutputRefService.class), objectMapper);
+        // 需求 01 第七步 P9/P19 演示工具（演示分支）：API 目录与运行时构建必须同源。
+        demoClock = new world.willfrog.agent.tools.demo.PlatformClockReadTool(objectMapper);
+        demoEcho = new world.willfrog.agent.tools.demo.SandboxEchoTool(objectMapper);
 
         service = new LangchainToolCatalogService(
                 marketDataTools,
@@ -80,6 +86,8 @@ class LangchainToolCatalogServiceConsistencyTest {
                 rereadToolHandler,
                 objectMapper
         );
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "platformClockReadTool", demoClock);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "sandboxEchoTool", demoEcho);
     }
 
     @Test
@@ -98,6 +106,8 @@ class LangchainToolCatalogServiceConsistencyTest {
                 promoteDatasetTool,
                 loadToolGuideTool,
                 rereadToolHandler,
+                demoClock,
+                demoEcho,
                 true,
                 true
         ).stream()
