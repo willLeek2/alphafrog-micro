@@ -30,6 +30,20 @@ public enum SchedulerVersion {
     /** 新建 Run 的默认版本；存量历史行保留原值，不按这个常量回填。 */
     public static final SchedulerVersion DEFAULT_FOR_EXISTING_ROWS = DUAL_POOL_V2;
 
+    /**
+     * 库内原始版本字符串是否属于已经下线的历史版本。
+     *
+     * <p>历史行继续留在库里，但追问、暂停、恢复三个入口不再支持它们。判断只看原始字符串，
+     * 不经过 {@link #fromWire(String)}，这样历史值能给出明确提示，而不是和认不出的值一样报错。</p>
+     */
+    public static boolean isRetiredRaw(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String trimmed = raw.strip();
+        return "LEGACY".equals(trimmed) || "DUAL_POOL_V1".equals(trimmed);
+    }
+
     public static SchedulerVersion fromWire(String raw) {
         if (raw == null || raw.isBlank()) {
             throw new UnknownSchedulerVersionException("调度器版本为空，按失败关闭处理");

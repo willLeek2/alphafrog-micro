@@ -22,6 +22,7 @@ import world.willfrog.agent.platform.orchestration.CancelRunOutcome;
 import world.willfrog.agent.platform.orchestration.RunCancellationStore;
 import world.willfrog.agent.platform.service.AgentRunCreditSettlementService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
+import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
@@ -341,6 +342,9 @@ public class LangchainRunControlService {
         ownershipGateway.requireOwnedRunForUser(request.getId(), request.getUserId());
         AgentRun run = runReadService.requireWritableRun(request.getId(), request.getUserId());
         rejectDirectChildControl(run);
+        if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
+            throw new IllegalStateException("历史调度器版本的运行不再支持暂停；请新建运行");
+        }
         if (schedulerVersionPolicy != null) {
             schedulerVersionPolicy.versionOf(run);
         }
@@ -381,6 +385,9 @@ public class LangchainRunControlService {
         ownershipGateway.requireOwnedRunForUser(request.getId(), request.getUserId());
         AgentRun run = runReadService.requireWritableRun(request.getId(), request.getUserId());
         rejectDirectChildControl(run);
+        if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
+            throw new IllegalStateException("历史调度器版本的运行不再支持恢复；请新建运行");
+        }
         if (run.getStatus() == AgentRunStatus.EXPIRED) {
             throw new IllegalStateException("run expired");
         }

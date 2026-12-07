@@ -99,6 +99,24 @@ class LangchainRunControlServiceTest {
     }
 
     @Test
+    void pauseAndResumeRejectRetiredSchedulerVersionRun() {
+        AgentRun retired = run(AgentRunStatus.WAITING);
+        retired.setSchedulerVersion("DUAL_POOL_V1");
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(retired);
+
+        IllegalStateException pauseError = assertThrows(IllegalStateException.class, () ->
+                service.pauseRun(PauseAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build()));
+        IllegalStateException resumeError = assertThrows(IllegalStateException.class, () ->
+                service.resumeRun(resumeRequest()));
+
+        assertEquals("历史调度器版本的运行不再支持暂停；请新建运行", pauseError.getMessage());
+        assertEquals("历史调度器版本的运行不再支持恢复；请新建运行", resumeError.getMessage());
+        verify(runMapper, never()).pauseSnapshotWithTtl(
+                anyString(), anyString(), any(), anyString(), any());
+        verify(runMapper, never()).resetForResume(anyString(), anyString(), any());
+    }
+
+    @Test
     void publicControlsDoNotPauseResumeOrDeleteInternalChild() {
         when(readService.requireWritableRun("r1", "u1"))
                 .thenReturn(run(AgentRunStatus.CANCELED));

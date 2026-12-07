@@ -60,6 +60,29 @@ class LangchainFollowUpServiceTest {
     }
 
     @Test
+    void sendMessageRejectsRetiredSchedulerVersionRun() {
+        AgentRun completed = run(AgentRunStatus.COMPLETED);
+        completed.setSchedulerVersion("LEGACY");
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
+                .thenReturn(completed);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(completed);
+
+        var response = service.sendMessage(SendAgentMessageRequest.newBuilder()
+                .setUserId("u1")
+                .setRunId("r1")
+                .setContent("follow up")
+                .setDeploymentId("stable")
+                .setDeploymentGenerationId(GENERATION)
+                .build());
+
+        assertEquals("rejected", response.getStatus());
+        assertEquals("历史调度器版本的运行不再支持追问；请新建运行", response.getRejectReason());
+        verify(messageService, never()).createUserMessage(anyString(), anyString(), anyString());
+        verify(runMapper, never()).admitFollowUpForDeployment(
+                anyString(), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
     void sendMessageAcceptsCompletedRunAndRelaunchesPipeline() {
         AgentRun completed = run(AgentRunStatus.COMPLETED);
         AgentRun received = run(AgentRunStatus.RECEIVED);
