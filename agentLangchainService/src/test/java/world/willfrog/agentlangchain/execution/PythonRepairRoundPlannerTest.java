@@ -57,12 +57,32 @@ class PythonRepairRoundPlannerTest {
         assertThat(round).isInstanceOf(PythonRepairRound.Repair.class);
         PythonRepairRound.Repair repair = (PythonRepairRound.Repair) round;
         assertThat(repair.attempt()).isEqualTo(1);
+        assertThat(repair.roundStart()).as("最新一条派发行就是这次失败，轮次从这一段开始").isTrue();
+        assertThat(repair.instruction()).as("轮次开始要带修复说明").isNotNull();
         assertThat(repair.eventMetadata())
                 .containsEntry("python_repair_attempt", 1)
                 .containsEntry("failed_request_count", 1)
                 .containsEntry("exit_reason", "NON_ZERO_EXIT");
         assertThat(repair.context().failedRequestFingerprints()).hasSize(1);
         assertThat(repair.instruction().sources()).isNotEmpty();
+    }
+
+    @Test
+    void refusedReplayAfterRepairableFailureStaysInTheSameRepairRound() {
+        when(tasks.listRecentByNodeAttempt(anyString(), anyInt(), anyString(), anyInt(), eq(TOOL), anyInt()))
+                .thenReturn(List.of(
+                        // 最新一条是派发前就被拒绝的行（原样重放被拦下）：请求快照为空，不算一次派发。
+                        refusedRow(4L, "REPEATED_FAILED_PYTHON_ATTEMPT"),
+                        failedRow(3L, "NON_ZERO_EXIT", false, true)));
+
+        PythonRepairRound round = planner.plan(IDENTITY);
+
+        assertThat(round).isInstanceOf(PythonRepairRound.Repair.class);
+        PythonRepairRound.Repair repair = (PythonRepairRound.Repair) round;
+        assertThat(repair.attempt()).as("拒绝行不增加修复次数").isEqualTo(1);
+        assertThat(repair.roundStart()).as("轮次已经在上一段开始，这一段不重复开始").isFalse();
+        assertThat(repair.instruction()).as("续段不重复追加修复说明").isNull();
+        assertThat(repair.context().failedRequestFingerprints()).hasSize(1);
     }
 
     @Test
@@ -137,6 +157,17 @@ class PythonRepairRoundPlannerTest {
     /** 一条沙箱真实终态失败行：结果载荷里带结束分类，请求快照里带可重算的 canonical 规格。 */
     private AsyncToolTask failedRow(long jobId, String exitReason, boolean retryable, boolean repairPending) {
         return row(jobId, "FAILED", resultJson(false, "PYTHON_EXECUTION_FAILED", exitReason, retryable, repairPending));
+    }
+
+    /** 派发前就被拒绝的行：成员行落库时请求快照还是空对象，没有真正发给沙箱。 */
+    private AsyncToolTask refusedRow(long jobId, String errorCode) {
+        AsyncToolTask row = new AsyncToolTask();
+        row.setJobId(jobId);
+        row.setState("FAILED");
+        row.setToolName(TOOL);
+        row.setResultRefJson(resultJson(false, errorCode, null, null));
+        row.setRequestJson("{}");
+        return row;
     }
 
     private AsyncToolTask row(long jobId, String state, String resultJson) {

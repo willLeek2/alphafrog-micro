@@ -32,9 +32,10 @@ import java.util.Set;
  *
  * <p>判定口径：</p>
  * <ul>
- *   <li>最新一条 {@code executePython} 任务行是成功、或是执行器当场写下的框架失败（没有结束分类），
- *       不算修复回合，把结果照常交回模型。</li>
- *   <li>最新一条是沙箱真实终态失败：只有「不可重试且结束分类是 {@code NON_ZERO_EXIT}」才算可修复
+ *   <li>以「最新一条真正派发过的 {@code executePython} 任务行」为准：派发前就被拒绝的行
+ *       （请求快照为空）不改变修复回合的状态，只作为工具失败结果交回模型。</li>
+ *   <li>这一行是成功、或是缺少沙箱终态事实的失败时，不算修复回合，把结果照常交回模型。</li>
+ *   <li>这一行是沙箱真实终态失败：只有「不可重试且结束分类是 {@code NON_ZERO_EXIT}」才算可修复
  *       失败；可修复失败行数就是已发起的修复次数，达到上限 3 次时第三次失败直接判定用尽。</li>
  *   <li>其余真实终态失败按不可修复处理，节点以 {@code external_tool_terminal_failure} 收尾。</li>
  *   <li>失败指纹集合包含所有带请求快照的失败行（含基础设施失败），用于拦住原样重放已失败的代码；
@@ -97,14 +98,26 @@ public class PythonRepairRoundPlanner {
         PythonRepairContext context = fingerprints.isEmpty() && attempts == 0
                 ? null : new PythonRepairContext(attempts, List.copyOf(fingerprints));
 
-        AsyncToolTask latest = rows.get(0);
-        if (!"FAILED".equals(latest.getState()) || !hasSandboxTerminalFacts(latest)) {
-            // 成功行，或执行器当场写下的框架失败：都不是沙箱给出的可修复失败，照常交回模型。
+        AsyncToolTask latestDispatched = null;
+        for (AsyncToolTask row : rows) {
+            if (dispatched(row)) {
+                latestDispatched = row;
+                break;
+            }
+        }
+        if (latestDispatched == null) {
             return PythonRepairRound.none(context);
         }
-        // 仍在修复回合的判据与附录口径一致：最新一条是带 repair_pending 的可修复失败行。
-        if (!repairable(latest)
-                || !WaitMemberResultPayload.repairPending(latest.getResultRefJson(), objectMapper)) {
+        // 轮次开始：最新一条任务行就是这次真实派发的行；否则这一分段只是修复回合中间的一次
+        // 原地拒绝（例如原样重放被拦下），仍属同一轮修复，但不重复追加说明与发事件。
+        boolean roundStart = rows.get(0) == latestDispatched;
+        if (!"FAILED".equals(latestDispatched.getState()) || !hasSandboxTerminalFacts(latestDispatched)) {
+            // 成功行，或缺少沙箱终态事实的派发行：都不是沙箱给出的可修复失败，照常交回模型。
+            return PythonRepairRound.none(context);
+        }
+        // 仍在修复回合的判据与附录口径一致：这一条是带 repair_pending 的可修复失败行。
+        if (!repairable(latestDispatched)
+                || !WaitMemberResultPayload.repairPending(latestDispatched.getResultRefJson(), objectMapper)) {
             return new PythonRepairRound.TerminalFailure("external_tool_terminal_failure", context);
         }
         if (attempts >= MAX_REPAIR_ATTEMPTS) {
@@ -119,9 +132,19 @@ public class PythonRepairRoundPlanner {
         eventMetadata.put("python_repair_attempt", attempts);
         eventMetadata.put("failed_request_count", fingerprints.size());
         eventMetadata.put("exit_reason", WaitMemberResultPayload.exitReason(
-                latest.getResultRefJson(), objectMapper));
-        return new PythonRepairRound.Repair(attempts, repairInstruction(latest, attempts),
+                latestDispatched.getResultRefJson(), objectMapper));
+        return new PythonRepairRound.Repair(attempts, roundStart,
+                roundStart ? repairInstruction(latestDispatched, attempts) : null,
                 context, eventMetadata);
+    }
+
+    /** 这一行是否代表一次真正发给沙箱的派发：派发前被拒绝的行请求快照是空对象。 */
+    private static boolean dispatched(AsyncToolTask row) {
+        String request = row.getRequestJson();
+        if (request == null || request.isBlank()) {
+            return false;
+        }
+        return !"{}".equals(request.trim());
     }
 
     /**
