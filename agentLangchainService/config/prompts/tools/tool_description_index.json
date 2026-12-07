@@ -28,5 +28,7 @@
   "searchStock",
   "searchWeb",
   "spawnSubAgent",
-  "waitForSubAgent"
+  "waitForSubAgent",
+  "getPlatformClock",
+  "executeSandboxEcho"
 ]
