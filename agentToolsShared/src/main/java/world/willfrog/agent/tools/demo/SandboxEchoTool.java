@@ -74,6 +74,14 @@ public class SandboxEchoTool {
     /** 同一段里重试换的是工具调用身份，外部作业轮次恒从 1 开始（与 executePython 同一约定）。 */
     private static final int DATA_ANALYSIS_ATTEMPT = 1;
     private static final int DEFAULT_TIMEOUT_SECONDS = 30;
+    /**
+     * 不带工作区身份时沙箱要求请求必须携带非空数据集编号，否则创建任务直接返回
+     * 422「dataset_id must be a non-empty dataset identifier」。演示环境里
+     * {@code asset_sql} 是沙箱数据目录下真实存在的空目录，把它作为只读占位编号：
+     * 沙箱只会建立空的挂载目录、不复制任何文件，本工具的固定脚本也从不读取数据集。
+     * 该常量只服务验收演示，演示分支不合入 v1.5。
+     */
+    private static final String ECHO_DATASET_ID_PLACEHOLDER = "asset_sql";
 
     @DubboReference
     private PythonSandboxService pythonSandboxService;
@@ -158,6 +166,9 @@ public class SandboxEchoTool {
                 requestBuilder.setRunId(runId)
                         .setWorkspaceId(workspace.getWorkspaceId())
                         .setWorkspaceGeneration(workspace.getWorkspaceGeneration());
+            } else {
+                // 无工作区身份时沙箱要求非空数据集编号（参数校验，不是业务数据）。
+                requestBuilder.setDatasetId(ECHO_DATASET_ID_PLACEHOLDER);
             }
             ExecuteRequest baseRequest = requestBuilder.build();
             DataAnalysisCapacityProperties.DataAnalysisResourceClassDecision decision =
