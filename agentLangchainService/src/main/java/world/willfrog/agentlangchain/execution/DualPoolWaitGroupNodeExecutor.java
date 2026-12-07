@@ -381,9 +381,13 @@ public class DualPoolWaitGroupNodeExecutor {
             return new Outcome.Completed(failurePatch(input, checkpoint, terminal.reasonCode(), null));
         }
         if (repairRound instanceof PythonRepairRound.Repair repair) {
+            // 修复回合里模型被原地拒绝（例如原样重放被拦下）后重新拿到回合的分段仍属同一轮修复：
+            // 后置条件照旧生效，但不重复追加修复说明——说明在上一次分段挂起前已经随消息保存。
             repairRoundActive = true;
             repairAttempt = repair.attempt();
-            messages.add(PromptMessage.user(repair.instruction()));
+            if (repair.roundStart() && repair.instruction() != null) {
+                messages.add(PromptMessage.user(repair.instruction()));
+            }
             activateRepairContext(repair.context(), repair.attempt());
         } else if (repairRound instanceof PythonRepairRound.None none) {
             // 不在修复回合，但同一次节点尝试里已有失败时仍要装上指纹集合：拦住换调用标识原样重放。

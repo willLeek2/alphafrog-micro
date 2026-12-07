@@ -1210,7 +1210,9 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         // 恢复分段开始前先判定修复回合：修复事件要发在模型回合之前，代表这一轮就是修复轮次。
         // 判定只读任务行，不写状态；次数用尽与不可修复的失败仍由执行器按普通节点失败收尾。
         PythonRepairRound pythonRepair = planPythonRepair(identity, payload);
-        if (pythonRepair instanceof PythonRepairRound.Repair repairing) {
+        if (pythonRepair instanceof PythonRepairRound.Repair repairing && repairing.roundStart()) {
+            // 只有轮次开始的那一段才发修复事件：修复回合里的原地拒绝会让控制权经过一个
+            // 只有失败结果的分段再回到模型，那一段仍属同一轮，不重复计数。
             dualPoolRunContext.emitDualPoolTodoNodeEvent(
                     identity.runId(), context.run().getUserId(), "TODO_NODE_REPAIRING", todo,
                     null, 0L, repairing.eventMetadata(), false, null);

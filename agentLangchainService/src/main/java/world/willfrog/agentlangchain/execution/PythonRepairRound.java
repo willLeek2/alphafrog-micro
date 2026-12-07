@@ -30,11 +30,15 @@ public sealed interface PythonRepairRound {
     /**
      * 进入第 {@code attempt} 次修复回合。
      *
-     * @param instruction   追加在成员结果之后的修复说明（含阶段说明与失败事实）
+     * @param roundStart    这一分段是否正是这一轮修复的开始（最新一条真实派发的任务行就是那次可修复失败）。
+     *                      修复回合里模型被原地拒绝（例如原样重放被拦下）后，控制权会经过一个只有失败结果
+     *                      的分段再回到模型；那一分段仍属同一轮修复，但不重复追加说明、也不重复发修复事件。
+     * @param instruction   追加在成员结果之后的修复说明；只有轮次开始的那一段才需要
      * @param context       失败指纹集合与尝试次数，派发工具前装进线程上下文
      * @param eventMetadata 节点修复事件的元数据（尝试次数、失败请求条数、结束分类）
      */
     record Repair(int attempt,
+                  boolean roundStart,
                   PromptText instruction,
                   PythonRepairContext context,
                   Map<String, Object> eventMetadata) implements PythonRepairRound {

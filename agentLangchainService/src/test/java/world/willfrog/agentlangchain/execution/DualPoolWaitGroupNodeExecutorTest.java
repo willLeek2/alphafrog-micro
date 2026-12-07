@@ -237,7 +237,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
     void aRepairRoundThatNeverExecutesTheToolFailsWithExecuteRequired() {
         model.enqueue(AiMessage.from("我把改好的代码说明一下，不再执行"));
         PythonRepairRound.Repair repair = new PythonRepairRound.Repair(
-                1, repairInstruction(), new PythonRepairContext(1, List.of("sha256:failed")), Map.of());
+                1, true, repairInstruction(), new PythonRepairContext(1, List.of("sha256:failed")), Map.of());
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(segmentExecution(
                 segmentIdentity(0), startPayload(), request(model, null, List.of()), repair));
@@ -268,7 +268,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         model.enqueue(AiMessage.from("数据已经看到了，就到这里"));
         dispatcher.outputs.put("lookup", "{\"ok\":true}");
         PythonRepairRound.Repair repair = new PythonRepairRound.Repair(
-                1, repairInstruction(), new PythonRepairContext(1, List.of("sha256:failed")), Map.of());
+                1, true, repairInstruction(), new PythonRepairContext(1, List.of("sha256:failed")), Map.of());
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(segmentExecution(
                 segmentIdentity(0), startPayload(), request(model, null, List.of()), repair));
@@ -279,6 +279,27 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         assertThat(dispatcher.inlineDispatched).extracting(NodeToolDispatcher.InlineDispatchRequest::toolName)
                 .containsExactly("lookup");
         assertThat(model.requests).as("普通工具的结果先交回模型，再在收尾时判后置条件").hasSize(2);
+    }
+
+    @Test
+    void aRepairRoundContinuationWithoutAnInstructionStillRequiresExecution() {
+        model.enqueue(AiMessage.from("原样重放被拒绝之后，我只想解释一下"));
+        // 修复回合里的原地拒绝会让控制权经过一个只有失败结果的分段再回到模型：仍属同一轮修复，
+        // 说明在上一段已经追加过，这一段的判定不带说明。
+        PythonRepairRound.Repair repair = new PythonRepairRound.Repair(
+                1, false, null, new PythonRepairContext(1, List.of("sha256:failed")), Map.of());
+
+        DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(segmentExecution(
+                segmentIdentity(0), startPayload(), request(model, null, List.of()), repair));
+
+        assertThat(outcome).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
+                completed -> assertThat(completed.resultPatch())
+                        .containsEntry("failureReason", "python_repair_execute_required"));
+        assertThat(model.requests).hasSize(1);
+        assertThat(model.lastRequest().stream().filter(UserMessage.class::isInstance)
+                .map(UserMessage.class::cast).map(UserMessage::singleText))
+                .as("续段不重复追加修复说明")
+                .noneMatch(text -> text.contains("修复轮次说明"));
     }
 
     @Test
