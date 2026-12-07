@@ -30,7 +30,7 @@ public interface ToolJobDispatchStore {
      *         已确认本会话已有另一条查询在途，调用方可以安全地不创建外部任务
      */
     boolean prepareExecuteQueryMember(String runId, long groupId, String memberIdentity,
-                                      WaitMemberDispatchProof proof);
+                                      String toolName, WaitMemberDispatchProof proof);
 
     /**
      * 原样重放之前重新取得会话准入，并续占原查询成员。
@@ -38,7 +38,7 @@ public interface ToolJobDispatchStore {
      * <p>只刷新任务行的活跃时刻；不写运行表，也不改变成员证明上的任何身份。</p>
      */
     boolean renewExecuteQueryReplayClaim(String runId, long groupId, String memberIdentity,
-                                         String operationId, String requestFingerprint,
+                                         String toolName, String operationId, String requestFingerprint,
                                          String createRequestJson, long planGeneration,
                                          long runControlVersion);
 }

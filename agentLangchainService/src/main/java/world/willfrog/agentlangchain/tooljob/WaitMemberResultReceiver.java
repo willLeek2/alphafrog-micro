@@ -28,9 +28,13 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryOutcome;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryRequest;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobStopOutcome;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobStopRequest;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResultAdapter;
-import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
-import world.willfrog.agent.tools.python.PythonSandboxTools;
+import world.willfrog.agent.tools.sandboxjob.SandboxTerminalResultView;
 import world.willfrog.agentlangchain.extension.ReleaseDecision;
 import world.willfrog.agentlangchain.extension.ReleaseMemberFacts;
 import world.willfrog.agentlangchain.extension.ReleasePolicyExtension;
@@ -44,17 +48,6 @@ import world.willfrog.agentlangchain.execution.WaitMemberResultPayload;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelOutcome;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelTaskRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelTaskResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskResultRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskStatusRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
-import world.willfrog.alphafrogmicro.sandbox.idl.OperationCancelTarget;
-import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.TaskStatusResponse;
 
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -116,8 +109,6 @@ public class WaitMemberResultReceiver {
     private final WaitGroupStore waitGroupStore;
     private final RunOwnershipGateway ownership;
     private final NodeWorkItemStore nodeWorkItemStore;
-    private final PythonSandboxService sandboxService;
-    private final PythonSandboxTools pythonSandboxTools;
     private final WaitMemberSettlement settlement;
     private final DualPoolRecoveryDispatcher recoveryDispatcher;
     private final ObjectMapper objectMapper;
@@ -159,11 +150,10 @@ public class WaitMemberResultReceiver {
 
     public WaitMemberResultReceiver(
             WaitGroupStore waitGroupStore, RunOwnershipGateway ownership, NodeWorkItemStore nodeWorkItemStore,
-            PythonSandboxService sandboxService, PythonSandboxTools pythonSandboxTools,
             WaitMemberSettlement settlement, DualPoolRecoveryDispatcher recoveryDispatcher, ObjectMapper objectMapper,
             DualPoolSchedulerSettings settings, int maxMemberResultChars, long pollIntervalMs,
             FrozenEffectiveSettings frozenEffectiveSettings) {
-        this(waitGroupStore, ownership, nodeWorkItemStore, sandboxService, pythonSandboxTools, settlement,
+        this(waitGroupStore, ownership, nodeWorkItemStore, settlement,
                 recoveryDispatcher, objectMapper, settings, maxMemberResultChars, pollIntervalMs,
                 frozenEffectiveSettings, null);
     }
@@ -173,8 +163,6 @@ public class WaitMemberResultReceiver {
             WaitGroupStore waitGroupStore,
             RunOwnershipGateway ownership,
             NodeWorkItemStore nodeWorkItemStore,
-            PythonSandboxService sandboxService,
-            PythonSandboxTools pythonSandboxTools,
             WaitMemberSettlement settlement,
             DualPoolRecoveryDispatcher recoveryDispatcher,
             ObjectMapper objectMapper,
@@ -187,8 +175,6 @@ public class WaitMemberResultReceiver {
         this.waitGroupStore = waitGroupStore;
         this.ownership = ownership;
         this.nodeWorkItemStore = nodeWorkItemStore;
-        this.sandboxService = sandboxService;
-        this.pythonSandboxTools = pythonSandboxTools;
         this.settlement = settlement;
         this.recoveryDispatcher = recoveryDispatcher;
         this.objectMapper = objectMapper;
@@ -356,16 +342,23 @@ public class WaitMemberResultReceiver {
             return;
         }
 
+        // 端口按成员自己携带的工具名取：结果接收不再认识具体是哪个沙箱工具。
+        SandboxJobPort port = SandboxJobAdapterRegistry.findPort(member.getToolName()).orElse(null);
+        if (port == null) {
+            defer(member, now, "sandbox_port_unavailable");
+            return;
+        }
+
         String taskId = proof.taskId();
         if (taskId == null) {
-            TaskLookup lookup = lookupByOperation(proof);
+            TaskLookup lookup = lookupByOperation(proof, port);
             if (lookup.taskId() == null) {
                 if (lookup.notFound()) {
                     if (WaitMemberDurableRequestResolver.hasValidRequest(proof)) {
                         // 新版证明已经在首次 RPC 前保存完整请求。按原编号再查并原样重发，
                         // 不能因为当前未找到就抢先写取消墓碑。
                         WaitMemberDurableRequestResolver.Resolution resolution =
-                                WaitMemberDurableRequestResolver.resolveOutcome(proof, sandboxService,
+                                WaitMemberDurableRequestResolver.resolveOutcome(proof, port,
                                         () -> renewQueryReplayClaim(member, group, run, proof));
                         if (resolution.workspaceRefusalCode() != null) {
                             WaitMemberDispatchProof refused = proof.withWorkspaceRefusal(
@@ -388,7 +381,7 @@ public class WaitMemberResultReceiver {
                     } else {
                         // 旧版或损坏的请求无法重放；先写持久取消墓碑，
                         // 再确认相同操作身份，才能排除迟到创建。
-                        taskId = tombstoneAbsentOperation(member, proof);
+                        taskId = tombstoneAbsentOperation(member, proof, port);
                         if (taskId == null) {
                             defer(member, now, "cancel_tombstone_unavailable");
                             return;
@@ -403,23 +396,31 @@ public class WaitMemberResultReceiver {
             }
         }
 
-        TaskStatusResponse status = queryStatus(taskId);
-        if (status == null) {
+        SandboxJobQueryOutcome status;
+        try {
+            // 端口按任务编号查询：终态时一并带回已校验的结果视图，不再单独拉一次结果。
+            status = port.query(SandboxJobQueryRequest.byTaskId(taskId));
+        } catch (RuntimeException unavailable) {
             defer(member, now, "status_unavailable");
             return;
         }
-        String statusName = status.getStatus();
+        if (status.errorDetailPresent()) {
+            // 与任务失败原因区分开：错误详情表示这次往返本身出了问题，本轮先不接结果。
+            defer(member, now, "status_unavailable");
+            return;
+        }
+        String statusName = status.statusName();
         if (!terminal(statusName)) {
             defer(member, now, "still_running:" + statusName);
             return;
         }
-        TaskResultResponse result = fetchResult(taskId, member.getRunId(), statusName);
+        SandboxTerminalResultView result = status.terminal();
         if (result == null) {
             defer(member, now, "result_unavailable");
             return;
         }
         finish(member, group, segment, run, proof,
-                new Terminal(taskId, statusName, result, status.getFinishedAt()),
+                new Terminal(taskId, statusName, result, status.finishedAt()),
                 releasePolicy, decision, memberFacts, groupMemberFacts);
     }
 
@@ -434,7 +435,8 @@ public class WaitMemberResultReceiver {
         }
         try {
             if (queryAdmission.renewExecuteQueryReplayClaim(member.getRunId(), member.getGroupId(),
-                    member.getMemberIdentity(), proof.operationId(), proof.requestFingerprint(),
+                    member.getMemberIdentity(), member.getToolName(),
+                    proof.operationId(), proof.requestFingerprint(),
                     proof.createRequestJson(), group.getPlanGeneration(), run.getRunControlVersion())) {
                 return true;
             }
@@ -538,9 +540,8 @@ public class WaitMemberResultReceiver {
         SandboxJobAdapters adapters = SandboxJobAdapterRegistry.find(member.getToolName())
                 .orElseThrow(() -> new IllegalStateException("Sandbox result adapter is unavailable: "
                         + member.getToolName()));
-        // 两种工具共用已核验的 Python 沙箱协议；业务解释由成员工具自己的适配器负责。
-        var terminalView = new PythonSandboxJobRunnerAdapter(sandboxService, null)
-                .toTerminalView(terminal.result(), terminal.statusName());
+        // 端口已经给出工具中立、校验过的终态视图；业务解释由成员工具自己的适配器负责。
+        SandboxTerminalResultView terminalView = terminal.result();
         SandboxJobResultAdapter.ResolvedPromptResult resolved;
         try (var context = BackgroundPromptContext.open(run, group.getNodeId(), null, member.getToolCallId())) {
             resolved = adapters.resolveTerminalText(
@@ -714,7 +715,7 @@ public class WaitMemberResultReceiver {
         MemberCompletionResult completed = persistMemberCompletion(new MemberCompletionRequest(
                 member.getGroupId(), member.getMemberIdentity(), WaitMemberState.FAILED, payload,
                 member.getExternalOperationId(), group.getPlanGeneration(), segment.getContextVersion(),
-                run.getRunControlVersion()), member, saved.result().getTaskId());
+                run.getRunControlVersion()), member, saved.result().taskId());
         if (completed.applied()) {
             publishRecordedResult(member, run);
             if (completed.notificationId() != null) {
@@ -769,26 +770,26 @@ public class WaitMemberResultReceiver {
     }
 
     /** 按外部作业身份回查沙箱任务号：三种结论分开，只有权威的「没建出来」才当失败。 */
-    private TaskLookup lookupByOperation(WaitMemberDispatchProof proof) {
+    private TaskLookup lookupByOperation(WaitMemberDispatchProof proof, SandboxJobPort port) {
         String operationId = proof.operationId();
         try {
-            GetTaskByOperationIdResponse lookup = sandboxService.getTaskByOperationId(
-                    GetTaskByOperationIdRequest.newBuilder().setOperationId(operationId).build());
-            if (lookup == null || lookup.hasErrorDetail() || !lookup.getError().isBlank()) {
+            SandboxJobQueryOutcome lookup = port.query(
+                    SandboxJobQueryRequest.byOperationId(operationId));
+            if (lookup.errorDetailPresent() || !lookup.error().isBlank()) {
                 return new TaskLookup(null, false);
             }
-            if (lookup.getFound()) {
-                if (lookup.getTaskId().isBlank()
-                        || !proof.requestFingerprint().equals(lookup.getRequestFingerprint())) {
+            if (lookup.found()) {
+                if (lookup.taskId().isBlank()
+                        || !proof.requestFingerprint().equals(lookup.requestFingerprint())) {
                     log.error("按外部作业身份回查的 Sandbox 身份不一致：operationId={}", operationId);
                     return new TaskLookup(null, false);
                 }
-                return new TaskLookup(lookup.getTaskId(), false);
+                return new TaskLookup(lookup.taskId(), false);
             }
             // Sandbox 合同只把 found=false、无 errorDetail、无错误文本认作权威不存在。
             // found=false 却带任务身份是矛盾响应，不能据此归还容量。
-            return new TaskLookup(null, lookup.getTaskId().isBlank()
-                    && lookup.getRequestFingerprint().isBlank());
+            return new TaskLookup(null, lookup.taskId().isBlank()
+                    && lookup.requestFingerprint().isBlank());
         } catch (Exception e) {
             log.warn("按外部作业身份回查沙箱任务暂时不可用：operationId={} reason={}",
                     operationId, e.getMessage());
@@ -796,47 +797,22 @@ public class WaitMemberResultReceiver {
         }
     }
 
-    private String tombstoneAbsentOperation(WaitMember member, WaitMemberDispatchProof proof) {
+    private String tombstoneAbsentOperation(WaitMember member, WaitMemberDispatchProof proof,
+                                            SandboxJobPort port) {
         if (member.getId() == null) return null;
         try {
-            CancelTaskResponse cancel = sandboxService.cancelTask(CancelTaskRequest.newBuilder()
-                    .setByOperation(OperationCancelTarget.newBuilder()
-                            .setOperationId(proof.operationId())
-                            .setRequestFingerprint(proof.requestFingerprint()))
-                    .setCancelRequestId("wait-member-" + member.getId())
-                    .setReason("CREATE_RESULT_UNCERTAIN")
-                    .build());
-            if (cancel == null || cancel.hasErrorDetail() || !cancel.getError().isBlank()
-                    || cancel.getOutcome() == CancelOutcome.NOT_FOUND
-                    || cancel.getOutcome() == CancelOutcome.CANCEL_OUTCOME_UNSPECIFIED
-                    || cancel.getTaskId().isBlank()) return null;
-            TaskLookup verified = lookupByOperation(proof);
-            return cancel.getTaskId().equals(verified.taskId()) ? verified.taskId() : null;
+            SandboxJobStopOutcome cancel = port.stop(SandboxJobStopRequest.byOperation(
+                    proof.operationId(), proof.requestFingerprint(),
+                    "wait-member-" + member.getId(), "CREATE_RESULT_UNCERTAIN"));
+            if (!cancel.errorCategory().isEmpty() || !cancel.error().isBlank()
+                    || "NOT_FOUND".equals(cancel.outcomeName())
+                    || "CANCEL_OUTCOME_UNSPECIFIED".equals(cancel.outcomeName())
+                    || cancel.taskId().isBlank()) return null;
+            TaskLookup verified = lookupByOperation(proof, port);
+            return cancel.taskId().equals(verified.taskId()) ? verified.taskId() : null;
         } catch (RuntimeException e) {
             log.warn("创建结果不确定时写 Sandbox 取消墓碑失败：member={} reason={}",
                     member.getId(), e.getMessage());
-            return null;
-        }
-    }
-
-    private TaskStatusResponse queryStatus(String taskId) {
-        try {
-            return sandboxService.getTaskStatus(
-                    GetTaskStatusRequest.newBuilder().setTaskId(taskId).build());
-        } catch (Exception e) {
-            log.warn("查沙箱任务状态暂时不可用：taskId={} reason={}", taskId, e.getMessage());
-            return null;
-        }
-    }
-
-    private TaskResultResponse fetchResult(String taskId, String runId, String expectedStatus) {
-        try {
-            // 只在已知终态后拉结果，减少大响应。校验器核对任务号与终态，错配的结果不往成员行里写。
-            TaskResultResponse resp = sandboxService.getTaskResult(
-                    GetTaskResultRequest.newBuilder().setTaskId(taskId).build());
-            return ToolJobResultValidator.validate(taskId, runId, resp, expectedStatus);
-        } catch (Exception e) {
-            log.warn("拉沙箱任务结果失败：taskId={} reason={}", taskId, e.getMessage());
             return null;
         }
     }
@@ -846,8 +822,8 @@ public class WaitMemberResultReceiver {
                 || CANCELED.equals(statusName) || RESULT_LOST.equals(statusName);
     }
 
-    /** 一次已经确认终态的外部作业：任务号、终态名和结果体。 */
-    private record Terminal(String taskId, String statusName, TaskResultResponse result,
+    /** 一次已经确认终态的外部作业：任务号、终态名和校验过的中立结果视图。 */
+    private record Terminal(String taskId, String statusName, SandboxTerminalResultView result,
                             String finishedAt) {
         private String describe() {
             return "task=" + taskId + " status=" + statusName;

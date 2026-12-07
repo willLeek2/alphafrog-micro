@@ -33,6 +33,7 @@ class WaitGroupMapperQueryReplayBindingTest {
 
         Map<String, Object> params = Map.of(
                 "runId", "run-1", "groupId", 7L, "memberIdentity", "member-1",
+                "toolName", "executeQuery",
                 "operationId", "op-1", "requestFingerprint", "fp-1",
                 "createRequestJson", "{\"code\":\"print(1)\"}",
                 "planGeneration", 2L, "runControlVersion", 5L);
@@ -51,7 +52,7 @@ class WaitGroupMapperQueryReplayBindingTest {
         String sql = normalize(bound.getSql());
         assertThat(sql)
                 .startsWith("UPDATE alphafrog_agent_async_tool_task t SET updated_at = clock_timestamp()")
-                .contains("t.run_id = ?", "t.group_id = ?", "t.member_identity = ?")
+                .contains("t.run_id = ?", "t.group_id = ?", "t.member_identity = ?", "t.tool_name = ?")
                 .contains("t.state IN ('PENDING', 'RUNNING')", "t.task_id IS NULL")
                 .contains("t.external_operation_id = ?", "t.request_json ->> 'operationId' = ?")
                 .contains("t.request_json ->> 'requestFingerprint' = ?")
@@ -67,7 +68,8 @@ class WaitGroupMapperQueryReplayBindingTest {
         Configuration configuration = parseMapper();
 
         var statement = configuration.getMappedStatement(NAMESPACE + ".countInFlightExecuteQueryByUser");
-        Map<String, Object> params = Map.of("userId", "user-1", "operationId", "op-1", "staleSeconds", 600);
+        Map<String, Object> params = Map.of("userId", "user-1", "toolName", "executeQuery",
+                "operationId", "op-1", "staleSeconds", 600);
         var bound = statement.getBoundSql(params);
         String sql = normalize(bound.getSql());
 
@@ -76,7 +78,8 @@ class WaitGroupMapperQueryReplayBindingTest {
                 .contains("FROM alphafrog_agent_async_tool_task t")
                 .contains("r.user_id = ?")
                 .contains("r.status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')")
-                .contains("t.tool_name = 'executeQuery'")
+                .contains("t.tool_name = ?")
+                .doesNotContain("'executeQuery'")
                 .contains("t.state IN ('PENDING', 'RUNNING')")
                 .contains("(t.request_json <> '{}'::jsonb OR t.task_id IS NOT NULL)")
                 .contains("t.external_operation_id <> ?")
@@ -85,7 +88,7 @@ class WaitGroupMapperQueryReplayBindingTest {
 
         assertThat(bound.getParameterMappings().stream()
                 .map(mapping -> mapping.getProperty()).collect(Collectors.toList()))
-                .containsExactly("userId", "operationId", "staleSeconds");
+                .containsExactly("userId", "toolName", "operationId", "staleSeconds");
     }
 
     private Configuration parseMapper() throws Exception {

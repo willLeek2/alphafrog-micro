@@ -411,7 +411,8 @@ class SqlQueryToolsTest {
     }
 
     private static SandboxTerminalResultView view(String status, Integer exitCode, String stdout, String stderr) {
-        return new SandboxTerminalResultView(status, exitCode, stdout, stderr, null, null, null, null, null, null);
+        return new SandboxTerminalResultView(status, null, exitCode, stdout, stderr,
+                null, null, null, null, null, null);
     }
 
     /** 构造两条 run 级数据集条目（1=CSV，2=Parquet）。 */

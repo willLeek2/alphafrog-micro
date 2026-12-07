@@ -63,6 +63,7 @@ import world.willfrog.agentlangchain.tooljob.ToolResultRecordedEventPublisher;
 import world.willfrog.agentlangchain.control.LangchainRunExecutionGuard;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 
 import java.time.Duration;
@@ -1136,7 +1137,7 @@ public class DualPoolWaitGroupNodeExecutor {
 
     private static boolean awaitingPersistedSandboxDispatch(WaitMember member) {
         return member.stateEnum() == WaitMemberState.PENDING
-                && world.willfrog.agent.platform.dataanalysis.DurableSandboxTool.fromToolName(member.getToolName()).isPresent()
+                && AgentToolRegistry.jobKind(member.getToolName()) == AsyncToolTaskKind.SANDBOX_TOOL
                 && member.getDispatchProofJson() != null;
     }
 

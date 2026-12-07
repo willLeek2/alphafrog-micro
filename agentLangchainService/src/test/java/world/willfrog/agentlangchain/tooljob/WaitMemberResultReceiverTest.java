@@ -15,8 +15,10 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import org.slf4j.LoggerFactory;
 import world.willfrog.agent.tools.sandboxjob.*;
+import world.willfrog.agent.tools.python.PythonSandboxJobPort;
 import world.willfrog.agent.tools.python.PythonSandboxJobRequestAdapter;
 import world.willfrog.agent.tools.python.PythonSandboxJobResultAdapter;
+import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
 import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
 import world.willfrog.agent.platform.finance.*;
 import world.willfrog.agent.platform.mapper.FinanceRecordBatchMapper;
@@ -135,7 +137,7 @@ class WaitMemberResultReceiverTest {
         releasePolicyExtension = new AcceptanceReleasePolicyExtension(
                 acceptancePolicies, waitGroupStore, releasePoints, ruleHits);
         receiver = new WaitMemberResultReceiver(waitGroupStore, ownership, nodeWorkItemStore,
-                sandboxService, pythonSandboxTools, settlement, recoveryDispatcher, objectMapper,
+                settlement, recoveryDispatcher, objectMapper,
                 TestSchedulerSettings.propertyOnly(
                         "agent.langchain.wait-member.receiver.batch-size", "8",
                         "agent.langchain.wait-member.receiver.backoff-base-ms", "1000",
@@ -167,8 +169,15 @@ class WaitMemberResultReceiverTest {
                         (TaskResultResponse) terminal.nativePayload(), RUN_ID, null, "node-1", "tc-1");
             }
         };
+        PythonSandboxJobRunnerAdapter stubRunner = new PythonSandboxJobRunnerAdapter(sandboxService, new world.willfrog.agent.tools.sandboxjob.SandboxJobObservability(null));
+        PythonSandboxJobPort stubPort = new PythonSandboxJobPort(sandboxService, new PythonSandboxJobRequestAdapter(),
+                stubRunner, null);
         SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
-                new PythonSandboxJobRequestAdapter(), null, textStub, null));
+                new PythonSandboxJobRequestAdapter(), stubRunner, textStub, null, null, stubPort));
+        // 查询工具与 Python 工具共用同一个沙箱端口实现，只是登记的工具名不同。
+        SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
+                new world.willfrog.agent.tools.dataanalysis.SqlQueryJobRequestAdapter(), stubRunner,
+                textStub, null, null, stubPort));
     }
 
     @AfterEach
@@ -356,7 +365,7 @@ class WaitMemberResultReceiverTest {
         Mockito.lenient().when(waitGroupStore.scanDueMembers(anyString(), nullable(String.class), any(), anyInt()))
                 .thenReturn(List.of());
         WaitMemberResultReceiver live = new WaitMemberResultReceiver(waitGroupStore, ownership,
-                nodeWorkItemStore, sandboxService, pythonSandboxTools, settlement, recoveryDispatcher,
+                nodeWorkItemStore, settlement, recoveryDispatcher,
                 objectMapper, new DualPoolSchedulerSettings(null, environment), 4096, 1000L,
                 new FrozenEffectiveSettings());
         ReflectionTestUtils.setField(live, "releasePolicyExtension", releasePolicyExtension);
@@ -628,12 +637,12 @@ class WaitMemberResultReceiverTest {
         var admission = Mockito.mock(ToolJobDispatchStore.class);
         if (otherQueries > 0) {
             // 同一会话已有在途查询：准入守卫先拒绝，原请求不能被创建。
-            when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+            when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, "executeQuery",
                     saved.operationId(), saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION))
                     .thenThrow(new world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException(
                             "SESSION_QUERY_IN_PROGRESS", "another executeQuery is already running", true));
         } else {
-            Mockito.lenient().when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+            Mockito.lenient().when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, "executeQuery",
                     saved.operationId(), saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION))
                     .thenReturn(renewed == 1);
         }
@@ -656,7 +665,7 @@ class WaitMemberResultReceiverTest {
         if (renewed == 0) assertThat(owned.getStatus()).isEqualTo(AgentRunStatus.CANCELED);
         if (created) {
             var order = Mockito.inOrder(admission, sandboxService);
-            order.verify(admission).renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+            order.verify(admission).renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, "executeQuery",
                     saved.operationId(), saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION);
             order.verify(sandboxService).createTask(original);
         }
@@ -674,7 +683,7 @@ class WaitMemberResultReceiverTest {
         member.setToolName("executeQuery");
         String originalProof = member.getDispatchProofJson();
         var admission = Mockito.mock(ToolJobDispatchStore.class);
-        when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, "op-1",
+        when(admission.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, "executeQuery", "op-1",
                 saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION))
                 .thenThrow(new world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException(
                         "SESSION_QUERY_IN_PROGRESS", "another executeQuery is already running", true));
@@ -687,7 +696,7 @@ class WaitMemberResultReceiverTest {
         assertThat(member.getDispatchProofJson()).isEqualTo(originalProof);
 
         Mockito.doReturn(true).when(admission).renewExecuteQueryReplayClaim(
-                RUN_ID, GROUP_ID, MEMBER_IDENTITY, "op-1",
+                RUN_ID, GROUP_ID, MEMBER_IDENTITY, "executeQuery", "op-1",
                 saved.requestFingerprint(), saved.createRequestJson(), 2, RUN_CONTROL_VERSION);
         when(sandboxService.createTask(any())).thenReturn(ExecuteResponse.newBuilder()
                 .setTaskId("replayed-query").setRequestFingerprint(saved.requestFingerprint()).build());

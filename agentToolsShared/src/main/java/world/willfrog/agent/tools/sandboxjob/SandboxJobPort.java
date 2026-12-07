@@ -88,17 +88,21 @@ public interface SandboxJobPort {
      * @param taskId             任务编号；未找到时为空串
      * @param requestFingerprint 回查答复里的请求指纹；没有该字段时为空串
      * @param statusName         状态名；按操作号回查且未找到时为空串
-     * @param error              状态答复里的错误文本；没有为空串
+     * @param error              答复里与任务业务结果无关的错误文本（如任务失败原因）；没有为空串
+     * @param errorDetailPresent 答复是否带了结构化的错误详情。它与 {@code error} 分开记：
+     *                           任务失败的 {@code error} 是业务结果，错误详情才表示这次往返本身出了问题
+     * @param finishedAt         沙箱给出的完成时刻原文；没有为空串
      * @param terminal           终态结果视图；非终态或未找到时为 null
      */
     record SandboxJobQueryOutcome(boolean found, String taskId, String requestFingerprint,
-                                  String statusName, String error,
-                                  SandboxTerminalResultView terminal) {
+                                  String statusName, String error, boolean errorDetailPresent,
+                                  String finishedAt, SandboxTerminalResultView terminal) {
         public SandboxJobQueryOutcome {
             taskId = taskId == null ? "" : taskId;
             requestFingerprint = requestFingerprint == null ? "" : requestFingerprint;
             statusName = statusName == null ? "" : statusName;
             error = error == null ? "" : error;
+            finishedAt = finishedAt == null ? "" : finishedAt;
         }
     }
 
@@ -138,15 +142,30 @@ public interface SandboxJobPort {
     /**
      * 停止结果。
      *
-     * @param taskId      沙箱确认的任务编号；没有确认时为空串
-     * @param outcomeName 沙箱取消结果枚举名，仅用于日志与判断是否「查无作业」
-     * @param error       沙箱返回的错误文本；没有错误时为空串
+     * @param taskId       沙箱确认的任务编号；没有确认时为空串
+     * @param outcomeName  沙箱取消结果枚举名，仅用于日志与判断是否「查无作业」
+     * @param error        沙箱返回的错误文本；没有错误时为空串
+     * @param errorCategory 结构化错误详情的分类名（如冲突、参数非法）；没有错误详情时为空串。
+     *                      调用方据此区分「这次往返暂时不可用」与「沙箱明确拒绝了这个身份」
      */
-    record SandboxJobStopOutcome(String taskId, String outcomeName, String error) {
+    record SandboxJobStopOutcome(String taskId, String outcomeName, String error,
+                                 String errorCategory) {
         public SandboxJobStopOutcome {
             taskId = taskId == null ? "" : taskId;
             outcomeName = outcomeName == null ? "" : outcomeName;
             error = error == null ? "" : error;
+            errorCategory = errorCategory == null ? "" : errorCategory;
+        }
+
+        /** 没有结构化错误详情的写法。 */
+        public SandboxJobStopOutcome(String taskId, String outcomeName, String error) {
+            this(taskId, outcomeName, error, "");
+        }
+
+        /** 这次答复是不是结构化错误详情指出的身份冲突或参数非法。 */
+        public boolean identityRejected() {
+            return "SANDBOX_HTTP_ERROR_CATEGORY_CONFLICT".equals(errorCategory)
+                    || "SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT".equals(errorCategory);
         }
     }
 

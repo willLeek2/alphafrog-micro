@@ -6,8 +6,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.asynctask.AsyncToolTask;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.platform.asynctask.AsyncToolTaskStore;
-import world.willfrog.agent.platform.dataanalysis.DurableSandboxTool;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.observability.ObservabilityEvents;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
@@ -17,20 +17,16 @@ import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryOutcome;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryRequest;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobStopOutcome;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobStopRequest;
+import world.willfrog.agent.tools.sandboxjob.SandboxTerminalResultView;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelOutcome;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelTaskRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelTaskResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskResultRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskStatusRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.OperationCancelTarget;
-import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
-import world.willfrog.alphafrogmicro.sandbox.idl.SandboxHttpErrorCategory;
-import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.TaskStatusResponse;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -58,7 +54,6 @@ public class CanceledWaitMemberStopWorker {
     /** 当前进程的泳道标签：停机扫描只取本泳道的待停任务。 */
     private final DualPoolSchedulerSettings settings;
     private final WaitGroupStore groups;
-    private final PythonSandboxService sandbox;
     private final WaitMemberSettlement settlement;
     private final ObjectMapper objectMapper;
     private final int batchSize;
@@ -69,7 +64,7 @@ public class CanceledWaitMemberStopWorker {
     private final String owner = UUID.randomUUID().toString();
 
     public CanceledWaitMemberStopWorker(AsyncToolTaskStore tasks, WaitGroupStore groups,
-                                        PythonSandboxService sandbox, WaitMemberSettlement settlement,
+                                        WaitMemberSettlement settlement,
                                         ObjectMapper objectMapper,
                                         RunOwnershipGateway ownership,
                                         DualPoolRunAdmissionRegistry admissionRegistry,
@@ -87,7 +82,6 @@ public class CanceledWaitMemberStopWorker {
         this.admissionRegistry = admissionRegistry;
         this.settings = settings;
         this.groups = groups;
-        this.sandbox = sandbox;
         this.settlement = settlement;
         this.objectMapper = objectMapper;
         this.batchSize = batchSize;
@@ -174,8 +168,14 @@ public class CanceledWaitMemberStopWorker {
                 || !task.getGroupId().equals(member.getGroupId())
                 || (member.stateEnum() != WaitMemberState.CANCELED
                     && member.stateEnum() != WaitMemberState.LATE)
-                || DurableSandboxTool.fromToolName(member.getToolName()).isEmpty()) {
+                || AgentToolRegistry.jobKind(member.getToolName()) != AsyncToolTaskKind.SANDBOX_TOOL) {
             abandon(task, "wait_member_identity_mismatch");
+            return;
+        }
+        SandboxJobPort port = SandboxJobAdapterRegistry.findPort(member.getToolName()).orElse(null);
+        if (port == null) {
+            // 工具声明是沙箱任务但端口没有登记：属于接线问题，值得下轮重试而不是永久放弃。
+            retry(task, "sandbox_port_unavailable");
             return;
         }
         WaitMemberDispatchProof proof = WaitMemberDispatchProof.fromJson(objectMapper,
@@ -203,58 +203,50 @@ public class CanceledWaitMemberStopWorker {
                 retry(task, "sandbox_settlement_incomplete");
                 return;
             }
-            confirmSettlement(task, persistedBlock.result().getTaskId(), persistedBlock.status());
+            confirmSettlement(task, persistedBlock.result().taskId(), persistedBlock.status());
             return;
         }
 
-        GetTaskByOperationIdResponse lookup = sandbox.getTaskByOperationId(
-                GetTaskByOperationIdRequest.newBuilder().setOperationId(operationId).build());
-        if (lookup == null || lookup.hasErrorDetail() || !lookup.getError().isBlank()) {
+        SandboxJobQueryOutcome lookup = port.query(
+                SandboxJobQueryRequest.byOperationId(operationId));
+        if (lookup.errorDetailPresent() || !lookup.error().isBlank()) {
             retry(task, "operation_lookup_unavailable");
             return;
         }
         String knownTaskId = task.getTaskId() != null ? task.getTaskId() : proof.taskId();
-        if (lookup.getFound()) {
-            if (lookup.getTaskId().isBlank() || lookup.getRequestFingerprint().isBlank()
-                    || !proof.requestFingerprint().equals(lookup.getRequestFingerprint())
-                    || knownTaskId != null && !knownTaskId.equals(lookup.getTaskId())) {
+        if (lookup.found()) {
+            if (lookup.taskId().isBlank() || lookup.requestFingerprint().isBlank()
+                    || !proof.requestFingerprint().equals(lookup.requestFingerprint())
+                    || knownTaskId != null && !knownTaskId.equals(lookup.taskId())) {
                 abandon(task, "sandbox_operation_identity_mismatch");
                 return;
             }
-            knownTaskId = lookup.getTaskId();
-        } else if (!lookup.getTaskId().isBlank()) {
+            knownTaskId = lookup.taskId();
+        } else if (!lookup.taskId().isBlank()) {
             abandon(task, "sandbox_operation_absence_conflict");
             return;
         }
 
-        CancelTaskResponse cancel = sandbox.cancelTask(CancelTaskRequest.newBuilder()
-                .setByOperation(OperationCancelTarget.newBuilder()
-                        .setOperationId(operationId)
-                        .setRequestFingerprint(proof.requestFingerprint()))
-                .setCancelRequestId("async-task-" + task.getJobId())
-                .setReason("RUN_CANCELED")
-                .build());
-        if (cancel == null || cancel.hasErrorDetail() || !cancel.getError().isBlank()) {
-            if (cancel != null && cancel.hasErrorDetail()
-                    && (cancel.getErrorDetail().getCategory()
-                    == SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_CONFLICT
-                    || cancel.getErrorDetail().getCategory()
-                    == SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT)) {
+        SandboxJobStopOutcome cancel = port.stop(SandboxJobStopRequest.byOperation(
+                operationId, proof.requestFingerprint(),
+                "async-task-" + task.getJobId(), "RUN_CANCELED"));
+        if (!cancel.errorCategory().isEmpty() || !cancel.error().isBlank()) {
+            if (cancel.identityRejected()) {
                 abandon(task, "sandbox_cancel_identity_rejected");
             } else {
                 retry(task, "sandbox_cancel_unavailable");
             }
             return;
         }
-        if (cancel.getOutcome() == CancelOutcome.NOT_FOUND) {
+        if ("NOT_FOUND".equals(cancel.outcomeName())) {
             // 取消返回「查无此作业」后再查一次：防止并发重放恰好在这个窗口把创建请求送进沙箱。
-            GetTaskByOperationIdResponse recheck = sandbox.getTaskByOperationId(
-                    GetTaskByOperationIdRequest.newBuilder().setOperationId(operationId).build());
-            if (recheck == null || recheck.hasErrorDetail() || !recheck.getError().isBlank()) {
+            SandboxJobQueryOutcome recheck = port.query(
+                    SandboxJobQueryRequest.byOperationId(operationId));
+            if (recheck.errorDetailPresent() || !recheck.error().isBlank()) {
                 retry(task, "operation_recheck_unavailable");
                 return;
             }
-            if (recheck.getFound() || !recheck.getTaskId().isBlank()) {
+            if (recheck.found() || !recheck.taskId().isBlank()) {
                 retry(task, "operation_appeared_during_stop");
                 return;
             }
@@ -268,32 +260,38 @@ public class CanceledWaitMemberStopWorker {
             confirmSettlement(task, null, "NOT_STARTED");
             return;
         }
-        if (cancel.getOutcome() == CancelOutcome.CANCEL_OUTCOME_UNSPECIFIED) {
+        if ("CANCEL_OUTCOME_UNSPECIFIED".equals(cancel.outcomeName())) {
             retry(task, "sandbox_cancel_unspecified");
             return;
         }
-        if (cancel.getTaskId().isBlank()) {
+        if (cancel.taskId().isBlank()) {
             // 取消已生效但这次响应没带任务编号：下一轮按操作号回查就能拿到，不能当身份冲突。
             retry(task, "sandbox_cancel_task_id_missing");
             return;
         }
-        if (knownTaskId != null && !knownTaskId.equals(cancel.getTaskId())) {
+        if (knownTaskId != null && !knownTaskId.equals(cancel.taskId())) {
             abandon(task, "sandbox_cancel_identity_mismatch");
             return;
         }
-        String taskId = cancel.getTaskId();
-        TaskStatusResponse status = sandbox.getTaskStatus(
-                GetTaskStatusRequest.newBuilder().setTaskId(taskId).build());
-        // 终态 FAILED 的 error 是任务失败原因，不是状态查询失败；传输失败由 errorDetail 表达。
-        if (status == null || status.hasErrorDetail()) {
+        String taskId = cancel.taskId();
+        SandboxJobQueryOutcome status;
+        try {
+            // 端口按任务编号查询：终态时一并带回已校验的结果视图，不再单独拉一次结果。
+            status = port.query(SandboxJobQueryRequest.byTaskId(taskId));
+        } catch (RuntimeException unavailable) {
             retry(task, "sandbox_status_unavailable");
             return;
         }
-        if (!status.getTaskId().isBlank() && !taskId.equals(status.getTaskId())) {
+        // 终态 FAILED 的 error 是任务失败原因，不是状态查询失败；传输失败由 errorDetail 表达。
+        if (status.errorDetailPresent()) {
+            retry(task, "sandbox_status_unavailable");
+            return;
+        }
+        if (!status.taskId().isBlank() && !taskId.equals(status.taskId())) {
             abandon(task, "sandbox_status_identity_mismatch");
             return;
         }
-        String terminalStatus = status.getStatus();
+        String terminalStatus = status.statusName();
         if ("QUEUED".equals(terminalStatus) || "RUNNING".equals(terminalStatus)) {
             retry(task, "sandbox_not_terminal");
             return;
@@ -303,23 +301,16 @@ public class CanceledWaitMemberStopWorker {
             abandon(task, "sandbox_status_unknown");
             return;
         }
-        TaskResultResponse result = sandbox.getTaskResult(
-                GetTaskResultRequest.newBuilder().setTaskId(taskId).build());
-        if (result != null && !result.getTaskId().isBlank()
-                && !taskId.equals(result.getTaskId())) {
-            abandon(task, "sandbox_result_identity_mismatch");
-            return;
-        }
-        result = ToolJobResultValidator.validate(taskId, task.getRunId(), result, terminalStatus);
+        SandboxTerminalResultView result = status.terminal();
         if (result == null) {
             retry(task, "sandbox_terminal_result_unavailable");
             return;
         }
-        String preview = !result.getStdout().isBlank() ? result.getStdout()
-                : !result.getStderr().isBlank() ? result.getStderr() : result.getError();
+        String preview = !nvl(result.stdout()).isBlank() ? result.stdout()
+                : !nvl(result.stderr()).isBlank() ? result.stderr() : nvl(result.errorDetail());
         var savedBlock = WaitMemberTerminalBlock.read(objectMapper, member);
         WaitMemberSettlement.Outcome settled = savedBlock == null
-                ? settlement.settle(member, proof, terminalStatus, result, preview, status.getFinishedAt())
+                ? settlement.settle(member, proof, terminalStatus, result, preview, status.finishedAt())
                 : settlement.settleBlocked(member, proof, savedBlock.status(), savedBlock.result(),
                         savedBlock.finishedAt(), savedBlock.blocked());
         if (!settled.ok()) {
@@ -327,6 +318,10 @@ public class CanceledWaitMemberStopWorker {
             return;
         }
         confirmSettlement(task, taskId, terminalStatus);
+    }
+
+    private static String nvl(String value) {
+        return value == null ? "" : value;
     }
 
     private void confirmSettlement(AsyncToolTask task, String taskId, String terminalStatus) {

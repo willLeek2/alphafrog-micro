@@ -43,6 +43,7 @@ class MybatisToolJobDispatchStoreTest {
     private static final String USER_ID = "user-1";
     private static final long GROUP_ID = 7L;
     private static final String MEMBER_IDENTITY = "member-1";
+    private static final String TOOL_NAME = "executeQuery";
     private static final String OPERATION_ID = "op-1";
     private static final int STALE_SECONDS = 600;
 
@@ -56,7 +57,7 @@ class MybatisToolJobDispatchStoreTest {
     @Test
     void prepareLocksSessionMemberContextAndWritesProofInOrder() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, USER_ID));
-        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS))
+        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS))
                 .thenReturn(0);
         when(waitGroupMapper.lockPreparingSqlMemberContext(RUN_ID, GROUP_ID, MEMBER_IDENTITY))
                 .thenReturn("RESULT_COMMITTED");
@@ -67,11 +68,11 @@ class MybatisToolJobDispatchStoreTest {
                 eq(GROUP_ID), eq(MEMBER_IDENTITY), eq(OPERATION_ID), anyString()))
                 .thenReturn(1);
 
-        assertTrue(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, preparingProof()));
+        assertTrue(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, preparingProof()));
 
         var order = inOrder(agentRunMapper, waitGroupMapper);
         order.verify(agentRunMapper).lockExecuteQuerySession(USER_ID);
-        order.verify(waitGroupMapper).countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS);
+        order.verify(waitGroupMapper).countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS);
         order.verify(waitGroupMapper).lockPreparingSqlMemberContext(RUN_ID, GROUP_ID, MEMBER_IDENTITY);
         order.verify(waitGroupMapper).countPreparingSqlMemberOwner(
                 eq(RUN_ID), eq(GROUP_ID), eq(MEMBER_IDENTITY), eq(OPERATION_ID), anyString());
@@ -82,11 +83,11 @@ class MybatisToolJobDispatchStoreTest {
     @Test
     void prepareRejectsWhenAnotherQueryIsStillInFlight() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, USER_ID));
-        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS))
+        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS))
                 .thenReturn(1);
 
         SessionQueryAdmissionException exception = assertThrows(SessionQueryAdmissionException.class,
-                () -> store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, preparingProof()));
+                () -> store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, preparingProof()));
 
         assertEquals("SESSION_QUERY_IN_PROGRESS", exception.code());
         assertTrue(exception.retryable());
@@ -101,7 +102,7 @@ class MybatisToolJobDispatchStoreTest {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, null));
 
         SessionQueryAdmissionException exception = assertThrows(SessionQueryAdmissionException.class,
-                () -> store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, preparingProof()));
+                () -> store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, preparingProof()));
 
         assertEquals("SESSION_USER_ID_MISSING", exception.code());
         assertFalse(exception.retryable());
@@ -113,7 +114,7 @@ class MybatisToolJobDispatchStoreTest {
     void prepareRefusesRunThatIsNoLongerExecuting() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.COMPLETED, USER_ID));
 
-        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, preparingProof()));
+        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, preparingProof()));
 
         verify(agentRunMapper, never()).lockExecuteQuerySession(anyString());
         verifyNoInteractions(waitGroupMapper);
@@ -128,8 +129,8 @@ class MybatisToolJobDispatchStoreTest {
                 WaitMemberDispatchProof.REPLAYABLE_SCHEMA_VERSION, OPERATION_ID, null, "fp-1",
                 "{}", "{}", "{}", Instant.now().toString(), "{\"code\":\"print(1)\"}", "WORKSPACE_DIRTY");
 
-        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, attached));
-        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, refused));
+        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, attached));
+        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, refused));
 
         verifyNoInteractions(agentRunMapper, waitGroupMapper);
     }
@@ -137,12 +138,12 @@ class MybatisToolJobDispatchStoreTest {
     @Test
     void prepareStopsWhenMemberContextCannotBeLocked() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, USER_ID));
-        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS))
+        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS))
                 .thenReturn(0);
         when(waitGroupMapper.lockPreparingSqlMemberContext(RUN_ID, GROUP_ID, MEMBER_IDENTITY))
                 .thenReturn(null);
 
-        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, preparingProof()));
+        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, preparingProof()));
 
         verify(waitGroupMapper, never()).countPreparingSqlMemberOwner(
                 eq(RUN_ID), eq(GROUP_ID), eq(MEMBER_IDENTITY), eq(OPERATION_ID), anyString());
@@ -154,7 +155,7 @@ class MybatisToolJobDispatchStoreTest {
     @ValueSource(ints = {0, 2})
     void prepareRequiresExactlyOneUnfinishedPreparingOwner(int ownerRows) {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, USER_ID));
-        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS))
+        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS))
                 .thenReturn(0);
         when(waitGroupMapper.lockPreparingSqlMemberContext(RUN_ID, GROUP_ID, MEMBER_IDENTITY))
                 .thenReturn("RESULT_COMMITTED");
@@ -162,7 +163,7 @@ class MybatisToolJobDispatchStoreTest {
                 eq(RUN_ID), eq(GROUP_ID), eq(MEMBER_IDENTITY), eq(OPERATION_ID), anyString()))
                 .thenReturn(ownerRows);
 
-        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, preparingProof()));
+        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, preparingProof()));
 
         verify(waitGroupMapper, never())
                 .recordMemberPreparing(eq(GROUP_ID), eq(MEMBER_IDENTITY), eq(OPERATION_ID), anyString());
@@ -171,7 +172,7 @@ class MybatisToolJobDispatchStoreTest {
     @Test
     void prepareReportsFailureWhenMemberRowWasNotWritten() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, USER_ID));
-        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS))
+        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS))
                 .thenReturn(0);
         when(waitGroupMapper.lockPreparingSqlMemberContext(RUN_ID, GROUP_ID, MEMBER_IDENTITY))
                 .thenReturn("RESULT_COMMITTED");
@@ -182,39 +183,39 @@ class MybatisToolJobDispatchStoreTest {
                 eq(GROUP_ID), eq(MEMBER_IDENTITY), eq(OPERATION_ID), anyString()))
                 .thenReturn(0);
 
-        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, preparingProof()));
+        assertFalse(store.prepareExecuteQueryMember(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME, preparingProof()));
     }
 
     @Test
     void renewReclaimsOnlyAfterSessionIsLockedAndConfirmedFree() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, USER_ID));
-        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS))
+        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS))
                 .thenReturn(0);
-        when(waitGroupMapper.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+        when(waitGroupMapper.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME,
                 OPERATION_ID, "fp-1", "{\"code\":\"print(1)\"}", 3L, 5L)).thenReturn(1);
 
-        assertTrue(store.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+        assertTrue(store.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME,
                 OPERATION_ID, "fp-1", "{\"code\":\"print(1)\"}", 3L, 5L));
 
         var order = inOrder(agentRunMapper, waitGroupMapper);
         order.verify(agentRunMapper).lockExecuteQuerySession(USER_ID);
-        order.verify(waitGroupMapper).countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS);
-        order.verify(waitGroupMapper).renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+        order.verify(waitGroupMapper).countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS);
+        order.verify(waitGroupMapper).renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME,
                 OPERATION_ID, "fp-1", "{\"code\":\"print(1)\"}", 3L, 5L);
     }
 
     @Test
     void renewRejectsWhenAnotherQueryIsStillInFlight() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, USER_ID));
-        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS))
+        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS))
                 .thenReturn(1);
 
         SessionQueryAdmissionException exception = assertThrows(SessionQueryAdmissionException.class,
-                () -> store.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+                () -> store.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME,
                         OPERATION_ID, "fp-1", "{\"code\":\"print(1)\"}", 3L, 5L));
 
         assertEquals("SESSION_QUERY_IN_PROGRESS", exception.code());
-        verify(waitGroupMapper, never()).renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+        verify(waitGroupMapper, never()).renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME,
                 OPERATION_ID, "fp-1", "{\"code\":\"print(1)\"}", 3L, 5L);
     }
 
@@ -222,7 +223,7 @@ class MybatisToolJobDispatchStoreTest {
     void renewRefusesUnknownRunWithoutTakingTheSessionLock() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(null);
 
-        assertFalse(store.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+        assertFalse(store.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME,
                 OPERATION_ID, "fp-1", "{\"code\":\"print(1)\"}", 3L, 5L));
 
         verify(agentRunMapper, never()).lockExecuteQuerySession(anyString());
@@ -232,12 +233,12 @@ class MybatisToolJobDispatchStoreTest {
     @Test
     void renewReportsFailureWhenRowNoLongerMatchesTheFence() {
         when(agentRunMapper.findById(RUN_ID)).thenReturn(run(AgentRunStatus.EXECUTING, USER_ID));
-        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, OPERATION_ID, STALE_SECONDS))
+        when(waitGroupMapper.countInFlightExecuteQueryByUser(USER_ID, TOOL_NAME, OPERATION_ID, STALE_SECONDS))
                 .thenReturn(0);
-        when(waitGroupMapper.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+        when(waitGroupMapper.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME,
                 OPERATION_ID, "fp-1", "{\"code\":\"print(1)\"}", 3L, 5L)).thenReturn(0);
 
-        assertFalse(store.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY,
+        assertFalse(store.renewExecuteQueryReplayClaim(RUN_ID, GROUP_ID, MEMBER_IDENTITY, TOOL_NAME,
                 OPERATION_ID, "fp-1", "{\"code\":\"print(1)\"}", 3L, 5L));
     }
 

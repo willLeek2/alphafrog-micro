@@ -20,7 +20,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DurableSandboxTool;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
@@ -251,7 +252,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
      * {@code dispatchWaitGroupMember}，不在这里再按工具名单分叉。</p>
      */
     private boolean isAsyncTool(String toolName) {
-        return DurableSandboxTool.fromToolName(toolName).isPresent();
+        return AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL;
     }
 
     /** 这次派发对应的成员上下文；不是转后台的工具或算不出身份时返回空。 */
@@ -276,7 +277,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
             String scope = segment.describe() + "|" + toolName + "|" + rawToolCallId;
             return Optional.of("sub-agent-tool:" + UUID.nameUUIDFromBytes(scope.getBytes(StandardCharsets.UTF_8)));
         }
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty()
+        if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL
                 || rawToolCallId == null || rawToolCallId.isBlank()) {
             return Optional.empty();
         }
@@ -289,7 +290,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
     public boolean requiresStableOperationId(String toolName) {
         // 创建子运行改走内联后不再要求稳定外部作业身份；等待工具仍要，
         // 否则没有调用编号时会被执行器提前拦成失败文本。
-        return DurableSandboxTool.fromToolName(toolName).isPresent()
+        return AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL
                 || WAIT_SUB_AGENT.equals(toolName);
     }
 

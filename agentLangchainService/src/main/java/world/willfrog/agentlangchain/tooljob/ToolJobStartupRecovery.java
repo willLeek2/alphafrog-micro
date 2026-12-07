@@ -8,6 +8,7 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Autowired;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.platform.dataanalysis.*;
 import world.willfrog.agent.platform.wait.WaitGroup;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
@@ -15,6 +16,7 @@ import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agent.tools.python.DataAnalysisCapacityProperties;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
 
@@ -153,7 +155,7 @@ public class ToolJobStartupRecovery {
 
     private void appendWaitMemberReservation(WaitMember member,
                                              List<DataAnalysisReservation> reservations) {
-        if (DurableSandboxTool.fromToolName(member.getToolName()).isEmpty()) {
+        if (AgentToolRegistry.jobKind(member.getToolName()) != AsyncToolTaskKind.SANDBOX_TOOL) {
             throw new IllegalStateException("scan returned a member that is not a durable sandbox tool");
         }
         WaitMemberState state = member.stateEnum();

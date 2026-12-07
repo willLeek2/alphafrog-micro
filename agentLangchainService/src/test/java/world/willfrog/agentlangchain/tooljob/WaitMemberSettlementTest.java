@@ -29,7 +29,7 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.service.DataAnalysisObservabilityService;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
-import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
+import world.willfrog.agent.tools.sandboxjob.SandboxTerminalResultView;
 
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -308,7 +308,7 @@ class WaitMemberSettlementTest {
                 .thenReturn(DataAnalysisUpsertOutcome.CONFLICT, DataAnalysisUpsertOutcome.INSERTED);
 
         WaitMemberDispatchProof preproof = proof(preparing);
-        TaskResultResponse tombstone = result("CANCELED", -1, "", "canceled before create");
+        SandboxTerminalResultView tombstone = result("CANCELED", -1, "", "canceled before create");
         WaitMemberSettlement.Outcome first = realSettlement.settle(member, preproof,
                 "CANCELED", tombstone, "canceled before create", FINISHED_AT);
         assertThat(first.ok()).isFalse();
@@ -344,7 +344,7 @@ class WaitMemberSettlementTest {
         WaitMemberSettlement realSettlement = new WaitMemberSettlement(
                 realCapacity, realRecorder, objectMapper);
         WaitMemberDispatchProof storedProof = proof(reservation);
-        TaskResultResponse terminal = result("SUCCEEDED", 0, "done", null);
+        SandboxTerminalResultView terminal = result("SUCCEEDED", 0, "done", null);
 
         // 模拟第一次用量已写成功，随后成员终态写库失败：再次调用相同结算流程。
         assertThat(realSettlement.settle(member, storedProof, "SUCCEEDED", terminal,
@@ -483,20 +483,13 @@ class WaitMemberSettlementTest {
         }
     }
 
-    private static TaskResultResponse result(String status, int exitCode, String stdout, String error) {
+    private static SandboxTerminalResultView result(String status, int exitCode, String stdout, String error) {
         return result(TASK_ID, status, exitCode, stdout, error);
     }
 
-    private static TaskResultResponse result(String taskId, String status, int exitCode, String stdout,
-                                             String error) {
-        TaskResultResponse.Builder builder = TaskResultResponse.newBuilder()
-                .setTaskId(taskId)
-                .setStatus(status)
-                .setExitCode(exitCode)
-                .setStdout(stdout);
-        if (error != null) {
-            builder.setError(error);
-        }
-        return builder.build();
+    private static SandboxTerminalResultView result(String taskId, String status, int exitCode, String stdout,
+                                                    String error) {
+        return new SandboxTerminalResultView(status, taskId, exitCode, stdout == null ? "" : stdout,
+                "", null, null, error, null, null, null);
     }
 }

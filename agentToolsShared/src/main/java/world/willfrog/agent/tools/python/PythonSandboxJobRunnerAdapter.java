@@ -218,6 +218,7 @@ public final class PythonSandboxJobRunnerAdapter
         }
         return new SandboxTerminalResultView(
                 statusName,
+                nvl(result.getTaskId()),
                 result.getExitCode(),
                 result.getStdout(),
                 result.getStderr(),

@@ -1295,7 +1295,7 @@
           JOIN alphafrog_agent_run r ON r.id = t.run_id
          WHERE r.user_id = #{userId}
            AND r.status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
-           AND t.tool_name = 'executeQuery'
+           AND t.tool_name = #{toolName}
            AND t.state IN ('PENDING', 'RUNNING')
            AND (t.request_json &lt;&gt; '{}'::jsonb OR t.task_id IS NOT NULL)
            AND (t.external_operation_id IS NULL OR t.external_operation_id &lt;&gt; #{operationId})
@@ -1312,7 +1312,7 @@
         WHERE t.run_id = #{runId}
           AND t.group_id = #{groupId}
           AND t.member_identity = #{memberIdentity}
-          AND t.tool_name = 'executeQuery'
+          AND t.tool_name = #{toolName}
           AND t.state IN ('PENDING', 'RUNNING')
           AND t.task_id IS NULL
           AND t.external_operation_id = #{operationId}

@@ -260,9 +260,13 @@ public class PythonSandboxTools {
             synchronized (this) {
                 current = sandboxJobAdapters;
                 if (current == null) {
+                    PythonSandboxJobRequestAdapter requestAdapter = new PythonSandboxJobRequestAdapter();
+                    SandboxJobObservability observability = observability();
+                    PythonSandboxJobRunnerAdapter runnerAdapter =
+                            new PythonSandboxJobRunnerAdapter(pythonSandboxService, observability);
                     current = new SandboxJobAdapters(
-                            new PythonSandboxJobRequestAdapter(),
-                            new PythonSandboxJobRunnerAdapter(pythonSandboxService, observability()),
+                            requestAdapter,
+                            runnerAdapter,
                             new PythonSandboxJobResultAdapter(financeToolResultFormatter, financeResultModelAdapter, terminalPromptTexts),
                             new PythonSandboxJobMeteringAdapter(objectMapper),
                             (context, terminal) -> {
@@ -276,7 +280,9 @@ public class PythonSandboxTools {
                                 return extractFinanceIfPresent(
                                         context.runId(), context.userId(), context.todoId(), context.toolCallId(),
                                         terminal.statusName(), (TaskResultResponse) terminal.nativePayload());
-                            });
+                            },
+                            new PythonSandboxJobPort(pythonSandboxService, requestAdapter, runnerAdapter,
+                                    observability));
                     sandboxJobAdapters = current;
                 }
             }

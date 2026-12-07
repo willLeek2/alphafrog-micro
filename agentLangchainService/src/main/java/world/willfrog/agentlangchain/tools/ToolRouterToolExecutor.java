@@ -9,7 +9,8 @@ import dev.langchain4j.service.tool.ToolExecutor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.DurableSandboxTool;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.ExternalToolJobPendingException;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
@@ -133,7 +134,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
             // emit STARTED
             emitToolCallStarted(toolCallId, request.name(), params);
 
-            if (DurableSandboxTool.fromToolName(request.name()).isPresent()
+            if (AgentToolRegistry.jobKind(request.name()) == AsyncToolTaskKind.SANDBOX_TOOL
                     && pythonSandboxDispatchStore != null
                     && pythonSandboxDispatchStore.isInvocationBlocked(AgentContext.getRunId())) {
                 String output = "DURABLE_TOOL_JOB_CONTEXT_UNAVAILABLE: " + request.name() + " requires a "
@@ -315,7 +316,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      */
     private String durableToolCallId(String toolName, String rawToolCallId) {
         // 是否「会转后台」以描述符注册表为准（executePython、executeQuery），不再按名单硬编码。
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty()) {
+        if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL) {
             return rawToolCallId;
         }
         DualPoolToolJobExecutionContext.Snapshot snapshot = DualPoolToolJobExecutionContext.current();
@@ -472,7 +473,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         AgentSsePayloadSupport.putExecutionAttribution(payload);
         putSourceNodeIdentity(payload, runId);
         // 沙箱后台长工具的终态由 finalizer 按同一 dedupeKey 幂等写入，这里用 appendOnce 防重复。
-        if (DurableSandboxTool.fromToolName(toolName).isPresent()) {
+        if (AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL) {
             String dedupeKey = runId + ":" + toolCallId + ":logical_terminal";
             agentEventService.appendOnce(runId, userId, "TOOL_CALL_FINISHED", dedupeKey, payload);
         } else {

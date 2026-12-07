@@ -31,6 +31,8 @@ import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
 import world.willfrog.agent.tools.python.DataAnalysisCapacityProperties;
 import world.willfrog.agent.tools.python.PythonSandboxJobMeteringAdapter;
+import world.willfrog.agent.tools.python.PythonSandboxJobPort;
+import world.willfrog.agent.tools.python.PythonSandboxJobRequestAdapter;
 import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
@@ -422,7 +424,8 @@ public class SqlQueryTools {
                             requestAdapter(), runnerAdapter(),
                             "executeQuery", toolStartMs, reservation),
                     proof -> toolJobDispatchStore.prepareExecuteQueryMember(
-                            member.runId(), member.groupId(), member.memberIdentity(), proof));
+                            member.runId(), member.groupId(), member.memberIdentity(),
+                            requestAdapter().toolName(), proof));
         } catch (SessionQueryAdmissionException sessionBusy) {
             // 会话准入已确认未写入：归还本地预约，把明确原因交回模型。
             SandboxToolJobLifecycle.releasePreDispatch(deps, reservation);
@@ -629,13 +632,19 @@ public class SqlQueryTools {
             synchronized (this) {
                 local = sandboxJobAdapters;
                 if (local == null) {
-                    // 运行器与计量适配器与 executePython 共用同一实现类：
+                    // 运行器、计量与端口与 executePython 共用同一实现类：
                     // 同一沙箱 RPC 通道、同一容量用量模型，两处工具语义都不需要分叉。
+                    PythonSandboxJobRequestAdapter sandboxRequestAdapter = new PythonSandboxJobRequestAdapter();
+                    PythonSandboxJobRunnerAdapter sandboxRunnerAdapter =
+                            new PythonSandboxJobRunnerAdapter(pythonSandboxService, observability());
                     local = new SandboxJobAdapters(
                             new SqlQueryJobRequestAdapter(),
-                            new PythonSandboxJobRunnerAdapter(pythonSandboxService, observability()),
+                            sandboxRunnerAdapter,
                             new SqlQueryJobResultAdapter(objectMapper, terminalPromptTexts),
-                            new PythonSandboxJobMeteringAdapter(objectMapper));
+                            new PythonSandboxJobMeteringAdapter(objectMapper),
+                            null,
+                            new PythonSandboxJobPort(pythonSandboxService, sandboxRequestAdapter,
+                                    sandboxRunnerAdapter, observability()));
                     sandboxJobAdapters = local;
                 }
             }

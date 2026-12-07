@@ -1645,7 +1645,7 @@ class DualPoolWaitGroupNodeExecutorTest {
         @Override
         public Optional<String> stableOperationId(String toolName, String rawToolCallId,
                                                   NodeWorkItemIdentity segment) {
-            if (!requiresOperationId || world.willfrog.agent.platform.dataanalysis.DurableSandboxTool.fromToolName(toolName).isEmpty()) {
+            if (!requiresOperationId || world.willfrog.agent.tools.registry.AgentToolRegistry.jobKind(toolName) != world.willfrog.agent.platform.asynctask.AsyncToolTaskKind.SANDBOX_TOOL) {
                 return subAgentOperationId && ("spawnSubAgent".equals(toolName)
                         || "waitForSubAgent".equals(toolName))
                         ? Optional.of("sub-agent-tool:test-" + rawToolCallId) : Optional.empty();
@@ -1655,7 +1655,7 @@ class DualPoolWaitGroupNodeExecutorTest {
 
         @Override
         public boolean requiresStableOperationId(String toolName) {
-            return (requiresOperationId && world.willfrog.agent.platform.dataanalysis.DurableSandboxTool.fromToolName(toolName).isPresent())
+            return (requiresOperationId && world.willfrog.agent.tools.registry.AgentToolRegistry.jobKind(toolName) == world.willfrog.agent.platform.asynctask.AsyncToolTaskKind.SANDBOX_TOOL)
                     || (subAgentOperationId && ("spawnSubAgent".equals(toolName)
                     || "waitForSubAgent".equals(toolName)));
         }

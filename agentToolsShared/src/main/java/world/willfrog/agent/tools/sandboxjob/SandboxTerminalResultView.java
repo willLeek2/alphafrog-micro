@@ -7,6 +7,7 @@ package world.willfrog.agent.tools.sandboxjob;
  * 不直接碰任何工具的 RPC 类型。字段全部来自现有 Python 沙箱终态响应里框架真正消费的子集。</p>
  *
  * @param statusName      规范化终态名：SUCCEEDED / FAILED / CANCELED / NOT_FOUND / RESULT_LOST
+ * @param taskId          沙箱侧的任务编号；结果体没带编号时为空串
  * @param exitCode        运行器退出码；无退出码语义的终态传 null
  * @param stdout          标准输出全文（可能很大，消费方自行截断）
  * @param stderr          标准错误全文
@@ -19,6 +20,7 @@ package world.willfrog.agent.tools.sandboxjob;
  */
 public record SandboxTerminalResultView(
         String statusName,
+        String taskId,
         Integer exitCode,
         String stdout,
         String stderr,

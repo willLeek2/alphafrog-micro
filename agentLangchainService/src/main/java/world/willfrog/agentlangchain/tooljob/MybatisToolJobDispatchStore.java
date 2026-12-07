@@ -79,7 +79,7 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
     @Override
     @Transactional
     public boolean prepareExecuteQueryMember(String runId, long groupId, String memberIdentity,
-                                             WaitMemberDispatchProof proof) {
+                                             String toolName, WaitMemberDispatchProof proof) {
         if (proof == null || proof.taskConfirmed() || proof.workspaceRefused()) {
             return false;
         }
@@ -96,7 +96,7 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
                     false);
         }
         agentRunMapper.lockExecuteQuerySession(userId);
-        ensureSessionFree(userId, proof.operationId());
+        ensureSessionFree(userId, toolName, proof.operationId());
         // 成员行与工作项行进入同一把行锁，随后才允许写成员证明。
         if (waitGroupMapper.lockPreparingSqlMemberContext(runId, groupId, memberIdentity) == null) {
             return false;
@@ -113,7 +113,7 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
     @Override
     @Transactional
     public boolean renewExecuteQueryReplayClaim(String runId, long groupId, String memberIdentity,
-                                                String operationId, String requestFingerprint,
+                                                String toolName, String operationId, String requestFingerprint,
                                                 String createRequestJson, long planGeneration,
                                                 long runControlVersion) {
         AgentRun run = agentRunMapper.findById(runId);
@@ -128,8 +128,8 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
                     false);
         }
         agentRunMapper.lockExecuteQuerySession(userId);
-        ensureSessionFree(userId, operationId);
-        return waitGroupMapper.renewExecuteQueryReplayClaim(runId, groupId, memberIdentity,
+        ensureSessionFree(userId, toolName, operationId);
+        return waitGroupMapper.renewExecuteQueryReplayClaim(runId, groupId, memberIdentity, toolName,
                 operationId, requestFingerprint, createRequestJson,
                 planGeneration, runControlVersion) == 1;
     }
@@ -142,9 +142,9 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
      * 还没有请求快照、也没有任务编号的草稿行不算占用；它们和当前这次派发属于同一批，
      * 混进来会让同批成员互相误判。陈旧行按任务行的更新时刻排除，避免崩溃残留永久挡住会话。</p>
      */
-    private void ensureSessionFree(String userId, String currentOperationId) {
+    private void ensureSessionFree(String userId, String toolName, String currentOperationId) {
         int inFlight = waitGroupMapper.countInFlightExecuteQueryByUser(
-                userId, currentOperationId, sessionStaleSeconds);
+                userId, toolName, currentOperationId, sessionStaleSeconds);
         if (inFlight > 0) {
             throw new SessionQueryAdmissionException(
                     "SESSION_QUERY_IN_PROGRESS",

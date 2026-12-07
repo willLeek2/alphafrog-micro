@@ -2,7 +2,6 @@ package world.willfrog.agentlangchain.tooljob;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResultAdapter;
-import com.google.protobuf.util.JsonFormat;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
@@ -20,7 +19,7 @@ import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisUpsertOutcome;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
-import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
+import world.willfrog.agent.tools.sandboxjob.SandboxTerminalResultView;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -88,14 +87,14 @@ public class WaitMemberSettlement {
     public Outcome settle(WaitMember member,
                           WaitMemberDispatchProof proof,
                           String statusName,
-                          TaskResultResponse result,
+                          SandboxTerminalResultView result,
                           String preview,
                           String finishedAt) {
         return settleCore(member, proof, statusName, result, preview, finishedAt, null, null);
     }
 
     public Outcome settlePrompt(WaitMember member, WaitMemberDispatchProof proof, String statusName,
-                                TaskResultResponse result, SandboxJobResultAdapter.ResolvedPromptResult resolved,
+                                SandboxTerminalResultView result, SandboxJobResultAdapter.ResolvedPromptResult resolved,
                                 String finishedAt) {
         if (resolved == null || resolved.output() == null) {
             throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
@@ -106,14 +105,14 @@ public class WaitMemberSettlement {
     }
 
     public Outcome settleBlocked(WaitMember member, WaitMemberDispatchProof proof, String statusName,
-                                 TaskResultResponse result, String finishedAt,
+                                 SandboxTerminalResultView result, String finishedAt,
                                  world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
         if (blocked == null) throw new IllegalArgumentException("terminal block required");
         return settleCore(member, proof, statusName, result, null, finishedAt, null, blocked);
     }
 
     private Outcome settleCore(WaitMember member, WaitMemberDispatchProof proof, String statusName,
-                                TaskResultResponse result, String preview, String finishedAt,
+                                SandboxTerminalResultView result, String preview, String finishedAt,
                                 SandboxJobResultAdapter.ResolvedPromptResult resolved,
                                 world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
         DataAnalysisReservation stored;
@@ -228,11 +227,11 @@ public class WaitMemberSettlement {
                                      DataAnalysisReservation stored,
                                      DataAnalysisEstimate estimate,
                                      String statusName,
-                                     TaskResultResponse result,
+                                     SandboxTerminalResultView result,
                                      String preview,
                                      String finishedAt, SandboxJobResultAdapter.ResolvedPromptResult resolved,
                                 world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
-        String taskId = result.getTaskId();
+        String taskId = result.taskId();
         if (taskId == null || taskId.isBlank()) {
             return Outcome.blocked("terminal_without_task_id");
         }
@@ -332,7 +331,7 @@ public class WaitMemberSettlement {
                                                   DataAnalysisReservation reservation,
                                                   DataAnalysisEstimate estimate,
                                                   String statusName,
-                                                  TaskResultResponse result,
+                                                  SandboxTerminalResultView result,
                                                   String preview,
                                                   String finishedAt, SandboxJobResultAdapter.ResolvedPromptResult resolved,
                                 world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
@@ -340,9 +339,9 @@ public class WaitMemberSettlement {
             Instant terminalAt = parseSandboxFinishedAt(finishedAt);
             DataAnalysisResourceUsage usage = usageOf(reservation, result);
             boolean success = blocked == null && (resolved == null
-                    ? "SUCCEEDED".equals(statusName) && result.getExitCode() == 0 : resolved.success());
-            String rawRef = blankToNull(result.getDatasetDir());
-            String errorCode = blocked != null ? blocked.code() : resolved == null ? blankToNull(result.getError()) : resolved.errorCode();
+                    ? "SUCCEEDED".equals(statusName) && zeroOrAbsent(result.exitCode()) : resolved.success());
+            String rawRef = blankToNull(result.rawRef());
+            String errorCode = blocked != null ? blocked.code() : resolved == null ? blankToNull(result.errorDetail()) : resolved.errorCode();
             if (!success && errorCode == null) {
                 errorCode = statusName;
             }
@@ -362,7 +361,7 @@ public class WaitMemberSettlement {
                     rawRef,
                     errorCode,
                     success ? null : "SUCCEEDED".equals(statusName) ? "business failure: " + errorCode : "sandbox " + statusName,
-                    result.getRetryable(),
+                    Boolean.TRUE.equals(result.retryable()),
                     estimate,
                     reservation,
                     usage,
@@ -388,13 +387,12 @@ public class WaitMemberSettlement {
     }
 
     private DataAnalysisResourceUsage usageOf(DataAnalysisReservation reservation,
-                                              TaskResultResponse result) throws Exception {
-        if (!result.hasResourceUsage()) {
+                                              SandboxTerminalResultView result) throws Exception {
+        if (result.usageJson() == null) {
             return DataAnalysisResourceUsage.missing(reservation.resourceClass());
         }
         return ToolJobResourceUsageParser.parse(objectMapper, reservation.resourceClass(),
-                JsonFormat.printer().omittingInsignificantWhitespace()
-                        .print(result.getResourceUsage()));
+                result.usageJson());
     }
 
     private static DataAnalysisReservation transition(DataAnalysisReservation current,
@@ -424,5 +422,15 @@ public class WaitMemberSettlement {
 
     private static String blankToNull(String value) {
         return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    /**
+     * 终态结果没带退出码时按 0 看待。
+     *
+     * <p>协议里退出码是标量字段，没有这个字段时读出来就是 0；中立视图用 null 表示「响应没带」，
+     * 这里把两种表示对齐，保持成功判定与既有语义一致。</p>
+     */
+    private static boolean zeroOrAbsent(Integer exitCode) {
+        return exitCode == null || exitCode == 0;
     }
 }

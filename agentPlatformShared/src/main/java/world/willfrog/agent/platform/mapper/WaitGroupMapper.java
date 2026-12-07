@@ -37,6 +37,7 @@ public interface WaitGroupMapper {
 
     /** 同一用户其它非终态运行上仍占用的 executeQuery 任务行数；当前操作排除在外。 */
     int countInFlightExecuteQueryByUser(@Param("userId") String userId,
+                                        @Param("toolName") String toolName,
                                         @Param("operationId") String operationId,
                                         @Param("staleSeconds") int staleSeconds);
 
@@ -44,6 +45,7 @@ public interface WaitGroupMapper {
     int renewExecuteQueryReplayClaim(@Param("runId") String runId,
                                      @Param("groupId") long groupId,
                                      @Param("memberIdentity") String memberIdentity,
+                                     @Param("toolName") String toolName,
                                      @Param("operationId") String operationId,
                                      @Param("requestFingerprint") String requestFingerprint,
                                      @Param("createRequestJson") String createRequestJson,

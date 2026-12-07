@@ -3,6 +3,9 @@ package world.willfrog.agentlangchain.tooljob;
 import com.google.protobuf.util.JsonFormat;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
+import world.willfrog.agent.tools.python.PythonSandboxJobPort;
+import world.willfrog.agent.tools.python.PythonSandboxJobRequestAdapter;
+import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdResponse;
@@ -29,7 +32,7 @@ class WaitMemberDurableRequestResolverTest {
                 .setWorkspaceResult(WorkspaceResult.WORKSPACE_DIRTY).build());
 
         WaitMemberDurableRequestResolver.Resolution resolved =
-                WaitMemberDurableRequestResolver.resolveOutcome(proof(), sandbox);
+                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox));
 
         assertThat(resolved.taskId()).isNull();
         assertThat(resolved.workspaceRefusalCode()).isEqualTo("WORKSPACE_DIRTY");
@@ -44,7 +47,7 @@ class WaitMemberDurableRequestResolverTest {
                 .setWorkspaceResult(WorkspaceResult.WORKSPACE_RUN_INELIGIBLE).build());
 
         WaitMemberDurableRequestResolver.Resolution resolved =
-                WaitMemberDurableRequestResolver.resolveOutcome(proof(), sandbox);
+                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox));
 
         assertThat(resolved.taskId()).isNull();
         assertThat(resolved.workspaceRefusalCode()).isEqualTo("WORKSPACE_RUN_INELIGIBLE");
@@ -62,7 +65,7 @@ class WaitMemberDurableRequestResolverTest {
                 .setWorkspaceResult(WorkspaceResult.WORKSPACE_DIRTY).build());
 
         WaitMemberDurableRequestResolver.Resolution resolved =
-                WaitMemberDurableRequestResolver.resolveOutcome(proof(), sandbox);
+                WaitMemberDurableRequestResolver.resolveOutcome(proof(), port(sandbox));
 
         assertThat(resolved.taskId()).isEqualTo("accepted-task");
         assertThat(resolved.workspaceRefusalCode()).isNull();
@@ -74,11 +77,16 @@ class WaitMemberDurableRequestResolverTest {
 
         WaitMemberDurableRequestResolver.Resolution resolved =
                 WaitMemberDurableRequestResolver.resolveOutcome(
-                        proof().withWorkspaceRefusal("WORKSPACE_DELETED"), sandbox);
+                        proof().withWorkspaceRefusal("WORKSPACE_DELETED"), port(sandbox));
 
         assertThat(resolved.workspaceRefusalCode()).isEqualTo("WORKSPACE_DELETED");
         verify(sandbox, never()).createTask(any());
         verify(sandbox, never()).getTaskByOperationId(any());
+    }
+
+    private static PythonSandboxJobPort port(PythonSandboxService sandbox) {
+        return new PythonSandboxJobPort(sandbox, new PythonSandboxJobRequestAdapter(),
+                new PythonSandboxJobRunnerAdapter(sandbox, new world.willfrog.agent.tools.sandboxjob.SandboxJobObservability(null)), null);
     }
 
     private static WaitMemberDispatchProof proof() throws Exception {

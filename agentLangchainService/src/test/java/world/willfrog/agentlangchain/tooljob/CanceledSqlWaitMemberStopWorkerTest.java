@@ -15,7 +15,11 @@ import world.willfrog.agent.platform.dataanalysis.*;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.wait.*;
+import world.willfrog.agent.tools.dataanalysis.SqlQueryJobRequestAdapter;
 import world.willfrog.agent.tools.dataanalysis.SqlQueryJobResultAdapter;
+import world.willfrog.agent.tools.python.PythonSandboxJobPort;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobObservability;
 import world.willfrog.agent.tools.python.DataAnalysisCapacityProperties;
@@ -59,6 +63,12 @@ class CanceledSqlWaitMemberStopWorkerTest {
     @BeforeEach void setUp() {
         tasks = mock(AsyncToolTaskStore.class);
         sandbox = mock(PythonSandboxService.class);
+        SandboxJobAdapterRegistry.clearForTests();
+        PythonSandboxJobRunnerAdapter portRunner = new PythonSandboxJobRunnerAdapter(sandbox, new world.willfrog.agent.tools.sandboxjob.SandboxJobObservability(null));
+        SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
+                new SqlQueryJobRequestAdapter(), portRunner, null, null, null,
+                new PythonSandboxJobPort(sandbox, new world.willfrog.agent.tools.python.PythonSandboxJobRequestAdapter(),
+                        portRunner, null)));
         recorder = mock(DataAnalysisTerminalRecorder.class);
         DataAnalysisCapacityProperties limits = new DataAnalysisCapacityProperties();
         limits.setMaxUnits(1); limits.setMaxActive(1);
@@ -69,7 +79,7 @@ class CanceledSqlWaitMemberStopWorkerTest {
         when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity("beta", "gen-" + "a".repeat(64)));
         AgentRun run = new AgentRun(); run.setId(RUN); run.setStatus(AgentRunStatus.CANCELED); run.setLaneTag("sql-stop-lane");
         when(ownership.findOwnedRun(RUN)).thenReturn(run);
-        worker = new CanceledWaitMemberStopWorker(tasks, groups, sandbox, settlement, json,
+        worker = new CanceledWaitMemberStopWorker(tasks, groups, settlement, json,
                 ownership, mock(DualPoolRunAdmissionRegistry.class),
                 new DualPoolSchedulerSettings(null, new MockEnvironment()), 2, 120, 5, 30);
         member = new WaitMember(); member.setId(JOB_ID); member.setGroupId(7L); member.setRunId(RUN);
