@@ -202,7 +202,7 @@ class PythonSandboxGatewayCancelTaskTest {
         final MockRestServiceServer longServer = MockRestServiceServer.createServer(longClient);
         final MockRestServiceServer shortServer = MockRestServiceServer.createServer(shortClient);
         final PythonSandboxGatewayServiceImpl gateway =
-                new PythonSandboxGatewayServiceImpl(longClient, shortClient, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(longClient, shortClient, new RestTemplate(), new ObjectMapper());
 
         Fixture() {
             ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");

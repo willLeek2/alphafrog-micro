@@ -39,8 +39,10 @@ class PythonSandboxGatewayServiceImplD14Test {
     private static final long STANDARD_MEMORY = 512L * 1024L * 1024L;
 
     private static PythonSandboxGatewayServiceImpl newGateway(RestTemplate restTemplate) {
+        // 构造器为三客户端（long/short/workspace）；本类只走 createTask（long），
+        // MockRestServiceServer 按请求拦截，三个 bean 传同一实例即可。
         PythonSandboxGatewayServiceImpl gateway =
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
         // Production default: refuse create without operationId.
         ReflectionTestUtils.setField(gateway, "allowCreateWithoutOperationId", false);

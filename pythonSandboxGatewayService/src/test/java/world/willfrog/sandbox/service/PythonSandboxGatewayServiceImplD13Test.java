@@ -68,11 +68,11 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     private static PythonSandboxGatewayServiceImpl newGateway(RestTemplate restTemplate) {
-        // D13 dual RestTemplate constructor. Tests use the same instance for both beans;
-        // MockRestServiceServer intercepts at the request level regardless of which bean
-        // issued the call.
+        // D13 RestTemplate constructor（三客户端）。Tests use the same instance for all
+        // three beans; MockRestServiceServer intercepts at the request level regardless of
+        // which bean issued the call.
         PythonSandboxGatewayServiceImpl gateway =
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
         // D14: existing D13 HTTP-error-surface fixtures intentionally exercise keyless
         // create against MockRestServiceServer. Explicit non-production compat mode —
@@ -82,17 +82,19 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     // 260809-26Q3-stage1-w3 D13 round-2 #3 (Cindy 1b29792d #3 + 179de723):
-    // distinct-client helper. Long + short client each get their own MockRestServiceServer
-    // so tests can prove which bean a given entry point routes through. Per Cindy 179de723:
-    //   - createTask: long only (1 POST on long, 0 on short)
-    //   - getTaskStatus: short only (1 GET on short, 0 on long)
-    //   - getTaskByOperationId: short only (1 GET on short, 0 on long)
-    //   - getTaskResult: short for status + long for result (1 GET each)
+    // distinct-client helper. Long + short + workspace clients each get their own
+    // MockRestServiceServer so tests can prove which bean a given entry point routes
+    // through. 路由分工：
+    //   - createTask: long only (1 POST on long)
+    //   - getTaskStatus: short only (1 GET on short)
+    //   - getTaskByOperationId: short only (1 GET on short)
+    //   - getTaskResult: long only（单次 GET /tasks/{id}，不再有前置短查询）
+    //   - acquireWorkspace / deleteWorkspace: workspace only
     private static PythonSandboxGatewayServiceImpl newGatewayDistinctClients(
-            RestTemplate longClient, RestTemplate shortClient
+            RestTemplate longClient, RestTemplate shortClient, RestTemplate workspaceClient
     ) {
         PythonSandboxGatewayServiceImpl gateway =
-                new PythonSandboxGatewayServiceImpl(longClient, shortClient, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(longClient, shortClient, workspaceClient, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
         ReflectionTestUtils.setField(gateway, "allowCreateWithoutOperationId", true);
         return gateway;
@@ -336,6 +338,30 @@ class PythonSandboxGatewayServiceImplD13Test {
         assertFalse(response.getErrorDetail().hasDownstreamHttpStatus());
     }
 
+    @Test
+    void connectionLeaseTimeoutMapsToOverloadedCategoryWithoutDownstreamStatus() {
+        // 新增：连接池租借等待超时必须归类 OVERLOADED_OR_UNAVAILABLE——池满是
+        // 网关侧过载，不是下游超时，也不是传输故障；downstream_http_status 缺席
+        // （没有发出 HTTP 请求）。真实链路形态（已反编译核实）：httpclient5 的
+        // InternalExecRuntime 在池满等待超时（j.u.c.TimeoutException）时抛
+        // org.apache.hc.core5.http.ConnectionRequestTimeoutException（httpcore5 包，
+        // 父类 InterruptedIOException），Spring 把它包装成 ResourceAccessException。
+        // 该异常只能由真实 httpclient5 池抛出，这里按反编译核实的形态直接驱动
+        // 包级静态分类器锁定映射本身。
+        org.springframework.web.client.ResourceAccessException leaseTimeout =
+                new org.springframework.web.client.ResourceAccessException(
+                        "I/O error on GET request: Timeout waiting for connection from pool",
+                        new org.apache.hc.core5.http.ConnectionRequestTimeoutException(
+                                "Timeout waiting for connection from pool"));
+        SandboxErrorDetail detail =
+                PythonSandboxGatewayServiceImpl.buildTransportErrorDetail(leaseTimeout);
+        assertEquals(
+                SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE,
+                detail.getCategory());
+        assertFalse(detail.hasDownstreamHttpStatus(),
+                "pool lease timeout MUST NOT fabricate downstream_http_status");
+    }
+
     // === Authoritative absence preservation (D13 fail-closed red line 6) ===
 
     @Test
@@ -439,6 +465,8 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     // === getTaskResult per-category ===
+    // getTaskResult 只发一次 GET /tasks/{id}（长客户端）。下面的分类映射用例
+    // 都改到状态端点本身上：一次调用、一条期望。
 
     @Test
     void getTaskResultConflictReturnsConflictCategoryWithDownstreamStatus() {
@@ -446,12 +474,9 @@ class PythonSandboxGatewayServiceImplD13Test {
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
-        // getTaskResult first calls getTaskStatus (200 SUCCEEDED) then fetches /result
+        // 单次 GET /tasks/task-1 直接 409（旧链路是"前置查询 200 SUCCEEDED +
+        // /result 409"两次调用）。
         server.expect(once(), requestTo("http://sandbox/tasks/task-1"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-1\",\"status\":\"SUCCEEDED\"}",
-                        MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task-1/result"))
                 .andRespond(withStatus(HttpStatus.CONFLICT));
 
         TaskResultResponse response = gateway.getTaskResult(
@@ -465,6 +490,9 @@ class PythonSandboxGatewayServiceImplD13Test {
         );
         assertEquals(409, response.getErrorDetail().getDownstreamHttpStatus());
         assertFalse(response.getError().isBlank());
+        assertEquals("task-1", response.getTaskId(), "taskId MUST be preserved on typed failure");
+        assertEquals("UNKNOWN", response.getStatus(),
+                "failure without a readable status MUST surface UNKNOWN");
     }
 
     // === Dual-write invariant ===
@@ -498,19 +526,19 @@ class PythonSandboxGatewayServiceImplD13Test {
                 .build();
     }
 
-    // === MUST-FIX 1 (Cindy 91490076 #1): getTaskResult preserves status typed failure ===
+    // === MUST-FIX 1 (Cindy 91490076 #1): getTaskResult typed failure on the single call ===
+    // 原"前置状态查询失败则不调 /result"的两条用例改写为单次调用本身的失败——
+    // 现在只有一次 GET /tasks/{id}，失败时不可能产生第二次调用（server.verify()
+    // 锁死恰好一次）。
 
     @Test
-    void getTaskResultPropagatesStatusTypedFailure503WithoutCallingResultEndpoint() {
-        // Status pre-check returns 503 with typed detail; getTaskResult MUST propagate the
-        // same detail and NOT call /result endpoint.
+    void getTaskResult503ReturnsOverloadedCategoryOnSingleStatusCall() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-1"))
                 .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
-        // No expectation for /tasks/task-1/result — the test framework will fail if called.
 
         TaskResultResponse response = gateway.getTaskResult(
                 GetTaskResultRequest.newBuilder().setTaskId("task-1").build());
@@ -523,12 +551,14 @@ class PythonSandboxGatewayServiceImplD13Test {
         );
         assertEquals(503, response.getErrorDetail().getDownstreamHttpStatus());
         assertFalse(response.getError().isBlank(), "parent error MUST be non-blank");
+        assertEquals("task-1", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus());
     }
 
     @Test
-    void getTaskResultPropagatesStatusGatewayTimeoutWithoutCallingResultEndpoint() {
-        // Status pre-check times out (GATEWAY_TIMEOUT); getTaskResult MUST propagate the
-        // same category + absent downstream_http_status, no result call.
+    void getTaskResultGatewayTimeoutReturnsTimeoutCategoryWithoutDownstreamStatus() {
+        // 唯一一次调用在传输层超时（GATEWAY_TIMEOUT）；downstream_http_status 必须
+        // 缺席（没有收到下游响应），且不会再有第二次调用。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
@@ -551,6 +581,8 @@ class PythonSandboxGatewayServiceImplD13Test {
         );
         assertFalse(response.getErrorDetail().hasDownstreamHttpStatus());
         assertFalse(response.getError().isBlank());
+        assertEquals("task-1", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus());
     }
 
     // === MUST-FIX 2a (Cindy 91490076 #2): blank operationId dual-write ===
@@ -622,44 +654,52 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     // === MUST-FIX 3 (Cindy 91490076 #3 + 6a6e6158): timeout validation ===
+    // 签名：（connect, short, workspace, long, max, margin, poolTotal,
+    // poolPerRoute, poolValidate），不变量扩展为 0 < short < workspace < long、
+    // long >= max + margin、连接池三参数 > 0。
 
     @Test
     void restTemplateConfigRejectsZeroConnectTimeout() {
-        assertTimeoutValidationFails(0, 10000, 2100000, 1800000, 300000, "connect-timeout-millis");
+        assertTimeoutValidationFails(0, 10000, 120000, 2100000, 1800000, 300000,
+                200, 200, 2000, "connect-timeout-millis");
     }
 
     @Test
     void restTemplateConfigRejectsNegativeLongReadTimeout() {
-        assertTimeoutValidationFails(5000, 10000, -1, 1800000, 300000, "long-read-timeout-millis");
+        assertTimeoutValidationFails(5000, 10000, 120000, -1, 1800000, 300000,
+                200, 200, 2000, "long-read-timeout-millis");
     }
 
     @Test
     void restTemplateConfigRejectsShortNotStrictlyLessThanLong() {
-        assertTimeoutValidationFails(5000, 2100000, 2100000, 1800000, 300000,
-                "short-read-timeout-millis");
+        // short=long（2100000）时先在 short < workspace 处失败——错误消息仍点名 short。
+        assertTimeoutValidationFails(5000, 2100000, 120000, 2100000, 1800000, 300000,
+                200, 200, 2000, "short-read-timeout-millis");
     }
 
     @Test
     void restTemplateConfigRejectsLongBelowMaxPlusMargin() {
         // long = 1500000, max + margin = 1800000 + 300000 = 2100000 → long < required → reject.
-        assertTimeoutValidationFails(5000, 10000, 1500000, 1800000, 300000,
-                "long-read-timeout-millis");
+        assertTimeoutValidationFails(5000, 10000, 120000, 1500000, 1800000, 300000,
+                200, 200, 2000, "long-read-timeout-millis");
     }
 
     @Test
     void restTemplateConfigRejectsZeroMaxTaskTimeout() {
-        assertTimeoutValidationFails(5000, 10000, 2100000, 0, 300000, "max-task-timeout-millis");
+        assertTimeoutValidationFails(5000, 10000, 120000, 2100000, 0, 300000,
+                200, 200, 2000, "max-task-timeout-millis");
     }
 
     @Test
     void restTemplateConfigAcceptsValidFrozenDefaults() {
-        // Cindy 91490076 + ccqwen 5c543fea frozen defaults: connect=5s, short=10s, long=35min,
-        // max=30min, margin=5min → long (2100000) = max + margin (1800000 + 300000) ✓ and
-        // short (10000) < long (2100000) ✓.
+        // Cindy 91490076 + ccqwen 5c543fea frozen defaults + 当前默认值:
+        // connect=5s, short=10s, workspace=2min, long=35min, max=30min, margin=5min
+        // → long (2100000) = max + margin (1800000 + 300000) ✓ and
+        // short (10000) < workspace (120000) < long (2100000) ✓, pool 200/200/2000 ✓.
         org.springframework.context.ApplicationContextException thrown = null;
         try {
             world.willfrog.sandbox.config.RestTemplateConfig.validateTimeoutConfiguration(
-                    5000, 10000, 2100000, 1800000, 300000);
+                    5000, 10000, 120000, 2100000, 1800000, 300000, 200, 200, 2000);
         } catch (org.springframework.context.ApplicationContextException e) {
             thrown = e;
         }
@@ -667,13 +707,55 @@ class PythonSandboxGatewayServiceImplD13Test {
                 "frozen defaults MUST be accepted without throwing");
     }
 
+    // === 新增校验用例：工作区超时档与连接池参数 ===
+
+    @Test
+    void restTemplateConfigRejectsZeroWorkspaceReadTimeout() {
+        assertTimeoutValidationFails(5000, 10000, 0, 2100000, 1800000, 300000,
+                200, 200, 2000, "workspace-read-timeout-millis");
+    }
+
+    @Test
+    void restTemplateConfigRejectsShortNotBelowWorkspaceReadTimeout() {
+        // short == workspace 违反严格递增（0 < short < workspace < long）。
+        assertTimeoutValidationFails(5000, 120000, 120000, 2100000, 1800000, 300000,
+                200, 200, 2000, "short-read-timeout-millis");
+    }
+
+    @Test
+    void restTemplateConfigRejectsWorkspaceNotBelowLongReadTimeout() {
+        // workspace == long 违反严格递增（0 < short < workspace < long）。
+        assertTimeoutValidationFails(5000, 10000, 2100000, 2100000, 1800000, 300000,
+                200, 200, 2000, "workspace-read-timeout-millis");
+    }
+
+    @Test
+    void restTemplateConfigRejectsZeroPoolMaxTotal() {
+        assertTimeoutValidationFails(5000, 10000, 120000, 2100000, 1800000, 300000,
+                0, 200, 2000, "pool-max-total");
+    }
+
+    @Test
+    void restTemplateConfigRejectsNegativePoolMaxPerRoute() {
+        assertTimeoutValidationFails(5000, 10000, 120000, 2100000, 1800000, 300000,
+                200, -1, 2000, "pool-max-per-route");
+    }
+
+    @Test
+    void restTemplateConfigRejectsZeroPoolValidateAfterInactivity() {
+        assertTimeoutValidationFails(5000, 10000, 120000, 2100000, 1800000, 300000,
+                200, 200, 0, "pool-validate-after-inactivity-millis");
+    }
+
     private static void assertTimeoutValidationFails(
-            long connect, long shortRead, long longRead, long max, long margin, String expectedToken
+            long connect, long shortRead, long workspaceRead, long longRead, long max, long margin,
+            long poolTotal, long poolPerRoute, long poolValidate, String expectedToken
     ) {
         IllegalArgumentException ex = org.junit.jupiter.api.Assertions.assertThrows(
                 IllegalArgumentException.class,
                 () -> world.willfrog.sandbox.config.RestTemplateConfig.validateTimeoutConfiguration(
-                        connect, shortRead, longRead, max, margin)
+                        connect, shortRead, workspaceRead, longRead, max, margin,
+                        poolTotal, poolPerRoute, poolValidate)
         );
         assertTrue(ex.getMessage().contains(expectedToken),
                 "error message MUST mention " + expectedToken + "; got: " + ex.getMessage());
@@ -936,14 +1018,14 @@ class PythonSandboxGatewayServiceImplD13Test {
         // Cindy 1b29792d #2 + codex 3d78edba: margin MUST be strictly positive — zero margin
         // would silently allow long-read == max-task-timeout, defeating the budget proof
         // (long-read needs to cover max + queue/prepare overhead).
-        assertTimeoutValidationFails(5000, 10000, 2100000, 1800000, 0,
-                "queue-prepare-margin-millis");
+        assertTimeoutValidationFails(5000, 10000, 120000, 2100000, 1800000, 0,
+                200, 200, 2000, "queue-prepare-margin-millis");
     }
 
     @Test
     void restTemplateConfigRejectsNegativeMargin() {
-        assertTimeoutValidationFails(5000, 10000, 2100000, 1800000, -1,
-                "queue-prepare-margin-millis");
+        assertTimeoutValidationFails(5000, 10000, 120000, 2100000, 1800000, -1,
+                200, 200, 2000, "queue-prepare-margin-millis");
     }
 
     @Test
@@ -953,12 +1035,13 @@ class PythonSandboxGatewayServiceImplD13Test {
         IllegalArgumentException ex = org.junit.jupiter.api.Assertions.assertThrows(
                 IllegalArgumentException.class,
                 () -> world.willfrog.sandbox.config.RestTemplateConfig.validateTimeoutConfiguration(
-                        5000, 10000, Long.MAX_VALUE, Long.MAX_VALUE, 1L)
+                        5000, 10000, 120000, Long.MAX_VALUE, Long.MAX_VALUE, 1L,
+                        200, 200, 2000)
         );
-        // long=MAX_VALUE passes short<long check (MAX > 10000) and the per-value positive
-        // checks; the overflow guard is what trips first. Either "overflow" or
-        // "must be > 0" is fine here — but the overflow branch must execute before any
-        // wrapped-sum comparison would have produced a wrong answer.
+        // long=MAX_VALUE passes short<workspace<long checks (MAX > 120000) and the per-value
+        // positive checks; the overflow guard is what trips first. Either "overflow" or
+        // "long-read-timeout-millis" is fine here — but the overflow branch must execute
+        // before any wrapped-sum comparison would have produced a wrong answer.
         assertTrue(ex.getMessage().contains("overflow")
                         || ex.getMessage().contains("long-read-timeout-millis"),
                 "max+margin overflow MUST reject via overflow guard, not silently compute; got: "
@@ -969,16 +1052,19 @@ class PythonSandboxGatewayServiceImplD13Test {
 
     @Test
     void createTaskUsesOnlyLongHttpClient() {
-        // Per Cindy 179de723: createTask is long-path only. The short client MUST receive
-        // zero requests; if any code path accidentally routes through shortHttpClient, the
-        // short server's strict mock would fail.
+        // Per Cindy 179de723: createTask is long-path only. The short/workspace clients MUST
+        // receive zero requests; if any code path accidentally routes through them, their
+        // servers' strict mocks would fail.
         RestTemplate longClient = new RestTemplate();
         RestTemplate shortClient = new RestTemplate();
+        RestTemplate workspaceClient = new RestTemplate();
         MockRestServiceServer longServer = MockRestServiceServer.createServer(longClient);
         // createClient's mock server is strict by default — any unexpected request throws.
         MockRestServiceServer.createServer(shortClient);
+        MockRestServiceServer.createServer(workspaceClient);
 
-        PythonSandboxGatewayServiceImpl gateway = newGatewayDistinctClients(longClient, shortClient);
+        PythonSandboxGatewayServiceImpl gateway =
+                newGatewayDistinctClients(longClient, shortClient, workspaceClient);
 
         longServer.expect(once(), requestTo("http://sandbox/tasks"))
                 .andRespond(withSuccess("{\"task_id\":\"t-1\",\"status\":\"QUEUED\"}",
@@ -995,10 +1081,13 @@ class PythonSandboxGatewayServiceImplD13Test {
         // Per Cindy 179de723: getTaskStatus is short-query only.
         RestTemplate longClient = new RestTemplate();
         RestTemplate shortClient = new RestTemplate();
+        RestTemplate workspaceClient = new RestTemplate();
         MockRestServiceServer shortServer = MockRestServiceServer.createServer(shortClient);
         MockRestServiceServer.createServer(longClient); // strict: any long request throws
+        MockRestServiceServer.createServer(workspaceClient);
 
-        PythonSandboxGatewayServiceImpl gateway = newGatewayDistinctClients(longClient, shortClient);
+        PythonSandboxGatewayServiceImpl gateway =
+                newGatewayDistinctClients(longClient, shortClient, workspaceClient);
 
         shortServer.expect(once(), requestTo("http://sandbox/tasks/task-1"))
                 .andRespond(withSuccess(
@@ -1017,10 +1106,13 @@ class PythonSandboxGatewayServiceImplD13Test {
         // Per Cindy 179de723: getTaskByOperationId is short-query only.
         RestTemplate longClient = new RestTemplate();
         RestTemplate shortClient = new RestTemplate();
+        RestTemplate workspaceClient = new RestTemplate();
         MockRestServiceServer shortServer = MockRestServiceServer.createServer(shortClient);
         MockRestServiceServer.createServer(longClient);
+        MockRestServiceServer.createServer(workspaceClient);
 
-        PythonSandboxGatewayServiceImpl gateway = newGatewayDistinctClients(longClient, shortClient);
+        PythonSandboxGatewayServiceImpl gateway =
+                newGatewayDistinctClients(longClient, shortClient, workspaceClient);
 
         shortServer.expect(once(), requestTo("http://sandbox/operations/op-1"))
                 .andRespond(withSuccess("{\"found\":true,\"task_id\":\"t-1\"}",
@@ -1034,34 +1126,63 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     @Test
-    void getTaskResultUsesShortForStatusAndLongForResult() {
-        // Per Cindy 179de723: getTaskResult routes the status pre-check through SHORT
-        // (1 GET /tasks/{id}) and the result fetch through LONG (1 GET /tasks/{id}/result).
-        // Verifies per-entry layering — pre-check is NOT silently promoted to long, and
-        // result is NOT silently demoted to short.
+    void getTaskResultUsesOnlyLongHttpClientWithSingleCall() {
+        // getTaskResult 只发一次 GET /tasks/{id}（长客户端）——删除了原
+        // "短客户端前置状态查询 + 长客户端取 /result"的双重往返（Cindy 179de723
+        // 的旧分工已不再成立）。short 与 workspace 客户端的严格 mock 兜住任何
+        // 意外路由；终态结果直接从任务体的 result 键映射。
         RestTemplate longClient = new RestTemplate();
         RestTemplate shortClient = new RestTemplate();
+        RestTemplate workspaceClient = new RestTemplate();
         MockRestServiceServer longServer = MockRestServiceServer.createServer(longClient);
-        MockRestServiceServer shortServer = MockRestServiceServer.createServer(shortClient);
+        MockRestServiceServer.createServer(shortClient);
+        MockRestServiceServer.createServer(workspaceClient);
 
-        PythonSandboxGatewayServiceImpl gateway = newGatewayDistinctClients(longClient, shortClient);
+        PythonSandboxGatewayServiceImpl gateway =
+                newGatewayDistinctClients(longClient, shortClient, workspaceClient);
 
-        shortServer.expect(once(), requestTo("http://sandbox/tasks/task-1"))
+        longServer.expect(once(), requestTo("http://sandbox/tasks/task-1"))
                 .andRespond(withSuccess(
-                        "{\"task_id\":\"task-1\",\"status\":\"SUCCEEDED\"}",
-                        MediaType.APPLICATION_JSON));
-        longServer.expect(once(), requestTo("http://sandbox/tasks/task-1/result"))
-                .andRespond(withSuccess(
-                        "{\"exit_code\":0,\"stdout\":\"ok\"}",
+                        "{\"task_id\":\"task-1\",\"status\":\"SUCCEEDED\","
+                                + "\"result\":{\"exit_code\":0,\"stdout\":\"ok\"}}",
                         MediaType.APPLICATION_JSON));
 
         TaskResultResponse response = gateway.getTaskResult(
                 GetTaskResultRequest.newBuilder().setTaskId("task-1").build());
 
         longServer.verify();
-        shortServer.verify();
         assertEquals("SUCCEEDED", response.getStatus());
         assertEquals(0, response.getExitCode());
+    }
+
+    @Test
+    void getTaskResultTerminalWithoutResultReturnsDownstreamFailureWithoutHttpStatus() {
+        // 新分支：终态但任务体没有 result 键——对应旧链路 /result 端点 500
+        // 的情形（FAILED/CANCELED 无持久化结果）。status/error 原样来自任务体，
+        // errorDetail=DOWNSTREAM_FAILURE 且不带 downstream_http_status（沙箱已经
+        // 200 应答，没有可归类的下游状态码）。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        server.expect(once(), requestTo("http://sandbox/tasks/task-noresult"))
+                .andRespond(withSuccess(
+                        "{\"task_id\":\"task-noresult\",\"status\":\"FAILED\",\"error\":\"oom\"}",
+                        MediaType.APPLICATION_JSON));
+
+        TaskResultResponse response = gateway.getTaskResult(
+                GetTaskResultRequest.newBuilder().setTaskId("task-noresult").build());
+
+        server.verify();
+        assertEquals("task-noresult", response.getTaskId());
+        assertEquals("FAILED", response.getStatus());
+        assertEquals("oom", response.getError());
+        assertTrue(response.hasErrorDetail());
+        assertEquals(
+                SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE,
+                response.getErrorDetail().getCategory());
+        assertFalse(response.getErrorDetail().hasDownstreamHttpStatus(),
+                "terminal-without-result MUST NOT fabricate downstream_http_status");
     }
 
     // === Round-2 MUST-FIX #3b (Cindy 1b29792d #3): JSONL telemetry assertions ===
@@ -1205,38 +1326,37 @@ class PythonSandboxGatewayServiceImplD13Test {
     //     end-to-end case so the branch can never silently regress to not-ready again. ===
 
     @Test
-    void getTaskResultTerminalStatusWithResult204EmptyBodyPreservesTypedDetailAndEmitsSingleResultError() throws Exception {
-        // Cindy 50caba3f: production branch `terminal status + /result 2xx empty body` MUST
-        // NOT fall through to not-ready. Verifies: taskId/status preserved, error non-blank,
-        // detail=UNSPECIFIED + actual 204 downstream status, short precheck + long result
-        // each called exactly once, and result fetch emits exactly ONE final ERROR event
-        // with frozen GET_RESULT_..._UNSPECIFIED category + ACTUAL 204 httpStatus. The status
-        // precheck's OK event uses the /tasks/{id} endpoint (no /result suffix), so filtering
-        // by /result isolates the result-fetch signal.
+    void getTaskResult204EmptyBodyPreservesTypedDetailAndEmitsSingleResultError() throws Exception {
+        // 由原 Cindy 50caba3f 用例改写：单次 GET /tasks/{id} 返回 204 空体——
+        // 连 status 都读不到，属于损坏应答。Verifies: taskId preserved、
+        // status="UNKNOWN"、error non-blank、detail=UNSPECIFIED + actual 204、
+        // 恰好一次调用、遥测恰好一条 ERROR 事件（GET_RESULT_..._UNSPECIFIED +
+        // ACTUAL 204）。旧链路"终态 + /result 2xx 空体 → UNSPECIFIED"的失败关闭
+        // 语义在单次往返下由本分支继承（终态有 status 但 result 缺失的对应分支
+        // 已由 getTaskResultTerminalWithoutResult... 用例另锁）。
         RestTemplate longClient = new RestTemplate();
         RestTemplate shortClient = new RestTemplate();
+        RestTemplate workspaceClient = new RestTemplate();
         MockRestServiceServer longServer = MockRestServiceServer.createServer(longClient);
-        MockRestServiceServer shortServer = MockRestServiceServer.createServer(shortClient);
+        MockRestServiceServer.createServer(shortClient);
+        MockRestServiceServer.createServer(workspaceClient);
 
-        PythonSandboxGatewayServiceImpl gateway = newGatewayDistinctClients(longClient, shortClient);
+        PythonSandboxGatewayServiceImpl gateway =
+                newGatewayDistinctClients(longClient, shortClient, workspaceClient);
 
         bindSession("run-t204", "sess-t204");
-        shortServer.expect(once(), requestTo("http://sandbox/tasks/task-1"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-1\",\"status\":\"SUCCEEDED\"}",
-                        MediaType.APPLICATION_JSON));
-        longServer.expect(once(), requestTo("http://sandbox/tasks/task-1/result"))
+        longServer.expect(once(), requestTo("http://sandbox/tasks/task-1"))
                 .andRespond(withStatus(HttpStatus.NO_CONTENT));
 
         TaskResultResponse response = gateway.getTaskResult(
                 GetTaskResultRequest.newBuilder().setTaskId("task-1").build());
 
         longServer.verify();
-        shortServer.verify();
 
         // Behavioral shape — preserves typed detail, does NOT fall through to not-ready.
         assertEquals("task-1", response.getTaskId(), "taskId MUST be preserved");
-        assertEquals("SUCCEEDED", response.getStatus(), "status MUST be preserved");
+        assertEquals("UNKNOWN", response.getStatus(),
+                "no readable status on an empty body MUST surface UNKNOWN");
         assertFalse(response.getError().isBlank(), "error MUST be non-blank");
         assertTrue(response.hasErrorDetail(), "typed detail MUST be present");
         assertEquals(
@@ -1246,19 +1366,13 @@ class PythonSandboxGatewayServiceImplD13Test {
         assertEquals(204, response.getErrorDetail().getDownstreamHttpStatus(),
                 "downstream_http_status MUST be actual 204, not hardcoded 200");
 
-        // JSONL telemetry — Cindy 67d306f6 assertion tightening: filter by /result endpoint
-        // ONLY, then assert size==1 BEFORE checking status. This catches a regression where
-        // /result erroneously emits OK first then ERROR (the round-1 fake-OK problem D13
-        // §4.2 red line 4 freezes). The status precheck's OK event uses /tasks/{id} (no
-        // /result suffix) so endpoint-only filtering naturally excludes it.
+        // JSONL telemetry — 恰好一条最终事件（OK 先发再补 ERROR 的 fake-OK 形态
+        // 仍被锁定禁止，D13 §4.2 red line 4）。
         List<String> allHttpEvents = readSandboxHttpEvents(sessionDir, "run-t204");
-        List<String> resultEvents = allHttpEvents.stream()
-                .filter(line -> line.contains("\"endpoint\":\"http://sandbox/tasks/task-1/result\""))
-                .toList();
-        assertEquals(1, resultEvents.size(),
-                "result fetch MUST emit exactly ONE final classified event (not OK+ERROR); "
+        assertEquals(1, allHttpEvents.size(),
+                "empty-body fetch MUST emit exactly ONE final classified event (not OK+ERROR); "
                         + "got all events: " + allHttpEvents);
-        String event = resultEvents.get(0);
+        String event = allHttpEvents.get(0);
         assertTrue(event.contains("\"status\":\"ERROR\""),
                 "single result event MUST be classified as ERROR; got: " + event);
         assertTrue(event.contains(

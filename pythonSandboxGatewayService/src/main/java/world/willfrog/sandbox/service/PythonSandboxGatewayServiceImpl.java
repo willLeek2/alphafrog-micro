@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.protobuf.ByteString;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.dubbo.config.annotation.DubboReference;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.apache.dubbo.rpc.RpcContext;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -18,10 +17,6 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestTemplate;
 import world.willfrog.agent.platform.debug.DebugObservabilityJsonlAppender;
 import world.willfrog.agent.platform.debug.DebugObservabilityRpcKeys;
-import world.willfrog.alphafrogmicro.agent.idl.AgentRunPersistentResourceEligibilityService;
-import world.willfrog.alphafrogmicro.agent.idl.CheckRunPersistentResourceEligibilityRequest;
-import world.willfrog.alphafrogmicro.agent.idl.CheckRunPersistentResourceEligibilityResponse;
-import world.willfrog.alphafrogmicro.agent.idl.RunPersistentResourceEligibility;
 import world.willfrog.alphafrogmicro.sandbox.idl.*;
 
 import java.net.URI;
@@ -34,21 +29,18 @@ import java.util.Map;
 @Slf4j
 public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTriple.PythonSandboxServiceImplBase {
 
-    // 260809-26Q3-stage1-w3 D13: dual RestTemplate beans with explicit timeouts.
+    // 260809-26Q3-stage1-w3 D13: RestTemplate beans with explicit timeouts.
+    // 三个客户端，每个都绑定共享的池化连接管理器：
     // Long-path serves createTask + getTaskResult (downstream may run max task duration).
-    // Short-query serves getTaskStatus, getTaskByOperationId and cancelTask.
+    // Short-query serves getTaskStatus, getTaskByOperationId, cancelTask, sealWorkspace,
+    // queryWorkspace and listWorkspaceExpiryCandidates.
+    // Workspace serves acquireWorkspace + deleteWorkspace（不再占用长客户端的
+    // 35 分钟连接）。
     // Every call site MUST bind the correct bean via @Qualifier proof.
     private final RestTemplate longHttpClient;
     private final RestTemplate shortHttpClient;
+    private final RestTemplate workspaceHttpClient;
     private final ObjectMapper objectMapper;
-
-    /**
-     * Run 持久资源资格回查：acquireWorkspace 下发 Python 前的前置裁决。
-     * 提供方在 agentLangchain（group=langchain）；泳道标签由公共消费方
-     * 过滤器沿入境调用自动传播，这里不做第二重路由判断。
-     */
-    @DubboReference(group = "langchain", check = false)
-    private AgentRunPersistentResourceEligibilityService runEligibilityService;
 
     @Value("${sandbox.service.url}")
     private String sandboxUrl;
@@ -78,10 +70,12 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     public PythonSandboxGatewayServiceImpl(
             @Qualifier("sandboxLongHttpClient") RestTemplate longHttpClient,
             @Qualifier("sandboxShortHttpClient") RestTemplate shortHttpClient,
+            @Qualifier("sandboxWorkspaceHttpClient") RestTemplate workspaceHttpClient,
             ObjectMapper objectMapper
     ) {
         this.longHttpClient = longHttpClient;
         this.shortHttpClient = shortHttpClient;
+        this.workspaceHttpClient = workspaceHttpClient;
         this.objectMapper = objectMapper;
     }
 
@@ -432,12 +426,22 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     /**
      * D13: classify a ResourceAccessException (Spring's wrapper for transport-layer faults)
      * into GATEWAY_TIMEOUT vs TRANSPORT_FAILURE per Cindy 313d871e #3:
+     *   - 连接池租借等待超时→ OVERLOADED_OR_UNAVAILABLE：租不到池内
+     *     连接说明是网关自身的连接池被占满（或租借等待上限太短），属于本服务过载，
+     *     不是下游超时也不是传输故障；不带 downstream_http_status（根本没有发出
+     *     HTTP 请求）。
      *   - ConnectTimeoutException / SocketTimeoutException → GATEWAY_TIMEOUT
      *   - UnknownHostException / ConnectException (refused) / SSLException / other IO → TRANSPORT_FAILURE
-     * downstream_http_status is absent on both (no HTTP response was received).
+     * downstream_http_status is absent on all three (no HTTP response was received).
      */
     static SandboxErrorDetail buildTransportErrorDetail(ResourceAccessException e) {
         Throwable cause = unwrap(e);
+        if (isConnectionLeaseTimeoutCause(cause)) {
+            return SandboxErrorDetail.newBuilder()
+                    .setCategory(
+                            SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE)
+                    .build();
+        }
         if (isTimeoutCause(cause)) {
             return SandboxErrorDetail.newBuilder()
                     .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_GATEWAY_TIMEOUT)
@@ -446,6 +450,27 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         return SandboxErrorDetail.newBuilder()
                 .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_TRANSPORT_FAILURE)
                 .build();
+    }
+
+    /**
+     * 识别 httpclient5 连接池的租借超时。httpclient5 5.2/5.3（类路径实解析
+     * 版本）里租借链路是：池满等待超时由 LeaseRequest.get 抛
+     * java.util.concurrent.TimeoutException，InternalExecRuntime 把它转成
+     * org.apache.hc.core5.http.ConnectionRequestTimeoutException（在 httpcore5 包，
+     * 父类 InterruptedIOException）抛出，Spring 把它包装成 ResourceAccessException。
+     * 该异常不是 java.net.SocketTimeoutException，消息也不含 read/connect timed
+     * out，所以必须单独识别且先于 isTimeoutCause；j.u.c.TimeoutException 的
+     * instanceof 判断是形态兜底（防包名/包装层次变化），httpclient4 时代的
+     * ConnectionPoolTimeoutException 一并兜底。
+     */
+    private static boolean isConnectionLeaseTimeoutCause(Throwable cause) {
+        if (cause == null) {
+            return false;
+        }
+        String name = cause.getClass().getName();
+        return "org.apache.hc.core5.http.ConnectionRequestTimeoutException".equals(name)
+                || cause instanceof java.util.concurrent.TimeoutException
+                || "org.apache.http.conn.ConnectionPoolTimeoutException".equals(name);
     }
 
     private static Throwable unwrap(Throwable t) {
@@ -742,60 +767,20 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     }
 
     /**
-     * 资格回查裁决：null = 明确允许，调用方继续下发 Python；非 null 为
-     * 已成形的响应（明确拒绝走业务结果，其余一律失败关闭）。资格拒绝与
-     * 不可用都属于未发起下游 HTTP 的本地裁决，不写 sandbox_http 记录
-     * （与本地参数拒绝同一口径）。资格查询与 Python 侧创建之间的并发
-     * 删除由沙箱本地封口在同一状态锁内仲裁，网关不做第二重判断。
-     */
-    private AcquireWorkspaceResponse runEligibilityGate(String runId, String endpoint) {
-        CheckRunPersistentResourceEligibilityResponse response;
-        try {
-            response = runEligibilityService.checkEligibility(
-                    CheckRunPersistentResourceEligibilityRequest.newBuilder()
-                            .setRunId(runId)
-                            .build());
-        } catch (Exception e) {
-            // 资格服务不可达/超时：失败关闭，不下发。
-            log.warn("sandbox.acquireWorkspace.eligibilityUnavailable: runId={}, error={}",
-                    runId, e.getMessage());
-            return workspaceOpFailure(
-                    "acquireWorkspace rejected: run eligibility check unavailable",
-                    SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE,
-                    null, endpoint, 0, false)
-                    .toAcquireResponse();
-        }
-        RunPersistentResourceEligibility verdict = response == null
-                ? RunPersistentResourceEligibility.UNRECOGNIZED
-                : response.getEligibility();
-        switch (verdict) {
-            case RUN_PERSISTENT_RESOURCE_ELIGIBILITY_ALLOWED:
-                return null;
-            case RUN_PERSISTENT_RESOURCE_ELIGIBILITY_REFUSED:
-                // 明确拒绝：业务结果通道（WORKSPACE_RUN_INELIGIBLE），
-                // 不携带工作区，也不是传输/系统故障。
-                log.info("sandbox.acquireWorkspace.eligibilityRefused: runId={}", runId);
-                return AcquireWorkspaceResponse.newBuilder()
-                        .setWorkspaceResult(WorkspaceResult.WORKSPACE_RUN_INELIGIBLE)
-                        .build();
-            default:
-                // 暂不可用/空响应/未知枚举：失败关闭，不下发。
-                log.warn("sandbox.acquireWorkspace.eligibilityUndecided: runId={}, verdict={}",
-                        runId, verdict);
-                return workspaceOpFailure(
-                        "acquireWorkspace rejected: run eligibility temporarily unavailable",
-                        SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE,
-                        null, endpoint, 0, false)
-                        .toAcquireResponse();
-        }
-    }
-
-    /**
-     * 取得或创建工作区：网关先回查该 Run 的持久资源资格，仅明确允许才
-     * 下发 Python。业务结果（取得成功/身份冲突/部署错配/资格拒绝）经
-     * workspace 与 workspaceResult 字段原样保留；请求缺陷与传输/系统
-     * 故障经 error + errorDetail 分类返回，绝不借开关布尔值绕过或退回
-     * 临时盘。
+     * 取得或创建工作区。不再做 Run 持久资源资格
+     * 回查（原先经 Dubbo 调 agentLangchain 的 checkEligibility 资格服务，仅
+     * ALLOWED 才下发 Python，明确拒绝返回 WORKSPACE_RUN_INELIGIBLE）。删除理由：
+     * (a) Java 调用方（PythonSandboxTools）在调 acquireWorkspace 之前已经检查了
+     *     工作区开关（ext.python_workspace_enabled）、删除是否已开始
+     *     （isDeletionStarted）与工作区生命周期状态（CLEANING/EXPIRED）；
+     * (b) 资格查询与 Python 侧创建之间的并发删除，本来就该由沙箱侧 SEALED
+     *     封口行在同一状态锁内仲裁（网关做第二重判断既不权威也重复）；
+     * (c) 资格接口里未被调用方重新检查的两项——「泳道一致」与「Run 处于
+     *     执行态」——由工具层本身运行在该 Run 所属泳道的执行过程中天然保证。
+     *     残余风险已接受。proto 枚举 WORKSPACE_RUN_INELIGIBLE 保留但网关不再产生。
+     * 业务结果（取得成功/身份冲突/部署错配）经 workspace 与 workspaceResult
+     * 字段原样保留；请求缺陷与传输/系统故障经 error + errorDetail 分类返回，
+     * 绝不借开关布尔值绕过或退回临时盘。
      */
     public AcquireWorkspaceResponse acquireWorkspace(AcquireWorkspaceRequest request) {
         String endpoint = sandboxUrl + "/workspaces/acquire";
@@ -807,11 +792,6 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                     null, endpoint, 0, false)
                     .toAcquireResponse();
         }
-        AcquireWorkspaceResponse eligibilityVerdict =
-                runEligibilityGate(request.getRunId().trim(), endpoint);
-        if (eligibilityVerdict != null) {
-            return eligibilityVerdict;
-        }
         HttpAcquireWorkspaceRequest body = new HttpAcquireWorkspaceRequest();
         body.setRun_id(request.getRunId().trim());
         if (request.hasKnownWorkspaceId()) {
@@ -820,7 +800,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         }
         long startMs = System.currentTimeMillis();
         try {
-            ResponseEntity<HttpAcquireWorkspaceResponse> response = longHttpClient.postForEntity(
+            ResponseEntity<HttpAcquireWorkspaceResponse> response = workspaceHttpClient.postForEntity(
                     endpoint, body, HttpAcquireWorkspaceResponse.class);
             int httpStatus = response.getStatusCode().value();
             long durationMs = System.currentTimeMillis() - startMs;
@@ -934,7 +914,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         }
         long startMs = System.currentTimeMillis();
         try {
-            ResponseEntity<HttpDeleteWorkspaceResponse> response = longHttpClient.postForEntity(
+            ResponseEntity<HttpDeleteWorkspaceResponse> response = workspaceHttpClient.postForEntity(
                     endpoint, body, HttpDeleteWorkspaceResponse.class);
             int httpStatus = response.getStatusCode().value();
             long durationMs = System.currentTimeMillis() - startMs;
@@ -1623,20 +1603,6 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                 .toUri();
     }
 
-    /**
-     * 260809-26Q3-stage1-w3 D15 §4.3.1: encode taskId + "/result" suffix using
-     * path-segment encoding. Same rationale as {@link #buildTaskStatusEndpoint}:
-     * result endpoint is also a taskId-bearing path and must use the same
-     * encoding level as operationId / status lookups.
-     */
-    private URI buildTaskResultEndpoint(String taskId) {
-        return UriComponentsBuilder.fromHttpUrl(sandboxUrl)
-                .pathSegment("tasks", taskId, "result")
-                .build()
-                .encode()
-                .toUri();
-    }
-
     @Override
     public TaskStatusResponse getTaskStatus(GetTaskStatusRequest request) {
         long startMs = System.currentTimeMillis();
@@ -1787,138 +1753,155 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                 .build();
     }
 
+    /**
+     * 取结果只发一次 GET /tasks/{id}（长客户端）。
+     * 该端点返回完整 Task（含 status、error、result），所以不再需要"短客户端
+     * 前置状态查询 + 长客户端取 /result"的双重往返；Java 调用方
+     * （PythonSandboxTools.terminalOutput / PythonSandboxJobPort.queryByTaskId /
+     * PythonSandboxJobRunnerAdapter.fetchResult）本来就各自先查过一次状态，
+     * 网关内的前置查询与它们重复。分支语义：
+     *   - 404：任务资源不存在 → NOT_FOUND + 404，status="UNKNOWN"、taskId 保留
+     *     （与旧链路"前置查询 404"的对外形态一致）。
+     *   - 非终态（QUEUED/RUNNING 等）：status 原样、error="Result not available
+     *     (Task <status>)"、无 errorDetail、不取结果（与旧链路"非终态且无
+     *     errorDetail"分支一致）。
+     *   - 终态且任务体带 result：按原 /result 映射逐字段搬运。
+     *   - 终态但 result 为空：对应今天 /result 端点 500 的情形（FAILED/CANCELED
+     *     无持久化结果）。status/error 原样，errorDetail=DOWNSTREAM_FAILURE 且
+     *     不带 downstream_http_status（沙箱已 200 应答，没有可归类的下游状态码）。
+     *   - 2xx 但体为空：损坏应答 → UNSPECIFIED + 实际状态码。
+     */
     @Override
     public TaskResultResponse getTaskResult(GetTaskResultRequest request) {
         long startMs = System.currentTimeMillis();
         log.info("sandbox.getTaskResult: taskId={}", request.getTaskId());
-        // 260809-26Q3-stage1-w3 D15 §4.3.1: encode taskId + "result" as path segments.
+        // 260809-26Q3-stage1-w3 D15 §4.3.1: encode taskId as a single path segment.
         // Declared before try so all catch blocks reference the same encoded form for
-        // telemetry (D15 red line 6: status AND result AND telemetry一致 encoded).
-        URI endpointUri = buildTaskResultEndpoint(request.getTaskId());
+        // telemetry (D15 red line 6: status AND telemetry一致 encoded).
+        URI endpointUri = buildTaskStatusEndpoint(request.getTaskId());
         String endpoint = endpointUri.toASCIIString();
         try {
-            // Check status first to ensure we don't hit 409. Status lookup uses the short
-            // HTTP client (handled inside getTaskStatus). The result fetch below uses the
-            // long HTTP client since it can wait for downstream task completion.
-            TaskStatusResponse status = getTaskStatus(GetTaskStatusRequest.newBuilder().setTaskId(request.getTaskId()).build());
-            if (isResultBearingTerminal(status.getStatus())) {
-                long httpStart = System.currentTimeMillis();
-                ResponseEntity<HttpExecuteResult> response = longHttpClient.getForEntity(endpointUri, HttpExecuteResult.class);
-                int downstreamStatus = response.getStatusCode().value();
-                long resultDurationMs = System.currentTimeMillis() - httpStart;
-                log.info("sandbox.http: endpoint=GET {}, httpStatus={}, durationMs={}",
-                        endpoint, downstreamStatus, resultDurationMs);
-                // 260809-26Q3-stage1-w3 D13 MUST-FIX 5 (Cindy 91490076 #5): final telemetry
-                // AFTER body shape classification, not before.
-                if (response.getBody() != null) {
-                    HttpExecuteResult res = response.getBody();
-                    int stdoutLen = res.getStdout() == null ? 0 : res.getStdout().length();
-                    int stderrLen = res.getStderr() == null ? 0 : res.getStderr().length();
-                    Map<String, Object> timingFields = extractTimingFields(res);
-                    log.info("sandbox.getTaskResult.terminal: taskId={}, status={}, exitCode={}, stdoutLen={}, stderrLen={}, "
-                                    + "envLoadMs={}, codeExecMs={}, artifactCollectMs={}, totalDurationMs={}",
-                            request.getTaskId(), status.getStatus(), res.getExit_code(), stdoutLen, stderrLen,
-                            timingFields.getOrDefault("env_load_ms", "-"),
-                            timingFields.getOrDefault("code_exec_ms", "-"),
-                            timingFields.getOrDefault("artifact_collect_ms", "-"),
-                            System.currentTimeMillis() - startMs);
-                    emitSandboxResultTiming(request.getTaskId(), res, System.currentTimeMillis() - httpStart);
-                    TaskResultResponse.Builder builder = TaskResultResponse.newBuilder()
-                            .setTaskId(request.getTaskId())
-                            .setStatus(status.getStatus())
-                            .setExitCode(res.getExit_code())
-                            .setStdout(res.getStdout() != null ? res.getStdout() : "")
-                            .setStderr(res.getStderr() != null ? res.getStderr() : "")
-                            .setDatasetDir(res.getDataset_dir() != null ? res.getDataset_dir() : "");
-                    if (status.getError() != null && !status.getError().isBlank()) {
-                        builder.setError(status.getError());
-                    }
-                    if (res.getRetryable() != null) {
-                        builder.setRetryable(res.getRetryable());
-                    }
-                    SandboxResourceUsage usage = toProtoUsage(res.getResource_usage());
-                    if (usage != null) {
-                        builder.setResourceUsage(usage);
-                    }
-                    // 260808-finance-methodspec-v5 work package D: presence-aware mapping
-                    // for v5 finance record channel + execution environment. Parent absence
-                    // means old producer (no v5 protocol); parent presence means v5 enabled
-                    // (including empty but complete batch). The mapping is one-directional:
-                    // HTTP null parent -> proto no setFinanceRecordChannel/setExecutionEnvironment;
-                    // HTTP present parent -> proto parent set with mapped fields.
-                    FinanceRecordChannelMetadata financeChannel = toProtoFinanceRecordChannel(
-                            res.getFinance_record_channel());
-                    if (financeChannel != null) {
-                        builder.setFinanceRecordChannel(financeChannel);
-                    }
-                    SandboxEnvironmentIdentity executionEnvironment = toProtoExecutionEnvironment(
-                            res.getExecution_environment());
-                    if (executionEnvironment != null) {
-                        builder.setExecutionEnvironment(executionEnvironment);
-                    }
-                    // 014-new-03: 收割产物与跳过清单（旧 Python 端不回传时 HTTP 字段为 null，
-                    // 映射为 proto 空 repeated，消费方按无产物处理）。
-                    if (res.getCollected_artifacts() != null) {
-                        builder.addAllCollectedArtifacts(
-                                toProtoCollectedArtifacts(res.getCollected_artifacts()));
-                    }
-                    if (res.getSkipped_artifacts() != null) {
-                        builder.addAllSkippedArtifacts(
-                                toProtoSkippedArtifacts(res.getSkipped_artifacts()));
-                    }
-                    emitSandboxHttp("GET", endpoint, downstreamStatus, resultDurationMs, "OK", null);
-                    return builder.build();
-                }
-                // 260809-26Q3-stage1-w3 D13 MUST-FIX round-2 #1 (Cindy 1b29792d #1):
-                // terminal status + /result 2xx empty body — MUST NOT fall through to
-                // not-ready branch (which would lose typed detail). Return typed failure
-                // preserving taskId/status, dual-write non-blank error + UNSPECIFIED detail
-                // with ACTUAL downstream status, emit single final ERROR event.
+            long httpStart = System.currentTimeMillis();
+            ResponseEntity<HttpTask> response = longHttpClient.getForEntity(endpointUri, HttpTask.class);
+            int downstreamStatus = response.getStatusCode().value();
+            long resultDurationMs = System.currentTimeMillis() - httpStart;
+            log.info("sandbox.http: endpoint=GET {}, httpStatus={}, durationMs={}",
+                    endpoint, downstreamStatus, resultDurationMs);
+            // 260809-26Q3-stage1-w3 D13 MUST-FIX 5 (Cindy 91490076 #5): final telemetry
+            // AFTER body shape classification, not before.
+            if (response.getBody() == null) {
+                // HTTP success but empty body — malformed response (cannot even read the
+                // status). UNSPECIFIED with the ACTUAL downstream status (could be
+                // 200/201/202/204), fail closed with non-blank error.
                 SandboxErrorDetail emptyDetail = SandboxErrorDetail.newBuilder()
                         .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
                         .setDownstreamHttpStatus(downstreamStatus)
                         .build();
                 emitSandboxHttp("GET", endpoint, downstreamStatus, resultDurationMs, "ERROR",
                         "GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED");
-                log.warn("sandbox.getTaskResult.terminalEmptyBody: taskId={}, status={}, httpStatus={}, totalDurationMs={}",
-                        request.getTaskId(), status.getStatus(), downstreamStatus,
-                        System.currentTimeMillis() - startMs);
+                log.warn("sandbox.getTaskResult.emptyBody: taskId={}, httpStatus={}, totalDurationMs={}",
+                        request.getTaskId(), downstreamStatus, System.currentTimeMillis() - startMs);
                 return TaskResultResponse.newBuilder()
                         .setTaskId(request.getTaskId())
-                        .setStatus(status.getStatus())
+                        .setStatus("UNKNOWN")
                         .setError("Result body empty (downstream returned "
-                                + downstreamStatus + " for terminal task)")
+                                + downstreamStatus + " for task)")
                         .setErrorDetail(emptyDetail)
                         .build();
             }
-
-            // 260809-26Q3-stage1-w3 D13 MUST-FIX 1 (Cindy 91490076 #1): preserve typed
-            // failure from status pre-check. If status.hasErrorDetail() is true, the status
-            // lookup itself hit a typed failure (5xx/timeout/transport). Propagate fail-closed
-            // — do NOT access the result endpoint, do NOT rewrite to "Result not available".
-            if (status.hasErrorDetail()) {
-                log.warn("sandbox.getTaskResult.statusPrecheckFailure: taskId={}, category={}, totalDurationMs={}",
-                        request.getTaskId(), status.getErrorDetail().getCategory().name(),
-                        System.currentTimeMillis() - startMs);
-                TaskResultResponse.Builder builder = TaskResultResponse.newBuilder()
+            HttpTask task = response.getBody();
+            String status = task.getStatus() == null ? "" : task.getStatus();
+            if (!isResultBearingTerminal(status)) {
+                // 非终态：结果尚未产生。status 原样回传，error 提示未就绪，不取结果
+                // （无 errorDetail——这不是故障，与旧链路"非终态且前置查询无
+                // errorDetail"分支一致）。
+                log.info("sandbox.getTaskResult.notReady: taskId={}, status={}, totalDurationMs={}",
+                        request.getTaskId(), status, System.currentTimeMillis() - startMs);
+                emitSandboxHttp("GET", endpoint, downstreamStatus, resultDurationMs, "OK", null);
+                return TaskResultResponse.newBuilder()
                         .setTaskId(request.getTaskId())
-                        .setStatus(status.getStatus());
-                String statusError = status.getError();
-                builder.setError((statusError == null || statusError.isBlank())
-                        ? "Result not available (status pre-check failed)"
-                        : statusError);
-                builder.setErrorDetail(status.getErrorDetail());
-                return builder.build();
+                        .setStatus(status)
+                        .setError("Result not available (Task " + status + ")")
+                        .build();
             }
-
-            log.info("sandbox.getTaskResult.notReady: taskId={}, status={}, totalDurationMs={}",
-                    request.getTaskId(), status.getStatus(), System.currentTimeMillis() - startMs);
-            return TaskResultResponse.newBuilder()
+            if (task.getResult() == null) {
+                // 终态但任务体没有 result：对应今天 /result 端点 500 的情形
+                // （FAILED/CANCELED 无持久化结果，或结果列丢失）。status/error 原样，
+                // DOWNSTREAM_FAILURE 且不带 downstream_http_status（沙箱已经 200 应答，
+                // 没有可归类的下游状态码）。
+                SandboxErrorDetail missingDetail = SandboxErrorDetail.newBuilder()
+                        .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE)
+                        .build();
+                emitSandboxHttp("GET", endpoint, downstreamStatus, resultDurationMs, "ERROR",
+                        "GET_RESULT_" + missingDetail.getCategory());
+                log.warn("sandbox.getTaskResult.terminalWithoutResult: taskId={}, status={}, totalDurationMs={}",
+                        request.getTaskId(), status, System.currentTimeMillis() - startMs);
+                String errorText = nonBlankOr(task.getError(),
+                        "Task " + status + " without persisted result");
+                return TaskResultResponse.newBuilder()
+                        .setTaskId(request.getTaskId())
+                        .setStatus(status)
+                        .setError(errorText)
+                        .setErrorDetail(missingDetail)
+                        .build();
+            }
+            HttpExecuteResult res = task.getResult();
+            int stdoutLen = res.getStdout() == null ? 0 : res.getStdout().length();
+            int stderrLen = res.getStderr() == null ? 0 : res.getStderr().length();
+            Map<String, Object> timingFields = extractTimingFields(res);
+            log.info("sandbox.getTaskResult.terminal: taskId={}, status={}, exitCode={}, stdoutLen={}, stderrLen={}, "
+                            + "envLoadMs={}, codeExecMs={}, artifactCollectMs={}, totalDurationMs={}",
+                    request.getTaskId(), status, res.getExit_code(), stdoutLen, stderrLen,
+                    timingFields.getOrDefault("env_load_ms", "-"),
+                    timingFields.getOrDefault("code_exec_ms", "-"),
+                    timingFields.getOrDefault("artifact_collect_ms", "-"),
+                    System.currentTimeMillis() - startMs);
+            emitSandboxResultTiming(request.getTaskId(), res, resultDurationMs);
+            TaskResultResponse.Builder builder = TaskResultResponse.newBuilder()
                     .setTaskId(request.getTaskId())
-                    .setStatus(status.getStatus())
-                    .setError("Result not available (Task " + status.getStatus() + ")")
-                    .build();
-
+                    .setStatus(status)
+                    .setExitCode(res.getExit_code())
+                    .setStdout(res.getStdout() != null ? res.getStdout() : "")
+                    .setStderr(res.getStderr() != null ? res.getStderr() : "")
+                    .setDatasetDir(res.getDataset_dir() != null ? res.getDataset_dir() : "");
+            if (task.getError() != null && !task.getError().isBlank()) {
+                builder.setError(task.getError());
+            }
+            if (res.getRetryable() != null) {
+                builder.setRetryable(res.getRetryable());
+            }
+            SandboxResourceUsage usage = toProtoUsage(res.getResource_usage());
+            if (usage != null) {
+                builder.setResourceUsage(usage);
+            }
+            // 260808-finance-methodspec-v5 work package D: presence-aware mapping
+            // for v5 finance record channel + execution environment. Parent absence
+            // means old producer (no v5 protocol); parent presence means v5 enabled
+            // (including empty but complete batch). The mapping is one-directional:
+            // HTTP null parent -> proto no setFinanceRecordChannel/setExecutionEnvironment;
+            // HTTP present parent -> proto parent set with mapped fields.
+            FinanceRecordChannelMetadata financeChannel = toProtoFinanceRecordChannel(
+                    res.getFinance_record_channel());
+            if (financeChannel != null) {
+                builder.setFinanceRecordChannel(financeChannel);
+            }
+            SandboxEnvironmentIdentity executionEnvironment = toProtoExecutionEnvironment(
+                    res.getExecution_environment());
+            if (executionEnvironment != null) {
+                builder.setExecutionEnvironment(executionEnvironment);
+            }
+            // 014-new-03: 收割产物与跳过清单（旧 Python 端不回传时 HTTP 字段为 null，
+            // 映射为 proto 空 repeated，消费方按无产物处理）。
+            if (res.getCollected_artifacts() != null) {
+                builder.addAllCollectedArtifacts(
+                        toProtoCollectedArtifacts(res.getCollected_artifacts()));
+            }
+            if (res.getSkipped_artifacts() != null) {
+                builder.addAllSkippedArtifacts(
+                        toProtoSkippedArtifacts(res.getSkipped_artifacts()));
+            }
+            emitSandboxHttp("GET", endpoint, downstreamStatus, resultDurationMs, "OK", null);
+            return builder.build();
         } catch (HttpClientErrorException.Conflict e) {
             return buildResultFailureResponse(e, request.getTaskId(),
                     SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_CONFLICT,
@@ -1956,6 +1939,8 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                     System.currentTimeMillis() - startMs, "ERROR",
                     "GET_RESULT_" + detail.getCategory());
             return TaskResultResponse.newBuilder()
+                    .setTaskId(request.getTaskId())
+                    .setStatus("UNKNOWN")
                     .setError(text)
                     .setErrorDetail(detail)
                     .build();
@@ -1969,12 +1954,20 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                     .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
                     .build();
             return TaskResultResponse.newBuilder()
+                    .setTaskId(request.getTaskId())
+                    .setStatus("UNKNOWN")
                     .setError(text)
                     .setErrorDetail(detail)
                     .build();
         }
     }
 
+    /**
+     * 单次往返下，这条唯一调用的失败（HTTP 4xx/5xx）等同于旧链路里
+     * "前置状态查询失败"的对外形态——taskId 保留、status="UNKNOWN"、error
+     * 非空、typed detail 带实际下游状态码。调用方（SandboxTerminalResultValidator）
+     * 按 status 与它已知终态不一致即按"结果丢失"失败关闭，行为不变。
+     */
     private TaskResultResponse buildResultFailureResponse(
             RuntimeException e, String taskId, SandboxHttpErrorCategory category,
             String logKey, long startMs
@@ -1985,7 +1978,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                 logKey, taskId, statusCode, category.name(),
                 System.currentTimeMillis() - startMs, text, e);
         // 260809-26Q3-stage1-w3 D15 §4.3.1: helper-side URL also encoded.
-        emitSandboxHttp("GET", buildTaskResultEndpoint(taskId).toASCIIString(), statusCode,
+        emitSandboxHttp("GET", buildTaskStatusEndpoint(taskId).toASCIIString(), statusCode,
                 System.currentTimeMillis() - startMs, "ERROR",
                 "GET_RESULT_" + category.name());
         SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
@@ -1993,6 +1986,8 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                 .setDownstreamHttpStatus(statusCode)
                 .build();
         return TaskResultResponse.newBuilder()
+                .setTaskId(taskId)
+                .setStatus("UNKNOWN")
                 .setError(text)
                 .setErrorDetail(detail)
                 .build();
@@ -2464,6 +2459,11 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         private String error;
         private String started_at;
         private String finished_at;
+        // 单次往返：GET /tasks/{id} 返回完整 Task（含 result），终态且有持久化
+        // 结果时该键存在；非终态、终态无结果（对应旧 /result 端点 500 的情形）以及
+        // 旧 Python 端响应里该键缺失时 Jackson 绑定为 null，网关按"终态无结果"或
+        // "非终态"分支处理。
+        private HttpExecuteResult result;
     }
     
     @Data

@@ -24,8 +24,19 @@ sandbox:
   service:
     url: ${AF_SANDBOX_SERVICE_URL:http://localhost:8095}
     # 260809-26Q3-stage1-w3 D13: Gateway HTTP client timeouts.
-    # Connect timeout covers TCP/SSL handshake; same for both long and short
-    # clients (fast-fail network issues, seconds-scale).
+    # 客户端按操作类别分三档，底层为共享的
+    # Apache HttpClient 5 连接池（httpclient5 由 agentPlatformShared → common
+    # 传递进网关类路径，网关 pom 不直接声明）：
+    #   - long（35 min）：createTask + getTaskResult（取结果只发一次
+    #     GET /tasks/{id}，不再有前置状态查询的第二次往返）
+    #   - short（10 s）：getTaskStatus、getTaskByOperationId、cancelTask、
+    #     sealWorkspace、queryWorkspace、listWorkspaceExpiryCandidates
+    #   - workspace（2 min）：acquireWorkspace + deleteWorkspace（独立
+    #     客户端，不再占用 35 分钟长客户端的连接）
+    # 启动期校验不变量：0 < short < workspace < long、long >= max + margin、
+    # 连接池三参数 > 0；违例直接拒绝启动（RestTemplateConfig.validateTimeoutConfiguration）。
+    # Connect timeout covers TCP/SSL handshake; same for all three clients
+    # (fast-fail network issues, seconds-scale).
     connect-timeout-millis: ${AF_SANDBOX_CONNECT_TIMEOUT_MILLIS:5000}
     # Long-path read timeout applies to createTask + getTaskResult (downstream
     # may run max task duration + queue/prepare overhead). MUST be >= platform
@@ -36,6 +47,11 @@ sandbox:
     # + cancelTask (D11). These should return near-instantly; shorter timeout
     # avoids Dubbo business thread being held on slow status queries.
     short-read-timeout-millis: ${AF_SANDBOX_SHORT_READ_TIMEOUT_MILLIS:10000}
+    # 新增：工作区客户端读超时，作用于 acquireWorkspace + deleteWorkspace。
+    # 申请工作区可能要建目录，删除工作区要 rm -rf 并确认容器停止，耗时介于短
+    # 查询与长任务之间；默认 2 分钟。启动期校验要求
+    # short-read-timeout-millis < workspace-read-timeout-millis < long-read-timeout-millis。
+    workspace-read-timeout-millis: ${AF_SANDBOX_WORKSPACE_READ_TIMEOUT_MILLIS:120000}
     # 260809-26Q3-stage1-w3 D13 MUST-FIX 3 (Cindy 91490076 #3 + 6a6e6158):
     # Platform max task timeout. Gateway rejects createTask requests whose
     # effective timeout (timeoutSeconds * 1000, conservative ceil; V1.5 req 02
@@ -49,6 +65,18 @@ sandbox:
     # This margin is NOT a request-side extension — business task limit is bound
     # by max-task-timeout-millis alone (Cindy 6a6e6158).
     queue-prepare-margin-millis: ${AF_SANDBOX_QUEUE_PREPARE_MARGIN_MILLIS:300000}
+    # 新增：共享的 Apache HttpClient 5 连接池。三个客户端都从同一个
+    # PoolingHttpClientConnectionManager 租借连接，池容量必须覆盖并发长请求
+    # （每条在途的 35 分钟级请求整程占用一条租借）。租借等待超过固定 5 秒时
+    # httpclient5 抛 org.apache.hc.core5.http.ConnectionRequestTimeoutException
+    # （由池内的 java.util.concurrent.TimeoutException 转换而来），网关把它归类为
+    # SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE（网关侧饱和，
+    # 不是下游故障）。validate-after-inactivity：空闲超过该时长的连接在租借前
+    # 先做活性校验，对端已关闭的连接会被丢弃重建，不让第一个请求踩上去失败；
+    # 另有一条后台驱逐线程周期性关闭过期连接与空闲超过 60 秒的连接。
+    pool-max-total: ${AF_SANDBOX_HTTP_POOL_MAX_TOTAL:200}
+    pool-max-per-route: ${AF_SANDBOX_HTTP_POOL_MAX_PER_ROUTE:200}
+    pool-validate-after-inactivity-millis: ${AF_SANDBOX_HTTP_POOL_VALIDATE_AFTER_INACTIVITY_MILLIS:2000}
   # D14 (Q-14): non-production keyless create compatibility.
   # Default false = fail-closed. Set true ONLY together with the companion
   # Python switch `AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID` for annotated

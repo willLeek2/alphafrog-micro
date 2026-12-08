@@ -42,7 +42,7 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks"))
@@ -106,7 +106,7 @@ class PythonSandboxGatewayServiceImplTest {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway =
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks"))
@@ -143,7 +143,7 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/operations/run-1:call-1:1"))
@@ -176,7 +176,7 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/operations/run%2F%E4%B8%AD%E6%96%87%20id"))
@@ -200,7 +200,7 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/operations/run-1:call-1:1"))
@@ -236,31 +236,31 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-1"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-1\",\"status\":\"SUCCEEDED\"}",
-                        MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task-1/result"))
                 .andRespond(withSuccess("""
                         {
-                          "exit_code": 0,
-                          "stdout": "ok",
-                          "stderr": "",
-                          "dataset_dir": "/tmp/ds",
-                          "retryable": false,
-                          "resource_usage": {
-                            "resource_class": "STANDARD",
-                            "cpu_millis": 0,
-                            "logical_bytes_scanned": 0,
-                            "dataset_open_count": 0,
-                            "exit_reason": "SUCCEEDED",
-                            "oom_killed": false,
-                            "timed_out": false,
-                            "attribution_complete": true,
-                            "missing_fields": []
+                          "task_id": "task-1",
+                          "status": "SUCCEEDED",
+                          "result": {
+                            "exit_code": 0,
+                            "stdout": "ok",
+                            "stderr": "",
+                            "dataset_dir": "/tmp/ds",
+                            "retryable": false,
+                            "resource_usage": {
+                              "resource_class": "STANDARD",
+                              "cpu_millis": 0,
+                              "logical_bytes_scanned": 0,
+                              "dataset_open_count": 0,
+                              "exit_reason": "SUCCEEDED",
+                              "oom_killed": false,
+                              "timed_out": false,
+                              "attribution_complete": true,
+                              "missing_fields": []
+                            }
                           }
                         }
                         """, MediaType.APPLICATION_JSON));
@@ -290,27 +290,28 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-2"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-2\",\"status\":\"FAILED\",\"error\":\"boom\"}",
-                        MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task-2/result"))
                 .andRespond(withSuccess("""
                         {
-                          "exit_code": -1,
-                          "stdout": "",
-                          "stderr": "boom",
-                          "dataset_dir": "/tmp/ds",
-                          "resource_usage": {
-                            "resource_class": "STANDARD",
-                            "logical_bytes_scanned": 0,
-                            "dataset_open_count": 0,
-                            "exit_reason": "EXECUTION_ERROR",
-                            "attribution_complete": false,
-                            "missing_fields": ["cpuMillis", "memoryPeakBytes"]
+                          "task_id": "task-2",
+                          "status": "FAILED",
+                          "error": "boom",
+                          "result": {
+                            "exit_code": -1,
+                            "stdout": "",
+                            "stderr": "boom",
+                            "dataset_dir": "/tmp/ds",
+                            "resource_usage": {
+                              "resource_class": "STANDARD",
+                              "logical_bytes_scanned": 0,
+                              "dataset_open_count": 0,
+                              "exit_reason": "EXECUTION_ERROR",
+                              "attribution_complete": false,
+                              "missing_fields": ["cpuMillis", "memoryPeakBytes"]
+                            }
                           }
                         }
                         """, MediaType.APPLICATION_JSON));
@@ -339,26 +340,27 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-oom"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-oom\",\"status\":\"FAILED\",\"error\":\"oom\"}",
-                        MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task-oom/result"))
                 .andRespond(withSuccess("""
                         {
-                          "exit_code": -1,
-                          "stderr": "oom",
-                          "retryable": true,
-                          "resource_usage": {
-                            "resource_class": "STANDARD",
-                            "exit_reason": "OOM_KILLED",
-                            "oom_killed": true,
-                            "timed_out": false,
-                            "attribution_complete": false,
-                            "missing_fields": ["cpuMillis"]
+                          "task_id": "task-oom",
+                          "status": "FAILED",
+                          "error": "oom",
+                          "result": {
+                            "exit_code": -1,
+                            "stderr": "oom",
+                            "retryable": true,
+                            "resource_usage": {
+                              "resource_class": "STANDARD",
+                              "exit_reason": "OOM_KILLED",
+                              "oom_killed": true,
+                              "timed_out": false,
+                              "attribution_complete": false,
+                              "missing_fields": ["cpuMillis"]
+                            }
                           }
                         }
                         """, MediaType.APPLICATION_JSON));
@@ -383,19 +385,20 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-cancel"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-cancel\",\"status\":\"CANCELED\",\"error\":\"user canceled\"}",
-                        MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task-cancel/result"))
                 .andRespond(withSuccess("""
                         {
-                          "exit_code": -1,
-                          "stderr": "user canceled",
-                          "retryable": false
+                          "task_id": "task-cancel",
+                          "status": "CANCELED",
+                          "error": "user canceled",
+                          "result": {
+                            "exit_code": -1,
+                            "stderr": "user canceled",
+                            "retryable": false
+                          }
                         }
                         """, MediaType.APPLICATION_JSON));
 
@@ -467,25 +470,24 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-old"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-old\",\"status\":\"SUCCEEDED\"}",
-                        MediaType.APPLICATION_JSON));
-        // HTTP body without finance_record_channel and execution_environment keys.
-        server.expect(once(), requestTo("http://sandbox/tasks/task-old/result"))
                 .andRespond(withSuccess("""
                         {
-                          "exit_code": 0,
-                          "stdout": "ok",
-                          "stderr": "",
-                          "dataset_dir": "/tmp/ds",
-                          "retryable": false,
-                          "resource_usage": {
-                            "resource_class": "STANDARD",
-                            "attribution_complete": true
+                          "task_id": "task-old",
+                          "status": "SUCCEEDED",
+                          "result": {
+                            "exit_code": 0,
+                            "stdout": "ok",
+                            "stderr": "",
+                            "dataset_dir": "/tmp/ds",
+                            "retryable": false,
+                            "resource_usage": {
+                              "resource_class": "STANDARD",
+                              "attribution_complete": true
+                            }
                           }
                         }
                         """, MediaType.APPLICATION_JSON));
@@ -513,43 +515,43 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-v5"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-v5\",\"status\":\"SUCCEEDED\"}",
-                        MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task-v5/result"))
                 .andRespond(withSuccess("""
                         {
-                          "exit_code": 0,
-                          "stdout": "ok",
-                          "stderr": "",
-                          "dataset_dir": "/tmp/ds",
-                          "retryable": false,
-                          "resource_usage": {"resource_class":"STANDARD","attribution_complete":true},
-                          "finance_record_channel": {
-                            "emitted_record_count": 1,
-                            "emitted_record_bytes": 401,
-                            "record_set_complete": true,
-                            "drop_reason": "",
-                            "record_digest": "eb4382d97e74ff45f9b2a28d967f44af2f083404ac535287e70bc1d9e36a8a20",
-                            "stdout_truncated": false,
-                            "stderr_truncated": false
-                          },
-                          "execution_environment": {
-                            "environment_id": "sha256:actual-runtime-example",
-                            "image_digest": "sha256:image-example",
-                            "library_set_digest": "sha256:library-set-example",
-                            "inventory_complete": true,
-                            "package_apis": [
-                              {
-                                "name": "alphafrog_finance",
-                                "version": "1.0.3",
-                                "api_version": "1.0"
-                              }
-                            ]
+                          "task_id": "task-v5",
+                          "status": "SUCCEEDED",
+                          "result": {
+                            "exit_code": 0,
+                            "stdout": "ok",
+                            "stderr": "",
+                            "dataset_dir": "/tmp/ds",
+                            "retryable": false,
+                            "resource_usage": {"resource_class":"STANDARD","attribution_complete":true},
+                            "finance_record_channel": {
+                              "emitted_record_count": 1,
+                              "emitted_record_bytes": 401,
+                              "record_set_complete": true,
+                              "drop_reason": "",
+                              "record_digest": "eb4382d97e74ff45f9b2a28d967f44af2f083404ac535287e70bc1d9e36a8a20",
+                              "stdout_truncated": false,
+                              "stderr_truncated": false
+                            },
+                            "execution_environment": {
+                              "environment_id": "sha256:actual-runtime-example",
+                              "image_digest": "sha256:image-example",
+                              "library_set_digest": "sha256:library-set-example",
+                              "inventory_complete": true,
+                              "package_apis": [
+                                {
+                                  "name": "alphafrog_finance",
+                                  "version": "1.0.3",
+                                  "api_version": "1.0"
+                                }
+                              ]
+                            }
                           }
                         }
                         """, MediaType.APPLICATION_JSON));
@@ -596,29 +598,29 @@ class PythonSandboxGatewayServiceImplTest {
                 // 260809-26Q3-stage1-w3 D13: dual RestTemplate constructor. Tests use the same
                 // instance for both long and short beans since MockRestServiceServer intercepts
                 // at the request level regardless of which bean issued the call.
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-empty"))
-                .andRespond(withSuccess(
-                        "{\"task_id\":\"task-empty\",\"status\":\"SUCCEEDED\"}",
-                        MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task-empty/result"))
                 .andRespond(withSuccess("""
                         {
-                          "exit_code": 0,
-                          "stdout": "no markers here",
-                          "stderr": "",
-                          "dataset_dir": "/tmp/ds",
-                          "retryable": false,
-                          "finance_record_channel": {
-                            "emitted_record_count": 0,
-                            "emitted_record_bytes": 0,
-                            "record_set_complete": true,
-                            "drop_reason": "",
-                            "record_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                            "stdout_truncated": false,
-                            "stderr_truncated": false
+                          "task_id": "task-empty",
+                          "status": "SUCCEEDED",
+                          "result": {
+                            "exit_code": 0,
+                            "stdout": "no markers here",
+                            "stderr": "",
+                            "dataset_dir": "/tmp/ds",
+                            "retryable": false,
+                            "finance_record_channel": {
+                              "emitted_record_count": 0,
+                              "emitted_record_bytes": 0,
+                              "record_set_complete": true,
+                              "drop_reason": "",
+                              "record_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                              "stdout_truncated": false,
+                              "stderr_truncated": false
+                            }
                           }
                         }
                         """, MediaType.APPLICATION_JSON));

@@ -67,10 +67,11 @@ class PythonSandboxGatewayServiceImplD15Test {
     }
 
     private static PythonSandboxGatewayServiceImpl newGateway(RestTemplate restTemplate) {
-        // D13 dual RestTemplate constructor — same instance for both beans; MockRestServiceServer
-        // intercepts at the request level regardless of which bean issued the call.
+        // D13 RestTemplate constructor（三客户端）— same instance for all beans;
+        // MockRestServiceServer intercepts at the request level regardless of which bean
+        // issued the call.
         PythonSandboxGatewayServiceImpl gateway =
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
         return gateway;
     }
@@ -85,11 +86,22 @@ class PythonSandboxGatewayServiceImplD15Test {
     }
 
     private static String taskResultJsonBody() {
-        // Minimal HttpExecuteResult JSON the gateway reads back on terminal result fetch.
+        // Minimal HttpExecuteResult JSON（曾作为 /result 应答体，现仅作为完整
+        // Task 体里 result 键的内容被 taskResultTaskJsonBody 引用）。
         return "{"
                 + "\"exit_code\": 0, "
                 + "\"stdout\": \"ok\", "
                 + "\"stderr\": \"\""
+                + "}";
+    }
+
+    private static String taskResultTaskJsonBody(String taskId, String status) {
+        // getTaskResult 的唯一一次调用落在 GET /tasks/{id}，终态应答体是完整
+        // Task（status + 内嵌 result）。
+        return "{"
+                + "\"task_id\": \"" + taskId + "\", "
+                + "\"status\": \"" + status + "\", "
+                + "\"result\": " + taskResultJsonBody()
                 + "}";
     }
 
@@ -197,25 +209,20 @@ class PythonSandboxGatewayServiceImplD15Test {
         assertEquals("task中文", response.getTaskId());
     }
 
-    // === getTaskResult: same encoding applies on /result endpoint ===
+    // === getTaskResult: 只发一次 GET /tasks/{id}，编码断言移到该端点上 ===
 
     @Test
-    void getTaskResultEncodesSlashInTaskIdAsSinglePathSegmentOnResultEndpoint() {
-        // D15 §4.3.3 + red line 6: status AND result一致 encoded. Result endpoint appends
-        // "/result" as a separate path segment after the encoded taskId.
+    void getTaskResultEncodesSlashInTaskIdAsSinglePathSegmentOnStatusEndpoint() {
+        // D15 §4.3.3 + red line 6: 取结果的唯一一次调用落在 /tasks/{encoded}（
+        // 不再有 /result 后缀端点），taskId 必须编码为单一路径段。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
-        // getTaskResult first calls getTaskStatus (1 GET on /tasks/{encoded}), then if
-        // terminal fetches /tasks/{encoded}/result (1 GET on long client). Both URLs must
-        // contain the encoded taskId.
         server.expect(once(), requestTo("http://sandbox/tasks/task%2Fwith%2Fslash"))
                 .andRespond(withSuccess(
-                        taskStatusJsonBody("task/with/slash", "SUCCEEDED"),
+                        taskResultTaskJsonBody("task/with/slash", "SUCCEEDED"),
                         MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task%2Fwith%2Fslash/result"))
-                .andRespond(withSuccess(taskResultJsonBody(), MediaType.APPLICATION_JSON));
 
         TaskResultResponse response = gateway.getTaskResult(GetTaskResultRequest.newBuilder()
                 .setTaskId("task/with/slash").build());
@@ -226,17 +233,15 @@ class PythonSandboxGatewayServiceImplD15Test {
     }
 
     @Test
-    void getTaskResultEncodesPercentInTaskIdAsPercent25OnResultEndpoint() {
+    void getTaskResultEncodesPercentInTaskIdAsPercent25OnStatusEndpoint() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
         server.expect(once(), requestTo("http://sandbox/tasks/task%25percent"))
                 .andRespond(withSuccess(
-                        taskStatusJsonBody("task%percent", "SUCCEEDED"),
+                        taskResultTaskJsonBody("task%percent", "SUCCEEDED"),
                         MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task%25percent/result"))
-                .andRespond(withSuccess(taskResultJsonBody(), MediaType.APPLICATION_JSON));
 
         TaskResultResponse response = gateway.getTaskResult(GetTaskResultRequest.newBuilder()
                 .setTaskId("task%percent").build());
@@ -246,17 +251,15 @@ class PythonSandboxGatewayServiceImplD15Test {
     }
 
     @Test
-    void getTaskResultEncodesNonAsciiAsUtf8PercentEscapedOnResultEndpoint() {
+    void getTaskResultEncodesNonAsciiAsUtf8PercentEscapedOnStatusEndpoint() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
         server.expect(once(), requestTo("http://sandbox/tasks/task%E4%B8%AD%E6%96%87"))
                 .andRespond(withSuccess(
-                        taskStatusJsonBody("task中文", "SUCCEEDED"),
+                        taskResultTaskJsonBody("task中文", "SUCCEEDED"),
                         MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task%E4%B8%AD%E6%96%87/result"))
-                .andRespond(withSuccess(taskResultJsonBody(), MediaType.APPLICATION_JSON));
 
         TaskResultResponse response = gateway.getTaskResult(GetTaskResultRequest.newBuilder()
                 .setTaskId("task中文").build());
@@ -288,17 +291,15 @@ class PythonSandboxGatewayServiceImplD15Test {
     }
 
     @Test
-    void getTaskResultLeavesPlainAsciiTaskIdUnchangedOnResultEndpoint() {
+    void getTaskResultLeavesPlainAsciiTaskIdUnchangedOnStatusEndpoint() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
         server.expect(once(), requestTo("http://sandbox/tasks/task-1"))
                 .andRespond(withSuccess(
-                        taskStatusJsonBody("task-1", "SUCCEEDED"),
+                        taskResultTaskJsonBody("task-1", "SUCCEEDED"),
                         MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task-1/result"))
-                .andRespond(withSuccess(taskResultJsonBody(), MediaType.APPLICATION_JSON));
 
         TaskResultResponse response = gateway.getTaskResult(GetTaskResultRequest.newBuilder()
                 .setTaskId("task-1").build());
@@ -352,19 +353,17 @@ class PythonSandboxGatewayServiceImplD15Test {
     // === D15 round-2 (codex 8d293d31): missing coverage gaps ===
 
     @Test
-    void getTaskResultEncodesSpaceInTaskIdAsPercent20OnResultEndpoint() throws Exception {
-        // D15 §4.3.2 + codex 8d293d31 MUST-FIX #1: result endpoint previously only covered
-        // `/`, `%`, 中文 — space `%20` was missing. Adds it here.
+    void getTaskResultEncodesSpaceInTaskIdAsPercent20OnStatusEndpoint() throws Exception {
+        // D15 §4.3.2 + codex 8d293d31 MUST-FIX #1（断言点在 /tasks/{id}）:
+        // space `%20` 与 `/`、`%`、中文一样必须编码。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
         server.expect(once(), requestTo("http://sandbox/tasks/task%20space"))
                 .andRespond(withSuccess(
-                        taskStatusJsonBody("task space", "SUCCEEDED"),
+                        taskResultTaskJsonBody("task space", "SUCCEEDED"),
                         MediaType.APPLICATION_JSON));
-        server.expect(once(), requestTo("http://sandbox/tasks/task%20space/result"))
-                .andRespond(withSuccess(taskResultJsonBody(), MediaType.APPLICATION_JSON));
 
         TaskResultResponse response = gateway.getTaskResult(GetTaskResultRequest.newBuilder()
                 .setTaskId("task space").build());
@@ -408,23 +407,17 @@ class PythonSandboxGatewayServiceImplD15Test {
 
     @Test
     void getTaskResult500FailureEmitsEncodedEndpointInTelemetry() throws Exception {
-        // D15 §4.3.1 + red line 6 (codex 8d293d31 MUST-FIX #2/#3): result failure path MUST
-        // be covered with JSONL endpoint assertion. Result endpoint is reached only after
-        // status precheck returns terminal, so test first mocks status success (SUCCEEDED),
-        // then /result 500. Asserts telemetry carries the encoded /result endpoint, NOT
-        // just the encoded status endpoint.
+        // D15 §4.3.1 + red line 6 (codex 8d293d31 MUST-FIX #2/#3，改写)：取结果的
+        // 唯一一次调用（GET /tasks/{encoded}）直接 500，遥测必须携带编码后的
+        // /tasks/{id} 端点且恰好一条 ERROR 事件（不再有 /result 端点上的
+        // 第二条事件）。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
         bindSession("run-d15-result-500", "sess-d15-result-500");
-        // Status precheck: GET /tasks/task%2Fslash → 200 SUCCEEDED (terminal, will fetch /result)
+        // Result fetch (single call): GET /tasks/task%2Fslash → 500 (DOWNSTREAM_FAILURE)
         server.expect(once(), requestTo("http://sandbox/tasks/task%2Fslash"))
-                .andRespond(withSuccess(
-                        taskStatusJsonBody("task/slash", "SUCCEEDED"),
-                        MediaType.APPLICATION_JSON));
-        // Result fetch: GET /tasks/task%2Fslash/result → 500 (DOWNSTREAM_FAILURE)
-        server.expect(once(), requestTo("http://sandbox/tasks/task%2Fslash/result"))
                 .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR));
 
         TaskResultResponse response = gateway.getTaskResult(GetTaskResultRequest.newBuilder()
@@ -435,24 +428,21 @@ class PythonSandboxGatewayServiceImplD15Test {
                 "result 500 MUST propagate typed error detail");
 
         List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-d15-result-500");
-        // Two events expected: 1 OK for status (200 SUCCEEDED) + 1 ERROR for /result (500).
-        assertEquals(2, httpEvents.size(),
-                "Expected 2 sandbox_http events (1 OK status + 1 ERROR result); got: " + httpEvents);
+        // Single event expected: the ERROR for the one and only /tasks/{id} call.
+        assertEquals(1, httpEvents.size(),
+                "Expected exactly 1 sandbox_http event (ERROR on the single status-endpoint"
+                        + " call); got: " + httpEvents);
 
-        // Identify the ERROR event (the /result one).
-        String resultErrorEvent = httpEvents.stream()
-                .filter(e -> e.contains("\"status\":\"ERROR\""))
-                .findFirst()
-                .orElse(null);
-        assertTrue(resultErrorEvent != null,
-                "MUST have at least one ERROR event for the /result 500; got: " + httpEvents);
+        String resultErrorEvent = httpEvents.get(0);
+        assertTrue(resultErrorEvent.contains("\"status\":\"ERROR\""),
+                "the single event MUST be the ERROR for the 500; got: " + resultErrorEvent);
         assertTrue(
-                resultErrorEvent.contains("\"endpoint\":\"http://sandbox/tasks/task%2Fslash/result\""),
+                resultErrorEvent.contains("\"endpoint\":\"http://sandbox/tasks/task%2Fslash\""),
                 "D15 red line 6: result failure telemetry endpoint MUST use encoded form "
-                        + "(http://sandbox/tasks/task%2Fslash/result); got: " + resultErrorEvent);
+                        + "(http://sandbox/tasks/task%2Fslash); got: " + resultErrorEvent);
         assertTrue(
                 resultErrorEvent.contains("\"errorCategory\":\"GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE\""),
-                "500 from /result MUST map to DOWNSTREAM_FAILURE category in telemetry; got: "
+                "500 on the status endpoint MUST map to DOWNSTREAM_FAILURE category in telemetry; got: "
                         + resultErrorEvent);
     }
 }
