@@ -19,7 +19,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8095
 - `AF_SANDBOX_WORKDIR`：容器工作目录（默认 `/sandbox`）
 - `AF_SANDBOX_SKIP_ENVIRONMENT_SETUP`：是否跳过 llm-sandbox 每次创建 venv/升级 pip 的环境初始化。当前非 root 容器模式**只支持 `true`（默认）**：`false` 会启动失败关闭——该路径依赖 llm-sandbox 以 root 执行 chown，且运行时镜像的 venv 是构建期 root 属主，与非 root 容器合同不相容（260818）。
 - `AF_SANDBOX_CHILD_USER`：沙箱容器以哪个用户运行（docker `--user` 语义，默认 `alphafrog-sandbox` = uid 10000/gid 10001，等价写法 `10000:10001`）。容器内不存在任何 root 进程；启动后服务会实际校验容器内 uid/gid 非零、数字形式与配置精确一致，任一失败即关闭容器并拒绝服务。root 的任何写法（`root`、`0`、`root:10001` 等）启动即拒。
-- `AF_SANDBOX_PREINSTALLED_LIBRARIES`：运行时镜像已预装、无需每次 pip install 的库（默认 `numpy,pandas,matplotlib,scipy`）
+- `AF_SANDBOX_PREINSTALLED_LIBRARIES`：运行时镜像已预装、无需每次 pip install 的库（默认 `numpy,pandas,matplotlib,scipy,duckdb`；名字按 PEP 503 规则归一后比较）
 - `AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID`：是否允许无 `operation_id` 的旧创建路径（默认 `false`，生产失败关闭）
 
 ### D14 非生产兼容开关（必须成组启用）
@@ -108,6 +108,8 @@ Java 侧建议将数据落盘：
 ## 说明
 - 非根拷贝通道（`container_copy`，现位于 `app/security/container_copy` → docker `put_archive`，tar 条目属主=容器用户）：请求时将数据文件复制到容器内的 `dataset_dir`；llm-sandbox 的 `copy_to_runtime`（内部以 root 执行 chown）已从所有生产路径移除。
 - 默认会安装 numpy（可通过 `libraries` 覆盖）。
+- **预装平台脚本**：数据集装载器（`af_dataset_loader.py`、`dataset_manifest.py`）与有界包装器五个模块（`__init__.py`、`output_capture.py`、`bounded_exec_wrapper.py`、`capture_reader.py`、`payload_contract.py`）构建期预装进运行镜像 `/opt/alphafrog/sandbox-platform/`（装载器在顶层、包装器在 `app/` 子目录，root 所有、文件 0444），任务期不再逐任务拷入；包装器以 `PYTHONPATH=/opt/alphafrog/sandbox-platform python -m app.bounded_exec_wrapper` 运行，用户代码经 `loaderPythonPath`（即该预装目录）导入装载器，导入名不变。任务期也不再执行 `pip list` 包列表扫描与 `import alphafrog_finance` 探针——`execution_environment` 的 `library_set_digest`/`package_apis`/`inventory_complete` 取自启动期核对并缓存的镜像标签。
+- **部署顺序（必须）**：先构建运行镜像（`docker_build.sh runtime`）并把产出的 Image ID 配进 `AF_SANDBOX_IMAGE`，再升级本服务。老服务＋新镜像安全（老服务仍拷任务本地副本且 sys.path 优先）；新服务＋老镜像会被启动期核对拒绝——服务启动时比对镜像标签 `com.alphafrog.runtime.platformScriptsDigest` 与自身七个平台脚本（`app/platform_manifest.py` 同一实现），缺失或不一致即拒绝启动，错误信息提示「运行镜像与服务版本不匹配，请用同一提交重建运行镜像」。每次改动包装器/装载器/服务端契约都要重建运行镜像并按上述顺序切换。运行镜像阶段 2 另有可读版本号标签 `alphafrog-sandbox-runtime:<git 短号 12 位>`（部署仍绑定不可变 Image ID）。
 
 ## 输出上限与 Nacos 配置快照（MethodSpec V5 §7.2）
 

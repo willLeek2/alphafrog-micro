@@ -31,6 +31,7 @@ from .capture_reader import CAPTURE_FILE_NAMES
 from .config import SandboxConfig
 from .dataset_manifest import expand_dataset_ids
 from .finance_record_channel import decode_capture_text, read_capture_artifacts
+from .platform_manifest import normalize_package_name
 from .resource_usage import SandboxResourceUsageCollector
 from .runtime_environment import (
     ExecutionEnvironment,
@@ -49,7 +50,6 @@ from .security import (
 logger = logging.getLogger(__name__)
 
 APP_DIR = Path(__file__).resolve().parent
-SANDBOX_LOADER_FILES = ("af_dataset_loader.py", "dataset_manifest.py")
 DATASET_ID_PATTERN = re.compile(r"^[a-zA-Z0-9._-]+$")
 
 # 260623-harness-optimization-02: 与 Java 端 AgentRunDatasetCsvWriter.SANDBOX_INPUT_PLACEHOLDER 对齐。
@@ -64,30 +64,24 @@ MANIFEST_NONE_MARKER = "NONE"
 TEMP_MANIFEST_DIR_PREFIX = "_agent_run_manifest_"
 
 # === work-package-C: §7.1 bounded wrapper production wiring ================
-# The wrapper runs from a TASK-LOCAL copy of the app package staged under the
-# task workspace (zero global-path writes, so it stays safe under future
-# per-container concurrency). D15 §4.2 (Scenario B) closed the last
-# global-path write — AF_TASK_* now travels via the task-local
-# wrapper-input.json and the wrapper injects it through Popen(env=...).
-# capture_reader.py is staged because the wrapper IMPORTS it pre-spawn
-# (PIN 1) for the in-memory wrapper-tail readback.  It is never executed as
-# a process in-container — after user code exits nothing in the task
-# workspace runs again.
-WRAPPER_MODULE_FILES = (
-    "__init__.py",
-    "output_capture.py",
-    "bounded_exec_wrapper.py",
-    "capture_reader.py",
-    "payload_contract.py",
-)
-WRAPPER_DIR_NAME = "bounded-wrapper"
+# 镜像预装：包装器模块不再逐任务拷贝。五个包装器
+# 模块与两个装载器脚本在构建期预装进运行镜像的固定目录（root 所有、文件
+# 0444，任务用户只读），任务期由包装器经 PYTHONPATH 从预装目录以
+# ``python -m app.bounded_exec_wrapper`` 运行。安全性从「任务本地副本、镜像
+# 内容不能遮蔽它」改为「摘要绑定 + 启动期核对」：服务启动时比对镜像的
+# com.alphafrog.runtime.platformScriptsDigest 标签与服务自身七个文件
+# （app/runtime_image_verify.verify_runtime_image_platform，不一致拒绝启动），
+# 任务期再核对容器实际镜像 ID 与配置一致。wrapper-tail 模型不变——用户代码
+# 退出后任务工作区不再执行任何东西；AF_TASK_* 仍走任务本地的
+# wrapper-input.json，由包装器 Popen(env=...) 注入。
+# 预装路径是构建产物，不提供环境变量覆盖。
+SANDBOX_PLATFORM_DIR = "/opt/alphafrog/sandbox-platform"
 
 # P0-5 (codex 5777cda8): one-task-per-container security floor.  Every task
 # runs on a FRESH container that the caller destroys after the run — user
 # code leaves residual state (installed packages, filesystem writes, kernel
 # object caches) that no cleanup step can fully undo, so the container is
 # single-use by construction; nothing is ever reused across tasks.
-WRAPPER_BOOTSTRAP_NAME = "run_wrapper.py"
 WRAPPER_INPUT_FILE_NAME = "wrapper-input.json"
 USER_SCRIPT_FILE_NAME = "user_script.py"
 RUNTIME_ENVIRONMENT_FILE_NAME = "runtime-environment.json"
@@ -138,20 +132,8 @@ if set(CAPTURE_FILE_NAMES) != {
         "capture_reader.CAPTURE_FILE_NAMES drifted from bounded_exec_wrapper constants"
     )
 
-# Task-local bootstrap: put THIS wrapper package first on sys.path at run time
-# (after site init) so nothing baked into the image can shadow it, then hand
-# argv to the wrapper's main().
-WRAPPER_BOOTSTRAP_SOURCE = (
-    "import os\n"
-    "import sys\n"
-    "\n"
-    "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
-    "\n"
-    "from app.bounded_exec_wrapper import main\n"
-    "\n"
-    "if __name__ == '__main__':\n"
-    "    sys.exit(main(sys.argv[1:]))\n"
-)
+# 引导脚本 run_wrapper.py 随任务本地副本一起删除——包装器改由预装目录以
+# ``python -m app.bounded_exec_wrapper`` 直接运行（见 SANDBOX_PLATFORM_DIR）。
 # === end work-package-C =====================================================
 
 
@@ -248,7 +230,17 @@ def _build_agent_run_metadata_documents(
 
 
 def _normalize_library_name(library: str) -> str:
-    return re.split(r"[<>=!~\[]", library.strip(), maxsplit=1)[0].strip().lower()
+    """请求库名归一：先剥离版本约束（``pandas>=2`` → ``pandas``），再按 PEP 503
+    归一（与 config 预装清单解析共用同一实现，``-``/``_``/``.`` 等价）。
+
+    版本约束前没有库名（如 ``>=2``）或只剩分隔符的条目归一后为空：这类条目
+    不属于预装库，原样小写返回，交给后面的安装步骤按无法安装处理（与归一
+    实现引入之前的行为一致），不在这里抛异常。"""
+    bare = re.split(r"[<>=!~\[]", library.strip(), maxsplit=1)[0].strip()
+    try:
+        return normalize_package_name(bare)
+    except ValueError:
+        return bare.lower()
 
 
 def _resolve_dataset_dir(config: SandboxConfig, dataset_id: str) -> Path:
@@ -325,48 +317,9 @@ def _atomic_copy_text_to_runtime(
     )
 
 
-def _copy_runtime_loader_modules(
-    session: SandboxSession,
-    config: SandboxConfig,
-) -> None:
-    """Copy af_dataset_loader helpers into the sandbox execution container."""
-    sandbox_dir = config.workdir.rstrip("/")
-    _exec_checked_argv(
-        session, ["mkdir", "-p", sandbox_dir], "create_sandbox_module_dir"
-    )
-    for filename in SANDBOX_LOADER_FILES:
-        source = APP_DIR / filename
-        if not source.is_file():
-            raise FileNotFoundError(f"sandbox loader module not found: {source}")
-        _copy_dataset_file(session, source, f"{sandbox_dir}/{filename}")
-
-
-def _loader_smoke_check_command(config: SandboxConfig) -> str:
-    """Build a shell command that smoke-imports af_dataset_loader in the sandbox."""
-    workdir = config.workdir.rstrip("/")
-    import_check = (
-        "import sys; "
-        f"sys.path.insert(0, {workdir!r}); "
-        "from af_dataset_loader import load_manifest; "
-        "print('sandbox_loader_ok')"
-    )
-    return (
-        f"set -e\ncd {shlex.quote(workdir)}\n"
-        f"python -c {shlex.quote(import_check)}"
-    )
-
-
-def _smoke_check_loader_modules(
-    session: SandboxSession,
-    config: SandboxConfig,
-    task_id: str,
-) -> None:
-    """Verify copied loader modules are importable without rewriting user code."""
-    _exec_checked_script(
-        session,
-        _loader_smoke_check_command(config),
-        f"loader_smoke_import task={task_id}",
-    )
+# 镜像预装：装载器两个脚本（af_dataset_loader.py / dataset_manifest.py）与
+# 冒烟导入都在任务期删除——它们构建期已预装进运行镜像并经启动期摘要核对；
+# 用户代码经 loaderPythonPath（预装目录）导入，导入名不变。
 
 
 def _log_in_container(
@@ -505,8 +458,6 @@ def _prepare_task_workspace(
     dataset_id_list: List[str],
     paths_dataset_csv: str | None = None,
     path_manifest_csv: str | None = None,
-    *,
-    copy_loader_modules: bool = True,
 ) -> str:
     """Create task-scoped workspace and copy datasets. Returns the task workspace path.
 
@@ -627,10 +578,6 @@ def _prepare_task_workspace(
                 elif file_path.name == f"{ds_id}.meta.json":
                     _copy_dataset_file(session, file_path, f"{dataset_mount}/data.meta.json")
             _log_in_container(session, task_id, config, f"dataset_ready dataset={ds_id} files={len(files_to_copy)}")
-
-    if copy_loader_modules:
-        _copy_runtime_loader_modules(session, config)
-        _log_in_container(session, task_id, config, "sandbox_loader_modules_ready")
 
     # 260623-harness-optimization-02: 把 Java 端 AgentRunDatasetRegistry 生成的 run-level CSV 落到 workdir。
     # - paths_dataset.csv：caller 选中的 dataset 子集（sub-snapshot）
@@ -1561,11 +1508,14 @@ def _stage_bounded_wrapper(
     cancel_marker_path: str | None = None,
     persistent_workspace: str | None = None,
 ) -> str:
-    """Stage the task-local wrapper package, user script and wrapper-input.json.
+    """Stage the user script and wrapper-input.json (只剩这两个文件)。
 
-    Everything lands under ``{task_workspace}`` — no global paths are written,
-    so concurrent tasks in one container can never race on wrapper code.
-    Returns the wrapper-input.json path.
+    The wrapper modules themselves are PREINSTALLED in the runtime image at
+    ``SANDBOX_PLATFORM_DIR`` and are no longer copied per task — the run
+    command imports ``app.bounded_exec_wrapper`` from that directory via
+    PYTHONPATH. Everything staged here still lands under ``{task_workspace}``
+    (no global-path writes), so concurrent tasks in one container can never
+    race on task inputs.  Returns the wrapper-input.json path.
 
     D11 (task #108): ``cancel_marker_path`` is the control path (owned by
     the container's unprivileged user — a same-uid user child CAN delete
@@ -1575,22 +1525,6 @@ def _stage_bounded_wrapper(
     pre-D11 callers.
     """
     workdir = config.workdir.rstrip("/")
-    wrapper_dir = f"{task_workspace}/{WRAPPER_DIR_NAME}"
-    wrapper_pkg_dir = f"{wrapper_dir}/app"
-    _exec_checked_argv(
-        session,
-        ["mkdir", "-p", wrapper_pkg_dir],
-        f"create_wrapper_dir task={task_id}",
-    )
-    for filename in WRAPPER_MODULE_FILES:
-        source = APP_DIR / filename
-        if not source.is_file():
-            raise FileNotFoundError(f"bounded wrapper module not found: {source}")
-        _copy_dataset_file(session, source, f"{wrapper_pkg_dir}/{filename}")
-    _copy_text_to_runtime(
-        session, WRAPPER_BOOTSTRAP_SOURCE, f"{wrapper_dir}/{WRAPPER_BOOTSTRAP_NAME}"
-    )
-
     script_path = f"{task_workspace}/{USER_SCRIPT_FILE_NAME}"
     _copy_text_to_runtime(session, code, script_path)
 
@@ -1599,9 +1533,9 @@ def _stage_bounded_wrapper(
     # of being written into the shared global /sandbox/sitecustomize.py. The
     # wrapper resolves them pre-spawn and injects via Popen(env=...), so task
     # A's env cannot leak to task B even if cleanup of legacy files fails.
-    # loaderPythonPath is the workdir that the legacy sitecustomize used to
-    # prepend to sys.path so user code can import af_dataset_loader etc.;
-    # the wrapper prepends it to the child's PYTHONPATH at spawn.
+    # loaderPythonPath is the directory user code imports the dataset loader
+    # from — it is the PREINSTALLED platform directory in the image
+    # (root-owned, read-only for the task user), not the task workspace.
     metrics_path = f"{task_workspace}/metrics/loader_metrics.jsonl"
     artifact_dir = f"{task_workspace}/artifacts"
     temporary_dir = f"{task_workspace}/tmp"
@@ -1626,7 +1560,7 @@ def _stage_bounded_wrapper(
         "runtimeEnvironmentPath": f"{workdir}/{RUNTIME_ENVIRONMENT_FILE_NAME}",
         "taskWorkspace": task_workspace,
         "taskEnvironment": task_environment,
-        "loaderPythonPath": workdir,
+        "loaderPythonPath": SANDBOX_PLATFORM_DIR,
     }
     if persistent_workspace is not None:
         wrapper_input["persistentWorkspace"] = persistent_workspace
@@ -1650,40 +1584,32 @@ def _wrapper_run_command(
 ) -> str:
     """Build the in-container wrapper invocation.
 
-    D15 §4.2 (Scenario B): the wrapper now receives AF_TASK_* via the
+    镜像预装：包装器从预装目录运行——``PYTHONPATH=<预装目录> <解释器>
+    -m app.bounded_exec_wrapper <wrapper-input.json>``。任务工作区里不再有
+    任务本地的包装器包与引导脚本 run_wrapper.py；``-m`` 之外保持原有
+    ``sh -lc`` 包装与 ``shlex.quote`` 习惯。
+
+    D15 §4.2 (Scenario B): the wrapper receives AF_TASK_* via the
     taskEnvironment field of wrapper-input.json (task-local, never shared)
     and injects them into the user child via Popen(env=...). It also performs
-    makedirs/chdir/sys.path setup itself pre-spawn, so the global
-    /sandbox/sitecustomize.py is no longer written per task.
-
-    D15 §4.2.3 (Scenario B) round-2 (codex fe54d9f0 core bug): the user
-    child's sys.path entry for ``{workdir}`` (where af_dataset_loader and
-    other loader modules live) is NO LONGER added by the wrapper via
-    PYTHONPATH env on the child Popen. Putting it on PYTHONPATH would let
-    a stale sitecustomize.py left over in ``{workdir}`` from a previous
-    task be auto-imported by Python's site init phase BEFORE the user
-    script runs, and that stale sitecustomize could overwrite AF_TASK_*
-    back to a previous task's values. Instead, the wrapper stages a
-    per-task loader bootstrap at ``{task_workspace}/_bootstrap/`` that
-    inserts the loader workdir into sys.path AFTER site init finishes,
-    then runs the user script via runpy. PYTHONPATH on this Popen only
-    needs the wrapper's own bootstrap dir (so run_wrapper.py can locate
-    ``app.bounded_exec_wrapper``).
+    makedirs/chdir/sys.path setup itself pre-spawn.  D15 §4.2.3 round-2
+    (codex fe54d9f0): the user child's loader path is NOT on the child's
+    PYTHONPATH — the wrapper stages a per-task loader bootstrap under
+    ``{task_workspace}/_bootstrap/`` that inserts ``loaderPythonPath``（即镜像
+    内预装的平台目录）into sys.path AFTER site init, then runs the user
+    script via runpy, so a stale module in a writable directory cannot be
+    auto-imported during site init.
 
     The container itself is created as the unprivileged user (see
     ``open_task_container``), so the wrapper and the user child simply
     inherit that identity — no identity environment is exported here.
     """
-    workdir = config.workdir.rstrip("/")
-    wrapper_dir = f"{task_workspace}/{WRAPPER_DIR_NAME}"
-    bootstrap = f"{wrapper_dir}/{WRAPPER_BOOTSTRAP_NAME}"
     wrapper_input_path = f"{task_workspace}/{WRAPPER_INPUT_FILE_NAME}"
-    pythonpath = wrapper_dir
     script = (
         "set -e\n"
         f"cd {shlex.quote(task_workspace)}\n"
-        f"PYTHONPATH={shlex.quote(pythonpath)} {shlex.quote(interpreter)} "
-        f"{shlex.quote(bootstrap)} {shlex.quote(wrapper_input_path)}\n"
+        f"PYTHONPATH={shlex.quote(SANDBOX_PLATFORM_DIR)} {shlex.quote(interpreter)} "
+        f"-m app.bounded_exec_wrapper {shlex.quote(wrapper_input_path)}\n"
     )
     return _sh_script(script)
 
@@ -1963,7 +1889,6 @@ def run_in_open_session(
             dataset_id_list,
             paths_dataset_csv=paths_dataset_csv,
             path_manifest_csv=path_manifest_csv,
-            copy_loader_modules=True,
         )
         timings["workspace_prepare_ms"] = int((time.monotonic() - t_workspace_start) * 1000)
 
@@ -1990,7 +1915,8 @@ def run_in_open_session(
 
         _log_in_container(session, task_id, config, "script_start")
         t_run_start = time.monotonic()
-        _smoke_check_loader_modules(session, config, task_id)
+        # 镜像预装：装载器冒烟导入已删除——装载器构建期预装并经启动期
+        # 摘要核对（verify_runtime_image_platform），任务期不再重复验证。
         if install_libraries:
             # Phase 1: dynamic install via llm-sandbox's install(). Failure
             # raises; the container is destroyed after this run and never

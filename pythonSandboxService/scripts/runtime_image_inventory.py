@@ -313,6 +313,27 @@ def packages_for_library_set(actual_inventory: Dict[str, Any]) -> List[Dict[str,
     return entries
 
 
+def package_apis_wire_document(
+    finance_version: str, finance_api_version: str
+) -> List[Dict[str, str]]:
+    """构建 OCI ``com.alphafrog.runtime.packageApis`` 标签的 wire 形态文档。
+
+    wire 形态与运行期 ``execution_environment.package_apis`` 一致：``name``
+    用模块名 ``alphafrog_finance``（Java 侧 FinanceEnvironmentVerifier /
+    FinanceRecordChannelConfigLoader 精确匹配这个名字），不是 PEP 503 归一
+    形态 ``alphafrog-finance``；归一只用于构建期清单身份比较。version 与
+    apiVersion 来自已被 fail-closed 验证过的 runtime 源码常量。
+    """
+    module_name = FINANCE_PACKAGE_NAME.replace("-", "_")
+    return [
+        {
+            "name": module_name,
+            "version": finance_version,
+            "apiVersion": finance_api_version,
+        }
+    ]
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="runtime_image_inventory.py",
@@ -345,6 +366,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--packages-out",
         help="write the verified packages array (library-set input) here (--verify)",
+    )
+    parser.add_argument(
+        "--package-apis-out",
+        help=(
+            "write the packageApis OCI label document (wire shape: "
+            '[{"name","version","apiVersion"}], module-name form) here (--verify)'
+        ),
     )
     return parser
 
@@ -395,6 +423,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         entries = packages_for_library_set(actual_inventory)
         with open(args.packages_out, "w", encoding="utf-8") as handle:
             json.dump(entries, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+    if args.package_apis_out:
+        # wire 形态、紧凑单行 JSON：docker_build.sh 原样读入并作为阶段 2 的
+        # build arg 传给 Dockerfile LABEL（值内不能有换行）。
+        document = package_apis_wire_document(finance_version, finance_api_version)
+        with open(args.package_apis_out, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, ensure_ascii=False, separators=(",", ":"))
             handle.write("\n")
     actual_names = {
         package.get("name") for package in actual_inventory.get("packages") or []

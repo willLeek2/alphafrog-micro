@@ -23,11 +23,7 @@ from app.security import (  # noqa: E402
     ConfigurationError,
     validate_dynamic_install_safety,
 )
-from app.sandbox_runner import (  # noqa: E402
-    SANDBOX_LOADER_FILES,
-    _loader_smoke_check_command,
-    run_in_open_session,
-)
+from app.sandbox_runner import run_in_open_session  # noqa: E402
 
 
 def _test_config() -> SandboxConfig:
@@ -96,16 +92,9 @@ def _bomb_copy_to_runtime(source, dest_path):
 
 
 class SandboxRunnerLoaderTest(unittest.TestCase):
-    def test_loader_files_cover_runtime_modules(self) -> None:
-        self.assertIn("af_dataset_loader.py", SANDBOX_LOADER_FILES)
-        self.assertIn("dataset_manifest.py", SANDBOX_LOADER_FILES)
-
-    def test_loader_smoke_check_command_imports_from_workdir(self) -> None:
-        command = _loader_smoke_check_command(_test_config())
-        self.assertIn("sys.path.insert(0,", command)
-        self.assertIn("/sandbox", command)
-        self.assertIn("from af_dataset_loader import load_manifest", command)
-        self.assertIn("sandbox_loader_ok", command)
+    # 镜像预装：装载器两脚本的任务期拷入与冒烟导入已删除（清单与导入
+    # 语义改由 tests/test_platform_manifest.py 与预装目录核对覆盖），
+    # 原有的 loader 文件清单 / 冒烟命令用例随之删除。
 
     def test_user_code_with_future_import_is_not_rewritten(self) -> None:
         user_code = 'from __future__ import annotations\nprint("ok")\n'
@@ -171,6 +160,95 @@ class SandboxRunnerLoaderTest(unittest.TestCase):
         self.assertEqual(usage["exit_reason"], "SUCCEEDED")
         self.assertEqual(usage["queue_wait_millis"], 0)
         self.assertIn("attribution_complete", usage)
+
+
+class PreinstalledPlatformNoTaskCopyTest(unittest.TestCase):
+    """镜像预装后的任务期契约：装载器/包装器不再逐任务拷入，冒烟导入
+    不再执行（每任务少 12 次 exec、8 次 put_archive 中的装载器部分：
+    mkdir -p /sandbox + 2 次拷贝 + 1 次冒烟导入）。"""
+
+    def _config(self, **overrides) -> SandboxConfig:
+        base = SandboxConfig(
+            data_dir=__import__("pathlib").Path("data/agent_datasets"),
+            max_concurrency=1,
+            execution_timeout_seconds=5.0,
+            memory_limit="512m",
+            memswap_limit="512m",
+            docker_backend="docker",
+            workdir="/sandbox",
+            log_level="INFO",
+            sandbox_image="alphafrog-sandbox-runtime:latest",
+            skip_environment_setup=True,
+            preinstalled_libraries=frozenset(),
+            container_max_concurrency=1,
+            workspace_root="/sandbox/runs",
+            compat_input_path_enabled=True,
+        )
+        return replace(base, **overrides)
+
+    def test_legacy_path_no_longer_copies_loader_or_smoke_imports(self) -> None:
+        class _FakeOutput:
+            exit_code = 0
+            stdout = ""
+            stderr = ""
+
+        class _FakeRunResult:
+            exit_code = 0
+            stdout = "done"
+            stderr = ""
+
+        class RecordingSession:
+            container_id = "container-preinstall"
+
+            def __init__(self) -> None:
+                self.commands: list[str] = []
+                _equip_nonroot(self)
+
+            def execute_command(self, command: str) -> _FakeOutput:
+                self.commands.append(command)
+                return _FakeOutput()
+
+            def copy_to_runtime(self, source: str, dest_path: str) -> None:
+                _bomb_copy_to_runtime(source, dest_path)
+
+            def install(self, libraries) -> None:
+                return None
+
+            def run(self, code: str, libraries, timeout: float) -> _FakeRunResult:
+                return _FakeRunResult()
+
+        session = RecordingSession()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            dataset_dir = data_dir / "ds1"
+            dataset_dir.mkdir()
+            (dataset_dir / "ds1.csv").write_text("x\n1\n", encoding="utf-8")
+            (dataset_dir / "ds1.meta.json").write_text("{}", encoding="utf-8")
+            config = replace(self._config(), data_dir=data_dir)
+            result = run_in_open_session(
+                config,
+                session,
+                "task-preinstall",
+                ["ds1"],
+                "print('done')",
+                None,
+                5,
+            )
+
+        joined_commands = "\n".join(session.commands)
+        # 冒烟导入删除：不再有 af_dataset_loader 的容器内 import 探针。
+        self.assertNotIn("from af_dataset_loader import", joined_commands)
+        self.assertNotIn("sandbox_loader_ok", joined_commands)
+        # 装载器拷贝删除：mkdir -p /sandbox（create_sandbox_module_dir）与
+        # 两个装载器文件的 put_archive 都不再出现。
+        self.assertNotIn("create_sandbox_module_dir", joined_commands)
+        staged_destinations = [dest for _payload, dest in session.container.calls]
+        for forbidden in ("af_dataset_loader.py", "dataset_manifest.py"):
+            self.assertFalse(
+                any(dest.endswith(forbidden) for dest in staged_destinations),
+                f"装载器文件 {forbidden} 不应再逐任务拷入：{staged_destinations}",
+            )
+        self.assertEqual(result["exit_code"], 0)
 
 
 class SandboxRunnerPostInstallReCollectionTest(unittest.TestCase):

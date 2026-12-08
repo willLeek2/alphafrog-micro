@@ -125,10 +125,50 @@ OCI labels written by `Dockerfile.runtime`:
 | `com.alphafrog.librarySetDigest` | precomputed librarySetDigest |
 | `com.alphafrog.methodSpecIndexDigest` | MethodSpec index digest |
 | `com.alphafrog.baseImageDigest` | verified base-image digest |
+| `com.alphafrog.runtime.platformScriptsDigest` | 七个预装平台脚本的整体摘要（`app/platform_manifest.py` 计算，服务启动期核对） |
+| `com.alphafrog.runtime.packageApis` | 包 API 事实（wire 形态 JSON 数组 `[{"name","version","apiVersion"}]`，`name` 用模块名 `alphafrog_finance`） |
 
 `sbomDigest` is intentionally **not** a label: the SBOM is generated from the
 finished image, so its digest can only be recorded in the external mapping —
 writing it back into the image would require a rebuild (self-reference).
+
+## 3b. 预装平台脚本
+
+构建期把七个平台脚本预装进镜像 `/opt/alphafrog/sandbox-platform/`：装载器
+`af_dataset_loader.py`、`dataset_manifest.py` 在顶层，包装器五模块
+（`__init__.py`、`output_capture.py`、`bounded_exec_wrapper.py`、
+`capture_reader.py`、`payload_contract.py`）在 `app/` 子目录；预装目录随已通过
+冒烟与库清单核对的阶段 1 镜像进入阶段 2（阶段 2 不再重新复制），阶段 2 把
+文件统一收紧为 `chmod 0444`（root 所有，任务用户只读）。
+任务期不再逐任务拷贝这些文件，也不再执行 `pip list` 扫描与
+`import alphafrog_finance` 探针。
+
+构建期核对（fail-closed）：
+
+1. `docker_build.sh` 用 `app/platform_manifest.py`（bash 与服务端同一实现）
+   把清单写到 `.runtime-build/platform-scripts.json` 并算出整体摘要
+   （按文件名排序逐个 `名字:sha256\n` 拼接后再取 sha256，带 `sha256:` 前缀）；
+2. 阶段 1 `COPY` 平台脚本、清单与摘要器；构建期冒烟
+   `scripts/smoke_runtime_image.py` 增加「从预装目录 import 七个模块 +
+   逐文件 sha256 与清单比对」，不一致构建失败；
+3. 阶段 2 在镜像内用同一个 `platform_manifest.py` 对安装好的文件重算摘要，
+   与宿主写入的 `AF_PLATFORM_SCRIPTS_DIGEST` 核对（同 index.json 的
+   in-image re-hash 手法），并把摘要与 packageApis 写进 OCI 标签；
+   packageApis 文档由 `runtime_image_inventory.py --package-apis-out`
+   从已验证的 finance 版本/apiVersion 按 wire 形态写出（模块名
+   `alphafrog_finance`，Java 侧精确匹配）。
+
+服务启动期核对（`app/runtime_image_verify.verify_runtime_image_platform`）：
+inspect 配置的 `AF_SANDBOX_IMAGE`，比对 `platformScriptsDigest` 标签与服务
+自身七个文件，缺失/形态非法/不一致即拒绝启动（「运行镜像与服务版本不匹配，
+请用同一提交重建运行镜像」）；`packageApis` 与 `librarySetDigest` 标签解析
+后缓存到进程级 `RuntimeImagePlatformFacts`，任务期组装
+`execution_environment` 直接取用（`image_digest` 仍读容器实际镜像，不一致
+按环境事实未知处理）。
+
+**部署顺序**：先构建运行镜像并配置 `AF_SANDBOX_IMAGE`，再升级服务；老服务＋
+新镜像安全，新服务＋老镜像会被启动期核对拒绝。阶段 2 在 `:latest` 之外另打
+可读版本号标签 `alphafrog-sandbox-runtime:<git 短号 12 位>`（git 不可用时只打 `:latest`；部署仍绑定不可变 Image ID）。
 
 ## 4. Immutable image ID and the external digest mapping
 

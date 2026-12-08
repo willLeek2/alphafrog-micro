@@ -157,10 +157,20 @@ release gate.
 Runtime artifacts (outside the image):
   .runtime-build/library-set.json      (verified ACTUAL inventory)
   .runtime-build/verified-packages.json
+  .runtime-build/package-apis.json     (packageApis OCI label document)
+  .runtime-build/platform-scripts.json (preinstalled platform scripts manifest)
   .runtime-build/image-inventory.json
   .runtime-build/image-id
   .runtime-build/image-digest-mapping.json
   .runtime-build/sbom.json   (only when syft is installed)
+
+镜像预装：七个平台脚本构建期 COPY 进镜像
+/opt/alphafrog/sandbox-platform/（root 所有、文件 0444），并以 OCI 标签
+com.alphafrog.runtime.platformScriptsDigest（与服务端 app/platform_manifest.py
+同一实现计算）和 com.alphafrog.runtime.packageApis（wire 形态包 API 事实）
+写入镜像；服务启动期核对标签，不一致拒绝启动。阶段 2 在 :latest 之外还会打
+alphafrog-sandbox-runtime:<git 短号 12 位> 的可读版本号标签（部署仍绑定
+不可变 Image ID，git 不可用时只打 :latest）。
 EOF
 }
 
@@ -348,6 +358,23 @@ build_runtime_image() {
   lock_digest="$(file_sha256 "$lock_file")"
   echo "[pythonSandbox] lockDigest=${lock_digest} (${lock_file})"
 
+  # 1b) 镜像预装：七个平台脚本的清单与整体摘要。
+  #     清单写到 .runtime-build/platform-scripts.json（阶段 1 COPY 进镜像供
+  #     构建期冒烟逐文件核对，阶段 2 COPY 到 /opt/alphafrog/runtime/）；
+  #     摘要作为阶段 2 的 OCI 标签 com.alphafrog.runtime.platformScriptsDigest
+  #     写进镜像。bash 侧与 Python 服务侧（启动期核对）调用同一个
+  #     app/platform_manifest.py，摘要按构造一致。
+  local platform_scripts_manifest="$out_dir/platform-scripts.json"
+  local platform_scripts_digest
+  if ! platform_scripts_digest="$(python3 "$SCRIPT_DIR/app/platform_manifest.py" \
+      --app-dir "$SCRIPT_DIR/app" \
+      --manifest-out "$platform_scripts_manifest")"; then
+    echo "[pythonSandbox] ERROR: platform scripts manifest computation FAILED (fail-closed)." >&2
+    exit 1
+  fi
+  require_sha256_value "platformScriptsDigest" "$platform_scripts_digest"
+  echo "[pythonSandbox] platformScriptsDigest=${platform_scripts_digest} (${platform_scripts_manifest})"
+
   # 2) baseImageDigest: verified digest pinned by frog at release time (Spec §12).
   #    The REPLACE_WITH_... placeholder makes an unverified build impossible to
   #    mistake for a real one; the release gate fails until it is replaced.
@@ -509,6 +536,18 @@ print(match.group(1))
     build_revision="git:$(git -C "$REPO_ROOT" rev-parse --verify HEAD)"
   fi
 
+  # 6b) 可读版本号标签：运行镜像历史上只有 :latest 别名，阶段 2 在 :latest 之外
+  #     再打 alphafrog-sandbox-runtime:<git 短号 12 位>。
+  #     部署仍绑定不可变 Image ID，AF_SANDBOX_IMAGE_TAG_CHECK 语义不变；
+  #     git 不可用时只打 :latest。
+  local runtime_version_tag_args=()
+  if [ -n "$build_revision" ]; then
+    local runtime_short_sha="${build_revision#git:}"
+    runtime_short_sha="${runtime_short_sha:0:12}"
+    runtime_version_tag_args=(-t "alphafrog-sandbox-runtime:${runtime_short_sha}")
+    echo "[pythonSandbox] readable version tag: alphafrog-sandbox-runtime:${runtime_short_sha}"
+  fi
+
   # 7) FROM ref: local-image-id mode intentionally uses the local base tag;
   #    strict-release uses the verified digest and falls back to the bare tag
   #    only behind its explicit incomplete-build development switch.
@@ -572,12 +611,14 @@ print(match.group(1))
     exit 1
   fi
   local verified_packages_file="$out_dir/verified-packages.json"
+  local package_apis_file="$out_dir/package-apis.json"
   if ! python3 "$inventory_script" \
       --verify \
       --lock "$lock_file" \
       --actual-json "$inventory_file" \
       --finance-init "$SCRIPT_DIR/runtime/src/alphafrog_finance/__init__.py" \
-      --packages-out "$verified_packages_file"; then
+      --packages-out "$verified_packages_file" \
+      --package-apis-out "$package_apis_file"; then
     echo "[pythonSandbox] ERROR: image inventory does NOT match the expected library set (fail-closed, Spec §12 R2-2)." >&2
     exit 1
   fi
@@ -593,6 +634,12 @@ print(match.group(1))
   local library_set_digest
   library_set_digest="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["librarySetDigest"])' "$out_dir/library-set.json")"
   echo "[pythonSandbox] librarySetDigest=${library_set_digest} (verified actual inventory)"
+
+  # 11b) packageApis 标签文档（wire 形态、紧凑单行 JSON）。由上一步的
+  #      --package-apis-out 从已验证的 finance 版本/apiVersion 写出。
+  local package_apis_json
+  package_apis_json="$(cat "$package_apis_file")"
+  echo "[pythonSandbox] packageApis=${package_apis_json}"
 
   # 12) PHASE 2 build: BuildKit does not resolve a bare local sha256:<Image
   #     ID> in FROM; it treats that text as a registry reference. Create a
@@ -636,6 +683,7 @@ print(match.group(1))
   # concurrent/manual build at any time).
   if ! run_docker_build \
     -t alphafrog-sandbox-runtime:latest \
+    ${runtime_version_tag_args[@]+"${runtime_version_tag_args[@]}"} \
     -f "$SCRIPT_DIR/Dockerfile.runtime" \
     --iidfile "$iid_file" \
     --build-arg "RUNTIME_BASE_IMAGE_REF=${runtime_base_image_ref}" \
@@ -644,6 +692,8 @@ print(match.group(1))
     --build-arg "AF_LOCK_DIGEST=${lock_digest}" \
     --build-arg "AF_METHOD_SPEC_INDEX_DIGEST=${method_spec_index_digest}" \
     --build-arg "AF_LIBRARY_SET_DIGEST=${library_set_digest}" \
+    --build-arg "AF_PLATFORM_SCRIPTS_DIGEST=${platform_scripts_digest}" \
+    --build-arg "AF_PACKAGE_APIS_JSON=${package_apis_json}" \
     "$SCRIPT_DIR"; then
     echo "[pythonSandbox] ERROR: phase-2 runtime image build FAILED." >&2
     docker image rm "$install_stage_ref" >/dev/null 2>&1 || true

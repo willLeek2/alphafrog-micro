@@ -413,7 +413,6 @@ class SitecustomizeWriteRemovedTest(unittest.TestCase):
             [],  # dataset_ids（V1.5 需求 02 第七步起没有 files 形参）
             paths_dataset_csv=None,
             path_manifest_csv=None,
-            copy_loader_modules=False,
         )
         sitecustomize_writes = [
             (src, dest) for src, dest in captured_writes

@@ -44,6 +44,8 @@ import types
 import unittest
 import uuid
 from dataclasses import replace
+from shlex import quote as shlex_quote
+from shlex import split as shlex_split
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -108,6 +110,7 @@ from app.sandbox_runner import (  # noqa: E402
     _run_bounded_wrapper_path,
     _sh_script,
     _stage_bounded_wrapper,
+    _wrapper_run_command,
     run_in_open_session,
     validate_effective_output_limits,
 )
@@ -145,6 +148,52 @@ def _test_config(root: Path, *, skip_environment_setup: bool) -> SandboxConfig:
         workspace_root=f"{root}/sandbox/runs",
         compat_input_path_enabled=True,
     )
+
+
+# === 镜像预装：本机侧的预装目录替身 ======================================
+# 生产里包装器从镜像预装目录 /opt/alphafrog/sandbox-platform 以
+# `python -m app.bounded_exec_wrapper` 运行（sandbox_runner.SANDBOX_PLATFORM_DIR）。
+# 本机测试没有该目录，这里按镜像布局物化一份（装载器在顶层、包装器五模块在
+# app/ 子目录），并把模块常量 patch 到它，功能链路因此走的是与生产完全相同的
+# 命令形态与导入路径。
+_PLATFORM_NESTED_NAMES = frozenset(
+    {
+        "__init__.py",
+        "output_capture.py",
+        "bounded_exec_wrapper.py",
+        "capture_reader.py",
+        "payload_contract.py",
+    }
+)
+_PLATFORM_TOP_NAMES = frozenset({"af_dataset_loader.py", "dataset_manifest.py"})
+
+
+def _materialize_platform_dir(root: Path) -> Path:
+    """按镜像内布局把七个平台脚本物化到 <root>/sandbox-platform。"""
+    platform_dir = root / "sandbox-platform"
+    (platform_dir / "app").mkdir(parents=True, exist_ok=True)
+    app_source = Path(_SERVICE_ROOT) / "app"
+    for name in sorted(_PLATFORM_NESTED_NAMES | _PLATFORM_TOP_NAMES):
+        source = app_source / name
+        target = (
+            platform_dir / "app" / name
+            if name in _PLATFORM_NESTED_NAMES
+            else platform_dir / name
+        )
+        shutil.copy(source, target)
+    return platform_dir
+
+
+def _patch_platform_dir(testcase) -> Path:
+    """物化预装目录并把 sandbox_runner.SANDBOX_PLATFORM_DIR 指过去
+    （setUp 里调用，addCleanup 自动还原）。"""
+    platform_dir = _materialize_platform_dir(testcase.root)
+    patcher = mock.patch.object(
+        sandbox_runner, "SANDBOX_PLATFORM_DIR", str(platform_dir)
+    )
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    return platform_dir
 
 
 class HostArchiveContainer:
@@ -304,7 +353,8 @@ class RecordingFakeContainerSession(FakeContainerSession):
 
     The wrapper-tail envelope rides the wrapper run's OWN stdout; tests that
     pin the stdout discipline (PIN 2) or the no-flood regression need the raw
-    wrapper-run output, so every ``run_wrapper.py`` execution is captured.
+    wrapper-run output, so every wrapper execution
+    (``python -m app.bounded_exec_wrapper``) is captured.
     """
 
     def __init__(self, root: Path, *, skip_environment_setup: bool) -> None:
@@ -313,7 +363,9 @@ class RecordingFakeContainerSession(FakeContainerSession):
 
     def execute_command(self, command: str, workdir=None):
         output = super().execute_command(command, workdir)
-        if sandbox_runner.WRAPPER_BOOTSTRAP_NAME in command:
+        # 包装器以 `python -m app.bounded_exec_wrapper` 运行（预装目录），
+        # 不再有任务本地的 run_wrapper.py 引导脚本——按 -m 模块名识别包装器执行。
+        if "app.bounded_exec_wrapper" in command:
             self.wrapper_outputs.append(output)
         return output
 
@@ -348,6 +400,9 @@ class WrapperPathFunctionalTest(unittest.TestCase):
         # child's os.getcwd() reports the real path.
         self.root = Path(self._tmp.name).resolve()
         _make_dataset(self.root)
+        # 任务不再拷贝装载器/包装器——把预装目录替身指到本用例的临时根，
+        # 功能测试走与生产一致的命令形态（PYTHONPATH=<预装目录> -m app.…）。
+        self._platform_dir = _patch_platform_dir(self)
         # D11 (task #108): the host-backed fake session cannot create /run
         # (read-only host root).  Point the task control root at a writable
         # dir under this test's root; runner and wrapper read the SAME env
@@ -471,6 +526,9 @@ class WrapperStagingTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-wiring-stage-")
         self.root = Path(self._tmp.name).resolve()
+        # 预装目录替身（镜像布局），_stage_bounded_wrapper 写入
+        # loaderPythonPath 时指向它而不是任务工作区。
+        self.platform_dir = _patch_platform_dir(self)
         self.config = _test_config(self.root, skip_environment_setup=False)
         self.session = FakeContainerSession(
             self.root, skip_environment_setup=False
@@ -515,7 +573,9 @@ class WrapperStagingTest(unittest.TestCase):
                 "AF_TASK_TMP_DIR": f"{self.task_workspace}/tmp",
                 "AF_TASK_METRICS_PATH": f"{self.task_workspace}/metrics/loader_metrics.jsonl",
             },
-            loaderPythonPath=self.config.workdir.rstrip("/"),
+            # 装载器/包装器已预装进镜像，loaderPythonPath 固定指向预装
+            # 目录，不再指向任务工作区。
+            loaderPythonPath=sandbox_runner.SANDBOX_PLATFORM_DIR,
         ).wrapper_input_payload()
         self.assertEqual(staged, expected)
         # sourceRevision is Task metadata, never part of the wrapper input.
@@ -525,13 +585,19 @@ class WrapperStagingTest(unittest.TestCase):
             Path(self.task_workspace, "user_script.py").read_text(encoding="utf-8"),
             "print('hi')",
         )
-        # The task-local wrapper package is complete.
-        pkg_dir = Path(self.task_workspace, "bounded-wrapper", "app")
-        for name in sandbox_runner.WRAPPER_MODULE_FILES:
-            self.assertTrue((pkg_dir / name).is_file(), name)
-        self.assertTrue(
-            Path(self.task_workspace, "bounded-wrapper", "run_wrapper.py").is_file()
+        # 任务工作区只 stage 两个文件——user_script.py 与 wrapper-input.json；
+        # 不再有任务本地的 bounded-wrapper/ 包装器包与 run_wrapper.py 引导脚本。
+        staged_entries = sorted(p.name for p in Path(self.task_workspace).iterdir())
+        self.assertEqual(["user_script.py", "wrapper-input.json"], staged_entries)
+        self.assertFalse(
+            (Path(self.task_workspace) / "bounded-wrapper").exists(),
+            "任务工作区不得再出现任务本地包装器包目录",
         )
+        # put_archive 只发生两次（两文件各一次），且目的地不含包装器包目录。
+        archive_dests = [entry[0] for entry in self.session.container.archive_entries]
+        self.assertEqual(2, len(archive_dests))
+        for dest in archive_dests:
+            self.assertFalse("bounded-wrapper" in dest, dest)
 
     def test_interpreter_resolution_mirrors_llm_sandbox(self):
         # skip_environment_setup=True -> plain `python`, no existence probe.
@@ -558,91 +624,73 @@ class WrapperStagingTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _resolve_wrapper_interpreter(self.session, self.config, "t")
 
-    def test_staged_wrapper_package_imports_cleanly_without_repo_source(self):
-        """D15-B round-5 (codex cc97f2e6 MUST-FIX): prove the staged wrapper
-        package is SELF-CONTAINED — actually IMPORT ``app.bounded_exec_wrapper``
-        from the staged pkg with NO repo source on sys.path.
-
-        Pre-round-5 regression: the round-4 commit added a new
-        ``app.payload_contract`` module that ``bounded_exec_wrapper.py``
-        imports at startup, but did not add it to
-        ``sandbox_runner.WRAPPER_MODULE_FILES``. The production staging
-        loop (sandbox_runner.py ``_stage_bounded_wrapper``) iterates that
-        list to decide which files to copy into the task-local
-        ``bounded-wrapper/app/`` dir, so ``payload_contract.py`` was NOT
-        staged. At child startup ``run_wrapper.py`` would have failed
-        with ``ModuleNotFoundError: app.payload_contract``.
-
-        The existing wiring check at lines 424-427
-        (``for name in WRAPPER_MODULE_FILES: assertTrue(pkg_dir/name)``)
-        did NOT catch this — it walks the SAME incomplete list production
-        uses to stage, so a file missing from the list is also missing
-        from the assertion set. The bug was a self-consistent check
-        masking an incomplete manifest.
-
-        The positive test below simulates production end-to-end:
-          1. Stage the wrapper via the real ``_stage_bounded_wrapper``.
-          2. Subprocess a python that adds the staged pkg dir to
-             sys.path[0] and imports ``app.bounded_exec_wrapper``.
-          3. Assert the import succeeds AND ``app.__file__`` resolves
-             inside the staged pkg (so a stray ``app`` package in
-             site-packages cannot give a false positive).
-
-        If a future change adds a new transitive dep to
-        ``bounded_exec_wrapper.py`` without updating
-        ``WRAPPER_MODULE_FILES``, this test fails immediately at the
-        import line.
-        """
-        # Stage the wrapper via the production code path.
+    def test_preinstalled_platform_package_imports_cleanly(self):
+        """本用例替代原 D15-B round-5 的 staged 自包含导入用例：包装器不再
+        按任务拷贝，改为从镜像预装目录导入。这里证明预装替身目录是
+        SELF-CONTAINED —— 与生产完全一致的命令形态（PYTHONPATH=<预装目录>
+        + cwd=任务工作区 + ``python -m app.bounded_exec_wrapper``）下，
+        ``app`` 包必须解析到预装目录，而不是测试进程仓库源码。"""
+        # 走生产代码路径生成 wrapper-input.json 与 user_script.py。
         _stage_bounded_wrapper(
             self.session,
             self.config,
             "task-import-probe",
             self.task_workspace,
-            "print('hi')",
+            "print('stage-ok')",
             30.0,
             dict(_LIMITS),
         )
-        staged_pkg_root = Path(self.task_workspace, "bounded-wrapper")
-
-        # Build a minimal clean env: drop inherited PYTHONPATH/PYTHONHOME
-        # so the test runner's own cwd (the repo source, where the full
-        # app/ package lives) cannot leak into the subprocess. -E below
-        # also ignores them, but belt-and-suspenders.
-        clean_env = {
-            "PATH": os.environ.get("PATH", ""),
-        }
-        # -E: ignore PYTHON* env vars; -c: run code string. The code
-        # explicitly adds the staged pkg to sys.path[0] (mirroring what
-        # production's run_wrapper.py does), then imports
-        # bounded_exec_wrapper + payload_contract + asserts the loaded
-        # `app` package came from the staged pkg, not site-packages.
-        result = subprocess.run(
-            [sys.executable, "-E", "-c",
-             "import sys; "
-             f"sys.path.insert(0, {str(staged_pkg_root)!r}); "
-             "import app; "
-             f"assert app.__file__ is not None and app.__file__.startswith("
-             f"{str(staged_pkg_root)!r}), "
-             f"'app loaded from wrong location: ' + (app.__file__ or 'None'); "
-             "import app.bounded_exec_wrapper; "
-             "from app import payload_contract; "
-             "print('imports OK from staged pkg')"],
-            cwd=str(staged_pkg_root.parent),
-            env=clean_env,
-            capture_output=True,
-            timeout=30,
+        interpreter = _resolve_wrapper_interpreter(
+            self.session, self.config, "task-import-probe"
         )
+        command = _wrapper_run_command(
+            self.config, self.task_workspace, interpreter
+        )
+        result = self.session.execute_command(command, workdir=self.task_workspace)
         self.assertEqual(
-            result.returncode, 0,
-            f"staged wrapper package is NOT self-contained — a transitive "
-            f"import failed. This means WRAPPER_MODULE_FILES in "
-            f"sandbox_runner.py is missing a module that "
-            f"bounded_exec_wrapper.py imports at startup. In production "
-            f"(task-local staging) the wrapper would fail with the same "
-            f"ModuleNotFoundError at child startup. "
-            f"stderr={result.stderr.decode('utf-8', 'replace')[:2048]!r}",
+            0, result.exit_code,
+            f"预装平台导入失败（生产命令形态下）：stderr={result.stderr[:2048]!r}",
         )
+        # 包装器 stdout 是捕获信封（wrapper-tail 模型），用户输出在
+        # stdout.bin 里 base64 携带——解开确认用户脚本真的在预装导入路径下
+        # 跑通了。
+        envelope = json.loads(result.stdout)
+        self.assertEqual(
+            b"stage-ok\n",
+            base64.b64decode(envelope["files"]["stdout.bin"]),
+        )
+        # 执行点必须是 -m 模块形态（不再有 run_wrapper.py 引导脚本）。
+        self.assertIn("-m app.bounded_exec_wrapper", command)
+
+    def test_wrapper_run_command_shape_preinstalled_module_invocation(self):
+        """_wrapper_run_command 生成的命令形态——
+        ``sh -lc`` 包裹、整段脚本作为唯一引号参数；脚本内容为 set -e +
+        cd 任务工作区 + ``PYTHONPATH=<预装目录> <解释器> -m
+        app.bounded_exec_wrapper <wrapper-input.json>``。"""
+        command = _wrapper_run_command(
+            self.config,
+            "/sandbox/task-x",
+            "python",
+        )
+        # 保持既有 sh -lc 形态：sh -lc + 恰好一个引号包裹的脚本 token。
+        self.assertTrue(command.startswith("sh -lc "))
+        tokens = shlex_split(command)
+        self.assertEqual(3, len(tokens))
+        self.assertEqual(["sh", "-lc"], tokens[:2])
+        script = tokens[2]
+        self.assertIn("set -e", script)
+        self.assertIn("cd " + shlex_quote("/sandbox/task-x"), script)
+        # PYTHONPATH 取模块级常量（本类 setUp 把它 patch 到替身目录，断言
+        # 用同一来源，保证「预装目录常量」就是命令里的那一个值）。
+        self.assertIn(
+            "PYTHONPATH="
+            + shlex_quote(sandbox_runner.SANDBOX_PLATFORM_DIR)
+            + " python -m app.bounded_exec_wrapper "
+            + shlex_quote("/sandbox/task-x/wrapper-input.json"),
+            script,
+        )
+        self.assertNotIn("run_wrapper", script)
+        self.assertNotIn("bounded-wrapper", script)
 
 
 class CaptureReadbackTest(unittest.TestCase):
@@ -1439,6 +1487,8 @@ class CaptureTamperingWiringTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-tamper-test-")
         self.root = Path(self._tmp.name).resolve()
         _make_dataset(self.root)
+        # 包装器/捕获读取器从预装目录导入（替身目录见 _patch_platform_dir）。
+        self._platform_dir = _patch_platform_dir(self)
         # D11: host fake session cannot create /run — see WrapperPathFunctionalTest.
         self._saved_control_root = os.environ.get("AF_TASK_CONTROL_ROOT")
         os.environ["AF_TASK_CONTROL_ROOT"] = str(self.root / "task-control")
@@ -1605,19 +1655,29 @@ class CaptureTamperingWiringTest(unittest.TestCase):
     # --- wrapper-tail P0 regression + stdout discipline (PIN 1 / PIN 2) ---
 
     def test_overwritten_capture_reader_is_never_executed_regression(self):
-        """P0 regression repro: user code overwrites the staged
-        bounded-wrapper/app/capture_reader.py with an unbounded-flood script
-        and exits 0.  Under the OLD design the runner executed that
-        attacker-controlled file after user code exited, letting it flood
-        the exec stdout and forge the envelope.  Wrapper-tail model: the
-        reader was imported pre-spawn (PIN 1) and is NEVER executed as a
-        process after user code ran — the readback stays bounded and
-        genuine, and the flood payload appears nowhere host-side.
+        """P0 regression repro: user code overwrites capture_reader.py with an
+        unbounded-flood script and exits 0.  Under the OLD design the runner
+        executed that attacker-controlled file after user code exited,
+        letting it flood the exec stdout and forge the envelope.
+        Wrapper-tail model: the reader was imported pre-spawn (PIN 1) and is
+        NEVER executed as a process after user code ran — the readback stays
+        bounded and genuine, and the flood payload appears nowhere host-side.
+
+        说明：覆盖目标现在是预装目录里的 capture_reader.py。真实镜像里
+        该目录 root 所有、文件 0444，用户代码结构性无法写入；host 假环境里
+        替身目录与任务同 uid 可写，所以仍能落盘攻击物，用来证明 PIN 1
+        （启动期预导入）对覆盖攻击免疫。
         """
         flood_size = 200000
+        # 任务工作区（cwd）到预装替身目录的相对路径，与真实容器内
+        # 「任务工作区 → /opt/alphafrog/sandbox-platform」的关系同构。
+        task_workspace = f"{self.root}/sandbox/runs/task-tamper"
+        evil_path = os.path.relpath(
+            str(self._platform_dir / "app" / "capture_reader.py"), task_workspace
+        )
         code = (
             "import os\n"
-            "evil_path = os.path.join('bounded-wrapper', 'app', 'capture_reader.py')\n"
+            f"evil_path = {evil_path!r}\n"
             "evil_src = 'import sys\\n"
             f"sys.stdout.write(\"X\" * {flood_size})\\n"
             "sys.exit(0)\\n'\n"
@@ -1749,11 +1809,18 @@ class CaptureTamperingWiringTest(unittest.TestCase):
     def test_overwritten_wrapper_module_itself_is_harmless(self):
         """Overwriting bounded_exec_wrapper.py itself while the child runs
         is harmless: the wrapper code is already in memory, and nothing from
-        the task workspace is executed again after the child exits."""
+        the task workspace is executed again after the child exits.
+
+        说明：覆盖目标改为预装目录里的包装器模块（真实镜像里 root 所有
+        0444 写不进去；host 假环境里替身目录可写，仍能证明覆盖无效）。"""
+        task_workspace = f"{self.root}/sandbox/runs/task-tamper"
+        evil_path = os.path.relpath(
+            str(self._platform_dir / "app" / "bounded_exec_wrapper.py"),
+            task_workspace,
+        )
         code = (
             "import os\n"
-            "evil_path = os.path.join(\n"
-            "    'bounded-wrapper', 'app', 'bounded_exec_wrapper.py')\n"
+            f"evil_path = {evil_path!r}\n"
             "with open(evil_path, 'w', encoding='utf-8') as fh:\n"
             "    fh.write('import sys\\nsys.stdout.write(\"Y\" * 200000)\\n')\n"
             "print('still-alive')\n"
@@ -2008,6 +2075,8 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-ptask-test-")
         self.root = Path(self._tmp.name).resolve()
         _make_dataset(self.root)
+        # 包装器从预装目录替身运行（本机没有镜像内目录）。
+        _patch_platform_dir(self)
         # D11: host fake session cannot create /run — see WrapperPathFunctionalTest.
         self._saved_control_root = os.environ.get("AF_TASK_CONTROL_ROOT")
         os.environ["AF_TASK_CONTROL_ROOT"] = str(self.root / "task-control")
@@ -2136,8 +2205,9 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
         class TamperedReadbackSession(FakeContainerSession):
             # Wrapper-tail model: the envelope rides the wrapper run's OWN
             # stdout, so a forged readback means a forged wrapper-run output.
+            # 按 -m 模块名识别包装器执行（不再有 run_wrapper.py）。
             def execute_command(self, command, workdir=None):
-                if sandbox_runner.WRAPPER_BOOTSTRAP_NAME in command:
+                if "app.bounded_exec_wrapper" in command:
                     return SimpleNamespace(
                         exit_code=0, stdout=tampered_document, stderr=""
                     )
@@ -2290,6 +2360,8 @@ class SecurityFloorWiringTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-wiring-floor-")
         self.root = Path(self._tmp.name).resolve()
         _make_dataset(self.root)
+        # 包装器从预装目录替身运行。
+        _patch_platform_dir(self)
         # D11: host fake session cannot create /run — see WrapperPathFunctionalTest.
         self._saved_control_root = os.environ.get("AF_TASK_CONTROL_ROOT")
         os.environ["AF_TASK_CONTROL_ROOT"] = str(self.root / "task-control")

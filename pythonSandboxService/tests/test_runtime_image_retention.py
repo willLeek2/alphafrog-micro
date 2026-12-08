@@ -128,6 +128,7 @@ OCI_LIBRARY_SET_LABEL = "com.alphafrog.librarySetDigest"
 # Shared accept/reject vectors (single source of truth pinning identical
 # semantics at every digest-validation entry point, Spec §12 hardening).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(SANDBOX_SERVICE_ROOT))
 from digest_reference_vectors import (  # noqa: E402
     ACCEPT_REFS,
     MALFORMED_UNDER_DEV_REFS,
@@ -137,6 +138,7 @@ from digest_reference_vectors import (  # noqa: E402
     SHARED_SHELL_VALIDATOR,
     VALID_DEV_REFERENCES,
 )
+from app.platform_manifest import platform_scripts_digest  # noqa: E402
 
 RUNTIME_LABEL = "com.alphafrog.runtime"
 
@@ -197,6 +199,10 @@ DEFAULT_INVENTORY = {
         {"name": "python-dateutil", "version": "2.9.0"},
         {"name": "pytz", "version": "2024.2"},
         {"name": "scipy", "version": "1.17.0"},
+        # duckdb 1.5.6 在 requirements-image.lock 里（executeQuery 固定运行器
+        # 的预装引擎，1.5 线补丁加入）；fixture 必须与锁文件同步，否则
+        # inventory 门按「缺托管包」fail-closed。
+        {"name": "duckdb", "version": "1.5.6"},
     ],
     "apiVersion": "1.0",
     "duplicateNames": [],
@@ -2315,6 +2321,46 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
             (CANONICAL_FIXTURES_DIR / "index.json").read_bytes(),
             "the staged index.json must be the SAME bytes the digest was computed from",
         )
+        # 阶段 2 必须携带宿主对服务自身 app/ 七个
+        # 平台脚本重算的摘要（与 service 启动期核对用的是同一个算法、同一份
+        # 文件），以及构建期验证过的 packageApis JSON 文档。
+        expected_platform_digest = platform_scripts_digest(
+            SANDBOX_SERVICE_ROOT / "app"
+        )
+        self.assertIn(
+            f"AF_PLATFORM_SCRIPTS_DIGEST={expected_platform_digest}",
+            build_calls[1],
+            f"phase 2 missing the preinstalled platform scripts digest: {build_calls[1]}",
+        )
+        self.assertTrue(
+            any(
+                token.startswith("AF_PACKAGE_APIS_JSON=")
+                and '"name":"alphafrog_finance"' in token
+                for token in build_calls[1]
+            ),
+            f"phase 2 missing the packageApis label document: {build_calls[1]}",
+        )
+        # 可读版本号标签：阶段 2 在 :latest 之外再打
+        # alphafrog-sandbox-runtime:<git 提交号前 12 位>；构建目录不在 git
+        # 仓库里时脚本只打 :latest。
+        latest_index = build_calls[1].index("-t") if "-t" in build_calls[1] else -1
+        self.assertGreaterEqual(latest_index, 0, build_calls[1])
+        self.assertEqual("alphafrog-sandbox-runtime:latest", build_calls[1][latest_index + 1])
+        head_revision = subprocess.run(
+            ["git", "-C", str(SANDBOX_SERVICE_ROOT.parent), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head_revision.returncode == 0 and head_revision.stdout.strip():
+            self.assertEqual("-t", build_calls[1][latest_index + 2])
+            self.assertRegex(
+                build_calls[1][latest_index + 3],
+                r"^alphafrog-sandbox-runtime:[0-9a-f]{12}$",
+                f"phase 2 must also carry the readable git short tag: {build_calls[1]}",
+            )
+        else:
+            self.assertNotEqual("-t", build_calls[1][latest_index + 2], build_calls[1])
 
         run_calls = self.calls_for("run")
         smoke_calls = [c for c in run_calls if any("smoke_runtime_image.py" in t for t in c)]
@@ -2374,6 +2420,62 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
         self.assertLess(tag, tag_inspect, "the temporary tag must be inspected before use")
         self.assertLess(tag_inspect, phase2, "phase 2 must follow exact-ID tag verification")
         self.assertLess(phase2, untag, "the temporary tag must be removed after phase 2")
+
+    def test_package_apis_document_carries_module_name_and_verified_versions(self) -> None:
+        """构建期写出的 packageApis 文档（.runtime-build/package-apis.json）
+        必须是 wire 形态 JSON 数组、name 用模块名 alphafrog_finance（Java 侧
+        FinanceEnvironmentVerifier 精确匹配这个名字），version/apiVersion 取自
+        镜像内验证过的实际 inventory（默认 fixture：1.0.0 / 1.0）。"""
+        env = self.build_env(AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD="true")
+        result = self.run_build(env)
+        self.assertEqual(0, result.returncode, f"stdout={result.stdout}\nstderr={result.stderr}")
+        package_apis_file = RUNTIME_BUILD_DIR / "package-apis.json"
+        self.assertTrue(package_apis_file.is_file(), "package-apis.json was not written")
+        document = json.loads(package_apis_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [
+                {
+                    "name": "alphafrog_finance",
+                    "version": "1.0.0",
+                    "apiVersion": "1.0",
+                }
+            ],
+            document,
+        )
+        # 紧凑单行形态（Dockerfile 单引号 LABEL 承载的前提：值内无换行）。
+        self.assertNotIn("\n", package_apis_file.read_text(encoding="utf-8").strip())
+
+    def test_platform_scripts_manifest_matches_service_tree_digest(self) -> None:
+        """构建写出的 .runtime-build/platform-scripts.json 必须恰好
+        覆盖服务自身 app/ 的七个平台脚本，且宿主传给阶段 2 的
+        AF_PLATFORM_SCRIPTS_DIGEST 与服务侧 platform_scripts_digest(app/) 一致
+        （同一算法、同一份文件——这正是启动期核对能成立的同源前提）。"""
+        env = self.build_env(AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD="true")
+        result = self.run_build(env)
+        self.assertEqual(0, result.returncode, f"stdout={result.stdout}\nstderr={result.stderr}")
+        manifest_path = RUNTIME_BUILD_DIR / "platform-scripts.json"
+        self.assertTrue(manifest_path.is_file(), "platform-scripts.json was not written")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        app_dir = SANDBOX_SERVICE_ROOT / "app"
+        from app.platform_manifest import PLATFORM_SCRIPT_NAMES
+
+        self.assertEqual(
+            sorted(PLATFORM_SCRIPT_NAMES),
+            sorted(entry["name"] for entry in manifest),
+            "预装清单必须恰好覆盖七个平台脚本",
+        )
+        for entry in manifest:
+            self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+            payload = (app_dir / entry["name"]).read_bytes()
+            self.assertEqual(
+                hashlib.sha256(payload).hexdigest(),
+                entry["sha256"],
+                f"清单里 {entry['name']} 的 sha256 与服务自身文件不一致",
+            )
+        self.assertIn(
+            f"AF_PLATFORM_SCRIPTS_DIGEST={platform_scripts_digest(app_dir)}",
+            self.calls_for("build")[1],
+        )
 
     def test_phase2_failure_removes_temporary_bridge_tag(self) -> None:
         env = self.build_env(

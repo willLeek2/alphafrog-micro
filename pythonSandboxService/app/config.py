@@ -540,7 +540,7 @@ def load_config() -> SandboxConfig:
             )
     skip_environment_setup = _parse_bool(os.getenv("AF_SANDBOX_SKIP_ENVIRONMENT_SETUP"), default=True)
     preinstalled_libraries = frozenset(
-        item.strip().lower()
+        _normalize_preinstalled_library(item)
         for item in os.getenv(
             "AF_SANDBOX_PREINSTALLED_LIBRARIES",
             "numpy,pandas,matplotlib,scipy,duckdb",
@@ -779,3 +779,17 @@ def _parse_bool(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _normalize_preinstalled_library(item: str) -> str:
+    """预装库名归一：PEP 503 规则，与
+    sandbox_runner 的请求库名归一共用同一实现（``-``/``_``/``.`` 等价再小写）。
+    非法项（归一后为空）在启动配置阶段直接失败关闭。"""
+    from .platform_manifest import normalize_package_name
+
+    try:
+        return normalize_package_name(item)
+    except ValueError as exc:
+        raise ValueError(
+            "AF_SANDBOX_PREINSTALLED_LIBRARIES 含不可用的库名 %r：%s" % (item, exc)
+        ) from exc

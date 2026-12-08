@@ -49,6 +49,7 @@ from tests.test_bounded_wrapper_wiring import (  # noqa: E402
     FakeContainerSession,
     _LIMITS,
     _make_dataset,
+    _patch_platform_dir,
     _test_config,
 )
 from app import main, sandbox_runner  # noqa: E402
@@ -345,6 +346,8 @@ class WorkspaceFailureChainTests(StoreTestBase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         _make_dataset(self.root)
+        # 包装器从预装目录替身运行（本机没有镜像内目录）。
+        _patch_platform_dir(self)
         self.workspace_dir = self.root / "persistent"
         self.config = _test_config(self.root, skip_environment_setup=False)
         self.workspace_id = self.new_workspace("run-correct").workspace_id
@@ -361,7 +364,8 @@ class WorkspaceFailureChainTests(StoreTestBase):
 
             def execute_command(self, command, workdir=None):
                 output = super().execute_command(command, workdir)
-                if sandbox_runner.WRAPPER_BOOTSTRAP_NAME in command:
+                # 按 -m 模块名识别包装器执行（不再有 run_wrapper.py 引导脚本）。
+                if "app.bounded_exec_wrapper" in command:
                     if owner.protocol_mode == "lost":
                         return SimpleNamespace(exit_code=0, stdout="", stderr="")
                     if owner.protocol_mode == "wrapper_error":

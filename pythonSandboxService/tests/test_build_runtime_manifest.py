@@ -1115,5 +1115,207 @@ class InventoryGateDockerE2ETest(unittest.TestCase):
             )
 
 
+class PackageApisWireDocumentTest(unittest.TestCase):
+    """构建期 packageApis wire 文档（OCI 标签 com.alphafrog.runtime.packageApis
+    的值）的形状与模块名契约。"""
+
+    def module(self) -> "object":
+        return require_inventory_module()
+
+    def test_wire_document_uses_module_name_and_wire_shape(self) -> None:
+        module = self.module()
+        document = module.package_apis_wire_document("1.0.0", "1.0")
+        self.assertEqual(
+            [{"name": "alphafrog_finance", "version": "1.0.0", "apiVersion": "1.0"}],
+            document,
+            "wire 形态必须是 [{name, version, apiVersion}]，name 用模块名 "
+            "alphafrog_finance（Java 侧 FinanceEnvironmentVerifier 精确匹配）",
+        )
+        # name 不是 PEP 503 归一形态 alphafrog-finance。
+        self.assertNotEqual("alphafrog-finance", document[0]["name"])
+
+    def test_compact_single_line_json_has_no_quote_conflict(self) -> None:
+        """Dockerfile 用单引号承载 LABEL 值：文档必须能写成不含单引号的
+        紧凑单行 JSON。"""
+        module = self.module()
+        document = module.package_apis_wire_document("1.0.0", "1.0")
+        compact = json.dumps(document, separators=(",", ":"))
+        self.assertNotIn("'", compact)
+        self.assertNotIn("\n", compact)
+        self.assertEqual(document, json.loads(compact))
+
+
+class PlatformSmokeGateTest(unittest.TestCase):
+    """构建期冒烟里的预装平台脚本核对（host 侧跑真脚本、真文件）。
+
+    完整 smoke main() 里的 alphafrog_finance 导入只有在镜像里才成立，所以
+    这里直接驱动两个平台核对函数：verify_platform_scripts（纯文件 sha256
+    比对，进程内即可）与 verify_platform_imports（import 有进程级模块缓存
+    干扰，走隔离子进程）。
+    """
+
+    _NESTED_NAMES = frozenset(
+        {
+            "__init__.py",
+            "output_capture.py",
+            "bounded_exec_wrapper.py",
+            "capture_reader.py",
+            "payload_contract.py",
+        }
+    )
+    _TOP_NAMES = frozenset({"af_dataset_loader.py", "dataset_manifest.py"})
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="af-platform-smoke-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.platform_dir, self.manifest = self._materialize(self.root)
+
+    def _materialize(self, root: Path) -> tuple:
+        """按镜像布局物化七个平台脚本 + 用 app/platform_manifest.py 生成清单。"""
+        platform_dir = root / "sandbox-platform"
+        (platform_dir / "app").mkdir(parents=True)
+        app_source = SANDBOX_SERVICE_ROOT / "app"
+        for name in sorted(self._NESTED_NAMES | self._TOP_NAMES):
+            target = (
+                platform_dir / "app" / name
+                if name in self._NESTED_NAMES
+                else platform_dir / name
+            )
+            shutil.copy(app_source / name, target)
+        manifest = root / "platform-scripts.json"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SANDBOX_SERVICE_ROOT / "app" / "platform_manifest.py"),
+                "--app-dir",
+                str(platform_dir),
+                "--manifest-out",
+                str(manifest),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        return platform_dir, manifest
+
+    def run_import_check(self, platform_dir: Path) -> list:
+        """在隔离子进程里跑 verify_platform_imports（-I 丢掉 cwd/sys.path
+        注入，避免宿主仓库源码遮蔽预装目录）。"""
+        code = (
+            "import importlib.util, json;"
+            f"spec = importlib.util.spec_from_file_location('smoke_s9', {str(SMOKE_SCRIPT)!r});"
+            "module = importlib.util.module_from_spec(spec);"
+            "spec.loader.exec_module(module);"
+            f"print(json.dumps(module.verify_platform_imports({str(platform_dir)!r})))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=tempfile.gettempdir(),
+        )
+        self.assertEqual(
+            0, proc.returncode,
+            f"import 核对子进程本身失败：{proc.stderr}",
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_matching_platform_dir_passes_all_checks(self) -> None:
+        module = require_smoke_module()
+        self.assertEqual(
+            [], module.verify_platform_scripts(str(self.platform_dir), str(self.manifest))
+        )
+        self.assertEqual([], self.run_import_check(self.platform_dir))
+
+    def test_tampered_platform_script_fails_the_digest_check(self) -> None:
+        module = require_smoke_module()
+        victim = self.platform_dir / "app" / "capture_reader.py"
+        original = victim.read_bytes()
+        try:
+            victim.write_text("# tampered\n", encoding="utf-8")
+            problems = module.verify_platform_scripts(
+                str(self.platform_dir), str(self.manifest)
+            )
+            self.assertTrue(
+                any("capture_reader.py" in p and "digest mismatch" in p for p in problems),
+                problems,
+            )
+        finally:
+            victim.write_bytes(original)
+
+    def test_missing_platform_script_fails_closed(self) -> None:
+        module = require_smoke_module()
+        victim = self.platform_dir / "dataset_manifest.py"
+        victim.unlink()
+        problems = module.verify_platform_scripts(
+            str(self.platform_dir), str(self.manifest)
+        )
+        self.assertTrue(
+            any("missing preinstalled platform script" in p for p in problems),
+            problems,
+        )
+
+    def test_missing_manifest_fails_closed(self) -> None:
+        module = require_smoke_module()
+        problems = module.verify_platform_scripts(
+            str(self.platform_dir), str(self.root / "no-such-manifest.json")
+        )
+        self.assertTrue(any("unreadable" in p for p in problems), problems)
+
+    def test_manifest_with_wrong_entry_set_fails_closed(self) -> None:
+        module = require_smoke_module()
+        short_manifest = self.root / "short-manifest.json"
+        short_manifest.write_text(
+            json.dumps([{"name": "af_dataset_loader.py", "sha256": "0" * 64}]),
+            encoding="utf-8",
+        )
+        problems = module.verify_platform_scripts(
+            str(self.platform_dir), str(short_manifest)
+        )
+        self.assertTrue(problems, "条目数/名字集合不对必须报 problem")
+
+    def test_import_check_fails_on_empty_platform_dir(self) -> None:
+        empty_dir = self.root / "empty-platform"
+        empty_dir.mkdir()
+        problems = self.run_import_check(empty_dir)
+        self.assertTrue(
+            all("cannot import" in p for p in problems) and len(problems) == 7,
+            f"七个模块全都 import 不到时报 7 条 problem：{problems}",
+        )
+
+    def test_import_check_detects_shadowed_resolution_outside_platform_dir(self) -> None:
+        """预装目录里放一个「假 app 包」（app/__init__.py 指向别处的真实
+        仓库源码），核对必须发现 __file__ 解析到预装目录之外（遮蔽检测）。"""
+        service_app = SANDBOX_SERVICE_ROOT / "app"
+        # 用宿主仓库真实 app 包的内容冒充「从别的路径解析来的模块」：把
+        # __init__.py 换成转发 import，解析出的模块文件就在仓库里。
+        fake_init = self.platform_dir / "app" / "__init__.py"
+        original = fake_init.read_bytes()
+        try:
+            fake_init.write_text(
+                f"__path__ = [{str(service_app)!r}]\n__file__ = {str(service_app / '__init__.py')!r}\n",
+                encoding="utf-8",
+            )
+            problems = self.run_import_check(self.platform_dir)
+            self.assertTrue(
+                any("OUTSIDE the preinstalled platform dir" in p for p in problems),
+                problems,
+            )
+        finally:
+            fake_init.write_bytes(original)
+
+    def test_default_paths_are_the_in_image_locations(self) -> None:
+        """CLI 默认值必须是镜像内固定路径（docker_build.sh 的 docker run 不带
+        覆盖参数）。"""
+        module = require_smoke_module()
+        self.assertEqual("/opt/alphafrog/sandbox-platform", module.PLATFORM_DIR)
+        self.assertEqual(
+            "/opt/alphafrog/build/platform-scripts.json", module.PLATFORM_MANIFEST_PATH
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

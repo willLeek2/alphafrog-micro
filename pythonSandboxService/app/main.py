@@ -51,7 +51,11 @@ from .models import (
 )
 from .nacos_config import DynamicSandboxConfig, start_nacos_listener
 from .retry_classification import classify_terminal_retryable
-from .runtime_image_verify import build_docker_client, verify_local_image_id
+from .runtime_image_verify import (
+    build_docker_client,
+    verify_local_image_id,
+    verify_runtime_image_platform,
+)
 from .sandbox_runner import run_in_sandbox
 from .security import (
     WorkspaceMount,
@@ -928,12 +932,27 @@ async def lifespan(app: FastAPI):
     # 260814 scheduler-03: in local-image-id mode the configured Image ID must
     # exist on this host before anything else starts. Fail CLOSED: missing
     # image, unreachable socket or a tag-check mismatch refuses startup.
-    if config.verify_mode == "local-image-id":
-        verify_local_image_id(
+    # 镜像预装：同一个 Docker 客户端随后核对镜像
+    # 的预装平台脚本摘要标签（与服务自身七个文件逐字节比对），并把
+    # packageApis / librarySetDigest 标签缓存到进程级，任务期组装
+    # execution_environment 时直接取用。两种验证模式都执行：老运行镜像没有
+    # 这些标签会被这里拒绝启动——部署顺序必须是「先构建运行镜像并配置
+    # AF_SANDBOX_IMAGE，再升级服务」。
+    docker_client = build_docker_client()
+    try:
+        if config.verify_mode == "local-image-id":
+            verify_local_image_id(
+                config.sandbox_image,
+                client=docker_client,
+                tag_check=config.image_tag_check,
+            )
+        verify_runtime_image_platform(
             config.sandbox_image,
-            client=build_docker_client(),
-            tag_check=config.image_tag_check,
+            client=docker_client,
+            app_dir=str(Path(__file__).resolve().parent),
         )
+    finally:
+        docker_client.close()
 
     # D13 (26Q3): the acceptance queue is bounded (config.queue_max_size).
     # Enqueueing recovered tasks BEFORE the workers start would deadlock

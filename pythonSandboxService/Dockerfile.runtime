@@ -110,6 +110,21 @@ RUN python -m pip install --no-cache-dir /opt/alphafrog/build/runtime
 COPY scripts/smoke_runtime_image.py /opt/alphafrog/build/smoke_runtime_image.py
 COPY scripts/runtime_image_inventory.py /opt/alphafrog/build/runtime_image_inventory.py
 
+# --- 镜像预装：七个平台脚本 ---------------------
+# 装载器两个文件在顶层（用户代码 `from af_dataset_loader import load_manifest`
+# 导入名不变），包装器五个模块在 app/ 子目录（`app.bounded_exec_wrapper` 导入
+# 名不变）。任务期不再逐任务拷贝：包装器经 PYTHONPATH 从这里以
+# `python -m app.bounded_exec_wrapper` 运行，文件权限在阶段 2 统一收紧为
+# root 所有、0444。摘要器 platform_manifest.py 是纯标准库，阶段 2 在镜像内
+# 重算摘要与宿主写入的 OCI 标签核对（fail-closed），构建期冒烟用它比对清单。
+COPY app/af_dataset_loader.py app/dataset_manifest.py /opt/alphafrog/sandbox-platform/
+COPY app/__init__.py app/output_capture.py app/bounded_exec_wrapper.py \
+     app/capture_reader.py app/payload_contract.py \
+     /opt/alphafrog/sandbox-platform/app/
+COPY app/platform_manifest.py /opt/alphafrog/build/platform_manifest.py
+# docker_build.sh 在构建前生成的预装清单（构建期冒烟逐文件 sha256 比对用）。
+COPY .runtime-build/platform-scripts.json /opt/alphafrog/build/platform-scripts.json
+
 # Build-time smoke: verify both the actual runtime Python and compatibility
 # venv can import the pre-installed packages.
 RUN python - <<'PY'
@@ -162,10 +177,20 @@ FROM ${AF_RUNTIME_INSTALL_IMAGE}
 #                                 written into an OCI label (labels are static
 #                                 metadata and cannot be set from a RUN step)
 #   AF_BASE_IMAGE_DIGEST        = the verified base-image digest pinned above
+#   AF_PLATFORM_SCRIPTS_DIGEST  = sha256 of the SEVEN preinstalled platform
+#                                 scripts, computed host-side by
+#                                 app/platform_manifest.py and re-verified
+#                                 in-image below over the installed files
+#   AF_PACKAGE_APIS_JSON        = the packageApis OCI label document (
+#                                 wire shape [{"name","version","apiVersion"}]
+#                                 with the MODULE name alphafrog_finance),
+#                                 written by scripts/runtime_image_inventory.py
 ARG AF_LOCK_DIGEST
 ARG AF_METHOD_SPEC_INDEX_DIGEST
 ARG AF_LIBRARY_SET_DIGEST
 ARG AF_BASE_IMAGE_DIGEST
+ARG AF_PLATFORM_SCRIPTS_DIGEST
+ARG AF_PACKAGE_APIS_JSON
 
 # OCI image labels carry the build-time digests (Spec §12).
 # com.alphafrog.runtime=true marks this image as a managed runtime image:
@@ -173,12 +198,18 @@ ARG AF_BASE_IMAGE_DIGEST
 # sbomDigest is intentionally NOT a label: the SBOM is generated from the
 # finished image, so its digest can only live in the external mapping file --
 # writing it back here would require rebuilding the image (self-reference).
+# platformScriptsDigest 是服务启动期核对的依据（标签与服务自身七个文件不一致
+# 就拒绝启动）；packageApis 缓存包 API 事实，任务期组装 execution_environment
+# 直接取用，不再进容器扫描。packageApis 的 JSON 值用单引号承载（值内是紧凑
+# JSON，含双引号、不含单引号）。
 LABEL com.alphafrog.runtime="true" \
       com.alphafrog.schemaVersion="1" \
       com.alphafrog.lockDigest="${AF_LOCK_DIGEST}" \
       com.alphafrog.librarySetDigest="${AF_LIBRARY_SET_DIGEST}" \
       com.alphafrog.methodSpecIndexDigest="${AF_METHOD_SPEC_INDEX_DIGEST}" \
-      com.alphafrog.baseImageDigest="${AF_BASE_IMAGE_DIGEST}"
+      com.alphafrog.baseImageDigest="${AF_BASE_IMAGE_DIGEST}" \
+      com.alphafrog.runtime.platformScriptsDigest="${AF_PLATFORM_SCRIPTS_DIGEST}" \
+      com.alphafrog.runtime.packageApis='${AF_PACKAGE_APIS_JSON}'
 
 # Dedicated UNPRIVILEGED sandbox identity (260818 non-root simplification):
 # the sandbox container is CREATED as this user (docker --user, selected via
@@ -200,8 +231,8 @@ RUN set -eux; \
 # mapping. Fail loudly if the attestation build args are missing: an image
 # without a verified manifest must never be produced silently. Build via
 # docker_build.sh, which computes these values on the host.
-RUN if [ -z "${AF_LOCK_DIGEST}" ] || [ -z "${AF_METHOD_SPEC_INDEX_DIGEST}" ] || [ -z "${AF_LIBRARY_SET_DIGEST}" ]; then \
-      echo "ERROR: AF_LOCK_DIGEST, AF_METHOD_SPEC_INDEX_DIGEST and AF_LIBRARY_SET_DIGEST build args are required (Spec §12)." >&2; \
+RUN if [ -z "${AF_LOCK_DIGEST}" ] || [ -z "${AF_METHOD_SPEC_INDEX_DIGEST}" ] || [ -z "${AF_LIBRARY_SET_DIGEST}" ] || [ -z "${AF_PLATFORM_SCRIPTS_DIGEST}" ] || [ -z "${AF_PACKAGE_APIS_JSON}" ]; then \
+      echo "ERROR: AF_LOCK_DIGEST, AF_METHOD_SPEC_INDEX_DIGEST, AF_LIBRARY_SET_DIGEST, AF_PLATFORM_SCRIPTS_DIGEST and AF_PACKAGE_APIS_JSON build args are required (Spec §12)." >&2; \
       echo "       Build the runtime image via pythonSandboxService/docker_build.sh runtime." >&2; \
       exit 1; \
     fi
@@ -221,3 +252,22 @@ RUN set -eux; \
 COPY .runtime-build/library-set.json /opt/alphafrog/runtime/library-set.json
 RUN echo "--- /opt/alphafrog/runtime/library-set.json ---" && \
     cat /opt/alphafrog/runtime/library-set.json
+
+# --- 镜像预装：收紧预装目录权限并在镜像内重算摘要 -------------------------
+# 预装目录不在这里重新 COPY：本阶段的 FROM 就是已通过冒烟与库清单核对的
+# 阶段 1 镜像，/opt/alphafrog/sandbox-platform 随它的文件系统原样进入最终
+# 镜像。若在这里写 COPY --from=runtime-install，构建器会在本阶段重新执行
+# 阶段 1，最终内容就取决于构建缓存而不是已核对的那个镜像。这里只做两件事：
+# 文件统一收紧为 root 所有、
+# 0444（目录沿用 0755），任务用户（uid 10000）对预装目录只读、无法替换或
+# 篡改预装模块；再用同一个 platform_manifest.py 重算摘要，与宿主写入的
+# build arg 核对（与 index.json 的 in-image re-hash 同一套 fail-closed 手法）。
+# 服务启动期用 platformScriptsDigest 标签与服务自身文件比对。
+RUN set -eux; \
+    find /opt/alphafrog/sandbox-platform -type f -exec chmod 0444 {} +; \
+    python /opt/alphafrog/build/platform_manifest.py \
+        --app-dir /opt/alphafrog/sandbox-platform \
+        --expected-digest "${AF_PLATFORM_SCRIPTS_DIGEST}"
+# 预装清单烘焙到固定路径：启动期审计与运维核对用（构建期冒烟用的是阶段 1
+# /opt/alphafrog/build/platform-scripts.json，字节相同）。
+COPY .runtime-build/platform-scripts.json /opt/alphafrog/runtime/platform-scripts.json
