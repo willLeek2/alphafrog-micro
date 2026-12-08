@@ -14,12 +14,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * Python 沙箱创建请求的派发精简与旧形态恢复契约（V1.5 需求 02 第七步）。
+ * Python 沙箱创建请求的派发精简与旧形态恢复契约。
  *
  * <p>请求本体精简成 15 个字段之后，部署本版本之前落库的派发证明里还存着旧的 28 字段形态
- * JSON。这里钉住三件事：默认 JsonFormat 遇到旧键确实会抛异常（所以恢复解析必须容忍未知
- * 字段，这不是可有可无的宽容）；容忍之后身份核对、字段值与载荷预览都和新形态完全一致；
- * 新派发的请求 JSON 里不再出现任何旧键。</p>
+ * JSON。恢复解析的兼容范围只覆盖明确列出的 13 个历史键：先从 JSON 树里删掉它们，再用
+ * 严格模式解析。这里钉住五件事：默认 JsonFormat 遇到旧键确实会抛异常（所以必须先删键）；
+ * 删键之后旧记录重放出的请求与派发时完全相等；新派发的请求 JSON 里不再出现任何旧键；
+ * 历史键之外的未知键（含保留字段拼错）仍然解析失败；缺少代码的记录不会补成空脚本去重放。</p>
  */
 class PythonSandboxJobRequestAdapterTest {
 
@@ -128,5 +129,57 @@ class PythonSandboxJobRequestAdapterTest {
                     .as("派发出去的请求 JSON 不应再带已删除的键 " + removedKey)
                     .doesNotContain("\"" + removedKey + "\":");
         }
+    }
+
+    /** 在新形态 JSON 上把某一个键替换成别的键名，模拟保留字段拼错或以后重构留下的错键。 */
+    private String newFormJsonWithRenamedKey(String originalKey, String wrongKey) {
+        String json = adapter.durableCreateRequestJson(dispatchedRequest());
+        String needle = "\"" + originalKey + "\":";
+        assertThat(json).as("新形态 JSON 里必须有键 " + originalKey).contains(needle);
+        return json.replace(needle, "\"" + wrongKey + "\":");
+    }
+
+    @Test
+    void misspelledRetainedFieldIsRejectedSoRecoveryCannotDispatchIt() {
+        // 保留字段拼错：键名不在 13 个历史键里，严格解析必须拒绝；身份核对随之返回 false，
+        // 恢复流程按「请求不可信」处理，而不是拿着一份丢了代码的请求去创建任务。
+        String misspelled = newFormJsonWithRenamedKey("code", "cod");
+        assertThat(adapter.durableIdentityMatches(misspelled, OPERATION_ID, spec().requestFingerprint()))
+                .as("保留字段拼错的冻存请求不能通过身份核对")
+                .isFalse();
+        assertThat(assertThrows(IllegalStateException.class,
+                () -> adapter.parseStoredCreateRequest(misspelled)).getMessage())
+                .as("拼错的键必须让解析失败，而不是被静默丢弃")
+                .isEqualTo("stored create request could not be replayed");
+    }
+
+    @Test
+    void unknownKeyOutsideTheRemovedLegacySetIsRejected() {
+        // 历史键之外的多余键同样拒绝：兼容只覆盖明确列出的 13 个键，不是「忽略一切未知键」。
+        String withUnknownKey = newFormJsonWithRenamedKey("resourceClass", "resourceClassV2");
+        assertThat(adapter.durableIdentityMatches(withUnknownKey, OPERATION_ID, spec().requestFingerprint()))
+                .isFalse();
+        assertThrows(IllegalStateException.class,
+                () -> adapter.parseStoredCreateRequest(withUnknownKey));
+    }
+
+    @Test
+    void missingCodeIsRejectedSoRecoveryCannotCreateAnEmptyTask() throws Exception {
+        // 严格解析对「缺少 code 键」是宽容的（字符串默认为空），所以适配器必须自己校验：
+        // 没有代码的记录不能补成空脚本去重放，否则任务会「执行成功但没有输出」。
+        String newFormJson = adapter.durableCreateRequestJson(dispatchedRequest());
+        String withoutCode = newFormJson.replaceAll("\"code\":\"[^\"]*\",?", "");
+        assertThat(withoutCode).as("构造的用例输入里不应再有 code 键").doesNotContain("\"code\":");
+        // 对照：严格解析本身接受这份输入并补成空字符串——这正是需要显式校验的原因。
+        ExecuteRequest.Builder lenient = ExecuteRequest.newBuilder();
+        JsonFormat.parser().merge(withoutCode, lenient);
+        assertThat(lenient.build().getCode()).isEmpty();
+
+        assertThat(adapter.durableIdentityMatches(withoutCode, OPERATION_ID, spec().requestFingerprint()))
+                .as("缺少代码的冻存请求不能通过身份核对")
+                .isFalse();
+        assertThat(assertThrows(IllegalStateException.class,
+                () -> adapter.parseStoredCreateRequest(withoutCode)).getCause().getMessage())
+                .isEqualTo("stored create request carries no code");
     }
 }

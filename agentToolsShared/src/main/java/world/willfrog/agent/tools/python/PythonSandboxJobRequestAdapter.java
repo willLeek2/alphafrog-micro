@@ -1,5 +1,8 @@
 package world.willfrog.agent.tools.python;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.protobuf.util.JsonFormat;
 import world.willfrog.agent.platform.dataanalysis.CanonicalSandboxCreateSpec;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisEstimate;
@@ -7,6 +10,8 @@ import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobRequestAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResponses;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
+
+import java.util.Set;
 
 
 /**
@@ -63,21 +68,45 @@ public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAd
     }
 
     /**
+     * 只在树层面删除、随后交给严格解析的历史键：协议精简时删除并保留（reserved）的 13 个
+     * 字段在 JSON 里的键名。部署本版本之前落库的派发证明里，createRequestJson 还是旧的
+     * 28 字段形态，带着这些键；它们在协议里已经没有定义，只能先删掉再解析。
+     */
+    static final Set<String> REMOVED_LEGACY_JSON_KEYS = Set.of(
+            "datasetId", "files", "estimatedRows", "estimatedBytes", "fileCount", "capacityUnits",
+            "timeoutMillis", "runtimeEnvironmentVersion", "canonicalSpecSchemaVersion", "codeHash",
+            "immutableDatasetSnapshotDigest", "librariesDigest", "sandboxOptionsDigest");
+
+    /** 只用于读取与修剪冻存 JSON 的树，不承担任何业务序列化。 */
+    private static final ObjectMapper STORED_JSON_TREE = new ObjectMapper();
+
+    /**
      * 把锚点里冻存的 createRequestJson 解析回创建请求，供 PREPARING 恢复重放。
      *
-     * <p>这里必须容忍未知字段（{@code ignoringUnknownFields}）：部署本版本之前落库的派发
-     * 证明里，createRequestJson 还是旧的 28 字段形态，带着 13 个已从协议删除的键
-     * （datasetId、files、capacityUnits、timeoutMillis、codeHash 等）。JsonFormat 默认
-     * 遇到不认识的键会直接抛异常，不容忍的话，崩溃恢复会把本该原样重放的成员当成
-     * 「没有可信请求」去走取消墓碑。保留字段在新旧 JSON 里的键名与值一一对应，所以丢掉
-     * 未知键之后重放的请求仍然是完整的新形态，一个保留字段都不会少。</p>
+     * <p>兼容范围刻意收窄到「明确列出的 13 个历史键」：先把它们从 JSON 树里删掉，再用
+     * 严格模式（不忽略未知字段）解析。这样部署前的 28 字段记录仍能重放，而任何别的未知
+     * 键——包括保留字段拼错、以后重构留下的错键——都会解析失败，恢复流程按「请求不可信」
+     * 处理，不会拿着一份丢了代码或运行参数的请求去创建任务。</p>
+     *
+     * <p>解析成功还不够：严格解析对「缺少 code 键」是宽容的（协议里字符串默认为空），
+     * 所以这里再校验代码非空，避免恢复流程创建出一个空脚本任务、最后向模型返回
+     * 「执行成功但没有输出」。</p>
      */
     @Override
     public ExecuteRequest parseStoredCreateRequest(String createRequestJson) {
         try {
+            JsonNode tree = STORED_JSON_TREE.readTree(createRequestJson);
+            if (!(tree instanceof ObjectNode object)) {
+                throw new IllegalStateException("stored create request is not a JSON object");
+            }
+            object.remove(REMOVED_LEGACY_JSON_KEYS);
             ExecuteRequest.Builder builder = ExecuteRequest.newBuilder();
-            JsonFormat.parser().ignoringUnknownFields().merge(createRequestJson, builder);
-            return builder.build();
+            JsonFormat.parser().merge(STORED_JSON_TREE.writeValueAsString(object), builder);
+            ExecuteRequest request = builder.build();
+            if (request.getCode().isBlank()) {
+                throw new IllegalStateException("stored create request carries no code");
+            }
+            return request;
         } catch (Exception parseFailure) {
             throw new IllegalStateException("stored create request could not be replayed", parseFailure);
         }

@@ -75,7 +75,7 @@ public record WaitMemberDispatchProof(int schemaVersion,
         requestFingerprint = requireText(requestFingerprint, "canonical 请求指纹");
         canonicalCreateSpecJson = requireText(canonicalCreateSpecJson, "canonical 请求规格");
         estimateJson = requireText(estimateJson, "预估值");
-        reservationJson = requireText(reservationJson, "名额预留凭证");
+        reservationJson = requireText(reservationJson, "资源档位凭证");
         submittedAt = requireText(submittedAt, "提交时刻");
         taskId = taskId == null || taskId.isBlank() ? null : taskId.trim();
         if (Boolean.TRUE.equals(createRequestExpired)) {

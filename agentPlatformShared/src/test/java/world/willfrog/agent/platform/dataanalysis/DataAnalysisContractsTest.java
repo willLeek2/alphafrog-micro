@@ -96,50 +96,6 @@ class DataAnalysisContractsTest {
     }
 
     @Test
-    void pendingDispatchRequiresMatchingReservationTask() {
-        DataAnalysisOperationIdentity identity = identity();
-        DataAnalysisReservation reservation = new DataAnalysisReservation(
-                identity.reservationId(),
-                identity,
-                DataAnalysisResourceClass.STANDARD,
-                1,
-                DataAnalysisReservationState.PENDING_TRANSFERRED,
-                "task-1",
-                Instant.parse("2026-07-12T00:00:00Z"));
-
-        PythonSandboxDispatchOutcome.Pending pending = new PythonSandboxDispatchOutcome.Pending(
-                "run-1:call-1:1",
-                createSpec(60_000L).requestFingerprint(),
-                "task-1",
-                10_000L,
-                1_000L,
-                AgentRunDatasetSnapshot.empty(),
-                reservation);
-
-        assertEquals("task-1", pending.taskId());
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new PythonSandboxDispatchOutcome.Pending(
-                        "run-1:call-1:1",
-                        createSpec(60_000L).requestFingerprint(),
-                        "task-2",
-                        10_000L,
-                        1_000L,
-                        AgentRunDatasetSnapshot.empty(),
-                        reservation));
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new PythonSandboxDispatchOutcome.Pending(
-                        "run-1:call-other:1",
-                        createSpec(60_000L).requestFingerprint(),
-                        "task-1",
-                        10_000L,
-                        1_000L,
-                        AgentRunDatasetSnapshot.empty(),
-                        reservation));
-    }
-
-    @Test
     void completeUsageRejectsNullRequiredMeasuredField() {
         assertThrows(
                 IllegalArgumentException.class,

@@ -289,7 +289,7 @@ class CanceledWaitMemberStopWorkerTest {
         }
     }
 
-    /** 沙箱权威查无此作业：按派发前中止归还名额，任务行不带任务编号收尾。 */
+    /** 沙箱权威查无此作业：按派发前中止收尾，任务行不带任务编号。 */
     @Test
     void authoritativeAbsenceReleasesPreDispatchReservationWithoutTaskId() {
         task.setTaskId(null);
