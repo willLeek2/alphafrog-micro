@@ -4,16 +4,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResultAdapter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisEstimate;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReleaseOutcome;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReleaseProof;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReleaseReason;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReleaseRequest;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservationState;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceUsage;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisRestoreOutcome;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalEnvelope;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisUpsertOutcome;
@@ -28,20 +22,21 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 
 /**
- * 等待成员的收尾：把一条已经拿到结论的后台作业，从「名额还占着」走到「名额还回去、用量记下来」。
+ * 等待成员的收尾：把一条已经拿到结论的后台作业的用量记下来。
  *
- * <p>后台作业执行期间，它占的那份名额一直挂在账上；结果接回来之后必须还回去，否则跑过的作业越多、
- * 账上越满。用量是另一样东西：这次调用实际用了多少资源要落成一条记录，供观测与对账看。两件事都靠
- * 派发证明里那份名额凭证（含任务号与预估）与结果体，所以接结果的那一路把证明带到收尾这里。</p>
+ * <p>V1.5 需求 02 删除了 Java 侧的容量准入，所以这里不再有任何「还名额」的动作：排队与并发上限由
+ * Python 沙箱服务自己负责，Java 这边只在作业结束时落一条用量记录，供观测与对账看。用量是另一样
+ * 东西：这次调用实际用了多少资源，连同预估值与资源档位凭证一起写进终态信封。派发证明里那份
+ * 资源档位凭证（含任务号与预估）与结果体是组织信封的全部依据，所以接结果的那一路把证明带到
+ * 收尾这里。</p>
  *
  * <p>顺序照搬同步执行那条已经验过的路：把凭证规范成「终态已确认」→ 组织一份终态信封（含预估值、
- * 名额凭证、实际用量、结果摘要）→ 用这份信封当凭证把名额还回去 → 把用量记录幂等写进去。按这个
- * 顺序做，进程在任意一步之间退出，下一轮拿同一份证明重做一遍就行：还名额是幂等的（已经还过的返回
- * 「早就还了」），用量记录也是幂等的（同样的内容返回「早就在了」）。</p>
+ * 资源档位凭证、实际用量、结果摘要）→ 把用量记录幂等写进去。用量记录是幂等的（同样的内容返回
+ * 「早就在了」），进程在写进去之后、成员终态写出去之前退出，下一轮拿同一份证明重做一遍即可。</p>
  *
- * <p>还名额与写用量都不成功时不吞掉：返回没成的原因，由调用方把这条成员按退避推后、下一轮重来。
- * 成员行上的终态因此只在账目落定之后才写出去——先写成员终态再收尾的话，进程在两步之间退出就再也
- * 没人回来收尾了（那条成员已经不在「执行中」的扫描口径里）。</p>
+ * <p>写用量不成功时不吞掉：返回没成的原因，由调用方把这条成员按退避推后、下一轮重来。成员行上的
+ * 终态因此只在用量落定之后才写出去——先写成员终态再收尾的话，进程在两步之间退出就再也没人回来
+ * 收尾了（那条成员已经不在「执行中」的扫描口径里）。</p>
  */
 @Service
 @Slf4j
@@ -50,14 +45,11 @@ public class WaitMemberSettlement {
     /** 结果摘要写进信封时的上限：信封自己要求不超过 16 KB。 */
     private static final int MAX_PREVIEW_BYTES = DataAnalysisTerminalEnvelope.MAX_RESULT_PREVIEW_BYTES;
 
-    private final DataAnalysisCapacityService capacityService;
     private final DataAnalysisTerminalRecorder terminalRecorder;
     private final ObjectMapper objectMapper;
 
-    public WaitMemberSettlement(DataAnalysisCapacityService capacityService,
-                                DataAnalysisTerminalRecorder terminalRecorder,
+    public WaitMemberSettlement(DataAnalysisTerminalRecorder terminalRecorder,
                                 ObjectMapper objectMapper) {
-        this.capacityService = capacityService;
         this.terminalRecorder = terminalRecorder;
         this.objectMapper = objectMapper;
     }
@@ -78,7 +70,7 @@ public class WaitMemberSettlement {
      * 收尾一条已经拿到结论的成员。
      *
      * @param member   成员行（取工具名、调用身份等身份字段）
-     * @param proof    派发证明（取名额凭证与预估）
+     * @param proof    派发证明（取资源档位凭证与预估）
      * @param statusName 沙箱给的终态名
      * @param result   沙箱的终态结果体
      * @param preview  交给模型的那份结果正文（写进信封时按上限截断）
@@ -123,9 +115,9 @@ public class WaitMemberSettlement {
         } catch (Exception e) {
             return Outcome.blocked("reservation_unreadable");
         }
-        // 成员的 toolCallId 是模型原文；容量凭证中的 toolCallId 带有工作项分段后缀。
+        // 成员的 toolCallId 是模型原文；资源档位凭证中的 toolCallId 带有工作项分段后缀。
         // 外部操作身份由 Run、持久工具调用身份和尝试次数生成，并已随成员和证明分别落库。
-        // 核对这三份持久身份，不能把模型原文直接与容量凭证里的持久身份比较。
+        // 核对这三份持久身份，不能把模型原文直接与资源档位凭证里的持久身份比较。
         if (!stored.operationId().equals(proof.operationId())
                 || !stored.identity().runId().equals(member.getRunId())
                 || !proof.operationId().equals(member.getExternalOperationId())) {
@@ -134,10 +126,13 @@ public class WaitMemberSettlement {
         if (statusName == null || result == null) {
             return Outcome.blocked("terminal_result_missing");
         }
-        return releaseWithUsage(member, stored, estimate, statusName, result, preview, finishedAt, resolved, blocked);
+        return recordUsageWithEnvelope(member, stored, estimate, statusName, result, preview, finishedAt, resolved, blocked);
     }
 
-    /** 沙箱明确拒绝创建、原操作号权威无任务时，没有任务终态与资源用量可记录。 */
+    /**
+     * 沙箱明确拒绝创建、原操作号权威无任务时，没有任务终态与资源用量可记录：
+     * 核对证明确实属于这条成员、且确实停在「准备中」之后，直接算收尾完成。
+     */
     public Outcome settleWorkspaceRefusal(WaitMember member, WaitMemberDispatchProof proof) {
         if (member == null || proof == null || !proof.workspaceRefused()
                 || !proof.operationId().equals(member.getExternalOperationId())) {
@@ -155,33 +150,14 @@ public class WaitMemberSettlement {
                 || !preparing.identity().runId().equals(member.getRunId())) {
             return Outcome.blocked("reservation_identity_mismatch");
         }
-        DataAnalysisReleaseRequest request = new DataAnalysisReleaseRequest(preparing,
-                new DataAnalysisReleaseProof.WorkspaceRefusal(preparing.identity(),
-                        proof.workspaceRefusalCode()),
-                DataAnalysisReleaseReason.WORKSPACE_CREATE_REFUSED);
-        try {
-            DataAnalysisRestoreOutcome restored = capacityService.restoreReservation(preparing);
-            if (restored == DataAnalysisRestoreOutcome.CONFLICT) {
-                DataAnalysisReleaseOutcome prior = capacityService.releaseReservation(request);
-                return prior == DataAnalysisReleaseOutcome.ALREADY_RELEASED
-                        ? Outcome.success() : Outcome.blocked("capacity_reservation_conflict");
-            }
-            DataAnalysisReleaseOutcome released = capacityService.releaseReservation(request);
-            return released == DataAnalysisReleaseOutcome.RELEASED
-                    || released == DataAnalysisReleaseOutcome.ALREADY_RELEASED
-                    ? Outcome.success() : Outcome.blocked("release:" + released);
-        } catch (RuntimeException e) {
-            log.warn("工作区拒绝后容量归还暂不可用：member={} operation={}",
-                    member.getMemberIdentity(), proof.operationId(), e);
-            return Outcome.blocked("workspace_refusal_release_error");
-        }
+        return Outcome.success();
     }
 
     /**
-     * 沙箱权威查无此作业时归还名额：创建请求从未生效，没有任务终态与资源用量可记录。
+     * 沙箱权威查无此作业时按「没启动过」收尾：创建请求从未生效，没有任务终态与资源用量可记录。
      *
      * <p>这是取消停机路径里「请求快照已落库、沙箱任务编号还没证实」那个分支的收尾：
-     * 先按派发前中止把名额还回去，停机工人再把任务行的停止状态收成已确认。</p>
+     * 核对证明属于这条成员、且确实还没绑定任务，停机工人再把任务行的停止状态收成已确认。</p>
      */
     public Outcome settleNotStarted(WaitMember member, WaitMemberDispatchProof proof) {
         if (member == null || proof == null || !proof.operationId().equals(member.getExternalOperationId())) {
@@ -193,7 +169,7 @@ public class WaitMemberSettlement {
         } catch (Exception unreadable) {
             return Outcome.blocked("reservation_unreadable");
         }
-        // 只有「还没绑定任务」的凭证能按派发前中止释放；已经绑定任务的凭证必须走终态结算。
+        // 只有「还没绑定任务」的凭证能按派发前中止收尾；已经绑定任务的凭证必须走终态结算。
         if (preparing.state() != DataAnalysisReservationState.PREPARING
                 || preparing.taskId() != null
                 || proof.taskId() != null
@@ -201,36 +177,18 @@ public class WaitMemberSettlement {
                 || !preparing.identity().runId().equals(member.getRunId())) {
             return Outcome.blocked("predispatch_abort_identity_mismatch");
         }
-        DataAnalysisReleaseRequest request = new DataAnalysisReleaseRequest(preparing,
-                new DataAnalysisReleaseProof.PreDispatchAbort(preparing.identity()),
-                DataAnalysisReleaseReason.CREATE_NOT_STARTED);
-        try {
-            DataAnalysisRestoreOutcome restored = capacityService.restoreReservation(preparing);
-            if (restored == DataAnalysisRestoreOutcome.CONFLICT) {
-                DataAnalysisReleaseOutcome prior = capacityService.releaseReservation(request);
-                return prior == DataAnalysisReleaseOutcome.ALREADY_RELEASED
-                        ? Outcome.success() : Outcome.blocked("capacity_reservation_conflict");
-            }
-            DataAnalysisReleaseOutcome released = capacityService.releaseReservation(request);
-            return released == DataAnalysisReleaseOutcome.RELEASED
-                    || released == DataAnalysisReleaseOutcome.ALREADY_RELEASED
-                    ? Outcome.success() : Outcome.blocked("release:" + released);
-        } catch (RuntimeException e) {
-            log.warn("沙箱查无作业后容量归还暂不可用：member={} operation={}",
-                    member.getMemberIdentity(), proof.operationId(), e);
-            return Outcome.blocked("predispatch_release_error");
-        }
+        return Outcome.success();
     }
 
-    /** 有结论的作业：名额还回去、用量记下来。两步都幂等。 */
-    private Outcome releaseWithUsage(WaitMember member,
-                                     DataAnalysisReservation stored,
-                                     DataAnalysisEstimate estimate,
-                                     String statusName,
-                                     SandboxTerminalResultView result,
-                                     String preview,
-                                     String finishedAt, SandboxJobResultAdapter.ResolvedPromptResult resolved,
-                                world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
+    /** 有结论的作业：规范凭证、组织信封、把用量记下来。写入幂等。 */
+    private Outcome recordUsageWithEnvelope(WaitMember member,
+                                            DataAnalysisReservation stored,
+                                            DataAnalysisEstimate estimate,
+                                            String statusName,
+                                            SandboxTerminalResultView result,
+                                            String preview,
+                                            String finishedAt, SandboxJobResultAdapter.ResolvedPromptResult resolved,
+                                            world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
         String taskId = result.taskId();
         if (taskId == null || taskId.isBlank()) {
             return Outcome.blocked("terminal_without_task_id");
@@ -238,68 +196,17 @@ public class WaitMemberSettlement {
         DataAnalysisReservation attached = stored.state() == DataAnalysisReservationState.PREPARING
                 ? transition(stored, DataAnalysisReservationState.TASK_ATTACHED, taskId)
                 : stored;
+        // 创建前请求证明只含 PREPARING。Sandbox 后来确认了任务（包括取消墓碑）时，
+        // 按真实状态机先绑 taskId，再确认终态。
         DataAnalysisReservation confirmed = transition(attached,
                 DataAnalysisReservationState.TERMINAL_CONFIRMED, taskId);
-        // 信封只组织一次、只用这一份：它既是还名额的凭证，也是写用量的那一份。
-        // 信封要求名额处在「终态已确认」——还完名额之后再拿「已释放」去组织会被它自己拒掉，
-        // 所以两份用途共用同一个对象，顺序上先当凭证、后当记录。
+        // 信封要求资源档位凭证处在「终态已确认」；它是写用量记录的唯一依据。
         DataAnalysisTerminalEnvelope envelope = envelope(member, confirmed, estimate,
                 statusName, result, preview, finishedAt, resolved, blocked);
         if (envelope == null) {
             return Outcome.blocked("envelope_unbuildable");
         }
-        DataAnalysisReleaseRequest releaseRequest = new DataAnalysisReleaseRequest(confirmed,
-                new DataAnalysisReleaseProof.Terminal(envelope),
-                DataAnalysisReleaseReason.SANDBOX_TERMINAL_CONFIRMED);
-        if (stored.state() == DataAnalysisReservationState.PREPARING) {
-            // 创建前请求证明只含 PREPARING。Sandbox 后来确认了任务（包括取消墓碑）时，
-            // 容量账本仍须按真实状态机先绑 taskId，再确认终态。
-            DataAnalysisRestoreOutcome attachedOutcome;
-            try {
-                attachedOutcome = capacityService.restoreReservation(attached);
-            } catch (RuntimeException e) {
-                log.warn("成员任务附着凭证无法恢复：member={} operation={} reason={}",
-                        member.getMemberIdentity(), confirmed.operationId(), e.getMessage());
-                return Outcome.blocked("restore_attached_error");
-            }
-            if (attachedOutcome == DataAnalysisRestoreOutcome.CONFLICT) {
-                return releasedEarlierOrBlocked(member, confirmed, envelope, releaseRequest);
-            }
-        }
-        DataAnalysisRestoreOutcome restored;
-        try {
-            restored = capacityService.restoreReservation(confirmed);
-        } catch (RuntimeException e) {
-            log.warn("成员的名额凭证没法交给容量账本，这一轮不下结论：member={} operation={} reason={}",
-                    member.getMemberIdentity(), confirmed.operationId(), e.getMessage());
-            return Outcome.blocked("restore_error");
-        }
-        if (restored == DataAnalysisRestoreOutcome.CONFLICT) {
-            return releasedEarlierOrBlocked(member, confirmed, envelope, releaseRequest);
-        } else {
-            DataAnalysisReleaseOutcome outcome = capacityService.releaseReservation(releaseRequest);
-            if (outcome != DataAnalysisReleaseOutcome.RELEASED
-                    && outcome != DataAnalysisReleaseOutcome.ALREADY_RELEASED) {
-                log.warn("成员的名额没有还回去，这一轮不下结论：member={} operation={} outcome={}",
-                        member.getMemberIdentity(), confirmed.operationId(), outcome);
-                return Outcome.blocked("release:" + outcome);
-            }
-        }
         return recordUsage(member, confirmed, envelope);
-    }
-
-    /** 用量落库失败后的重试可能看见已释放账本；只凭同一终态释放证明认作完成。 */
-    private Outcome releasedEarlierOrBlocked(WaitMember member,
-                                             DataAnalysisReservation confirmed,
-                                             DataAnalysisTerminalEnvelope envelope,
-                                             DataAnalysisReleaseRequest request) {
-        DataAnalysisReleaseOutcome released = capacityService.releaseReservation(request);
-        if (released == DataAnalysisReleaseOutcome.ALREADY_RELEASED) {
-            return recordUsage(member, confirmed, envelope);
-        }
-        log.error("成员名额凭证与容量账本冲突且无同任务的已释放凭证：member={} operation={} outcome={}",
-                member.getMemberIdentity(), confirmed.operationId(), released);
-        return Outcome.blocked("capacity_reservation_conflict");
     }
 
     /** 用量记录：按操作身份幂等写入，同样的内容重复写返回「早就在了」。 */
@@ -323,7 +230,7 @@ public class WaitMemberSettlement {
     }
 
     /**
-     * 组织终态信封：预估值、名额凭证、实际用量、结果摘要一起构成这次调用的账。
+     * 组织终态信封：预估值、资源档位凭证、实际用量、结果摘要一起构成这次调用的账。
      *
      * <p>摘要按信封自己的上限截断：信封要的是「能看个大概」的预览，整份正文在成员行的结果里。</p>
      */
@@ -334,7 +241,7 @@ public class WaitMemberSettlement {
                                                   SandboxTerminalResultView result,
                                                   String preview,
                                                   String finishedAt, SandboxJobResultAdapter.ResolvedPromptResult resolved,
-                                world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
+                                                  world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
         try {
             Instant terminalAt = parseSandboxFinishedAt(finishedAt);
             DataAnalysisResourceUsage usage = usageOf(reservation, result);

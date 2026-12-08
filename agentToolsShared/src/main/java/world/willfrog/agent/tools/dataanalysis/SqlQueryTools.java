@@ -146,9 +146,6 @@ public class SqlQueryTools {
     private DebugObservabilityService debugObservabilityService;
 
     @Autowired(required = false)
-    private DataAnalysisCapacityService dataAnalysisCapacityService;
-
-    @Autowired(required = false)
     private WaitGroupStore waitGroupStore;
 
     @Autowired(required = false)
@@ -317,9 +314,9 @@ public class SqlQueryTools {
     /**
      * 等待组成员：把这次查询建成沙箱后台任务，然后立刻把线程交出去。
      *
-     * <p>名额预留之后的编排已下沉到 {@link SandboxToolJobLifecycle#dispatchWaitGroupMember}。
-     * 这里只做查询工具自有的接线检查、成员身份比对、容量事实冻结，以及会话串行：
-     * 先占 PREPARING 名额，完整请求组装后在原用户锁事务中一起写Run会话锚点和成员证明，
+     * <p>派发编排已下沉到 {@link SandboxToolJobLifecycle#dispatchWaitGroupMember}。
+     * 这里只做查询工具自有的接线检查、成员身份比对、资源档位判定，以及会话串行：
+     * 完整请求组装后在原用户锁事务中一起写Run会话锚点和成员证明，
      * 两项全部提交才创建沙箱任务。成员路径不读 DAG 阻塞轮询。</p>
      */
     private PromptText submitForWaitGroup(WaitGroupMemberExecutionContext.Snapshot member,
@@ -330,12 +327,12 @@ public class SqlQueryTools {
                                       long toolStartMs) throws Exception {
         SandboxToolJobLifecycle.LifecycleDeps deps = lifecycleDeps();
         if (!deps.wiringAvailable() || dataAnalysisCapacityProperties == null) {
-            log.error("waitGroup.withoutCapacity: executeQuery 成员调用缺少容量接线，拒绝建任务 member={}",
+            log.error("waitGroup.wiringIncomplete: executeQuery 成员调用缺少接线，拒绝建任务 member={}",
                     member.describe());
-            observability().emitToolTotal(toolStartMs, "ERROR", "SANDBOX_CAPACITY_WIRING_INCOMPLETE");
-            return fail("SANDBOX_CAPACITY_WIRING_INCOMPLETE",
+            observability().emitToolTotal(toolStartMs, "ERROR", "SANDBOX_TOOL_WIRING_INCOMPLETE");
+            return fail("SANDBOX_TOOL_WIRING_INCOMPLETE",
                     "Query sandbox wiring incomplete; a wait-group member "
-                            + "requires capacity reservation and a durable dispatch proof",
+                            + "requires a resource class decision and a durable dispatch proof",
                     Map.of("retryable", false));
         }
         DataAnalysisOperationIdentity identity = new DataAnalysisOperationIdentity(
@@ -399,47 +396,28 @@ public class SqlQueryTools {
                 runnerCode, datasets, timeouts.taskTimeoutSeconds(), pathsDatasetCsv, pathManifestCsv);
         String snapshotJson = objectMapper.writeValueAsString(subSnapshot);
         SandboxJobWaitPolicy sessionClaimPolicy = SandboxJobWaitPolicy.DURABLE_SUSPEND;
-        DataAnalysisReservation reservation;
-        try {
-            reservation = dataAnalysisCapacityService.reserve(identity, plan.estimate());
-        } catch (CapacityAdmissionException admission) {
-            String code = admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
-                    ? "DATA_ANALYSIS_TASK_TOO_LARGE"
-                    : "DATA_ANALYSIS_SERVER_BUSY";
-            // 名额不足与请求规模超限是明确的容量约束语义；其余 BUSY 原因（恢复中、预留身份冲突、
-            // 非法恢复）不猜类别，走码默认值，原码与具体原因文案保留。
-            ToolFailureCategory capacityCategory =
-                    admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
-                            || admission.reason() == CapacityAdmissionException.Reason.SERVER_BUSY
-                            ? ToolFailureCategory.RATE_LIMITED_OR_CAPACITY
-                            : null;
-            return fail(code, admission.getMessage(), Map.of("retryable",
-                    admission.reason() != CapacityAdmissionException.Reason.TASK_TOO_LARGE), capacityCategory);
-        }
         try {
             return SandboxToolJobLifecycle.dispatchWaitGroupMemberText(
                     deps,
                     new SandboxToolJobLifecycle.WaitGroupDispatchRequest<>(
                             member, identity, spec, plan.estimate(), baseRequest,
                             requestAdapter(), runnerAdapter(),
-                            "executeQuery", toolStartMs, reservation),
+                            "executeQuery", toolStartMs),
                     proof -> toolJobDispatchStore.prepareExecuteQueryMember(
                             member.runId(), member.groupId(), member.memberIdentity(),
                             requestAdapter().toolName(), proof));
         } catch (SessionQueryAdmissionException sessionBusy) {
-            // 会话准入已确认未写入：归还本地预约，把明确原因交回模型。
-            SandboxToolJobLifecycle.releasePreDispatch(deps, reservation);
+            // 会话准入已确认未写入：把明确原因交回模型。
             return fail(sessionBusy.code(), sessionBusy.getMessage(),
                     Map.of("retryable", sessionBusy.retryable()));
         } catch (WaitGroupMemberPendingException pending) {
-            // 后台任务、名额与派发证明均已落库，原样上抛由派发器写进成员行。
+            // 后台任务与派发证明均已落库，原样上抛由派发器写进成员行。
             throw pending;
         } catch (ToolJobInjectedInterruption interruption) {
             throw interruption;
         } catch (RuntimeException dispatchFailure) {
             ModelSendBlocks.rethrowIfBlocked(dispatchFailure);
-            // 派发证明的提交结果不确定时不归还名额：恢复器会按成员行上的证明接回同一外部作业，
-            // 提前释放会让真实存在的任务占不到名额。
+            // 派发证明的提交结果不确定时原样上抛：恢复器会按成员行上的证明接回同一外部作业。
             throw dispatchFailure;
         }
     }
@@ -676,7 +654,7 @@ public class SqlQueryTools {
 
     private SandboxToolJobLifecycle.LifecycleDeps lifecycleDeps() {
         return new SandboxToolJobLifecycle.LifecycleDeps(
-                dataAnalysisCapacityService, dataAnalysisTerminalRecorder,
+                dataAnalysisTerminalRecorder,
                 waitGroupStore, toolJobFaultInjector, observability(), objectMapper,
                 POLL_INTERVAL_MS, DAG_LEASE_RENEW_AHEAD_MILLIS, fastPathMs);
     }

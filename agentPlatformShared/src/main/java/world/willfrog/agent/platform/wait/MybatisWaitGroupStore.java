@@ -416,18 +416,6 @@ public class MybatisWaitGroupStore implements WaitGroupStore {
     }
 
     @Override
-    public List<WaitMember> scanUnresolvedPythonMembersForCapacity(String deploymentId,
-                                                                     String laneTag,
-                                                                     long afterMemberId, int limit) {
-        if (deploymentId == null || deploymentId.isBlank()
-                || afterMemberId < 0 || limit < 1 || limit > 1000) {
-            throw new IllegalArgumentException("Python 容量恢复成员分页参数无效");
-        }
-        return mapper.scanUnresolvedPythonMembersForCapacity(
-                deploymentId, laneTag, afterMemberId, limit);
-    }
-
-    @Override
     public List<WaitMember> scanPendingPythonMembersWithProof(String deploymentId,
                                                                 String laneTag,
                                                                 long afterMemberId, int limit) {

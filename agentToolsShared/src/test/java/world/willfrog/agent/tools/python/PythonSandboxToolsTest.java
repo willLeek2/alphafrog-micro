@@ -8,11 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservationState;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
@@ -85,17 +81,10 @@ class PythonSandboxToolsTest {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
-        DataAnalysisCapacityService capacity = mock(DataAnalysisCapacityService.class);
+        // 账本删除后框架自己生成 PREPARING 档位凭证；这里只挂成员存储、终态记录器与档位阈值配置。
         WaitGroupStore members = mock(WaitGroupStore.class);
-        DataAnalysisOperationIdentity identity =
-                new DataAnalysisOperationIdentity("run-test", "legacy-fixture-call", 1);
-        when(capacity.reserve(any(), any())).thenReturn(new DataAnalysisReservation(
-                identity.reservationId(), identity, DataAnalysisResourceClass.STANDARD, 1,
-                DataAnalysisReservationState.PREPARING, null, java.time.Instant.now()));
         when(members.recordMemberPreparing(anyLong(), anyString(), anyString(), anyString()))
                 .thenReturn(true);
-        org.springframework.test.util.ReflectionTestUtils.setField(
-                tools, "dataAnalysisCapacityService", capacity);
         org.springframework.test.util.ReflectionTestUtils.setField(
                 tools, "waitGroupStore", members);
         org.springframework.test.util.ReflectionTestUtils.setField(

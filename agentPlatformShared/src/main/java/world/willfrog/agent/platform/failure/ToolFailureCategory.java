@@ -24,9 +24,9 @@ import java.util.Set;
  * 「停止原样重试」的说明责任在 message 文案（现有文本已带）。把它们终态化为「正常空结果」属取数
  * 业务语义的配套需求，不在本枚举范围内。GUIDE_NOT_FOUND 不属非故障族（主题先经合法性确认，之后
  * 指南缺失/空白/读取异常才返回该码，属平台资源不可用），按未知码默认归 {@link #UPSTREAM_OR_SYSTEM}。
- * 容量准入的 DATA_ANALYSIS_SERVER_BUSY 一码多义（名额不足、服务恢复中、预留身份冲突、非法恢复
- * 共用），不进兜底映射表；构造点持有具体原因时经显式覆盖表达——名额不足与请求规模超限是明确的
- * 容量约束语义。</p>
+ * 请求规模超过资源档位硬上限的 DATA_ANALYSIS_TASK_TOO_LARGE 是明确的容量约束语义，进兜底映射表。
+ * V1.5 需求 02 删除了 Java 侧容量准入之后，Java 不再产生 DATA_ANALYSIS_SERVER_BUSY（排队与并发
+ * 上限由 Python 沙箱服务自己负责），显式覆盖类别的构造点也随之删除。</p>
  */
 public enum ToolFailureCategory {
 

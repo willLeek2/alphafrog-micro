@@ -3,7 +3,6 @@ package world.willfrog.agent.tools.python;
 import com.google.protobuf.util.JsonFormat;
 import world.willfrog.agent.platform.dataanalysis.CanonicalSandboxCreateSpec;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisEstimate;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobRequestAdapter;
@@ -14,8 +13,8 @@ import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
 /**
  * executePython 的请求适配器：ExecuteRequest 的规范化规格重建、指纹与恢复重放。
  *
- * <p>canonical 规格的字段在派发前已由容量准入写入请求本体（withCapacityRequest），
- * 因此从请求字段即可逐项重建同一规格；恢复重放按锚点里冻存的 createRequestJson
+ * <p>canonical 规格的字段在派发前已随资源档位判定写入请求本体（enrichForDispatch），
+ * 因此从请求字段即可逐项重建同一规格；恢复重放按证明里冻存的 createRequestJson
  * 反序列化。</p>
  */
 public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAdapter<ExecuteRequest> {
@@ -40,14 +39,13 @@ public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAd
                 request.getSandboxOptionsDigest());
     }
 
-    /** 把准入结果与 canonical identity 写入真正发送给 Sandbox 的请求。 */
+    /** 把资源档位判定与 canonical 身份写入真正发送给 Sandbox 的请求。 */
     @Override
-    public ExecuteRequest enrichWithCapacity(ExecuteRequest baseRequest,
-                                             DataAnalysisReservation reservation,
-                                             DataAnalysisEstimate estimate,
-                                             CanonicalSandboxCreateSpec spec) {
+    public ExecuteRequest enrichForDispatch(ExecuteRequest baseRequest,
+                                            DataAnalysisEstimate estimate,
+                                            CanonicalSandboxCreateSpec spec) {
         return baseRequest.toBuilder()
-                .setResourceClass(reservation.resourceClass().name())
+                .setResourceClass(estimate.resourceClass().name())
                 .setEstimatedRows(estimate.estimatedRows())
                 .setEstimatedBytes(estimate.estimatedBytes())
                 .setFileCount(estimate.fileCount())
