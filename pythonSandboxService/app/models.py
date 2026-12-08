@@ -84,7 +84,10 @@ class ExecuteRequest(BaseModel):
     memory_limit_bytes: Optional[int] = Field(
         default=None,
         gt=0,
-        description="Container memory cap in bytes; default fills the per-class configured limit",
+        description=(
+            "Container memory cap in bytes; default fills the per-class configured "
+            "limit and an explicit value must equal it (400 otherwise)"
+        ),
     )
     # Persistent workspace identity.
     # All-or-nothing: the three fields must be absent together (legacy

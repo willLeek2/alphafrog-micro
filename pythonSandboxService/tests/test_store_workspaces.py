@@ -12,6 +12,7 @@ migrate/migrations/upgrades/v1.5/033_sandbox_task_and_workspace.sql 的建表语
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 import uuid
 from pathlib import Path
@@ -41,16 +42,11 @@ from app.store.workspaces import (
     sweep_workspace_retention,
 )
 
+# 与其它存储包测试同一种导入方式：把服务根目录放进 sys.path 再导入公共帮助函数。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests.store_test_base import ensure_store_schema  # noqa: E402
+
 STORE_TEST_DSN = os.environ.get("AF_SANDBOX_STORE_TEST_DSN")
-# 026 建表迁移在仓库根目录下（tests/ 的上两级就是 worktree 根）
-MIGRATION_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "migrate"
-    / "migrations"
-    / "upgrades"
-    / "v1.5"
-    / "033_sandbox_task_and_workspace.sql"
-)
 
 
 class StoreWorkspacesTest(unittest.TestCase):
@@ -64,8 +60,9 @@ class StoreWorkspacesTest(unittest.TestCase):
             raise unittest.SkipTest(
                 "AF_SANDBOX_STORE_TEST_DSN 未设置：跳过需要 PostgreSQL 的存储包测试"
             )
+        # 表由本类自己执行 033 号建表迁移建出（幂等），不依赖别的测试类。
+        ensure_store_schema()
         cls.conn = psycopg.connect(STORE_TEST_DSN, autocommit=True)
-        cls.conn.execute(MIGRATION_PATH.read_text(encoding="utf-8"))
 
     @classmethod
     def tearDownClass(cls):

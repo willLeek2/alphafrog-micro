@@ -1124,15 +1124,23 @@ async def create_task(request: ExecuteRequest):
         )
     if operation_id:
         request.operation_id = operation_id
-    # 内存上限：缺省时按资源档位补配置默认值；显式给了（大于 0，模型已校验）
-    # 就原样采用。V1.5 需求 02 第七步删掉了「显式值必须等于档位默认值」的
-    # 强制比对——内存从「档位的影子字段」变成调用方可调的核心运行参数，
-    # 容量名额的权威计数本来就是存储包按 QUEUED 行数统计的，与档位无关。
+    # 内存上限由资源档位决定：请求没有给时按 STANDARD／HEAVY 档位补配置的
+    # 默认值；显式给出的值必须等于该档位默认值，否则返回 400。模型层只校验
+    # 大于 0，所以能直接调用沙箱 HTTP 接口的调用方也申请不到任意内存值。
+    expected_memory = (
+        config.heavy_memory_limit_bytes
+        if request.resource_class == "HEAVY"
+        else config.standard_memory_limit_bytes
+    )
     if request.memory_limit_bytes is None:
-        request.memory_limit_bytes = (
-            config.heavy_memory_limit_bytes
-            if request.resource_class == "HEAVY"
-            else config.standard_memory_limit_bytes
+        request.memory_limit_bytes = expected_memory
+    elif request.memory_limit_bytes != expected_memory:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"memory_limit_bytes must equal {expected_memory} "
+                f"for {request.resource_class}"
+            ),
         )
     # D13 (26Q3, Cindy 91490076 MUST-FIX 3 execution-entry side + Cindy
     # 8e21955c/6a6e6158 + codex 5457b713 MUST-FIX 2)：先把最终生效的超时

@@ -1,7 +1,7 @@
 """D11（task #108）取消语义在 PostgreSQL 存储包上的行为对等测试。
 
 被测对象：app/store/store.py 的 DurableTaskStore（改造前是单个 state.json 文件加
-一把 RLock，现在状态持久在 PostgreSQL 里，表由 026 号迁移脚本建出）。本文件对应
+一把 RLock，现在状态持久在 PostgreSQL 里，表由 033 号迁移脚本建出）。本文件对应
 改造前的 tests/test_cancel_task_store.py，逐条保留它对可观察行为的断言：按任务号
 取消 / 按操作号取消的契约、「取消比创建先到」的墓碑及其迟到创建、执行器写回终态、
 登记回滚与并发去重、合成已取消结果的形状。

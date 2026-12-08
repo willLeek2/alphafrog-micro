@@ -1,7 +1,10 @@
 """服务层测试的公共基类：给 app.main 注入一个连着测试数据库的存储包实例。
 
 需要环境变量 AF_SANDBOX_STORE_TEST_DSN 指向一个 PostgreSQL 测试库；没有设置时
-继承本基类的整个测试类跳过。setUpClass 执行 026 号迁移脚本建表（幂等），
+继承本基类的整个测试类跳过。建表迁移是 033 号脚本（幂等），统一由本文件的
+ensure_store_schema() 执行：继承本基类的类由 setUpClass 调用它；不继承本基类、
+但直接读写任务表或工作区表的测试类，在自己的 setUpClass 里调用它——全量测试
+按文件名顺序执行，不能指望别的测试类先把表建好。
 每个用例前清空两张表、把 main.task_store 换成本用例的存储包实例、清空 main 的
 本地队列与延后表；用例结束后恢复原来的 main.task_store 并关闭连接池。
 """
@@ -20,7 +23,7 @@ from app.models import ExecuteRequest
 from app.store import DurableTaskStore
 
 DSN = os.environ.get("AF_SANDBOX_STORE_TEST_DSN", "")
-# 026 建表迁移在仓库根目录下（tests/ 的上两级就是仓库根）
+# 033 建表迁移在仓库根目录下（tests/ 的上两级就是仓库根）
 MIGRATION = (
     Path(__file__).resolve().parents[2]
     / "migrate"
@@ -36,6 +39,16 @@ FINGERPRINT_B = "sha256:" + "b" * 64
 def needs_db() -> None:
     if not DSN:
         raise unittest.SkipTest("AF_SANDBOX_STORE_TEST_DSN 未设置：跳过需要 PostgreSQL 的测试")
+
+
+def ensure_store_schema() -> None:
+    """执行 033 号建表迁移（幂等），保证任务表与工作区表存在。
+
+    每个需要这两张表的测试类都在自己的 setUpClass 里调用一次：这样同一个提交
+    在空数据库和已有测试库上得到相同的结果，不依赖测试类的执行顺序。
+    """
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        conn.execute(MIGRATION.read_text(encoding="utf-8"))
 
 
 def ws_request(
@@ -76,8 +89,7 @@ class StoreTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         needs_db()
-        with psycopg.connect(DSN, autocommit=True) as conn:
-            conn.execute(MIGRATION.read_text(encoding="utf-8"))
+        ensure_store_schema()
 
     def setUp(self) -> None:
         self.admin = psycopg.connect(DSN, autocommit=True)

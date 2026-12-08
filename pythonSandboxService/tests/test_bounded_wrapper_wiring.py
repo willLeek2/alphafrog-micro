@@ -80,7 +80,7 @@ import psycopg  # noqa: E402
 # 存储包测试共用的连接串与跳过开关：AF_SANDBOX_STORE_TEST_DSN 指向 PostgreSQL
 # 测试库；没有设置时，涉及存储包的测试类在 setUpClass 里整体跳过。
 # store_test_base 会间接导入 app.main，所以必须放在上面的环境变量之后。
-from tests.store_test_base import DSN, needs_db  # noqa: E402
+from tests.store_test_base import DSN, ensure_store_schema, needs_db  # noqa: E402
 
 from app import sandbox_runner  # noqa: E402
 from app.bounded_exec_wrapper import (  # noqa: E402
@@ -1845,13 +1845,15 @@ class CreateTaskSnapshotTest(unittest.IsolatedAsyncioTestCase):
 
     存储包换成了 PostgreSQL 版：任务状态落在 alphafrog_sandbox_task 表里，
     state.json 不复存在。需要 AF_SANDBOX_STORE_TEST_DSN 指向测试库，没有设置
-    时整个类跳过。改造前靠「重新打开 state.json」验证持久化，现在等价做法是
-    在同一个库上再开一个存储包实例读同一批任务。
+    时整个类跳过；表由本类自己执行 033 号建表迁移建出（幂等），不依赖别的
+    测试类先把表建好。改造前靠「重新打开 state.json」验证持久化，现在等价做法
+    是在同一个库上再开一个存储包实例读同一批任务。
     """
 
     @classmethod
     def setUpClass(cls):
         needs_db()
+        ensure_store_schema()
 
     def setUp(self):
         import app.main as main_module
@@ -2049,7 +2051,7 @@ class CreateTaskSnapshotTest(unittest.IsolatedAsyncioTestCase):
 
 # 改造前的 TaskStoreSchemaV3Test（state.json 的 sandbox_task_store_v1..v6
 # 读写与未知版本拒绝）随文件存储一起删除：状态现在在 PostgreSQL 表里，表结构
-# 由 026 号迁移脚本管理，不存在「状态文件版本升级」这件事。
+# 由 033 号迁移脚本管理，不存在「状态文件版本升级」这件事。
 
 
 class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
@@ -2064,12 +2066,13 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
     存储包是 PostgreSQL 版：持久化断言改从 ``store.get(task_id)`` 读任务记录
     （改造前是解析 state.json 的 JSON 文档）。任务号必须是 UUID——存储包把
     非 UUID 按不存在处理。需要 AF_SANDBOX_STORE_TEST_DSN，没有设置时整个类
-    跳过。
+    跳过；表由本类自己执行 033 号建表迁移建出（幂等）。
     """
 
     @classmethod
     def setUpClass(cls):
         needs_db()
+        ensure_store_schema()
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-ptask-test-")

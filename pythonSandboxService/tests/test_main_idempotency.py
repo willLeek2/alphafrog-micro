@@ -1,8 +1,8 @@
 """app.main 的幂等创建与执行回写测试（PostgreSQL 存储版）。
 
 覆盖：同号同指纹的重复创建拿到已有任务且不重复入队、同号不同指纹是存储层
-冲突（409）、显式给的非默认内存上限被原样采用（V1.5 需求 02 第七步删掉了
-「必须等于档位默认值」的校验）、process_task 经存储包的「排队 → 运行中」
+冲突（409）、内存上限服从资源档位（缺省补档位默认值，显式值不等于档位默认值
+返回 400）、process_task 经存储包的「排队 → 运行中」
 独占开始与终态写回（失败结果、未分类异常的 EXECUTION_ERROR、异常携带的
 执行环境到达最终结果）、已取消任务的结果面（有持久化结果如实返回；没有
 结果不发明可重试性 → JSON 500）。
@@ -76,6 +76,8 @@ class MainIdempotencyTest(StoreTestBase):
         code: str = "print(1)",
         operation_id: str = "run-1:call-1:1",
         fingerprint: str | None = None,
+        resource_class: str = "STANDARD",
+        memory_limit_bytes: int | None = 512 * 1024 * 1024,
     ) -> ExecuteRequest:
         """15 字段形态的带号请求（能走完 create_task 全流程）。
 
@@ -92,8 +94,8 @@ class MainIdempotencyTest(StoreTestBase):
             code=code,
             operation_id=operation_id,
             request_fingerprint=fingerprint,
-            resource_class="STANDARD",
-            memory_limit_bytes=512 * 1024 * 1024,
+            resource_class=resource_class,
+            memory_limit_bytes=memory_limit_bytes,
             timeout_seconds=60.0,
         )
 
@@ -146,28 +148,63 @@ class MainIdempotencyTest(StoreTestBase):
         self.assertEqual(len(self.queue_ids()), 1)
         self.assertEqual(self.task_count(), 1)
 
-    def test_explicit_non_default_memory_limit_is_adopted(self) -> None:
-        """显式给的非默认内存上限被原样采用（V1.5 需求 02 第七步）。
+    def test_memory_limit_must_follow_resource_class(self) -> None:
+        """内存上限由资源档位决定：缺省补档位默认值，显式值必须等于档位默认值。
 
-        第七步删掉了「memory_limit_bytes 必须等于档位默认值」与 capacity_units
-        校验：内存从档位的影子字段变成调用方可调的运行参数，缺省时才按档位
-        补配置默认值。
+        模型层只校验大于 0；这里钉住服务层的校验——能直接调用沙箱 HTTP 接口
+        的调用方申请不到任意内存值：显式给出不等于档位默认值的内存返回 400，
+        不落任务记录、不占队列名额。
         """
-        request = self.request()
-        request.memory_limit_bytes = 256 * 1024 * 1024
+        non_default = self.request()
+        non_default.memory_limit_bytes = 256 * 1024 * 1024
 
-        response = asyncio.run(main.create_task(request))
+        with self.assertRaises(HTTPException) as raised:
+            asyncio.run(main.create_task(non_default))
 
-        self.assertFalse(response.existing)
-        persisted = self.store.get(response.task_id)
-        self.assertEqual(persisted.request.memory_limit_bytes, 256 * 1024 * 1024)
-        # 对照组：缺省时仍按 STANDARD 档位的配置默认值补。
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIn(str(main.config.standard_memory_limit_bytes), raised.exception.detail)
+        self.assertEqual(self.task_count(), 0)
+        self.assertEqual(self.queue_ids(), [])
+
+        # 缺省时按档位补配置默认值：STANDARD 与 HEAVY 各取各的默认值。
         defaulted = asyncio.run(main.create_task(self.request(operation_id="run-1:call-2:1")))
-        persisted_default = self.store.get(defaulted.task_id)
         self.assertEqual(
-            persisted_default.request.memory_limit_bytes,
+            self.store.get(defaulted.task_id).request.memory_limit_bytes,
             main.config.standard_memory_limit_bytes,
         )
+        heavy = asyncio.run(
+            main.create_task(
+                self.request(operation_id="run-1:call-2:2", resource_class="HEAVY", memory_limit_bytes=None)
+            )
+        )
+        self.assertEqual(
+            self.store.get(heavy.task_id).request.memory_limit_bytes,
+            main.config.heavy_memory_limit_bytes,
+        )
+        # 显式给出恰好等于档位默认值的内存：接受。
+        exact = asyncio.run(
+            main.create_task(
+                self.request(
+                    operation_id="run-1:call-2:3",
+                    resource_class="HEAVY",
+                    memory_limit_bytes=main.config.heavy_memory_limit_bytes,
+                )
+            )
+        )
+        self.assertFalse(exact.existing)
+        # HEAVY 档位显式给出 STANDARD 的默认值：同样是 400。
+        with self.assertRaises(HTTPException) as raised_heavy:
+            asyncio.run(
+                main.create_task(
+                    self.request(
+                        operation_id="run-1:call-2:4",
+                        resource_class="HEAVY",
+                        memory_limit_bytes=main.config.standard_memory_limit_bytes,
+                    )
+                )
+            )
+        self.assertEqual(raised_heavy.exception.status_code, 400)
+        self.assertEqual(self.task_count(), 3)
 
     # ------------------------------------------------------------------ #
     # 执行回写（process_task 以数据库里的记录为准）
