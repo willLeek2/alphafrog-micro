@@ -19,11 +19,6 @@ from fastapi.exception_handlers import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from .canonical_fingerprint import (
-    CanonicalFingerprintMismatch,
-    CanonicalSpecError,
-    verify_request_fingerprint,
-)
 from .config import SandboxConfig, load_config
 from .cancel_registry import registry as cancel_registry, shutdown_marker_write_pool
 from .models import (
@@ -262,7 +257,11 @@ def _queue_timeout_result(task: Task, queued_ms: int) -> ExecuteResult:
         exit_code=-1,
         stdout="",
         stderr="sandbox queue wait timeout",
-        dataset_dir=f"{config.workdir}/input/{task.request.dataset_id or ''}",
+        dataset_dir=(
+            f"{config.workdir}/input/{task.request.primary_dataset_id}"
+            if task.request.primary_dataset_id
+            else ""
+        ),
         resource_usage=resource_usage,
         retryable=classify_terminal_retryable(
             status=TaskStatus.FAILED,
@@ -672,7 +671,7 @@ async def _process_task_inner(task: Task, worker_id: int):
     logger.info(
         "TASK_START task=%s worker=%s queued_ms=%s dataset=%s",
         task.task_id, worker_id, queued_ms,
-        task.request.dataset_id,
+        task.request.primary_dataset_id,
     )
 
     result_dict: dict = {}
@@ -720,10 +719,8 @@ async def _process_task_inner(task: Task, worker_id: int):
             run_in_sandbox,
             config,
             task.task_id,
-            task.request.dataset_id,
-            task.request.dataset_ids,
+            task.request.dataset_ids or [],
             task.request.code,
-            task.request.files,
             task.request.libraries,
             task.request.timeout_seconds,
             paths_dataset_csv=task.request.paths_dataset_csv,
@@ -835,7 +832,13 @@ async def _process_task_inner(task: Task, worker_id: int):
             exit_code=-1,
             stdout="",
             stderr=str(e),
-            dataset_dir=f"{config.workdir}/input/{task.request.dataset_id}",
+            # 没有数据集时给空串（存储包的合成结果本来就用空串），不再拼出
+            # ".../input/None" 这种占位路径。
+            dataset_dir=(
+                f"{config.workdir}/input/{task.request.primary_dataset_id}"
+                if task.request.primary_dataset_id
+                else ""
+            ),
             artifacts={"timings": getattr(e, "timings", {})},
             resource_usage=resource_usage,
             retryable=classify_terminal_retryable(
@@ -1082,7 +1085,8 @@ async def create_task(request: ExecuteRequest):
     # auto-generated. Non-production fixtures must set
     # AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID=true (no operation index /
     # no idempotent recovery). The switch only admits keyless creates —
-    # keyed creates still run fingerprint/units/memory validation below.
+    # keyed creates still run the timeout/memory normalization below and the
+    # store-layer idempotency checks (fingerprint conflict, payload digest).
     operation_id = (request.operation_id or "").strip()
     if not operation_id and not config.allow_create_without_operation_id:
         logger.warning(
@@ -1101,62 +1105,37 @@ async def create_task(request: ExecuteRequest):
         )
     if operation_id:
         request.operation_id = operation_id
-    expected_memory = (
-        config.heavy_memory_limit_bytes
-        if request.resource_class == "HEAVY"
-        else config.standard_memory_limit_bytes
-    )
-    expected_units = 3 if request.resource_class == "HEAVY" else 1
+    # 内存上限：缺省时按资源档位补配置默认值；显式给了（大于 0，模型已校验）
+    # 就原样采用。V1.5 需求 02 第七步删掉了「显式值必须等于档位默认值」的
+    # 强制比对——内存从「档位的影子字段」变成调用方可调的核心运行参数，
+    # 容量名额的权威计数本来就是存储包按 QUEUED 行数统计的，与档位无关。
     if request.memory_limit_bytes is None:
-        request.memory_limit_bytes = expected_memory
-    elif request.memory_limit_bytes != expected_memory:
-        raise HTTPException(
-            status_code=400,
-            detail=f"memory_limit_bytes must equal {expected_memory} for {request.resource_class}",
+        request.memory_limit_bytes = (
+            config.heavy_memory_limit_bytes
+            if request.resource_class == "HEAVY"
+            else config.standard_memory_limit_bytes
         )
-    if request.capacity_units is not None and request.capacity_units != expected_units:
-        raise HTTPException(
-            status_code=400,
-            detail=f"capacity_units must equal {expected_units} for {request.resource_class}",
-        )
-    if request.timeout_millis is not None:
-        timeout_seconds = request.timeout_millis / 1000.0
-        if request.timeout_seconds is not None and abs(request.timeout_seconds - timeout_seconds) > 0.001:
-            raise HTTPException(status_code=400, detail="timeout_seconds conflicts with timeout_millis")
-        request.timeout_seconds = timeout_seconds
     # D13 (26Q3, Cindy 91490076 MUST-FIX 3 execution-entry side + Cindy
-    # 8e21955c/6a6e6158 + codex 5457b713 MUST-FIX 2): after BOTH legacy
-    # timeout_seconds and canonical timeout_millis are consistency-normalized
-    # above, RESOLVE AND FREEZE the FINAL effective timeout, then validate it
-    # ONCE: `0 < effective <= max`.
+    # 8e21955c/6a6e6158 + codex 5457b713 MUST-FIX 2)：先把最终生效的超时
+    # 定下来（缺省取 config.execution_timeout_seconds），再一次性校验
+    # `0 < effective <= max`。
     #
-    # MF2 freeze: when neither timeout_seconds nor timeout_millis is
-    # supplied, the execution path (run_in_sandbox) falls
-    # back to config.execution_timeout_seconds — that configured default IS
-    # the final effective timeout. It is frozen into the persisted request
-    # HERE (same mutation precedent as the millis→seconds normalization
-    # above), so execution never re-derives an unvalidated value at run
-    # time and an idempotent re-create returns the original frozen task.
-    # load_config already rejects a configured default that exceeds the
-    # ceiling (fail-fast at startup); the gate below is defense in depth
-    # for both branches. The fingerprint is unaffected: the canonical spec
-    # binds timeout_millis (required for keyed creates), never
-    # timeout_seconds.
+    # MF2 freeze：请求不带 timeout_seconds 时，执行路径（run_in_sandbox）
+    # 本来就会回退到 config.execution_timeout_seconds——那个配置默认值就是
+    # 最终生效超时。这里把它冻结进持久化的请求体（与上面补内存默认值同一
+    # 写回先例），执行路径绝不在运行时重新推导一个没校验过的值，幂等重复
+    # 创建拿回的也是最初冻结的任务。load_config 已在启动时拒绝超过上限的
+    # 配置默认值（fail-fast）；下面的门是纵深防御。
     #
-    # Rejection threshold is `effective > max` — the Gateway long-read
-    # margin is NOT part of this business limit. A Pydantic field constraint
-    # is deliberately NOT used: canonical timeout_millis is normalized into
-    # timeout_seconds AFTER field validation, so field revalidation may
-    # never fire (Cindy 8e21955c). The seconds-domain float comparison has
-    # no integer-truncation hole: millis → seconds is exact IEEE-754
-    # division (e.g. 1800.0009s > 1800.0 is rejected); NaN/Infinity/
-    # negative/zero fail closed via math.isfinite + the chained comparison.
-    # max_task_timeout_seconds (AF_SANDBOX_MAX_TASK_TIMEOUT_SECONDS, default
-    # 1800s = 30min) is lock-step aligned with the Gateway-side key
-    # `sandbox.service.max-task-timeout-millis` (default 1800000, ccmax
-    # a1687d2f); release config binds both ends through the canonical
-    # companion AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS with fail-fast
-    # equivalence checking in load_config (codex 5457b713 MUST-FIX 1).
+    # 拒绝阈值是 `effective > max`——网关侧的长读余量不属于这条业务上限。
+    # 秒域浮点比较没有整数截断漏洞（例如 1800.0009 > 1800.0 会被拒）；
+    # NaN/Infinity/负数/零经 math.isfinite + 链式比较一律关闭。
+    # max_task_timeout_seconds（AF_SANDBOX_MAX_TASK_TIMEOUT_SECONDS，默认
+    # 1800 秒 = 30 分钟）与网关侧 `sandbox.service.max-task-timeout-millis`
+    # （默认 1800000）锁定一致；发布配置通过 AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS
+    # 绑定两端并在 load_config 里做 fail-fast 等价检查。第七步删掉了请求体
+    # 里的 timeout_millis 字段（毫秒只在网关侧存在，runner 从来不读它），
+    # 沙箱只认 timeout_seconds 一个字段。
     if request.timeout_seconds is None:
         request.timeout_seconds = config.execution_timeout_seconds
     if not math.isfinite(request.timeout_seconds) or not (
@@ -1167,22 +1146,13 @@ async def create_task(request: ExecuteRequest):
             detail=(
                 "effective task timeout must satisfy 0 < effective <= "
                 f"{config.max_task_timeout_seconds} seconds; got "
-                f"timeout_seconds={request.timeout_seconds!r}, "
-                f"timeout_millis={request.timeout_millis!r}"
+                f"timeout_seconds={request.timeout_seconds!r}"
             ),
         )
-    try:
-        verify_request_fingerprint(request)
-    except CanonicalFingerprintMismatch as error:
-        # D13 (26Q3, ccqwen 1f4e16d4 #1): a declared request_fingerprint that
-        # does not match the recomputed canonical fingerprint is
-        # SELF-CONTRADICTORY CLIENT DATA → 400 → Gateway INVALID_ARGUMENT
-        # (was 409). It is NOT a state conflict; a genuine conflict
-        # (operation_id already bound to another fingerprint/payload) stays
-        # 409 → CONFLICT at the store layer below.
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except CanonicalSpecError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
+    # V1.5 需求 02 第七步：沙箱不再重算指纹、不再核对 code_hash 或任何
+    # 声明的摘要（原来的第三层核验 app/canonical_fingerprint 已整个删除）。
+    # 指纹与请求内容是否一致由调用方负责；沙箱侧幂等键的一致性仍由存储包
+    # 把守：同操作号同指纹但请求体不同 → 冲突（409），见下方 find_existing。
     # §7.2/§13: freeze the output-limit snapshot at creation time.  An
     # idempotent re-create returns the ORIGINAL task from the store, so the
     # original snapshot is kept untouched by any later Nacos update.

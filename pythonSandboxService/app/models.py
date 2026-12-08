@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
@@ -17,6 +18,11 @@ from app.payload_contract import (
     validate_payload_contract,
 )
 
+# 请求指纹的定稿格式：sha256: 前缀 + 64 位小写十六进制（V1.5 需求 02 第七步）。
+# 与存储包 contracts.normalize_identity 的 _SHA256_PATTERN 同一格式，那里是
+# 第二道防线，这里是创建入口的参数校验。
+_FINGERPRINT_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+
 
 class TaskStatus(str, Enum):
     QUEUED = "QUEUED"
@@ -33,21 +39,25 @@ class TaskStatus(str, Enum):
 
 
 class ExecuteRequest(BaseModel):
+    # 创建请求＝幂等键 + 核心运行参数，共 15 个字段（V1.5 需求 02 第七步起）。
+    # 幂等键：operation_id（操作号）是任务表的唯一键，request_fingerprint 是它的
+    # 内容校验分量（调用方按自己侧的固定规则算出并随派发证明持久化），两者同有
+    # 同无。沙箱不再重算指纹、也不再核对任何「声明的摘要」——第七步删掉了原来
+    # 的 13 个规范/摘要/容量字段（canonical_spec_schema_version、code_hash、
+    # immutable_dataset_snapshot_digest、runtime_environment_version、
+    # libraries_digest、sandbox_options_digest、dataset_id、files、estimated_rows、
+    # estimated_bytes、file_count、capacity_units、timeout_millis）。
+    # 多余的键一律忽略（pydantic 默认 extra='ignore'，model_config 保持空）：
+    # 老网关滚动发布期间还会发 28 字段的旧形态，旧形态是新形态的超集，
+    # 13 个被删掉的旧键在这里直接丢弃，15 个保留字段的值一一对应。
     # 任何请求都可以不带数据集：带工作区身份的请求可能是同一 Run 里靠后的
-    # 一次调用，只读先前调用留在持久工作区里的文件；不带工作区身份的旧式请求
-    # 也可能是纯计算任务。V1.5 需求 02 第六步删除了「旧式请求必须声明一个
-    # 非空 dataset」的规则，下面校验器里只剩「空白 dataset_id 归一化为 None」
-    # 和「files 必须挂在某个 dataset_id 下」两条。
-    dataset_id: Optional[str] = Field(
-        default=None, description="Primary dataset identifier (optional; a request may carry no dataset at all)"
-    )
+    # 一次调用，只读先前调用留在持久工作区里的文件；不带工作区身份的请求
+    # 也可能是纯计算任务（V1.5 需求 02 第六步起不再要求带数据集）。
     dataset_ids: Optional[List[str]] = Field(
-        default=None, description="Additional dataset identifiers to mount"
+        default=None,
+        description="Dataset ids to mount; the first entry is the primary dataset",
     )
     code: str = Field(..., description="Python code to execute")
-    files: Optional[List[str]] = Field(
-        default=None, description="Files under dataset_id to copy into sandbox"
-    )
     libraries: Optional[List[str]] = Field(
         default=None, description="Python libraries to install (e.g. numpy)"
     )
@@ -69,20 +79,13 @@ class ExecuteRequest(BaseModel):
         description="Agent run-level path_manifest.csv content (with /__AF_INPUT__/ or NONE marker)"
     )
     resource_class: str = Field(default="STANDARD", pattern="^(STANDARD|HEAVY)$")
-    estimated_rows: Optional[int] = Field(default=None, ge=0)
-    estimated_bytes: Optional[int] = Field(default=None, ge=0)
-    file_count: Optional[int] = Field(default=None, ge=0)
-    capacity_units: Optional[int] = Field(default=None, ge=1)
     operation_id: Optional[str] = None
     request_fingerprint: Optional[str] = None
-    memory_limit_bytes: Optional[int] = Field(default=None, gt=0)
-    timeout_millis: Optional[int] = Field(default=None, gt=0)
-    runtime_environment_version: Optional[str] = None
-    canonical_spec_schema_version: Optional[str] = None
-    code_hash: Optional[str] = None
-    immutable_dataset_snapshot_digest: Optional[str] = None
-    libraries_digest: Optional[str] = None
-    sandbox_options_digest: Optional[str] = None
+    memory_limit_bytes: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Container memory cap in bytes; default fills the per-class configured limit",
+    )
     # Persistent workspace identity.
     # All-or-nothing: the three fields must be absent together (legacy
     # request, pre-upgrade digest bytes preserved) or present together
@@ -107,27 +110,34 @@ class ExecuteRequest(BaseModel):
         description="Per-file raw byte cap for harvested artifacts (required when collect_artifacts is true)",
     )
 
+    @property
+    def primary_dataset_id(self) -> Optional[str]:
+        """主数据集编号＝dataset_ids 的首项；不带数据集时为 None。
+
+        旧请求体里的单独字段 dataset_id 恒等于列表首项（Java 侧一直这么设），
+        第七步删掉单独字段后由这里推出来，主输出目录、执行日志里的数据集
+        标识都从它取。
+        """
+        ids = self.dataset_ids or []
+        return ids[0] if ids else None
+
     @model_validator(mode="after")
     def validate_idempotency_identity(self) -> "ExecuteRequest":
+        # R1：幂等键成对出现——操作号与指纹同有同无。
         if bool(self.operation_id) != bool(self.request_fingerprint):
             raise ValueError("operation_id and request_fingerprint must be provided together")
-        if self.operation_id:
-            required = {
-                "canonical_spec_schema_version": self.canonical_spec_schema_version,
-                "code_hash": self.code_hash,
-                "immutable_dataset_snapshot_digest": self.immutable_dataset_snapshot_digest,
-                "runtime_environment_version": self.runtime_environment_version,
-                "libraries_digest": self.libraries_digest,
-                "sandbox_options_digest": self.sandbox_options_digest,
-            }
-            missing = [name for name, value in required.items() if not value or not value.strip()]
-            if missing:
-                raise ValueError("canonical create spec fields are required: " + ", ".join(missing))
-        # Workspace identity is all-or-nothing so the
-        # payload digest can use two stable projections (legacy bytes vs
-        # identity-bearing bytes). Partial presence is a parameter error.
-        # The three fields are stripped first so a whitespace-padded value
-        # can never reach the registry gate or the digest.
+        # 指纹是幂等键的内容校验分量，必须带 sha256: 前缀且是 64 位小写
+        # 十六进制。大写、少一位、没前缀都是参数错误（pydantic 把它变成 422）；
+        # 存储包 normalize_identity 用同一格式做第二道防线。
+        if self.request_fingerprint is not None and not _FINGERPRINT_PATTERN.fullmatch(
+            self.request_fingerprint
+        ):
+            raise ValueError(
+                "request_fingerprint must be lowercase sha256:<64 hex>"
+            )
+        # R3/R4/R5：工作区身份三字段先去两端空白，再要求全有或全无，最后要求
+        # 操作号以内嵌的 run id 开头。部分携带是参数错误——载荷摘要靠「旧式
+        # 字节 / 带身份字节」两种稳定投影区分新旧请求，半拉子身份没法投影。
         for identity_field in ("run_id", "workspace_id", "workspace_generation"):
             value = getattr(self, identity_field)
             if value is not None:
@@ -154,29 +164,16 @@ class ExecuteRequest(BaseModel):
             # rejected before any state mutation.
             if not self.operation_id.startswith(self.run_id + ":"):
                 raise ValueError("operation_id Run prefix does not match run_id")
-        # Dataset rules.  An empty/whitespace dataset_id normalizes to None
-        # for every request (workspace-enabled or legacy) so both wire forms
-        # produce ONE payload-digest projection (null), keeping idempotent
-        # replay stable.  V1.5 需求 02 第六步删除了「旧式请求必须带一个非空
-        # dataset_id」的规则：不带工作区身份的请求也可以是纯计算任务。
-        # files is by definition a list under dataset_id, so it always
-        # requires one.
-        if self.dataset_id is not None and not self.dataset_id.strip():
-            self.dataset_id = None
-        if self.files and not (self.dataset_id or "").strip():
-            raise ValueError("files requires a non-empty dataset_id")
-        # A call that carries NO dataset may still arrive with header-only
-        # (or blank) path-mapping CSVs. There is nothing to mount this
-        # call, so both wire forms — absent and header-only — normalize to
-        # ONE projection (None): the payload digest stays replay-stable and
-        # the runner's empty-CSV config error can never fire for a
-        # legitimate no-dataset call.
-        if self.dataset_id is None and not (self.dataset_ids or []):
+        # R8：完全不带数据集的请求若只附了表头（没有数据行）的路径 CSV，
+        # 归一化成缺席。这次调用没有任何东西可挂载，两种线上形态——缺席与
+        # 只有表头——归到同一个载荷摘要投影（None）：幂等重放保持稳定，
+        # 运行器也不会为合法的无数据集调用报「CSV 没拷到文件」。
+        if not (self.dataset_ids or []):
             for csv_field in ("paths_dataset_csv", "path_manifest_csv"):
                 value = getattr(self, csv_field)
                 if value is not None and "\n" not in value.strip():
                     setattr(self, csv_field, None)
-        # 014-new-03: 开启收割时必须显式携带单文件字节上限。fail-closed
+        # R9：014-new-03。开启收割时必须显式携带单文件字节上限。fail-closed
         # （出问题就拒绝继续）：无上限收割可能把超大文件塞进结果响应，
         # 撑爆 HTTP 响应体和网关→Java 的 Dubbo 报文，宁可在创建入口报
         # 参数错误也不让运行期爆。
@@ -466,16 +463,16 @@ class PurgedRequestBinding(BaseModel):
     """Compact replacement for the full ExecuteRequest after workspace deletion.
 
     Once the workspace disk is confirmed gone, the full request body (user
-    code, files, libraries, dataset CSVs) is no longer needed for any
+    code, libraries, dataset CSVs) is no longer needed for any
     replay or audit decision: late operationId replays resolve through the
     operations table plus the Task top-level fingerprint/digest, and late
     old-identity calls are refused by the workspace DELETED audit row. Two
     shapes exist because the create contract allows workspace tasks without
     an operationId (such tasks were admitted without an operations index
-    entry): shape A (operation_id present) carries the full six-field
-    binding and cross-validates against the operations entry; shape B
-    (no operation_id) carries only the values the original record actually
-    had — a fingerprint or an operations entry is NEVER fabricated.
+    entry): shape A (operation_id present) carries the operation-id /
+    fingerprint binding and cross-validates against the operations entry;
+    shape B (no operation_id) carries only the values the original record
+    actually had — a fingerprint or an operations entry is NEVER fabricated.
     """
 
     operation_id: Optional[str] = None

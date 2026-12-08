@@ -1,13 +1,17 @@
 """app.main 的幂等创建与执行回写测试（PostgreSQL 存储版）。
 
-覆盖：同号同指纹的重复创建拿到已有任务且不重复入队、声明指纹与规范重算值
-不一致是客户端自相矛盾（400）、档位/内存不匹配在落库前拒绝（400）、
-process_task 经存储包的「排队 → 运行中」独占开始与终态写回（失败结果、
-未分类异常的 EXECUTION_ERROR、异常携带的执行环境到达最终结果）、已取消
-任务的结果面（有持久化结果如实返回；没有结果不发明可重试性 → JSON 500）。
+覆盖：同号同指纹的重复创建拿到已有任务且不重复入队、同号不同指纹是存储层
+冲突（409）、显式给的非默认内存上限被原样采用（V1.5 需求 02 第七步删掉了
+「必须等于档位默认值」的校验）、process_task 经存储包的「排队 → 运行中」
+独占开始与终态写回（失败结果、未分类异常的 EXECUTION_ERROR、异常携带的
+执行环境到达最终结果）、已取消任务的结果面（有持久化结果如实返回；没有
+结果不发明可重试性 → JSON 500）。
 
 预期行为（与旧版测试的差异，均为设计变更而非缺陷）：
 
+* 沙箱不再重算指纹、不再核对任何摘要（第七步删掉第三层核验）；幂等判定
+  只剩存储包一层：同号同指纹同内容返回原任务，同号不同指纹或同指纹不同
+  内容都是 409；
 * process_task 不再就地改传入的 Task 对象：开始经存储包的
   begin_execution_exclusive 快照，终态经 complete_execution 落库，断言以
   数据库里的记录为准；
@@ -50,7 +54,6 @@ sys.modules.setdefault("llm_sandbox.exceptions", llm_sandbox_exceptions)
 from fastapi import HTTPException  # noqa: E402
 
 from app import main  # noqa: E402
-from app.canonical_fingerprint import CanonicalSandboxCreateSpec  # noqa: E402
 from app.models import (  # noqa: E402
     ExecuteRequest,
     ExecuteResult,
@@ -72,36 +75,26 @@ class MainIdempotencyTest(StoreTestBase):
         self,
         code: str = "print(1)",
         operation_id: str = "run-1:call-1:1",
+        fingerprint: str | None = None,
     ) -> ExecuteRequest:
-        """指纹真实匹配的带号请求（能走完 create_task 全流程）。"""
-        code_hash = "sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest()
-        spec = CanonicalSandboxCreateSpec(
-            schema_version="sandbox_create_v1",
-            operation_id=operation_id,
-            code_hash=code_hash,
-            immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-            resource_class="STANDARD",
-            memory_limit_bytes=512 * 1024 * 1024,
-            timeout_millis=60_000,
-            runtime_environment_version="python-runtime-v1",
-            libraries_digest="sha256:" + "d" * 64,
-            sandbox_options_digest="sha256:" + "e" * 64,
-        )
+        """15 字段形态的带号请求（能走完 create_task 全流程）。
+
+        沙箱不再重算指纹（V1.5 需求 02 第七步），指纹只要带 sha256: 前缀的
+        合法格式即可；同一操作号重复提交时指纹必须一致，所以默认按
+        操作号 + 代码派生一个稳定的占位指纹。
+        """
+        if fingerprint is None:
+            fingerprint = (
+                "sha256:" + hashlib.sha256(f"{operation_id}:{code}".encode("utf-8")).hexdigest()
+            )
         return ExecuteRequest(
-            dataset_id="dataset-1",
+            dataset_ids=["dataset-1"],
             code=code,
             operation_id=operation_id,
-            request_fingerprint=spec.request_fingerprint(),
+            request_fingerprint=fingerprint,
             resource_class="STANDARD",
-            capacity_units=1,
             memory_limit_bytes=512 * 1024 * 1024,
-            timeout_millis=60_000,
-            runtime_environment_version="python-runtime-v1",
-            canonical_spec_schema_version="sandbox_create_v1",
-            code_hash=code_hash,
-            immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-            libraries_digest="sha256:" + "d" * 64,
-            sandbox_options_digest="sha256:" + "e" * 64,
+            timeout_seconds=60.0,
         )
 
     def make_queued_task(self, call: str = "call-1") -> Task:
@@ -135,33 +128,46 @@ class MainIdempotencyTest(StoreTestBase):
         self.assertTrue(lookup.found)
         self.assertEqual(lookup.task_id, first.task_id)
 
-    def test_same_fingerprint_with_changed_payload_is_invalid_argument(self) -> None:
-        # D13 (26Q3, ccqwen 1f4e16d4 #1)：声明的指纹与规范重算值不一致是
-        # 自相矛盾的客户端数据 → 400（网关 INVALID_ARGUMENT），不是 409
-        # 状态冲突。真正的冲突（同一操作号、不同载荷、各自正确的指纹）
-        # 在存储层仍是 409（见 test_main_d13_error_surface）。
+    def test_same_operation_different_fingerprint_conflicts_with_409(self) -> None:
+        """同一操作号带着不同指纹再次提交：操作号永不改绑，回答 409 冲突。
+
+        V1.5 需求 02 第七步起沙箱不再重算指纹，这条冲突判定完全由存储包
+        按「操作号绑定的指纹列」做出；服务层把 OperationConflictError 映射
+        成 409。冲突不落任何新记录、不占第二个队列名额。
+        """
         original = self.request()
         asyncio.run(main.create_task(original))
-        changed = self.request(code="print(2)")
-        changed.request_fingerprint = original.request_fingerprint
+        changed = self.request(code="print(2)", fingerprint="sha256:" + "f" * 64)
 
         with self.assertRaises(HTTPException) as raised:
             asyncio.run(main.create_task(changed))
 
-        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.status_code, 409)
         self.assertEqual(len(self.queue_ids()), 1)
         self.assertEqual(self.task_count(), 1)
 
-    def test_resource_class_memory_mismatch_is_rejected_before_persist(self) -> None:
+    def test_explicit_non_default_memory_limit_is_adopted(self) -> None:
+        """显式给的非默认内存上限被原样采用（V1.5 需求 02 第七步）。
+
+        第七步删掉了「memory_limit_bytes 必须等于档位默认值」与 capacity_units
+        校验：内存从档位的影子字段变成调用方可调的运行参数，缺省时才按档位
+        补配置默认值。
+        """
         request = self.request()
-        request.resource_class = "HEAVY"
-        request.capacity_units = 3
+        request.memory_limit_bytes = 256 * 1024 * 1024
 
-        with self.assertRaises(HTTPException) as raised:
-            asyncio.run(main.create_task(request))
+        response = asyncio.run(main.create_task(request))
 
-        self.assertEqual(raised.exception.status_code, 400)
-        self.assertEqual(self.task_count(), 0)
+        self.assertFalse(response.existing)
+        persisted = self.store.get(response.task_id)
+        self.assertEqual(persisted.request.memory_limit_bytes, 256 * 1024 * 1024)
+        # 对照组：缺省时仍按 STANDARD 档位的配置默认值补。
+        defaulted = asyncio.run(main.create_task(self.request(operation_id="run-1:call-2:1")))
+        persisted_default = self.store.get(defaulted.task_id)
+        self.assertEqual(
+            persisted_default.request.memory_limit_bytes,
+            main.config.standard_memory_limit_bytes,
+        )
 
     # ------------------------------------------------------------------ #
     # 执行回写（process_task 以数据库里的记录为准）

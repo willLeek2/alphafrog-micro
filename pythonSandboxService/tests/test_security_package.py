@@ -365,8 +365,9 @@ class TrunkCallsThePackageOnceTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def run_task(self, **kwargs):
+        # V1.5 需求 02 第七步：run_in_sandbox 只收 dataset_ids 一个清单。
         return self.runner.run_in_sandbox(
-            self.config, "t1", "ds1", None, "print(1)", None, None, None, **kwargs
+            self.config, "t1", ["ds1"], "print(1)", None, None, **kwargs
         )
 
     def test_one_open_and_one_close_per_task(self):

@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import unittest
 import uuid
@@ -46,25 +45,20 @@ def ws_request(
     fingerprint: str = FINGERPRINT_A,
     code: str = "print(1)",
 ) -> ExecuteRequest:
-    """带工作区的执行请求；workspace_id 为 None 时三个身份字段一起缺省（旧式请求，这里带一个 dataset_id）。"""
+    """带工作区的执行请求（V1.5 需求 02 第七步的 15 字段形态）；workspace_id 为
+    None 时三个身份字段一起缺省（不带工作区的请求，这里带一个数据集）。"""
     common = dict(
         code=code,
         operation_id=f"{run_id}:{call}:1" if run_id is not None else f"cap:{call}:1",
         request_fingerprint=fingerprint,
         resource_class="STANDARD",
         memory_limit_bytes=512 * 1024 * 1024,
-        timeout_millis=60_000,
-        runtime_environment_version="python-runtime-v1",
-        canonical_spec_schema_version="sandbox_create_v1",
-        code_hash="sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest(),
-        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-        libraries_digest="sha256:" + "d" * 64,
-        sandbox_options_digest="sha256:" + "e" * 64,
+        timeout_seconds=60.0,
     )
     if workspace_id is None:
-        common.update(dataset_id="ds")
+        common.update(dataset_ids=["ds"])
     else:
-        common.update(dataset_id=None, run_id=run_id, workspace_id=workspace_id, workspace_generation="1")
+        common.update(run_id=run_id, workspace_id=workspace_id, workspace_generation="1")
     return ExecuteRequest(**common)
 
 

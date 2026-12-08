@@ -312,11 +312,11 @@ class SandboxConfig:
     # ccmax ac601ddd); release config must lock both ends to the same value
     # to avoid runtime drift (Cindy 8e21955c). Rejection threshold is
     # `effective > max` — the Gateway long-read margin is NOT part of the
-    # business limit (Cindy 6a6e6158). Both legacy timeout_seconds and
-    # canonical timeout_millis are subject to this ceiling after they are
-    # normalized in create_task; tasks created with BOTH timeout fields
-    # absent are frozen to execution_timeout_seconds at create time and are
-    # subject to the same ceiling (codex 5457b713 MUST-FIX 2). The ceiling
+    # business limit (Cindy 6a6e6158). 请求里的 timeout_seconds 与补进来的
+    # 配置默认值都受这条上限约束（V1.5 需求 02 第七步起请求体只有秒一个
+    # 超时字段，毫秒只在网关侧与发布绑定层存在）；请求不带 timeout_seconds
+    # 的任务在 create 时冻结成 execution_timeout_seconds，同样受上限约束
+    # (codex 5457b713 MUST-FIX 2)。The ceiling
     # itself must be finite: load_config rejects inf/nan/<=0 (codex
     # 5457b713). Release binding uses the canonical companion key
     # AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS with fail-fast equivalence
@@ -643,7 +643,9 @@ def load_config() -> SandboxConfig:
             " delete decisions rely on it"
         )
 
-    # --- PostgreSQL 存储包配置（命名暂定，待需求 04 定规范后统一改名）---
+    # --- PostgreSQL 存储包配置（定稿口径，2026-12-03 认定）---
+    # 配置项前缀沿用 AF_SANDBOX_STORE_*：需求 04 未下发前不空等，需求 04
+    # 下发时以本前缀为既有基线衔接。
     # 连接串允许为空：导入配置阶段不连库，存储包实例由 main 在启动阶段
     # 构造，为空时 lifespan 快速失败。
     store_dsn = os.getenv("AF_SANDBOX_STORE_DSN", "").strip()

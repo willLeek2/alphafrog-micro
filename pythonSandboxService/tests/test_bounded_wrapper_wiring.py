@@ -371,10 +371,8 @@ class WrapperPathFunctionalTest(unittest.TestCase):
             config,
             session,
             task_id,
-            "ds1",
-            None,
+            ["ds1"],
             code,
-            None,
             None,
             timeout_seconds,
             effective_output_limits=limits if limits is not None else dict(_LIMITS),
@@ -462,8 +460,8 @@ class WrapperPathFunctionalTest(unittest.TestCase):
 
         session = LegacySession(self.root, skip_environment_setup=False)
         result = run_in_open_session(
-            config, session, "task-legacy", "ds1", None,
-            "print('legacy')", None, None, 30,
+            config, session, "task-legacy", ["ds1"],
+            "print('legacy')", None, 30,
         )
         self.assertEqual(result["stdout"], "legacy\n")
         self.assertIsNone(result["finance_record_channel"])
@@ -1461,10 +1459,8 @@ class CaptureTamperingWiringTest(unittest.TestCase):
             config,
             session,
             task_id,
-            "ds1",
-            None,
+            ["ds1"],
             code,
-            None,
             None,
             30,
             effective_output_limits=dict(self._TAMPER_LIMITS),
@@ -1836,7 +1832,7 @@ class CreateTaskSnapshotTest(unittest.IsolatedAsyncioTestCase):
         main_module.dynamic_config = dynamic
         try:
             request = main_module.ExecuteRequest(
-                dataset_id="ds1", code="print(1)"
+                dataset_ids=["ds1"], code="print(1)"
             )
             first = await main_module.create_task(request)
             task_first = store.get(first.task_id)
@@ -1918,38 +1914,27 @@ class CreateTaskSnapshotTest(unittest.IsolatedAsyncioTestCase):
             main_module.task_store,
             main_module.dynamic_config,
             main_module.config,
-            main_module.verify_request_fingerprint,
         )
         main_module.task_store = store
         main_module.dynamic_config = main_module.DynamicSandboxConfig(
             main_module.config
         )
-        # This test pins store/seam semantics, not fingerprint math.
-        main_module.verify_request_fingerprint = lambda request: None
+        # V1.5 需求 02 第七步：main 里不再有 verify_request_fingerprint
+        # （沙箱不重算指纹），无需再打桩；本用例钉的是存储/接缝语义。
         try:
             def _request(operation_id):
-                # §4.2 canonical create spec, mirroring the shared helper
-                # in tests/test_task_store.py: REAL code_hash over the
-                # code, fixed dataset/library/options digests, and the
-                # production resource/memory/timeout triple (identical
-                # across the idempotent duplicate, so payload_digest
-                # matches and the original task is returned).
+                # V1.5 需求 02 第七步的 15 字段形态：幂等键（操作号 + 合法指纹）
+                # 与生产 resource/memory/timeout 三元组，幂等重复提交之间完全
+                # 一致，所以载荷摘要一致，返回原任务。
                 code = "print(1)"
                 return main_module.ExecuteRequest(
-                    dataset_id="ds1",
+                    dataset_ids=["ds1"],
                     code=code,
                     operation_id=operation_id,
                     request_fingerprint="sha256:" + "0" * 64,
                     resource_class="STANDARD",
                     memory_limit_bytes=512 * 1024 * 1024,
-                    timeout_millis=60_000,
-                    runtime_environment_version="python-runtime-v1",
-                    canonical_spec_schema_version="sandbox_create_v1",
-                    code_hash="sha256:"
-                    + hashlib.sha256(code.encode("utf-8")).hexdigest(),
-                    immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-                    libraries_digest="sha256:" + "d" * 64,
-                    sandbox_options_digest="sha256:" + "e" * 64,
+                    timeout_seconds=60.0,
                 )
 
             first = await main_module.create_task(_request("run1:tool1:1"))
@@ -1992,7 +1977,6 @@ class CreateTaskSnapshotTest(unittest.IsolatedAsyncioTestCase):
                 main_module.task_store,
                 main_module.dynamic_config,
                 main_module.config,
-                main_module.verify_request_fingerprint,
             ) = saved
 
 
@@ -2049,10 +2033,8 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
         def fake_run_in_sandbox(
             cfg,
             task_id,
-            dataset_id,
             dataset_ids,
             code,
-            files,
             libraries,
             timeout_seconds,
             *,
@@ -2063,16 +2045,16 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             memory_limit_bytes=None,
             effective_output_limits=None,
         ):
+            # V1.5 需求 02 第七步：run_in_sandbox 只收 dataset_ids 一个清单
+            # （首项是主数据集），不再有 dataset_id / files 两个位置参数。
             session = session_cls(self.root, skip_environment_setup=False)
             try:
                 return run_in_open_session(
                     cfg,
                     session,
                     task_id,
-                    dataset_id,
                     dataset_ids,
                     code,
-                    files,
                     libraries,
                     timeout_seconds,
                     paths_dataset_csv=paths_dataset_csv,
@@ -2110,7 +2092,7 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
         task = main_module.Task(
             task_id=task_id,
             status=main_module.TaskStatus.QUEUED,
-            request=main_module.ExecuteRequest(dataset_id="ds1", code=code),
+            request=main_module.ExecuteRequest(dataset_ids=["ds1"], code=code),
         )
         task.effective_output_limits = main_module.EffectiveOutputLimits(
             **{key: _LIMITS[key] for key in _LIMIT_KEYS}
@@ -2328,10 +2310,8 @@ class SecurityFloorWiringTest(unittest.TestCase):
             config,
             session,
             task_id,
-            "ds1",
-            None,
+            ["ds1"],
             code,
-            None,
             None,
             30,
             effective_output_limits=dict(_LIMITS),
@@ -2364,8 +2344,8 @@ class SecurityFloorWiringTest(unittest.TestCase):
 
         session = LegacySession(self.root, skip_environment_setup=False)
         result = run_in_open_session(
-            config, session, "task-legacy-floor", "ds1", None,
-            "print('legacy')", None, None, 30,
+            config, session, "task-legacy-floor", ["ds1"],
+            "print('legacy')", None, 30,
         )
         self.assertEqual(result["exit_code"], 0)
 

@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import sys
 import tempfile
@@ -83,7 +82,6 @@ from tests.store_test_base import (  # noqa: E402
 )
 
 from app import main  # noqa: E402
-from app.canonical_fingerprint import spec_from_request  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 IMAGE_REF = "registry.local/alphafrog/runtime@sha256:" + "f" * 64
@@ -94,21 +92,15 @@ def legacy_request(
     fingerprint: str = FINGERPRINT_A,
     code: str = "print(1)",
 ) -> ExecuteRequest:
-    """改造前的工作区时代之前的请求：三个身份字段同时缺省；dataset_id 可有可无，这里带一个。"""
+    """不带工作区身份的请求：三个身份字段同时缺省；dataset_ids 可有可无，这里带一个。"""
     return ExecuteRequest(
-        dataset_id="dataset-1",
+        dataset_ids=["dataset-1"],
         code=code,
         operation_id=operation_id,
         request_fingerprint=fingerprint,
         resource_class="STANDARD",
         memory_limit_bytes=512 * 1024 * 1024,
-        timeout_millis=60_000,
-        runtime_environment_version="python-runtime-v1",
-        canonical_spec_schema_version="sandbox_create_v1",
-        code_hash="sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest(),
-        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-        libraries_digest="sha256:" + "d" * 64,
-        sandbox_options_digest="sha256:" + "e" * 64,
+        timeout_seconds=60.0,
     )
 
 
@@ -144,10 +136,12 @@ def failed_result() -> ExecuteResult:
 
 
 def endpoint_request(run_id: str, workspace_id: str, call: str) -> dict:
-    """带真实规范指纹（canonical fingerprint）的工作区请求体，供 /tasks 端点用。"""
-    request = ws_request(run_id, workspace_id, call=call)
-    request.request_fingerprint = spec_from_request(request).request_fingerprint()
-    return request.model_dump()
+    """工作区请求体（15 字段形态），供 /tasks 端点用。
+
+    沙箱不再重算指纹（V1.5 需求 02 第七步），指纹只要求带 sha256: 前缀的
+    合法格式，ws_request 造的 FINGERPRINT_A 直接可用。
+    """
+    return ws_request(run_id, workspace_id, call=call).model_dump()
 
 
 class patched_config:
@@ -298,11 +292,11 @@ class DigestProjectionTests(LifecycleStoreTest):
         legacy = legacy_request(operation_id="run-dig:call-1:1")
         workspace = ws_request("run-dig", "ws-dig-1")
         # 旧式投影保持升级前的字节布局：去掉身份字段、补回 dataset 之后，
-        # 与字段相同的旧式请求摘要一致。
+        # 与字段相同的不带身份请求摘要一致。
         stripped = ws_request("run-dig", "ws-dig-1").model_dump()
         for key in ("run_id", "workspace_id", "workspace_generation"):
             stripped[key] = None
-        stripped["dataset_id"] = "dataset-1"
+        stripped["dataset_ids"] = ["dataset-1"]
         stripped_request = ExecuteRequest.model_validate(stripped)
 
         self.assertNotEqual(
@@ -724,36 +718,29 @@ class OwnershipGateTests(LifecycleStoreTest):
             )
 
     def test_dataset_rules_apply_to_legacy_and_workspace_requests(self) -> None:
-        # 旧式（无身份）：空白 dataset 归一化成 None。V1.5 需求 02 第六步起
-        # 旧式请求不再要求带 dataset。
-        legacy_blank = legacy_request().model_dump()
-        legacy_blank["dataset_id"] = "   "
-        normalized_legacy = ExecuteRequest.model_validate(legacy_blank)
-        self.assertIsNone(normalized_legacy.dataset_id)
-        # 旧式请求可以完全不带 dataset（纯计算任务）；只有表头的路径 CSV
-        # 没有东西可挂载，同样归一化成 None，免得运行期报「CSV 没拷到文件」。
+        # V1.5 需求 02 第七步起请求里只有 dataset_ids 一个清单字段（首项是主
+        # 数据集），不再有 dataset_id / files 字段；数据集规则的可见面收窄成
+        # 「无数据集请求的表头 CSV 归一化」＋身份与指纹规则。
+        # 不带 dataset 的请求可以完全不带数据（纯计算任务）；只有表头的路径
+        # CSV 没有东西可挂载，归一化成 None，免得运行期报「CSV 没拷到文件」。
         legacy_no_dataset = legacy_request().model_dump()
-        legacy_no_dataset["dataset_id"] = None
+        legacy_no_dataset["dataset_ids"] = None
         legacy_no_dataset["paths_dataset_csv"] = "dataset_id,source_path,dest_path\n"
         pure_compute = ExecuteRequest.model_validate(legacy_no_dataset)
-        self.assertIsNone(pure_compute.dataset_id)
+        self.assertIsNone(pure_compute.dataset_ids)
         self.assertIsNone(pure_compute.paths_dataset_csv)
-        # files 永远要求有 dataset，旧式请求也不例外。
-        legacy_files = legacy_request().model_dump()
-        legacy_files["dataset_id"] = None
-        legacy_files["files"] = ["a.csv"]
-        with pytest.raises(ValidationError):
-            ExecuteRequest.model_validate(legacy_files)
-        # 工作区身份：空白 dataset 归一化成 None。
-        workspace_blank = ws_request("run-ds", "ws-ds").model_dump()
-        workspace_blank["dataset_id"] = "   "
-        normalized = ExecuteRequest.model_validate(workspace_blank)
-        self.assertIsNone(normalized.dataset_id)
-        # files 永远要求有 dataset，工作区身份也不例外。
-        files_no_dataset = ws_request("run-ds", "ws-ds").model_dump()
-        files_no_dataset["files"] = ["a.csv"]
-        with pytest.raises(ValidationError):
-            ExecuteRequest.model_validate(files_no_dataset)
+        self.assertIsNone(pure_compute.primary_dataset_id)
+        # 工作区身份：只有表头的 CSV 同样归一化（对带身份的请求也一样生效）。
+        workspace_no_dataset = ws_request("run-ds", "ws-ds").model_dump()
+        workspace_no_dataset["dataset_ids"] = None
+        workspace_no_dataset["path_manifest_csv"] = "manifest_id,source_path\n"
+        normalized = ExecuteRequest.model_validate(workspace_no_dataset)
+        self.assertIsNone(normalized.path_manifest_csv)
+        # 带数据集时不归一化：表头 CSV 留给运行器暴露配置错误。
+        with_dataset = legacy_request().model_dump()
+        with_dataset["paths_dataset_csv"] = "dataset_id,source_path,dest_path\n"
+        kept = ExecuteRequest.model_validate(with_dataset)
+        self.assertIsNotNone(kept.paths_dataset_csv)
         # 半拉子身份是参数错误。
         partial = ws_request("run-ds", "ws-ds").model_dump()
         partial["workspace_generation"] = None
@@ -1108,10 +1095,11 @@ class ComposeWorkspaceMountContractTests(unittest.TestCase):
 
 
 class HeaderOnlyCsvNormalizationTests(unittest.TestCase):
-    """只有表头的 CSV 在无 dataset 调用里归一化成「缺席」。"""
+    """只有表头的 CSV 在不带 dataset_ids 的调用里归一化成「缺席」。"""
 
     def test_header_only_csvs_normalize_to_absent_when_no_dataset(self) -> None:
         base = ws_request("run-csv", "ws-csv").model_dump()
+        base["dataset_ids"] = None
         base["paths_dataset_csv"] = "run_local_id,persisted_path"
         base["path_manifest_csv"] = "manifest_id,source_path\n\n"
         request = ExecuteRequest.model_validate(base)
@@ -1125,11 +1113,12 @@ class HeaderOnlyCsvNormalizationTests(unittest.TestCase):
         )
         # 带真实数据行的 CSV 永远不归一化。
         filled = ws_request("run-csv", "ws-csv").model_dump()
+        filled["dataset_ids"] = None
         filled["paths_dataset_csv"] = "run_local_id,persisted_path\n1,/data/x\n"
         filled_request = ExecuteRequest.model_validate(filled)
         self.assertIsNotNone(filled_request.paths_dataset_csv)
-        # 有 dataset 时，只有表头仍是配置错误，由运行器去暴露——
-        # 归一化只是无 dataset 调用的人情。
+        # 带 dataset_ids 时，只有表头仍是配置错误，由运行器去暴露——
+        # 归一化只是无数据集调用的人情。
         with_dataset = legacy_request().model_dump()
         with_dataset["paths_dataset_csv"] = "run_local_id,persisted_path"
         with_dataset_request = ExecuteRequest.model_validate(with_dataset)
@@ -1175,11 +1164,8 @@ class QueueStaleResidentPurgeTests(LifecycleStoreTest):
 
     def test_canceled_resident_does_not_refuse_next_create(self) -> None:
         def endpoint_request(operation_id: str) -> dict:
-            request = legacy_request(operation_id=operation_id)
-            request.request_fingerprint = (
-                spec_from_request(request).request_fingerprint()
-            )
-            return request.model_dump()
+            # 沙箱不再重算指纹（V1.5 需求 02 第七步），带前缀的合法指纹直接可用。
+            return legacy_request(operation_id=operation_id).model_dump()
 
         original_queue = main.task_queue
         main.task_queue = asyncio.Queue(maxsize=1)

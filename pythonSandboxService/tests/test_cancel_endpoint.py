@@ -62,7 +62,6 @@ from fastapi import HTTPException  # noqa: E402
 
 from app import cancel_registry as cancel_registry_module  # noqa: E402
 from app import main  # noqa: E402
-from app.canonical_fingerprint import CanonicalSandboxCreateSpec  # noqa: E402
 from app.models import (  # noqa: E402
     CancelOutcome,
     CancelTaskRequest,
@@ -144,46 +143,28 @@ class CancelEndpointTest(StoreTestBase):
     # ------------------------------------------------------------------ #
 
     def fingerprint_for(self, operation_id: str, code: str = "print(1)") -> str:
-        """按真实规范算出操作身份对应的请求指纹。
+        """派生一个稳定的合法指纹（sha256: + 64 位小写十六进制）。
 
-        与 tests/test_main_idempotency.py 的做法一致，保证 request() 造出的
-        请求能通过 verify_request_fingerprint 的重算比对。
+        沙箱不再重算指纹（V1.5 需求 02 第七步），指纹只需要格式合法且同一
+        操作号重复提交时保持一致；这里按操作号 + 代码派生，与
+        tests/test_main_idempotency.py 的做法一致。
         """
-        code_hash = "sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest()
-        spec = CanonicalSandboxCreateSpec(
-            schema_version="sandbox_create_v1",
-            operation_id=operation_id,
-            code_hash=code_hash,
-            immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-            resource_class="STANDARD",
-            memory_limit_bytes=512 * 1024 * 1024,
-            timeout_millis=60_000,
-            runtime_environment_version="python-runtime-v1",
-            libraries_digest="sha256:" + "d" * 64,
-            sandbox_options_digest="sha256:" + "e" * 64,
-        )
-        return spec.request_fingerprint()
+        return "sha256:" + hashlib.sha256(
+            f"{operation_id}:{code}".encode("utf-8")
+        ).hexdigest()
 
     def request(
         self, code: str = "print(1)", operation_id: str = "run-1:call-1:1"
     ) -> ExecuteRequest:
-        """一个指纹真实匹配的带号请求（能走完 create_task 全流程）。"""
-        code_hash = "sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest()
+        """一个格式合法的带号请求（能走完 create_task 全流程）。"""
         return ExecuteRequest(
-            dataset_id="dataset-1",
+            dataset_ids=["dataset-1"],
             code=code,
             operation_id=operation_id,
             request_fingerprint=self.fingerprint_for(operation_id, code),
             resource_class="STANDARD",
-            capacity_units=1,
             memory_limit_bytes=512 * 1024 * 1024,
-            timeout_millis=60_000,
-            runtime_environment_version="python-runtime-v1",
-            canonical_spec_schema_version="sandbox_create_v1",
-            code_hash=code_hash,
-            immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-            libraries_digest="sha256:" + "d" * 64,
-            sandbox_options_digest="sha256:" + "e" * 64,
+            timeout_seconds=60.0,
         )
 
     def make_queued_task(self, call: str = "call-1") -> Task:
@@ -500,13 +481,15 @@ class CancelEndpointTest(StoreTestBase):
         self.assertTrue(create_response.existing)
         self.assertEqual(create_response.task_id, cancel_response.task_id)
         self.assertEqual(create_response.status, TaskStatus.CANCELED)
-        # 认领不需要排队名额：本地队列全程是空的。
+        # 认领不需要排队名额：本地队列全程是空的（任务不进入队列，绝不执行）。
         self.assertEqual(self.queue_ids(), [])
         adopted = self.store.get(cancel_response.task_id)
         # 预期行为变化：请求体不再回填，墓碑保持没有请求体的样子。
         self.assertIsNone(adopted.request)
         self.assertEqual(adopted.status, TaskStatus.CANCELED)
         self.assertIs(adopted.retryable, False)
+        # 「不会执行」的硬保证：墓碑已是终态，独占开始拿不到任务。
+        self.assertIsNone(self.store.begin_execution_exclusive(cancel_response.task_id).task)
 
     def test_cancel_by_operation_wrong_fingerprint_is_conflict(self) -> None:
         operation_id = "run-3:call-3:1"

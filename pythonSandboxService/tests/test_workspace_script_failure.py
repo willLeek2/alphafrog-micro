@@ -136,8 +136,8 @@ class ContainerProofTests(unittest.TestCase):
                  mock.patch.object(sandbox_runner, "initialize_runtime_environment", return_value=None), \
                  mock.patch.object(sandbox_runner, "run_in_open_session", return_value={"exit_code": 0}):
                 with self.assertRaisesRegex(RuntimeError, "close failed"):
-                    sandbox_runner.run_in_sandbox(config, "plain", "ds1", None,
-                        "print('ok')", None, None, None)
+                    sandbox_runner.run_in_sandbox(config, "plain", ["ds1"],
+                        "print('ok')", None, None)
 
     def test_every_identity_label_is_required_in_both_directions(self):
         for key in LABELS:
@@ -444,7 +444,7 @@ class WorkspaceFailureChainTests(StoreTestBase):
     def run_runner(self, task_id: str, labels: dict, code: str = "print('flag check')") -> dict:
         """直接调一次执行器（绕开 main），用于钉住 workspace_safe_to_continue 标志。"""
         return sandbox_runner.run_in_sandbox(
-            self.config, task_id, "ds1", None, code, None, None, None,
+            self.config, task_id, ["ds1"], code, None, None,
             effective_output_limits=_LIMITS,
             workspace_mount=sandbox_runner.WorkspaceMount(str(self.workspace_dir), labels),
         )
@@ -462,7 +462,7 @@ class WorkspaceFailureChainTests(StoreTestBase):
     def execute(self, task_id: str, code: str, call: str, timeout=None) -> Task:
         """登记一个带工作区的任务并走完 main.process_task 的真实执行路径。"""
         request = ws_request("run-correct", self.workspace_id, call=call, code=code)
-        request.dataset_id = "ds1"
+        request.dataset_ids = ["ds1"]
         request.timeout_seconds = timeout
         task = Task(
             task_id=task_id,
@@ -478,7 +478,7 @@ class WorkspaceFailureChainTests(StoreTestBase):
     def execute_on(self, run_id: str, workspace_id: str, task_id: str, code: str, call: str) -> Task:
         """在指定 run 的工作区上登记并执行一个任务（多 run 的用例用）。"""
         request = ws_request(run_id, workspace_id, call=call, code=code)
-        request.dataset_id = "ds1"
+        request.dataset_ids = ["ds1"]
         task = Task(
             task_id=task_id,
             status=TaskStatus.QUEUED,
@@ -571,7 +571,7 @@ class WorkspaceFailureChainTests(StoreTestBase):
                     run_id, workspace_id, call="queued",
                     code="raise AssertionError('must not run')",
                 )
-                sibling_request.dataset_id = "ds1"
+                sibling_request.dataset_ids = ["ds1"]
                 sibling = Task(
                     task_id=sibling_id,
                     status=TaskStatus.QUEUED,
@@ -664,7 +664,7 @@ class WorkspaceFailureChainTests(StoreTestBase):
                 code="from pathlib import Path\nimport time\n"
                      "Path('started.txt').write_text('ready')\ntime.sleep(20)",
             )
-            request.dataset_id = "ds1"
+            request.dataset_ids = ["ds1"]
             task = Task(
                 task_id=task_id,
                 status=TaskStatus.QUEUED,
@@ -754,7 +754,7 @@ class WorkspaceFailureChainTests(StoreTestBase):
         request = ws_request(
             "run-correct", self.workspace_id, call="c7", code="raise ValueError('ordinary')"
         )
-        request.dataset_id = "ds1"
+        request.dataset_ids = ["ds1"]
         task = Task(
             task_id=task_id,
             status=TaskStatus.QUEUED,
@@ -765,7 +765,7 @@ class WorkspaceFailureChainTests(StoreTestBase):
         self.assertIsNotNone(self.store.begin_execution_exclusive(task_id).task)
         labels = self.store.prepare_container_identity(task_id, self.config.deployment_id)
         result = sandbox_runner.run_in_sandbox(
-            self.config, task_id, "ds1", None, request.code, None, None, None,
+            self.config, task_id, ["ds1"], request.code, None, None,
             effective_output_limits=_LIMITS,
             workspace_mount=sandbox_runner.WorkspaceMount(str(self.workspace_dir), labels),
         )

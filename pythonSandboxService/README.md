@@ -1,7 +1,7 @@
 # Python 沙箱服务（FastAPI + llm-sandbox）
 
 ## 作用
-为 agent 提供 Python 代码执行能力，支持通过 `dataset_id` 将 Java 侧落盘的数据复制进容器执行环境。
+为 agent 提供 Python 代码执行能力，支持通过 `dataset_ids`（首项是主数据集）将 Java 侧落盘的数据复制进容器执行环境。
 
 ## 启动
 ```bash
@@ -38,7 +38,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8095
 - 无 `operationId` 幂等恢复
 - 不可把启用了上述开关的进程指向生产 Gateway/Python
 
-旧式请求不要求带数据集：`dataset_id` / `dataset_ids` 都可以为空（纯计算任务）；只有带 `files` 时才必须有 `dataset_id`。
+请求不要求带数据集：`dataset_ids` 可以为空（纯计算任务，V1.5 需求 02 第六步起）。
 
 ## 数据约定
 Java 侧建议将数据落盘：
@@ -48,26 +48,60 @@ Java 侧建议将数据落盘：
 ```
 
 ## 接口
-### POST /execute
-请求体：
+### POST /tasks（创建任务）
+
+请求体＝幂等键 + 核心运行参数，共 15 个蛇形命名字段（V1.5 需求 02 第七步起）：
+
 ```json
 {
-  "dataset_id": "ds_20240101_abc",
+  "operation_id": "run-1:toolcall-1:1",
+  "request_fingerprint": "sha256:64位小写十六进制",
   "code": "print('hello')",
-  "files": ["data.parquet", "meta.json"],
   "libraries": ["numpy"],
-  "timeout_seconds": 5
+  "timeout_seconds": 5,
+  "dataset_ids": ["ds_20240101_abc"],
+  "paths_dataset_csv": "",
+  "path_manifest_csv": "",
+  "resource_class": "STANDARD",
+  "memory_limit_bytes": 536870912,
+  "run_id": "run-1",
+  "workspace_id": "0e8f...-uuid",
+  "workspace_generation": "1",
+  "collect_artifacts": false,
+  "collect_artifact_max_bytes": 1048576
 }
 ```
+
+字段说明：
+
+- 幂等键：`operation_id`（操作号，形如 `runId:toolCallId:attempt`，生产必填）与
+  `request_fingerprint` 同有同无；指纹必须带 `sha256:` 前缀且是 64 位小写十六进制，
+  由调用方按 Java 侧 CanonicalSandboxCreateSpec 的固定规则算出。沙箱不重算指纹、
+  不核对任何摘要，指纹与内容是否一致由调用方负责。
+- `dataset_ids` 首项是主数据集（结果里的 `dataset_dir` 按它拼 `<workdir>/input/<主数据集>`，
+  不带数据集时为空串）；请求可以完全不带数据集（纯计算或只读工作区）。
+- `memory_limit_bytes` 可选：缺省按资源档位补配置默认值，显式给了就原样采用。
+- 工作区身份三字段（`run_id`/`workspace_id`/`workspace_generation`）必须同时提供或同时缺省。
+- `collect_artifacts=true` 时必须带正的 `collect_artifact_max_bytes`。
+
+幂等与冲突规则（存储包把守）：
+
+- 同操作号 + 同指纹 + 同请求内容 → 返回原任务（不重复入队）。
+- 同操作号但指纹不同 → 409 冲突；同操作号同指纹但请求体不同 → 也是 409。
+- 按操作号取消先到 → 登记一条没有请求体的已取消任务（墓碑），迟到的创建按原样
+  返回这条已取消任务，不会执行。
+- 兼容：老网关滚动发布期间发的 28 字段旧形态请求被接受——多余键一律忽略
+  （旧形态是新形态的超集，15 个保留字段的值一一对应）。退出条件：主环境三个
+  服务（沙箱、网关、智能体服务）都升级之后，对多余键的容忍可保留（零成本），
+  也可以在网关清理（需求 02 第十步）时一并删除。
 
 返回：
 ```json
 {
-  "ok": true,
-  "exit_code": 0,
-  "stdout": "hello\n",
-  "stderr": "",
-  "dataset_dir": "/sandbox/input/ds_20240101_abc"
+  "task_id": "uuid",
+  "status": "QUEUED",
+  "existing": false,
+  "request_fingerprint": "sha256:64位小写十六进制"
 }
 ```
 

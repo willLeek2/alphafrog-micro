@@ -6,20 +6,20 @@
 * 有界接收队列：队列满时 create 在落库之前回答 503（网关把 503 映射成
   OVERLOADED_OR_UNAVAILABLE）；排队名额的权威计数在存储包，名额耗尽
   （AdmissionExhaustedError）同样映射 503；
-* 任务超时上限：seconds/millis 一致性归一之后，最终生效超时按
-  ``0 < effective <= max_task_timeout_seconds`` 只校验一次（拒绝阈值是
-  ``effective > max``；网关的长读余量不属于业务上限）。NaN / Infinity /
-  负数 / 零全部失败关闭；
-* 声明的指纹对不上规范重算值（CanonicalFingerprintMismatch）→ 400
-  （INVALID_ARGUMENT）；真正的存储层冲突（同一操作号绑了不同指纹）仍是
-  409（CONFLICT）；
+* 任务超时上限：最终生效超时按 ``0 < effective <= max_task_timeout_seconds``
+  只校验一次（拒绝阈值是 ``effective > max``；网关的长读余量不属于业务上限）。
+  NaN / Infinity / 负数 / 零全部失败关闭。V1.5 需求 02 第七步起请求体只有
+  timeout_seconds 一个字段，毫秒只在网关侧存在；
+* 存储层冲突（同一操作号绑了不同指纹、或同指纹但请求体不同）→ 409
+  （CONFLICT）。第七步起沙箱不再重算指纹，也就没有「声明指纹对不上重算值」
+  这一 400 分支了；
 * 结果未就绪 → 425 Too Early（未知 4xx → 网关 UNSPECIFIED，失败关闭地
   继续轮询），不再是 D13 之前的 409；
 * 终态但没有结果 → JSON 500（DOWNSTREAM_FAILURE），不再是 400；
 * 操作号查询的「查无此事」= 200 + found=false + 空 error，绝不是 404；
 * 所有未处理异常（包括存储层的 psycopg.OperationalError）都经全局处理器
   变成 JSON 500；
-* MF2（codex 5457b713 MUST-FIX 2）：两个超时字段都缺时，最终生效超时冻结
+* MF2（codex 5457b713 MUST-FIX 2）：请求不带 timeout_seconds 时，最终生效超时冻结
   为 config.execution_timeout_seconds，且同样受上限约束；配置的默认执行
   超时超过上限在 load_config 和 create 两处都快速失败。
 
@@ -66,7 +66,6 @@ import psycopg  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 from app import main  # noqa: E402
-from app.canonical_fingerprint import CanonicalSandboxCreateSpec  # noqa: E402
 from app.config import (  # noqa: E402
     load_config,
     validate_max_task_timeout_binding,
@@ -99,44 +98,25 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
         self,
         code: str = "print(1)",
         operation_id: str | None = "run-1:call-1:1",
-        timeout_millis: int | None = 60_000,
         timeout_seconds: float | None = None,
     ) -> ExecuteRequest:
-        code_hash = "sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest()
+        """15 字段形态的创建请求；指纹是带前缀的合法占位（沙箱不再重算核对）。"""
         if operation_id:
-            spec = CanonicalSandboxCreateSpec(
-                schema_version="sandbox_create_v1",
-                operation_id=operation_id,
-                code_hash=code_hash,
-                immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-                resource_class="STANDARD",
-                memory_limit_bytes=512 * 1024 * 1024,
-                timeout_millis=timeout_millis if timeout_millis is not None else 60_000,
-                runtime_environment_version="python-runtime-v1",
-                libraries_digest="sha256:" + "d" * 64,
-                sandbox_options_digest="sha256:" + "e" * 64,
-            )
-            request_fingerprint = spec.request_fingerprint()
+            request_fingerprint = "sha256:" + hashlib.sha256(
+                f"{operation_id}:{code}".encode("utf-8")
+            ).hexdigest()
         else:
             # 无操作号的 create：没有 operation_id/指纹对（合法；幂等校验
             # 要求两者成对出现或都不出现）。
             request_fingerprint = None
         return ExecuteRequest(
-            dataset_id="dataset-1",
+            dataset_ids=["dataset-1"],
             code=code,
             operation_id=operation_id,
             request_fingerprint=request_fingerprint,
             resource_class="STANDARD",
-            capacity_units=1,
             memory_limit_bytes=512 * 1024 * 1024,
-            timeout_millis=timeout_millis,
             timeout_seconds=timeout_seconds,
-            runtime_environment_version="python-runtime-v1",
-            canonical_spec_schema_version="sandbox_create_v1",
-            code_hash=code_hash,
-            immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-            libraries_digest="sha256:" + "d" * 64,
-            sandbox_options_digest="sha256:" + "e" * 64,
         )
 
     def make_queued_task(self, call: str = "call-1") -> Task:
@@ -211,47 +191,16 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
     def max_seconds(self) -> float:
         return main.config.max_task_timeout_seconds
 
-    def test_only_millis_over_max_is_invalid_argument(self) -> None:
-        request = self.request(timeout_millis=int(self.max_seconds() * 1000) + 1)
+    def test_only_seconds_over_max_is_invalid_argument(self) -> None:
+        request = self.request(timeout_seconds=self.max_seconds() + 1)
         with self.assertRaises(HTTPException) as raised:
             asyncio.run(main.create_task(request))
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("effective task timeout", raised.exception.detail)
         self.assertEqual(len(self.queue_ids()), 0)
 
-    def test_only_seconds_over_max_is_invalid_argument(self) -> None:
-        # 旧式纯 seconds 请求：无操作号（规范要求 timeout_millis，带号的
-        # 纯 seconds 请求不可能合法）。
-        request = self.request(
-            operation_id=None,
-            timeout_millis=None,
-            timeout_seconds=self.max_seconds() + 1,
-        )
-        with self.assertRaises(HTTPException) as raised:
-            asyncio.run(main.create_task(request))
-        self.assertEqual(raised.exception.status_code, 400)
-        self.assertIn("effective task timeout", raised.exception.detail)
-
-    def test_both_fields_agree_over_max_is_invalid_argument(self) -> None:
-        over_millis = int(self.max_seconds() * 1000) + 1
-        request = self.request(
-            timeout_millis=over_millis,
-            timeout_seconds=over_millis / 1000.0,
-        )
-        with self.assertRaises(HTTPException) as raised:
-            asyncio.run(main.create_task(request))
-        self.assertEqual(raised.exception.status_code, 400)
-        self.assertIn("effective task timeout", raised.exception.detail)
-
-    def test_both_fields_conflict_stays_invalid_argument(self) -> None:
-        request = self.request(timeout_millis=60_000, timeout_seconds=70.0)
-        with self.assertRaises(HTTPException) as raised:
-            asyncio.run(main.create_task(request))
-        self.assertEqual(raised.exception.status_code, 400)
-        self.assertIn("conflicts", raised.exception.detail)
-
     def test_exactly_max_is_accepted(self) -> None:
-        request = self.request(timeout_millis=int(self.max_seconds() * 1000))
+        request = self.request(timeout_seconds=self.max_seconds())
         response = asyncio.run(main.create_task(request))
         self.assertFalse(response.existing)
         self.assertEqual(len(self.queue_ids()), 1)
@@ -261,7 +210,6 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
         # 秒域浮点比较直接拒绝 1800.0009 > 1800.0。
         request = self.request(
             operation_id=None,
-            timeout_millis=None,
             timeout_seconds=self.max_seconds() + 0.0009,
         )
         with self.assertRaises(HTTPException) as raised:
@@ -271,7 +219,7 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
 
     def test_nan_seconds_fail_closed(self) -> None:
         request = self.request(
-            operation_id=None, timeout_millis=None, timeout_seconds=float("nan")
+            operation_id=None, timeout_seconds=float("nan")
         )
         with self.assertRaises(HTTPException) as raised:
             asyncio.run(main.create_task(request))
@@ -280,7 +228,7 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
 
     def test_infinity_seconds_fail_closed(self) -> None:
         request = self.request(
-            operation_id=None, timeout_millis=None, timeout_seconds=float("inf")
+            operation_id=None, timeout_seconds=float("inf")
         )
         with self.assertRaises(HTTPException) as raised:
             asyncio.run(main.create_task(request))
@@ -289,7 +237,7 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
 
     def test_negative_seconds_fail_closed(self) -> None:
         request = self.request(
-            operation_id=None, timeout_millis=None, timeout_seconds=-1.0
+            operation_id=None, timeout_seconds=-1.0
         )
         with self.assertRaises(HTTPException) as raised:
             asyncio.run(main.create_task(request))
@@ -298,7 +246,7 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
 
     def test_zero_seconds_fail_closed(self) -> None:
         request = self.request(
-            operation_id=None, timeout_millis=None, timeout_seconds=0.0
+            operation_id=None, timeout_seconds=0.0
         )
         with self.assertRaises(HTTPException) as raised:
             asyncio.run(main.create_task(request))
@@ -385,7 +333,7 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
         # config.execution_timeout_seconds，必须冻结进持久化的请求体
         # （执行路径绝不能在运行时重新推导一个没校验过的值）。
         request = self.request(
-            operation_id=None, timeout_millis=None, timeout_seconds=None
+            operation_id=None, timeout_seconds=None
         )
         response = asyncio.run(main.create_task(request))
         self.assertFalse(response.existing)
@@ -405,7 +353,7 @@ class MainD13ErrorSurfaceTest(StoreTestBase):
             execution_timeout_seconds=main.config.max_task_timeout_seconds + 1,
         )
         request = self.request(
-            operation_id=None, timeout_millis=None, timeout_seconds=None
+            operation_id=None, timeout_seconds=None
         )
         with patch.object(main, "config", over_config):
             with self.assertRaises(HTTPException) as raised:

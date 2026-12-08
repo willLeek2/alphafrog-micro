@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import threading
 import unittest
@@ -48,21 +49,15 @@ IMAGE_REF = "registry.local/alphafrog/runtime@sha256:" + "f" * 64
 def ws_request(run_id: str, workspace_id: Optional[str], call: str = "call-1",
                fingerprint: str = FINGERPRINT_A, code: str = "print(1)",
                with_operation_id: bool = True) -> ExecuteRequest:
-    """构造执行请求：带工作区的三个身份字段；with_operation_id 为 False 时模拟旧式请求。"""
+    """构造执行请求（V1.5 需求 02 第七步的 15 字段形态）：带工作区的三个身份字段；
+    with_operation_id 为 False 时模拟不带幂等键的请求。"""
     return ExecuteRequest(
-        dataset_id=None,
         code=code,
         operation_id=f"{run_id}:{call}:1" if with_operation_id else None,
         request_fingerprint=fingerprint if with_operation_id else None,
         resource_class="STANDARD",
         memory_limit_bytes=512 * 1024 * 1024,
-        timeout_millis=60_000,
-        runtime_environment_version="python-runtime-v1",
-        canonical_spec_schema_version="sandbox_create_v1",
-        code_hash="sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest(),
-        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-        libraries_digest="sha256:" + "d" * 64,
-        sandbox_options_digest="sha256:" + "e" * 64,
+        timeout_seconds=60.0,
         run_id=run_id,
         workspace_id=workspace_id,
         workspace_generation="1" if workspace_id is not None else None,
@@ -70,21 +65,15 @@ def ws_request(run_id: str, workspace_id: Optional[str], call: str = "call-1",
 
 
 def plain_request(call: str = "call-1", fingerprint: str = FINGERPRINT_A) -> ExecuteRequest:
-    """不带工作区的请求（旧式单次执行）：run_id、workspace_id、workspace_generation 三者必须同时缺省；dataset_id 可有可无，这里带一个。"""
+    """不带工作区的请求：run_id、workspace_id、workspace_generation 三者必须同时缺省；dataset_ids 可有可无，这里带一个。"""
     return ExecuteRequest(
-        dataset_id="ds",
+        dataset_ids=["ds"],
         code="print(1)",
         operation_id=f"cap:{call}:1",
         request_fingerprint=fingerprint,
         resource_class="STANDARD",
         memory_limit_bytes=512 * 1024 * 1024,
-        timeout_millis=60_000,
-        runtime_environment_version="python-runtime-v1",
-        canonical_spec_schema_version="sandbox_create_v1",
-        code_hash="sha256:" + hashlib.sha256(b"print(1)").hexdigest(),
-        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-        libraries_digest="sha256:" + "d" * 64,
-        sandbox_options_digest="sha256:" + "e" * 64,
+        timeout_seconds=60.0,
     )
 
 
@@ -192,10 +181,75 @@ class CreateTests(_StoreTestBase):
         self.assertEqual(self.store.find_existing(ws_request("run-c", ws)).task.task_id, first.task_id)
         self.assertIsNone(self.store.find_existing(ws_request("run-c", ws, call="later")))
 
+    def test_pre_deploy_28_key_row_replays_with_new_form_request(self) -> None:
+        """部署前落库的 28 键任务行，用 15 键新形态请求重放必须返回原任务（不 409）。
+
+        兼容链路：老行 request JSONB 里有 13 个模型已删除的旧键；读取时经
+        ExecuteRequest.model_validate 丢掉多余键，请求摘要在读时按请求体现算
+        （request_payload_digest），所以 15 个保留字段的值与新形态一一相同时，
+        两边摘要相等 → 幂等重放命中，而不是指纹/载荷冲突。
+        """
+        new_form = ExecuteRequest(
+            dataset_ids=["ds"],
+            code="print(1)",
+            operation_id="run-old:old1:1",
+            request_fingerprint=FINGERPRINT_A,
+            resource_class="STANDARD",
+            memory_limit_bytes=512 * 1024 * 1024,
+            timeout_seconds=60.0,
+        )
+        legacy_payload = new_form.model_dump()
+        # 在 15 键形态上补回 13 个旧键（合理值；timeout_seconds 等保留字段
+        # 与之后重放的请求保持一致）。
+        legacy_payload.update(
+            {
+                "dataset_id": "ds",  # 恒等于 dataset_ids[0]
+                "files": ["data.csv"],
+                "estimated_rows": 100,
+                "estimated_bytes": 2048,
+                "file_count": 1,
+                "capacity_units": 1,
+                "timeout_millis": 60_000,
+                "runtime_environment_version": "python-runtime-v1",
+                "canonical_spec_schema_version": "sandbox_create_v1",
+                "code_hash": "sha256:" + hashlib.sha256(b"print(1)").hexdigest(),
+                "immutable_dataset_snapshot_digest": "sha256:" + "c" * 64,
+                "libraries_digest": "sha256:" + "d" * 64,
+                "sandbox_options_digest": "sha256:" + "e" * 64,
+            }
+        )
+        self.assertEqual(len(legacy_payload), 28)
+        task_id = str(uuid.uuid4())
+        self.sql(
+            """
+            INSERT INTO alphafrog_sandbox_task
+                (task_id, operation_id, status, request, request_fingerprint, created_at)
+            VALUES (%s, %s, 'QUEUED', %s, %s, now())
+            """,
+            (task_id, "run-old:old1:1", json.dumps(legacy_payload), FINGERPRINT_A),
+        )
+
+        # 只读的重复提交检查：同操作号 + 同指纹 + 同内容（15 个保留字段一致）
+        # 返回已有任务，不是冲突。
+        found = self.store.find_existing(new_form)
+        self.assertIsNotNone(found)
+        self.assertTrue(found.existing)
+        self.assertEqual(found.task.task_id, task_id)
+        # 摘要在读取时现算：老行经模型丢掉旧键后的载荷摘要与新形态一致。
+        self.assertEqual(found.task.payload_digest, request_payload_digest(new_form))
+
+        # 完整登记路径同样按幂等命中回答（不插新行、不占排队名额）。
+        replay = self.store.create_with_admission(new_task(new_form))
+        self.assertTrue(replay.existing)
+        self.assertEqual(replay.task.task_id, task_id)
+        self.assertEqual(
+            self.admin.execute("SELECT count(*) FROM alphafrog_sandbox_task").fetchone()[0], 1
+        )
+
     def test_legacy_request_without_operation_id_is_always_new(self) -> None:
-        """旧式请求（没有操作号）每次都是新任务，不做重复识别。"""
-        request = ExecuteRequest(dataset_id="ds", code="print(1)", resource_class="STANDARD",
-                                 memory_limit_bytes=1024, timeout_millis=1000)
+        """不带幂等键的请求每次都是新任务，不做重复识别。"""
+        request = ExecuteRequest(dataset_ids=["ds"], code="print(1)", resource_class="STANDARD",
+                                 memory_limit_bytes=1024)
         a = self.store.create_with_admission(new_task(request))
         b = self.store.create_with_admission(new_task(request))
         self.assertFalse(a.existing)

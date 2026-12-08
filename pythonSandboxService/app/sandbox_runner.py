@@ -263,23 +263,14 @@ def _resolve_dataset_dir(config: SandboxConfig, dataset_id: str) -> Path:
     return dataset_dir
 
 
-def _list_files(dataset_dir: Path, files: List[str] | None) -> List[Path]:
-    if files:
-        resolved = []
-        for name in files:
-            file_path = (dataset_dir / name).resolve()
-            if not str(file_path).startswith(str(dataset_dir)):
-                raise ValueError(f"invalid file path: {name}")
-            if not file_path.exists() or not file_path.is_file():
-                raise FileNotFoundError(f"file not found: {name}")
-            resolved.append(file_path)
-        return resolved
-    return [path for path in dataset_dir.iterdir() if path.is_file()]
+def _normalize_dataset_ids(dataset_ids: List[str] | None) -> List[str]:
+    """把请求里的数据集编号清单规整成「去两端空白、去重、保持顺序」的列表。
 
-
-def _normalize_dataset_ids(primary: str, extra: List[str] | None) -> List[str]:
+    V1.5 需求 02 第七步起请求里只有 dataset_ids 一个清单字段（首项是主数据集），
+    不再有单独的 dataset_id 字段与之合并；空白项与重复项直接丢弃。
+    """
     ids: List[str] = []
-    for ds_id in [primary, *(extra or [])]:
+    for ds_id in dataset_ids or []:
         if not ds_id:
             continue
         cleaned = ds_id.strip()
@@ -512,7 +503,6 @@ def _prepare_task_workspace(
     task_id: str,
     config: SandboxConfig,
     dataset_id_list: List[str],
-    files: List[str] | None,
     paths_dataset_csv: str | None = None,
     path_manifest_csv: str | None = None,
     *,
@@ -618,9 +608,11 @@ def _prepare_task_workspace(
             )
 
         # Copy manifest directories and expanded atomic datasets into task workspace.
+        # V1.5 需求 02 第七步删掉了 files 白名单（Java 侧从未赋值），无 CSV
+        # 时一律把数据集目录里的顶层常规文件整个拷进任务工作区。
         for ds_id in copy_ids:
             dataset_dir = _resolve_dataset_dir(config, ds_id)
-            files_to_copy = _list_files(dataset_dir, files)
+            files_to_copy = [path for path in dataset_dir.iterdir() if path.is_file()]
             dataset_mount = f"{task_input}/{ds_id}"
             _exec_checked_argv(
                 session, ["mkdir", "-p", dataset_mount], "create_dataset_mount"
@@ -687,7 +679,7 @@ def _copy_via_csv_source_paths(
       path_manifest.csv: agent_run_manifest_id, manifest_file_path, related_dataset_ids, source_path
 
     行为：
-      - 第 4 列非空行 → 用 source_path 做 _copy_dataset_file（绕过 _resolve_dataset_dir + _list_files）
+      - 第 4 列非空行 → 用 source_path 做 _copy_dataset_file（绕过 _resolve_dataset_dir + 目录展开拷贝）
       - 目的路径 = 第 2 列 placeholder 替换为 task_input
       - sandbox path = `<task_input>/<originalId>/<sortKey>`，filename = sortKey
       - manifest 行统一由 _materialize_agent_run_csvs 物化为 run-level manifest，
@@ -1880,10 +1872,8 @@ def run_in_open_session(
     config: SandboxConfig,
     session: SandboxSession,
     task_id: str,
-    dataset_id: str,
     dataset_ids: List[str] | None,
     code: str,
-    files: List[str] | None,
     libraries: List[str] | None,
     timeout_seconds: float | None,
     *,
@@ -1904,7 +1894,7 @@ def run_in_open_session(
     每任务一个全新容器（P0-5 一任务一容器安全底线）：调用方负责容器生命
     周期——本函数返回后由调用方关闭并销毁容器，容器绝不在任务之间复用。
     """
-    dataset_id_list = _normalize_dataset_ids(dataset_id, dataset_ids)
+    dataset_id_list = _normalize_dataset_ids(dataset_ids)
     timeout = timeout_seconds or config.execution_timeout_seconds
     requested_libraries = [lib.strip() for lib in (libraries or []) if lib and lib.strip()]
     install_libraries = [
@@ -1971,7 +1961,6 @@ def run_in_open_session(
             task_id,
             config,
             dataset_id_list,
-            files,
             paths_dataset_csv=paths_dataset_csv,
             path_manifest_csv=path_manifest_csv,
             copy_loader_modules=True,
@@ -2259,7 +2248,12 @@ def run_in_open_session(
         else execution_environment
     )
 
-    primary_mount = f"{config.workdir}/input/{dataset_id}"
+    # 主数据集的输出目录：有主数据集（dataset_ids 首项）才拼
+    # <workdir>/input/<主数据集>，没有就给空串——存储包的合成结果本来
+    # 就用空串，不再拼出 ".../input/None" 这种占位路径。
+    primary_mount = (
+        f"{config.workdir}/input/{dataset_id_list[0]}" if dataset_id_list else ""
+    )
     logger.info(
         "Sandbox task=%s container=%s %s",
         task_id,
@@ -2315,10 +2309,8 @@ def run_in_open_session(
 def run_in_sandbox(
     config: SandboxConfig,
     task_id: str,
-    dataset_id: str,
     dataset_ids: List[str] | None,
     code: str,
-    files: List[str] | None,
     libraries: List[str] | None,
     timeout_seconds: float | None,
     *,
@@ -2376,10 +2368,8 @@ def run_in_sandbox(
             config,
             session,
             task_id,
-            dataset_id,
             dataset_ids,
             code,
-            files,
             libraries,
             timeout_seconds,
             paths_dataset_csv=paths_dataset_csv,
