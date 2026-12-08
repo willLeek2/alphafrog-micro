@@ -21,16 +21,17 @@ from llm_sandbox.exceptions import SandboxTimeoutError
 
 from .bounded_exec_wrapper import (
     CAPTURE_RESULT_FILE_NAME,
-    RECORDS_FILE_NAME,
-    STDERR_FILE_NAME,
-    STDOUT_FILE_NAME,
-    UNKNOWN_MARKER_AUDIT_FILE_NAME,
+    ENVELOPE_STDERR_NAME,
+    ENVELOPE_STDOUT_NAME,
 )
 from .cancel_registry import registry as cancel_registry
-from .capture_reader import CAPTURE_FILE_NAMES
+from .capture_reader import ENVELOPE_FILE_NAMES
 from .config import SandboxConfig
 from .dataset_manifest import expand_dataset_ids
-from .finance_record_channel import decode_capture_text, read_capture_artifacts
+from .finance_record_channel import (
+    decode_capture_text,
+    finance_channel_from_envelope,
+)
 from .platform_manifest import normalize_package_name
 from .resource_usage import SandboxResourceUsageCollector
 from .runtime_environment import (
@@ -119,17 +120,15 @@ WRAPPER_LIMIT_KEYS = (
     "recordChannelMaxRecords",
 )
 
-# Fail-fast whitelist drift guard: the container-side reader and the wrapper
-# must agree on the §7.1 fixed capture file layout.
-if set(CAPTURE_FILE_NAMES) != {
+# Fail-fast whitelist drift guard: the container-side envelope encoder and
+# the wrapper must agree on the fixed three-entry envelope layout.
+if set(ENVELOPE_FILE_NAMES) != {
     CAPTURE_RESULT_FILE_NAME,
-    STDOUT_FILE_NAME,
-    STDERR_FILE_NAME,
-    RECORDS_FILE_NAME,
-    UNKNOWN_MARKER_AUDIT_FILE_NAME,
+    ENVELOPE_STDOUT_NAME,
+    ENVELOPE_STDERR_NAME,
 }:
     raise RuntimeError(
-        "capture_reader.CAPTURE_FILE_NAMES drifted from bounded_exec_wrapper constants"
+        "capture_reader.ENVELOPE_FILE_NAMES drifted from bounded_exec_wrapper constants"
     )
 
 # 引导脚本 run_wrapper.py 随任务本地副本一起删除——包装器改由预装目录以
@@ -1626,23 +1625,18 @@ def _read_capture_from_container(
     task_id: str,
     limits: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Read the wrapper's bounded artifacts back BEFORE cleanup (§7.1 step 7).
+    """把包装器信封解码并在内存里组装成结果字典。
 
-    Wrapper-tail model (P0 fix): the trusted wrapper imported
-    ``capture_reader`` BEFORE spawning the user child, performed the bounded
-    readback IN MEMORY with the four frozen §13 limits after the child
-    exited (codex f86c66f5 / e083e181: every artifact bounded against them
-    BEFORE readback, never trusting artifact self-reported summaries), and
-    emitted the envelope on the wrapper run's OWN stdout.  This function
-    parses the envelope out of that SAME wrapper-run output — there is NO
-    second in-container execution, so after user code exits NOTHING located
-    in the user-writable task workspace is ever executed again.
+    Wrapper-tail 模型：受信任的包装器在 spawn 用户子进程之前就导入了
+    ``capture_reader``（PIN 1），子进程退出、三类内存缓冲定稿后，先核对
+    自身不变量、在内存里按契约 §4.2 拼回报告流，再把三项结果 base64 编码
+    成单个 JSON 信封打到包装器运行自己的 stdout 上。本函数从同一份包装器
+    输出里解析信封——用户代码退出之后，任务工作区里不会再执行任何东西。
 
-    Decodes the envelope into a temporary directory, and hands the files to
-    the fail-closed host-side reader (``read_capture_artifacts``, codex
-    c72db8f6 item 3: presence/byte-length/record-channel consistency/cap
-    re-validation all performed).  ANY inconsistency raises -> the task
-    fails instead of reporting a half-formed finance_record_channel.
+    信封解码后不再落任何宿主机临时目录：``finance_channel_from_envelope``
+    直接在内存里组装并做失败关闭的校验（14 键摘要形状、上限复核、摘要计
+    数器与报告流长度互相印证）。任何不一致都抛异常——任务失败，绝不报告
+    一个半成形的 finance_record_channel。
     """
     if wrapper_output.exit_code != 0:
         raise RuntimeError(
@@ -1662,31 +1656,18 @@ def _read_capture_from_container(
             f"capture readback JSON lacks a files object task={task_id}"
         )
 
-    with tempfile.TemporaryDirectory(prefix=f"af-capture-{task_id}-") as temp_dir:
-        for name, encoded in files.items():
-            if name not in CAPTURE_FILE_NAMES:
-                raise RuntimeError(
-                    f"capture readback returned unknown artifact {name!r} "
-                    f"task={task_id}"
-                )
-            if not isinstance(encoded, str):
-                raise RuntimeError(
-                    f"capture artifact {name!r} is not base64 text task={task_id}"
-                )
-            try:
-                payload = base64.b64decode(encoded.encode("ascii"), validate=True)
-            except (ValueError, UnicodeEncodeError) as exc:
-                raise RuntimeError(
-                    f"capture artifact {name!r} is not valid base64 task={task_id}: {exc}"
-                ) from exc
-            (Path(temp_dir) / name).write_bytes(payload)
-        return read_capture_artifacts(
-            temp_dir,
+    try:
+        return finance_channel_from_envelope(
+            files,
             stdout_max_bytes=limits["stdoutMaxBytes"],
             stderr_max_bytes=limits["stderrMaxBytes"],
             record_channel_max_bytes=limits["recordChannelMaxBytes"],
             record_channel_max_records=limits["recordChannelMaxRecords"],
         )
+    except ValueError as exc:
+        raise RuntimeError(
+            f"capture readback rejected the envelope task={task_id}: {exc}"
+        ) from exc
 
 
 def _run_bounded_wrapper_path(
@@ -1773,8 +1754,9 @@ def _run_bounded_wrapper_path(
         stderr=decode_capture_text(artifacts["stderr_bytes"]),
     )
     # D11 (task #108): the wrapper's own observation flag, re-validated like
-    # every other summary field by read_capture_artifacts (bool type, part of
-    # the frozen 14-key shape).  False when the marker was never observed —
+    # every other summary field by finance_channel_from_envelope (bool type,
+    # part of the frozen 14-key shape).  False when the marker was never
+    # observed —
     # including the rule-3 case where the child finished before the stop
     # took effect and kept its genuine result.
     cancel_observed = bool(artifacts["summary"].get("cancelObserved", False))

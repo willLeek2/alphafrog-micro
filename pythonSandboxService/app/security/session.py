@@ -2,7 +2,7 @@
 
 每个任务一个新容器，跑完就销毁。执行器主干只做两件事：`open_task_container(...)` 拿到对象，
 用它的 `session` 跑任务，最后在 `finally` 里调 `close(task_result=...)`。
-创建参数来自 `hardening.build_session_kwargs`；容器打开后立刻装上非 root 守卫并核验实际身份，
+创建参数来自 `hardening.build_session_kwargs`；容器打开后立刻活核验实际运行身份，
 任何一步失败都先把刚起的容器关掉再把异常抛出去——调用方拿不到这个会话，不关就是漏一个容器。
 """
 
@@ -86,7 +86,7 @@ class TaskContainer:
         self.container_id: str = "unknown"
 
     def open(self) -> "TaskContainer":
-        """创建容器会话，装上非 root 守卫并核验实际运行身份。失败时关闭刚起的容器再抛。"""
+        """创建容器会话并活核验实际运行身份。失败时关闭刚起的容器再抛。"""
         mount = self.workspace_mount
         if mount is not None:
             # 容器出现之前宿主机目录必须已存在、且归任务用户所有（docker 会把缺失的挂载源建给 root）。
@@ -101,17 +101,19 @@ class TaskContainer:
             )
         )
         session.open()
-        # Non-root contract, enforced at runtime (grace review): replace
-        # llm-sandbox's root-chown hook with a raiser and guard exec_run against
-        # root requests, so "no root process ever starts in this container" is a
-        # checked fact rather than a code-review promise.  Grace round-3
-        # MUST-FIX 1/3: the container's LIVE identity is verified against the
-        # configured user (uid/gid 0 rejected, numeric specs matched exactly),
-        # and ANY failure in these post-open steps closes the just-started
-        # container before re-raising — the caller cannot reach this local
-        # session, so leaking it here would leak a Docker container.
+        # Non-root contract, checked at runtime: the container's
+        # LIVE identity is verified against the configured user (uid/gid 0
+        # rejected, numeric specs matched exactly), so "the container runs as
+        # the unprivileged user it was created with" is a checked fact rather
+        # than a config assumption.  The creation parameters themselves are
+        # the enforcement point for "no root process ever starts in this
+        # container" (non-root --user, no-new-privileges, cap_drop ALL — see
+        # hardening.build_session_kwargs), and production code never calls the
+        # library's root paths (copy_to_runtime / environment_setup).  ANY
+        # failure in this post-open step closes the just-started container
+        # before re-raising — the caller cannot reach this local session, so
+        # leaking it here would leak a Docker container.
         try:
-            container_copy.install_no_root_guards(session)
             container_copy.verify_container_identity(session, self.config.container_user)
         except BaseException:
             try:

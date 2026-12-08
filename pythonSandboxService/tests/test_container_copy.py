@@ -9,8 +9,12 @@ tests, that:
 2. staging lands the file owned by the container user with the source
    file's permission bits, and re-staging over an existing file REPLACES
    it (never appends or degrades);
-3. there is NO root exec anywhere on the path (the llm-sandbox
-   ``_ensure_ownership`` chown-as-root is guarded into a loud failure);
+3. the non-root contract is enforced by the CONTAINER CREATION parameters
+   (non-root --user, no-new-privileges, cap_drop ALL — see
+   hardening.build_session_kwargs) plus the post-open live identity
+   verification; production code never calls the library's root paths
+   (``copy_to_runtime`` / ``_ensure_ownership``), which the source-scan
+   test below pins structurally;
 4. every production copy entry point routes through this module instead
    of ``session.copy_to_runtime`` (whose library implementation execs
    ``chown -R`` as root — see the module docstring of
@@ -28,6 +32,7 @@ Run from pythonSandboxService/:
 
 from __future__ import annotations
 
+import ast
 import io
 import os
 import sys
@@ -52,7 +57,6 @@ from app.security.container_copy import (  # noqa: E402
     CONTAINER_IDENTITY_ATTR,
     NonRootContractError,
     copy_file_to_container,
-    install_no_root_guards,
     resolve_container_identity,
     verify_container_identity,
 )
@@ -336,86 +340,78 @@ class CopyFileToContainerTest(unittest.TestCase):
             copy_file_to_container(session, self.source, self.dest)
 
 
-class NoRootGuardTest(unittest.TestCase):
-    def setUp(self):
-        import tempfile
+class ProductionSourceScanTest(unittest.TestCase):
+    """生产源码目录的结构性扫描：库的 root 路径不得被生产代码调用。
 
-        self._tmp = tempfile.TemporaryDirectory(prefix="af-ccopy-guard-")
-        self.root = Path(self._tmp.name)
-        self.session = FakeSession(self.root)
+    非 root 契约的唯一执行点是容器创建参数（hardening.build_session_kwargs
+    的 --user / no-new-privileges / cap_drop ALL），加上打开后的活身份核验
+    （container_copy.verify_container_identity）。库自带的两条 root 路径
+    ——``copy_to_runtime``（内部 ``_ensure_ownership`` 以 root 执行 chown）
+    与 ``environment_setup``——生产代码一次都不能调；本用例直接解析
+    ``app/`` 下全部生产模块的 AST 钉住这一点，任何新增调用都会让扫描
+    失败，而不是等运行时才发现。``session.run(``（legacy 无冻结上限分支）
+    在 app/sandbox_runner.py 里按登记的次数放行，其余生产文件一律为零。
+    """
 
-    def tearDown(self):
-        self._tmp.cleanup()
+    _APP_DIR = Path(container_copy.__file__).resolve().parent.parent
 
-    def test_ensure_ownership_becomes_a_loud_failure(self):
-        install_no_root_guards(self.session)
-        with self.assertRaisesRegex(NonRootContractError, "_ensure_ownership"):
-            self.session._ensure_ownership(["/sandbox/x"])
-        self.assertFalse(self.session._ensure_ownership_ran)
+    _FORBIDDEN_ATTRS = frozenset({"copy_to_runtime", "_ensure_ownership"})
 
-    def test_root_exec_run_is_rejected_and_others_pass_through(self):
-        # grace round-3 MUST-FIX 2: every legal docker spelling of a root
-        # side must be rejected — the old ("root", "0", 0, "0:0") allowlist
-        # let "root:10001" and friends straight through.
-        install_no_root_guards(self.session)
-        for user in (
-            "root",
-            "0",
-            0,
-            "0:0",
-            "root:10001",
-            "0:10001",
-            "root:root",
-            "ROOT",
-            "Root:Users",
-            "alphafrog-sandbox:root",
-            "10000:0",
-        ):
-            with self.subTest(user=user):
-                with self.assertRaisesRegex(NonRootContractError, "root"):
-                    self.session.container.exec_run("id", user=user)
-        self.assertEqual(self.session.container.exec_run_calls, [])
-        # Non-root executions — including the container-default forms
-        # (None/"" mean "the user the container was created as") — reach
-        # the container untouched.
-        for user in ("alphafrog-sandbox", "10000:10001", None, ""):
-            with self.subTest(allowed=user):
-                self.session.container.exec_run("id", user=user)
-        self.assertEqual(len(self.session.container.exec_run_calls), 4)
+    # legacy 分支（effective_output_limits 为 None 的兼容路径）登记：
+    # app/sandbox_runner.py 里恰好两处 ``session.run(``。数字变化必须
+    # 有意识地更新这里，防止 root 旁路悄悄扩张。
+    _RUN_ALLOWLIST = {"sandbox_runner.py": 2}
 
-    def test_guard_install_is_idempotent(self):
-        install_no_root_guards(self.session)
-        install_no_root_guards(self.session)
-        self.session.container.exec_run("id", user="alphafrog-sandbox")
-        self.assertEqual(len(self.session.container.exec_run_calls), 1)
+    def _production_files(self):
+        for path in sorted(self._APP_DIR.rglob("*.py")):
+            # 生产源码目录本身不含测试；万一将来有人把测试塞进 app/，
+            # 也按目录名排除，避免测试替身（FakeSession 之类）污染扫描。
+            if any(part in {"tests", "test"} for part in path.parts):
+                continue
+            yield path
 
-    def test_missing_exec_run_fails_closed(self):
-        # grace round-3 MUST-FIX 2: a container proxy that cannot be
-        # guarded is a contract break, not a tolerated degraded state
-        # (the old test pinned tolerance — inverted on purpose).
-        self.session.container = SimpleNamespace(
-            put_archive=self.session.container.put_archive
+    def _attribute_call_names(self, tree):
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                names.add(node.func.attr)
+        return names
+
+    def test_forbidden_root_paths_are_never_called(self):
+        offenders = []
+        for path in self._production_files():
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            names = self._attribute_call_names(tree)
+            hit = names & self._FORBIDDEN_ATTRS
+            if hit:
+                offenders.append(f"{path.name}: {sorted(hit)}")
+        self.assertEqual(
+            offenders,
+            [],
+            "production code must never call the library's root paths "
+            "(copy_to_runtime / _ensure_ownership) — found: " + "; ".join(offenders),
         )
-        with self.assertRaisesRegex(NonRootContractError, "exec_run"):
-            install_no_root_guards(self.session)
 
-    def test_missing_container_object_fails_guard_install(self):
-        del self.session.container
-        with self.assertRaisesRegex(NonRootContractError, "no container object"):
-            install_no_root_guards(self.session)
-
-    def test_unwritable_backend_fails_closed(self):
-        # If the backend proxy refuses the _ensure_ownership replacement,
-        # the install fails instead of silently continuing unguarded.
-        class Locked:
-            __slots__ = ("container",)
-
-            def __init__(self, container):
-                self.container = container
-
-        locked = Locked(self.session.container)
-        with self.assertRaisesRegex(NonRootContractError, "_ensure_ownership"):
-            install_no_root_guards(locked)
+    def test_session_run_is_confined_to_the_registered_legacy_branch(self):
+        counts = {}
+        for path in self._production_files():
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            runs = sum(
+                1
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "run"
+            )
+            if runs:
+                counts[path.name] = runs
+        self.assertEqual(
+            counts,
+            self._RUN_ALLOWLIST,
+            "session.run must stay confined to the legacy no-frozen-limits "
+            "branch in sandbox_runner.py at the registered count — "
+            "a drift here needs a conscious allowlist update",
+        )
 
 
 class ProductionEntryPointsTest(unittest.TestCase):

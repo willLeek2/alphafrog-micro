@@ -136,10 +136,9 @@ class ContainerUserConfigTest(_EnvIsolation):
 
 class _ContractFakeSession:
     """Open-session fake satisfying the post-open non-root contract:
-    open()/close() bookkeeping, a guardable container proxy (put_archive
-    + exec_run), and an in-container ``id`` that reports uid/gid 10000/
-    10001.  ``uid``/``gid``/``container`` let tests break the contract
-    on purpose."""
+    open()/close() bookkeeping, a container proxy (put_archive + exec_run),
+    and an in-container ``id`` that reports uid/gid 10000/10001.
+    ``uid``/``gid``/``container`` let tests break the contract on purpose."""
 
     def __init__(self, *args, **kwargs):
         self.constructor_kwargs = kwargs
@@ -230,23 +229,6 @@ class CreateSessionUserPassthroughTest(_EnvIsolation):
             root_session.closed, 1,
             "a failed post-open identity check MUST close the started "
             "container exactly once — otherwise it leaks",
-        )
-
-    def test_post_open_guard_failure_closes_session_once(self):
-        # Same lifecycle contract for a guard that cannot be installed
-        # (container proxy without exec_run — fail closed by design).
-        unguardable = _ContractFakeSession()
-        unguardable.container = SimpleNamespace(put_archive=lambda *a, **k: None)
-        with mock.patch(
-            "app.security.session.SandboxSession",
-            side_effect=lambda *a, **kw: unguardable,
-        ):
-            with self.assertRaisesRegex(Exception, "exec_run"):
-                open_task_container(load_config(), task_id="t")
-        self.assertEqual(
-            unguardable.closed, 1,
-            "a failed guard install MUST close the started container "
-            "exactly once — otherwise it leaks",
         )
 
 

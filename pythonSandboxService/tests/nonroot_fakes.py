@@ -52,7 +52,8 @@ class RecordingPutArchive:
                 self.calls.append((payload, f"{dest_dir.rstrip('/')}/{member.name}"))
 
     def exec_run(self, *args, **kwargs):
-        # docker SDK surface needed by install_no_root_guards.
+        # docker SDK surface needed by the live identity check
+        # (container_copy.verify_container_identity runs `id -u`/`id -g`).
         self.exec_run_calls.append((args, kwargs))
         from types import SimpleNamespace
 

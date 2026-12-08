@@ -192,8 +192,8 @@ class CrossTaskEnvIsolationTest(unittest.TestCase):
         # capture_reader writes decoded bytes? No — wrapper-tail emits RAW
         # base64'd bytes in the "files" object. We need to decode them.
         import base64
-        stdout_a = base64.b64decode(envelope_a["files"]["stdout.bin"]).decode("utf-8")
-        stdout_b = base64.b64decode(envelope_b["files"]["stdout.bin"]).decode("utf-8")
+        stdout_a = base64.b64decode(envelope_a["files"]["stdout"]).decode("utf-8")
+        stdout_b = base64.b64decode(envelope_b["files"]["stdout"]).decode("utf-8")
 
         # Task A sees its own paths, never B's.
         self.assertIn(f"AF_TASK_WORKSPACE={self.task_a}", stdout_a)
@@ -239,7 +239,7 @@ class CrossTaskEnvIsolationTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, repr(completed.stderr[:512]))
         import base64
         envelope = json.loads(completed.stdout.decode("utf-8"))
-        stdout = base64.b64decode(envelope["files"]["stdout.bin"]).decode("utf-8")
+        stdout = base64.b64decode(envelope["files"]["stdout"]).decode("utf-8")
         self.assertIn(f"cwd={self.task_a}", stdout)
         self.assertIn("artifact_dir_exists=True", stdout)
         self.assertIn("tmp_dir_exists=True", stdout)
@@ -342,7 +342,7 @@ class FailClosedOnMissingTaskEnvTest(unittest.TestCase):
     def test_no_global_sitecustomize_written_on_failure(self):
         """D15 §6 red line 4: a fail-closed exit must NOT leave a global
         sitecustomize.py behind as a 'fallback'. The wrapper writes no
-        files outside {task_workspace}/capture/."""
+        files into the task workspace at all (the capture is in-memory)."""
         payload = self._base_payload()
         payload.pop("taskWorkspace")
         input_path = self._write_input(payload)
@@ -595,7 +595,7 @@ class StaleSitecustomizeBootstrapIsolationTest(unittest.TestCase):
 
         import base64
         envelope = json.loads(completed.stdout.decode("utf-8"))
-        stdout = base64.b64decode(envelope["files"]["stdout.bin"]).decode("utf-8")
+        stdout = base64.b64decode(envelope["files"]["stdout"]).decode("utf-8")
 
         # Task B's AF_TASK_WORKSPACE / ARTIFACT_DIR must be visible.
         self.assertIn(
@@ -880,7 +880,7 @@ class BootstrapPermissionAndRunpySemanticsTest(unittest.TestCase):
     def _decode_stdout(completed: subprocess.CompletedProcess) -> str:
         import base64
         envelope = json.loads(completed.stdout.decode("utf-8"))
-        return base64.b64decode(envelope["files"]["stdout.bin"]).decode("utf-8")
+        return base64.b64decode(envelope["files"]["stdout"]).decode("utf-8")
 
     def test_bootstrap_dir_is_world_traversable_and_file_is_world_readable(self):
         """Round-3 MUST-FIX #1 (historical): bootstrap dir stays 0o755 +

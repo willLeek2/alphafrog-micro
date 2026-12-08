@@ -190,7 +190,7 @@ class BuildSessionKwargsTests(unittest.TestCase):
 
 
 class TaskContainerOpenTests(unittest.TestCase):
-    """打开：装守卫、核验身份、取出容器号；任何一步失败都先关闭再抛。"""
+    """打开：活核验身份、取出容器号；核验失败先关闭再抛。"""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -198,25 +198,16 @@ class TaskContainerOpenTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.config = _config(self.root)
 
-    def test_open_installs_guards_verifies_identity_and_records_the_container_id(self):
+    def test_open_verifies_identity_and_records_the_container_id(self):
         container, fake = _opened(self, self.config, task_id="t1")
         self.assertIs(container.session, fake)
         self.assertEqual(container.container_id, "a" * 64)
-        self.assertTrue(getattr(fake.container.exec_run, "_af_no_root_guard", False))
         self.assertEqual(getattr(fake, "af_container_uid_gid"), (10000, 10001))
         self.assertEqual(fake.constructor_kwargs["runtime_configs"]["labels"], SANDBOX_WORKER_LABELS)
         self.assertEqual(fake.closed, 0)
 
     def test_identity_failure_closes_the_just_started_container_once(self):
         _, fake = _opened(self, self.config, session_attrs={"uid": 0}, expect_error="root", task_id="t1")
-        self.assertEqual(fake.closed, 1)
-
-    def test_guard_failure_closes_the_just_started_container_once(self):
-        # 容器代理没有 exec_run 可守：约定装不上就按失败处理
-        unguardable = SimpleNamespace(put_archive=lambda *a, **k: None)
-        _, fake = _opened(
-            self, self.config, session_attrs={"container": unguardable}, expect_error="exec_run", task_id="t1"
-        )
         self.assertEqual(fake.closed, 1)
 
     def test_workspace_host_directory_is_prepared_before_the_container_is_created(self):

@@ -259,14 +259,14 @@ Python Sandbox 在真正执行用户代码前还要通过一套只在 Linux 容�
 
 - `stdoutMaxBytes`：普通标准输出最大字节数；
 - `stderrMaxBytes`：标准错误最大字节数；
-- `recordChannelMaxBytes`：金融结构化记录文件与未知格式标记审计文件共同使用的字节预算；
+- `recordChannelMaxBytes`：金融结构化记录通道与未知格式标记审计通道（均在包装器进程内存里有界缓冲，不再落盘成临时文件）共同使用的字节预算；
 - `recordChannelMaxRecords`：结构化记录条数上限。
 
-结构化记录超过预算时，wrapper 会删除不完整的记录批，把 `recordSetComplete` 设为 `false`，
-并用非空 `dropReason` 说明为什么整批放弃；它不会把被截断的部分冒充完整结果。Python 服务读取
-捕获文件时会再次校验文件存在性、记录条数和联合字节数，Java finalizer 还会在发布用户结果前
-验证该通道的完整性和冻结快照。普通 stdout/stderr 与结构化记录分别计费，不能用把记录塞回
-stdout 的方式绕过记录预算。
+结构化记录超过预算时，wrapper 会清空已存记录批，把 `recordSetComplete` 设为 `false`，
+并用非空 `dropReason` 说明为什么整批放弃；它不会把被截断的部分冒充完整结果。Python 服务在
+内存里解析包装器输出的信封，再次校验摘要形状、记录条数、联合字节数与报告流长度，Java finalizer
+还会在发布用户结果前验证该通道的完整性和冻结快照。普通 stdout/stderr 与结构化记录分别计费，
+不能用把记录塞回 stdout 的方式绕过记录预算。
 
 这里也必须说明验证边界：macOS 宿主机没有 Linux capability 和 `/proc/self/status`，本地 fake
 测试只能证明调用顺序和失败关闭逻辑，不能证明真实容器已经成功降权。发布前仍需在获准的
