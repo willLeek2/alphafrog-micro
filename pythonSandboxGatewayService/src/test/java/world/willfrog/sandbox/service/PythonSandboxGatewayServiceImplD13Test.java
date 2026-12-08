@@ -765,7 +765,7 @@ class PythonSandboxGatewayServiceImplD13Test {
     void createTaskLocalRejectsSecondsOnlyTimeoutOverMax() {
         // Cindy 6a6e6158：阈值是 `effective > max`（不是 `> max + margin`）。
         // max 缺省 1800000ms；timeoutSeconds = 31 分钟（1860 秒 → 1860000ms）
-        // 超过 max，本地拒绝，不发 HTTP。V1.5 需求 02 第七步起毫秒字段已删，
+        // 超过 max，本地拒绝，不发 HTTP。毫秒字段已从协议删除，
         // 有效超时只由 timeoutSeconds 推导。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
@@ -833,7 +833,7 @@ class PythonSandboxGatewayServiceImplD13Test {
 
     @Test
     void computeEffectiveTimeoutMillisFollowsSecondsOnly() {
-        // V1.5 需求 02 第七步：毫秒字段已从协议删除，有效超时只由 timeoutSeconds
+        // 毫秒字段已从协议删除，有效超时只由 timeoutSeconds
         // 推导（15 秒 → 15000 毫秒）。
         ExecuteRequest secondsOnly = ExecuteRequest.newBuilder()
                 .setTimeoutSeconds(15.0)
@@ -994,7 +994,7 @@ class PythonSandboxGatewayServiceImplD13Test {
     @Test
     void createTaskAcceptsExactMaxEffectiveTimeout() {
         // codex aa8987d1：恰好等于上限（1800.0 秒整，无小数部分）不得触发拒绝。
-        // V1.5 需求 02 第七步起只有 timeoutSeconds 一个超时字段。
+        // 只有 timeoutSeconds 一个超时字段。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);

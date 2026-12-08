@@ -527,7 +527,7 @@ public class ToolRouter {
          * executePython 是最容易把上游数据、模型生成代码和沙箱执行耦合在一起的工具。
          * 260623-harness-optimization-02: dataset_ids / manifest_ids 是两个独立编号空间，
          * 这里先分别收集，再交给 PythonSandboxTools 的 5 形参 overload。
-         * V1.5 需求 02 第六步删除了源码正则预检：脚本不再按文本规则拦截，直接进沙箱执行。
+         * 源码正则预检已删除：脚本不再按文本规则拦截，直接进沙箱执行。
          * 空编号能否执行取决于工具取得的工作区身份，由 PythonSandboxTools 自己判断。
          */
         String code = str(params.get("code"), params.get("arg0"));

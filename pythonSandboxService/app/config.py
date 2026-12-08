@@ -313,7 +313,7 @@ class SandboxConfig:
     # to avoid runtime drift (Cindy 8e21955c). Rejection threshold is
     # `effective > max` — the Gateway long-read margin is NOT part of the
     # business limit (Cindy 6a6e6158). 请求里的 timeout_seconds 与补进来的
-    # 配置默认值都受这条上限约束（V1.5 需求 02 第七步起请求体只有秒一个
+    # 配置默认值都受这条上限约束（请求体只有秒一个
     # 超时字段，毫秒只在网关侧与发布绑定层存在）；请求不带 timeout_seconds
     # 的任务在 create 时冻结成 execution_timeout_seconds，同样受上限约束
     # (codex 5457b713 MUST-FIX 2)。The ceiling
@@ -369,7 +369,7 @@ class SandboxConfig:
     # started. A real deployment must set it explicitly when the workspace
     # feature is on; "stable" is a placeholder for feature-off deployments.
     deployment_id: str = "stable"
-    # --- PostgreSQL 存储包配置（需求 02 分步 S3）---
+    # --- PostgreSQL 存储包配置 ---
     # 命名暂定：AF_SANDBOX_STORE_* 这组环境变量的最终命名规范由需求 04 统一
     # 制定，规范确认后再整体改名，改动只发生在本文件。
     # libpq 连接串（例如 postgresql://user@127.0.0.1:5432/af_sandbox）。

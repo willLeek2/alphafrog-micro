@@ -756,7 +756,7 @@ services:
     environment:
       AF_SANDBOX_DATA_DIR: /data/database_fetched
       AF_SANDBOX_DEBUG: ${AF_SANDBOX_DEBUG:-false}
-      # 任务与工作区状态存 PostgreSQL 主库（v1.5 需求 02）：与其他服务同一组主库变量同源，
+      # 任务与工作区状态存 PostgreSQL 主库：与其他服务同一组主库变量同源，
       # 服务启动时据此拼连接串（也可用 AF_SANDBOX_STORE_DSN 直接给 libpq 连接串覆盖）。
       # 两处都没有时服务启动即拒绝。
       AF_DB_MAIN_HOST: ${AF_DB_MAIN_HOST:-host.docker.internal}

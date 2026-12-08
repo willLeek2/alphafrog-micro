@@ -22,7 +22,7 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 /**
- * V1.5 需求 02 第七步之后的创建路径本地校验（继承自 D14/Q-14 的生产幂等门）：
+ * 创建路径的本地校验（继承自 D14/Q-14 的生产幂等门）：
  * <ul>
  *   <li>生产创建必须带非空操作号（幂等键，trim 后判定）；只有显式打开
  *       sandbox.gateway.allow-create-without-operation-id 的非生产夹具才允许

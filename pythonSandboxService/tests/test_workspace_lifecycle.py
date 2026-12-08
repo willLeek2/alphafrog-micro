@@ -138,7 +138,7 @@ def failed_result() -> ExecuteResult:
 def endpoint_request(run_id: str, workspace_id: str, call: str) -> dict:
     """工作区请求体（15 字段形态），供 /tasks 端点用。
 
-    沙箱不再重算指纹（V1.5 需求 02 第七步），指纹只要求带 sha256: 前缀的
+    沙箱不再重算指纹，指纹只要求带 sha256: 前缀的
     合法格式，ws_request 造的 FINGERPRINT_A 直接可用。
     """
     return ws_request(run_id, workspace_id, call=call).model_dump()
@@ -718,7 +718,7 @@ class OwnershipGateTests(LifecycleStoreTest):
             )
 
     def test_dataset_rules_apply_to_legacy_and_workspace_requests(self) -> None:
-        # V1.5 需求 02 第七步起请求里只有 dataset_ids 一个清单字段（首项是主
+        # 请求里只有 dataset_ids 一个清单字段（首项是主
         # 数据集），不再有 dataset_id / files 字段；数据集规则的可见面收窄成
         # 「无数据集请求的表头 CSV 归一化」＋身份与指纹规则。
         # 不带 dataset 的请求可以完全不带数据（纯计算任务）；只有表头的路径
@@ -1164,7 +1164,7 @@ class QueueStaleResidentPurgeTests(LifecycleStoreTest):
 
     def test_canceled_resident_does_not_refuse_next_create(self) -> None:
         def endpoint_request(operation_id: str) -> dict:
-            # 沙箱不再重算指纹（V1.5 需求 02 第七步），带前缀的合法指纹直接可用。
+            # 沙箱不再重算指纹，带前缀的合法指纹直接可用。
             return legacy_request(operation_id=operation_id).model_dump()
 
         original_queue = main.task_queue

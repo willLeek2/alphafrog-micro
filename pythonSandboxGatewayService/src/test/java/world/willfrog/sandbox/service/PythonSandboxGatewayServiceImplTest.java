@@ -29,7 +29,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 
 class PythonSandboxGatewayServiceImplTest {
 
-    // V1.5 需求 02 第七步：精简后的创建请求线上形态。对一个 15 个键全部携带的
+    // 精简后的创建请求线上形态。对一个 15 个键全部携带的
     // 请求用严格模式（strict=true）断言请求体恰好等于这 15 个键——多一个键、
     // 少一个键都失败。旧形态里的 dataset_id/files/estimated_*/file_count/
     // capacity_units/timeout_millis/runtime_environment_version/

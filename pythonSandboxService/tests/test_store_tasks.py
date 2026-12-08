@@ -1,4 +1,4 @@
-"""存储包（PostgreSQL）任务侧行为对等测试：对应《需求具体怎么做（需求 02）》S2 的对等清单。
+"""存储包（PostgreSQL）任务侧行为对等测试：对应《需求具体怎么做》里存储包的对等清单。
 
 需要本机或测试环境提供一个 PostgreSQL，并把连接串放在环境变量 AF_SANDBOX_STORE_TEST_DSN；
 没有设置时整个模块跳过。表结构由 033 号迁移脚本建出（幂等），每个用例前清空两张表。
@@ -49,7 +49,7 @@ IMAGE_REF = "registry.local/alphafrog/runtime@sha256:" + "f" * 64
 def ws_request(run_id: str, workspace_id: Optional[str], call: str = "call-1",
                fingerprint: str = FINGERPRINT_A, code: str = "print(1)",
                with_operation_id: bool = True) -> ExecuteRequest:
-    """构造执行请求（V1.5 需求 02 第七步的 15 字段形态）：带工作区的三个身份字段；
+    """构造执行请求（15 字段形态）：带工作区的三个身份字段；
     with_operation_id 为 False 时模拟不带幂等键的请求。"""
     return ExecuteRequest(
         code=code,

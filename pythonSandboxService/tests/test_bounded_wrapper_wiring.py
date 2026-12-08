@@ -1988,11 +1988,11 @@ class CreateTaskSnapshotTest(unittest.IsolatedAsyncioTestCase):
         main_module.dynamic_config = main_module.DynamicSandboxConfig(
             main_module.config
         )
-        # V1.5 需求 02 第七步：main 里不再有 verify_request_fingerprint
+        # main 里不再有 verify_request_fingerprint
         # （沙箱不重算指纹），无需再打桩；本用例钉的是存储/接缝语义。
         try:
             def _request(operation_id):
-                # V1.5 需求 02 第七步的 15 字段形态：幂等键（操作号 + 合法指纹）
+                # 15 字段形态：幂等键（操作号 + 合法指纹）
                 # 与生产 resource/memory/timeout 三元组，幂等重复提交之间完全
                 # 一致，所以载荷摘要一致，返回原任务。
                 code = "print(1)"
@@ -2117,7 +2117,7 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             memory_limit_bytes=None,
             effective_output_limits=None,
         ):
-            # V1.5 需求 02 第七步：run_in_sandbox 只收 dataset_ids 一个清单
+            # run_in_sandbox 只收 dataset_ids 一个清单
             # （首项是主数据集），不再有 dataset_id / files 两个位置参数。
             session = session_cls(self.root, skip_environment_setup=False)
             try:

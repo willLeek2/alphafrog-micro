@@ -20,7 +20,7 @@ import java.util.Optional;
  * @param requestFingerprint      canonical 请求指纹，用来核对终态结果确实属于这次调用
  * @param canonicalCreateSpecJson canonical 请求规格，用来重算指纹与核对
  * @param estimateJson            预估值
- * @param reservationJson         资源档位凭证（V1.5 需求 02 之前是容量预留凭证，字段原样保留）
+ * @param reservationJson         资源档位凭证（容量准入账本删除之前是容量预留凭证，字段原样保留）
  * @param submittedAt             提交时刻，ISO-8601 文本；写成文本是为了读写两侧都不依赖 JSON 时间模块
  * @param createRequestJson       发往沙箱的完整请求；版本 2 起在调用前持久保存，供崩溃后原样重放
  * @param createRequestExpired    已结清成员所属工作区删盘后才写入；表明完整请求按保留期清除

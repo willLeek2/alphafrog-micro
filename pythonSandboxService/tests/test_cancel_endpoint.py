@@ -145,7 +145,7 @@ class CancelEndpointTest(StoreTestBase):
     def fingerprint_for(self, operation_id: str, code: str = "print(1)") -> str:
         """派生一个稳定的合法指纹（sha256: + 64 位小写十六进制）。
 
-        沙箱不再重算指纹（V1.5 需求 02 第七步），指纹只需要格式合法且同一
+        沙箱不再重算指纹，指纹只需要格式合法且同一
         操作号重复提交时保持一致；这里按操作号 + 代码派生，与
         tests/test_main_idempotency.py 的做法一致。
         """

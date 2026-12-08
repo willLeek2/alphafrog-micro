@@ -8,10 +8,10 @@
   （AdmissionExhaustedError）同样映射 503；
 * 任务超时上限：最终生效超时按 ``0 < effective <= max_task_timeout_seconds``
   只校验一次（拒绝阈值是 ``effective > max``；网关的长读余量不属于业务上限）。
-  NaN / Infinity / 负数 / 零全部失败关闭。V1.5 需求 02 第七步起请求体只有
+  NaN / Infinity / 负数 / 零全部失败关闭。请求体只有
   timeout_seconds 一个字段，毫秒只在网关侧存在；
 * 存储层冲突（同一操作号绑了不同指纹、或同指纹但请求体不同）→ 409
-  （CONFLICT）。第七步起沙箱不再重算指纹，也就没有「声明指纹对不上重算值」
+  （CONFLICT）。沙箱不再重算指纹，也就没有「声明指纹对不上重算值」
   这一 400 分支了；
 * 结果未就绪 → 425 Too Early（未知 4xx → 网关 UNSPECIFIED，失败关闭地
   继续轮询），不再是 D13 之前的 409；

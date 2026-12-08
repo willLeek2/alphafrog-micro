@@ -2,7 +2,7 @@ package world.willfrog.agent.platform.dataanalysis;
 
 /**
  * 资源档位凭证的状态。新证明只会经历「准备中 → 已绑定任务 → 终态已确认」；
- * 「待过户」与「已释放」两个值只在 V1.5 需求 02 之前写入的旧证明里出现，保留下来是为了旧证明仍可读。
+ * 「待过户」与「已释放」两个值只在容量准入账本删除之前写入的旧证明里出现，保留下来是为了旧证明仍可读。
  */
 public enum DataAnalysisReservationState {
     PREPARING,

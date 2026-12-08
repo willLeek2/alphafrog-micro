@@ -258,7 +258,7 @@ def _resolve_dataset_dir(config: SandboxConfig, dataset_id: str) -> Path:
 def _normalize_dataset_ids(dataset_ids: List[str] | None) -> List[str]:
     """把请求里的数据集编号清单规整成「去两端空白、去重、保持顺序」的列表。
 
-    V1.5 需求 02 第七步起请求里只有 dataset_ids 一个清单字段（首项是主数据集），
+    请求里只有 dataset_ids 一个清单字段（首项是主数据集），
     不再有单独的 dataset_id 字段与之合并；空白项与重复项直接丢弃。
     """
     ids: List[str] = []
@@ -559,7 +559,7 @@ def _prepare_task_workspace(
             )
 
         # Copy manifest directories and expanded atomic datasets into task workspace.
-        # V1.5 需求 02 第七步删掉了 files 白名单（Java 侧从未赋值），无 CSV
+        # files 白名单已删除（Java 侧从未赋值），无 CSV
         # 时一律把数据集目录里的顶层常规文件整个拷进任务工作区。
         for ds_id in copy_ids:
             dataset_dir = _resolve_dataset_dir(config, ds_id)

@@ -6,7 +6,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 /**
  * 数据分析资源档位的阈值配置与确定性分类器。
  *
- * <p>V1.5 需求 02 删除了 Java 侧的容量准入账本，排队与并发上限改由 Python 沙箱服务自己负责；
+ * <p>Java 侧的容量准入账本已删除，排队与并发上限改由 Python 沙箱服务自己负责；
  * 这里只剩「一次调用算 STANDARD 还是 HEAVY、要不要按硬上限直接拒绝」这套判定，判定结果
  * （档位、unit 数、内存上限）会写进沙箱请求，是 Java 与 Sandbox 之间的线上契约的一部分。
  * 配置前缀沿用 {@code alphafrog.data-analysis.capacity}，避免与多 owner 的

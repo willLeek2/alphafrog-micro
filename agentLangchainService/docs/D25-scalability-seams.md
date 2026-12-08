@@ -12,7 +12,7 @@
 
 ## 2. 容量账本接缝 (7.1.1)
 
-> **2026-12-08 处置（V1.5 需求 02 第五步）**：Java 侧容量账本已整体删除——接口 `DataAnalysisCapacityService`、
+> **2026-12-08 处置（删除 Java 侧容量账本）**：Java 侧容量账本已整体删除——接口 `DataAnalysisCapacityService`、
 > 实现 `DataAnalysisCapacityServiceImpl`、`CapacityAdmissionException`、准入状态、恢复报告、释放/恢复类型、
 > 启动恢复类 `ToolJobStartupRecovery` 以及配置 `max-units / max-active / max-heavy-active` 都不再存在。
 > 本节描述的接缝随之关闭，§2.2 的两条上限公式不再成立：并发与排队上限只在 Python Sandbox 一侧

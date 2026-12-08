@@ -11,7 +11,7 @@ import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedExcepti
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 
-/** 路由器产生的建议来自原根版本，限流数字继续使用本次事实。V1.5 需求 02 第六步删除了源码正则预检，
+/** 路由器产生的建议来自原根版本，限流数字继续使用本次事实。源码正则预检已删除，
  *  这里只剩权重限流的拒绝结果。 */
 @Component
 public final class ToolRouterPromptPreparation {

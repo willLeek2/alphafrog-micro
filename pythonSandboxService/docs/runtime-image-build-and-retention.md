@@ -276,8 +276,8 @@ Spec §12 lines 1309–1310: 保留脚本默认只显示计划，显式 `--apply
   - the image refs of every `QUEUED`/`RUNNING` task, fetched from the
     sandbox service read-only interface `GET /internal/inflight-image-refs`
     (`{"refs": [...]}`, the DISTINCT `runtime_image_ref` of all inflight
-    tasks; since step S3 the service keeps task state in PostgreSQL and the
-    `state.json` file store is gone). Refs referenced ONLY by terminal
+    tasks; the service keeps task state in PostgreSQL and there is no
+    `state.json` file store). Refs referenced ONLY by terminal
     tasks (`SUCCEEDED`/`FAILED`/`CANCELED`) are filtered out service-side
     and are NOT protected. The script derives the service base URL from
     `$AF_SANDBOX_SERVICE_URL`, or — when that is unset — from the bridge IP

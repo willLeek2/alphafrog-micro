@@ -204,7 +204,7 @@ agent:
         max-runtime-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_RUNTIME_RECOVERY_RETRIES:2}
         max-semantic-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_SEMANTIC_RECOVERY_RETRIES:1}
         max-total-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_TOTAL_RECOVERY_RETRIES:2}
-        # V1.5 需求 02 第六步删除了源码正则预检（原 static-precheck-enabled 开关随之删除）。
+        # 源码正则预检已删除（原 static-precheck-enabled 开关随之删除）。
         # 下面两个 static-fix-* 键现在只被 ToolSummaryService 当作工具结果摘要模型路由的兜底，
         # 键名沿用历史，线上热配置里继续按原名配置即可。
         static-fix-endpoint: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_FIX_ENDPOINT:}
@@ -255,7 +255,7 @@ agent:
     cache-ttl-seconds: ${AF_AGENT_SNAPSHOT_CACHE_TTL_SECONDS:3600}
     gzip-enabled: ${AF_AGENT_SNAPSHOT_GZIP_ENABLED:true}
 
-# V1.5 需求 02 起排队与并发上限由 Python 沙箱服务自己负责，Java 侧不再做容量准入；
+# 排队与并发上限由 Python 沙箱服务自己负责，Java 侧不再做容量准入；
 # 下面的 capacity 前缀只剩资源档位阈值（行数/字节硬上限、STANDARD/HEAVY 分界与内存上限），
 # 全部沿用代码默认值，不在这里显式配置。
 alphafrog:

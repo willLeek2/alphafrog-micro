@@ -84,7 +84,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         long startMs = System.currentTimeMillis();
         // 260809-26Q3-stage1-w3 D13 MUST-FIX 3 + round-2 #2（Cindy 91490076 #3 +
         // 6a6e6158 + 1b29792d #2 + codex 3d78edba/aa8987d1）：本地超时校验必须发生在
-        // 任何下游 HTTP 之前。V1.5 需求 02 第七步起超时只看 timeoutSeconds（毫秒字段
+        // 任何下游 HTTP 之前。超时只看 timeoutSeconds（毫秒字段
         // 已整体从协议删除）。两条拒绝分支都是本地 INVALID_ARGUMENT，不带
         // downstream_http_status：
         //   - computeEffectiveTimeoutMillis 返回 -1：timeoutSeconds 是 NaN/无穷/负数
@@ -149,7 +149,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
              * （请求指纹，"sha256:" + 64 位小写十六进制）是幂等键的内容校验分量，
              * 两者同有同无。
              *
-             * V1.5 需求 02 第七步起，网关删除了对"规范字段"的全部本地校验（资源档位名、
+             * 请求精简时删除了对"规范字段"的全部本地校验（资源档位名、
              * 容量单位数、内存上限、毫秒超时、规范版本、运行环境版本、五个 sha256 摘要
              * ——这些字段已整体从协议里删除）。这些输入的核验只在 Python 沙箱的存储包里
              * 保留一层：按操作号取出已存指纹并比对。网关对带键创建只做一件事：
@@ -517,7 +517,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
 
     /**
      * requestFingerprint（请求指纹）的唯一合法格式："sha256:" 前缀 + 恰好 64 位
-     * 小写十六进制。V1.5 需求 02 第七步起，创建路径（带操作号时）与取消路径
+     * 小写十六进制。创建路径（带操作号时）与取消路径
      * （byOperation 取消目标）共用同一条严格规则，不再接受省略前缀或大写
      * 十六进制的旧宽松形态。网关只做这一层格式检查，不重算指纹、不做内容
      * 比对——指纹与操作号的绑定核验只保留在 Python 沙箱的存储包里（按操作号
@@ -548,7 +548,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
 
     /**
      * 本地超时校验的归一化（260809-26Q3-stage1-w3 D13 MUST-FIX 3 的延续）。
-     * V1.5 需求 02 第七步起只看 timeoutSeconds（秒）：毫秒字段已整体从协议删除，
+     * 只看 timeoutSeconds（秒）：毫秒字段已从协议删除，
      * 不再参与"取最大值"。
      *
      * 返回约定：
@@ -2279,7 +2279,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         private List<String> dataset_ids;
         private String code;
         private List<String> libraries;
-        // 超时只看秒（V1.5 需求 02 第七步删掉了毫秒字段）；<=0 视为未携带，整键省略。
+        // 超时只看秒（毫秒字段已从协议删除）；<=0 视为未携带，整键省略。
         @JsonInclude(JsonInclude.Include.NON_NULL)
         private Double timeout_seconds;
         // 260623-harness-optimization-02: agent run 级 dataset / manifest CSV 注入。

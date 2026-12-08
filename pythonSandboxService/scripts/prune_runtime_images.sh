@@ -68,8 +68,8 @@
 #     - $AF_PREVIOUS_RUNTIME_IMAGE (previous generation)
 #     - the DISTINCT image refs of every QUEUED/RUNNING task, fetched from
 #       the sandbox service read-only interface
-#       `GET /internal/inflight-image-refs` (since step S3 the service owns
-#       task state in PostgreSQL; the state.json file store is gone). Refs
+#       `GET /internal/inflight-image-refs` (the service owns task state in
+#       PostgreSQL; there is no state.json file store). Refs
 #       referenced ONLY by terminal tasks -- SUCCEEDED/FAILED/CANCELED --
 #       are filtered out service-side and are NOT protected
 #     - images in use by running containers (per `docker ps`)
@@ -175,9 +175,9 @@ add_protected_ref "${AF_CURRENT_RUNTIME_IMAGE:-}"
 add_protected_ref "${AF_PREVIOUS_RUNTIME_IMAGE:-}"
 
 # runtime_image_ref of every QUEUED/RUNNING task, fetched from the sandbox
-# service read-only interface `GET /internal/inflight-image-refs` (since
-# step S3 the service owns task state in PostgreSQL; the old state.json
-# file store is gone). The service answers `{"refs": [...]}` with the
+# service read-only interface `GET /internal/inflight-image-refs` (the service
+# owns task state in PostgreSQL; there is no state.json file store).
+# The service answers `{"refs": [...]}` with the
 # DISTINCT refs of all inflight tasks; refs of terminal tasks
 # (SUCCEEDED/FAILED/CANCELED) are filtered out service-side.
 #

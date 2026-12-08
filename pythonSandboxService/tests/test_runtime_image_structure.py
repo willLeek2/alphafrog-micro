@@ -534,7 +534,7 @@ class TestThreeStageBuildDockerE2E(unittest.TestCase):
         )
         if proc.returncode != 0:
             raise RuntimeError(f"manifest builder failed in test setup: {proc.stderr}")
-        # 宿主侧先生成预装平台脚本清单（与 docker_build.sh 的 step 1b 同源，
+        # 宿主侧先生成预装平台脚本清单（与 docker_build.sh 里生成平台脚本清单的那一步同源，
         # 调的就是服务仓里的 app/platform_manifest.py），阶段 1 COPY 进镜像。
         platform_scripts_manifest = build_dir / "platform-scripts.json"
         proc = subprocess.run(

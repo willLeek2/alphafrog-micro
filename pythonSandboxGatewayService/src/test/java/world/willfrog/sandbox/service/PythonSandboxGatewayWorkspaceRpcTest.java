@@ -1050,7 +1050,7 @@ class PythonSandboxGatewayWorkspaceRpcTest {
         // The gateway locally rejects keyless creates (production
         // idempotency gate), so every shape test carries operation
         // identity; the mocked downstream never validates it.
-        // V1.5 需求 02 第七步：规范字段（运行环境版本、规范版本、五个摘要、
+        // 规范字段（运行环境版本、规范版本、五个摘要、
         // 容量单位数、毫秒超时、单数据集编号）已从协议删除，这里只带网关
         // 仍转发的键。
         return ExecuteRequest.newBuilder()

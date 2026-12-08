@@ -9,8 +9,8 @@ must:
 * never remove the protection set: the current production image, the previous
   generation, the DISTINCT image refs of every QUEUED/RUNNING task as served
   by the sandbox service read-only interface ``GET
-  /internal/inflight-image-refs`` (since step S3 the service keeps task state
-  in PostgreSQL; the ``state.json`` file store is gone), and images in use by
+  /internal/inflight-image-refs`` (the service keeps task state in PostgreSQL;
+  there is no ``state.json`` file store), and images in use by
   running containers. Refs of terminal tasks (SUCCEEDED/FAILED/CANCELED) are
   filtered out service-side and are NOT protected;
 * never touch unknown images (no ``com.alphafrog.runtime`` label, or inspect
@@ -707,7 +707,7 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
         )
 
         # In-process stand-in for the sandbox service's read-only
-        # inflight-image-refs interface (since step S3 the script learns the
+        # inflight-image-refs interface (the script learns the
         # QUEUED/RUNNING task-image protections from this interface; the old
         # state.json fixture is gone). Default fixture refs mirror the old
         # state.json fixture: the QUEUED and RUNNING task images.
@@ -1147,7 +1147,7 @@ class PlanModePartialKnowledgeTest(RuntimeImageRetentionTestBase):
 class InflightImageRefsSeamTest(RuntimeImageRetentionTestBase):
     """Seam tests for the sandbox service read-only task-protection interface.
 
-    Since step S3 the sandbox service owns task state in PostgreSQL and the
+    The sandbox service owns task state in PostgreSQL and the
     prune script learns the QUEUED/RUNNING task-image protections from
     ``GET /internal/inflight-image-refs`` (``{"refs": [...]}``) instead of
     parsing the old ``state.json``. These tests run the script against a real

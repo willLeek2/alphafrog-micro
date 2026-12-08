@@ -8,7 +8,7 @@
 
 ## 2026-12-08 处置说明：Java 侧容量账本已删除
 
-V1.5 需求 02 第五步（简化 Python 沙箱执行流程）删除了 Java 侧的「数据分析容量账本」。以前 `executePython` / `executeQuery` 在创建沙箱任务之前，要先向一个只存在于单个 Java 进程里的账本预留名额，任务结束再归还；现在排队与并发上限完全由 Python Sandbox 自己负责，Java 不再拦这一道。受本步影响，本文下面若干段落已经是历史描述，读的时候按这张表换算：
+简化 Python 沙箱执行流程的改造（2026-12-08）删除了 Java 侧的「数据分析容量账本」。以前 `executePython` / `executeQuery` 在创建沙箱任务之前，要先向一个只存在于单个 Java 进程里的账本预留名额，任务结束再归还；现在排队与并发上限完全由 Python Sandbox 自己负责，Java 不再拦这一道。受这次改动影响，本文下面若干段落已经是历史描述，读的时候按这张表换算：
 
 | 本文写法 | 现在的事实 |
 |---|---|
@@ -20,7 +20,7 @@ V1.5 需求 02 第五步（简化 Python 沙箱执行流程）删除了 Java 侧
 | 错误码 `DATA_ANALYSIS_SERVER_BUSY`、`SANDBOX_CAPACITY_WIRING_INCOMPLETE` | Java 不再产生；接线不完整的失败码改为 `SANDBOX_TOOL_WIRING_INCOMPLETE`。超过硬上限的 `DATA_ANALYSIS_TASK_TOO_LARGE` 仍会产生 |
 | 排障项「Java usedUnits/maxUnits/maxActive」 | 这些指标已不存在；并发与排队只在 Sandbox 的 worker/queue 指标里看 |
 
-另外要说明：本文第四、五、六节描述的「运行级锚点列 + `ToolJobReconciler` / `ToolJobFinalizer` / `ToolJobResumeService` 分步收口」是 V1.5 需求 01 之前的路径，需求 01 第七步合入之后已经改为「等待组成员行 + 派发证明」这一条路径。这部分会与需求 02 第六、七步一起在 Outline 文档更新时统一改写，本步只标注、不重写。
+另外要说明：本文第四、五、六节描述的「运行级锚点列 + `ToolJobReconciler` / `ToolJobFinalizer` / `ToolJobResumeService` 分步收口」是 V1.5 异步工具任务改造之前的路径，该改造合入之后已经改为「等待组成员行 + 派发证明」这一条路径。这部分会在 Outline 文档更新时统一改写，这次只标注、不重写。
 
 ## 一、先理解六层分别解决什么问题
 

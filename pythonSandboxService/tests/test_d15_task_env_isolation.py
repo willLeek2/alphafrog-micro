@@ -410,7 +410,7 @@ class SitecustomizeWriteRemovedTest(unittest.TestCase):
             session,
             "task-d15-no-sitecustomize",
             base,
-            [],  # dataset_ids（V1.5 需求 02 第七步起没有 files 形参）
+            [],  # dataset_ids（没有 files 形参）
             paths_dataset_csv=None,
             path_manifest_csv=None,
         )

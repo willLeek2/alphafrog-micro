@@ -25,7 +25,7 @@ import java.util.Set;
  * 业务语义的配套需求，不在本枚举范围内。GUIDE_NOT_FOUND 不属非故障族（主题先经合法性确认，之后
  * 指南缺失/空白/读取异常才返回该码，属平台资源不可用），按未知码默认归 {@link #UPSTREAM_OR_SYSTEM}。
  * 请求规模超过资源档位硬上限的 DATA_ANALYSIS_TASK_TOO_LARGE 是明确的容量约束语义，进兜底映射表。
- * V1.5 需求 02 删除了 Java 侧容量准入之后，Java 不再产生 DATA_ANALYSIS_SERVER_BUSY（排队与并发
+ * Java 侧容量准入删除之后，Java 不再产生 DATA_ANALYSIS_SERVER_BUSY（排队与并发
  * 上限由 Python 沙箱服务自己负责），显式覆盖类别的构造点也随之删除。</p>
  */
 public enum ToolFailureCategory {

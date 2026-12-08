@@ -1160,7 +1160,7 @@ async def create_task(request: ExecuteRequest):
     # max_task_timeout_seconds（AF_SANDBOX_MAX_TASK_TIMEOUT_SECONDS，默认
     # 1800 秒 = 30 分钟）与网关侧 `sandbox.service.max-task-timeout-millis`
     # （默认 1800000）锁定一致；发布配置通过 AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS
-    # 绑定两端并在 load_config 里做 fail-fast 等价检查。第七步删掉了请求体
+    # 绑定两端并在 load_config 里做 fail-fast 等价检查。请求精简时删掉了请求体
     # 里的 timeout_millis 字段（毫秒只在网关侧存在，runner 从来不读它），
     # 沙箱只认 timeout_seconds 一个字段。
     if request.timeout_seconds is None:
@@ -1176,7 +1176,7 @@ async def create_task(request: ExecuteRequest):
                 f"timeout_seconds={request.timeout_seconds!r}"
             ),
         )
-    # V1.5 需求 02 第七步：沙箱不再重算指纹、不再核对 code_hash 或任何
+    # 沙箱不再重算指纹、不再核对 code_hash 或任何
     # 声明的摘要（原来的第三层核验 app/canonical_fingerprint 已整个删除）。
     # 指纹与请求内容是否一致由调用方负责；沙箱侧幂等键的一致性仍由存储包
     # 把守：同操作号同指纹但请求体不同 → 冲突（409），见下方 find_existing。

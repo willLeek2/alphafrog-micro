@@ -23,7 +23,7 @@ class PythonSandboxProtoContractTest {
 
     @Test
     void streamlinedExecuteRequestKeepsAdditiveDefaults() {
-        // V1.5 需求 02 第七步把 ExecuteRequest 精简成 15 个字段：13 个规范字段已删除并
+        // ExecuteRequest 精简为 15 个字段时删除了 13 个规范字段并
         // reserved。这里钉住保留字段的缺省值不变（proto3 标量无 presence，缺省即零值）；
         // 不带数据集的请求仍然合法，数据集挂在 datasetIds（复数）列表里。
         ExecuteRequest request = ExecuteRequest.newBuilder()
@@ -38,7 +38,7 @@ class PythonSandboxProtoContractTest {
 
     @Test
     void removedFieldNumbersAndNamesAreReservedForever() {
-        // V1.5 需求 02 第七步删掉的 13 个字段：字段号与字段名必须全部落在 reserved
+        // 请求精简时删掉的 13 个字段：字段号与字段名必须全部落在 reserved
         // 名单里，保证这些号和名字永远不会再被复用（否则旧形态 JSON 的键会撞上新字段，
         // 恢复重放就会把旧值读进新含义里）。
         // 本仓库 protobuf-java 3.25.3 的 Descriptor 只暴露 isReservedNumber/isReservedName

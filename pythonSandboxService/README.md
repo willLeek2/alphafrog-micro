@@ -26,7 +26,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8095
 
 生产 create 默认要求非空 `operation_id` 与完整 canonical 身份字段，并写入 operation 索引。
 
-若开发/单测需要无键 Legacy 夹具，必须**同时**显式打开两层开关（只开一层会在下一层失败）。Java 工具侧原先还有第三层 `sandbox.create.allow-legacy-without-capacity`，它的读取方已随需求 01 第七步删除，配置键在 V1.5 需求 02 第六步一并清掉，不再列出：
+若开发/单测需要无键 Legacy 夹具，必须**同时**显式打开两层开关（只开一层会在下一层失败）。Java 工具侧原先还有第三层 `sandbox.create.allow-legacy-without-capacity`，它的读取方已随异步工具任务改造删除，配置键也一并清掉，不再列出：
 
 | 层 | 开关 | 默认 |
 |---|---|---|
@@ -38,7 +38,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8095
 - 无 `operationId` 幂等恢复
 - 不可把启用了上述开关的进程指向生产 Gateway/Python
 
-请求不要求带数据集：`dataset_ids` 可以为空（纯计算任务，V1.5 需求 02 第六步起）。
+请求不要求带数据集：`dataset_ids` 可以为空（纯计算任务）。
 
 ## 数据约定
 Java 侧建议将数据落盘：
@@ -50,7 +50,7 @@ Java 侧建议将数据落盘：
 ## 接口
 ### POST /tasks（创建任务）
 
-请求体＝幂等键 + 核心运行参数，共 15 个蛇形命名字段（V1.5 需求 02 第七步起）：
+请求体＝幂等键 + 核心运行参数，共 15 个蛇形命名字段：
 
 ```json
 {

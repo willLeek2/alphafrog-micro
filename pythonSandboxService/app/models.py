@@ -18,7 +18,7 @@ from app.payload_contract import (
     validate_payload_contract,
 )
 
-# 请求指纹的定稿格式：sha256: 前缀 + 64 位小写十六进制（V1.5 需求 02 第七步）。
+# 请求指纹的定稿格式：sha256: 前缀 + 64 位小写十六进制。
 # 与存储包 contracts.normalize_identity 的 _SHA256_PATTERN 同一格式，那里是
 # 第二道防线，这里是创建入口的参数校验。
 _FINGERPRINT_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -39,10 +39,10 @@ class TaskStatus(str, Enum):
 
 
 class ExecuteRequest(BaseModel):
-    # 创建请求＝幂等键 + 核心运行参数，共 15 个字段（V1.5 需求 02 第七步起）。
+    # 创建请求＝幂等键 + 核心运行参数，共 15 个字段。
     # 幂等键：operation_id（操作号）是任务表的唯一键，request_fingerprint 是它的
     # 内容校验分量（调用方按自己侧的固定规则算出并随派发证明持久化），两者同有
-    # 同无。沙箱不再重算指纹、也不再核对任何「声明的摘要」——第七步删掉了原来
+    # 同无。沙箱不再重算指纹、也不再核对任何「声明的摘要」——请求精简删掉了原来
     # 的 13 个规范/摘要/容量字段（canonical_spec_schema_version、code_hash、
     # immutable_dataset_snapshot_digest、runtime_environment_version、
     # libraries_digest、sandbox_options_digest、dataset_id、files、estimated_rows、
@@ -52,7 +52,7 @@ class ExecuteRequest(BaseModel):
     # 13 个被删掉的旧键在这里直接丢弃，15 个保留字段的值一一对应。
     # 任何请求都可以不带数据集：带工作区身份的请求可能是同一 Run 里靠后的
     # 一次调用，只读先前调用留在持久工作区里的文件；不带工作区身份的请求
-    # 也可能是纯计算任务（V1.5 需求 02 第六步起不再要求带数据集）。
+    # 也可能是纯计算任务（不再要求带数据集）。
     dataset_ids: Optional[List[str]] = Field(
         default=None,
         description="Dataset ids to mount; the first entry is the primary dataset",
@@ -118,7 +118,7 @@ class ExecuteRequest(BaseModel):
         """主数据集编号＝dataset_ids 的首项；不带数据集时为 None。
 
         旧请求体里的单独字段 dataset_id 恒等于列表首项（Java 侧一直这么设），
-        第七步删掉单独字段后由这里推出来，主输出目录、执行日志里的数据集
+        单独字段删除后由这里推出来，主输出目录、执行日志里的数据集
         标识都从它取。
         """
         ids = self.dataset_ids or []

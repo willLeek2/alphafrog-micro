@@ -5,7 +5,7 @@
 AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID=true 只用于注明是非生产的
 夹具（没有操作号索引、没有幂等恢复）。带号 create 不受开关影响：幂等判定
 由存储包按操作号 + 指纹 + 请求内容做出；无号 create 不写操作号索引。
-V1.5 需求 02 第七步删除了 capacity_units 校验与六个规范字段必填规则。
+capacity_units 校验与六个规范字段必填规则已删除。
 
 存储包由 tests/store_test_base.StoreTestBase 注入 app.main.task_store，
 未设置 AF_SANDBOX_STORE_TEST_DSN 时整个类干净跳过。端点协程用 asyncio.run
@@ -117,7 +117,7 @@ class MainD14OperationIdGateTest(StoreTestBase):
         self.assertEqual(lookup.task_id, response.task_id)
         self.assertEqual(self.store.get(response.task_id).status, TaskStatus.QUEUED)
 
-    # V1.5 需求 02 第七步删除了 capacity_units 校验（排队名额的权威计数在
+    # capacity_units 校验已删除（排队名额的权威计数在
     # 存储包按 QUEUED 行数统计，与容量单位字段无关），钉住该校验的用例
     # test_compat_flag_does_not_bypass_keyed_units_validation 一并删除。
 
@@ -135,7 +135,7 @@ class MainD14OperationIdGateTest(StoreTestBase):
         self.assertFalse(lookup.found)
 
     def test_keyless_create_without_dataset_is_accepted(self) -> None:
-        """V1.5 需求 02 第六步：请求不再要求带数据集，纯计算任务可以直接登记。
+        """请求不再要求带数据集，纯计算任务可以直接登记。
 
         请求只带代码与资源档位、不带任何数据集，另附一份只有表头的路径 CSV；
         校验器把表头 CSV 归一化成 None，任务照常落库排队。
