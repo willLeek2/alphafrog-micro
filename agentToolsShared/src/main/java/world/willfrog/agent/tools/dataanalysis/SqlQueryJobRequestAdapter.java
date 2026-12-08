@@ -17,12 +17,12 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * executeQuery 的请求适配器：ExecuteRequest 的规范化规格重建、指纹与恢复重放。
+ * executeQuery 的请求适配器：ExecuteRequest 的精简派发、指纹读取与恢复重放。
  *
  * <p>executeQuery 与 executePython 复用同一个沙箱 RPC 通道（ExecuteRequest proto），
- * canonical 规格、资源档位写入与恢复重放的 proto 机械操作完全相同，因此这三段委托给
- * {@link PythonSandboxJobRequestAdapter}；本类只保留工具名与载荷预览两处工具语义：
- * 恢复注入给模型看的预览是模型写的 SQL，而不是平台渲染后的运行器脚本。</p>
+ * 幂等键与核心运行参数的写入、创建请求的 JSON 冻结与恢复重放的 proto 机械操作完全相同，
+ * 因此这几段委托给 {@link PythonSandboxJobRequestAdapter}；本类只保留工具名与载荷预览
+ * 两处工具语义：恢复注入给模型看的预览是模型写的 SQL，而不是平台渲染后的运行器脚本。</p>
  */
 public final class SqlQueryJobRequestAdapter implements SandboxJobRequestAdapter<ExecuteRequest> {
 
@@ -36,11 +36,6 @@ public final class SqlQueryJobRequestAdapter implements SandboxJobRequestAdapter
     @Override
     public String toolName() {
         return ToolJobAnchor.EXECUTE_QUERY_TOOL;
-    }
-
-    @Override
-    public CanonicalSandboxCreateSpec buildCanonicalSpec(ExecuteRequest request) {
-        return protoMechanics.buildCanonicalSpec(request);
     }
 
     @Override

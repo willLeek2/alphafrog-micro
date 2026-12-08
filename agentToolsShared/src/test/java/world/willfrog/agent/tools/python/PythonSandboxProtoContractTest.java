@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.protobuf.Descriptors;
+
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -20,16 +22,45 @@ import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
 class PythonSandboxProtoContractTest {
 
     @Test
-    void oldExecuteRequestRemainsValidWithAdditiveDefaults() {
+    void streamlinedExecuteRequestKeepsAdditiveDefaults() {
+        // V1.5 需求 02 第七步把 ExecuteRequest 精简成 15 个字段：13 个规范字段已删除并
+        // reserved。这里钉住保留字段的缺省值不变（proto3 标量无 presence，缺省即零值）；
+        // 不带数据集的请求仍然合法，数据集挂在 datasetIds（复数）列表里。
         ExecuteRequest request = ExecuteRequest.newBuilder()
-                .setDatasetId("dataset-1")
+                .addDatasetIds("dataset-1")
                 .setCode("print('ok')")
                 .build();
 
         assertEquals("", request.getOperationId());
         assertEquals("", request.getRequestFingerprint());
         assertEquals(0L, request.getMemoryLimitBytes());
-        assertEquals(0L, request.getTimeoutMillis());
+    }
+
+    @Test
+    void removedFieldNumbersAndNamesAreReservedForever() {
+        // V1.5 需求 02 第七步删掉的 13 个字段：字段号与字段名必须全部落在 reserved
+        // 名单里，保证这些号和名字永远不会再被复用（否则旧形态 JSON 的键会撞上新字段，
+        // 恢复重放就会把旧值读进新含义里）。
+        // 本仓库 protobuf-java 3.25.3 的 Descriptor 只暴露 isReservedNumber/isReservedName
+        // 两个判定方法（getReservedRanges/getReservedNames 要更高版本才有），所以按
+        // 「每个号/名字都判为 reserved」检查，语义与区间覆盖检查等价。
+        Descriptors.Descriptor descriptor = ExecuteRequest.getDescriptor();
+        List<Integer> removedNumbers = List.of(1, 3, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23);
+        for (int number : removedNumbers) {
+            assertTrue(descriptor.isReservedNumber(number), "字段号 " + number + " 应是 reserved 号");
+            assertTrue(descriptor.getFields().stream().noneMatch(field -> field.getNumber() == number),
+                    "字段号 " + number + " 不应再是普通字段");
+        }
+
+        List<String> removedNames = List.of("datasetId", "files", "estimatedRows", "estimatedBytes",
+                "fileCount", "capacityUnits", "timeoutMillis", "runtimeEnvironmentVersion",
+                "canonicalSpecSchemaVersion", "codeHash", "immutableDatasetSnapshotDigest",
+                "librariesDigest", "sandboxOptionsDigest");
+        for (String name : removedNames) {
+            assertTrue(descriptor.isReservedName(name), "字段名 " + name + " 应是 reserved 名");
+            assertTrue(descriptor.getFields().stream().noneMatch(field -> field.getName().equals(name)),
+                    "字段名 " + name + " 不应再是普通字段");
+        }
     }
 
     @Test

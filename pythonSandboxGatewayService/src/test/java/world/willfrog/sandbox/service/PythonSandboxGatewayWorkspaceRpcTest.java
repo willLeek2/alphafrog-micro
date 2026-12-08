@@ -1047,21 +1047,15 @@ class PythonSandboxGatewayWorkspaceRpcTest {
         // The gateway locally rejects keyless creates (production
         // idempotency gate), so every shape test carries operation
         // identity; the mocked downstream never validates it.
+        // V1.5 需求 02 第七步：规范字段（运行环境版本、规范版本、五个摘要、
+        // 容量单位数、毫秒超时、单数据集编号）已从协议删除，这里只带网关
+        // 仍转发的键。
         return ExecuteRequest.newBuilder()
-                .setDatasetId("dataset-1")
                 .setCode("print(1)")
                 .setOperationId("run-ws:call-1:1")
                 .setRequestFingerprint("sha256:" + "f".repeat(64))
-                .setRuntimeEnvironmentVersion("python-v1")
-                .setCanonicalSpecSchemaVersion("sandbox_create_v1")
-                .setCodeHash("sha256:" + "a".repeat(64))
-                .setImmutableDatasetSnapshotDigest("sha256:" + "b".repeat(64))
-                .setLibrariesDigest("sha256:" + "c".repeat(64))
-                .setSandboxOptionsDigest("sha256:" + "d".repeat(64))
-                .setTimeoutMillis(60000)
                 .setMemoryLimitBytes(512 * 1024 * 1024)
                 .setResourceClass("STANDARD")
-                .setCapacityUnits(1)
                 .build();
     }
 

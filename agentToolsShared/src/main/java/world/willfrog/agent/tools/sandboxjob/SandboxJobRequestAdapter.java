@@ -8,7 +8,8 @@ import java.util.Objects;
 /**
  * 请求适配器：把工具入参变成可幂等、可重放、可指纹的创建请求。
  *
- * <p>生命周期框架只通过本接口接触创建请求：规范化规格进证明（恢复时核对任务身份）、
+ * <p>生命周期框架只通过本接口接触创建请求：规范化规格由工具在冻结事实这一步算出、
+ * 只进派发证明（恢复时核对任务身份，V1.5 需求 02 第七步起不再写进请求本体）、
  * 请求指纹绑定入参（防同一 operationId 被不同请求复用）、PREPARING 恢复时按
  * createRequestJson 重放。一个工具一套实现。</p>
  *
@@ -19,10 +20,7 @@ public interface SandboxJobRequestAdapter<REQ> {
     /** 本适配器服务的工具名，与工具注册表里的名字一致。 */
     String toolName();
 
-    /** 从创建请求导出规范化规格：资源档位估算与恢复核对都用这同一份。 */
-    CanonicalSandboxCreateSpec buildCanonicalSpec(REQ request);
-
-    /** 把资源档位判定与 canonical 身份写进真正发送给沙箱的请求（派发前调用）。 */
+    /** 把幂等键（操作号与请求指纹）与核心运行参数写进真正发送给沙箱的请求（派发前调用）。 */
     REQ enrichForDispatch(REQ request, DataAnalysisEstimate estimate, CanonicalSandboxCreateSpec spec);
 
     /** 请求指纹：绑定本次入参，阻止同一 operationId 被不同请求复用。 */

@@ -94,7 +94,6 @@ class SandboxToolJobLifecycleTest {
         private final String toolName;
         StubRequestAdapter(String toolName) { this.toolName = toolName; }
         @Override public String toolName() { return toolName; }
-        @Override public CanonicalSandboxCreateSpec buildCanonicalSpec(String request) { return null; }
         @Override public String enrichForDispatch(String request,
                 DataAnalysisEstimate estimate,
                 CanonicalSandboxCreateSpec spec) { return request; }

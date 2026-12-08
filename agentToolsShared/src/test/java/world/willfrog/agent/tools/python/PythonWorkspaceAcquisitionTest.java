@@ -72,7 +72,6 @@ class PythonWorkspaceAcquisitionTest {
             assertThat(request.getRunId()).isEqualTo("run-a");
             assertThat(request.getWorkspaceId()).isEqualTo("workspace-a");
             assertThat(request.getWorkspaceGeneration()).isEqualTo("1");
-            assertThat(request.getDatasetId()).isEmpty();
             assertThat(request.getDatasetIdsList()).isEmpty();
             assertThat(request.getPathsDatasetCsv()).isEmpty();
             assertThat(request.getPathManifestCsv()).isEmpty();

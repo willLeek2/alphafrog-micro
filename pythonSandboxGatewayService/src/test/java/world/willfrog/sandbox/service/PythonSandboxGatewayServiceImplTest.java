@@ -29,8 +29,13 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 
 class PythonSandboxGatewayServiceImplTest {
 
+    // V1.5 需求 02 第七步：精简后的创建请求线上形态。对一个 15 个键全部携带的
+    // 请求用严格模式（strict=true）断言请求体恰好等于这 15 个键——多一个键、
+    // 少一个键都失败。旧形态里的 dataset_id/files/estimated_*/file_count/
+    // capacity_units/timeout_millis/runtime_environment_version/
+    // canonical_spec_schema_version/五个摘要键已经不存在。
     @Test
-    void createTaskShouldForwardCanonicalContractAndBridgeIdempotencyResponse() {
+    void createTaskShouldForwardKeyedContractExactlyAndBridgeIdempotencyResponse() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway =
@@ -43,23 +48,23 @@ class PythonSandboxGatewayServiceImplTest {
         server.expect(once(), requestTo("http://sandbox/tasks"))
                 .andExpect(content().json("""
                         {
+                          "dataset_ids":["ds-1"],
+                          "code":"print(1)",
+                          "libraries":["pandas"],
+                          "timeout_seconds":30.0,
+                          "paths_dataset_csv":"a.csv,b.csv",
+                          "path_manifest_csv":"manifest.csv",
                           "resource_class":"HEAVY",
-                          "estimated_rows":6000,
-                          "estimated_bytes":500000,
-                          "file_count":2,
-                          "capacity_units":3,
                           "operation_id":"run-1:call-1:1",
                           "request_fingerprint":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
                           "memory_limit_bytes":1610612736,
-                          "timeout_millis":30000,
-                          "runtime_environment_version":"python-v1",
-                          "canonical_spec_schema_version":"sandbox_create_v1",
-                          "code_hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                          "immutable_dataset_snapshot_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                          "libraries_digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                          "sandbox_options_digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                          "run_id":"run-1",
+                          "workspace_id":"ws-1",
+                          "workspace_generation":"gen-1",
+                          "collect_artifacts":true,
+                          "collect_artifact_max_bytes":10485760
                         }
-                        """, false))
+                        """, true))
                 .andRespond(withSuccess("""
                         {
                           "task_id":"task-existing",
@@ -70,28 +75,64 @@ class PythonSandboxGatewayServiceImplTest {
                         """, MediaType.APPLICATION_JSON));
 
         ExecuteResponse response = gateway.createTask(ExecuteRequest.newBuilder()
+                .addDatasetIds("ds-1")
                 .setCode("print(1)")
+                .addLibraries("pandas")
+                .setTimeoutSeconds(30.0)
+                .setPathsDatasetCsv("a.csv,b.csv")
+                .setPathManifestCsv("manifest.csv")
                 .setResourceClass("HEAVY")
-                .setEstimatedRows(6000)
-                .setEstimatedBytes(500000)
-                .setFileCount(2)
-                .setCapacityUnits(3)
                 .setOperationId("run-1:call-1:1")
                 .setRequestFingerprint("sha256:" + "f".repeat(64))
                 .setMemoryLimitBytes(1536L * 1024L * 1024L)
-                .setTimeoutMillis(30000)
-                .setRuntimeEnvironmentVersion("python-v1")
-                .setCanonicalSpecSchemaVersion("sandbox_create_v1")
-                .setCodeHash("sha256:" + "a".repeat(64))
-                .setImmutableDatasetSnapshotDigest("sha256:" + "b".repeat(64))
-                .setLibrariesDigest("sha256:" + "c".repeat(64))
-                .setSandboxOptionsDigest("sha256:" + "d".repeat(64))
+                .setRunId("run-1")
+                .setWorkspaceId("ws-1")
+                .setWorkspaceGeneration("gen-1")
+                .setCollectArtifacts(true)
+                .setCollectArtifactMaxBytes(10485760L)
                 .build());
 
         server.verify();
         assertEquals("task-existing", response.getTaskId());
         assertTrue(response.getExisting());
         assertEquals("sha256:" + "f".repeat(64), response.getRequestFingerprint());
+    }
+
+    // 未设置的可选键必须整键缺席（不是 "key": null）：沙箱侧模型是严格类型，
+    // null 值上线会 422。memory_limit_bytes 为 0（未设置）、resource_class 为空、
+    // 超时未给、collect_* 未开、工作区三身份缺省时，这些键都不允许出现。
+    @Test
+    void createTaskShouldOmitUnsetOptionalKeysFromWireJson() {
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway =
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+        ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
+
+        server.expect(once(), requestTo("http://sandbox/tasks"))
+                .andExpect(content().json("""
+                        {
+                          "dataset_ids":[],
+                          "code":"print(1)",
+                          "libraries":[],
+                          "paths_dataset_csv":"",
+                          "path_manifest_csv":"",
+                          "operation_id":"run-1:call-1:1",
+                          "request_fingerprint":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                        }
+                        """, true))
+                .andRespond(withSuccess(
+                        "{\"task_id\":\"t-min\",\"status\":\"QUEUED\"}",
+                        MediaType.APPLICATION_JSON));
+
+        ExecuteResponse response = gateway.createTask(ExecuteRequest.newBuilder()
+                .setCode("print(1)")
+                .setOperationId("run-1:call-1:1")
+                .setRequestFingerprint("sha256:" + "f".repeat(64))
+                .build());
+
+        server.verify();
+        assertEquals("t-min", response.getTaskId());
     }
 
     @Test
@@ -173,29 +214,6 @@ class PythonSandboxGatewayServiceImplTest {
         server.verify();
         assertFalse(response.getFound());
         assertFalse(response.getError().isBlank());
-    }
-
-    @Test
-    void canonicalCreateComponentsShouldKeepFrozenProtoNumbers() {
-        assertEquals(19, ExecuteRequest.CANONICALSPECSCHEMAVERSION_FIELD_NUMBER);
-        assertEquals(20, ExecuteRequest.CODEHASH_FIELD_NUMBER);
-        assertEquals(21, ExecuteRequest.IMMUTABLEDATASETSNAPSHOTDIGEST_FIELD_NUMBER);
-        assertEquals(22, ExecuteRequest.LIBRARIESDIGEST_FIELD_NUMBER);
-        assertEquals(23, ExecuteRequest.SANDBOXOPTIONSDIGEST_FIELD_NUMBER);
-
-        ExecuteRequest request = ExecuteRequest.newBuilder()
-                .setCanonicalSpecSchemaVersion("sandbox_create_v1")
-                .setCodeHash("sha256:" + "a".repeat(64))
-                .setImmutableDatasetSnapshotDigest("sha256:" + "b".repeat(64))
-                .setLibrariesDigest("sha256:" + "c".repeat(64))
-                .setSandboxOptionsDigest("sha256:" + "d".repeat(64))
-                .build();
-
-        assertEquals("sandbox_create_v1", request.getCanonicalSpecSchemaVersion());
-        assertEquals("sha256:" + "a".repeat(64), request.getCodeHash());
-        assertEquals("sha256:" + "b".repeat(64), request.getImmutableDatasetSnapshotDigest());
-        assertEquals("sha256:" + "c".repeat(64), request.getLibrariesDigest());
-        assertEquals("sha256:" + "d".repeat(64), request.getSandboxOptionsDigest());
     }
 
     @Test

@@ -3,7 +3,6 @@ package world.willfrog.agent.tools.python;
 import com.google.protobuf.util.JsonFormat;
 import world.willfrog.agent.platform.dataanalysis.CanonicalSandboxCreateSpec;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisEstimate;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobRequestAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResponses;
@@ -11,11 +10,12 @@ import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
 
 
 /**
- * executePython 的请求适配器：ExecuteRequest 的规范化规格重建、指纹与恢复重放。
+ * executePython 的请求适配器：ExecuteRequest 的精简派发、指纹读取与恢复重放。
  *
- * <p>canonical 规格的字段在派发前已随资源档位判定写入请求本体（enrichForDispatch），
- * 因此从请求字段即可逐项重建同一规格；恢复重放按证明里冻存的 createRequestJson
- * 反序列化。</p>
+ * <p>V1.5 需求 02 第七步起，请求本体只带幂等键（操作号与请求指纹）和核心运行参数
+ * （资源档位与内存上限），不再把代码哈希、数据集摘要等规范字段写进请求：规范规格
+ * 只随派发证明持久化，崩溃恢复、按操作号取消与收结果都拿证明核对身份。恢复重放按
+ * 证明里冻存的 createRequestJson 反序列化。</p>
  */
 public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAdapter<ExecuteRequest> {
 
@@ -24,42 +24,22 @@ public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAd
         return ToolJobAnchor.EXECUTE_PYTHON_TOOL;
     }
 
-    @Override
-    public CanonicalSandboxCreateSpec buildCanonicalSpec(ExecuteRequest request) {
-        return new CanonicalSandboxCreateSpec(
-                request.getCanonicalSpecSchemaVersion(),
-                request.getOperationId(),
-                request.getCodeHash(),
-                request.getImmutableDatasetSnapshotDigest(),
-                DataAnalysisResourceClass.valueOf(request.getResourceClass()),
-                request.getMemoryLimitBytes(),
-                request.getTimeoutMillis(),
-                request.getRuntimeEnvironmentVersion(),
-                request.getLibrariesDigest(),
-                request.getSandboxOptionsDigest());
-    }
-
-    /** 把资源档位判定与 canonical 身份写入真正发送给 Sandbox 的请求。 */
+    /**
+     * 把幂等键与核心运行参数写进真正发送给 Sandbox 的请求。
+     *
+     * <p>V1.5 需求 02 第七步起请求只写四项：操作号与请求指纹是幂等键（沙箱按操作号绑定并
+     * 比对指纹，不再重算），资源档位与内存上限是沙箱起容器的直接输入。规范规格（代码哈希、
+     * 数据集摘要、预估值等）不再进请求，只随派发证明持久化，用于崩溃恢复时核对身份与修复判重。</p>
+     */
     @Override
     public ExecuteRequest enrichForDispatch(ExecuteRequest baseRequest,
                                             DataAnalysisEstimate estimate,
                                             CanonicalSandboxCreateSpec spec) {
         return baseRequest.toBuilder()
-                .setResourceClass(estimate.resourceClass().name())
-                .setEstimatedRows(estimate.estimatedRows())
-                .setEstimatedBytes(estimate.estimatedBytes())
-                .setFileCount(estimate.fileCount())
-                .setCapacityUnits(estimate.capacityUnits())
                 .setOperationId(spec.operationId())
                 .setRequestFingerprint(spec.requestFingerprint())
+                .setResourceClass(estimate.resourceClass().name())
                 .setMemoryLimitBytes(spec.memoryLimitBytes())
-                .setTimeoutMillis(spec.timeoutMillis())
-                .setRuntimeEnvironmentVersion(spec.runtimeEnvironmentVersion())
-                .setCanonicalSpecSchemaVersion(spec.schemaVersion())
-                .setCodeHash(spec.codeHash())
-                .setImmutableDatasetSnapshotDigest(spec.immutableDatasetSnapshotDigest())
-                .setLibrariesDigest(spec.librariesDigest())
-                .setSandboxOptionsDigest(spec.sandboxOptionsDigest())
                 .build();
     }
 
@@ -82,11 +62,21 @@ public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAd
         }
     }
 
+    /**
+     * 把锚点里冻存的 createRequestJson 解析回创建请求，供 PREPARING 恢复重放。
+     *
+     * <p>这里必须容忍未知字段（{@code ignoringUnknownFields}）：部署本版本之前落库的派发
+     * 证明里，createRequestJson 还是旧的 28 字段形态，带着 13 个已从协议删除的键
+     * （datasetId、files、capacityUnits、timeoutMillis、codeHash 等）。JsonFormat 默认
+     * 遇到不认识的键会直接抛异常，不容忍的话，崩溃恢复会把本该原样重放的成员当成
+     * 「没有可信请求」去走取消墓碑。保留字段在新旧 JSON 里的键名与值一一对应，所以丢掉
+     * 未知键之后重放的请求仍然是完整的新形态，一个保留字段都不会少。</p>
+     */
     @Override
     public ExecuteRequest parseStoredCreateRequest(String createRequestJson) {
         try {
             ExecuteRequest.Builder builder = ExecuteRequest.newBuilder();
-            JsonFormat.parser().merge(createRequestJson, builder);
+            JsonFormat.parser().ignoringUnknownFields().merge(createRequestJson, builder);
             return builder.build();
         } catch (Exception parseFailure) {
             throw new IllegalStateException("stored create request could not be replayed", parseFailure);

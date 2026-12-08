@@ -245,11 +245,11 @@ class PythonSandboxToolsTest {
         assertTrue(hasRunLevelNumber,
                 "pathManifestCsv related_dataset_ids 应该是 run-level number; got: " + mfCsv);
 
-        // datasetId (旧字段) 取第一个 mount 的 originalId = ds-a
-        assertEquals("ds-a", sent.getDatasetId());
+        // V1.5 需求 02 第七步起协议不再有 datasetId（单数）字段：首个 mount 的 originalId
+        // 就是 datasetIds 列表首项。
         // datasetIds (list) 含 caller 显式选中的 ds-a + m-x (manifest 也会被 mount)
         // m-x 是 sandbox 内 cross-ref 用，走 pathManifestCsv
-        assertTrue(sent.getDatasetIdsList().contains("ds-a"));
+        assertEquals("ds-a", sent.getDatasetIdsList().get(0));
     }
 
     @Test
@@ -326,10 +326,10 @@ class PythonSandboxToolsTest {
         assertTrue(mfCsv.contains("m-x"),
                 "pathManifestCsv 应含 m-x; got: " + mfCsv);
 
-        // datasetId (旧字段) 取第一个 mount 的 originalId，仍是 manifest 的 m-x
-        assertEquals("m-x", sent.getDatasetId());
+        // V1.5 需求 02 第七步起协议不再有 datasetId（单数）字段：首个 mount 的 originalId
+        //（仍是 manifest 的 m-x）就是 datasetIds 列表首项。
         // datasetIds 包含 manifest + 其 member datasets
-        assertTrue(sent.getDatasetIdsList().contains("m-x"));
+        assertEquals("m-x", sent.getDatasetIdsList().get(0));
         assertTrue(sent.getDatasetIdsList().contains("ds-a"));
     }
 
@@ -437,8 +437,9 @@ class PythonSandboxToolsTest {
         assertTrue(sent.getDatasetIdsList().contains("m-x"));
         assertTrue(sent.getDatasetIdsList().contains("ds-a"));
         assertTrue(sent.getDatasetIdsList().contains("ds-b"));
-        // primaryOriginalId 仍是 manifest (first explicit)
-        assertEquals("m-x", sent.getDatasetId());
+        // V1.5 需求 02 第七步起协议不再有 datasetId（单数）字段：primary（首个显式选中项，
+        // 这里是 manifest 的 m-x）就是 datasetIds 列表首项。
+        assertEquals("m-x", sent.getDatasetIdsList().get(0));
     }
 
     @Test

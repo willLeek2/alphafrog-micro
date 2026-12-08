@@ -101,7 +101,10 @@ class PythonSandboxToolsDataIntenseTest {
                 .as("沙箱任务用的是整组落库时写进成员行的身份")
                 .isEqualTo(EXPECTED_MEMBER_OPERATION);
         assertThat(request.getValue().getRequestFingerprint()).startsWith("sha256:");
-        assertThat(request.getValue().getEstimatedRows()).isEqualTo(2L);
+        // V1.5 需求 02 第七步起请求本体只带幂等键与核心运行参数：预估值等规范字段只进派发证明，
+        // 不再写进请求；资源档位与内存上限是仅剩的两个运行参数，必须仍然在场。
+        assertThat(request.getValue().getResourceClass()).isEqualTo("STANDARD");
+        assertThat(request.getValue().getMemoryLimitBytes()).isPositive();
         assertThat(pending.getProof().operationId()).isEqualTo(EXPECTED_MEMBER_OPERATION);
         assertThat(pending.getProof().taskConfirmed()).isTrue();
         assertThat(pending.getProof().reservationJson()).contains("TASK_ATTACHED");

@@ -619,15 +619,15 @@ public class PythonSandboxTools {
                     "manifestCsvBytes", pathManifestCsv.length()
             ));
 
-            // datasetId（单数）字段保留兼容旧接口，取挂载列表首项；完整列表通过 datasetIds（复数）重复字段传递。
+            // 挂载列表首项只用来打日志（primary=...）；V1.5 需求 02 第七步起协议里不再有
+            // datasetId（单数）字段，完整列表通过 datasetIds（复数）重复字段传递。
             String primaryOriginalId = originalIdsToMount.isEmpty() ? "" : originalIdsToMount.get(0);
             log.info("Executing python task for run-level ids: primary={}, total={}, datasetCount={}, manifestCount={}, relatedDatasetCount={}",
                     primaryOriginalId, originalIdsToMount.size(), resolvedDatasets.size(), resolvedManifests.size(), relatedDatasets.size());
 
             // --- 第五阶段：组装 ExecuteRequest 并创建沙箱任务 ---
             ExecuteRequest.Builder requestBuilder = ExecuteRequest.newBuilder()
-                    .setCode(nvl(code))
-                    .setDatasetId(primaryOriginalId);
+                    .setCode(nvl(code));
 
             if (workspaceEnabled) {
                 AcquireWorkspaceResponse acquired;

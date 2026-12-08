@@ -22,15 +22,21 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 /**
- * D14 (Q-14): production create refuses blank operationId and incomplete
- * canonical identity groups; resourceClass-only transitional clients are
- * non-production-only behind an explicit switch (no capacity admission /
- * no idempotent recovery — must not point at production).
+ * V1.5 需求 02 第七步之后的创建路径本地校验（继承自 D14/Q-14 的生产幂等门）：
+ * <ul>
+ *   <li>生产创建必须带非空操作号（幂等键，trim 后判定）；只有显式打开
+ *       sandbox.gateway.allow-create-without-operation-id 的非生产夹具才允许
+ *       无键创建（无幂等、无崩溃恢复）。</li>
+ *   <li>带操作号时 requestFingerprint（请求指纹）必须匹配严格格式
+ *       "sha256:" + 64 位小写十六进制；格式不对本地拒绝，不发 HTTP。</li>
+ *   <li>网关不再校验任何"规范字段"（档位名、容量单位数、内存上限、毫秒超时、
+ *       规范版本、运行环境版本、五个摘要）——这些字段已从协议删除；指纹与
+ *       操作号的绑定、比对核验只保留在 Python 沙箱的存储包里。</li>
+ * </ul>
  */
 class PythonSandboxGatewayServiceImplD14Test {
 
     private static final long STANDARD_MEMORY = 512L * 1024L * 1024L;
-    private static final long HEAVY_MEMORY = 1536L * 1024L * 1024L;
 
     private static PythonSandboxGatewayServiceImpl newGateway(RestTemplate restTemplate) {
         PythonSandboxGatewayServiceImpl gateway =
@@ -41,21 +47,18 @@ class PythonSandboxGatewayServiceImplD14Test {
         return gateway;
     }
 
-    private static ExecuteRequest.Builder completeCanonicalBuilder() {
+    /**
+     * 带操作号请求的最小完整形态：只设网关仍关心的六个字段（代码、操作号、
+     * 指纹、档位名、内存上限、秒超时），其余留空。
+     */
+    private static ExecuteRequest.Builder completeKeyedBuilder() {
         return ExecuteRequest.newBuilder()
                 .setCode("print(1)")
                 .setOperationId("run-1:call-1:1")
                 .setRequestFingerprint("sha256:" + "f".repeat(64))
                 .setResourceClass("STANDARD")
-                .setCapacityUnits(1)
                 .setMemoryLimitBytes(STANDARD_MEMORY)
-                .setTimeoutMillis(60_000L)
-                .setRuntimeEnvironmentVersion("python-runtime-v1")
-                .setCanonicalSpecSchemaVersion("sandbox_create_v1")
-                .setCodeHash("sha256:" + "a".repeat(64))
-                .setImmutableDatasetSnapshotDigest("sha256:" + "b".repeat(64))
-                .setLibrariesDigest("sha256:" + "c".repeat(64))
-                .setSandboxOptionsDigest("sha256:" + "d".repeat(64));
+                .setTimeoutSeconds(60.0);
     }
 
     @Test
@@ -121,81 +124,63 @@ class PythonSandboxGatewayServiceImplD14Test {
         assertFalse(response.getErrorDetail().hasDownstreamHttpStatus());
     }
 
+    // 带操作号但指纹格式不对：四种坏形态（无 sha256: 前缀、大写十六进制、
+    // 少一位、完全不是摘要）都必须本地拒绝，不发 HTTP，error 文案点名
+    // requestFingerprint。创建路径与取消路径共用同一条严格正则。
     @ParameterizedTest
     @ValueSource(strings = {
-            "requestFingerprint",
-            "resourceClass",
-            "capacityUnits",
-            "memoryLimitBytes",
-            "timeoutMillis",
-            "canonicalSpecSchemaVersion",
-            "runtimeEnvironmentVersion",
-            "codeHash",
-            "immutableDatasetSnapshotDigest",
-            "librariesDigest",
-            "sandboxOptionsDigest"
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "sha256:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "not-a-digest"
     })
-    void createTaskRejectsEachMissingCanonicalFieldWithoutHttp(String missingField) {
+    void createTaskRejectsMalformedRequestFingerprintWithoutHttp(String fingerprint) {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
         server.expect(never(), requestTo("http://sandbox/tasks"));
 
-        ExecuteRequest.Builder builder = completeCanonicalBuilder();
-        switch (missingField) {
-            case "requestFingerprint" -> builder.clearRequestFingerprint();
-            case "resourceClass" -> builder.clearResourceClass();
-            case "capacityUnits" -> builder.clearCapacityUnits();
-            case "memoryLimitBytes" -> builder.clearMemoryLimitBytes();
-            case "timeoutMillis" -> builder.clearTimeoutMillis();
-            case "canonicalSpecSchemaVersion" -> builder.clearCanonicalSpecSchemaVersion();
-            case "runtimeEnvironmentVersion" -> builder.clearRuntimeEnvironmentVersion();
-            case "codeHash" -> builder.clearCodeHash();
-            case "immutableDatasetSnapshotDigest" -> builder.clearImmutableDatasetSnapshotDigest();
-            case "librariesDigest" -> builder.clearLibrariesDigest();
-            case "sandboxOptionsDigest" -> builder.clearSandboxOptionsDigest();
-            default -> throw new IllegalArgumentException(missingField);
-        }
-
-        ExecuteResponse response = gateway.createTask(builder.build());
+        ExecuteResponse response = gateway.createTask(completeKeyedBuilder()
+                .setRequestFingerprint(fingerprint)
+                .build());
 
         server.verify();
-        assertTrue(response.getError().contains("incomplete canonical identity"));
+        assertTrue(response.getError().contains("requestFingerprint"),
+                "error must name the offending field; got: " + response.getError());
         assertEquals(
                 SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT,
                 response.getErrorDetail().getCategory());
         assertFalse(response.getErrorDetail().hasDownstreamHttpStatus());
-        assertEquals(missingField,
-                PythonSandboxGatewayServiceImpl.findCanonicalCreateDefect(builder.build()));
     }
 
     @Test
-    void createTaskWithCompleteCanonicalForwardsFullIdentityGroup() {
+    void createTaskWithKeyedBuilderForwardsKeyedIdentityGroup() {
+        // 断言带操作号请求的完整线上形态：恰好 10 个键（含恒在的 dataset_ids/
+        // libraries/两个 CSV 空串）。严格模式禁止任何多余键——容量单位数、
+        // 毫秒超时、运行环境版本、规范版本、五个摘要键已经不存在于 DTO。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
         server.expect(once(), requestTo("http://sandbox/tasks"))
                 .andExpect(content().json("""
                         {
-                          "resource_class":"STANDARD",
-                          "capacity_units":1,
-                          "operation_id":"run-1:call-1:1",
-                          "request_fingerprint":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-                          "memory_limit_bytes":536870912,
-                          "timeout_millis":60000,
-                          "runtime_environment_version":"python-runtime-v1",
-                          "canonical_spec_schema_version":"sandbox_create_v1",
-                          "code_hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                          "immutable_dataset_snapshot_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                          "libraries_digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                          "sandbox_options_digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                          "dataset_ids": [],
+                          "code": "print(1)",
+                          "libraries": [],
+                          "timeout_seconds": 60.0,
+                          "paths_dataset_csv": "",
+                          "path_manifest_csv": "",
+                          "resource_class": "STANDARD",
+                          "operation_id": "run-1:call-1:1",
+                          "request_fingerprint": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                          "memory_limit_bytes": 536870912
                         }
-                        """, false))
+                        """, true))
                 .andRespond(withSuccess(
                         "{\"task_id\":\"t-d14\",\"status\":\"QUEUED\"}",
                         MediaType.APPLICATION_JSON));
 
-        ExecuteResponse response = gateway.createTask(completeCanonicalBuilder().build());
+        ExecuteResponse response = gateway.createTask(completeKeyedBuilder().build());
 
         server.verify();
         assertEquals("t-d14", response.getTaskId());
@@ -203,7 +188,9 @@ class PythonSandboxGatewayServiceImplD14Test {
     }
 
     @Test
-    void createTaskForwardsNonDefaultPositiveMemoryWithoutHardcodingTierBytes() {
+    void createTaskForwardsCustomPositiveMemoryLimitBytes() {
+        // 内存上限原样透传（网关不硬编码任何档位字节数，也不校验它与档位名的
+        // 对应关系——那个比对在 Python 沙箱）。
         long customMemory = 777L * 1024L * 1024L;
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
@@ -211,77 +198,21 @@ class PythonSandboxGatewayServiceImplD14Test {
         server.expect(once(), requestTo("http://sandbox/tasks"))
                 .andExpect(content().json("""
                         {
-                          "resource_class":"STANDARD",
-                          "capacity_units":1,
-                          "operation_id":"run-1:call-1:1",
-                          "memory_limit_bytes":814743552
+                          "operation_id": "run-1:call-1:1",
+                          "memory_limit_bytes": 814743552
                         }
                         """, false))
                 .andRespond(withSuccess(
                         "{\"task_id\":\"t-mem\",\"status\":\"QUEUED\"}",
                         MediaType.APPLICATION_JSON));
 
-        ExecuteResponse response = gateway.createTask(completeCanonicalBuilder()
+        ExecuteResponse response = gateway.createTask(completeKeyedBuilder()
                 .setMemoryLimitBytes(customMemory)
                 .build());
 
         server.verify();
         assertEquals("t-mem", response.getTaskId());
         assertTrue(response.getError().isBlank());
-    }
-
-    @Test
-    void createTaskRejectsNonPositiveMemoryWithoutHttp() {
-        RestTemplate restTemplate = new RestTemplate();
-        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
-        server.expect(never(), requestTo("http://sandbox/tasks"));
-
-        ExecuteResponse zero = gateway.createTask(completeCanonicalBuilder()
-                .setMemoryLimitBytes(0L)
-                .build());
-        ExecuteResponse negative = gateway.createTask(completeCanonicalBuilder()
-                .setMemoryLimitBytes(-1L)
-                .build());
-
-        server.verify();
-        assertTrue(zero.getError().contains("incomplete canonical identity"));
-        assertTrue(negative.getError().contains("incomplete canonical identity"));
-        assertEquals(
-                SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT,
-                zero.getErrorDetail().getCategory());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {
-            "requestFingerprint",
-            "codeHash",
-            "immutableDatasetSnapshotDigest",
-            "librariesDigest",
-            "sandboxOptionsDigest"
-    })
-    void createTaskRejectsMalformedSha256IdentityFieldWithoutHttp(String field) {
-        RestTemplate restTemplate = new RestTemplate();
-        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
-        server.expect(never(), requestTo("http://sandbox/tasks"));
-
-        ExecuteRequest.Builder builder = completeCanonicalBuilder();
-        switch (field) {
-            case "requestFingerprint" -> builder.setRequestFingerprint("fp-1");
-            case "codeHash" -> builder.setCodeHash("x");
-            case "immutableDatasetSnapshotDigest" -> builder.setImmutableDatasetSnapshotDigest("sha256:not-hex");
-            case "librariesDigest" -> builder.setLibrariesDigest("sha256:" + "g".repeat(64));
-            case "sandboxOptionsDigest" -> builder.setSandboxOptionsDigest("sha256:" + "a".repeat(63));
-            default -> throw new IllegalArgumentException(field);
-        }
-
-        ExecuteResponse response = gateway.createTask(builder.build());
-
-        server.verify();
-        assertTrue(response.getError().contains("incomplete canonical identity"));
-        assertEquals(field, PythonSandboxGatewayServiceImpl.findCanonicalCreateDefect(builder.build()));
-        assertFalse(response.getErrorDetail().hasDownstreamHttpStatus());
     }
 
     @Test
@@ -302,30 +233,5 @@ class PythonSandboxGatewayServiceImplD14Test {
 
         server.verify();
         assertEquals("t-legacy", response.getTaskId());
-    }
-
-    @Test
-    void heavyTierRequireMatchingUnitsAndPositiveMemory() {
-        assertEquals("capacityUnits",
-                PythonSandboxGatewayServiceImpl.findCanonicalCreateDefect(
-                        completeCanonicalBuilder()
-                                .setResourceClass("HEAVY")
-                                .setCapacityUnits(1)
-                                .setMemoryLimitBytes(HEAVY_MEMORY)
-                                .build()));
-        assertEquals(null,
-                PythonSandboxGatewayServiceImpl.findCanonicalCreateDefect(
-                        completeCanonicalBuilder()
-                                .setResourceClass("HEAVY")
-                                .setCapacityUnits(3)
-                                .setMemoryLimitBytes(1L)
-                                .build()));
-        assertEquals("memoryLimitBytes",
-                PythonSandboxGatewayServiceImpl.findCanonicalCreateDefect(
-                        completeCanonicalBuilder()
-                                .setResourceClass("HEAVY")
-                                .setCapacityUnits(3)
-                                .setMemoryLimitBytes(0L)
-                                .build()));
     }
 }

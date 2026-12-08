@@ -680,34 +680,11 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     @Test
-    void createTaskLocalRejectsEffectiveTimeoutOverMaxWithInvalidArgumentAndAbsentDownstreamStatus() {
-        // Cindy 6a6e6158: threshold is `effective > max` (NOT > max + margin).
-        // max default = 1800000ms; set timeoutMillis to 1800001 → effective > max → local reject.
-        RestTemplate restTemplate = new RestTemplate();
-        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
-
-        // No HTTP expectation — local reject MUST short-circuit.
-
-        ExecuteResponse response = gateway.createTask(ExecuteRequest.newBuilder()
-                .setCode("print(1)")
-                .setTimeoutMillis(1800001L)
-                .build());
-
-        server.verify();
-        assertTrue(response.hasErrorDetail());
-        assertEquals(
-                SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT,
-                response.getErrorDetail().getCategory()
-        );
-        assertFalse(response.getErrorDetail().hasDownstreamHttpStatus(),
-                "local reject MUST NOT fabricate downstream_http_status");
-        assertFalse(response.getError().isBlank());
-    }
-
-    @Test
-    void createTaskLocalRejectUsesMaxOfLegacySecondsAndCanonicalMillis() {
-        // Legacy timeoutSeconds = 31 min (1860 sec → 1860000ms) > max 1800000 → reject.
+    void createTaskLocalRejectsSecondsOnlyTimeoutOverMax() {
+        // Cindy 6a6e6158：阈值是 `effective > max`（不是 `> max + margin`）。
+        // max 缺省 1800000ms；timeoutSeconds = 31 分钟（1860 秒 → 1860000ms）
+        // 超过 max，本地拒绝，不发 HTTP。V1.5 需求 02 第七步起毫秒字段已删，
+        // 有效超时只由 timeoutSeconds 推导。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
@@ -723,6 +700,9 @@ class PythonSandboxGatewayServiceImplD13Test {
                 SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT,
                 response.getErrorDetail().getCategory()
         );
+        assertFalse(response.getErrorDetail().hasDownstreamHttpStatus(),
+                "local reject MUST NOT fabricate downstream_http_status");
+        assertFalse(response.getError().isBlank());
     }
 
     // === MUST-FIX 4 (Cindy 91490076 #4): downstream_http_status = ACTUAL response status ===
@@ -770,27 +750,15 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     @Test
-    void computeEffectiveTimeoutMillisReturnsMaxOfLegacyAndCanonical() {
-        // Both set: max wins.
-        ExecuteRequest both = ExecuteRequest.newBuilder()
-                .setTimeoutSeconds(10.0)   // 10000ms
-                .setTimeoutMillis(20000L)  // 20000ms
-                .build();
-        assertEquals(20000L, PythonSandboxGatewayServiceImpl.computeEffectiveTimeoutMillis(both));
-
-        // Only legacy seconds set.
+    void computeEffectiveTimeoutMillisFollowsSecondsOnly() {
+        // V1.5 需求 02 第七步：毫秒字段已从协议删除，有效超时只由 timeoutSeconds
+        // 推导（15 秒 → 15000 毫秒）。
         ExecuteRequest secondsOnly = ExecuteRequest.newBuilder()
                 .setTimeoutSeconds(15.0)
                 .build();
         assertEquals(15000L, PythonSandboxGatewayServiceImpl.computeEffectiveTimeoutMillis(secondsOnly));
 
-        // Only canonical millis set.
-        ExecuteRequest millisOnly = ExecuteRequest.newBuilder()
-                .setTimeoutMillis(25000L)
-                .build();
-        assertEquals(25000L, PythonSandboxGatewayServiceImpl.computeEffectiveTimeoutMillis(millisOnly));
-
-        // Neither set → 0 (no local reject; sandbox-side enforcement is ccqwen's slice).
+        // 未设置 → 0（不本地拒绝；下游兜底校验由 Python 沙箱负责）。
         ExecuteRequest neither = ExecuteRequest.newBuilder().build();
         assertEquals(0L, PythonSandboxGatewayServiceImpl.computeEffectiveTimeoutMillis(neither));
     }
@@ -848,16 +816,6 @@ class PythonSandboxGatewayServiceImplD13Test {
         assertEquals(-1L,
                 PythonSandboxGatewayServiceImpl.computeEffectiveTimeoutMillis(negSeconds),
                 "negative seconds MUST signal invalid (-1), not silently drop to zero");
-    }
-
-    @Test
-    void computeEffectiveTimeoutMillisReturnsSentinelForNegativeMillis() {
-        ExecuteRequest negMillis = ExecuteRequest.newBuilder()
-                .setTimeoutMillis(-1L)
-                .build();
-        assertEquals(-1L,
-                PythonSandboxGatewayServiceImpl.computeEffectiveTimeoutMillis(negMillis),
-                "negative timeoutMillis MUST signal invalid (-1), not silently drop to zero");
     }
 
     @Test
@@ -930,25 +888,6 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     @Test
-    void createTaskRejectsNegativeTimeoutMillisAsInvalidArgumentWithAbsentDownstreamStatus() {
-        RestTemplate restTemplate = new RestTemplate();
-        MockRestServiceServer.createServer(restTemplate);
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
-
-        ExecuteResponse response = gateway.createTask(ExecuteRequest.newBuilder()
-                .setCode("print(1)")
-                .setTimeoutMillis(-1L)
-                .build());
-
-        assertTrue(response.hasErrorDetail());
-        assertEquals(
-                SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT,
-                response.getErrorDetail().getCategory()
-        );
-        assertFalse(response.getErrorDetail().hasDownstreamHttpStatus());
-    }
-
-    @Test
     void createTaskRejectsFractionalSecondsAtMaxPlusEpsilon() {
         // Cindy 1b29792d #2 + codex aa8987d1: 1800.0009s effective = ceil(1800000.9) = 1800001ms
         // > max 1800000ms → local reject. Verifies ceil precision is wired end-to-end.
@@ -972,8 +911,8 @@ class PythonSandboxGatewayServiceImplD13Test {
 
     @Test
     void createTaskAcceptsExactMaxEffectiveTimeout() {
-        // codex aa8987d1: exactly max (1800.0s, no fractional) MUST NOT trigger reject.
-        // Sets both legacy seconds and canonical millis to exactly max for completeness.
+        // codex aa8987d1：恰好等于上限（1800.0 秒整，无小数部分）不得触发拒绝。
+        // V1.5 需求 02 第七步起只有 timeoutSeconds 一个超时字段。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
@@ -985,7 +924,6 @@ class PythonSandboxGatewayServiceImplD13Test {
         ExecuteResponse response = gateway.createTask(ExecuteRequest.newBuilder()
                 .setCode("print(1)")
                 .setTimeoutSeconds(1800.0)
-                .setTimeoutMillis(1800000L)
                 .build());
 
         server.verify();

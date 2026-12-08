@@ -67,10 +67,10 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     private long queuePrepareMarginMillis = 300000L;
 
     /**
-     * D14 (Q-14): production create requires a non-blank operationId and
-     * grouped canonical identity. Default false = fail-closed. Set true only
-     * for explicitly annotated non-production fixtures (no idempotent recovery;
-     * "resourceClass-only" transitional clients must not hit production).
+     * D14 (Q-14)：生产创建必须带非空操作号（幂等键）。默认 false = 出问题就关死。
+     * 只对显式标注的非生产夹具打开（无幂等、无崩溃恢复）。带操作号的创建还要求
+     * requestFingerprint 匹配严格格式（sha256: + 64 位小写十六进制）；规范字段
+     * 的绑定与比对核验只保留在 Python 沙箱的存储包里。
      */
     @Value("${sandbox.gateway.allow-create-without-operation-id:false}")
     private boolean allowCreateWithoutOperationId = false;
@@ -88,26 +88,25 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     @Override
     public ExecuteResponse createTask(ExecuteRequest request) {
         long startMs = System.currentTimeMillis();
-        // 260809-26Q3-stage1-w3 D13 MUST-FIX 3 + round-2 #2 (Cindy 91490076 #3 +
-        // 6a6e6158 + 1b29792d #2 + codex 3d78edba/aa8987d1): effective timeout
-        // validation BEFORE any downstream call. Effective = max of legacy
-        // `timeoutSeconds * 1000` (conservative ceil) and canonical `timeoutMillis`.
-        // Two reject branches, both local INVALID_ARGUMENT with downstream_http_status absent:
-        //   - computeEffectiveTimeoutMillis returns -1: some field is NaN/Infinity/negative
-        //     (must NOT be silently numericized as valid-unset; must NOT be silently dropped)
-        //   - effective > max: requested task timeout exceeds platform cap
-        // Margin is NOT applied here — business task limit is bound by max alone
-        // (Cindy 6a6e6158: threshold = `effective > max`, NOT `> max + margin`).
+        // 260809-26Q3-stage1-w3 D13 MUST-FIX 3 + round-2 #2（Cindy 91490076 #3 +
+        // 6a6e6158 + 1b29792d #2 + codex 3d78edba/aa8987d1）：本地超时校验必须发生在
+        // 任何下游 HTTP 之前。V1.5 需求 02 第七步起超时只看 timeoutSeconds（毫秒字段
+        // 已整体从协议删除）。两条拒绝分支都是本地 INVALID_ARGUMENT，不带
+        // downstream_http_status：
+        //   - computeEffectiveTimeoutMillis 返回 -1：timeoutSeconds 是 NaN/无穷/负数
+        //     （既不能被静默当成"未设置"，也不能被静默丢弃）
+        //   - 有效毫秒 > max：任务超时超过平台上限
+        // 队列预留余量（margin）不在这里叠加——业务任务上限只与 max 比较
+        // （Cindy 6a6e6158：阈值是 `effective > max`，不是 `> max + margin`）。
         long effectiveTimeoutMillis = computeEffectiveTimeoutMillis(request);
         if (effectiveTimeoutMillis < 0) {
             SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
                     .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT)
                     .build();
-            String text = "createTask rejected: timeoutSeconds/timeoutMillis is NaN/Infinity/negative"
-                    + " (seconds=" + request.getTimeoutSeconds()
-                    + ", millis=" + request.getTimeoutMillis() + ")";
-            log.warn("sandbox.createTask.localRejectTimeoutInvalid: taskId=*, seconds={}, millis={}, totalDurationMs={}",
-                    request.getTimeoutSeconds(), request.getTimeoutMillis(),
+            String text = "createTask rejected: timeoutSeconds is NaN/Infinity/negative"
+                    + " (seconds=" + request.getTimeoutSeconds() + ")";
+            log.warn("sandbox.createTask.localRejectTimeoutInvalid: taskId=*, seconds={}, totalDurationMs={}",
+                    request.getTimeoutSeconds(),
                     System.currentTimeMillis() - startMs);
             return ExecuteResponse.newBuilder()
                     .setError(text)
@@ -134,17 +133,15 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         // 生成（含 /__AF_INPUT__/ placeholder + NONE marker），透传到 sandbox runner 做 placeholder 替换 + NONE 物化。
         int pathsCsvLen = request.getPathsDatasetCsv() == null ? 0 : request.getPathsDatasetCsv().length();
         int manifestCsvLen = request.getPathManifestCsv() == null ? 0 : request.getPathManifestCsv().length();
-        log.info("sandbox.createTask: datasetId={}, datasetIds={}, timeoutSeconds={}, filesCount={}, "
+        log.info("sandbox.createTask: datasetIds={}, timeoutSeconds={}, "
                         + "librariesCount={}, codeLen={}, pathsCsvLen={}, manifestCsvLen={}",
-                request.getDatasetId(), request.getDatasetIdsList(),
-                request.getTimeoutSeconds(), request.getFilesCount(),
+                request.getDatasetIdsList(),
+                request.getTimeoutSeconds(),
                 request.getLibrariesCount(), codeLen, pathsCsvLen, manifestCsvLen);
         try {
             HttpExecuteRequest httpRequest = new HttpExecuteRequest();
-            httpRequest.setDataset_id(request.getDatasetId());
             httpRequest.setDataset_ids(request.getDatasetIdsList());
             httpRequest.setCode(request.getCode());
-            httpRequest.setFiles(request.getFilesList());
             httpRequest.setLibraries(request.getLibrariesList());
             if (request.getTimeoutSeconds() > 0) {
                 httpRequest.setTimeout_seconds(request.getTimeoutSeconds());
@@ -154,87 +151,81 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
             httpRequest.setPaths_dataset_csv(request.getPathsDatasetCsv());
             httpRequest.setPath_manifest_csv(request.getPathManifestCsv());
             /*
-             * data-intense canonical create 字段必须作为一个整体透传。旧实现只传了代码、数据集、
-             * libraries 和 timeoutSeconds，导致 Python 侧退回默认 STANDARD 资源配置，同时完全
-             * 收不到 operationId/requestFingerprint，createTask 的幂等索引形同虚设。
+             * 幂等键 = 操作号（operationId，trim 后非空才算带键）；requestFingerprint
+             * （请求指纹，"sha256:" + 64 位小写十六进制）是幂等键的内容校验分量，
+             * 两者同有同无。
              *
-             * D14 (Q-14): production rejects blank operationId before HTTP.
-             * Non-empty is judged AFTER trim; empty / all-whitespace are rejected.
-             * Never invent a key. The transitional "resourceClass only" path is
-             * non-production-only behind
-             * sandbox.gateway.allow-create-without-operation-id=true.
-             * That switch only admits keyless creates — keyed creates still
-             * forward the full canonical group and keep Python-side validation.
+             * V1.5 需求 02 第七步起，网关删除了对"规范字段"的全部本地校验（资源档位名、
+             * 容量单位数、内存上限、毫秒超时、规范版本、运行环境版本、五个 sha256 摘要
+             * ——这些字段已整体从协议里删除）。这些输入的核验只在 Python 沙箱的存储包里
+             * 保留一层：按操作号取出已存指纹并比对。网关对带键创建只做一件事：
+             * 指纹必须匹配严格格式（isValidRequestFingerprint），否则本地拒绝、不发 HTTP；
+             * 网关不发明默认值、也不重算指纹。
              *
-             * proto3 标量没有 presence；因此只有 operationId 非空时才把 canonical 数值零值也
-             * 写入 HTTP DTO。
+             * D14 (Q-14)：不带操作号的创建在生产被本地拒绝；只有显式打开
+             * sandbox.gateway.allow-create-without-operation-id 的非生产夹具才放行
+             * （无幂等、无崩溃恢复）。放行时也绝不替调用方造键。
+             *
+             * proto3 标量没有 presence（缺省值与"没设置"不可区分），所以
+             * memory_limit_bytes 只在大于 0 时下发——发 0 会被沙箱按"必须大于 0"拒绝，
+             * 缺键时沙箱按自己的档位默认值补；资源档位名只在非空白时下发。
              */
             String operationId = request.getOperationId() == null
                     ? ""
                     : request.getOperationId().trim();
-            boolean canonicalCreate = !operationId.isEmpty();
-            if (!canonicalCreate) {
-                if (!allowCreateWithoutOperationId) {
-                    SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
-                            .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT)
-                            .build();
-                    // Stable caller-facing text: no config-key inventory.
-                    String text = "createTask rejected: operationId is required "
-                            + "(D14 production refuse create without idempotency key; "
-                            + "resourceClass-only transitional clients are non-production only)";
-                    log.warn("sandbox.createTask.localRejectMissingOperationId: resourceClass={}, "
-                                    + "totalDurationMs={}, nonProductionSwitch=sandbox.gateway."
-                                    + "allow-create-without-operation-id",
-                            request.getResourceClass(),
-                            System.currentTimeMillis() - startMs);
-                    return ExecuteResponse.newBuilder()
-                            .setError(text)
-                            .setErrorDetail(detail)
-                            .build();
-                }
+            boolean keyedCreate = !operationId.isEmpty();
+            if (!keyedCreate && !allowCreateWithoutOperationId) {
+                SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
+                        .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT)
+                        .build();
+                // Stable caller-facing text: no config-key inventory.
+                String text = "createTask rejected: operationId is required "
+                        + "(D14 production refuse create without idempotency key; "
+                        + "resourceClass-only transitional clients are non-production only)";
+                log.warn("sandbox.createTask.localRejectMissingOperationId: resourceClass={}, "
+                                + "totalDurationMs={}, nonProductionSwitch=sandbox.gateway."
+                                + "allow-create-without-operation-id",
+                        request.getResourceClass(),
+                        System.currentTimeMillis() - startMs);
+                return ExecuteResponse.newBuilder()
+                        .setError(text)
+                        .setErrorDetail(detail)
+                        .build();
+            }
+            if (!keyedCreate) {
                 log.warn("sandbox.createTask.allowWithoutOperationId: "
                         + "allow-create-without-operation-id=true "
                         + "(NON-PRODUCTION: no idempotent recovery; must also enable "
                         + "the companion Python switch AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID)");
             }
-            if (canonicalCreate) {
-                // D14 MUST-FIX: keyed create must carry a complete canonical identity
-                // group BEFORE HTTP. Do not invent defaults or recompute fingerprint;
-                // incomplete half-sets are local INVALID_ARGUMENT.
-                String defect = findCanonicalCreateDefect(request);
-                if (defect != null) {
+            if (keyedCreate) {
+                // 幂等键指纹的格式门：创建路径与取消路径共用同一条严格正则。
+                String fingerprint = request.getRequestFingerprint() == null
+                        ? ""
+                        : request.getRequestFingerprint().trim();
+                if (!isValidRequestFingerprint(fingerprint)) {
                     SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
                             .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT)
                             .build();
-                    String text = "createTask rejected: incomplete canonical identity "
-                            + "for keyed create";
-                    log.warn("sandbox.createTask.localRejectIncompleteCanonical: "
-                                    + "operationId={}, missingOrInvalidField={}, totalDurationMs={}",
-                            operationId, defect, System.currentTimeMillis() - startMs);
+                    String text = "createTask rejected: keyed create requires requestFingerprint "
+                            + "in sha256:<64 lowercase hex> form";
+                    log.warn("sandbox.createTask.localRejectInvalidRequestFingerprint: "
+                                    + "operationId={}, totalDurationMs={}",
+                            operationId, System.currentTimeMillis() - startMs);
                     return ExecuteResponse.newBuilder()
                             .setError(text)
                             .setErrorDetail(detail)
                             .build();
                 }
-                httpRequest.setResource_class(request.getResourceClass());
-                httpRequest.setEstimated_rows(request.getEstimatedRows());
-                httpRequest.setEstimated_bytes(request.getEstimatedBytes());
-                httpRequest.setFile_count(request.getFileCount());
-                httpRequest.setCapacity_units(request.getCapacityUnits());
                 httpRequest.setOperation_id(operationId);
-                httpRequest.setRequest_fingerprint(request.getRequestFingerprint());
-                httpRequest.setMemory_limit_bytes(request.getMemoryLimitBytes());
-                httpRequest.setTimeout_millis(request.getTimeoutMillis());
-                httpRequest.setRuntime_environment_version(request.getRuntimeEnvironmentVersion());
-                httpRequest.setCanonical_spec_schema_version(request.getCanonicalSpecSchemaVersion());
-                httpRequest.setCode_hash(request.getCodeHash());
-                httpRequest.setImmutable_dataset_snapshot_digest(
-                        request.getImmutableDatasetSnapshotDigest());
-                httpRequest.setLibraries_digest(request.getLibrariesDigest());
-                httpRequest.setSandbox_options_digest(request.getSandboxOptionsDigest());
-            } else if (request.getResourceClass() != null && !request.getResourceClass().isBlank()) {
-                // Non-production transitional clients only (gate above).
+                httpRequest.setRequest_fingerprint(fingerprint);
+            }
+            if (request.getResourceClass() != null && !request.getResourceClass().isBlank()) {
+                // 档位名透传（带键/无键创建口径一致）；档位名与内存上限的合法性由沙箱核验。
                 httpRequest.setResource_class(request.getResourceClass());
+            }
+            if (request.getMemoryLimitBytes() > 0) {
+                httpRequest.setMemory_limit_bytes(request.getMemoryLimitBytes());
             }
             // Persistent-workspace identity group: all three fields or none.
             // A partial group is a caller defect — rejected locally with
@@ -500,73 +491,19 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     }
 
     /**
-     * D14: keyed create local completeness check. Returns the first missing/invalid
-     * field name for operator logs, or null when the full identity group is present.
-     * Does not invent defaults or recompute fingerprints.
-     *
-     * <p>capacityUnits stay frozen by resource class (STANDARD=1, HEAVY=3).
-     * memoryLimitBytes only requires a positive value here — the actual configured
-     * STANDARD/HEAVY memory bytes live in Java DataAnalysisCapacityProperties and
-     * Python AF_SANDBOX_*_MEMORY_BYTES; Gateway must not hardcode a third copy.
-     *
-     * <p>The five SHA-256 identity fields are syntax-checked the same way as Python
-     * {@code normalize_sha256}: optional {@code sha256:} prefix + 64 hex digits.
-     * Gateway does not recompute fingerprint or verify codeHash against code bytes.
+     * requestFingerprint（请求指纹）的唯一合法格式："sha256:" 前缀 + 恰好 64 位
+     * 小写十六进制。V1.5 需求 02 第七步起，创建路径（带操作号时）与取消路径
+     * （byOperation 取消目标）共用同一条严格规则，不再接受省略前缀或大写
+     * 十六进制的旧宽松形态。网关只做这一层格式检查，不重算指纹、不做内容
+     * 比对——指纹与操作号的绑定核验只保留在 Python 沙箱的存储包里（按操作号
+     * 取回已存指纹并比对）。
      */
-    private static final java.util.regex.Pattern SHA256_DIGEST =
-            java.util.regex.Pattern.compile("^(?:sha256:)?([0-9a-fA-F]{64})$");
+    private static final java.util.regex.Pattern REQUEST_FINGERPRINT_PATTERN =
+            java.util.regex.Pattern.compile("^sha256:[0-9a-f]{64}$");
 
-    static String findCanonicalCreateDefect(ExecuteRequest request) {
-        String resourceClass = request.getResourceClass() == null
-                ? ""
-                : request.getResourceClass().trim();
-        if (!"STANDARD".equals(resourceClass) && !"HEAVY".equals(resourceClass)) {
-            return "resourceClass";
-        }
-        int expectedUnits = "HEAVY".equals(resourceClass) ? 3 : 1;
-        if (request.getCapacityUnits() != expectedUnits) {
-            return "capacityUnits";
-        }
-        if (request.getMemoryLimitBytes() <= 0L) {
-            return "memoryLimitBytes";
-        }
-        if (request.getTimeoutMillis() <= 0L) {
-            return "timeoutMillis";
-        }
-        if (!isSha256Digest(request.getRequestFingerprint())) {
-            return "requestFingerprint";
-        }
-        if (isBlank(request.getCanonicalSpecSchemaVersion())
-                || !"sandbox_create_v1".equals(request.getCanonicalSpecSchemaVersion().trim())) {
-            return "canonicalSpecSchemaVersion";
-        }
-        if (isBlank(request.getRuntimeEnvironmentVersion())) {
-            return "runtimeEnvironmentVersion";
-        }
-        if (!isSha256Digest(request.getCodeHash())) {
-            return "codeHash";
-        }
-        if (!isSha256Digest(request.getImmutableDatasetSnapshotDigest())) {
-            return "immutableDatasetSnapshotDigest";
-        }
-        if (!isSha256Digest(request.getLibrariesDigest())) {
-            return "librariesDigest";
-        }
-        if (!isSha256Digest(request.getSandboxOptionsDigest())) {
-            return "sandboxOptionsDigest";
-        }
-        return null;
-    }
-
-    private static boolean isBlank(String value) {
-        return value == null || value.isBlank();
-    }
-
-    private static boolean isSha256Digest(String value) {
-        if (value == null) {
-            return false;
-        }
-        return SHA256_DIGEST.matcher(value.trim()).matches();
+    /** 用统一严格正则判断一个字符串是否是合法请求指纹（调用方先 trim）。 */
+    static boolean isValidRequestFingerprint(String value) {
+        return value != null && REQUEST_FINGERPRINT_PATTERN.matcher(value).matches();
     }
 
     /**
@@ -585,46 +522,38 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     }
 
     /**
-     * 260809-26Q3-stage1-w3 D13 MUST-FIX 3 (Cindy 91490076 #3 + 6a6e6158 + 1b29792d #2 +
-     * codex 3d78edba/aa8987d1): effective task timeout归一化 for local-reject validation.
+     * 本地超时校验的归一化（260809-26Q3-stage1-w3 D13 MUST-FIX 3 的延续）。
+     * V1.5 需求 02 第七步起只看 timeoutSeconds（秒）：毫秒字段已整体从协议删除，
+     * 不再参与"取最大值"。
      *
-     * Return contract:
-     *   -1                  : signal that some timeout field is NaN/Infinity/negative —
-     *                         caller MUST local-reject as INVALID_ARGUMENT (downstream_http_status
-     *                         absent). NaN/Infinity不可数值化为有效未设置；负值不可静默丢弃。
-     *   0                   : neither field set (proto3 default 0 = absent), no local reject;
-     *                         sandbox-side enforcement is ccqwen's slice.
-     *   positive long       : conservative ceiling of max(timeoutSeconds * 1000, timeoutMillis),
-     *                         caller compares against `maxTaskTimeoutMillis`.
+     * 返回约定：
+     *   -1           ：timeoutSeconds 是 NaN/无穷/负数——调用方必须本地拒绝
+     *                  （INVALID_ARGUMENT，不带 downstream_http_status）。
+     *                  NaN/无穷不可被静默当成"有效未设置"；负值不可被静默丢弃。
+     *    0           ：未设置（proto3 缺省 0 = 未携带），不本地拒绝；
+     *                  下游兜底校验由 Python 沙箱负责。
+     *    正 long     ：timeoutSeconds * 1000 的保守上界，调用方与
+     *                  maxTaskTimeoutMillis 比较，超过即拒绝。
      *
-     * Precision: uses `Math.ceil` (conservative upper bound) so fractional seconds like
-     * 1800.0009s (real effective 1800000.9ms > 1800000ms max) round UP to 1800001ms and
-     * trigger local reject, instead of being truncated to 1800000ms and slipping through.
-     *
-     * Overflow-safe: if `seconds * 1000.0` >= Long.MAX_VALUE, clamps to Long.MAX_VALUE so
-     * the request is rejected without computing a wrapped negative sum.
+     * 精度：用 Math.ceil 保守向上取整，1800.0009 秒（实际 1800000.9 毫秒）算成
+     * 1800001 毫秒并触发拒绝，而不是被截断成 1800000 毫秒漏过去。
+     * 溢出：seconds * 1000.0 >= Long.MAX_VALUE 时直接钳到 Long.MAX_VALUE，
+     * 让请求被拒绝，而不是算出绕回的负数。
      */
     static long computeEffectiveTimeoutMillis(ExecuteRequest request) {
         double seconds = request.getTimeoutSeconds();
-        long millis = request.getTimeoutMillis();
 
-        boolean secondsInvalid = !Double.isFinite(seconds) || seconds < 0;
-        boolean millisInvalid = millis < 0;
-        if (secondsInvalid || millisInvalid) {
+        if (!Double.isFinite(seconds) || seconds < 0) {
             return -1L;
         }
-
-        long fromSeconds = 0L;
-        if (seconds > 0) {
-            double secondsToMillis = seconds * 1000.0;
-            if (secondsToMillis >= Long.MAX_VALUE) {
-                fromSeconds = Long.MAX_VALUE;
-            } else {
-                fromSeconds = (long) Math.ceil(secondsToMillis);
-            }
+        if (seconds <= 0) {
+            return 0L;
         }
-        long fromMillis = millis > 0 ? millis : 0L;
-        return Math.max(fromSeconds, fromMillis);
+        double secondsToMillis = seconds * 1000.0;
+        if (secondsToMillis >= Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        return (long) Math.ceil(secondsToMillis);
     }
 
     @Override
@@ -1620,7 +1549,8 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
             String fingerprint = request.getByOperation().getRequestFingerprint().trim();
             if (!operationId.matches("[^:\\s]+:[^:\\s]+:[1-9][0-9]*"))
                 return "operationId must identify one attempt";
-            if (!fingerprint.matches("sha256:[0-9a-f]{64}"))
+            // 与创建路径共用同一条严格指纹正则（REQUEST_FINGERPRINT_PATTERN）。
+            if (!isValidRequestFingerprint(fingerprint))
                 return "requestFingerprint must be lowercase sha256";
             return null;
         }
@@ -2351,37 +2281,37 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     // Inner DTOs for JSON mapping
     @Data
     static class HttpExecuteRequest {
-        private String dataset_id;
         private List<String> dataset_ids;
         private String code;
-        private List<String> files;
         private List<String> libraries;
+        // 超时只看秒（V1.5 需求 02 第七步删掉了毫秒字段）；<=0 视为未携带，整键省略。
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         private Double timeout_seconds;
         // 260623-harness-optimization-02: agent run 级 dataset / manifest CSV 注入。
         // Java 端 AgentRunDatasetRegistry 生成（含 /__AF_INPUT__/ placeholder + NONE marker），
         // Python 端在 _prepare_task_workspace 替换 placeholder 并把 CSVs 落到 workdir。
         private String paths_dataset_csv;
         private String path_manifest_csv;
-        // 以下字段共同组成 canonical create contract；必须成组透传，不能只传其中一部分。
+        // 资源档位名；空白视为未携带，整键省略。档位名与内存上限的合法性由 Python 沙箱核验。
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         private String resource_class;
-        private Long estimated_rows;
-        private Long estimated_bytes;
-        private Integer file_count;
-        private Integer capacity_units;
+        // 幂等键 = 操作号；request_fingerprint（"sha256:" + 64 位小写十六进制）是它的
+        // 内容校验分量，两者同有同无。网关只做指纹格式检查；绑定与比对在沙箱存储包。
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         private String operation_id;
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         private String request_fingerprint;
+        // 容器内存上限（字节）。proto3 int64 没有 presence，0 = 未设置；发 0 会被沙箱
+        // 按"必须大于 0"拒绝，所以网关只在大于 0 时下发，缺键时沙箱按档位默认值补。
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         private Long memory_limit_bytes;
-        private Long timeout_millis;
-        private String runtime_environment_version;
-        private String canonical_spec_schema_version;
-        private String code_hash;
-        private String immutable_dataset_snapshot_digest;
-        private String libraries_digest;
-        private String sandbox_options_digest;
         // Persistent-workspace identity group: forwarded as a whole or not at
         // all (a partial group is rejected locally before HTTP).
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         private String run_id;
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         private String workspace_id;
+        @JsonInclude(JsonInclude.Include.NON_NULL)
         private String workspace_generation;
         // 014-new-03: 任务产物收割开关与单文件上限；仅在开关为 true 时随请求下发
         // （对齐 proto 侧 collectArtifacts/collectArtifactMaxBytes 的缺省语义）。
@@ -2389,6 +2319,8 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
         // NON_NULL，Jackson 会把 null 序列化成 "collect_artifacts": null 发给
         // 沙箱服务，而 Python 模型 collect_artifacts 是严格 bool，422 拒绝后
         // agent 无限重试卡死 run。加注解后 null 时整个键省略，与注释本意一致。
+        // 其余可选键同理加 NON_NULL：null 值上线既浪费字节，也过不了沙箱侧
+        // 严格类型模型，未设置 = 整键缺席才是唯一干净的线上形态。
         @JsonInclude(JsonInclude.Include.NON_NULL)
         private Boolean collect_artifacts;
         @JsonInclude(JsonInclude.Include.NON_NULL)

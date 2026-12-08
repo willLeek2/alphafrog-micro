@@ -578,7 +578,6 @@ public class SqlQueryTools {
                                             String pathManifestCsv) {
         ExecuteRequest.Builder builder = ExecuteRequest.newBuilder()
                 .setCode(runnerCode)
-                .setDatasetId(datasets.get(0).originalId())
                 .setTimeoutSeconds(taskTimeoutSeconds)
                 .setPathsDatasetCsv(pathsDatasetCsv)
                 .setPathManifestCsv(pathManifestCsv);

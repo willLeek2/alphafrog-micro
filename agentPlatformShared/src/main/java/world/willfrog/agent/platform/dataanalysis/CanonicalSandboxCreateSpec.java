@@ -11,8 +11,11 @@ import java.util.Locale;
  * Sandbox create 的跨语言幂等请求契约。
  *
  * <p>编码采用固定字段顺序的 UTF-8 length-prefix 格式：
- * {@code fieldName:utf8ByteLength:value\n}。Python Sandbox 必须按相同规则重新计算指纹，
- * 不能直接信任客户端传入的 {@code requestFingerprint}。</p>
+ * {@code fieldName:utf8ByteLength:value\n}。V1.5 需求 02 第七步起 Python Sandbox 不再按
+ * 这套编码重算指纹，也不校验请求里的规范字段：幂等键＝操作号，{@code requestFingerprint}
+ * 只是它的内容校验分量，沙箱按操作号绑定并把请求里的指纹原样回显。本类仍是 Java 侧指纹的
+ * 唯一算法定义：指纹随派发证明持久化，崩溃恢复、按操作号取消、收结果都拿它核对身份。
+ * 编码规则、字段与校验一律不动。</p>
  */
 public record CanonicalSandboxCreateSpec(
         String schemaVersion,
