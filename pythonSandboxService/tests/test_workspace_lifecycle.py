@@ -94,7 +94,7 @@ def legacy_request(
     fingerprint: str = FINGERPRINT_A,
     code: str = "print(1)",
 ) -> ExecuteRequest:
-    """改造前的工作区时代之前的请求：三个身份字段同时缺省，dataset_id 必填。"""
+    """改造前的工作区时代之前的请求：三个身份字段同时缺省；dataset_id 可有可无，这里带一个。"""
     return ExecuteRequest(
         dataset_id="dataset-1",
         code=code,
@@ -723,12 +723,27 @@ class OwnershipGateTests(LifecycleStoreTest):
                 run_id="run-rec", known_workspace_id=workspace_id
             )
 
-    def test_dataset_rules_keyed_off_identity(self) -> None:
-        # 旧式（无身份）：空白 dataset 是参数错误。
+    def test_dataset_rules_apply_to_legacy_and_workspace_requests(self) -> None:
+        # 旧式（无身份）：空白 dataset 归一化成 None。V1.5 需求 02 第六步起
+        # 旧式请求不再要求带 dataset。
         legacy_blank = legacy_request().model_dump()
         legacy_blank["dataset_id"] = "   "
+        normalized_legacy = ExecuteRequest.model_validate(legacy_blank)
+        self.assertIsNone(normalized_legacy.dataset_id)
+        # 旧式请求可以完全不带 dataset（纯计算任务）；只有表头的路径 CSV
+        # 没有东西可挂载，同样归一化成 None，免得运行期报「CSV 没拷到文件」。
+        legacy_no_dataset = legacy_request().model_dump()
+        legacy_no_dataset["dataset_id"] = None
+        legacy_no_dataset["paths_dataset_csv"] = "dataset_id,source_path,dest_path\n"
+        pure_compute = ExecuteRequest.model_validate(legacy_no_dataset)
+        self.assertIsNone(pure_compute.dataset_id)
+        self.assertIsNone(pure_compute.paths_dataset_csv)
+        # files 永远要求有 dataset，旧式请求也不例外。
+        legacy_files = legacy_request().model_dump()
+        legacy_files["dataset_id"] = None
+        legacy_files["files"] = ["a.csv"]
         with pytest.raises(ValidationError):
-            ExecuteRequest.model_validate(legacy_blank)
+            ExecuteRequest.model_validate(legacy_files)
         # 工作区身份：空白 dataset 归一化成 None。
         workspace_blank = ws_request("run-ds", "ws-ds").model_dump()
         workspace_blank["dataset_id"] = "   "

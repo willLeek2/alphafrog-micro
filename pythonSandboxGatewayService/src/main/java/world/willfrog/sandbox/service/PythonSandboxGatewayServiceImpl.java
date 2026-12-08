@@ -195,7 +195,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                 log.warn("sandbox.createTask.allowWithoutOperationId: "
                         + "allow-create-without-operation-id=true "
                         + "(NON-PRODUCTION: no idempotent recovery; must also enable "
-                        + "companion Java/Python switches as a group)");
+                        + "the companion Python switch AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID)");
             }
             if (canonicalCreate) {
                 // D14 MUST-FIX: keyed create must carry a complete canonical identity

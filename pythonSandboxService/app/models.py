@@ -33,13 +33,13 @@ class TaskStatus(str, Enum):
 
 
 class ExecuteRequest(BaseModel):
-    # A workspace-enabled request (three identity fields present) may carry NO
-    # new dataset — a later call in the same Run reads only files earlier
-    # calls left in the persistent workspace.  Legacy requests must declare
-    # a non-empty dataset (the documented at-least-one-dataset default,
-    # promoted to an explicit parameter error by the validator below).
+    # 任何请求都可以不带数据集：带工作区身份的请求可能是同一 Run 里靠后的
+    # 一次调用，只读先前调用留在持久工作区里的文件；不带工作区身份的旧式请求
+    # 也可能是纯计算任务。V1.5 需求 02 第六步删除了「旧式请求必须声明一个
+    # 非空 dataset」的规则，下面校验器里只剩「空白 dataset_id 归一化为 None」
+    # 和「files 必须挂在某个 dataset_id 下」两条。
     dataset_id: Optional[str] = Field(
-        default=None, description="Primary dataset identifier (optional for workspace-enabled requests)"
+        default=None, description="Primary dataset identifier (optional; a request may carry no dataset at all)"
     )
     dataset_ids: Optional[List[str]] = Field(
         default=None, description="Additional dataset identifiers to mount"
@@ -154,33 +154,24 @@ class ExecuteRequest(BaseModel):
             # rejected before any state mutation.
             if not self.operation_id.startswith(self.run_id + ":"):
                 raise ValueError("operation_id Run prefix does not match run_id")
-        # Dataset rules keyed off the
-        # same identity projection.  Workspace-enabled: empty/whitespace
-        # dataset_id normalizes to None so both wire forms produce ONE
-        # payload-digest projection (null), keeping idempotent replay stable.
-        # Legacy: a non-empty dataset_id is required.  files is by definition
-        # a list under dataset_id, so it always requires one.
-        if self.run_id is not None:
-            if self.dataset_id is not None and not self.dataset_id.strip():
-                self.dataset_id = None
-        elif not (self.dataset_id or "").strip():
-            raise ValueError(
-                "dataset_id must be a non-empty dataset identifier when the"
-                " request carries no workspace identity"
-            )
+        # Dataset rules.  An empty/whitespace dataset_id normalizes to None
+        # for every request (workspace-enabled or legacy) so both wire forms
+        # produce ONE payload-digest projection (null), keeping idempotent
+        # replay stable.  V1.5 需求 02 第六步删除了「旧式请求必须带一个非空
+        # dataset_id」的规则：不带工作区身份的请求也可以是纯计算任务。
+        # files is by definition a list under dataset_id, so it always
+        # requires one.
+        if self.dataset_id is not None and not self.dataset_id.strip():
+            self.dataset_id = None
         if self.files and not (self.dataset_id or "").strip():
             raise ValueError("files requires a non-empty dataset_id")
-        # A workspace call that carries NO dataset may still arrive with
-        # header-only (or blank) path-mapping CSVs. There is nothing to
-        # mount this call, so both wire forms — absent and header-only —
-        # normalize to ONE projection (None): the payload digest stays
-        # replay-stable and the runner's empty-CSV config error can never
-        # fire for a legitimate read-only-workspace call.
-        if (
-            self.run_id is not None
-            and self.dataset_id is None
-            and not (self.dataset_ids or [])
-        ):
+        # A call that carries NO dataset may still arrive with header-only
+        # (or blank) path-mapping CSVs. There is nothing to mount this
+        # call, so both wire forms — absent and header-only — normalize to
+        # ONE projection (None): the payload digest stays replay-stable and
+        # the runner's empty-CSV config error can never fire for a
+        # legitimate no-dataset call.
+        if self.dataset_id is None and not (self.dataset_ids or []):
             for csv_field in ("paths_dataset_csv", "path_manifest_csv"):
                 value = getattr(self, csv_field)
                 if value is not None and "\n" not in value.strip():

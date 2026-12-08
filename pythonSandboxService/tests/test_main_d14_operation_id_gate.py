@@ -163,6 +163,33 @@ class MainD14OperationIdGateTest(StoreTestBase):
         lookup = asyncio.run(main.get_task_by_operation_id("run-1:call-1:1"))
         self.assertFalse(lookup.found)
 
+    def test_keyless_create_without_dataset_is_accepted(self) -> None:
+        """V1.5 需求 02 第六步：旧式请求不再要求 dataset_id，纯计算任务可以直接登记。
+
+        请求只带代码与资源档位、不带任何数据集，另附一份只有表头的路径 CSV；
+        校验器把表头 CSV 归一化成 None，任务照常落库排队。
+        """
+        request = ExecuteRequest(
+            code="print(1)",
+            resource_class="STANDARD",
+            capacity_units=1,
+            memory_limit_bytes=512 * 1024 * 1024,
+            timeout_millis=60_000,
+            paths_dataset_csv="dataset_id,source_path,dest_path\n",
+        )
+        self.assertIsNone(request.dataset_id)
+        self.assertIsNone(request.paths_dataset_csv)
+        with patch.object(
+            main,
+            "config",
+            dataclasses.replace(main.config, allow_create_without_operation_id=True),
+        ):
+            response = asyncio.run(main.create_task(request))
+        self.assertTrue(response.task_id)
+        task = self.store.get(response.task_id)
+        self.assertEqual(task.status, TaskStatus.QUEUED)
+        self.assertIsNone(task.request.dataset_id)
+
 
 if __name__ == "__main__":
     unittest.main()

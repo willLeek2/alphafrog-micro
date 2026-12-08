@@ -70,7 +70,7 @@ def ws_request(run_id: str, workspace_id: Optional[str], call: str = "call-1",
 
 
 def plain_request(call: str = "call-1", fingerprint: str = FINGERPRINT_A) -> ExecuteRequest:
-    """不带工作区的请求（旧式单次执行）：run_id、workspace_id、workspace_generation 三者必须同时缺省，且 dataset_id 必填。"""
+    """不带工作区的请求（旧式单次执行）：run_id、workspace_id、workspace_generation 三者必须同时缺省；dataset_id 可有可无，这里带一个。"""
     return ExecuteRequest(
         dataset_id="ds",
         code="print(1)",

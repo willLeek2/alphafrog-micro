@@ -50,9 +50,10 @@ sandbox:
     queue-prepare-margin-millis: ${AF_SANDBOX_QUEUE_PREPARE_MARGIN_MILLIS:300000}
   # D14 (Q-14): non-production keyless create compatibility.
   # Default false = fail-closed. Set true ONLY together with the companion
-  # Java switch `sandbox.create.allow-legacy-without-capacity` and Python
-  # `AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID` for annotated fixtures.
-  # Enabling only this switch is not enough: the other layers still refuse.
+  # Python switch `AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID` for annotated
+  # fixtures. Enabling only this switch is not enough: Python still refuses.
+  # (The former Java-side companion switch `sandbox.create.allow-legacy-without-capacity`
+  # lost its reader in V1.5 req 01 step 7 and its key was removed in req 02 step 6.)
   # NON-PRODUCTION ONLY — no idempotent recovery; must not point at production.
   gateway:
     allow-create-without-operation-id: ${AF_SANDBOX_GATEWAY_ALLOW_CREATE_WITHOUT_OPERATION_ID:false}

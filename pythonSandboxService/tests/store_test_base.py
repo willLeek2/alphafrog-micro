@@ -46,7 +46,7 @@ def ws_request(
     fingerprint: str = FINGERPRINT_A,
     code: str = "print(1)",
 ) -> ExecuteRequest:
-    """带工作区的执行请求；workspace_id 为 None 时三个身份字段一起缺省，dataset_id 必填。"""
+    """带工作区的执行请求；workspace_id 为 None 时三个身份字段一起缺省（旧式请求，这里带一个 dataset_id）。"""
     common = dict(
         code=code,
         operation_id=f"{run_id}:{call}:1" if run_id is not None else f"cap:{call}:1",
