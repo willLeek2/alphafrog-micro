@@ -39,7 +39,7 @@ from app.store import (
 
 _DSN = os.environ.get("AF_SANDBOX_STORE_TEST_DSN", "")
 # 迁移脚本在仓库根目录的 migrate/ 下，不在本服务目录里
-_MIGRATION = Path(__file__).resolve().parents[2] / "migrate" / "migrations" / "upgrades" / "v1.5" / "029_sandbox_task_and_workspace.sql"
+_MIGRATION = Path(__file__).resolve().parents[2] / "migrate" / "migrations" / "upgrades" / "v1.5" / "033_sandbox_task_and_workspace.sql"
 FINGERPRINT_A = "sha256:" + "a" * 64
 FINGERPRINT_B = "sha256:" + "b" * 64
 IMAGE_REF = "registry.local/alphafrog/runtime@sha256:" + "f" * 64
