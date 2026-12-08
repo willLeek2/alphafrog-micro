@@ -3,6 +3,7 @@ package world.willfrog.agentlangchain.gateway;
 import com.alibaba.ttl.TtlRunnable;
 import org.slf4j.MDC;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 
 import java.util.concurrent.atomic.AtomicReference;
@@ -27,6 +28,17 @@ public final class LaneScopeGateway {
     /** 受理入口读取当前入站泳道标签（可能为空，表示主 Beta 默认口径）。 */
     public static String currentLaneTag() {
         return LaneContext.trafficScopeId();
+    }
+
+    /** 泳道标签归一化：空白与 {@code main-beta} 都表示主泳道（空值），格式不合法直接拒绝。 */
+    public static String normalizeLaneTag(String value) {
+        return DeploymentIdentity.normalizeLaneTag(value);
+    }
+
+    /** 两个泳道标签是否指向同一条泳道（按出站 Dubbo 标签口径比较）。 */
+    public static boolean sameLane(String left, String right) {
+        return java.util.Objects.equals(LaneContext.toOfficialDubboTag(left),
+                LaneContext.toOfficialDubboTag(right));
     }
 
     /** 用 Run 的持久化标签包装任务：执行期间生效，结束后恢复线程原值。 */

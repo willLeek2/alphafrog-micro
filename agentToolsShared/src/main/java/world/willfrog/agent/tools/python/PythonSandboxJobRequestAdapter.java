@@ -71,6 +71,11 @@ public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAd
     }
 
     @Override
+    public String operationId(ExecuteRequest request) {
+        return request.getOperationId();
+    }
+
+    @Override
     public String durableCreateRequestJson(ExecuteRequest request) {
         try {
             return JsonFormat.printer().omittingInsignificantWhitespace().print(request);

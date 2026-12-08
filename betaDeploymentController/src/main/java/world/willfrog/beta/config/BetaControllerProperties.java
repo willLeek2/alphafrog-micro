@@ -116,24 +116,10 @@ public class BetaControllerProperties {
 
     public static class ToolJobTestControl {
         private boolean enabled;
-        private String jdbcUrl;
-        private String username;
-        private Path passwordFile = Path.of("/etc/alphafrog-beta/secrets/tool-job-test-db-password");
-        private int maximumFaultTtlSeconds = 1800;
         private Duration restartTimeout = Duration.ofMinutes(2);
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
-        public String getJdbcUrl() { return jdbcUrl; }
-        public void setJdbcUrl(String jdbcUrl) { this.jdbcUrl = jdbcUrl; }
-        public String getUsername() { return username; }
-        public void setUsername(String username) { this.username = username; }
-        public Path getPasswordFile() { return passwordFile; }
-        public void setPasswordFile(Path passwordFile) { this.passwordFile = passwordFile; }
-        public int getMaximumFaultTtlSeconds() { return maximumFaultTtlSeconds; }
-        public void setMaximumFaultTtlSeconds(int maximumFaultTtlSeconds) {
-            this.maximumFaultTtlSeconds = maximumFaultTtlSeconds;
-        }
         public Duration getRestartTimeout() { return restartTimeout; }
         public void setRestartTimeout(Duration restartTimeout) { this.restartTimeout = restartTimeout; }
     }

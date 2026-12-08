@@ -13,11 +13,12 @@ class SqlMemberPreparingMapperBindingTest {
     @Test void ownerReadBindsFrozenIdentityAndNeverGrantsRepeatedCreate() throws Exception {
         Configuration config = mapper(WaitGroupMapper.class, "mapper/WaitGroupMapper.xml");
         var owner = config.getMappedStatement(WaitGroupMapper.class.getName() + ".countPreparingSqlMemberOwner")
-                .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member", "anchorJson", "{}", "proofJson", "{}"));
+                .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member",
+                        "operationId", "op", "proofJson", "{}"));
         assertThat(owner.getSql()).contains("r.status = 'EXECUTING'", "g.state = 'WAITING'", "m.state = 'PENDING'",
-                "m.tool_name = 'executeQuery'", "b.state = 'CONFIRMED'", "wi.state = 'RESULT_COMMITTED'",
-                "'workItemPlanGeneration'", "'workItemNodeId'", "'workItemNodeAttempt'", "'workItemSegmentSequence'",
-                "'workItemRunControlVersion'", "'workItemContextVersion'", "'workItemClaimEpoch'", "'workItemClaimedBy'");
+                "m.job_kind = 'SANDBOX_TOOL'", "b.state = 'CONFIRMED'", "wi.state = 'RESULT_COMMITTED'",
+                "m.external_operation_id = ?", "wi.run_control_version = r.run_control_version")
+                .contains("m.request_json = '{}'::jsonb OR m.request_json = CAST(? AS jsonb)");
         assertThat(config.getMappedStatement(WaitGroupMapper.class.getName() + ".lockPreparingSqlMemberContext")
                 .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member")).getSql())
                 .contains("FOR UPDATE OF m, wi", "g.run_id = ?", "m.member_identity = ?");
@@ -31,14 +32,11 @@ class SqlMemberPreparingMapperBindingTest {
         assertThat(firstWrite).contains("AND t.request_json = '{}'::jsonb").doesNotContain("OR t.request_json");
     }
 
-    @Test void lockedReadWaitsOnRunAndNormalCompletionCannotOverwriteSqlPreparingProof() throws Exception {
-        Configuration runs = mapper(AgentRunMapper.class, "mapper/AgentRunMapper.xml");
-        assertThat(runs.getMappedStatement(AgentRunMapper.class.getName() + ".findByIdForUpdate")
-                .getBoundSql(Map.of("id", "run")).getSql()).contains("FOR UPDATE");
+    @Test void normalCompletionCannotOverwriteSqlPreparingProof() throws Exception {
         Configuration members = mapper(WaitGroupMapper.class, "mapper/WaitGroupMapper.xml");
         var sql = members.getMappedStatement(WaitGroupMapper.class.getName() + ".completeMember")
                 .getBoundSql(Map.of()).getSql().replaceAll("\\s+", " ");
-        assertThat(sql).contains("t.state = 'PENDING' AND t.tool_name IN ('executePython', 'executeQuery')");
+        assertThat(sql).contains("t.state = 'PENDING' AND t.job_kind = 'SANDBOX_TOOL'");
     }
 
     private Configuration mapper(Class<?> type, String path) throws Exception {

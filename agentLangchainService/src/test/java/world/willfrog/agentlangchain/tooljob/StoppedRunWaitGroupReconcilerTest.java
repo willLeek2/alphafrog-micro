@@ -25,6 +25,7 @@ class StoppedRunWaitGroupReconcilerTest {
     private StoppedRunWaitGroupReconciler reconciler(int batchSize) {
         when(ownership.requireIdentity())
                 .thenReturn(new DeploymentIdentity(DEPLOYMENT, "gen-" + "a".repeat(64)));
+        when(ownership.currentDeploymentId()).thenReturn(DEPLOYMENT);
         return new StoppedRunWaitGroupReconciler(groups, ownership, settings, batchSize);
     }
 

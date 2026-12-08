@@ -11,6 +11,11 @@ import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.tools.python.PythonSandboxJobPort;
+import world.willfrog.agent.tools.python.PythonSandboxJobRequestAdapter;
+import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
@@ -61,15 +66,21 @@ class CanceledWaitMemberStopWorkerTest {
         tasks = mock(AsyncToolTaskStore.class);
         groups = mock(WaitGroupStore.class);
         sandbox = mock(PythonSandboxService.class);
+        SandboxJobAdapterRegistry.clearForTests();
+        PythonSandboxJobRunnerAdapter runner = new PythonSandboxJobRunnerAdapter(sandbox, new world.willfrog.agent.tools.sandboxjob.SandboxJobObservability(null));
+        SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
+                new PythonSandboxJobRequestAdapter(), runner, null, null, null,
+                new PythonSandboxJobPort(sandbox, new PythonSandboxJobRequestAdapter(), runner, null)));
         settlement = mock(WaitMemberSettlement.class);
         ownership = mock(RunOwnershipGateway.class);
         when(ownership.requireIdentity()).thenReturn(
                 new DeploymentIdentity("stable", "gen-" + "a".repeat(64)));
+        when(ownership.currentDeploymentId()).thenReturn("stable");
         AgentRun run = new AgentRun();
         run.setId("run-1");
         run.setLaneTag("lane-test");
         when(ownership.findOwnedRun("run-1")).thenReturn(run);
-        worker = new CanceledWaitMemberStopWorker(tasks, groups, sandbox,
+        worker = new CanceledWaitMemberStopWorker(tasks, groups,
                 settlement, objectMapper, ownership,
                 mock(DualPoolRunAdmissionRegistry.class),
                 new DualPoolSchedulerSettings(null, new MockEnvironment()), 2, 120, 5, 30);

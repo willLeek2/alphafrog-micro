@@ -43,6 +43,8 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
     private final SchedulerPermitLedger permitLedger;
     private final TreeFairHintQueue<RunCoordinationHint> runHints;
     private final TreeFairHintQueue<NodeWorkItemIdentity> nodeHints;
+    /** 协调回合的进出计时：只服务 /scheduler 的观测读数，不参与调度判断。 */
+    private final CoordinationTurnProbe coordinationTurnProbe;
     /** 已经在队列里的提示身份：同一个 Run 的协调提示、同一条工作项的节点提示都只留一份。 */
     private final Set<String> pendingRunHints = ConcurrentHashMap.newKeySet();
     private final Set<NodeWorkItemIdentity> pendingNodeHints = ConcurrentHashMap.newKeySet();
@@ -78,7 +80,8 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
             @Value("${agent.langchain.dual-pool.node-worker.permit-limit:4}") int nodePermitLimit,
             @Value("${agent.langchain.dual-pool.scan.interval-ms:1000}") long scanIntervalMs,
             @Value("${agent.langchain.dual-pool.hint-drain-interval-ms:50}") long hintDrainIntervalMs,
-            FrozenEffectiveSettings frozenEffectiveSettings) {
+            FrozenEffectiveSettings frozenEffectiveSettings,
+            CoordinationTurnProbe coordinationTurnProbe) {
         this.runExecutor = runExecutor;
         this.nodeExecutor = nodeExecutor;
         this.handlerProvider = handlerProvider;
@@ -87,6 +90,7 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
         this.permitLedger = permitLedger;
         this.runHints = new TreeFairHintQueue<>(runHintCapacity);
         this.nodeHints = new TreeFairHintQueue<>(nodeHintCapacity);
+        this.coordinationTurnProbe = coordinationTurnProbe;
         this.scanBatchSize = Math.max(1, scanBatchSize);
         this.runSubmitBudget = Math.max(1, runSubmitBudget);
         this.nodeSubmitBudget = Math.max(1, nodeSubmitBudget);
@@ -229,13 +233,16 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
             runInFlight.incrementAndGet();
             try {
                 runExecutor.execute(() -> {
+                    long turnStartNanos = System.nanoTime();
                     try {
                         handler.coordinateRun(hint);
                     } catch (RuntimeException e) {
                         log.error("Run 协调回合失败: runId={} reason={}", hint.runId(), hint.reason(), e);
                     } finally {
+                        // 先归还运行计数与许可，再记观测：观测代码将来即使抛异常，也挡不住释放。
                         runInFlight.decrementAndGet();
                         permitLedger.release(SchedulerPermitLayer.RUN_COORDINATION_TURN);
+                        coordinationTurnProbe.record(System.nanoTime() - turnStartNanos);
                     }
                 });
             } catch (RejectedExecutionException e) {

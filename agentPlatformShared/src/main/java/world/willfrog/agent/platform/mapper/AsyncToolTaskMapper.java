@@ -16,61 +16,27 @@ import java.util.List;
 @Mapper
 public interface AsyncToolTaskMapper {
 
-    int insert(AsyncToolTask task);
-
     AsyncToolTask findByJobId(@Param("jobId") long jobId);
 
-    AsyncToolTask findByOperationId(@Param("operationId") String operationId);
+    /**
+     * 同一次节点尝试下某种工具的任务行，最新在前，供修复回合与判重计算使用。
+     *
+     * <p>范围用运行、计划代际、节点与节点尝试四元组经等待组关联：工作项主键按分段自增，
+     * 用工作项编号查不到前序分段的任务行。</p>
+     */
+    List<AsyncToolTask> listRecentByNodeAttempt(@Param("runId") String runId,
+                                                @Param("planGeneration") int planGeneration,
+                                                @Param("nodeId") String nodeId,
+                                                @Param("nodeAttempt") int nodeAttempt,
+                                                @Param("toolName") String toolName,
+                                                @Param("limit") int limit);
 
-    /** 同一运行、同一工作项下某种工具的失败任务行，供修复判重与次数派生使用。 */
-    List<AsyncToolTask> listFailedByWorkItem(@Param("runId") String runId,
-                                             @Param("workItemId") Long workItemId,
-                                             @Param("toolName") String toolName,
-                                             @Param("limit") int limit);
-
-    /** 扫描到期的未完结任务；按 job_id 稳定分页。 */
-    List<AsyncToolTask> scanDue(@Param("deploymentId") String deploymentId,
-                                @Param("laneTag") String laneTag,
-                                @Param("now") OffsetDateTime now,
-                                @Param("afterJobId") long afterJobId,
-                                @Param("limit") int limit);
-
-    /** 抢占到期任务的推进权；租约仍有效时影响 0 行。 */
-    int claimDue(@Param("jobId") long jobId,
-                 @Param("owner") String owner,
-                 @Param("leaseUntil") OffsetDateTime leaseUntil,
-                 @Param("now") OffsetDateTime now);
-
-    /** 沙箱任务编号已证实，按外部作业身份把任务推进到执行中。 */
-    int updateAttachedByOperation(@Param("operationId") String operationId,
-                                  @Param("taskId") String taskId,
-                                  @Param("nextPollAt") OffsetDateTime nextPollAt,
-                                  @Param("timeoutAt") OffsetDateTime timeoutAt);
-
-    /** 沙箱任务编号已证实，任务进入执行中并写下一次轮询时间。 */
-    int attachTask(@Param("jobId") long jobId,
-                   @Param("owner") String owner,
-                   @Param("claimEpoch") long claimEpoch,
-                   @Param("taskId") String taskId,
-                   @Param("nextPollAt") OffsetDateTime nextPollAt,
-                   @Param("timeoutAt") OffsetDateTime timeoutAt,
-                   @Param("leaseUntil") OffsetDateTime leaseUntil);
-
-    /** 轮询前续租并写下一次轮询时间。 */
-    int updateProgress(@Param("jobId") long jobId,
-                       @Param("owner") String owner,
-                       @Param("claimEpoch") long claimEpoch,
-                       @Param("nextPollAt") OffsetDateTime nextPollAt,
-                       @Param("pollCount") int pollCount,
-                       @Param("leaseUntil") OffsetDateTime leaseUntil);
-
-    /** 按持有权写终态；旧执行者迟到写回影响 0 行。 */
-    int markTerminal(@Param("jobId") long jobId,
-                     @Param("owner") String owner,
-                     @Param("claimEpoch") long claimEpoch,
-                     @Param("state") String state,
-                     @Param("resultRefJson") String resultRefJson,
-                     @Param("finishedAt") OffsetDateTime finishedAt);
+    /** 同一次节点尝试下全部工具的任务行，最新在前；修复回合判轮次用。 */
+    List<AsyncToolTask> listRecentByNodeAttemptAllTools(@Param("runId") String runId,
+                                                        @Param("planGeneration") int planGeneration,
+                                                        @Param("nodeId") String nodeId,
+                                                        @Param("nodeAttempt") int nodeAttempt,
+                                                        @Param("limit") int limit);
 
     /** 取消一笔运行时，把该运行所有未完结任务标成待停止；同一事务内调用。时间取数据库时钟。 */
     int requestStopByRun(@Param("runId") String runId);

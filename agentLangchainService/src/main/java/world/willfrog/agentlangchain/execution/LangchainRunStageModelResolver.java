@@ -20,14 +20,17 @@ import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentLlmResolver;
 import world.willfrog.agent.platform.service.StageConfigResolver;
 import world.willfrog.agent.platform.service.StageConfigValidator;
-import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureModelRegistry;
-import world.willfrog.agentlangchain.acceptance.AcceptanceReleasePolicy;
-import world.willfrog.agentlangchain.acceptance.AcceptanceRunPolicyRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
+import world.willfrog.agentlangchain.extension.ReleasePolicyExtension;
+import world.willfrog.agentlangchain.extension.RunReleasePolicy;
+import world.willfrog.agentlangchain.extension.StageModelExtension;
+import world.willfrog.agentlangchain.extension.StageModelSelection;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * 为一次 agent run 解析 planning（规划）、execution（执行）、final-answer（最终答案）三个阶段各自使用的 ChatModel。
@@ -64,8 +67,12 @@ public class LangchainRunStageModelResolver {
     private final AgentAiServiceFactory aiServiceFactory;
     private final AgentRunEventService eventService;
     private final ObjectMapper objectMapper;
-    private final AcceptanceFixtureModelRegistry acceptanceFixtureModels;
-    private final AcceptanceRunPolicyRegistry acceptancePolicies;
+    /** 阶段模型扩展：普通构建里什么都不接管，带预置数据的 Run 由验收实现接管。 */
+    @Autowired(required = false)
+    private StageModelExtension stageModelExtension = StageModelExtension.NONE;
+    /** 放行策略扩展：普通构建里对所有 Run 都返回空。 */
+    @Autowired(required = false)
+    private ReleasePolicyExtension releasePolicyExtension = ReleasePolicyExtension.NONE;
 
     /**
      * 解析一次 run 的三阶段 ChatModel。
@@ -88,17 +95,75 @@ public class LangchainRunStageModelResolver {
      * @return 包含三阶段 ChatModel 和 planning 阶段元信息的 StageModels
      */
     public StageModels resolve(AgentRun run) {
-        Optional<AcceptanceFixtureModelRegistry.ScriptedStage> scripted =
-                acceptanceFixtureModels.stageForRun(run);
-        if (scripted.isPresent()) {
-            return acceptanceFixtureStageModels(scripted.get(),
-                    acceptancePolicies.policyForRun(run).orElse(null), run);
-        }
-        return resolveOrdinaryModels(run);
+        Supplier<StageModelSelection> ordinaryModels = new LazySelection(() -> selectionOf(resolveOrdinaryModels(run)));
+        Optional<StageModelSelection> selectedModels = stageModelExtension.stageModelsFor(run, ordinaryModels);
+        // 放行策略只随接管的 Run 取：普通 Run 上一份「没有策略」的缓存在验收这一侧没有意义，
+        // 多问一次只会让普通的每一次执行都去碰预置数据表。结果接收方自己按 Run 取同一份会话。
+        RunReleasePolicy releasePolicy = selectedModels.isPresent()
+                ? releasePolicyExtension.forRun(run).orElse(null)
+                : null;
+        StageModelSelection selected = selectedModels.orElseGet(ordinaryModels);
+        return new StageModels(
+                selected.planningModel(),
+                selected.executionModel(),
+                selected.finalAnswerModel(),
+                selected.planningEndpointName(),
+                selected.planningModelName(),
+                selected.planningProviderOrder(),
+                releasePolicy,
+                selected.executionEndpointName(),
+                selected.finalAnswerEndpointName());
     }
 
     /**
-     * 按原路径建规划、执行、写答案三个真实模型。夹具 Run 第一次碰到未声明调用时才走这里，
+     * 普通模型的延迟取法：第一次未声明调用才解析，成功或失败都记下来，并行两次只建一次。
+     *
+     * <p>纯预录的预置数据 Run 一次都不会调用它，所以不会提前解析供应商、也不会碰密钥。</p>
+     */
+    private static final class LazySelection implements Supplier<StageModelSelection> {
+        private final Supplier<StageModelSelection> delegate;
+        private StageModelSelection cached;
+        private RuntimeException failed;
+
+        private LazySelection(Supplier<StageModelSelection> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public StageModelSelection get() {
+            synchronized (this) {
+                if (failed != null) {
+                    throw failed;
+                }
+                if (cached != null) {
+                    return cached;
+                }
+                try {
+                    cached = delegate.get();
+                    return cached;
+                } catch (RuntimeException error) {
+                    failed = error;
+                    throw error;
+                }
+            }
+        }
+    }
+
+    /** 普通模型解析结果转成扩展也要用的选择形状。 */
+    private static StageModelSelection selectionOf(StageModels models) {
+        return new StageModelSelection(
+                models.planningModel(),
+                models.executionModel(),
+                models.finalAnswerModel(),
+                models.planningEndpointName(),
+                models.planningModelName(),
+                models.planningProviderOrder(),
+                models.executionEndpointName(),
+                models.finalAnswerEndpointName());
+    }
+
+    /**
+     * 按原路径建规划、执行、写答案三个真实模型。预置数据 Run 第一次碰到未声明调用时才走这里，
      * 纯预录 Run 不会解析供应商、也不会建客户端。
      */
     private StageModels resolveOrdinaryModels(AgentRun run) {
@@ -171,72 +236,6 @@ public class LangchainRunStageModelResolver {
     }
 
     /**
-     * 带验收夹具的 Run 走这一条：三个阶段共用同一个脚本模型。
-     *
-     * <p>脚本 {@code for} 点名的回合发预录。没点名的调用按阶段去取真实模型：规划走规划客户端，
-     * 节点和图判定走执行客户端，写答案走写答案客户端。真实客户端在第一次未声明调用时才建，
-     * 纯预录 Run 不解析供应商、不碰密钥。</p>
-     *
-     * <p>规划端点的两个名字仍写成夹具标记：事件里一眼看得出这条 Run 带了预录名单。
-     * 未声明调用真正打到哪一家供应商，记在那一次真实模型调用自己的事件里。</p>
-     *
-     * <p>结果放行策略跟着一起带上：节点执行器在工具当场完成、直接给成员写终态那一步要用它。
-     * 夹具没写放行策略时是空，成员照原来的方式立刻收尾。</p>
-     */
-    private StageModels acceptanceFixtureStageModels(AcceptanceFixtureModelRegistry.ScriptedStage stage,
-                                                     AcceptanceReleasePolicy releasePolicy,
-                                                     AgentRun run) {
-        LazyOrdinaryModels lazy = new LazyOrdinaryModels(run);
-        ChatModel scripted = stage.model().withRealModel(identity -> {
-            StageModels ordinary = lazy.get();
-            return switch (identity.stage()) {
-                case PLANNING -> ordinary.planningModel();
-                case ANSWER -> ordinary.finalAnswerModel();
-                case NODE, JUDGE -> ordinary.executionModel();
-            };
-        });
-        return new StageModels(
-                scripted,
-                scripted,
-                scripted,
-                AcceptanceFixtureModelRegistry.ScriptedStage.ENDPOINT_NAME,
-                stage.modelName(),
-                List.of(),
-                releasePolicy,
-                AcceptanceFixtureModelRegistry.ScriptedStage.ENDPOINT_NAME,
-                AcceptanceFixtureModelRegistry.ScriptedStage.ENDPOINT_NAME);
-    }
-
-    /** 夹具 Run 上的真实客户端：第一次未声明调用才解析，失败记住，避免并行两次各建一次。 */
-    private final class LazyOrdinaryModels {
-        private final AgentRun run;
-        private StageModels cached;
-        private RuntimeException failed;
-
-        private LazyOrdinaryModels(AgentRun run) {
-            this.run = run;
-        }
-
-        private StageModels get() {
-            synchronized (this) {
-                if (failed != null) {
-                    throw failed;
-                }
-                if (cached != null) {
-                    return cached;
-                }
-                try {
-                    cached = resolveOrdinaryModels(run);
-                    return cached;
-                } catch (RuntimeException error) {
-                    failed = error;
-                    throw error;
-                }
-            }
-        }
-    }
-
-    /**
      * 三阶段模型 + planning 阶段元信息的包装 record。
      *
      * <p>为什么只返回 planning 的 endpointName / modelName / providerOrder，
@@ -244,9 +243,10 @@ public class LangchainRunStageModelResolver {
      * 因为 observability 和 event 系统主要关注 planning 阶段的模型信息（它决定了计划的生成质量），
      * execution 和 final-answer 的模型信息可以在需要时从 run.ext 中重新提取。</p>
      *
-     * <p>最后的 {@code acceptanceReleasePolicy} 只有验收夹具 Run 会带上（夹具没写放行策略时也是空），
-     * 普通 Run 一律为空：它决定「工具当场完成时被点名的那条成员要不要按失败收尾」，不参与模型解析。
-     * 压住结果那种规则走的是结果接收方，读的是同一份策略，不经过这个字段。</p>
+     * <p>最后的 {@code releasePolicy} 只有验收预置数据 Run 会带上（预置数据没写放行策略时也是空），
+     * 普通 Run 一律为空：它是放行策略会话的不透明句柄，决定「工具当场完成时被点名的那条成员要不要
+     * 按失败收尾」，不参与模型解析。压住结果那种规则走的是结果接收方，读的是同一份策略，
+     * 不经过这个字段。</p>
      */
     public record StageModels(
             ChatModel planningModel,
@@ -255,16 +255,16 @@ public class LangchainRunStageModelResolver {
             String planningEndpointName,
             String planningModelName,
             List<String> planningProviderOrder,
-            AcceptanceReleasePolicy acceptanceReleasePolicy,
+            RunReleasePolicy releasePolicy,
             String executionEndpointName,
             String finalAnswerEndpointName) {
 
         /** 兼容构造缺少端点证明，归档入口会拒绝该请求。 */
         public StageModels(ChatModel planningModel, ChatModel executionModel, ChatModel finalAnswerModel,
                            String planningEndpointName, String planningModelName, List<String> planningProviderOrder,
-                           AcceptanceReleasePolicy acceptanceReleasePolicy) {
+                           RunReleasePolicy releasePolicy) {
             this(planningModel, executionModel, finalAnswerModel, planningEndpointName, planningModelName,
-                    planningProviderOrder, acceptanceReleasePolicy, null, null);
+                    planningProviderOrder, releasePolicy, null, null);
         }
 
         /**

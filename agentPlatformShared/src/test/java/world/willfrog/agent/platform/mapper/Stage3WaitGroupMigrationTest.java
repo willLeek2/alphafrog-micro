@@ -177,11 +177,10 @@ class Stage3WaitGroupMigrationTest {
                         + "CHECK (scheduler_version = 'DUAL_POOL_V2')");
         assertThat(MigrationScripts.constraintValues(script,
                 "alphafrog_agent_run_coordination_scheduler_version_check"))
-                .as("Run 协调资格是旧、新版本共用的入口：老 Run 也要能建出资格行参与公平轮转，"
-                        + "这里不能跟着等待组一起收窄")
-                .containsExactlyElementsOf(java.util.Arrays.stream(SchedulerVersion.values())
-                        .map(Enum::name)
-                        .toList());
+                .as("Run 协调资格是可执行版本与历史行共用的入口：约束必须放行代码里的可执行版本")
+                .contains(SchedulerVersion.DUAL_POOL_V2.name())
+                .as("已经下线的版本行还留在库里，还要靠这份资格参与公平轮转，不能跟着等待组一起收窄")
+                .contains("LEGACY", "DUAL_POOL_V1");
     }
 
     // ===== Java 枚举与库里约束一致 =====

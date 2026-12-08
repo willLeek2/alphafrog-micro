@@ -11,8 +11,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * 取消停机主路径的 SQL 契约。
  *
- * <p>这些条件在单元测试里靠夹具模拟，夹具和真实语句曾经有两处分歧：停机入队不写到期时刻、
- * 停机收尾不写任务编号。两条都会让「取消 → 停机 → 收口」停在半路而测试仍然全绿。
+ * <p>这些条件在单元测试里靠预置数据模拟，预置数据和真实语句曾经有两处分歧：停机入队不写到期时刻、
+ * 停机收尾不写任务编号。两条都会让「取消 → 停机 → 处理」停在半路而测试仍然全绿。
  * 这里直接读映射文件，把真实语句里必须存在的条件钉住；语句在真实库上的执行仍由独立泳道验证。</p>
  */
 class AsyncToolTaskStopSqlContractTest {
@@ -22,7 +22,6 @@ class AsyncToolTaskStopSqlContractTest {
     private static final String ENSURE_STOP = statement("WaitGroupMapper.xml", "ensureCanceledMemberStopTasks");
     private static final String SCAN_STOP = statement("AsyncToolTaskMapper.xml", "scanStopDue");
     private static final String FINISH_STOP = statement("AsyncToolTaskMapper.xml", "finishStop");
-    private static final String COMPLETE_CANCELED = statement("AgentRunMapper.xml", "completeCanceledSqlWaitMember");
     private static final String WAIT_GROUP_FILE = wholeFile("WaitGroupMapper.xml");
 
     @Test
@@ -35,7 +34,7 @@ class AsyncToolTaskStopSqlContractTest {
         assertThat(ENSURE_STOP).as("补扫停机任务也要立刻到期")
                 .contains("next_poll_at = CURRENT_TIMESTAMP");
         assertThat(SCAN_STOP).as("到期时刻为空按立刻到期处理，停机意图不能因为少写一个时刻被跳过")
-                .contains("next_poll_at IS NULL OR next_poll_at");
+                .contains("t.next_poll_at IS NULL OR t.next_poll_at");
     }
 
     @Test
@@ -67,14 +66,6 @@ class AsyncToolTaskStopSqlContractTest {
                 .contains("jsonb_typeof(");
         assertThat(statement("WaitGroupMapper.xml", "markMemberDispatched"))
                 .contains("jsonb_typeof(");
-    }
-
-    @Test
-    void canceledSqlMemberSettlementAcceptsTheNoTaskBranch() {
-        assertThat(COMPLETE_CANCELED).as("沙箱查无此作业的收口分支：没有任务编号、干净收尾、不带终态凭证")
-                .contains("t.task_id IS NULL")
-                .contains("t.stop_last_error IS NULL")
-                .contains("CAST(#{terminalReservationJson} AS jsonb) IS NULL");
     }
 
     private static String statement(String file, String id) {

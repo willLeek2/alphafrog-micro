@@ -134,7 +134,7 @@ public interface AgentRunDagNodeMapper {
                             @Param("nodeId") String nodeId,
                             @Param("errorJson") String errorJson);
 
-    // ===== Stage 5: 单节点收口 =====
+    // ===== Stage 5: 单节点处理 =====
 
     /** B2: PREPARING → CREATED，写入 taskId */
     int writeB2Created(@Param("runId") String runId,
@@ -251,139 +251,6 @@ public interface AgentRunDagNodeMapper {
                                    @Param("toolCallId") String toolCallId,
                                    @Param("attempt") int attempt,
                                    @Param("requestDigest") String requestDigest);
-
-    // ===== Cancel 协议 =====
-
-    /** Phase A: 原子写入 CANCELLING frontier + 标记所有活跃 child（当前仅支持 SUSPENDING/SUSPENDED） */
-    CancelResult cancelFrontierAndChildrenCTE(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("expectedFrontierVersion") long expectedFrontierVersion,
-            @Param("cancelTime") String cancelTime,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("initialBackoffSeconds") int initialBackoffSeconds);
-
-    /** Phase A RESUMING 变体：lease triple fence + (RECEIVED+LAUNCHING+resultConsumed!=true) OR (EXECUTING+(LAUNCHING|ACCEPTED)+resultConsumed=true) */
-    CancelResult cancelFrontierAndChildrenCTE_resume(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("expectedFrontierVersion") long expectedFrontierVersion,
-            @Param("cancelTime") String cancelTime,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("initialBackoffSeconds") int initialBackoffSeconds,
-            @Param("expectedResumeToken") String expectedResumeToken,
-            @Param("expectedOwnerId") String expectedOwnerId,
-            @Param("expectedResumeLeaseVersion") long expectedResumeLeaseVersion);
-
-    /** 崩溃恢复重入：补标记漏网的 child */
-    int recoverCancelChildMarking(@Param("runId") String runId,
-                                   @Param("generation") int generation,
-                                   @Param("cancelRequestId") String cancelRequestId,
-                                   @Param("initialBackoffSeconds") int initialBackoffSeconds);
-
-    /** 查询 frontier 并锁定（Cancel Phase A 入口） */
-    String selectFrontierForUpdate(@Param("runId") String runId);
-
-    // ===== Selector（六桶路由） =====
-
-    /** 查询到期的待取消 child，FOR UPDATE SKIP LOCKED */
-    List<java.util.Map<String, Object>> selectCancelDueChildren(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("batchSize") int batchSize);
-
-    // ===== Cancel 原子操作 =====
-
-    RetryAdvance incrementCancelNotfoundRetryCount(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("nodeId") String nodeId,
-            @Param("expectedNotfoundRetryCount") int expectedNotfoundRetryCount,
-            @Param("backoffSeconds") int backoffSeconds,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("expectedNodeVersion") long expectedNodeVersion);
-
-    RpcRetryAdvance incrementCancelRpcRetryCount(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("nodeId") String nodeId,
-            @Param("expectedRpcRetryCount") int expectedRpcRetryCount,
-            @Param("backoffSeconds") int backoffSeconds,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("expectedNodeVersion") long expectedNodeVersion);
-
-    TerminalAdvance atomicTerminalLost(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("nodeId") String nodeId,
-            @Param("expectedNotfoundRetryCount") int expectedNotfoundRetryCount,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("expectedNodeVersion") long expectedNodeVersion);
-
-    ExhaustedAdvance writePreparingStuck(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("nodeId") String nodeId,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("expectedNodeVersion") long expectedNodeVersion);
-
-    ExhaustedAdvance writeRpcExhausted(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("nodeId") String nodeId,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("expectedNodeVersion") long expectedNodeVersion);
-
-    int writeChildFinalizedTombstone(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("nodeId") String nodeId,
-            @Param("expectedNodeVersion") long expectedNodeVersion,
-            @Param("operationId") String operationId,
-            @Param("toolCallId") String toolCallId,
-            @Param("attempt") int attempt,
-            @Param("requestDigest") String requestDigest,
-            @Param("cancelRequestId") String cancelRequestId);
-
-    int writePreparingToCreatedCancel(
-            @Param("runId") String runId,
-            @Param("generation") int generation,
-            @Param("nodeId") String nodeId,
-            @Param("expectedNodeVersion") long expectedNodeVersion,
-            @Param("operationId") String operationId,
-            @Param("toolCallId") String toolCallId,
-            @Param("attempt") int attempt,
-            @Param("requestDigest") String requestDigest,
-            @Param("taskId") String taskId,
-            @Param("cancelRequestId") String cancelRequestId,
-            @Param("initialBackoffSeconds") int initialBackoffSeconds);
-
-    // ===== CancelReconciler 扫描与 claim =====
-
-    /** 扫描 phase=CANCELLING 的 run，返回 (runId, generation, cancelRequestId) */
-    List<java.util.Map<String, Object>> selectCANCELLINGRuns(@Param("limit") int limit);
-
-    /**
-     * 跨实例 claim：原子写入 reconcilerOwner + reconcilerLeaseUntil。
-     * 同时校验 generation + cancelRequestId，防止旧扫描快照 claim 新一代的 cancel。
-     * 返回 1 表示 claim 成功，0 表示已被其他实例 claim 或身份不匹配。
-     */
-    int claimReconcilerLease(@Param("runId") String runId,
-                              @Param("generation") int generation,
-                              @Param("cancelRequestId") String cancelRequestId,
-                              @Param("ownerId") String ownerId,
-                              @Param("leaseSeconds") long leaseSeconds);
-
-    /**
-     * 释放 lease：只有当前 owner 能释放自己的 lease。
-     * 防止旧 worker 误清新 owner 的 lease。
-     * 返回 1 表示释放成功，0 表示 owner 不匹配（已被接管）。
-     */
-    int releaseReconcilerLease(@Param("runId") String runId,
-                                @Param("generation") int generation,
-                                @Param("cancelRequestId") String cancelRequestId,
-                                @Param("ownerId") String ownerId);
 
     // ===== Usage 沉底 =====
 

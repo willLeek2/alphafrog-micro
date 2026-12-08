@@ -6,10 +6,7 @@ import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.service.AgentRunBudgetService;
-import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agentlangchain.finance.FinanceResultComposer;
 import world.willfrog.agentlangchain.support.LangchainTestFixtures;
 
@@ -117,12 +114,12 @@ class LangchainTodoNodeExecutorFinalAnswerComposerTest {
         }
         String prompt = userText.toString();
         // 服务端追加契约
-        assertThat(prompt).contains("由服务端在你的回答之后自动追加");
+        assertThat(prompt).contains("金融计算的数值结果表由服务端在回答之后确定性追加");
         // 块外禁止复述：digest/版本/环境/镜像/包/证据/resolver/内部警告/各类 ID
-        assertThat(prompt).contains("禁止在回答中复述或拼接任何内部身份与后台信息");
-        assertThat(prompt).contains("sha256:");
+        assertThat(prompt).contains("不得复述或拼接内部身份与后台信息");
+        assertThat(prompt).contains("方法/规范/content digest");
         assertThat(prompt).contains("执行环境或镜像身份");
-        assertThat(prompt).contains("证据类型或等级");
+        assertThat(prompt).contains("证据类型/等级");
         assertThat(prompt).contains("resolver");
         assertThat(prompt).contains("内部警告");
         // prompt 自身不携带任何真实后台身份值（静态指令文本）
@@ -130,22 +127,10 @@ class LangchainTodoNodeExecutorFinalAnswerComposerTest {
     }
 
     private static LangchainTodoNodeExecutor newExecutor(FinanceResultComposer composer) {
-        ObjectProvider<dev.langchain4j.service.tool.ToolProvider> provider = new ObjectProvider<>() {
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getObject() { return null; }
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getObject(Object... args) { return null; }
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getIfAvailable() { return null; }
-            @Override
-            public dev.langchain4j.service.tool.ToolProvider getIfUnique() { return null; }
-        };
         LangchainRunExecutionGuard guard = mock(LangchainRunExecutionGuard.class);
         when(guard.stopReason(any(), any())).thenReturn(Optional.empty());
-        AgentRunBudgetService budget = LangchainTestFixtures.noopBudgetService();
-        AgentRunStateStore stateStore = LangchainTestFixtures.noopStateStore();
         return LangchainTestFixtures.versionedNode(new LangchainTodoNodeExecutor(
-                LangchainTestFixtures.promptService(), provider, guard, budget, stateStore, composer));
+                LangchainTestFixtures.promptService(), guard, composer));
     }
 
     /** 固定文本 ChatModel：无论请求内容都返回同一最终答案；记录全部请求供 prompt 断言。 */

@@ -1,7 +1,8 @@
 package world.willfrog.agentlangchain.tools;
 
-import world.willfrog.agent.platform.dataanalysis.DurableSandboxTool;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
 
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
@@ -38,7 +39,8 @@ public final class DurableToolCallIds {
      */
     public static String forTool(String toolName, String rawToolCallId, NodeWorkItemIdentity segment) {
         // 是否「会转后台」以描述符注册表为准：登记过的沙箱长工具才需要稳定身份。
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty() || segment == null || rawToolCallId == null) {
+        if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL
+                || segment == null || rawToolCallId == null) {
             return rawToolCallId;
         }
         String workItemScope = segment.describe();

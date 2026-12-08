@@ -20,7 +20,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DurableSandboxTool;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
@@ -55,7 +56,10 @@ import java.util.UUID;
 @Slf4j
 public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
-    private static final List<String> SUB_AGENT_TOOL_NAMES = List.of("spawnSubAgent", "waitForSubAgent");
+    private static final String SPAWN_SUB_AGENT = "spawnSubAgent";
+    private static final String WAIT_SUB_AGENT = "waitForSubAgent";
+    /** 子代理工具名；创建走内联，等待仍写等待成员。 */
+    private static final List<String> SUB_AGENT_TOOL_NAMES = List.of(SPAWN_SUB_AGENT, WAIT_SUB_AGENT);
     /** 长工具后台任务的尝试轮次：与 {@code PythonSandboxTools} 建任务时用的值保持一致。 */
     private static final int DURABLE_ATTEMPT = 1;
 
@@ -144,10 +148,22 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
     @Override
     public DispatchOutcome dispatchInline(InlineDispatchRequest request) {
-        if (SUB_AGENT_TOOL_NAMES.contains(request.toolName())) {
-            // 子运行创建与等待都靠等待成员承载持久意图；创建改成同事务同步返回属于后续步骤，
-            // 在那之前这两类工具不能走内联路径，否则工具层会找不到可挂靠的成员行。
-            return failureData("sub_agent_tool_requires_wait_member:" + request.toolName());
+        if (SPAWN_SUB_AGENT.equals(request.toolName())) {
+            PersistentSubAgentToolBridge bridge = subAgentBridge == null ? null : subAgentBridge.getIfAvailable();
+            if (bridge == null || !bridge.availableForRun(request.runId())) {
+                return failureData("sub_agent_tool_not_available:" + request.toolName());
+            }
+            // 创建子运行也要计入根树工具调用预算：它同样是一次工具调用，
+            // 预算用尽时由执行器把 RunBudgetException 翻成预算拒绝信封交回模型。
+            if (rootTreeCallBudget != null) {
+                rootTreeCallBudget.beforeInlineToolCall(request.segment(), request.modelTurn(),
+                        request.callIndex(), request.toolCallId());
+            }
+            return bridge.dispatchInlineSpawn(request);
+        }
+        if (WAIT_SUB_AGENT.equals(request.toolName())) {
+            // 等待子运行要等外部结果，必须靠等待成员承载持久意图；走到内联路径说明执行方式分派有误。
+            return failureData("sub_agent_wait_requires_wait_member:" + request.toolName());
         }
         ToolExecutor executor = executorFor(request.toolName());
         if (executor == null) {
@@ -236,7 +252,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
      * {@code dispatchWaitGroupMember}，不在这里再按工具名单分叉。</p>
      */
     private boolean isAsyncTool(String toolName) {
-        return DurableSandboxTool.fromToolName(toolName).isPresent();
+        return AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL;
     }
 
     /** 这次派发对应的成员上下文；不是转后台的工具或算不出身份时返回空。 */
@@ -261,7 +277,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
             String scope = segment.describe() + "|" + toolName + "|" + rawToolCallId;
             return Optional.of("sub-agent-tool:" + UUID.nameUUIDFromBytes(scope.getBytes(StandardCharsets.UTF_8)));
         }
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty()
+        if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL
                 || rawToolCallId == null || rawToolCallId.isBlank()) {
             return Optional.empty();
         }
@@ -272,8 +288,10 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
     @Override
     public boolean requiresStableOperationId(String toolName) {
-        return DurableSandboxTool.fromToolName(toolName).isPresent()
-                || SUB_AGENT_TOOL_NAMES.contains(toolName);
+        // 创建子运行改走内联后不再要求稳定外部作业身份；等待工具仍要，
+        // 否则没有调用编号时会被执行器提前拦成失败文本。
+        return AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL
+                || WAIT_SUB_AGENT.equals(toolName);
     }
 
     private ToolExecutor executorFor(String toolName) {

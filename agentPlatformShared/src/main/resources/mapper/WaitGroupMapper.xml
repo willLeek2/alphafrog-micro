@@ -179,7 +179,7 @@
          ORDER BY id LIMIT #{limit}
     </select>
 
-    <!-- 取消请求可能在 Run 终态落库之后、等待链收口之前中断。逐组补扫保留真实的停机责任。 -->
+    <!-- 取消请求可能在 Run 终态落库之后、等待链处理之前中断。逐组补扫保留真实的停机责任。 -->
     <select id="scanOpenGroupsWithStoppedRun" resultMap="WaitGroupResultMap">
         SELECT g.id, g.run_id, g.plan_generation, g.node_id, g.node_attempt,
                g.segment_sequence, g.model_turn, g.scheduler_version,
@@ -200,11 +200,7 @@
              </otherwise>
            </choose>
            AND g.state IN ('WAITING', 'READY')
-           AND (
-               r.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED', 'CANCELING')
-               OR (r.status = 'WAITING_TOOL_JOB'
-                   AND r.tool_job_anchor_json -&gt;&gt; 'runDisposition' = 'CANCELED')
-           )
+           AND r.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED', 'CANCELING')
          ORDER BY g.id LIMIT #{limit}
     </select>
 
@@ -566,9 +562,9 @@
     </update>
 
     <!--
-      把一条通知收口成关闭态：只对还在等待态的通知生效，并且必须写明原因。
+      把一条通知处理成关闭态：只对还在等待态的通知生效，并且必须写明原因。
 
-      收口是条件更新，不是覆盖：已经取走的、已经关闭的、随组取消的通知都影响 0 行。关闭不删行，
+      处理是条件更新，不是覆盖：已经取走的、已经关闭的、随组取消的通知都影响 0 行。关闭不删行，
       原因留在这一行上，事后能查这条资格为什么没有被服务。
     -->
     <update id="closeRecoveryNotification">
@@ -599,9 +595,9 @@
             FROM (VALUES
             <foreach collection="members" item="m" separator=",">
                 (#{m.memberSeq}::int, #{m.memberIdentity}::varchar, #{m.toolCallId}::varchar,
-                 #{m.toolName}::varchar, #{m.externalOperationId}::varchar)
+                 #{m.toolName}::varchar, #{m.jobKind}::varchar, #{m.externalOperationId}::varchar)
             </foreach>
-            ) AS m(member_seq, member_identity, tool_call_id, tool_name, external_operation_id)
+            ) AS m(member_seq, member_identity, tool_call_id, tool_name, job_kind, external_operation_id)
         ),
         run_fence AS (
             SELECT r.id AS run_id, r.plan_generation, r.run_control_version
@@ -652,15 +648,12 @@
                 (job_kind, run_id, work_item_id, group_id, member_seq, member_identity,
                  tool_call_id, tool_name, external_operation_id, state, request_json,
                  schema_version, claim_epoch, next_poll_at, poll_count, stop_attempt_count)
-            -- 第四步之后普通只读工具不再写等待成员；promoteDatasetToPlatform 是登记数据对象的
-            -- 业务写工具，第四步仍走等待成员路径、种类记 SYNC_TOOL，由当前节点线程派发并当轮完成，
-            -- 不进沙箱停机扫描；它的最终去向（平台侧按名称幂等或工具侧先查再登记）在第七步前确定。
-            -- 沙箱作业与等待子运行仍按工具名登记为 SANDBOX_TOOL、CHILD_RUN_WAIT。
-            SELECT CASE WHEN m.tool_name IN ('executePython', 'executeQuery')
-                        THEN 'SANDBOX_TOOL'
-                        WHEN m.tool_name IN ('spawnSubAgent', 'waitForSubAgent')
-                        THEN 'CHILD_RUN_WAIT'
-                        ELSE 'SYNC_TOOL' END,
+            -- 只读工具内联改造之后普通只读工具不再写等待成员；promoteDatasetToPlatform 是登记数据对象的
+            -- 业务写工具，只读工具内联改造仍走等待成员路径、种类记 SYNC_TOOL，由当前节点线程派发并当轮完成，
+            -- 不进沙箱停机扫描；它的最终去向（平台侧按名称幂等或工具侧先查再登记）在本次改造前确定。
+            -- 任务种类由工具声明随成员传入，SQL 不再按工具名分支。
+            -- spawnSubAgent 的历史成员保留 CHILD_RUN_WAIT；新创建路径不写成员行。
+            SELECT m.job_kind,
                    g.run_id, s.work_item_id, g.id, m.member_seq, m.member_identity,
                    m.tool_call_id, m.tool_name, m.external_operation_id, 'PENDING',
                    '{}'::jsonb, 1, 0, CURRENT_TIMESTAMP, 0, 0
@@ -767,7 +760,7 @@
                    OR (#{memberState}::varchar = 'FAILED'
                        AND CAST(#{resultRefJson} AS jsonb)
                            @&gt; (t.request_json -&gt; 'terminalModelSendBlock')))
-              AND NOT (t.state = 'PENDING' AND t.tool_name IN ('executePython', 'executeQuery')
+              AND NOT (t.state = 'PENDING' AND t.job_kind = 'SANDBOX_TOOL'
                        AND t.request_json &lt;&gt; '{}'::jsonb)
               AND EXISTS (SELECT 1 FROM run_fence)
             RETURNING t.job_id AS id, t.group_id, t.member_seq, t.state
@@ -990,7 +983,7 @@
       - 下一段确实还在等待态，而且它自己保存的控制版本与 Run 当前控制版本一致：段是旧控制代际的
         产物时不能放行，否则「暂停过又继续」的 Run 会把作废的那一段当成新的一段放出去。
 
-      取不成时把原因一起带回去：调用方按原因决定推后还是收口关闭，不用拿自己手上的旧快照猜。
+      取不成时把原因一起带回去：调用方按原因决定推后还是处理关闭，不用拿自己手上的旧快照猜。
       原因与判断出自同一份库状态，只读不写，不参与结果。
     -->
     <select id="consumeRecovery" resultMap="RecoveryConsumptionResultMap"
@@ -1266,13 +1259,16 @@
         FOR UPDATE OF m, wi
     </select>
 
+    <!--
+      首次提交的资格核对：成员仍待派发、请求快照为空或就是本次同一份证明、
+      所属工作项已经挂起（RESULT_COMMITTED）且该代 ACTIVE_NODE 额度已确认。
+      工作项直接从成员行的 work_item_id 取，不再从运行级锚点快照比对。
+    -->
     <select id="countPreparingSqlMemberOwner" resultType="int">
         SELECT COUNT(*) FROM alphafrog_agent_run r
         JOIN alphafrog_agent_run_wait_group g ON g.run_id = r.id
         JOIN alphafrog_agent_async_tool_task m ON m.group_id = g.id AND m.run_id = r.id
-        JOIN alphafrog_agent_run_work_item wi ON wi.run_id = r.id
-          AND wi.plan_generation = g.plan_generation AND wi.node_id = g.node_id
-          AND wi.node_attempt = g.node_attempt AND wi.segment_sequence = g.segment_sequence
+        JOIN alphafrog_agent_run_work_item wi ON wi.id = m.work_item_id
         JOIN alphafrog_agent_run_tree_budget_operation b
           ON b.operation_id = 'active-node:' || wi.id || ':' || wi.claim_epoch
           AND b.kind = 'ACTIVE_NODE' AND b.state = 'CONFIRMED'
@@ -1280,20 +1276,62 @@
           AND r.plan_generation = g.plan_generation
           AND g.id = #{groupId} AND g.state = 'WAITING'
           AND m.member_identity = #{memberIdentity} AND m.state = 'PENDING'
-          AND m.tool_name = 'executeQuery'
-          AND m.external_operation_id = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'operationId'
+          AND m.job_kind = 'SANDBOX_TOOL'
+          AND m.external_operation_id = #{operationId}
           AND (m.request_json = '{}'::jsonb OR m.request_json = CAST(#{proofJson} AS jsonb))
-          AND g.plan_generation = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemPlanGeneration')::int
-          AND g.node_id = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemNodeId'
-          AND g.node_attempt = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemNodeAttempt')::int
-          AND g.segment_sequence = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemSegmentSequence')::int
-          AND r.run_control_version = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemRunControlVersion')::bigint
           AND wi.run_control_version = r.run_control_version
-          AND wi.context_version = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemContextVersion')::bigint
-          AND wi.claim_epoch = (CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemClaimEpoch')::int
-          AND wi.claimed_by = CAST(#{anchorJson} AS jsonb) -&gt;&gt; 'workItemClaimedBy'
           AND wi.state = 'RESULT_COMMITTED'
     </select>
+
+    <!--
+      同一用户同一时刻只允许一条 executeQuery 在途。
+      在途判断直接数任务行：其它非终态运行上的待派发或执行中查询、以及本运行里别的查询成员
+      都会命中；当前操作自己的行排除在外。既没有请求快照也没有任务编号的草稿行不算占用。
+      陈旧行按任务行的更新时刻排除，避免崩溃残留永久挡住会话。
+    -->
+    <select id="countInFlightExecuteQueryByUser" resultType="int">
+        SELECT COUNT(*)
+          FROM alphafrog_agent_async_tool_task t
+          JOIN alphafrog_agent_run r ON r.id = t.run_id
+         WHERE r.user_id = #{userId}
+           AND r.status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
+           AND t.tool_name = #{toolName}
+           AND t.state IN ('PENDING', 'RUNNING')
+           AND (t.request_json &lt;&gt; '{}'::jsonb OR t.task_id IS NOT NULL)
+           AND (t.external_operation_id IS NULL OR t.external_operation_id &lt;&gt; #{operationId})
+           AND t.updated_at IS NOT NULL
+           AND t.updated_at &gt;= CURRENT_TIMESTAMP - (#{staleSeconds} * INTERVAL '1 second')
+    </select>
+
+    <!--
+      原样重放必须重新取得用户查询名额，并且只续占原任务行。
+      运行与等待组的栅栏保持原状：计划代际、控制版本或组状态变化时一行都不写。
+    -->
+    <update id="renewExecuteQueryReplayClaim">
+        UPDATE alphafrog_agent_async_tool_task t SET updated_at = clock_timestamp()
+        WHERE t.run_id = #{runId}
+          AND t.group_id = #{groupId}
+          AND t.member_identity = #{memberIdentity}
+          AND t.tool_name = #{toolName}
+          AND t.state IN ('PENDING', 'RUNNING')
+          AND t.task_id IS NULL
+          AND t.external_operation_id = #{operationId}
+          AND t.request_json -&gt;&gt; 'operationId' = #{operationId}
+          AND t.request_json -&gt;&gt; 'requestFingerprint' = #{requestFingerprint}
+          AND t.request_json -&gt;&gt; 'createRequestJson' = #{createRequestJson}
+          AND t.request_json -&gt;&gt; 'workspaceRefusalCode' IS NULL
+          AND COALESCE((t.request_json -&gt;&gt; 'createRequestExpired')::boolean, false) = false
+          AND EXISTS (
+              SELECT 1 FROM alphafrog_agent_run r
+              WHERE r.id = t.run_id
+                AND r.status = 'EXECUTING'
+                AND r.plan_generation = #{planGeneration}
+                AND r.run_control_version = #{runControlVersion})
+          AND EXISTS (
+              SELECT 1 FROM alphafrog_agent_run_wait_group g
+              WHERE g.id = t.group_id AND g.run_id = t.run_id
+                AND g.state = 'WAITING' AND g.plan_generation = #{planGeneration})
+    </update>
 
     <update id="recordMemberPreparing">
         UPDATE alphafrog_agent_async_tool_task t SET
@@ -1325,7 +1363,7 @@
         WHERE t.group_id = #{groupId}
           AND t.member_identity = #{memberIdentity}
           AND t.state IN ('PENDING', 'RUNNING')
-          AND t.tool_name = 'executePython'
+          AND t.job_kind = 'SANDBOX_TOOL'
           AND t.external_operation_id = #{operationId}
           AND t.request_json -&gt;&gt; 'operationId' = #{operationId}
           AND t.request_json -&gt;&gt; 'requestFingerprint' = #{expectedFingerprint}
@@ -1415,7 +1453,7 @@
     </update>
 
     <!--
-      验收夹具按放行策略压住这条成员：只推下次查询时间，不动轮询次数与退避步数。
+      验收预置数据按放行策略压住这条成员：只推下次查询时间，不动轮询次数与退避步数。
       被压住不是「问不到结论」，退避步数涨上去会让放行之后还要多等一个退避周期才接回来。
       只对还在执行中的成员生效：已经落终态的成员不会被改。
     -->
@@ -1437,7 +1475,7 @@
           FROM alphafrog_agent_run r
          WHERE r.id = #{runId} AND t.run_id = r.id
            AND r.workspace_expired_at IS NOT NULL
-           AND t.tool_name = 'executePython'
+           AND t.job_kind = 'SANDBOX_TOOL'
            -- 终态且没有未确认的停机尾巴，才允许丢掉请求正文。
            AND t.state IN ('SUCCEEDED', 'FAILED', 'CANCELED')
            AND (t.stop_state IS NULL OR t.stop_state = 'CONFIRMED')

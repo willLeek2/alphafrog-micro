@@ -21,6 +21,8 @@ public class WaitMember {
     private String memberIdentity;
     private String toolCallId;
     private String toolName;
+    /** 写任务行时的种类；内联成员为 null。 */
+    private String jobKind;
     private String externalOperationId;
     /** 状态取值见 {@link WaitMemberState}；库里是原始字符串，读出来必须显式解析。 */
     private String state;

@@ -9,10 +9,10 @@ import dev.langchain4j.service.tool.ToolExecutor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DurableSandboxTool;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.ExternalToolJobPendingException;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.exception.RunBudgetException;
@@ -59,14 +59,14 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
     private final ObjectMapper objectMapper;
     private final AgentRunEventService agentEventService;
     private final LangchainToolConcurrencyThrottle toolThrottle;
-    private final PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private final ToolJobDispatchStore pythonSandboxDispatchStore;
     private final ToolExecutorPromptPreparation promptPreparation;
 
     /** 兼容构造仅支持来源未登记的字符串入口。 */
     public ToolRouterToolExecutor(ToolRouter toolRouter, ObjectMapper objectMapper,
                                   AgentRunEventService agentEventService,
                                   LangchainToolConcurrencyThrottle toolThrottle,
-                                  PythonSandboxDispatchStore pythonSandboxDispatchStore) {
+                                  ToolJobDispatchStore pythonSandboxDispatchStore) {
         this(toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore, null);
     }
 
@@ -134,7 +134,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
             // emit STARTED
             emitToolCallStarted(toolCallId, request.name(), params);
 
-            if (DurableSandboxTool.fromToolName(request.name()).isPresent()
+            if (AgentToolRegistry.jobKind(request.name()) == AsyncToolTaskKind.SANDBOX_TOOL
                     && pythonSandboxDispatchStore != null
                     && pythonSandboxDispatchStore.isInvocationBlocked(AgentContext.getRunId())) {
                 String output = "DURABLE_TOOL_JOB_CONTEXT_UNAVAILABLE: " + request.name() + " requires a "
@@ -238,7 +238,6 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
             }
             emitToolCallFinished(toolCallId, request.name(), params, success, output, durationMs,
                     throttleRejected, throttleLayer);
-            acknowledgeSynchronousDurableCompletion(toolCallId, request.name());
 
             Map<String, String> datasetRefs = LangchainDatasetRefContext.snapshot();
             DatasetRefRegistry.registerFromJson(output, datasetRefs);
@@ -317,7 +316,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      */
     private String durableToolCallId(String toolName, String rawToolCallId) {
         // 是否「会转后台」以描述符注册表为准（executePython、executeQuery），不再按名单硬编码。
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty()) {
+        if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL) {
             return rawToolCallId;
         }
         DualPoolToolJobExecutionContext.Snapshot snapshot = DualPoolToolJobExecutionContext.current();
@@ -474,7 +473,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         AgentSsePayloadSupport.putExecutionAttribution(payload);
         putSourceNodeIdentity(payload, runId);
         // 沙箱后台长工具的终态由 finalizer 按同一 dedupeKey 幂等写入，这里用 appendOnce 防重复。
-        if (DurableSandboxTool.fromToolName(toolName).isPresent()) {
+        if (AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL) {
             String dedupeKey = runId + ":" + toolCallId + ":logical_terminal";
             agentEventService.appendOnce(runId, userId, "TOOL_CALL_FINISHED", dedupeKey, payload);
         } else {
@@ -494,22 +493,6 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         payload.putIfAbsent("todo_id", identity.nodeId());
         payload.put("node_attempt", identity.nodeAttempt());
         payload.put("segment_sequence", identity.segmentSequence());
-    }
-
-    /** 同步完成的沙箱后台长工具要清掉派发凭证，防止恢复链把已完成调用当成待恢复任务。 */
-    private void acknowledgeSynchronousDurableCompletion(String toolCallId, String toolName) {
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty() || pythonSandboxDispatchStore == null) {
-            return;
-        }
-        String runId = AgentContext.getRunId();
-        if (runId == null || runId.isBlank()) {
-            return;
-        }
-        String operationId = new DataAnalysisOperationIdentity(runId, toolCallId, 1).operationId();
-        if (!pythonSandboxDispatchStore.clearSynchronouslyCompleted(runId, operationId)) {
-            log.debug("No proof-complete synchronous Python anchor cleared for run={}, operationId={}",
-                    runId, operationId);
-        }
     }
 
     /**

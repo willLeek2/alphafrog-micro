@@ -1,29 +1,35 @@
 package world.willfrog.agentlangchain.tooljob;
 
-import com.google.protobuf.util.JsonFormat;
 import lombok.extern.slf4j.Slf4j;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
-import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
-import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceResult;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryOutcome;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryRequest;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobSubmitOutcome;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobSubmitRequest;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobRequestAdapter;
 
 import java.util.function.BooleanSupplier;
 
-/** 已持久保存完整请求的等待成员，按原操作号查询并在确实未找到时原样重发。 */
+/**
+ * 已持久保存完整请求的等待成员，按原操作号查询并在确实未找到时原样重发。
+ *
+ * <p>这里只通过 {@link SandboxJobPort} 与沙箱往返：查询走端口、重发走端口提交，本类不认识
+ * 沙箱服务的 RPC 类型。本地只保留一件事——把持久请求解回协议对象，用来核对证明里的身份
+ * 与请求正文是否一致；这个解析不发起任何外部调用。</p>
+ */
 @Slf4j
 final class WaitMemberDurableRequestResolver {
     private WaitMemberDurableRequestResolver() {
     }
 
-    static boolean hasValidRequest(WaitMemberDispatchProof proof) {
-        return proof != null && proof.replayable() && parseRequest(proof) != null;
+    static boolean hasValidRequest(WaitMemberDispatchProof proof, SandboxJobRequestAdapter<?> adapter) {
+        return proof != null && proof.replayable() && identityMatches(proof, adapter);
     }
 
-    static String resolve(WaitMemberDispatchProof proof, PythonSandboxService sandbox) {
-        return resolveOutcome(proof, sandbox).taskId();
+    static String resolve(WaitMemberDispatchProof proof, SandboxJobPort port,
+                          SandboxJobRequestAdapter<?> adapter) {
+        return resolveOutcome(proof, port, adapter).taskId();
     }
 
     record Resolution(String taskId, String workspaceRefusalCode) {
@@ -32,11 +38,13 @@ final class WaitMemberDurableRequestResolver {
         static Resolution refused(String code) { return new Resolution(null, code); }
     }
 
-    static Resolution resolveOutcome(WaitMemberDispatchProof proof, PythonSandboxService sandbox) {
-        return resolveOutcome(proof, sandbox, () -> true);
+    static Resolution resolveOutcome(WaitMemberDispatchProof proof, SandboxJobPort port,
+                                     SandboxJobRequestAdapter<?> adapter) {
+        return resolveOutcome(proof, port, adapter, () -> true);
     }
 
-    static Resolution resolveOutcome(WaitMemberDispatchProof proof, PythonSandboxService sandbox,
+    static Resolution resolveOutcome(WaitMemberDispatchProof proof, SandboxJobPort port,
+                                     SandboxJobRequestAdapter<?> adapter,
                                      BooleanSupplier admitReplay) {
         if (proof == null || !proof.replayable()) {
             return Resolution.unavailable();
@@ -44,56 +52,45 @@ final class WaitMemberDurableRequestResolver {
         if (proof.workspaceRefused()) {
             return Resolution.refused(proof.workspaceRefusalCode());
         }
-        ExecuteRequest request = parseRequest(proof);
-        if (request == null) {
+        if (!identityMatches(proof, adapter)) {
             log.error("等待成员的完整创建请求与持久身份不一致: operation={}", proof.operationId());
             return Resolution.unavailable();
         }
         try {
-            GetTaskByOperationIdResponse lookup = sandbox.getTaskByOperationId(
-                    GetTaskByOperationIdRequest.newBuilder()
-                            .setOperationId(proof.operationId()).build());
-            if (lookup == null || lookup.hasErrorDetail() || !lookup.getError().isBlank()) {
+            SandboxJobQueryOutcome lookup = port.query(SandboxJobQueryRequest.byOperationId(proof.operationId()));
+            if (lookup.errorDetailPresent() || !lookup.error().isBlank()) {
                 return Resolution.unavailable();
             }
-            if (lookup.getFound()) {
-                String task = matchingTask(proof, lookup.getTaskId(), lookup.getRequestFingerprint());
+            if (lookup.found()) {
+                String task = matchingTask(proof, lookup.taskId(), lookup.requestFingerprint());
                 return task == null ? Resolution.unavailable() : Resolution.task(task);
             }
             // 只有权威的“未找到”才能重发；不完整或矛盾的查询结果保留待下一轮核对。
-            if (!lookup.getTaskId().isBlank() || !lookup.getRequestFingerprint().isBlank()) {
+            if (!lookup.taskId().isBlank() || !lookup.requestFingerprint().isBlank()) {
                 return Resolution.unavailable();
             }
             // 已存在的任务只查回；只有确认不存在、即将重建时才重新核验查询名额。
             if (!admitReplay.getAsBoolean()) return Resolution.unavailable();
-            ExecuteResponse created = sandbox.createTask(request);
-            if (created != null && created.hasWorkspaceResult()) {
-                WorkspaceResult result = created.getWorkspaceResult();
-                if (!WaitMemberDispatchProof.isWorkspaceRefusalCode(result.name())
-                        || created.hasErrorDetail() || !created.getError().isBlank()
-                        || !created.getTaskId().isBlank()
-                        || !created.getRequestFingerprint().isBlank()
-                        || !created.getStatus().isBlank()) {
+            SandboxJobSubmitOutcome created = port.submit(new SandboxJobSubmitRequest(
+                    proof.operationId(), proof.requestFingerprint(), proof.createRequestJson()));
+            if (!created.workspaceRefusalCode().isEmpty()) {
+                // 首轮查询在提交之前；另一次相同操作可能已受理，拒绝后必须再查。
+                SandboxJobQueryOutcome after = port.query(
+                        SandboxJobQueryRequest.byOperationId(proof.operationId()));
+                if (after.errorDetailPresent() || !after.error().isBlank()) {
                     return Resolution.unavailable();
                 }
-                // 首轮查询在 createTask 之前；另一次相同操作可能已受理，拒绝后必须再查。
-                GetTaskByOperationIdResponse after = sandbox.getTaskByOperationId(
-                        GetTaskByOperationIdRequest.newBuilder()
-                                .setOperationId(proof.operationId()).build());
-                if (after == null || after.hasErrorDetail() || !after.getError().isBlank()) {
-                    return Resolution.unavailable();
-                }
-                if (after.getFound()) {
-                    String task = matchingTask(proof, after.getTaskId(), after.getRequestFingerprint());
+                if (after.found()) {
+                    String task = matchingTask(proof, after.taskId(), after.requestFingerprint());
                     return task == null ? Resolution.unavailable() : Resolution.task(task);
                 }
-                return after.getTaskId().isBlank() && after.getRequestFingerprint().isBlank()
-                        ? Resolution.refused(result.name()) : Resolution.unavailable();
+                return after.taskId().isBlank() && after.requestFingerprint().isBlank()
+                        ? Resolution.refused(created.workspaceRefusalCode()) : Resolution.unavailable();
             }
-            if (created == null || created.hasErrorDetail() || !created.getError().isBlank()) {
+            if (!created.error().isBlank()) {
                 return Resolution.unavailable();
             }
-            String task = matchingTask(proof, created.getTaskId(), created.getRequestFingerprint());
+            String task = matchingTask(proof, created.taskId(), created.requestFingerprint());
             return task == null ? Resolution.unavailable() : Resolution.task(task);
         } catch (RuntimeException remoteFailure) {
             log.warn("等待成员查询或重发暂不可用: operation={} reason={}",
@@ -112,18 +109,17 @@ final class WaitMemberDurableRequestResolver {
         return taskId;
     }
 
-    private static ExecuteRequest parseRequest(WaitMemberDispatchProof proof) {
+    /** 冻存请求的身份核对交给工具自己的适配器，本类不认识任何沙箱 RPC 类型。 */
+    private static boolean identityMatches(WaitMemberDispatchProof proof,
+                                           SandboxJobRequestAdapter<?> adapter) {
+        if (adapter == null) {
+            return false;
+        }
         try {
-            ExecuteRequest.Builder builder = ExecuteRequest.newBuilder();
-            JsonFormat.parser().merge(proof.createRequestJson(), builder);
-            ExecuteRequest request = builder.build();
-            if (!proof.operationId().equals(request.getOperationId())
-                    || !proof.requestFingerprint().equals(request.getRequestFingerprint())) {
-                return null;
-            }
-            return request;
-        } catch (Exception invalidRequest) {
-            return null;
+            return adapter.durableIdentityMatches(proof.createRequestJson(),
+                    proof.operationId(), proof.requestFingerprint());
+        } catch (RuntimeException invalidRequest) {
+            return false;
         }
     }
 }

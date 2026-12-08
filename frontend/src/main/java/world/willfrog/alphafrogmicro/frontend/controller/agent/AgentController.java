@@ -1832,6 +1832,10 @@ public class AgentController {
         if (msg.contains("run expired")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 已过期，不能断点续跑，请新建 run");
         }
+        if (msg.contains("retired_scheduler_version") || msg.contains("历史版本运行不再支持")) {
+            // 历史调度器版本的 Run 已经没有任何执行层接手；这是稳定的业务拒绝，不是服务故障。
+            return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "历史版本运行不再支持该操作");
+        }
         if (msg.contains("pause_anchor_disposition_failed")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "暂停未生效：该 run 的工具任务状态刚发生变化，请刷新后重试");
         }
@@ -1867,6 +1871,10 @@ public class AgentController {
         }
         if (msg.contains("run expired")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 已过期，不能断点续跑，请新建 run");
+        }
+        if (msg.contains("retired_scheduler_version") || msg.contains("历史版本运行不再支持")) {
+            // 历史调度器版本的 Run 已经没有任何执行层接手；这是稳定的业务拒绝，不是服务故障。
+            return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "历史版本运行不再支持该操作");
         }
         if (msg.contains("pause_anchor_disposition_failed")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "暂停未生效：该 run 的工具任务状态刚发生变化，请刷新后重试");

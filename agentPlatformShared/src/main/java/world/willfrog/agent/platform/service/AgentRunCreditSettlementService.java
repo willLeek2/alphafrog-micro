@@ -54,7 +54,7 @@ import java.util.concurrent.TimeUnit;
  * <h2>幂等性</h2>
  * <ul>
  *   <li>per-call：{@code (runId, attempt, llmCallId)} 唯一键，由 {@code alphafrog_agent_run_llm_call_credit}
- *       的 unique(idempotency_key) 兜底；重跑只写一次。</li>
+ *       的 unique(idempotency_key) 保证；重跑只写一次。</li>
  *   <li>ledger：{@code {runId}:immediate} / {@code {runId}:delayed} 两条独立 idempotency_key，
  *       落在 unique(biz_type, source_id, idempotency_key) 索引上。</li>
  *   <li>summary：upsert by run_id，重复执行只覆盖 lastSettlementAt 等元数据。</li>
@@ -234,7 +234,7 @@ public class AgentRunCreditSettlementService {
      *
      * <h3>实际扣减</h3>
      * 普通用户在 attempt=1 + 终态时事务化扣减余额（userDao.decreaseCreditByUserIdDecimal
-     * 带 GREATEST(0, ...) 兜底），写负数 delta 的 ledger（balanceBefore/After 来自
+     * 带 GREATEST(0, ...) 保证非负），写负数 delta 的 ledger（balanceBefore/After 来自
      * FOR UPDATE 锁后的真实值）；admin 用户只写审计 ledger，不扣减余额。
      */
     void settleOnce(String runId, String userId, int attempt) {

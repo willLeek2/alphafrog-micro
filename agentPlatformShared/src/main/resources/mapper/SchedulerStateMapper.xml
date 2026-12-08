@@ -6,9 +6,9 @@
     <!--
       调度器全局状态：全局新增暂停状态与跨图轮转轮次。两张表都是「作用域做主键、一行一条事实」。
 
-      容量判定必须在一个事务里「先锁行、再判定、再写」：只读一次、在 Java 里算完再无条件覆盖，
-      两个线程会各自拿旧标记去判定，后写的那个可以把前一个刚做出的暂停或恢复撤销掉。
-      锁行之后读到的才是权威值，「这次有没有改变标记」也才算得准。
+      容量判定是一条原子语句：按本部署与本泳道计数、读同一行里的旧暂停标记、按三条规则算出新标记、
+      写回并返回，全部在同一条语句里完成。同一作用域键上的并发判定由数据库行锁串行，后到者看到
+      前者的值，不存在「两个线程各拿旧标记判定、后写的撤销前一个」的窗口。
     -->
 
     <resultMap id="SchedulerCapacityStateResultMap"
@@ -19,25 +19,9 @@
         <result property="pausedSince" column="paused_since"/>
         <result property="highWatermark" column="high_watermark"/>
         <result property="lowWatermark" column="low_watermark"/>
+        <result property="lastFlip" column="last_flip"/>
         <result property="updatedAt" column="updated_at"/>
     </resultMap>
-
-    <!--
-      取值之前先锁住这一行，供「读—判定—写」三步在同一事务里完成。
-      在 READ COMMITTED 下，被并发更新过的行会在拿到锁之后返回最新已提交版本。
-    -->
-    <select id="lockCapacityState" resultMap="SchedulerCapacityStateResultMap">
-        SELECT scope_key,
-               unfinished_count,
-               add_paused,
-               paused_since,
-               high_watermark,
-               low_watermark,
-               updated_at
-        FROM alphafrog_agent_scheduler_capacity_state
-        WHERE scope_key = #{scopeKey}
-        FOR UPDATE
-    </select>
 
     <select id="loadCapacityState" resultMap="SchedulerCapacityStateResultMap">
         SELECT scope_key,
@@ -46,37 +30,64 @@
                paused_since,
                high_watermark,
                low_watermark,
+               last_flip,
                updated_at
         FROM alphafrog_agent_scheduler_capacity_state
         WHERE scope_key = #{scopeKey}
     </select>
 
     <!--
-      写入一次判定结果：数量、暂停标记、暂停起始时间一起落库。暂停起始时间只在「从没暂停变成暂停」
-      那一刻写入，一直暂停期间保持不变；恢复时清空。
+      判定并记录一次新增暂停状态：计数、读旧标记、算新标记、写回、返回都在这一条语句里。
 
-      只允许在锁行之后调用：这里的写入不带「旧标记」条件，条件由持有行锁的那段事务保证。
+      三条规则：数量到高水位暂停；暂停后回落到低水位才恢复；落在两个水位之间保持原样。
+      last_flip 记录「这一次判定有没有翻转标记」，只服务日志与指标，每次判定覆盖。
+      作用域行不存在时由插入分支自动建行；插入分支的 last_flip 等于初始暂停标记，等价于从
+      「未暂停」翻到该状态。
     -->
-    <select id="applyCapacityDecision" resultMap="SchedulerCapacityStateResultMap"
+    <select id="decideAndRecord" resultMap="SchedulerCapacityStateResultMap"
             affectData="true" flushCache="true">
-        UPDATE alphafrog_agent_scheduler_capacity_state SET
-            unfinished_count = #{unfinishedCount},
-            add_paused = #{paused}::boolean,
+        WITH scoped AS (
+            SELECT COUNT(*) AS unfinished_count
+            FROM alphafrog_agent_run_work_item wi
+            JOIN alphafrog_agent_run r ON r.id = wi.run_id
+            WHERE wi.state NOT IN ('RESULT_COMMITTED', 'EXECUTION_FAILED', 'CANCELED', 'STALE')
+              AND r.deployment_id = #{deploymentId}
+              <choose>
+                <when test="laneTag == null">AND r.lane_tag IS NULL</when>
+                <otherwise>AND r.lane_tag = #{laneTag}</otherwise>
+              </choose>
+        )
+        INSERT INTO alphafrog_agent_scheduler_capacity_state
+            (scope_key, unfinished_count, add_paused, paused_since,
+             high_watermark, low_watermark, last_flip, updated_at)
+        SELECT #{scopeKey}, scoped.unfinished_count,
+               scoped.unfinished_count >= #{highWatermark},
+               CASE WHEN scoped.unfinished_count >= #{highWatermark}
+                    THEN CURRENT_TIMESTAMP END,
+               #{highWatermark}, #{lowWatermark},
+               scoped.unfinished_count >= #{highWatermark},
+               CURRENT_TIMESTAMP
+        FROM scoped
+        ON CONFLICT (scope_key) DO UPDATE SET
+            unfinished_count = EXCLUDED.unfinished_count,
+            last_flip = (alphafrog_agent_scheduler_capacity_state.add_paused IS DISTINCT FROM
+                         CASE WHEN EXCLUDED.unfinished_count >= #{highWatermark} THEN TRUE
+                              WHEN EXCLUDED.unfinished_count &lt;= #{lowWatermark} THEN FALSE
+                              ELSE alphafrog_agent_scheduler_capacity_state.add_paused END),
+            add_paused = CASE WHEN EXCLUDED.unfinished_count >= #{highWatermark} THEN TRUE
+                              WHEN EXCLUDED.unfinished_count &lt;= #{lowWatermark} THEN FALSE
+                              ELSE alphafrog_agent_scheduler_capacity_state.add_paused END,
             paused_since = CASE
-                WHEN #{paused}::boolean THEN COALESCE(paused_since, CURRENT_TIMESTAMP)
-                ELSE NULL
+                WHEN EXCLUDED.unfinished_count >= #{highWatermark} THEN
+                    COALESCE(alphafrog_agent_scheduler_capacity_state.paused_since, CURRENT_TIMESTAMP)
+                WHEN EXCLUDED.unfinished_count &lt;= #{lowWatermark} THEN NULL
+                ELSE alphafrog_agent_scheduler_capacity_state.paused_since
             END,
             high_watermark = #{highWatermark},
             low_watermark = #{lowWatermark},
             updated_at = CURRENT_TIMESTAMP
-        WHERE scope_key = #{scopeKey}
-        RETURNING scope_key,
-                  unfinished_count,
-                  add_paused,
-                  paused_since,
-                  high_watermark,
-                  low_watermark,
-                  updated_at
+        RETURNING scope_key, unfinished_count, add_paused, paused_since,
+                  high_watermark, low_watermark, last_flip, updated_at
     </select>
 
     <select id="advanceRound" resultType="java.lang.Long" affectData="true" flushCache="true">

@@ -22,23 +22,18 @@ public interface RunCancellationMapper {
                          @Param("expectedStatus") String expectedStatus,
                          @Param("snapshotJson") String snapshotJson);
 
-    /** 无活跃异步任务时把运行写成取消终态，并保持旧锚点为空。 */
+    /** 无活跃异步任务时把运行写成取消终态。 */
     int cancelTerminalNoActiveTask(@Param("runId") String runId,
                                    @Param("userId") String userId,
                                    @Param("snapshotJson") String snapshotJson,
                                    @Param("ttlExpiresAt") OffsetDateTime ttlExpiresAt);
-
-    /** 有旧锚点时写取消处置：关闭自动恢复并记账取消，第二版调度同时递增控制版本。 */
-    int persistCancelDisposition(@Param("runId") String runId,
-                                 @Param("expectedStatus") String expectedStatus,
-                                 @Param("expectedOperationId") String expectedOperationId);
 
     int cancelWaitGroups(@Param("runId") String runId);
 
     int cancelRecoveryNotifications(@Param("runId") String runId);
 
     /**
-     * 取消收口：本运行所有非终态工作项按状态一次改成取消，不再比对领取条件。
+     * 取消收尾：本运行所有非终态工作项按状态一次改成取消，不再比对领取条件。
      *
      * <p>逐条条件取消列候选之后、执行之前被抢走的领取，条件取消会未命中。本事务持有运行行锁，
      * 终态写入已经推进控制版本，提交后新领取必然失败；提交前抢先提交的那次领取由这一条覆盖，

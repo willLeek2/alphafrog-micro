@@ -7,6 +7,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException;
 import world.willfrog.agent.platform.wait.WaitGroup;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
@@ -20,13 +21,13 @@ import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelOutcome;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelTaskRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.CancelTaskResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdRequest;
-import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskByOperationIdResponse;
-import world.willfrog.alphafrogmicro.sandbox.idl.OperationCancelTarget;
-import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryOutcome;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobQueryRequest;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobStopOutcome;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobPort.SandboxJobStopRequest;
 
 /**
  * 旧派发调用栈退出后，把创建前已落库、但还没记下 createTask 结果的成员接回。
@@ -45,21 +46,19 @@ import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
 public class PendingPythonMemberRecovery {
     private final WaitGroupStore groups;
     private final NodeWorkItemStore workItems;
-    private final PythonSandboxService sandbox;
     private final ObjectMapper objectMapper;
     private final RunOwnershipGateway ownership;
     private long scanCursor;
 
     @Autowired
-    private ToolJobAnchorService queryAdmission;
+    private ToolJobDispatchStore queryAdmission;
 
     @Autowired
     public PendingPythonMemberRecovery(WaitGroupStore groups, NodeWorkItemStore workItems,
-                                       PythonSandboxService sandbox, ObjectMapper objectMapper,
+                                       ObjectMapper objectMapper,
                                        RunOwnershipGateway ownership) {
         this.groups = groups;
         this.workItems = workItems;
-        this.sandbox = sandbox;
         this.objectMapper = objectMapper;
         this.ownership = ownership;
     }
@@ -98,6 +97,14 @@ public class PendingPythonMemberRecovery {
         }
         WaitGroup group = groups.findGroup(member.getGroupId()).orElse(null);
         if (group == null || !group.getRunId().equals(member.getRunId())) return;
+        // 端口与请求适配器按成员自己携带的工具名取：这里不再认识具体是哪个沙箱工具。
+        SandboxJobAdapters adapters = SandboxJobAdapterRegistry.find(member.getToolName()).orElse(null);
+        SandboxJobPort port = adapters == null ? null : adapters.port();
+        if (port == null || adapters.request() == null) {
+            log.warn("待派发成员的沙箱作业端口没有登记：member={} tool={}",
+                    member.getId(), member.getToolName());
+            return;
+        }
         String durableCallId = DurableToolCallIds.forTool(
                 member.getToolName(), member.getToolCallId(), group.identity().segment());
         try {
@@ -132,9 +139,9 @@ public class PendingPythonMemberRecovery {
             return;
         }
 
-        if (WaitMemberDurableRequestResolver.hasValidRequest(proof)) {
+        if (WaitMemberDurableRequestResolver.hasValidRequest(proof, adapters.request())) {
             WaitMemberDurableRequestResolver.Resolution resolution =
-                    WaitMemberDurableRequestResolver.resolveOutcome(proof, sandbox,
+                    WaitMemberDurableRequestResolver.resolveOutcome(proof, port, adapters.request(),
                             () -> renewQueryReplayClaim(member, group, run, proof));
             if (resolution.workspaceRefusalCode() != null) {
                 groups.recordMemberWorkspaceRefusal(member.getGroupId(), member.getMemberIdentity(),
@@ -157,29 +164,25 @@ public class PendingPythonMemberRecovery {
         }
 
         // 旧版或损坏的完整请求无法重放。同一个成员 ID 始终使用同一取消身份。
-        CancelTaskResponse cancel = sandbox.cancelTask(CancelTaskRequest.newBuilder()
-                .setByOperation(OperationCancelTarget.newBuilder()
-                        .setOperationId(proof.operationId())
-                        .setRequestFingerprint(proof.requestFingerprint()))
-                .setCancelRequestId("wait-member-" + member.getId())
-                .setReason("DISPATCH_WORKER_EXITED")
-                .build());
-        if (cancel == null || cancel.hasErrorDetail() || !cancel.getError().isBlank()
-                || cancel.getOutcome() == CancelOutcome.NOT_FOUND
-                || cancel.getOutcome() == CancelOutcome.CANCEL_OUTCOME_UNSPECIFIED
-                || cancel.getTaskId().isBlank()) return;
+        SandboxJobStopOutcome cancel = port.stop(SandboxJobStopRequest.byOperation(
+                proof.operationId(), proof.requestFingerprint(),
+                "wait-member-" + member.getId(), "DISPATCH_WORKER_EXITED"));
+        if (!cancel.errorCategory().isEmpty() || !cancel.error().isBlank()
+                || "NOT_FOUND".equals(cancel.outcomeName())
+                || "CANCEL_OUTCOME_UNSPECIFIED".equals(cancel.outcomeName())
+                || cancel.taskId().isBlank()) return;
 
-        GetTaskByOperationIdResponse lookup = sandbox.getTaskByOperationId(
-                GetTaskByOperationIdRequest.newBuilder().setOperationId(proof.operationId()).build());
-        if (lookup == null || lookup.hasErrorDetail() || !lookup.getError().isBlank()
-                || !lookup.getFound() || !cancel.getTaskId().equals(lookup.getTaskId())
-                || !proof.requestFingerprint().equals(lookup.getRequestFingerprint())) return;
+        SandboxJobQueryOutcome lookup = port.query(
+                SandboxJobQueryRequest.byOperationId(proof.operationId()));
+        if (lookup.errorDetailPresent() || !lookup.error().isBlank()
+                || !lookup.found() || !cancel.taskId().equals(lookup.taskId())
+                || !proof.requestFingerprint().equals(lookup.requestFingerprint())) return;
 
         if (groups.recoverPendingPythonMember(member.getId(), item.getId(),
                 item.getClaimEpoch(), item.getClaimedBy(), proof.operationId(),
                 proof.requestFingerprint())) {
             log.info("已把旧进程遗留的待派发 Python 成员交给结果接收器：member={} task={}",
-                    member.getId(), lookup.getTaskId());
+                    member.getId(), lookup.taskId());
         }
     }
 
@@ -192,7 +195,8 @@ public class PendingPythonMemberRecovery {
         if (queryAdmission == null) return false;
         try {
             return queryAdmission.renewExecuteQueryReplayClaim(member.getRunId(), member.getGroupId(),
-                    member.getMemberIdentity(), proof.operationId(), proof.requestFingerprint(),
+                    member.getMemberIdentity(), member.getToolName(),
+                    proof.operationId(), proof.requestFingerprint(),
                     proof.createRequestJson(), group.getPlanGeneration(), run.getRunControlVersion());
         } catch (SessionQueryAdmissionException busy) {
             log.info("待派发查询继续保留原请求，下一轮重新准入：member={} code={}", member.getId(), busy.code());

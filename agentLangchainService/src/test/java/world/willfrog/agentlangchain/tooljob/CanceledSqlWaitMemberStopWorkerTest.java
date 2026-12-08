@@ -15,7 +15,11 @@ import world.willfrog.agent.platform.dataanalysis.*;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.wait.*;
+import world.willfrog.agent.tools.dataanalysis.SqlQueryJobRequestAdapter;
 import world.willfrog.agent.tools.dataanalysis.SqlQueryJobResultAdapter;
+import world.willfrog.agent.tools.python.PythonSandboxJobPort;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobObservability;
 import world.willfrog.agent.tools.python.DataAnalysisCapacityProperties;
@@ -51,7 +55,6 @@ class CanceledSqlWaitMemberStopWorkerTest {
     private PythonSandboxService sandbox;
     private DataAnalysisCapacityServiceImpl capacity;
     private DataAnalysisTerminalRecorder recorder;
-    private PythonSandboxDispatchStore sessions;
     private CanceledWaitMemberStopWorker worker;
     private AsyncToolTask task;
     private WaitMember member;
@@ -60,19 +63,24 @@ class CanceledSqlWaitMemberStopWorkerTest {
     @BeforeEach void setUp() {
         tasks = mock(AsyncToolTaskStore.class);
         sandbox = mock(PythonSandboxService.class);
+        SandboxJobAdapterRegistry.clearForTests();
+        PythonSandboxJobRunnerAdapter portRunner = new PythonSandboxJobRunnerAdapter(sandbox, new world.willfrog.agent.tools.sandboxjob.SandboxJobObservability(null));
+        SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
+                new SqlQueryJobRequestAdapter(), portRunner, null, null, null,
+                new PythonSandboxJobPort(sandbox, new world.willfrog.agent.tools.python.PythonSandboxJobRequestAdapter(),
+                        portRunner, null)));
         recorder = mock(DataAnalysisTerminalRecorder.class);
-        sessions = mock(PythonSandboxDispatchStore.class);
         DataAnalysisCapacityProperties limits = new DataAnalysisCapacityProperties();
         limits.setMaxUnits(1); limits.setMaxActive(1);
         capacity = spy(new DataAnalysisCapacityServiceImpl(limits));
         WaitMemberSettlement settlement = new WaitMemberSettlement(capacity, recorder, json);
-        settlement.setDispatchStore(sessions);
         groups = mock(WaitGroupStore.class);
         RunOwnershipGateway ownership = mock(RunOwnershipGateway.class);
         when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity("beta", "gen-" + "a".repeat(64)));
+        when(ownership.currentDeploymentId()).thenReturn("beta");
         AgentRun run = new AgentRun(); run.setId(RUN); run.setStatus(AgentRunStatus.CANCELED); run.setLaneTag("sql-stop-lane");
         when(ownership.findOwnedRun(RUN)).thenReturn(run);
-        worker = new CanceledWaitMemberStopWorker(tasks, groups, sandbox, settlement, json,
+        worker = new CanceledWaitMemberStopWorker(tasks, groups, settlement, json,
                 ownership, mock(DualPoolRunAdmissionRegistry.class),
                 new DualPoolSchedulerSettings(null, new MockEnvironment()), 2, 120, 5, 30);
         member = new WaitMember(); member.setId(JOB_ID); member.setGroupId(7L); member.setRunId(RUN);
@@ -223,7 +231,6 @@ class CanceledSqlWaitMemberStopWorkerTest {
         assertThat((Integer) ReflectionTestUtils.invokeMethod(capacity, "usedUnitsSnapshot")).isEqualTo(1);
         verify(capacity, never()).releaseReservation(argThat(request -> request.reservation().identity().equals(next.identity())));
         verify(tasks).finishStop(eq(JOB_ID), anyString(), eq(1L), any());
-        verify(sessions).clearActive(RUN, operation.operationId());
     }
 
     @Test void alreadyFinishedSqlBusinessFailureReleasesCapacityWithoutRevivingCanceledMember() throws Exception {

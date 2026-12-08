@@ -52,7 +52,7 @@ public final class SandboxJobResponses {
     /**
      * 构造 {@code ok=false} 的 JSON 工具响应（全参版本）。
      *
-     * <p>失败类别：{@code category} 传 null 时按 {@link ToolFailureCategory#of(String)} 兜底映射，
+     * <p>失败类别：{@code category} 传 null 时按 {@link ToolFailureCategory#of(String)} 默认映射，
      * 构造点已知更细事实（HTTP 状态、失败分支）时传显式类别覆盖；非故障结果族解析为 null 时
      * error 里不写 {@code category} 字段。code/ok 语义与既有信封一致。</p>
      */
@@ -91,8 +91,8 @@ public final class SandboxJobResponses {
     }
 
     /**
-     * 16KB UTF-8 安全截断（含后缀），与 ToolJobFinalizer 的终态预览同一算法：
-     * 超限时按字节截到上限减后缀长度，回退到 UTF-8 字符边界，再拼「…(truncated)」。
+     * 16KB UTF-8 安全截断（含后缀），与终态结果预览同一算法：
+     * 超限时按字节截到上限减后缀长度，回退到 UTF-8 字符范围，再拼「…(truncated)」。
      * 恢复注入给模型看的载荷预览统一走这里，避免多处拷贝漂移。
      */
     public static String boundedPreview(String s) {

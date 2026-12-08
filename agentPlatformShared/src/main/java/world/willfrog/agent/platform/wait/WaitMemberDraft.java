@@ -1,6 +1,7 @@
 package world.willfrog.agent.platform.wait;
 
 import lombok.Data;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 
 /**
  * 整组落库时的一个成员。
@@ -16,6 +17,8 @@ public class WaitMemberDraft {
     /** 模型给出的工具调用身份，可能为空。 */
     private final String toolCallId;
     private final String toolName;
+    /** 写任务行时的种类；内联成员为 null。 */
+    private final AsyncToolTaskKind jobKind;
     /**
      * 异步外部作业身份，可能为空。
      *
@@ -24,7 +27,8 @@ public class WaitMemberDraft {
      */
     private final String externalOperationId;
 
-    public WaitMemberDraft(int memberSeq, String toolCallId, String toolName, String externalOperationId) {
+    public WaitMemberDraft(int memberSeq, String toolCallId, String toolName,
+                           AsyncToolTaskKind jobKind, String externalOperationId) {
         if (memberSeq < 0) {
             throw new IllegalArgumentException("成员原始序号不能是负数：" + memberSeq);
         }
@@ -34,6 +38,12 @@ public class WaitMemberDraft {
         this.memberSeq = memberSeq;
         this.toolCallId = toolCallId;
         this.toolName = toolName;
+        this.jobKind = jobKind;
         this.externalOperationId = externalOperationId;
+    }
+
+    /** 兼容旧调用：只用于不落任务行的测试替身，生产写库路径必须显式给种类。 */
+    public WaitMemberDraft(int memberSeq, String toolCallId, String toolName, String externalOperationId) {
+        this(memberSeq, toolCallId, toolName, AsyncToolTaskKind.SYNC_TOOL, externalOperationId);
     }
 }

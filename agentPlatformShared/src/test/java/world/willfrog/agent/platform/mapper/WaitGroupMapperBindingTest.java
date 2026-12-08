@@ -231,7 +231,7 @@ class WaitGroupMapperBindingTest {
                 .contains("'READY'")
                 .contains("g.recovery_generation + 1")
                 .contains("INSERT INTO alphafrog_agent_run_recovery_notification");
-        assertThat(sql).as("通知只写一条靠唯一约束兜底")
+        assertThat(sql).as("通知只写一条靠唯一约束保证")
                 .contains("ON CONFLICT (group_id, recovery_generation) DO NOTHING");
         assertThat(sql).as("外部作业身份给了就必须对上，两边都是空也只算同一成员")
                 .contains("t.external_operation_id = ?::varchar")

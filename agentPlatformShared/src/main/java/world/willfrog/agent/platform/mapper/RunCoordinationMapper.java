@@ -15,7 +15,7 @@ import java.util.List;
  * 份候选里，每条记录自己带着冻结版本，由调用方按版本路由；分池会变成每种版本各取一份批次，谈不上共用
  * 轮转。旧版本的 Run 由旧引擎服务，不进这份候选——进来了也永远没人接走，只会白占扫描条数。</p>
  *
- * <p>写入分两类。版本与计划代际一律从 Run 主表派生，调用方说了不算；「推进」与「延期」都带期望值做
+ * <p>写入分两类。版本与计划代际一律从 Run 主表计算，调用方说了不算；「推进」与「延期」都带期望值做
  * 条件更新，并且只前进不后退——迟到的旧线程、旧轮次、旧计划代际必须影响 0 行，而不是把新事实改回旧事实。
  * 期望值里既有资格记录上的计划代际，也有父 Run 上的当前代际：记录可能还没来得及同步，只比记录会让
  * 升代之后的旧回合照样写成功。</p>
@@ -80,22 +80,6 @@ public interface RunCoordinationMapper {
                            @Param("fencingToken") long fencingToken);
 
     /**
-     * 旧版本 Run 交给旧入口这一步的记账：与上面两条同形，但不带服务所有权条件。
-     *
-     * <p>授权来源不同：这一笔由「本进程刚决定把这条旧 Run 交给旧入口」这个动作授权，
-     * 双池这一层对它从来没有所有权，所以没有 token 可核。</p>
-     */
-    int markHandoffServed(@Param("runId") String runId, @Param("roundNumber") long roundNumber,
-                          @Param("expectedPlanGeneration") int expectedPlanGeneration);
-
-    /** 旧版本候选按所有权原因推后一步的记账：同上，不带服务所有权条件。 */
-    int deferHandoff(@Param("runId") String runId,
-                     @Param("deferReason") String deferReason,
-                     @Param("nextVisibleAt") OffsetDateTime nextVisibleAt,
-                     @Param("expectedPlanGeneration") int expectedPlanGeneration,
-                     @Param("expectedServedRound") long expectedServedRound);
-
-    /**
      * 这一轮可以被协调的 Run：双池家族一份候选，按最近协调轮次升序，已结束与取消中的 Run 不参与。
      *
      * <p>候选里只有双池家族：旧版本的 Run 归旧引擎，混进来只会占满扫描条数。</p>
@@ -108,7 +92,7 @@ public interface RunCoordinationMapper {
      * <p>存活状态、到期条件与排序与 {@link #scanDue} 相同；再按 Run 主表上的部署编号
      * 和泳道标记过滤。泳道标记为空时只取主表上 {@code lane_tag} 为空的行。</p>
      */
-    List<RunCoordination> scanDueForDeployment(@Param("deploymentId") String deploymentId,
+    List<RunCoordination> scanDueInScope(@Param("deploymentId") String deploymentId,
                                                @Param("laneTag") String laneTag,
                                                @Param("limit") int limit);
 

@@ -147,21 +147,6 @@ class MybatisNodeWorkItemActivityTest {
     }
 
     @Test
-    void crashedWorkerRequeueReleasesOldEpochBeforeAnotherClaimCanAdvanceTheRow() {
-        NodeWorkItem old = item("EXECUTING", 3);
-        old.setClaimedBy("exited-worker");
-        when(mapper.findByIdentity("run-a", 1, "node-a", 0, 0)).thenReturn(old);
-        when(mapper.requeueInterruptedToolJob(anyString(), anyInt(), anyString(), anyInt(), anyInt(),
-                anyLong(), anyLong(), anyInt(), anyString())).thenReturn(1);
-        assertThat(store.requeueInterruptedToolJob(identity,
-                new NodeWorkItemVersions(2, 0, 3), "operation-a").applied()).isTrue();
-        var order = inOrder(mapper, activity);
-        order.verify(mapper).requeueInterruptedToolJob(anyString(), anyInt(), anyString(), anyInt(), anyInt(),
-                anyLong(), anyLong(), anyInt(), anyString());
-        order.verify(activity).releaseNode(old, 3);
-    }
-
-    @Test
     void finishedWorkerReleasesItsOwnEpochEvenAfterAnotherWorkerClaimedTheSameRow() {
         NodeWorkItem next = item("EXECUTING", 4);
         when(mapper.findByIdentity("run-a", 1, "node-a", 0, 0)).thenReturn(next);

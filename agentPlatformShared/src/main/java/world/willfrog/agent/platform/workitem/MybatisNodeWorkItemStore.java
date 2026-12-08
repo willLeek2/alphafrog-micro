@@ -173,55 +173,6 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
 
     @Override
     @Transactional
-    public NodeWorkItemMutationResult suspendForToolJob(NodeWorkItemIdentity identity,
-                                                        NodeWorkItemVersions versions,
-                                                        String claimant,
-                                                        String operationId,
-                                                        String toolCallId,
-                                                        int attempt) {
-        requireClaimant(claimant);
-        NodeWorkItem before = activityBefore(identity);
-        int rows = mapper.suspendForToolJob(identity.runId(), identity.planGeneration(), identity.nodeId(),
-                identity.nodeAttempt(), identity.segmentSequence(), versions.contextVersion(),
-                versions.runControlVersion(), versions.claimEpoch(), claimant, operationId, toolCallId, attempt);
-        return rows == 1 ? NodeWorkItemMutationResult.success()
-                : rejectWithEpochCheck(identity, versions, versions.claimEpoch(), operationId);
-    }
-
-    @Override
-    @Transactional
-    public NodeWorkItemMutationResult promoteToolJobResumable(NodeWorkItemIdentity identity,
-                                                              NodeWorkItemVersions versions,
-                                                              String operationId,
-                                                              String anchorJson,
-                                                              String resumePayloadJson) {
-        NodeWorkItem before = activityBefore(identity);
-        int rows = mapper.promoteToolJobResumable(identity.runId(), identity.planGeneration(), identity.nodeId(),
-                identity.nodeAttempt(), identity.segmentSequence(), versions.contextVersion(),
-                versions.runControlVersion(), versions.claimEpoch(), operationId,
-                objectPayload(anchorJson), objectPayload(resumePayloadJson));
-        return rows == 1 ? NodeWorkItemMutationResult.success()
-                : rejectWithEpochCheck(identity, versions, versions.claimEpoch(), operationId);
-    }
-
-    @Override
-    @Transactional
-    public NodeWorkItemMutationResult commitResumedToolJobResult(NodeWorkItemIdentity identity,
-                                                                 NodeWorkItemVersions versions,
-                                                                 String operationId,
-                                                                 String payloadPatchJson,
-                                                                 String externalSideEffectRef) {
-        NodeWorkItem before = activityBefore(identity);
-        int rows = mapper.commitResumedToolJobResult(identity.runId(), identity.planGeneration(), identity.nodeId(),
-                identity.nodeAttempt(), identity.segmentSequence(), versions.contextVersion(),
-                versions.runControlVersion(), versions.claimEpoch(), operationId,
-                objectPayload(payloadPatchJson));
-        return rows == 1 ? NodeWorkItemMutationResult.success()
-                : rejectWithEpochCheck(identity, versions, versions.claimEpoch(), externalSideEffectRef);
-    }
-
-    @Override
-    @Transactional
     public NodeWorkItemMutationResult requeueAbandonedClaim(NodeWorkItemIdentity identity,
                                                             NodeWorkItemVersions versions,
                                                             ServiceOwnershipFence fence,
@@ -240,28 +191,6 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
             return NodeWorkItemMutationResult.success();
         }
         return rejectWithEpochCheck(identity, versions, versions.claimEpoch(), null);
-    }
-
-    @Override
-    @Transactional
-    public NodeWorkItemMutationResult requeueInterruptedToolJob(NodeWorkItemIdentity identity,
-                                                                NodeWorkItemVersions versions,
-                                                                String operationId) {
-        NodeWorkItem before = activityBefore(identity);
-        int rows = mapper.requeueInterruptedToolJob(
-                identity.runId(), identity.planGeneration(), identity.nodeId(),
-                identity.nodeAttempt(), identity.segmentSequence(), versions.contextVersion(),
-                versions.runControlVersion(), versions.claimEpoch(), operationId);
-        if (rows == 1) {
-            // 重排与旧代际归还必须在同一事务：新领取会抬高行上的 claim_epoch，
-            // 周期对账再也找不到旧代际。归还按 (工作项 ID, 领取代际) 幂等，
-            // 原执行者若仍在 finally 里再归还一次也是空操作。
-            if (activityBudget != null && before != null) {
-                activityBudget.releaseNode(before, versions.claimEpoch());
-            }
-            return NodeWorkItemMutationResult.success();
-        }
-        return rejectWithEpochCheck(identity, versions, versions.claimEpoch(), operationId);
     }
 
     @Override
@@ -457,6 +386,14 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
     }
 
     @Override
+    public int countUnfinishedByDeployment(String deploymentId, String laneTag) {
+        if (deploymentId == null || deploymentId.isBlank()) {
+            throw new IllegalArgumentException("部署标识不能为空");
+        }
+        return mapper.countUnfinishedByDeployment(deploymentId, laneTag);
+    }
+
+    @Override
     public int countUnfinishedByRun(String runId) {
         return mapper.countUnfinishedByRun(runId);
     }
@@ -506,7 +443,7 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
     }
 
     @Override
-    public List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
+    public List<NodeWorkItem> listUnfinishedByRunSchedulerVersionInScope(
             SchedulerVersion schedulerVersion,
             String deploymentId,
             String laneTag,
@@ -515,16 +452,16 @@ public class MybatisNodeWorkItemStore implements NodeWorkItemStore {
         if (limit <= 0) {
             throw new IllegalArgumentException("扫描条数必须为正数：" + limit);
         }
-        return mapper.listUnfinishedByRunSchedulerVersionForDeployment(
+        return mapper.listUnfinishedByRunSchedulerVersionInScope(
                 schedulerVersion.name(), deploymentId, laneTag, limit);
     }
 
     @Override
-    public int countUnfinishedByRunSchedulerVersionForDeployment(SchedulerVersion schedulerVersion,
+    public int countUnfinishedByRunSchedulerVersionInScope(SchedulerVersion schedulerVersion,
                                                                  String deploymentId,
                                                                  String laneTag) {
         requireVersion(schedulerVersion);
-        return mapper.countUnfinishedByRunSchedulerVersionForDeployment(
+        return mapper.countUnfinishedByRunSchedulerVersionInScope(
                 schedulerVersion.name(), deploymentId, laneTag);
     }
 

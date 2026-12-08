@@ -221,6 +221,23 @@ public class PromoteDatasetTool {
                         Map.of());
             }
 
+            // 本次改造：登记接口本身不幂等，分段重跑或模型重复调用会生成第二个同名对象。
+            // 先按当前用户与名称查已有平台对象；命中就返回已有卡片，不再调用登记接口。
+            DataObjectCard existing = dataFrogObjectClient.listMyDataObjects(userId).stream()
+                    .filter(candidate -> safeName.equals(candidate.getName()))
+                    .findFirst()
+                    .orElse(null);
+            if (existing != null) {
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("platform_object_id", existing.getId());
+                data.put("name", existing.getName());
+                data.put("version", existing.getCurrentVersion());
+                data.put("row_count", existing.getRowCount());
+                data.put("dataset_number", entry.number());
+                data.put("note", "同名平台对象已存在，直接返回已有卡片，未重复登记");
+                return ok(data);
+            }
+
             // RegisterDataObject 直登（无审核分支）。方案 D4-4 固定字段 + 必填约定字段
             // （description / semantic_refs / primary_key / coverage_scope / coverage_start /
             // coverage_end / frequency，bob d61398da：字段带齐，不放宽服务端 ConventionValidator；

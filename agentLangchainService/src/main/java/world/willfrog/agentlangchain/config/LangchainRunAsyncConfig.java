@@ -9,10 +9,12 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import world.willfrog.agent.platform.capacity.SchedulerBackpressureProbe;
 import world.willfrog.agent.platform.capacity.SchedulerCapacityMetrics;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
+import world.willfrog.agent.platform.capacity.SchedulerStateStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
+import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 
 import java.util.concurrent.ThreadPoolExecutor;
 
@@ -131,11 +133,25 @@ public class LangchainRunAsyncConfig {
     @Bean
     public SchedulerBackpressureProbe schedulerBackpressureProbe(
             NodeWorkItemStore store,
+            SchedulerStateStore stateStore,
             DualPoolDispatcher dispatcher,
-            DualPoolSchedulerSettings settings) {
+            DualPoolSchedulerSettings settings,
+            RunOwnershipGateway ownership) {
         // 上限按需取：这个值允许在运行期改，读数与协调回合看到的必须是同一个数。
-        return new SchedulerBackpressureProbe(store, dispatcher,
-                () -> settings.perRunUnfinishedLimit().intValue());
+        // 部署身份缺失时不拖垮指标抓取：本泳道两个字段显示为空（未知）。
+        return new SchedulerBackpressureProbe(store, stateStore,
+                () -> {
+                    try {
+                        return ownership.requireIdentity().deploymentId();
+                    } catch (RuntimeException missingIdentity) {
+                        return null;
+                    }
+                },
+                settings::processLaneTag,
+                dispatcher,
+                () -> settings.perRunUnfinishedLimit().intValue(),
+                // 不限模式下判定与容量行都跳过，读数里的本泳道暂停标记要报空，不能拿旧值冒充。
+                () -> settings.capacityUnlimited());
     }
 
     @Bean

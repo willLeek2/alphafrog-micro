@@ -4,6 +4,8 @@ import world.willfrog.agent.platform.dataanalysis.CanonicalSandboxCreateSpec;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisEstimate;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
 
+import java.util.Objects;
+
 /**
  * 请求适配器：把工具入参变成可幂等、可重放、可指纹的创建请求。
  *
@@ -35,6 +37,31 @@ public interface SandboxJobRequestAdapter<REQ> {
 
     /** 把锚点里冻存的 createRequestJson 解析回创建请求，供 PREPARING 恢复重放。 */
     REQ parseStoredCreateRequest(String createRequestJson);
+
+    /** 创建请求里的外部作业身份；恢复时用它核对冻存的请求属于这一次调用。 */
+    String operationId(REQ request);
+
+    /**
+     * 冻存的完整创建请求是否仍属于这次调用：解析得出来，且操作号与请求指纹都一致。
+     *
+     * <p>身份校验放在适配器里，恢复链路只依赖 {@link SandboxJobPort} 与适配器，不直接认识
+     * 某个沙箱工具自己的 RPC 类型。解析失败或字段对不上都返回 false，调用方按不可重放处理。</p>
+     */
+    default boolean durableIdentityMatches(String createRequestJson, String operationId,
+                                           String requestFingerprint) {
+        if (createRequestJson == null || createRequestJson.isBlank()) {
+            return false;
+        }
+        REQ request;
+        try {
+            request = parseStoredCreateRequest(createRequestJson);
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+        return Objects.equals(operationId == null ? "" : operationId, operationId(request))
+                && Objects.equals(requestFingerprint == null ? "" : requestFingerprint,
+                        requestFingerprint(request));
+    }
 
     /** 恢复注入结果时给模型看的载荷预览（截断后的代码或语句文本）。 */
     String payloadPreview(String createRequestJson);

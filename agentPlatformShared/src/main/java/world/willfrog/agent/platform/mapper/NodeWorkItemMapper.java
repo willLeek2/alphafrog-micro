@@ -120,52 +120,6 @@ public interface NodeWorkItemMapper {
                             @Param("claimEpoch") int claimEpoch,
                             @Param("payloadPatchJson") String payloadPatchJson);
 
-    int suspendForToolJob(@Param("runId") String runId,
-                          @Param("planGeneration") int planGeneration,
-                          @Param("nodeId") String nodeId,
-                          @Param("nodeAttempt") int nodeAttempt,
-                          @Param("segmentSequence") int segmentSequence,
-                          @Param("contextVersion") long contextVersion,
-                          @Param("runControlVersion") long runControlVersion,
-                          @Param("claimEpoch") int claimEpoch,
-                          @Param("claimedBy") String claimedBy,
-                          @Param("operationId") String operationId,
-                          @Param("toolCallId") String toolCallId,
-                          @Param("attempt") int attempt);
-
-    int promoteToolJobResumable(@Param("runId") String runId,
-                                @Param("planGeneration") int planGeneration,
-                                @Param("nodeId") String nodeId,
-                                @Param("nodeAttempt") int nodeAttempt,
-                                @Param("segmentSequence") int segmentSequence,
-                                @Param("contextVersion") long contextVersion,
-                                @Param("runControlVersion") long runControlVersion,
-                                @Param("claimEpoch") int claimEpoch,
-                                @Param("operationId") String operationId,
-                                @Param("anchorJson") String anchorJson,
-                                @Param("resumePayloadJson") String resumePayloadJson);
-
-    int commitResumedToolJobResult(@Param("runId") String runId,
-                                   @Param("planGeneration") int planGeneration,
-                                   @Param("nodeId") String nodeId,
-                                   @Param("nodeAttempt") int nodeAttempt,
-                                   @Param("segmentSequence") int segmentSequence,
-                                   @Param("contextVersion") long contextVersion,
-                                   @Param("runControlVersion") long runControlVersion,
-                                   @Param("claimEpoch") int claimEpoch,
-                                   @Param("operationId") String operationId,
-                                   @Param("payloadPatchJson") String payloadPatchJson);
-
-    int requeueInterruptedToolJob(@Param("runId") String runId,
-                                  @Param("planGeneration") int planGeneration,
-                                  @Param("nodeId") String nodeId,
-                                  @Param("nodeAttempt") int nodeAttempt,
-                                  @Param("segmentSequence") int segmentSequence,
-                                  @Param("contextVersion") long contextVersion,
-                                  @Param("runControlVersion") long runControlVersion,
-                                  @Param("claimEpoch") int claimEpoch,
-                                  @Param("operationId") String operationId);
-
     /**
      * 把一段死在「已领取/执行中」的分段放回可领取状态（启动恢复与遗留接管专用）。
      *
@@ -299,15 +253,20 @@ public interface NodeWorkItemMapper {
      * <p>未完成状态过滤与 {@link #listUnfinishedByRunSchedulerVersion} 相同。泳道标记为空时
      * 只取主表上 {@code lane_tag} 为空的行。</p>
      */
-    List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
+    List<NodeWorkItem> listUnfinishedByRunSchedulerVersionInScope(
             @Param("schedulerVersion") String schedulerVersion,
             @Param("deploymentId") String deploymentId,
             @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
     /** 按 Run 的调度器版本统计未完成分段，再限定在本进程所属的部署身份与泳道。 */
-    int countUnfinishedByRunSchedulerVersionForDeployment(
+    int countUnfinishedByRunSchedulerVersionInScope(
             @Param("schedulerVersion") String schedulerVersion,
+            @Param("deploymentId") String deploymentId,
+            @Param("laneTag") String laneTag);
+
+    /** 本部署、本泳道下的未完成分段数，不按调度器版本过滤。 */
+    int countUnfinishedByDeployment(
             @Param("deploymentId") String deploymentId,
             @Param("laneTag") String laneTag);
 

@@ -30,7 +30,9 @@ public final class SandboxJobAdapterRegistry {
 
     /**
      * Spring 多上下文场景的登记：同一 JVM 里第二个上下文会构造出另一束实例。
-     * 同名且四个适配器及终态回调类完全相同时保留先来者（接线等价），否则按重复登记失败。
+     * 同名且四个适配器、终态回调类与作业端口类完全相同时保留先来者（接线等价），
+     * 否则按重复登记失败。端口必须一起比：先登记了不带端口的兼容实例、随后真实带端口的
+     * 实例被判等价跳过，会让按工具名取端口拿不到东西。
      */
     public static synchronized void registerEquivalent(SandboxJobAdapters adapters) {
         SandboxJobAdapters existing = ADAPTERS.get(adapters.toolName());
@@ -50,9 +52,17 @@ public final class SandboxJobAdapterRegistry {
                 : adapters.terminalFormatContextFactory() != null
                   && existing.terminalFormatContextFactory().getClass()
                      == adapters.terminalFormatContextFactory().getClass());
+        equivalent = equivalent && (existing.port() == null
+                ? adapters.port() == null
+                : adapters.port() != null && existing.port().getClass() == adapters.port().getClass());
         if (!equivalent) {
             throw new IllegalStateException("工具 " + adapters.toolName() + " 的适配器束被重复登记");
         }
+    }
+
+    /** 按工具名（任务类型）取统一的沙箱作业端口；没有登记或没实现端口时返回空。 */
+    public static Optional<SandboxJobPort> findPort(String toolName) {
+        return find(toolName).map(SandboxJobAdapters::port).filter(java.util.Objects::nonNull);
     }
 
     public static Optional<SandboxJobAdapters> find(String toolName) {

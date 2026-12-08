@@ -19,6 +19,8 @@ public class SchedulerCapacityState {
     private OffsetDateTime pausedSince;
     private Integer highWatermark;
     private Integer lowWatermark;
+    /** 最近一次判定是否翻转；只服务日志与指标，每次判定由同一条语句覆盖。 */
+    private Boolean lastFlip;
     private OffsetDateTime updatedAt;
 
     public boolean paused() {

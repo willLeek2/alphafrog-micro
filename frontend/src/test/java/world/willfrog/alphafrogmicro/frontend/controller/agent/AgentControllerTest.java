@@ -3,6 +3,7 @@ package world.willfrog.alphafrogmicro.frontend.controller.agent;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.apache.dubbo.rpc.RpcException;
 import org.mockito.ArgumentCaptor;
 import org.springframework.security.core.Authentication;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -339,6 +340,28 @@ class AgentControllerTest {
         verify(agentDubboService).sendMessage(captor.capture());
         assertEquals("{\"x\":1}", captor.getValue().getContextOverride());
         assertEquals(false, captor.getValue().getStream());
+    }
+
+    @Test
+    void pause_shouldMapRetiredSchedulerVersionToAClearBusinessRejection() {
+        when(agentDubboService.pauseRun(any())).thenThrow(
+                new RpcException("retired_scheduler_version: 历史版本运行不再支持该操作"));
+
+        var response = controller.pause(authentication, "run-1");
+
+        assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
+        assertEquals("历史版本运行不再支持该操作", response.getMessage());
+    }
+
+    @Test
+    void resume_shouldMapRetiredSchedulerVersionToAClearBusinessRejection() {
+        when(agentDubboService.resumeRun(any())).thenThrow(
+                new RpcException("retired_scheduler_version: 历史版本运行不再支持该操作"));
+
+        var response = controller.resume(authentication, "run-1", null);
+
+        assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
+        assertEquals("历史版本运行不再支持该操作", response.getMessage());
     }
 
     @Test

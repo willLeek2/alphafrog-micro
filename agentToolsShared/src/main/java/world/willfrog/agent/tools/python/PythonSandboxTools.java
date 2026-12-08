@@ -151,7 +151,7 @@ public class PythonSandboxTools {
     /**
      * 014-new-03：收割产物落盘与幂等登记的公共实现。三个终态出口共用：
      * 本类的 terminalSideEffect 回调、TerminalFormatContextFactory、
-     * ToolJobFinalizer 挂起恢复路径；可选注入，纯单元测试未接 Spring 时为 null。
+     * WaitMemberResultReceiver 的挂起恢复路径；可选注入，纯单元测试未接 Spring 时为 null。
      */
     @Autowired(required = false)
     private RunOutputArtifactHarvester runOutputArtifactHarvester;
@@ -182,8 +182,6 @@ public class PythonSandboxTools {
     @Autowired(required = false)
     private DataAnalysisCapacityProperties dataAnalysisCapacityProperties;
 
-    @Autowired(required = false)
-    private PythonSandboxDispatchStore pythonSandboxDispatchStore;
 
     @Autowired
     private PythonRiskReviewService pythonRiskReviewService;
@@ -210,15 +208,6 @@ public class PythonSandboxTools {
 
     @Value("${sandbox.runtime-environment-version:python-sandbox-v1}")
     private String runtimeEnvironmentVersion = "python-sandbox-v1";
-
-    /**
-     * 生产环境的安全开关，默认 false。容量组件接线不完整时直接拒绝创建，
-     * 不允许悄悄降级到不带容量管理的老创建路径（老路径没有名额预留、
-     * 没有 operationId，重复请求无法去重）。只允许在明确标注的非生产
-     * 测试夹具里打开，绝不能指向生产网关。
-     */
-    @Value("${sandbox.create.allow-legacy-without-capacity:false}")
-    private boolean allowLegacyWithoutCapacity = false;
 
     /**
      * 014-new-03：收割开关开启时的单文件收割上限（字节）。与下载侧上限同一配置键、
@@ -271,9 +260,13 @@ public class PythonSandboxTools {
             synchronized (this) {
                 current = sandboxJobAdapters;
                 if (current == null) {
+                    PythonSandboxJobRequestAdapter requestAdapter = new PythonSandboxJobRequestAdapter();
+                    SandboxJobObservability observability = observability();
+                    PythonSandboxJobRunnerAdapter runnerAdapter =
+                            new PythonSandboxJobRunnerAdapter(pythonSandboxService, observability);
                     current = new SandboxJobAdapters(
-                            new PythonSandboxJobRequestAdapter(),
-                            new PythonSandboxJobRunnerAdapter(pythonSandboxService, observability()),
+                            requestAdapter,
+                            runnerAdapter,
                             new PythonSandboxJobResultAdapter(financeToolResultFormatter, financeResultModelAdapter, terminalPromptTexts),
                             new PythonSandboxJobMeteringAdapter(objectMapper),
                             (context, terminal) -> {
@@ -287,7 +280,9 @@ public class PythonSandboxTools {
                                 return extractFinanceIfPresent(
                                         context.runId(), context.userId(), context.todoId(), context.toolCallId(),
                                         terminal.statusName(), (TaskResultResponse) terminal.nativePayload());
-                            });
+                            },
+                            new PythonSandboxJobPort(pythonSandboxService, requestAdapter, runnerAdapter,
+                                    observability));
                     sandboxJobAdapters = current;
                 }
             }
@@ -320,26 +315,9 @@ public class PythonSandboxTools {
     /** 生命周期框架的共享依赖束：每次调用现组，字段的可空语义与既有 null 检查一致。 */
     private SandboxToolJobLifecycle.LifecycleDeps lifecycleDeps() {
         return new SandboxToolJobLifecycle.LifecycleDeps(
-                pythonSandboxDispatchStore, dataAnalysisCapacityService, dataAnalysisTerminalRecorder,
+                dataAnalysisCapacityService, dataAnalysisTerminalRecorder,
                 waitGroupStore, toolJobFaultInjector, observability(), objectMapper,
                 POLL_INTERVAL_MS, DAG_LEASE_RENEW_AHEAD_MILLIS, fastPathMs);
-    }
-
-    /**
-     * finance 记录通道是 executePython 的自有终态副作用；框架在结果格式化前回调这里。
-     * 014-new-03：同一回调里先做收割产物落袋（生产同步/DAG 阻塞路径的收割挂钩点），
-     * 再处理 finance——收割失败只记 warn 不抛出，finance 的失败语义保持原样；
-     * 反过来把收割放 finance 之后，会让 finance 异常连带丢掉本可落袋的产物。
-     */
-    private SandboxToolJobLifecycle.TerminalSideEffect terminalSideEffect() {
-        return (runId, identity, anchor, view) -> {
-            if (runOutputArtifactHarvester != null) {
-                runOutputArtifactHarvester.harvest(runId, AgentContext.getUserId(),
-                        (TaskResultResponse) view.nativePayload());
-            }
-            return processFinanceResult(
-                    runId, identity, anchor, view.statusName(), (TaskResultResponse) view.nativePayload());
-        };
     }
 
     /** 每次工具调用都按当前 Run 的持久快照读取，避免热配置改变旧 Run 的磁盘语义。 */
@@ -762,90 +740,12 @@ public class PythonSandboxTools {
                 return submitForWaitGroup(waitGroupMember, subSnapshot, allDatasets,
                         resolvedManifests, legacyRequest, timeout, toolStartMs);
             }
-            if (dataIntenseWiringAvailable()) {
-                return executeDataIntense(
-                        runId, subSnapshot, allDatasets, resolvedManifests,
-                        legacyRequest, timeout, toolStartMs);
-            }
-
-            // 生产环境不允许悄悄降级到不带容量管理的老创建路径：
-            // 在调用网关之前就失败。对外的错误保持不变，接线细节只进运维日志。
-            if (!allowLegacyWithoutCapacity) {
-                log.error("sandbox.create.wiringIncomplete: production refuses "
-                        + "Legacy create; capacityWiringPresent={}; "
-                        + "nonProductionSwitch=sandbox.create.allow-legacy-without-capacity",
-                        dataIntenseWiringAvailable());
-                emitSandboxToolTotal(toolStartMs, "ERROR", "SANDBOX_CAPACITY_WIRING_INCOMPLETE");
-                return fail(
-                        "executePython",
-                        "SANDBOX_CAPACITY_WIRING_INCOMPLETE",
-                        policy("pythonLegacyWiringAdvice"),
-                        Map.of());
-            }
-            log.warn("sandbox.create.legacyWithoutCapacity: allow-legacy-without-capacity=true "
-                    + "(NON-PRODUCTION: no global capacity admission, no operationId recovery; "
-                    + "must also enable companion Gateway/Python switches as a group)");
-
-            long createStartMs = System.currentTimeMillis();
-            installDebugRpcAttachments();
-            ExecuteResponse createResp = pythonSandboxService.createTask(legacyRequest);
-            emitSandboxEvent("sandbox_create_task", Map.of(
-                    "durationMs", System.currentTimeMillis() - createStartMs,
-                    "status", createResp.getError() == null || createResp.getError().isEmpty() ? "OK" : "ERROR",
-                    "errorCategory", createResp.getError() == null || createResp.getError().isEmpty() ? "" : "CREATE_TASK_FAILED",
-                    "taskId", nvl(createResp.getTaskId()),
-                    "datasetMountCount", originalIdsToMount.size()
-            ));
-            if (createResp.getError() != null && !createResp.getError().isEmpty()) {
-                return fail("executePython", "CREATE_TASK_FAILED", "Failed to create python sandbox task", Map.of(
-                        "message", createResp.getError(),
-                        "dataset_id", primaryOriginalId
-                ));
-            }
-
-            String taskId = createResp.getTaskId();
-            log.info("Task created: {}", taskId);
-
-            // --- 第六阶段：轮询任务直至终态或超时 ---
-            // maxWaitMs 在声明的 timeout 基础上额外留 5 秒，覆盖沙箱侧排队与收尾延迟。
-            long maxWaitMs = timeout * 1000L + 5000;
-            long startTime = System.currentTimeMillis();
-            int pollIndex = 0;
-            String lastRemoteStatus = "";
-            while (System.currentTimeMillis() - startTime < maxWaitMs) {
-                long pollStartMs = System.currentTimeMillis();
-                TaskStatusResponse statusResp = getTaskStatus(taskId);
-                String remoteStatus = statusResp == null ? "" : nvl(statusResp.getStatus());
-                boolean statusChanged = !remoteStatus.equals(lastRemoteStatus);
-                // 调试事件采样：首次、状态变化、以及每 5 次轮询各打一条，避免日志过密。
-                if (pollIndex == 0 || statusChanged || pollIndex % 5 == 0) {
-                    emitSandboxEvent("sandbox_poll", Map.of(
-                            "durationMs", System.currentTimeMillis() - pollStartMs,
-                            "status", "OK",
-                            "pollIndex", pollIndex,
-                            "sinceCreateMs", System.currentTimeMillis() - startTime,
-                            "remoteStatus", remoteStatus,
-                            "taskId", taskId
-                    ));
-                }
-                lastRemoteStatus = remoteStatus;
-                pollIndex++;
-                // terminalOutput 对终态返回 JSON 字符串，对 RUNNING 等中间态返回 null，继续轮询。
-                PromptText terminal = terminalOutput(taskId, statusResp);
-                if (terminal != null) {
-                    emitSandboxToolTotal(toolStartMs, "OK", "");
-                    return terminal;
-                }
-                try {
-                    TimeUnit.MILLISECONDS.sleep(POLL_INTERVAL_MS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return fail("executePython", "INTERRUPTED", "Task polling interrupted", Map.of("task_id", taskId));
-                }
-            }
-
-            emitSandboxToolTotal(toolStartMs, "TIMEOUT", "TIMEOUT");
-            return fail("executePython", "TIMEOUT", "Sandbox task timed out after " + timeout + "s", Map.of("task_id", taskId));
+            // executePython 声明为异步工具，只能在等待成员派发上下文里执行。
+            // 没有成员上下文说明调用方走错了执行路径：不允许悄悄降级成同步轮询，
+            // 否则外部任务创建后没有成员行承载，进程退出即丢失。
+            emitSandboxToolTotal(toolStartMs, "ERROR", "WAIT_GROUP_MEMBER_REQUIRED");
+            return fail("executePython", "WAIT_GROUP_MEMBER_REQUIRED",
+                    "executePython must be dispatched as a wait-group member", Map.of());
         } catch (ToolJobInjectedInterruption interruption) {
             // 验收故障点表示当前 worker 必须立即退场。把它转换成普通工具失败会让模型
             // 继续生成并提交节点结果，反而覆盖数据库里等待恢复的 PREPARING/READY 锚点。
@@ -913,34 +813,21 @@ public class PythonSandboxTools {
                                                 WaitGroupMemberExecutionContext.Snapshot member) {
         String requestJson;
         try {
-            if (member != null) {
-                if (waitGroupStore == null) {
-                    return false;
-                }
-                var stored = waitGroupStore.findMemberByOperation(runId, operationId).orElse(null);
-                if (stored == null) {
-                    return false;
-                }
-                WaitMemberDispatchProof proof = WaitMemberDispatchProof.fromJson(
-                        objectMapper, stored.getDispatchProofJson()).orElse(null);
-                if (proof == null || !proof.replayable() || !operationId.equals(proof.operationId())) {
-                    return false;
-                }
-                requestJson = proof.createRequestJson();
-            } else {
-                DeploymentIdentity deployment = deploymentIdentityProvider.current();
-                AgentRun run = agentRunMapper.findByIdForDeployment(
-                        runId, deployment.deploymentId(), deployment.laneTag());
-                if (run == null || run.getToolJobAnchorJson() == null
-                        || run.getToolJobAnchorJson().isBlank()) {
-                    return false;
-                }
-                ToolJobAnchor anchor = ToolJobAnchor.fromJson(run.getToolJobAnchorJson());
-                if (!operationId.equals(anchor.getOperationId())) {
-                    return false;
-                }
-                requestJson = anchor.getCreateRequestJson();
+            // 第二版长工具只在等待组成员上下文里执行；没有成员行就没有可核对的完整请求，
+            // 不能退回运行表锚点，那张表在迁移 031 之后已没有这一列。
+            if (member == null || waitGroupStore == null) {
+                return false;
             }
+            var stored = waitGroupStore.findMemberByOperation(runId, operationId).orElse(null);
+            if (stored == null) {
+                return false;
+            }
+            WaitMemberDispatchProof proof = WaitMemberDispatchProof.fromJson(
+                    objectMapper, stored.getDispatchProofJson()).orElse(null);
+            if (proof == null || !proof.replayable() || !operationId.equals(proof.operationId())) {
+                return false;
+            }
+            requestJson = proof.createRequestJson();
             if (requestJson == null || requestJson.isBlank()) {
                 return false;
             }
@@ -954,12 +841,6 @@ public class PythonSandboxTools {
         }
     }
 
-    private boolean dataIntenseWiringAvailable() {
-        return dataAnalysisCapacityService != null
-                && dataAnalysisCapacityProperties != null
-                && pythonSandboxDispatchStore != null
-                && dataAnalysisTerminalRecorder != null;
-    }
 
     // ==================== 两条路径共用的冻结事实 ====================
 
@@ -1107,7 +988,7 @@ public class PythonSandboxTools {
                                       int timeoutSeconds,
                                       long toolStartMs) {
         // 容量账本是写派发证明的前提：没有它就没有名额凭证可写，也没有人能把名额还回去。
-        if (!dataIntenseWiringAvailable()) {
+        if (!lifecycleDeps().wiringAvailable()) {
             log.error("waitGroup.withoutCapacity: 成员调用缺少容量接线，拒绝建任务 member={}",
                     member.describe());
             emitSandboxToolTotal(toolStartMs, "ERROR", "SANDBOX_CAPACITY_WIRING_INCOMPLETE");
@@ -1139,179 +1020,7 @@ public class PythonSandboxTools {
                 new SandboxToolJobLifecycle.WaitGroupDispatchRequest<>(
                         member, identity, plan.spec(), plan.estimate(), baseRequest,
                         requestAdapter(), runnerAdapter(),
-                        ToolJobAnchor.EXECUTE_PYTHON_TOOL, toolStartMs, null));
-    }
-
-    private PromptText executeDataIntense(
-            String runId,
-            AgentRunDatasetSnapshot datasetSnapshot,
-            List<AgentRunDatasetEntry> datasets,
-            List<AgentRunDatasetEntry> manifests,
-            ExecuteRequest baseRequest,
-            int timeoutSeconds,
-            long toolStartMs) throws Exception {
-        // 等待策略必须来自 executor 已冻结的 effective workflow；未知值不能猜成 LINEAR。
-        Optional<SandboxJobWaitPolicy> resolvedWaitPolicy =
-                SandboxJobWaitPolicy.fromWorkflow(AgentContext.getWorkflow());
-        if (resolvedWaitPolicy.isEmpty()) {
-            return fail("executePython", "WORKFLOW_MODE_UNAVAILABLE",
-                    "executePython requires an effective workflow of linear or dag",
-                    Map.of("workflow", nvl(AgentContext.getWorkflow())));
-        }
-        SandboxJobWaitPolicy waitPolicy = resolvedWaitPolicy.get();
-
-        // toolCallId 来自当前 Todo 的 AgentContext，是跨 worker 恢复的稳定逻辑调用身份。
-        String toolCallId = AgentContext.getToolCallId();
-        if (toolCallId == null || toolCallId.isBlank()) {
-            return fail("executePython", "TOOL_JOB_IDENTITY_UNAVAILABLE",
-                    "executePython requires a stable tool call id", Map.of("run_id", runId));
-        }
-        // operationId 由 runId/toolCallId/attempt 确定性派生，Sandbox create 可据此幂等查找。
-        DataAnalysisOperationIdentity identity = new DataAnalysisOperationIdentity(
-                runId, toolCallId, DATA_ANALYSIS_ATTEMPT);
-
-        // 预估值、资源档位与 canonical 请求规格在分发之前一次冻结：准入、名额预留、
-        // 沙箱请求与终态释放证明都用这同一份结果。
-        CapacityPlan plan;
-        try {
-            plan = planCapacity(identity.operationId(), datasetSnapshot, datasets, manifests,
-                    baseRequest, timeoutSeconds);
-        } catch (DataIntenseRefusal refusal) {
-            return fail("executePython", refusal.code(), refusal.promptMessage, refusal.details());
-        }
-        DataAnalysisEstimate estimate = plan.estimate();
-        CanonicalSandboxCreateSpec spec = plan.spec();
-        String pythonRequestFingerprint = plan.pythonRequestFingerprint();
-
-        // reservation（资源名额凭证）拿到手之后，任何退出路径都必须把它释放掉，
-        // 或者过户给后台任务继续管理，否则名额会一直占着。
-        DataAnalysisReservation reservation;
-        try {
-            // reserve 在容量账本中创建 PREPARING 状态，可能因服务繁忙拒绝。
-            reservation = dataAnalysisCapacityService.reserve(identity, estimate);
-        } catch (CapacityAdmissionException admission) {
-            String code = admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
-                    ? "DATA_ANALYSIS_TASK_TOO_LARGE"
-                    : "DATA_ANALYSIS_SERVER_BUSY";
-            // 名额不足与请求规模超限是明确的容量约束语义；其余 BUSY 原因不猜类别，
-            // 走码默认兜底，原码与具体原因文案保留。
-            ToolFailureCategory capacityCategory =
-                    admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
-                            || admission.reason() == CapacityAdmissionException.Reason.SERVER_BUSY
-                            ? ToolFailureCategory.RATE_LIMITED_OR_CAPACITY
-                            : null;
-            return fail("executePython", code, admission.getMessage(), Map.of("retryable",
-                    admission.reason() != CapacityAdmissionException.Reason.TASK_TOO_LARGE), capacityCategory);
-        }
-
-        // 把准入结果与 canonical identity 写入真正发送给 Sandbox 的请求。
-        ExecuteRequest request = requestAdapter().enrichWithCapacity(baseRequest, reservation, estimate, spec);
-
-        // 锚点组装与 PREPARING 抢占（四段持久第一段）已下沉到通用生命周期框架；
-        // 这里只补 executePython 自有字段（修复计数、finance 通道冻结快照）。
-        String canonicalSpecJson = objectMapper.writeValueAsString(spec);
-        // createRequestJson 允许进程在 RPC 前后崩溃后重放同一 canonical 请求。
-        String createRequestJson = JsonFormat.printer()
-                .omittingInsignificantWhitespace().print(request);
-        SandboxToolJobLifecycle.PrepareDispatchResult dispatch = SandboxToolJobLifecycle.prepareDispatch(
-                pythonSandboxDispatchStore,
-                new SandboxToolJobLifecycle.PrepareDispatchRequest(
-                        runId,
-                        ToolJobAnchor.EXECUTE_PYTHON_TOOL,
-                        toolCallId,
-                        DATA_ANALYSIS_ATTEMPT,
-                        DATA_INTENSE_ANCHOR_SCHEMA_VERSION,
-                        identity.operationId(),
-                        spec.requestFingerprint(),
-                        canonicalSpecJson,
-                        createRequestJson,
-                        waitPolicy.runDisposition(),
-                        waitPolicy.autoResume(),
-                        waitPolicy.durableSuspend(),
-                        objectMapper.writeValueAsString(reservation),
-                        objectMapper.writeValueAsString(estimate),
-                        objectMapper.writeValueAsString(datasetSnapshot),
-                        datasetSnapshot.immutableDigest(),
-                        spec.timeoutMillis(),
-                        POLL_INTERVAL_MS),
-                extras -> {
-                    extras.setPythonRequestFingerprint(pythonRequestFingerprint);
-                    // 持久工作区任务可能在沙箱队列中等待，执行超时由沙箱实际开始时刻计。
-                    if (!request.getWorkspaceId().isBlank()) {
-                        extras.setTimeoutAt(null);
-                    }
-                    // 新请求已经写了自己的数据库进度记录，上一轮终态后等待启动的修复阶段到此结束。
-                    extras.setPythonRepairPending(false);
-                    extras.setPythonRepairExhausted(false);
-                    if (plan.repairContext() != null) {
-                        extras.setPythonRepairAttempt(plan.repairContext().repairAttempt());
-                        extras.setPythonFailedRequestFingerprints(plan.repairContext().failedRequestFingerprints());
-                    }
-                    if (financeRecordChannelConfigLoader != null) {
-                        extras.setFinanceRecordLimitsJson(financeRecordChannelConfigLoader.frozenSnapshotJson());
-                    }
-                });
-        if (!dispatch.persisted()) {
-            // 未取得 anchor owner 时释放尚未转交的容量。
-            SandboxToolJobLifecycle.releasePreDispatch(lifecycleDeps(), reservation);
-            // retryable=false：进度记录被别的流程占用时，同一 Run 内立刻重试必然再次失败
-            // （曾有模型无停止信号连试 7 次烧完 480 秒的先例），所以直接告诉模型不可重试。
-            return fail("executePython", "TOOL_JOB_ANCHOR_INVALID",
-                    "Failed to persist PREPARING tool-job anchor",
-                    Map.of("operation_id", identity.operationId(), "retryable", false));
-        }
-        ToolJobAnchor anchor = dispatch.anchor();
-        hitFaultPoint(runId, ToolJobFaultInjector.BEFORE_SANDBOX_SUBMIT);
-
-        /*
-         * 从数据库里的 PREPARING（准备中）抢占成功开始，DAG 线程的任何异常退场都必须先移交
-         * 负责者。局部路径负责更精确的 abort/poll 分类；这里的外层备用路径覆盖序列化、
-         * 名额恢复、persistAttached 以及 create 身份不确定等未被局部 catch 的异常。
-         *
-         * 创建裁决、墓碑、ATTACHED 持久化与两种等待策略的轮询都已下沉到通用生命周期框架，
-         * executePython 只提供四个适配器与 finance 终态副作用。
-         */
-        SandboxToolJobLifecycle.LifecycleDeps deps = lifecycleDeps();
-        try {
-            SandboxToolJobLifecycle.AttachOutcome attachOutcome = SandboxToolJobLifecycle.attachAfterCreate(
-                    deps,
-                    new SandboxToolJobLifecycle.AttachAfterCreateRequest<>(
-                            runId, identity, spec, request, runnerAdapter(),
-                            reservation, estimate, anchor,
-                            waitPolicy.durableSuspend(), toolStartMs));
-            if (attachOutcome instanceof SandboxToolJobLifecycle.AttachOutcome.FailureText failureText) {
-                if (failureText.prompt() == null) throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
-                        world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING, "sandbox-attach");
-                return failureText.prompt();
-            }
-            SandboxToolJobLifecycle.AttachOutcome.Attached attached =
-                    (SandboxToolJobLifecycle.AttachOutcome.Attached) attachOutcome;
-            String taskId = attached.taskId();
-            reservation = attached.reservation();
-
-            // 两种策略先共享极短 fast-path；到期后 LINEAR 才让出 worker，DAG 改为阻塞轮询。
-            return SandboxToolJobLifecycle.pollFastPathText(
-                    deps,
-                    new SandboxToolJobLifecycle.PollRequest(
-                            runId, identity, estimate, reservation, anchor, taskId,
-                            waitPolicy.durableSuspend(), toolStartMs,
-                            runnerAdapter(), resultAdapter(), meteringAdapter(), terminalSideEffect()));
-        } catch (Exception lifecycleFailure) {
-            ModelSendBlocks.rethrowIfBlocked(lifecycleFailure);
-            if (!waitPolicy.durableSuspend()) {
-                return SandboxToolJobLifecycle.promoteDagBlockingFailureText(
-                        deps,
-                        runId,
-                        anchor,
-                        "DAG_BLOCKING_LIFECYCLE_FAILED",
-                        "DAG Sandbox lifecycle failed after durable ownership claim",
-                        toolStartMs,
-                        Map.of("operation_id", identity.operationId(),
-                                "task_id", nvl(anchor.getTaskId()),
-                                "message", nvl(lifecycleFailure.getMessage())));
-            }
-            throw lifecycleFailure;
-        }
+                        "executePython", toolStartMs, null));
     }
 
     private void hitFaultPoint(String runId, String checkpoint) {
@@ -1692,41 +1401,8 @@ public class PythonSandboxTools {
         return resultAdapter().resolveTerminalText(runnerAdapter().toTerminalView(result, status), financeResult).output();
     }
 
-    private FinanceRecordExtractionResult processFinanceResult(
-            String runId,
-            DataAnalysisOperationIdentity identity,
-            ToolJobAnchor anchor,
-            String status,
-            TaskResultResponse result) {
-        if (result == null
-                || !FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-            return null;
-        }
-        if (financeRecordChannelProcessor == null || financeRecordChannelConfigLoader == null) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_PROCESSOR_UNAVAILABLE",
-                    "Finance record processor/config loader is unavailable");
-        }
-        if (anchor.getFinanceRecordLimitsJson() == null
-                || anchor.getFinanceRecordLimitsJson().isBlank()) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_CONFIG_SNAPSHOT_MISSING",
-                    "Finance record payload is present but the frozen configuration snapshot is missing");
-        }
-        return processFinanceWithSnapshot(
-                runId,
-                AgentContext.getUserId(),
-                anchor.getTodoId(),
-                identity.toolCallId(),
-                anchor.getTaskId(),
-                "sync",
-                status,
-                result,
-                anchor.getFinanceRecordLimitsJson());
-    }
-
     /**
-     * 等待组成员接回没有 Run 级锚点：stdout 或通道元数据带金融记录时，用当前冻结配置提取并落库。
+     * 等待组成员接回没有运行级锚点：stdout 或通道元数据带金融记录时，用当前冻结配置提取并落库。
      * 没有金融载荷时返回空，格式化仍走普通 stdout。
      */
     private FinanceRecordExtractionResult extractFinanceIfPresent(
@@ -1814,7 +1490,7 @@ public class PythonSandboxTools {
         return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), null);
     }
 
-    /** 带失败类别的重载：构造点掌握具体原因（如容量准入的具体拒绝原因）时显式覆盖兜底映射。 */
+    /** 带失败类别的重载：构造点掌握具体原因（如容量准入的具体拒绝原因）时显式覆盖默认映射。 */
     private PromptText fail(String tool, String code, Object message, Map<String, Object> details,
                         ToolFailureCategory category) {
         return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), category);

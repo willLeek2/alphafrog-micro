@@ -2,7 +2,7 @@
 --
 -- 合并范围是异步任务本身的状态，来源是等待成员、停机记录和运行锚点三处；
 -- 等待组、工作项、恢复通知三张表不合并，分别保留组关系、领取与通知的职责。
--- 旧表在本迁移执行后保持只读，第七步统一删除。
+-- 旧表在本迁移执行后保持只读，本次改造统一删除。
 CREATE TABLE IF NOT EXISTS alphafrog_agent_async_tool_task (
     job_id BIGSERIAL PRIMARY KEY,
     job_kind VARCHAR(32) NOT NULL,
@@ -91,8 +91,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_async_tool_task_stop_due
     WHERE stop_state IN ('PENDING', 'CLAIMED');
 
 -- 子运行意图原来用 (等待组, 成员身份) 外键指向旧等待成员表，然后延迟到事务提交才检查。
--- 第一步之后产品只往新表写等待成员，这条外键会让每一条新建的子运行意图在提交时被拒绝；
--- 旧表在第七步删除，这条外键本来也留不到那时。删掉它，成员引用的完整性改由两条查新表的
+-- 此前改造之后产品只往新表写等待成员，这条外键会让每一条新建的子运行意图在提交时被拒绝；
+-- 旧表在本次改造删除，这条外键本来也留不到那时。删掉它，成员引用的完整性改由两条查新表的
 -- 语句保证：插入前 matchesParentWaitMember（组、Run、成员身份、工具调用与工具名），
 -- 以及 parentWaitMemberStillOpen 判断父成员是否仍未完结。
 -- 这里不加 IF EXISTS：这条外键由 018 脚本必然建立，缺失说明目标库不对，应当报错而不是跳过。
@@ -100,7 +100,7 @@ ALTER TABLE alphafrog_agent_run_child_intent
     DROP CONSTRAINT agent_run_child_intent_member_fk;
 
 -- 一次性迁移：只迁未完结的异步任务，以及仍有未确认停机的已取消任务。
--- 已终态且没有停机尾巴的行留在旧表，随第七步删表一起清理。
+-- 已终态且没有停机尾巴的行留在旧表，随本次改造删表一起清理。
 --
 -- 派发证明原样搬进请求快照列：沙箱证明与子智能体证明（spawnSubAgent、waitForSubAgent）
 -- 的字段形状不同，后者的结构版本是字符串 sub_agent_wait_v1，不做逐字段拆分，
@@ -217,7 +217,7 @@ END
 $migration_check$;
 
 COMMENT ON TABLE alphafrog_agent_async_tool_task IS
-    '异步工具任务：一次工具调用一行，合并等待成员、停机记录与运行锚点里的任务状态；第四步把同步工具改成内联执行前，普通同步工具也以 SYNC_TOOL 行存在。';
+    '异步工具任务：一次工具调用一行，合并等待成员、停机记录与运行锚点里的任务状态；只读工具内联改造把同步工具改成内联执行前，普通同步工具也以 SYNC_TOOL 行存在。';
 COMMENT ON COLUMN alphafrog_agent_async_tool_task.job_kind IS
     '任务种类：SANDBOX_TOOL 是沙箱作业，CHILD_RUN_WAIT 是等待子运行，SYNC_TOOL 是仍在等待成员形态里的普通同步工具。';
 COMMENT ON COLUMN alphafrog_agent_async_tool_task.request_json IS

@@ -342,7 +342,7 @@ public class SearchTools {
         }
     }
 
-    /** 上游失败码携带的 HTTP 状态事实（HTTP_429 一族）→类别；其余按码兜底（未知默认上游/系统故障）。 */
+    /** 上游失败码携带的 HTTP 状态事实（HTTP_429 一族）→类别；其余按码默认归类（未知默认上游/系统故障）。 */
     private static ToolFailureCategory upstreamFailureCategory(String errorCode) {
         if (errorCode != null && errorCode.startsWith("HTTP_")) {
             try {
@@ -354,7 +354,7 @@ public class SearchTools {
                     return ToolFailureCategory.UPSTREAM_OR_SYSTEM;
                 }
             } catch (NumberFormatException ignored) {
-                // 后缀不是数字：按未知码走兜底
+                // 后缀不是数字：按未知码走默认归类
             }
         }
         return ToolFailureCategory.of(errorCode);

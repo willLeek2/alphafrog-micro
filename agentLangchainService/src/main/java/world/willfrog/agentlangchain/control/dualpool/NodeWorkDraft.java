@@ -27,7 +27,7 @@ public record NodeWorkDraft(NodeWorkItemIdentity identity,
         if (contextVersion < 0 || runControlVersion < 0) {
             throw new IllegalArgumentException("node_work_draft_negative_version");
         }
-        // 草案跟着它所属的 Run 走：DUAL_POOL_V1 与 DUAL_POOL_V2 都在双池执行层里，
+        // 草案跟着它所属的 Run 走：第二版双池执行层只有一套工作项记录，
         // 建出来的工作项必须和 Run 记的是同一个版本，不能被这里改成另一个。
         if (schedulerVersion == null || !SchedulerVersion.fromWire(schedulerVersion).isDualPoolFamily()) {
             throw new IllegalArgumentException("node_work_draft_scheduler_version_required");

@@ -9,7 +9,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.exception.RunStartedAtMissingException;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
 import world.willfrog.agent.tools.python.DataAnalysisCapacityProperties;
@@ -17,6 +17,7 @@ import world.willfrog.agent.tools.sandboxjob.SandboxTerminalResultView;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
+import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -79,17 +80,6 @@ class SqlQueryToolsTest {
             assertFalse(out.path("ok").asBoolean());
             assertEquals("RUN_LEVEL_IDS_UNAVAILABLE", out.path("error").path("code").asText());
         }
-    }
-
-    @Test
-    void prepareDispatchWritesFrozenFinanceSnapshotOntoTheAnchor() {
-        var loader = mock(world.willfrog.agent.platform.finance.FinanceRecordChannelConfigLoader.class);
-        when(loader.frozenSnapshotJson()).thenReturn("{\"snapshot\":1}");
-        ReflectionTestUtils.setField(tools, "financeRecordChannelConfigLoader", loader);
-        var extras = new world.willfrog.agent.platform.dataanalysis.ToolJobAnchor();
-        tools.writeQueryAnchorExtras(extras);
-        assertEquals("{\"snapshot\":1}", extras.getFinanceRecordLimitsJson());
-        tools.writeQueryAnchorExtras(null);
     }
 
     // ---------- 扫描量准入（元数据行数/字节数求和对照容量硬上限） ----------
@@ -183,17 +173,24 @@ class SqlQueryToolsTest {
         ReflectionTestUtils.setField(tools, "agentRunDatasetRegistry", registry);
         ReflectionTestUtils.setField(tools, "dataAnalysisCapacityProperties",
                 new DataAnalysisCapacityProperties());
-        ReflectionTestUtils.setField(tools, "pythonSandboxDispatchStore",
-                mock(PythonSandboxDispatchStore.class));
+        ReflectionTestUtils.setField(tools, "toolJobDispatchStore",
+                mock(ToolJobDispatchStore.class));
         ReflectionTestUtils.setField(tools, "dataAnalysisCapacityService",
                 mock(DataAnalysisCapacityService.class));
         ReflectionTestUtils.setField(tools, "dataAnalysisTerminalRecorder",
                 mock(DataAnalysisTerminalRecorder.class));
+        ReflectionTestUtils.setField(tools, "waitGroupStore",
+                mock(world.willfrog.agent.platform.wait.WaitGroupStore.class));
         ReflectionTestUtils.setField(tools, "agentRunBudgetService", budget);
         AgentContext.setRunId("run-1");
         AgentContext.setToolCallId("call-1");
         AgentContext.setWorkflow("linear");
-        try {
+        WaitGroupMemberExecutionContext.Snapshot member = new WaitGroupMemberExecutionContext.Snapshot(
+                "run-1", 77L, "member-1", 0, "call-1",
+                new world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity(
+                        "run-1", "call-1", 1).operationId(), "segment");
+        try (WaitGroupMemberExecutionContext.Scope ignored =
+                     WaitGroupMemberExecutionContext.install(member)) {
             JsonNode out = objectMapper.readTree(tools.executeQuery("SELECT 1", "1", "INTERACTIVE"));
             assertFalse(out.path("ok").asBoolean());
             assertEquals("RUN_STARTED_AT_MISSING", out.path("error").path("code").asText());
@@ -401,7 +398,7 @@ class SqlQueryToolsTest {
         JsonNode failed = objectMapper.readTree(resultAdapter.formatTerminalResult(
                 view("FAILED", 1, "", "engine died"), null));
         assertEquals("QUERY_SANDBOX_FAILED", failed.path("error").path("code").asText());
-        // 等待组成员失败映射的兜底码：非取消一律 QUERY_EXECUTION_FAILED
+        // 等待组成员失败映射的默认码：非取消一律 QUERY_EXECUTION_FAILED
         assertEquals("QUERY_SANDBOX_FAILED", resultAdapter.errorCodeOf(view("FAILED", 1, "", "engine died")));
     }
 
@@ -414,7 +411,8 @@ class SqlQueryToolsTest {
     }
 
     private static SandboxTerminalResultView view(String status, Integer exitCode, String stdout, String stderr) {
-        return new SandboxTerminalResultView(status, exitCode, stdout, stderr, null, null, null, null, null, null);
+        return new SandboxTerminalResultView(status, null, exitCode, stdout, stderr,
+                null, null, null, null, null, null, null);
     }
 
     /** 构造两条 run 级数据集条目（1=CSV，2=Parquet）。 */

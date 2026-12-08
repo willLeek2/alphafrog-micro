@@ -13,7 +13,7 @@
       1. 一次扫描就是一次全局扫描。旧版本、V1、V2 一起排在同一份候选里，不再按版本分池——
          分成三池时每种版本各取一份 LIMIT，谁先谁后由各自的池子决定，谈不上共用轮转。
          路由由调用方按记录里的冻结版本决定。
-      2. 版本与计划代际从 Run 主表派生，不信调用方传进来的值：滚动部署期间同一条 Run 的
+      2. 版本与计划代际从 Run 主表计算，不信调用方传进来的值：滚动部署期间同一条 Run 的
          冻结版本只有一个出处，协调子记录不许跟主记录说两套话。
       3. 所有推进与延期都带期望值做条件更新，并且只前进不后退：迟到的旧线程、旧轮次、
          旧计划代际写进来必须影响 0 行，而不是把新事实改回旧事实。
@@ -185,40 +185,6 @@
     </update>
 
     <!--
-      旧版本 Run 交给旧入口这一步的记账：与上面两条同形，但**不带服务所有权条件**。
-      授权来源不同——这一笔不是「我在服务这条 Run」，而是「本进程刚决定把这条旧 Run 交给旧入口」，
-      双池这一层对它从来没有所有权。两条语句分开写就是为了让这件事在 SQL 里看得见，
-      而不是给所有权条件加一个「可空」的开关。
-    -->
-    <update id="markHandoffServed">
-        UPDATE alphafrog_agent_run_coordination c SET
-            defer_reason = NULL,
-            next_visible_at = CURRENT_TIMESTAMP,
-            coordination_served_round = #{roundNumber},
-            coordination_missed_rounds = 0,
-            updated_at = CURRENT_TIMESTAMP
-        FROM alphafrog_agent_run r
-        WHERE c.run_id = #{runId}
-          AND r.id = c.run_id
-          AND c.plan_generation = #{expectedPlanGeneration}
-          AND r.plan_generation = #{expectedPlanGeneration}
-          AND c.coordination_served_round &lt; #{roundNumber}
-    </update>
-
-    <update id="deferHandoff">
-        UPDATE alphafrog_agent_run_coordination c SET
-            defer_reason = #{deferReason},
-            next_visible_at = #{nextVisibleAt},
-            updated_at = CURRENT_TIMESTAMP
-        FROM alphafrog_agent_run r
-        WHERE c.run_id = #{runId}
-          AND r.id = c.run_id
-          AND c.plan_generation = #{expectedPlanGeneration}
-          AND r.plan_generation = #{expectedPlanGeneration}
-          AND c.coordination_served_round = #{expectedServedRound}
-    </update>
-
-    <!--
       这一轮可以被协调的 Run，一次全局扫描：两个双池版本不各自分池，排在同一份候选里，
       调用方按每行记录的冻结版本路由。已结束的 Run 不再需要协调，取消中的 Run 交给取消路径推进。
 
@@ -239,7 +205,7 @@
       这一轮可以被协调的 Run，限定在本进程所属的部署身份与泳道。
       到期条件、存活状态与排序与 scanDue 相同；泳道标记为空时只取主表上 lane_tag 为空的行。
     -->
-    <select id="scanDueForDeployment" resultMap="RunCoordinationResultMap">
+    <select id="scanDueInScope" resultMap="RunCoordinationResultMap">
         SELECT <include refid="coordinationColumns"/>
         FROM alphafrog_agent_run_coordination c
         JOIN alphafrog_agent_run r ON r.id = c.run_id
@@ -255,6 +221,12 @@
               r.lane_tag = #{laneTag}
             </otherwise>
           </choose>
+          <!--
+            已下线版本（LEGACY、DUAL_POOL_V1）留在库里的非终态行不再由任何执行层接手。
+            从生产扫描的数据源头隔开：否则它们会一直排在候选首页、满页时挤占名额，
+            空闲短路也永远不会命中。空串等坏版本不在这里排除，仍交给坏记录结算。
+          -->
+          AND COALESCE(BTRIM(r.scheduler_version), '') NOT IN ('LEGACY', 'DUAL_POOL_V1')
         ORDER BY c.coordination_served_round, c.next_visible_at, c.run_id
         LIMIT #{limit}
     </select>
@@ -266,8 +238,8 @@
       一张图延期一百轮之后重新可见，差值是 99，可它这九十九轮根本没排队。按轮递增只数真正
       有资格却没拿到机会的轮数。
 
-      有资格的条件与扫描同一份：还活着、且已经到下次可见时间。这一轮里被服务过的
-      （服务轮次就是刚结束这一轮）不加，主动延期等待中的不加。计数只增不减。
+      有资格的条件与扫描同一份：还活着、且已经到下次可见时间，并且版本不是已下线的历史版本。
+      这一轮里被服务过的（服务轮次就是刚结束这一轮）不加，主动延期等待中的不加。计数只增不减。
     -->
     <update id="refreshCoordinationMissedRounds">
         UPDATE alphafrog_agent_run_coordination c SET
@@ -278,6 +250,7 @@
           AND r.status IN (<include refid="liveRunStatuses"/>)
           AND c.next_visible_at &lt;= CURRENT_TIMESTAMP
           AND c.coordination_served_round &lt; #{roundNumber}
+          AND COALESCE(BTRIM(r.scheduler_version), '') NOT IN ('LEGACY', 'DUAL_POOL_V1')
     </update>
 
     <!--

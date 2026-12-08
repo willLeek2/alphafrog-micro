@@ -35,164 +35,77 @@
         <result property="updatedAt" column="updated_at"/>
     </resultMap>
 
+    <!--
+      列名一律带表别名 t。修复回合判定要 JOIN 等待组，等待组与任务行都有 run_id、state、
+      created_at；不带别名时 PostgreSQL 会报 column reference "run_id" is ambiguous。
+    -->
     <sql id="Columns">
-        job_id,
-        job_kind,
-        run_id,
-        work_item_id,
-        group_id,
-        member_seq,
-        member_identity,
-        tool_call_id,
-        tool_name,
-        external_operation_id,
-        state,
-        request_json::text AS request_json,
-        task_id,
-        reservation_json::text AS reservation_json,
-        result_ref_json::text AS result_ref_json,
-        schema_version,
-        owner_instance_id,
-        lease_expires_at,
-        claim_epoch,
-        next_poll_at,
-        poll_count,
-        backoff_step,
-        stop_state,
-        stop_attempt_count,
-        stop_last_error,
-        timeout_at,
-        finished_at,
-        created_at,
-        updated_at
+        t.job_id,
+        t.job_kind,
+        t.run_id,
+        t.work_item_id,
+        t.group_id,
+        t.member_seq,
+        t.member_identity,
+        t.tool_call_id,
+        t.tool_name,
+        t.external_operation_id,
+        t.state,
+        t.request_json::text AS request_json,
+        t.task_id,
+        t.reservation_json::text AS reservation_json,
+        t.result_ref_json::text AS result_ref_json,
+        t.schema_version,
+        t.owner_instance_id,
+        t.lease_expires_at,
+        t.claim_epoch,
+        t.next_poll_at,
+        t.poll_count,
+        t.backoff_step,
+        t.stop_state,
+        t.stop_attempt_count,
+        t.stop_last_error,
+        t.timeout_at,
+        t.finished_at,
+        t.created_at,
+        t.updated_at
     </sql>
-
-    <insert id="insert" parameterType="world.willfrog.agent.platform.asynctask.AsyncToolTask"
-            useGeneratedKeys="true" keyProperty="jobId" keyColumn="job_id">
-        INSERT INTO alphafrog_agent_async_tool_task (
-            job_kind, run_id, work_item_id, group_id, member_seq, member_identity,
-            tool_call_id, tool_name, external_operation_id, state, request_json,
-            task_id, reservation_json, result_ref_json, schema_version,
-            owner_instance_id, lease_expires_at, claim_epoch, next_poll_at, poll_count,
-            backoff_step, stop_state, stop_attempt_count, stop_last_error, timeout_at, finished_at
-        ) VALUES (
-            #{jobKind}, #{runId}, #{workItemId}, #{groupId}, #{memberSeq}, #{memberIdentity},
-            #{toolCallId}, #{toolName}, #{externalOperationId}, #{state}, #{requestJson}::jsonb,
-            #{taskId}, #{reservationJson}::jsonb, #{resultRefJson}::jsonb, #{schemaVersion},
-            #{ownerInstanceId}, #{leaseExpiresAt}, #{claimEpoch}, #{nextPollAt}, #{pollCount},
-            #{backoffStep}, #{stopState}, #{stopAttemptCount}, #{stopLastError}, #{timeoutAt}, #{finishedAt}
-        )
-    </insert>
 
     <select id="findByJobId" resultMap="AsyncToolTaskMap">
         SELECT <include refid="Columns"/>
-        FROM alphafrog_agent_async_tool_task
-        WHERE job_id = #{jobId}
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.job_id = #{jobId}
     </select>
 
-    <select id="findByOperationId" resultMap="AsyncToolTaskMap">
+    <!--
+      修复回合判定：同一次节点尝试下某种工具的任务行，最新在前。
+      工作项主键按分段自增，同一节点尝试的前序分段各有各的工作项，所以不能按工作项编号
+      查历史失败行；改为经等待组把运行、计划代际、节点与节点尝试四元组对上。
+    -->
+    <select id="listRecentByNodeAttempt" resultMap="AsyncToolTaskMap">
         SELECT <include refid="Columns"/>
-        FROM alphafrog_agent_async_tool_task
-        WHERE external_operation_id = #{operationId}
-    </select>
-
-    <select id="listFailedByWorkItem" resultMap="AsyncToolTaskMap">
-        SELECT <include refid="Columns"/>
-        FROM alphafrog_agent_async_tool_task
-        WHERE run_id = #{runId}
-          AND work_item_id IS NOT DISTINCT FROM #{workItemId}
-          AND tool_name = #{toolName}
-          AND state = 'FAILED'
-        ORDER BY job_id DESC
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run_wait_group g ON g.id = t.group_id AND g.run_id = t.run_id
+        WHERE t.run_id = #{runId}
+          AND g.plan_generation = #{planGeneration}
+          AND g.node_id = #{nodeId}
+          AND g.node_attempt = #{nodeAttempt}
+          AND t.tool_name = #{toolName}
+        ORDER BY t.job_id DESC
         LIMIT #{limit}
     </select>
 
-    <select id="scanDue" resultMap="AsyncToolTaskMap">
+    <select id="listRecentByNodeAttemptAllTools" resultMap="AsyncToolTaskMap">
         SELECT <include refid="Columns"/>
-        FROM alphafrog_agent_async_tool_task
-        WHERE state IN ('PENDING', 'RUNNING')
-          AND next_poll_at IS NOT NULL
-          AND next_poll_at &lt;= #{now}
-          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now})
-          AND job_id &gt; #{afterJobId}
-          AND EXISTS (
-              SELECT 1 FROM alphafrog_agent_run r
-               WHERE r.id = alphafrog_agent_async_tool_task.run_id
-                 AND r.deployment_id = #{deploymentId}
-                 AND
-                 <choose>
-                     <when test="laneTag == null">
-                         r.lane_tag IS NULL
-                     </when>
-                     <otherwise>
-                         r.lane_tag = #{laneTag}
-                     </otherwise>
-                 </choose>
-          )
-        ORDER BY job_id
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run_wait_group g ON g.id = t.group_id AND g.run_id = t.run_id
+        WHERE t.run_id = #{runId}
+          AND g.plan_generation = #{planGeneration}
+          AND g.node_id = #{nodeId}
+          AND g.node_attempt = #{nodeAttempt}
+        ORDER BY t.job_id DESC
         LIMIT #{limit}
     </select>
-
-    <update id="claimDue">
-        UPDATE alphafrog_agent_async_tool_task
-        SET owner_instance_id = #{owner},
-            lease_expires_at = #{leaseUntil},
-            claim_epoch = claim_epoch + 1,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE job_id = #{jobId}
-          AND state IN ('PENDING', 'RUNNING')
-          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now})
-    </update>
-
-    <update id="updateAttachedByOperation">
-        UPDATE alphafrog_agent_async_tool_task
-        SET task_id = #{taskId},
-            state = 'RUNNING',
-            next_poll_at = #{nextPollAt},
-            timeout_at = #{timeoutAt},
-            updated_at = CURRENT_TIMESTAMP
-        WHERE external_operation_id = #{operationId}
-          AND state IN ('PENDING', 'RUNNING')
-    </update>
-
-    <update id="attachTask">
-        UPDATE alphafrog_agent_async_tool_task
-        SET task_id = #{taskId},
-            state = 'RUNNING',
-            next_poll_at = #{nextPollAt},
-            timeout_at = #{timeoutAt},
-            lease_expires_at = #{leaseUntil},
-            updated_at = CURRENT_TIMESTAMP
-        WHERE job_id = #{jobId}
-          AND owner_instance_id = #{owner}
-          AND claim_epoch = #{claimEpoch}
-          AND state IN ('PENDING', 'RUNNING')
-    </update>
-
-    <update id="updateProgress">
-        UPDATE alphafrog_agent_async_tool_task
-        SET next_poll_at = #{nextPollAt},
-            poll_count = #{pollCount},
-            lease_expires_at = #{leaseUntil},
-            updated_at = CURRENT_TIMESTAMP
-        WHERE job_id = #{jobId}
-          AND owner_instance_id = #{owner}
-          AND claim_epoch = #{claimEpoch}
-          AND state = 'RUNNING'
-    </update>
-
-    <update id="markTerminal">
-        UPDATE alphafrog_agent_async_tool_task
-        SET state = #{state},
-            result_ref_json = #{resultRefJson}::jsonb,
-            finished_at = #{finishedAt},
-            next_poll_at = NULL,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE job_id = #{jobId}
-          AND owner_instance_id = #{owner}
-          AND claim_epoch = #{claimEpoch}
-          AND state IN ('PENDING', 'RUNNING')
-    </update>
 
     <update id="requestStopByRun">
         UPDATE alphafrog_agent_async_tool_task
@@ -200,6 +113,7 @@
             finished_at = CURRENT_TIMESTAMP,
             stop_state = 'PENDING',
             next_poll_at = CURRENT_TIMESTAMP,
+            lease_expires_at = NULL,
             updated_at = CURRENT_TIMESTAMP
         WHERE run_id = #{runId}
           AND state IN ('PENDING', 'RUNNING')
@@ -208,18 +122,18 @@
 
     <select id="scanStopDue" resultMap="AsyncToolTaskMap">
         SELECT <include refid="Columns"/>
-        FROM alphafrog_agent_async_tool_task
-        WHERE stop_state IN ('PENDING', 'CLAIMED')
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.stop_state IN ('PENDING', 'CLAIMED')
           -- 到期时刻为空视为立刻到期：停机意图不允许因为少写一个时刻而永远扫不到。
-          AND (next_poll_at IS NULL OR next_poll_at &lt;= #{now})
-          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now})
-          AND job_id &gt; #{afterJobId}
+          AND (t.next_poll_at IS NULL OR t.next_poll_at &lt;= #{now})
+          AND (t.lease_expires_at IS NULL OR t.lease_expires_at &lt;= #{now})
+          AND t.job_id &gt; #{afterJobId}
           -- 只取本部署、本泳道的待停任务。必须带部署标识：蓝绿另一组实例领走后
           -- 归属检查返回空，重试用尽会把 stop_state 写成已确认，真正归属的实例
           -- 再也停不掉那个沙箱作业。泳道按现有约定匹配：进程泳道为空时只取空值。
           AND EXISTS (
               SELECT 1 FROM alphafrog_agent_run r
-               WHERE r.id = alphafrog_agent_async_tool_task.run_id
+               WHERE r.id = t.run_id
                  AND r.deployment_id = #{deploymentId}
                  AND
                  <choose>
@@ -231,7 +145,7 @@
                      </otherwise>
                  </choose>
           )
-        ORDER BY job_id
+        ORDER BY t.job_id
         LIMIT #{limit}
     </select>
 
@@ -251,7 +165,7 @@
         UPDATE alphafrog_agent_async_tool_task
         SET stop_state = 'CONFIRMED',
             -- 停机确认时把沙箱任务编号写回任务行：取消之后 attach 语句不再命中（它只认待执行/执行中），
-            -- 不在这里写，收口侧永远看不到「这次停的是哪个作业」。查无作业时保持原值（空）。
+            -- 不在这里写，处理侧永远看不到「这次停的是哪个作业」。查无作业时保持原值（空）。
             task_id = COALESCE(NULLIF(#{taskId}::varchar, ''), task_id),
             stop_last_error = NULL,
             updated_at = CURRENT_TIMESTAMP

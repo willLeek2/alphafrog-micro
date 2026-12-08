@@ -15,19 +15,22 @@ public interface SchedulerStateMapper {
     SchedulerCapacityState loadCapacityState(@Param("scopeKey") String scopeKey);
 
     /**
-     * 读当前的全局容量状态，并把这一行锁到调用方的事务结束。
+     * 按本部署与本泳道计数，判定并记录一次新增暂停状态，返回写库之后的那一行。
      *
-     * <p>容量判定是「读—判定—写」三步：只读不锁时，两个线程会各自拿着同一份旧标记判定，
-     * 后写的那个可以把前一个刚做出的暂停或恢复撤销掉。判定入口必须在同一事务里先调用它。</p>
+     * <p>计数、读旧标记、算新标记、写回在同一句里完成；同一作用域键上的并发判定由数据库行锁
+     * 串行，后到者看到前者的结果。作用域行不存在时按插入分支自动建行。</p>
+     *
+     * @param scopeKey      作用域键：GLOBAL 或 LANE:&lt;泳道标签&gt;
+     * @param deploymentId  本进程的部署标识
+     * @param laneTag       本进程的泳道标签；为空表示主环境
+     * @param highWatermark 高水位
+     * @param lowWatermark  低水位
      */
-    SchedulerCapacityState lockCapacityState(@Param("scopeKey") String scopeKey);
-
-    /** 写入一次判定结果并返回写库后的状态；只允许在锁行之后、同一事务里调用。 */
-    SchedulerCapacityState applyCapacityDecision(@Param("scopeKey") String scopeKey,
-                                                 @Param("unfinishedCount") long unfinishedCount,
-                                                 @Param("paused") boolean paused,
-                                                 @Param("highWatermark") int highWatermark,
-                                                 @Param("lowWatermark") int lowWatermark);
+    SchedulerCapacityState decideAndRecord(@Param("scopeKey") String scopeKey,
+                                           @Param("deploymentId") String deploymentId,
+                                           @Param("laneTag") String laneTag,
+                                           @Param("highWatermark") int highWatermark,
+                                           @Param("lowWatermark") int lowWatermark);
 
     /** 轮次加一并返回新的轮次号。 */
     Long advanceRound(@Param("scopeKey") String scopeKey);

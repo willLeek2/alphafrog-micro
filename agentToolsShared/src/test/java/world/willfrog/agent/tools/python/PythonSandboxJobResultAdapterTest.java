@@ -51,15 +51,15 @@ class PythonSandboxJobResultAdapterTest {
     @Test
     void resultLostHasItsOwnNonRetryableFailure() {
         var resolved = adapter.resolveTerminal(new SandboxTerminalResultView(
-                "RESULT_LOST", null, "", "", null, null, null, true, null, null), null);
+                "RESULT_LOST", null, null, "", "", null, null, null, true, null, null, null), null);
         assertThat(resolved.success()).isFalse();
         assertThat(resolved.errorCode()).isEqualTo("PYTHON_RESULT_LOST");
         assertThat(resolved.output()).contains("\"code\":\"PYTHON_RESULT_LOST\"", "\"retryable\":false");
     }
 
     private static SandboxTerminalResultView view(TaskResultResponse response) {
-        return new SandboxTerminalResultView(response.getStatus(), response.getExitCode(),
+        return new SandboxTerminalResultView(response.getStatus(), response.getTaskId(), response.getExitCode(),
                 response.getStdout(), response.getStderr(), null, null, response.getError(),
-                response.hasRetryable() ? response.getRetryable() : null, null, response);
+                response.hasRetryable() ? response.getRetryable() : null, null, null, response);
     }
 }

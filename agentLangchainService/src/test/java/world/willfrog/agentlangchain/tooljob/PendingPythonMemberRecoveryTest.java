@@ -17,6 +17,12 @@ import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
+import world.willfrog.agent.tools.python.PythonSandboxJobPort;
+import world.willfrog.agent.tools.python.PythonSandboxJobRequestAdapter;
+import world.willfrog.agent.tools.python.PythonSandboxJobRunnerAdapter;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
+import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
@@ -51,6 +57,7 @@ class PendingPythonMemberRecoveryTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        SandboxJobAdapterRegistry.clearForTests();
         member = new WaitMember();
         member.setId(41L);
         member.setGroupId(7L);
@@ -87,6 +94,8 @@ class PendingPythonMemberRecoveryTest {
         item.setClaimedBy("old-process");
         when(ownership.requireIdentity()).thenReturn(
                 new DeploymentIdentity("beta-test", "gen-" + "1".repeat(64)));
+        when(ownership.currentDeploymentId()).thenReturn("beta-test");
+        when(ownership.currentLaneTag()).thenReturn((String) null);
         AgentRun run = new AgentRun();
         run.setId("run-1");
         run.setLaneTag("lane-test");
@@ -102,7 +111,7 @@ class PendingPythonMemberRecoveryTest {
     void neverRecoversARunOutsideThisDeploymentAndLane() {
         when(ownership.findOwnedRun("run-1")).thenReturn(null);
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+        recovery().reconcile();
 
         verify(sandbox, never()).cancelTask(any());
         verify(groups, never()).recoverPendingPythonMember(anyLong(), anyLong(), anyInt(),
@@ -127,7 +136,7 @@ class PendingPythonMemberRecoveryTest {
         when(groups.recoverPendingPythonMember(41L, 12L, 2, item.getClaimedBy(), OPERATION_ID, FINGERPRINT))
                 .thenReturn(true);
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+        recovery().reconcile();
 
         verify(sandbox).cancelTask(org.mockito.ArgumentMatchers.argThat(request ->
                 request.getCancelRequestId().equals("wait-member-41")
@@ -139,7 +148,7 @@ class PendingPythonMemberRecoveryTest {
     void neverSendsCancelUntilOriginalActiveNodeBudgetIsReleased() {
         when(groups.safeToRecoverPendingPython(41L, 12L, 2, "old-process", OPERATION_ID, FINGERPRINT))
                 .thenReturn(false);
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+        recovery().reconcile();
         verify(sandbox, never()).cancelTask(any());
     }
 
@@ -149,7 +158,7 @@ class PendingPythonMemberRecoveryTest {
                 .thenReturn(true);
         when(sandbox.cancelTask(any())).thenReturn(CancelTaskResponse.newBuilder()
                 .setOutcome(CancelOutcome.CANCEL_OUTCOME_UNSPECIFIED).build());
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+        recovery().reconcile();
         verify(groups, never()).recoverPendingPythonMember(anyLong(), anyLong(), anyInt(),
                 any(), any(), any());
     }
@@ -167,7 +176,7 @@ class PendingPythonMemberRecoveryTest {
         when(groups.recoverPendingPythonMember(41L, 12L, 2, "old-process", OPERATION_ID, FINGERPRINT))
                 .thenReturn(true);
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+        recovery().reconcile();
 
         verify(sandbox).cancelTask(org.mockito.ArgumentMatchers.argThat(request ->
                 request.getCancelRequestId().equals("wait-member-41")
@@ -189,7 +198,7 @@ class PendingPythonMemberRecoveryTest {
         when(groups.recoverPendingPythonMember(41L, 12L, 2, "old-process", OPERATION_ID, FINGERPRINT))
                 .thenReturn(true);
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+        recovery().reconcile();
 
         verify(sandbox).createTask(original);
         verify(sandbox, never()).cancelTask(any());
@@ -205,7 +214,7 @@ class PendingPythonMemberRecoveryTest {
                 .setFound(true).setTaskId("already-accepted")
                 .setRequestFingerprint(FINGERPRINT).build());
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+        recovery().reconcile();
 
         verify(sandbox, never()).createTask(any());
         verify(sandbox, never()).cancelTask(any());
@@ -221,7 +230,7 @@ class PendingPythonMemberRecoveryTest {
                 .thenReturn(GetTaskByOperationIdResponse.getDefaultInstance());
         when(sandbox.createTask(any())).thenThrow(new IllegalStateException("response lost"));
 
-        new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership).reconcile();
+        recovery().reconcile();
 
         verify(groups, never()).recoverPendingPythonMember(anyLong(), anyLong(), anyInt(),
                 any(), any(), any());
@@ -241,21 +250,20 @@ class PendingPythonMemberRecoveryTest {
         AgentRun run = ownership.findOwnedRun("run-1");
         run.setUserId("user-1");
         run.setRunControlVersion(5L);
-        var anchor = new world.willfrog.agent.platform.dataanalysis.ToolJobAnchor();
-        anchor.setToolName("executeQuery");
-        anchor.setOperationId(OPERATION_ID);
-        anchor.setRequestFingerprint(FINGERPRINT);
-        anchor.setAnchorState("PREPARING");
-        run.setToolJobAnchorJson(anchor.toJson());
-        var mapper = mock(world.willfrog.agent.platform.mapper.AgentRunMapper.class);
-        when(mapper.findById("run-1")).thenReturn(run);
-        when(mapper.countInFlightExecuteQueryByUser("user-1", "run-1", "executeQuery", 600))
-                .thenReturn(otherQueries);
         var proof = WaitMemberDispatchProof.fromJson(json, originalProof).orElseThrow();
-        when(mapper.renewExecuteQueryReplayClaim("run-1", 7L, "member-1", OPERATION_ID,
-                FINGERPRINT, proof.createRequestJson(), 1, 5L)).thenReturn(renewed);
-        var recovery = new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership);
-        org.springframework.test.util.ReflectionTestUtils.setField(recovery, "queryAdmission", new ToolJobAnchorService(mapper));
+        var admission = mock(ToolJobDispatchStore.class);
+        if (otherQueries > 0) {
+            // 同一会话已有在途查询：准入守卫先拒绝，原请求不能被创建。
+            when(admission.renewExecuteQueryReplayClaim("run-1", 7L, "member-1", "executeQuery", OPERATION_ID,
+                    FINGERPRINT, proof.createRequestJson(), 1, 5L))
+                    .thenThrow(new world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException(
+                            "SESSION_QUERY_IN_PROGRESS", "another executeQuery is already running", true));
+        } else {
+            when(admission.renewExecuteQueryReplayClaim("run-1", 7L, "member-1", "executeQuery", OPERATION_ID,
+                    FINGERPRINT, proof.createRequestJson(), 1, 5L)).thenReturn(renewed == 1);
+        }
+        var recovery = recovery();
+        org.springframework.test.util.ReflectionTestUtils.setField(recovery, "queryAdmission", admission);
         when(sandbox.getTaskByOperationId(any())).thenAnswer(call -> {
             if (renewed == 0) run.setStatus(world.willfrog.agent.platform.model.AgentRunStatus.CANCELED);
             return GetTaskByOperationIdResponse.getDefaultInstance();
@@ -265,7 +273,6 @@ class PendingPythonMemberRecoveryTest {
 
         recovery.reconcile();
 
-        verify(mapper).lockExecuteQuerySession("user-1");
         verify(sandbox, created ? times(1) : never()).createTask(original);
         verify(sandbox, never()).cancelTask(any());
         verify(groups, created ? times(1) : never()).recoverPendingPythonMember(
@@ -281,8 +288,8 @@ class PendingPythonMemberRecoveryTest {
                 .thenReturn(true);
         when(sandbox.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
                 .setFound(true).setTaskId("accepted-query").setRequestFingerprint(FINGERPRINT).build());
-        var admission = mock(ToolJobAnchorService.class);
-        var recovery = new PendingPythonMemberRecovery(groups, workItems, sandbox, json, ownership);
+        var admission = mock(ToolJobDispatchStore.class);
+        var recovery = recovery();
         org.springframework.test.util.ReflectionTestUtils.setField(recovery, "queryAdmission", admission);
 
         recovery.reconcile();
@@ -319,5 +326,19 @@ class PendingPythonMemberRecoveryTest {
                 JsonFormat.printer().omittingInsignificantWhitespace().print(original))
                 .toJson(json));
         return original;
+    }
+
+    /** 待派发恢复按成员的端口取沙箱通道；这里把同一份沙箱替身登记成 executePython 的端口。 */
+    private PendingPythonMemberRecovery recovery() {
+        SandboxJobAdapterRegistry.clearForTests();
+        PythonSandboxJobRunnerAdapter runner = new PythonSandboxJobRunnerAdapter(sandbox, new world.willfrog.agent.tools.sandboxjob.SandboxJobObservability(null));
+        PythonSandboxJobPort port = new PythonSandboxJobPort(sandbox,
+                new PythonSandboxJobRequestAdapter(), runner, null);
+        SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
+                new PythonSandboxJobRequestAdapter(), runner, null, null, null, port));
+        SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
+                new world.willfrog.agent.tools.dataanalysis.SqlQueryJobRequestAdapter(), runner,
+                null, null, null, port));
+        return new PendingPythonMemberRecovery(groups, workItems, json, ownership);
     }
 }

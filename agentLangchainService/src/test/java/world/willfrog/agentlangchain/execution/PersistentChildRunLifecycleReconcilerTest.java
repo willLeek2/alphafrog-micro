@@ -28,9 +28,10 @@ class PersistentChildRunLifecycleReconcilerTest {
     private final LangchainRunControlService controls = mock(LangchainRunControlService.class);
     private final DualPoolRunAdmissionRegistry admissions = mock(DualPoolRunAdmissionRegistry.class);
     private final PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
+    private final PersistentChildRunCoordinator coordinator = mock(PersistentChildRunCoordinator.class);
     private final PersistentChildRunLifecycleReconciler reconciler =
             new PersistentChildRunLifecycleReconciler(intents, ownership, controls, admissions,
-                    transactionManager);
+                    coordinator, transactionManager);
 
     @Test
     void anchoredParentCancelVersionStopsBothPendingAndAcceptedChildren() {
@@ -67,7 +68,9 @@ class PersistentChildRunLifecycleReconcilerTest {
     private void ownedRoot() {
         DeploymentIdentity identity = new DeploymentIdentity("stable", "gen-" + "a".repeat(64));
         when(ownership.requireIdentity()).thenReturn(identity);
-        when(intents.listReservedRootRunIdsForDeployment(null, 100,
+        when(ownership.currentDeploymentId()).thenReturn(identity.deploymentId());
+        when(ownership.currentLaneTag()).thenReturn(identity.laneTag());
+        when(intents.listReservedRootRunIdsInScope(null, 100,
                 identity.deploymentId(), null)).thenReturn(List.of("parent"));
     }
 

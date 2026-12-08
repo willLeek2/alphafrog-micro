@@ -220,16 +220,17 @@ class Stage3GlobalStateMapperBindingTest {
     }
 
     /**
-     * 冻结合同：三个调度器版本共用一份候选，选出来之后按每一行自己冻结的版本交给对应入口。
+     * 冻结合同：建资格记录与收候选都不按版本分家，候选集合对历史版本的行同样开放。
      *
      * <p>给某一个版本单独开一份候选，等于让它在另一套轮次里插队：两边的先后没有可比性，
-     * 「谁等得更久」也就无从判断。所以建资格记录与收候选这两步都不按版本分家。</p>
+     * 「谁等得更久」也就无从判断。代码里只保留一个可执行版本，但库里的历史行仍走同一份候选，
+     * 由执行层读到后安全跳过。</p>
      */
     @Test
-    void theCandidateSetIsSharedByEverySchedulerVersion() {
+    void theCandidateSetDoesNotSplitBySchedulerVersion() {
         assertThat(java.util.Arrays.stream(SchedulerVersion.values()).map(Enum::name))
-                .as("合同里的三种版本；多出一种时这条断言会挡下来，路由要显式决定它走哪条路")
-                .contains("LEGACY", "DUAL_POOL_V1", "DUAL_POOL_V2");
+                .as("代码里只剩一个可执行版本；多出一个时要显式决定它走哪条执行链")
+                .containsExactly("DUAL_POOL_V2");
 
         String ensure = sql("RunCoordinationMapper", "ensure");
         assertThat(ensure)
@@ -272,16 +273,26 @@ class Stage3GlobalStateMapperBindingTest {
     // ===== 全局暂停状态与轮次 =====
 
     @Test
-    void capacityDecisionWritesPausedSinceOnlyWhenPausing() {
-        String sql = sql("SchedulerStateMapper", "applyCapacityDecision");
-        assertThat(sql).contains("add_paused = ?::boolean")
-                .contains("paused_since = CASE")
-                .contains("COALESCE(paused_since, CURRENT_TIMESTAMP)")
-                .contains("ELSE NULL")
-                .contains("RETURNING");
-        assertThat(sql).as("水位值跟着判定一起落库，便于回看当时用的是哪组数")
-                .contains("high_watermark = ?")
-                .contains("low_watermark = ?");
+    void capacityDecisionCountsScopedRowsAndReturnsTheFlipFlag() {
+        String sql = sql("SchedulerStateMapper", "decideAndRecord");
+        assertThat(sql).as("计数按本部署与本泳道过滤，写在判定语句里")
+                .contains("WITH scoped AS ( SELECT COUNT(*) AS unfinished_count")
+                .contains("FROM alphafrog_agent_run_work_item wi")
+                .contains("JOIN alphafrog_agent_run r ON r.id = wi.run_id")
+                .contains("r.deployment_id = ?")
+                .contains("r.lane_tag IS NULL");
+        assertThat(sql).as("一条语句完成插入或更新")
+                .contains("INSERT INTO alphafrog_agent_scheduler_capacity_state")
+                .contains("ON CONFLICT (scope_key) DO UPDATE");
+        assertThat(sql).as("翻转标记与暂停起始时刻在同一条语句里算好")
+                .contains("last_flip = (alphafrog_agent_scheduler_capacity_state.add_paused "
+                        + "IS DISTINCT FROM")
+                .contains("COALESCE(alphafrog_agent_scheduler_capacity_state.paused_since, "
+                        + "CURRENT_TIMESTAMP)")
+                .contains("RETURNING scope_key, unfinished_count, add_paused, paused_since")
+                .contains("last_flip");
+        assertThat(sql).as("不再先锁行再写，旧的两步写法已删除")
+                .doesNotContain("FOR UPDATE");
     }
 
     @Test
@@ -292,7 +303,8 @@ class Stage3GlobalStateMapperBindingTest {
 
     @Test
     void migrationSeedsBothRoundScopes() {
-        String migration = MigrationScripts.lastContaining("alphafrog_agent_scheduler_round");
+        // 种子行在 007 建立；后来的 030 只改列宽、不写业务行，不能再用「最后一份提到这张表的脚本」来找。
+        String migration = MigrationScripts.named("007_agent_run_dag_wait_group.sql");
         String normalize = migration.replaceAll("\\s+", " ");
         for (String scope : SchedulerRoundScope.allWireValues()) {
             assertThat(normalize)

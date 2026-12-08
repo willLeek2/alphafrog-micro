@@ -14,7 +14,6 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
-import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.dataanalysis.ToolJobRunDisposition;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
@@ -22,13 +21,12 @@ import world.willfrog.agent.platform.orchestration.CancelRunOutcome;
 import world.willfrog.agent.platform.orchestration.RunCancellationStore;
 import world.willfrog.agent.platform.service.AgentRunCreditSettlementService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
+import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
 import world.willfrog.agentlangchain.control.scheduler.LangchainSchedulerMetrics;
 import world.willfrog.agentlangchain.tooljob.CanceledWaitMemberStopWorker;
-import world.willfrog.agentlangchain.tooljob.ToolJobAnchorService;
-import world.willfrog.agentlangchain.tooljob.ToolJobFinalizer;
 import world.willfrog.alphafrogmicro.agent.idl.AgentEmpty;
 import world.willfrog.alphafrogmicro.agent.idl.CancelAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.DeleteAgentRunRequest;
@@ -83,7 +81,6 @@ public class LangchainRunControlService {
     private final AgentRunObservabilityService agentObservabilityService;
     private final LangchainLinearRunPipeline pipeline;
     private final AgentRunCreditSettlementService creditSettlementService;
-    private final ToolJobAnchorService anchorService;
     private final AgentRunFinalizationService finalizationService;
     private final RunOwnershipGateway ownershipGateway;
     private final RunCancellationStore runCancellationStore;
@@ -341,14 +338,16 @@ public class LangchainRunControlService {
         ownershipGateway.requireOwnedRunForUser(request.getId(), request.getUserId());
         AgentRun run = runReadService.requireWritableRun(request.getId(), request.getUserId());
         rejectDirectChildControl(run);
+        if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
+            // 稳定英文标记放在前面：网关按它做异常映射；中文原句供日志与直接调用方阅读。
+            throw new world.willfrog.agentlangchain.control.LangchainRunRejectedException(
+                    "retired_scheduler_version: 历史版本运行不再支持该操作", "retired_scheduler_version");
+        }
         if (schedulerVersionPolicy != null) {
             schedulerVersionPolicy.versionOf(run);
         }
         if (isTerminal(run.getStatus())) {
             return AgentLangchainRunMessageMapper.toRunMessage(run);
-        }
-        if (run.getStatus() == AgentRunStatus.WAITING_TOOL_JOB) {
-            persistPauseDispositionOrAbort(run);
         }
         String snapshot = agentObservabilityService.attachObservabilityToSnapshot(
                 run.getId(), run.getSnapshotJson(), AgentRunStatus.WAITING);
@@ -381,6 +380,10 @@ public class LangchainRunControlService {
         ownershipGateway.requireOwnedRunForUser(request.getId(), request.getUserId());
         AgentRun run = runReadService.requireWritableRun(request.getId(), request.getUserId());
         rejectDirectChildControl(run);
+        if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
+            throw new world.willfrog.agentlangchain.control.LangchainRunRejectedException(
+                    "retired_scheduler_version: 历史版本运行不再支持该操作", "retired_scheduler_version");
+        }
         if (run.getStatus() == AgentRunStatus.EXPIRED) {
             throw new IllegalStateException("run expired");
         }
@@ -407,8 +410,6 @@ public class LangchainRunControlService {
         }
         boolean durableReceived = false;
         try {
-            rejectUnsettledCanceledSqlSessionBeforeResume(run);
-            disposePausedAnchorBeforeResume(run);
             if (request.getPlanOverrideJson() != null && !request.getPlanOverrideJson().isBlank()) {
                 stateStore.clearTasks(run.getId());
                 stateStore.storePlanOverride(run.getId(), request.getPlanOverrideJson());
@@ -445,93 +446,6 @@ public class LangchainRunControlService {
             }
             throw e;
         }
-    }
-
-    /** 取消SQL成员尚未收尾时，不能先修改恢复计划或重新启动同一Run。 */
-    private void rejectUnsettledCanceledSqlSessionBeforeResume(AgentRun run) {
-        if (!"DUAL_POOL_V2".equals(run.getSchedulerVersion())) return;
-        ToolJobAnchor anchor = anchorService.loadAnchor(run.getId());
-        if (anchor != null && "executeQuery".equals(anchor.getToolName())
-                && "CANCELED".equals(anchor.getRunDisposition())
-                && anchor.getOperationId() != null && !anchor.getOperationId().isBlank()) {
-            throw new IllegalStateException("SQL查询取消仍在收尾，请在原会话清理后重试恢复");
-        }
-    }
-
-    /**
-     * 暂停一个正在等待长工具的 Run 的前置动作：把暂停处置写进锚点。
-     * 与 cancelRun 的处置写法对称——只合并两个字段，不重写整份锚点；
-     * 返回 0 时重读一次（任务可能刚被第二个长工具替换），仍失败则放弃本次暂停。
-     * 锚点不存在（刚好被清理的极小窗口）时什么都不写，按普通暂停继续。
-     */
-    private void persistPauseDispositionOrAbort(AgentRun run) {
-        String runId = run.getId();
-        ToolJobAnchor toolAnchor = anchorService.loadAnchor(runId);
-        if (toolAnchor == null || toolAnchor.getOperationId() == null
-                || toolAnchor.getOperationId().isBlank()) {
-            return;
-        }
-        boolean persisted = anchorService.persistPauseDisposition(
-                runId, toolAnchor.getOperationId(), run.getStatus());
-        if (!persisted) {
-            ToolJobAnchor current = anchorService.loadAnchor(runId);
-            if (current != null && current.getOperationId() != null
-                    && !current.getOperationId().isBlank()
-                    && !current.getOperationId().equals(toolAnchor.getOperationId())) {
-                persisted = anchorService.persistPauseDisposition(
-                        runId, current.getOperationId(), run.getStatus());
-            }
-        }
-        if (!persisted) {
-            log.warn("Pause CAS failed for run={}: unable to persist pause disposition — "
-                    + "run left untouched (cancel or checkpoint disposition may have won the race).",
-                    runId);
-            throw new IllegalStateException(
-                    "pause_anchor_disposition_failed: unable to persist pause disposition");
-        }
-        log.info("Pause run={} while waiting for tool job: persisted pause disposition", runId);
-    }
-
-    /**
-     * 恢复前的遗留锚点处置：只处理「暂停时长工具还没跑完」留下的锚点
-     * （runDisposition=PAUSED）。长工具仍在跑（锚点还没有终态字段）时拒绝恢复——
-     * 此时重新调度会让工作流与在途工具的清理链交错；清理链正在走时同样拒绝，
-     * 收尾器/对账器几秒内会跑完，用户稍后重试即可。清理链已走完的，先按栅栏
-     * 清掉锚点再放行重新调度（重新调度后该 todo 会重新执行：暂停期间到达的
-     * 工具结果不进手动恢复路径，这是本批的明确取舍）。清锚点失败（并发处置
-     * 已改变状态）则整个恢复失败关闭。
-     * 其他处置标记（取消/DAG 系等）的遗留锚点不由这里处理，交给既有恢复机器。
-     */
-    private void disposePausedAnchorBeforeResume(AgentRun run) {
-        ToolJobAnchor anchor = anchorService.loadAnchor(run.getId());
-        if (anchor == null || anchor.getOperationId() == null
-                || anchor.getOperationId().isBlank()) {
-            return;
-        }
-        if ("PREPARING".equals(anchor.getAnchorState())
-                || "WORKSPACE_REFUSED".equals(anchor.getAnchorState())) {
-            throw new IllegalStateException(
-                    "Python workspace call is still being settled: retry resume after cleanup");
-        }
-        if (!ToolJobRunDisposition.PAUSED.equals(anchor.getRunDisposition())) {
-            return;
-        }
-        if (anchor.getTerminalStatus() == null || anchor.getTerminalStatus().isBlank()) {
-            throw new IllegalStateException(
-                    "run is paused while a long-running tool job is still in flight: "
-                    + "wait for the tool to finish (cleanup runs automatically within seconds), "
-                    + "or cancel the run instead");
-        }
-        if (!ToolJobFinalizer.isCleanupChainComplete(anchor)) {
-            throw new IllegalStateException(
-                    "tool job finished but cleanup is still in progress: retry resume in a few seconds");
-        }
-        if (!anchorService.clearPausedAnchor(run.getId(), anchor.getOperationId())) {
-            throw new IllegalStateException(
-                    "resume_anchor_clear_failed: run state changed concurrently, retry");
-        }
-        log.info("Resume run={}: cleared finalized paused anchor operationId={}",
-                run.getId(), anchor.getOperationId());
     }
 
     /**

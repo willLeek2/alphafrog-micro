@@ -114,7 +114,7 @@ import java.util.Map;
  *
  * <h2>过期标记</h2>
  * 普通用户读取通过 {@link #markExpiredIfNeeded} 检查 run 是否已过期（超过 TTL），
- * 如果是则更新状态并写入 EXPIRED 事件，再调用与协调扫描相同的终态收口取消未完成分段。
+ * 如果是则更新状态并写入 EXPIRED 事件，再调用与协调扫描相同的终态处理取消未完成分段。
  * 管理员诊断读取明确绕过这一写回路径。
  *
  * @see LangchainRunControlService 写/控制路径（pause/cancel/resume）
@@ -578,7 +578,7 @@ public class LangchainRunReadService {
         return refreshed == null ? run : refreshed;
     }
 
-    /** 过期状态已经写上之后，取消未完成分段。收口失败只记日志，下一轮协调扫描会再试。 */
+    /** 过期状态已经写上之后，取消未完成分段。处理失败只记日志，下一轮协调扫描会再试。 */
     private void closeTerminalResidue(String runId) {
         if (terminalResidueClosers == null) {
             return;
@@ -590,7 +590,7 @@ public class LangchainRunReadService {
         try {
             closer.closeIfTerminal(runId);
         } catch (RuntimeException failure) {
-            log.warn("读路径写成过期后，终态残留没有收口: runId={}", runId, failure);
+            log.warn("读路径写成过期后，终态残留没有处理: runId={}", runId, failure);
         }
     }
 

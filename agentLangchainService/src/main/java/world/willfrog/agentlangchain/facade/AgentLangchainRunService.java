@@ -8,10 +8,8 @@ import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentCreditService;
 import world.willfrog.agent.platform.service.AgentRunEventService;
-import world.willfrog.agentlangchain.acceptance.AcceptanceControlGate;
-import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureGate;
+import world.willfrog.agentlangchain.extension.RunAdmissionExtension;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
-import world.willfrog.agentlangchain.control.LangchainRunConcurrencyScheduler;
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
@@ -31,15 +29,13 @@ public class AgentLangchainRunService {
 
     private final ObjectProvider<AgentRunEventService> agentEventServiceProvider;
     private final ObjectProvider<LangchainLinearRunPipeline> linearRunPipelineProvider;
-    private final LangchainRunConcurrencyScheduler runConcurrencyScheduler;
     private final AgentRunMapper runMapper;
     private final AgentCreditService creditService;
     private final UserDao userDao;
     private final RunOwnershipGateway ownershipGateway;
     private final SchedulerVersionPolicy schedulerVersionPolicy;
     private final DualPoolRunAdmissionRegistry dualPoolRunAdmissionRegistry;
-    private final AcceptanceFixtureGate acceptanceFixtureGate;
-    private final AcceptanceControlGate acceptanceControlGate;
+    private final RunAdmissionExtension runAdmissionExtension;
 
     public AgentRunMessage createRun(CreateAgentRunRequest request) {
         String userId = request.getUserId();
@@ -60,18 +56,15 @@ public class AgentLangchainRunService {
             throw new IllegalStateException("agent_event_service_unavailable");
         }
 
-        // 验收夹具的门在所有写库动作之前：上下文里带了夹具编号，就要么按这条夹具跑，
-        // 要么当场报错，不存在「夹具不可用就照普通请求跑一遍」这条路。不带编号的请求
-        // 在这里连夹具表都不会查，行为与从前一致。夹具内容本身由执行层从 Run 的 ext 里
+        // 受理扩展在所有写库动作之前：上下文里带了预置数据编号，就要么按这条预置数据跑，
+        // 要么当场报错，不存在「预置数据不可用就照普通请求跑一遍」这条路。不带编号的请求
+        // 在这里连预置数据表都不会查，行为与从前一致。预置数据内容本身由执行层从 Run 的 ext 里
         // 读回来（请求上下文原样存在那里），这里只负责确认这次请求可以用它。
-        acceptanceFixtureGate.admitRequestContext(
-                request.getContextJson(), deploymentIdentity.deploymentId(), deploymentIdentity.generationId());
-        // 控制编号走同一张夹具表，但不接管模型回复。夹具门已经处理过的请求，这里仍按自己的编号再查一次。
-        acceptanceControlGate.admitRequestContext(
+        // 默认实现永远放行；验收实现一次调用就把预置数据与控制编号都核对完。
+        runAdmissionExtension.admitRequestContext(
                 request.getContextJson(), deploymentIdentity.deploymentId(), deploymentIdentity.generationId());
 
         LangchainLinearRunPipeline pipeline = linearRunPipelineProvider.getIfAvailable();
-        LangchainRunConcurrencyScheduler.Reservation reservation = null;
         AgentRun run = null;
         boolean createdNow = false;
         // 版本在创建前选择并写进 Run。只有旧版本预占旧调度器名额；双池版本只在数据库
@@ -81,9 +74,6 @@ public class AgentLangchainRunService {
         if (dualPoolFamily && dualPoolRunAdmissionRegistry.startupResidueBlockedFor(schedulerVersion)) {
             throw new world.willfrog.agentlangchain.control.LangchainRunRejectedException(
                     "dual_pool_startup_residue_blocked", "startup_residue_blocked");
-        }
-        if (pipeline != null && SchedulerVersionPolicy.LEGACY.equals(schedulerVersion)) {
-            reservation = runConcurrencyScheduler.reserve();
         }
         try {
             AgentRunEventService.RunCreation creation = agentEventService.createRun(
@@ -112,10 +102,6 @@ public class AgentLangchainRunService {
                 // 既不预留名额，也不启动 pipeline；本次为它临时占下的名额当场还回去。
                 log.info("幂等键命中，本次不启动 pipeline: runId={} schedulerVersion={}",
                         run.getId(), schedulerVersion);
-                if (reservation != null) {
-                    runConcurrencyScheduler.release(reservation);
-                    reservation = null;
-                }
                 return AgentLangchainRunMessageMapper.toRunMessage(run);
             }
 
@@ -133,8 +119,7 @@ public class AgentLangchainRunService {
                 }
                 log.info("Launching langchain pipeline for run {} with schedulerVersion={}",
                         run.getId(), schedulerVersion);
-                pipeline.launchAsync(run, reservation);
-                reservation = null;
+                pipeline.launchAsync(run);
             } else {
                 log.warn("Langchain run pipeline not registered; run {} created but not executed", run.getId());
             }
@@ -142,9 +127,6 @@ public class AgentLangchainRunService {
         } catch (RuntimeException e) {
             log.error("创建后启动失败: runId={} schedulerVersion={} createdNow={}",
                     run == null ? null : run.getId(), schedulerVersion, createdNow, e);
-            if (reservation != null) {
-                runConcurrencyScheduler.release(reservation);
-            }
             // 只有这次真的新建了 Run 才收尾：幂等读回的旧 Run 属于别人的执行流程，
             // 一次重复提交的失败不该把它改成失败态。
             if (run != null && createdNow) {

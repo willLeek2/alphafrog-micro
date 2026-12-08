@@ -42,11 +42,9 @@ class DeploymentBeansConstructorWiringTest {
                 .withBean("agentLangchainRunTaskExecutor", ThreadPoolTaskExecutor.class, () -> runExecutor)
                 .withUserConfiguration(
                         NacosDeploymentGenerationLivenessProbe.class,
-                        DeploymentGenerationReaper.class,
                         AgentServiceShutdownState.class)
                 .run(context -> {
                     assertThat(context).hasSingleBean(NacosDeploymentGenerationLivenessProbe.class);
-                    assertThat(context).hasSingleBean(DeploymentGenerationReaper.class);
                     assertThat(context).hasSingleBean(AgentServiceShutdownState.class);
                 });
     }

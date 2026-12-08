@@ -6,23 +6,29 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import world.willfrog.agent.platform.childrun.ChildRunMemberIdentity;
+import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.childrun.ChildRunIntentView;
 import world.willfrog.agent.platform.childrun.ChildRunReservation;
-import world.willfrog.agent.platform.childrun.ChildRunReserveRequest;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentPromptService;
+import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
 
 import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -32,9 +38,11 @@ import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
-/** 父等待成员与持久子 Run 意图之间的适配层；创建和等待都在父挂起事务内留下可扫描的事实。 */
+/** 父等待成员与持久子 Run 意图之间的适配层；创建和等待都留下可被巡检扫描到的持久事实。 */
 @Component
 public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentToolBridge {
 
@@ -48,7 +56,9 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
     private final ChildRunIntentStore childIntentStore;
     private final WaitGroupStore waitGroupStore;
     private final AgentPromptService promptService;
+    private final AgentRunEventService runEventService;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactions;
     private final long maxWaitMillis;
     private final long defaultWaitMillis;
 
@@ -59,11 +69,27 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
                                                 ObjectMapper objectMapper,
                                                 @Value("${agent.sub-agent.max-wait-millis:30000}") long maxWaitMillis,
                                                 @Value("${agent.sub-agent.default-wait-millis:5000}") long defaultWaitMillis) {
+        this(runMapper, childIntentStore, waitGroupStore, promptService, null, objectMapper,
+                null, maxWaitMillis, defaultWaitMillis);
+    }
+
+    @Autowired
+    public DatabasePersistentSubAgentToolBridge(AgentRunMapper runMapper,
+                                                ChildRunIntentStore childIntentStore,
+                                                WaitGroupStore waitGroupStore,
+                                                AgentPromptService promptService,
+                                                AgentRunEventService runEventService,
+                                                ObjectMapper objectMapper,
+                                                PlatformTransactionManager transactionManager,
+                                                @Value("${agent.sub-agent.max-wait-millis:30000}") long maxWaitMillis,
+                                                @Value("${agent.sub-agent.default-wait-millis:5000}") long defaultWaitMillis) {
         this.runMapper = runMapper;
         this.childIntentStore = childIntentStore;
         this.waitGroupStore = waitGroupStore;
         this.promptService = promptService;
+        this.runEventService = runEventService;
         this.objectMapper = objectMapper;
+        this.transactions = transactionManager == null ? null : new TransactionTemplate(transactionManager);
         this.maxWaitMillis = Math.max(1L, maxWaitMillis);
         this.defaultWaitMillis = Math.max(1L, Math.min(defaultWaitMillis, this.maxWaitMillis));
     }
@@ -92,48 +118,6 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
-    public ReservationOutcome reserveSpawn(ReservationRequest request) {
-        requireReservation(request, SPAWN);
-        WaitMember member = requireMember(request, SPAWN);
-        if (member.stateEnum() == WaitMemberState.RUNNING) {
-            requireSameProof(member, request, SPAWN);
-            return ReservationOutcome.RESERVED;
-        }
-        if (member.stateEnum() != WaitMemberState.PENDING) {
-            throw new IllegalStateException("创建子 Run 的等待成员不在待派发状态");
-        }
-        SpawnArguments arguments = parseSpawn(request.argumentsJson());
-        if (arguments == null) {
-            return ReservationOutcome.INVALID_REQUEST;
-        }
-        AgentRun parent = requireEligibleParent(request);
-        JsonNode ext = parseExt(parent);
-        String rootRunId = childIntentStore.rootRunIdOf(parent.getId())
-                .orElseThrow(() -> new IllegalStateException("父 Run 的根调用树身份不存在"));
-        String selectedModel = promptService.selectSubAgentModelName(arguments.goal(), arguments.context());
-        String modelName = selectedModel == null || selectedModel.isBlank()
-                ? ext.path("model_name").asText("") : selectedModel.strip();
-        String selectedEndpoint = promptService.subAgentEndpointName();
-        String endpointName = selectedEndpoint == null || selectedEndpoint.isBlank()
-                ? ext.path("endpoint_name").asText("") : selectedEndpoint.strip();
-        ChildRunReservation reserved = childIntentStore.reserveIntent(new ChildRunReserveRequest(
-                rootRunId, parent.getId(), request.groupId(), request.memberIdentity(),
-                request.segment().nodeId(), request.toolCallId(), request.segment().planGeneration(),
-                request.segment().nodeAttempt(), request.versions().runControlVersion(),
-                arguments.goal(), arguments.context(), modelName, endpointName,
-                Math.max(1, Math.min(12, promptService.maxSubAgentSteps())), configDigest(ext)),
-                Math.max(1, promptService.maxSubAgentCount()));
-        if (reserved.outcome() == ChildRunReservation.Outcome.LIMIT_EXCEEDED) {
-            return ReservationOutcome.LIMIT_EXCEEDED;
-        }
-        ObjectNode proof = baseProof(request, SPAWN);
-        proof.put("childRunId", reserved.childRunId());
-        markRunningOrVerify(member, request, proof);
-        return ReservationOutcome.RESERVED;
-    }
-
-    @Override
-    @Transactional(propagation = Propagation.MANDATORY)
     public ReservationOutcome reserveWait(ReservationRequest request) {
         requireReservation(request, WAIT);
         WaitMember member = requireMember(request, WAIT);
@@ -155,10 +139,10 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             return ReservationOutcome.LIMIT_EXCEEDED;
         }
         for (String childRunId : arguments.childRunIds()) {
-            Optional<ChildRunIntentView> child = childIntentStore.findByChildRunId(childRunId);
-            if (child.isEmpty() || !request.parentRunId().equals(child.get().parentRunId())
-                    || child.get().acceptedAt() == null
-                    || child.get().childRunStatus() == null) {
+            // 子运行内联改造：等待目标的存在性直接看子 Run 主记录，不再依赖创建意图。
+            // 父身份写在子 Run 的 ext 里，与创建路径同源；旧意图行只服务于只读工具内联改造遗留的创建成员。
+            AgentRun child = runMapper.findById(childRunId);
+            if (child == null || !request.parentRunId().equals(childParentRunId(child))) {
                 return ReservationOutcome.NOT_FOUND;
             }
         }
@@ -193,7 +177,7 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             String childRunId = proof.path("childRunId").asText("");
             Optional<ChildRunIntentView> view = childIntentStore.findByChildRunId(childRunId);
             if (view.isEmpty() || !request.runId().equals(view.get().parentRunId())
-                    || view.get().parentWaitGroupId() != request.groupId()
+                    || !Objects.equals(view.get().parentWaitGroupId(), request.groupId())
                     || !request.memberIdentity().equals(view.get().parentMemberIdentity())) {
                 return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_creation_intent_missing", PromptText.runtimeData("sub_agent_creation_intent_missing"));
             }
@@ -208,6 +192,95 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
         }
         return new NodeToolDispatcher.DispatchOutcome.Pending(member.getExternalOperationId(),
                 null, member.getDispatchProofJson());
+    }
+
+    @Override
+    public NodeToolDispatcher.DispatchOutcome dispatchInlineSpawn(
+            NodeToolDispatcher.InlineDispatchRequest request) {
+        if (request == null || !SPAWN.equals(request.toolName())
+                || !availableForRun(request.runId())) {
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_tool_not_available",
+                    PromptText.runtimeData("sub_agent_tool_not_available"));
+        }
+        SpawnArguments arguments = parseSpawn(request.argumentsJson());
+        if (arguments == null) {
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_invalid_request",
+                    PromptText.runtimeData("sub_agent_invalid_request"));
+        }
+        AgentRun parent = runMapper.findById(request.runId());
+        if (parent == null || childFlag(parent)) {
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_tool_not_available",
+                    PromptText.runtimeData("sub_agent_tool_not_available"));
+        }
+        if (transactions == null || runEventService == null) {
+            throw new IllegalStateException("子 Run 内联创建缺少事务或创建服务");
+        }
+        String rootRunId = childIntentStore.rootRunIdOf(parent.getId())
+                .orElseThrow(() -> new IllegalStateException("父 Run 的根调用树身份不存在"));
+        JsonNode ext = parseExt(parent);
+        String selectedModel = promptService.selectSubAgentModelName(arguments.goal(), arguments.context());
+        String modelName = selectedModel == null || selectedModel.isBlank()
+                ? ext.path("model_name").asText("") : selectedModel.strip();
+        String selectedEndpoint = promptService.subAgentEndpointName();
+        String endpointName = selectedEndpoint == null || selectedEndpoint.isBlank()
+                ? ext.path("endpoint_name").asText("") : selectedEndpoint.strip();
+        String childRunId = inlineChildRunId(parent.getId(), request);
+        ChildRunMemberIdentity binding = new ChildRunMemberIdentity(
+                request.segment().planGeneration(), request.segment().nodeId(),
+                request.segment().nodeAttempt(), request.segment().segmentSequence(),
+                request.modelTurn(), request.callIndex(),
+                request.toolCallId() == null || request.toolCallId().isBlank()
+                        ? "inlinecall-" + request.callIndex() : request.toolCallId());
+        ChildRunInlineRequest inline = new ChildRunInlineRequest(
+                rootRunId, parent.getId(), childRunId, request.segment().nodeId(),
+                binding.toolCallId(), request.segment().planGeneration(), request.segment().nodeAttempt(),
+                request.segment().segmentSequence(), request.modelTurn(), request.callIndex(),
+                parent.getRunControlVersion() == null ? 0L : parent.getRunControlVersion(),
+                arguments.goal(), arguments.context(), modelName, endpointName,
+                Math.max(1, Math.min(12, promptService.maxSubAgentSteps())), configDigest(ext));
+        ChildRunReservation reservation = transactions.execute(status -> {
+            ChildRunReservation reserved = childIntentStore.reserveInlineIntent(
+                    inline, Math.max(1, promptService.maxSubAgentCount()));
+            if (reserved.outcome() == ChildRunReservation.Outcome.LIMIT_EXCEEDED) {
+                return reserved;
+            }
+            // 账本行才是子运行编号的最终依据：它不是这次算出来的编号时（同一幂等键的
+            // 并发创建或重放），按账本里的编号创建子运行，不再各算各的。
+            String ledgerChildRunId = reserved.childRunId();
+            if (runMapper.findById(ledgerChildRunId) == null) {
+                runEventService.createChildRun(parent, ledgerChildRunId, rootRunId, arguments.goal(),
+                        arguments.context(), modelName, endpointName, inline.childMaxSteps(), binding,
+                        request.segment().segmentSequence(), request.modelTurn(), request.callIndex());
+            }
+            return reserved;
+        });
+        if (reservation == null) {
+            throw new IllegalStateException("子 Run 内联创建事务没有返回结果");
+        }
+        if (reservation.outcome() == ChildRunReservation.Outcome.LIMIT_EXCEEDED) {
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_limit_exceeded",
+                    PromptText.runtimeData("sub_agent_limit_exceeded"));
+        }
+        String output = json(Map.of("ok", true, "tool", SPAWN,
+                "data", Map.of("subAgentId", reservation.childRunId(), "runId", parent.getId(),
+                        "status", "ACCEPTED"), "error", Map.of()));
+        return new NodeToolDispatcher.DispatchOutcome.Completed(output, PromptText.runtimeData(output));
+    }
+
+    /**
+     * 子 Run 标识由父运行、分段身份、模型回合与这次工具调用确定性地计算得出。
+     *
+     * <p>分段身份的五元组（运行、计划代际、节点、节点尝试、第几段）就是节点工作项的业务主键，
+     * 所以这里用分段身份代替工作项代理编号参与计算；模型回合与账本的幂等索引用的是同一组列。
+     * 父事务重试拿到的是同一个标识；模型没给工具调用编号时用本次回复里的原始序号，
+     * 同一分段同一回合同样稳定。</p>
+     */
+    private String inlineChildRunId(String parentRunId, NodeToolDispatcher.InlineDispatchRequest request) {
+        String callId = request.toolCallId() == null || request.toolCallId().isBlank()
+                ? "#" + request.callIndex() : request.toolCallId().strip();
+        String source = "child-run:" + parentRunId + "|" + request.segment().describe()
+                + "|turn=" + request.modelTurn() + "|" + callId;
+        return UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     private AgentRun requireEligibleParent(ReservationRequest request) {
@@ -337,6 +410,10 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             throw new IllegalStateException("Run 的 child_run 标志不是布尔值：" + run.getId());
         }
         return flag.booleanValue();
+    }
+
+    private static String childParentRunId(AgentRun child) {
+        return parseExt(child).path("parent_run_id").asText("");
     }
 
     private static JsonNode parseExt(AgentRun run) {

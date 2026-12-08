@@ -5,7 +5,7 @@ import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
+import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.sandbox.idl.DeleteWorkspaceRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.DeleteWorkspaceResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
@@ -23,15 +23,15 @@ import java.util.Objects;
 @Service
 public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGateway {
     private final AgentRunMapper runs;
-    private final DeploymentIdentityProvider identity;
+    private final RunOwnershipGateway ownership;
 
     @DubboReference
     private PythonSandboxService sandbox;
 
     public DubboRunWorkspaceResourceGateway(AgentRunMapper runs,
-                                            DeploymentIdentityProvider identity) {
+                                            RunOwnershipGateway ownership) {
         this.runs = runs;
-        this.identity = identity;
+        this.ownership = ownership;
     }
 
     @Override
@@ -117,7 +117,7 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
 
     private AgentRun requireRun(String runId) {
         String safeRunId = requireText(runId, "runId");
-        String deploymentId = identity.current().deploymentId();
+        String deploymentId = ownership.currentDeploymentId();
         AgentRun run = runs.findById(safeRunId);
         if (run == null || !safeRunId.equals(run.getId())
                 || !Objects.equals(deploymentId, run.getDeploymentId())) {

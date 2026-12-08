@@ -25,18 +25,17 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.platform.capacity.MybatisSchedulerStateStore;
+import world.willfrog.agent.platform.childrun.ChildRunInlineRequest;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
-import world.willfrog.agent.platform.childrun.ChildRunOutboxDelivery;
 import world.willfrog.agent.platform.childrun.ChildRunReservation;
-import world.willfrog.agent.platform.childrun.ChildRunReserveRequest;
 import world.willfrog.agent.platform.childrun.MybatisChildRunIntentStore;
 import world.willfrog.agent.platform.capacity.SchedulerPauseDecision;
 import world.willfrog.agent.platform.capacity.SchedulerStateStore;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.platform.experiment.ExperimentRunPreparation;
-import world.willfrog.agent.platform.mapper.AcceptanceReleasePointMapper;
 import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.ChildRunIntentMapper;
@@ -126,7 +125,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * <p>正式出证据时要同时置上 {@code AF_STAGE3_PG_DSN} 与 {@code AF_STAGE3_PG_REQUIRED}：后者让缺连接串
  * 变成一条失败用例，而不是一次「跳过」——跳过的报告照样能让 Maven 以 0 退出，光看退出码会把没跑当跑过。</p>
  *
- * <p>夹具（Run、节点分段、等待组）都走真实写入语句，不手写列清单：列集合与约束由映射文件保证，
+ * <p>预置数据（Run、节点分段、等待组）都走真实写入语句，不手写列清单：列集合与约束由映射文件保证，
  * 免得真库上一份手写的前置表把合同测成了另一回事。</p>
  *
  * <p>全程只碰临时 schema：所有连接都通过 {@code currentSchema} 落在它里面，既有库表一行都不动；
@@ -226,7 +225,7 @@ class Stage3WaitContractPostgresTest {
         WaitSuspensionResult suspended = transaction.execute(ignored -> waits.suspendSegment(
                 new WaitSuspensionRequest(first, new NodeWorkItemVersions(2L, 0L, firstClaim.claimEpoch()),
                         "tree-worker", 0, SchedulerVersion.DUAL_POOL_V2,
-                        List.of(new WaitMemberDraft(0, "tree-call", "executePython", null)),
+                        List.of(new WaitMemberDraft(0, "tree-call", "executePython", AsyncToolTaskKind.SANDBOX_TOOL, null)),
                         "{\"waitSuspension\":true}", "{\"checkpoint\":\"tree\"}")));
         assertThat(suspended).isNotNull();
         assertThat(suspended.suspended()).isTrue();
@@ -478,161 +477,310 @@ class Stage3WaitContractPostgresTest {
 
     // ==================== 反例约束 ====================
 
+    /**
+     * 子运行内联改造的内联账本没有投递行：读取、重放、取消与容量归还都要能只凭意图行工作。
+     *
+     * <p>这条用例盯的是查询写法本身。旧读法用内连接关联投递表，内联行会整条消失：
+     * 子运行补投扫描看不到它，就永远停在 RECEIVED；巡检看不到它，父运行取消不会传导；
+     * 终态记账看不到它，根树容量不归还。单元测试都用 mock 替身，只有真库能暴露连接方式。</p>
+     *
+     * <p>幂等键必须同时包含分段与模型回合：同一节点尝试的不同分段、同一分段的下一个模型回合
+     * 都是另一次创建；同一分段同一回合里编号相同但目标不同则要当场报错，不能把第一次的结果
+     * 当成第二次的答案。</p>
+     */
     @Test
-    void childIntentSharesParentSuspensionTransactionAndCancelStopsUnacceptedDelivery() throws Exception {
-        String runId = "run-child-intent-cancel";
+    void inlineChildIntentWorksWithoutAnOutboxRow() throws Exception {
+        String runId = "run-child-inline";
+        String firstChild = "child-run-inline-1";
+        String secondChild = "child-run-inline-2";
         createRun(runId, 0, 0L);
         createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
+        ChildRunInlineRequest first = new ChildRunInlineRequest(
+                runId, runId, firstChild, "node-1", "call-inline", 0, 0, 0, 1, 0, 0L,
+                "分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
         try (AnnotationConfigApplicationContext context = childStoreContext()) {
             ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
             TransactionTemplate transaction = new TransactionTemplate(
                     context.getBean(PlatformTransactionManager.class));
-            ChildRunReservation reservation = transaction.execute(ignored -> {
-                long groupId = suspendChildGroup(runId, List.of("call-a", "call-b"));
-                ChildRunReserveRequest first = childRequest(runId, groupId, "call-a");
-                ChildRunReservation created = store.reserveIntent(first, 1);
-                assertThat(created.outcome()).isEqualTo(ChildRunReservation.Outcome.CREATED);
-                ChildRunReservation replayed = store.reserveIntent(first, 1);
-                assertThat(replayed.outcome()).isEqualTo(ChildRunReservation.Outcome.REPLAYED);
-                assertThat(replayed.childRunId()).isEqualTo(created.childRunId());
-                assertThat(replayed.operationId()).isEqualTo(created.operationId());
-                assertThat(replayed.outboxId()).isEqualTo(created.outboxId());
-                assertThat(store.reserveIntent(childRequest(runId, groupId, "call-b"), 1).outcome())
-                        .isEqualTo(ChildRunReservation.Outcome.LIMIT_EXCEEDED);
-                return created;
-            });
-            assertThat(reservation).isNotNull();
+
+            ChildRunReservation created = transaction.execute(
+                    ignored -> store.reserveInlineIntent(first, 2));
+            assertThat(created.outcome()).isEqualTo(ChildRunReservation.Outcome.CREATED);
+            assertThat(created.outboxId()).as("内联账本不写投递行").isNull();
+            // 投递表已经随迁移 031 删除：内联账本从结构上就不存在写投递行这条路。
+            assertThat(countRows("SELECT count(*) FROM information_schema.tables "
+                    + "WHERE table_schema = current_schema() "
+                    + "AND table_name = 'alphafrog_agent_run_child_outbox'")).isZero();
+            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_intent "
+                    + "WHERE child_run_id = '" + firstChild + "' AND state = 'ACCEPTED' "
+                    + "AND parent_wait_group_id IS NULL AND parent_member_identity IS NULL "
+                    + "AND segment_sequence = 0 AND model_turn = 1 AND member_seq = 0 "
+                    + "AND accepted_at IS NOT NULL")).isEqualTo(1);
             assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
                     + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
-            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox "
-                    + "WHERE intent_id = " + reservation.intentId())).isEqualTo(1);
-            assertThat(store.hasUnsettledDescendants(runId)).isTrue();
-            assertThat(store.listReservedRootRunIds(null, 1000)).contains(runId);
 
-            ChildRunOutboxDelivery delivery = transaction.execute(ignored -> store.claimDueOutbox(
-                    "dispatcher-a", "claim-a", OffsetDateTime.now(),
-                    OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            assertThat(delivery.childRunId()).isEqualTo(reservation.childRunId());
-            execute("UPDATE alphafrog_agent_run SET run_control_version = 1, status = 'CANCELING' "
-                    + "WHERE id = '" + runId + "'");
-            transaction.executeWithoutResult(ignored -> {
-                assertThat(store.markAccepted(delivery.outboxId(), delivery.claimToken())).isFalse();
-                assertThat(store.cancelUnacceptedIfParentChanged(delivery.intentId())).isTrue();
-            });
-            // 取消未受理子运行会先归还容量、再把空的容量行删掉；行不存在等价于占用为 0，
-            // 用标量子查询加 COALESCE 取值，断言的仍是「根树不再占容量」。
-            assertThat(countRows("SELECT COALESCE((SELECT active_child_count "
-                    + "FROM alphafrog_agent_run_tree_capacity "
-                    + "WHERE root_run_id = '" + runId + "'), 0)")).isZero();
-            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox "
-                    + "WHERE id = " + delivery.outboxId() + " AND state = 'CANCELED'")).isEqualTo(1);
-            assertThat(store.hasUnsettledDescendants(runId)).isFalse();
-            assertThat(store.listReservedRootRunIds(null, 1000)).doesNotContain(runId);
-        }
-    }
-
-    @Test
-    void closedParentWaitMemberCancelsUnacceptedChildEvenWhenRunVersionIsUnchanged() throws Exception {
-        String runId = "run-child-member-closed";
-        createRun(runId, 0, 0L);
-        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        try (AnnotationConfigApplicationContext context = childStoreContext()) {
-            ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
-            TransactionTemplate transaction = new TransactionTemplate(
-                    context.getBean(PlatformTransactionManager.class));
-            ChildRunReservation reservation = transaction.execute(ignored -> store.reserveIntent(
-                    childRequest(runId, suspendChildGroup(runId, List.of("call-a")), "call-a"), 1));
-            assertThat(reservation).isNotNull();
-            ChildRunOutboxDelivery delivery = transaction.execute(ignored -> store.claimDueOutbox(
-                    "dispatcher-c", "claim-c", OffsetDateTime.now(),
-                    OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            try (SqlSession session = sqlSessionFactory.openSession(true)) {
-                new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class))
-                        .cancelChain(delivery.parentWaitGroupId());
-            }
-            transaction.executeWithoutResult(ignored -> {
-                assertThat(store.markAccepted(delivery.outboxId(), delivery.claimToken())).isFalse();
-                assertThat(store.cancelUnacceptedIfParentChanged(delivery.intentId())).isTrue();
-            });
-            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_outbox "
-                    + "WHERE id = " + delivery.outboxId() + " AND state = 'CANCELED'")).isEqualTo(1);
-            assertThat(store.hasUnsettledDescendants(runId)).isFalse();
-        }
-    }
-
-    @Test
-    void acceptedChildKeepsRootCapacityUntilTerminalAndPhysicalStopAreBothRecorded() throws Exception {
-        String runId = "run-child-intent-terminal";
-        createRun(runId, 0, 0L);
-        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        try (AnnotationConfigApplicationContext context = childStoreContext()) {
-            ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
-            TransactionTemplate transaction = new TransactionTemplate(
-                    context.getBean(PlatformTransactionManager.class));
-            ChildRunReservation reservation = transaction.execute(ignored -> store.reserveIntent(
-                    childRequest(runId, suspendChildGroup(runId, List.of("call-a")), "call-a"), 2));
-            assertThat(reservation).isNotNull();
-            ChildRunOutboxDelivery delivery = transaction.execute(ignored -> store.claimDueOutbox(
-                    "dispatcher-b", "claim-b", OffsetDateTime.now(),
-                    OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            transaction.executeWithoutResult(ignored -> {
-                assertThat(store.markAccepted(delivery.outboxId(), delivery.claimToken())).isTrue();
-                AgentRun child = new AgentRun();
-                child.setId(delivery.childRunId());
-                child.setUserId("user-1");
-                child.setDeploymentId("stable");
-                child.setDeploymentGenerationId("gen-" + "a".repeat(64));
-                child.setStatus(AgentRunStatus.RECEIVED);
-                child.setCurrentStep(0);
-                child.setMaxSteps(20);
-                child.setPlanJson("{}");
-                child.setSnapshotJson("{}");
-                child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
-                // 产品创建子运行时会写 ext.child_run=true；rootRunIdOf 靠这个标记决定
-                // 是否去子运行意图表查根运行，夹具少了它就会把子运行自己的编号当成根。
-                child.setExt("{\"child_run\": true}");
-                child.setToolJobAnchorJson("{}");
-                child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
-                child.setPlanGeneration(-1);
-                child.setRunControlVersion(0L);
-                assertThat(new SqlSessionTemplate(sqlSessionFactory).getMapper(AgentRunMapper.class)
-                        .insert(child)).isEqualTo(1);
-            });
-            assertThat(store.rootRunIdOf(delivery.childRunId())).contains(runId);
-            assertThat(store.findByChildRunId(delivery.childRunId()).orElseThrow()
-                    .parentMemberIdentity()).isEqualTo("call-a");
-            assertThat(store.listAcceptedChildrenNeedingLaunch(0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
-            assertThat(store.listUnsettledByParent(runId, 0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
+            // 巡检与补投都按「未结清 / 已受理未启动」读意图；内联行必须出现在这两类候选里。
             assertThat(store.listUnsettledByRoot(runId, 0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
-            assertThat(store.listAcceptedSpawnMembersPending(0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
-            // 子运行还没到终态时，物理停机不能记账：产品只在子运行终态后才允许写这个事实。
-            transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markPhysicalStopped(delivery.childRunId())).isFalse());
-            // 产品由子运行生命周期巡检先把子运行写成终态，再记账子运行终态与物理停机；
-            // 夹具按同一顺序走，两个事实都记录之后才归还容量。
-            execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP "
-                    + "WHERE id = '" + delivery.childRunId() + "'");
-            transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markChildTerminal(delivery.childRunId())).isTrue());
+                    .extracting("childRunId").contains(firstChild);
+            assertThat(store.listAcceptedChildrenNeedingLaunch(0, 1000))
+                    .extracting("childRunId").contains(firstChild);
+            assertThat(store.listAcceptedChildrenNeedingLaunchInScope(0, 1000, "stable", null))
+                    .extracting("childRunId").contains(firstChild);
+            assertThat(store.findByChildRunId(firstChild)).isPresent();
+
+            // 同一个工具调用再来一次：读回已有行，不重复占容量。
+            ChildRunReservation replayed = transaction.execute(
+                    ignored -> store.reserveInlineIntent(first, 2));
+            assertThat(replayed.outcome()).isEqualTo(ChildRunReservation.Outcome.REPLAYED);
+            assertThat(replayed.childRunId()).isEqualTo(firstChild);
+            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_intent "
+                    + "WHERE parent_run_id = '" + runId + "'")).isEqualTo(1);
             assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
                     + "WHERE root_run_id = '" + runId + "'")).isEqualTo(1);
+
+            // 同一编号、同一分段与回合，但目标变了：这是两件不同的事，要报错而不是重放。
+            ChildRunInlineRequest changedGoal = new ChildRunInlineRequest(
+                    runId, runId, firstChild, "node-1", "call-inline", 0, 0, 0, 1, 0, 0L,
+                    "另一个分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
+            assertThatThrownBy(() -> transaction.execute(
+                    ignored -> store.reserveInlineIntent(changedGoal, 2)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("同一父工具调用对应了不同的子执行创建内容");
+
+            // 同一节点尝试的另一分段、另一个模型回合：编号与幂等键都应当是新的创建。
+            ChildRunInlineRequest nextSegment = new ChildRunInlineRequest(
+                    runId, runId, secondChild, "node-1", "call-inline", 0, 0, 2, 2, 1, 0L,
+                    "分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
+            ChildRunReservation second = transaction.execute(
+                    ignored -> store.reserveInlineIntent(nextSegment, 2));
+            assertThat(second.outcome()).as("分段与模型回合不同，不能并成一次创建")
+                    .isEqualTo(ChildRunReservation.Outcome.CREATED);
+            assertThat(second.childRunId()).isEqualTo(secondChild);
+            assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_child_intent "
+                    + "WHERE parent_run_id = '" + runId + "'")).isEqualTo(2);
+            assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
+                    + "WHERE root_run_id = '" + runId + "'")).isEqualTo(2);
+            assertThat(transaction.execute(ignored -> store.reserveInlineIntent(nextSegment, 2)).outcome())
+                    .as("同一分段的同一回合再次创建仍然是重放")
+                    .isEqualTo(ChildRunReservation.Outcome.REPLAYED);
+
+            // 生产里子运行与账本同事务创建；这里按同一形状补两条终态子运行，验证记账路径。
+            insertTerminalChildRun(firstChild, runId);
+            insertTerminalChildRun(secondChild, runId);
+
+            // 父运行版本没变时不允许请求取消；版本前进之后，只凭内联行也能写取消意图。
             transaction.executeWithoutResult(ignored ->
-                    assertThat(store.markPhysicalStopped(delivery.childRunId())).isTrue());
-            // 物理停机记录成功后，产品把计数减到 0 并删掉这一行；行不存在等价于占用为 0，
-            // 用标量子查询加 COALESCE 取值（与本文件前面的姊妹用例同一个写法）。
+                    assertThat(store.requestCancellation(firstChild)).isFalse());
+            execute("UPDATE alphafrog_agent_run SET run_control_version = 1 WHERE id = '" + runId + "'");
+            transaction.executeWithoutResult(ignored -> {
+                assertThat(store.requestCancellation(firstChild)).isTrue();
+                assertThat(store.requestCancellation(secondChild)).isTrue();
+            });
+
+            transaction.executeWithoutResult(ignored -> {
+                assertThat(store.markChildTerminal(firstChild)).isTrue();
+                assertThat(store.markPhysicalStopped(firstChild)).isTrue();
+            });
+            assertThat(countRows("SELECT active_child_count FROM alphafrog_agent_run_tree_capacity "
+                    + "WHERE root_run_id = '" + runId + "'")).as("另一条子运行还没结清")
+                    .isEqualTo(1);
+            transaction.executeWithoutResult(ignored -> {
+                assertThat(store.markChildTerminal(secondChild)).isTrue();
+                assertThat(store.markPhysicalStopped(secondChild)).isTrue();
+            });
             assertThat(countRows("SELECT COALESCE((SELECT active_child_count "
                     + "FROM alphafrog_agent_run_tree_capacity "
                     + "WHERE root_run_id = '" + runId + "'), 0)")).isZero();
             assertThat(store.hasUnsettledDescendants(runId)).isFalse();
-            assertThat(store.listUnsettledByParent(runId, 0, 1000)).isEmpty();
             assertThat(store.listUnsettledByRoot(runId, 0, 1000)).isEmpty();
-            assertThat(store.listAcceptedSpawnMembersPending(0, 1000))
-                    .extracting("childRunId").contains(delivery.childRunId());
         }
+    }
+
+    /**
+     * 补投只接「还没开始跑」的子运行：子运行行还没建出来（补投创建之前）或停在已接收，才进候选；
+     * 已经开始跑的和已经结束的都交给常规双池扫描或生命周期巡检，补投不能再伸手。
+     *
+     * <p>这两条查询是补投唯一的入口，条件写在 SQL 里。单元测试用替身看不出连接与状态过滤，
+     * 真库上才能确认「已接收」与「没有子运行行」两类都被读到，执行中、终态与两个中间状态
+     * （等待长工具结果、取消中）确实都被排除。</p>
+     */
+    @Test
+    void acceptedLaunchQueriesSkipChildrenThatAlreadyStartedButKeepMissingChildRows() throws Exception {
+        String runId = "run-child-launch-filter";
+        String notStartedChild = "child-launch-received";
+        String missingChild = "child-launch-missing";
+        String startedChild = "child-launch-started";
+        String completedChild = "child-launch-completed";
+        String waitingToolJobChild = "child-launch-waiting-tool-job";
+        String cancelingChild = "child-launch-canceling";
+        createRun(runId, 0, 0L);
+        createSegment(runId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
+        try (AnnotationConfigApplicationContext context = childStoreContext()) {
+            ChildRunIntentStore store = context.getBean(ChildRunIntentStore.class);
+            TransactionTemplate transaction = new TransactionTemplate(
+                    context.getBean(PlatformTransactionManager.class));
+            // 六条内联子运行意图：行缺失、已接收各一条，其余四条是补投不该接手的各种状态。
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, missingChild, "call-missing", 0), 8));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, notStartedChild, "call-received", 1), 8));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, startedChild, "call-started", 2), 8));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, completedChild, "call-completed", 3), 8));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, waitingToolJobChild, "call-waiting-tool-job", 4), 8));
+            transaction.execute(ignored -> store.reserveInlineIntent(
+                    inlineChild(runId, cancelingChild, "call-canceling", 5), 8));
+            insertChildRun(notStartedChild, runId);
+            insertChildRun(startedChild, runId);
+            insertChildRun(completedChild, runId);
+            insertChildRun(waitingToolJobChild, runId);
+            insertChildRun(cancelingChild, runId);
+            execute("UPDATE alphafrog_agent_run SET status = 'EXECUTING' "
+                    + "WHERE id = '" + startedChild + "'");
+            execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', "
+                    + "completed_at = CURRENT_TIMESTAMP WHERE id = '" + completedChild + "'");
+            execute("UPDATE alphafrog_agent_run SET status = 'WAITING_TOOL_JOB' "
+                    + "WHERE id = '" + waitingToolJobChild + "'");
+            execute("UPDATE alphafrog_agent_run SET status = 'CANCELING' "
+                    + "WHERE id = '" + cancelingChild + "'");
+
+            assertThat(store.listAcceptedChildrenNeedingLaunch(0, 1000))
+                    .extracting("childRunId")
+                    .contains(missingChild, notStartedChild)
+                    .doesNotContain(startedChild, completedChild, waitingToolJobChild, cancelingChild);
+            assertThat(store.listAcceptedChildrenNeedingLaunchInScope(0, 1000, "stable", null))
+                    .extracting("childRunId")
+                    .contains(missingChild, notStartedChild)
+                    .doesNotContain(startedChild, completedChild, waitingToolJobChild, cancelingChild);
+        }
+    }
+
+    /**
+     * 规划阶段接管的写回语句：当前代际的规划分段还没提交、服务所有权还在调用方手里、运行仍是
+     * 执行中，三个条件同时在语句里核对；任何一条不成立就影响 0 行、运行状态一个字节都不动。
+     */
+    @Test
+    void planningTakeoverWritesTheRunBackOnlyWhilePlanningIsUncommittedAndLeaseIsOurs() throws Exception {
+        AgentRunMapper runs = new SqlSessionTemplate(sqlSessionFactory).getMapper(AgentRunMapper.class);
+
+        // 正例：停在规划阶段，写回已接收，交给现有的「已接收」规划路径。
+        String runId = "run-planning-restore";
+        createRun(runId, 3, 2L);
+        createSegment(runId, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        ServiceOwnershipFence fence = ownershipForInsert(runId);
+        assertThat(runs.restorePlanningForTakeover(runId, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), fence.ownerInstanceId(), fence.fencingToken()))
+                .isEqualTo(1);
+        assertThat(runStatus(runId)).isEqualTo("RECEIVED");
+
+        // 计划已经提交：规划分段是结果已提交，EXISTS 条件不成立，不回退运行状态。
+        String committedRun = "run-planning-restore-committed";
+        createRun(committedRun, 3, 2L);
+        createSegment(committedRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        execute("UPDATE alphafrog_agent_run_work_item SET state = 'RESULT_COMMITTED' "
+                + "WHERE run_id = '" + committedRun + "' AND node_id = '__dual_pool_planning__'");
+        ServiceOwnershipFence committedFence = ownershipForInsert(committedRun);
+        assertThat(runs.restorePlanningForTakeover(committedRun, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), committedFence.ownerInstanceId(),
+                committedFence.fencingToken())).isZero();
+        assertThat(runStatus(committedRun)).isEqualTo("EXECUTING");
+
+        // 规划分段在等待外部结果：这条由等待组恢复推进，不按重新规划处理，也不回退运行状态。
+        String waitingRun = "run-planning-restore-waiting";
+        createRun(waitingRun, 3, 2L);
+        createSegment(waitingRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        execute("UPDATE alphafrog_agent_run_work_item SET state = 'WAITING' "
+                + "WHERE run_id = '" + waitingRun + "' AND node_id = '__dual_pool_planning__'");
+        ServiceOwnershipFence waitingFence = ownershipForInsert(waitingRun);
+        assertThat(runs.restorePlanningForTakeover(waitingRun, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), waitingFence.ownerInstanceId(),
+                waitingFence.fencingToken())).isZero();
+        assertThat(runStatus(waitingRun)).isEqualTo("EXECUTING");
+
+        // 旧代际的规划分段：不是当前计划的那一段，不写回。
+        String staleRun = "run-planning-restore-stale";
+        createRun(staleRun, 3, 2L);
+        createSegment(staleRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        execute("UPDATE alphafrog_agent_run_work_item SET plan_generation = 2 "
+                + "WHERE run_id = '" + staleRun + "' AND node_id = '__dual_pool_planning__'");
+        ServiceOwnershipFence staleFence = ownershipForInsert(staleRun);
+        assertThat(runs.restorePlanningForTakeover(staleRun, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), staleFence.ownerInstanceId(),
+                staleFence.fencingToken())).isZero();
+        assertThat(runStatus(staleRun)).isEqualTo("EXECUTING");
+
+        // 服务所有权不是调用方这一代：写不进去，也不能按「影响 0 行」就当成已经写成功。
+        String leaseRun = "run-planning-restore-lease";
+        createRun(leaseRun, 3, 2L);
+        createSegment(leaseRun, 3, "__dual_pool_planning__", 0, 0, 1, "worker-1", 7L, 2L, "CLAIMED");
+        ServiceOwnershipFence leaseFence = ownershipForInsert(leaseRun);
+        assertThat(runs.restorePlanningForTakeover(leaseRun, "user-1", "stable", null, 3, 2L,
+                SchedulerVersion.DUAL_POOL_V2.name(), leaseFence.ownerInstanceId(),
+                leaseFence.fencingToken() + 1)).isZero();
+        assertThat(runStatus(leaseRun)).isEqualTo("EXECUTING");
+    }
+
+    /** 内联子运行意图：同一条父运行下用不同的工具调用编号与成员序号分开。 */
+    private static ChildRunInlineRequest inlineChild(String runId, String childRunId,
+                                                     String toolCallId, int memberSeq) {
+        return new ChildRunInlineRequest(runId, runId, childRunId, "node-1", toolCallId,
+                0, 0, 0, 1, memberSeq, 0L,
+                "分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
+    }
+
+    /** 造一条已接收的子运行主记录：补投候选按它的状态判断补不补。 */
+    private static void insertChildRun(String childRunId, String parentRunId) throws Exception {
+        AgentRun child = new AgentRun();
+        child.setId(childRunId);
+        child.setUserId("user-1");
+        child.setDeploymentId("stable");
+        child.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        child.setStatus(AgentRunStatus.RECEIVED);
+        child.setCurrentStep(0);
+        child.setMaxSteps(6);
+        child.setPlanJson("{}");
+        child.setSnapshotJson("{}");
+        child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
+        child.setExt("{\"child_run\":true,\"parent_run_id\":\"" + parentRunId + "\"}");
+        child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        child.setPlanGeneration(-1);
+        child.setRunControlVersion(0L);
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            assertThat(session.getMapper(AgentRunMapper.class).insert(child)).isEqualTo(1);
+        }
+    }
+
+    /** 读一条运行的状态原文；恢复写回用例断言「不成立时一个字节都不动」。 */
+    private static String runStatus(String runId) {
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            return session.getMapper(AgentRunMapper.class).findById(runId).getStatus().name();
+        }
+    }
+
+    /** 造一条终态子运行主记录：内联账本的终态记账按子运行状态与锚点判断。 */
+    private static void insertTerminalChildRun(String childRunId, String parentRunId) throws Exception {
+        AgentRun child = new AgentRun();
+        child.setId(childRunId);
+        child.setUserId("user-1");
+        child.setDeploymentId("stable");
+        child.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        child.setStatus(AgentRunStatus.RECEIVED);
+        child.setCurrentStep(0);
+        child.setMaxSteps(6);
+        child.setPlanJson("{}");
+        child.setSnapshotJson("{}");
+        child.setTtlExpiresAt(OffsetDateTime.now().plusHours(1));
+        child.setExt("{\"child_run\":true,\"parent_run_id\":\"" + parentRunId + "\"}");
+        child.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        child.setPlanGeneration(-1);
+        child.setRunControlVersion(0L);
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            assertThat(session.getMapper(AgentRunMapper.class).insert(child)).isEqualTo(1);
+        }
+        execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED', "
+                + "completed_at = CURRENT_TIMESTAMP WHERE id = '" + childRunId + "'");
     }
 
     @Test
@@ -882,51 +1030,6 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
-    @Test
-    void unconfirmedChildSandboxStopKeepsTheRootTreeReserved() throws Exception {
-        String rootRunId = "run-child-external-stop-root";
-        createRun(rootRunId, 0, 0L);
-        createSegment(rootRunId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        String childRunId;
-        try (AnnotationConfigApplicationContext context = childStoreContext()) {
-            ChildRunIntentStore children = context.getBean(ChildRunIntentStore.class);
-            TransactionTemplate transaction = new TransactionTemplate(
-                    context.getBean(PlatformTransactionManager.class));
-            transaction.executeWithoutResult(ignored -> children.reserveIntent(
-                    childRequest(rootRunId, suspendChildGroup(rootRunId, List.of("call-a")), "call-a"), 2));
-            ChildRunOutboxDelivery delivery = transaction.execute(ignored -> children.claimDueOutbox(
-                    "dispatcher", "claim", OffsetDateTime.now(),
-                    OffsetDateTime.now().plusMinutes(1)).orElseThrow());
-            childRunId = delivery.childRunId();
-            transaction.executeWithoutResult(ignored -> {
-                createRun(childRunId, 0, 0L);
-                assertThat(children.markAccepted(delivery.outboxId(), delivery.claimToken())).isTrue();
-            });
-        }
-        createSegment(childRunId, 0, "node-1", 0, 0, 3, "worker-1", 2L, 0L, "EXECUTING");
-        WaitGroupStore groups = new MybatisWaitGroupStore(
-                new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitGroupMapper.class));
-        long groupId = suspendExternalGroup(childRunId);
-        String proof = "{\"operationId\":\"run-childstop:call:1\",\"taskId\":\"task-1\","
-                + "\"requestFingerprint\":\"sha256:" + "a".repeat(64) + "\"}";
-        assertThat(groups.markMemberDispatched(groupId, "call-a", "run-childstop:call:1", proof,
-                OffsetDateTime.now(), 0L)).isTrue();
-        assertThat(groups.cancelChain(groupId).canceled()).isTrue();
-        assertThat(unconfirmedStopCount(childRunId)).isEqualTo(1);
-        // 与 hasUnsettledDescendants 和 listReservedRootRunIds 里的条件同一口径：
-        // 子运行名下还有未确认的停机任务时，根 Run 的树保留不能被放开。
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task t "
-                + "LEFT JOIN alphafrog_agent_run_child_intent i ON i.child_run_id = t.run_id "
-                + "WHERE t.stop_state IS NOT NULL AND t.stop_state <> 'CONFIRMED' "
-                + "AND (t.run_id = '" + rootRunId + "' OR i.root_run_id = '" + rootRunId + "')"))
-                .as("根 Run 名下还有子运行的停机尾巴").isEqualTo(1);
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task t "
-                + "LEFT JOIN alphafrog_agent_run_child_intent i ON i.child_run_id = t.run_id "
-                + "WHERE t.stop_state IS NOT NULL AND t.stop_state <> 'CONFIRMED' "
-                + "AND (t.run_id = 'unrelated-root' OR i.root_run_id = 'unrelated-root')"))
-                .as("不相干的根 Run 不受影响").isZero();
-    }
-
     /**
      * 删运行要一次走完：等待组与任务行各自按运行编号级联删除，两者之间的复合外键
      * 在语句末尾检查时两边都已经不在，不会互相挡住，也不会留下没有组或没有运行的任务行。
@@ -944,6 +1047,28 @@ class Stage3WaitContractPostgresTest {
                 + fixture.groupId())).as("等待组随运行一起走").isZero();
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_async_tool_task WHERE group_id = "
                 + fixture.groupId())).as("任务行随运行一起走").isZero();
+    }
+
+    /**
+     * 修复回合判定要经等待组把运行、计划代际、节点与节点尝试四元组对上：任务行与等待组
+     * 都有 run_id、state、created_at，查询列不带表别名时 PostgreSQL 会报
+     * column reference "run_id" is ambiguous。这条用例真执行两条语句，防止只靠 Mockito
+     * 的单元测试再次放过同类问题。
+     */
+    @Test
+    void repairRoundLookupQueriesResolveAmbiguousColumnsAgainstWaitGroup() throws Exception {
+        GroupFixture fixture = suspendSimpleGroup("run-repair-lookup", 3, 0L);
+        execute("UPDATE alphafrog_agent_async_tool_task SET tool_name = 'otherTool' "
+                + "WHERE group_id = " + fixture.groupId() + " AND member_seq = 2");
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            AsyncToolTaskMapper mapper = session.getMapper(AsyncToolTaskMapper.class);
+            List<AsyncToolTask> pythonRows = mapper.listRecentByNodeAttempt(
+                    fixture.runId(), 0, "node-1", 0, "executePython", 10);
+            assertThat(pythonRows).as("按工具名过滤后应剩两条").hasSize(2);
+            List<AsyncToolTask> allRows = mapper.listRecentByNodeAttemptAllTools(
+                    fixture.runId(), 0, "node-1", 0, 10);
+            assertThat(allRows).as("不过滤工具名时应看到三条").hasSize(3);
+        }
     }
 
     @Test
@@ -987,96 +1112,6 @@ class Stage3WaitContractPostgresTest {
         expectRejected("UPDATE alphafrog_agent_run_coordination SET defer_reason = 'HINT_QUEUE_FULL' "
                 + "WHERE run_id = 'run-coord-v2'",
                 "alphafrog_agent_run_coordination_defer_reason_check");
-    }
-
-    @Test
-    void acceptanceFixturePairsEnablementUseAndIdentity() throws Exception {
-        String insert = "INSERT INTO alphafrog_agent_run_acceptance_fixture (fixture_id, lane_id, "
-                + "traffic_scope_id, deployment_version, scenario_id, model_script_json, expires_at, "
-                + "enabled, enabled_at, use_count, last_used_at) VALUES ";
-        String expires = "CURRENT_TIMESTAMP + interval '1 day'";
-        String ready = "'fx-1', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, " + expires
-                + ", TRUE, CURRENT_TIMESTAMP, 0, NULL";
-        execute(insert + "(" + ready + ")");
-        // 启用与启用时间成对：只写一个都会被拒，因为「这条夹具什么时候被打开的」必须说得清。
-        expectRejected(insert + "('fx-2', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                        + expires + ", TRUE, NULL, 0, NULL)",
-                "alphafrog_agent_run_acceptance_fixture_enablement_check");
-        expectRejected(insert + "('fx-3', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                        + expires + ", FALSE, CURRENT_TIMESTAMP, 0, NULL)",
-                "alphafrog_agent_run_acceptance_fixture_enablement_check");
-        // 使用次数与最后一次使用时间成对：证据里「用过几次、最后一次什么时候」不能只留一半。
-        expectRejected(insert + "('fx-4', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                        + expires + ", TRUE, CURRENT_TIMESTAMP, 0, CURRENT_TIMESTAMP)",
-                "alphafrog_agent_run_acceptance_fixture_use_check");
-        expectRejected(insert + "('fx-5', 'lane-a', 'lane-a', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                        + expires + ", TRUE, CURRENT_TIMESTAMP, 3, NULL)",
-                "alphafrog_agent_run_acceptance_fixture_use_check");
-        // 同一个泳道、同一个部署代际下，一个编号只能有一份夹具：查回来的内容必须唯一。
-        expectRejected(insert + "(" + ready + ")", "alphafrog_agent_run_acceptance_fixture_identity_key");
-        // 换个泳道或换个代际，同一个编号可以各有各的一份：作用域必须按泳道与代际分开。
-        execute(insert + "('fx-1', 'lane-b', 'lane-b', 'gen-1', 'scenario-a', '{}'::jsonb, "
-                + expires + ", TRUE, CURRENT_TIMESTAMP, 0, NULL)");
-        execute(insert + "('fx-1', 'lane-a', 'lane-a', 'gen-2', 'scenario-a', '{}'::jsonb, "
-                + expires + ", TRUE, CURRENT_TIMESTAMP, 0, NULL)");
-    }
-
-    @Test
-    void aReleasePointIsOpenedOnlyByWritingTheTimeAndWhoOpenedItTogether() throws Exception {
-        String insert = "INSERT INTO alphafrog_agent_run_release_point (run_id, release_key, lane_id, "
-                + "deployment_version) VALUES ";
-        createRun("run-release", 0, 0L);
-        // 行还没建出来时按「没放行」处理：夹具策略点名的放行点必须先由控制面建出来。
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point "
-                + "WHERE run_id = 'run-release'")).isZero();
-        assertThat(openReleasePoints("run-release", "point-a"))
-                .as("还没有这一行时读回来是「没放行」").isZero();
-        execute(insert + "('run-release', 'point-a', 'lane-a', 'gen-1')");
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point "
-                + "WHERE run_id = 'run-release' AND release_key = 'point-a' AND opened_at IS NULL"))
-                .as("建出来但没标放行时仍是等待态").isEqualTo(1);
-        assertThat(openReleasePoints("run-release", "point-a"))
-                .as("建出来但没标放行：Agent 侧那条读语句也读成「没放行」").isZero();
-        // 放行时刻与放行人成对：只写一半都要被拒，放行的证据说不清就不算放行。
-        expectRejected("UPDATE alphafrog_agent_run_release_point SET opened_at = CURRENT_TIMESTAMP "
-                        + "WHERE run_id = 'run-release' AND release_key = 'point-a'",
-                "alphafrog_agent_run_release_point_open_check");
-        expectRejected("INSERT INTO alphafrog_agent_run_release_point (run_id, release_key, lane_id, "
-                        + "deployment_version, opened_by) VALUES ('run-release', 'point-c', 'lane-a', "
-                        + "'gen-1', 'control-plane')",
-                "alphafrog_agent_run_release_point_open_check");
-        // 同一个 Run 的同一个放行点只能有一行：查回来的是哪一行必须唯一。
-        expectRejected(insert + "('run-release', 'point-a', 'lane-b', 'gen-2')",
-                "alphafrog_agent_run_release_point_identity_key");
-        // 放行点挂在一条不存在的 Run 上要被外键拒掉。
-        expectRejected(insert + "('run-release-missing', 'point-a', 'lane-a', 'gen-1')",
-                "alphafrog_agent_run_release_point_run_id_fkey");
-        // 控制面把点标成已放行之后，Agent 侧那条读语句读到的就是已放行；重复读一样（按许可读）。
-        execute("UPDATE alphafrog_agent_run_release_point SET opened_at = CURRENT_TIMESTAMP, "
-                + "opened_by = 'control-plane' WHERE run_id = 'run-release' "
-                + "AND release_key = 'point-a'");
-        assertThat(openReleasePoints("run-release", "point-a"))
-                .as("标了放行时刻之后读成已放行").isEqualTo(1);
-        assertThat(openReleasePoints("run-release", "point-a"))
-                .as("按许可读：同一条读语句再读一次结果不变").isEqualTo(1);
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point "
-                + "WHERE run_id = 'run-release' AND release_key = 'point-a' "
-                + "AND opened_at IS NOT NULL AND opened_by = 'control-plane'"))
-                .as("放行之后这一行同时带着时刻与放行人").isEqualTo(1);
-        // 另一个放行点不受影响：一条策略点几个点，放哪个点由控制面一个一个决定。
-        execute(insert + "('run-release', 'point-b', 'lane-a', 'gen-1')");
-        assertThat(openReleasePoints("run-release", "point-b"))
-                .as("同一个 Run 的另一个点还没标，就是没放行").isZero();
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point "
-                + "WHERE run_id = 'run-release' AND opened_at IS NULL")).isEqualTo(1);
-    }
-
-    /** Agent 侧那条读语句：走真的映射语句，测试里不另写一份 SQL。 */
-    private static int openReleasePoints(String runId, String releaseKey) {
-        try (SqlSession session = sqlSessionFactory.openSession(true)) {
-            return session.getMapper(AcceptanceReleasePointMapper.class)
-                    .countOpened(runId, releaseKey);
-        }
     }
 
     @Test
@@ -1154,18 +1189,20 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 三个版本在同一份候选里竞争，谁等得久谁先被服务。
+     * 候选按最近被服务的轮次排序，谁等得久谁先被服务。
      *
-     * <p>资格记录上的版本必须是从 Run 主表派生出来的：造数据时给父 Run 定版本，不再另外插一条
-     * 版本不一致的子记录，否则「父子一致」这件事根本没被测到。旧版本的行也在这一份候选里占一个
-     * 位置、跟着同一套轮次走；它能不能被接手是另一回事。</p>
+     * <p>资格记录上的版本必须是从 Run 主表计算出来的：造数据时给父 Run 定版本，不再另外插一条
+     * 版本不一致的子记录，否则「父子一致」这件事根本没被测到。库里还留着已下线版本的历史行，
+     * 它们仍按同一套轮次排队，只是执行层不再接手。</p>
      */
     @Test
-    void coordinationRotationServesTheLongestWaitingRunFirstAcrossEveryVersion() throws Exception {
+    void coordinationRotationServesTheLongestWaitingRunFirst() throws Exception {
         createRunFor("run-cold", "user-1", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        createRunFor("run-warm", "user-1", SchedulerVersion.DUAL_POOL_V1, 0, 0L);
+        createRunFor("run-warm", "user-1", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
         createRunFor("run-hot", "user-1", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        createRunFor("run-legacy", "user-1", SchedulerVersion.LEGACY, 0, 0L);
+        createRunFor("run-legacy", "user-1", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
+        // 历史行继续留在库里：把版本改成已下线的字符串，验证资格记录按主表原样记账。
+        execute("UPDATE alphafrog_agent_run SET scheduler_version = 'LEGACY' WHERE id = 'run-legacy'");
         RunCoordinationStore store = coordinationStore();
 
         assertThat(store.ensure("run-cold")).isTrue();
@@ -1183,20 +1220,22 @@ class Stage3WaitContractPostgresTest {
                 .as("记录上的版本取自 Run 主表，不由调用方指定")
                 .isEqualTo("DUAL_POOL_V2");
         assertThat(store.find("run-warm").orElseThrow().getSchedulerVersion())
-                .as("同一个双池家族里的另一个版本也一样，各记各的冻结版本")
-                .isEqualTo("DUAL_POOL_V1");
+                .isEqualTo("DUAL_POOL_V2");
+        assertThat(store.find("run-legacy").orElseThrow().getSchedulerVersion())
+                .as("历史行按库里的原始字符串记账，不猜成新版本")
+                .isEqualTo("LEGACY");
         assertThat(store.find("run-cold").orElseThrow().getPlanGeneration()).isZero();
 
         // 插入时间各自不同，抹平之后这一轮的所有图都在同一份候选里。
         execute("UPDATE alphafrog_agent_run_coordination SET next_visible_at = CURRENT_TIMESTAMP");
         assertThat(dueRunIds(store, ROTATION_RUNS))
-                .as("一次全局扫描：三个版本排在同一份候选里，按每行的冻结版本路由")
+                .as("一次全局扫描：所有行排在同一份候选里")
                 .containsExactlyInAnyOrder("run-cold", "run-warm", "run-hot", "run-legacy");
 
         store.markCoordinationServed("run-cold", 1, 0, fenceFor("run-cold"));
         store.markCoordinationServed("run-warm", 7, 0, fenceFor("run-warm"));
         store.markCoordinationServed("run-hot", 9, 0, fenceFor("run-hot"));
-        store.markHandoffServed("run-legacy", 10, 0);
+        store.markCoordinationServed("run-legacy", 10, 0, fenceFor("run-legacy"));
         assertThat(dueRunIds(store, ROTATION_RUNS))
                 .as("按最近被服务的轮次升序：越久没被服务的越靠前，旧版本一样排在里面")
                 .containsExactly("run-cold", "run-warm", "run-hot", "run-legacy");
@@ -1309,6 +1348,66 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
+     * 复合公平性：一张图一直在候选里排队却轮不到，另一张图主动延期。
+     *
+     * <p>把「连续未获协调轮数」与候选顺序放在同一份数据上看。延期的那张不在候选里，
+     * 它没参与竞争的那几轮一轮都不加；一直在排队的那张连续三轮没被服务，轮数就是三轮。
+     * 延期结束、它重新到期回来时，等得更久的那张仍然排在它前面——等得久的先被服务。</p>
+     */
+    @Test
+    void aDeferredRunLeavesTheCandidatesWhileTheStillWaitingOneKeepsItsTurnOrder() throws Exception {
+        createRunFor("run-still-waiting", "user-fair", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
+        createRunFor("run-later-visible", "user-fair", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
+        List<String> mine = List.of("run-still-waiting", "run-later-visible");
+        RunCoordinationStore store = coordinationStore();
+        assertThat(store.ensure("run-still-waiting")).isTrue();
+        assertThat(store.ensure("run-later-visible")).isTrue();
+        // 造出明确的先后：一直在排队的那张五分钟后到期时刻之前就在等，另一张之后才回来。
+        execute("UPDATE alphafrog_agent_run_coordination "
+                + "SET next_visible_at = CURRENT_TIMESTAMP - INTERVAL '5 minutes' "
+                + "WHERE run_id = 'run-still-waiting'");
+
+        // 第二张图主动延期一小时：这一小时里它根本没在排队。
+        assertThat(store.deferFor("run-later-visible", RunCoordinationDeferReason.PER_RUN_UNFINISHED_LIMIT,
+                OffsetDateTime.now().plusHours(1), 0, 0L, fenceFor("run-later-visible"))).isTrue();
+        assertThat(dueRunIds(store, mine))
+                .as("延期等待中的那张不在候选里")
+                .containsExactly("run-still-waiting");
+
+        // 连续三轮：一直排队的那张每轮加一，延期的那张一轮都不加。
+        for (long round = 1; round <= 3; round++) {
+            store.refreshCoordinationMissedRounds(round);
+        }
+        assertThat(store.find("run-still-waiting").orElseThrow().getCoordinationMissedRounds())
+                .as("连续三轮站在候选里都没被服务")
+                .isEqualTo(3);
+        assertThat(store.find("run-later-visible").orElseThrow().getCoordinationMissedRounds())
+                .as("延期等待的那段没有参与竞争，一轮都不加")
+                .isZero();
+
+        // 延期结束、重新到期：它回到候选里，但等得更久的那张排在它前面。
+        execute("UPDATE alphafrog_agent_run_coordination SET next_visible_at = CURRENT_TIMESTAMP "
+                + "WHERE run_id = 'run-later-visible'");
+        assertThat(dueRunIds(store, mine))
+                .as("服务顺序按等待先后：一直在排队的那张先被服务")
+                .containsExactly("run-still-waiting", "run-later-visible");
+
+        // 回来之后的这一轮它才开始竞争：只加它自己这一轮。
+        store.refreshCoordinationMissedRounds(4);
+        assertThat(store.find("run-still-waiting").orElseThrow().getCoordinationMissedRounds()).isEqualTo(4);
+        assertThat(store.find("run-later-visible").orElseThrow().getCoordinationMissedRounds())
+                .as("重新具备资格的第一轮只加一轮，不按全局轮次差补算")
+                .isEqualTo(1);
+
+        // 一直在排队的那张被服务：轮数清零并排到后面，延期回来的那张成为下一个。
+        assertThat(store.markCoordinationServed("run-still-waiting", 5, 0, fenceFor("run-still-waiting"))).isTrue();
+        assertThat(store.find("run-still-waiting").orElseThrow().getCoordinationMissedRounds()).isZero();
+        assertThat(dueRunIds(store, mine))
+                .as("服务过的排到后面，公平轮转继续")
+                .containsExactly("run-later-visible", "run-still-waiting");
+    }
+
+    /**
      * 成功写与延期写都要核这一回合开始时读到的计划代际，父 Run 与资格记录上任一已经变了就不写。
      *
      * <p>旧回合拿着旧代际去写成功，会把延期原因清掉、把轮转位置往前挪，等于拿旧回合冒充新回合；
@@ -1348,22 +1447,22 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 三个版本共用一份候选：旧版本的 Run 一样建得出资格记录，也一样按同一份排序参与竞争。
+     * 已下线版本的历史 Run 一样建得出资格记录，也一样按同一份排序参与竞争。
      *
-     * <p>选出来之后按每一行自己冻结的版本交给对应入口；候选这一步不按版本分家——给某一版单独开
-     * 一份候选，等于让它在另一套轮次里插队，「谁等得更久」就没有可比性了。旧版本的行进了候选，
-     * 只是共享分发器现在还不接手它：那要有能跨进程核对、会过期、能原子转交的所有权事实，
-     * 这件事留到持久所有权那一组。</p>
+     * <p>候选这一步不按版本分家：历史行留在库里，仍按同一套轮次排队；执行层读到历史版本时
+     * 安全跳过，不把它标成坏记录。</p>
      */
     @Test
-    void everySchedulerVersionSharesTheSameCoordinationCandidates() throws Exception {
+    void aHistoricalRetiredVersionStillSharesTheSameCoordinationCandidates() throws Exception {
         List<String> mine = List.of("run-legacy-scan", "run-v2-scan");
-        createRunFor("run-legacy-scan", "user-legacy-scan", SchedulerVersion.LEGACY, 0, 0L);
+        createRunFor("run-legacy-scan", "user-legacy-scan", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
+        execute("UPDATE alphafrog_agent_run SET scheduler_version = 'LEGACY' "
+                + "WHERE id = 'run-legacy-scan'");
         createRunFor("run-v2-scan", "user-v2-scan", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
         RunCoordinationStore store = coordinationStore();
 
         assertThat(store.ensure("run-legacy-scan"))
-                .as("旧版本的 Run 也建得出资格记录").isTrue();
+                .as("历史版本的 Run 也建得出资格记录").isTrue();
         assertThat(store.ensure("run-v2-scan")).isTrue();
         assertThat(store.find("run-legacy-scan").orElseThrow().getSchedulerVersion())
                 .as("记录上的版本取自 Run 主表，不由调用方指定").isEqualTo("LEGACY");
@@ -1378,43 +1477,6 @@ class Stage3WaitContractPostgresTest {
         assertThat(dueRunIds(store, mine))
                 .as("两条走同一份排序：先比服务轮次，再比下次可见时间，最后比 Run 编号")
                 .containsExactly("run-legacy-scan", "run-v2-scan");
-    }
-
-    /**
-     * 页首的旧版本行被推后之后，只剩下一条名额的扫描能轮到后面的双池 Run。
-     *
-     * <p>三个版本共用候选之后，旧版本的行也会被选出来。它接不了手（所有权不在本进程）时如果就
-     * 停在页首，页数一满，后面的双池 Run 永远看不见。这条量的是推后确实能把它移出页首：
-     * 名额只有一条，取到的必须是双池那一条。</p>
-     */
-    @Test
-    void aDeferredLegacyRowStopsBlockingTheSingleCandidateSlot() throws Exception {
-        createRunFor("run-legacy-blocking", "user-blocking", SchedulerVersion.LEGACY, 0, 0L);
-        createRunFor("run-v2-behind", "user-blocking", SchedulerVersion.DUAL_POOL_V2, 0, 0L);
-        RunCoordinationStore store = coordinationStore();
-        assertThat(store.ensure("run-legacy-blocking")).isTrue();
-        assertThat(store.ensure("run-v2-behind")).isTrue();
-        // 整个用例类共用一个 schema：先把别的用例留下的候选推出一小时之外，这条只量本用例的两行。
-        execute("UPDATE alphafrog_agent_run_coordination SET next_visible_at = CURRENT_TIMESTAMP "
-                + "+ INTERVAL '1 hour' "
-                + "WHERE run_id NOT IN ('run-legacy-blocking', 'run-v2-behind')");
-        execute("UPDATE alphafrog_agent_run_coordination SET coordination_served_round = 0, "
-                + "next_visible_at = CURRENT_TIMESTAMP, defer_reason = NULL "
-                + "WHERE run_id IN ('run-legacy-blocking', 'run-v2-behind')");
-
-        // 旧版本排在前面（编号更小、轮次相同），名额只有一条时先取它。
-        assertThat(store.scanDue(1))
-                .extracting(RunCoordination::getRunId)
-                .containsExactly("run-legacy-blocking");
-
-        // 接不了手，按所有权原因推后：下一轮它让位，名额落到双池那条上。
-        assertThat(store.deferHandoff("run-legacy-blocking",
-                RunCoordinationDeferReason.SERVICE_OWNERSHIP_ELSEWHERE,
-                OffsetDateTime.now().plusMinutes(1), 0, 0L)).isTrue();
-        assertThat(store.scanDue(1))
-                .as("推后之后一条名额也能轮到后面的双池 Run")
-                .extracting(RunCoordination::getRunId)
-                .containsExactly("run-v2-behind");
     }
 
     @Test
@@ -1541,194 +1603,6 @@ class Stage3WaitContractPostgresTest {
                 + "(scope_key, unfinished_count, add_paused, paused_since, high_watermark, low_watermark) "
                 + "VALUES ('PROBE-BAD-WATERMARK', 0, FALSE, NULL, 90, 96)",
                 "alphafrog_agent_scheduler_capacity_state_counter_check");
-    }
-
-    // ==================== 夹具的调用身份与放行规则 ====================
-
-    /**
-     * 同一次调用重启后重领，拿回同一个回复。
-     *
-     * <p>这里执行的是夹具认领用的那一条语句（服务端 {@code FixtureCallStore} 发的是同一条）：两个唯一键
-     * 分别保证「一次调用只领一个回复」与「一个回复只被一次调用领走」。所以进程重启之后，同一个调用身份
-     * 再报一次也只读回原来那一行——这正是「停掉 Agent 再恢复」这类验收能测出来的依据。</p>
-     */
-    @Test
-    void aClaimBelongsToItsCallIdentitySoARestartGetsTheSameTurn() throws Exception {
-        String runId = "run-fixture-restart";
-        String firstCall = "stage=node;memberSeq=0;nodeId=n1";
-        String secondCall = "stage=node;memberSeq=1;nodeId=n1";
-
-        assertThat(insertClaim(runId, firstCall, 0)).isEqualTo(1);
-        // 重启之后：同一个身份又来领，即使这次想领下一个回合，也只会读回原来那一行。
-        assertThat(insertClaim(runId, firstCall, 1)).isZero();
-        assertThat(claimedTurnOf(runId, firstCall)).isZero();
-        // 另一个身份去领已经被领走的回合：领不到，只能换下一个声明的回合。
-        assertThat(insertClaim(runId, secondCall, 0)).isZero();
-        assertThat(insertClaim(runId, secondCall, 1)).isEqualTo(1);
-        assertThat(claimedTurnOf(runId, secondCall)).isEqualTo(1);
-        assertThat(claimRowCount(runId)).isEqualTo(2);
-    }
-
-    /** 四个线程同时用同一个身份领同一个回合：只有一条写得进去，读回来还是那个回合。 */
-    @Test
-    void oneIdentityClaimingUnderConcurrencyWritesExactlyOneRow() throws Exception {
-        String runId = "run-fixture-race";
-        String call = "stage=node;memberSeq=0;nodeId=n1";
-
-        List<Integer> inserted = runConcurrently(CONCURRENT_THREADS,
-                ignored -> insertClaimQuietly(runId, call, 0));
-
-        assertThat(inserted.stream().filter(rows -> rows == 1).count())
-                .as("四条并发写入里只有一条真的落库")
-                .isEqualTo(1);
-        assertThat(inserted).as("没写进去的那三条如实返回零")
-                .filteredOn(rows -> rows == 0).hasSize(CONCURRENT_THREADS - 1);
-        assertThat(claimRowCount(runId)).isEqualTo(1);
-        assertThat(claimedTurnOf(runId, call)).isZero();
-    }
-
-    /**
-     * 夹具写错字段名时，规则一条成员都打不中：命中的记录留在库里，终态核对按它点名。
-     *
-     * <p>一条规则在整条 Run 里只绑一个目标：同一个目标重复记只留一行，换个目标会撞唯一键；
-     * 被点名的动作有没有真的落到这条成员身上，是第二个时刻单独写的。</p>
-     */
-    @Test
-    void aRuleHitIsRecordedOnceAndTheRunEndVerdictCarriesTheCounts() throws Exception {
-        String runId = "run-fixture-policy";
-        insertScenario(runId);
-        assertThat(insertPolicy(runId)).isEqualTo(1);
-        assertThat(insertPolicy(runId)).as("同一条 Run 的策略快照只留一份").isZero();
-
-        assertThat(insertRuleHit(runId, 0, 0)).isEqualTo(1);
-        assertThat(insertRuleHit(runId, 0, 0)).as("同一个目标重复记只留一行").isZero();
-        assertThat(insertRuleHit(runId, 0, 1))
-                .as("同一条规则换一个目标：撞唯一键，写不进去").isZero();
-        expectRejected(insertRuleHitSql(runId, 0, 1),
-                "alphafrog_agent_run_acceptance_fixture_rule_hit_key");
-        assertThat(insertRuleHit(runId, 1, 1)).as("另一条规则可以有它自己的目标").isEqualTo(1);
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " WHERE run_id = '" + runId + "'")).isEqualTo(2);
-
-        // 第二个时刻：动作真的落到这条成员身上时才写结果与时刻，两者成对。
-        execute("UPDATE alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " SET action_settled_at = CURRENT_TIMESTAMP, action_outcome = 'hold_waiting',"
-                + " action_detail = '在放行点 point-a 上等'"
-                + " WHERE run_id = '" + runId + "' AND rule_index = 0");
-        assertThat(queryString("SELECT action_outcome FROM alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " WHERE run_id = '" + runId + "' AND rule_index = 0")).isEqualTo("hold_waiting");
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " SET action_outcome = 'unknown' WHERE run_id = '" + runId + "' AND rule_index = 1",
-                "alphafrog_agent_run_acceptance_fixture_rule_hit_outcome_check");
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " SET action_outcome = 'hold_waiting'"
-                + " WHERE run_id = '" + runId + "' AND rule_index = 1",
-                "alphafrog_agent_run_acceptance_fixture_rule_hit_settled_check");
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " SET action_settled_at = CURRENT_TIMESTAMP"
-                + " WHERE run_id = '" + runId + "' AND rule_index = 1",
-                "alphafrog_agent_run_acceptance_fixture_rule_hit_settled_check");
-
-        // 终态核对把结论写回场景行：脚本与规则两路都在这一行上，动作没生效的规则单独计数。
-        execute("UPDATE alphafrog_agent_run_acceptance_fixture_scenario"
-                + " SET verdict = 'script_incomplete', claimed_turn_count = 1, required_missing_count = 0,"
-                + " policy_rule_count = 2, policy_hit_rule_count = 1, policy_missing_count = 1,"
-                + " policy_unapplied_count = 0,"
-                + " policy_detail = '第 1 条规则（fail，选择器 memberSeq=5;nodeId=n9）'"
-                + " WHERE run_id = '" + runId + "'");
-        assertThat(queryString("SELECT policy_detail FROM alphafrog_agent_run_acceptance_fixture_scenario"
-                + " WHERE run_id = '" + runId + "'")).contains("memberSeq=5;nodeId=n9");
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_scenario"
-                + " SET policy_unapplied_count = '两条' WHERE run_id = '" + runId + "'",
-                null);
-
-        // 认不出的结论写不进去：以后加结论取值时，旧代码写出来的行不会悄悄混进证据里。
-        expectRejected("UPDATE alphafrog_agent_run_acceptance_fixture_scenario"
-                + " SET verdict = 'unknown' WHERE run_id = '" + runId + "'",
-                "alphafrog_agent_run_acceptance_fixture_scenario_verdict_check");
-    }
-
-    /** 认领语句的写法：与服务端 {@code FixtureCallStore} 发出的那条完全一致。 */
-    private static String claimStatement(String runId, String callIdentity, int turnIndex) {
-        return "INSERT INTO alphafrog_agent_run_acceptance_fixture_call"
-                + " (run_id, fixture_id, scenario_id, call_identity, call_stage, turn_index,"
-                + " script_digest, declared_for, optional_turn)"
-                + " VALUES ('" + runId + "', 'fx-probe', 'scenario-probe', '" + callIdentity + "', 'NODE',"
-                + " " + turnIndex + ", '" + "d".repeat(64) + "', '声明的原文', FALSE)"
-                + " ON CONFLICT DO NOTHING";
-    }
-
-    private static int insertClaim(String runId, String callIdentity, int turnIndex) throws Exception {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement()) {
-            return statement.executeUpdate(claimStatement(runId, callIdentity, turnIndex));
-        }
-    }
-
-    /** 并发用例里用的那一份：`IntFunction` 不许抛受检异常，这里把失败包成运行时异常。 */
-    private static int insertClaimQuietly(String runId, String callIdentity, int turnIndex) {
-        try {
-            return insertClaim(runId, callIdentity, turnIndex);
-        } catch (Exception e) {
-            throw new IllegalStateException("并发认领时出错：" + e.getMessage(), e);
-        }
-    }
-
-    private static long claimRowCount(String runId) throws Exception {
-        return countRows("SELECT count(*) FROM alphafrog_agent_run_acceptance_fixture_call"
-                + " WHERE run_id = '" + runId + "'");
-    }
-
-    /** 这个调用身份当初领到的是哪一个回合。 */
-    private static long claimedTurnOf(String runId, String callIdentity) throws Exception {
-        return countRows("SELECT turn_index FROM alphafrog_agent_run_acceptance_fixture_call"
-                + " WHERE run_id = '" + runId + "' AND call_identity = '" + callIdentity + "'");
-    }
-
-    private static void insertScenario(String runId) throws Exception {
-        execute("INSERT INTO alphafrog_agent_run_acceptance_fixture_scenario"
-                + " (run_id, fixture_id, scenario_id, script_digest, script_size, declarations_json,"
-                + " required_turn_count, optional_turn_count)"
-                + " VALUES ('" + runId + "', 'fx-probe', 'scenario-probe', '" + "e".repeat(64) + "', 1,"
-                + " '[{\"turn\":0,\"stage\":\"answer\",\"optional\":false,\"scope\":{}}]'::jsonb, 1, 0)");
-    }
-
-    private static int insertPolicy(String runId) throws Exception {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement()) {
-            return statement.executeUpdate("INSERT INTO alphafrog_agent_run_acceptance_fixture_policy"
-                    + " (run_id, fixture_id, scenario_id, policy_digest, rules_json, rule_count)"
-                    + " VALUES ('" + runId + "', 'fx-probe', 'scenario-probe', '" + "f".repeat(64) + "',"
-                    + " '[{\"index\":0,\"action\":\"holdUntilPoint\",\"selector\":\"memberSeq=0;nodeId=n1\"}]'::jsonb,"
-                    + " 2) ON CONFLICT DO NOTHING");
-        }
-    }
-
-    private static int insertRuleHit(String runId, int ruleIndex, int memberSeq) throws Exception {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement()) {
-            return statement.executeUpdate(insertRuleHitSql(runId, ruleIndex, memberSeq)
-                    + " ON CONFLICT DO NOTHING");
-        }
-    }
-
-    /** 命中行的写入语句：与服务端 {@code FixtureRuleHitStore.recordMatch} 发出的那条列一致。 */
-    private static String insertRuleHitSql(String runId, int ruleIndex, int memberSeq) {
-        return "INSERT INTO alphafrog_agent_run_acceptance_fixture_rule_hit"
-                + " (run_id, rule_index, selector_text, action, group_id,"
-                + " plan_generation, node_id, node_attempt, segment_sequence, model_turn,"
-                + " member_seq, tool_call_id)"
-                + " VALUES ('" + runId + "', " + ruleIndex + ", 'memberSeq=0;nodeId=n1',"
-                + " 'holdUntilPoint', 9001, 7, 'n1', 1, 0, 0, " + memberSeq + ", 'call-" + memberSeq + "')";
-    }
-
-    private static String queryString(String sql) throws Exception {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement();
-             var rows = statement.executeQuery(sql)) {
-            rows.next();
-            return rows.getString(1);
-        }
     }
 
     // ==================== 并发用例 ====================
@@ -1940,7 +1814,7 @@ class Stage3WaitContractPostgresTest {
                     .as("原因是计划代际已经推进，不是「还没轮到我」")
                     .isEqualTo(world.willfrog.agent.platform.wait.RecoveryRejection.PLAN_GENERATION_STALE);
             assertThat(result.permanent())
-                    .as("计划代际推进之后这条资格不会再有下一次：该收口，不该一直退避")
+                    .as("计划代际推进之后这条资格不会再有下一次：该处理，不该一直退避")
                     .isTrue();
         }
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_recovery_notification "
@@ -2023,7 +1897,7 @@ class Stage3WaitContractPostgresTest {
             assertThat(notMine.rejection())
                     .isEqualTo(world.willfrog.agent.platform.wait.RecoveryRejection.LEASE_NOT_OWNED);
             assertThat(notMine.permanent())
-                    .as("所有权在别人手上只是暂时取不走，不该收口").isFalse();
+                    .as("所有权在别人手上只是暂时取不走，不该处理").isFalse();
         }
 
         // 让租约过期，由另一个持有者接手：代际加一，旧代际立刻作废。
@@ -2077,12 +1951,12 @@ class Stage3WaitContractPostgresTest {
         }
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_recovery_notification "
                 + "WHERE id = " + notificationId + " AND state = 'WAITING'"))
-                .as("通知留在等待态：收口是调用方拿着原因去做的，语句本身不改状态")
+                .as("通知留在等待态：处理是调用方拿着原因去做的，语句本身不改状态")
                 .isEqualTo(1);
     }
 
     /**
-     * 收口成关闭态：只对等待态生效，原因与时刻都落库，重复收口影响 0 行。
+     * 处理成关闭态：只对等待态生效，原因与时刻都落库，重复处理影响 0 行。
      */
     @Test
     void closingANotificationWritesReasonAndStopsAtTerminalStates() throws Exception {
@@ -2093,16 +1967,16 @@ class Stage3WaitContractPostgresTest {
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
             assertThat(store.closeRecoveryNotification(notificationId, "run_terminal:COMPLETED"))
-                    .as("等待态的通知可以收口").isTrue();
+                    .as("等待态的通知可以处理").isTrue();
             assertThat(store.closeRecoveryNotification(notificationId, "run_terminal:COMPLETED"))
-                    .as("已经关闭的通知再收口影响 0 行").isFalse();
+                    .as("已经关闭的通知再处理影响 0 行").isFalse();
         }
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_recovery_notification "
                 + "WHERE id = " + notificationId + " AND state = 'CLOSED' "
                 + "AND close_reason = 'run_terminal:COMPLETED' AND closed_at IS NOT NULL"))
                 .as("关闭状态、原因与时刻一起落库").isEqualTo(1);
 
-        // 已经取走或随组取消的通知不能被收口改状态：收口是条件更新，不是覆盖。
+        // 已经取走或随组取消的通知不能被处理改状态：处理是条件更新，不是覆盖。
         GroupFixture consumed = suspendSimpleGroup("run-close-consumed", 1, 0L);
         long consumedId = completeMember(consumed.groupId(), "call-a", WaitMemberState.SUCCEEDED,
                 consumed.runControlVersion()).notificationId();
@@ -2112,11 +1986,11 @@ class Stage3WaitContractPostgresTest {
             assertThat(store.consumeRecovery(consumedId, "dispatcher-close",
                     consumed.runControlVersion(), "dispatcher-close", token).consumed()).isTrue();
             assertThat(store.closeRecoveryNotification(consumedId, "run_terminal:COMPLETED"))
-                    .as("已经取走的通知不会被收口改成关闭态").isFalse();
+                    .as("已经取走的通知不会被处理改成关闭态").isFalse();
         }
         assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_recovery_notification "
                 + "WHERE id = " + consumedId + " AND state = 'CONSUMED'"))
-                .as("取走就是取走，不能被后来的收口覆盖").isEqualTo(1);
+                .as("取走就是取走，不能被后来的处理覆盖").isEqualTo(1);
     }
 
     /**
@@ -2166,7 +2040,7 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 普通同步工具在第四步内联之前也走挂起路径：任务行种类必须是 SYNC_TOOL，
+     * 普通同步工具在只读工具内联改造内联之前也走挂起路径：任务行种类必须是 SYNC_TOOL，
      * 由当前节点线程当轮写成 SUCCEEDED，不进入沙箱停机扫描。
      */
     @Test
@@ -2568,7 +2442,7 @@ class Stage3WaitContractPostgresTest {
      * 批量续期只续「自己手上、Run 还在跑」的那些，别人手上的与已经结束的都不碰。
      *
      * <p>续期循环靠「清点几条、续上几条」对不对得上来发现租约被接手，两个数必须由同一份口径算出来：
-     * 清点少算一个状态，就会每轮都报一次假的「被接手」。这条把两种边界都放进真库：别人持有的、
+     * 清点少算一个状态，就会每轮都报一次假的「被接手」。这条把两种范围都放进真库：别人持有的、
      * 以及自己持有的但 Run 已结束的。</p>
      */
     @Test
@@ -2752,30 +2626,187 @@ class Stage3WaitContractPostgresTest {
     /**
      * 两个线程同时跨越水位：最终暂停状态必须等于库里的值，而不是各写各的。
      *
-     * <p>这里用一小段 Spring 上下文把存储层包起来跑：{@code @Transactional} 与行锁只有在真实的代理
-     * 后面才成立，直接 new 一个存储对象是量不出并发行为的。</p>
+     * <p>新判定语句按本部署与本泳道计数，所以用例先造出本用例专用的运行行与 132 条未完成分段
+     * （高水位 128、低水位 96，正好覆盖暂停与恢复两侧），并给本用例专用的部署标识与泳道；
+     * 测试类共用一个库，前后都要清场，避免别的用例留下的未完成分段计入本用例。</p>
+     *
+     * <p>这里用一小段 Spring 上下文把存储层包起来跑：{@code @Transactional} 只有在真实的代理
+     * 后面才成立，直接 new 一个存储对象是量不出并发行为的。两个线程的计数落在同一侧，
+     * 所以「同一判定输入下只有一次翻转」成立。</p>
      */
     @Test
     void twoThreadsCrossingTheWatermarkEndWithTheDatabaseValue() throws Exception {
-        SchedulerStateStore store = proxiedCapacityStore();
-        execute("UPDATE alphafrog_agent_scheduler_capacity_state SET add_paused = FALSE, paused_since = NULL, "
-                + "unfinished_count = 0 WHERE scope_key = 'GLOBAL'");
+        String deploymentId = "capacity-contract-deployment";
+        String laneTag = "capacity-contract-lane";
+        String runId = "run-capacity-contract";
+        String scopeKey = "LANE:" + laneTag;
+        cleanupCapacityContract(deploymentId, runId, scopeKey);
+        try {
+            createRunForCapacityContract(runId, deploymentId, laneTag);
+            for (int i = 0; i < HIGH_WATERMARK + 4; i++) {
+                createSegment(runId, 0, "capacity-node-" + i, 0, 0, 0,
+                        "capacity-worker", 0L, 0L, "RUNNABLE");
+            }
+            SchedulerStateStore store = proxiedCapacityStore();
 
-        List<SchedulerPauseDecision> pausing = runConcurrently(2,
-                ignored -> store.decideAndRecord(HIGH_WATERMARK + 4, HIGH_WATERMARK, LOW_WATERMARK));
-        assertThat(pausing).allSatisfy(decision -> assertThat(decision.paused()).isTrue());
-        assertThat(pausing.stream().filter(SchedulerPauseDecision::changed).count())
-                .as("两个线程同时判「该停」，只有一个能把标记真的从没停改成停")
-                .isEqualTo(1);
-        assertThat(globalPaused()).as("库里留下的就是最终状态").isTrue();
+            List<SchedulerPauseDecision> pausing = runConcurrently(2,
+                    ignored -> store.decideAndRecord(deploymentId, laneTag,
+                            HIGH_WATERMARK, LOW_WATERMARK));
+            assertThat(pausing).allSatisfy(decision -> assertThat(decision.paused()).isTrue());
+            assertThat(pausing.stream().filter(SchedulerPauseDecision::changed).count())
+                    .as("两个线程同时判「该停」，只有一个能把标记真的从没停改成停")
+                    .isEqualTo(1);
+            assertThat(capacityPaused(scopeKey)).as("库里留下的就是最终状态").isTrue();
 
-        List<SchedulerPauseDecision> resuming = runConcurrently(2,
-                ignored -> store.decideAndRecord(LOW_WATERMARK - 4, HIGH_WATERMARK, LOW_WATERMARK));
-        assertThat(resuming).allSatisfy(decision -> assertThat(decision.paused()).isFalse());
-        assertThat(resuming.stream().filter(SchedulerPauseDecision::changed).count())
-                .as("回落到底水位以下时，也只有一次是真的恢复")
-                .isEqualTo(1);
-        assertThat(globalPaused()).isFalse();
+            execute("UPDATE alphafrog_agent_run_work_item SET state = 'STALE' "
+                    + "WHERE id IN (SELECT id FROM alphafrog_agent_run_work_item "
+                    + "WHERE run_id = '" + runId + "' ORDER BY id LIMIT 40)");
+
+            List<SchedulerPauseDecision> resuming = runConcurrently(2,
+                    ignored -> store.decideAndRecord(deploymentId, laneTag,
+                            HIGH_WATERMARK, LOW_WATERMARK));
+            assertThat(resuming).allSatisfy(decision -> assertThat(decision.paused()).isFalse());
+            assertThat(resuming.stream().filter(SchedulerPauseDecision::changed).count())
+                    .as("回落到底水位以下时，也只有一次是真的恢复")
+                    .isEqualTo(1);
+            assertThat(capacityPaused(scopeKey)).isFalse();
+        } finally {
+            cleanupCapacityContract(deploymentId, runId, scopeKey);
+        }
+    }
+
+    /**
+     * 计数落在两个水位之间时，保持库里原来的暂停标记：暂停的继续暂停，没暂停的继续放行。
+     *
+     * <p>这一条只靠两线程用例覆盖不到：那条用例走的是达到高水位暂停、降到低水位恢复两侧，
+     * 中间地带的「保持原样」是三条判定规则里最容易写错的一条（两个 CASE 分支各少一个 ELSE
+     * 就会在一侧翻转标记）。用例先造 110 条未完成分段（高水位 128、低水位 96 之间），
+     * 再分别构造暂停与未暂停两种旧状态，各判一次。</p>
+     */
+    @Test
+    void aCountBetweenTheWatermarksKeepsTheExistingPauseFlag() throws Exception {
+        String deploymentId = "capacity-hold-deployment";
+        String laneTag = "capacity-hold-lane";
+        String runId = "run-capacity-hold";
+        String scopeKey = "LANE:" + laneTag;
+        cleanupCapacityContract(deploymentId, runId, scopeKey);
+        try {
+            createRunForCapacityContract(runId, deploymentId, laneTag);
+            for (int i = 0; i < 110; i++) {
+                createSegment(runId, 0, "capacity-hold-node-" + i, 0, 0, 0,
+                        "capacity-worker", 0L, 0L, "RUNNABLE");
+            }
+            SchedulerStateStore store = proxiedCapacityStore();
+
+            SchedulerPauseDecision inserted = store.decideAndRecord(deploymentId, laneTag,
+                    HIGH_WATERMARK, LOW_WATERMARK);
+            assertThat(inserted.paused()).as("缺行时按插入分支算：110 低于高水位").isFalse();
+            assertThat(inserted.changed()).as("新行没有翻转").isFalse();
+
+            execute("UPDATE alphafrog_agent_scheduler_capacity_state SET add_paused = TRUE, "
+                    + "paused_since = CURRENT_TIMESTAMP WHERE scope_key = '" + scopeKey + "'");
+            SchedulerPauseDecision held = store.decideAndRecord(deploymentId, laneTag,
+                    HIGH_WATERMARK, LOW_WATERMARK);
+            assertThat(held.paused()).as("旧状态是暂停，计数在中间，保持暂停").isTrue();
+            assertThat(held.changed()).as("保持不算翻转").isFalse();
+            assertThat(capacityPaused(scopeKey)).isTrue();
+
+            execute("UPDATE alphafrog_agent_scheduler_capacity_state SET add_paused = FALSE, "
+                    + "paused_since = NULL WHERE scope_key = '" + scopeKey + "'");
+            SchedulerPauseDecision stillOpen = store.decideAndRecord(deploymentId, laneTag,
+                    HIGH_WATERMARK, LOW_WATERMARK);
+            assertThat(stillOpen.paused()).as("旧状态是放行，计数在中间，保持放行").isFalse();
+            assertThat(stillOpen.changed()).as("保持不算翻转").isFalse();
+        } finally {
+            cleanupCapacityContract(deploymentId, runId, scopeKey);
+        }
+    }
+
+    /**
+     * 未完成计数只算本部署与本泳道：A 泳道塞到高水位以上，B 泳道的计数与判定不受影响。
+     *
+     * <p>这是「一侧打满、另一侧仍可派发」的读数基础。判定语句里的计数子查询与背压探针的
+     * 计数用的是同一条过滤口径；只要泳道条件漏一处，A 泳道的未完成项就会把 B 泳道一起按住。</p>
+     */
+    @Test
+    void unfinishedCountsStayInsideTheirOwnLane() throws Exception {
+        String deploymentId = "capacity-lane-deployment";
+        String laneA = "capacity-lane-a";
+        String laneB = "capacity-lane-b";
+        String runA = "run-capacity-lane-a";
+        String runB = "run-capacity-lane-b";
+        String scopeA = "LANE:" + laneA;
+        String scopeB = "LANE:" + laneB;
+        cleanupCapacityContract(deploymentId, runA, scopeA);
+        cleanupCapacityContract(deploymentId, runB, scopeB);
+        try {
+            createRunForCapacityContract(runA, deploymentId, laneA);
+            createRunForCapacityContract(runB, deploymentId, laneB);
+            for (int i = 0; i < HIGH_WATERMARK + 4; i++) {
+                createSegment(runA, 0, "capacity-lane-a-node-" + i, 0, 0, 0,
+                        "capacity-worker", 0L, 0L, "RUNNABLE");
+            }
+            for (int i = 0; i < 3; i++) {
+                createSegment(runB, 0, "capacity-lane-b-node-" + i, 0, 0, 0,
+                        "capacity-worker", 0L, 0L, "RUNNABLE");
+            }
+
+            NodeWorkItemStore items = workItemStore();
+            assertThat(items.countUnfinishedByDeployment(deploymentId, laneA))
+                    .as("A 泳道按自己的未完成项计数").isEqualTo(HIGH_WATERMARK + 4);
+            assertThat(items.countUnfinishedByDeployment(deploymentId, laneB))
+                    .as("B 泳道只看到自己的三条").isEqualTo(3);
+
+            SchedulerStateStore store = proxiedCapacityStore();
+            assertThat(store.decideAndRecord(deploymentId, laneA, HIGH_WATERMARK, LOW_WATERMARK).paused())
+                    .as("A 打到高水位以上，暂停").isTrue();
+            assertThat(store.decideAndRecord(deploymentId, laneB, HIGH_WATERMARK, LOW_WATERMARK).paused())
+                    .as("B 只有三条，照常放行").isFalse();
+            assertThat(capacityPaused(scopeA)).isTrue();
+            assertThat(capacityPaused(scopeB)).isFalse();
+
+            assertThat(items.countUnfinishedByDeployment(deploymentId, laneB))
+                    .as("A 暂停之后 B 的计数不变").isEqualTo(3);
+            assertThat(store.decideAndRecord(deploymentId, laneB, HIGH_WATERMARK, LOW_WATERMARK).paused())
+                    .as("再判一次仍然放行").isFalse();
+        } finally {
+            cleanupCapacityContract(deploymentId, runA, scopeA);
+            cleanupCapacityContract(deploymentId, runB, scopeB);
+        }
+    }
+
+    /** 造一条本用例专用的运行行：部署标识与泳道都不与别的用例共用。 */
+    private static void createRunForCapacityContract(String runId, String deploymentId,
+                                                     String laneTag) {
+        AgentRun run = new AgentRun();
+        run.setId(runId);
+        run.setUserId("capacity-user");
+        run.setDeploymentId(deploymentId);
+        run.setDeploymentGenerationId("gen-" + "c".repeat(64));
+        run.setLaneTag(laneTag);
+        run.setStatus(AgentRunStatus.EXECUTING);
+        run.setCurrentStep(0);
+        run.setMaxSteps(20);
+        run.setPlanJson("{}");
+        run.setSnapshotJson("{}");
+        run.setTtlExpiresAt(java.time.OffsetDateTime.now().plusHours(1));
+        run.setExt("{}");
+        run.setSchedulerVersion(SchedulerVersion.DUAL_POOL_V2.name());
+        run.setPlanGeneration(0);
+        run.setRunControlVersion(0L);
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            assertThat(session.getMapper(AgentRunMapper.class).insert(run)).isEqualTo(1);
+        }
+    }
+
+    /** 删掉本用例造的行与容量作用域，避免影响别的用例。 */
+    private static void cleanupCapacityContract(String deploymentId, String runId,
+                                                String scopeKey) throws Exception {
+        execute("DELETE FROM alphafrog_agent_run_work_item WHERE run_id = '" + runId + "'");
+        execute("DELETE FROM alphafrog_agent_run_service_lease WHERE run_id = '" + runId + "'");
+        execute("DELETE FROM alphafrog_agent_run WHERE id = '" + runId + "'");
+        execute("DELETE FROM alphafrog_agent_scheduler_capacity_state WHERE scope_key = '"
+                + scopeKey + "'");
     }
 
     // ==================== 服务所有权闸门 ====================
@@ -3065,6 +3096,55 @@ class Stage3WaitContractPostgresTest {
                 + runId + "'")).as("提交之后恰好一条").isEqualTo(1);
     }
 
+    /**
+     * 暂停、恢复、追问三条控制写入只为当前可执行版本递增控制版本与计划代际。
+     *
+     * <p>版本分支只能认 {@code DUAL_POOL_V2}：写错成已下线版本时，当前运行会走 ELSE 分支，
+     * 控制版本不前进，暂停或恢复之前还没结束的旧工作项与等待组结果仍能写回，版本栅栏等于没有。</p>
+     */
+    @Test
+    void controlWritesBumpVersionsOnlyForDualPoolV2() throws Exception {
+        SqlSessionTemplate template = new SqlSessionTemplate(sqlSessionFactory);
+        AgentRunMapper runs = template.getMapper(AgentRunMapper.class);
+
+        String paused = "run-version-pause";
+        createRun(paused, 0, 0L);
+        assertThat(runs.pauseSnapshotWithTtl(paused, "user-1", AgentRunStatus.EXECUTING, "{}",
+                OffsetDateTime.now().plusMinutes(5))).isEqualTo(1);
+        AgentRun pausedRow = runs.findById(paused);
+        assertThat(pausedRow.getStatus()).isEqualTo(AgentRunStatus.WAITING);
+        assertThat(pausedRow.getRunControlVersion()).isEqualTo(1L);
+
+        String resumed = "run-version-resume";
+        createRun(resumed, 2, 3L);
+        execute("UPDATE alphafrog_agent_run SET status = 'FAILED' WHERE id = '" + resumed + "'");
+        assertThat(runs.resetForResume(resumed, "user-1", OffsetDateTime.now().plusMinutes(5)))
+                .isEqualTo(1);
+        AgentRun resumedRow = runs.findById(resumed);
+        assertThat(resumedRow.getStatus()).isEqualTo(AgentRunStatus.RECEIVED);
+        assertThat(resumedRow.getPlanGeneration()).isEqualTo(3);
+        assertThat(resumedRow.getRunControlVersion()).isEqualTo(4L);
+
+        String followUp = "run-version-follow-up";
+        createRun(followUp, 2, 3L);
+        execute("UPDATE alphafrog_agent_run SET status = 'COMPLETED' WHERE id = '" + followUp + "'");
+        assertThat(runs.admitFollowUpForDeployment(followUp, "user-1", "stable", null,
+                OffsetDateTime.now().plusMinutes(5))).isEqualTo(1);
+        AgentRun followUpRow = runs.findById(followUp);
+        assertThat(followUpRow.getStatus()).isEqualTo(AgentRunStatus.RECEIVED);
+        assertThat(followUpRow.getPlanGeneration()).isEqualTo(3);
+        assertThat(followUpRow.getRunControlVersion()).isEqualTo(4L);
+
+        // 历史版本留在库里：语句能执行，但两列都不前进，避免误改已下线版本的运行。
+        String retired = "run-version-retired";
+        createRun(retired, 2, 3L);
+        execute("UPDATE alphafrog_agent_run SET scheduler_version = 'LEGACY' WHERE id = '" + retired + "'");
+        assertThat(runs.pauseSnapshotWithTtl(retired, "user-1", AgentRunStatus.EXECUTING, "{}",
+                OffsetDateTime.now().plusMinutes(5))).isEqualTo(1);
+        AgentRun retiredRow = runs.findById(retired);
+        assertThat(retiredRow.getRunControlVersion()).isEqualTo(3L);
+    }
+
     // ==================== 语句与工具 ====================
 
     /**
@@ -3135,7 +3215,6 @@ class Stage3WaitContractPostgresTest {
                 "mapper/RunCoordinationMapper.xml",
                 "mapper/RunServiceLeaseMapper.xml",
                 "mapper/SchedulerStateMapper.xml",
-                "mapper/AcceptanceReleasePointMapper.xml",
                 "mapper/ChildRunIntentMapper.xml", "mapper/AsyncToolTaskMapper.xml",
                 "mapper/RootTreeBudgetMapper.xml")) {
             try (InputStream xml = Resources.getResourceAsStream(resource)) {
@@ -3166,7 +3245,7 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 指定冻结版本的 Run：协调资格记录上的版本要从这里派生，不能由测试另外插一份子记录，
+     * 指定冻结版本的 Run：协调资格记录上的版本要从这里计算，不能由测试另外插一份子记录，
      * 否则「父子版本一致」这件事就测不到了。
      */
     private static void createRunFor(String runId, String userId, SchedulerVersion schedulerVersion,
@@ -3183,7 +3262,6 @@ class Stage3WaitContractPostgresTest {
         run.setSnapshotJson("{}");
         run.setTtlExpiresAt(java.time.OffsetDateTime.now().plusHours(1));
         run.setExt("{}");
-        run.setToolJobAnchorJson("{}");
         run.setSchedulerVersion(schedulerVersion.name());
         run.setPlanGeneration(planGeneration);
         run.setRunControlVersion(runControlVersion);
@@ -3233,33 +3311,25 @@ class Stage3WaitContractPostgresTest {
     }
 
     /**
-     * 长工具挂起，走真实的 {@code suspendForToolJob} 语句：分段进 WAITING、租约写成空值，
+     * 长工具挂起后的持久状态：Run 切到 WAITING_TOOL_JOB，分段进 WAITING、租约写成空值，
      * 节点额度仍留在 CONFIRMED，等线程退出回执归还。
      *
-     * <p>该语句要求 Run 已经原子切到 WAITING_TOOL_JOB 且锚点里冻结了工作项身份与四类版本
-     * （生产由长工具收尾那一步写），这里按同样的字段造好前置再调用。</p>
+     * <p>旧的 {@code suspendForToolJob} 语句随运行表锚点列一起删除，这里用同样的列值直接造出
+     * 对账扫描关心的持久事实，不依赖已下线的语句。</p>
      */
     private static void suspendForLongTool(MybatisNodeWorkItemStore nodes, TransactionTemplate transaction,
                                            NodeWorkItemIdentity identity, int claimEpoch,
                                            String operationId, String toolCallId) throws Exception {
-        execute("UPDATE alphafrog_agent_run SET status = 'WAITING_TOOL_JOB', tool_job_anchor_json = '"
-                + longToolAnchor(identity, claimEpoch, operationId, toolCallId) + "'::jsonb "
-                + "WHERE id = '" + identity.runId() + "'");
-        transaction.executeWithoutResult(ignored -> assertThat(nodes.suspendForToolJob(
-                identity, new NodeWorkItemVersions(2L, 0L, claimEpoch), "exit-worker",
-                operationId, toolCallId, 1).applied()).isTrue());
-    }
-
-    /** 锚点里冻结的工作项身份与版本：与 suspendForToolJob 语句逐项比对的那几个字段。 */
-    private static String longToolAnchor(NodeWorkItemIdentity identity, int claimEpoch,
-                                         String operationId, String toolCallId) {
-        return "{\"operationId\":\"" + operationId + "\",\"toolCallId\":\"" + toolCallId
-                + "\",\"attempt\":1,\"workItemPlanGeneration\":" + identity.planGeneration()
-                + ",\"workItemNodeId\":\"" + identity.nodeId()
-                + "\",\"workItemNodeAttempt\":" + identity.nodeAttempt()
-                + ",\"workItemSegmentSequence\":" + identity.segmentSequence()
-                + ",\"workItemContextVersion\":2,\"workItemRunControlVersion\":0"
-                + ",\"workItemClaimEpoch\":" + claimEpoch + "}";
+        execute("UPDATE alphafrog_agent_run SET status = 'WAITING_TOOL_JOB' WHERE id = '"
+                + identity.runId() + "'");
+        execute("UPDATE alphafrog_agent_run_work_item SET state = 'WAITING', lease_expires_at = NULL, "
+                + "payload_json = payload_json || jsonb_build_object('toolJobWait', "
+                + "jsonb_build_object('operationId', '" + operationId + "', 'toolCallId', '"
+                + toolCallId + "', 'attempt', 1)) "
+                + "WHERE run_id = '" + identity.runId() + "' AND node_id = '" + identity.nodeId()
+                + "' AND plan_generation = " + identity.planGeneration()
+                + " AND node_attempt = " + identity.nodeAttempt()
+                + " AND segment_sequence = " + identity.segmentSequence());
     }
 
     /**
@@ -3338,9 +3408,9 @@ class Stage3WaitContractPostgresTest {
     /**
      * 让这条 Run 的服务所有权归某个持有者，返回代际号；恢复消费必须先有这条事实。
      *
-     * <p>夹具在前面造分段时，为了让插入语句的所有权条件成立，已经用固定身份
+     * <p>预置数据在前面造分段时，为了让插入语句的所有权条件成立，已经用固定身份
      * {@code stage3-fence-owner} 领过一次租约。用例接下来要换成另一个身份持有时，先把这条
-     * 仍然活着的旧租约让出（等价于它到期），否则「别人正活着持有」会挡住领取，夹具自己先失败。
+     * 仍然活着的旧租约让出（等价于它到期），否则「别人正活着持有」会挡住领取，预置数据自己先失败。
      * 让出之后再领取会按产品语义换代，旧代际照样立刻作废。</p>
      */
     private static long ownRun(String runId, String owner) {
@@ -3412,7 +3482,7 @@ class Stage3WaitContractPostgresTest {
         List<WaitMemberDraft> members = new ArrayList<>();
         for (int index = 0; index < memberCount; index++) {
             members.add(new WaitMemberDraft(index, "call-" + (char) ('a' + index), "executePython",
-                    null));
+                    AsyncToolTaskKind.SANDBOX_TOOL, null));
         }
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
@@ -3587,6 +3657,15 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
+    private static String queryString(String sql) throws Exception {
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement();
+             var rows = statement.executeQuery(sql)) {
+            rows.next();
+            return rows.getString(1);
+        }
+    }
+
     /** 插一条应当被约束拒绝的语句：报错里必须点名是那条约束，否则说明拒绝它的不是我们要证明的那条。 */
     private static void expectRejected(String sql, String constraintName) throws Exception {
         try (Connection connection = dataSource.getConnection();
@@ -3643,85 +3722,33 @@ class Stage3WaitContractPostgresTest {
                 + "WHERE table_schema = current_schema() "
                 + "AND constraint_name = 'agent_run_child_intent_member_fk'"))
                 .as("指向旧等待成员表的外键要随 026 删除").isZero();
-        // 008 加的那一列：重复执行两遍之后仍然只有一列，且类型就是 JSONB。
+        // 031 的六项结构变更：三张旧表不存在、两列旧字段不存在、两张表的调度版本默认值
+        // 都改成 DUAL_POOL_V2。升级链漏掉 031 时这里先失败。
+        assertThat(countRows("SELECT count(*) FROM information_schema.tables "
+                + "WHERE table_schema = current_schema() "
+                + "AND table_name IN ('alphafrog_agent_run_wait_member', "
+                + "'alphafrog_agent_run_wait_member_stop', 'alphafrog_agent_run_child_outbox')"))
+                .as("031 删除的三张旧表都不应存在").isZero();
         assertThat(countRows("SELECT count(*) FROM information_schema.columns "
                 + "WHERE table_schema = current_schema() "
-                + "AND table_name = 'alphafrog_agent_run_wait_member' "
-                + "AND column_name = 'dispatch_proof_json' AND data_type = 'jsonb'"))
-                .as("等待成员表要有后台派发证明列").isEqualTo(1);
-        // 014 那张验收夹具表：脚本只加结构不写数据；三份内容都是 JSONB（读取时要按 JSON 取文本）；
-        // 只对待用的行建索引，未启用的夹具不进索引。
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_acceptance_fixture")).isZero();
+                + "AND ((table_name = 'alphafrog_agent_run' AND column_name = 'tool_job_anchor_json') "
+                + "OR (table_name = 'alphafrog_agent_run_child_intent' "
+                + "AND column_name = 'parent_deployment_generation_id'))"))
+                .as("031 删除的两列都不应存在").isZero();
         assertThat(countRows("SELECT count(*) FROM information_schema.columns "
                 + "WHERE table_schema = current_schema() "
-                + "AND table_name = 'alphafrog_agent_run_acceptance_fixture' "
-                + "AND column_name IN ('plan_json', 'model_script_json', 'dispatch_policy_json') "
-                + "AND data_type = 'jsonb'"))
-                .as("夹具表的三份内容列都应当是 JSONB").isEqualTo(3);
-        assertThat(countRows("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() "
-                + "AND indexname = 'idx_agent_run_acceptance_fixture_ready' "
-                + "AND indexdef LIKE '%enabled%'"))
-                .as("夹具表要有只含待用行的索引").isEqualTo(1);
-        // 015 那张放行点表：同样只加结构不写数据；放行的判断按「Run + 放行点」精确命中，
-        // 没放行的行不进索引。
-        assertThat(countRows("SELECT count(*) FROM alphafrog_agent_run_release_point")).isZero();
-        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = "
-                + "current_schema()::regnamespace AND conname IN ("
-                + "'alphafrog_agent_run_release_point_identity_key', "
-                + "'alphafrog_agent_run_release_point_open_check')"))
-                .as("放行点表要有「一个放行点一行」与「时刻与放行人成对」两条约束").isEqualTo(2);
-        assertThat(countRows("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() "
-                + "AND indexname = 'idx_agent_run_release_point_opened' "
-                + "AND indexdef LIKE '%opened_at IS NOT NULL%'"))
-                .as("放行点表要有只含已放行行的索引").isEqualTo(1);
-        // 016/017 那几张夹具表：认领、场景结论、策略快照与命中记录，都只加结构不写数据。
-        for (String table : List.of("alphafrog_agent_run_acceptance_fixture_call",
-                "alphafrog_agent_run_acceptance_fixture_scenario",
-                "alphafrog_agent_run_acceptance_fixture_policy",
-                "alphafrog_agent_run_acceptance_fixture_rule_hit")) {
-            assertThat(countRows("SELECT count(*) FROM " + table))
-                    .as("刚升级完的表里不该有数据：" + table).isZero();
-        }
-        // 一组唯一约束撑起「谁拿了哪个回复」这件事：一次调用一行、一个回合一行、一条规则打中一条成员一行、
-        // 每条 Run 的场景与策略各一份。少任何一条，两个进程同时跑同一条 Run 时就会出现重复消费或重复计账。
-        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace"
-                + " AND conname IN ("
-                + "'alphafrog_agent_run_acceptance_fixture_call_identity_key', "
-                + "'alphafrog_agent_run_acceptance_fixture_call_turn_key', "
-                + "'alphafrog_agent_run_acceptance_fixture_scenario_run_key', "
-                + "'alphafrog_agent_run_acceptance_fixture_policy_run_key', "
-                + "'alphafrog_agent_run_acceptance_fixture_rule_hit_key')"))
-                .as("夹具的认领、场景、策略与命中记录都要有各自的唯一约束").isEqualTo(5);
-        for (String table : List.of("alphafrog_agent_run_acceptance_fixture_scenario",
-                "alphafrog_agent_run_acceptance_fixture_policy")) {
-            String column = "alphafrog_agent_run_acceptance_fixture_scenario".equals(table)
-                    ? "declarations_json" : "rules_json";
-            assertThat(countRows("SELECT count(*) FROM information_schema.columns "
-                    + "WHERE table_schema = current_schema() AND table_name = '" + table + "'"
-                    + " AND column_name = '" + column + "' AND data_type = 'jsonb'"))
-                    .as("快照列要是 JSONB：" + table + "." + column).isEqualTo(1);
-        }
-        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace"
-                + " AND conname = 'alphafrog_agent_run_acceptance_fixture_scenario_verdict_check'"))
-                .as("结论列要有取值约束：以后加结论取值时旧代码写出来的行不会悄悄混进证据").isEqualTo(1);
-        // 命中记录这一张表分两个时刻写：打中了哪条成员、动作有没有真的落到它身上。
-        assertThat(countRows("SELECT count(*) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace"
-                + " AND conname IN ("
-                + "'alphafrog_agent_run_acceptance_fixture_rule_hit_outcome_check', "
-                + "'alphafrog_agent_run_acceptance_fixture_rule_hit_settled_check')"))
-                .as("动作结果要有取值约束，且结果与时刻必须成对").isEqualTo(2);
-        assertThat(countRows("SELECT count(*) FROM information_schema.columns "
-                + "WHERE table_schema = current_schema()"
-                + " AND table_name = 'alphafrog_agent_run_acceptance_fixture_scenario'"
-                + " AND column_name = 'policy_unapplied_count' AND data_type = 'integer'"))
-                .as("结论里要有「打中了、动作没生效」的规则条数").isEqualTo(1);
+                + "AND ((table_name = 'alphafrog_agent_run' "
+                + "AND column_name = 'scheduler_version' AND column_default LIKE '%DUAL_POOL_V2%') "
+                + "OR (table_name = 'alphafrog_agent_run_work_item' "
+                + "AND column_name = 'scheduler_version' AND column_default LIKE '%DUAL_POOL_V2%'))"))
+                .as("运行表与工作项表的调度版本默认值都应为 DUAL_POOL_V2").isEqualTo(2);
     }
 
     /** 再报一次同一段的挂起：用来验「旧计划的挂起整条不生效」。 */
     private static WaitSuspensionResult suspendAgain(String runId, int planGeneration, long runControlVersion) {
         List<WaitMemberDraft> members = List.of(
-                new WaitMemberDraft(0, "call-a", "executePython", null),
-                new WaitMemberDraft(1, "call-b", "executePython", null));
+                new WaitMemberDraft(0, "call-a", "executePython", AsyncToolTaskKind.SANDBOX_TOOL, null),
+                new WaitMemberDraft(1, "call-b", "executePython", AsyncToolTaskKind.SANDBOX_TOOL, null));
         try (SqlSession session = sqlSessionFactory.openSession(true)) {
             WaitGroupStore store = new MybatisWaitGroupStore(session.getMapper(WaitGroupMapper.class));
             return store.suspendSegment(new WaitSuspensionRequest(
@@ -3732,10 +3759,10 @@ class Stage3WaitContractPostgresTest {
         }
     }
 
-    /** 库里全局那一行的暂停标记：并发判定的最终状态以它为准。 */
-    private static boolean globalPaused() throws Exception {
+    /** 库里指定作用域那一行的暂停标记：并发判定的最终状态以它为准。 */
+    private static boolean capacityPaused(String scopeKey) throws Exception {
         return countRows("SELECT count(*) FROM alphafrog_agent_scheduler_capacity_state "
-                + "WHERE scope_key = 'GLOBAL' AND add_paused") == 1;
+                + "WHERE scope_key = '" + scopeKey + "' AND add_paused") == 1;
     }
 
     /**
@@ -3785,7 +3812,7 @@ class Stage3WaitContractPostgresTest {
                 new NodeWorkItemIdentity(runId, 0, "node-1", 0, 0),
                 new NodeWorkItemVersions(2L, 0L, 3), "worker-1", 0,
                 SchedulerVersion.DUAL_POOL_V2,
-                List.of(new WaitMemberDraft(0, "call-a", "executePython", null)),
+                List.of(new WaitMemberDraft(0, "call-a", "executePython", AsyncToolTaskKind.SANDBOX_TOOL, null)),
                 "{\"waitSuspension\":true}", "{\"checkpoint\":\"external\"}"));
         assertThat(result.suspended()).isTrue();
         return result.groupId();
@@ -3794,7 +3821,8 @@ class Stage3WaitContractPostgresTest {
     private static long suspendChildGroup(String runId, List<String> toolCallIds) {
         List<WaitMemberDraft> members = new ArrayList<>();
         for (int index = 0; index < toolCallIds.size(); index++) {
-            members.add(new WaitMemberDraft(index, toolCallIds.get(index), "spawnSubAgent", null));
+            members.add(new WaitMemberDraft(index, toolCallIds.get(index), "spawnSubAgent",
+                    AsyncToolTaskKind.CHILD_RUN_WAIT, null));
         }
         WaitGroupStore store = new MybatisWaitGroupStore(
                 new SqlSessionTemplate(sqlSessionFactory).getMapper(WaitGroupMapper.class));
@@ -3805,11 +3833,6 @@ class Stage3WaitContractPostgresTest {
                 "{\"waitSuspension\":true}", "{\"checkpoint\":\"child\"}"));
         assertThat(result.suspended()).isTrue();
         return result.groupId();
-    }
-
-    private static ChildRunReserveRequest childRequest(String runId, long groupId, String toolCallId) {
-        return new ChildRunReserveRequest(runId, runId, groupId, toolCallId, "node-1",
-                toolCallId, 0, 0, 0L, "分析目标", "上下文", "model-a", "endpoint-a", 6, "sha256:test");
     }
 
     /** 只为了给上面那段上下文打开注解事务管理。 */
@@ -3879,7 +3902,7 @@ class Stage3WaitContractPostgresTest {
      * 连接串的查询参数里不许有账号口令。
      *
      * <p>参数按原始查询串拆，不先解码整串：先解码会把 {@code %26} 这类编码拆成新的分隔符，
-     * 参数边界就变了。参数名解码之后再比，大小写不同的 {@code USER=}/{@code Password=} 一样挡住。</p>
+     * 参数范围就变了。参数名解码之后再比，大小写不同的 {@code USER=}/{@code Password=} 一样挡住。</p>
      */
     private static void rejectCredentialParams(String rawQuery) {
         if (rawQuery == null || rawQuery.isEmpty()) {

@@ -61,5 +61,19 @@ public class SchedulerCapacityMetrics {
                         backpressureProbe, probe -> probe.snapshot().maxUnfinishedPerRun())
                 .description("所有 Run 里未完成工作项最多的数量")
                 .register(registry);
+        Gauge.builder("alphafrog.agent.scheduler.backpressure.lane_unfinished",
+                        backpressureProbe, probe -> {
+                            Integer value = probe.snapshot().laneUnfinished();
+                            return value == null ? Double.NaN : value.doubleValue();
+                        })
+                .description("本泳道未完成的工作项数量；未知时为 NaN")
+                .register(registry);
+        Gauge.builder("alphafrog.agent.scheduler.backpressure.lane_add_paused",
+                        backpressureProbe, probe -> {
+                            Boolean value = probe.snapshot().laneAddPaused();
+                            return value == null ? Double.NaN : (value ? 1d : 0d);
+                        })
+                .description("本泳道容量行的暂停标记：1 暂停、0 新增、未知为 NaN")
+                .register(registry);
     }
 }
