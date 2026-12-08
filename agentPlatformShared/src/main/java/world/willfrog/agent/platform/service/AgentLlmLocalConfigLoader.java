@@ -1,6 +1,7 @@
 package world.willfrog.agent.platform.service;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
@@ -756,6 +757,11 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
             if (llmFileMapper == null) {
                 ObjectMapper copy = objectMapper.copy();
                 copy.setPropertyNamingStrategy(PropertyNamingStrategies.LOWER_CAMEL_CASE);
+                // 线上热配置会带着已经删掉的功能才认识的键（例如 V1.5 需求 02 第六步删除的
+                // staticPrecheckEnabled）。忽略未知键，不让整份配置因为一个残留键加载失败；
+                // Spring Boot 自动装配的 ObjectMapper 本来就是这个行为，这里显式写出来，
+                // 让它不依赖注入进来的 mapper 是怎么配的。
+                copy.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
                 llmFileMapper = copy;
             }
             return llmFileMapper;

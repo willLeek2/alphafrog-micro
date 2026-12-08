@@ -1205,7 +1205,6 @@ public class AgentLlmProperties {
         private Integer maxToolCalls;
         private Integer maxToolCallsPerSubAgent;
         private Integer maxRetriesPerTodo;
-        private Boolean staticPrecheckEnabled;
         private Integer maxStaticRecoveryRetries;
         private Integer maxRuntimeRecoveryRetries;
         private Integer maxSemanticRecoveryRetries;
@@ -1252,14 +1251,6 @@ public class AgentLlmProperties {
 
         public void setMaxRetriesPerTodo(Integer maxRetriesPerTodo) {
             this.maxRetriesPerTodo = maxRetriesPerTodo;
-        }
-
-        public Boolean getStaticPrecheckEnabled() {
-            return staticPrecheckEnabled;
-        }
-
-        public void setStaticPrecheckEnabled(Boolean staticPrecheckEnabled) {
-            this.staticPrecheckEnabled = staticPrecheckEnabled;
         }
 
         public Integer getMaxStaticRecoveryRetries() {

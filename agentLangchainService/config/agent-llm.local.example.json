@@ -227,7 +227,6 @@
       "maxToolCalls": 20,
       "maxToolCallsPerSubAgent": 10,
       "maxRetriesPerTodo": 3,
-      "staticPrecheckEnabled": true,
       "maxStaticRecoveryRetries": 2,
       "maxRuntimeRecoveryRetries": 2,
       "maxSemanticRecoveryRetries": 1,

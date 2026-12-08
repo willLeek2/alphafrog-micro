@@ -126,10 +126,9 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         ToolResultCacheService cache = new ToolResultCacheService(null, objectMapper, config, compaction, meters);
         cache.init();
         AgentLlmProperties properties = new AgentLlmProperties();
-        properties.getRuntime().getExecution().setStaticPrecheckEnabled(false);
         // 这个请求只调用 Python，其余工具不需要接线。缓存与路由器都是实际实现。
         ToolRouter router = new ToolRouter(null, null, null, pythonTools, null, null, null, null,
-                null, properties, cache, null, mock(AgentRunObservabilityService.class),
+                properties, cache, null, mock(AgentRunObservabilityService.class),
                 objectMapper, meters, new StressTestProperties());
         ReflectionTestUtils.setField(router, "promptPreparation",
                 new world.willfrog.agent.tools.router.ToolRouterPromptPreparation(promptFixture.reader(), objectMapper));
