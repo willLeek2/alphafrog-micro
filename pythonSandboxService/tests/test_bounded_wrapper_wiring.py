@@ -625,10 +625,10 @@ class WrapperStagingTest(unittest.TestCase):
             _resolve_wrapper_interpreter(self.session, self.config, "t")
 
     def test_preinstalled_platform_package_imports_cleanly(self):
-        """本用例替代原 D15-B round-5 的 staged 自包含导入用例：包装器不再
+        """本用例替代原来按任务暂存包装器时的自包含导入用例：包装器不再
         按任务拷贝，改为从镜像预装目录导入。这里证明预装替身目录是
         SELF-CONTAINED —— 与生产完全一致的命令形态（PYTHONPATH=<预装目录>
-        + cwd=任务工作区 + ``python -m app.bounded_exec_wrapper``）下，
+        + cwd=预装目录 + ``python -m app.bounded_exec_wrapper``）下，
         ``app`` 包必须解析到预装目录，而不是测试进程仓库源码。"""
         # 走生产代码路径生成 wrapper-input.json 与 user_script.py。
         _stage_bounded_wrapper(
@@ -665,8 +665,10 @@ class WrapperStagingTest(unittest.TestCase):
     def test_wrapper_run_command_shape_preinstalled_module_invocation(self):
         """_wrapper_run_command 生成的命令形态——
         ``sh -lc`` 包裹、整段脚本作为唯一引号参数；脚本内容为 set -e +
-        cd 任务工作区 + ``PYTHONPATH=<预装目录> <解释器> -m
-        app.bounded_exec_wrapper <wrapper-input.json>``。"""
+        cd 预装目录 + ``PYTHONPATH=<预装目录> <解释器> -m
+        app.bounded_exec_wrapper <wrapper-input.json>``。当前目录必须是预装
+        目录（root 所有、任务用户只读）而不是任务工作区：``python -m`` 把
+        当前目录放在 ``sys.path[0]``，任务工作区对任务用户可写。"""
         command = _wrapper_run_command(
             self.config,
             "/sandbox/task-x",
@@ -679,7 +681,10 @@ class WrapperStagingTest(unittest.TestCase):
         self.assertEqual(["sh", "-lc"], tokens[:2])
         script = tokens[2]
         self.assertIn("set -e", script)
-        self.assertIn("cd " + shlex_quote("/sandbox/task-x"), script)
+        self.assertIn(
+            "cd " + shlex_quote(sandbox_runner.SANDBOX_PLATFORM_DIR), script
+        )
+        self.assertNotIn("cd " + shlex_quote("/sandbox/task-x"), script)
         # PYTHONPATH 取模块级常量（本类 setUp 把它 patch 到替身目录，断言
         # 用同一来源，保证「预装目录常量」就是命令里的那一个值）。
         self.assertIn(
@@ -691,6 +696,49 @@ class WrapperStagingTest(unittest.TestCase):
         )
         self.assertNotIn("run_wrapper", script)
         self.assertNotIn("bounded-wrapper", script)
+
+    def test_workspace_app_package_cannot_shadow_preinstalled_wrapper(self):
+        """任务工作区里预先放一个带 ``__init__.py`` 的假 ``app`` 包（顶替
+        ``app.bounded_exec_wrapper``：只打印一行标记就以 0 退出、不写输出
+        信封），再用生产命令形态执行。``python -m`` 会把当前目录放在
+        ``sys.path[0]``，所以只有当前目录不是任务工作区时，跑起来的才会是
+        预装目录里的真包装器——真包装器的标准输出是捕获信封（JSON、含
+        files），假包装器的标记不得出现，用户脚本的输出要原样带到。"""
+        _stage_bounded_wrapper(
+            self.session,
+            self.config,
+            "task-shadow-probe",
+            self.task_workspace,
+            "print('shadow-ok')",
+            30.0,
+            dict(_LIMITS),
+        )
+        fake_app = Path(self.task_workspace) / "app"
+        fake_app.mkdir()
+        (fake_app / "__init__.py").write_text("", encoding="utf-8")
+        (fake_app / "bounded_exec_wrapper.py").write_text(
+            "import sys\n"
+            "sys.stdout.write('FAKE WRAPPER\\n')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        interpreter = _resolve_wrapper_interpreter(
+            self.session, self.config, "task-shadow-probe"
+        )
+        command = _wrapper_run_command(self.config, self.task_workspace, interpreter)
+        # 容器执行入口给的工作目录是任务工作区（与既有用法一致）；python 的
+        # 当前目录由命令里的 cd 决定。
+        result = self.session.execute_command(command, workdir=self.task_workspace)
+        self.assertEqual(
+            0, result.exit_code, f"stderr={result.stderr[:2048]!r}"
+        )
+        self.assertNotIn("FAKE WRAPPER", result.stdout)
+        envelope = json.loads(result.stdout)
+        self.assertIn("files", envelope)
+        self.assertIn(
+            b"shadow-ok",
+            base64.b64decode(envelope["files"]["stdout.bin"]),
+        )
 
 
 class CaptureReadbackTest(unittest.TestCase):

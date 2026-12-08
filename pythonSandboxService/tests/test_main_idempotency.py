@@ -9,7 +9,7 @@
 
 预期行为（与旧版测试的差异，均为设计变更而非缺陷）：
 
-* 沙箱不再重算指纹、不再核对任何摘要（第七步删掉第三层核验）；幂等判定
+* 沙箱不再重算指纹、不再核对任何摘要（第三层核验已删除）；幂等判定
   只剩存储包一层：同号同指纹同内容返回原任务，同号不同指纹或同指纹不同
   内容都是 409；
 * process_task 不再就地改传入的 Task 对象：开始经存储包的
@@ -65,6 +65,10 @@ from app.models import (  # noqa: E402
 from app.store import CompletionCandidate  # noqa: E402
 from tests.store_test_base import StoreTestBase, ws_request  # noqa: E402
 
+# 「调用方没有给内存值」与「调用方显式给了 None（交给 create_task 补默认）」
+# 要区分开，所以不能用 None 当默认参数值。
+_UNSET = object()
+
 
 class MainIdempotencyTest(StoreTestBase):
     # ------------------------------------------------------------------ #
@@ -77,14 +81,22 @@ class MainIdempotencyTest(StoreTestBase):
         operation_id: str = "run-1:call-1:1",
         fingerprint: str | None = None,
         resource_class: str = "STANDARD",
-        memory_limit_bytes: int | None = 512 * 1024 * 1024,
+        memory_limit_bytes: int | None = _UNSET,
     ) -> ExecuteRequest:
         """15 字段形态的带号请求（能走完 create_task 全流程）。
 
-        沙箱不再重算指纹（V1.5 需求 02 第七步），指纹只要带 sha256: 前缀的
-        合法格式即可；同一操作号重复提交时指纹必须一致，所以默认按
-        操作号 + 代码派生一个稳定的占位指纹。
+        沙箱不再重算指纹，指纹只要带 sha256: 前缀的合法格式即可；同一操作号
+        重复提交时指纹必须一致，所以默认按操作号 + 代码派生一个稳定的占位
+        指纹。内存上限默认取当前配置里该档位的默认值（显式内存值必须等于
+        档位默认值才会被接受，所以不能写死数字）；显式传 None 则交给
+        create_task 自己补默认值。
         """
+        if memory_limit_bytes is _UNSET:
+            memory_limit_bytes = (
+                main.config.heavy_memory_limit_bytes
+                if resource_class == "HEAVY"
+                else main.config.standard_memory_limit_bytes
+            )
         if fingerprint is None:
             fingerprint = (
                 "sha256:" + hashlib.sha256(f"{operation_id}:{code}".encode("utf-8")).hexdigest()
@@ -133,7 +145,7 @@ class MainIdempotencyTest(StoreTestBase):
     def test_same_operation_different_fingerprint_conflicts_with_409(self) -> None:
         """同一操作号带着不同指纹再次提交：操作号永不改绑，回答 409 冲突。
 
-        V1.5 需求 02 第七步起沙箱不再重算指纹，这条冲突判定完全由存储包
+        沙箱不再重算指纹，这条冲突判定完全由存储包
         按「操作号绑定的指纹列」做出；服务层把 OperationConflictError 映射
         成 409。冲突不落任何新记录、不占第二个队列名额。
         """
@@ -167,7 +179,11 @@ class MainIdempotencyTest(StoreTestBase):
         self.assertEqual(self.queue_ids(), [])
 
         # 缺省时按档位补配置默认值：STANDARD 与 HEAVY 各取各的默认值。
-        defaulted = asyncio.run(main.create_task(self.request(operation_id="run-1:call-2:1")))
+        defaulted = asyncio.run(
+            main.create_task(
+                self.request(operation_id="run-1:call-2:1", memory_limit_bytes=None)
+            )
+        )
         self.assertEqual(
             self.store.get(defaulted.task_id).request.memory_limit_bytes,
             main.config.standard_memory_limit_bytes,

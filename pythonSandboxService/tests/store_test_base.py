@@ -1,19 +1,17 @@
 """服务层测试的公共基类：给 app.main 注入一个连着测试数据库的存储包实例。
 
 需要环境变量 AF_SANDBOX_STORE_TEST_DSN 指向一个 PostgreSQL 测试库；没有设置时
-继承本基类的整个测试类跳过。建表迁移是 033 号脚本（幂等），统一由本文件的
-ensure_store_schema() 执行：继承本基类的类由 setUpClass 调用它；不继承本基类、
-但直接读写任务表或工作区表的测试类，在自己的 setUpClass 里调用它——全量测试
-按文件名顺序执行，不能指望别的测试类先把表建好。
+继承本基类的整个测试类跳过。建表迁移是 033 号脚本（幂等），统一由
+tests/store_schema.py 的 ensure_store_schema() 执行：继承本基类的类由 setUpClass
+调用它；不继承本基类、但直接读写任务表或工作区表的测试类，在自己的 setUpClass
+里调用它——全量测试按文件名顺序执行，不能指望别的测试类先把表建好。
 每个用例前清空两张表、把 main.task_store 换成本用例的存储包实例、清空 main 的
 本地队列与延后表；用例结束后恢复原来的 main.task_store 并关闭连接池。
 """
 from __future__ import annotations
 
-import os
 import unittest
 import uuid
-from pathlib import Path
 from typing import List, Optional
 
 import psycopg
@@ -21,34 +19,18 @@ import psycopg
 from app import main as main_module
 from app.models import ExecuteRequest
 from app.store import DurableTaskStore
-
-DSN = os.environ.get("AF_SANDBOX_STORE_TEST_DSN", "")
-# 033 建表迁移在仓库根目录下（tests/ 的上两级就是仓库根）
-MIGRATION = (
-    Path(__file__).resolve().parents[2]
-    / "migrate"
-    / "migrations"
-    / "upgrades"
-    / "v1.5"
-    / "033_sandbox_task_and_workspace.sql"
+# 建表帮助在不依赖服务配置的 tests.store_schema 里；这里原样转出，
+# 既有测试 `from tests.store_test_base import DSN, ensure_store_schema, needs_db`
+# 的导入方式不变。
+from tests.store_schema import (  # noqa: F401
+    DSN,
+    MIGRATION,
+    ensure_store_schema,
+    needs_db,
 )
+
 FINGERPRINT_A = "sha256:" + "a" * 64
 FINGERPRINT_B = "sha256:" + "b" * 64
-
-
-def needs_db() -> None:
-    if not DSN:
-        raise unittest.SkipTest("AF_SANDBOX_STORE_TEST_DSN 未设置：跳过需要 PostgreSQL 的测试")
-
-
-def ensure_store_schema() -> None:
-    """执行 033 号建表迁移（幂等），保证任务表与工作区表存在。
-
-    每个需要这两张表的测试类都在自己的 setUpClass 里调用一次：这样同一个提交
-    在空数据库和已有测试库上得到相同的结果，不依赖测试类的执行顺序。
-    """
-    with psycopg.connect(DSN, autocommit=True) as conn:
-        conn.execute(MIGRATION.read_text(encoding="utf-8"))
 
 
 def ws_request(
@@ -58,14 +40,15 @@ def ws_request(
     fingerprint: str = FINGERPRINT_A,
     code: str = "print(1)",
 ) -> ExecuteRequest:
-    """带工作区的执行请求（V1.5 需求 02 第七步的 15 字段形态）；workspace_id 为
-    None 时三个身份字段一起缺省（不带工作区的请求，这里带一个数据集）。"""
+    """带工作区的执行请求（15 字段形态）；workspace_id 为 None 时三个身份字段
+    一起缺省（不带工作区的请求，这里带一个数据集）。内存上限取当前配置里
+    STANDARD 档位的默认值（显式内存值必须等于档位默认值才会被接受）。"""
     common = dict(
         code=code,
         operation_id=f"{run_id}:{call}:1" if run_id is not None else f"cap:{call}:1",
         request_fingerprint=fingerprint,
         resource_class="STANDARD",
-        memory_limit_bytes=512 * 1024 * 1024,
+        memory_limit_bytes=main_module.config.standard_memory_limit_bytes,
         timeout_seconds=60.0,
     )
     if workspace_id is None:

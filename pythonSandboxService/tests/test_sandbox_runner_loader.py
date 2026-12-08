@@ -366,6 +366,9 @@ class SandboxRunnerPostInstallReCollectionTest(unittest.TestCase):
             result_env["environment_id"],
         )
         self.assertNotEqual(result_env["environment_id"], baked_env.environment_id)
+        # 环境事实来自镜像标签、不含任务期动态安装的包：动态安装过的任务
+        # 必须如实报告清单不完整（上游替身给的是 True，这里要被改写成 False）。
+        self.assertFalse(result_env["inventory_complete"])
         # post-install re-collect timing should be reported
         self.assertIn("post_install_recollect_ms", result["timings"])
         # 260808-finance-methodspec-v5 codex rework 2026-08-08 22:49: verify

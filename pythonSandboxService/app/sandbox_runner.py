@@ -233,9 +233,9 @@ def _normalize_library_name(library: str) -> str:
     """请求库名归一：先剥离版本约束（``pandas>=2`` → ``pandas``），再按 PEP 503
     归一（与 config 预装清单解析共用同一实现，``-``/``_``/``.`` 等价）。
 
-    版本约束前没有库名（如 ``>=2``）或只剩分隔符的条目归一后为空：这类条目
-    不属于预装库，原样小写返回，交给后面的安装步骤按无法安装处理（与归一
-    实现引入之前的行为一致），不在这里抛异常。"""
+    版本约束前没有库名（如 ``>=2``）或只剩分隔符的条目归一后得到空串：空串
+    不等于任何预装库，调用方据此把原条目交给后面的安装步骤、按无法安装处理
+    （与归一实现引入之前的行为一致），不在这里抛异常。"""
     bare = re.split(r"[<>=!~\[]", library.strip(), maxsplit=1)[0].strip()
     try:
         return normalize_package_name(bare)
@@ -1592,13 +1592,20 @@ def _wrapper_run_command(
     D15 §4.2 (Scenario B): the wrapper receives AF_TASK_* via the
     taskEnvironment field of wrapper-input.json (task-local, never shared)
     and injects them into the user child via Popen(env=...). It also performs
-    makedirs/chdir/sys.path setup itself pre-spawn.  D15 §4.2.3 round-2
-    (codex fe54d9f0): the user child's loader path is NOT on the child's
-    PYTHONPATH — the wrapper stages a per-task loader bootstrap under
-    ``{task_workspace}/_bootstrap/`` that inserts ``loaderPythonPath``（即镜像
-    内预装的平台目录）into sys.path AFTER site init, then runs the user
-    script via runpy, so a stale module in a writable directory cannot be
-    auto-imported during site init.
+    makedirs/chdir/sys.path setup itself pre-spawn.  D15 §4.2.3: the user
+    child's loader path is NOT on the child's PYTHONPATH — the wrapper stages
+    a per-task loader bootstrap under ``{task_workspace}/_bootstrap/`` that
+    inserts ``loaderPythonPath``（即镜像内预装的平台目录）into sys.path
+    AFTER site init, then runs the user script via runpy, so a stale module
+    in a writable directory cannot be auto-imported during site init.
+
+    ``cd`` 进的是预装目录（root 所有、任务用户只读），不是任务工作区：
+    ``python -m`` 会把当前目录放在 ``sys.path[0]``、优先于 PYTHONPATH，而
+    任务工作区对任务用户可写——当前目录若在那里，工作区里一个带
+    ``__init__.py`` 的 ``app/`` 包就能顶替真正的包装器。包装器自己的全部
+    路径都锚定在绝对路径上（``wrapper-input.json`` 的绝对路径、载荷里的
+    绝对路径；``taskWorkspace`` 必须等于输入文件所在目录，用户子进程的
+    工作目录由 ``Popen(cwd=...)`` 显式指定），不依赖当前目录。
 
     The container itself is created as the unprivileged user (see
     ``open_task_container``), so the wrapper and the user child simply
@@ -1607,7 +1614,7 @@ def _wrapper_run_command(
     wrapper_input_path = f"{task_workspace}/{WRAPPER_INPUT_FILE_NAME}"
     script = (
         "set -e\n"
-        f"cd {shlex.quote(task_workspace)}\n"
+        f"cd {shlex.quote(SANDBOX_PLATFORM_DIR)}\n"
         f"PYTHONPATH={shlex.quote(SANDBOX_PLATFORM_DIR)} {shlex.quote(interpreter)} "
         f"-m app.bounded_exec_wrapper {shlex.quote(wrapper_input_path)}\n"
     )
@@ -1855,11 +1862,13 @@ def run_in_open_session(
     # path — an exception is never cancellation evidence, d6841a2e rule 4).
     cancel_observed = False
     # Spec §8 L1019 + Kimi rework 2026-08-08: when this task actually installs
-    # non-preinstalled packages, re-collect the runtime environment after the
-    # install so the task's HTTP execution_environment field reflects the
-    # post-install state — the recorded environmentId must agree with the
-    # actual container state. Effective env falls back to the
-    # caller-supplied baked env if re-collection fails or no install happened.
+    # non-preinstalled packages, publish the runtime environment again after
+    # the install so the task's HTTP execution_environment field is produced
+    # by the same code path as the pre-install one. 环境事实来自启动期核对的
+    # 镜像标签（不扫描容器），所以动态装进容器的包不会出现在事实里：这条
+    # 路径上把 inventory_complete 置为 False，如实告诉下游「托管清单之外还有
+    # 包」。Effective env falls back to the caller-supplied baked env if
+    # collection fails or no install happened.
     post_install_environment: ExecutionEnvironment | None = None
 
     finance_record_channel: Dict[str, Any] | None = None
@@ -1938,17 +1947,20 @@ def run_in_open_session(
                     task_id, install_libraries, install_exc,
                 )
                 raise
-            # Phase 2: re-collect the actual post-install package set inside
-            # the container and push it to the SAME container-global path
-            # initialize_runtime_environment wrote (so user code reads the new
-            # file via the AF_RUNTIME_ENVIRONMENT_FILE env var set at container
-            # creation). Any failure (collect OR copy) raises and fails the
-            # task; the container is never reused after the run.
+            # Phase 2: collect the runtime environment again and push it to
+            # the SAME container-global path initialize_runtime_environment
+            # wrote (so user code reads the new file via the
+            # AF_RUNTIME_ENVIRONMENT_FILE env var set at container creation).
+            # collect_runtime_environment 不与容器交互、返回的是启动期核对的
+            # 镜像标签事实；这里把 inventory_complete 置为 False（动态安装
+            # 让托管清单之外多了包），environment_id 不含这个布尔值、不受影响。
+            # Any failure (collect OR copy) raises and fails the task; the
+            # container is never reused after the run.
             try:
                 t_post_install_start = time.monotonic()
                 recollected_environment = collect_runtime_environment(
                     container_id=actual_container_id, session=session,
-                )
+                ).model_copy(update={"inventory_complete": False})
                 container_env_path = os.path.join(
                     config.workdir.rstrip("/"), "runtime-environment.json",
                 )
@@ -1965,11 +1977,13 @@ def run_in_open_session(
                 logger.info(
                     "RUNTIME_ENVIRONMENT_POST_INSTALL_RECOLLECT task=%s "
                     "installed=%s environment_id=%s baked_environment_id=%s "
+                    "inventory_complete=%s source=image-labels "
                     "container_path=%s elapsed_ms=%s",
                     task_id, install_libraries,
                     recollected_environment.environment_id,
                     execution_environment.environment_id
                     if execution_environment is not None else "-",
+                    recollected_environment.inventory_complete,
                     container_env_path,
                     timings["post_install_recollect_ms"],
                 )

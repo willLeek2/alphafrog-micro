@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.Test;
-import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 
 class DataAnalysisContractsTest {
 

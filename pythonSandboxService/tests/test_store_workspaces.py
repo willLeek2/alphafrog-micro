@@ -43,8 +43,10 @@ from app.store.workspaces import (
 )
 
 # 与其它存储包测试同一种导入方式：把服务根目录放进 sys.path 再导入公共帮助函数。
+# 建表帮助在不依赖服务配置的 tests.store_schema 里（不经 app.main，所以单独运行
+# 本文件不要求 AF_SANDBOX_IMAGE 之类的环境变量）。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tests.store_test_base import ensure_store_schema  # noqa: E402
+from tests.store_schema import ensure_store_schema  # noqa: E402
 
 STORE_TEST_DSN = os.environ.get("AF_SANDBOX_STORE_TEST_DSN")
 

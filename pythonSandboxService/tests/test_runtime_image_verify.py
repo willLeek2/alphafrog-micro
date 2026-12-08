@@ -370,6 +370,32 @@ class VerifyRuntimeImagePlatformTest(unittest.TestCase):
             )
         self.assertIn(runtime_image_verify.LIBRARY_SET_LABEL, str(ctx.exception))
 
+    def test_malformed_library_set_label_refuses_startup(self):
+        labels = {
+            runtime_image_verify.PLATFORM_SCRIPTS_LABEL: self.expected_digest,
+            runtime_image_verify.PACKAGE_APIS_LABEL: self.PACKAGE_APIS_OK,
+            runtime_image_verify.LIBRARY_SET_LABEL: "not-a-sha256-digest",
+        }
+        with self.assertRaises(ImageVerificationError) as ctx:
+            verify_runtime_image_platform(
+                GOOD_ID, client=self.client(labels), app_dir=self.app_dir
+            )
+        self.assertIn(runtime_image_verify.LIBRARY_SET_LABEL, str(ctx.exception))
+
+    def test_registry_digest_reference_is_inspected_as_configured(self):
+        """严格发布形态下 AF_SANDBOX_IMAGE 是 ``repo@sha256:...``：平台核对
+        用同一个引用原样 inspect，解析出的 Image ID 进缓存事实。"""
+        repo_digest = "invalid.invalid/alphafrog/sandbox@sha256:" + "ef" * 32
+        client = self.client()
+        labels = dict(client._images[GOOD_ID].attrs["Config"]["Labels"])
+        client._images[repo_digest] = LabelledImage(GOOD_ID, labels)
+        facts = verify_runtime_image_platform(
+            repo_digest, client=client, app_dir=self.app_dir
+        )
+        self.assertEqual([repo_digest], client.inspect_calls)
+        self.assertEqual(GOOD_ID.removeprefix("sha256:"), facts.image_id)
+        self.assertEqual(self.LIBRARY_SET_OK, facts.library_set_digest)
+
     def test_image_inspect_failure_refuses_startup(self):
         client = LabelledDockerClient({})  # 镜像不存在
         with self.assertRaises(ImageVerificationError):

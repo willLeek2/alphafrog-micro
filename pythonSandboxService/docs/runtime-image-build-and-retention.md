@@ -170,6 +170,16 @@ inspect 配置的 `AF_SANDBOX_IMAGE`，比对 `platformScriptsDigest` 标签与�
 新镜像安全，新服务＋老镜像会被启动期核对拒绝。阶段 2 在 `:latest` 之外另打
 可读版本号标签 `alphafrog-sandbox-runtime:<git 短号 12 位>`（git 不可用时只打 `:latest`；部署仍绑定不可变 Image ID）。
 
+**更换运行镜像后的配置同步**：`execution_environment.environment_id` 由镜像 ID、
+库清单摘要与包 API 事实算出，镜像一换就变。智能体服务的 Nacos 配置
+`finance-record-channel` 里的 `targetEnvironment`（`environmentId`、`imageDigest`、
+`librarySetDigest`、`packageApis`）要按新镜像同步：`librarySetDigest` 取镜像标签
+`com.alphafrog.librarySetDigest`，`packageApis` 取标签
+`com.alphafrog.runtime.packageApis`，`environmentId` 取新镜像上任意一个任务的
+`execution_environment`。不同步的后果是新镜像上产生的金融记录被判为跨环境
+（证据级别 `CUSTOM_UNVERIFIED`，触发 `FINANCE_CROSS_ENVIRONMENT` 指标）；记录
+仍然落库，任务成败不受影响。
+
 ## 4. Immutable image ID and the external digest mapping
 
 Spec §12 line 1307: `docker build --iidfile` 取得不可变 image ID；镜像外生成
