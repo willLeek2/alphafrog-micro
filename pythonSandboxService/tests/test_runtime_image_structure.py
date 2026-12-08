@@ -391,11 +391,16 @@ class TestPlatformPreinstallContract(unittest.TestCase):
             text,
             "必须把摘要写入 OCI 标签 com.alphafrog.runtime.platformScriptsDigest",
         )
-        # packageApis 的 JSON 值用单引号承载（值内是紧凑 JSON，含双引号）。
+        # Dockerfile 的 LABEL 里单引号会阻止参数展开，必须使用双引号承载参数。
         self.assertIn(
+            'com.alphafrog.runtime.packageApis="${AF_PACKAGE_APIS_JSON}"',
+            text,
+            "packageApis 标签值必须用双引号展开构建参数 AF_PACKAGE_APIS_JSON",
+        )
+        self.assertNotIn(
             "com.alphafrog.runtime.packageApis='${AF_PACKAGE_APIS_JSON}'",
             text,
-            "packageApis 标签值必须用单引号承载 JSON 文档",
+            "packageApis 标签禁止使用单引号，否则 BuildKit 不会展开参数",
         )
 
     def test_gate_requires_all_five_attestation_args(self):
@@ -432,6 +437,11 @@ class TestPlatformPreinstallContract(unittest.TestCase):
         self.assertIn(
             'AF_PACKAGE_APIS_JSON=${package_apis_json}', build_text,
             "packageApis JSON 必须经 build arg 传给阶段 2 写标签",
+        )
+        self.assertIn(
+            '{{index .Config.Labels "com.alphafrog.runtime.packageApis"}}',
+            build_text,
+            "构建阶段 2 完成后必须通过 docker image inspect 复核 packageApis 标签已正确展开",
         )
 
     def test_docker_build_sh_adds_readable_version_tag(self):

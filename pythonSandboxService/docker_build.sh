@@ -712,6 +712,33 @@ print(match.group(1))
   # malformed ID must never enter evidence (Spec §12 immutable same-origin).
   require_sha256_value "phase-2 --iidfile image ID" "$image_digest"
 
+  # 构建后立即回读 OCI 标签，防止 Dockerfile 引号或参数展开异常溜进运行镜像：
+  # 必须与本次构建传入的 platformScriptsDigest、librarySetDigest、packageApis
+  # 逐字节一致，且 packageApis 必须能按合法 JSON 数组解析。
+  local actual_platform_scripts_label actual_library_set_label actual_package_apis_label
+  actual_platform_scripts_label="$(docker image inspect --format '{{index .Config.Labels "com.alphafrog.runtime.platformScriptsDigest"}}' "$image_digest")"
+  actual_library_set_label="$(docker image inspect --format '{{index .Config.Labels "com.alphafrog.librarySetDigest"}}' "$image_digest")"
+  actual_package_apis_label="$(docker image inspect --format '{{index .Config.Labels "com.alphafrog.runtime.packageApis"}}' "$image_digest")"
+  if [ "$actual_platform_scripts_label" != "$platform_scripts_digest" ]; then
+    echo "[pythonSandbox] ERROR: runtime image label com.alphafrog.runtime.platformScriptsDigest mismatch." >&2
+    echo "[pythonSandbox]   expected: ${platform_scripts_digest}" >&2
+    echo "[pythonSandbox]   actual:   ${actual_platform_scripts_label}" >&2
+    exit 1
+  fi
+  if [ "$actual_library_set_label" != "$library_set_digest" ]; then
+    echo "[pythonSandbox] ERROR: runtime image label com.alphafrog.librarySetDigest mismatch." >&2
+    echo "[pythonSandbox]   expected: ${library_set_digest}" >&2
+    echo "[pythonSandbox]   actual:   ${actual_library_set_label}" >&2
+    exit 1
+  fi
+  if [ "$actual_package_apis_label" != "$package_apis_json" ] || ! python3 -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, list) and len(v) > 0' "$actual_package_apis_label"; then
+    echo "[pythonSandbox] ERROR: runtime image label com.alphafrog.runtime.packageApis invalid or mismatched." >&2
+    echo "[pythonSandbox]   expected: ${package_apis_json}" >&2
+    echo "[pythonSandbox]   actual:   ${actual_package_apis_label}" >&2
+    exit 1
+  fi
+  echo "[pythonSandbox] runtime OCI labels verified: platformScriptsDigest, librarySetDigest, packageApis"
+
   # 13) SBOM: documented optional hook. syft need not be installed, but a
   #     build without a verified SBOM is NOT releasable (release gate). Never
   #     a fabricated digest: frog generates the verified SBOM at release time.

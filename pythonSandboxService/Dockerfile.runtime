@@ -200,8 +200,9 @@ ARG AF_PACKAGE_APIS_JSON
 # writing it back here would require rebuilding the image (self-reference).
 # platformScriptsDigest 是服务启动期核对的依据（标签与服务自身七个文件不一致
 # 就拒绝启动）；packageApis 缓存包 API 事实，任务期组装 execution_environment
-# 直接取用，不再进容器扫描。packageApis 的 JSON 值用单引号承载（值内是紧凑
-# JSON，含双引号、不含单引号）。
+# 直接取用，不再进容器扫描。Dockerfile 的 LABEL 指令里单引号会阻止参数展开，
+# 必须用双引号承载 ${AF_PACKAGE_APIS_JSON}（BuildKit 展开参数值时不会二次解析
+# 值内的双引号），构建脚本随后用 docker image inspect 复核展开结果。
 LABEL com.alphafrog.runtime="true" \
       com.alphafrog.schemaVersion="1" \
       com.alphafrog.lockDigest="${AF_LOCK_DIGEST}" \
@@ -209,7 +210,7 @@ LABEL com.alphafrog.runtime="true" \
       com.alphafrog.methodSpecIndexDigest="${AF_METHOD_SPEC_INDEX_DIGEST}" \
       com.alphafrog.baseImageDigest="${AF_BASE_IMAGE_DIGEST}" \
       com.alphafrog.runtime.platformScriptsDigest="${AF_PLATFORM_SCRIPTS_DIGEST}" \
-      com.alphafrog.runtime.packageApis='${AF_PACKAGE_APIS_JSON}'
+      com.alphafrog.runtime.packageApis="${AF_PACKAGE_APIS_JSON}"
 
 # Dedicated UNPRIVILEGED sandbox identity (260818 non-root simplification):
 # the sandbox container is CREATED as this user (docker --user, selected via

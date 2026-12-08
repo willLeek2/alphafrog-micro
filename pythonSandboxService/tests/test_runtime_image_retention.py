@@ -293,15 +293,31 @@ case "$cmd" in
           ;;
         --build-arg=*)
           barg="${arg#--build-arg=}"
-          if [ "${barg%%=*}" = "AF_LIBRARY_SET_DIGEST" ]; then
-            labels_json="$(LABEL_KEY="com.alphafrog.librarySetDigest" LABEL_VAL="${barg#*=}" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); d[os.environ["LABEL_KEY"]]=os.environ["LABEL_VAL"]; print(json.dumps(d,separators=(",",":")))')"
+          bkey="${barg%%=*}"
+          bval="${barg#*=}"
+          case "$bkey" in
+            AF_LIBRARY_SET_DIGEST) lkey="com.alphafrog.librarySetDigest" ;;
+            AF_PLATFORM_SCRIPTS_DIGEST) lkey="com.alphafrog.runtime.platformScriptsDigest" ;;
+            AF_PACKAGE_APIS_JSON) lkey="com.alphafrog.runtime.packageApis" ;;
+            *) lkey="" ;;
+          esac
+          if [ -n "$lkey" ]; then
+            labels_json="$(LABEL_KEY="$lkey" LABEL_VAL="$bval" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); d[os.environ["LABEL_KEY"]]=os.environ["LABEL_VAL"]; print(json.dumps(d,separators=(",",":")))')"
           fi
           ;;
         --build-arg)
           if [ "$#" -gt 0 ]; then
             barg="$1"; shift
-            if [ "${barg%%=*}" = "AF_LIBRARY_SET_DIGEST" ]; then
-              labels_json="$(LABEL_KEY="com.alphafrog.librarySetDigest" LABEL_VAL="${barg#*=}" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); d[os.environ["LABEL_KEY"]]=os.environ["LABEL_VAL"]; print(json.dumps(d,separators=(",",":")))')"
+            bkey="${barg%%=*}"
+            bval="${barg#*=}"
+            case "$bkey" in
+              AF_LIBRARY_SET_DIGEST) lkey="com.alphafrog.librarySetDigest" ;;
+              AF_PLATFORM_SCRIPTS_DIGEST) lkey="com.alphafrog.runtime.platformScriptsDigest" ;;
+              AF_PACKAGE_APIS_JSON) lkey="com.alphafrog.runtime.packageApis" ;;
+              *) lkey="" ;;
+            esac
+            if [ -n "$lkey" ]; then
+              labels_json="$(LABEL_KEY="$lkey" LABEL_VAL="$bval" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); d[os.environ["LABEL_KEY"]]=os.environ["LABEL_VAL"]; print(json.dumps(d,separators=(",",":")))')"
             fi
           fi
           ;;
@@ -544,12 +560,18 @@ if [ "$cmd" = "inspect" ]; then
         continue
       fi
       case "$fmt" in
-        *librarySetDigest*)
+        *librarySetDigest*|*platformScriptsDigest*|*packageApis*)
           labels="{}"
           while read -r id lab; do
             if [ "$id" = "$canon" ]; then labels="$lab"; break; fi
           done < "${FAKE_DOCKER_LABELS_FILE:?}"
-          FAKE_LABELS_JSON="$labels" python3 -c 'import json,os; d=json.loads(os.environ["FAKE_LABELS_JSON"] or "{}"); print(d.get("com.alphafrog.librarySetDigest",""))'
+          FAKE_LABELS_JSON="$labels" FAKE_FMT="$fmt" python3 -c '
+import json, os, re
+d = json.loads(os.environ["FAKE_LABELS_JSON"] or "{}")
+m = re.search(r"\"([^\"]+)\"", os.environ["FAKE_FMT"])
+key = m.group(1) if m else "com.alphafrog.librarySetDigest"
+print(d.get(key, ""))
+'
           ;;
         *Labels*)
           labels="null"
