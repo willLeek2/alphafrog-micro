@@ -1616,4 +1616,123 @@ class PythonSandboxGatewayServiceImplD13Test {
         assertTrue(httpEvents.get(0).contains(
                 "\"errorCategory\":\"GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED\""));
     }
+
+    @Test
+    void getTaskResultArtifactInvalidSizeBytesReturnsUnknownAndSingleErrorTelemetry() throws Exception {
+        // 产物列表内部携带非法数值 size_bytes:"abc" 时，编解码器绝不能把它当作单条
+        // 坏产物跳过后交付“成功但没有产物”；必须向上抛出异常并由网关返回 status="UNKNOWN"、
+        // UNSPECIFIED + 实际 200 状态码与恰好一条 ERROR 遥测，调用方结果校验器随即拒绝。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        bindSession("run-bad-artifact-size-abc", "sess-bad-artifact-size-abc");
+        server.expect(once(), requestTo("http://sandbox/tasks/task-bad-artifact-size"))
+                .andRespond(withSuccess(
+                        "{\"task_id\":\"task-bad-artifact-size\",\"status\":\"SUCCEEDED\","
+                                + "\"result\":{\"exit_code\":0,\"stdout\":\"user output\","
+                                + "\"collected_artifacts\":[{\"filename\":\"report.csv\",\"size_bytes\":\"abc\"}]}}",
+                        MediaType.APPLICATION_JSON));
+
+        TaskResultResponse response = gateway.getTaskResult(
+                GetTaskResultRequest.newBuilder().setTaskId("task-bad-artifact-size").build());
+
+        server.verify();
+        assertEquals("task-bad-artifact-size", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "artifact size_bytes:\"abc\" MUST NOT be swallowed as a skipped item on a SUCCEEDED result");
+        assertEquals("", response.getStdout(), "malformed artifact numeric MUST NOT deliver partial stdout");
+        assertEquals(0, response.getCollectedArtifactsCount());
+        assertFalse(response.getError().isBlank());
+        assertTrue(response.hasErrorDetail());
+        assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED,
+                response.getErrorDetail().getCategory());
+        assertTrue(response.getErrorDetail().hasDownstreamHttpStatus());
+        assertEquals(200, response.getErrorDetail().getDownstreamHttpStatus());
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-bad-artifact-size-abc");
+        assertEquals(1, httpEvents.size(),
+                "artifact invalid size_bytes MUST emit exactly one ERROR event; got: " + httpEvents);
+        String event = httpEvents.get(0);
+        assertTrue(event.contains("\"status\":\"ERROR\""), "event MUST be ERROR; got: " + event);
+        assertTrue(event.contains("\"errorCategory\":\"GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED\""),
+                "event MUST carry GET_RESULT_..._UNSPECIFIED; got: " + event);
+        assertTrue(event.contains("\"httpStatus\":200"));
+    }
+
+    @Test
+    void getTaskResultArtifactOutOfRangeSizeBytesReturnsUnknownAndSingleErrorTelemetry() throws Exception {
+        // 产物列表内部 size_bytes 超出 int64 范围时，同样不得跳过并按成功交付。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        bindSession("run-bad-artifact-size-overflow", "sess-bad-artifact-size-overflow");
+        server.expect(once(), requestTo("http://sandbox/tasks/task-overflow-artifact-size"))
+                .andRespond(withSuccess(
+                        "{\"task_id\":\"task-overflow-artifact-size\",\"status\":\"SUCCEEDED\","
+                                + "\"result\":{\"exit_code\":0,\"stdout\":\"user output\","
+                                + "\"collected_artifacts\":[{\"filename\":\"big.bin\","
+                                + "\"size_bytes\":99999999999999999999999}]}}",
+                        MediaType.APPLICATION_JSON));
+
+        TaskResultResponse response = gateway.getTaskResult(
+                GetTaskResultRequest.newBuilder().setTaskId("task-overflow-artifact-size").build());
+
+        server.verify();
+        assertEquals("task-overflow-artifact-size", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "out-of-range int64 artifact size_bytes MUST NOT surface as SUCCEEDED");
+        assertFalse(response.getError().isBlank());
+        assertTrue(response.hasErrorDetail());
+        assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED,
+                response.getErrorDetail().getCategory());
+        assertTrue(response.getErrorDetail().hasDownstreamHttpStatus());
+        assertEquals(200, response.getErrorDetail().getDownstreamHttpStatus());
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-bad-artifact-size-overflow");
+        assertEquals(1, httpEvents.size(),
+                "artifact overflow size_bytes MUST emit exactly one ERROR event; got: " + httpEvents);
+        assertTrue(httpEvents.get(0).contains("\"status\":\"ERROR\""));
+        assertTrue(httpEvents.get(0).contains(
+                "\"errorCategory\":\"GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED\""));
+    }
+
+    @Test
+    void getTaskByOperationIdMalformedFoundFieldReturnsFailureDetailAndSingleErrorTelemetry() throws Exception {
+        // 操作号回查收到 HTTP 200 但字段类型损坏（例如 found:"yes"）：网关必须返回
+        // found=false、非空 error 与 UNSPECIFIED + 实际 200 状态码，且恰好发出一条 ERROR 遥测，
+        // 绝不能返回空白 error 且缺少 error_detail，否则调用方会误判为“确定不存在”。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        bindSession("run-op-malformed-found", "sess-op-malformed-found");
+        server.expect(once(), requestTo("http://sandbox/operations/op-bad-found"))
+                .andRespond(withSuccess("{\"found\":\"yes\"}", MediaType.APPLICATION_JSON));
+
+        GetTaskByOperationIdResponse response = gateway.getTaskByOperationId(
+                GetTaskByOperationIdRequest.newBuilder().setOperationId("op-bad-found").build());
+
+        server.verify();
+        assertFalse(response.getFound());
+        assertFalse(response.getError().isBlank(),
+                "malformed operation lookup MUST carry non-blank error so caller does not treat it as authoritative absence");
+        assertTrue(response.hasErrorDetail(),
+                "malformed operation lookup MUST carry error_detail");
+        assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED,
+                response.getErrorDetail().getCategory());
+        assertTrue(response.getErrorDetail().hasDownstreamHttpStatus());
+        assertEquals(200, response.getErrorDetail().getDownstreamHttpStatus());
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-op-malformed-found");
+        assertEquals(1, httpEvents.size(),
+                "malformed operation lookup MUST emit exactly one ERROR event; got: " + httpEvents);
+        String event = httpEvents.get(0);
+        assertTrue(event.contains("\"status\":\"ERROR\""), "event MUST be ERROR; got: " + event);
+        assertTrue(event.contains(
+                "\"errorCategory\":\"OPERATION_LOOKUP_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED\""),
+                "event MUST carry OPERATION_LOOKUP_..._UNSPECIFIED; got: " + event);
+        assertTrue(event.contains("\"httpStatus\":200"), "event MUST carry actual 200; got: " + event);
+    }
 }

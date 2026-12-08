@@ -47,8 +47,9 @@ import java.util.Set;
  *     task_id/status/error）；
  *   - 枚举按名字查找，找不到合法值时不写入（保持缺省值），让调用方既有的
  *     严格业务协议校验以失败关闭方式拦截未知枚举值；
- *   - repeated 消息元素逐条解码：单条元素坏数据（如 bytes 字段 base64 非法）
- *     只跳过该条并记 warn，绝不令整条结果丢失；
+ *   - repeated 消息元素逐条解码：单条元素仅因 bytes 字段 Base64 非法时跳过
+ *     该条并记 warn，绝不令整条结果丢失；其余字段损坏（例如数值无法解析或超出
+ *     目标整型范围、元素不是 JSON 对象）一律按损坏响应抛出异常并向上传递；
  *   - 标量转换接受合理的 JSON 数字/布尔/文本表示（含数字文本与布尔文本），
  *     但字段已存在且非 null 时若无法解析、超出目标整型范围或节点形态不符，
  *     立即抛出 IllegalArgumentException 拒绝损坏应答，绝不静默退回缺省值。
@@ -236,25 +237,46 @@ public final class SandboxProtoJsonCodec {
     // 反序列化辅助
     // ------------------------------------------------------------------
 
-    /** repeated 字段逐项解码；消息元素坏数据只跳过该条并记 warn，不让整条结果丢失。 */
+    /**
+     * 专门标识 bytes 字段 Base64 解码失败的内部异常：只用于让 repeated 消息元素
+     * （如收割产物）在单条 Base64 损坏时跳过该条，同时让其他字段的类型或数值
+     * 损坏（普通 IllegalArgumentException）原样向上传递拒绝整个响应。
+     */
+    private static final class InvalidBase64Exception extends IllegalArgumentException {
+        InvalidBase64Exception(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
+     * repeated 字段逐项解码：
+     * - 列表内的 null 元素跳过（与既有列表映射一致）；
+     * - 消息元素若不是 JSON 对象，按损坏响应抛出异常；
+     * - 消息元素仅因 bytes 字段 Base64 非法时跳过该条并记 warn，不令整条结果丢失；
+     *   数值非法、越界或其余类型损坏均向上抛出 IllegalArgumentException 拒绝整个响应。
+     */
     private static void decodeRepeatedField(Message.Builder builder,
                                             com.google.protobuf.Descriptors.FieldDescriptor fd,
                                             JsonNode arrayNode) {
         if (fd.getJavaType() == com.google.protobuf.Descriptors.FieldDescriptor.JavaType.MESSAGE) {
             for (JsonNode element : arrayNode) {
-                if (element == null || element.isNull() || !element.isObject()) {
-                    log.warn("sandbox.protojson.repeatedElementSkipped: field={}, reason=not-an-object",
-                            fd.getName());
+                if (element == null || element.isNull()) {
                     continue;
+                }
+                if (!element.isObject()) {
+                    throw new IllegalArgumentException(
+                            "Expected JSON object element for repeated message field "
+                                    + fd.getName() + ", got: " + element);
                 }
                 Message.Builder child = builder.newBuilderForField(fd);
                 try {
                     mergeFromJson(element, child);
                     builder.addRepeatedField(fd, child.build());
-                } catch (RuntimeException malformed) {
-                    // 单条坏元素（如 base64 非法）只损失该条，其余元素照常解码。
+                } catch (InvalidBase64Exception malformedBase64) {
+                    // 仅单条产物 Base64 非法时跳过该条，其余产物照常解码；
+                    // 数值或类型损坏一律向上抛出，不得静默吞掉。
                     log.warn("sandbox.protojson.repeatedElementSkipped: field={}, reason={}",
-                            fd.getName(), malformed.getMessage());
+                            fd.getName(), malformedBase64.getMessage());
                 }
             }
             return;
@@ -263,14 +285,9 @@ public final class SandboxProtoJsonCodec {
             if (element == null || element.isNull()) {
                 continue;
             }
-            try {
-                Object decoded = decodeScalar(fd, element);
-                if (decoded != null) {
-                    builder.addRepeatedField(fd, decoded);
-                }
-            } catch (RuntimeException malformed) {
-                log.warn("sandbox.protojson.repeatedElementSkipped: field={}, reason={}",
-                        fd.getName(), malformed.getMessage());
+            Object decoded = decodeScalar(fd, element);
+            if (decoded != null) {
+                builder.addRepeatedField(fd, decoded);
             }
         }
     }
@@ -312,7 +329,12 @@ public final class SandboxProtoJsonCodec {
                 if (base64.isBlank()) {
                     return null;
                 }
-                return ByteString.copyFrom(Base64.getDecoder().decode(base64));
+                try {
+                    return ByteString.copyFrom(Base64.getDecoder().decode(base64));
+                } catch (IllegalArgumentException e) {
+                    throw new InvalidBase64Exception(
+                            "Invalid Base64 for bytes field " + fd.getName() + ": " + e.getMessage(), e);
+                }
             case INT:
                 if (valueNode.isNumber()) {
                     if (!valueNode.isIntegralNumber() || !valueNode.canConvertToInt()) {

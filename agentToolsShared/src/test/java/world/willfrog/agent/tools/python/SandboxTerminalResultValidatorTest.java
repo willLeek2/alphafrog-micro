@@ -67,10 +67,11 @@ class SandboxTerminalResultValidatorTest {
 
     @Test
     void rejectsGatewayMalformedNumericResultResponse() {
-        // 沙箱结果携带非法数值（例如 exit_code:"abc" 或超出 int32 范围）时，网关拒绝
-        // 并返回 status=UNKNOWN、非空 error 与 UNSPECIFIED + 200；调用方终态校验器与
-        // 后台适配器必须拒绝，绝不能将其当作有效 SUCCEEDED 交付。
-        TaskResultResponse malformedResultFailure = TaskResultResponse.newBuilder()
+        // 沙箱结果携带非法数值（例如顶层 exit_code:"abc"、超出 int32 范围，或产物列表内
+        // size_bytes:"abc" / 超出 int64 范围）时，网关拒绝并返回 status=UNKNOWN、非空 error
+        // 与 UNSPECIFIED + 200；调用方终态校验器与后台适配器必须拒绝，绝不能将其当作有效
+        // SUCCEEDED 交付。
+        TaskResultResponse malformedExitCodeFailure = TaskResultResponse.newBuilder()
                 .setTaskId("task-bad-exit")
                 .setStatus("UNKNOWN")
                 .setError("Invalid int32 text for field exitCode: abc")
@@ -79,17 +80,29 @@ class SandboxTerminalResultValidatorTest {
                         .setDownstreamHttpStatus(200)
                         .build())
                 .build();
+        TaskResultResponse malformedArtifactSizeFailure = TaskResultResponse.newBuilder()
+                .setTaskId("task-bad-artifact-size")
+                .setStatus("UNKNOWN")
+                .setError("Invalid int64 text for field sizeBytes: abc")
+                .setErrorDetail(SandboxErrorDetail.newBuilder()
+                        .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
+                        .setDownstreamHttpStatus(200)
+                        .build())
+                .build();
 
         assertThat(SandboxTerminalResultValidator.validate(
-                "task-bad-exit", "run-1", malformedResultFailure, "SUCCEEDED")).isNull();
+                "task-bad-exit", "run-1", malformedExitCodeFailure, "SUCCEEDED")).isNull();
+        assertThat(SandboxTerminalResultValidator.validate(
+                "task-bad-artifact-size", "run-1", malformedArtifactSizeFailure, "SUCCEEDED")).isNull();
 
         PythonSandboxService sandboxService = mock(PythonSandboxService.class);
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class)))
-                .thenReturn(malformedResultFailure);
+                .thenReturn(malformedExitCodeFailure, malformedArtifactSizeFailure);
         SandboxJobObservability observability = mock(SandboxJobObservability.class);
         PythonSandboxJobRunnerAdapter runnerAdapter =
                 new PythonSandboxJobRunnerAdapter(sandboxService, observability);
 
         assertThat(runnerAdapter.fetchResult("run-1", "task-bad-exit", "SUCCEEDED")).isNull();
+        assertThat(runnerAdapter.fetchResult("run-1", "task-bad-artifact-size", "SUCCEEDED")).isNull();
     }
 }

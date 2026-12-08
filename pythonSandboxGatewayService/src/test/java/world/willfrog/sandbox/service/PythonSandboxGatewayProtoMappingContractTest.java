@@ -450,6 +450,23 @@ class PythonSandboxGatewayProtoMappingContractTest {
         assertThrows(IllegalArgumentException.class, () ->
                 SandboxProtoJsonCodec.mergeFromJson(badRepeated, SandboxResourceUsage.newBuilder()));
 
+        // repeated 消息元素内的非法/越界数值与非对象元素同样必须抛异常拒绝，
+        // 绝不能被单条 Base64 容错吞掉。
+        JsonNode badArtifactSize = MAPPER.readTree(
+                "{\"collected_artifacts\":[{\"filename\":\"a.csv\",\"size_bytes\":\"abc\"}]}");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(badArtifactSize, TaskResultResponse.newBuilder()));
+
+        JsonNode overflowArtifactSize = MAPPER.readTree(
+                "{\"collected_artifacts\":[{\"filename\":\"a.csv\",\"size_bytes\":99999999999999999999999}]}");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(overflowArtifactSize, TaskResultResponse.newBuilder()));
+
+        JsonNode nonObjectArtifact = MAPPER.readTree(
+                "{\"collected_artifacts\":[\"not-an-object\"]}");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(nonObjectArtifact, TaskResultResponse.newBuilder()));
+
         // 合理的数字文本与布尔文本转换仍然保持支持。
         ObjectNode validTexts = MAPPER.createObjectNode();
         validTexts.put("exit_code", "-7");
