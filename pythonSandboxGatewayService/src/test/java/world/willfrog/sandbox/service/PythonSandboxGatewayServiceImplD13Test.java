@@ -1156,11 +1156,12 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     @Test
-    void getTaskResultTerminalWithoutResultReturnsDownstreamFailureWithoutHttpStatus() {
-        // 新分支：终态但任务体没有 result 键——对应旧链路 /result 端点 500
-        // 的情形（FAILED/CANCELED 无持久化结果）。status/error 原样来自任务体，
-        // errorDetail=DOWNSTREAM_FAILURE 且不带 downstream_http_status（沙箱已经
-        // 200 应答，没有可归类的下游状态码）。
+    void getTaskResultTerminalWithoutResultReturnsUnknownAndDownstreamFailureWithoutHttpStatus() {
+        // 终态但任务体没有 result 键：沙箱侧持久化结果丢失或内部故障。对外必须
+        // 改报 status="UNKNOWN"——若把原始终态 FAILED 原样回传，调用方的终态
+        // 校验会把它误判成普通脚本失败，掩盖内部结果丢失故障。error 保留任务体
+        // 诊断文本，errorDetail=DOWNSTREAM_FAILURE 且不带 downstream_http_status
+        // （沙箱已经 200 应答，没有可归类的下游状态码）。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
@@ -1175,7 +1176,8 @@ class PythonSandboxGatewayServiceImplD13Test {
 
         server.verify();
         assertEquals("task-noresult", response.getTaskId());
-        assertEquals("FAILED", response.getStatus());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "terminal-without-result MUST surface UNKNOWN, not the raw terminal status");
         assertEquals("oom", response.getError());
         assertTrue(response.hasErrorDetail());
         assertEquals(
@@ -1183,6 +1185,40 @@ class PythonSandboxGatewayServiceImplD13Test {
                 response.getErrorDetail().getCategory());
         assertFalse(response.getErrorDetail().hasDownstreamHttpStatus(),
                 "terminal-without-result MUST NOT fabricate downstream_http_status");
+    }
+
+    @Test
+    void getCanceledTaskWithoutResultReturnsUnknownWithFallbackErrorText() {
+        // CANCELED 终态同样可能没有持久化结果（取消收尾未落结果）。任务体不带
+        // error 文本时，error 必须补固定说明文本（父级 error 在每个失败路径都
+        // 非空），status 同样改为 UNKNOWN + DOWNSTREAM_FAILURE，且不带
+        // downstream_http_status。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        server.expect(once(), requestTo("http://sandbox/tasks/task-cancel-noresult"))
+                .andRespond(withSuccess(
+                        "{\"task_id\":\"task-cancel-noresult\",\"status\":\"CANCELED\"}",
+                        MediaType.APPLICATION_JSON));
+
+        TaskResultResponse response = gateway.getTaskResult(
+                GetTaskResultRequest.newBuilder().setTaskId("task-cancel-noresult").build());
+
+        server.verify();
+        assertEquals("task-cancel-noresult", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "CANCELED terminal-without-result MUST surface UNKNOWN, not CANCELED");
+        assertFalse(response.getError().isBlank(), "parent error MUST stay non-blank");
+        assertTrue(response.getError().contains("without persisted result"),
+                "fallback error text MUST explain the missing persisted result; got: "
+                        + response.getError());
+        assertTrue(response.hasErrorDetail());
+        assertEquals(
+                SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE,
+                response.getErrorDetail().getCategory());
+        assertFalse(response.getErrorDetail().hasDownstreamHttpStatus(),
+                "CANCELED terminal-without-result MUST NOT fabricate downstream_http_status");
     }
 
     // === Round-2 MUST-FIX #3b (Cindy 1b29792d #3): JSONL telemetry assertions ===

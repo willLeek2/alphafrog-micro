@@ -414,17 +414,17 @@ class PythonSandboxGatewayServiceImplTest {
 
     @Test
     void extractTimingFieldsShouldExposeSandboxPhaseTimings() {
-        PythonSandboxGatewayServiceImpl.HttpExecuteResult result =
-                new PythonSandboxGatewayServiceImpl.HttpExecuteResult();
-        result.setArtifacts(Map.of(
-                "timings", Map.of(
-                        "env_load_ms", 11,
-                        "code_exec_ms", 22,
-                        "artifact_collect_ms", 3,
-                        "workspace_prepare_ms", 10,
-                        "script_run_ms", 20,
-                        "workspace_cleanup_ms", 4,
-                        "total_runner_ms", 40
+        com.fasterxml.jackson.databind.JsonNode result = new ObjectMapper().valueToTree(Map.of(
+                "artifacts", Map.of(
+                        "timings", Map.of(
+                                "env_load_ms", 11,
+                                "code_exec_ms", 22,
+                                "artifact_collect_ms", 3,
+                                "workspace_prepare_ms", 10,
+                                "script_run_ms", 20,
+                                "workspace_cleanup_ms", 4,
+                                "total_runner_ms", 40
+                        )
                 )
         ));
 
@@ -441,13 +441,13 @@ class PythonSandboxGatewayServiceImplTest {
 
     @Test
     void extractTimingFieldsShouldFallbackToLegacyRunnerTimingNames() {
-        PythonSandboxGatewayServiceImpl.HttpExecuteResult result =
-                new PythonSandboxGatewayServiceImpl.HttpExecuteResult();
-        result.setArtifacts(Map.of(
-                "timings", Map.of(
-                        "workspace_prepare_ms", "10",
-                        "script_run_ms", "20",
-                        "workspace_cleanup_ms", "4"
+        com.fasterxml.jackson.databind.JsonNode result = new ObjectMapper().valueToTree(Map.of(
+                "artifacts", Map.of(
+                        "timings", Map.of(
+                                "workspace_prepare_ms", "10",
+                                "script_run_ms", "20",
+                                "workspace_cleanup_ms", "4"
+                        )
                 )
         ));
 
