@@ -32,6 +32,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -406,6 +407,60 @@ class PythonSandboxGatewayProtoMappingContractTest {
         SandboxProtoJsonCodec.mergeFromJson(statusJson, statusBuilder, Set.of("errorDetail"));
         assertEquals("RUNNING", statusBuilder.getStatus());
         assertFalse(statusBuilder.hasErrorDetail(), "error_detail 由网关合成，绝不可被下游 JSON 写入");
+    }
+
+    // ------------------------------------------------------------------
+    // 非法或越界数值必须抛异常拒绝，绝不静默退回缺省值
+    // ------------------------------------------------------------------
+
+    @Test
+    void malformedOrOutOfRangeNumericAndTypedFieldsAreRejected() throws Exception {
+        // 非数字文本、超出 int32 范围的数字、小数写入 int32 字段一律抛异常。
+        ObjectNode badIntText = MAPPER.createObjectNode().put("exit_code", "abc");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(badIntText, TaskResultResponse.newBuilder()));
+
+        ObjectNode overflowInt = MAPPER.createObjectNode().put("exit_code", 9_999_999_999_999L);
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(overflowInt, TaskResultResponse.newBuilder()));
+
+        ObjectNode fractionalInt = MAPPER.createObjectNode().put("exit_code", 1.5);
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(fractionalInt, TaskResultResponse.newBuilder()));
+
+        // 非数字文本或超出 int64 范围的数值写入 int64 字段一律抛异常。
+        ObjectNode badLongText = MAPPER.createObjectNode().put("memory_peak_bytes", "not-a-long");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(badLongText, SandboxResourceUsage.newBuilder()));
+
+        JsonNode overflowLong = MAPPER.readTree("{\"memory_peak_bytes\":99999999999999999999999}");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(overflowLong, SandboxResourceUsage.newBuilder()));
+
+        // 非法布尔、非对象嵌套消息、非数组 repeated 字段一律抛异常。
+        ObjectNode badBool = MAPPER.createObjectNode().put("retryable", "maybe");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(badBool, TaskResultResponse.newBuilder()));
+
+        ObjectNode badNested = MAPPER.createObjectNode().put("resource_usage", "not-an-object");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(badNested, TaskResultResponse.newBuilder()));
+
+        ObjectNode badRepeated = MAPPER.createObjectNode().put("missing_fields", "not-an-array");
+        assertThrows(IllegalArgumentException.class, () ->
+                SandboxProtoJsonCodec.mergeFromJson(badRepeated, SandboxResourceUsage.newBuilder()));
+
+        // 合理的数字文本与布尔文本转换仍然保持支持。
+        ObjectNode validTexts = MAPPER.createObjectNode();
+        validTexts.put("exit_code", "-7");
+        validTexts.put("retryable", "true");
+        validTexts.putObject("resource_usage").put("memory_peak_bytes", "5368709120");
+        TaskResultResponse.Builder validBuilder = TaskResultResponse.newBuilder();
+        SandboxProtoJsonCodec.mergeFromJson(validTexts, validBuilder);
+        assertEquals(-7, validBuilder.getExitCode());
+        assertTrue(validBuilder.hasRetryable());
+        assertTrue(validBuilder.getRetryable());
+        assertEquals(5_368_709_120L, validBuilder.getResourceUsage().getMemoryPeakBytes());
     }
 
     // ------------------------------------------------------------------

@@ -67,10 +67,10 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     private boolean allowCreateWithoutOperationId = false;
 
     /**
-     * 创建请求里五个恒在键：即使为空数组或空字符串也要出现在线上 JSON 里。
-     * 沙箱侧按"键存在但为空"与"键整体缺席"区分语义：code 是必填字段，
-     * dataset_ids/libraries 空数组与两个 CSV 空串表示"无数据集/无清单"，
-     * 而不是"没带这类信息"。其余可选键在未设置时由共享编解码器整键省略。
+     * 创建请求里五个始终输出的键：即使为空数组或空字符串也要出现在线上 JSON 里。
+     * 其中 code 是沙箱侧必填字段；paths_dataset_csv 与 path_manifest_csv 需要把
+     * 空串传给沙箱，dataset_ids 与 libraries 一并保持与既有创建协议形态一致。
+     * 其余可选键在未设置时由共享编解码器整键省略。
      */
     private static final Set<String> CREATE_ALWAYS_EMIT_KEYS =
             Set.of("datasetIds", "code", "libraries", "pathsDatasetCsv", "pathManifestCsv");
@@ -655,7 +655,25 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
             }
             // error_detail 只由网关按本端分类合成，绝不读沙箱回传的同类键（防伪造）。
             GetTaskByOperationIdResponse.Builder builder = GetTaskByOperationIdResponse.newBuilder();
-            SandboxProtoJsonCodec.mergeFromJson(payload, builder, Set.of("errorDetail"));
+            try {
+                SandboxProtoJsonCodec.mergeFromJson(payload, builder, Set.of("errorDetail"));
+            } catch (IllegalArgumentException malformed) {
+                long durationMs = System.currentTimeMillis() - httpStart;
+                log.warn("sandbox.getTaskByOperationId.malformedBody: operationId={}, httpStatus={}, totalDurationMs={}, error={}",
+                        operationId, downstreamStatus,
+                        System.currentTimeMillis() - startMs, malformed.getMessage());
+                SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
+                        .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
+                        .setDownstreamHttpStatus(downstreamStatus)
+                        .build();
+                emitSandboxHttp("GET", endpoint, downstreamStatus, durationMs, "ERROR",
+                        "OPERATION_LOOKUP_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED");
+                return GetTaskByOperationIdResponse.newBuilder()
+                        .setFound(false)
+                        .setError(nonBlankOr(malformed, "Malformed operation lookup response from sandbox"))
+                        .setErrorDetail(detail)
+                        .build();
+            }
             // 260809-26Q3-stage1-w3 D13 MUST-FIX 2b + 4 (Cindy 91490076 #2/#4):
             // - If body has non-blank error (whether found=true OR found=false), that is a
             //   sandbox-side signal that the lookup encountered an issue. Surface it as
@@ -1621,11 +1639,46 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
             if (payload != null && payload.isObject()) {
                 // 任务体整体经共享编解码器解码；error_detail 由网关按本端分类合成，
                 // 绝不读沙箱回传的同类键（防伪造）。任务体缺 task_id 时回退为调用方
-                // 传入的 taskId，status 等其余字段按 proto3 缺省值处理。
+                // 传入的 taskId；但缺少或空白 status 属于损坏响应，必须在发 OK 遥测
+                // 之前失败关闭（返回 UNKNOWN + UNSPECIFIED + 实际下游状态码）。
                 TaskStatusResponse.Builder result = TaskStatusResponse.newBuilder();
-                SandboxProtoJsonCodec.mergeFromJson(payload, result, Set.of("errorDetail"));
+                try {
+                    SandboxProtoJsonCodec.mergeFromJson(payload, result, Set.of("errorDetail"));
+                } catch (IllegalArgumentException malformed) {
+                    log.warn("sandbox.getTaskStatus.malformedBody: taskId={}, httpStatus={}, totalDurationMs={}, error={}",
+                            request.getTaskId(), downstreamStatus,
+                            System.currentTimeMillis() - startMs, malformed.getMessage());
+                    SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
+                            .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
+                            .setDownstreamHttpStatus(downstreamStatus)
+                            .build();
+                    emitSandboxHttp("GET", endpoint, downstreamStatus, durationMs, "ERROR",
+                            "GET_STATUS_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED");
+                    return TaskStatusResponse.newBuilder()
+                            .setTaskId(request.getTaskId())
+                            .setStatus("UNKNOWN")
+                            .setError(nonBlankOr(malformed, "Malformed task status response from sandbox"))
+                            .setErrorDetail(detail)
+                            .build();
+                }
                 if (result.getTaskId().isBlank()) {
                     result.setTaskId(request.getTaskId());
+                }
+                if (result.getStatus().isBlank()) {
+                    log.warn("sandbox.getTaskStatus.missingStatus: taskId={}, httpStatus={}, totalDurationMs={}",
+                            result.getTaskId(), downstreamStatus, System.currentTimeMillis() - startMs);
+                    SandboxErrorDetail detail = SandboxErrorDetail.newBuilder()
+                            .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
+                            .setDownstreamHttpStatus(downstreamStatus)
+                            .build();
+                    emitSandboxHttp("GET", endpoint, downstreamStatus, durationMs, "ERROR",
+                            "GET_STATUS_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED");
+                    return TaskStatusResponse.newBuilder()
+                            .setTaskId(result.getTaskId())
+                            .setStatus("UNKNOWN")
+                            .setError("Malformed task status response from sandbox (missing status)")
+                            .setErrorDetail(detail)
+                            .build();
                 }
                 emitSandboxHttp("GET", endpoint, downstreamStatus, durationMs, "OK", null);
                 log.info("sandbox.getTaskStatus.result: taskId={}, status={}, totalDurationMs={}",
@@ -1753,9 +1806,8 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
      * 取结果只发一次 GET /tasks/{id}（长客户端）。
      * 该端点返回完整 Task（含 status、error、result），所以不需要"短客户端
      * 前置状态查询 + 长客户端取结果"的双重往返；Java 调用方
-     * （PythonSandboxTools.terminalOutput / PythonSandboxJobPort.queryByTaskId /
-     * PythonSandboxJobRunnerAdapter.fetchResult）本来就各自先查过一次状态，
-     * 网关内的前置查询与它们重复。分支语义：
+     * （PythonSandboxJobPort.queryByTaskId / PythonSandboxJobRunnerAdapter.fetchResult）
+     * 本来就各自先查过一次状态，网关内的前置查询与它们重复。分支语义：
      *   - 404：任务资源不存在 → NOT_FOUND + 404，status="UNKNOWN"、taskId 保留。
      *   - 非终态（QUEUED/RUNNING 等）：status 原样、error="Result not available
      *     (Task <status>)"、无 errorDetail、不取结果。
@@ -1846,29 +1898,47 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                         .setErrorDetail(missingDetail)
                         .build();
             }
-            int stdoutLen = resultNode.path("stdout").asText("").length();
-            int stderrLen = resultNode.path("stderr").asText("").length();
+            TaskResultResponse.Builder builder = TaskResultResponse.newBuilder()
+                    .setTaskId(request.getTaskId())
+                    .setStatus(status);
+            // 先解码并校验 result 子对象，再记录终态日志与 OK 遥测：task_id/status/
+            // error/error_detail 由外层任务体或网关合成，不读 result 内的同名键；
+            // 若数值字段非法或超出目标整型范围，编解码器抛出异常，此处直接按损坏响应
+            // 返回 UNKNOWN + UNSPECIFIED + 实际下游状态码，绝不把坏数据补成有效终态。
+            try {
+                SandboxProtoJsonCodec.mergeFromJson(resultNode, builder,
+                        Set.of("taskId", "status", "error", "errorDetail"));
+            } catch (IllegalArgumentException malformed) {
+                SandboxErrorDetail malformedDetail = SandboxErrorDetail.newBuilder()
+                        .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
+                        .setDownstreamHttpStatus(downstreamStatus)
+                        .build();
+                emitSandboxHttp("GET", endpoint, downstreamStatus, resultDurationMs, "ERROR",
+                        "GET_RESULT_" + malformedDetail.getCategory());
+                log.warn("sandbox.getTaskResult.malformedResult: taskId={}, status={}, httpStatus={}, totalDurationMs={}, error={}",
+                        request.getTaskId(), status, downstreamStatus,
+                        System.currentTimeMillis() - startMs, malformed.getMessage());
+                return TaskResultResponse.newBuilder()
+                        .setTaskId(request.getTaskId())
+                        .setStatus("UNKNOWN")
+                        .setError(nonBlankOr(malformed, "Malformed task result from sandbox"))
+                        .setErrorDetail(malformedDetail)
+                        .build();
+            }
+            if (taskError != null && !taskError.isBlank()) {
+                builder.setError(taskError);
+            }
+            int stdoutLen = builder.getStdout().length();
+            int stderrLen = builder.getStderr().length();
             Map<String, Object> timingFields = extractTimingFields(resultNode);
             log.info("sandbox.getTaskResult.terminal: taskId={}, status={}, exitCode={}, stdoutLen={}, stderrLen={}, "
                             + "envLoadMs={}, codeExecMs={}, artifactCollectMs={}, totalDurationMs={}",
-                    request.getTaskId(), status, resultNode.path("exit_code").asInt(0), stdoutLen, stderrLen,
+                    request.getTaskId(), status, builder.getExitCode(), stdoutLen, stderrLen,
                     timingFields.getOrDefault("env_load_ms", "-"),
                     timingFields.getOrDefault("code_exec_ms", "-"),
                     timingFields.getOrDefault("artifact_collect_ms", "-"),
                     System.currentTimeMillis() - startMs);
             emitSandboxResultTiming(request.getTaskId(), resultNode, resultDurationMs);
-            TaskResultResponse.Builder builder = TaskResultResponse.newBuilder()
-                    .setTaskId(request.getTaskId())
-                    .setStatus(status);
-            // result 子对象一次解码进应答消息；task_id/status/error/error_detail 由
-            // 外层任务体或网关合成，不读 result 内的同名键。嵌套消息（用量记录、
-            // v5 通道元数据、环境身份）与收割产物按存在性语义写入，repeated 产物
-            // 逐条容错。
-            SandboxProtoJsonCodec.mergeFromJson(resultNode, builder,
-                    Set.of("taskId", "status", "error", "errorDetail"));
-            if (taskError != null && !taskError.isBlank()) {
-                builder.setError(taskError);
-            }
             emitSandboxHttp("GET", endpoint, downstreamStatus, resultDurationMs, "OK", null);
             return builder.build();
         } catch (HttpClientErrorException.Conflict e) {

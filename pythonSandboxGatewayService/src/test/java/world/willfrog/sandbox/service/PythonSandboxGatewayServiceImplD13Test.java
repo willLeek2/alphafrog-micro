@@ -1156,16 +1156,17 @@ class PythonSandboxGatewayServiceImplD13Test {
     }
 
     @Test
-    void getTaskResultTerminalWithoutResultReturnsUnknownAndDownstreamFailureWithoutHttpStatus() {
+    void getTaskResultTerminalWithoutResultReturnsUnknownAndDownstreamFailureWithoutHttpStatus() throws Exception {
         // 终态但任务体没有 result 键：沙箱侧持久化结果丢失或内部故障。对外必须
         // 改报 status="UNKNOWN"——若把原始终态 FAILED 原样回传，调用方的终态
         // 校验会把它误判成普通脚本失败，掩盖内部结果丢失故障。error 保留任务体
         // 诊断文本，errorDetail=DOWNSTREAM_FAILURE 且不带 downstream_http_status
-        // （沙箱已经 200 应答，没有可归类的下游状态码）。
+        // （沙箱已经 200 应答，没有可归类的下游状态码），遥测恰好发出一条 ERROR。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
 
+        bindSession("run-noresult-failed", "sess-noresult-failed");
         server.expect(once(), requestTo("http://sandbox/tasks/task-noresult"))
                 .andRespond(withSuccess(
                         "{\"task_id\":\"task-noresult\",\"status\":\"FAILED\",\"error\":\"oom\"}",
@@ -1185,6 +1186,53 @@ class PythonSandboxGatewayServiceImplD13Test {
                 response.getErrorDetail().getCategory());
         assertFalse(response.getErrorDetail().hasDownstreamHttpStatus(),
                 "terminal-without-result MUST NOT fabricate downstream_http_status");
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-noresult-failed");
+        assertEquals(1, httpEvents.size(),
+                "terminal-without-result MUST emit exactly one ERROR sandbox_http event; got: " + httpEvents);
+        String event = httpEvents.get(0);
+        assertTrue(event.contains("\"status\":\"ERROR\""), "event MUST be ERROR; got: " + event);
+        assertTrue(event.contains("\"errorCategory\":\"GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE\""),
+                "event MUST carry GET_RESULT_..._DOWNSTREAM_FAILURE; got: " + event);
+    }
+
+    @Test
+    void getSucceededTaskWithoutResultReturnsUnknownAndDownstreamFailureWithSingleErrorTelemetry() throws Exception {
+        // SUCCEEDED 终态同样不允许在缺少 result 子对象时被当成有效终态；
+        // 必须返回 status="UNKNOWN"、非空兜底错误文本、DOWNSTREAM_FAILURE
+        //（不伪造 downstream_http_status），且恰好发出一条 ERROR 遥测。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        bindSession("run-noresult-succeeded", "sess-noresult-succeeded");
+        server.expect(once(), requestTo("http://sandbox/tasks/task-succ-noresult"))
+                .andRespond(withSuccess(
+                        "{\"task_id\":\"task-succ-noresult\",\"status\":\"SUCCEEDED\"}",
+                        MediaType.APPLICATION_JSON));
+
+        TaskResultResponse response = gateway.getTaskResult(
+                GetTaskResultRequest.newBuilder().setTaskId("task-succ-noresult").build());
+
+        server.verify();
+        assertEquals("task-succ-noresult", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "SUCCEEDED without persisted result MUST surface UNKNOWN");
+        assertFalse(response.getError().isBlank(), "parent error MUST stay non-blank");
+        assertTrue(response.getError().contains("without persisted result"),
+                "fallback error text MUST explain the missing persisted result; got: " + response.getError());
+        assertTrue(response.hasErrorDetail());
+        assertEquals(
+                SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE,
+                response.getErrorDetail().getCategory());
+        assertFalse(response.getErrorDetail().hasDownstreamHttpStatus());
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-noresult-succeeded");
+        assertEquals(1, httpEvents.size(),
+                "SUCCEEDED without result MUST emit exactly one ERROR event; got: " + httpEvents);
+        assertTrue(httpEvents.get(0).contains("\"status\":\"ERROR\""));
+        assertTrue(httpEvents.get(0).contains(
+                "\"errorCategory\":\"GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE\""));
     }
 
     @Test
@@ -1417,5 +1465,155 @@ class PythonSandboxGatewayServiceImplD13Test {
                         + event);
         assertTrue(event.contains("\"httpStatus\":204"),
                 "result ERROR event MUST carry ACTUAL 204 httpStatus; got: " + event);
+    }
+
+    @Test
+    void getTaskStatusEmptyJsonObjectReturnsUnknownWithUnspecifiedAndSingleErrorTelemetry() throws Exception {
+        // 状态查询收到 HTTP 200 但响应体是空对象 {}（缺少 status）：属于损坏响应，
+        // 必须在发 OK 遥测之前失败关闭，返回 status="UNKNOWN"、非空 error、
+        // UNSPECIFIED + 实际下游状态码 200，且只发出一条 ERROR 遥测。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        bindSession("run-status-empty-obj", "sess-status-empty-obj");
+        server.expect(once(), requestTo("http://sandbox/tasks/task-empty-obj"))
+                .andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+
+        TaskStatusResponse response = gateway.getTaskStatus(
+                GetTaskStatusRequest.newBuilder().setTaskId("task-empty-obj").build());
+
+        server.verify();
+        assertEquals("task-empty-obj", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "HTTP 200 empty JSON object MUST return UNKNOWN, never blank status");
+        assertFalse(response.getError().isBlank(), "error MUST be non-blank");
+        assertTrue(response.hasErrorDetail(), "error_detail MUST be present");
+        assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED,
+                response.getErrorDetail().getCategory());
+        assertTrue(response.getErrorDetail().hasDownstreamHttpStatus());
+        assertEquals(200, response.getErrorDetail().getDownstreamHttpStatus());
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-status-empty-obj");
+        assertEquals(1, httpEvents.size(),
+                "missing-status response MUST emit exactly one ERROR event; got: " + httpEvents);
+        String event = httpEvents.get(0);
+        assertTrue(event.contains("\"status\":\"ERROR\""), "event MUST be ERROR; got: " + event);
+        assertTrue(event.contains("\"errorCategory\":\"GET_STATUS_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED\""),
+                "event MUST carry GET_STATUS_..._UNSPECIFIED; got: " + event);
+        assertTrue(event.contains("\"httpStatus\":200"), "event MUST carry actual 200; got: " + event);
+    }
+
+    @Test
+    void getTaskStatusOnlyTaskIdWithoutStatusReturnsUnknownWithUnspecifiedAndSingleErrorTelemetry() throws Exception {
+        // 状态查询收到 HTTP 200 且响应体只有 task_id 没有 status：同样属于损坏响应，
+        // 绝不能返回 status="" 并记成功遥测。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        bindSession("run-status-only-id", "sess-status-only-id");
+        server.expect(once(), requestTo("http://sandbox/tasks/task-only-id"))
+                .andRespond(withSuccess("{\"task_id\":\"task-only-id\"}", MediaType.APPLICATION_JSON));
+
+        TaskStatusResponse response = gateway.getTaskStatus(
+                GetTaskStatusRequest.newBuilder().setTaskId("task-only-id").build());
+
+        server.verify();
+        assertEquals("task-only-id", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "HTTP 200 with only task_id MUST return UNKNOWN, never blank status");
+        assertFalse(response.getError().isBlank(), "error MUST be non-blank");
+        assertTrue(response.hasErrorDetail());
+        assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED,
+                response.getErrorDetail().getCategory());
+        assertTrue(response.getErrorDetail().hasDownstreamHttpStatus());
+        assertEquals(200, response.getErrorDetail().getDownstreamHttpStatus());
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-status-only-id");
+        assertEquals(1, httpEvents.size(),
+                "only-task_id response MUST emit exactly one ERROR event; got: " + httpEvents);
+        String event = httpEvents.get(0);
+        assertTrue(event.contains("\"status\":\"ERROR\""), "event MUST be ERROR; got: " + event);
+        assertTrue(event.contains("\"errorCategory\":\"GET_STATUS_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED\""),
+                "event MUST carry GET_STATUS_..._UNSPECIFIED; got: " + event);
+        assertTrue(event.contains("\"httpStatus\":200"));
+    }
+
+    @Test
+    void getTaskResultNonNumericExitCodeReturnsUnknownAndSingleErrorTelemetry() throws Exception {
+        // SUCCEEDED 结果里携带非法数值 exit_code:"abc" 时，编解码器必须拒绝而不是
+        // 静默回落成 exitCode=0；网关返回 status="UNKNOWN"、UNSPECIFIED + 200，
+        // 并发出一条 ERROR 遥测（不发 OK），调用方终态校验器随即按状态不符拒绝。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        bindSession("run-bad-exit-abc", "sess-bad-exit-abc");
+        server.expect(once(), requestTo("http://sandbox/tasks/task-bad-exit"))
+                .andRespond(withSuccess(
+                        "{\"task_id\":\"task-bad-exit\",\"status\":\"SUCCEEDED\","
+                                + "\"result\":{\"exit_code\":\"abc\",\"stdout\":\"user output\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        TaskResultResponse response = gateway.getTaskResult(
+                GetTaskResultRequest.newBuilder().setTaskId("task-bad-exit").build());
+
+        server.verify();
+        assertEquals("task-bad-exit", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "malformed exit_code MUST NOT surface as SUCCEEDED with default exitCode=0");
+        assertFalse(response.getError().isBlank(), "error MUST be non-blank");
+        assertEquals("", response.getStdout(), "malformed result MUST NOT deliver partial stdout");
+        assertTrue(response.hasErrorDetail());
+        assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED,
+                response.getErrorDetail().getCategory());
+        assertTrue(response.getErrorDetail().hasDownstreamHttpStatus());
+        assertEquals(200, response.getErrorDetail().getDownstreamHttpStatus());
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-bad-exit-abc");
+        assertEquals(1, httpEvents.size(),
+                "malformed result MUST emit exactly one ERROR event; got: " + httpEvents);
+        String event = httpEvents.get(0);
+        assertTrue(event.contains("\"status\":\"ERROR\""), "event MUST be ERROR; got: " + event);
+        assertTrue(event.contains("\"errorCategory\":\"GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED\""),
+                "event MUST carry GET_RESULT_..._UNSPECIFIED; got: " + event);
+        assertTrue(event.contains("\"httpStatus\":200"));
+    }
+
+    @Test
+    void getTaskResultOutOfRangeExitCodeReturnsUnknownAndSingleErrorTelemetry() throws Exception {
+        // exit_code 超出 int32 范围时同样必须按损坏响应拒绝，绝不能静默变成 exitCode=0。
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+
+        bindSession("run-bad-exit-overflow", "sess-bad-exit-overflow");
+        server.expect(once(), requestTo("http://sandbox/tasks/task-overflow-exit"))
+                .andRespond(withSuccess(
+                        "{\"task_id\":\"task-overflow-exit\",\"status\":\"SUCCEEDED\","
+                                + "\"result\":{\"exit_code\":9999999999999,\"stdout\":\"user output\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        TaskResultResponse response = gateway.getTaskResult(
+                GetTaskResultRequest.newBuilder().setTaskId("task-overflow-exit").build());
+
+        server.verify();
+        assertEquals("task-overflow-exit", response.getTaskId());
+        assertEquals("UNKNOWN", response.getStatus(),
+                "out-of-range int32 exit_code MUST NOT surface as SUCCEEDED");
+        assertFalse(response.getError().isBlank());
+        assertTrue(response.hasErrorDetail());
+        assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED,
+                response.getErrorDetail().getCategory());
+        assertTrue(response.getErrorDetail().hasDownstreamHttpStatus());
+        assertEquals(200, response.getErrorDetail().getDownstreamHttpStatus());
+
+        List<String> httpEvents = readSandboxHttpEvents(sessionDir, "run-bad-exit-overflow");
+        assertEquals(1, httpEvents.size(),
+                "out-of-range exit_code MUST emit exactly one ERROR event; got: " + httpEvents);
+        assertTrue(httpEvents.get(0).contains("\"status\":\"ERROR\""));
+        assertTrue(httpEvents.get(0).contains(
+                "\"errorCategory\":\"GET_RESULT_SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED\""));
     }
 }

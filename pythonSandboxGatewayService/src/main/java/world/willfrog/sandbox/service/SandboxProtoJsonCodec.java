@@ -35,8 +35,8 @@ import java.util.Set;
  *   - 具备显式存在性的字段（proto3 optional、oneof、嵌套消息）只在已设置时
  *     写键；嵌套消息哪怕为空也写成 {}，保住父消息的 has*() 语义；
  *   - repeated 字段在非空时写成 JSON 数组；在 alwaysEmitFieldNames 登记的字段
- *     即使为空也输出空数组（创建请求里 dataset_ids 等五个恒在键依赖这条规则，
- *     沙箱按"键存在但为空"与"键缺席"区分语义）。
+ *     即使为空也输出空数组或空串（创建请求里五个基础键保持与既有 HTTP 协议
+ *     形态一致，其中 code 必填，两个 CSV 键需区分空串与未携带）。
  *
  * 反序列化规则（{@link #mergeFromJson}）：
  *   - 只遍历 proto 描述符上的字段并按 snake_case 键取值，JSON 里的未知键安全
@@ -49,8 +49,9 @@ import java.util.Set;
  *     严格业务协议校验以失败关闭方式拦截未知枚举值；
  *   - repeated 消息元素逐条解码：单条元素坏数据（如 bytes 字段 base64 非法）
  *     只跳过该条并记 warn，绝不令整条结果丢失；
- *   - 标量转换稳健处理 JSON 数字/布尔/文本节点（与此前 Jackson DTO 绑定的
- *     宽松行为一致，不因 int/long 等合理数字互转报错）。
+ *   - 标量转换接受合理的 JSON 数字/布尔/文本表示（含数字文本与布尔文本），
+ *     但字段已存在且非 null 时若无法解析、超出目标整型范围或节点形态不符，
+ *     立即抛出 IllegalArgumentException 拒绝损坏应答，绝不静默退回缺省值。
  */
 public final class SandboxProtoJsonCodec {
 
@@ -146,16 +147,19 @@ public final class SandboxProtoJsonCodec {
                 continue;
             }
             if (fd.isRepeated()) {
-                if (valueNode.isArray()) {
-                    decodeRepeatedField(builder, fd, valueNode);
+                if (!valueNode.isArray()) {
+                    throw new IllegalArgumentException(
+                            "Expected JSON array for repeated field " + fd.getName() + ", got: " + valueNode);
                 }
+                decodeRepeatedField(builder, fd, valueNode);
                 continue;
             }
             if (fd.getJavaType() == com.google.protobuf.Descriptors.FieldDescriptor.JavaType.MESSAGE) {
                 // 嵌套消息：JSON 里是非 null 对象（哪怕是 {}）就写入子消息，
-                // 保住父消息的 has*() == true。
+                // 保住父消息的 has*() == true；非对象视为损坏应答并拒绝。
                 if (!valueNode.isObject()) {
-                    continue;
+                    throw new IllegalArgumentException(
+                            "Expected JSON object for message field " + fd.getName() + ", got: " + valueNode);
                 }
                 Message.Builder child = builder.newBuilderForField(fd);
                 mergeFromJson(valueNode, child);
@@ -272,21 +276,25 @@ public final class SandboxProtoJsonCodec {
     }
 
     /**
-     * 单值标量解码：按 proto 字段类型把 JSON 数字/布尔/文本节点转成 Java 值；
-     * 形态不符或解析失败返回 null（不写入，保持缺省值）。
+     * 单值标量解码：按 proto 字段类型把 JSON 数字/布尔/文本节点转成 Java 值。
+     * 未知枚举与空字节串返回 null（不写入，保持缺省值以交给既有业务校验或表示零字节）；
+     * 其余字段若形态不符、无法解析或超出数值范围，立即抛出 IllegalArgumentException，
+     * 绝不把损坏的响应值静默变成 proto3 缺省值。
      */
     private static Object decodeScalar(com.google.protobuf.Descriptors.FieldDescriptor fd, JsonNode valueNode) {
         if (!valueNode.isValueNode()) {
-            return null;
+            throw new IllegalArgumentException(
+                    "Expected JSON scalar value for field " + fd.getName() + ", got: " + valueNode);
         }
         switch (fd.getJavaType()) {
             case STRING:
                 return valueNode.asText();
             case BOOLEAN:
-                return decodeBoolean(valueNode);
+                return decodeBoolean(fd, valueNode);
             case ENUM:
                 if (!valueNode.isTextual()) {
-                    return null;
+                    throw new IllegalArgumentException(
+                            "Expected JSON string for enum field " + fd.getName() + ", got: " + valueNode);
                 }
                 String raw = valueNode.asText().trim();
                 if (raw.isEmpty()) {
@@ -297,7 +305,8 @@ public final class SandboxProtoJsonCodec {
                 return fd.getEnumType().findValueByName(raw);
             case BYTE_STRING:
                 if (!valueNode.isTextual()) {
-                    return null;
+                    throw new IllegalArgumentException(
+                            "Expected Base64 string for bytes field " + fd.getName() + ", got: " + valueNode);
                 }
                 String base64 = valueNode.asText();
                 if (base64.isBlank()) {
@@ -306,31 +315,67 @@ public final class SandboxProtoJsonCodec {
                 return ByteString.copyFrom(Base64.getDecoder().decode(base64));
             case INT:
                 if (valueNode.isNumber()) {
-                    return valueNode.canConvertToInt() ? valueNode.intValue() : null;
+                    if (!valueNode.isIntegralNumber() || !valueNode.canConvertToInt()) {
+                        throw new IllegalArgumentException(
+                                "Out-of-range or non-integral int32 value for field "
+                                        + fd.getName() + ": " + valueNode);
+                    }
+                    return valueNode.intValue();
                 }
-                return parseIntegralText(valueNode.asText(), true);
+                if (valueNode.isTextual()) {
+                    return parseInt32Text(fd, valueNode.asText());
+                }
+                throw new IllegalArgumentException(
+                        "Invalid int32 value for field " + fd.getName() + ": " + valueNode);
             case LONG:
                 if (valueNode.isNumber()) {
-                    return valueNode.canConvertToLong() ? valueNode.longValue() : null;
+                    if (!valueNode.isIntegralNumber() || !valueNode.canConvertToLong()) {
+                        throw new IllegalArgumentException(
+                                "Out-of-range or non-integral int64 value for field "
+                                        + fd.getName() + ": " + valueNode);
+                    }
+                    return valueNode.longValue();
                 }
-                return parseIntegralText(valueNode.asText(), false);
+                if (valueNode.isTextual()) {
+                    return parseInt64Text(fd, valueNode.asText());
+                }
+                throw new IllegalArgumentException(
+                        "Invalid int64 value for field " + fd.getName() + ": " + valueNode);
             case FLOAT:
                 if (valueNode.isNumber()) {
-                    return (float) valueNode.asDouble();
+                    float f = (float) valueNode.doubleValue();
+                    if (!Float.isFinite(f)) {
+                        throw new IllegalArgumentException(
+                                "Non-finite float value for field " + fd.getName() + ": " + valueNode);
+                    }
+                    return f;
                 }
-                return parseFloatText(valueNode.asText());
+                if (valueNode.isTextual()) {
+                    return parseFloatText(fd, valueNode.asText());
+                }
+                throw new IllegalArgumentException(
+                        "Invalid float value for field " + fd.getName() + ": " + valueNode);
             case DOUBLE:
                 if (valueNode.isNumber()) {
-                    return valueNode.asDouble();
+                    double d = valueNode.doubleValue();
+                    if (!Double.isFinite(d)) {
+                        throw new IllegalArgumentException(
+                                "Non-finite double value for field " + fd.getName() + ": " + valueNode);
+                    }
+                    return d;
                 }
-                return parseDoubleText(valueNode.asText());
+                if (valueNode.isTextual()) {
+                    return parseDoubleText(fd, valueNode.asText());
+                }
+                throw new IllegalArgumentException(
+                        "Invalid double value for field " + fd.getName() + ": " + valueNode);
             default:
-                return null;
+                throw new IllegalArgumentException("Unsupported field type for " + fd.getName());
         }
     }
 
-    /** 布尔解码：接受 JSON 布尔、大小写不敏感的 "true"/"false" 文本与 0/1 数字。 */
-    private static Boolean decodeBoolean(JsonNode valueNode) {
+    /** 布尔解码：接受 JSON 布尔、大小写不敏感的 "true"/"false" 文本与 0/1 整数，其余抛出异常。 */
+    private static Boolean decodeBoolean(com.google.protobuf.Descriptors.FieldDescriptor fd, JsonNode valueNode) {
         if (valueNode.isBoolean()) {
             return valueNode.asBoolean();
         }
@@ -342,48 +387,83 @@ public final class SandboxProtoJsonCodec {
             if ("false".equalsIgnoreCase(raw)) {
                 return Boolean.FALSE;
             }
-            return null;
+            throw new IllegalArgumentException(
+                    "Invalid boolean text for field " + fd.getName() + ": " + valueNode);
         }
-        if (valueNode.isNumber()) {
-            return valueNode.intValue() != 0;
+        if (valueNode.isIntegralNumber() && valueNode.canConvertToInt()) {
+            int num = valueNode.intValue();
+            if (num == 0) {
+                return Boolean.FALSE;
+            }
+            if (num == 1) {
+                return Boolean.TRUE;
+            }
         }
-        return null;
+        throw new IllegalArgumentException(
+                "Invalid boolean value for field " + fd.getName() + ": " + valueNode);
     }
 
-    /** 文本节点转整型/长整型，解析失败返回 null（不写入）。 */
-    private static Object parseIntegralText(String text, boolean int32) {
+    /** 文本节点转 int32，空白、格式非法或溢出立即抛出异常。 */
+    private static Integer parseInt32Text(com.google.protobuf.Descriptors.FieldDescriptor fd, String text) {
         String raw = text == null ? "" : text.trim();
         if (raw.isEmpty()) {
-            return null;
+            throw new IllegalArgumentException("Blank int32 text for field " + fd.getName());
         }
         try {
-            return int32 ? Integer.valueOf(Integer.parseInt(raw)) : Long.valueOf(Long.parseLong(raw));
-        } catch (NumberFormatException ignored) {
-            return null;
-        }
-    }
-
-    private static Object parseFloatText(String text) {
-        String raw = text == null ? "" : text.trim();
-        if (raw.isEmpty()) {
-            return null;
-        }
-        try {
-            return Float.valueOf(Float.parseFloat(raw));
-        } catch (NumberFormatException ignored) {
-            return null;
+            return Integer.valueOf(Integer.parseInt(raw));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Invalid int32 text for field " + fd.getName() + ": " + text, e);
         }
     }
 
-    private static Object parseDoubleText(String text) {
+    /** 文本节点转 int64，空白、格式非法或溢出立即抛出异常。 */
+    private static Long parseInt64Text(com.google.protobuf.Descriptors.FieldDescriptor fd, String text) {
         String raw = text == null ? "" : text.trim();
         if (raw.isEmpty()) {
-            return null;
+            throw new IllegalArgumentException("Blank int64 text for field " + fd.getName());
         }
         try {
-            return Double.valueOf(Double.parseDouble(raw));
-        } catch (NumberFormatException ignored) {
-            return null;
+            return Long.valueOf(Long.parseLong(raw));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Invalid int64 text for field " + fd.getName() + ": " + text, e);
+        }
+    }
+
+    private static Object parseFloatText(com.google.protobuf.Descriptors.FieldDescriptor fd, String text) {
+        String raw = text == null ? "" : text.trim();
+        if (raw.isEmpty()) {
+            throw new IllegalArgumentException("Blank float text for field " + fd.getName());
+        }
+        try {
+            float parsed = Float.parseFloat(raw);
+            if (!Float.isFinite(parsed)) {
+                throw new IllegalArgumentException(
+                        "Non-finite float text for field " + fd.getName() + ": " + text);
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Invalid float text for field " + fd.getName() + ": " + text, e);
+        }
+    }
+
+    private static Object parseDoubleText(com.google.protobuf.Descriptors.FieldDescriptor fd, String text) {
+        String raw = text == null ? "" : text.trim();
+        if (raw.isEmpty()) {
+            throw new IllegalArgumentException("Blank double text for field " + fd.getName());
+        }
+        try {
+            double parsed = Double.parseDouble(raw);
+            if (!Double.isFinite(parsed)) {
+                throw new IllegalArgumentException(
+                        "Non-finite double text for field " + fd.getName() + ": " + text);
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Invalid double text for field " + fd.getName() + ": " + text, e);
         }
     }
 }

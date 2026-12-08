@@ -64,4 +64,32 @@ class SandboxTerminalResultValidatorTest {
         assertThat(runnerAdapter.fetchResult("run-1", "task-noresult", "FAILED")).isNull();
         assertThat(runnerAdapter.fetchResult("run-1", "task-noresult", "CANCELED")).isNull();
     }
+
+    @Test
+    void rejectsGatewayMalformedNumericResultResponse() {
+        // 沙箱结果携带非法数值（例如 exit_code:"abc" 或超出 int32 范围）时，网关拒绝
+        // 并返回 status=UNKNOWN、非空 error 与 UNSPECIFIED + 200；调用方终态校验器与
+        // 后台适配器必须拒绝，绝不能将其当作有效 SUCCEEDED 交付。
+        TaskResultResponse malformedResultFailure = TaskResultResponse.newBuilder()
+                .setTaskId("task-bad-exit")
+                .setStatus("UNKNOWN")
+                .setError("Invalid int32 text for field exitCode: abc")
+                .setErrorDetail(SandboxErrorDetail.newBuilder()
+                        .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
+                        .setDownstreamHttpStatus(200)
+                        .build())
+                .build();
+
+        assertThat(SandboxTerminalResultValidator.validate(
+                "task-bad-exit", "run-1", malformedResultFailure, "SUCCEEDED")).isNull();
+
+        PythonSandboxService sandboxService = mock(PythonSandboxService.class);
+        when(sandboxService.getTaskResult(any(GetTaskResultRequest.class)))
+                .thenReturn(malformedResultFailure);
+        SandboxJobObservability observability = mock(SandboxJobObservability.class);
+        PythonSandboxJobRunnerAdapter runnerAdapter =
+                new PythonSandboxJobRunnerAdapter(sandboxService, observability);
+
+        assertThat(runnerAdapter.fetchResult("run-1", "task-bad-exit", "SUCCEEDED")).isNull();
+    }
 }

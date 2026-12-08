@@ -886,6 +886,8 @@ class PythonSandboxGatewayWorkspaceRpcTest {
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
         server.expect(once(), requestTo("http://sandbox/workspaces/expiry-candidates"))
+                .andExpect(jsonPath("$.page_size").value(2))
+                .andExpect(jsonPath("$.page_token").doesNotExist())
                 .andRespond(withSuccess("""
                         {"candidates":[
                           {"run_id":"run-1","workspace_id":"ws-1","workspace_generation":"1",
