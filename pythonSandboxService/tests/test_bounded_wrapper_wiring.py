@@ -737,7 +737,7 @@ class WrapperStagingTest(unittest.TestCase):
         self.assertIn("files", envelope)
         self.assertIn(
             b"shadow-ok",
-            base64.b64decode(envelope["files"]["stdout.bin"]),
+            base64.b64decode(envelope["files"]["stdout"]),
         )
 
 
