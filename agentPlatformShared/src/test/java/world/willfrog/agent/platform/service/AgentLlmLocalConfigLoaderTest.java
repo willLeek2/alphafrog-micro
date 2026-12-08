@@ -171,8 +171,9 @@ class AgentLlmLocalConfigLoaderTest {
     @Test
     void load_shouldTolerateStaleKeysLeftByDeletedFeatures() throws Exception {
         // 线上热配置（Nacos 里的 agent-llm.json）不会跟着代码一起改：V1.5 需求 02 第六步删掉了
-        // 源码正则预检，但 Beta 热配置里仍带着 staticPrecheckEnabled。这样的残留键不能让整份配置
-        // 加载失败，否则泳道里的 agent 服务会退回代码默认值、模型路由全错。
+        // 源码正则预检与远程模型风险打分，但 Beta 热配置里仍带着 staticPrecheckEnabled 以及
+        // 风险打分的 python-risk-review。这样的残留键不能让整份配置加载失败，
+        // 否则泳道里的 agent 服务会退回代码默认值、模型路由全错。
         Path configFile = tempDir.resolve("agent-llm.local.json");
         Files.writeString(configFile, """
                 {
@@ -180,6 +181,14 @@ class AgentLlmLocalConfigLoaderTest {
                     "execution": {
                       "staticPrecheckEnabled": true,
                       "staticFixEndpoint": "openrouter"
+                    }
+                  },
+                  "agent": {
+                    "python-risk-review": {
+                      "enabled": true,
+                      "endpointName": "openrouter",
+                      "modelName": "x",
+                      "threshold": 50
                     }
                   }
                 }

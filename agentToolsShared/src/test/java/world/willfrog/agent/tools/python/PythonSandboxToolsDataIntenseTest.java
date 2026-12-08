@@ -56,11 +56,6 @@ class PythonSandboxToolsDataIntenseTest {
     void setUp() throws Exception {
         ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
         tools = configure(new PythonSandboxTools(objectMapper));
-        world.willfrog.agent.platform.service.PythonRiskReviewService review =
-                mock(world.willfrog.agent.platform.service.PythonRiskReviewService.class);
-        inject("pythonRiskReviewService", review);
-        when(review.evaluate(any(), any(), any())).thenReturn(
-                new world.willfrog.agent.platform.service.PythonRiskReviewService.Evaluation(true, null, false));
         sandbox = mock(PythonSandboxService.class);
         waitGroupStore = mock(WaitGroupStore.class);
         recorder = mock(DataAnalysisTerminalRecorder.class);

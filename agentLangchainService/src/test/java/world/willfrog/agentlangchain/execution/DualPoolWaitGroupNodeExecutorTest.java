@@ -19,7 +19,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
 import world.willfrog.agent.platform.dataanalysis.PythonRepairContext;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.wait.WaitGroupIdentity;
 import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agent.platform.workitem.NodeWorkItemMutationResult;
@@ -33,7 +32,6 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
-import world.willfrog.agent.platform.service.PythonRiskReviewService;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 import world.willfrog.agent.tools.compaction.ToolOutputCompactionService;
@@ -82,10 +80,10 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
     // ==================== 完成与失败 ====================
 
     @ParameterizedTest
-    @ValueSource(strings = {"WORKSPACE_DIRTY", "PYTHON_RISK_REJECTED"})
+    @ValueSource(strings = {"WORKSPACE_DIRTY"})
     @SuppressWarnings("unchecked")
     void immediatePythonRefusalKeepsItsFullFailureThroughTheRealDispatchChain(String errorCode) throws Exception {
-        // 真工具生成拒绝正文，真路由器判定 ok=false；只替换数据库、风险评估与远端 RPC 范围。
+        // 真工具生成拒绝正文，真路由器判定 ok=false；只替换数据库与远端 RPC 范围。
         PythonSandboxTools pythonTools = spy(new PythonSandboxTools(objectMapper));
         ReflectionTestUtils.setField(pythonTools, "promptTexts", new world.willfrog.agent.tools.prompt.ProducerPromptTexts(promptFixture.reader()));
         ReflectionTestUtils.setField(pythonTools, "terminalPromptTexts", new world.willfrog.agent.platform.prompt.TerminalResultPromptTexts(promptFixture.reader()));
@@ -103,14 +101,8 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         AgentRunDatasetRegistry datasets = mock(AgentRunDatasetRegistry.class);
         when(datasets.snapshot(RUN_ID)).thenReturn(new AgentRunDatasetSnapshot(List.of(), List.of()));
         ReflectionTestUtils.setField(pythonTools, "agentRunDatasetRegistry", datasets);
-        PythonRiskReviewService review = mock(PythonRiskReviewService.class);
-        when(review.evaluate(any(), any(), any())).thenReturn(new PythonRiskReviewService.Evaluation(
-                !"PYTHON_RISK_REJECTED".equals(errorCode), 90, false));
-        ReflectionTestUtils.setField(pythonTools, "pythonRiskReviewService", review);
-        if ("WORKSPACE_DIRTY".equals(errorCode)) {
-            when(sandbox.acquireWorkspace(any())).thenReturn(AcquireWorkspaceResponse.newBuilder()
-                    .setWorkspaceResult(WorkspaceResult.WORKSPACE_DIRTY).build());
-        }
+        when(sandbox.acquireWorkspace(any())).thenReturn(AcquireWorkspaceResponse.newBuilder()
+                .setWorkspaceResult(WorkspaceResult.WORKSPACE_DIRTY).build());
         AtomicReference<String> originalOutput = new AtomicReference<>();
         doAnswer(invocation -> {
             world.willfrog.alphafrogmicro.common.racing.prompt.PromptText output =
@@ -167,7 +159,6 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
             assertThat(persisted.has("taskId")).isFalse();
             assertThat(member.dispatchProofJson).isNull();
             verify(sandbox, never()).createTask(any());
-            verify(review).evaluate(any(), eq(RUN_ID), eq("print(1)"));
             assertThat(publisher.published).as("拒绝已作为失败终态入库，等待组齐备后可恢复模型回合").hasSize(1);
         } finally {
             AgentContext.clear();
@@ -427,39 +418,6 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
                         && row.resultRefJson != null
                         && row.resultRefJson.contains(WaitMemberResultPayload.PERSIST_FAILED));
         assertThat(publisher.published).isEmpty();
-    }
-
-    @Test
-    void missingRiskReplayEvidenceFinishesTheGroupAndFailsTheNodeWithoutAnotherModelCall() {
-        model.enqueue(AiMessage.from(List.of(
-                toolCall("call-a", "searchWeb", "{}"),
-                toolCall("call-b", "executePython", "{\"code\":\"print(1)\"}"))));
-        dispatcher.requiresOperationId = true;
-        dispatcher.beforeDispatch = () -> {
-            if (dispatcher.inlineDispatched.size() == 1 && dispatcher.dispatched.isEmpty()) {
-                throw new PythonRiskReplayEvidenceMissingException(RUN_ID + ":call-b:1");
-            }
-        };
-
-        DualPoolWaitGroupNodeExecutor.Outcome first = executor.executeSegment(firstSegment(List.of()));
-
-        long groupId = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) first).groupId();
-        assertThat(store.memberRows(groupId)).as("普通工具已经内联完成，等待组里只剩异步作业这一条")
-                .extracting(row -> row.state)
-                .containsExactly(WaitMemberState.FAILED.name());
-        assertThat(store.memberRows(groupId).get(0).resultRefJson)
-                .contains("python_risk_replay_evidence_missing");
-        assertThat(publisher.published).hasSize(1);
-
-        DualPoolWaitGroupNodeExecutor.Outcome resumed = executor.executeSegment(
-                segment(segmentIdentity(1), nextPayload(0, 0)));
-        assertThat(resumed).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Completed.class,
-                completed -> assertThat(completed.resultPatch())
-                        .containsEntry("success", false)
-                        .containsEntry("failureReason", "python_risk_replay_evidence_missing"));
-        assertThat(model.requests).as("风险决定缺少原请求时不再询问模型或重新派发脚本").hasSize(1);
-        assertThat(dispatcher.dispatched).as("异步作业的派发在写证明前中止").isEmpty();
-        assertThat(dispatcher.inlineDispatched).hasSize(1);
     }
 
     // ==================== 结果按原始序号接回 ====================

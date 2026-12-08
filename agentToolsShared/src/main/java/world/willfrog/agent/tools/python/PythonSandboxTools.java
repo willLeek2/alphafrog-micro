@@ -34,11 +34,9 @@ import world.willfrog.agent.platform.finance.FinanceRecordProcessingException;
 import world.willfrog.agent.platform.finance.FinanceToolResultFormatter;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
-import world.willfrog.agent.platform.service.PythonRiskReviewService;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
-import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.tools.finance.FinanceResultModelAdapter;
 import world.willfrog.agent.workflow.AgentRunDatasetCsvWriter;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
@@ -53,7 +51,6 @@ import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
-import com.google.protobuf.util.JsonFormat;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -177,10 +174,6 @@ public class PythonSandboxTools {
 
     @Autowired(required = false)
     private DataAnalysisCapacityProperties dataAnalysisCapacityProperties;
-
-
-    @Autowired
-    private PythonRiskReviewService pythonRiskReviewService;
 
     @Autowired(required = false)
     private ToolJobFaultInjector toolJobFaultInjector;
@@ -631,12 +624,6 @@ public class PythonSandboxTools {
             log.info("Executing python task for run-level ids: primary={}, total={}, datasetCount={}, manifestCount={}, relatedDatasetCount={}",
                     primaryOriginalId, originalIdsToMount.size(), resolvedDatasets.size(), resolvedManifests.size(), relatedDatasets.size());
 
-            // 持久操作号先于工作区取得确定；拒绝的脚本不能创建工作区或沙箱任务。
-            PromptText riskRefusal = reviewPythonBeforeWorkspace(runId, code);
-            if (riskRefusal != null) {
-                return riskRefusal;
-            }
-
             // --- 第五阶段：组装 ExecuteRequest 并创建沙箱任务 ---
             ExecuteRequest.Builder requestBuilder = ExecuteRequest.newBuilder()
                     .setCode(nvl(code))
@@ -752,8 +739,6 @@ public class PythonSandboxTools {
             // 等待成员的后台作业已经交出去了。把它转成工具失败文本会让模型以为这次调用结束，
             // 而库里还没有记下这个成员已经派发，所以原样上抛，由派发器写进成员行。
             throw pending;
-        } catch (PythonRiskReplayEvidenceMissingException missing) {
-            throw missing;
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
             log.error("Execute python tool error", e);
@@ -761,82 +746,6 @@ public class PythonSandboxTools {
             return fail("executePython", "TOOL_ERROR", "Python sandbox invocation error", Map.of("message", nvl(e.getMessage())));
         }
     }
-
-    private PromptText reviewPythonBeforeWorkspace(String runId, String code) {
-        if (pythonRiskReviewService == null) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review service is unavailable", Map.of());
-        }
-        WaitGroupMemberExecutionContext.Snapshot member = WaitGroupMemberExecutionContext.current();
-        String toolCallId = member == null
-                ? AgentContext.getToolCallId() : member.durableToolCallId();
-        if (toolCallId == null || toolCallId.isBlank()) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review requires a durable tool call identity", Map.of());
-        }
-        String operationId;
-        try {
-            operationId = new DataAnalysisOperationIdentity(runId, toolCallId,
-                    DATA_ANALYSIS_ATTEMPT).operationId();
-        } catch (RuntimeException invalidIdentity) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review could not determine the durable operation identity", Map.of());
-        }
-        if (member != null && !operationId.equals(member.expectedOperationId())) {
-            return fail("executePython", "WAIT_GROUP_OPERATION_IDENTITY_MISMATCH",
-                    "The member's persisted operation identity does not match this call", Map.of());
-        }
-        PythonRiskReviewService.Evaluation evaluation;
-        try {
-            evaluation = pythonRiskReviewService.evaluate(operationId, runId, code);
-        } catch (PythonRiskReviewService.Unavailable unavailable) {
-            log.warn("Python 调用前审查不可用：run={} operation={}", runId, operationId, unavailable);
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review is temporarily unavailable", Map.of());
-        }
-        if (!evaluation.allowed()) {
-            return fail("executePython", "PYTHON_RISK_REJECTED",
-                    "Python script was rejected before Sandbox dispatch",
-                    Map.of("risk_score", evaluation.riskScore()));
-        }
-        if (evaluation.reused() && !hasTrustworthyReplayRequest(runId, operationId, code, member)) {
-            throw new PythonRiskReplayEvidenceMissingException(operationId);
-        }
-        return null;
-    }
-
-    private boolean hasTrustworthyReplayRequest(String runId, String operationId, String code,
-                                                WaitGroupMemberExecutionContext.Snapshot member) {
-        String requestJson;
-        try {
-            // 第二版长工具只在等待组成员上下文里执行；没有成员行就没有可核对的完整请求，
-            // 不能退回运行表锚点，那张表在迁移 031 之后已没有这一列。
-            if (member == null || waitGroupStore == null) {
-                return false;
-            }
-            var stored = waitGroupStore.findMemberByOperation(runId, operationId).orElse(null);
-            if (stored == null) {
-                return false;
-            }
-            WaitMemberDispatchProof proof = WaitMemberDispatchProof.fromJson(
-                    objectMapper, stored.getDispatchProofJson()).orElse(null);
-            if (proof == null || !proof.replayable() || !operationId.equals(proof.operationId())) {
-                return false;
-            }
-            requestJson = proof.createRequestJson();
-            if (requestJson == null || requestJson.isBlank()) {
-                return false;
-            }
-            ExecuteRequest.Builder original = ExecuteRequest.newBuilder();
-            JsonFormat.parser().merge(requestJson, original);
-            return operationId.equals(original.getOperationId()) && code.equals(original.getCode());
-        } catch (Exception malformed) {
-            ModelSendBlocks.rethrowIfBlocked(malformed);
-            log.warn("原 Python 完整请求无法确认：run={} operation={}", runId, operationId, malformed);
-            return false;
-        }
-    }
-
 
     // ==================== 两条路径共用的冻结事实 ====================
 

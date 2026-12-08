@@ -32,7 +32,6 @@ import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
 import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -960,8 +959,6 @@ public class ToolRouter {
                 ));
                 default -> PromptText.runtimeData(unsupported(toolName));
             };
-        } catch (PythonRiskReplayEvidenceMissingException missing) {
-            throw missing;
         } catch (ToolJobInjectedInterruption interruption) {
             // 一次性故障演练要求当前 worker 直接退出，不能被统一异常协议改写成工具失败 JSON。
             throw interruption;

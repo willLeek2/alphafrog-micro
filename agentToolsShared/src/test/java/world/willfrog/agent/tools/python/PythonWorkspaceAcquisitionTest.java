@@ -124,7 +124,7 @@ class PythonWorkspaceAcquisitionTest {
     }
 
     @Test
-    void deletingRunDoesNotReviewOrAcquireAWorkspace() throws Exception {
+    void deletingRunDoesNotAcquireAWorkspace() throws Exception {
         Fixture fixture = fixture(true);
         AgentContext.setRunId("run-a");
         when(fixture.runs.isDeletionStarted("run-a")).thenReturn(true);
@@ -134,7 +134,6 @@ class PythonWorkspaceAcquisitionTest {
 
         assertThat(response.path("error").path("code").asText())
                 .isEqualTo("RUN_DELETION_IN_PROGRESS");
-        verify(fixture.review, never()).evaluate(any(), any(), any());
         verify(fixture.sandbox, never()).acquireWorkspace(any(AcquireWorkspaceRequest.class));
         verify(fixture.sandbox, never()).createTask(any(ExecuteRequest.class));
     }
@@ -152,7 +151,6 @@ class PythonWorkspaceAcquisitionTest {
             assertThat(response.path("error").path("code").asText())
                     .isEqualTo("EXPIRED".equals(lifecycle)
                             ? "WORKSPACE_EXPIRED" : "WORKSPACE_CLEANUP_IN_PROGRESS");
-            verify(fixture.review, never()).evaluate(any(), any(), any());
             verify(fixture.sandbox, never()).acquireWorkspace(any(AcquireWorkspaceRequest.class));
         }
     }
@@ -170,11 +168,6 @@ class PythonWorkspaceAcquisitionTest {
     private static Fixture fixture(boolean enabled) {
         AgentContext.setToolCallId("workspace-call");
         PythonSandboxTools tools = new PythonSandboxTools(new ObjectMapper().findAndRegisterModules());
-        world.willfrog.agent.platform.service.PythonRiskReviewService review =
-                mock(world.willfrog.agent.platform.service.PythonRiskReviewService.class);
-        ReflectionTestUtils.setField(tools, "pythonRiskReviewService", review);
-        when(review.evaluate(any(), any(), any())).thenReturn(
-                new world.willfrog.agent.platform.service.PythonRiskReviewService.Evaluation(true, null, false));
         PythonSandboxService sandbox = mock(PythonSandboxService.class);
         AgentRunDatasetRegistry registry = mock(AgentRunDatasetRegistry.class);
         AgentRunMapper runs = mock(AgentRunMapper.class);
@@ -194,11 +187,10 @@ class PythonWorkspaceAcquisitionTest {
         AgentRun run = new AgentRun();
         run.setExt("{\"python_workspace_enabled\":" + enabled + "}");
         when(runs.findByIdForDeployment("run-a", "stable", null)).thenReturn(run);
-        return new Fixture(tools, sandbox, runs, review);
+        return new Fixture(tools, sandbox, runs);
     }
 
     private record Fixture(PythonSandboxTools tools, PythonSandboxService sandbox,
-                           AgentRunMapper runs,
-                           world.willfrog.agent.platform.service.PythonRiskReviewService review) {
+                           AgentRunMapper runs) {
     }
 }
