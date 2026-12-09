@@ -1368,6 +1368,7 @@ public class ToolRouter {
     /**
      * 结果信封表示这次调用没有执行工具，防重计数不算。
      * 当前包括能力关闭（{@code CAPABILITY_DISABLED}）和行情只读库不可用（{@code MARKET_DB_UNAVAILABLE}）。
+     * 这两个错误码只在工具没有执行时返回。
      */
     private boolean isUnexecutedResult(String result) {
         if (result == null || result.isBlank()) {
