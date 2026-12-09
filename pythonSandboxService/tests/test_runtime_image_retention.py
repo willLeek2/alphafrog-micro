@@ -51,8 +51,18 @@ the exact flags the script passes. Fixture env hooks:
                                    and never reaches that branch).
 * ``FAKE_DOCKER_BUILD_IMAGE_ID``   image ID written by the fake
                                    ``docker build --iidfile`` emulation used
-                                   by the docker_build.sh gate tests (BOTH
-                                   build phases write the same ID);
+                                   by the docker_build.sh gate tests for the
+                                   FINAL (phase-2) build;
+* ``FAKE_DOCKER_INSTALL_IMAGE_ID`` image ID written by the same emulation for
+                                   the PHASE-1 ``--target runtime-install``
+                                   build. Unset it falls back to
+                                   ``FAKE_DOCKER_BUILD_IMAGE_ID`` (historical
+                                   behavior: both phases indistinguishable);
+                                   the build gate tests set it to a DISTINCT
+                                   valid image ID so the two phases are
+                                   tellable apart and a post-build label
+                                   read-back aimed at the wrong phase cannot
+                                   see the final image's labels;
 * ``FAKE_DOCKER_FAIL_RUNTIME_FINAL_BUILD`` set to ``1`` fails only the
                                    phase-2 build, after the temporary local
                                    bridge tag exists, so cleanup is testable;
@@ -171,9 +181,14 @@ IMAGE_UNKNOWN = "sha256:" + "07" * 32       # no runtime label -> untouchable
 # Referenced ONLY by terminal tasks (FAILED/CANCELED) -> NOT protected.
 IMAGE_TASK_TERMINAL_ONLY = "sha256:" + "a7" * 32
 
-# Image ID the fake `docker build` records in --iidfile (build gate tests).
-# BOTH build phases (runtime-install stage and final bake) write this same ID.
+# Image ID the fake `docker build` records in --iidfile for the FINAL
+# (phase-2) build (build gate tests).
 FAKE_BUILD_IMAGE_ID = "sha256:" + "de" * 32
+# DISTINCT image ID the fake `docker build` records for the PHASE-1
+# runtime-install stage: with two different IDs the tests can tell WHICH
+# build phase a downstream read-back/scan targeted, and a label read-back
+# pointed at the wrong phase cannot see the final image's labels.
+FAKE_INSTALL_IMAGE_ID = "sha256:" + "ad" * 32
 # A DIFFERENT immutable image ID for target-binding mismatch regressions.
 OTHER_IMAGE_ID = "sha256:" + "d3" * 32
 # Where the mutable :latest tag is retargeted in the SBOM drift regressions:
@@ -295,6 +310,7 @@ case "$cmd" in
       exit 1
     fi
     iid=""
+    build_target=""
     labels_json="{}"
     while [ "$#" -gt 0 ]; do
       arg="$1"
@@ -303,6 +319,10 @@ case "$cmd" in
         --iidfile=*) iid="${arg#--iidfile=}" ;;
         --iidfile)
           if [ "$#" -gt 0 ]; then iid="$1"; shift; fi
+          ;;
+        --target=*) build_target="${arg#--target=}" ;;
+        --target)
+          if [ "$#" -gt 0 ]; then build_target="$1"; shift; fi
           ;;
         --build-arg=*)
           barg="${arg#--build-arg=}"
@@ -350,7 +370,14 @@ case "$cmd" in
           ;;
       esac
     done
-    image_id="${FAKE_DOCKER_BUILD_IMAGE_ID:-sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef}"
+    # 阶段 1（--target runtime-install）与阶段 2（最终镜像）写出不同的镜像
+    # ID：FAKE_DOCKER_INSTALL_IMAGE_ID 未设置时退回 FAKE_DOCKER_BUILD_IMAGE_ID
+    # （历史行为：两个阶段不可区分）。
+    if [ "$build_target" = "runtime-install" ]; then
+      image_id="${FAKE_DOCKER_INSTALL_IMAGE_ID:-${FAKE_DOCKER_BUILD_IMAGE_ID:-sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef}}"
+    else
+      image_id="${FAKE_DOCKER_BUILD_IMAGE_ID:-sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef}"
+    fi
     if [ -n "$iid" ]; then
       printf '%s\n' "$image_id" > "$iid"
     fi
@@ -767,6 +794,11 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
         self.sandbox_service.set_refs([IMAGE_TASK_QUEUED, IMAGE_TASK_RUNNING])
 
         self.env = dict(os.environ)
+        # 开发机外部环境可能残留仿真 docker 的开关（把某个标签写成指定值、
+        # 让某个标签的回读失败），默认一律剔除，只有具体用例需要时再显式设置，
+        # 避免外部环境改变测试的失败分支。
+        for hook in ("FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE", "FAKE_DOCKER_FAIL_LABEL_KEY"):
+            self.env.pop(hook, None)
         self.env["PATH"] = str(tmp) + os.pathsep + self.env.get("PATH", "")
         self.env["DOCKER_CALL_LOG"] = str(self.call_log)
         self.env["FAKE_DOCKER_IMAGES_FILE"] = str(images_file)
@@ -1948,6 +1980,7 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
         # presence/absence of syft deterministic across machines.
         env["PATH"] = str(self.stub_dir) + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
         env["FAKE_DOCKER_BUILD_IMAGE_ID"] = FAKE_BUILD_IMAGE_ID
+        env["FAKE_DOCKER_INSTALL_IMAGE_ID"] = FAKE_INSTALL_IMAGE_ID
         env["SYFT_CALL_LOG"] = str(self.syft_call_log)
         # Round-2 R2-1: the A-canonical method-spec inputs are a hard build
         # material. Point the gate at the fixture directory shipped with the
@@ -2335,11 +2368,13 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
         )
         tag_calls = self.calls_for("tag")
         self.assertEqual(len(tag_calls), 1, f"expected one temporary tag: {tag_calls}")
-        self.assertEqual(tag_calls[0][1], FAKE_BUILD_IMAGE_ID)
+        # 桥接 tag 必须从阶段 1（runtime-install）写出的镜像 ID 创建；两个
+        # 阶段在仿真 docker 里拿到的是不同的镜像 ID。
+        self.assertEqual(tag_calls[0][1], FAKE_INSTALL_IMAGE_ID)
         install_stage_ref = tag_calls[0][2]
         self.assertRegex(
             install_stage_ref,
-            rf"^alphafrog-runtime-install:{FAKE_BUILD_IMAGE_ID.removeprefix('sha256:')}-[0-9]+$",
+            rf"^alphafrog-runtime-install:{FAKE_INSTALL_IMAGE_ID.removeprefix('sha256:')}-[0-9]+$",
         )
         self.assertIn(
             f"AF_RUNTIME_INSTALL_IMAGE={install_stage_ref}",
@@ -2457,7 +2492,7 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
             and f"AF_RUNTIME_INSTALL_IMAGE={install_stage_ref}" in c
             and "runtime-install" not in c
         )
-        tag = first_index(lambda c: c[:2] == ["tag", FAKE_BUILD_IMAGE_ID])
+        tag = first_index(lambda c: c[:2] == ["tag", FAKE_INSTALL_IMAGE_ID])
         tag_inspect = first_index(
             lambda c: c[:4] == ["image", "inspect", "--format", "{{.Id}}"]
             and install_stage_ref in c
@@ -2692,22 +2727,29 @@ class SyftImmutableIdRegressionTest(DockerBuildReleaseGateTest):
         self.assertIn("Deployment completed", result.stdout)
 
     def test_malformed_iidfile_fails_closed_before_phase_bridge_syft_and_mapping(self) -> None:
-        self.write_fake_syft(0)
-        env = self.build_env(
-            BASE_IMAGE_DIGEST=self.BASE_DIGEST,
-            METHOD_SPEC_INDEX_DIGEST=canonical_index_digest(),
-            FAKE_DOCKER_BUILD_IMAGE_ID="sha256:not-a-64-hex-id",
-        )
-        result = self.run_build(env)
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"malformed iidfile ID entered the evidence chain\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("phase-1 --iidfile image ID", result.stderr)
-        self.assertEqual(self.syft_calls(), [])
-        self.assertFalse(MAPPING_FILE.exists())
+        # 两个阶段的 --iidfile ID 都必须通过 sha256 校验：阶段 1 的 ID 在进入
+        # 桥接 tag 之前核对，阶段 2 的 ID 在进入 SBOM/外部映射之前核对。
+        for hook, expected_marker in (
+            ("FAKE_DOCKER_INSTALL_IMAGE_ID", "phase-1 --iidfile image ID"),
+            ("FAKE_DOCKER_BUILD_IMAGE_ID", "phase-2 --iidfile image ID"),
+        ):
+            with self.subTest(hook=hook):
+                self.write_fake_syft(0)
+                env = self.build_env(
+                    BASE_IMAGE_DIGEST=self.BASE_DIGEST,
+                    METHOD_SPEC_INDEX_DIGEST=canonical_index_digest(),
+                    **{hook: "sha256:not-a-64-hex-id"},
+                )
+                result = self.run_build(env)
+                self.assertEqual(
+                    result.returncode,
+                    1,
+                    f"malformed iidfile ID entered the evidence chain\n"
+                    f"stdout={result.stdout}\nstderr={result.stderr}",
+                )
+                self.assertIn(expected_marker, result.stderr)
+                self.assertEqual(self.syft_calls(), [])
+                self.assertFalse(MAPPING_FILE.exists())
 
 
 class DeployLocalImageIdModeTest(RuntimeImageRetentionTestBase):
@@ -2828,6 +2870,11 @@ class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):
     but keeps the real gates (smoke + inventory + post-build OCI label
     read-back) and prints the final immutable Image ID for deploy config."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        # 构建脚本会把产物写到 .runtime-build/，测试结束后清理，不留在工作树里。
+        self.addCleanup(shutil.rmtree, str(RUNTIME_BUILD_DIR), True)
+
     def build_env_local(self, **overrides: str) -> dict:
         env = dict(self.env)
         for key in (
@@ -2841,6 +2888,7 @@ class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):
         env["USE_PROXY"] = "0"
         env["PATH"] = str(self.stub_dir) + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
         env["FAKE_DOCKER_BUILD_IMAGE_ID"] = FAKE_BUILD_IMAGE_ID
+        env["FAKE_DOCKER_INSTALL_IMAGE_ID"] = FAKE_INSTALL_IMAGE_ID
         env["METHOD_SPEC_CANONICAL_DIR"] = str(CANONICAL_FIXTURES_DIR)
         env.update(overrides)
         return env
@@ -2877,6 +2925,70 @@ class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):
         self.assertIn(
             "runtime OCI labels verified: platformScriptsDigest, librarySetDigest, packageApis",
             result.stdout,
+        )
+
+    @staticmethod
+    def _label_key_of(call: list[str]) -> str:
+        """从仿真 docker 调用记录的 --format 参数里取出被回读的标签名。"""
+        for token in call:
+            if token.startswith('"') and token.endswith('"}}'):
+                return token[1:-3]
+        return ""
+
+    def test_label_read_back_inspects_the_final_stage_image_id(self) -> None:
+        # 两个构建阶段在仿真 docker 里拿到不同的镜像 ID：阶段 1
+        # （runtime-install）是 FAKE_INSTALL_IMAGE_ID，阶段 2 是
+        # FAKE_BUILD_IMAGE_ID。构建后的标签回读必须逐条作用在阶段 2 写出的
+        # 最终镜像 ID 上；如果回读被改到阶段 1 的镜像上，这里会查不到标签、
+        # 本用例与三个标签比对用例都会失败。
+        env = self.build_env_local()
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
+        install_iid_file = RUNTIME_BUILD_DIR / "image-install-stage-id"
+        self.assertTrue(
+            install_iid_file.is_file(), "阶段 1 未写出 image-install-stage-id"
+        )
+        self.assertEqual(
+            install_iid_file.read_text(encoding="utf-8").strip(),
+            FAKE_INSTALL_IMAGE_ID,
+            "阶段 1 的 --iidfile 必须记录安装阶段自己的镜像 ID",
+        )
+        self.assertEqual(
+            IIDFILE.read_text(encoding="utf-8").strip(),
+            FAKE_BUILD_IMAGE_ID,
+            "阶段 2 的 --iidfile 必须记录最终镜像 ID",
+        )
+        read_backs = [
+            call
+            for call in self.docker_calls()
+            if call[:2] == ["image", "inspect"] and "{{index" in call
+        ]
+        self.assertEqual(
+            len(read_backs),
+            3,
+            f"expected exactly three label read-back calls: {read_backs}",
+        )
+        self.assertEqual(
+            sorted(self._label_key_of(call) for call in read_backs),
+            sorted(
+                [
+                    "com.alphafrog.runtime.platformScriptsDigest",
+                    "com.alphafrog.librarySetDigest",
+                    "com.alphafrog.runtime.packageApis",
+                ]
+            ),
+            f"label read-back must cover exactly the three OCI labels: {read_backs}",
+        )
+        for call in read_backs:
+            self.assertEqual(
+                call[-1],
+                FAKE_BUILD_IMAGE_ID,
+                f"label read-back must inspect the FINAL stage image ID: {call}",
+            )
+        self.assertNotIn(
+            FAKE_INSTALL_IMAGE_ID,
+            [call[-1] for call in read_backs],
+            "label read-back must never inspect the phase-1 runtime-install image",
         )
 
     def test_package_apis_label_left_unexpanded_fails_the_build(self) -> None:
