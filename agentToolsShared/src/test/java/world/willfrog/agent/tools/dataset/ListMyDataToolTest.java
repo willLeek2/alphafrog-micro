@@ -7,6 +7,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
@@ -20,7 +21,11 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -345,5 +350,19 @@ class ListMyDataToolTest {
         assertEquals(1, entry.path("number").asInt());
         assertTrue(entry.has("bytes"));
         assertTrue(entry.has("metadataStatus"));
+    }
+
+    @Test
+    void datasetListWithoutKeywordDoesNotCallListMyDataObjects() throws Exception {
+        when(registry.snapshot("run-1")).thenReturn(snapshot());
+        DataFrogObjectClient client = mock(DataFrogObjectClient.class);
+        tool.setDataFrogObjectClient(client);
+        String result = tool.listMyData("dataset", null, null, null, null, null, null, null);
+        JsonNode root = mapper.readTree(result);
+        assertTrue(root.path("ok").asBoolean(), "expected ok=true; got: " + result);
+        assertEquals(3, root.path("data").path("total_matched").asInt());
+        assertEquals(3, root.path("data").path("entries").size());
+        verify(client, never()).listMyDataObjects(anyString());
+        verify(client, times(0)).listMyDataObjects(anyString());
     }
 }

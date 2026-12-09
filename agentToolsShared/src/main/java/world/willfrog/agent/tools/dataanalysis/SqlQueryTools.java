@@ -29,6 +29,9 @@ import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
+import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
+import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
+import world.willfrog.agent.workflow.DatasetPersistedEvent;
 import world.willfrog.agent.tools.python.DataAnalysisCapacityProperties;
 import world.willfrog.agent.tools.python.PythonSandboxJobMeteringAdapter;
 import world.willfrog.agent.tools.python.PythonSandboxJobPort;
@@ -143,6 +146,15 @@ public class SqlQueryTools {
     private AgentRunDatasetRegistry agentRunDatasetRegistry;
 
     @Autowired(required = false)
+    private DataFrogObjectClient dataFrogObjectClient;
+
+    @Autowired(required = false)
+    private PlatformObjectContentCache platformObjectContentCache;
+
+    @Autowired(required = false)
+    private org.springframework.context.ApplicationEventPublisher eventPublisher;
+
+    @Autowired(required = false)
     private DebugObservabilityService debugObservabilityService;
 
     @Autowired(required = false)
@@ -227,6 +239,7 @@ public class SqlQueryTools {
 
     private PromptText executeQueryInternal(String sql, String datasetIds, String productTier, String queryTarget) {
         long toolStartMs = System.currentTimeMillis();
+        List<java.nio.file.Path> pinnedCachePaths = new ArrayList<>();
         try {
             // --- 档位解析： blank 默认 INTERACTIVE；未知档位直接拒，带上合法名单。 ---
             String tier = productTier == null || productTier.isBlank()
@@ -257,7 +270,7 @@ public class SqlQueryTools {
                                 "retryable", true));
             }
 
-            // --- 入参编号解析：dataset_ids 是当前 Run 内的局部整数编号。 ---
+            // --- 入参编号解析：整数、已登记原始 dataset_id，以及尚未挂载的 ds_。 ---
             String[] parsedDatasetNumbers = RunLevelIdResolver.parseIds(datasetIds);
             if (parsedDatasetNumbers.length == 0) {
                 return fail("MISSING_IDS", "dataset_ids is empty; at least one is required",
@@ -271,9 +284,11 @@ public class SqlQueryTools {
                         Map.of("run_id", runId == null ? "" : runId));
             }
             List<AgentRunDatasetEntry> resolvedDatasets = new ArrayList<>();
-            List<Map<String, Object>> illegalRefs = new ArrayList<>();
-            RunLevelIdResolver.resolveRunLevelNumbers(parsedDatasetNumbers, registry, runId, "dataset",
-                    resolvedDatasets, illegalRefs, false);
+            RunLevelIdResolver.FlexibleIdResolution flexible =
+                    RunLevelIdResolver.resolveFlexibleIds(
+                            parsedDatasetNumbers, registry, runId, "dataset", false);
+            resolvedDatasets.addAll(flexible.resolved());
+            List<Map<String, Object>> illegalRefs = new ArrayList<>(flexible.illegal());
             if (!illegalRefs.isEmpty()) {
                 Map<String, Object> details = new LinkedHashMap<>();
                 details.put("illegal_dataset_refs", illegalRefs);
@@ -282,6 +297,17 @@ public class SqlQueryTools {
                 return fail("ILLEGAL_RUN_LEVEL_IDS",
                         policy("sqlIllegalRunIdsAdvice"),
                         details);
+            }
+            if (!flexible.unmountedPlatformObjectIds().isEmpty()) {
+                try {
+                    resolvedDatasets.addAll(mountUnmountedPlatformObjects(
+                            runId, flexible.unmountedPlatformObjectIds(), pinnedCachePaths));
+                } catch (IllegalStateException mountFailure) {
+                    return fail("PLATFORM_OBJECT_UNAVAILABLE",
+                            mountFailure.getMessage(),
+                            Map.of("retryable", true,
+                                    "platform_object_ids", flexible.unmountedPlatformObjectIds()));
+                }
             }
 
             WaitGroupMemberExecutionContext.Snapshot waitGroupMember =
@@ -311,7 +337,40 @@ public class SqlQueryTools {
             observability().emitToolTotal(toolStartMs, "ERROR", "TOOL_ERROR");
             return fail("TOOL_ERROR", "Query sandbox invocation error",
                     Map.of("message", e.getMessage() == null ? "" : e.getMessage()));
+        } finally {
+            if (platformObjectContentCache != null) {
+                for (java.nio.file.Path pinned : pinnedCachePaths) {
+                    platformObjectContentCache.endSandboxCopy(pinned);
+                }
+            }
         }
+    }
+
+    private List<AgentRunDatasetEntry> mountUnmountedPlatformObjects(
+            String runId, List<String> platformObjectIds, List<java.nio.file.Path> pinnedCachePaths) {
+        if (dataFrogObjectClient == null || eventPublisher == null || platformObjectContentCache == null
+                || agentRunDatasetRegistry == null) {
+            throw new IllegalStateException(
+                    "Platform object channel is not wired; ds_ ids cannot be mounted in this deployment");
+        }
+        List<AgentRunDatasetEntry> mounted = new ArrayList<>(platformObjectIds.size());
+        for (String objectId : platformObjectIds) {
+            world.willfrog.datafrog.idl.DataObjectCard card = dataFrogObjectClient.getDataObject(objectId);
+            java.nio.file.Path csvPath = platformObjectContentCache.resolve(
+                    objectId, card.getCurrentVersion(), card.getContentChecksum());
+            platformObjectContentCache.beginSandboxCopy(csvPath);
+            pinnedCachePaths.add(csvPath);
+            eventPublisher.publishEvent(new DatasetPersistedEvent(
+                    this, runId, objectId, csvPath.toString(), null, csvPath.getFileName().toString(),
+                    DatasetPersistedEvent.SOURCE_PLATFORM_OBJECT));
+            AgentRunDatasetEntry entry = agentRunDatasetRegistry.snapshot(runId).datasets().stream()
+                    .filter(e -> objectId.equals(e.originalId()))
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Platform object CSV was not registered into the run registry: " + objectId));
+            mounted.add(entry);
+        }
+        return mounted;
     }
 
     /**

@@ -962,26 +962,18 @@ public class ToolRouter {
                 case "promoteDatasetToPlatform" -> promoteDatasetTool == null
                         ? PromptText.runtimeData(promoteUnavailable(toolName))
                         : selectOutput(classified, () -> promoteDatasetTool.promoteDatasetToPlatform(
-                                toIntOrNull(params.get("dataset_number"), params.get("datasetNumber"), params.get("arg0")),
+                                str(params.get("dataset_id"), params.get("datasetId"),
+                                        params.get("dataset_number"), params.get("datasetNumber"),
+                                        params.get("arg0")),
                                 str(params.get("name"), params.get("arg1")),
-                                str(params.get("description"), params.get("arg2")),
-                                str(params.get("semantic_refs"), params.get("semanticRefs"), params.get("arg3")),
-                                str(params.get("primary_key"), params.get("primaryKey"), params.get("arg4")),
-                                str(params.get("coverage_scope"), params.get("coverageScope"), params.get("arg5")),
-                                str(params.get("coverage_start"), params.get("coverageStart"), params.get("arg6")),
-                                str(params.get("coverage_end"), params.get("coverageEnd"), params.get("arg7")),
-                                str(params.get("frequency"), params.get("arg8"))
+                                str(params.get("description"), params.get("arg2"))
                 ),
                         () -> promoteDatasetTool.promoteDatasetToPlatformPrompt(
-                                toIntOrNull(params.get("dataset_number"), params.get("datasetNumber"), params.get("arg0")),
+                                str(params.get("dataset_id"), params.get("datasetId"),
+                                        params.get("dataset_number"), params.get("datasetNumber"),
+                                        params.get("arg0")),
                                 str(params.get("name"), params.get("arg1")),
-                                str(params.get("description"), params.get("arg2")),
-                                str(params.get("semantic_refs"), params.get("semanticRefs"), params.get("arg3")),
-                                str(params.get("primary_key"), params.get("primaryKey"), params.get("arg4")),
-                                str(params.get("coverage_scope"), params.get("coverageScope"), params.get("arg5")),
-                                str(params.get("coverage_start"), params.get("coverageStart"), params.get("arg6")),
-                                str(params.get("coverage_end"), params.get("coverageEnd"), params.get("arg7")),
-                                str(params.get("frequency"), params.get("arg8"))
+                                str(params.get("description"), params.get("arg2"))
                 ));
                 case "rereadToolResult" -> selectOutput(classified, () -> rereadToolHandler.reread(
                         str(params.get("rawRef"), params.get("raw_ref"), params.get("arg0")),

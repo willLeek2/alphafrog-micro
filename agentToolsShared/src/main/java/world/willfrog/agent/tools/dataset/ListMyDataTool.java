@@ -248,10 +248,6 @@ public class ListMyDataTool {
             data.put("offset", off);
             data.put("limit", lim);
             data.put("entries", entries);
-            // 014-data-04：dataset 模式附带平台数据对象区（当前用户自己的对象，只以 ds_ 标识展示）。
-            if ("dataset".equals(qType)) {
-                attachPlatformObjects(data);
-            }
             return ok(data);
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
@@ -320,10 +316,6 @@ public class ListMyDataTool {
             data.put("offset", off);
             data.put("limit", lim);
             data.put("entries", entries);
-            // 014-data-04：dataset 模式附带平台数据对象区（当前用户自己的对象，只以 ds_ 标识展示）。
-            if ("dataset".equals(qType)) {
-                attachPlatformObjects(data);
-            }
             return ok(data);
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
