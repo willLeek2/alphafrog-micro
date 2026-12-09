@@ -25,13 +25,27 @@ _TESTS = os.path.dirname(os.path.abspath(__file__))
 if _TESTS not in sys.path:
     sys.path.insert(0, _TESTS)
 
-# Registry swap: metric calls resolve identity through the generated bindings,
-# so materialize the build products (real generator) before any metric runs.
-from bindings_build_setup import ensure_generated_bindings  # noqa: E402
-
-ensure_generated_bindings()
-
-from alphafrog_finance import cagr, annualized_volatility, sharpe, FinanceMetricResult
+from alphafrog_finance import (
+    ah_premium,
+    annualized_volatility,
+    cagr,
+    cb_daily_return,
+    cb_premium,
+    dividend_yield,
+    drawdown_sortino_calmar,
+    dupont_roe,
+    etf_adj_return,
+    forward_pe_peg,
+    free_float_turnover,
+    fund_accum_nav_return,
+    index_pe_pb,
+    moving_average,
+    price_momentum,
+    price_to_book,
+    rolling_pe,
+    sharpe,
+    FinanceMetricResult,
+)
 
 _FIXTURE_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "fixtures", "metrics-golden-v1.json"
@@ -180,49 +194,58 @@ class TestChecks(unittest.TestCase):
                     self.assertIs(result.checks[key], True)
 
 
+class TestPublicExports(unittest.TestCase):
+    def test_eighteen_functions_importable(self):
+        names = [
+            "cagr",
+            "annualized_volatility",
+            "sharpe",
+            "rolling_pe",
+            "price_to_book",
+            "index_pe_pb",
+            "dividend_yield",
+            "free_float_turnover",
+            "dupont_roe",
+            "forward_pe_peg",
+            "price_momentum",
+            "moving_average",
+            "etf_adj_return",
+            "fund_accum_nav_return",
+            "cb_daily_return",
+            "drawdown_sortino_calmar",
+            "cb_premium",
+            "ah_premium",
+        ]
+        import alphafrog_finance as pkg
+        for name in names:
+            self.assertIn(name, pkg.__all__)
+            self.assertTrue(callable(getattr(pkg, name)))
+
+
 class TestCanonicalParametersEcho(unittest.TestCase):
-    """ITEM 1 (codex must-fix 0c147646): the canonical required parameter
-    ``returns`` (contract §3.5 parameter table; the A-side narrative template
-    references {returns}) must be part of ``parameters`` so the projector and
-    any consumer can reproduce the exact computed value from parameters alone.
-    """
+    """计算结果的 parameters 不再回写整条输入序列。"""
 
     _RETURNS6 = [0.01, -0.02, 0.015, 0.005, -0.01, 0.02]
 
-    def test_volatility_full_sample_echoes_returns(self):
+    def test_volatility_full_sample_does_not_echo_returns(self):
         result = annualized_volatility(self._RETURNS6, periods_per_year=12)
-        self.assertEqual(
-            dict(result.parameters),
-            {"returns": self._RETURNS6, "periodsPerYear": 12},
-        )
+        self.assertEqual(dict(result.parameters), {"periodsPerYear": 12})
+        self.assertNotIn("returns", result.parameters)
 
-    def test_volatility_window_echoes_original_series_and_window(self):
+    def test_volatility_window_keeps_window_without_series(self):
         result = annualized_volatility(self._RETURNS6, periods_per_year=12, window=4)
         self.assertEqual(
             dict(result.parameters),
-            {"returns": self._RETURNS6, "periodsPerYear": 12, "window": 4},
+            {"periodsPerYear": 12, "window": 4},
         )
-        # The echo is the ORIGINAL full series, not the truncated tail; the
-        # stored combination stays consistent with canonical returns+window.
-        self.assertEqual(len(result.parameters["returns"]), len(self._RETURNS6))
+        self.assertNotIn("returns", result.parameters)
 
-    def test_volatility_parameters_reproduce_exact_value(self):
-        result = annualized_volatility(self._RETURNS6, periods_per_year=12, window=4)
-        p = result.parameters
-        series = p["returns"][-p["window"]:]
-        recon = statistics.stdev(series) * math.sqrt(p["periodsPerYear"])
-        self.assertTrue(
-            math.isclose(recon, result.value, rel_tol=_REL_TOL, abs_tol=_ABS_TOL),
-            f"reproduced {recon!r} != computed {result.value!r}",
-        )
-
-    def test_sharpe_echoes_returns_in_canonical_order(self):
+    def test_sharpe_does_not_echo_returns(self):
         returns = [0.012, -0.008, 0.021, 0.004, 0.011]
         result = sharpe(returns, risk_free_rate=0.02, periods_per_year=252)
         self.assertEqual(
             dict(result.parameters),
             {
-                "returns": returns,
                 "riskFreeRate": 0.02,
                 "riskFreeRateConvention": "annual",
                 "ddof": 1,
@@ -230,23 +253,7 @@ class TestCanonicalParametersEcho(unittest.TestCase):
                 "returnConvention": "arithmetic",
             },
         )
-        self.assertEqual(list(result.parameters.keys())[0], "returns")
-
-    def test_sharpe_parameters_reproduce_exact_value(self):
-        returns = [0.012, -0.008, 0.021, 0.004, 0.011]
-        result = sharpe(returns, risk_free_rate=0.02, periods_per_year=252)
-        p = result.parameters
-        rf_period = p["riskFreeRate"] / p["periodsPerYear"]
-        excess = [r - rf_period for r in p["returns"]]
-        recon = (
-            statistics.fmean(excess)
-            / statistics.stdev(excess)
-            * math.sqrt(p["periodsPerYear"])
-        )
-        self.assertTrue(
-            math.isclose(recon, result.value, rel_tol=_REL_TOL, abs_tol=_ABS_TOL),
-            f"reproduced {recon!r} != computed {result.value!r}",
-        )
+        self.assertNotIn("returns", result.parameters)
 
 
 class TestMethodIdentityFactory(unittest.TestCase):

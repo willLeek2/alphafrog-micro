@@ -26,12 +26,6 @@ _TESTS = os.path.dirname(os.path.abspath(__file__))
 if _TESTS not in sys.path:
     sys.path.insert(0, _TESTS)
 
-# Registry swap: metric calls resolve identity through the generated bindings,
-# so materialize the build products (real generator) before any metric runs.
-from bindings_build_setup import ensure_generated_bindings  # noqa: E402
-
-ensure_generated_bindings()
-
 from alphafrog_finance import (
     FinanceMetricResult,
     annualized_volatility,
@@ -70,8 +64,9 @@ _SPECS = {
 
 
 def _payload_of(line: str) -> str:
-    assert line.startswith(MARKER), f"line lacks marker: {line!r}"
-    return line[len(MARKER):]
+    if line.startswith(MARKER):
+        return line[len(MARKER):]
+    return line
 
 
 class ReportingTestBase(unittest.TestCase):
@@ -120,7 +115,7 @@ class TestReport(ReportingTestBase):
         )
         self.assertEqual(stdout, line + "\n")
         self.assertEqual(stdout.count("\n"), 1)
-        self.assertTrue(line.startswith(MARKER))
+        self.assertFalse(line.startswith(MARKER))
 
     def test_field_order_matches_canonical_library_record(self):
         with open(_CANONICAL_FIXTURE, encoding="utf-8") as fh:
@@ -360,22 +355,20 @@ class TestDigestRoundTrip(ReportingTestBase):
 
 
 class TestReportParametersEchoIncludingReturns(ReportingTestBase):
-    """ITEM 1 (codex must-fix 0c147646): the emitted record must echo
-    ``parameters`` EXACTLY as computed, including the canonical required
-    ``returns`` sequence (contract §3.5 parameter table)."""
+    """report() 打印计算结果的 parameters，其中不再含整条输入序列。"""
 
-    def test_volatility_record_echoes_returns_and_window_exactly(self):
+    def test_volatility_record_does_not_echo_returns(self):
         returns = [0.01, -0.02, 0.015, 0.005, -0.01, 0.02]
         result = annualized_volatility(returns, periods_per_year=12, window=4)
         line, _ = self.capture_report(result)
         record = json.loads(_payload_of(line))
         self.assertEqual(
             record["parameters"],
-            {"returns": returns, "periodsPerYear": 12, "window": 4},
+            {"periodsPerYear": 12, "window": 4},
         )
         self.assertEqual(record["methodId"], "finance.risk.annualized_volatility")
 
-    def test_sharpe_record_echoes_returns_exactly(self):
+    def test_sharpe_record_does_not_echo_returns(self):
         returns = [0.012, -0.008, 0.021, 0.004, 0.011]
         result = sharpe(returns, risk_free_rate=0.02, periods_per_year=252)
         line, _ = self.capture_report(result)
@@ -383,7 +376,6 @@ class TestReportParametersEchoIncludingReturns(ReportingTestBase):
         self.assertEqual(
             record["parameters"],
             {
-                "returns": returns,
                 "riskFreeRate": 0.02,
                 "riskFreeRateConvention": "annual",
                 "ddof": 1,

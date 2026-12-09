@@ -31,8 +31,8 @@ class PythonSandboxToolsDescriptionRegressionTest {
                 "tool description 必须提示可把金融问题原始表达交给 resolveFinanceMethods");
         assertTrue(desc.contains("unresolved boundaries") || desc.contains("未解决边界") || desc.contains("do not invent"),
                 "tool description 必须提示候选有未解决边界时不能擅自补造");
-        assertTrue(desc.contains("source_resolver_tool_call_id") || desc.contains("resolverToolCallId"),
-                "tool description 必须提示显式传递 source_resolver_tool_call_id");
+        assertFalse(desc.contains("source_resolver_tool_call_id") || desc.contains("resolverToolCallId"),
+                "tool description 不得再要求回传 resolverToolCallId");
     }
 
     @Test
