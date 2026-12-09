@@ -47,6 +47,7 @@ import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 import world.willfrog.agent.workflow.DatasetPersistedEvent;
 import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
+import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
 import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
 import world.willfrog.alphafrogmicro.sandbox.idl.*;
@@ -55,11 +56,8 @@ import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvide
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
 import com.google.protobuf.util.JsonFormat;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -96,15 +94,8 @@ public class PythonSandboxTools {
      */
     private static final int DATA_ANALYSIS_ATTEMPT = 1;
 
-    /**
-     * 平台数据对象标识前缀（014-data-04）：dataset_ids 里 ds_ 前缀 token 走平台对象分支，
-     * 纯数字 token 走原 run 级编号路径；两套标识互不混用。
-     */
-    private static final String PLATFORM_OBJECT_ID_PREFIX = "ds_";
     /** 平台对象 CSV 副本的持久化登记 TTL（小时）：与 DatasetRegistry 既有口径一致，12h。 */
     private static final long PLATFORM_OBJECT_ARTIFACT_TTL_HOURS = 12L;
-    /** 平台对象名做文件名的长度上限（防超长名打爆文件系统）。 */
-    private static final int PLATFORM_OBJECT_NAME_MAX_CHARS = 64;
 
     /**
      * 写给模型的完整说明只维护在 classpath 权威文件里。
@@ -140,6 +131,10 @@ public class PythonSandboxTools {
     @Autowired(required = false)
     private DataFrogObjectClient dataFrogObjectClient;
 
+    /** 平台对象本地缓存：挂载时按 (objectId, version, contentChecksum) 复用已落盘 CSV。 */
+    @Autowired(required = false)
+    private PlatformObjectContentCache platformObjectContentCache;
+
     /** 014-data-04：平台对象 CSV 经 DatasetPersistedEvent 登记进当前 run（与取数工具同一入口）。 */
     @Autowired(required = false)
     private ApplicationEventPublisher eventPublisher;
@@ -155,14 +150,6 @@ public class PythonSandboxTools {
      */
     @Autowired(required = false)
     private RunOutputArtifactHarvester runOutputArtifactHarvester;
-
-    /**
-     * 014-data-04：平台对象 CSV 落盘根。与取数工具 dataset 共用同一存储根
-     * （agent.tools.market-data.dataset.database-fetched-path），沙箱 runner 能直接按
-     * source_path cp，沙箱服务与 Dubbo 契约零改动。
-     */
-    @Value("${agent.tools.market-data.dataset.database-fetched-path:/data/database_fetched}")
-    private String platformObjectStorageRoot;
 
     @Autowired
     private AgentRunMapper agentRunMapper;
@@ -428,6 +415,7 @@ public class PythonSandboxTools {
 
     private PromptText executePythonInternal(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
         long toolStartMs = System.currentTimeMillis();
+        List<java.nio.file.Path> pinnedCachePaths = new ArrayList<>();
         try {
             long prepareStartMs = System.currentTimeMillis();
 
@@ -435,22 +423,6 @@ public class PythonSandboxTools {
             // LLM 可能传入逗号分隔数字，也可能传入 JSON 数组形态（如 "[1, 3]"），统一经 parseDatasetIds 规范化。
             String[] parsedDatasetNumbers = parseDatasetIds(dataset_ids);
             String[] parsedManifestNumbers = parseDatasetIds(manifest_ids);
-            // 014-data-04 两套标识分流：ds_ 前缀 token 是 DataFrog 平台数据对象，走平台对象分支；
-            // 其余 token 维持原 run 级编号语义不动。混传（数字 + ds_）支持，任一 ds_ 解析/校验
-            // 失败则整个调用结构化失败，不创建沙箱任务。
-            String[] runLevelDatasetTokens = new String[parsedDatasetNumbers.length];
-            int runLevelTokenCount = 0;
-            List<String> platformObjectIds = new ArrayList<>();
-            for (String token : parsedDatasetNumbers) {
-                if (token != null && token.startsWith(PLATFORM_OBJECT_ID_PREFIX)) {
-                    if (!platformObjectIds.contains(token)) {
-                        platformObjectIds.add(token);
-                    }
-                } else {
-                    runLevelDatasetTokens[runLevelTokenCount++] = token;
-                }
-            }
-            String[] numericDatasetTokens = java.util.Arrays.copyOf(runLevelDatasetTokens, runLevelTokenCount);
 
             // --- 第二阶段：读取当前 agent 运行的 registry 快照 ---
             // dataset_ids 与 manifest_ids 均为当前 agent 运行内的局部编号（由 listMyData 分配），
@@ -501,8 +473,11 @@ public class PythonSandboxTools {
             List<Map<String, Object>> illegalDatasetRefs = new ArrayList<>();
             List<Map<String, Object>> illegalManifestRefs = new ArrayList<>();
 
-            resolveRunLevelNumbers(numericDatasetTokens, registry, runId, "dataset",
-                    resolvedDatasets, illegalDatasetRefs, false);
+            RunLevelIdResolver.FlexibleIdResolution flexibleDatasets =
+                    RunLevelIdResolver.resolveFlexibleIds(
+                            parsedDatasetNumbers, registry, runId, "dataset", false);
+            resolvedDatasets.addAll(flexibleDatasets.resolved());
+            illegalDatasetRefs.addAll(flexibleDatasets.illegal());
             resolveRunLevelNumbers(parsedManifestNumbers, registry, runId, "manifest",
                     resolvedManifests, illegalManifestRefs, true);
 
@@ -517,15 +492,12 @@ public class PythonSandboxTools {
                         details);
             }
 
-            // --- 第二阶段附加：ds_ 平台数据对象解析（014-data-04）---
-            // 拉全量 part 过 content_checksum 校验（fail-closed）→ parquet 转 CSV（对象名.csv）→
-            // 经 DatasetPersistedEvent 登记为本 run 条目（来源 platform_object）。此后与 run 级
-            // 数据集同链路：originalId 汇总进 originalIdsToMount、路径映射 CSV 加一行
-            // （沙箱内文件名 = 对象名.csv）。挂载顺序：数字 token 条目在前，ds_ 条目按入参顺序随后。
-            if (!platformObjectIds.isEmpty()) {
+            // 尚未挂载的 ds_ 走平台对象本地缓存；已在本 run 登记过的 ds_ 由 resolveFlexibleIds 按 originalId 命中。
+            if (!flexibleDatasets.unmountedPlatformObjectIds().isEmpty()) {
                 List<AgentRunDatasetEntry> platformDatasets;
                 try {
-                    platformDatasets = resolvePlatformObjects(runId, platformObjectIds);
+                    platformDatasets = resolvePlatformObjects(
+                            runId, flexibleDatasets.unmountedPlatformObjectIds(), pinnedCachePaths);
                 } catch (PlatformObjectResolutionException resolutionFailure) {
                     return fail("executePython", resolutionFailure.code(),
                             resolutionFailure.getMessage(), resolutionFailure.details());
@@ -763,6 +735,12 @@ public class PythonSandboxTools {
             log.error("Execute python tool error", e);
             emitSandboxToolTotal(toolStartMs, "ERROR", "TOOL_ERROR");
             return fail("executePython", "TOOL_ERROR", "Python sandbox invocation error", Map.of("message", nvl(e.getMessage())));
+        } finally {
+            if (platformObjectContentCache != null) {
+                for (java.nio.file.Path pinned : pinnedCachePaths) {
+                    platformObjectContentCache.endSandboxCopy(pinned);
+                }
+            }
         }
     }
 
@@ -1116,81 +1094,52 @@ public class PythonSandboxTools {
      *
      * @return 每个对象对应的 run 级 dataset 条目（registry 已分配编号）
      */
-    private List<AgentRunDatasetEntry> resolvePlatformObjects(String runId, List<String> platformObjectIds) {
-        if (dataFrogObjectClient == null || eventPublisher == null) {
+    private List<AgentRunDatasetEntry> resolvePlatformObjects(
+            String runId, List<String> platformObjectIds, List<java.nio.file.Path> pinnedCachePaths) {
+        if (dataFrogObjectClient == null || eventPublisher == null || platformObjectContentCache == null) {
             throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CHANNEL_UNAVAILABLE",
                     "Platform object channel is not wired; ds_ ids cannot be mounted in this deployment",
                     Map.of("platform_object_ids", platformObjectIds));
         }
         List<AgentRunDatasetEntry> resolved = new ArrayList<>(platformObjectIds.size());
         for (String objectId : platformObjectIds) {
-            resolved.add(mountPlatformObject(runId, objectId));
+            resolved.add(mountPlatformObject(runId, objectId, pinnedCachePaths));
         }
         return resolved;
     }
 
-    /** 单个平台对象的「拉取 → 校验 → 转 CSV → 登记」全流程；任一步失败抛 PlatformObjectResolutionException。 */
-    private AgentRunDatasetEntry mountPlatformObject(String runId, String objectId) {
-        // part 临时目录按调用唯一：不同 run / 不同版本并发挂同一对象时互不踩踏。
-        Path partsDir = Paths.get(platformObjectStorageRoot, "platform_objects", objectId,
-                "parts-" + java.util.UUID.randomUUID());
-        DataFrogObjectClient.ObjectContent content;
+    /** 单个平台对象：缓存命中复用路径，未命中则下载转换后原子落盘，再登记为本 run 条目。 */
+    private AgentRunDatasetEntry mountPlatformObject(
+            String runId, String objectId, List<java.nio.file.Path> pinnedCachePaths) {
+        world.willfrog.datafrog.idl.DataObjectCard card;
         try {
-            content = dataFrogObjectClient.readAllObjectData(objectId, 0, partsDir);
-        } catch (DataFrogObjectClient.ChecksumMismatchException mismatch) {
-            // fail-closed：拼接字节与登记卡 content_checksum 不一致，宁可报错不挂错文件。
-            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CHECKSUM_MISMATCH",
-                    "Platform object content checksum mismatch; refuse to mount corrupted data",
-                    Map.of("object_id", objectId,
-                            "expected_checksum", mismatch.expected(),
-                            "actual_checksum", mismatch.actual()));
+            card = dataFrogObjectClient.getDataObject(objectId);
         } catch (RuntimeException readFailure) {
             throw new PlatformObjectResolutionException("PLATFORM_OBJECT_UNAVAILABLE",
                     "Platform object is unavailable: " + readFailure.getMessage(),
                     Map.of("object_id", objectId));
         }
-
-        String csvBaseName = platformObjectFileName(content.card().getName(), objectId);
-        Path objectDir = Paths.get(platformObjectStorageRoot, "platform_objects", objectId,
-                "v" + content.version());
-        Path csvPath = objectDir.resolve(csvBaseName + ".csv");
+        int version = card.getCurrentVersion();
+        String checksum = card.getContentChecksum();
+        Path csvPath;
         try {
-            dataFrogObjectClient.parquetToCsv(content.partFiles(), csvPath);
-        } catch (RuntimeException convertFailure) {
-            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CONVERT_FAILED",
-                    "Failed to convert platform object parquet to CSV: " + convertFailure.getMessage(),
-                    Map.of("object_id", objectId));
-        } finally {
-            // part 临时文件转换完即删（尽力清理，失败不阻断主流程）。
-            for (Path partFile : content.partFiles()) {
-                try {
-                    Files.deleteIfExists(partFile);
-                } catch (IOException cleanupFailure) {
-                    log.warn("平台对象 part 临时文件清理失败: {}", partFile, cleanupFailure);
-                }
-            }
-            try {
-                Files.deleteIfExists(partsDir);
-            } catch (IOException dirCleanupFailure) {
-                log.warn("平台对象 part 临时目录清理失败: {}", partsDir, dirCleanupFailure);
-            }
-        }
-
-        // rowCount 伴随元数据：容量准入的行数来源（DatasetEntryMetadataReader 侧读 <stem>.meta.json）。
-        try {
-            Files.createDirectories(objectDir);
-            Path metaPath = objectDir.resolve(csvBaseName + ".meta.json");
-            Files.writeString(metaPath, "{\"rowCount\":" + content.card().getRowCount()
-                    + ",\"format\":\"csv\"}", StandardCharsets.UTF_8);
-        } catch (IOException metaFailure) {
-            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CONVERT_FAILED",
-                    "Failed to write platform object CSV metadata: " + metaFailure.getMessage(),
+            csvPath = platformObjectContentCache.resolve(objectId, version, checksum);
+        } catch (DataFrogObjectClient.ChecksumMismatchException mismatch) {
+            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CHECKSUM_MISMATCH",
+                    "Platform object content checksum mismatch; refuse to mount corrupted data",
+                    Map.of("object_id", objectId,
+                            "expected_checksum", mismatch.expected(),
+                            "actual_checksum", mismatch.actual()));
+        } catch (RuntimeException cacheFailure) {
+            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_UNAVAILABLE",
+                    "Platform object is unavailable: " + cacheFailure.getMessage(),
                     Map.of("object_id", objectId));
         }
+        platformObjectContentCache.beginSandboxCopy(csvPath);
+        pinnedCachePaths.add(csvPath);
 
-        // 与取数工具产出 dataset 同一登记入口：发布 DatasetPersistedEvent，registry 分配 run 级编号。
-        // 来源标记 platform_object：listMyData 的 run 数据集区跳过这类条目（平台条目区只以 ds_ 标识展示）。
-        String sortKey = csvBaseName + ".csv";
+        Path objectDir = csvPath.getParent();
+        String sortKey = csvPath.getFileName().toString();
         eventPublisher.publishEvent(new DatasetPersistedEvent(
                 this, runId, objectId, csvPath.toString(), null, sortKey,
                 DatasetPersistedEvent.SOURCE_PLATFORM_OBJECT));
@@ -1224,20 +1173,6 @@ public class PythonSandboxTools {
                     objectId, registrationFailure.getMessage());
         }
     }
-
-    /** 对象名做安全文件名：去路径分隔与非法字符、限长；空白名回退为对象 id。 */
-    private static String platformObjectFileName(String objectName, String objectId) {
-        String raw = objectName == null ? "" : objectName.trim();
-        if (raw.isEmpty()) {
-            raw = objectId;
-        }
-        String cleaned = raw.replaceAll("[/\\\\:*?\"<>|\\s]+", "_");
-        if (cleaned.length() > PLATFORM_OBJECT_NAME_MAX_CHARS) {
-            cleaned = cleaned.substring(0, PLATFORM_OBJECT_NAME_MAX_CHARS);
-        }
-        return cleaned;
-    }
-
 
     /** 查询沙箱任务当前状态；每次 Dubbo 调用前都会尝试安装调试 attachment。 */
     private TaskStatusResponse getTaskStatus(String taskId) {
