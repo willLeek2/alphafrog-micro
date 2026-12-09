@@ -26,7 +26,7 @@ import java.util.Optional;
 public class RunRawRefStoreImpl implements RunRawRefStore {
 
     private static final String SHORT_ID_PREFIX = "raw_ref_";
-    private static final int DEFAULT_MAX_LIMIT = 4000;
+    private static final int DEFAULT_MAX_LIMIT = 30000;
     private static final int DEFAULT_KEYWORD_WINDOW_RADIUS = 200;
     private static final int DEFAULT_KEYWORD_WINDOW_MAX_HITS = 20;
 

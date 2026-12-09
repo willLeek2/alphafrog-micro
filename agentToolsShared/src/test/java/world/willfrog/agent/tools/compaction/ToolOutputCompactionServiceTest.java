@@ -10,7 +10,10 @@ import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
+import world.willfrog.agent.workflow.DatasetRefRegistry;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -26,11 +29,12 @@ class ToolOutputCompactionServiceTest {
     private ToolOutputCompactionService service;
     private RawPayloadLocator locator;
     private AgentLlmProperties cfg;
+    private AgentLlmLocalConfigLoader loader;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @BeforeEach
     void setUp() {
-        AgentLlmLocalConfigLoader loader = mock(AgentLlmLocalConfigLoader.class);
+        loader = mock(AgentLlmLocalConfigLoader.class);
         cfg = new AgentLlmProperties();
         cfg.getTools().getResult().setMaxStringLength(10);
         when(loader.current()).thenReturn(Optional.of(cfg));
@@ -48,10 +52,7 @@ class ToolOutputCompactionServiceTest {
                         .locator(locator)
                         .build());
 
-        ToolSummaryService summaryService = mock(ToolSummaryService.class);
-        when(summaryService.summarize(anyString(), anyString(), anyString())).thenReturn("short summary");
-
-        service = new ToolOutputCompactionService(summaryService, refService, loader, objectMapper);
+        service = new ToolOutputCompactionService(refService, loader, objectMapper);
         AgentContext.clear();
         AgentContext.setRunId("run-1");
         AgentContext.setUserId("user-1");
@@ -64,15 +65,62 @@ class ToolOutputCompactionServiceTest {
     }
 
     @Test
-    void compactShouldApplySummaryAndRawRefWhenOutputExceedsLimit() {
+    void defaultCapConstantIs30000() {
+        assertEquals(30000, ToolOutputCompactionService.DEFAULT_MAX_STRING_LENGTH);
+    }
+
+    @Test
+    void compactShouldTruncateOriginalAndBindRawRefWhenOutputExceedsLimit() {
         String raw = "x".repeat(50);
         ToolOutputCompactionService.CompactionResult result =
                 service.compact("getStockInfo", raw, "查股票");
 
         assertTrue(result.isCompactionApplied());
-        assertTrue(result.getModelOutput().contains("short summary"));
+        assertTrue(result.getModelOutput().contains("tool_result truncated"));
+        assertFalse(result.getModelOutput().contains("tool_result summary"));
+        assertFalse(result.getModelOutput().contains("tool_result_summary"));
         assertTrue(result.getModelOutput().contains("raw-ref:test123"));
         assertFalse(result.getCacheTemplate().contains("raw-ref:test123"));
+    }
+
+    @Test
+    void outputOver2000CharsStillKeepsDatasetIdUnderDefaultCap() {
+        when(loader.current()).thenReturn(Optional.empty());
+        String padding = "n".repeat(2100);
+        String raw = "{\"ok\":true,\"tool\":\"getStockDaily\",\"data\":{\"dataset_id\":\"ds_keep_2000\","
+                + "\"rows\":\"" + padding + "\"}}";
+        assertTrue(raw.length() > 2000);
+        assertTrue(raw.length() <= ToolOutputCompactionService.DEFAULT_MAX_STRING_LENGTH);
+
+        ToolOutputCompactionService.CompactionResult result =
+                service.compact("getStockDaily", raw, "查日线");
+
+        assertFalse(result.isCompactionApplied());
+        assertEquals(raw, result.getModelOutput());
+        Map<String, String> refs = new LinkedHashMap<>();
+        assertEquals(1, DatasetRefRegistry.registerFromJson(result.getModelOutput(), refs));
+        assertEquals("/sandbox/input/ds_keep_2000", refs.get("ds_keep_2000"));
+    }
+
+    @Test
+    void truncatedEnvelopeStillKeepsDatasetIdAndDoesNotStartSummaryStage() {
+        when(loader.current()).thenReturn(Optional.empty());
+        String padding = "n".repeat(ToolOutputCompactionService.DEFAULT_MAX_STRING_LENGTH);
+        String raw = "{\"ok\":true,\"tool\":\"getStockDaily\",\"data\":{\"dataset_id\":\"ds_keep_cap\","
+                + "\"rows\":\"" + padding + "\"}}";
+        assertTrue(raw.length() > ToolOutputCompactionService.DEFAULT_MAX_STRING_LENGTH);
+
+        ToolOutputCompactionService.CompactionResult result =
+                service.compact("getStockDaily", raw, "查日线");
+
+        assertTrue(result.isCompactionApplied());
+        assertTrue(result.getModelOutput().contains("tool_result truncated"));
+        assertFalse(result.getModelOutput().contains("tool_result summary"));
+        assertFalse(result.getModelOutput().contains("tool_result_summary"));
+        Map<String, String> refs = new LinkedHashMap<>();
+        assertEquals(1, DatasetRefRegistry.registerFromJson(result.getModelOutput(), refs));
+        assertEquals("/sandbox/input/ds_keep_cap", refs.get("ds_keep_cap"));
+        assertEquals(raw, result.getObservabilityOutput());
     }
 
     @Test
@@ -106,7 +154,6 @@ class ToolOutputCompactionServiceTest {
         assertTrue(modelOutput.contains("compactSearchItems"));
         assertTrue(modelOutput.contains("000806.CSI"));
         assertTrue(modelOutput.contains("CS消费50"));
-        assertFalse(modelOutput.contains("931354.CSI"));
 
         @SuppressWarnings("unchecked")
         var root = objectMapper.readValue(modelOutput, java.util.Map.class);
@@ -117,5 +164,6 @@ class ToolOutputCompactionServiceTest {
         String compactJson = objectMapper.writeValueAsString(compact);
         assertTrue(compactJson.length() <= cfg.getTools().getResult().getMaxStringLength() / 4);
         assertEquals("has_daily=1", compact.get("filter"));
+        assertFalse(compactJson.contains("931354.CSI"));
     }
 }

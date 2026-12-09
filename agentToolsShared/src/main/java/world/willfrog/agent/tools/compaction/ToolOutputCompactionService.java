@@ -24,17 +24,16 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 工具结果进入模型前的截断/摘要/rawRef 绑定。
+ * 工具结果进入模型前的截断与 rawRef 绑定。超过 {@link #DEFAULT_MAX_STRING_LENGTH}
+ * 时登记原文并返回截断正文，不再调用摘要模型。
  */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class ToolOutputCompactionService {
 
-    private static final int DEFAULT_MAX_STRING_LENGTH = 2000;
-    private static final int FALLBACK_TRUNCATE_CHARS = 4000;
+    static final int DEFAULT_MAX_STRING_LENGTH = 30000;
 
-    private final ToolSummaryService toolSummaryService;
     private final ToolOutputRefService toolOutputRefService;
     private final AgentLlmLocalConfigLoader localConfigLoader;
     private final ObjectMapper objectMapper;
@@ -62,20 +61,13 @@ public class ToolOutputCompactionService {
                 : toolOutputRefService.registerRawPrompt(logicalId, displayName, rawPrompt);
         String rawRef = registration.getArtifactId();
         RawPayloadLocator locator = registration.getLocator();
-        PromptText summaryPrompt = rawPrompt == null ? null
-                : toolSummaryService.summarizePrompt(toolName, rawPrompt, todoGoal);
-        if (rawPrompt != null && summaryPrompt == null) throw missingSource();
-        String summary = rawPrompt == null ? toolSummaryService.summarize(toolName, rawOutput, todoGoal)
-                : summaryPrompt.text();
-        boolean truncated = summary.isBlank();
-        if (truncated) {
-            summary = "[summary 生成失败，以下为截断内容] " + truncate(rawOutput, FALLBACK_TRUNCATE_CHARS);
-        }
-        Map<String, Object> compactSearchItems = buildCompactSearchItems(toolName, rawOutput, effectiveMaxLength());
-        SerializedOutput modelOutput = buildModelOutput(toolName, summary, rawRef, truncated, compactSearchItems);
-        SerializedOutput cacheTemplate = buildModelOutput(toolName, summary, "", truncated, compactSearchItems);
-        List<PromptVersionSource> actualSources = rawPrompt == null ? List.of()
-                : truncated ? rawPrompt.sources() : summaryPrompt.sources();
+        int maxChars = effectiveMaxLength();
+        String preview = truncate(rawOutput, maxChars);
+        Map<String, Object> compactSearchItems = buildCompactSearchItems(toolName, rawOutput, maxChars);
+        Map<String, Object> datasetFields = extractDatasetFields(rawOutput);
+        SerializedOutput modelOutput = buildModelOutput(toolName, preview, rawRef, compactSearchItems, datasetFields);
+        SerializedOutput cacheTemplate = buildModelOutput(toolName, preview, "", compactSearchItems, datasetFields);
+        List<PromptVersionSource> actualSources = rawPrompt == null ? List.of() : rawPrompt.sources();
         return CompactionResult.builder()
                 .modelOutput(modelOutput.text())
                 .modelPrompt(rawPrompt == null ? null : new PromptText(modelOutput.text(),
@@ -139,20 +131,21 @@ public class ToolOutputCompactionService {
                 .build();
     }
 
-    private SerializedOutput buildModelOutput(String toolName, String summary, String rawRef, boolean truncated,
-                                    Map<String, Object> compactSearchItems) {
+    private SerializedOutput buildModelOutput(String toolName, String preview, String rawRef,
+                                    Map<String, Object> compactSearchItems, Map<String, Object> datasetFields) {
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("format", truncated ? "tool_result truncated" : "tool_result summary");
+        data.put("format", "tool_result truncated");
         if (!blank(rawRef)) {
             data.put("rawRef", rawRef);
         }
-        data.put("summary", summary);
+        data.put("summary", preview);
         if (compactSearchItems != null && !compactSearchItems.isEmpty()) {
             data.put("compactSearchItems", compactSearchItems);
         }
-        if (truncated) {
-            data.put("truncated", true);
+        if (datasetFields != null && !datasetFields.isEmpty()) {
+            data.putAll(datasetFields);
         }
+        data.put("truncated", true);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("ok", true);
         payload.put("tool", nvl(toolName));
@@ -161,6 +154,38 @@ public class ToolOutputCompactionService {
             return new SerializedOutput(objectMapper.writeValueAsString(payload), true);
         } catch (Exception e) {
             return new SerializedOutput(rawRef, false);
+        }
+    }
+
+    /**
+     * 从原文 JSON 的 {@code data} 拷贝 {@code dataset_id} / {@code dataset_ids}，
+     * 让 {@code DatasetRefRegistry} 在截断信封上仍能提取标识。
+     */
+    private Map<String, Object> extractDatasetFields(String rawOutput) {
+        if (blank(rawOutput)) {
+            return Map.of();
+        }
+        try {
+            JsonNode root = objectMapper.readTree(rawOutput);
+            JsonNode data = root.path("data");
+            if (!data.isObject()) {
+                return Map.of();
+            }
+            Map<String, Object> fields = new LinkedHashMap<>();
+            JsonNode datasetId = data.get("dataset_id");
+            if (datasetId != null && !datasetId.isMissingNode() && !datasetId.isNull()) {
+                String id = datasetId.asText("");
+                if (!id.isBlank()) {
+                    fields.put("dataset_id", id);
+                }
+            }
+            JsonNode datasetIds = data.get("dataset_ids");
+            if (datasetIds != null && !datasetIds.isMissingNode() && !datasetIds.isNull()) {
+                fields.put("dataset_ids", objectMapper.convertValue(datasetIds, Object.class));
+            }
+            return fields;
+        } catch (Exception e) {
+            return Map.of();
         }
     }
 

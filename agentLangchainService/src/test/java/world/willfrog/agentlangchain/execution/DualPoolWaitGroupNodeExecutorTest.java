@@ -122,7 +122,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         AgentLlmLocalConfigLoader config = mock(AgentLlmLocalConfigLoader.class);
         when(config.current()).thenReturn(Optional.empty());
         SimpleMeterRegistry meters = new SimpleMeterRegistry();
-        ToolOutputCompactionService compaction = new ToolOutputCompactionService(null, null, config, objectMapper);
+        ToolOutputCompactionService compaction = new ToolOutputCompactionService(null, config, objectMapper);
         ToolResultCacheService cache = new ToolResultCacheService(null, objectMapper, config, compaction, meters);
         cache.init();
         AgentLlmProperties properties = new AgentLlmProperties();
