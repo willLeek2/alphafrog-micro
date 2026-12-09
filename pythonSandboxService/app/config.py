@@ -36,17 +36,16 @@ DEFAULT_OUTPUT_LIMITS: dict[str, int] = {
     "recordChannelMaxRecords": 128,
 }
 
-# Static hard ceilings, written in code (Spec §7.1: 静态硬上限写在代码或启动
-# 配置里，Nacos 只能调低或调到硬上限，不能提高硬上限; contract §13: 静态硬上限
-# 只能被 Nacos 调低，不能被动态配置提高). Until the four-stage tests confirm
-# real numbers, the ceilings are pinned AT the application defaults so no
-# dynamic config can raise any limit above what the code ships with. Raising a
-# ceiling requires a code change backed by four-stage test evidence.
+# Static hard ceilings, written in code. Application defaults stay at 1x;
+# the ceilings are 4x so Nacos can raise a limit up to the Java
+# FinanceRecordChannelProperties hard caps (stdout 4194304, stderr 1048576,
+# recordChannelMaxBytes 1048576, recordChannelMaxRecords 512). Dynamic config
+# still cannot exceed these ceilings.
 HARD_OUTPUT_LIMIT_CEILINGS: dict[str, int] = {
-    "stdoutMaxBytes": 1048576,
-    "stderrMaxBytes": 262144,
-    "recordChannelMaxBytes": 262144,
-    "recordChannelMaxRecords": 128,
+    "stdoutMaxBytes": 4194304,
+    "stderrMaxBytes": 1048576,
+    "recordChannelMaxBytes": 1048576,
+    "recordChannelMaxRecords": 512,
 }
 
 
@@ -371,14 +370,10 @@ class SandboxConfig:
     deployment_id: str = "stable"
 
 
-# --- D13 (26Q3) release timeout binding keys --------------------------------
-# AF_SANDBOX_MAX_TASK_TIMEOUT_SECONDS (Python ceiling) and the canonical
-# companion AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS (same substitution source as
-# the Gateway key `sandbox.service.max-task-timeout-millis`) must be bound
-# to ONE canonical release value by the deployment layer (docker-compose
-# substitution; ccmax single-writer release-binding commit per codex
-# a1b749ad). Python fail-fast closes drift at startup: when the companion is
-# present it must equal seconds * 1000 EXACTLY (codex 5457b713 MUST-FIX 1).
+# Canonical release timeout key is AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS
+# (same substitution source as the Gateway key
+# sandbox.service.max-task-timeout-millis). The seconds env is still
+# accepted when present, so a mismatch with millis fails startup.
 MAX_TASK_TIMEOUT_SECONDS_ENV = "AF_SANDBOX_MAX_TASK_TIMEOUT_SECONDS"
 MAX_TASK_TIMEOUT_MILLIS_ENV = "AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS"
 DEFAULT_MAX_TASK_TIMEOUT_SECONDS = "1800"
@@ -388,56 +383,28 @@ def validate_max_task_timeout_binding(
     seconds_raw: str | None,
     millis_raw: str | None,
 ) -> float:
-    """Validate the D13 release timeout binding; return the ceiling seconds.
+    """Validate the timeout binding and return the ceiling in seconds.
 
-    MUST-FIX 1 (codex 5457b713): the Gateway key
-    ``sandbox.service.max-task-timeout-millis`` and the Python key
-    ``AF_SANDBOX_MAX_TASK_TIMEOUT_SECONDS`` must NOT be two independently
-    overridable defaults. The deployment layer injects the SAME canonical
-    millis value into both services; when the canonical companion
-    ``AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS`` is present, startup FAILS unless
-    it is finite, positive and EXACTLY ``seconds * 1000`` (decimal-exact
-    comparison -- no float epsilon). An absent companion stays permitted for
-    dev/test environments; release presence is enforced by the compose
-    contract test in the release-binding commit, not here.
-
-    MUST-FIX 2 (codex 5457b713): the ceiling itself must be finite -- the
-    pre-fix ``<= 0`` check accepted ``inf`` (and ``nan``), silently
-    disabling the ceiling.
-
-    Reusable seam: the compose contract test calls this same function so the
-    release-binding evidence exercises the production validation path.
+    Canonical release key is ``AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS``. When
+    only millis is set, convert it to seconds; do not fill missing seconds
+    with 1800 and then lock millis to 1800000. When both keys are present
+    they must be finite, positive and satisfy ``millis == seconds * 1000``.
+    When neither is set, the code default 1800 seconds is used as the ceiling.
     """
-    if seconds_raw is None:
-        seconds_raw = DEFAULT_MAX_TASK_TIMEOUT_SECONDS
-    try:
-        seconds_dec = Decimal(seconds_raw.strip())
-    except InvalidOperation as error:
-        raise ValueError(
-            f"{MAX_TASK_TIMEOUT_SECONDS_ENV} must be a number; got {seconds_raw!r}"
-        ) from error
-    seconds_value = float(seconds_dec)
-    if (
-        not seconds_dec.is_finite()
-        or not math.isfinite(seconds_value)
-        or seconds_value <= 0
-    ):
-        raise ValueError(
-            f"{MAX_TASK_TIMEOUT_SECONDS_ENV} must be a finite positive number; "
-            f"got {seconds_raw!r}"
-        )
-    if millis_raw is not None and millis_raw.strip():
-        try:
-            millis_dec = Decimal(millis_raw.strip())
-        except InvalidOperation as error:
-            raise ValueError(
-                f"{MAX_TASK_TIMEOUT_MILLIS_ENV} must be a number; got {millis_raw!r}"
-            ) from error
-        if not millis_dec.is_finite() or millis_dec <= 0:
-            raise ValueError(
-                f"{MAX_TASK_TIMEOUT_MILLIS_ENV} must be a finite positive "
-                f"number; got {millis_raw!r}"
-            )
+    seconds_present = seconds_raw is not None and bool(seconds_raw.strip())
+    millis_present = millis_raw is not None and bool(millis_raw.strip())
+
+    if millis_present and not seconds_present:
+        millis_dec = _parse_positive_decimal(millis_raw, MAX_TASK_TIMEOUT_MILLIS_ENV)
+        return float(millis_dec / 1000)
+
+    if seconds_present and not millis_present:
+        seconds_dec = _parse_positive_decimal(seconds_raw, MAX_TASK_TIMEOUT_SECONDS_ENV)
+        return float(seconds_dec)
+
+    if seconds_present and millis_present:
+        seconds_dec = _parse_positive_decimal(seconds_raw, MAX_TASK_TIMEOUT_SECONDS_ENV)
+        millis_dec = _parse_positive_decimal(millis_raw, MAX_TASK_TIMEOUT_MILLIS_ENV)
         if millis_dec != seconds_dec * 1000:
             raise ValueError(
                 "release timeout binding mismatch: "
@@ -445,7 +412,22 @@ def validate_max_task_timeout_binding(
                 f"{MAX_TASK_TIMEOUT_SECONDS_ENV}={seconds_raw!r} * 1000 "
                 f"(expected {seconds_dec * 1000})"
             )
-    return seconds_value
+        return float(seconds_dec)
+
+    return float(Decimal(DEFAULT_MAX_TASK_TIMEOUT_SECONDS))
+
+
+def _parse_positive_decimal(raw: str, env_name: str) -> Decimal:
+    try:
+        parsed = Decimal(raw.strip())
+    except InvalidOperation as error:
+        raise ValueError(f"{env_name} must be a number; got {raw!r}") from error
+    value = float(parsed)
+    if not parsed.is_finite() or not math.isfinite(value) or parsed <= 0:
+        raise ValueError(
+            f"{env_name} must be a finite positive number; got {raw!r}"
+        )
+    return parsed
 
 
 def load_config() -> SandboxConfig:

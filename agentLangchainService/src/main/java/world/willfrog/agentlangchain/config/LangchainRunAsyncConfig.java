@@ -36,8 +36,9 @@ public class LangchainRunAsyncConfig {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(hard.getCorePoolSize());
         executor.setMaxPoolSize(hard.getMaxPoolSize());
-        // 业务调度器维护唯一队列，物理线程池的 queueCapacity 设为 0，
-        // 避免再出现一层无法热缩放、无法观测的积压。
+        // 业务调度器维护唯一队列，物理线程池的 queueCapacity 固定为 0。
+        // core / max 由 LangchainRunExecutorLimitsResolver 在运行期按
+        // 扩容先 max 再 core、缩容先 core 再 max 调整，这里不改队列。
         executor.setQueueCapacity(0);
         executor.setKeepAliveSeconds(keepAliveSeconds);
         executor.setThreadNamePrefix(hard.getThreadNamePrefix());

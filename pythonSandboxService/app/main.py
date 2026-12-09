@@ -56,7 +56,7 @@ from .models import (
     WorkspaceQueryOutcome,
     WorkspaceStatus,
 )
-from .nacos_config import DynamicSandboxConfig, start_nacos_listener
+from .nacos_config import DynamicSandboxConfig, start_nacos_listener, stop_nacos_listener
 from .pool_scheduler import (
     ContainerPoolScheduler,
     SandboxTaskCanceledBeforeStart,
@@ -964,6 +964,8 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(
         *worker_tasks, stats_task, deferral_sweeper_task, return_exceptions=True
     )
+
+    stop_nacos_listener(timeout_seconds=5.0)
 
     # Close pool
     if pool is not None:

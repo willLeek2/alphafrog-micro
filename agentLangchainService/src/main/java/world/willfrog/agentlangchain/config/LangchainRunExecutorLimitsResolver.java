@@ -1,19 +1,27 @@
 package world.willfrog.agentlangchain.config;
 
 import lombok.extern.slf4j.Slf4j;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.event.ContextRefreshedEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
+import world.willfrog.agent.platform.service.AgentLlmSnapshotAppliedEvent;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
- * 合并静态硬上限、本地热配置和自适应 core 覆盖，产出调度器每次准入使用的限制快照。
+ * 合并本地热配置和自适应 core 覆盖，产出调度器每次准入使用的限制快照。
  *
- * <p>hardLimits 在启动时冻结，运行期配置只能在硬上限内缩放；adaptiveCoreOverride
- * 只作用于 core 这一个维度，max 和 queue 保持不变。这样运维热调节和延迟自适应
- * 都不会突破实例启动时的硬上限。</p>
+ * <p>启动时的 hardLimits 仍作为缺省回落与健康读数对照，运行期 current 可以超过这组启动值。
+ * 物理运行池 {@code agentLangchainRunTaskExecutor} 的 queueCapacity 保持 0；扩容先提高上限再提高
+ * 核心数，缩容先降核心数再降上限。</p>
  */
 @Component
 @Slf4j
@@ -23,6 +31,8 @@ public class LangchainRunExecutorLimitsResolver {
     private final LangchainRunExecutorLimits hardLimits;
     /** null 表示不用自适应覆盖；volatile 保证调度线程立即看到控制器的新值。 */
     private volatile Integer adaptiveCoreOverride;
+    private final ObjectProvider<ThreadPoolTaskExecutor> physicalPool;
+    private final Object physicalPoolLock = new Object();
 
     public LangchainRunExecutorLimitsResolver(
             @Value("${agent.langchain.run.executor.core-pool-size:4}") int defaultCorePoolSize,
@@ -30,7 +40,21 @@ public class LangchainRunExecutorLimitsResolver {
             @Value("${agent.langchain.run.executor.queue-capacity:50}") int defaultQueueCapacity,
             @Value("${agent.langchain.run.executor.thread-name-prefix:agent-langchain-run-}") String defaultThreadNamePrefix,
             AgentLlmLocalConfigLoader configLoader) {
+        this(defaultCorePoolSize, defaultMaxPoolSize, defaultQueueCapacity, defaultThreadNamePrefix,
+                configLoader, null);
+    }
+
+    @Autowired
+    public LangchainRunExecutorLimitsResolver(
+            @Value("${agent.langchain.run.executor.core-pool-size:4}") int defaultCorePoolSize,
+            @Value("${agent.langchain.run.executor.max-pool-size:8}") int defaultMaxPoolSize,
+            @Value("${agent.langchain.run.executor.queue-capacity:50}") int defaultQueueCapacity,
+            @Value("${agent.langchain.run.executor.thread-name-prefix:agent-langchain-run-}") String defaultThreadNamePrefix,
+            AgentLlmLocalConfigLoader configLoader,
+            @Qualifier("agentLangchainRunTaskExecutor")
+            ObjectProvider<ThreadPoolTaskExecutor> physicalPool) {
         this.configLoader = configLoader;
+        this.physicalPool = physicalPool;
         AgentLlmProperties.ExecutorConfig executorConfig = configLoader.current()
                 .map(AgentLlmProperties::getExecutor)
                 .orElse(null);
@@ -48,7 +72,6 @@ public class LangchainRunExecutorLimitsResolver {
     }
 
     public LangchainRunExecutorLimits currentLimits() {
-        // 每次准入重新读本地配置，使 current.parallel.current 的缩放无需重启。
         AgentLlmProperties.ExecutorConfig executorConfig = configLoader.current()
                 .map(AgentLlmProperties::getExecutor)
                 .orElse(null);
@@ -62,29 +85,30 @@ public class LangchainRunExecutorLimitsResolver {
         if (currentConfig == null) {
             currentConfig = executorConfig;
         }
-        return applyOverrideIfSet(clampCurrent(currentConfig));
+        return applyOverrideIfSet(normalizeCurrent(currentConfig));
     }
 
     private LangchainRunExecutorLimits applyOverrideIfSet(LangchainRunExecutorLimits base) {
         Integer override = adaptiveCoreOverride;
-        if (override == null) return base;
-        // 自适应只能收缩/恢复 core，不能越过硬 core 或当前 max。
-        int core = Math.max(1, Math.min(override, Math.min(hardLimits.getCorePoolSize(), base.getMaxPoolSize())));
-        return new LangchainRunExecutorLimits(core, base.getMaxPoolSize(), base.getQueueCapacity(), base.getThreadNamePrefix());
+        if (override == null) {
+            return base;
+        }
+        int core = Math.max(1, Math.min(override, base.getMaxPoolSize()));
+        return new LangchainRunExecutorLimits(core, base.getMaxPoolSize(), base.getQueueCapacity(),
+                base.getThreadNamePrefix());
     }
 
     /**
-     * 暴露启动冻结 hard 与当前配置 requested 之间的差距，供 health/snapshot 端点查询。
+     * 暴露启动 hard 与当前配置 requested 之间的差距，供 health/snapshot 端点查询。
      *
      * <p>单次读取热配置，同时计算 requested 与 effective，避免快照中
      * A 版本的 requested 与 B 版本的 effective 拼在一起。</p>
      *
-     * <p>restartRequired 只由 requested 超过 hard 或 threadNamePrefix 变化决定；
+     * <p>restartRequired 只由 threadNamePrefix 变化决定：core / max 可以在运行期调整。
      * adaptive core 覆盖造成的临时缩放不触发 restartRequired，但会通过
      * adaptiveOverride 字段单独暴露。</p>
      */
     public Map<String, Object> getHardVersusEffectiveGap() {
-        // 一次读取热配置，同时用于 requested 和 effective 的计算
         AgentLlmProperties.ExecutorConfig executorConfig = configLoader.current()
                 .map(AgentLlmProperties::getExecutor)
                 .orElse(null);
@@ -106,26 +130,21 @@ public class LangchainRunExecutorLimitsResolver {
                 currentConfig == null ? null : currentConfig.getThreadNamePrefix(),
                 hardLimits.getThreadNamePrefix());
 
-        // 用已捕获的 currentConfig 计算 effective，不二次读取热配置
-        LangchainRunExecutorLimits clamped = clampCurrent(currentConfig);
-        LangchainRunExecutorLimits effective = applyOverrideIfSet(clamped);
+        LangchainRunExecutorLimits normalized = normalizeCurrent(currentConfig);
+        LangchainRunExecutorLimits effective = applyOverrideIfSet(normalized);
 
         Integer adaptiveOverride = this.adaptiveCoreOverride;
-        // adaptive 覆盖是否实际改变了 core（比较最终 effective 与未加 adaptive 的 clamped 值）
         boolean adaptiveAdjusted = adaptiveOverride != null
-                && effective.getCorePoolSize() != clamped.getCorePoolSize();
+                && effective.getCorePoolSize() != normalized.getCorePoolSize();
 
-        // clamped 只反映静态夹断（hard 上限、core/max 交叉约束、负数归一），
-        // 比较 requested 与 apply adaptive 之前的 clampCurrent 结果。
-        // effective 仍返回 apply adaptive 之后的最终生效值。
-        Map<String, Object> coreDim = clampedDim(hardLimits.getCorePoolSize(), requestedCore,
-                clamped.getCorePoolSize(), effective.getCorePoolSize());
+        Map<String, Object> coreDim = dimension(hardLimits.getCorePoolSize(), requestedCore,
+                normalized.getCorePoolSize(), effective.getCorePoolSize());
 
-        Map<String, Object> maxDim = clampedDim(hardLimits.getMaxPoolSize(), requestedMax,
-                clamped.getMaxPoolSize(), effective.getMaxPoolSize());
+        Map<String, Object> maxDim = dimension(hardLimits.getMaxPoolSize(), requestedMax,
+                normalized.getMaxPoolSize(), effective.getMaxPoolSize());
 
-        Map<String, Object> queueDim = clampedDim(hardLimits.getQueueCapacity(), requestedQueue,
-                clamped.getQueueCapacity(), effective.getQueueCapacity());
+        Map<String, Object> queueDim = dimension(hardLimits.getQueueCapacity(), requestedQueue,
+                normalized.getQueueCapacity(), effective.getQueueCapacity());
 
         boolean prefixChanged = !requestedPrefix.equals(hardLimits.getThreadNamePrefix());
         Map<String, Object> prefixDim = new LinkedHashMap<>();
@@ -134,12 +153,7 @@ public class LangchainRunExecutorLimitsResolver {
         prefixDim.put("effective", effective.getThreadNamePrefix());
         prefixDim.put("clamped", prefixChanged);
 
-        // restartRequired 只看 requested 是否超过 hard 或前缀已变化；
-        // adaptive core 覆盖不触发 restartRequired。
-        boolean restartRequired = requestedCore > hardLimits.getCorePoolSize()
-                || requestedMax > hardLimits.getMaxPoolSize()
-                || requestedQueue > hardLimits.getQueueCapacity()
-                || prefixChanged;
+        boolean restartRequired = prefixChanged;
 
         Map<String, Object> dimensions = new LinkedHashMap<>();
         dimensions.put("corePoolSize", coreDim);
@@ -159,29 +173,67 @@ public class LangchainRunExecutorLimitsResolver {
         return result;
     }
 
-    /**
-     * @param hard          启动冻结 hard 值
-     * @param requested     热配置请求值
-     * @param staticClamped apply adaptive 之前的 clampCurrent 结果（仅静态夹断）
-     * @param finalEffective apply adaptive 之后的最终生效值
-     */
-    private Map<String, Object> clampedDim(int hard, int requested, int staticClamped, int finalEffective) {
+    private Map<String, Object> dimension(int hard, int requested, int staticNormalized, int finalEffective) {
         Map<String, Object> dim = new LinkedHashMap<>();
         dim.put("hard", hard);
         dim.put("requested", requested);
         dim.put("effective", finalEffective);
-        // clamped 只看静态夹断（hard 上限、core/max 交叉约束、负数归一），排除 adaptive
-        dim.put("clamped", requested != staticClamped);
+        dim.put("clamped", requested != staticNormalized);
         return dim;
     }
 
     /** 设置运行期 core 覆盖；传 null 清除覆盖并回到当前配置值。 */
     public void setAdaptiveCoreOverride(Integer core) {
         this.adaptiveCoreOverride = core;
+        applyPhysicalPool();
     }
 
     public Integer getAdaptiveCoreOverride() {
         return adaptiveCoreOverride;
+    }
+
+    @EventListener(ContextRefreshedEvent.class)
+    public void applyPhysicalPoolWhenContextReady() {
+        applyPhysicalPool();
+    }
+
+    @EventListener
+    public void onAgentLlmSnapshotApplied(AgentLlmSnapshotAppliedEvent event) {
+        applyPhysicalPool();
+    }
+
+    void applyPhysicalPool() {
+        if (physicalPool == null) {
+            return;
+        }
+        ThreadPoolTaskExecutor executor = physicalPool.getIfAvailable();
+        if (executor == null) {
+            return;
+        }
+        LangchainRunExecutorLimits wanted = currentLimits();
+        synchronized (physicalPoolLock) {
+            applyPoolSizes(executor, wanted.getCorePoolSize(), wanted.getMaxPoolSize());
+        }
+    }
+
+    /**
+     * 扩容先提高上限再提高核心数；缩容先降核心数再降上限。queueCapacity 保持 0，这里不改队列。
+     */
+    static void applyPoolSizes(ThreadPoolTaskExecutor executor, int targetCore, int targetMax) {
+        int max = Math.max(1, targetMax);
+        int core = Math.max(1, Math.min(targetCore, max));
+        int currentCore = executor.getCorePoolSize();
+        int currentMax = executor.getMaxPoolSize();
+        if (max > currentMax) {
+            executor.setMaxPoolSize(max);
+            executor.setCorePoolSize(core);
+            return;
+        }
+        executor.setCorePoolSize(Math.min(core, currentMax));
+        executor.setMaxPoolSize(max);
+        if (executor.getCorePoolSize() != core) {
+            executor.setCorePoolSize(core);
+        }
     }
 
     private LangchainRunExecutorLimits resolveHardLimits(AgentLlmProperties.ExecutorConfig executorConfig,
@@ -189,7 +241,6 @@ public class LangchainRunExecutorLimitsResolver {
                                                          int defaultMaxPoolSize,
                                                          int defaultQueueCapacity,
                                                          String defaultThreadNamePrefix) {
-        // parallel.hard 优先；旧配置没有分层时兼容直接使用 executor 根节点。
         AgentLlmProperties.ExecutorConfig hardConfig = null;
         if (executorConfig != null && executorConfig.getParallel() != null) {
             hardConfig = executorConfig.getParallel().getHard();
@@ -207,28 +258,17 @@ public class LangchainRunExecutorLimitsResolver {
         return new LangchainRunExecutorLimits(core, max, queue, prefix);
     }
 
-    private LangchainRunExecutorLimits clampCurrent(AgentLlmProperties.ExecutorConfig currentConfig) {
-        // current 可以缩小，但所有维度都必须夹在启动时 hardLimits 内。
+    private LangchainRunExecutorLimits normalizeCurrent(AgentLlmProperties.ExecutorConfig currentConfig) {
         int requestedCore = valueOrDefault(currentConfig == null ? null : currentConfig.getCorePoolSize(),
                 hardLimits.getCorePoolSize());
         int requestedMax = valueOrDefault(currentConfig == null ? null : currentConfig.getMaxPoolSize(),
                 hardLimits.getMaxPoolSize());
         int requestedQueue = valueOrDefault(currentConfig == null ? null : currentConfig.getQueueCapacity(),
                 hardLimits.getQueueCapacity());
-        String requestedPrefix = firstNonBlank(currentConfig == null ? null : currentConfig.getThreadNamePrefix(),
-                hardLimits.getThreadNamePrefix());
-
-        int max = Math.min(Math.max(1, requestedMax), hardLimits.getMaxPoolSize());
-        int core = Math.min(Math.max(1, requestedCore), Math.min(max, hardLimits.getCorePoolSize()));
-        int queue = Math.min(Math.max(0, requestedQueue), hardLimits.getQueueCapacity());
-        // threadNamePrefix 启动冻结，hot-reload 无法重命名已创建线程
         String prefix = hardLimits.getThreadNamePrefix();
-        if (core != requestedCore || max != requestedMax || queue != requestedQueue
-                || !requestedPrefix.equals(prefix)) {
-            log.warn("Langchain run current executor limits exceed hard gate, clamped from core={}, max={}, queue={}, prefix={} to {}",
-                    requestedCore, requestedMax, requestedQueue, requestedPrefix,
-                    new LangchainRunExecutorLimits(core, max, queue, prefix).summary());
-        }
+        int max = Math.max(1, requestedMax);
+        int core = Math.max(1, Math.min(requestedCore, max));
+        int queue = Math.max(0, requestedQueue);
         return new LangchainRunExecutorLimits(core, max, queue, prefix);
     }
 
