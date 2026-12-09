@@ -17,7 +17,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * （task #45 压测 39/39 全失败直接根因，见 exec B audit 报告 §5）。
  *
  * <p>本测试不启动 Spring 容器（{@code LangchainProviderRuntimeConfiguration} 上挂的
- * {@code @EnableDubbo} / {@code @MapperScan} / {@code @Import(NacosConfigBridge.class)} 等
+ * {@code @EnableDubbo} / {@code @MapperScan} / {@code @Import(NacosConfigBridge.class)} 与
+ * {@code NacosMemoryConfigsAutoConfiguration} 等
  * 会拉进整套中间件连接）。通过直接调用 {@code @Bean} 方法验证：
  * <ol>
  *   <li>返回值非 null</li>

@@ -50,10 +50,16 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
     @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
     private String laneTrafficScopeId;
 
+    @Value("${alphafrog.config.nacos.enabled:false}")
+    private boolean nacosEnabled;
+
+    @Value("${AF_CONFIG_NACOS_RAG_EMBEDDING_DATA_ID:" + DATA_ID + "}")
+    private String dataId = DATA_ID;
+
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
 
-    @Autowired(required = false)
+    @Autowired
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     private final ObjectMapper objectMapper;
@@ -74,6 +80,7 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
 
     @PostConstruct
     public void load() {
+        requireMemoryConfigsWhenNacosEnabled();
         if (tryApplyMemory(true)) {
             return;
         }
@@ -90,12 +97,12 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
 
     @PreDestroy
     void clearReportedState() {
-        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, DATA_ID);
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, resolvedDataId());
     }
 
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        if (event != null && DATA_ID.equals(event.getDataId()) && tryApplyMemory(true)) {
+        if (event != null && resolvedDataId().equals(event.getDataId()) && tryApplyMemory(true)) {
             return;
         }
         applyNacosWrittenFile(event == null ? null : event.getTargetFile());
@@ -129,11 +136,22 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
         return NacosLocalCachePaths.isolate(configFile == null ? "" : configFile.trim(), laneTrafficScopeId);
     }
 
+    private String resolvedDataId() {
+        return dataId == null || dataId.isBlank() ? DATA_ID : dataId;
+    }
+
+    private void requireMemoryConfigsWhenNacosEnabled() {
+        if (nacosEnabled && nacosMemoryConfigs == null) {
+            throw new IllegalStateException(
+                    "alphafrog.config.nacos.enabled=true 时必须注入 NacosMemoryConfigs，禁止回落读盘");
+        }
+    }
+
     private boolean tryApplyMemory(boolean force) {
         if (nacosMemoryConfigs == null) {
             return false;
         }
-        Optional<byte[]> payload = nacosMemoryConfigs.get(DATA_ID);
+        Optional<byte[]> payload = nacosMemoryConfigs.get(resolvedDataId());
         if (payload.isEmpty()) {
             return false;
         }
@@ -147,7 +165,7 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
                 RagEmbeddingProperties parsed = fileMapper().readValue(bytes, RagEmbeddingProperties.class);
                 PlaceholderResolver.resolve(parsed);
                 this.localConfig = parsed;
-                this.loadedConfigPath = "nacos-memory:" + DATA_ID;
+                this.loadedConfigPath = "nacos-memory:" + resolvedDataId();
                 this.loadedConfigLastModified = -1;
                 this.loadedConfigBytes = bytes;
                 reportState(bytes);
@@ -209,7 +227,7 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
 
     private void reportState(byte[] contentBytes) {
         ConfigLoadStateReporter.report(redisTemplate, serviceName, instanceId,
-                "rag-embedding.json", loadedConfigPath, contentBytes);
+                resolvedDataId(), loadedConfigPath, contentBytes);
     }
 
     private ObjectMapper fileMapper() {

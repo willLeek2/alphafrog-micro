@@ -553,14 +553,15 @@ class NacosConfigBridgeTest {
 
     @Test
     void subscribe_shouldDeleteLocalOverlayFile_whenWholeChainEmpty(@TempDir Path tempDir) throws Exception {
-        // 场景 c（overlay）：整链全空 → 删本地文件，加载器回落权威默认
+        // 场景 c（overlay）：整链全空 → 删本地文件，并发布事件让加载器立刻回落权威默认
         environment.setProperty("AF_LANE_TRAFFIC_SCOPE_ID", "lane-demo");
         Path targetFile = tempDir.resolve("agent-prompt-overlay.local.json");
         Path isolated = isolatedCache(targetFile);
         Files.createDirectories(isolated.getParent());
         Files.writeString(isolated, "{\"formatVersion\":1,\"prompts\":{}}");
 
-        NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment);
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment, publisher);
         injectValueField(bridge, "group", "alphafrog-beta-config");
 
         ConfigService mockConfigService = mock(ConfigService.class);
@@ -575,6 +576,12 @@ class NacosConfigBridgeTest {
         assertFalse(Files.exists(isolated));
         verify(mockConfigService).getConfig("lane-demo.agent-prompt-overlay.json", "alphafrog-beta-config", 5000L);
         verify(mockConfigService).getConfig("agent-prompt-overlay.json", "alphafrog-beta-config", 5000L);
+        ArgumentCaptor<NacosLocalConfigWrittenEvent> captor =
+                ArgumentCaptor.forClass(NacosLocalConfigWrittenEvent.class);
+        verify(publisher).publishEvent(captor.capture());
+        NacosLocalConfigWrittenEvent event = captor.getValue();
+        assertEquals("agent-prompt-overlay.json", event.getDataId());
+        assertEquals("initial-load", event.getWriteSource());
     }
 
     @Test

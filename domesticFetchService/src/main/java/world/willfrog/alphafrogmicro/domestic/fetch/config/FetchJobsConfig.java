@@ -51,10 +51,16 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
     @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
     private String laneTrafficScopeId;
 
+    @Value("${alphafrog.config.nacos.enabled:false}")
+    private boolean nacosEnabled;
+
+    @Value("${AF_CONFIG_NACOS_FETCH_JOBS_DATA_ID:" + CONFIG_FILE_NAME + "}")
+    private String dataId = CONFIG_FILE_NAME;
+
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
 
-    @Autowired(required = false)
+    @Autowired
     private NacosMemoryConfigs nacosMemoryConfigs;
     
     // 配置数据
@@ -69,6 +75,7 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
     
     @PostConstruct
     public void init() {
+        requireMemoryConfigsWhenNacosEnabled();
         if (tryApplyMemory(true)) {
             return;
         }
@@ -88,12 +95,12 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
 
     @PreDestroy
     void clearReportedState() {
-        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, CONFIG_FILE_NAME);
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, resolvedDataId());
     }
 
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        if (event != null && CONFIG_FILE_NAME.equals(event.getDataId()) && tryApplyMemory(true)) {
+        if (event != null && resolvedDataId().equals(event.getDataId()) && tryApplyMemory(true)) {
             return;
         }
         applyNacosWrittenFile(event == null ? null : event.getTargetFile());
@@ -122,7 +129,7 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
         if (nacosMemoryConfigs == null) {
             return false;
         }
-        Optional<byte[]> payload = nacosMemoryConfigs.get(CONFIG_FILE_NAME);
+        Optional<byte[]> payload = nacosMemoryConfigs.get(resolvedDataId());
         if (payload.isEmpty()) {
             return false;
         }
@@ -137,7 +144,7 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
                 JSONObject newConfig = JSON.parseObject(content);
                 PlaceholderResolver.resolveJsonObject(newConfig);
                 this.config = newConfig;
-                this.loadedConfigPath = "nacos-memory:" + CONFIG_FILE_NAME;
+                this.loadedConfigPath = "nacos-memory:" + resolvedDataId();
                 this.loadedConfigLastModified = Long.MIN_VALUE;
                 this.loadedConfigBytes = bytes;
                 reportState(bytes);
@@ -224,9 +231,20 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
 
     private void reportState(byte[] contentBytes) {
         ConfigLoadStateReporter.report(redisTemplate, serviceName, instanceId,
-                "fetch-jobs.json", loadedConfigPath, contentBytes);
+                resolvedDataId(), loadedConfigPath, contentBytes);
     }
     
+    private String resolvedDataId() {
+        return dataId == null || dataId.isBlank() ? CONFIG_FILE_NAME : dataId;
+    }
+
+    private void requireMemoryConfigsWhenNacosEnabled() {
+        if (nacosEnabled && nacosMemoryConfigs == null) {
+            throw new IllegalStateException(
+                    "alphafrog.config.nacos.enabled=true 时必须注入 NacosMemoryConfigs，禁止回落读盘");
+        }
+    }
+
     /**
      * 解析配置文件路径
      */

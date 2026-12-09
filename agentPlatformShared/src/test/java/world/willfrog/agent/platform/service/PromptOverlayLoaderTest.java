@@ -4,16 +4,28 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
+import world.willfrog.agent.platform.prompt.FrozenPromptOverlay;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /** 覆盖文档文件加载器：应用、热更新、缺失回落、坏文档拒绝且保持当前生效版本。 */
 class PromptOverlayLoaderTest {
@@ -38,6 +50,7 @@ class PromptOverlayLoaderTest {
         memory = new NacosMemoryConfigs();
         ReflectionTestUtils.setField(loader, "overlayFile", overlayFile);
         ReflectionTestUtils.setField(loader, "nacosMemoryConfigs", memory);
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
         return loader;
     }
 
@@ -54,6 +67,15 @@ class PromptOverlayLoaderTest {
                     .put("searchWeb", authority.requireToolDescription("searchWeb") + toolSuffix);
         }
         return mapper.writeValueAsString(root);
+    }
+
+    @Test
+    void load_shouldFailWhenNacosEnabledButMemoryConfigsMissing() {
+        PromptOverlayLoader loader = new PromptOverlayLoader(mapper);
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, loader::load);
+        assertTrue(ex.getMessage().contains("NacosMemoryConfigs"));
     }
 
     @Test
@@ -141,7 +163,7 @@ class PromptOverlayLoaderTest {
         assertTrue(authority.prompts().getAgentRunSystemPrompt().endsWith("有效第一版"));
         assertEquals(1L, loader.overlayReloadFailureCount());
 
-        // 没有内存正文时 refresh 不再读盘；换一份坏文档写入内存后失败计数增加。
+        // 没有内存正文时 refresh 回落默认版本且不再读盘；换一份坏文档写入内存后失败计数增加。
         loader.refresh();
         loader.refresh();
         assertEquals(1L, loader.overlayReloadFailureCount());
@@ -162,6 +184,96 @@ class PromptOverlayLoaderTest {
         assertTrue(loader.current().applied());
         assertTrue(authority.prompts().getAgentRunSystemPrompt().endsWith("内存覆盖"));
         assertEquals(1, loader.overlayRevision());
+    }
+
+    @Test
+    void refreshUnchangedMemoryBytesStillReportsWithoutBumpingRevision() throws Exception {
+        PromptOverlayLoader loader = newLoader(tempDir.resolve("unused.json").toString());
+        ValueOperations<String, String> ops = attachReporter(loader);
+        byte[] payload = overlayJson("\n稳态覆盖", null).getBytes(StandardCharsets.UTF_8);
+        memory.put(PromptOverlayLoader.DATA_ID, payload);
+
+        loader.refresh();
+        loader.refresh();
+
+        assertTrue(loader.current().applied());
+        assertEquals(1, loader.overlayRevision());
+        verify(ops, times(2)).set(
+                eq("config:state:agent-platform:pod-1:agent-prompt-overlay.json"),
+                anyString(),
+                eq(Duration.ofSeconds(30)));
+    }
+
+    @Test
+    void refreshFallsBackToDefaultWhenMemoryCleared() throws Exception {
+        PromptOverlayLoader loader = newLoader(tempDir.resolve("unused.json").toString());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+        memory.put(PromptOverlayLoader.DATA_ID,
+                overlayJson("\n会被清空的覆盖", null).getBytes(StandardCharsets.UTF_8));
+        loader.refresh();
+        assertTrue(loader.current().applied());
+        assertEquals(1, loader.overlayRevision());
+
+        memory.remove(PromptOverlayLoader.DATA_ID);
+        loader.refresh();
+
+        assertFalse(loader.current().applied());
+        assertEquals(0, loader.overlayRevision());
+        assertEquals(authority.baseBundleDigest(), authority.bundleDigest());
+        assertFalse(authority.prompts().getAgentRunSystemPrompt().endsWith("会被清空的覆盖"));
+    }
+
+    @Test
+    void snapshotTakenBeforeMemoryClearSurvivesFallback() throws Exception {
+        PromptOverlayLoader loader = newLoader(tempDir.resolve("unused.json").toString());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+        memory.put(PromptOverlayLoader.DATA_ID,
+                overlayJson("\n冻结后仍应保留", null).getBytes(StandardCharsets.UTF_8));
+        loader.refresh();
+        FrozenPromptOverlay frozen = loader.snapshotForRun("test", "run-1");
+        String frozenText = frozen.text("agentRunSystemPrompt");
+        assertTrue(frozenText.endsWith("冻结后仍应保留"));
+        assertEquals(1, frozen.overlayRevision());
+
+        memory.remove(PromptOverlayLoader.DATA_ID);
+        loader.refresh();
+
+        assertFalse(loader.current().applied());
+        assertEquals(0, loader.overlayRevision());
+        assertFalse(authority.prompts().getAgentRunSystemPrompt().endsWith("冻结后仍应保留"));
+        assertEquals(frozenText, frozen.text("agentRunSystemPrompt"));
+        assertEquals(1, frozen.overlayRevision());
+        assertFalse(frozen.isEmpty());
+    }
+
+    @Test
+    void overlayClearedEventFallsBackWithoutRereadingDisk() throws Exception {
+        Path file = tempDir.resolve("agent-prompt-overlay.json");
+        Files.writeString(file, overlayJson("\n磁盘残留不得生效", null), StandardCharsets.UTF_8);
+        PromptOverlayLoader loader = newLoader(file.toString());
+        memory.put(PromptOverlayLoader.DATA_ID,
+                overlayJson("\n内存覆盖", null).getBytes(StandardCharsets.UTF_8));
+        loader.refresh();
+        assertTrue(authority.prompts().getAgentRunSystemPrompt().endsWith("内存覆盖"));
+
+        memory.remove(PromptOverlayLoader.DATA_ID);
+        loader.onApplicationEvent(new NacosLocalConfigWrittenEvent(
+                this, file.toString(), PromptOverlayLoader.DATA_ID, null, "listener"));
+
+        assertFalse(loader.current().applied());
+        assertFalse(authority.prompts().getAgentRunSystemPrompt().endsWith("内存覆盖"));
+        assertFalse(authority.prompts().getAgentRunSystemPrompt().endsWith("磁盘残留不得生效"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private ValueOperations<String, String> attachReporter(PromptOverlayLoader loader) {
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        ReflectionTestUtils.setField(loader, "redisTemplate", redis);
+        ReflectionTestUtils.setField(loader, "serviceName", "agent-platform");
+        ReflectionTestUtils.setField(loader, "instanceId", "pod-1");
+        return ops;
     }
 
     private static void touch(Path file, long millis) throws Exception {
@@ -221,10 +333,12 @@ class PromptOverlayLoaderTest {
         loader.applyNacosWrittenFile(isolated.toString());
         assertTrue(loader.current().applied());
         assertTrue(authority.prompts().getAgentRunSystemPrompt().endsWith("泳道覆盖"));
+        memory.put(PromptOverlayLoader.DATA_ID, Files.readAllBytes(isolated));
         loader.refresh();
         assertTrue(authority.prompts().getAgentRunSystemPrompt().endsWith("泳道覆盖"));
 
         Files.delete(isolated);
+        memory.remove(PromptOverlayLoader.DATA_ID);
         loader.load();
         assertFalse(loader.current().applied());
         assertFalse(authority.prompts().getAgentRunSystemPrompt().endsWith("泳道覆盖"));

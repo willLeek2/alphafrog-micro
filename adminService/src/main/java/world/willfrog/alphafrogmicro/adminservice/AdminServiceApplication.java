@@ -11,11 +11,12 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoConfiguration;
 
 @SpringBootApplication
 @EnableDubbo
 @EnableScheduling
-@Import(NacosConfigBridge.class)
+@Import({NacosMemoryConfigsAutoConfiguration.class, NacosConfigBridge.class})
 @MapperScan("world.willfrog.alphafrogmicro.common.dao")
 public class AdminServiceApplication {
     public static void main(String[] args) {

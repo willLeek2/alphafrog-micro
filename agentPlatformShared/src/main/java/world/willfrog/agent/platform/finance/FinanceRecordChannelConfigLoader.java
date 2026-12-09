@@ -40,7 +40,13 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
     @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
     private String laneTrafficScopeId;
 
-    @Autowired(required = false)
+    @Value("${alphafrog.config.nacos.enabled:false}")
+    private boolean nacosEnabled;
+
+    @Value("${AF_CONFIG_NACOS_FINANCE_RECORD_DATA_ID:" + DATA_ID + "}")
+    private String dataId = DATA_ID;
+
+    @Autowired
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     /**
@@ -60,6 +66,7 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
 
     @PostConstruct
     public void load() {
+        requireMemoryConfigsWhenNacosEnabled();
         if (tryApplyMemory(true)) {
             return;
         }
@@ -76,7 +83,7 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
 
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        if (event != null && DATA_ID.equals(event.getDataId()) && tryApplyMemory(true)) {
+        if (event != null && resolvedDataId().equals(event.getDataId()) && tryApplyMemory(true)) {
             return;
         }
         applyNacosWrittenFile(event == null ? null : event.getTargetFile());
@@ -165,6 +172,17 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
         return NacosLocalCachePaths.isolate(trim(defaults.getConfigFile()), laneTrafficScopeId);
     }
 
+    private String resolvedDataId() {
+        return dataId == null || dataId.isBlank() ? DATA_ID : dataId;
+    }
+
+    private void requireMemoryConfigsWhenNacosEnabled() {
+        if (nacosEnabled && nacosMemoryConfigs == null) {
+            throw new IllegalStateException(
+                    "alphafrog.config.nacos.enabled=true 时必须注入 NacosMemoryConfigs，禁止回落读盘");
+        }
+    }
+
     private ObjectMapper fileMapper() {
         ObjectMapper cached = fileMapper;
         if (cached != null) {
@@ -184,7 +202,7 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
         if (nacosMemoryConfigs == null) {
             return false;
         }
-        Optional<byte[]> payload = nacosMemoryConfigs.get(DATA_ID);
+        Optional<byte[]> payload = nacosMemoryConfigs.get(resolvedDataId());
         if (payload.isEmpty()) {
             return false;
         }
@@ -196,7 +214,7 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
             DynamicConfig dynamic = fileMapper().readValue(bytes, DynamicConfig.class);
             validateDynamic(dynamic);
             current = sanitize(dynamic, "sha256:" + FinanceRecordDecoder.sha256Hex(bytes));
-            loadedPath = "nacos-memory:" + DATA_ID;
+            loadedPath = "nacos-memory:" + resolvedDataId();
             loadedLastModified = Long.MIN_VALUE;
             loadedSourceBytes = bytes;
             log.info("Loaded finance record channel config from memory (enabled={}, limitsClamped={})",

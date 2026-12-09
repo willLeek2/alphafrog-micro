@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AgentLlmLocalConfigLoaderTest {
@@ -1071,6 +1072,53 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     @Test
+    void load_shouldFailWhenNacosEnabledButMemoryConfigsMissing() {
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, loader::load);
+        assertTrue(ex.getMessage().contains("NacosMemoryConfigs"));
+    }
+
+    @Test
+    void overridableDataId_shouldBeUsedForMemoryGetAndEventMatch() {
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        memory.put("custom-agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+        ReflectionTestUtils.setField(loader, "nacosMemoryConfigs", memory);
+        ReflectionTestUtils.setField(loader, "dataId", "custom-agent-llm.json");
+
+        loader.load();
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+
+        memory.put("agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "LEGACY" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        loader.onApplicationEvent(new world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent(
+                this, "", "agent-llm.json", "agent-llm.json", "test"));
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+
+        memory.put("custom-agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "LEGACY" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        loader.onApplicationEvent(new world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent(
+                this, "", "custom-agent-llm.json", "custom-agent-llm.json", "test"));
+        assertEquals("LEGACY",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+    }
+
+    @Test
     void nacosEnabled_shouldIgnoreSeedFileUntilNacosWritesTheCache() throws Exception {
         Path configFile = tempDir.resolve("agent-llm.local.json");
         Files.writeString(configFile, """
@@ -1082,6 +1130,7 @@ class AgentLlmLocalConfigLoaderTest {
         AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+        ReflectionTestUtils.setField(loader, "nacosMemoryConfigs", new NacosMemoryConfigs());
 
         loader.load();
         assertTrue(loader.current().isEmpty(), "Nacos 启用时不得把种子文件 LEGACY 载入内存");

@@ -12,6 +12,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import world.willfrog.agent.tools.AgentToolsAutoConfiguration;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoConfiguration;
 
 @Configuration
 @ConditionalOnProperty(prefix = "agent.langchain.provider", name = "enabled", havingValue = "true")
@@ -23,7 +24,7 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
         "world.willfrog.alphafrogmicro.common.dao"
 })
 @ComponentScan(basePackages = "world.willfrog.agent.platform")
-@Import({AgentToolsAutoConfiguration.class, NacosConfigBridge.class})
+@Import({AgentToolsAutoConfiguration.class, NacosMemoryConfigsAutoConfiguration.class, NacosConfigBridge.class})
 public class LangchainProviderRuntimeConfiguration {
 
     /**

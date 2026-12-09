@@ -75,7 +75,10 @@ public class NacosConfigBridge implements SmartLifecycle {
     private String configFilePath;
 
     /** Prompt 覆盖层的默认 Nacos dataId。这份配置被删掉时，内存快照和本地文件也得一起拿掉，加载器才能回落到权威默认。 */
-    private static final String PROMPT_OVERLAY_DATA_ID = "agent-prompt-overlay.json";
+    private static final String DEFAULT_PROMPT_OVERLAY_DATA_ID = "agent-prompt-overlay.json";
+
+    @Value("${AF_CONFIG_NACOS_PROMPT_OVERLAY_DATA_ID:" + DEFAULT_PROMPT_OVERLAY_DATA_ID + "}")
+    private String promptOverlayDataId = DEFAULT_PROMPT_OVERLAY_DATA_ID;
 
     /** 泳道隔离变量（由 Beta 控制器注入容器）：非空表示容器跑在某条泳道上，配置解析先查 "{scopeId}.{dataId}" 再回落主 dataId。 */
     private static final String LANE_SCOPE_PROPERTY = "AF_LANE_TRAFFIC_SCOPE_ID";
@@ -93,10 +96,10 @@ public class NacosConfigBridge implements SmartLifecycle {
     @Autowired
     public NacosConfigBridge(ObjectProvider<ObjectMapper> objectMapperProvider, Environment environment,
                              ObjectProvider<ApplicationEventPublisher> eventPublisherProvider,
-                             ObjectProvider<NacosMemoryConfigs> memoryConfigsProvider) {
+                             NacosMemoryConfigs memoryConfigs) {
         this(objectMapperProvider.getIfAvailable(ObjectMapper::new), environment,
                 eventPublisherProvider.getIfAvailable(),
-                memoryConfigsProvider.getIfAvailable(NacosMemoryConfigs::new));
+                memoryConfigs);
     }
 
     public NacosConfigBridge(ObjectProvider<ObjectMapper> objectMapperProvider, Environment environment,
@@ -119,7 +122,7 @@ public class NacosConfigBridge implements SmartLifecycle {
         this.objectMapper = objectMapper;
         this.environment = environment;
         this.eventPublisher = eventPublisher;
-        this.memoryConfigs = memoryConfigs == null ? new NacosMemoryConfigs() : memoryConfigs;
+        this.memoryConfigs = Objects.requireNonNull(memoryConfigs, "NacosMemoryConfigs 必须由容器注入");
     }
 
     NacosMemoryConfigs memoryConfigs() {
@@ -360,7 +363,7 @@ public class NacosConfigBridge implements SmartLifecycle {
     /**
      * 应用整链解析结果（初始加载 / listener 回调 / 定时刷新共用）：
      * 有内容写入内存快照，target-file 非空时再写磁盘缓存；整链为空时 prompt overlay
-     * 删内存与本地文件（回落权威默认），其它 dataId 打 error 日志并保留上一份可用配置。
+     * 删内存与本地文件并发布事件，让加载器立刻回落权威默认；其它 dataId 打 error 日志并保留上一份可用配置。
      */
     private void applyResolvedConfig(Subscription subscription, ResolvedConfig resolved, String source) {
         if (resolved.hasContent()) {
@@ -371,6 +374,11 @@ public class NacosConfigBridge implements SmartLifecycle {
             // 启动时 Nacos 上已经没有 overlay，别把上次留下的内存快照或本地文件继续当成覆盖层。
             memoryConfigs.remove(subscription.getDataId());
             removeLocalTargetIfPresent(subscription);
+            if (eventPublisher != null) {
+                eventPublisher.publishEvent(new NacosLocalConfigWrittenEvent(
+                        this, subscription.getTargetFile(), subscription.getDataId(),
+                        resolved.effectiveDataId(), source));
+            }
             return;
         }
         String subscriptionGroup = isBlank(subscription.getGroup()) ? group : subscription.getGroup();
@@ -454,7 +462,7 @@ public class NacosConfigBridge implements SmartLifecycle {
      * 其它 dataId 继续忽略空白，避免误删 agent-llm 等上一份可用配置。
      */
     private boolean shouldDeleteLocalOnBlank(Subscription subscription) {
-        return subscription != null && PROMPT_OVERLAY_DATA_ID.equals(subscription.getDataId());
+        return subscription != null && resolvedPromptOverlayDataId().equals(subscription.getDataId());
     }
 
     /**
@@ -590,6 +598,10 @@ public class NacosConfigBridge implements SmartLifecycle {
 
     private static String blankToEmpty(String value) {
         return value == null ? "" : value;
+    }
+
+    private String resolvedPromptOverlayDataId() {
+        return isBlank(promptOverlayDataId) ? DEFAULT_PROMPT_OVERLAY_DATA_ID : promptOverlayDataId;
     }
 
     private boolean isBlank(String value) {

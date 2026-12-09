@@ -16,6 +16,17 @@ class FinanceRecordChannelConfigLoaderTest {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Test
+    void load_shouldFailWhenNacosEnabledButMemoryConfigsMissing() {
+        FinanceRecordChannelConfigLoader loader = new FinanceRecordChannelConfigLoader(
+                objectMapper, new FinanceRecordChannelProperties());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+
+        assertThatThrownBy(loader::load)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("NacosMemoryConfigs");
+    }
+
+    @Test
     void missingFileFallsBackToApplicationDefaults() {
         FinanceRecordChannelProperties defaults = new FinanceRecordChannelProperties();
         defaults.setEnabled(false);

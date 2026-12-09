@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -34,6 +35,16 @@ class CodeRefineLocalConfigLoaderTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void load_shouldFailWhenNacosEnabledButMemoryConfigsMissing() {
+        CodeRefineLocalConfigLoader loader = new CodeRefineLocalConfigLoader(
+                new ObjectMapper(), (StringRedisTemplate) null, new CodeRefineProperties());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, loader::load);
+        assertTrue(ex.getMessage().contains("NacosMemoryConfigs"));
+    }
 
     @Test
     void loadShouldReportStateWithInstanceDimension() throws Exception {

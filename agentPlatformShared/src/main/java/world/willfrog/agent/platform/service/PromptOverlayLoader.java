@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -36,9 +37,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * Prompt 运行时覆盖层加载器。
  *
  * <p>Nacos 推送的 {@code agent-prompt-overlay.json} 通过此组件生效：
- * 配置中心把覆盖文档写到本地文件（{@code agent.llm.prompt-overlay-file} 指定路径），
- * 本组件轮询文件变化，解析后交给 {@link PromptAuthority#applyOverlay} 叠加成生效版本，
- * 全程不需要重启服务。机制与 agent-llm 本地配置加载器一致。</p>
+ * 配置中心把覆盖文档写入进程内内存快照，本组件消费快照后交给
+ * {@link PromptAuthority#applyOverlay} 叠加成生效版本，全程不需要重启服务。
+ * 内存快照才是生效来源；本地文件只是磁盘缓存。</p>
  *
  * <h2>覆盖文档格式（formatVersion 1）</h2>
  * <pre>{@code
@@ -51,7 +52,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * }</pre>
  * <p>版本指纹沿用权威体系的整体摘要：叠加后重算，与默认版本指纹可直接比对；
  * Nacos 自身的版本号只是传输元数据。文档缺失、为空或任一加载校验不过时，
- * 保持当前生效版本不变；文件被删除视为覆盖撤下，回落 classpath 默认版本。</p>
+ * 保持当前生效版本不变；内存快照或本地文件被删除视为覆盖撤下，回落 classpath 默认版本。
+ * 内容未变时仍用已加载的原始字节续期副本状态，不读磁盘。</p>
  *
  * <p>解析走 {@code JsonNode} 字面量键，不绑定 POJO 字段名。应用 ObjectMapper
  * 即使被改成 SNAKE_CASE，也不影响 {@code formatVersion} 这类键。</p>
@@ -80,13 +82,19 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
     private String laneTrafficScopeId;
 
+    @Value("${alphafrog.config.nacos.enabled:false}")
+    private boolean nacosEnabled;
+
+    @Value("${AF_CONFIG_NACOS_PROMPT_OVERLAY_DATA_ID:" + DATA_ID + "}")
+    private String dataId = DATA_ID;
+
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
 
     @Autowired(required = false)
     private MeterRegistry meterRegistry;
 
-    @Autowired(required = false)
+    @Autowired
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     private final Object reloadLock = new Object();
@@ -117,19 +125,26 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
 
     @PostConstruct
     public void load() {
+        requireMemoryConfigsWhenNacosEnabled();
+        if (tryApplyMemory()) {
+            return;
+        }
         reloadIfNeeded(true);
     }
 
     @Scheduled(fixedDelayString = "${agent.llm.prompt-overlay-refresh-interval-ms:10000}")
     public void refresh() {
-        if (nacosMemoryConfigs == null) {
+        if (tryApplyMemory()) {
             return;
         }
-        Optional<byte[]> memory = nacosMemoryConfigs.get(DATA_ID);
-        if (memory.isEmpty()) {
-            return;
+        if (nacosEnabled) {
+            fallBackToDefaultIfApplied();
         }
-        applyMemoryBytes(memory.get());
+    }
+
+    @PreDestroy
+    void clearReportedState() {
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, resolvedDataId());
     }
 
     public FrozenPromptOverlay snapshotForRun(String environment, String scopeInstanceId) {
@@ -143,7 +158,14 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
 
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        applyNacosWrittenFile(event.getTargetFile());
+        if (event != null && resolvedDataId().equals(event.getDataId()) && nacosMemoryConfigs != null) {
+            if (tryApplyMemory()) {
+                return;
+            }
+            fallBackToDefaultIfApplied();
+            return;
+        }
+        applyNacosWrittenFile(event == null ? null : event.getTargetFile());
     }
 
     /**
@@ -177,6 +199,29 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
         return NacosLocalCachePaths.isolate(overlayFile == null ? "" : overlayFile.trim(), laneTrafficScopeId);
     }
 
+    private String resolvedDataId() {
+        return dataId == null || dataId.isBlank() ? DATA_ID : dataId;
+    }
+
+    private void requireMemoryConfigsWhenNacosEnabled() {
+        if (nacosEnabled && nacosMemoryConfigs == null) {
+            throw new IllegalStateException(
+                    "alphafrog.config.nacos.enabled=true 时必须注入 NacosMemoryConfigs，禁止回落读盘");
+        }
+    }
+
+    private boolean tryApplyMemory() {
+        if (nacosMemoryConfigs == null) {
+            return false;
+        }
+        Optional<byte[]> memory = nacosMemoryConfigs.get(resolvedDataId());
+        if (memory.isEmpty()) {
+            return false;
+        }
+        applyMemoryBytes(memory.get());
+        return true;
+    }
+
     private void reloadIfNeeded(boolean force) {
         String file = resolvedOverlayFile();
         if (file.isEmpty()) {
@@ -186,15 +231,7 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
         synchronized (reloadLock) {
             if (!Files.exists(path)) {
                 boolean wasApplied = state.applied();
-                PromptAuthority.shared().clearOverlay();
-                loadedPath = "";
-                loadedLastModified = Long.MIN_VALUE;
-                loadedBytes = new byte[0];
-                attemptedPath = "";
-                attemptedLastModified = Long.MIN_VALUE;
-                appliedPrompts = Map.of();
-                appliedOverlayJson = "";
-                state = OverlayState.defaultVersion();
+                clearOverlayStateUnlocked();
                 if (wasApplied) {
                     log.warn("Prompt overlay file disappeared; fell back to default prompts: {}", path);
                 }
@@ -245,6 +282,7 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     private void applyMemoryBytes(byte[] bytes) {
         synchronized (reloadLock) {
             if (Arrays.equals(loadedBytes, bytes)) {
+                reportState(loadedBytes);
                 return;
             }
             try {
@@ -358,7 +396,38 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
 
     private void reportState(byte[] contentBytes) {
         ConfigLoadStateReporter.report(redisTemplate, serviceName, instanceId,
-                DATA_ID, loadedPath, contentBytes);
+                resolvedDataId(), loadedPath, contentBytes);
+    }
+
+    /**
+     * 内存快照里已经没有这份 dataId，且当前覆盖仍在生效时，回落到 classpath 默认版本。
+     * 在途运行持有的 {@link FrozenPromptOverlay} 不受影响。
+     */
+    private void fallBackToDefaultIfApplied() {
+        synchronized (reloadLock) {
+            if (nacosMemoryConfigs != null && nacosMemoryConfigs.get(resolvedDataId()).isPresent()) {
+                return;
+            }
+            if (!state.applied()) {
+                return;
+            }
+            clearOverlayStateUnlocked();
+            log.warn("Prompt overlay memory snapshot disappeared; fell back to default prompts");
+        }
+    }
+
+    private void clearOverlayStateUnlocked() {
+        PromptAuthority.shared().clearOverlay();
+        loadedPath = "";
+        loadedLastModified = Long.MIN_VALUE;
+        loadedBytes = new byte[0];
+        attemptedPath = "";
+        attemptedLastModified = Long.MIN_VALUE;
+        appliedPrompts = Map.of();
+        appliedOverlayJson = "";
+        overlayRevision.set(0);
+        state = OverlayState.defaultVersion();
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, resolvedDataId());
     }
 
     /** 解析后的覆盖文档：两组条目加可选的溯源指纹。 */
