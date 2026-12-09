@@ -465,7 +465,15 @@ build_runtime_image() {
   #    dev switch does NOT admit this (it is not a release-time placeholder).
   #    The gate covers ALL FIVE canonical files: index.json (the authoritative
   #    manifest), resolver-catalog.json and the three frozen method specs.
-  local canonical_dir="${METHOD_SPEC_CANONICAL_DIR:-$REPO_ROOT/agentToolsShared/target/generated-resources/finance/method-specs/v1}"
+  local canonical_dir="${METHOD_SPEC_CANONICAL_DIR:-}"
+  if [ -z "$canonical_dir" ]; then
+    canonical_dir="$REPO_ROOT/agentToolsShared/target/generated-resources/finance/method-specs/v1"
+    if [ ! -d "$canonical_dir" ]; then
+      # Git checkout on the test machine has no Maven target/; the tracked
+      # A-canonical fixture is byte-identical to that generated output.
+      canonical_dir="$SCRIPT_DIR/runtime/tests/fixtures/a-generated-resources-v1"
+    fi
+  fi
   local canonical_file
   if [ ! -d "$canonical_dir" ]; then
     echo "[pythonSandbox] ERROR: METHOD_SPEC_CANONICAL_DIR is not a directory: $canonical_dir" >&2
