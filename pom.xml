@@ -128,6 +128,7 @@
         <module>lane-spi</module>
         <module>common</module>
         <module>agentApi</module>
+        <module>frontendApi</module>
         <module>externalInfoApi</module>
         <module>domesticStockApi</module>
         <module>domesticListedAssetApi</module>

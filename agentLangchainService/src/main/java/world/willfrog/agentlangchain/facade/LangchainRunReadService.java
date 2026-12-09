@@ -471,44 +471,68 @@ public class LangchainRunReadService {
     }
 
     public AgentSnapshotPartsMetaMessage getSnapshotPartsMeta(GetAgentSnapshotPartsRequest request) {
-        AgentRun run = requireReadableRun(request.getId(), request.getUserId());
-        // 大 snapshot 不直接塞进单个响应。先生成 meta，让前端知道分片数量、压缩方式和校验信息。
-        SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
-                run.getId(),
-                run.getSnapshotJson(),
-                request.getMaxPartSize());
-        return AgentSnapshotPartsMetaMessage.newBuilder()
-                .setRunId(nvl(meta.getRunId()))
-                .setPartSize(meta.getPartSize())
-                .setTotalParts(meta.getTotalParts())
-                .setUncompressedSize(meta.getUncompressedSize())
-                .setCompressedSize(meta.getCompressedSize())
-                .setCompression(nvl(meta.getCompression()))
-                .setChecksum(nvl(meta.getChecksum()))
-                .build();
+        try {
+            AgentRun run = requireReadableRun(request.getId(), request.getUserId());
+            // 大 snapshot 不直接塞进单个响应。先生成 meta，让前端知道分片数量、压缩方式和校验信息。
+            SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
+                    run.getId(),
+                    run.getSnapshotJson(),
+                    request.getMaxPartSize());
+            return AgentSnapshotPartsMetaMessage.newBuilder()
+                    .setRunId(nvl(meta.getRunId()))
+                    .setPartSize(meta.getPartSize())
+                    .setTotalParts(meta.getTotalParts())
+                    .setUncompressedSize(meta.getUncompressedSize())
+                    .setCompressedSize(meta.getCompressedSize())
+                    .setCompression(nvl(meta.getCompression()))
+                    .setChecksum(nvl(meta.getChecksum()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return AgentSnapshotPartsMetaMessage.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     public AgentSnapshotPartMessage getSnapshotPart(GetAgentSnapshotPartRequest request) {
-        AgentRun run = requireReadableRun(request.getId(), request.getUserId());
-        // part 内容按 index 拉取，避免超大 run 详情超过网关/浏览器单次响应上限。
-        // meta 和 part 都通过同一个 SnapshotPartService 生成，保证分片参数一致。
-        SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
-                run.getId(),
-                run.getSnapshotJson(),
-                request.getMaxPartSize());
-        byte[] content = snapshotPartService.getPartBytes(
-                run.getId(),
-                run.getSnapshotJson(),
-                request.getPartIndex(),
-                request.getMaxPartSize());
-        return AgentSnapshotPartMessage.newBuilder()
-                .setRunId(nvl(meta.getRunId()))
-                .setPartIndex(request.getPartIndex())
-                .setPartSize(meta.getPartSize())
-                .setTotalParts(meta.getTotalParts())
-                .setContent(ByteString.copyFrom(content))
-                .setCompression(nvl(meta.getCompression()))
-                .build();
+        try {
+            AgentRun run = requireReadableRun(request.getId(), request.getUserId());
+            // part 内容按 index 拉取，避免超大 run 详情超过网关/浏览器单次响应上限。
+            // meta 和 part 都通过同一个 SnapshotPartService 生成，保证分片参数一致。
+            SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
+                    run.getId(),
+                    run.getSnapshotJson(),
+                    request.getMaxPartSize());
+            byte[] content = snapshotPartService.getPartBytes(
+                    run.getId(),
+                    run.getSnapshotJson(),
+                    request.getPartIndex(),
+                    request.getMaxPartSize());
+            return AgentSnapshotPartMessage.newBuilder()
+                    .setRunId(nvl(meta.getRunId()))
+                    .setPartIndex(request.getPartIndex())
+                    .setPartSize(meta.getPartSize())
+                    .setTotalParts(meta.getTotalParts())
+                    .setContent(ByteString.copyFrom(content))
+                    .setCompression(nvl(meta.getCompression()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return AgentSnapshotPartMessage.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     AgentRun requireReadableRun(String id, String userId) {

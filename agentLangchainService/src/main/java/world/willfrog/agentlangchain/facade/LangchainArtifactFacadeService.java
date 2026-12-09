@@ -40,73 +40,109 @@ public class LangchainArtifactFacadeService {
     }
 
     public DownloadAgentArtifactResponse downloadArtifact(DownloadAgentArtifactRequest request) {
-        String runId = artifactService.extractRunId(request.getArtifactId());
-        AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
-        requireArtifactsEnabled(run);
-        AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifact(
-                run,
-                request.getIsAdmin(),
-                request.getArtifactId());
-        return DownloadAgentArtifactResponse.newBuilder()
-                .setArtifactId(artifact.artifactId())
-                .setFilename(nvl(artifact.filename()))
-                .setContentType(nvl(artifact.contentType()))
-                .setContent(ByteString.copyFrom(artifact.content()))
-                .build();
+        try {
+            String runId = artifactService.extractRunId(request.getArtifactId());
+            AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
+            requireArtifactsEnabled(run);
+            AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifact(
+                    run,
+                    request.getIsAdmin(),
+                    request.getArtifactId());
+            return DownloadAgentArtifactResponse.newBuilder()
+                    .setArtifactId(artifact.artifactId())
+                    .setFilename(nvl(artifact.filename()))
+                    .setContentType(nvl(artifact.contentType()))
+                    .setContent(ByteString.copyFrom(artifact.content()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return DownloadAgentArtifactResponse.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     public AgentArtifactPartsMetaMessage getArtifactPartsMeta(GetAgentArtifactPartsRequest request) {
-        String runId = artifactService.extractRunId(request.getArtifactId());
-        AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
-        requireArtifactsEnabled(run);
-        AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifactForParts(
-                run,
-                request.getIsAdmin(),
-                request.getArtifactId());
-        SnapshotPartsMeta meta = snapshotPartService.getOrBuildBytesMeta(
-                artifactPartKey(request.getArtifactId()),
-                artifact.content(),
-                request.getMaxPartSize());
-        return AgentArtifactPartsMetaMessage.newBuilder()
-                .setArtifactId(artifact.artifactId())
-                .setFilename(nvl(artifact.filename()))
-                .setContentType(nvl(artifact.contentType()))
-                .setPartSize(meta.getPartSize())
-                .setTotalParts(meta.getTotalParts())
-                .setUncompressedSize(meta.getUncompressedSize())
-                .setCompressedSize(meta.getCompressedSize())
-                .setCompression(nvl(meta.getCompression()))
-                .setChecksum(nvl(meta.getChecksum()))
-                .build();
+        try {
+            String runId = artifactService.extractRunId(request.getArtifactId());
+            AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
+            requireArtifactsEnabled(run);
+            AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifactForParts(
+                    run,
+                    request.getIsAdmin(),
+                    request.getArtifactId());
+            SnapshotPartsMeta meta = snapshotPartService.getOrBuildBytesMeta(
+                    artifactPartKey(request.getArtifactId()),
+                    artifact.content(),
+                    request.getMaxPartSize());
+            return AgentArtifactPartsMetaMessage.newBuilder()
+                    .setArtifactId(artifact.artifactId())
+                    .setFilename(nvl(artifact.filename()))
+                    .setContentType(nvl(artifact.contentType()))
+                    .setPartSize(meta.getPartSize())
+                    .setTotalParts(meta.getTotalParts())
+                    .setUncompressedSize(meta.getUncompressedSize())
+                    .setCompressedSize(meta.getCompressedSize())
+                    .setCompression(nvl(meta.getCompression()))
+                    .setChecksum(nvl(meta.getChecksum()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return AgentArtifactPartsMetaMessage.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     public AgentArtifactPartMessage getArtifactPart(GetAgentArtifactPartRequest request) {
-        String runId = artifactService.extractRunId(request.getArtifactId());
-        AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
-        requireArtifactsEnabled(run);
-        AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifactForParts(
-                run,
-                request.getIsAdmin(),
-                request.getArtifactId());
-        SnapshotPartsMeta meta = snapshotPartService.getOrBuildBytesMeta(
-                artifactPartKey(request.getArtifactId()),
-                artifact.content(),
-                request.getMaxPartSize());
-        byte[] content = snapshotPartService.getBytesPart(
-                artifactPartKey(request.getArtifactId()),
-                artifact.content(),
-                request.getPartIndex(),
-                request.getMaxPartSize());
-        return AgentArtifactPartMessage.newBuilder()
-                .setArtifactId(artifact.artifactId())
-                .setFilename(nvl(artifact.filename()))
-                .setContentType(nvl(artifact.contentType()))
-                .setPartIndex(request.getPartIndex())
-                .setPartSize(meta.getPartSize())
-                .setTotalParts(meta.getTotalParts())
-                .setContent(ByteString.copyFrom(content))
-                .setCompression(nvl(meta.getCompression()))
-                .build();
+        try {
+            String runId = artifactService.extractRunId(request.getArtifactId());
+            AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
+            requireArtifactsEnabled(run);
+            AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifactForParts(
+                    run,
+                    request.getIsAdmin(),
+                    request.getArtifactId());
+            SnapshotPartsMeta meta = snapshotPartService.getOrBuildBytesMeta(
+                    artifactPartKey(request.getArtifactId()),
+                    artifact.content(),
+                    request.getMaxPartSize());
+            byte[] content = snapshotPartService.getBytesPart(
+                    artifactPartKey(request.getArtifactId()),
+                    artifact.content(),
+                    request.getPartIndex(),
+                    request.getMaxPartSize());
+            return AgentArtifactPartMessage.newBuilder()
+                    .setArtifactId(artifact.artifactId())
+                    .setFilename(nvl(artifact.filename()))
+                    .setContentType(nvl(artifact.contentType()))
+                    .setPartIndex(request.getPartIndex())
+                    .setPartSize(meta.getPartSize())
+                    .setTotalParts(meta.getTotalParts())
+                    .setContent(ByteString.copyFrom(content))
+                    .setCompression(nvl(meta.getCompression()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return AgentArtifactPartMessage.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     /**

@@ -474,7 +474,8 @@ services:
       DB_RW_USER: ${DB_RW_USER:-${AF_DB_MAIN_USER:-alphafrog}}
       DB_RW_PASSWORD: ${DB_RW_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       NACOS_ADDRESS: nacos
-      ADMIN_MAGIC_PASSWORD: ${ADMIN_MAGIC_PASSWORD:-frog20191127StartFromBelieving}
+      # 创建管理员的口令只从部署环境读取。未设置时为空，服务不会把空值当成有效口令。
+      ADMIN_MAGIC_PASSWORD: ${ADMIN_MAGIC_PASSWORD:-}
       # Memory Optimization (Compressed)
       JAVA_OPTS: >-
         -XX:+UseSerialGC

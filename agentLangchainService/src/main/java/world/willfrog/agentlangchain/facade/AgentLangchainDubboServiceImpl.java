@@ -12,8 +12,12 @@ import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactPartMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactPartsMetaMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentSnapshotPartMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentSnapshotPartsMetaMessage;
+import world.willfrog.agentlangchain.credit.AgentRemoteCreditService;
+import world.willfrog.alphafrogmicro.agent.idl.AgentCreditChangeResponse;
 import world.willfrog.alphafrogmicro.agent.idl.ApplyAgentCreditsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ApplyAgentCreditsResponse;
+import world.willfrog.alphafrogmicro.agent.idl.DebitCreditsRequest;
+import world.willfrog.alphafrogmicro.agent.idl.SettleCreditsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.CancelAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.DeleteAgentRunRequest;
@@ -22,6 +26,8 @@ import world.willfrog.alphafrogmicro.agent.idl.DownloadAgentArtifactResponse;
 import world.willfrog.alphafrogmicro.agent.idl.DubboAgentDubboServiceTriple;
 import world.willfrog.alphafrogmicro.agent.idl.ExportAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ExportAgentRunResponse;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentCallDetailRequest;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentConfigRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentConfigResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentCreditsRequest;
@@ -93,6 +99,8 @@ public class AgentLangchainDubboServiceImpl extends DubboAgentDubboServiceTriple
     private final LangchainRunControlService controlService;
     private final LangchainFollowUpService followUpService;
     private final LangchainArtifactFacadeService artifactFacadeService;
+    private final LangchainCallDetailFacadeService callDetailFacadeService;
+    private final AgentRemoteCreditService remoteCreditService;
 
     @Override
     public GetAgentDiagnosticReadCapabilitiesResponse getDiagnosticReadCapabilities(
@@ -213,6 +221,21 @@ public class AgentLangchainDubboServiceImpl extends DubboAgentDubboServiceTriple
     @Override
     public ApplyAgentCreditsResponse applyCredits(ApplyAgentCreditsRequest request) {
         return runReadService.applyCredits(request);
+    }
+
+    @Override
+    public AgentCreditChangeResponse debitCredits(DebitCreditsRequest request) {
+        return remoteCreditService.debitCredits(request);
+    }
+
+    @Override
+    public AgentCreditChangeResponse settleCredits(SettleCreditsRequest request) {
+        return remoteCreditService.settleCredits(request);
+    }
+
+    @Override
+    public GetAgentCallDetailResponse getCallDetail(GetAgentCallDetailRequest request) {
+        return callDetailFacadeService.getCallDetail(request);
     }
 
     @Override

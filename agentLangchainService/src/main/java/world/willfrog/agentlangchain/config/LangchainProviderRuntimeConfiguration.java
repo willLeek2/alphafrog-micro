@@ -24,7 +24,12 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoC
         "world.willfrog.alphafrogmicro.common.dao"
 })
 @ComponentScan(basePackages = "world.willfrog.agent.platform")
-@Import({AgentToolsAutoConfiguration.class, NacosMemoryConfigsAutoConfiguration.class, NacosConfigBridge.class})
+@Import({
+        AgentToolsAutoConfiguration.class,
+        NacosMemoryConfigsAutoConfiguration.class,
+        NacosConfigBridge.class,
+        AgentRemoteCreditMapperScan.class
+})
 public class LangchainProviderRuntimeConfiguration {
 
     /**

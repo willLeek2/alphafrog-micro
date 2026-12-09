@@ -68,6 +68,11 @@ agent:
     cache-ttl-seconds: ${AF_AGENT_RUN_RESULT_CACHE_TTL_SECONDS:30}
 
 dubbo:
+  protocol:
+    id: tri
+    # 会话校验使用 Triple。网页仍监听上面的 server.port。
+    name: tri
+    port: 50063
   consumer:
     # 允许 frontend 在部分下游服务暂时不可用时先启动，由具体接口调用返回错误而不是整站启动失败
     check: false

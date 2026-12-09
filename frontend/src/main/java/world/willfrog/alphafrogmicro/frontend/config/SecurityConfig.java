@@ -96,11 +96,9 @@ public class SecurityConfig {
                                 "/api/auth/reset-password",
                                 "/api/auth/verify-reset-token"
                         ).permitAll()
-                        // 显式路径 matcher：字符串形式在 classpath 有 Spring MVC 时走 MVC introspector，
-                        // 主 Beta 实测未登录 POST /admin/create 未命中此条 permitAll 而落到 /admin/** 的 401
-                        .requestMatchers(
-                                AntPathRequestMatcher.antMatcher("/admin/login"),
-                                AntPathRequestMatcher.antMatcher("/admin/create"))
+                        // 字符串匹配在 classpath 有 Spring MVC 时会走 MVC 路径解析，登录接口改用 Ant 风格匹配，
+                        // 保证未登录可以访问 /admin/login。创建管理员不在这里放行，未登录请求由下面的 /admin/** 要求认证。
+                        .requestMatchers(AntPathRequestMatcher.antMatcher("/admin/login"))
                         .permitAll()
                         .requestMatchers("/admin/**").authenticated()
                         .requestMatchers("/auth/**").authenticated()
