@@ -182,6 +182,9 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     if (result.isThrottleRejected()) {
                         throttleRejected = true;
                         throttleLayer = "weight_limit";
+                    } else {
+                        // 工具已经跑完才累加防重计数；限流拒绝、排队超时未执行的路径不算次数。
+                        LangchainRepeatedToolCallGuard.afterSuccessfulInvoke(request.name(), params, objectMapper);
                     }
                 } catch (PythonRiskReplayEvidenceMissingException missing) {
                     throw missing;

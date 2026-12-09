@@ -301,6 +301,9 @@ public class ToolRouter {
             }
             weightLease = acquired;
         }
+        long weightLimitWaitMillis = weightLease
+                .map(ToolWeightedLimitService.WeightLease::waitMillis)
+                .orElse(0L);
 
         try {
         Map<String, Object> originalParams = params == null ? Map.of() : new LinkedHashMap<>(params);
@@ -350,7 +353,7 @@ public class ToolRouter {
         // AgentRunObservabilityService 会把大输出拆到 Redis detail blob，snapshot 中只保留安全索引。
         // checkParallelLimits 是工具目录自检，不计入 run 级 tool_calls 预算/统计，也不提供展开详情。
         if (!"checkParallelLimits".equals(toolName)) {
-            Map<String, Object> observed = actualParams;
+            Map<String, Object> observed;
             if ("searchWeb".equals(toolName)) {
                 // 服务端单独组装观测对象，缓存及搜索请求使用各自参数。
                 observed = new LinkedHashMap<>(originalParams);
@@ -363,7 +366,10 @@ public class ToolRouter {
                     observed.put("experiment", source);
                     observed.put("preparation_error_code", preparationFailure.error().getCode());
                 }
+            } else {
+                observed = new LinkedHashMap<>(actualParams == null ? Map.of() : actualParams);
             }
+            observed.put("weightLimitWaitMillis", weightLimitWaitMillis);
             recordObservability(toolName, observed, observabilityResult, durationMs, success, cacheMeta);
         }
 

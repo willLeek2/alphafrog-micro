@@ -39,9 +39,9 @@ public class ToolRetrySafetyCatalog {
         safety.put("spawnSubAgent", ToolRetrySafety.UNSAFE);
         // promoteDatasetToPlatform 在平台登记新数据对象，重复调用会重复登记，禁止自动重试与重放。
         safety.put("promoteDatasetToPlatform", ToolRetrySafety.UNSAFE);
-        // getSpecialAssetDaily 原先没有这行，运行时按缺省 UNSAFE；本轮只把名字补进清单，重试资格不改
-        // （仍禁止自动重试与崩溃重放）。若以后要改成和 getExchangeAssetDaily 一样允许重放，另开改动，不放这条分支。
-        safety.put("getSpecialAssetDaily", ToolRetrySafety.UNSAFE);
+        // getSpecialAssetDaily 与 getExchangeAssetDaily 同级：市场数据查询，登记表按查询键复用，
+        // 重复执行不新写数据集、不重复登记，允许自动重试与崩溃重放。
+        safety.put("getSpecialAssetDaily", ToolRetrySafety.READ_ONLY);
         SAFETY_BY_TOOL = Map.copyOf(safety);
     }
 
