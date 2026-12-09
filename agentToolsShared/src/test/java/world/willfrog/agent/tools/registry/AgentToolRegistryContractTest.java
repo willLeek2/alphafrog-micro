@@ -262,4 +262,76 @@ class AgentToolRegistryContractTest {
                 AgentToolRegistry.executionMode("nonExistentTool"),
                 "未登记工具不按异步作业处理，执行层会把它当一次失败结果");
     }
+
+    @Test
+    void concurrencyThrottled_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("executePython"), AgentToolRegistry.namesConcurrencyThrottled());
+    }
+
+    @Test
+    void repeatGuarded_matchesFrozenGroundTruth() {
+        Set<String> expected = Set.of(
+                "getStockInfo",
+                "getStockDaily",
+                "searchStock",
+                "searchFund",
+                "getIndexInfo",
+                "getIndexDaily",
+                "searchIndex",
+                "searchAssetInfo",
+                "getTradingDaysSummary",
+                "isTradingDay",
+                "getExchangeAssetDaily",
+                "getOffExchangeAssetDaily",
+                "getEtfAdj",
+                "getListedAssetShareSize",
+                "getFinancialReport",
+                "queryDataset",
+                "queryMarketDb"
+        );
+        assertEquals(expected, AgentToolRegistry.namesRepeatGuarded());
+    }
+
+    @Test
+    void retrySafety_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("executePython", "queryDataset", "queryMarketDb"),
+                AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.IDEMPOTENT));
+        assertEquals(Set.of("spawnSubAgent", "promoteDatasetToPlatform"),
+                AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.UNSAFE));
+        assertEquals(26, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
+                "其余 26 个工具为 READ_ONLY");
+    }
+
+    @Test
+    void creditRule_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("executePython"),
+                AgentToolRegistry.namesWithCreditRule(AgentToolRegistry.CreditRule.EXECUTE_PYTHON));
+    }
+
+    @Test
+    void weightLimitExempt_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("searchWeb", "checkParallelLimits"),
+                AgentToolRegistry.namesWeightLimitExempt());
+    }
+
+    @Test
+    void oldTenArgConstructor_defaultsGovernanceMembers() {
+        AgentToolRegistry.ToolDeclaration declaration = new AgentToolRegistry.ToolDeclaration(
+                "syntheticOldCtor",
+                AgentToolRegistry.Domain.META,
+                AgentToolRegistry.CapabilityGate.NONE,
+                AgentToolRegistry.Compression.ELIGIBLE,
+                null,
+                AgentToolRegistry.CacheFamily.NONE,
+                Set.of(),
+                AgentToolRegistry.BatchCountKeys.NONE,
+                AgentToolRegistry.CanonicalSpec.NONE,
+                "SyntheticTools");
+        assertEquals(false, declaration.concurrencyThrottled());
+        assertEquals(false, declaration.repeatGuarded());
+        assertEquals(AgentToolRegistry.RetrySafety.UNSAFE, declaration.retrySafety());
+        assertEquals(AgentToolRegistry.CreditRule.DEFAULT, declaration.creditRule());
+        assertEquals(false, declaration.weightLimitExempt());
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE, declaration.executionMode());
+    }
 }

@@ -91,6 +91,22 @@ class LangchainRepeatedToolCallGuardTest {
     }
 
     @Test
+    void queryDatasetAndQueryMarketDbAreGuarded() {
+        Map<String, Object> args = Map.of("sql", "SELECT 1");
+        LangchainRepeatedToolCallGuard.afterSuccessfulInvoke("queryDataset", args, objectMapper);
+        LangchainRepeatedToolCallGuard.afterSuccessfulInvoke("queryDataset", args, objectMapper);
+        LangchainRepeatedToolCallGuard.Decision third =
+                LangchainRepeatedToolCallGuard.beforeInvokeFacts("queryDataset", args, objectMapper);
+        assertTrue(third.blocked());
+
+        LangchainRepeatedToolCallGuard.afterSuccessfulInvoke("queryMarketDb", args, objectMapper);
+        LangchainRepeatedToolCallGuard.afterSuccessfulInvoke("queryMarketDb", args, objectMapper);
+        LangchainRepeatedToolCallGuard.Decision marketThird =
+                LangchainRepeatedToolCallGuard.beforeInvokeFacts("queryMarketDb", args, objectMapper);
+        assertTrue(marketThird.blocked());
+    }
+
+    @Test
     void unguardedToolsAreNotCounted() {
         for (int i = 0; i < 5; i++) {
             LangchainRepeatedToolCallGuard.Decision preview =

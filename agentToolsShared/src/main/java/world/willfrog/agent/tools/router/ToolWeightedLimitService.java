@@ -6,6 +6,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
+import world.willfrog.agent.tools.registry.AgentToolRegistry.BatchCountKeys;
+import world.willfrog.agent.tools.registry.AgentToolRegistry.ToolDeclaration;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -22,7 +25,8 @@ import java.util.concurrent.TimeUnit;
  * {@link Semaphore}；多实例部署时各节点各自按本节点 {@code maxWeight} 计数，
  * <em>不是</em>分布式容量保证，也不得宣传为「全集群封顶」。运维估算时使用公式：
  * {@code 全局权重许可近似 ≈ 实例数 × 每节点 maxWeight}。
- * {@code checkParallelLimits} / {@code searchWeb} 等豁免路径不占权重；本类不新增
+ * 登记表里 {@code weightLimitExempt=true} 的工具（当前是 {@code checkParallelLimits} /
+ * {@code searchWeb}）不占权重；本类不新增
  * 公共观测 endpoint。许可排队窗口见 {@link #DEFAULT_ACQUIRE_WAIT_SECONDS}。</p>
  *
  * <p>排队发生在调用方已经持有上游工具并发闸门（Langchain4j 侧的并发信号量）期间。
@@ -53,7 +57,7 @@ public class ToolWeightedLimitService {
         if (!Boolean.TRUE.equals(config.getEnabled())) {
             return Optional.of(WeightLease.noop());
         }
-        if ("searchWeb".equals(toolName) || "checkParallelLimits".equals(toolName)) {
+        if (isWeightLimitExempt(toolName)) {
             return Optional.of(WeightLease.noop());
         }
 
@@ -165,28 +169,60 @@ public class ToolWeightedLimitService {
         return false;
     }
 
+    /**
+     * 按工具名查登记表的批量计数键族，再按族别计数。未登记按 1 计。
+     */
     private int countBatchItems(String toolName, Map<String, Object> params) {
+        BatchCountKeys keys = AgentToolRegistry.find(toolName)
+                .map(ToolDeclaration::batchCountKeys)
+                .orElse(BatchCountKeys.NONE);
+        return countBatchItems(keys, params);
+    }
+
+    /**
+     * 按登记的批量计数键族计数。QUERY / TS_CODE / DATES 各自沿用原来的参数键列表。
+     */
+    public static int countBatchItems(BatchCountKeys keys, Map<String, Object> params, ObjectMapper objectMapper) {
         Map<String, Object> source = params == null ? Map.of() : params;
-        return switch (nvl(toolName)) {
-            case "searchAssetInfo", "searchStock", "searchFund", "searchIndex" ->
-                    countBatchValues(firstNonBlank(source, "query", "keyword", "arg0"));
-            case "getExchangeAssetDaily", "getStockDaily", "getIndexDaily" ->
-                    countBatchValues(firstNonBlank(source, "tsCode", "ts_code", "code", "stock_code", "index_code", "arg0"));
-            case "isTradingDay" ->
-                    countBatchValues(firstNonBlank(source, "date", "dates", "tradeDate", "tradeDates", "trade_date", "trade_dates", "arg0"));
-            default -> 1;
+        BatchCountKeys family = keys == null ? BatchCountKeys.NONE : keys;
+        return switch (family) {
+            case QUERY -> countBatchValues(
+                    firstNonBlank(source, "query", "keyword", "arg0"), objectMapper);
+            case TS_CODE -> countBatchValues(
+                    firstNonBlank(source, "tsCode", "ts_code", "code", "stock_code", "index_code", "arg0"),
+                    objectMapper);
+            case DATES -> countBatchValues(
+                    firstNonBlank(source, "date", "dates", "tradeDate", "tradeDates", "trade_date", "trade_dates", "arg0"),
+                    objectMapper);
+            case NONE -> 1;
         };
     }
 
-    private int countBatchValues(String raw) {
+    private int countBatchItems(BatchCountKeys keys, Map<String, Object> params) {
+        return countBatchItems(keys, params, objectMapper);
+    }
+
+    /** 直接读一条声明上的权重豁免标记。 */
+    public static boolean isWeightLimitExempt(ToolDeclaration declaration) {
+        return declaration != null && declaration.weightLimitExempt();
+    }
+
+    /** 按工具名查登记表；未登记返回 false。 */
+    public static boolean isWeightLimitExempt(String toolName) {
+        return AgentToolRegistry.find(toolName)
+                .map(ToolDeclaration::weightLimitExempt)
+                .orElse(false);
+    }
+
+    private static int countBatchValues(String raw, ObjectMapper objectMapper) {
         if (raw == null || raw.isBlank()) {
             return 1;
         }
-        List<String> values = parseBatchValues(raw.trim());
+        List<String> values = parseBatchValues(raw.trim(), objectMapper);
         return Math.max(1, values.size());
     }
 
-    private List<String> parseBatchValues(String text) {
+    private static List<String> parseBatchValues(String text, ObjectMapper objectMapper) {
         LinkedHashSet<String> values = new LinkedHashSet<>();
         if (text.startsWith("[") && text.endsWith("]")) {
             try {
@@ -198,7 +234,7 @@ public class ToolWeightedLimitService {
                     }
                 }
             } catch (Exception ignore) {
-                // fallback to split mode
+                // JSON 数组解析失败时改用竖线切分
             }
         }
         if (values.isEmpty()) {
@@ -215,7 +251,7 @@ public class ToolWeightedLimitService {
         return new ArrayList<>(values);
     }
 
-    private String firstNonBlank(Map<String, Object> source, String... keys) {
+    private static String firstNonBlank(Map<String, Object> source, String... keys) {
         for (String key : keys) {
             Object value = source.get(key);
             if (value == null) {

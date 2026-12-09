@@ -2,6 +2,7 @@ package world.willfrog.agent.platform.service;
 
 import world.willfrog.agent.platform.service.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import world.willfrog.agent.platform.tools.ToolCreditRuleLookup;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -57,6 +58,10 @@ class AgentCreditServiceTest {
         );
         ReflectionTestUtils.setField(service, "defaultToolCost", 1);
         ReflectionTestUtils.setField(service, "executePythonCost", 5);
+        ToolCreditRuleLookup.bind(name ->
+                "executePython".equalsIgnoreCase(name)
+                        ? ToolCreditRuleLookup.EXECUTE_PYTHON
+                        : ToolCreditRuleLookup.DEFAULT);
     }
 
     @Test

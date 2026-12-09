@@ -1,34 +1,18 @@
 package world.willfrog.agentlangchain.tools;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
+import world.willfrog.agent.tools.registry.AgentToolRegistry.ToolDeclaration;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 
 public final class LangchainRepeatedToolCallGuard {
 
     static final int DEFAULT_MAX_IDENTICAL_CALLS = 2;
-    private static final Set<String> GUARDED_DATABASE_TOOLS = Set.of(
-            "getStockInfo",
-            "getStockDaily",
-            "searchStock",
-            "searchFund",
-            "getIndexInfo",
-            "getIndexDaily",
-            "searchIndex",
-            "searchAssetInfo",
-            "getTradingDaysSummary",
-            "isTradingDay",
-            "getExchangeAssetDaily",
-            "getOffExchangeAssetDaily",
-            "getEtfAdj",
-            "getListedAssetShareSize",
-            "getFinancialReport"
-    );
 
     private LangchainRepeatedToolCallGuard() {
     }
@@ -88,8 +72,17 @@ public final class LangchainRepeatedToolCallGuard {
                 canonicalArguments(arguments, objectMapper));
     }
 
-    private static boolean isGuardedDatabaseTool(String toolName) {
-        return toolName != null && GUARDED_DATABASE_TOOLS.contains(toolName);
+    /**
+     * 按工具登记表的 {@code repeatGuarded} 判断是否纳入同参重复拦截。
+     * 未登记的工具返回 false，不抛错。
+     */
+    public static boolean isGuardedDatabaseTool(String toolName) {
+        return AgentToolRegistry.find(toolName).map(ToolDeclaration::repeatGuarded).orElse(false);
+    }
+
+    /** 直接读一条声明上的防重成员标记。 */
+    public static boolean isGuarded(ToolDeclaration declaration) {
+        return declaration != null && declaration.repeatGuarded();
     }
 
     private static String canonicalArguments(Map<String, Object> arguments, ObjectMapper objectMapper) {
