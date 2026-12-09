@@ -53,6 +53,9 @@ public final class Stage3MigrationPlan {
     public static final String TEST_CONTROL_TABLES_CLEANUP_DOWNGRADE_SCRIPT =
             "032_agent_run_test_control_tables_cleanup_down.sql";
 
+    /** 沙箱收割产物元数据表：IF NOT EXISTS，整份执行一次。 */
+    public static final String RUN_ARTIFACT_SCRIPT = "033_agent_run_artifact.sql";
+
 
 
     /**
@@ -90,7 +93,7 @@ public final class Stage3MigrationPlan {
     /**
      * 升级链之后整份执行一次的脚本，按应用顺序排列。
      *
-     * <p>从 025 之后取到 032（含）：以后中间插入的新迁移（例如中间插入的 027）会自动进入候选
+     * <p>从 025 之后取到 033（含）：以后中间插入的新迁移（例如中间插入的 027）会自动进入候选
      * 清单，真库用例不会漏执行；同时排除已列进重跑清单的脚本（027 只重跑两遍，不再整份执行
      * 第三次）。如果目录顺序与计划对不上就报错，不静默跳过。</p>
      */
@@ -99,7 +102,7 @@ public final class Stage3MigrationPlan {
                 .map(path -> path.getFileName().toString())
                 .toList();
         int chainEnd = ordered.indexOf(CHAIN_LAST_SCRIPT);
-        int last = ordered.indexOf(TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
+        int last = ordered.indexOf(RUN_ARTIFACT_SCRIPT);
         if (chainEnd < 0 || last < 0 || last < chainEnd) {
             throw new IllegalStateException("迁移目录顺序与阶段三计划不一致");
         }
@@ -109,10 +112,10 @@ public final class Stage3MigrationPlan {
     }
 
     /**
-     * 7 张测试控制表的真库用例用：一次性脚本只应用到 032 之前（含 031），表还在。
+     * 7 张测试控制表的真库用例用：一次性脚本去掉 032，表还在。
      *
      * <p>032 会把这 7 张表删掉，验收用例就没有东西可测；所以它跑在 032 之前的结构上，
-     * 其余一次性脚本（含 031）照常应用，业务表与正式库一致。</p>
+     * 其余一次性脚本（含 031、033）照常应用，业务表与正式库一致。</p>
      */
     public static List<String> oneShotScriptsKeepingTestTables() {
         return oneShotScripts().stream()
