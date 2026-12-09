@@ -13,7 +13,8 @@ import javax.sql.DataSource;
 
 /**
  * 行情库查询连接选择的装配：无论行情只读开关是否打开都提供选择器。
- * 主库与专用只读连接都用 ObjectProvider 注入，允许其中一边在当前环境缺席。
+ * 主库用名为 dataSource 的 {@link DataSource}；专用只读连接来自
+ * {@link MarketReadDataSourceHolder}，不作为第二个 {@link DataSource} 注册。
  */
 @AutoConfiguration(after = {DataSourceAutoConfiguration.class, MarketReadAutoConfiguration.class})
 @ConditionalOnClass(HikariDataSource.class)
@@ -22,15 +23,12 @@ public class MarketDbQuerySourceAutoConfiguration {
     @Bean
     public MarketDbQuerySourceSelector marketDbQuerySourceSelector(
             @Qualifier("dataSource") ObjectProvider<DataSource> mainDataSource,
-            @Qualifier(MarketReadAutoConfiguration.DATA_SOURCE_BEAN_NAME)
-            ObjectProvider<DataSource> marketReadDataSource,
+            ObjectProvider<MarketReadDataSourceHolder> marketReadHolder,
             @Value("${alphafrog.market-read.enabled:false}") boolean marketReadEnabled) {
-        // 主库必须按 bean 名 dataSource 注入。行情只读打开后容器里同时有
-        // dataSource 与 marketReadDataSource 两个 DataSource；不带限定时
-        // getIfAvailable() 会因找不到唯一 bean 让应用启动失败。
+        MarketReadDataSourceHolder holder = marketReadHolder.getIfAvailable();
         return new MarketDbQuerySourceSelector(
                 mainDataSource.getIfAvailable(),
-                marketReadDataSource.getIfAvailable(),
+                holder == null ? null : holder.dataSource(),
                 marketReadEnabled);
     }
 }
