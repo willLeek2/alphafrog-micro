@@ -262,12 +262,19 @@ public final class AgentToolRegistry {
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PythonSandboxTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
                     ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL),
-            // executeQuery 是沙箱内固定 DuckDB 运行器的 SQL 取数工具：SQL 取数不是代码执行，
+            // queryDataset 是进程内 DuckDB 的数据集统计工具：SQL 取数不是代码执行，
             // 不跟随代码解释器开关（NONE 常开）；输出随档位可达千行，同 executePython 不参与压缩。
-            new ToolDeclaration("executeQuery", Domain.SQL_SANDBOX, CapabilityGate.NONE,
+            // 同步执行（INLINE），不再走沙箱异步作业。
+            new ToolDeclaration("queryDataset", Domain.SQL_SANDBOX, CapabilityGate.NONE,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
-                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SqlQueryTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),
-                    ExecutionMode.ASYNC_JOB, AsyncToolTaskKind.SANDBOX_TOOL),
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "DatasetQueryTools", Set.of(),
+                    ExecutionMode.INLINE),
+            // queryMarketDb 是管理员行情库只读统计工具：同步执行，语句能做什么以
+            // 数据库只读账号自身的权限为准；非管理员运行在目录构建期被隐藏。
+            new ToolDeclaration("queryMarketDb", Domain.MARKET_DATA, CapabilityGate.NONE,
+                    Compression.EXCLUDED, null, CacheFamily.NONE,
+                    Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDbQueryTools", Set.of(),
+                    ExecutionMode.INLINE),
             new ToolDeclaration("resolveFinanceMethods", Domain.FINANCE, CapabilityGate.NONE,
                     Compression.EXEMPT, "返回方法建议卡/结构化清单，体量小；现状未纳入压缩白名单",
                     CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.MANUAL_FINANCE, "FinanceMethodTools"),

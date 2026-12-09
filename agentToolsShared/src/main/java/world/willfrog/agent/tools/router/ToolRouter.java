@@ -30,7 +30,8 @@ import world.willfrog.agent.tools.compaction.ToolOutputCompactionService;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.tools.rag.RagTools;
@@ -123,8 +124,10 @@ public class ToolRouter {
     private final SearchTools searchTools;
     /** Python 沙箱执行工具集（executePython） */
     private final PythonSandboxTools pythonSandboxTools;
-    /** SQL 取数工具集（executeQuery）：沙箱内固定 DuckDB 运行器 */
-    private final SqlQueryTools sqlQueryTools;
+    /** 数据集统计工具集（queryDataset）：进程内 DuckDB 执行 */
+    private final DatasetQueryTools datasetQueryTools;
+    /** 管理员行情库查询工具集（queryMarketDb）：只读 PostgreSQL 同步执行 */
+    private final MarketDbQueryTools marketDbQueryTools;
     /** 金融方法建议工具（resolveFinanceMethods），只读建议工具。 */
     private final FinanceMethodTools financeMethodTools;
     /** 平台工具指南加载工具（loadToolGuide） */
@@ -562,21 +565,33 @@ public class ToolRouter {
     }
 
     /**
-     * executeQuery 的参数归集：sql / dataset_ids / product_tier 三个参数，
+     * queryDataset 的参数归集：sql / dataset_ids / product_tier 三个参数，
      * 别名兼容（argN 与驼峰）与 executePython 保持同一层处理。
      */
-    private PromptText invokeExecuteQuery(Map<String, Object> params, boolean classified) {
-        return selectOutput(classified, () -> sqlQueryTools.executeQuery(
+    private PromptText invokeQueryDataset(Map<String, Object> params, boolean classified) {
+        return selectOutput(classified, () -> datasetQueryTools.queryDataset(
                 str(params.get("sql"), params.get("arg0")),
                 str(params.get("dataset_ids"), params.get("datasetIds"), params.get("arg1")),
-                str(params.get("product_tier"), params.get("productTier"), params.get("arg2")),
-                str(params.get("query_target"), params.get("queryTarget"), params.get("arg3"))
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg2"))
         ),
-                () -> sqlQueryTools.executeQueryPrompt(
+                () -> datasetQueryTools.queryDatasetPrompt(
                 str(params.get("sql"), params.get("arg0")),
                 str(params.get("dataset_ids"), params.get("datasetIds"), params.get("arg1")),
-                str(params.get("product_tier"), params.get("productTier"), params.get("arg2")),
-                str(params.get("query_target"), params.get("queryTarget"), params.get("arg3"))
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg2"))
+        ));
+    }
+
+    /**
+     * queryMarketDb 的参数归集：sql / product_tier 两个参数，别名兼容同上。
+     */
+    private PromptText invokeQueryMarketDb(Map<String, Object> params, boolean classified) {
+        return selectOutput(classified, () -> marketDbQueryTools.queryMarketDb(
+                str(params.get("sql"), params.get("arg0")),
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg1"))
+        ),
+                () -> marketDbQueryTools.queryMarketDbPrompt(
+                str(params.get("sql"), params.get("arg0")),
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg1"))
         ));
     }
 
@@ -945,7 +960,8 @@ public class ToolRouter {
                         str(params.get("context"), params.get("arg1"))
                 ));
                 case "executePython" -> invokeExecutePython(params, classified);
-                case "executeQuery" -> invokeExecuteQuery(params, classified);
+                case "queryDataset" -> invokeQueryDataset(params, classified);
+                case "queryMarketDb" -> invokeQueryMarketDb(params, classified);
                 case "loadToolGuide" -> selectOutput(classified, () -> loadToolGuideTool.loadToolGuide(
                         str(params.get("topic"), params.get("arg0"))
                 ),

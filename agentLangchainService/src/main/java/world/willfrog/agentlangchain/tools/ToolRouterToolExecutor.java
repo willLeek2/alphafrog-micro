@@ -315,7 +315,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      * 其他工具没有跨进程持久作业，继续保留模型原始 id。</p>
      */
     private String durableToolCallId(String toolName, String rawToolCallId) {
-        // 是否「会转后台」以描述符注册表为准（executePython、executeQuery），不再按名单硬编码。
+        // 是否「会转后台」以描述符注册表为准（executePython），不再按名单硬编码。
         if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL) {
             return rawToolCallId;
         }
@@ -334,9 +334,9 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         if (!needsDatasetRetryHint(output)) return output;
         String lower = output.toLowerCase();
         StringBuilder hint = new StringBuilder(output);
-        // 提示按实际工具名生成：executePython 与 executeQuery 共用这套 run 级编号约定。
+        // 提示按实际工具名生成：executePython 与 queryDataset 共用这套 run 级编号约定。
         hint.append("\n\n_retry_hint_: ").append(toolName).append(" failed because the run-level dataset_ids/manifest_ids are missing, invalid, or unavailable. ");
-        if ("executeQuery".equals(toolName)) {
+        if ("queryDataset".equals(toolName)) {
             hint.append(toolName).append(" expects current run-level integer dataset_ids, not raw dataset_id strings, paths, or scope hashes. ");
         } else {
             hint.append(toolName).append(" expects current run-level integer dataset_ids / manifest_ids, not raw dataset_id / manifest_id strings, paths, or scope hashes. ");

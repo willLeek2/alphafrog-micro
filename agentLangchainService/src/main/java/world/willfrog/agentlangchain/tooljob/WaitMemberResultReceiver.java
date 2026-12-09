@@ -11,8 +11,6 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
-import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
-import world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException;
 import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.wait.MemberCompletionRequest;
@@ -207,7 +205,6 @@ public class WaitMemberResultReceiver {
     }
 
     @org.springframework.beans.factory.annotation.Autowired
-    private ToolJobDispatchStore queryAdmission;
 
     /** 周期接结果：按成员行的下次查询时间取一批到点的成员。 */
     @Scheduled(fixedDelayString = "${agent.langchain.wait-member.receiver.poll-interval-ms:1000}")
@@ -358,7 +355,7 @@ public class WaitMemberResultReceiver {
                         // 不能因为当前未找到就抢先写取消墓碑。
                         WaitMemberDurableRequestResolver.Resolution resolution =
                                 WaitMemberDurableRequestResolver.resolveOutcome(proof, port, adapters.request(),
-                                        () -> renewQueryReplayClaim(member, group, run, proof));
+                                        () -> true);
                         if (resolution.workspaceRefusalCode() != null) {
                             WaitMemberDispatchProof refused = proof.withWorkspaceRefusal(
                                     resolution.workspaceRefusalCode());
@@ -423,28 +420,6 @@ public class WaitMemberResultReceiver {
                 releasePolicy, decision, memberFacts, groupMemberFacts);
     }
 
-    private boolean renewQueryReplayClaim(WaitMember member, WaitGroup group, AgentRun run,
-                                           WaitMemberDispatchProof proof) {
-        if (!ToolJobAnchor.EXECUTE_QUERY_TOOL.equals(member.getToolName())) {
-            return true;
-        }
-        if (queryAdmission == null) {
-            log.warn("查询原请求尚未重新准入：member={} code=query_replay_admission_unavailable", member.getId());
-            return false;
-        }
-        try {
-            if (queryAdmission.renewExecuteQueryReplayClaim(member.getRunId(), member.getGroupId(),
-                    member.getMemberIdentity(), member.getToolName(),
-                    proof.operationId(), proof.requestFingerprint(),
-                    proof.createRequestJson(), group.getPlanGeneration(), run.getRunControlVersion())) {
-                return true;
-            }
-            log.info("查询原请求尚未重新准入：member={} code=query_replay_claim_changed", member.getId());
-        } catch (SessionQueryAdmissionException busy) {
-            log.info("查询原请求尚未重新准入：member={} code={}", member.getId(), busy.code());
-        }
-        return false;
-    }
 
     private void finishWorkspaceRefusal(WaitMember member, WaitGroup group,
                                         NodeWorkItem segment, AgentRun run,

@@ -10,37 +10,42 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class SqlMemberPreparingMapperBindingTest {
-    @Test void ownerReadBindsFrozenIdentityAndNeverGrantsRepeatedCreate() throws Exception {
+
+    @Test
+    void executeQueryPreparingStatementsAreGone() throws Exception {
         Configuration config = mapper(WaitGroupMapper.class, "mapper/WaitGroupMapper.xml");
-        var owner = config.getMappedStatement(WaitGroupMapper.class.getName() + ".countPreparingSqlMemberOwner")
-                .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member",
-                        "operationId", "op", "proofJson", "{}"));
-        assertThat(owner.getSql()).contains("r.status = 'EXECUTING'", "g.state = 'WAITING'", "m.state = 'PENDING'",
-                "m.job_kind = 'SANDBOX_TOOL'", "b.state = 'CONFIRMED'", "wi.state = 'RESULT_COMMITTED'",
-                "m.external_operation_id = ?", "wi.run_control_version = r.run_control_version")
-                .contains("m.request_json = '{}'::jsonb OR m.request_json = CAST(? AS jsonb)");
-        assertThat(config.getMappedStatement(WaitGroupMapper.class.getName() + ".lockPreparingSqlMemberContext")
-                .getBoundSql(Map.of("runId", "run", "groupId", 7, "memberIdentity", "member")).getSql())
-                .contains("FOR UPDATE OF m, wi", "g.run_id = ?", "m.member_identity = ?");
-        Configuration workItems = mapper(NodeWorkItemMapper.class, "mapper/NodeWorkItemMapper.xml");
-        String claimSql = workItems.getMappedStatement(NodeWorkItemMapper.class.getName() + ".claim")
-                .getBoundSql(Map.of()).getSql();
-        assertThat(claimSql).contains("state IN ('RUNNABLE', 'RESUMABLE')").doesNotContain("'RESULT_COMMITTED'");
+        assertThat(config.hasStatement(WaitGroupMapper.class.getName() + ".countPreparingSqlMemberOwner")).isFalse();
+        assertThat(config.hasStatement(WaitGroupMapper.class.getName() + ".lockPreparingSqlMemberContext")).isFalse();
+    }
+
+    @Test
+    void recordMemberPreparingStillRequiresEmptyRequestJson() throws Exception {
+        Configuration config = mapper(WaitGroupMapper.class, "mapper/WaitGroupMapper.xml");
         String firstWrite = config.getMappedStatement(WaitGroupMapper.class.getName() + ".recordMemberPreparing")
                 .getBoundSql(Map.of("groupId", 7, "memberIdentity", "member", "externalOperationId", "op", "dispatchProofJson", "{}"))
                 .getSql();
         assertThat(firstWrite).contains("AND t.request_json = '{}'::jsonb").doesNotContain("OR t.request_json");
     }
 
-    @Test void normalCompletionCannotOverwriteSqlPreparingProof() throws Exception {
+    @Test
+    void normalCompletionCannotOverwriteSandboxPreparingProof() throws Exception {
         Configuration members = mapper(WaitGroupMapper.class, "mapper/WaitGroupMapper.xml");
         var sql = members.getMappedStatement(WaitGroupMapper.class.getName() + ".completeMember")
                 .getBoundSql(Map.of()).getSql().replaceAll("\\s+", " ");
         assertThat(sql).contains("t.state = 'PENDING' AND t.job_kind = 'SANDBOX_TOOL'");
     }
 
+    @Test
+    void workItemClaimDoesNotTreatResultCommittedAsRunnable() throws Exception {
+        Configuration workItems = mapper(NodeWorkItemMapper.class, "mapper/NodeWorkItemMapper.xml");
+        String claimSql = workItems.getMappedStatement(NodeWorkItemMapper.class.getName() + ".claim")
+                .getBoundSql(Map.of()).getSql();
+        assertThat(claimSql).contains("state IN ('RUNNABLE', 'RESUMABLE')").doesNotContain("'RESULT_COMMITTED'");
+    }
+
     private Configuration mapper(Class<?> type, String path) throws Exception {
-        Configuration config = new Configuration(); config.addMapper(type);
+        Configuration config = new Configuration();
+        config.addMapper(type);
         try (var input = Resources.getResourceAsStream(path)) {
             new XMLMapperBuilder(input, config, path, config.getSqlFragments()).parse();
         }

@@ -16,7 +16,8 @@ import world.willfrog.agent.tools.dataset.ManifestWriter;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
@@ -43,7 +44,8 @@ class LangchainToolCatalogServiceConsistencyTest {
     private RagTools ragTools;
     private SearchTools searchTools;
     private PythonSandboxTools pythonSandboxTools;
-    private SqlQueryTools sqlQueryTools;
+    private DatasetQueryTools datasetQueryTools;
+    private MarketDbQueryTools marketDbQueryTools;
     private ListMyDataTool listMyDataTool;
     private PromoteDatasetTool promoteDatasetTool;
     private LoadToolGuideTool loadToolGuideTool;
@@ -62,7 +64,8 @@ class LangchainToolCatalogServiceConsistencyTest {
         ragTools = new RagTools(objectMapper);
         searchTools = new SearchTools(objectMapper, mock(SearchEvidenceJudgeService.class));
         pythonSandboxTools = new PythonSandboxTools(objectMapper);
-        sqlQueryTools = new SqlQueryTools(objectMapper);
+        datasetQueryTools = new DatasetQueryTools(objectMapper);
+        marketDbQueryTools = new MarketDbQueryTools(objectMapper);
         listMyDataTool = new ListMyDataTool(objectMapper);
         promoteDatasetTool = new PromoteDatasetTool(objectMapper);
         loadToolGuideTool = new LoadToolGuideTool(objectMapper);
@@ -73,7 +76,8 @@ class LangchainToolCatalogServiceConsistencyTest {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,
@@ -93,7 +97,8 @@ class LangchainToolCatalogServiceConsistencyTest {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,
@@ -107,7 +112,7 @@ class LangchainToolCatalogServiceConsistencyTest {
         assertEquals(runtimeNames, apiNames,
                 "API 目录应与运行时 builder 在能力门控全开时的结果一致");
         assertEquals(AgentToolRegistry.declaredToolNames(), apiNames,
-                "API 全量视图应包含注册表全部 30 个声明");
+                "API 全量视图应包含注册表全部 31 个声明");
     }
 
     @Test

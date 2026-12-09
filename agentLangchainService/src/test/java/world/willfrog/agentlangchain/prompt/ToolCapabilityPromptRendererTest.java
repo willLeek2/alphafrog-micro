@@ -23,7 +23,7 @@ class ToolCapabilityPromptRendererTest {
 
     @BeforeEach
     void makeMarketQueryVisibleForTheFullCapabilitySurface() {
-        // executeQuery 默认按运行级开关隐藏；这条用例要核对全部声明工具，必须显式打开。
+        // queryMarketDb 默认按运行级开关隐藏；这条用例要核对全部声明工具，必须显式打开。
         AgentContext.setMarketQueryVisible(true);
     }
 

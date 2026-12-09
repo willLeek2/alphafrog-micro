@@ -248,7 +248,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
     /**
      * 会转后台、需要在派发前装上成员上下文的工具。
      *
-     * <p>以既有沙箱长工具描述符为准（executePython、executeQuery）。成员一律走
+     * <p>以既有沙箱长工具描述符为准（executePython）。成员一律走
      * {@code dispatchWaitGroupMember}，不在这里再按工具名单分叉。</p>
      */
     private boolean isAsyncTool(String toolName) {

@@ -115,7 +115,7 @@ public class AgentContext {
     private static final ThreadLocal<Boolean> WEB_SEARCH_ENABLED_HOLDER = new ThreadLocal<>();
     /**
      * 当前运行是否把行情库查询写进模型可见的工具说明。
-     * 这个变量一直有值，默认 false，模型看不到 executeQuery。
+     * 这个变量一直有值，默认 false，模型看不到 queryMarketDb。
      * 管理员运行在渲染工具之前写成 true。
      */
     private static final ThreadLocal<Boolean> MARKET_QUERY_VISIBLE_HOLDER =
@@ -416,12 +416,12 @@ public class AgentContext {
         MARKET_QUERY_VISIBLE_HOLDER.set(visible);
     }
 
-    /** 一直返回 true 或 false。缺省是 false，模型看不到 executeQuery。 */
+    /** 一直返回 true 或 false。缺省是 false，模型看不到 queryMarketDb。 */
     public static Boolean getMarketQueryVisible() {
         return Boolean.TRUE.equals(MARKET_QUERY_VISIBLE_HOLDER.get());
     }
 
-    /** 默认隐藏。只有明确写成 true 时，模型工具清单才保留 executeQuery。 */
+    /** 默认隐藏。只有明确写成 true 时，模型工具清单才保留 queryMarketDb。 */
     public static boolean isMarketQueryHidden() {
         return !Boolean.TRUE.equals(getMarketQueryVisible());
     }

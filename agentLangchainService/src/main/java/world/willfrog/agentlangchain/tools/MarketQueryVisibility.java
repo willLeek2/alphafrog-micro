@@ -8,8 +8,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 非管理员运行从模型工具清单里去掉 executeQuery。
- * searchStock 保留，说明改成关键词搜索，不再指向 executeQuery。
+ * 非管理员运行从模型工具清单里去掉 queryMarketDb。
+ * searchStock 保留，说明改成关键词搜索版本。
  * 管理员运行保持权威说明。
  */
 final class MarketQueryVisibility {

@@ -81,10 +81,10 @@ class ToolJobStartupWaitMemberCapacityRecoveryTest {
     }
 
     @Test
-    void restoresExecuteQueryMemberFromDurableProof() throws Exception {
-        DataAnalysisOperationIdentity id = operation("run-q", "call-q", "executeQuery");
+    void restoresExecutePythonMemberFromDurableProof() throws Exception {
+        DataAnalysisOperationIdentity id = operation("run-q", "call-q", "executePython");
         DataAnalysisReservation attached = reservation(id, DataAnalysisReservationState.TASK_ATTACHED, "task-q");
-        WaitMember member = member(5, attached, "RUNNING", "executeQuery");
+        WaitMember member = member(5, attached, "RUNNING", "executePython");
         when(groups.scanUnresolvedPythonMembersForCapacity("deployment", null, 0, 200))
                 .thenReturn(List.of(member));
         when(capacity.recover(anyList(), anyInt(), anyInt())).thenReturn(emptyReport());

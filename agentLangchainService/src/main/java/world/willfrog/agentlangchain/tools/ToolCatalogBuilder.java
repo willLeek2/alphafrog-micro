@@ -14,7 +14,8 @@ import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
@@ -39,7 +40,8 @@ final class ToolCatalogBuilder {
                                                        RagTools ragTools,
                                                        SearchTools searchTools,
                                                        PythonSandboxTools pythonSandboxTools,
-                                                       SqlQueryTools sqlQueryTools,
+                                                       DatasetQueryTools datasetQueryTools,
+                                                       MarketDbQueryTools marketDbQueryTools,
                                                        ListMyDataTool listMyDataTool,
                                                        PromoteDatasetTool promoteDatasetTool,
                                                        LoadToolGuideTool loadToolGuideTool,
@@ -51,7 +53,8 @@ final class ToolCatalogBuilder {
         addSpecsIfPresent(specifications, ragTools);
         addSpecsIfPresent(specifications, searchTools);
         addSpecsIfPresent(specifications, pythonSandboxTools);
-        addSpecsIfPresent(specifications, sqlQueryTools);
+        addSpecsIfPresent(specifications, datasetQueryTools);
+        addSpecsIfPresent(specifications, marketDbQueryTools);
         addSpecsIfPresent(specifications, listMyDataTool);
         addSpecsIfPresent(specifications, promoteDatasetTool);
         addSpecsIfPresent(specifications, loadToolGuideTool);

@@ -128,7 +128,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         AgentLlmProperties properties = new AgentLlmProperties();
         properties.getRuntime().getExecution().setStaticPrecheckEnabled(false);
         // 这个请求只调用 Python，其余工具不需要接线。缓存与路由器都是实际实现。
-        ToolRouter router = new ToolRouter(null, null, null, pythonTools, null, null, null, null,
+        ToolRouter router = new ToolRouter(null, null, null, pythonTools, null, null, null, null, null,
                 null, properties, cache, null, mock(AgentRunObservabilityService.class),
                 objectMapper, meters, new StressTestProperties());
         ReflectionTestUtils.setField(router, "promptPreparation",
@@ -178,11 +178,11 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void interruptedSqlOutcomeDoesNotLeaveOtherMembersUndispatched(boolean committed) {
+    void interruptedSandboxOutcomeDoesNotLeaveOtherMembersUndispatched(boolean committed) {
         dispatcher.requiresOperationId = true;
-        model.enqueue(AiMessage.from(List.of(toolCall("sql", "executeQuery", "{}"),
+        model.enqueue(AiMessage.from(List.of(toolCall("sql", "executePython", "{}"),
                 toolCall("other", "lookup", "{}"))));
-        dispatcher.pending.put("executeQuery", committed
+        dispatcher.pending.put("executePython", committed
                 ? new NodeToolDispatcher.DispatchOutcome.Pending(RUN_ID + ":sql:1", null,
                     dispatchProof(RUN_ID + ":sql:1", null))
                 : new NodeToolDispatcher.DispatchOutcome.Failed("WAIT_GROUP_PREPARING_NOT_RECORDED"));
@@ -358,9 +358,8 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(
                 toolCall("call-a", "executePython", "{\"code\":\"print(1)\"}"),
-                toolCall("call-b", "executeQuery", "{\"sql\":\"select 1\"}"))));
+                toolCall("call-b", "executePython", "{\"code\":\"print(2)\"}"))));
         dispatcher.outputs.put("executePython", "日线数据");
-        dispatcher.outputs.put("executeQuery", "搜索结果");
         List<List<String>> eventsWhenDispatchStarts = new ArrayList<>();
         dispatcher.beforeDispatch = () -> eventsWhenDispatchStarts.add(store.events());
 
@@ -383,7 +382,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
                         NodeToolDispatcher.DispatchRequest::toolName)
                 .containsExactly(
                         org.assertj.core.groups.Tuple.tuple(0, "call-a", "executePython"),
-                        org.assertj.core.groups.Tuple.tuple(1, "call-b", "executeQuery"));
+                        org.assertj.core.groups.Tuple.tuple(1, "call-b", "executePython"));
     }
 
     // ==================== 同步成员当场结束 ====================
@@ -393,7 +392,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(
                 toolCall("call-a", "executePython", "{}"),
-                toolCall("call-b", "executeQuery", "{}"),
+                toolCall("call-b", "executePython", "{}"),
                 toolCall("call-c", "executePython", "{}"))));
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
@@ -413,9 +412,9 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
     @Test
     void aJsonbRejectOnTheFirstWritePropagatesInsteadOfRewritingTheResult() {
         dispatcher.requiresOperationId = true;
-        dispatcher.outputs.put("executeQuery", "CANNOT_STORE_THIS_OUTPUT");
+        dispatcher.outputs.put("executePython", "CANNOT_STORE_THIS_OUTPUT");
         store.rejectCompleteMemberJsonContaining = "CANNOT_STORE_THIS_OUTPUT";
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{\"sql\":\"select 1\"}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executePython", "{\"sql\":\"select 1\"}"))));
 
         assertThatThrownBy(() -> executor.executeSegment(firstSegment(List.of())))
                 .hasMessageContaining("simulated jsonb reject");
@@ -562,8 +561,8 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         executor.executeSegment(firstSegment(List.of()));
         JsonNode nextPayload = nextPayload(0, 0);
         // 第二段又把另一个异步工具请求交给后台，于是产生第二个等待组。
-        model.enqueue(AiMessage.from(List.of(toolCall("call-b", "executeQuery", "{}"))));
-        dispatcher.pending.put("executeQuery", new NodeToolDispatcher.DispatchOutcome.Pending(
+        model.enqueue(AiMessage.from(List.of(toolCall("call-b", "executePython", "{}"))));
+        dispatcher.pending.put("executePython", new NodeToolDispatcher.DispatchOutcome.Pending(
                 RUN_ID + ":call-b:1", "task-b",
                 dispatchProof(RUN_ID + ":call-b:1", "task-b")));
 
@@ -614,7 +613,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         }
         dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(rejected));
-        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executeQuery", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executePython", "{}"))));
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
 
@@ -696,7 +695,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         }
         dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(rejected));
-        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executeQuery", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executePython", "{}"))));
         model.beforeReply = () -> {
             if (model.requests.size() == 2) {
                 store.expectedClaimEpoch = 99;
@@ -737,7 +736,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         dispatcher.requiresOperationId = true;
         model.beforeReply = () -> { };
         model.enqueue(AiMessage.from(rejected));
-        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executeQuery", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("accepted", "executePython", "{}"))));
         DualPoolWaitGroupNodeExecutor.Outcome recovered = executor.executeSegment(firstSegment(List.of()));
 
         assertThat(recovered).isInstanceOfSatisfying(DualPoolWaitGroupNodeExecutor.Outcome.Suspended.class,
@@ -770,7 +769,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
     void aSegmentThatIsNoLongerOursWritesNothing() {
         dispatcher.requiresOperationId = true;
         store.expectedClaimEpoch = 99;
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executePython", "{}"))));
 
         DualPoolWaitGroupNodeExecutor.Outcome outcome = executor.executeSegment(firstSegment(List.of()));
 
@@ -1004,7 +1003,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"executePython", "executeQuery"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"executePython"})
     void aPersistedSandboxRequestIsLeftForRecoveryWhenTheSegmentRunsAgain(String sandboxTool) {
         dispatcher.requiresOperationId = true;
         AiMessage reply = AiMessage.from(List.of(toolCall("call-a", sandboxTool, "{}")));
@@ -1032,7 +1031,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"executePython", "executeQuery"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"executePython"})
     void aLateProofWritePreventsAnOldDispatcherFromCompletingTheMember(String sandboxTool) {
         dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(toolCall("call-a", sandboxTool, "{}"))));

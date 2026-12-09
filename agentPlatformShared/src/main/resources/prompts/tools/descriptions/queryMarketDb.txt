@@ -1,0 +1,28 @@
+管理员查询行情库（PostgreSQL 只读账号）。三步流程都走这一个工具：先查系统目录有哪些表，再查某张表有哪些列，最后执行统计语句。
+
+适用场景：
+  - 管理员需要股票、ETF、指数或基金行情表的结构化统计（聚合、连接、子查询等）
+  - 需要知道行情库里有哪些表、某张表有哪些列
+
+三步流程：
+  - 用户要股票、ETF、指数或基金的代码和名称，但没有给出要匹配的名称、代码或拼音时，用下面三步从对应类别的表里 SELECT 代码列和名称列。不要改用 searchStock、searchIndex、searchFund 或 searchAssetInfo
+  - 第一步查表：sql 填 SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name
+  - 第二步查列：sql 填 SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema='public' AND table_name='<表名>' ORDER BY ordinal_position
+  - 第三步执行统计：sql 是一条 PostgreSQL SELECT。表名带 schema 时用 public。可以写 CTE（WITH）、括号子查询和标量子查询
+
+参数说明：
+  sql           - 一条查询语句，必填。只接受单条 SELECT；能执行什么以数据库只读账号自身的权限为准，写入类语句会被数据库直接拒绝
+  product_tier  - 产品档位："INTERACTIVE"（默认，语句上限 30 秒，最多返回 100 行）| "BACKGROUND"（语句上限 120 秒，最多返回 1000 行）
+
+返回结果：
+  - 成功：columns（列名）、rows（数据行）、row_count、truncated（是否因行数上限被截断）
+  - 语句超时返回 STATEMENT_TIMEOUT 错误码，不返回部分行；加过滤条件或改用 BACKGROUND 档后重试
+  - 数据库拒绝的语句返回 SQL_FAILED 并带数据库的原始报错
+
+注意事项：
+  - 只对管理员开放：运行创建时带管理员标记才可用，非管理员看不到这个工具
+  - 行情库日期口径：trade_date 是从 1970-01-01 起算的毫秒整数。把日期写成毫秒可以用 extract(epoch from date '2025-10-01') * 1000
+  - 日线表上的 amount 是成交额
+  - 不要写 t1、t2 这类数据集视图名，那是 queryDataset 的挂载名
+  - 返回行数不超过当前档位上限（INTERACTIVE 100 行，BACKGROUND 1000 行）；结果被上限截断时返回里带 truncated=true。超时返回 STATEMENT_TIMEOUT，不返回部分行
+  - 这三次调用都不使用 dataset_ids，也不要先调用 listMyData 去找行情表

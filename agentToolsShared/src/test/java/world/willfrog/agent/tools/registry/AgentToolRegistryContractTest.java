@@ -17,10 +17,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AgentToolRegistryContractTest {
 
     @Test
-    void declaredToolNames_hasExactly30UniqueNames() {
+    void declaredToolNames_hasExactly31UniqueNames() {
         Set<String> names = AgentToolRegistry.declaredToolNames();
-        assertEquals(30, names.size(), "生产声明面应保持 30 个工具名");
-        assertEquals(30, names.stream().distinct().count(), "工具名必须唯一");
+        // 需求 06 拆 executeQuery 为 queryDataset + queryMarketDb，30 -> 31；
+        // 需求 05 删 checkParallelLimits 后回到 30。
+        assertEquals(31, names.size(), "生产声明面应保持 31 个工具名");
+        assertEquals(31, names.stream().distinct().count(), "工具名必须唯一");
     }
 
     @Test
@@ -71,7 +73,8 @@ class AgentToolRegistryContractTest {
     void excludedSet_matchesFrozenGroundTruth() {
         Set<String> expected = Set.of(
                 "executePython",
-                "executeQuery",
+                "queryDataset",
+                "queryMarketDb",
                 "searchWeb",
                 "spawnSubAgent",
                 "waitForSubAgent"
@@ -221,10 +224,12 @@ class AgentToolRegistryContractTest {
         // 子运行内联改造起 spawnSubAgent 在父节点的模型回合事务里直接创建子 Run，当场返回 ACCEPTED，
         // 不再是异步作业；waitForSubAgent 仍要等子 Run 的外部结果，继续留在异步作业里。
         // 本次改造 promoteDatasetToPlatform 改为内联，由工具侧先查再登记吸收重复调用。
-        Set<String> expected = Set.of("executePython", "executeQuery", "waitForSubAgent");
+        // 需求 06 拆分后 queryDataset（进程内 DuckDB）与 queryMarketDb（只读行情库）都同步内联执行，
+        // 不再走沙箱异步作业。
+        Set<String> expected = Set.of("executePython", "waitForSubAgent");
         Set<String> actual = AgentToolRegistry.namesWithExecutionMode(
                 AgentToolRegistry.ExecutionMode.ASYNC_JOB);
-        assertEquals(expected, actual, "本次改造起异步作业是三个：两个沙箱工具与等待子运行");
+        assertEquals(expected, actual, "本次改造起异步作业是两个：executePython 与等待子运行");
     }
 
     @Test
@@ -239,6 +244,16 @@ class AgentToolRegistryContractTest {
         assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
                 AgentToolRegistry.executionMode("spawnSubAgent"),
                 "创建子 Run 必须在父节点的模型回合事务里当场完成");
+    }
+
+    @Test
+    void queryDatasetAndQueryMarketDb_areInline() {
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("queryDataset"),
+                "queryDataset 在进程内 DuckDB 同步执行，不进等待组");
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("queryMarketDb"),
+                "queryMarketDb 在只读行情库同步执行，不进等待组");
     }
 
     @Test

@@ -16,7 +16,8 @@ import world.willfrog.agent.tools.dataset.ManifestWriter;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
@@ -45,7 +46,8 @@ class ToolCatalogBuilderRegistryContractTest {
     private RagTools ragTools;
     private SearchTools searchTools;
     private PythonSandboxTools pythonSandboxTools;
-    private SqlQueryTools sqlQueryTools;
+    private DatasetQueryTools datasetQueryTools;
+    private MarketDbQueryTools marketDbQueryTools;
     private ListMyDataTool listMyDataTool;
     private PromoteDatasetTool promoteDatasetTool;
     private LoadToolGuideTool loadToolGuideTool;
@@ -64,7 +66,8 @@ class ToolCatalogBuilderRegistryContractTest {
         ragTools = new RagTools(objectMapper);
         searchTools = new SearchTools(objectMapper, mock(SearchEvidenceJudgeService.class));
         pythonSandboxTools = new PythonSandboxTools(objectMapper);
-        sqlQueryTools = new SqlQueryTools(objectMapper);
+        datasetQueryTools = new DatasetQueryTools(objectMapper);
+        marketDbQueryTools = new MarketDbQueryTools(objectMapper);
         listMyDataTool = new ListMyDataTool(objectMapper);
         promoteDatasetTool = new PromoteDatasetTool(objectMapper);
         loadToolGuideTool = new LoadToolGuideTool(objectMapper);
@@ -74,18 +77,20 @@ class ToolCatalogBuilderRegistryContractTest {
     @Test
     void withAllGatesOn_catalogEqualsDeclaredToolNames() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
-                marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools, listMyDataTool, promoteDatasetTool,
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                 loadToolGuideTool, rereadToolHandler, true, true));
 
         assertEquals(AgentToolRegistry.declaredToolNames(), built,
                 "两个门控都开启时，构建出的目录应与注册表声明完全一致");
-        assertEquals(30, built.size(), "注册表声明面应保持 30 个工具");
+        // 需求 06 拆 executeQuery 为 queryDataset + queryMarketDb，30 -> 31；
+        // 需求 05 删 checkParallelLimits 后回到 30。
+        assertEquals(31, built.size(), "注册表声明面应保持 31 个工具");
     }
 
     @Test
     void catalogDescriptionsMustMatchAuthorityFiles() {
         List<ToolSpecification> specs = ToolCatalogBuilder.buildSpecifications(
-                marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools, listMyDataTool, promoteDatasetTool,
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                 loadToolGuideTool, rereadToolHandler, true, true);
         for (ToolSpecification spec : specs) {
             assertEquals(ToolDescriptionTexts.require(spec.name()), spec.description(),
@@ -96,7 +101,7 @@ class ToolCatalogBuilderRegistryContractTest {
     @Test
     void withWebSearchOff_searchWebAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
-                marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools, listMyDataTool, promoteDatasetTool,
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                 loadToolGuideTool, rereadToolHandler, false, true));
 
         assertFalse(built.contains("searchWeb"), "webSearch 关闭时应移除 searchWeb");
@@ -109,7 +114,7 @@ class ToolCatalogBuilderRegistryContractTest {
     @Test
     void withCodeInterpreterOff_executePythonAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
-                marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools, listMyDataTool, promoteDatasetTool,
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                 loadToolGuideTool, rereadToolHandler, true, false));
 
         assertFalse(built.contains("executePython"), "codeInterpreter 关闭时应移除 executePython");
@@ -122,7 +127,7 @@ class ToolCatalogBuilderRegistryContractTest {
     @Test
     void withBothGatesOff_searchWebAndExecutePythonAbsentAndOthersPresent() {
         Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
-                marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools, listMyDataTool, promoteDatasetTool,
+                marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                 loadToolGuideTool, rereadToolHandler, false, false));
 
         assertFalse(built.contains("searchWeb"), "webSearch 关闭时应移除 searchWeb");
@@ -138,7 +143,7 @@ class ToolCatalogBuilderRegistryContractTest {
         for (boolean webSearch : List.of(true, false)) {
             for (boolean codeInterpreter : List.of(true, false)) {
                 Set<String> built = names(ToolCatalogBuilder.buildSpecifications(
-                        marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools, listMyDataTool, promoteDatasetTool,
+                        marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools, listMyDataTool, promoteDatasetTool,
                         loadToolGuideTool, rereadToolHandler, webSearch, codeInterpreter));
 
                 assertTrue(AgentToolRegistry.declaredToolNames().containsAll(built),

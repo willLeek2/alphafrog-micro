@@ -31,8 +31,10 @@ public class ToolRetrySafetyCatalog {
         }
         // Sandbox 执行被限制在当前 Run 的隔离目录；相同逻辑重放不会产生外部系统写入。
         safety.put("executePython", ToolRetrySafety.IDEMPOTENT);
-        // executeQuery 同样只在沙箱内只读执行，且 operationId 幂等防重，重放安全。
-        safety.put("executeQuery", ToolRetrySafety.IDEMPOTENT);
+        // queryDataset 在进程内只读执行，无外部写入，重放安全。
+        safety.put("queryDataset", ToolRetrySafety.IDEMPOTENT);
+        // queryMarketDb 走只读账号与只读事务，无外部写入，重放安全。
+        safety.put("queryMarketDb", ToolRetrySafety.IDEMPOTENT);
         // 创建子 Agent 会启动新的执行单元，重复调用可能重复消耗资源，明确禁止自动重放。
         safety.put("spawnSubAgent", ToolRetrySafety.UNSAFE);
         // promoteDatasetToPlatform 在平台登记新数据对象，重复调用会重复登记，禁止自动重试与重放。
