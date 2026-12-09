@@ -635,7 +635,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         }
         assertThat(model.lastRequest().stream().filter(SystemMessage.class::isInstance)
                 .map(SystemMessage.class::cast).map(SystemMessage::text))
-                .anySatisfy(text -> assertThat(text).contains("16个工具调用", "单次批量参数数量不同"));
+                .anySatisfy(text -> assertThat(text).contains("16个工具调用", "一次请求里的批量参数数量不同"));
         JsonNode payload = nextPayload(0, 1);
         NodeSegmentCheckpoint saved = NodeSegmentCheckpoint.read(payload);
         assertThat(saved.modelTurn()).isEqualTo(2);
