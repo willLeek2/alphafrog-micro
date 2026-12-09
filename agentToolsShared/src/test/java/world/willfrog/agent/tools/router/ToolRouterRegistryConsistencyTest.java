@@ -156,7 +156,7 @@ class ToolRouterRegistryConsistencyTest {
         when(ragTools.ragSearch(anyString(), anyString(), anyString(), anyString(), anyInt())).thenReturn(okJson("ragSearch"));
         when(ragTools.loadDocument(anyString())).thenReturn(okJson("loadDocument"));
 
-        SearchTools searchTools = spy(new SearchTools(new ObjectMapper(), null));
+        SearchTools searchTools = spy(new SearchTools(new ObjectMapper()));
         doReturn(okJson("searchWeb")).when(searchTools).searchWebPrepared(any());
 
         PythonSandboxTools pythonSandboxTools = mock(PythonSandboxTools.class);

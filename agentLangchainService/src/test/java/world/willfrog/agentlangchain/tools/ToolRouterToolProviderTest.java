@@ -21,7 +21,6 @@ import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentPromptService;
-import world.willfrog.agent.platform.service.SearchEvidenceJudgeService;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
@@ -89,7 +88,7 @@ class ToolRouterToolProviderTest {
                 objectMapper
         );
         ragTools = new RagTools(objectMapper);
-        searchTools = new SearchTools(objectMapper, mock(SearchEvidenceJudgeService.class));
+        searchTools = new SearchTools(objectMapper);
         pythonSandboxTools = new PythonSandboxTools(objectMapper);
         datasetQueryTools = new DatasetQueryTools(objectMapper);
         marketDbQueryTools = new MarketDbQueryTools(objectMapper);
