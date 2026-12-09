@@ -7,9 +7,10 @@ Asserts, INSIDE the target interpreter:
 * ``import alphafrog_finance`` succeeds;
 * ``alphafrog_finance.__version__ == "1.0.0"``;
 * ``alphafrog_finance.__api_version__ == "1.0"``;
-* the three frozen method bindings exist VERBATIM (methodId ->
-  methodVersion + specDigest), loaded through the installed package's own
-  generated-bindings loader (never re-derived here).
+* the three frozen method specs exist VERBATIM (methodId ->
+  methodVersion + specDigest), loaded through
+  ``alphafrog_finance.reporting._method_specs`` (in-package static metadata);
+* the 18 public metric functions import as callables.
 
 docker_build.sh runs this script post-build via ``docker run`` against the
 built image, once under the image's SYSTEM python and once under the compat
@@ -70,6 +71,27 @@ PLATFORM_IMPORT_NAMES: Tuple[str, ...] = (
 # Frozen method identities: methodId -> {"methodVersion", "specDigest"}.
 # The specDigests are the work-package-A canonical digests of the three
 # method specs (cagr / annualized_volatility / sharpe_ratio).
+EXPECTED_METRIC_FUNCTIONS: Tuple[str, ...] = (
+    "ah_premium",
+    "annualized_volatility",
+    "cagr",
+    "cb_daily_return",
+    "cb_premium",
+    "dividend_yield",
+    "drawdown_sortino_calmar",
+    "dupont_roe",
+    "etf_adj_return",
+    "forward_pe_peg",
+    "free_float_turnover",
+    "fund_accum_nav_return",
+    "index_pe_pb",
+    "moving_average",
+    "price_momentum",
+    "price_to_book",
+    "rolling_pe",
+    "sharpe",
+)
+
 EXPECTED_BINDINGS: Dict[str, Dict[str, str]] = {
     "finance.growth.cagr": {
         "methodVersion": "1.0.0",
@@ -101,11 +123,10 @@ def verify_runtime_metadata(
 
     Returns the list of problem strings; an EMPTY list means the smoke gate
     passes. ``bindings`` is a mapping methodId -> {"methodVersion",
-    "specDigest"} (or ``None`` when the generated bindings could not be
-    loaded at all, which is itself a problem). Every frozen binding must
-    exist VERBATIM: a wrong methodVersion or specDigest is a problem, a
-    missing methodId is a problem. Extra bindings beyond the frozen three are
-    not a smoke concern.
+    "specDigest"} (or ``None`` when ``_method_specs`` could not be loaded,
+    which is itself a problem). Every frozen binding must exist VERBATIM:
+    a wrong methodVersion or specDigest is a problem, a missing methodId is
+    a problem. Extra bindings beyond the frozen three are not a smoke concern.
     """
     problems: List[str] = []
     if version != EXPECTED_VERSION:
@@ -120,8 +141,8 @@ def verify_runtime_metadata(
         )
     if bindings is None:
         problems.append(
-            "generated method bindings are unavailable (the installed "
-            "distribution must carry _generated/method_specs.json)"
+            "method specs are unavailable "
+            "(alphafrog_finance.reporting._method_specs failed)"
         )
     else:
         for method_id in sorted(EXPECTED_BINDINGS):
@@ -250,12 +271,24 @@ def verify_platform_imports(platform_dir: str) -> List[str]:
     return problems
 
 
-def load_installed_metadata() -> Tuple[Any, Any, Optional[Dict[str, Any]]]:
+def verify_metric_functions(module: Any) -> List[str]:
+    """Confirm the 18 public metric functions import as callables."""
+    problems: List[str] = []
+    for name in EXPECTED_METRIC_FUNCTIONS:
+        function = getattr(module, name, None)
+        if function is None or not callable(function):
+            problems.append(
+                "alphafrog_finance is missing callable %r" % name
+            )
+    return problems
+
+
+def load_installed_metadata() -> Tuple[Any, Any, Optional[Dict[str, Any]], Any]:
     """Import the installed distribution and collect the smoke inputs.
 
-    Returns ``(version, api_version, bindings)``. ``bindings`` is ``None``
-    when the generated bindings cannot be loaded (missing build product);
-    the import itself raising is handled by the caller.
+    Returns ``(version, api_version, bindings, module)``. ``bindings`` is
+    ``None`` when ``_method_specs`` cannot be loaded; the import itself
+    raising is handled by the caller.
     """
     import alphafrog_finance  # noqa: PLC0415 -- intentional in-image import
 
@@ -272,7 +305,7 @@ def load_installed_metadata() -> Tuple[Any, Any, Optional[Dict[str, Any]]]:
         }
     except Exception:
         bindings = None
-    return version, api_version, bindings
+    return version, api_version, bindings, alphafrog_finance
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -280,9 +313,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="smoke_runtime_image.py",
         description=(
             "Smoke gate for the AlphaFrog runtime image (Spec §12 R2-1): "
-            "verifies alphafrog_finance metadata and the three frozen method "
-            "bindings VERBATIM inside the target interpreter, plus the "
-            "preinstalled platform scripts: import each of the seven modules "
+            "verifies alphafrog_finance metadata, the three frozen method "
+            "specs VERBATIM, and that the 18 public metric functions import, "
+            "plus the preinstalled platform scripts: import each of the seven modules "
             "from the preinstall dir and compare every file's sha256 against "
             "platform-scripts.json. Exits non-zero on any problem "
             "(fail-closed)."
@@ -302,7 +335,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     interpreter = "%s (%s)" % (sys.executable, sys.version.split()[0])
     try:
-        version, api_version, bindings = load_installed_metadata()
+        version, api_version, bindings, finance_module = load_installed_metadata()
     except Exception as exc:
         print(
             "smoke FAILED [%s]: cannot import alphafrog_finance: %s"
@@ -312,6 +345,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     problems = verify_runtime_metadata(version, api_version, bindings)
+    problems.extend(verify_metric_functions(finance_module))
     # 预装平台脚本核对（逐文件 sha256 + 逐模块 import）。
     problems.extend(verify_platform_scripts(args.platform_dir, args.platform_manifest))
     problems.extend(verify_platform_imports(args.platform_dir))
@@ -326,13 +360,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(
         "smoke OK [%s]: alphafrog_finance %s (apiVersion %s), %d/%d frozen "
-        "method bindings verbatim, %d preinstalled platform scripts verified"
+        "method specs verbatim, %d metric functions, %d preinstalled "
+        "platform scripts verified"
         % (
             interpreter,
             version,
             api_version,
             len(EXPECTED_BINDINGS),
             len(EXPECTED_BINDINGS),
+            len(EXPECTED_METRIC_FUNCTIONS),
             len(PLATFORM_SCRIPT_NAMES),
         )
     )

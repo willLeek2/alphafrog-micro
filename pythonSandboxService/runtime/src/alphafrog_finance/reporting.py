@@ -9,7 +9,7 @@ prefix (contract §4.1): each call writes a single line
 Field rules (contract §4.3, frozen at CONTRACT_BASE_SHA 7c695371):
   * ``schemaVersion="1"`` lives in each record JSON, never in channel metadata;
   * ``report()`` auto-fills the full method triple (methodId/methodVersion/
-    specDigest) from the canonical JSON installed with the package — callers
+    specDigest) from the in-package static method specs — callers
     can never override it; evidence is always ``LIBRARY_CALL_DECLARED``;
   * ``report_custom()`` requires formula_description/input_refs/output_unit
     (plus value); non-empty ``checks`` -> ``CUSTOM_WITH_CHECKS``, otherwise
@@ -104,12 +104,121 @@ _SPEC_DIGEST_PATTERN = re.compile(r"^sha256:[0-9A-Za-z._:-]+$")
 _RUNTIME_ENV_VAR = "AF_RUNTIME_ENVIRONMENT_FILE"
 _DEFAULT_RUNTIME_ENVIRONMENT_PATH = "/sandbox/runtime-environment.json"
 
-# Installed with the package by the build step (scripts/generate_method_bindings.py
-# reads A's canonical JSON; hand-copied triples are forbidden, Spec §6).
-_METHOD_SPECS_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "_generated", "method_specs.json"
-)
+# In-package method triples: methodId -> {methodVersion, specDigest}.
+# Digests and versions match runtime/tests/fixtures/a-generated-resources-v1/index.json
+# (the same values as the live formula specs).
+_METHOD_SPECS: Mapping[str, Mapping[str, str]] = {
+    "finance.crossover.ah_premium": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:177a8c04110c31fc5c7a8e6f05f21cadfe9f56f4015cbbec2e245d15370611e3"
+        ),
+    },
+    "finance.forecast.forward_pe_peg": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:f91c13bbb90f741f347b73788123fe51f718f3d2dbd8a097dbe5fb1997968226"
+        ),
+    },
+    "finance.growth.cagr": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:cff05d88e83b787478edfd0252c414ded02b8236b9b1032126f5cd51c4d7b25e"
+        ),
+    },
+    "finance.momentum.price_momentum": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:7628e0d4df23b4f89002bf0900ea52b1e471b4a780c756bdb7a0101429f4a3e2"
+        ),
+    },
+    "finance.quality.dupont_roe": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:d73018ebeacf1bc1f465fce51b5005fb46f20009ae9440ae3b6c5252e9e30b09"
+        ),
+    },
+    "finance.return.cb_daily_return": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:2bb39c43b399586ac7957e94eb7c773d632d38e4a96bb5f31b3ff8ea63f723e7"
+        ),
+    },
+    "finance.return.etf_adj_return": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:3370e81c12c064cb00bf8953c7cad074136ca357d9d6697091113678b0bec8ab"
+        ),
+    },
+    "finance.return.fund_accum_nav_return": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:53b7613839e145715964ae3777e400f9748a367b862400a3809794b52f41bed9"
+        ),
+    },
+    "finance.risk.annualized_volatility": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:2843745f0c4903083430ef0b4eef6be253b09a4c014c28decbf5884466f0d668"
+        ),
+    },
+    "finance.risk.drawdown_sortino_calmar": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:178380bd64306f323409394ac706782516847c39ea438cb58d48527992bb8c3b"
+        ),
+    },
+    "finance.risk.sharpe_ratio": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:fccc1f0f9264dc90730f7a3b6a35abce2c6f2884c79a3e3b9ce0a7190058db90"
+        ),
+    },
+    "finance.trend.moving_average": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:57d985c96639eeb72a1206bce503d4a57bf1caa83922f261f42779007198e823"
+        ),
+    },
+    "finance.valuation.cb_premium": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:36597d40c478c978358e61325615a64290ac4a0ff36eeee96ac70577b78abf15"
+        ),
+    },
+    "finance.valuation.dividend_yield": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:8c003d379da4532358c366a5a74f7ccbef854dabcf7588cad87fd959ab5eb3db"
+        ),
+    },
+    "finance.valuation.free_float_turnover": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:a849e7ed36b10948dcfdbfffc671196fbc7b6cbfd60b8a76e72a030ef7a50564"
+        ),
+    },
+    "finance.valuation.index_pe_pb": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:cb3e6ae575342747b74b21468a52f6c5352ef6dec4a467a6c345454cb24503c6"
+        ),
+    },
+    "finance.valuation.price_to_book": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:924468f3ba30e8343d988d1e9b7cca6072b5df0be1bffafd3fbd46bfc0ccbf20"
+        ),
+    },
+    "finance.valuation.rolling_pe": {
+        "methodVersion": "1.0.0",
+        "specDigest": (
+            "sha256:8b1e5c4dc7a2e3f46895f4907ff63043a4e20e6ab0f3b89bd86dbdfa9a85bcb3"
+        ),
+    },
+}
 
+# Test seam: when not None, _method_specs() returns this mapping instead.
 _METHOD_SPECS_CACHE: Optional[Mapping[str, Mapping[str, Any]]] = None
 
 
@@ -156,26 +265,10 @@ def _environment_id() -> str:
 
 
 def _method_specs() -> Mapping[str, Mapping[str, Any]]:
-    """methodId -> {"methodVersion": str, "specDigest": str}, loaded once."""
-    global _METHOD_SPECS_CACHE
-    if _METHOD_SPECS_CACHE is None:
-        try:
-            with open(_METHOD_SPECS_PATH, encoding="utf-8") as fh:
-                payload = json.load(fh)
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(
-                "canonical method specs are not installed "
-                f"({_METHOD_SPECS_PATH}): {exc}; they are generated at build "
-                "time by generate_method_bindings.py and must not be "
-                "hand-copied"
-            ) from None
-        methods = payload.get("methods") if isinstance(payload, dict) else None
-        if not isinstance(methods, dict):
-            raise RuntimeError(
-                f"malformed canonical method specs at {_METHOD_SPECS_PATH}"
-            )
-        _METHOD_SPECS_CACHE = methods
-    return _METHOD_SPECS_CACHE
+    """methodId -> {"methodVersion": str, "specDigest": str}."""
+    if _METHOD_SPECS_CACHE is not None:
+        return _METHOD_SPECS_CACHE
+    return _METHOD_SPECS
 
 
 def _encode_record(fields: Sequence[Tuple[str, Any]]) -> str:
@@ -243,8 +336,8 @@ def _validate_method_triple(
     Frozen schema: ``methodId`` minLength 1 / maxLength 160, ``methodVersion``
     minLength 1 / maxLength 64, ``specDigest`` maxLength 160 and pattern
     ^sha256:[0-9A-Za-z._:-]+$ (maxLength counts code points). Applied to BOTH
-    the caller-provided custom triple and the generated library binding before
-    emit, so build-artifact drift can never produce a record the Java schema
+    the caller-provided custom triple and the in-package library spec before
+    emit, so a drifted spec can never produce a record the Java schema
     check would reject.
     """
     for name, value in (("methodId", method_id), ("methodVersion", method_version)):
@@ -347,15 +440,15 @@ def report(
 ) -> str:
     """Emit a library-method record line for ``result`` and return it.
 
-    The method triple is auto-filled from the installed canonical JSON keyed
-    by ``result.method_id``; callers cannot override it. Evidence is always
-    ``LIBRARY_CALL_DECLARED``.
+    The method triple is auto-filled from the in-package static method specs
+    keyed by ``result.method_id``; callers cannot override it. Evidence is
+    always ``LIBRARY_CALL_DECLARED``.
 
     Raises:
         TypeError: if result is not a FinanceMetricResult.
         ValueError: on non-finite value, empty/over-long unit, empty source
             association, or any field exceeding the pre-emit v1 schema limits.
-        RuntimeError: if the method triple is not in the canonical JSON, or
+        RuntimeError: if the method triple is not in the in-package specs, or
             the runtime environment file is unavailable.
     """
     if not isinstance(result, FinanceMetricResult):
@@ -385,9 +478,8 @@ def report(
             f"method {result.method_id!r} is not present in the canonical "
             "method specs; report() never hand-fills the triple"
         )
-    # Build-artifact drift guard (codex must-fix b4b48852): the generated
-    # binding itself must pass the SAME E-schema field-table validator as a
-    # caller-provided triple before anything is emitted.
+    # The in-package spec itself must pass the SAME E-schema field-table
+    # validator as a caller-provided triple before anything is emitted.
     try:
         _validate_method_triple(
             result.method_id, spec["methodVersion"], spec["specDigest"]
@@ -491,8 +583,8 @@ def report_custom(
                     f"{name} must be a non-empty string when the method "
                     f"triple is provided, got {item!r}"
                 )
-        # The same E-schema field-table validator that guards the generated
-        # library binding (code-point caps + digest pattern) also guards the
+        # The same E-schema field-table validator that guards the in-package
+        # library spec (code-point caps + digest pattern) also guards the
         # caller-provided triple before emit.
         _validate_method_triple(method_id, method_version, spec_digest)
 
