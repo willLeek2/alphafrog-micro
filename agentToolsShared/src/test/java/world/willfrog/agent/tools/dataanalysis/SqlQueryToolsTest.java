@@ -7,7 +7,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
 import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.exception.RunStartedAtMissingException;
@@ -175,8 +174,6 @@ class SqlQueryToolsTest {
                 new DataAnalysisCapacityProperties());
         ReflectionTestUtils.setField(tools, "toolJobDispatchStore",
                 mock(ToolJobDispatchStore.class));
-        ReflectionTestUtils.setField(tools, "dataAnalysisCapacityService",
-                mock(DataAnalysisCapacityService.class));
         ReflectionTestUtils.setField(tools, "dataAnalysisTerminalRecorder",
                 mock(DataAnalysisTerminalRecorder.class));
         ReflectionTestUtils.setField(tools, "waitGroupStore",

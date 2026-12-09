@@ -23,7 +23,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
 import world.willfrog.agent.platform.dataanalysis.PythonRepairContext;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.context.AgentContext;
@@ -104,7 +103,6 @@ public class DualPoolWaitGroupNodeExecutor {
     private static final String SYNTHETIC_CALL_ID_PREFIX = "waitcall-";
     /** 只修正尚未执行的准入错误，避免模型反复违规长期占用节点线程。 */
     private static final int MAX_TOOL_ADMISSION_CORRECTIONS = 2;
-    private static final String RISK_REPLAY_EVIDENCE_MISSING_CODE = "python_risk_replay_evidence_missing";
     /** 修复回合后置条件点名要求的工具：模型必须在修复回合里真的重新执行一次。 */
     private static final String PYTHON_TOOL_NAME = ToolJobAnchor.EXECUTE_PYTHON_TOOL;
 
@@ -350,22 +348,15 @@ public class DualPoolWaitGroupNodeExecutor {
     private Outcome executePreparedSegment(SegmentExecution input, NodeSegmentCheckpoint stored) {
         List<PromptMessage> messages = new ArrayList<>();
         NodeSegmentCheckpoint checkpoint;
-        boolean riskReplayEvidenceMissing = false;
         if (stored == null) {
             messages.addAll(initialMessages(input));
             checkpoint = NodeSegmentCheckpoint.withPromptMessages(0, null, messages, 0);
         } else {
             messages.addAll(stored.snapshot());
             if (stored.resumeGroupTurn() != null) {
-                riskReplayEvidenceMissing = appendMemberResults(messages, input, stored.resumeGroupTurn());
+                appendMemberResults(messages, input, stored.resumeGroupTurn());
             }
             checkpoint = stored;
-        }
-        if (riskReplayEvidenceMissing) {
-            // 决定已落库但原完整请求缺失时，沙箱没有收到调用。让节点明确失败，
-            // 由 Run 协调侧收成终态；不能再问模型重试，也不能留下待派发成员悬挂。
-            return new Outcome.Completed(failurePatch(input, checkpoint,
-                    RISK_REPLAY_EVIDENCE_MISSING_CODE, null));
         }
         PythonRepairRound repairRound = input.pythonRepair() == null
                 ? PythonRepairRound.none(null) : input.pythonRepair();
@@ -809,7 +800,7 @@ public class DualPoolWaitGroupNodeExecutor {
 
     // ==================== 接回上一次的成员结果 ====================
 
-    private boolean appendMemberResults(List<PromptMessage> messages, SegmentExecution input, int groupTurn) {
+    private void appendMemberResults(List<PromptMessage> messages, SegmentExecution input, int groupTurn) {
         WaitGroupIdentity groupIdentity = new WaitGroupIdentity(
                 previousSegmentIdentity(input.identity()), groupTurn);
         WaitGroup group = waitGroupStore.findGroup(groupIdentity)
@@ -819,7 +810,6 @@ public class DualPoolWaitGroupNodeExecutor {
         if (members.isEmpty()) {
             throw new IllegalStateException("等待组里没有成员：" + group.getId());
         }
-        boolean riskReplayEvidenceMissing = false;
         ModelSendBlockedException sendBlocked = null;
         for (WaitMember member : members) {
             if (!member.terminal()) {
@@ -835,14 +825,11 @@ public class DualPoolWaitGroupNodeExecutor {
                 continue;
             }
             messages.add(memberResultMessage(member));
-            riskReplayEvidenceMissing |= RISK_REPLAY_EVIDENCE_MISSING_CODE.equals(
-                    WaitMemberResultPayload.errorCode(member.getResultRefJson(), objectMapper));
         }
         if (sendBlocked != null) {
             // 恢复时沿用派发阶段保存的阻止原因，直接结束节点。
             throw sendBlocked;
         }
-        return riskReplayEvidenceMissing;
     }
 
     private PromptMessage memberResultMessage(WaitMember member) {
@@ -1153,7 +1140,7 @@ public class DualPoolWaitGroupNodeExecutor {
                             pending.operationId(), pending.dispatchProofJson(), firstPollAt(),
                             input.versions().runControlVersion());
                     // 沙箱作业真的提交了才算修复回合满足「重新执行工具」的后置条件；
-                    // 拒绝、即时失败与身份不一致都不会建出作业。
+                    // 即时失败与身份不一致都不会建出作业。
                     pythonJobStarted |= PYTHON_TOOL_NAME.equals(member.getToolName());
                     if (!marked) {
                         log.warn("成员已经在别处派发过，这一次不重复标记：group={} member={} task={}",
@@ -1164,14 +1151,6 @@ public class DualPoolWaitGroupNodeExecutor {
                     }
                 }
             }
-        } catch (PythonRiskReplayEvidenceMissingException missing) {
-            // 分段和整组已先于工具调用落库，原调用没有可信请求可以重放。
-            // 将未派发成员写成明确失败，等整组齐备后下一分段直接让节点失败。
-            notificationId = keepNotification(notificationId,
-                    abortRemainingMembers(groupId, input, modelTurn, releaseBatch, members,
-                            RISK_REPLAY_EVIDENCE_MISSING_CODE, null));
-            log.warn("Python 风险审查决定缺少可重放请求，等待组成员按失败收尾：groupId={} segment={}",
-                    groupId, input.identity().describe(), missing);
         } catch (RunBudgetException budget) {
             // 额度耗尽：还没拿到结果的成员记成失败，让整组仍然能齐备；本段按挂起收场，
             // 下一段恢复后模型调用会再次撞上额度检查，由那一次给出节点失败结果。

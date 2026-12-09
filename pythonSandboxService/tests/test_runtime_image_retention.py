@@ -7,11 +7,12 @@ must:
   deletes images;
 * treat only images labeled ``com.alphafrog.runtime=true`` as candidates;
 * never remove the protection set: the current production image, the previous
-  generation, images referenced (via the sandbox_task_store_v2 per-task key
-  ``runtime_image_ref``) by QUEUED/RUNNING tasks in ``state.json``, and images
-  in use by running containers. Refs referenced ONLY by terminal tasks
-  (SUCCEEDED/FAILED/CANCELED) are NOT protected; sandbox_task_store_v1 records
-  (no ``runtime_image_ref``) are tolerated and gain no extra protection;
+  generation, the DISTINCT image refs of every QUEUED/RUNNING task as served
+  by the sandbox service read-only interface ``GET
+  /internal/inflight-image-refs`` (the service keeps task state in PostgreSQL;
+  there is no ``state.json`` file store), and images in use by
+  running containers. Refs of terminal tasks (SUCCEEDED/FAILED/CANCELED) are
+  filtered out service-side and are NOT protected;
 * never touch unknown images (no ``com.alphafrog.runtime`` label, or inspect
   failure);
 * use explicit machine-readable docker flags only (``--no-trunc`` /
@@ -21,7 +22,9 @@ must:
 * be fail-closed in APPLY mode: any failure while gathering protection or
   classifying candidates aborts with exit code 3 and zero ``rmi`` calls.
   PLAN mode instead prints an "unknown/partial" warning and exits 0.
-  ``AF_STATE_FILE`` unset is normal; only set-but-unusable is a failure.
+  ``AF_SANDBOX_SERVICE_URL`` unset is normal (the base URL is then derived
+  from the sandbox service container's bridge IP); only an unusable
+  service/container or an unusable response is a failure.
 
 Fake docker CLI contract: the stub logs the FULL argv of every invocation
 (one call per line, space-joined) to ``$DOCKER_CALL_LOG`` so tests can assert
@@ -48,8 +51,18 @@ the exact flags the script passes. Fixture env hooks:
                                    and never reaches that branch).
 * ``FAKE_DOCKER_BUILD_IMAGE_ID``   image ID written by the fake
                                    ``docker build --iidfile`` emulation used
-                                   by the docker_build.sh gate tests (BOTH
-                                   build phases write the same ID);
+                                   by the docker_build.sh gate tests for the
+                                   FINAL (phase-2) build;
+* ``FAKE_DOCKER_INSTALL_IMAGE_ID`` image ID written by the same emulation for
+                                   the PHASE-1 ``--target runtime-install``
+                                   build. Unset it falls back to
+                                   ``FAKE_DOCKER_BUILD_IMAGE_ID`` (historical
+                                   behavior: both phases indistinguishable);
+                                   the build gate tests set it to a DISTINCT
+                                   valid image ID so the two phases are
+                                   tellable apart and a post-build label
+                                   read-back aimed at the wrong phase cannot
+                                   see the final image's labels;
 * ``FAKE_DOCKER_FAIL_RUNTIME_FINAL_BUILD`` set to ``1`` fails only the
                                    phase-2 build, after the temporary local
                                    bridge tag exists, so cleanup is testable;
@@ -58,6 +71,36 @@ the exact flags the script passes. Fixture env hooks:
 * ``FAKE_DOCKER_INVENTORY_FILE``   inventory JSON document printed by the
                                    fake ``docker run`` inventory query
                                    (round-2 R2-2 gate tests).
+* ``FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE``
+                                   ``<label-key>=<value>``: the fake
+                                   ``docker build`` records THIS value for
+                                   that label instead of the ``--build-arg``
+                                   value (simulates a label that was not
+                                   expanded or carries a different value; used
+                                   by the post-build label read-back gate
+                                   tests).
+* ``FAKE_DOCKER_FAIL_LABEL_KEY``    ``docker image inspect --format '{{index
+                                   .Config.Labels "<key>"}}'`` fails (exit 1)
+                                   for exactly this ONE label key, so the
+                                   read-back failure branch is hit after the
+                                   build itself succeeded.
+* ``FAKE_DOCKER_CONTAINER_IP``     bridge IP answered for the sandbox
+                                   service container probe (``docker
+                                   inspect --format '{{range
+                                   .NetworkSettings.Networks}}{{.IPAddress}}
+                                   {{end}}'`` -- the prune script's
+                                   default-URL derivation). Unset or empty
+                                   makes that inspect fail (container not
+                                   resolvable).
+
+The base class also starts an in-process HTTP server
+(``_FakeInflightRefsService``, stdlib ``http.server`` + ``threading``) on an
+ephemeral 127.0.0.1 port emulating the sandbox service's read-only
+inflight-image-refs interface, and exports its base URL as
+``AF_SANDBOX_SERVICE_URL``. Per-test ``set_refs`` / ``set_raw`` control the
+served response (status + body), so the fail-closed branches (unreachable,
+non-200, invalid JSON, wrong shape) are exercised against a real HTTP
+round-trip.
 
 The stub also emulates just enough of ``docker compose`` (version/up/ps -q)
 and ``docker inspect -f`` health probes for deploy_latest.sh --deploy-only
@@ -81,13 +124,16 @@ subprocess.
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -105,6 +151,7 @@ OCI_LIBRARY_SET_LABEL = "com.alphafrog.librarySetDigest"
 # Shared accept/reject vectors (single source of truth pinning identical
 # semantics at every digest-validation entry point, Spec §12 hardening).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(SANDBOX_SERVICE_ROOT))
 from digest_reference_vectors import (  # noqa: E402
     ACCEPT_REFS,
     MALFORMED_UNDER_DEV_REFS,
@@ -114,6 +161,7 @@ from digest_reference_vectors import (  # noqa: E402
     SHARED_SHELL_VALIDATOR,
     VALID_DEV_REFERENCES,
 )
+from app.platform_manifest import platform_scripts_digest  # noqa: E402
 
 RUNTIME_LABEL = "com.alphafrog.runtime"
 
@@ -133,9 +181,14 @@ IMAGE_UNKNOWN = "sha256:" + "07" * 32       # no runtime label -> untouchable
 # Referenced ONLY by terminal tasks (FAILED/CANCELED) -> NOT protected.
 IMAGE_TASK_TERMINAL_ONLY = "sha256:" + "a7" * 32
 
-# Image ID the fake `docker build` records in --iidfile (build gate tests).
-# BOTH build phases (runtime-install stage and final bake) write this same ID.
+# Image ID the fake `docker build` records in --iidfile for the FINAL
+# (phase-2) build (build gate tests).
 FAKE_BUILD_IMAGE_ID = "sha256:" + "de" * 32
+# DISTINCT image ID the fake `docker build` records for the PHASE-1
+# runtime-install stage: with two different IDs the tests can tell WHICH
+# build phase a downstream read-back/scan targeted, and a label read-back
+# pointed at the wrong phase cannot see the final image's labels.
+FAKE_INSTALL_IMAGE_ID = "sha256:" + "ad" * 32
 # A DIFFERENT immutable image ID for target-binding mismatch regressions.
 OTHER_IMAGE_ID = "sha256:" + "d3" * 32
 # Where the mutable :latest tag is retargeted in the SBOM drift regressions:
@@ -174,6 +227,10 @@ DEFAULT_INVENTORY = {
         {"name": "python-dateutil", "version": "2.9.0"},
         {"name": "pytz", "version": "2024.2"},
         {"name": "scipy", "version": "1.17.0"},
+        # duckdb 1.5.6 在 requirements-image.lock 里（executeQuery 固定运行器
+        # 的预装引擎，1.5 线补丁加入）；fixture 必须与锁文件同步，否则
+        # inventory 门按「缺托管包」fail-closed。
+        {"name": "duckdb", "version": "1.5.6"},
     ],
     "apiVersion": "1.0",
     "duplicateNames": [],
@@ -219,6 +276,10 @@ REGISTRY_DIGEST_OLD_RUNTIME = (
 
 CONTAINER_ID = "container-0001"
 
+# Compose container_name of the sandbox service; the prune script's default
+# container-name when $AF_SANDBOX_CONTAINER_NAME is unset.
+DEFAULT_SANDBOX_CONTAINER_NAME = "alphafrog-python-sandbox-service"
+
 # Fake docker CLI stub. Logs the full argv of every invocation to
 # $DOCKER_CALL_LOG (one call per line), then serves canned, machine-readable
 # output per subcommand. See module docstring for the fixture contract.
@@ -249,6 +310,7 @@ case "$cmd" in
       exit 1
     fi
     iid=""
+    build_target=""
     labels_json="{}"
     while [ "$#" -gt 0 ]; do
       arg="$1"
@@ -258,17 +320,37 @@ case "$cmd" in
         --iidfile)
           if [ "$#" -gt 0 ]; then iid="$1"; shift; fi
           ;;
+        --target=*) build_target="${arg#--target=}" ;;
+        --target)
+          if [ "$#" -gt 0 ]; then build_target="$1"; shift; fi
+          ;;
         --build-arg=*)
           barg="${arg#--build-arg=}"
-          if [ "${barg%%=*}" = "AF_LIBRARY_SET_DIGEST" ]; then
-            labels_json="$(LABEL_KEY="com.alphafrog.librarySetDigest" LABEL_VAL="${barg#*=}" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); d[os.environ["LABEL_KEY"]]=os.environ["LABEL_VAL"]; print(json.dumps(d,separators=(",",":")))')"
+          bkey="${barg%%=*}"
+          bval="${barg#*=}"
+          case "$bkey" in
+            AF_LIBRARY_SET_DIGEST) lkey="com.alphafrog.librarySetDigest" ;;
+            AF_PLATFORM_SCRIPTS_DIGEST) lkey="com.alphafrog.runtime.platformScriptsDigest" ;;
+            AF_PACKAGE_APIS_JSON) lkey="com.alphafrog.runtime.packageApis" ;;
+            *) lkey="" ;;
+          esac
+          if [ -n "$lkey" ]; then
+            labels_json="$(LABEL_KEY="$lkey" LABEL_VAL="$bval" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); d[os.environ["LABEL_KEY"]]=os.environ["LABEL_VAL"]; print(json.dumps(d,separators=(",",":")))')"
           fi
           ;;
         --build-arg)
           if [ "$#" -gt 0 ]; then
             barg="$1"; shift
-            if [ "${barg%%=*}" = "AF_LIBRARY_SET_DIGEST" ]; then
-              labels_json="$(LABEL_KEY="com.alphafrog.librarySetDigest" LABEL_VAL="${barg#*=}" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); d[os.environ["LABEL_KEY"]]=os.environ["LABEL_VAL"]; print(json.dumps(d,separators=(",",":")))')"
+            bkey="${barg%%=*}"
+            bval="${barg#*=}"
+            case "$bkey" in
+              AF_LIBRARY_SET_DIGEST) lkey="com.alphafrog.librarySetDigest" ;;
+              AF_PLATFORM_SCRIPTS_DIGEST) lkey="com.alphafrog.runtime.platformScriptsDigest" ;;
+              AF_PACKAGE_APIS_JSON) lkey="com.alphafrog.runtime.packageApis" ;;
+              *) lkey="" ;;
+            esac
+            if [ -n "$lkey" ]; then
+              labels_json="$(LABEL_KEY="$lkey" LABEL_VAL="$bval" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); d[os.environ["LABEL_KEY"]]=os.environ["LABEL_VAL"]; print(json.dumps(d,separators=(",",":")))')"
             fi
           fi
           ;;
@@ -288,7 +370,14 @@ case "$cmd" in
           ;;
       esac
     done
-    image_id="${FAKE_DOCKER_BUILD_IMAGE_ID:-sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef}"
+    # 阶段 1（--target runtime-install）与阶段 2（最终镜像）写出不同的镜像
+    # ID：FAKE_DOCKER_INSTALL_IMAGE_ID 未设置时退回 FAKE_DOCKER_BUILD_IMAGE_ID
+    # （历史行为：两个阶段不可区分）。
+    if [ "$build_target" = "runtime-install" ]; then
+      image_id="${FAKE_DOCKER_INSTALL_IMAGE_ID:-${FAKE_DOCKER_BUILD_IMAGE_ID:-sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef}}"
+    else
+      image_id="${FAKE_DOCKER_BUILD_IMAGE_ID:-sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef}"
+    fi
     if [ -n "$iid" ]; then
       printf '%s\n' "$image_id" > "$iid"
     fi
@@ -299,6 +388,12 @@ case "$cmd" in
     fi
     if [ -n "${FAKE_DOCKER_ALIASES_FILE:-}" ]; then
       printf '%s %s\n' "$image_id" "$image_id" >> "$FAKE_DOCKER_ALIASES_FILE"
+    fi
+    # FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE="<label-key>=<value>": record the
+    # given value for that label instead of the --build-arg value (label
+    # defect simulation for the post-build label read-back gate tests).
+    if [ -n "${FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE:-}" ]; then
+      labels_json="$(OVERRIDE="$FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); k,v=os.environ["OVERRIDE"].split("=",1); d[k]=v; print(json.dumps(d,separators=(",",":")))')"
     fi
     # Persist OCI labels for subsequent `docker image inspect` (Tier2a gate).
     if [ -n "${FAKE_DOCKER_LABELS_FILE:-}" ] && [ "$labels_json" != "{}" ]; then
@@ -476,6 +571,19 @@ if [ "$cmd" = "inspect" ]; then
       case "$fmt" in
         *State.Health*) echo "healthy"; continue ;;
         *State.Running*) echo "true"; continue ;;
+        *NetworkSettings*)
+          # prune_runtime_images.sh default-URL derivation probes the sandbox
+          # service container's bridge IP with this format. FAKE_DOCKER_
+          # CONTAINER_IP unset/empty makes the probe fail (container not
+          # resolvable), exercising the fail-closed derivation branch.
+          if [ -n "${FAKE_DOCKER_CONTAINER_IP:-}" ]; then
+            printf '%s\n' "${FAKE_DOCKER_CONTAINER_IP}"
+          else
+            echo "fake docker: no such container: $ref" >&2
+            status=1
+          fi
+          continue
+          ;;
       esac
       canon=""
       if [ "$typ" = "container" ]; then
@@ -498,12 +606,28 @@ if [ "$cmd" = "inspect" ]; then
         continue
       fi
       case "$fmt" in
-        *librarySetDigest*)
+        *librarySetDigest*|*platformScriptsDigest*|*packageApis*)
+          # FAKE_DOCKER_FAIL_LABEL_KEY: this ONE label read-back fails.
+          if [ -n "${FAKE_DOCKER_FAIL_LABEL_KEY:-}" ]; then
+            case "$fmt" in
+              *"$FAKE_DOCKER_FAIL_LABEL_KEY"*)
+                echo "fake docker: label read-back failed for ${FAKE_DOCKER_FAIL_LABEL_KEY}" >&2
+                status=1
+                continue
+                ;;
+            esac
+          fi
           labels="{}"
           while read -r id lab; do
             if [ "$id" = "$canon" ]; then labels="$lab"; break; fi
           done < "${FAKE_DOCKER_LABELS_FILE:?}"
-          FAKE_LABELS_JSON="$labels" python3 -c 'import json,os; d=json.loads(os.environ["FAKE_LABELS_JSON"] or "{}"); print(d.get("com.alphafrog.librarySetDigest",""))'
+          FAKE_LABELS_JSON="$labels" FAKE_FMT="$fmt" python3 -c '
+import json, os, re
+d = json.loads(os.environ["FAKE_LABELS_JSON"] or "{}")
+m = re.search(r"\"([^\"]+)\"", os.environ["FAKE_FMT"])
+key = m.group(1) if m else "com.alphafrog.librarySetDigest"
+print(d.get(key, ""))
+'
           ;;
         *Labels*)
           labels="null"
@@ -533,8 +657,73 @@ exit 0
 """
 
 
+class _FakeInflightRefsService:
+    """In-process stand-in for the sandbox service read-only interface.
+
+    Serves ``GET /internal/inflight-image-refs`` on an ephemeral 127.0.0.1
+    port from a daemon thread. The response is fully controllable per test:
+    ``set_refs`` answers 200 + ``{"refs": [...]}``, ``set_raw`` answers an
+    arbitrary status/body so the fail-closed branches (non-200, invalid
+    JSON, wrong shape) run against a real HTTP round-trip.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._status = 200
+        self._body = json.dumps({"refs": []}).encode("utf-8")
+        self._server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), self._make_handler()
+        )
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}"
+
+    def set_refs(self, refs: list) -> None:
+        with self._lock:
+            self._status = 200
+            self._body = json.dumps({"refs": list(refs)}).encode("utf-8")
+
+    def set_raw(self, status: int, body: bytes) -> None:
+        with self._lock:
+            self._status = status
+            self._body = body
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def _make_handler(self):
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 (stdlib naming)
+                with outer._lock:
+                    status, body = outer._status, outer._body
+                # The path is irrelevant for the fixture: any GET is answered
+                # with the configured response (closed-port tests use a port
+                # nothing listens on instead).
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args) -> None:
+                pass  # keep the unittest output clean
+
+        return Handler
+
+
 class RuntimeImageRetentionTestBase(unittest.TestCase):
-    """Shared fixture plumbing: fake docker CLI on PATH + fixture state.json."""
+    """Shared fixture plumbing: fake docker CLI on PATH + fake inflight-image-refs service."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="af-prune-test-")
@@ -587,42 +776,6 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
             f"{CONTAINER_ID} {IMAGE_CONTAINER}\n", encoding="utf-8"
         )
 
-        # Fixture state.json (durable schema sandbox_task_store_v2: the
-        # per-task image reference is the snake_case `runtime_image_ref`).
-        # QUEUED/RUNNING refs are protected; refs referenced only by terminal
-        # tasks (SUCCEEDED/FAILED/CANCELED) are NOT protected.
-        self.state_file = tmp / "state.json"
-        self.state_file.write_text(
-            json.dumps(
-                {
-                    "schema_version": "sandbox_task_store_v2",
-                    "tasks": {
-                        "task-queued": {
-                            "status": "QUEUED",
-                            "runtime_image_ref": IMAGE_TASK_QUEUED,
-                        },
-                        "task-running": {
-                            "status": "RUNNING",
-                            "runtime_image_ref": IMAGE_TASK_RUNNING,
-                        },
-                        "task-done": {
-                            "status": "SUCCEEDED",
-                            "runtime_image_ref": IMAGE_OLD_RUNTIME,
-                        },
-                        "task-failed-terminal": {
-                            "status": "FAILED",
-                            "runtime_image_ref": IMAGE_TASK_TERMINAL_ONLY,
-                        },
-                        "task-canceled-terminal": {
-                            "status": "CANCELED",
-                            "runtime_image_ref": IMAGE_TASK_TERMINAL_ONLY,
-                        },
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-
         # Default fabricated ACTUAL image inventory for the round-2 inventory
         # gate (R2-2): served by the fake `docker run` inventory query. Tests
         # overwrite this file (or the env hook) to inject drift.
@@ -631,7 +784,21 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
             json.dumps(DEFAULT_INVENTORY), encoding="utf-8"
         )
 
+        # In-process stand-in for the sandbox service's read-only
+        # inflight-image-refs interface (the script learns the
+        # QUEUED/RUNNING task-image protections from this interface; the old
+        # state.json fixture is gone). Default fixture refs mirror the old
+        # state.json fixture: the QUEUED and RUNNING task images.
+        self.sandbox_service = _FakeInflightRefsService()
+        self.addCleanup(self.sandbox_service.close)
+        self.sandbox_service.set_refs([IMAGE_TASK_QUEUED, IMAGE_TASK_RUNNING])
+
         self.env = dict(os.environ)
+        # 开发机外部环境可能残留仿真 docker 的开关（把某个标签写成指定值、
+        # 让某个标签的回读失败），默认一律剔除，只有具体用例需要时再显式设置，
+        # 避免外部环境改变测试的失败分支。
+        for hook in ("FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE", "FAKE_DOCKER_FAIL_LABEL_KEY"):
+            self.env.pop(hook, None)
         self.env["PATH"] = str(tmp) + os.pathsep + self.env.get("PATH", "")
         self.env["DOCKER_CALL_LOG"] = str(self.call_log)
         self.env["FAKE_DOCKER_IMAGES_FILE"] = str(images_file)
@@ -640,7 +807,7 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
         self.env["FAKE_DOCKER_PS_FILE"] = str(ps_file)
         self.env["FAKE_DOCKER_CONTAINERS_FILE"] = str(containers_file)
         self.env["FAKE_DOCKER_INVENTORY_FILE"] = str(self.inventory_file)
-        self.env["AF_STATE_FILE"] = str(self.state_file)
+        self.env["AF_SANDBOX_SERVICE_URL"] = self.sandbox_service.base_url
         self.env["AF_CURRENT_RUNTIME_IMAGE"] = IMAGE_CURRENT
         self.env["AF_PREVIOUS_RUNTIME_IMAGE"] = IMAGE_PREVIOUS
 
@@ -778,6 +945,13 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
             targets.extend(parts[1:])
         return targets
 
+    def closed_port_url(self) -> str:
+        """A 127.0.0.1 base URL whose port is (transiently) guaranteed free,
+        for the connection-refused branch of the inflight-image-refs fetch."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return f"http://127.0.0.1:{sock.getsockname()[1]}"
+
     def assert_rmi_succeeds_cleanly(self, result: subprocess.CompletedProcess) -> None:
         self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
 
@@ -880,8 +1054,8 @@ class ProtectionSetTest(RuntimeImageRetentionTestBase):
         protected = {
             IMAGE_CURRENT,      # current production image
             IMAGE_PREVIOUS,     # previous generation
-            IMAGE_TASK_QUEUED,  # QUEUED task in state.json
-            IMAGE_TASK_RUNNING,  # RUNNING task in state.json
+            IMAGE_TASK_QUEUED,  # ref served by inflight-image-refs
+            IMAGE_TASK_RUNNING,  # ref served by inflight-image-refs
             IMAGE_CONTAINER,    # in use by a running container
         }
         self.assertEqual(
@@ -942,17 +1116,6 @@ class ApplyFailClosedTest(RuntimeImageRetentionTestBase):
         result = self.run_prune("--apply")
         self.assert_fail_closed(result)
 
-    def test_apply_corrupt_state_file_zero_rmi_and_nonzero_exit(self) -> None:
-        self.state_file.write_text("{ this is not json", encoding="utf-8")
-        result = self.run_prune("--apply")
-        self.assert_fail_closed(result)
-
-    def test_apply_missing_state_file_zero_rmi_and_nonzero_exit(self) -> None:
-        # Set-but-unusable: AF_STATE_FILE points at a nonexistent file.
-        self.env["AF_STATE_FILE"] = str(Path(self._tmp.name) / "no-such-state.json")
-        result = self.run_prune("--apply")
-        self.assert_fail_closed(result)
-
     def test_apply_unresolvable_protection_entry_zero_rmi_and_nonzero_exit(self) -> None:
         # Inspect failure while resolving a protection entry (dangling ref).
         self.env["AF_CURRENT_RUNTIME_IMAGE"] = "registry.local/alphafrog/runtime:gone"
@@ -988,8 +1151,8 @@ class ApplyFailClosedTest(RuntimeImageRetentionTestBase):
         for ref in (
             IMAGE_CURRENT,       # AF_CURRENT_RUNTIME_IMAGE
             IMAGE_PREVIOUS,      # AF_PREVIOUS_RUNTIME_IMAGE
-            IMAGE_TASK_QUEUED,   # QUEUED task digest in state.json
-            IMAGE_TASK_RUNNING,  # RUNNING task digest in state.json
+            IMAGE_TASK_QUEUED,   # ref served by inflight-image-refs
+            IMAGE_TASK_RUNNING,  # ref served by inflight-image-refs
             IMAGE_CONTAINER,     # image of a running container
         ):
             self.assertTrue(
@@ -1010,12 +1173,20 @@ class ApplyFailClosedTest(RuntimeImageRetentionTestBase):
             f"inspect, got: {classify_calls}",
         )
 
-    def test_apply_unset_state_file_is_normal_not_a_failure(self) -> None:
-        # AF_STATE_FILE unset is normal operation: proceed, exit 0.
-        del self.env["AF_STATE_FILE"]
+    def test_apply_unset_service_url_derives_from_container(self) -> None:
+        # AF_SANDBOX_SERVICE_URL unset is normal operation: the base URL is
+        # derived from the service container's bridge IP. With the fake
+        # docker answering the probe with 127.0.0.1 but nothing serving the
+        # fixed port 8095 in the test environment, the fetch fails and APPLY
+        # must fail closed -- the seam tests below pin the exact derivation
+        # (inspect probe + URL assembly); here we pin that derivation does
+        # NOT crash the script with an unrelated error and still fails
+        # closed with zero rmi.
+        del self.env["AF_SANDBOX_SERVICE_URL"]
+        self.env["FAKE_DOCKER_CONTAINER_IP"] = "127.0.0.1"
         result = self.run_prune("--apply")
-        self.assert_rmi_succeeds_cleanly(result)
-        self.assertIn(IMAGE_OLD_RUNTIME, self.rmi_targets())
+        self.assert_fail_closed(result)
+        self.assertIn("inflight-image-refs", result.stderr)
 
 
 class PlanModePartialKnowledgeTest(RuntimeImageRetentionTestBase):
@@ -1031,10 +1202,14 @@ class PlanModePartialKnowledgeTest(RuntimeImageRetentionTestBase):
         result = self.run_prune()
         self.assert_plan_warns_unknown_and_exits_zero(result)
 
-    def test_plan_corrupt_state_file_warns_unknown_and_exits_zero(self) -> None:
-        self.state_file.write_text("{ this is not json", encoding="utf-8")
+    def test_plan_inflight_refs_unreachable_warns_unknown_and_exits_zero(self) -> None:
+        # The inflight-image-refs interface is unreachable (closed port):
+        # PLAN mode records the unknown/partial task-image protection as a
+        # warning and still exits 0 (no deletion happens in plan mode).
+        self.env["AF_SANDBOX_SERVICE_URL"] = self.closed_port_url()
         result = self.run_prune()
         self.assert_plan_warns_unknown_and_exits_zero(result)
+        self.assertIn("inflight-image-refs", result.stderr)
 
     def test_plan_unresolvable_protection_entry_warns_unknown_and_exits_zero(self) -> None:
         self.env["AF_CURRENT_RUNTIME_IMAGE"] = "registry.local/alphafrog/runtime:gone"
@@ -1052,87 +1227,140 @@ class PlanModePartialKnowledgeTest(RuntimeImageRetentionTestBase):
         self.assertNotIn(f"would remove: {IMAGE_OLD_RUNTIME}", result.stdout)
 
 
-class TaskStoreRetentionSeamTest(RuntimeImageRetentionTestBase):
-    """Item 2 seam tests over fabricated state.json fixtures.
+class InflightImageRefsSeamTest(RuntimeImageRetentionTestBase):
+    """Seam tests for the sandbox service read-only task-protection interface.
 
-    The durable state.json schema ``sandbox_task_store_v2`` freezes the
-    per-task image reference as the snake_case key ``runtime_image_ref``:
-    QUEUED/RUNNING refs are ALWAYS protected; refs referenced only by
-    terminal tasks (SUCCEEDED/FAILED/CANCELED) are NOT protected; v1 records
-    (no ``runtime_image_ref``) are tolerated and gain no extra protection.
+    The sandbox service owns task state in PostgreSQL and the
+    prune script learns the QUEUED/RUNNING task-image protections from
+    ``GET /internal/inflight-image-refs`` (``{"refs": [...]}``) instead of
+    parsing the old ``state.json``. These tests run the script against a real
+    in-process HTTP server (``_FakeInflightRefsService``):
+
+    * every non-empty ref the interface returns is protected (whatever the
+      service filters down to -- terminal-task refs never appear here);
+    * an empty ``refs`` list is normal operation, not a failure;
+    * the default base URL is derived from the service container's bridge IP
+      when ``AF_SANDBOX_SERVICE_URL`` is unset;
+    * ANY fetch/parse failure (closed port, non-200 status, invalid JSON,
+      wrong shape) is fail-closed in APPLY mode: exit 3, zero ``rmi``.
     """
 
-    def write_state(self, state: dict) -> None:
-        self.state_file.write_text(json.dumps(state), encoding="utf-8")
-
-    def test_v2_queued_and_running_refs_always_protected(self) -> None:
-        # Pin the normally-unprotected IMAGE_OLD_RUNTIME through QUEUED and
-        # RUNNING tasks (one via bare ID, one via a tag alias -> both must
-        # resolve to the same canonical image and protect it).
-        self.write_state(
-            {
-                "schema_version": "sandbox_task_store_v2",
-                "tasks": {
-                    "t-queued": {
-                        "status": "QUEUED",
-                        "runtime_image_ref": IMAGE_OLD_RUNTIME,
-                    },
-                    "t-running": {
-                        "status": "RUNNING",
-                        "runtime_image_ref": TAG_OLD_RUNTIME_ALT,
-                    },
-                },
-            }
-        )
+    def test_inflight_refs_are_protected(self) -> None:
+        # Every ref the interface returns must protect its image, in ANY
+        # identifier form: one bare image ID + one tag alias below, both
+        # resolving to the same canonical image (normalization happens
+        # before protection arithmetic, exactly as for the other sources).
+        self.sandbox_service.set_refs([IMAGE_OLD_RUNTIME, TAG_OLD_RUNTIME_ALT])
         result = self.run_prune("--apply")
         self.assert_rmi_succeeds_cleanly(result)
         self.assertNotIn(IMAGE_OLD_RUNTIME, self.rmi_targets())
         self.assertIn(f"protected: {IMAGE_OLD_RUNTIME}", result.stdout)
 
-    def test_v2_terminal_only_refs_not_protected(self) -> None:
-        self.write_state(
-            {
-                "schema_version": "sandbox_task_store_v2",
-                "tasks": {
-                    "t-ok": {"status": "SUCCEEDED", "runtime_image_ref": IMAGE_OLD_RUNTIME},
-                    "t-bad": {"status": "FAILED", "runtime_image_ref": IMAGE_OLD_RUNTIME},
-                    "t-off": {"status": "CANCELED", "runtime_image_ref": IMAGE_OLD_RUNTIME},
-                },
-            }
-        )
+    def test_base_fixture_inflight_refs_protected_and_terminal_only_prunable(self) -> None:
+        # Base fixture refs mirror the old state.json fixture: the QUEUED and
+        # RUNNING task images are protected, while IMAGE_TASK_TERMINAL_ONLY
+        # (referenced by no inflight task) stays a deletion candidate -- the
+        # interface is the ONLY task-protection source.
+        result = self.run_prune("--apply")
+        self.assert_rmi_succeeds_cleanly(result)
+        targets = set(self.rmi_targets())
+        self.assertNotIn(IMAGE_TASK_QUEUED, targets)
+        self.assertNotIn(IMAGE_TASK_RUNNING, targets)
+        self.assertIn(IMAGE_TASK_TERMINAL_ONLY, targets)
+
+    def test_empty_refs_list_is_normal_operation(self) -> None:
+        # No inflight tasks -> a 200 with an empty refs list is normal
+        # operation: no failure reported and no extra protection gained.
+        self.sandbox_service.set_refs([])
         result = self.run_prune("--apply")
         self.assert_rmi_succeeds_cleanly(result)
         self.assertIn(IMAGE_OLD_RUNTIME, self.rmi_targets())
-        self.assertNotIn(f"protected: {IMAGE_OLD_RUNTIME}", result.stdout)
+        self.assertNotIn("unknown/partial", result.stderr)
+        self.assertNotIn("warning:", result.stderr)
 
-    def test_v2_terminal_only_image_from_base_fixture_is_prunable(self) -> None:
-        # Base fixture: IMAGE_TASK_TERMINAL_ONLY is referenced only by FAILED
-        # and CANCELED tasks -> it must be a deletion candidate.
+    def test_service_down_fail_closed(self) -> None:
+        # Closed port: connection refused must fail closed BEFORE any rmi,
+        # with the failure reported on stderr (both the python fetch detail
+        # and the report_problem funnel name the interface and the URL).
+        self.env["AF_SANDBOX_SERVICE_URL"] = self.closed_port_url()
         result = self.run_prune("--apply")
-        self.assert_rmi_succeeds_cleanly(result)
-        self.assertIn(IMAGE_TASK_TERMINAL_ONLY, self.rmi_targets())
-
-    def test_v1_records_tolerated_and_gain_no_extra_protection(self) -> None:
-        # sandbox_task_store_v1 records carry no runtime_image_ref. The
-        # script must not crash on them (including malformed records) and
-        # must NOT fall back to the legacy camelCase key: the QUEUED record
-        # below carries a legacy runtimeImageDigest, which must gain nothing.
-        self.write_state(
-            {
-                "schema_version": "sandbox_task_store_v1",
-                "tasks": {
-                    "legacy-no-ref": {"status": "RUNNING"},
-                    "legacy-camelcase": {
-                        "status": "QUEUED",
-                        "runtimeImageDigest": IMAGE_OLD_RUNTIME,
-                    },
-                    "legacy-malformed": "not-even-a-dict",
-                },
-            }
+        self.assert_fail_closed(result)
+        self.assertIn("inflight-image-refs", result.stderr)
+        self.assertIn("unreachable", result.stderr)
+        self.assertEqual(
+            self.calls_for("rmi"),
+            [],
+            "fail-closed violation: rmi ran despite an unreachable service",
         )
+
+    def test_non_200_status_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(503, b"unavailable")
         result = self.run_prune("--apply")
-        self.assert_rmi_succeeds_cleanly(result)
-        self.assertIn(IMAGE_OLD_RUNTIME, self.rmi_targets())
+        self.assert_fail_closed(result)
+        self.assertIn("non-200 status", result.stderr)
+
+    def test_invalid_json_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(200, b"{ this is not json")
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn("malformed response", result.stderr)
+
+    def test_refs_not_a_list_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(200, b'{"refs": "queued-ref"}')
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn("malformed response", result.stderr)
+
+    def test_refs_key_missing_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(200, b'{"nope": []}')
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn("malformed response", result.stderr)
+
+    def test_refs_entry_not_a_string_fail_closed(self) -> None:
+        self.sandbox_service.set_raw(200, b'{"refs": [123]}')
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn("must be strings", result.stderr)
+
+    def test_default_url_derived_from_container_bridge_ip(self) -> None:
+        # AF_SANDBOX_SERVICE_URL unset -> the script derives the base URL
+        # from the service container's bridge IP via `docker inspect
+        # --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}
+        # {{end}}' <container-name>` plus the FIXED port 8095. The fake
+        # docker answers the probe with 127.0.0.1; nothing serves 8095 in
+        # the test environment, so the fetch fails with the DERIVED URL on
+        # stderr -- which pins both halves of the derivation (the inspect
+        # probe recorded in the fake docker argv, and the URL assembly)
+        # without ever binding the fixed production port. PLAN mode: the
+        # failure is an unknown/partial warning and the plan still exits 0.
+        del self.env["AF_SANDBOX_SERVICE_URL"]
+        self.env["FAKE_DOCKER_CONTAINER_IP"] = "127.0.0.1"
+        result = self.run_prune()
+        self.assert_plan_warns_unknown_and_exits_zero(result)
+        inspect_calls = self.calls_for("inspect")
+        self.assertTrue(
+            any(
+                "NetworkSettings.Networks" in " ".join(call)
+                and DEFAULT_SANDBOX_CONTAINER_NAME in call
+                for call in inspect_calls
+            ),
+            f"script never asked docker inspect for the service container's "
+            f"bridge IP: {inspect_calls}",
+        )
+        self.assertIn(
+            "http://127.0.0.1:8095/internal/inflight-image-refs",
+            result.stderr,
+        )
+
+    def test_derivation_container_inspect_failure_fail_closed(self) -> None:
+        # AF_SANDBOX_SERVICE_URL unset AND the service container not
+        # resolvable (docker inspect fails for it): fail-closed -- exit 3,
+        # zero rmi, stderr names the probed container.
+        del self.env["AF_SANDBOX_SERVICE_URL"]
+        result = self.run_prune("--apply")
+        self.assert_fail_closed(result)
+        self.assertIn(DEFAULT_SANDBOX_CONTAINER_NAME, result.stderr)
 
 
 class ShellDigestReferenceSharedVectorTest(RuntimeImageRetentionTestBase):
@@ -1752,6 +1980,7 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
         # presence/absence of syft deterministic across machines.
         env["PATH"] = str(self.stub_dir) + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
         env["FAKE_DOCKER_BUILD_IMAGE_ID"] = FAKE_BUILD_IMAGE_ID
+        env["FAKE_DOCKER_INSTALL_IMAGE_ID"] = FAKE_INSTALL_IMAGE_ID
         env["SYFT_CALL_LOG"] = str(self.syft_call_log)
         # Round-2 R2-1: the A-canonical method-spec inputs are a hard build
         # material. Point the gate at the fixture directory shipped with the
@@ -2139,11 +2368,13 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
         )
         tag_calls = self.calls_for("tag")
         self.assertEqual(len(tag_calls), 1, f"expected one temporary tag: {tag_calls}")
-        self.assertEqual(tag_calls[0][1], FAKE_BUILD_IMAGE_ID)
+        # 桥接 tag 必须从阶段 1（runtime-install）写出的镜像 ID 创建；两个
+        # 阶段在仿真 docker 里拿到的是不同的镜像 ID。
+        self.assertEqual(tag_calls[0][1], FAKE_INSTALL_IMAGE_ID)
         install_stage_ref = tag_calls[0][2]
         self.assertRegex(
             install_stage_ref,
-            rf"^alphafrog-runtime-install:{FAKE_BUILD_IMAGE_ID.removeprefix('sha256:')}-[0-9]+$",
+            rf"^alphafrog-runtime-install:{FAKE_INSTALL_IMAGE_ID.removeprefix('sha256:')}-[0-9]+$",
         )
         self.assertIn(
             f"AF_RUNTIME_INSTALL_IMAGE={install_stage_ref}",
@@ -2176,6 +2407,46 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
             (CANONICAL_FIXTURES_DIR / "index.json").read_bytes(),
             "the staged index.json must be the SAME bytes the digest was computed from",
         )
+        # 阶段 2 必须携带宿主对服务自身 app/ 七个
+        # 平台脚本重算的摘要（与 service 启动期核对用的是同一个算法、同一份
+        # 文件），以及构建期验证过的 packageApis JSON 文档。
+        expected_platform_digest = platform_scripts_digest(
+            SANDBOX_SERVICE_ROOT / "app"
+        )
+        self.assertIn(
+            f"AF_PLATFORM_SCRIPTS_DIGEST={expected_platform_digest}",
+            build_calls[1],
+            f"phase 2 missing the preinstalled platform scripts digest: {build_calls[1]}",
+        )
+        self.assertTrue(
+            any(
+                token.startswith("AF_PACKAGE_APIS_JSON=")
+                and '"name":"alphafrog_finance"' in token
+                for token in build_calls[1]
+            ),
+            f"phase 2 missing the packageApis label document: {build_calls[1]}",
+        )
+        # 可读版本号标签：阶段 2 在 :latest 之外再打
+        # alphafrog-sandbox-runtime:<git 提交号前 12 位>；构建目录不在 git
+        # 仓库里时脚本只打 :latest。
+        latest_index = build_calls[1].index("-t") if "-t" in build_calls[1] else -1
+        self.assertGreaterEqual(latest_index, 0, build_calls[1])
+        self.assertEqual("alphafrog-sandbox-runtime:latest", build_calls[1][latest_index + 1])
+        head_revision = subprocess.run(
+            ["git", "-C", str(SANDBOX_SERVICE_ROOT.parent), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head_revision.returncode == 0 and head_revision.stdout.strip():
+            self.assertEqual("-t", build_calls[1][latest_index + 2])
+            self.assertRegex(
+                build_calls[1][latest_index + 3],
+                r"^alphafrog-sandbox-runtime:[0-9a-f]{12}$",
+                f"phase 2 must also carry the readable git short tag: {build_calls[1]}",
+            )
+        else:
+            self.assertNotEqual("-t", build_calls[1][latest_index + 2], build_calls[1])
 
         run_calls = self.calls_for("run")
         smoke_calls = [c for c in run_calls if any("smoke_runtime_image.py" in t for t in c)]
@@ -2221,7 +2492,7 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
             and f"AF_RUNTIME_INSTALL_IMAGE={install_stage_ref}" in c
             and "runtime-install" not in c
         )
-        tag = first_index(lambda c: c[:2] == ["tag", FAKE_BUILD_IMAGE_ID])
+        tag = first_index(lambda c: c[:2] == ["tag", FAKE_INSTALL_IMAGE_ID])
         tag_inspect = first_index(
             lambda c: c[:4] == ["image", "inspect", "--format", "{{.Id}}"]
             and install_stage_ref in c
@@ -2235,6 +2506,62 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
         self.assertLess(tag, tag_inspect, "the temporary tag must be inspected before use")
         self.assertLess(tag_inspect, phase2, "phase 2 must follow exact-ID tag verification")
         self.assertLess(phase2, untag, "the temporary tag must be removed after phase 2")
+
+    def test_package_apis_document_carries_module_name_and_verified_versions(self) -> None:
+        """构建期写出的 packageApis 文档（.runtime-build/package-apis.json）
+        必须是 wire 形态 JSON 数组、name 用模块名 alphafrog_finance（Java 侧
+        FinanceEnvironmentVerifier 精确匹配这个名字），version/apiVersion 取自
+        镜像内验证过的实际 inventory（默认 fixture：1.0.0 / 1.0）。"""
+        env = self.build_env(AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD="true")
+        result = self.run_build(env)
+        self.assertEqual(0, result.returncode, f"stdout={result.stdout}\nstderr={result.stderr}")
+        package_apis_file = RUNTIME_BUILD_DIR / "package-apis.json"
+        self.assertTrue(package_apis_file.is_file(), "package-apis.json was not written")
+        document = json.loads(package_apis_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [
+                {
+                    "name": "alphafrog_finance",
+                    "version": "1.0.0",
+                    "apiVersion": "1.0",
+                }
+            ],
+            document,
+        )
+        # 紧凑单行形态（Dockerfile 的 LABEL 用单个标签值承载的前提：值内无换行）。
+        self.assertNotIn("\n", package_apis_file.read_text(encoding="utf-8").strip())
+
+    def test_platform_scripts_manifest_matches_service_tree_digest(self) -> None:
+        """构建写出的 .runtime-build/platform-scripts.json 必须恰好
+        覆盖服务自身 app/ 的七个平台脚本，且宿主传给阶段 2 的
+        AF_PLATFORM_SCRIPTS_DIGEST 与服务侧 platform_scripts_digest(app/) 一致
+        （同一算法、同一份文件——这正是启动期核对能成立的同源前提）。"""
+        env = self.build_env(AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD="true")
+        result = self.run_build(env)
+        self.assertEqual(0, result.returncode, f"stdout={result.stdout}\nstderr={result.stderr}")
+        manifest_path = RUNTIME_BUILD_DIR / "platform-scripts.json"
+        self.assertTrue(manifest_path.is_file(), "platform-scripts.json was not written")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        app_dir = SANDBOX_SERVICE_ROOT / "app"
+        from app.platform_manifest import PLATFORM_SCRIPT_NAMES
+
+        self.assertEqual(
+            sorted(PLATFORM_SCRIPT_NAMES),
+            sorted(entry["name"] for entry in manifest),
+            "预装清单必须恰好覆盖七个平台脚本",
+        )
+        for entry in manifest:
+            self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+            payload = (app_dir / entry["name"]).read_bytes()
+            self.assertEqual(
+                hashlib.sha256(payload).hexdigest(),
+                entry["sha256"],
+                f"清单里 {entry['name']} 的 sha256 与服务自身文件不一致",
+            )
+        self.assertIn(
+            f"AF_PLATFORM_SCRIPTS_DIGEST={platform_scripts_digest(app_dir)}",
+            self.calls_for("build")[1],
+        )
 
     def test_phase2_failure_removes_temporary_bridge_tag(self) -> None:
         env = self.build_env(
@@ -2400,22 +2727,29 @@ class SyftImmutableIdRegressionTest(DockerBuildReleaseGateTest):
         self.assertIn("Deployment completed", result.stdout)
 
     def test_malformed_iidfile_fails_closed_before_phase_bridge_syft_and_mapping(self) -> None:
-        self.write_fake_syft(0)
-        env = self.build_env(
-            BASE_IMAGE_DIGEST=self.BASE_DIGEST,
-            METHOD_SPEC_INDEX_DIGEST=canonical_index_digest(),
-            FAKE_DOCKER_BUILD_IMAGE_ID="sha256:not-a-64-hex-id",
-        )
-        result = self.run_build(env)
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"malformed iidfile ID entered the evidence chain\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("phase-1 --iidfile image ID", result.stderr)
-        self.assertEqual(self.syft_calls(), [])
-        self.assertFalse(MAPPING_FILE.exists())
+        # 两个阶段的 --iidfile ID 都必须通过 sha256 校验：阶段 1 的 ID 在进入
+        # 桥接 tag 之前核对，阶段 2 的 ID 在进入 SBOM/外部映射之前核对。
+        for hook, expected_marker in (
+            ("FAKE_DOCKER_INSTALL_IMAGE_ID", "phase-1 --iidfile image ID"),
+            ("FAKE_DOCKER_BUILD_IMAGE_ID", "phase-2 --iidfile image ID"),
+        ):
+            with self.subTest(hook=hook):
+                self.write_fake_syft(0)
+                env = self.build_env(
+                    BASE_IMAGE_DIGEST=self.BASE_DIGEST,
+                    METHOD_SPEC_INDEX_DIGEST=canonical_index_digest(),
+                    **{hook: "sha256:not-a-64-hex-id"},
+                )
+                result = self.run_build(env)
+                self.assertEqual(
+                    result.returncode,
+                    1,
+                    f"malformed iidfile ID entered the evidence chain\n"
+                    f"stdout={result.stdout}\nstderr={result.stderr}",
+                )
+                self.assertIn(expected_marker, result.stderr)
+                self.assertEqual(self.syft_calls(), [])
+                self.assertFalse(MAPPING_FILE.exists())
 
 
 class DeployLocalImageIdModeTest(RuntimeImageRetentionTestBase):
@@ -2533,8 +2867,13 @@ class DeployLocalImageIdModeTest(RuntimeImageRetentionTestBase):
 class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):
     """260814 scheduler-03: docker_build.sh in local-image-id mode (default)
     skips the strict-release inputs (base digest / SBOM / external mapping)
-    but keeps the real gates (smoke + inventory) and prints the final
-    immutable Image ID for deploy config."""
+    but keeps the real gates (smoke + inventory + post-build OCI label
+    read-back) and prints the final immutable Image ID for deploy config."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # 构建脚本会把产物写到 .runtime-build/，测试结束后清理，不留在工作树里。
+        self.addCleanup(shutil.rmtree, str(RUNTIME_BUILD_DIR), True)
 
     def build_env_local(self, **overrides: str) -> dict:
         env = dict(self.env)
@@ -2549,6 +2888,7 @@ class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):
         env["USE_PROXY"] = "0"
         env["PATH"] = str(self.stub_dir) + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
         env["FAKE_DOCKER_BUILD_IMAGE_ID"] = FAKE_BUILD_IMAGE_ID
+        env["FAKE_DOCKER_INSTALL_IMAGE_ID"] = FAKE_INSTALL_IMAGE_ID
         env["METHOD_SPEC_CANONICAL_DIR"] = str(CANONICAL_FIXTURES_DIR)
         env.update(overrides)
         return env
@@ -2576,6 +2916,140 @@ class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):
         self.assertNotIn("placeholder base digest + explicit dev switch", result.stderr)
         # The strict-release evidence mapping is not written in local mode.
         self.assertFalse(MAPPING_FILE.exists())
+
+    def test_post_build_label_read_back_reports_verified(self) -> None:
+        # 阶段 2 完成后回读三个运行镜像标签、且与传入值逐项一致时，打印一行通过日志。
+        env = self.build_env_local()
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn(
+            "runtime OCI labels verified: platformScriptsDigest, librarySetDigest, packageApis",
+            result.stdout,
+        )
+
+    @staticmethod
+    def _label_key_of(call: list[str]) -> str:
+        """从仿真 docker 调用记录的 --format 参数里取出被回读的标签名。"""
+        for token in call:
+            if token.startswith('"') and token.endswith('"}}'):
+                return token[1:-3]
+        return ""
+
+    def test_label_read_back_inspects_the_final_stage_image_id(self) -> None:
+        # 两个构建阶段在仿真 docker 里拿到不同的镜像 ID：阶段 1
+        # （runtime-install）是 FAKE_INSTALL_IMAGE_ID，阶段 2 是
+        # FAKE_BUILD_IMAGE_ID。构建后的标签回读必须逐条作用在阶段 2 写出的
+        # 最终镜像 ID 上；如果回读被改到阶段 1 的镜像上，这里会查不到标签、
+        # 本用例与三个标签比对用例都会失败。
+        env = self.build_env_local()
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
+        install_iid_file = RUNTIME_BUILD_DIR / "image-install-stage-id"
+        self.assertTrue(
+            install_iid_file.is_file(), "阶段 1 未写出 image-install-stage-id"
+        )
+        self.assertEqual(
+            install_iid_file.read_text(encoding="utf-8").strip(),
+            FAKE_INSTALL_IMAGE_ID,
+            "阶段 1 的 --iidfile 必须记录安装阶段自己的镜像 ID",
+        )
+        self.assertEqual(
+            IIDFILE.read_text(encoding="utf-8").strip(),
+            FAKE_BUILD_IMAGE_ID,
+            "阶段 2 的 --iidfile 必须记录最终镜像 ID",
+        )
+        read_backs = [
+            call
+            for call in self.docker_calls()
+            if call[:2] == ["image", "inspect"] and "{{index" in call
+        ]
+        self.assertEqual(
+            len(read_backs),
+            3,
+            f"expected exactly three label read-back calls: {read_backs}",
+        )
+        self.assertEqual(
+            sorted(self._label_key_of(call) for call in read_backs),
+            sorted(
+                [
+                    "com.alphafrog.runtime.platformScriptsDigest",
+                    "com.alphafrog.librarySetDigest",
+                    "com.alphafrog.runtime.packageApis",
+                ]
+            ),
+            f"label read-back must cover exactly the three OCI labels: {read_backs}",
+        )
+        for call in read_backs:
+            self.assertEqual(
+                call[-1],
+                FAKE_BUILD_IMAGE_ID,
+                f"label read-back must inspect the FINAL stage image ID: {call}",
+            )
+        self.assertNotIn(
+            FAKE_INSTALL_IMAGE_ID,
+            [call[-1] for call in read_backs],
+            "label read-back must never inspect the phase-1 runtime-install image",
+        )
+
+    def test_package_apis_label_left_unexpanded_fails_the_build(self) -> None:
+        # 2026-12-08 泳道第一次启动时的真实缺陷：BuildKit 不展开单引号里的变量，
+        # 标签里留着占位文字。构建后的回读必须让构建失败，并打印期望值与实际值。
+        env = self.build_env_local(
+            FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE=(
+                "com.alphafrog.runtime.packageApis=${AF_PACKAGE_APIS_JSON}"
+            )
+        )
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn(
+            "runtime image label com.alphafrog.runtime.packageApis invalid or mismatched",
+            result.stderr,
+        )
+        self.assertIn("actual:   ${AF_PACKAGE_APIS_JSON}", result.stderr)
+        self.assertNotIn("runtime OCI labels verified", result.stdout)
+        self.assertNotIn("verified local Image ID: ", result.stdout)
+
+    def test_platform_scripts_digest_label_mismatch_fails_the_build(self) -> None:
+        wrong_digest = "sha256:" + "0" * 64
+        env = self.build_env_local(
+            FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE=(
+                "com.alphafrog.runtime.platformScriptsDigest=" + wrong_digest
+            )
+        )
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn(
+            "runtime image label com.alphafrog.runtime.platformScriptsDigest mismatch.",
+            result.stderr,
+        )
+        self.assertIn("actual:   " + wrong_digest, result.stderr)
+        self.assertNotIn("runtime OCI labels verified", result.stdout)
+
+    def test_library_set_digest_label_mismatch_fails_the_build(self) -> None:
+        wrong_digest = "sha256:" + "0" * 64
+        env = self.build_env_local(
+            FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE=(OCI_LIBRARY_SET_LABEL + "=" + wrong_digest)
+        )
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn(
+            "runtime image label com.alphafrog.librarySetDigest mismatch.", result.stderr
+        )
+        self.assertIn("actual:   " + wrong_digest, result.stderr)
+        self.assertNotIn("runtime OCI labels verified", result.stdout)
+
+    def test_label_read_back_failure_fails_the_build(self) -> None:
+        # docker image inspect 自身失败（守护进程不可达、镜像已不存在）：构建以
+        # 退出码 1 结束，并带着本脚本自己的错误行，看得出是回读标签这一步出的错。
+        env = self.build_env_local(
+            FAKE_DOCKER_FAIL_LABEL_KEY="com.alphafrog.runtime.packageApis"
+        )
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn("runtime image label read-back FAILED", result.stderr)
+        self.assertIn("com.alphafrog.runtime.packageApis", result.stderr)
+        self.assertNotIn("runtime OCI labels verified", result.stdout)
+        self.assertNotIn("verified local Image ID: ", result.stdout)
 
     def test_unknown_mode_fails_closed(self) -> None:
         env = self.build_env_local(AF_SANDBOX_IMAGE_VERIFY_MODE="bogus")

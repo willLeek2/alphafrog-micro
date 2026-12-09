@@ -7,25 +7,23 @@ a RUNNING task flows through this registry, entirely outside the store lock:
   endpoint (store lock: cancel_requested=True, outcome CANCEL_INTENT_RECORDED)
       -> registry.request_stop(task_id)          [outside any store lock]
           -> CancelHandle.request_stop()
-              -> pool Future.cancel()            [task not yet picked up]
               -> marker writer dispatch          [task already executing]
 
 The handle exists purely as a rendezvous point.  A task's execution path
 registers a handle before it does anything else and unregisters it in a
-finally block; the pool path attaches the pool Future between constructing
-it and enqueueing the job (so a stop that arrives in that gap still cancels
-the future); the sandbox execution path attaches a marker writer as soon as
-it owns a live session.  Whatever arrives second — the stop request or the
-attachable object — always wins: `set_future` / `set_marker_writer` check
-the stop flag and act immediately when the stop came first.
+finally block; the sandbox execution path attaches a marker writer as soon
+as it owns a live session.  Whatever arrives second — the stop request or
+the marker writer — always wins: `set_marker_writer` checks the stop flag
+and dispatches immediately when the stop came first.
 
 d6841a2e rule 4 boundary (kill_issued alone is NOT valid forced-CANCELED
 evidence): everything in this module only DELIVERS stop requests.  Whether a
 task ends up CANCELED is decided exclusively by what the execution layer
-OBSERVED (pool Future canceled before start -> CANCELED_BEFORE_START;
-wrapper observed the cancel marker and killed its child -> MARKER_OBSERVED),
-recorded by task_store.complete_execution from the CompletionCandidate the
-worker computes.  A request_stop() that nobody observes produces no CANCELED.
+OBSERVED (wrapper observed the cancel marker and killed its child ->
+已取消，保留真实输出),
+written by the worker as the CompletionCandidate status through the store's
+complete_execution.  A request_stop() that nobody observes produces no
+CANCELED.
 
 Marker writing is deliberately NOT done inline in the endpoint: the marker
 file lives inside the sandbox container (the task control dir under
@@ -43,7 +41,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Optional
 
 logger = logging.getLogger("app.cancel_registry")
@@ -52,17 +50,15 @@ logger = logging.getLogger("app.cancel_registry")
 class CancelHandle:
     """Per-task rendezvous between a stop request and the stoppable objects.
 
-    All state transitions happen under the handle's own lock, but the two
-    side effects (Future.cancel() and marker-writer dispatch) run OUTSIDE
-    that lock so the handle never holds a lock while calling into the pool
-    or the write pool.
+    All state transitions happen under the handle's own lock, but the
+    marker-writer dispatch runs OUTSIDE that lock so the handle never holds
+    a lock while calling into the write pool.
     """
 
     def __init__(self, task_id: str) -> None:
         self._task_id = task_id
         self._lock = threading.Lock()
         self._stop_requested = False
-        self._future: Optional[Future] = None
         self._marker_writer: Optional[Callable[[], None]] = None
         # D11 (task #108, codex c6c49248 review): the marker dispatch state
         # is NOT a permanent one-shot fuse.  "idle" → "dispatching" on each
@@ -74,19 +70,6 @@ class CancelHandle:
     def stop_requested(self) -> bool:
         with self._lock:
             return self._stop_requested
-
-    def set_future(self, future: Future) -> None:
-        """Attach the pool Future; cancel it immediately if stop came first."""
-        cancel_now = False
-        with self._lock:
-            self._future = future
-            if self._stop_requested:
-                cancel_now = True
-        if cancel_now:
-            future.cancel()
-            logger.info(
-                "CANCEL_HANDLE_FUTURE_CANCELLED_ON_ATTACH task_id=%s", self._task_id
-            )
 
     def set_marker_writer(self, writer: Callable[[], None]) -> None:
         """Attach the marker writer; dispatch immediately if stop came first."""
@@ -108,7 +91,6 @@ class CancelHandle:
         Returns True iff THIS call newly recorded the stop (the first one);
         later calls return False.
         """
-        future_to_cancel: Optional[Future] = None
         dispatch_now = False
         with self._lock:
             if self._stop_requested:
@@ -116,9 +98,6 @@ class CancelHandle:
             else:
                 self._stop_requested = True
                 newly_requested = True
-            # Future.cancel is idempotent — always re-attempt.
-            if self._future is not None and not self._future.done():
-                future_to_cancel = self._future
             # Marker: coalesce an in-flight write (skip), but re-dispatch
             # once the previous write finished (success or failure) so a
             # replay or a different cancelRequestId can push again.
@@ -126,9 +105,6 @@ class CancelHandle:
                 self._marker_dispatch_idle = False
                 dispatch_now = True
         # Side effects OUTSIDE the handle lock.
-        if future_to_cancel is not None:
-            future_to_cancel.cancel()
-            logger.info("CANCEL_HANDLE_FUTURE_CANCELED task_id=%s", self._task_id)
         if dispatch_now:
             self._submit_marker_write()
         return newly_requested
@@ -248,11 +224,6 @@ class _CancelRegistry:
     def get(self, task_id: str) -> Optional[CancelHandle]:
         with self._lock:
             return self._handles.get(task_id)
-
-    def attach_future(self, task_id: str, future: Future) -> None:
-        handle = self.get(task_id)
-        if handle is not None:
-            handle.set_future(future)
 
     def request_stop(self, task_id: str) -> bool:
         """Returns True iff a handle existed AND this call newly recorded

@@ -1,87 +1,59 @@
 # === work-package-C (ccqwen) ===
-"""§5.1 finance_record_channel write path: capture -> HTTP DTO mapping and
-§4.2 bounded-stdout reassembly (Spec §7.1 steps 7-8, contract §4.2/§5.1).
+"""金融记录通道的读回组装：信封 -> HTTP DTO 形态（契约 §4.2/§5.1）。
 
-The bounded execution wrapper (``app.bounded_exec_wrapper``) captures the
-child's output into SEPARATE bounded files (§7.1 fixed four-file layout):
-ordinary stdout (marker lines removed), stderr, v1 record payloads, and the
-camelCase ``capture-result.json`` summary.  This module is the single place
-that turns those artifacts back into the shapes the frozen consumer surface
-requires:
+有界包装器（``app.bounded_exec_wrapper``）在容器内把子进程输出分成三类
+内存缓冲：去掉标记行的普通 stdout、stderr、v1 记录行（超限整批放弃），
+外加未知版本标记的审计行；退出前在内存里按契约 §4.2 拼回报告流，并把
+三项结果（``capture-result.json`` 摘要、拼回后的 ``stdout``、``stderr``）
+base64 编码成单个 JSON 信封打到自己的 stdout 上。本模块是宿主机侧把信封
+还原成冻结消费面所需形态的唯一入口：
 
-* ``finance_channel_from_capture`` maps the wrapper summary (camelCase, §7.1
-  wrapper layer) onto the contract §5.1 snake_case ``finance_record_channel``
-  fields — presence-aware: no capture summary means the field stays absent
-  (``None``), which §5.1/§5.2 define as "producer has not implemented the
-  protocol", distinct from an empty-but-active batch.
+* ``finance_channel_from_envelope`` 解码信封的三个条目，做严格校验（摘要
+  的 14 键形状、字节上限的宿主机侧复核、摘要计数器与报告流长度互相
+  印证），返回 ``main.py`` 组装 ``ExecuteResult`` 所需的
+  ``{exit_code, stdout_bytes, stderr_bytes, channel, summary}``。信封解
+  码后直接在内存组装——宿主机不再落任何 ``af-capture-*`` 临时目录。任何
+  不一致都抛 ``ValueError`` 让任务失败，绝不把半成形的通道转发给下游。
 
-* ``reassemble_bounded_stdout`` rebuilds the reportable stdout stream from
-  the separated channels, in three segments: (1) the wrapper's ALREADY-CAPPED
-  ordinary bytes first, (2) then every known record line re-prefixed with the
-  v1 marker and newline-terminated in original emission order, appended IN
-  FULL, (3) then the unknown-marker audit lines VERBATIM (original marker
-  prefix kept), each newline-terminated, in original order — so the Java side
-  can audit UNSUPPORTED_MARKER_VERSION (contract §4.1/§4.2).  This is exactly
-  the layout contract §4.2 sanctions (the ONLY reordering it allows): when
-  ordinary stdout exceeded its limit, report the bounded ordinary stdout
-  first, then attach the complete record lines in original order — the
-  ``stdout_truncated`` flag expresses the ordinary-channel truncation, and
-  the record channel has its OWN joint ``recordChannelMaxBytes`` /
-  ``recordChannelMaxRecords`` budget already enforced by the wrapper, so
-  neither known record lines nor unknown audit lines may consume the ordinary
-  stdout budget again (a second cap here would silently drop complete records
-  whenever ordinary stdout sits at its limit).  The total reassembled length
-  is therefore bounded by ordinary cap + joint record-channel cap + framing.
-  When nothing was truncated the same layout preserves all original bytes
-  (with one framing exception: when the wrapper's ordinary capture ends in an
-  unterminated final line, reassembly terminates it before the first marker
-  line — known OR unknown — so every marker line starts on its own line).
-  Cross-CLASS interleaving order (ordinary vs known-record vs unknown-marker
-  lines) is not recoverable from the §7.1 four-file capture layout by design
-  — each class individually keeps its original order.  The record payloads
-  reach the Java side INSIDE this stdout stream (F strips/parses the marker
-  family there); proto field 10 carries metadata only.
+* ``finance_channel_from_capture`` 把摘要（camelCase，包装器层）映射成契
+  约 §5.1 的 snake_case ``finance_record_channel`` 七字段——presence 感知：
+  没有摘要就意味着字段整体缺席（``None``），§5.1/§5.2 把这定义为「生产方
+  尚未实现协议」，与「空但激活的批次」不同。
 
-* ``read_capture_artifacts`` reads all capture artifacts before task-directory
-  cleanup (§7.1 step 7) so ``main.py`` only ever writes bounded results to
-  the Task (§7.1 step 8).  It is FAIL-CLOSED about artifact consistency: the
-  wrapper is the sole producer of these files, so any missing/extra/tampered
-  artifact (strictly typed whole-summary validation, byte-length agreement
-  with the declared counters, marker-prefix checks, host-side re-validation
-  of the frozen §13 record-channel caps — codex f86c66f5 / e083e181) raises
-  ``ValueError`` and fails the task instead of silently forwarding a
-  half-formed channel.
+* ``reassemble_bounded_stdout``（实现在 ``app.output_capture``，此处仅再
+  导出）是契约 §4.2 允许的唯一重排：有界的普通段在前、完整记录行加 v1
+  标记在后、未知版本审计行原样在后。它已经改由包装器在容器内、信封编码
+  之前在内存里调用；宿主机不再二次拼回。这里保留再导出是为了让纯函数
+  语义继续可测、调用方导入路径不漂移。
 
-Stdlib only (no pydantic) so the mapping/reassembly semantics stay testable
-in every environment; the Pydantic DTO assignment lives in the caller
-(work package D owns the ``FinanceRecordChannel`` class definition).
+* ``decode_capture_text`` 把捕获字节解码成 HTTP 的 str 字段：合法 UTF-8
+  精确往返，确定非法的字节变成 U+FFFD，坏字节流永远不打断写回路径。
+
+只依赖标准库（无 pydantic），让映射与校验语义在任何环境都可测；Pydantic
+DTO 的赋值在调用方（``app.models`` 拥有 ``FinanceRecordChannel`` 定义）。
 """
 
 from __future__ import annotations
 
+import base64
 import json
-from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
-from app.bounded_exec_wrapper import (
-    CAPTURE_RESULT_FILE_NAME,
-    RECORDS_FILE_NAME,
-    STDERR_FILE_NAME,
-    STDOUT_FILE_NAME,
-    UNKNOWN_MARKER_AUDIT_FILE_NAME,
+from app.capture_reader import (
+    CAPTURE_SUMMARY_MAX_BYTES,
+    ENVELOPE_FILE_NAMES,
 )
 from app.output_capture import (
-    MARKER_FAMILY_PREFIX_BYTES,
     MARKER_V1_PREFIX_BYTES,
-    record_batch_digest,
+    reassemble_bounded_stdout,
 )
 
 __all__ = [
     "CHANNEL_FIELD_ORDER",
     "finance_channel_from_capture",
+    "finance_channel_from_envelope",
     "reassemble_bounded_stdout",
     "decode_capture_text",
-    "read_capture_artifacts",
 ]
 
 # Contract §5.1 field order (example block, lines 293-301).
@@ -114,6 +86,11 @@ _STR_FIELDS = ("drop_reason", "record_digest")
 EMPTY_BATCH_DIGEST = (
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
+
+# 拼回报告流时每条已知记录行的框架开销：重新加上的 v1 标记（24 字节）加
+# 换行（1 字节）。与包装器内部 _expected_reportable_stdout_length 用的
+# 同一数值，由 tests/test_bounded_wrapper_wiring.py 钉住两侧一致。
+_RECORD_LINE_FRAMING_BYTES = len(MARKER_V1_PREFIX_BYTES) + 1
 
 
 def finance_channel_from_capture(capture_summary: Optional[dict]) -> Optional[Dict]:
@@ -156,80 +133,6 @@ def finance_channel_from_capture(capture_summary: Optional[dict]) -> Optional[Di
     return channel
 
 
-def reassemble_bounded_stdout(
-    ordinary_bytes: bytes,
-    record_payloads: List[bytes],
-    stdout_max_bytes: int,
-    unknown_marker_lines: List[bytes] = (),
-) -> bytes:
-    """Rebuild the reportable stdout stream per contract §4.2.
-
-    Layout (the ONLY reordering §4.2 allows): bounded ordinary stdout first,
-    then the known record lines re-marked with the v1 marker in original
-    order, then the unknown-marker audit lines VERBATIM (original marker
-    prefix kept) in original order, so the Java side can audit
-    UNSUPPORTED_MARKER_VERSION (§4.1/§4.2).  Cross-class interleaving order
-    is not recoverable from the §7.1 four-file layout by design.
-
-    ``ordinary_bytes`` is the wrapper's ALREADY-CAPPED ordinary stdout and
-    is trusted as the sole consumer of the ``stdoutMaxBytes`` budget; this
-    function raises if it ever exceeds the cap (wrapper invariant) instead
-    of re-capping anything.  Each record payload is re-prefixed with the v1
-    marker and a terminating newline (§4.1 framing: rawPayload excludes
-    both) and appended IN FULL in original emission order: records have
-    their own joint ``recordChannelMaxBytes`` / ``recordChannelMaxRecords``
-    budget that the wrapper already enforced (over-limit drops the whole
-    batch rather than truncating lines), so applying the ordinary cap a
-    second time would silently strip complete record lines whenever ordinary
-    stdout sits at its limit — forbidden by §4.2, which says the bounded
-    ordinary stdout comes first and the COMPLETE record lines follow, with
-    the ordinary truncation expressed by ``stdout_truncated=true``.  Unknown
-    audit lines share that same joint record-channel budget (already enforced
-    by the wrapper) and likewise never consume the ordinary cap a second
-    time.  The total length is therefore at most ordinary cap + joint
-    record-channel cap + framing.
-    """
-    if stdout_max_bytes < 0:
-        raise ValueError("stdout_max_bytes must be >= 0")
-    ordinary = bytes(ordinary_bytes)
-    if len(ordinary) > stdout_max_bytes:
-        raise ValueError(
-            "ordinary stdout bytes exceed stdout_max_bytes; the bounded "
-            "wrapper must cap ordinary stdout before reassembly"
-        )
-    stream = ordinary
-    if (
-        (record_payloads or unknown_marker_lines)
-        and ordinary
-        and not ordinary.endswith(b"\n")
-    ):
-        # Channel-separation framing: the wrapper flushes a child's final
-        # unterminated line as ordinary bytes without adding a newline, so
-        # the ordinary capture can end mid-line.  Every marker line (a
-        # re-marked known record OR an unknown audit line) must START on its
-        # own line — otherwise consumer-side marker detection sees a mid-line
-        # marker (framing violation) and the transport check rejects the
-        # record block.  The separator applies when ANY marker line follows.
-        # Terminating the ordinary tail here is part of the §4.2 reassembly
-        # layout, not a mutation of the ordinary bytes themselves.
-        stream += b"\n"
-    for payload in record_payloads:
-        payload = bytes(payload)
-        if b"\n" in payload:
-            raise ValueError("record payload must be a single line (no newline)")
-        stream += MARKER_V1_PREFIX_BYTES + payload + b"\n"
-    for line in unknown_marker_lines:
-        line = bytes(line)
-        if not line:
-            raise ValueError("unknown marker line must not be empty")
-        if b"\n" in line:
-            raise ValueError("unknown marker line must be a single line")
-        # VERBATIM transport: the original marker-family prefix is already
-        # part of the stored line; only the terminating newline is restored.
-        stream += line + b"\n"
-    return stream
-
-
 def decode_capture_text(data: bytes) -> str:
     """Decode captured bytes for the str-typed HTTP fields.
 
@@ -239,63 +142,6 @@ def decode_capture_text(data: bytes) -> str:
     break the write path.
     """
     return bytes(data).decode("utf-8", errors="replace")
-
-
-def _verify_capture_consistency(summary: Dict, record_payloads: List[bytes]) -> None:
-    """Cross-check the on-disk record channel against the summary.
-
-    The write path must never report a record set as complete while the
-    artifacts silently disagree (lost/short/extra/tampered records): the
-    wrapper is the only producer of these files and always keeps them
-    consistent, so ANY divergence means a corrupt capture and raises
-    ``ValueError`` (the caller fails the task instead of forwarding a
-    half-formed channel to Java).
-
-    * ``recordSetComplete=true``: the records file (whose EXISTENCE the
-      caller already enforced) must hold exactly ``emittedRecordCount``
-      lines totalling ``emittedRecordBytes`` raw bytes, and their §4.2
-      batch digest must equal ``recordDigest`` (covers content corruption,
-      not just counts).
-    * ``recordSetComplete=false``: the wrapper deleted the batch file on
-      the over-limit drop (the caller enforces its absence), and a
-      non-empty ``dropReason`` must explain the drop.
-    """
-    complete = summary["recordSetComplete"]
-    declared_count = summary["emittedRecordCount"]
-    declared_bytes = summary["emittedRecordBytes"]
-    declared_digest = summary["recordDigest"]
-    drop_reason = summary["dropReason"]
-
-    if complete:
-        if drop_reason != "":
-            raise ValueError(
-                "capture inconsistent: recordSetComplete=true but dropReason "
-                f"is non-empty ({drop_reason!r})"
-            )
-        if len(record_payloads) != declared_count:
-            raise ValueError(
-                "capture inconsistent: summary declares emittedRecordCount="
-                f"{declared_count} but the records file holds "
-                f"{len(record_payloads)} record line(s)"
-            )
-        actual_bytes = sum(len(payload) for payload in record_payloads)
-        if actual_bytes != declared_bytes:
-            raise ValueError(
-                "capture inconsistent: summary declares emittedRecordBytes="
-                f"{declared_bytes} but the records file holds {actual_bytes}"
-            )
-        actual_digest = record_batch_digest(record_payloads)
-        if actual_digest != declared_digest:
-            raise ValueError(
-                "capture inconsistent: recordDigest mismatch (summary "
-                f"{declared_digest}, artifacts {actual_digest})"
-            )
-    else:
-        if not drop_reason:
-            raise ValueError(
-                "capture inconsistent: recordSetComplete=false requires a "
-                "non-empty dropReason"
-            )
 
 
 # capture-result.json is wrapper-produced and frozen at exactly these keys:
@@ -377,55 +223,103 @@ def _validate_summary_shape(summary: Dict) -> None:
             raise ValueError(f"{key} must be a boolean, got {summary[key]!r}")
 
 
-def read_capture_artifacts(
-    capture_dir,
+def _verify_summary_internal_consistency(summary: Dict) -> None:
+    """摘要自身的完成/放弃一致性（不需要任何文件或字节）。
+
+    ``recordSetComplete=true`` 时不允许出现非空 ``dropReason``；
+    ``recordSetComplete=false`` 时必须有非空 ``dropReason`` 解释整批放弃，
+    且 ``unknownMarkerLines=0`` 与 ``unknownMarkerBytes>0`` 不能并存。
+    下游 Java 依赖这组语义（``FINANCE_RECORD_SET_INCOMPLETE`` 依赖非空
+    dropReason），所以除了包装器内部断言之外，宿主机对摘要自身仍然复核。
+    """
+    complete = summary["recordSetComplete"]
+    drop_reason = summary["dropReason"]
+    if complete:
+        if drop_reason != "":
+            raise ValueError(
+                "capture inconsistent: recordSetComplete=true but dropReason "
+                f"is non-empty ({drop_reason!r})"
+            )
+    else:
+        if not drop_reason:
+            raise ValueError(
+                "capture inconsistent: recordSetComplete=false requires a "
+                "non-empty dropReason"
+            )
+    if summary["unknownMarkerLines"] == 0 and summary["unknownMarkerBytes"] != 0:
+        raise ValueError(
+            "capture inconsistent: unknownMarkerLines=0 but "
+            f"unknownMarkerBytes={summary['unknownMarkerBytes']}"
+        )
+
+
+def _expected_reportable_stdout_length(summary: Dict, stdout_bytes: bytes) -> int:
+    """从摘要计数器推出 §4.2 报告流的期望长度。
+
+    报告流布局（契约 §4.2 允许的唯一重排）：有界普通段在前，完整记录行加
+    v1 标记在后，未知版本审计行原样在后；普通段不以换行结尾且后面还有标
+    记行时补一个换行分隔符。整批放弃时被丢弃的批次不进报告流（计数器仍
+    报告丢弃前的存量），与旧的「删除批次文件」行为逐字节一致。长度对不上
+    就意味着信封与摘要互相矛盾——按失败关闭处理。
+    """
+    ordinary = summary["ordinaryStdoutBytes"]
+    complete = summary["recordSetComplete"]
+    known_lines = summary["emittedRecordCount"] if complete else 0
+    known_bytes = summary["emittedRecordBytes"] if complete else 0
+    audit_lines = summary["unknownMarkerLines"]
+    separator = 0
+    if (known_lines or audit_lines) and ordinary > 0:
+        # 分隔符是否需要由普通段的最后一个字节决定：只有它不以换行结尾时
+        # 才补分隔符（与 reassemble_bounded_stdout 的规则一致）。
+        if stdout_bytes[ordinary - 1:ordinary] != b"\n":
+            separator = 1
+    return (
+        ordinary
+        + separator
+        + known_bytes
+        + _RECORD_LINE_FRAMING_BYTES * known_lines
+        + summary["unknownMarkerBytes"]
+    )
+
+
+def finance_channel_from_envelope(
+    files,
     *,
     stdout_max_bytes: int,
     stderr_max_bytes: int,
     record_channel_max_bytes: int,
     record_channel_max_records: int,
 ) -> Dict:
-    """Read the wrapper's bounded outputs (§7.1 step 7, BEFORE cleanup).
+    """把包装器信封的三个条目组装成宿主机所需的结果字典（内存里完成）。
 
-    Returns a dict with:
-      ``exit_code``    child exit code from the summary
-      ``stdout_bytes`` reassembled §4.2 bounded stream (ordinary stdout,
-                       then known records re-marked with the v1 marker, then
-                       unknown-marker audit lines verbatim — each class in
-                       original order)
-      ``stderr_bytes`` bounded stderr bytes
-      ``channel``      §5.1 snake_case finance_record_channel dict (exactly
-                       its 7 fields; the unknown-marker counters stay out)
-      ``summary``      the raw camelCase capture-result.json payload
+    ``files`` 是信封的 ``files`` 映射（条目名 -> base64 文本），必须恰好
+    携带 :data:`app.capture_reader.ENVELOPE_FILE_NAMES` 三项：
+    ``capture-result.json``（14 键摘要）、``stdout``（包装器已按 §4.2 拼
+    回的报告流）、``stderr``（有界原始字节）。
 
-    FAIL-CLOSED artifact consistency (§7.1): the wrapper is the sole producer
-    of these files, so anything missing/extra/tampered raises ``ValueError``
-    and the caller fails the task — never silent success:
+    返回::
 
-    * ``capture-result.json`` must exist, parse as a JSON object, and match
-      the frozen 14-key shape with exact types (``_validate_summary_shape``);
-      the seven channel fields are re-validated by
-      ``finance_channel_from_capture``.
-    * ``stdout.bin`` / ``stderr.bin`` MUST exist; their lengths must equal
-      ``ordinaryStdoutBytes`` / ``stderrBytes`` and stay within
-      ``stdout_max_bytes`` / ``stderr_max_bytes``.
-    * ``finance-records.jsonl``: REQUIRED when ``recordSetComplete=true``
-      (may be empty for a 0-record batch — the wrapper always creates it);
-      REQUIRED ABSENT when ``recordSetComplete=false`` (the wrapper deleted
-      it on the drop; even an empty leftover is corruption).  Its content
-      must match the declared count/bytes/digest
-      (``_verify_capture_consistency``).
-    * ``finance-records-unknown-marker.jsonl`` exists IFF
-      ``unknownMarkerLines > 0``; then its length equals
-      ``unknownMarkerBytes``, it holds exactly ``unknownMarkerLines``
-      newline-terminated lines, and every line starts with the §4.1 marker
-      family prefix.  An absent audit file requires zero declared
-      lines/bytes.
-    * Host-side RE-validation of the frozen §13 record-channel caps (codex
-      f86c66f5 / e083e181 — the container reader alone is never trusted):
-      ``summary["emittedRecordCount"]`` <= ``record_channel_max_records``,
-      and the records file + unknown-marker audit file raw bytes JOINTLY <=
-      ``record_channel_max_bytes`` (the §4.1/§4.2 single joint budget).
+        {
+          "exit_code":    摘要里的子进程退出码
+          "stdout_bytes": 拼回后的报告流（原样字节，不做二次重排）
+          "stderr_bytes": 有界 stderr 原始字节
+          "channel":      §5.1 snake_case 七字段字典
+          "summary":      原始 camelCase 摘要
+        }
+
+    失败关闭的校验（任何一条不过都抛 ``ValueError``，任务失败，绝不转发
+    半成形的通道）：
+
+    * 信封结构：条目名白名单、三项齐全、base64 严格解码；
+    * 摘要字节数不超过固定小上限，14 键形状严格校验
+      （``_validate_summary_shape``），七通道字段由
+      ``finance_channel_from_capture`` 再校验；
+    * 摘要自身一致性（完成/放弃与 dropReason、审计计数器）；
+    * 冻结上限的宿主机侧复核（绝不信任容器侧自报）：普通段与 stderr 不超
+      各自上限、记录条数不超过 ``recordChannelMaxRecords``、已知记录行与
+      审计行的行字节合计不超过 ``recordChannelMaxBytes`` 联合预算；
+    * 报告流长度与摘要计数器逐字节对齐（含分隔符规则），stderr 长度必须
+      与 ``stderrBytes`` 相等——信封与摘要互相矛盾即失败。
     """
     if stdout_max_bytes < 0:
         raise ValueError("stdout_max_bytes must be >= 0")
@@ -435,175 +329,110 @@ def read_capture_artifacts(
         raise ValueError("record_channel_max_bytes must be >= 0")
     if record_channel_max_records < 0:
         raise ValueError("record_channel_max_records must be >= 0")
+    if not isinstance(files, dict):
+        raise ValueError("capture envelope must carry a files object")
 
-    capture_path = Path(capture_dir)
-    summary_file = capture_path / CAPTURE_RESULT_FILE_NAME
-    try:
-        raw_summary = summary_file.read_text(encoding="utf-8")
-    except OSError as exc:
+    unknown = set(files) - set(ENVELOPE_FILE_NAMES)
+    if unknown:
         raise ValueError(
-            f"capture summary {summary_file} is unreadable: {exc}"
-        ) from exc
+            "capture envelope holds unknown artifact(s): "
+            + ", ".join(sorted(str(name) for name in unknown))
+        )
+    missing = set(ENVELOPE_FILE_NAMES) - set(files)
+    if missing:
+        raise ValueError(
+            "capture envelope lacks artifact(s): "
+            + ", ".join(sorted(str(name) for name in missing))
+        )
+
+    decoded: Dict[str, bytes] = {}
+    for name, encoded in files.items():
+        if not isinstance(encoded, str):
+            raise ValueError(f"capture artifact {name!r} is not base64 text")
+        try:
+            decoded[name] = base64.b64decode(encoded.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError) as exc:
+            raise ValueError(
+                f"capture artifact {name!r} is not valid base64: {exc}"
+            ) from exc
+    if len(decoded["capture-result.json"]) > CAPTURE_SUMMARY_MAX_BYTES:
+        raise ValueError(
+            "capture artifact capture-result.json is "
+            f"{len(decoded['capture-result.json'])} bytes, over cap "
+            f"{CAPTURE_SUMMARY_MAX_BYTES}"
+        )
+
     try:
-        summary = json.loads(raw_summary)
-    except ValueError as exc:
+        summary = json.loads(decoded["capture-result.json"].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
         raise ValueError(f"capture summary is not valid JSON: {exc}") from exc
     if not isinstance(summary, dict):
         raise ValueError("capture summary must be a JSON object")
 
     _validate_summary_shape(summary)
-    # §5.1 channel fields: strict presence + type validation (raises on any
-    # malformed channel field).
+    _verify_summary_internal_consistency(summary)
+    # §5.1 通道字段：严格的存在性与类型校验（任何畸形字段都抛错）。
     channel = finance_channel_from_capture(summary)
 
-    # Host-side RE-validation of the frozen §13 count cap (codex f86c66f5 /
-    # e083e181): never trust the container reader alone.  The wrapper keeps
-    # emittedRecordCount within the count limit (an over-limit record drops
-    # the whole batch), so any excess here is a tampered summary.
+    stdout_bytes = decoded["stdout"]
+    stderr_bytes = decoded["stderr"]
+
+    # 冻结上限的宿主机侧复核：普通段、stderr、记录条数、联合字节预算全部
+    # 从摘要计数器与信封字节重算，绝不信任容器侧的自报值。
+    if summary["ordinaryStdoutBytes"] > stdout_max_bytes:
+        raise ValueError(
+            "capture inconsistent: summary declares ordinaryStdoutBytes="
+            f"{summary['ordinaryStdoutBytes']}, over "
+            f"stdout_max_bytes={stdout_max_bytes}"
+        )
+    if len(stderr_bytes) != summary["stderrBytes"]:
+        raise ValueError(
+            "capture inconsistent: stderr holds "
+            f"{len(stderr_bytes)} bytes but the summary declares "
+            f"stderrBytes={summary['stderrBytes']}"
+        )
+    if len(stderr_bytes) > stderr_max_bytes:
+        raise ValueError(
+            f"capture inconsistent: stderr holds {len(stderr_bytes)} "
+            f"bytes, over stderr_max_bytes={stderr_max_bytes}"
+        )
     if summary["emittedRecordCount"] > record_channel_max_records:
         raise ValueError(
             "capture inconsistent: summary declares emittedRecordCount="
             f"{summary['emittedRecordCount']}, over "
             f"record_channel_max_records={record_channel_max_records}"
         )
-
-    def _read_capture_file(name: str, *, required: bool):
-        path = capture_path / name
-        try:
-            return path.read_bytes()
-        except FileNotFoundError:
-            if required:
-                raise ValueError(
-                    f"capture file {path} is missing (corrupt capture)"
-                ) from None
-            return None
-        except OSError as exc:
-            raise ValueError(f"capture file {path} is unreadable: {exc}") from exc
-
-    stdout_bin = _read_capture_file(STDOUT_FILE_NAME, required=True)
-    if len(stdout_bin) != summary["ordinaryStdoutBytes"]:
-        raise ValueError(
-            "capture inconsistent: stdout.bin holds "
-            f"{len(stdout_bin)} bytes but the summary declares "
-            f"ordinaryStdoutBytes={summary['ordinaryStdoutBytes']}"
+    # 联合预算（§4.1/§4.2）：已知记录行按 payload+换行 计（整批放弃时该批
+    # 不再出现在报告流里，计 0），审计行按 行+换行 计（unknownMarkerBytes
+    # 本就含换行），合计不得超过 recordChannelMaxBytes。
+    joint_bytes = (
+        (
+            summary["emittedRecordBytes"]
+            + summary["emittedRecordCount"]
         )
-    if len(stdout_bin) > stdout_max_bytes:
-        raise ValueError(
-            f"capture inconsistent: stdout.bin holds {len(stdout_bin)} "
-            f"bytes, over stdout_max_bytes={stdout_max_bytes}"
-        )
-
-    stderr_bin = _read_capture_file(STDERR_FILE_NAME, required=True)
-    if len(stderr_bin) != summary["stderrBytes"]:
-        raise ValueError(
-            "capture inconsistent: stderr.bin holds "
-            f"{len(stderr_bin)} bytes but the summary declares "
-            f"stderrBytes={summary['stderrBytes']}"
-        )
-    if len(stderr_bin) > stderr_max_bytes:
-        raise ValueError(
-            f"capture inconsistent: stderr.bin holds {len(stderr_bin)} "
-            f"bytes, over stderr_max_bytes={stderr_max_bytes}"
-        )
-
-    # Records file: existence is dictated by recordSetComplete.
-    records_raw = _read_capture_file(RECORDS_FILE_NAME, required=False)
-    if summary["recordSetComplete"]:
-        if records_raw is None:
-            raise ValueError(
-                "capture inconsistent: recordSetComplete=true requires the "
-                f"records file ({RECORDS_FILE_NAME}) to exist — the wrapper "
-                "always creates it, even for a 0-record batch"
-            )
-        if records_raw and not records_raw.endswith(b"\n"):
-            raise ValueError(
-                f"capture inconsistent: {RECORDS_FILE_NAME} must be "
-                "newline-terminated (corrupt capture)"
-            )
-        record_payloads: List[bytes] = []
-        if records_raw:
-            record_payloads = records_raw.split(b"\n")[:-1]
-    else:
-        if records_raw is not None:
-            raise ValueError(
-                "capture inconsistent: recordSetComplete=false means the "
-                f"wrapper deleted the batch file, but {RECORDS_FILE_NAME} "
-                "is still present (even an empty leftover is corruption)"
-            )
-        record_payloads = []
-
-    # Audit file: exists iff unknownMarkerLines > 0 (wrapper creates it
-    # lazily on the first stored line).
-    declared_audit_lines = summary["unknownMarkerLines"]
-    declared_audit_bytes = summary["unknownMarkerBytes"]
-    audit_raw = _read_capture_file(UNKNOWN_MARKER_AUDIT_FILE_NAME, required=False)
-    unknown_lines: List[bytes] = []
-    if declared_audit_lines > 0:
-        if audit_raw is None:
-            raise ValueError(
-                "capture inconsistent: summary declares unknownMarkerLines="
-                f"{declared_audit_lines} but {UNKNOWN_MARKER_AUDIT_FILE_NAME} "
-                "is missing"
-            )
-        if len(audit_raw) != declared_audit_bytes:
-            raise ValueError(
-                "capture inconsistent: "
-                f"{UNKNOWN_MARKER_AUDIT_FILE_NAME} holds {len(audit_raw)} "
-                f"bytes but the summary declares unknownMarkerBytes="
-                f"{declared_audit_bytes}"
-            )
-        if not audit_raw.endswith(b"\n"):
-            raise ValueError(
-                "capture inconsistent: "
-                f"{UNKNOWN_MARKER_AUDIT_FILE_NAME} must be newline-terminated "
-                "(corrupt capture)"
-            )
-        unknown_lines = audit_raw.split(b"\n")[:-1]
-        if len(unknown_lines) != declared_audit_lines:
-            raise ValueError(
-                "capture inconsistent: "
-                f"{UNKNOWN_MARKER_AUDIT_FILE_NAME} holds "
-                f"{len(unknown_lines)} line(s) but the summary declares "
-                f"unknownMarkerLines={declared_audit_lines}"
-            )
-        for line in unknown_lines:
-            if not line.startswith(MARKER_FAMILY_PREFIX_BYTES):
-                raise ValueError(
-                    "capture inconsistent: audit line does not start with "
-                    f"the marker family prefix: {line[:40]!r}"
-                )
-    else:
-        if audit_raw is not None:
-            raise ValueError(
-                "capture inconsistent: unknownMarkerLines=0 but "
-                f"{UNKNOWN_MARKER_AUDIT_FILE_NAME} is present"
-            )
-        if declared_audit_bytes != 0:
-            raise ValueError(
-                "capture inconsistent: unknownMarkerLines=0 but "
-                f"unknownMarkerBytes={declared_audit_bytes}"
-            )
-
-    # JOINT record-channel budget re-validation (§4.1/§4.2, codex f86c66f5 /
-    # e083e181): the records file and the unknown-marker audit file together
-    # must stay within recordChannelMaxBytes — measured on the raw payloads
-    # actually on disk, never on self-reported counters.
-    joint_bytes = len(records_raw or b"") + len(audit_raw or b"")
+        if summary["recordSetComplete"]
+        else 0
+    ) + summary["unknownMarkerBytes"]
     if joint_bytes > record_channel_max_bytes:
         raise ValueError(
-            "capture inconsistent: record-channel files hold "
+            "capture inconsistent: record-channel lines hold "
             f"{joint_bytes} bytes jointly, over "
             f"record_channel_max_bytes={record_channel_max_bytes}"
         )
 
-    _verify_capture_consistency(summary, record_payloads)
-    stdout_view = reassemble_bounded_stdout(
-        stdout_bin, record_payloads, stdout_max_bytes, unknown_lines
-    )
+    # 报告流与摘要计数器互相印证：总长度（含分隔符规则）必须精确相等。
+    expected_length = _expected_reportable_stdout_length(summary, stdout_bytes)
+    if len(stdout_bytes) != expected_length:
+        raise ValueError(
+            "capture inconsistent: stdout holds "
+            f"{len(stdout_bytes)} bytes but the summary counters imply "
+            f"{expected_length} (§4.2 reassembled layout)"
+        )
+
     return {
         "exit_code": summary["exitCode"],
-        "stdout_bytes": stdout_view,
-        "stderr_bytes": stderr_bin,
+        "stdout_bytes": stdout_bytes,
+        "stderr_bytes": stderr_bytes,
         "channel": channel,
         "summary": summary,
     }

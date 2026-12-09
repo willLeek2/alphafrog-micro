@@ -168,8 +168,6 @@ public class AgentLlmProperties {
         private CallRawContent callRawContent = new CallRawContent();
         @JsonAlias({"python-workspace", "python_workspace"})
         private PythonWorkspace pythonWorkspace = new PythonWorkspace();
-        @JsonAlias({"python-risk-review", "python_risk_review"})
-        private PythonRiskReview pythonRiskReview = new PythonRiskReview();
         private Workspace workspace = new Workspace();
         private Dataset dataset = new Dataset();
 
@@ -187,14 +185,6 @@ public class AgentLlmProperties {
 
         public void setPythonWorkspace(PythonWorkspace pythonWorkspace) {
             this.pythonWorkspace = pythonWorkspace == null ? new PythonWorkspace() : pythonWorkspace;
-        }
-
-        public PythonRiskReview getPythonRiskReview() {
-            return pythonRiskReview;
-        }
-
-        public void setPythonRiskReview(PythonRiskReview pythonRiskReview) {
-            this.pythonRiskReview = pythonRiskReview == null ? new PythonRiskReview() : pythonRiskReview;
         }
 
         public Workspace getWorkspace() {
@@ -236,23 +226,6 @@ public class AgentLlmProperties {
         public void setRetentionHours(Integer retentionHours) {
             this.retentionHours = retentionHours;
         }
-    }
-
-    /** 每次 Python 调用读取一次；关闭时不调用模型，仍保存本次直通决定。 */
-    public static class PythonRiskReview {
-        private Boolean enabled = false;
-        private String endpointName;
-        private String modelName;
-        private Integer threshold;
-
-        public Boolean getEnabled() { return enabled; }
-        public void setEnabled(Boolean enabled) { this.enabled = enabled; }
-        public String getEndpointName() { return endpointName; }
-        public void setEndpointName(String endpointName) { this.endpointName = endpointName; }
-        public String getModelName() { return modelName; }
-        public void setModelName(String modelName) { this.modelName = modelName; }
-        public Integer getThreshold() { return threshold; }
-        public void setThreshold(Integer threshold) { this.threshold = threshold; }
     }
 
     public static class CallRawContent {
@@ -1205,7 +1178,6 @@ public class AgentLlmProperties {
         private Integer maxToolCalls;
         private Integer maxToolCallsPerSubAgent;
         private Integer maxRetriesPerTodo;
-        private Boolean staticPrecheckEnabled;
         private Integer maxStaticRecoveryRetries;
         private Integer maxRuntimeRecoveryRetries;
         private Integer maxSemanticRecoveryRetries;
@@ -1252,14 +1224,6 @@ public class AgentLlmProperties {
 
         public void setMaxRetriesPerTodo(Integer maxRetriesPerTodo) {
             this.maxRetriesPerTodo = maxRetriesPerTodo;
-        }
-
-        public Boolean getStaticPrecheckEnabled() {
-            return staticPrecheckEnabled;
-        }
-
-        public void setStaticPrecheckEnabled(Boolean staticPrecheckEnabled) {
-            this.staticPrecheckEnabled = staticPrecheckEnabled;
         }
 
         public Integer getMaxStaticRecoveryRetries() {

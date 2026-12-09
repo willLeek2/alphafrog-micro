@@ -249,7 +249,7 @@ public class CanceledWaitMemberStopWorker {
                 return;
             }
             // 沙箱权威无此作业：创建请求从未生效，没有任务可停、也没有终态可结算。
-            // 名额按「派发前中止」归还，任务行在归还成功后收尾。
+            // 按「派发前中止」收尾：资源档位凭证直接进入终止确认，任务行在收尾成功后更新。
             WaitMemberSettlement.Outcome released = settlement.settleNotStarted(member, proof);
             if (!released.ok()) {
                 retry(task, "predispatch_release:" + released.reason());

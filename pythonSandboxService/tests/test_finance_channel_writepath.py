@@ -1,7 +1,15 @@
 # === work-package-C (ccqwen) ===
 """Tests for the §5.1 finance_record_channel write path (Spec §7.1 steps 7-8,
 contract §4.2/§5.1): capture-summary -> snake_case channel mapping, §4.2
-bounded-stdout reassembly, and the capture-directory reader.
+bounded-stdout reassembly, and the in-memory envelope assembly.
+
+The wrapper classifies the child's output into in-memory bounded buffers,
+reassembles the §4.2 report stream in the container and emits ONE envelope
+(``files`` = capture-result.json / stdout / stderr, base64-encoded).  The
+host assembles the result with ``finance_channel_from_envelope`` — no
+temporary directory, no second reassembly, no per-file verification: the
+layout the summary counters imply and the envelope bytes must agree exactly,
+or the task fails closed.
 
 The canonical fixture pythonSandboxService/tests/fixtures/finance-record-channel-v1.json
 (SHA-256 19559b46…) supplies the record payloads: reassembled lines must be
@@ -11,11 +19,10 @@ Run from pythonSandboxService/:
 
     python3 -m unittest tests.test_finance_channel_writepath -v
 """
+import base64
 import json
 import os
-import shutil
 import sys
-import tempfile
 import unittest
 
 _SERVICE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,7 +34,7 @@ from app.finance_record_channel import (  # noqa: E402
     EMPTY_BATCH_DIGEST,
     decode_capture_text,
     finance_channel_from_capture,
-    read_capture_artifacts,
+    finance_channel_from_envelope,
     reassemble_bounded_stdout,
 )
 from app.output_capture import (  # noqa: E402
@@ -305,70 +312,77 @@ class TestReassembly(unittest.TestCase):
             reassemble_bounded_stdout(b"x", [], -1)
 
 
-class TestReadCaptureArtifacts(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="af-writepath-test-")
+class TestFinanceChannelFromEnvelope(unittest.TestCase):
+    """信封组装（宿主机内存里完成）的失败关闭行为。
 
-    def tearDown(self):
-        shutil.rmtree(self._tmp, ignore_errors=True)
+    夹具按包装器的真实产出构造一致的信封：``stdout`` 是三类通道按 §4.2 拼
+    回的报告流，摘要计数器与字节严格对齐；需要单独考察某条不变量时，用例
+    再显式篡改特定字段（计数器、条目名、base64 文本）。"""
 
-    def _write_capture(
+    _CAPS = {
+        "stdout_max_bytes": 1024,
+        "stderr_max_bytes": 1024,
+        "record_channel_max_bytes": 1048576,
+        "record_channel_max_records": 1024,
+    }
+
+    def _envelope(
         self,
         summary,
-        stdout=b"",
+        *,
+        ordinary=b"",
         stderr=b"",
-        records=None,
-        audit=None,
-        align_byte_counters=True,
+        payloads=(),
+        audit=(),
+        align=True,
+        raw_stdout=None,
     ):
-        """Write a capture directory.  ``records``/``audit`` are lists of
-        lines (payload without marker / verbatim marker line); ``None`` means
-        the file stays ABSENT.  With ``align_byte_counters`` (default) the
-        declared stdout/stderr byte counters are synced to the written bytes,
-        so tests can focus on the single invariant under test."""
-        os.makedirs(self._tmp, exist_ok=True)
-        if align_byte_counters:
-            summary = dict(summary)
-            summary["ordinaryStdoutBytes"] = len(stdout)
-            summary["stderrBytes"] = len(stderr)
-        with open(os.path.join(self._tmp, "capture-result.json"), "w") as fh:
-            json.dump(summary, fh)
-        with open(os.path.join(self._tmp, "stdout.bin"), "wb") as fh:
-            fh.write(stdout)
-        with open(os.path.join(self._tmp, "stderr.bin"), "wb") as fh:
-            fh.write(stderr)
-        if records is not None:
-            with open(os.path.join(self._tmp, "finance-records.jsonl"), "wb") as fh:
-                for payload in records:
-                    fh.write(payload + b"\n")
-        if audit is not None:
-            with open(
-                os.path.join(self._tmp, "finance-records-unknown-marker.jsonl"),
-                "wb",
-            ) as fh:
-                for line in audit:
-                    fh.write(line + b"\n")
+        """构造信封 ``files`` 映射（条目名 -> base64 文本）。
 
-    def test_end_to_end_read_and_reassemble(self):
+        记录通道与审计通道的计数器永远取调用方传入的摘要原样——考察
+        「计数器被篡改必须失败」的用例直接通过 ``_summary(**overrides)``
+        篡改对应键。``align=True``（默认）只把 ``ordinaryStdoutBytes`` 与
+        ``stderrBytes`` 同步成 ``ordinary`` / ``stderr`` 字节的实际长度
+        （旧文件版夹具 ``align_byte_counters`` 的语义）；``align=False``
+        连这两个也不动。``raw_stdout`` 直接指定 stdout 条目字节（绕过
+        拼回，用于构造布局矛盾）。"""
+        if align:
+            summary = dict(summary)
+            summary["ordinaryStdoutBytes"] = len(ordinary)
+            summary["stderrBytes"] = len(stderr)
+        if raw_stdout is not None:
+            stdout = raw_stdout
+        else:
+            stdout = reassemble_bounded_stdout(
+                ordinary, list(payloads), 1048576, list(audit)
+            )
+        return {
+            "capture-result.json": base64.b64encode(
+                json.dumps(summary).encode("utf-8")
+            ).decode("ascii"),
+            "stdout": base64.b64encode(stdout).decode("ascii"),
+            "stderr": base64.b64encode(stderr).decode("ascii"),
+        }
+
+    def _assemble(self, files, **cap_overrides):
+        caps = dict(self._CAPS)
+        caps.update(cap_overrides)
+        return finance_channel_from_envelope(files, **caps)
+
+    # --- 正常读回 --------------------------------------------------------
+
+    def test_end_to_end_assemble_and_map(self):
         payload = b'{"schemaVersion":"1","value":0.5}'
-        self._write_capture(
+        files = self._envelope(
             _summary(
                 emittedRecordBytes=len(payload),
-                # Consistency check recomputes the §4.2 batch digest, so the
-                # summary must carry the REAL digest of the stored payloads.
                 recordDigest=record_batch_digest([payload]),
             ),
-            stdout=b"rows=5\n",
+            ordinary=b"rows=5\n",
             stderr=b"warn\n",
-            records=[payload],
+            payloads=[payload],
         )
-        artifacts = read_capture_artifacts(
-            self._tmp,
-            stdout_max_bytes=1048576,
-            stderr_max_bytes=1048576,
-            record_channel_max_bytes=1048576,
-            record_channel_max_records=1024,
-        )
+        artifacts = self._assemble(files)
         self.assertEqual(artifacts["exit_code"], 0)
         self.assertEqual(
             artifacts["stdout_bytes"],
@@ -380,260 +394,122 @@ class TestReadCaptureArtifacts(unittest.TestCase):
         )
         self.assertEqual(artifacts["summary"]["exitCode"], 0)
 
-    def test_empty_batch_with_empty_records_file(self):
-        # The wrapper ALWAYS creates finance-records.jsonl (even for a
-        # 0-record batch), so the reader requires it when
-        # recordSetComplete=true — here as an empty file.
-        self._write_capture(
+    def test_empty_batch_envelope_is_readable(self):
+        # 0-record complete batch: no record lines in the report stream, the
+        # empty-batch digest, and a fully populated §5.1 channel.
+        files = self._envelope(
             _summary(
                 emittedRecordCount=0,
                 emittedRecordBytes=0,
                 recordDigest=EMPTY_BATCH_DIGEST,
             ),
-            stdout=b"only-ordinary\n",
-            records=[],
+            ordinary=b"only-ordinary\n",
         )
-        artifacts = read_capture_artifacts(
-            self._tmp,
-            stdout_max_bytes=1048576,
-            stderr_max_bytes=1048576,
-            record_channel_max_bytes=1048576,
-            record_channel_max_records=1024,
-        )
+        artifacts = self._assemble(files)
         self.assertEqual(artifacts["stdout_bytes"], b"only-ordinary\n")
         self.assertEqual(artifacts["channel"]["emitted_record_count"], 0)
         self.assertEqual(artifacts["channel"]["record_digest"], EMPTY_BATCH_DIGEST)
 
-    def test_empty_batch_without_records_file_rejected(self):
-        # recordSetComplete=true but the records file is absent (even with a
-        # declared 0-record batch): the wrapper always creates it, so absence
-        # is corruption — fail closed.
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-            ),
-            stdout=b"only-ordinary\n",
-            records=None,
-        )
-        with self.assertRaisesRegex(ValueError, "records file"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1048576,
-                stderr_max_bytes=1048576,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+    # --- 信封结构与摘要 JSON ---------------------------------------------
 
-    def test_missing_summary_raises(self):
-        with self.assertRaisesRegex(ValueError, "capture summary"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+    def test_missing_summary_entry_raises(self):
+        files = self._envelope(_summary(), ordinary=b"ok\n")
+        del files["capture-result.json"]
+        with self.assertRaisesRegex(ValueError, "lacks artifact"):
+            self._assemble(files)
 
     def test_malformed_summary_raises(self):
-        with open(os.path.join(self._tmp, "capture-result.json"), "w") as fh:
-            fh.write("{not json")
+        files = self._envelope(_summary(), ordinary=b"ok\n")
+        files["capture-result.json"] = base64.b64encode(b"{not json").decode()
         with self.assertRaisesRegex(ValueError, "not valid JSON"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_summary_without_exit_code_raises(self):
         summary = _summary()
         del summary["exitCode"]
-        with open(os.path.join(self._tmp, "capture-result.json"), "w") as fh:
-            json.dump(summary, fh)
+        files = self._envelope(summary, ordinary=b"ok\n")
         with self.assertRaisesRegex(ValueError, "exitCode"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
-    # --- record-channel consistency (records never silently lost) ---------
+    # --- 记录通道一致性（记录不允许无声丢失）------------------------------
 
-    def test_complete_summary_with_missing_records_file_raises(self):
-        # Declares one record but the records file is absent: must NOT be
-        # reported as a successful complete write path.
-        self._write_capture(
-            _summary(
-                emittedRecordBytes=9,
-                recordDigest=record_batch_digest([b'{"v":1}']),
-            ),
-            stdout=b"ok\n",
-            records=None,  # no finance-records.jsonl on disk
+    def test_complete_summary_with_records_absent_from_stream_raises(self):
+        # Declares one record but the report stream carries none (the
+        # envelope bytes were truncated/tampered): the summary counters and
+        # the stdout bytes disagree — fail closed, never report a "complete"
+        # channel whose records silently vanished.
+        payload = b'{"v":1}'
+        summary = _summary(
+            emittedRecordBytes=len(payload),
+            recordDigest=record_batch_digest([payload]),
         )
-        with self.assertRaisesRegex(ValueError, "records file"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        files = self._envelope(summary, ordinary=b"ok\n", raw_stdout=b"ok\n")
+        with self.assertRaisesRegex(ValueError, "summary counters"):
+            self._assemble(files)
 
     def test_complete_summary_with_wrong_record_count_raises(self):
         payload = b'{"v":1}'
-        self._write_capture(
-            _summary(
-                emittedRecordCount=2,  # declares two, only one on disk
-                emittedRecordBytes=len(payload),
-                recordDigest=record_batch_digest([payload]),
-            ),
-            stdout=b"ok\n",
-            records=[payload],
+        summary = _summary(
+            emittedRecordCount=2,  # declares two, stream carries one
+            emittedRecordBytes=len(payload),
+            recordDigest=record_batch_digest([payload]),
         )
-        with self.assertRaisesRegex(ValueError, "emittedRecordCount"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        files = self._envelope(summary, ordinary=b"ok\n", payloads=[payload])
+        with self.assertRaisesRegex(ValueError, "summary counters"):
+            self._assemble(files)
 
     def test_complete_summary_with_wrong_record_bytes_raises(self):
         payload = b'{"v":1}'
-        self._write_capture(
-            _summary(
-                emittedRecordBytes=len(payload) + 100,  # byte count lies
-                recordDigest=record_batch_digest([payload]),
-            ),
-            stdout=b"ok\n",
-            records=[payload],
+        summary = _summary(
+            emittedRecordBytes=len(payload) + 100,  # byte count lies
+            recordDigest=record_batch_digest([payload]),
         )
-        with self.assertRaisesRegex(ValueError, "emittedRecordBytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
-
-    def test_complete_summary_with_digest_mismatch_raises(self):
-        payload = b'{"v":1}'
-        self._write_capture(
-            _summary(
-                emittedRecordBytes=len(payload),
-                # Shape-valid 64-hex digest that does not match the payload.
-                recordDigest="ab" * 32,
-            ),
-            stdout=b"ok\n",
-            records=[payload],
-        )
-        with self.assertRaisesRegex(ValueError, "recordDigest mismatch"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
-
-    def test_incomplete_batch_with_leftover_records_file_raises(self):
-        # recordSetComplete=false means the wrapper deleted the batch file;
-        # finding record lines still on disk is a corrupt capture.
-        payload = b'{"v":1}'
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordSetComplete=False,
-                dropReason="recordChannelMaxRecords exceeded: limit=0",
-                recordDigest=EMPTY_BATCH_DIGEST,
-            ),
-            stdout=b"ok\n",
-            records=[payload],
-        )
-        with self.assertRaisesRegex(ValueError, "deleted the batch file"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        files = self._envelope(summary, ordinary=b"ok\n", payloads=[payload])
+        with self.assertRaisesRegex(ValueError, "summary counters"):
+            self._assemble(files)
 
     def test_incomplete_batch_without_drop_reason_raises(self):
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordSetComplete=False,
-                dropReason="",  # no explanation for the drop
-                recordDigest=EMPTY_BATCH_DIGEST,
-            ),
-            stdout=b"ok\n",
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordSetComplete=False,
+            dropReason="",  # no explanation for the drop
+            recordDigest=EMPTY_BATCH_DIGEST,
         )
+        files = self._envelope(summary, ordinary=b"ok\n")
         with self.assertRaisesRegex(ValueError, "dropReason"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_complete_summary_with_nonempty_drop_reason_raises(self):
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordSetComplete=True,
-                dropReason="some drop reason",  # contradicts completeness
-                recordDigest=EMPTY_BATCH_DIGEST,
-            ),
-            stdout=b"ok\n",
-            records=[],
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordSetComplete=True,
+            dropReason="some drop reason",  # contradicts completeness
+            recordDigest=EMPTY_BATCH_DIGEST,
         )
+        files = self._envelope(summary, ordinary=b"ok\n")
         with self.assertRaisesRegex(ValueError, "dropReason"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_incomplete_batch_with_no_records_is_readable(self):
         # A legitimately dropped batch: complete=false, dropReason set, and
-        # no records left on disk.  This must read through (the channel
-        # surfaces the drop; Java discards the batch on complete=false).
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordSetComplete=False,
-                dropReason="recordChannelMaxBytes exceeded: limit=262144",
-                recordDigest=EMPTY_BATCH_DIGEST,
-            ),
-            stdout=b"ordinary only\n",
+        # no record lines in the report stream.  This must read through (the
+        # channel surfaces the drop; Java discards the batch on complete=false).
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordSetComplete=False,
+            dropReason="recordChannelMaxBytes exceeded: limit=262144",
+            recordDigest=EMPTY_BATCH_DIGEST,
         )
-        artifacts = read_capture_artifacts(
-            self._tmp,
-            stdout_max_bytes=1024,
-            stderr_max_bytes=1024,
-            record_channel_max_bytes=1048576,
-            record_channel_max_records=1024,
-        )
+        files = self._envelope(summary, ordinary=b"ordinary only\n")
+        artifacts = self._assemble(files)
         self.assertEqual(artifacts["stdout_bytes"], b"ordinary only\n")
         self.assertFalse(artifacts["channel"]["record_set_complete"])
         self.assertTrue(artifacts["channel"]["drop_reason"])
 
-    # --- unknown-marker audit transport (§4.1/§4.2) ----------------------
+    # --- 未知版本标记的审计传输（§4.1/§4.2）------------------------------
 
     def test_unknown_only_batch_transport(self):
         # No known records; unknown marker lines must reach the reassembled
@@ -644,26 +520,17 @@ class TestReadCaptureArtifacts(unittest.TestCase):
             b"__AF_FINANCE_RESULT_v1__" + b'{"unterminated":true}',
         ]
         audit_bytes = sum(len(line) + 1 for line in unknown)
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-                unknownMarkerLines=len(unknown),
-                unknownMarkerBytes=audit_bytes,
-            ),
-            stdout=b"rows=2\n",
-            stderr=b"",
-            records=[],
-            audit=unknown,
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordDigest=EMPTY_BATCH_DIGEST,
+            unknownMarkerLines=len(unknown),
+            unknownMarkerBytes=audit_bytes,
         )
-        artifacts = read_capture_artifacts(
-            self._tmp,
-            stdout_max_bytes=1024,
-            stderr_max_bytes=1024,
-            record_channel_max_bytes=1048576,
-            record_channel_max_records=1024,
+        files = self._envelope(
+            summary, ordinary=b"rows=2\n", stderr=b"", audit=unknown
         )
+        artifacts = self._assemble(files)
         self.assertEqual(
             artifacts["stdout_bytes"],
             b"rows=2\n" + unknown[0] + b"\n" + unknown[1] + b"\n",
@@ -681,25 +548,17 @@ class TestReadCaptureArtifacts(unittest.TestCase):
         # verbatim in original order.
         payload = b'{"schemaVersion":"1","value":0.5}'
         unknown = [b"__AF_FINANCE_RESULT_v2__" + b'{"value":9}']
-        self._write_capture(
-            _summary(
-                emittedRecordBytes=len(payload),
-                recordDigest=record_batch_digest([payload]),
-                unknownMarkerLines=1,
-                unknownMarkerBytes=len(unknown[0]) + 1,
-            ),
-            stdout=b"rows=5\n",
-            stderr=b"warn\n",
-            records=[payload],
-            audit=unknown,
+        summary = _summary(
+            emittedRecordBytes=len(payload),
+            recordDigest=record_batch_digest([payload]),
+            unknownMarkerLines=1,
+            unknownMarkerBytes=len(unknown[0]) + 1,
         )
-        artifacts = read_capture_artifacts(
-            self._tmp,
-            stdout_max_bytes=1024,
-            stderr_max_bytes=1024,
-            record_channel_max_bytes=1048576,
-            record_channel_max_records=1024,
+        files = self._envelope(
+            summary, ordinary=b"rows=5\n", stderr=b"warn\n",
+            payloads=[payload], audit=unknown,
         )
+        artifacts = self._assemble(files)
         self.assertEqual(
             artifacts["stdout_bytes"],
             b"rows=5\n"
@@ -713,54 +572,38 @@ class TestReadCaptureArtifacts(unittest.TestCase):
     def test_unterminated_ordinary_tail_separated_from_unknown_only(self):
         # Separator-newline rule applies when ANY marker line follows.
         unknown = [b"__AF_FINANCE_RESULT_v2__" + b'{"value":9}']
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-                unknownMarkerLines=1,
-                unknownMarkerBytes=len(unknown[0]) + 1,
-            ),
-            stdout=b"done",  # unterminated ordinary tail
-            records=[],
-            audit=unknown,
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordDigest=EMPTY_BATCH_DIGEST,
+            unknownMarkerLines=1,
+            unknownMarkerBytes=len(unknown[0]) + 1,
         )
-        artifacts = read_capture_artifacts(
-            self._tmp,
-            stdout_max_bytes=1024,
-            stderr_max_bytes=1024,
-            record_channel_max_bytes=1048576,
-            record_channel_max_records=1024,
+        files = self._envelope(
+            summary, ordinary=b"done", audit=unknown  # unterminated tail
         )
+        artifacts = self._assemble(files)
         self.assertEqual(
             artifacts["stdout_bytes"], b"done\n" + unknown[0] + b"\n"
         )
 
-    def test_unknown_lines_do_not_consume_stdout_cap_in_reader(self):
+    def test_unknown_lines_do_not_consume_stdout_cap_in_assembly(self):
         # Ordinary sits exactly at stdout_max_bytes; known records and
         # unknown lines (joint record-channel budget, already enforced by
         # the wrapper) must still be appended in full.
         ordinary = b"x" * 1023 + b"\n"  # exactly 1024 bytes
         payload = b'{"v":1}'
         unknown = [b"__AF_FINANCE_RESULT_v2__" + b'{"value":9}']
-        self._write_capture(
-            _summary(
-                emittedRecordBytes=len(payload),
-                recordDigest=record_batch_digest([payload]),
-                unknownMarkerLines=1,
-                unknownMarkerBytes=len(unknown[0]) + 1,
-            ),
-            stdout=ordinary,
-            records=[payload],
-            audit=unknown,
+        summary = _summary(
+            emittedRecordBytes=len(payload),
+            recordDigest=record_batch_digest([payload]),
+            unknownMarkerLines=1,
+            unknownMarkerBytes=len(unknown[0]) + 1,
         )
-        artifacts = read_capture_artifacts(
-            self._tmp,
-            stdout_max_bytes=1024,
-            stderr_max_bytes=1024,
-            record_channel_max_bytes=1048576,
-            record_channel_max_records=1024,
+        files = self._envelope(
+            summary, ordinary=ordinary, payloads=[payload], audit=unknown
         )
+        artifacts = self._assemble(files)
         self.assertEqual(
             artifacts["stdout_bytes"],
             ordinary
@@ -771,406 +614,189 @@ class TestReadCaptureArtifacts(unittest.TestCase):
             + b"\n",
         )
 
-    # --- fail-closed artifact checks (§7.1) ------------------------------
+    # --- 信封与摘要互相矛盾必须失败 --------------------------------------
 
-    def test_stdout_bin_shorter_than_declared_raises(self):
-        self._write_capture(
-            _summary(),
-            stdout=b"ok\n",
-            records=[b'{"v":1}'],
-            align_byte_counters=False,  # declares ordinaryStdoutBytes=7
+    def test_stdout_shorter_than_declared_raises(self):
+        summary = _summary()  # declares ordinaryStdoutBytes=7
+        files = self._envelope(
+            summary, ordinary=b"ok\n", align=False, raw_stdout=b"ok\n"
         )
-        with self.assertRaisesRegex(ValueError, "ordinaryStdoutBytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        with self.assertRaisesRegex(ValueError, "summary counters"):
+            self._assemble(files)
 
-    def test_stdout_bin_longer_than_declared_raises(self):
+    def test_stdout_longer_than_declared_raises(self):
         summary = _summary(ordinaryStdoutBytes=2)
-        self._write_capture(
-            summary, stdout=b"ok\n", records=[b'{"v":1}'], align_byte_counters=False
+        files = self._envelope(
+            summary, ordinary=b"ok\n", align=False, raw_stdout=b"ok\n"
         )
-        with self.assertRaisesRegex(ValueError, "ordinaryStdoutBytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        with self.assertRaisesRegex(ValueError, "summary counters"):
+            self._assemble(files)
 
-    def test_missing_stdout_bin_raises(self):
+    def test_missing_stdout_entry_raises(self):
         summary = _summary(ordinaryStdoutBytes=0)
-        os.makedirs(self._tmp, exist_ok=True)
-        with open(os.path.join(self._tmp, "capture-result.json"), "w") as fh:
-            json.dump(summary, fh)
-        with open(os.path.join(self._tmp, "stderr.bin"), "wb") as fh:
-            fh.write(b"")
-        # stdout.bin deliberately NOT written
-        with self.assertRaisesRegex(ValueError, "stdout.bin"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        files = self._envelope(summary)
+        del files["stdout"]
+        with self.assertRaisesRegex(ValueError, "stdout"):
+            self._assemble(files)
 
-    def test_missing_stderr_bin_raises(self):
+    def test_missing_stderr_entry_raises(self):
         summary = _summary(ordinaryStdoutBytes=0)
-        os.makedirs(self._tmp, exist_ok=True)
-        with open(os.path.join(self._tmp, "capture-result.json"), "w") as fh:
-            json.dump(summary, fh)
-        with open(os.path.join(self._tmp, "stdout.bin"), "wb") as fh:
-            fh.write(b"")
-        # stderr.bin deliberately NOT written
-        with self.assertRaisesRegex(ValueError, "stderr.bin"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        files = self._envelope(summary)
+        del files["stderr"]
+        with self.assertRaisesRegex(ValueError, "stderr"):
+            self._assemble(files)
 
     def test_stderr_over_stderr_max_bytes_raises(self):
-        stderr = b"e" * 2048
-        self._write_capture(_summary(), stdout=b"ok\n", stderr=stderr, records=[])
+        files = self._envelope(_summary(), ordinary=b"ok\n", stderr=b"e" * 2048)
         with self.assertRaisesRegex(ValueError, "stderr_max_bytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
-    def test_stdout_over_stdout_max_bytes_raises(self):
-        stdout = b"o" * 2048
-        self._write_capture(_summary(), stdout=stdout, records=[])
+    def test_ordinary_over_stdout_max_bytes_raises(self):
+        files = self._envelope(_summary(), ordinary=b"o" * 2048)
         with self.assertRaisesRegex(ValueError, "stdout_max_bytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_audit_bytes_mismatch_raises(self):
         unknown = [b"__AF_FINANCE_RESULT_v2__" + b'{"value":9}']
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-                unknownMarkerLines=1,
-                unknownMarkerBytes=len(unknown[0]) + 99,  # byte count lies
-            ),
-            stdout=b"ok\n",
-            records=[],
-            audit=unknown,
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordDigest=EMPTY_BATCH_DIGEST,
+            unknownMarkerLines=1,
+            unknownMarkerBytes=len(unknown[0]) + 99,  # byte count lies
         )
-        with self.assertRaisesRegex(ValueError, "unknownMarkerBytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        files = self._envelope(summary, ordinary=b"ok\n", audit=unknown)
+        with self.assertRaisesRegex(ValueError, "summary counters"):
+            self._assemble(files)
 
-    def test_audit_line_count_mismatch_raises(self):
-        unknown = [
-            b"__AF_FINANCE_RESULT_v2__" + b'{"value":9}',
-            b"__AF_FINANCE_RESULT_v3__" + b'{"value":10}',
-        ]
-        audit_bytes = sum(len(line) + 1 for line in unknown)
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-                unknownMarkerLines=3,  # declares three, file holds two
-                unknownMarkerBytes=audit_bytes,
-            ),
-            stdout=b"ok\n",
-            records=[],
-            audit=unknown,
-        )
-        with self.assertRaisesRegex(ValueError, "unknownMarkerLines"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
-
-    def test_audit_line_lacking_marker_prefix_raises(self):
-        unknown = [b"not-a-marker-line-at-all"]
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-                unknownMarkerLines=1,
-                unknownMarkerBytes=len(unknown[0]) + 1,
-            ),
-            stdout=b"ok\n",
-            records=[],
-            audit=unknown,
-        )
-        with self.assertRaisesRegex(ValueError, "marker family prefix"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
-
-    def test_audit_file_present_but_zero_declared_lines_raises(self):
+    def test_audit_present_but_zero_declared_lines_raises(self):
         unknown = [b"__AF_FINANCE_RESULT_v2__" + b'{"value":9}']
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-                unknownMarkerLines=0,
-                unknownMarkerBytes=0,
-            ),
-            stdout=b"ok\n",
-            records=[],
-            audit=unknown,  # exists iff lines > 0 — violation
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordDigest=EMPTY_BATCH_DIGEST,
+            unknownMarkerLines=0,
+            unknownMarkerBytes=0,
         )
-        with self.assertRaisesRegex(ValueError, "unknownMarkerLines=0"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        # The report stream carries the audit bytes while the summary
+        # declares none — the counters and the envelope disagree.
+        files = self._envelope(summary, ordinary=b"ok\n", audit=unknown)
+        with self.assertRaisesRegex(ValueError, "summary counters"):
+            self._assemble(files)
 
-    def test_declared_audit_lines_but_missing_file_raises(self):
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-                unknownMarkerLines=1,
-                unknownMarkerBytes=10,
-            ),
-            stdout=b"ok\n",
-            records=[],
-            audit=None,  # file absent despite declared lines
+    def test_declared_audit_lines_absent_from_stream_raises(self):
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordDigest=EMPTY_BATCH_DIGEST,
+            unknownMarkerLines=1,
+            unknownMarkerBytes=10,
         )
-        with self.assertRaisesRegex(ValueError, "unknown-marker"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+        files = self._envelope(summary, ordinary=b"ok\n", raw_stdout=b"ok\n")
+        with self.assertRaisesRegex(ValueError, "summary counters"):
+            self._assemble(files)
 
     def test_zero_audit_lines_but_nonzero_audit_bytes_raises(self):
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordDigest=EMPTY_BATCH_DIGEST,
-                unknownMarkerLines=0,
-                unknownMarkerBytes=5,  # contradicts zero lines
-            ),
-            stdout=b"ok\n",
-            records=[],
+        summary = _summary(
+            emittedRecordCount=0,
+            emittedRecordBytes=0,
+            recordDigest=EMPTY_BATCH_DIGEST,
+            unknownMarkerLines=0,
+            unknownMarkerBytes=5,  # contradicts zero lines
         )
+        files = self._envelope(summary, ordinary=b"ok\n")
         with self.assertRaisesRegex(ValueError, "unknownMarkerBytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
-    def test_incomplete_batch_with_leftover_empty_records_file_raises(self):
-        # recordSetComplete=false means the wrapper DELETED the batch file;
-        # even an EMPTY leftover finance-records.jsonl is corruption.
-        self._write_capture(
-            _summary(
-                emittedRecordCount=0,
-                emittedRecordBytes=0,
-                recordSetComplete=False,
-                dropReason="recordChannelMaxRecords exceeded: limit=0",
-                recordDigest=EMPTY_BATCH_DIGEST,
-            ),
-            stdout=b"ok\n",
-            records=[],  # empty leftover file
-        )
-        with self.assertRaisesRegex(ValueError, "deleted the batch file"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
-
-    # --- fail-closed whole-summary validation ----------------------------
+    # --- 整份摘要的形状校验 ----------------------------------------------
 
     def test_exit_code_as_bool_rejected(self):
-        self._write_capture(
-            _summary(exitCode=True), stdout=b"ok\n", records=[]
-        )
+        files = self._envelope(_summary(exitCode=True), ordinary=b"ok\n")
         with self.assertRaisesRegex(ValueError, "exitCode"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_counter_as_bool_rejected(self):
-        self._write_capture(
-            _summary(unknownMarkerLines=True), stdout=b"ok\n", records=[]
+        files = self._envelope(
+            _summary(unknownMarkerLines=True), ordinary=b"ok\n"
         )
         with self.assertRaisesRegex(ValueError, "unknownMarkerLines"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_negative_counter_rejected(self):
-        self._write_capture(
-            _summary(stderrBytes=-1), stdout=b"ok\n", records=[],
-            align_byte_counters=False,
+        files = self._envelope(
+            _summary(stderrBytes=-1), ordinary=b"ok\n", align=False
         )
         with self.assertRaisesRegex(ValueError, "stderrBytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_non_bool_truncation_flag_rejected(self):
-        self._write_capture(
-            _summary(unknownMarkerTruncated="yes"), stdout=b"ok\n", records=[]
+        files = self._envelope(
+            _summary(unknownMarkerTruncated="yes"), ordinary=b"ok\n"
         )
         with self.assertRaisesRegex(ValueError, "unknownMarkerTruncated"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_unknown_extra_summary_key_rejected(self):
-        self._write_capture(
-            _summary(surpriseKey=1), stdout=b"ok\n", records=[]
-        )
+        files = self._envelope(_summary(surpriseKey=1), ordinary=b"ok\n")
         with self.assertRaisesRegex(ValueError, "unknown key"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
     def test_missing_summary_key_rejected(self):
         summary = _summary()
         del summary["unknownMarkerLines"]
-        self._write_capture(summary, stdout=b"ok\n", records=[])
+        files = self._envelope(summary, ordinary=b"ok\n")
         with self.assertRaisesRegex(ValueError, "unknownMarkerLines"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files)
 
-    # --- host-side record-channel cap re-validation (§13, codex f86c66f5 /
-    # e083e181: never trust the container reader alone) --------------------
+    # --- 冻结上限的宿主机侧复核（§13：绝不信任容器侧自报）----------------
 
     def test_emitted_record_count_over_record_cap_raises(self):
-        # The capture is INTERNALLY CONSISTENT (count/bytes/digest all agree
-        # with the records file); only the frozen §13 count cap is violated —
-        # the host re-validates it instead of trusting the container reader.
+        # The envelope is INTERNALLY CONSISTENT (count/bytes/digest agree
+        # with the report stream); only the frozen §13 count cap is violated
+        # — the host re-validates it instead of trusting the container.
         payloads = [b'{"v":%d}' % index for index in range(3)]
-        self._write_capture(
-            _summary(
-                emittedRecordCount=len(payloads),
-                emittedRecordBytes=sum(len(p) for p in payloads),
-                recordDigest=record_batch_digest(payloads),
-            ),
-            stdout=b"ok\n",
-            records=payloads,
+        summary = _summary(
+            emittedRecordCount=len(payloads),
+            emittedRecordBytes=sum(len(p) for p in payloads),
+            recordDigest=record_batch_digest(payloads),
         )
+        files = self._envelope(summary, ordinary=b"ok\n", payloads=payloads)
         with self.assertRaisesRegex(ValueError, "record_channel_max_records"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1048576,
-                record_channel_max_records=2,
-            )
+            self._assemble(files, record_channel_max_records=2)
 
     def test_record_channel_joint_bytes_over_cap_raises(self):
         # The summary stays internally consistent (declared record/audit
-        # counters match the files); the JOINT records + unknown-marker audit
-        # bytes exceed the frozen recordChannelMaxBytes budget.  Each file is
-        # individually under the budget.
+        # counters match the report stream); the JOINT record + audit line
+        # bytes exceed the frozen recordChannelMaxBytes budget.  Each class
+        # is individually under the budget.
         payload = b'{"v":1}' + b"x" * 593  # 600-byte record payload
         audit_line = b"__AF_FINANCE_RESULT_v2__" + b"y" * 576  # 600 bytes
-        self._write_capture(
-            _summary(
-                emittedRecordBytes=len(payload),
-                recordDigest=record_batch_digest([payload]),
-                unknownMarkerLines=1,
-                unknownMarkerBytes=len(audit_line) + 1,
-            ),
-            stdout=b"ok\n",
-            records=[payload],
-            audit=[audit_line],
+        summary = _summary(
+            emittedRecordBytes=len(payload),
+            recordDigest=record_batch_digest([payload]),
+            unknownMarkerLines=1,
+            unknownMarkerBytes=len(audit_line) + 1,
+        )
+        files = self._envelope(
+            summary, ordinary=b"ok\n", payloads=[payload], audit=[audit_line]
         )
         with self.assertRaisesRegex(ValueError, "record_channel_max_bytes"):
-            read_capture_artifacts(
-                self._tmp,
-                stdout_max_bytes=1024,
-                stderr_max_bytes=1024,
-                record_channel_max_bytes=1024,
-                record_channel_max_records=1024,
-            )
+            self._assemble(files, record_channel_max_bytes=1024)
 
     def test_negative_caps_rejected(self):
-        self._write_capture(_summary(), stdout=b"ok\n", records=[])
-        good = {
-            "stdout_max_bytes": 1024,
-            "stderr_max_bytes": 1024,
-            "record_channel_max_bytes": 1048576,
-            "record_channel_max_records": 1024,
-        }
-        for key in good:
+        files = self._envelope(_summary(), ordinary=b"ok\n")
+        for key in self._CAPS:
             with self.subTest(cap=key):
-                caps = dict(good)
+                caps = dict(self._CAPS)
                 caps[key] = -1
                 with self.assertRaisesRegex(ValueError, key):
-                    read_capture_artifacts(self._tmp, **caps)
+                    finance_channel_from_envelope(files, **caps)
+
+    def test_files_object_of_wrong_type_rejected(self):
+        for bad in (None, "files", 42, [("stdout", "abc")]):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "files object"):
+                    finance_channel_from_envelope(bad, **self._CAPS)
 
 
 class TestDecode(unittest.TestCase):

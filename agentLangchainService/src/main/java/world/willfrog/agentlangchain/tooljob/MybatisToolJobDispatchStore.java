@@ -21,7 +21,7 @@ import world.willfrog.agentlangchain.control.dualpool.DualPoolToolJobExecutionCo
  *
  * <p>旧实现把派发事实写在运行表的锚点列上；本次改造删掉该列之后，
  * 事实只存在任务行：请求快照在 {@code request_json}、任务编号在 {@code task_id}、
- * 名额凭证在 {@code reservation_json}。本类只做三件事：调用前的能力与上下文检查、
+ * 资源档位凭证在 {@code reservation_json}。本类只做三件事：调用前的能力与上下文检查、
  * executeQuery 会话准入加成员证明的同一事务提交、原样重放前的续占。</p>
  */
 @Service
@@ -64,8 +64,8 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
                 return false;
             }
             if (!config.isDurableRecoveryEnabled()) {
-                // 持久恢复开关关闭时对双池长工具失败关闭：没有启动恢复，就不让外部任务先创建、
-                // 后等着有人接手。由部署侧打开开关，配合启动恢复一起放开。
+                // 长工具开关关闭时对双池长工具失败关闭：不让外部任务先创建、后等着有人接手。
+                // 由部署侧打开开关放开；打开后仍要求发起线程带着完整的工作项身份。
                 return true;
             }
             // 双池长工具只在节点执行上下文完整时开放。缺少任一工作项身份时继续失败关闭，

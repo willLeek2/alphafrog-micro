@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.client.ExpectedCount.once;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
@@ -67,7 +68,8 @@ class PythonSandboxGatewayCancelTaskTest {
                         {"by_operation":{"operation_id":"run:call:1",
                          "request_fingerprint":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
                          "cancel_request_id":"cancel-2"}
-                        """, false))
+                        """, true))
+                .andExpect(jsonPath("$.reason").doesNotExist())
                 .andRespond(withSuccess("""
                         {"outcome":"CANCELED","task_id":"task-stable","status":"CANCELED"}
                         """, MediaType.APPLICATION_JSON));
@@ -202,7 +204,7 @@ class PythonSandboxGatewayCancelTaskTest {
         final MockRestServiceServer longServer = MockRestServiceServer.createServer(longClient);
         final MockRestServiceServer shortServer = MockRestServiceServer.createServer(shortClient);
         final PythonSandboxGatewayServiceImpl gateway =
-                new PythonSandboxGatewayServiceImpl(longClient, shortClient, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(longClient, shortClient, new RestTemplate(), new ObjectMapper());
 
         Fixture() {
             ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");

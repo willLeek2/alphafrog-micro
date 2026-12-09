@@ -46,9 +46,8 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
         # Imported here (not at module top) so the file still loads — and the
         # tests skip cleanly — when Docker/llm_sandbox is unavailable.
         from app.config import SandboxConfig
+        from app.security import open_task_container
         from app.sandbox_runner import (
-            create_sandbox_session,
-            get_session_container_id,
             run_in_open_session,
             run_in_sandbox,
         )
@@ -75,17 +74,10 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
             skip_environment_setup=True,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=0,
-            pool_max_size=1,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root=str(workspace_root),
             compat_input_path_enabled=True,
         )
-        self._create_sandbox_session = create_sandbox_session
-        self._get_session_container_id = get_session_container_id
+        self._open_task_container = open_task_container
         self._run_in_open_session = run_in_open_session
         self._run_in_sandbox = run_in_sandbox
 
@@ -160,10 +152,8 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
         result = self._run_in_sandbox(
             self.config,
             "task-flood",
-            "dataset-it",
-            None,
+            ["dataset-it"],
             code,
-            None,
             None,
             None,
         )
@@ -217,22 +207,22 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
             "print('LEFTOVER:' + ','.join(found))\n"
         )
 
-        session = self._create_sandbox_session(self.config, execution_timeout=30.0)
+        container = self._open_task_container(
+            self.config, task_id="task-timeout", execution_timeout=30.0
+        )
         try:
-            container_id = self._get_session_container_id(session)
+            session = container.session
+            container_id = container.container_id
             started = time.monotonic()
             result_timeout = self._run_in_open_session(
                 self.config,
                 session,
                 "task-timeout",
-                "dataset-it",
-                None,
+                ["dataset-it"],
                 infinite_code,
-                None,
                 None,
                 3.0,
                 container_id=container_id,
-                pool_enabled=False,
             )
             elapsed = time.monotonic() - started
             self.assertLess(
@@ -249,14 +239,11 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
                 self.config,
                 session,
                 "task-leftover-probe",
-                "dataset-it",
-                None,
+                ["dataset-it"],
                 probe_code,
-                None,
                 None,
                 30.0,
                 container_id=container_id,
-                pool_enabled=False,
             )
             self.assertEqual(
                 result_probe["exit_code"],
@@ -272,7 +259,7 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
                 f"container (spec §7.1 实施方式 6): pids={leftover!r}",
             )
         finally:
-            session.close()
+            container.close(task_result=None)
 
     def test_marker_prefix_never_leaks_into_model_facing_output(self) -> None:
         """§18 (任一异步 preview 含金融 marker 必须停止上线) + §7.1
@@ -292,10 +279,8 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
         result = self._run_in_sandbox(
             self.config,
             "task-marker-leak",
-            "dataset-it",
-            None,
+            ["dataset-it"],
             code,
-            None,
             None,
             None,
         )
