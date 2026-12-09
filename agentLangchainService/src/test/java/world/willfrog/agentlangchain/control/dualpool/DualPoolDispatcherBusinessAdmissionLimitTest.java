@@ -29,7 +29,7 @@ class DualPoolDispatcherBusinessAdmissionLimitTest {
         AgentLlmProperties properties = new AgentLlmProperties();
         properties.getRuntime().getScheduler().setBusinessAdmissionLimit(4);
         when(loader.current()).thenReturn(Optional.of(properties));
-        dispatcher.onAgentLlmSnapshotApplied(new AgentLlmSnapshotAppliedEvent(properties));
+        dispatcher.onAgentLlmSnapshotApplied(new AgentLlmSnapshotAppliedEvent(dispatcher, properties));
 
         assertThat(ledger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).limit()).isEqualTo(4);
     }
@@ -43,7 +43,7 @@ class DualPoolDispatcherBusinessAdmissionLimitTest {
         when(loader.current()).thenReturn(Optional.of(properties));
 
         DualPoolDispatcher dispatcher = dispatcher(ledger, loader, 3);
-        dispatcher.onAgentLlmSnapshotApplied(new AgentLlmSnapshotAppliedEvent(properties));
+        dispatcher.onAgentLlmSnapshotApplied(new AgentLlmSnapshotAppliedEvent(dispatcher, properties));
 
         assertThat(ledger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).limit()).isEqualTo(1);
     }
