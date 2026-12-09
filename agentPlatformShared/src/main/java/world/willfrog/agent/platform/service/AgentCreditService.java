@@ -110,10 +110,6 @@ public class AgentCreditService {
                 continue;
             }
             String toolName = firstString(payload.get("toolName"), payload.get("tool_name"));
-            // D07：元工具豁免（预算/业务 trace/credit），checkParallelLimits 不产生按次工具执行 credit
-            if ("checkParallelLimits".equals(toolName)) {
-                continue;
-            }
             Integer payloadCredits = firstInt(payload.get("creditsConsumed"), payload.get("credits_consumed"));
             if (payloadCredits != null && payloadCredits >= 0) {
                 toolCredits += payloadCredits;

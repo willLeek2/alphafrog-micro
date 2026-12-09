@@ -17,10 +17,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AgentToolRegistryContractTest {
 
     @Test
-    void declaredToolNames_hasExactly30UniqueNames() {
+    void declaredToolNames_hasExactly29UniqueNames() {
         Set<String> names = AgentToolRegistry.declaredToolNames();
-        assertEquals(30, names.size(), "生产声明面应保持 30 个工具名");
-        assertEquals(30, names.stream().distinct().count(), "工具名必须唯一");
+        assertEquals(29, names.size(), "生产声明面应保持 29 个工具名");
+        assertEquals(29, names.stream().distinct().count(), "工具名必须唯一");
     }
 
     @Test
@@ -174,13 +174,6 @@ class AgentToolRegistryContractTest {
     void canonicalMarketAdvanced_matchesFrozenGroundTruth() {
         Set<String> expected = Set.of("searchIndex", "searchAssetInfo", "getExchangeAssetDaily");
         Set<String> actual = AgentToolRegistry.namesWithCanonicalSpec(AgentToolRegistry.CanonicalSpec.MARKET_ADVANCED);
-        assertEquals(expected, actual);
-    }
-
-    @Test
-    void canonicalParallelLimits_matchesFrozenGroundTruth() {
-        Set<String> expected = Set.of("checkParallelLimits");
-        Set<String> actual = AgentToolRegistry.namesWithCanonicalSpec(AgentToolRegistry.CanonicalSpec.PARALLEL_LIMITS);
         assertEquals(expected, actual);
     }
 

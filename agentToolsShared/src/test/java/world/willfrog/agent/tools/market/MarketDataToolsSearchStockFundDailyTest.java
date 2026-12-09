@@ -228,7 +228,7 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(4, ((Number) details.get("actual_items")).intValue());
         assertEquals(3, ((Number) details.get("max_items")).intValue());
         assertEquals(List.of("平安银行", "贵州茅台", "万科A", "招商银行"), details.get("requested_values"));
-        assertEquals("Call checkParallelLimits before batching, then split the request into batches no larger than max_items.",
+        assertEquals("The market tools split oversized batches internally. Do not call a separate limits-query tool first; keep each request within the tool's own batch capacity.",
                 details.get("hint"));
         verify(stockService, never()).searchStock(any());
     }
@@ -436,7 +436,9 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(List.of("ds-new-1"), data.get("dataset_ids"));
         assertEquals(1, ((Number) data.get("rows")).intValue());
         assertEquals(DAILY_HEADERS, data.get("fields"));
-        assertFalse(data.containsKey("preview_rows"), "created 路径不输出 preview_rows");
+        List<Map<String, Object>> preview = listOfMaps(data.get("preview_rows"));
+        assertEquals(1, preview.size(), "不超过 100 行时 created 路径带上全部数据行");
+        assertEquals("000001.SZ", preview.get(0).get("ts_code"));
         ArgumentCaptor<DomesticStockDailyByTsCodeAndDateRangeRequest> captor =
                 ArgumentCaptor.forClass(DomesticStockDailyByTsCodeAndDateRangeRequest.class);
         verify(stockService).getStockDailyByTsCodeAndDateRange(captor.capture());
@@ -455,8 +457,8 @@ class MarketDataToolsSearchStockFundDailyTest {
     void stockDailyInlinePreviewCapWhenWriterDisabled() throws Exception {
         DomesticStockDailyByTsCodeAndDateRangeResponse.Builder builder =
                 DomesticStockDailyByTsCodeAndDateRangeResponse.newBuilder();
-        for (int i = 0; i < 21; i++) {
-            builder.addItems(dailyItem("000001.SZ", 20240102L, 10.2));
+        for (int i = 0; i < MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1; i++) {
+            builder.addItems(dailyItem("000001.SZ", 20240102L + i, 10.2));
         }
         when(stockService.getStockDailyByTsCodeAndDateRange(any())).thenReturn(builder.build());
 
@@ -468,14 +470,17 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(Boolean.FALSE, data.get("cache_hit"));
         assertEquals("", data.get("dataset_id"), "writer 禁用时 dataset_id 为空串");
         assertEquals(List.of(), data.get("dataset_ids"), "空 dataset_id 时 dataset_ids 为空列表");
-        assertEquals(21, ((Number) data.get("rows")).intValue());
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1, ((Number) data.get("rows")).intValue());
         assertEquals(DAILY_HEADERS, data.get("fields"));
         List<Map<String, Object>> preview = listOfMaps(data.get("preview_rows"));
-        assertEquals(20, preview.size(), "inline 预览上限 20 条");
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size(), "超过 100 行时 preview_rows 长度为 10");
         Map<String, Object> row = preview.get(0);
-        assertEquals(2, row.size(), "inline 预览行只含 trade_date 与 close 两个字段");
+        assertEquals("000001.SZ", row.get("ts_code"));
         assertEquals(20240102L, ((Number) row.get("trade_date")).longValue());
         assertEquals(10.2, ((Number) row.get("close")).doubleValue(), 1e-9);
+        assertFalse(preview.stream().anyMatch(item ->
+                Long.valueOf(20240102L + MarketDataTools.DAILY_PREVIEW_ROW_LIMIT).equals(
+                        ((Number) item.get("trade_date")).longValue())));
     }
 
     @Test
@@ -491,7 +496,7 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(3, ((Number) details.get("actual_items")).intValue());
         assertEquals(2, ((Number) details.get("max_items")).intValue());
         assertEquals(List.of("000001.SZ", "600519.SH", "000300.SH"), details.get("requested_values"));
-        assertEquals("Call checkParallelLimits before batching, then split the request into batches no larger than max_items.",
+        assertEquals("The market tools split oversized batches internally. Do not call a separate limits-query tool first; keep each request within the tool's own batch capacity.",
                 details.get("hint"));
         verify(stockService, never()).getStockDailyByTsCodeAndDateRange(any());
     }

@@ -129,7 +129,6 @@ class ToolRouterRegistryConsistencyTest {
 
     private ToolRouter.ToolInvocationResult invokeTool(String toolName) throws Exception {
         MarketDataTools marketDataTools = mock(MarketDataTools.class);
-        when(marketDataTools.checkParallelLimits()).thenReturn(okJson("checkParallelLimits"));
         when(marketDataTools.getStockInfo(anyString())).thenReturn(okJson("getStockInfo"));
         when(marketDataTools.getStockDaily(anyString(), anyString(), anyString(), anyString())).thenReturn(okJson("getStockDaily"));
         when(marketDataTools.getStockSwIndustryInfo(anyString())).thenReturn(okJson("getStockSwIndustryInfo"));

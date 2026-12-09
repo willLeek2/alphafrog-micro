@@ -41,7 +41,7 @@ import static org.mockito.Mockito.*;
  *   <li>不向 observability 写入 tool trace（不抬高 toolCalls / 不消耗预算）；</li>
  *   <li>只增加 {@code tool.call.throttle.rejected} counter，不记录 {@code tool.call} Timer；</li>
  *   <li>正常调用走成功路径；</li>
- *   <li>checkParallelLimits 元工具仍被 observability 豁免；</li>
+ *   <li>成功调用不产生限流拒绝计数；</li>
  *   <li>Router→cache scope 接线：user+run→{@code user:<id>}、仅 run→{@code run:<id>}、
  *       皆无→blank（由缓存层 fail-closed，Router 不得改写为 global）。</li>
  * </ul>
@@ -154,38 +154,6 @@ class ToolRouterThrottleRejectionContractTest {
         assertNull(counter, "成功调用不应产生限流拒绝计数器");
     }
 
-    @Test
-    void metaTool_checkParallelLimits_stillSkippedFromObservability() throws Exception {
-        ToolWeightedLimitService limitService = mock(ToolWeightedLimitService.class);
-        when(limitService.tryAcquire(eq("checkParallelLimits"), anyMap()))
-                .thenReturn(Optional.of(ToolWeightedLimitService.WeightLease.noop()));
-
-        String okJson = "{\"ok\":true,\"tool\":\"checkParallelLimits\",\"data\":{},\"error\":null}";
-        when(cacheService.executeWithCache(eq("checkParallelLimits"), anyMap(), anyString(), any(Supplier.class)))
-                .thenAnswer(inv -> {
-                    Supplier<ToolResultCacheService.ToolExecutionOutcome> supplier = inv.getArgument(3);
-                    ToolResultCacheService.ToolExecutionOutcome outcome = supplier.get();
-                    return ToolResultCacheService.CachedToolCallResult.builder()
-                            .result(outcome.getResult())
-                            .observabilityResult(outcome.getResult())
-                            .durationMs(outcome.getDurationMs())
-                            .success(outcome.isSuccess())
-                            .build();
-                });
-
-        ToolRouter router = createRouter(limitService);
-        ToolRouter.ToolInvocationResult result = router.invokeWithMeta("checkParallelLimits", Map.of());
-
-        assertTrue(result.isSuccess());
-        assertEquals(okJson, result.getOutput());
-
-        // checkParallelLimits 元工具不计入 observability
-        verify(observabilityService, never()).recordToolCall(
-                anyString(), anyString(), anyString(), anyMap(), anyString(), anyLong(), anyBoolean(),
-                anyBoolean(), anyBoolean(), anyString(), anyString(), anyLong(), anyLong(), anyString()
-        );
-    }
-
     // ── D07 Router→cache scope 接线反测：resolveScope 回归为 global 时此处应失败 ──
 
     @Test
@@ -253,8 +221,6 @@ class ToolRouterThrottleRejectionContractTest {
 
     private ToolRouter createRouter(ToolWeightedLimitService limitService) {
         MarketDataTools marketDataTools = mock(MarketDataTools.class);
-        when(marketDataTools.checkParallelLimits()).thenReturn(
-                "{\"ok\":true,\"tool\":\"checkParallelLimits\",\"data\":{},\"error\":null}");
         when(marketDataTools.getStockInfo(anyString())).thenReturn(
                 "{\"ok\":true,\"tool\":\"getStockInfo\",\"data\":{},\"error\":null}");
 

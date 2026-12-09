@@ -156,13 +156,13 @@ class AgentPromptServiceCacheTest {
         AgentPromptService service = new AgentPromptService(properties, localConfigLoader);
 
         String instruction = service.planningStrategyStageInstruction(
-                "checkParallelLimits,searchIndex,getIndexDaily,searchStock,getStockDaily",
+                "searchIndex,getIndexDaily,searchStock,getStockDaily",
                 5,
                 500
         );
 
-        assertTrue(instruction.contains("checkParallelLimits"),
-                "规划阶段应要求先查询批量/并行上限");
+        assertFalse(instruction.contains("checkParallelLimits"),
+                "规划阶段不应再要求先调用限额查询工具");
         assertTrue(instruction.contains("keyword=\"沪深300|中证500\""),
                 "规划阶段应提示 search 类工具使用 | 批量关键词");
         assertTrue(instruction.contains("tsCode=\"000300.SH|000905.SH\""),
@@ -210,12 +210,9 @@ class AgentPromptServiceCacheTest {
     @Test
     void dagReactStageInstruction_shouldSuggestSoftBatchGuidanceInUserRole() {
         String prompt = promptService.dagReactStageInstruction(
-                promptService.renderToolCapabilities(java.util.List.of(
-                        "checkParallelLimits", "searchAssetInfo")));
-        assertTrue(prompt.contains("本次能力清单同时提供限制查询能力并已取得限制时，才可批量"),
-                "ReAct User 阶段指令应包含能力受限的批量上限要求");
-        assertTrue(prompt.contains("checkParallelLimits"),
-                "ReAct User 阶段指令应要求先调用 checkParallelLimits");
+                promptService.renderToolCapabilities(java.util.List.of("searchAssetInfo")));
+        assertFalse(prompt.contains("checkParallelLimits"),
+                "ReAct User 阶段指令不应再要求先调用限额查询工具");
         assertTrue(prompt.contains("搜索股票、ETF、指数和场外基金"),
                 "ReAct User 阶段指令应包含已开放发现能力的权威说明");
         assertTrue(prompt.contains("searchAssetInfo"),

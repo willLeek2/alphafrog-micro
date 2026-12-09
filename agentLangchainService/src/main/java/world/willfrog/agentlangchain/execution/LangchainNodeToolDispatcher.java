@@ -177,7 +177,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
                 .arguments(request.argumentsJson() == null || request.argumentsJson().isBlank()
                         ? "{}" : request.argumentsJson())
                 .build();
-        if (rootTreeCallBudget != null && !"checkParallelLimits".equals(request.toolName())) {
+        if (rootTreeCallBudget != null) {
             rootTreeCallBudget.beforeInlineToolCall(request.segment(), request.modelTurn(),
                     request.callIndex(), request.toolCallId());
         }
@@ -222,7 +222,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
     }
 
     private void countToolCall(DispatchRequest request) {
-        if (rootTreeCallBudget != null && !"checkParallelLimits".equals(request.toolName())) {
+        if (rootTreeCallBudget != null) {
             rootTreeCallBudget.beforeToolCall(request.runId(), request.groupId(), request.memberIdentity());
         }
     }

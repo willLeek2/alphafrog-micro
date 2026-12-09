@@ -21,7 +21,7 @@ public class ToolRetrySafetyCatalog {
         // 市场数据、文档、检索、数据清单与元数据查询均不产生外部写入。
         for (String name : new String[]{
                 "getStockInfo", "getStockDaily", "getStockSwIndustryInfo", "searchStock", "searchFund",
-                "getIndexInfo", "getIndexDaily", "searchIndex", "searchAssetInfo", "checkParallelLimits",
+                "getIndexInfo", "getIndexDaily", "searchIndex", "searchAssetInfo",
                 "getTradingDaysSummary", "isTradingDay", "getExchangeAssetDaily", "getOffExchangeAssetDaily",
                 "getEtfAdj", "getListedAssetShareSize", "getFinancialReport", "ragSearch", "loadDocument",
                 "searchWeb", "resolveFinanceMethods", "loadToolGuide", "rereadToolResult", "listMyData",

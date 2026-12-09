@@ -63,7 +63,7 @@ advanced 模式由以下工具承担，统一通过 **顶层 `mode=advanced` + `
 
 - 同一 condition 内多值用 `|` 分隔代码，工具按 OR 拆开逐个查询再合并（去重保序）。
 - 多条 conditions 之间是 AND：每条求结果后做集合交，只保留在每条结果中同时出现的 `ts_code`。
-- `|` 数量限制：单 condition 内 `|` 拆分出的代码数不得超过 `checkParallelLimits().advanced.maxItems`（默认 3，clamp [1,20]）。超出抛 `BATCH_LIMIT_EXCEEDED`。
+- `|` 数量限制：单 condition 内 `|` 拆分出的代码数不得超过运行时 `runtime.parallel.maxParallelQueriesInAdvancedMode`（默认 3，clamp [1,20]）。超出抛 `BATCH_LIMIT_EXCEEDED`。由工具内部拆批，不要先调用限额查询工具。
 
 ## 返回结构
 
@@ -150,7 +150,7 @@ ETF 不属于指数成分股表。查“跟踪某指数的 ETF”时：
 
 ## 并行与配置限制
 
-调 `checkParallelLimits` 取 `advanced` 组：
+advanced 组的运行时限制来自热加载配置，由工具内部读取，不要先调用限额查询工具：
 
 | 子字段 | 含义 | 默认 / clamp |
 |---|---|---|
@@ -172,7 +172,7 @@ Nacos 热加载配置（`agent-llm.local.json`，由 `agent.llm.config-file` 指
 | 码 | 触发 |
 |---|---|
 | `INVALID_ARGUMENT` | 日期格式错 / asset_type 与 condition.type 不匹配 / 缺 `mode` / `advancedQuery` 不是合法 JSON / `getExchangeAssetDaily` 传了非 `stock` 的 asset_type |
-| `BATCH_LIMIT_EXCEEDED` | 单 condition `\|` 拆分 > `maxItems`；或 `getExchangeAssetDaily` advanced 匹配到的成分股只数超过 `maxAdvancedDailyConstituentStocks`（默认 500，可配）。**建议**：调用方应先 `checkParallelLimits` 查询当前限制，再按需拆批；当前 `details` 为空，错误消息含超限数量和限制值。 |
+| `BATCH_LIMIT_EXCEEDED` | 单 condition `\|` 拆分 > `maxItems`；或 `getExchangeAssetDaily` advanced 匹配到的成分股只数超过 `maxAdvancedDailyConstituentStocks`（默认 500，可配）。当前 `details` 为空，错误消息含超限数量和限制值。由工具内部拆批，不要先调用限额查询工具。 |
 | `UPSTREAM_ERROR` | 上游 IDL 调用失败（`data` 上同时含 `upstream_error` / `matched_stocks` 等上下文） |
 | `NO_DATA` | 没找到任何结果 |
 | `TOOL_ERROR` | writer / dao 内部异常 |
@@ -297,7 +297,7 @@ Nacos 热加载配置（`agent-llm.local.json`，由 `agent.llm.config-file` 指
 }
 ```
 
-期望：抛 `BATCH_LIMIT_EXCEEDED`（4 > 3）。要么减少 `|` 数量，要么先调 `checkParallelLimits` 看 `advanced.maxItems` 是不是被运维调到 ≥ 4。
+期望：抛 `BATCH_LIMIT_EXCEEDED`（4 > 3）。要么减少 `|` 数量，要么确认运行时 `runtime.parallel.maxParallelQueriesInAdvancedMode` 是否已被运维调到 ≥ 4。
 
 ### 例 7：index_component 的 start_date / end_date 都为 NONE，取最新快照
 

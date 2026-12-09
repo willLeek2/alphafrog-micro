@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -165,7 +166,7 @@ class LangchainToolCatalogServiceConsistencyTest {
 
         assertTrue(apiNames.contains("resolveFinanceMethods"),
                 "API 目录应始终包含 resolveFinanceMethods");
-        assertTrue(apiNames.contains("checkParallelLimits"),
-                "API 目录应包含 canonical 覆盖后的 checkParallelLimits");
+        assertFalse(apiNames.contains("checkParallelLimits"),
+                "API 目录不应再包含已删除的 checkParallelLimits");
     }
 }
