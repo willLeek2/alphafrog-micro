@@ -6,7 +6,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
-import world.willfrog.agent.platform.service.SearchEvidenceJudgeService;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
@@ -62,7 +61,7 @@ class ToolCatalogBuilderRegistryContractTest {
                 objectMapper
         );
         ragTools = new RagTools(objectMapper);
-        searchTools = new SearchTools(objectMapper, mock(SearchEvidenceJudgeService.class));
+        searchTools = new SearchTools(objectMapper);
         pythonSandboxTools = new PythonSandboxTools(objectMapper);
         sqlQueryTools = new SqlQueryTools(objectMapper);
         listMyDataTool = new ListMyDataTool(objectMapper);

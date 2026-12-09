@@ -686,7 +686,6 @@ public class AgentLlmProperties {
         private Planning planning = new Planning();
         private Parallel parallel = new Parallel();
         private SubAgent subAgent = new SubAgent();
-        private Judge judge = new Judge();
         private MultiTurn multiTurn = new MultiTurn();
         private RunBudget runBudget = new RunBudget();
         private FinalAnswerStage finalAnswer = new FinalAnswerStage();
@@ -741,14 +740,6 @@ public class AgentLlmProperties {
 
         public void setSubAgent(SubAgent subAgent) {
             this.subAgent = subAgent == null ? new SubAgent() : subAgent;
-        }
-
-        public Judge getJudge() {
-            return judge;
-        }
-
-        public void setJudge(Judge judge) {
-            this.judge = judge == null ? new Judge() : judge;
         }
 
         public MultiTurn getMultiTurn() {
@@ -1894,98 +1885,6 @@ public class AgentLlmProperties {
                 case "xhigh", "high", "medium", "low", "minimal", "none" -> e;
                 default -> "medium";
             };
-        }
-    }
-
-    public static class Judge {
-        private Boolean enabled;
-        private Boolean semanticEnabled;
-        private Double temperature;
-        private Integer maxAttempts;
-        private Boolean failOpen;
-        private Boolean blockOnInsufficientEvidence;
-        /**
-         * @deprecated Prefer run {@code stage_config.search_judge} or inherit current phase model.
-         * Ordered route list kept for backward compatibility only.
-         */
-        @Deprecated
-        private List<JudgeRoute> routes = new ArrayList<>();
-
-        public Boolean getEnabled() {
-            return enabled;
-        }
-
-        public void setEnabled(Boolean enabled) {
-            this.enabled = enabled;
-        }
-
-        public Boolean getSemanticEnabled() {
-            return semanticEnabled;
-        }
-
-        public void setSemanticEnabled(Boolean semanticEnabled) {
-            this.semanticEnabled = semanticEnabled;
-        }
-
-        public Double getTemperature() {
-            return temperature;
-        }
-
-        public void setTemperature(Double temperature) {
-            this.temperature = temperature;
-        }
-
-        public Integer getMaxAttempts() {
-            return maxAttempts;
-        }
-
-        public void setMaxAttempts(Integer maxAttempts) {
-            this.maxAttempts = maxAttempts;
-        }
-
-        public Boolean getFailOpen() {
-            return failOpen;
-        }
-
-        public void setFailOpen(Boolean failOpen) {
-            this.failOpen = failOpen;
-        }
-
-        public Boolean getBlockOnInsufficientEvidence() {
-            return blockOnInsufficientEvidence;
-        }
-
-        public void setBlockOnInsufficientEvidence(Boolean blockOnInsufficientEvidence) {
-            this.blockOnInsufficientEvidence = blockOnInsufficientEvidence;
-        }
-
-        public List<JudgeRoute> getRoutes() {
-            return routes;
-        }
-
-        public void setRoutes(List<JudgeRoute> routes) {
-            this.routes = routes == null ? new ArrayList<>() : routes;
-        }
-    }
-
-    public static class JudgeRoute {
-        private String endpointName;
-        private List<String> models = new ArrayList<>();
-
-        public String getEndpointName() {
-            return endpointName;
-        }
-
-        public void setEndpointName(String endpointName) {
-            this.endpointName = endpointName;
-        }
-
-        public List<String> getModels() {
-            return models;
-        }
-
-        public void setModels(List<String> models) {
-            this.models = models == null ? new ArrayList<>() : models;
         }
     }
 

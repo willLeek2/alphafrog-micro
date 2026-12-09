@@ -137,8 +137,7 @@ final class VersionedModelTestFixture {
 
     void inject(Object service) {
         ReflectionTestUtils.setField(service, "modelInputs", inputs);
-        if (service instanceof PythonRiskReviewService || service instanceof SearchEvidenceJudgeService
-                || service instanceof AgentContextCompressor) {
+        if (service instanceof PythonRiskReviewService || service instanceof AgentContextCompressor) {
             ReflectionTestUtils.setField(service, "promptPreparation", preparation());
         }
         if (AgentContext.getRunId() == null) AgentContext.setRunId("fixture-run");

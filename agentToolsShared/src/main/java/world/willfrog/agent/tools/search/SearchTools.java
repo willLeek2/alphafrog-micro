@@ -16,7 +16,6 @@ import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResultOrigin;
 import world.willfrog.agent.platform.experiment.AgentExperimentClient;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
-import world.willfrog.agent.platform.service.SearchEvidenceJudgeService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResponse;
@@ -45,6 +44,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+/**
+ * 网页搜索工具。模型调用 {@code searchWeb} 后，经 Dubbo 向外部信息服务取回结果，
+ * 把 hit、citation 条数与正文组装进 payload 返回模型。
+ */
 @Component
 public class SearchTools {
 
@@ -56,21 +59,18 @@ public class SearchTools {
     private AgentPromptTextReader promptReader;
 
     private final ObjectMapper objectMapper;
-    private final SearchEvidenceJudgeService searchEvidenceJudgeService;
     private final ObjectProvider<AgentExperimentClient> experiments;
 
     @Value("${RACING_SEARCH_MAX_RESULTS_EXPERIMENT_ID:}")
     private String maxResultsExperimentId = "";
 
-    public SearchTools(ObjectMapper objectMapper, SearchEvidenceJudgeService searchEvidenceJudgeService) {
-        this(objectMapper, searchEvidenceJudgeService, null);
+    public SearchTools(ObjectMapper objectMapper) {
+        this(objectMapper, null);
     }
 
     @Autowired
-    public SearchTools(ObjectMapper objectMapper, SearchEvidenceJudgeService searchEvidenceJudgeService,
-                       ObjectProvider<AgentExperimentClient> experiments) {
+    public SearchTools(ObjectMapper objectMapper, ObjectProvider<AgentExperimentClient> experiments) {
         this.objectMapper = objectMapper;
-        this.searchEvidenceJudgeService = searchEvidenceJudgeService;
         this.experiments = experiments;
     }
 
@@ -184,8 +184,6 @@ public class SearchTools {
             req = req.toBuilder().setRuntimeCallContext(root.context().toByteString())
                     .setPromptSelection(root.selection().racingSelection().toByteString()).build();
         }
-        String query = req.getQuery();
-        String scene = req.getScene();
         ExperimentUsageReport usage = freezeUsage(prepared);
         Map<String, Object> usageStatus = new LinkedHashMap<>();
         boolean searchInvoked = false;
@@ -253,11 +251,6 @@ public class SearchTools {
                 citations.add(row);
             }
 
-            SearchEvidenceJudgeService.JudgeResult judgeResult = searchEvidenceJudgeService.judge(
-                    query, requestedEntities, hits, citations);
-            applyJudgeResult(hits, judgeResult.hits());
-            applyJudgeResult(citations, judgeResult.citations());
-
             // 组装 backend_meta
             Map<String, Object> backendMeta = new LinkedHashMap<>();
             WebSearchBackendMeta bm = resp.getBackendMeta();
@@ -295,8 +288,6 @@ public class SearchTools {
             data.put("slot_signature", resp.getSlotSignature());
             data.put("result_hash", resp.getResultHash());
             data.put("requested_entities", requestedEntities);
-            data.put("relevanceJudged", judgeResult.relevanceJudged());
-            data.put("relevanceJudgeError", judgeResult.relevanceJudgeError());
 
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("ok", true);
@@ -376,23 +367,6 @@ public class SearchTools {
             return runConfigMaxResults;
         }
         return toolMaxResults <= 0 ? 5 : toolMaxResults;
-    }
-
-    private void applyJudgeResult(List<Map<String, Object>> rows,
-                                  List<SearchEvidenceJudgeService.ItemJudgement> judgements) {
-        for (int i = 0; i < rows.size(); i++) {
-            SearchEvidenceJudgeService.ItemJudgement judgement = judgements != null && i < judgements.size()
-                    ? judgements.get(i)
-                    : new SearchEvidenceJudgeService.ItemJudgement(
-                    true, List.of(), List.of(), "搜索证据相关性 judge 未返回该条结果", false, "JUDGE_RESULT_MISSING");
-            Map<String, Object> row = rows.get(i);
-            row.put("entityMatch", judgement.entityMatch());
-            row.put("matchedEntities", judgement.matchedEntities());
-            row.put("outOfScopeEntities", judgement.outOfScopeEntities());
-            row.put("relevanceWarning", judgement.relevanceWarning());
-            row.put("relevanceJudged", judgement.relevanceJudged());
-            row.put("relevanceJudgeError", judgement.relevanceJudgeError());
-        }
     }
 
     /** 搜索前固定上报对象，重传时复用同一对象。 */

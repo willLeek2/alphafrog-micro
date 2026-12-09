@@ -300,30 +300,6 @@
         "resolveTodoAlias": true
       }
     },
-    "judge": {
-      "enabled": false,
-      "semanticEnabled": false,
-      "temperature": 0.0,
-      "maxAttempts": 2,
-      "failOpen": true,
-      "blockOnInsufficientEvidence": false,
-      "routes": [
-        {
-          "endpointName": "openrouter",
-          "models": [
-            "openai/gpt-5.2",
-            "moonshotai/kimi-k2.5",
-            "qwen/qwen3-max-thinking"
-          ]
-        },
-        {
-          "endpointName": "fireworks",
-          "models": [
-            "accounts/fireworks/models/kimi-k2p5"
-          ]
-        }
-      ]
-    },
     "multiTurn": {
       "compression": {
         "enabled": true,
