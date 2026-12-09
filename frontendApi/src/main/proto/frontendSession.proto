@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package world.willfrog.alphafrogmicro.frontend.idl;
+
+option java_multiple_files = true;
+option java_package = "world.willfrog.alphafrogmicro.frontend.idl";
+option java_outer_classname = "FrontendSessionProto";
+
+// 用网站登录凭证确认这个人是否仍可视为已登录。
+message ValidateUserSessionRequest {
+  string session_token = 1;
+}
+
+message ValidateUserSessionResponse {
+  bool valid = 1;
+  string user_id = 2;
+  string message = 3;
+}
+
+service FrontendSessionService {
+  rpc ValidateUserSession(ValidateUserSessionRequest) returns (ValidateUserSessionResponse);
+}

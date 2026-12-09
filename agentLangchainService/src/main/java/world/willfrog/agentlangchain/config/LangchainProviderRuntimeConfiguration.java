@@ -20,7 +20,8 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
 @EnableAsync
 @MapperScan({
         "world.willfrog.agent.platform.mapper",
-        "world.willfrog.alphafrogmicro.common.dao"
+        "world.willfrog.alphafrogmicro.common.dao",
+        "world.willfrog.agentlangchain.credit"
 })
 @ComponentScan(basePackages = "world.willfrog.agent.platform")
 @Import({AgentToolsAutoConfiguration.class, NacosConfigBridge.class})
