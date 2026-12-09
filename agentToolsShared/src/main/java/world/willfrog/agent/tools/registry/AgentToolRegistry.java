@@ -1,5 +1,6 @@
 package world.willfrog.agent.tools.registry;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -150,7 +151,8 @@ public final class AgentToolRegistry {
             boolean repeatGuarded,
             RetrySafety retrySafety,
             CreditRule creditRule,
-            boolean weightLimitExempt) {
+            boolean weightLimitExempt,
+            boolean creditExempt) {
 
         public ToolDeclaration {
             if (name == null || name.isBlank()) {
@@ -206,7 +208,7 @@ public final class AgentToolRegistry {
 
         /**
          * 兼容已声明执行方式与任务种类、未声明治理成员的旧调用。
-         * 并发闸门、防重、计费档、权重豁免均关闭；重试分级为 UNSAFE。
+         * 并发闸门、防重、计费档、权重豁免、计费豁免均关闭；重试分级为 UNSAFE。
          */
         public ToolDeclaration(String name, Domain domain, CapabilityGate capabilityGate,
                                Compression compression, String compressionExemptionReason,
@@ -217,7 +219,7 @@ public final class AgentToolRegistry {
             this(name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    false, false, RetrySafety.UNSAFE, CreditRule.DEFAULT, false);
+                    false, false, RetrySafety.UNSAFE, CreditRule.DEFAULT, false, false);
         }
 
         /** 保留已有登记和消费者的十参数构造；未声明依赖不表示检查通过。 */
@@ -236,7 +238,7 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
         }
 
         public ToolDeclaration withRepeatGuarded(boolean repeatGuarded) {
@@ -244,7 +246,7 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
         }
 
         public ToolDeclaration withRetrySafety(RetrySafety retrySafety) {
@@ -252,7 +254,7 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
         }
 
         public ToolDeclaration withCreditRule(CreditRule creditRule) {
@@ -260,7 +262,7 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
         }
 
         public ToolDeclaration withWeightLimitExempt(boolean weightLimitExempt) {
@@ -268,7 +270,15 @@ public final class AgentToolRegistry {
                     name, domain, capabilityGate, compression, compressionExemptionReason,
                     cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
                     dependencies, executionMode, jobKind,
-                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt);
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
+        }
+
+        public ToolDeclaration withCreditExempt(boolean creditExempt) {
+            return new ToolDeclaration(
+                    name, domain, capabilityGate, compression, compressionExemptionReason,
+                    cacheFamily, parallelGroups, batchCountKeys, canonicalSpec, beanClassName,
+                    dependencies, executionMode, jobKind,
+                    concurrencyThrottled, repeatGuarded, retrySafety, creditRule, weightLimitExempt, creditExempt);
         }
     }
 
@@ -304,7 +314,8 @@ public final class AgentToolRegistry {
                     CanonicalSpec.MARKET_ADVANCED, "MarketDataTools", Set.of(Dependency.MARKET_TARGET))),
             weightExemptReadOnly(new ToolDeclaration("checkParallelLimits", Domain.META, CapabilityGate.NONE,
                     Compression.EXEMPT, "元工具，响应体为限流说明且体量小，不进入压缩机制（现状如此）",
-                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.PARALLEL_LIMITS, "MarketDataTools")),
+                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.PARALLEL_LIMITS, "MarketDataTools"))
+                    .withCreditExempt(true),
             guardedReadOnly(new ToolDeclaration("getTradingDaysSummary", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX))),
@@ -390,6 +401,12 @@ public final class AgentToolRegistry {
 
     private static final Map<String, ToolDeclaration> BY_NAME;
 
+    /**
+     * 仅测试线程可见的追加声明。生产底稿 {@link #DECLARATIONS} 仍是不可变 List，
+     * 启动路径不会往这份名单写入。
+     */
+    private static final ThreadLocal<ToolDeclaration> TEST_OVERLAY = new ThreadLocal<>();
+
     static {
         Map<String, ToolDeclaration> byName = new LinkedHashMap<>();
         for (ToolDeclaration declaration : DECLARATIONS) {
@@ -398,13 +415,36 @@ public final class AgentToolRegistry {
             }
         }
         BY_NAME = Collections.unmodifiableMap(byName);
-        ToolCreditRuleLookup.bind(name -> {
-            ToolDeclaration declaration = BY_NAME.get(name);
-            if (declaration == null) {
-                return ToolCreditRuleLookup.DEFAULT;
+        ToolCreditRuleLookup.bind(name -> find(name)
+                .map(declaration -> declaration.creditRule().name())
+                .orElse(ToolCreditRuleLookup.DEFAULT));
+        ToolCreditRuleLookup.bindExempt(name -> find(name)
+                .map(ToolDeclaration::creditExempt)
+                .orElse(false));
+    }
+
+    /**
+     * 仅测试用：在当前线程把一条声明追加进 {@link #find(String)} / {@link #all()} 可见面，
+     * {@code runnable} 结束后还原。生产启动路径不要调用。
+     */
+    public static void withTestDeclaration(ToolDeclaration declaration, Runnable runnable) {
+        if (declaration == null) {
+            throw new IllegalArgumentException("test declaration must not be null");
+        }
+        if (runnable == null) {
+            throw new IllegalArgumentException("test runnable must not be null");
+        }
+        ToolDeclaration previous = TEST_OVERLAY.get();
+        TEST_OVERLAY.set(declaration);
+        try {
+            runnable.run();
+        } finally {
+            if (previous == null) {
+                TEST_OVERLAY.remove();
+            } else {
+                TEST_OVERLAY.set(previous);
             }
-            return declaration.creditRule().name();
-        });
+        }
     }
 
     private static ToolDeclaration readOnly(ToolDeclaration declaration) {
@@ -432,28 +472,51 @@ public final class AgentToolRegistry {
     private AgentToolRegistry() {
     }
 
-    /** 全部声明（登记顺序）。 */
+    /** 全部声明（登记顺序）。当前线程若有测试追加项，一并返回。 */
     public static Collection<ToolDeclaration> all() {
-        return DECLARATIONS;
+        ToolDeclaration overlay = TEST_OVERLAY.get();
+        if (overlay == null) {
+            return DECLARATIONS;
+        }
+        List<ToolDeclaration> combined = new ArrayList<>(DECLARATIONS.size() + 1);
+        boolean replaced = false;
+        for (ToolDeclaration declaration : DECLARATIONS) {
+            if (declaration.name().equals(overlay.name())) {
+                combined.add(overlay);
+                replaced = true;
+            } else {
+                combined.add(declaration);
+            }
+        }
+        if (!replaced) {
+            combined.add(overlay);
+        }
+        return Collections.unmodifiableList(combined);
     }
 
-    /** 生产声明面工具名集合（登记顺序的不可变副本）。 */
+    /** 生产声明面工具名集合（登记顺序的不可变副本）。当前线程若有测试追加项，一并计入。 */
     public static Set<String> declaredToolNames() {
-        return Collections.unmodifiableSet(new LinkedHashSet<>(BY_NAME.keySet()));
+        LinkedHashSet<String> names = new LinkedHashSet<>(BY_NAME.keySet());
+        ToolDeclaration overlay = TEST_OVERLAY.get();
+        if (overlay != null) {
+            names.add(overlay.name());
+        }
+        return Collections.unmodifiableSet(names);
     }
 
-    /** 按名查声明；未登记返回 empty。 */
+    /** 按名查声明；未登记返回 empty。当前线程的测试追加项优先。 */
     public static Optional<ToolDeclaration> find(String name) {
+        ToolDeclaration overlay = TEST_OVERLAY.get();
+        if (overlay != null && overlay.name().equals(name)) {
+            return Optional.of(overlay);
+        }
         return Optional.ofNullable(BY_NAME.get(name));
     }
 
-    /** 按名取声明；未登记直接失败（fail-closed）。 */
+    /** 按名取声明；未登记直接失败（出问题就拒绝继续）。 */
     public static ToolDeclaration require(String name) {
-        ToolDeclaration declaration = BY_NAME.get(name);
-        if (declaration == null) {
-            throw new IllegalArgumentException("tool not declared in AgentToolRegistry: " + name);
-        }
-        return declaration;
+        return find(name).orElseThrow(() ->
+                new IllegalArgumentException("tool not declared in AgentToolRegistry: " + name));
     }
 
     /** 指定压缩资格的工具名集合。 */
@@ -531,7 +594,7 @@ public final class AgentToolRegistry {
      * 要一并修改。</p>
      */
     public static ExecutionMode executionMode(String name) {
-        ToolDeclaration declaration = BY_NAME.get(name);
+        ToolDeclaration declaration = find(name).orElse(null);
         return declaration == null ? ExecutionMode.INLINE : declaration.executionMode();
     }
 
@@ -541,7 +604,7 @@ public final class AgentToolRegistry {
      * <p>等待组挂起语句与任务表查询只读这一份声明，不在 SQL 或 Java 里再写工具名分支。</p>
      */
     public static AsyncToolTaskKind jobKind(String name) {
-        ToolDeclaration declaration = BY_NAME.get(name);
+        ToolDeclaration declaration = find(name).orElse(null);
         return declaration == null ? null : declaration.jobKind();
     }
 
@@ -605,6 +668,17 @@ public final class AgentToolRegistry {
         Set<String> names = new LinkedHashSet<>();
         for (ToolDeclaration declaration : DECLARATIONS) {
             if (declaration.weightLimitExempt()) {
+                names.add(declaration.name());
+            }
+        }
+        return Collections.unmodifiableSet(names);
+    }
+
+    /** 免按次工具执行计费的工具名集合。 */
+    public static Set<String> namesCreditExempt() {
+        Set<String> names = new LinkedHashSet<>();
+        for (ToolDeclaration declaration : DECLARATIONS) {
+            if (declaration.creditExempt()) {
                 names.add(declaration.name());
             }
         }

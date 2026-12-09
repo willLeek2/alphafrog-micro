@@ -21,6 +21,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -32,7 +33,8 @@ import static org.mockito.Mockito.when;
 
 /**
  * queryDataset 在进程内 DuckDB 上的行为：挂载 CSV / JSON、行数截断、语句超时、
- * 关闭外部文件后拒绝读本机路径、同一用户同时只允许一条查询。
+ * 关闭外部文件后拒绝读本机路径、同一用户同时只允许一条查询、
+ * BACKGROUND 档行数上限、连接内存上限、进程内并发配额。
  */
 class DatasetQueryToolsTest {
 
@@ -172,6 +174,91 @@ class DatasetQueryToolsTest {
 
         first.get(60, TimeUnit.SECONDS);
         pool.shutdownNow();
+    }
+
+    @Test
+    void concurrentQuotaRejectsSecondUserThenReleasesSlot() throws Exception {
+        Path csv = tempDir.resolve("t.csv");
+        Files.writeString(csv, "id,value\n1,10\n2,20\n");
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forDataset(1, "d1", csv.toString(), "x", "t.csv");
+        when(registry.findDatasetByNumber(RUN_ID, 1)).thenReturn(Optional.of(entry));
+        tools.configureMaxConcurrentQueries(1);
+        ReflectionTestUtils.setField(tools, "statementTimeoutOverrideSeconds", 30);
+
+        String userA = "user-slot-a";
+        String userB = "user-slot-b";
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        CountDownLatch started = new CountDownLatch(1);
+        Future<String> first = pool.submit(() -> {
+            AgentContext.setRunId(RUN_ID);
+            AgentContext.setUserId(userA);
+            try {
+                started.countDown();
+                return tools.queryDataset(slowSql(), "1", "INTERACTIVE");
+            } finally {
+                AgentContext.clear();
+            }
+        });
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        Semaphore slots = (Semaphore) ReflectionTestUtils.getField(tools, "querySlots");
+        long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (slots != null && slots.availablePermits() != 0 && System.nanoTime() < waitUntil) {
+            Thread.sleep(10);
+        }
+        assertTrue(slots != null && slots.availablePermits() == 0, "第一条查询应已占用并发配额");
+
+        AgentContext.setUserId(userB);
+        JsonNode second = read(tools.queryDataset("SELECT * FROM t1", "1", "INTERACTIVE"));
+        assertFalse(second.path("ok").asBoolean(), second.toString());
+        assertEquals("QUERY_SLOTS_BUSY", second.path("error").path("code").asText());
+
+        first.get(60, TimeUnit.SECONDS);
+
+        JsonNode retry = read(tools.queryDataset("SELECT * FROM t1", "1", "INTERACTIVE"));
+        assertTrue(retry.path("ok").asBoolean(), retry.toString());
+        assertEquals(2, retry.path("row_count").asInt());
+        pool.shutdownNow();
+    }
+
+    @Test
+    void backgroundTierTruncatesAfter1000Rows() throws Exception {
+        StringJoiner csv = new StringJoiner("\n");
+        csv.add("id,value");
+        for (int i = 1; i <= 1200; i++) {
+            csv.add(i + "," + (i * 10));
+        }
+        Path file = tempDir.resolve("background.csv");
+        Files.writeString(file, csv + "\n");
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forDataset(
+                1, "d1", file.toString(), "x", "background.csv");
+        when(registry.findDatasetByNumber(RUN_ID, 1)).thenReturn(Optional.of(entry));
+
+        JsonNode body = read(tools.queryDataset("SELECT * FROM t1", "1", "BACKGROUND"));
+
+        assertTrue(body.path("ok").asBoolean(), body.toString());
+        assertTrue(body.path("truncated").asBoolean());
+        assertEquals(1000, body.path("row_count").asInt());
+        assertEquals(1000, body.path("row_cap").asInt());
+        assertEquals(1000, body.path("rows").size());
+    }
+
+    @Test
+    void memoryLimitIsWrittenToEngineConnection() throws Exception {
+        Path csv = tempDir.resolve("t.csv");
+        Files.writeString(csv, "id,value\n1,10\n");
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forDataset(1, "d1", csv.toString(), "x", "t.csv");
+        when(registry.findDatasetByNumber(RUN_ID, 1)).thenReturn(Optional.of(entry));
+        ReflectionTestUtils.setField(tools, "memoryLimitMb", 128);
+
+        JsonNode body = read(tools.queryDataset(
+                "SELECT current_setting('memory_limit') AS memory_limit", "1", "INTERACTIVE"));
+
+        assertTrue(body.path("ok").asBoolean(), body.toString());
+        assertEquals(1, body.path("row_count").asInt());
+        String value = body.path("rows").get(0).get(0).asText().replace(" ", "").toLowerCase();
+        // DuckDB 把连接属性 128MB 显示成 122.0 MiB（十进制 MB 换成二进制 MiB）。
+        assertTrue(value.contains("122") || value.contains("128"),
+                "连接属性 memory_limit=128MB 应写入引擎，实际 " + value);
     }
 
     @Test

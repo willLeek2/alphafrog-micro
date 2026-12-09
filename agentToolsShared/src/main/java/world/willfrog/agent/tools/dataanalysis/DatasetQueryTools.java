@@ -44,6 +44,10 @@ import java.util.concurrent.TimeUnit;
  * 再执行用户语句。保护共六层：连接级内存上限、守护线程到点取消（取消发生在结果返回给用户之前）、
  * 档位行数上限、同一用户同时仅一条查询、进程内并发查询总数上限、外部文件访问单向关闭
  * （用户语句读写本机文件被引擎拒绝，且该设置运行期不能重新放开）。</p>
+ *
+ * <p>同一用户同时仅一条查询只在本进程内生效，实现是本类的 {@code activeUserQueries}
+ * （进程内会话占用标记）。多实例部署时，每个实例可以各自接受该用户的一条查询。
+ * 本工具使用进程内标记，不接数据库咨询锁，也不做跨实例互斥。</p>
  */
 @Component
 @Slf4j
@@ -108,6 +112,12 @@ public class DatasetQueryTools {
     @jakarta.annotation.PostConstruct
     void initQuerySlots() {
         querySlots = new Semaphore(Math.max(1, maxConcurrentQueries));
+    }
+
+    /** 单测重设进程内并发查询总数上限并重建闸门。生产路径走装配后的 {@link #initQuerySlots()}。 */
+    void configureMaxConcurrentQueries(int maxConcurrent) {
+        this.maxConcurrentQueries = Math.max(1, maxConcurrent);
+        initQuerySlots();
     }
 
     /** 写给模型的完整说明只维护在 classpath 权威文件里，目录构建时覆盖成权威正文。 */

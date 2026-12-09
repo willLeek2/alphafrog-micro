@@ -6,6 +6,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.redis.core.SetOperations;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
@@ -161,6 +166,66 @@ class MarketDataSpecialAssetToolsTest {
                 anyString(), anyString(), anyList(), anyList(), any());
         verify(datasetRegistry, never()).registerDataset(eq("cb_daily"), anyString(), anyString(),
                 anyString(), anyList(), anyString(), anyInt());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void cbDailyFindReusableAndRegisterUseTheSameQueryKeyFiveTuple() throws Exception {
+        StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        SetOperations<String, String> setOps = mock(SetOperations.class);
+        when(redisTemplate.opsForValue()).thenReturn(valueOps);
+        when(redisTemplate.opsForSet()).thenReturn(setOps);
+        when(valueOps.get(anyString())).thenReturn(null);
+
+        DatasetRegistry realRegistry = new DatasetRegistry(
+                redisTemplate, mock(ApplicationEventPublisher.class));
+        ReflectionTestUtils.setField(realRegistry, "enabled", true);
+        ReflectionTestUtils.setField(realRegistry, "ttlSeconds", 3600L);
+        ReflectionTestUtils.setField(realRegistry, "allowRangeReuse", false);
+        ReflectionTestUtils.setField(realRegistry, "databaseFetchedPath", "/tmp/req06-special-asset-query-key");
+
+        AgentLlmLocalConfigLoader localConfigLoader = mock(AgentLlmLocalConfigLoader.class);
+        when(localConfigLoader.current()).thenReturn(Optional.empty());
+        when(datasetWriter.isEnabled()).thenReturn(true);
+        when(datasetWriter.writeDataset(eq("cb_daily"), anyString(), eq("110059.SH"),
+                eq("20240101"), eq("20240331"), anyList(), eq(CB_DAILY_HEADERS), any()))
+                .thenReturn("ds-cb-key");
+        when(stockService.getCbDailyByTsCodeAndDateRange(any()))
+                .thenReturn(DomesticCbDailyByTsCodeAndDateRangeResponse.newBuilder()
+                        .addItems(CbDailyItem.newBuilder()
+                                .setTsCode("110059.SH")
+                                .setTradeDate(20240102L)
+                                .setClose(128.5)
+                                .build())
+                        .build());
+
+        MarketDataTools support = configure(new MarketDataTools(
+                datasetWriter, realRegistry, null, localConfigLoader,
+                new AgentLlmProperties(), objectMapper));
+        ReflectionTestUtils.setField(support, "domesticStockService", stockService);
+        MarketDataSpecialAssetTools realRegistryTools = new MarketDataSpecialAssetTools(
+                stockService, datasetWriter, realRegistry, support);
+
+        String json = realRegistryTools.getSpecialAssetDaily(
+                "110059.SH", "cb", "20240101", "20240331");
+        Map<String, Object> parsed = parse(json);
+        assertEquals(Boolean.TRUE, parsed.get("ok"));
+        assertEquals("created", dataOf(parsed).get("source"));
+
+        String expectedQueryKey = ReflectionTestUtils.invokeMethod(
+                realRegistry, "buildQueryKey",
+                "cb_daily", "110059.SH", "20240101", "20240331", CB_DAILY_HEADERS);
+        String expectedMetaKey = "dataset:meta:" + expectedQueryKey;
+
+        ArgumentCaptor<String> getKeyCaptor = ArgumentCaptor.forClass(String.class);
+        verify(valueOps).get(getKeyCaptor.capture());
+        ArgumentCaptor<String> setKeyCaptor = ArgumentCaptor.forClass(String.class);
+        verify(valueOps).set(setKeyCaptor.capture(), anyString());
+
+        assertEquals(expectedMetaKey, getKeyCaptor.getValue());
+        assertEquals(expectedMetaKey, setKeyCaptor.getValue());
+        assertEquals(getKeyCaptor.getValue(), setKeyCaptor.getValue());
     }
 
     private Map<String, Object> parse(String json) throws Exception {

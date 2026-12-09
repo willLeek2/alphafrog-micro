@@ -15,8 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 治理成员登记即生效：一条独立声明不必写入生产名单，
- * 五个消费方里本模块能直接调用的纯函数按字段认出成员。
+ * 治理成员登记即生效：测试线程往登记表追加一条声明后，
+ * 本模块能直接调用的纯函数按工具名认出成员；测完还原。
  */
 class AgentToolRegistryGovernanceMembersTest {
 
@@ -30,6 +30,8 @@ class AgentToolRegistryGovernanceMembersTest {
                 AgentToolRegistry.require("executePython").creditRule());
         assertTrue(AgentToolRegistry.require("searchWeb").weightLimitExempt());
         assertTrue(AgentToolRegistry.require("checkParallelLimits").weightLimitExempt());
+        assertTrue(AgentToolRegistry.require("checkParallelLimits").creditExempt());
+        assertFalse(AgentToolRegistry.require("getStockDaily").creditExempt());
         assertTrue(AgentToolRegistry.require("queryMarketDb").repeatGuarded());
         assertEquals(AgentToolRegistry.RetrySafety.READ_ONLY,
                 AgentToolRegistry.require("getSpecialAssetDaily").retrySafety());
@@ -38,7 +40,7 @@ class AgentToolRegistryGovernanceMembersTest {
     }
 
     @Test
-    void syntheticDeclaration_isRecognizedByWeightedLimitAndCreditHelpers() {
+    void appendedDeclaration_isRecognizedByNameByWeightedLimitAndCreditHelpers() {
         AgentToolRegistry.ToolDeclaration synthetic = new AgentToolRegistry.ToolDeclaration(
                 "syntheticGovTool",
                 AgentToolRegistry.Domain.META,
@@ -54,23 +56,33 @@ class AgentToolRegistryGovernanceMembersTest {
                 .withRepeatGuarded(true)
                 .withRetrySafety(AgentToolRegistry.RetrySafety.IDEMPOTENT)
                 .withCreditRule(AgentToolRegistry.CreditRule.EXECUTE_PYTHON)
-                .withWeightLimitExempt(true);
+                .withWeightLimitExempt(true)
+                .withCreditExempt(true);
 
-        assertTrue(synthetic.concurrencyThrottled());
-        assertTrue(synthetic.repeatGuarded());
-        assertEquals(AgentToolRegistry.RetrySafety.IDEMPOTENT, synthetic.retrySafety());
-        assertEquals(AgentToolRegistry.CreditRule.EXECUTE_PYTHON, synthetic.creditRule());
-        assertTrue(ToolWeightedLimitService.isWeightLimitExempt(synthetic));
-        assertEquals(2, ToolWeightedLimitService.countBatchItems(
-                synthetic.batchCountKeys(), Map.of("query", "a|b"), new ObjectMapper()));
+        AgentToolRegistry.withTestDeclaration(synthetic, () -> {
+            assertTrue(AgentToolRegistry.find("syntheticGovTool").isPresent());
+            assertTrue(AgentToolRegistry.all().stream()
+                    .anyMatch(declaration -> "syntheticGovTool".equals(declaration.name())));
+            assertEquals(synthetic, AgentToolRegistry.find("syntheticGovTool").orElseThrow());
+            assertTrue(ToolWeightedLimitService.isWeightLimitExempt("syntheticGovTool"));
+            assertEquals(2, ToolWeightedLimitService.countBatchItems(
+                    AgentToolRegistry.find("syntheticGovTool").orElseThrow().batchCountKeys(),
+                    Map.of("query", "a|b"), new ObjectMapper()));
+            assertEquals(ToolCreditRuleLookup.EXECUTE_PYTHON, ToolCreditRuleLookup.of("syntheticGovTool"));
+            assertTrue(ToolCreditRuleLookup.isCreditExempt("syntheticGovTool"));
 
-        AgentCreditService credits = new AgentCreditService(
-                null, null, null, null, null, null, new ObjectMapper());
-        ReflectionTestUtils.setField(credits, "defaultToolCost", 1);
-        ReflectionTestUtils.setField(credits, "executePythonCost", 5);
-        assertEquals(5, credits.calculateToolCreditsForRule(synthetic.creditRule().name(), false));
-        assertEquals(1, credits.calculateToolCreditsForRule(
-                AgentToolRegistry.CreditRule.DEFAULT.name(), false));
+            AgentCreditService credits = new AgentCreditService(
+                    null, null, null, null, null, null, new ObjectMapper());
+            ReflectionTestUtils.setField(credits, "defaultToolCost", 1);
+            ReflectionTestUtils.setField(credits, "executePythonCost", 5);
+            assertEquals(5, credits.calculateToolCredits("syntheticGovTool", false));
+            assertEquals(1, credits.calculateToolCredits("getStockDaily", false));
+        });
+
+        assertTrue(AgentToolRegistry.find("syntheticGovTool").isEmpty());
+        assertFalse(ToolWeightedLimitService.isWeightLimitExempt("syntheticGovTool"));
+        assertEquals(ToolCreditRuleLookup.DEFAULT, ToolCreditRuleLookup.of("syntheticGovTool"));
+        assertFalse(ToolCreditRuleLookup.isCreditExempt("syntheticGovTool"));
     }
 
     @Test
@@ -78,6 +90,7 @@ class AgentToolRegistryGovernanceMembersTest {
         assertTrue(AgentToolRegistry.find("futureWriteTool").isEmpty());
         assertFalse(ToolWeightedLimitService.isWeightLimitExempt("futureWriteTool"));
         assertEquals(ToolCreditRuleLookup.DEFAULT, ToolCreditRuleLookup.of("futureWriteTool"));
+        assertFalse(ToolCreditRuleLookup.isCreditExempt("futureWriteTool"));
         assertEquals(1, ToolWeightedLimitService.countBatchItems(
                 AgentToolRegistry.BatchCountKeys.NONE, Map.of("query", "a|b"), new ObjectMapper()));
     }
@@ -86,5 +99,7 @@ class AgentToolRegistryGovernanceMembersTest {
     void registryBind_exposesExecutePythonCreditRuleByName() {
         assertEquals(ToolCreditRuleLookup.EXECUTE_PYTHON, ToolCreditRuleLookup.of("executePython"));
         assertEquals(ToolCreditRuleLookup.DEFAULT, ToolCreditRuleLookup.of("getStockDaily"));
+        assertTrue(ToolCreditRuleLookup.isCreditExempt("checkParallelLimits"));
+        assertFalse(ToolCreditRuleLookup.isCreditExempt("getStockDaily"));
     }
 }

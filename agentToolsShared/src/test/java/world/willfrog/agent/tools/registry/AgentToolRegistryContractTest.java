@@ -332,6 +332,14 @@ class AgentToolRegistryContractTest {
         assertEquals(AgentToolRegistry.RetrySafety.UNSAFE, declaration.retrySafety());
         assertEquals(AgentToolRegistry.CreditRule.DEFAULT, declaration.creditRule());
         assertEquals(false, declaration.weightLimitExempt());
+        assertEquals(false, declaration.creditExempt());
         assertEquals(AgentToolRegistry.ExecutionMode.INLINE, declaration.executionMode());
+    }
+
+    @Test
+    void creditExempt_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("checkParallelLimits"), AgentToolRegistry.namesCreditExempt());
+        assertEquals(true, AgentToolRegistry.require("checkParallelLimits").creditExempt());
+        assertEquals(false, AgentToolRegistry.require("getStockDaily").creditExempt());
     }
 }

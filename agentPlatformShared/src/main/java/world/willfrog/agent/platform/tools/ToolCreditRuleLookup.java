@@ -19,6 +19,9 @@ public final class ToolCreditRuleLookup {
     private static final AtomicReference<Function<String, String>> RESOLVER =
             new AtomicReference<>(name -> DEFAULT);
 
+    private static final AtomicReference<Function<String, Boolean>> EXEMPT_RESOLVER =
+            new AtomicReference<>(name -> Boolean.FALSE);
+
     private ToolCreditRuleLookup() {
     }
 
@@ -27,9 +30,15 @@ public final class ToolCreditRuleLookup {
         RESOLVER.set(Objects.requireNonNull(resolver, "credit rule resolver"));
     }
 
-    /** 测试用：恢复成未绑定状态，所有工具都走 DEFAULT。 */
+    /** 由工具登记表在类加载时绑定计费豁免查询；传入 null 会失败。 */
+    public static void bindExempt(Function<String, Boolean> resolver) {
+        EXEMPT_RESOLVER.set(Objects.requireNonNull(resolver, "credit exempt resolver"));
+    }
+
+    /** 测试用：恢复成未绑定状态，所有工具都走 DEFAULT，计费豁免为 false。 */
     public static void reset() {
         RESOLVER.set(name -> DEFAULT);
+        EXEMPT_RESOLVER.set(name -> Boolean.FALSE);
     }
 
     /**
@@ -41,5 +50,15 @@ public final class ToolCreditRuleLookup {
         }
         String rule = RESOLVER.get().apply(toolName);
         return rule == null || rule.isBlank() ? DEFAULT : rule;
+    }
+
+    /**
+     * 该工具是否免按次工具执行计费。空名字或未登记为 false。
+     */
+    public static boolean isCreditExempt(String toolName) {
+        if (toolName == null || toolName.isBlank()) {
+            return false;
+        }
+        return Boolean.TRUE.equals(EXEMPT_RESOLVER.get().apply(toolName));
     }
 }

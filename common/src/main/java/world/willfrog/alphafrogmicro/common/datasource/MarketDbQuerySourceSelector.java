@@ -4,18 +4,19 @@ import javax.sql.DataSource;
 import java.util.Objects;
 
 /**
- * 行情库查询的连接选择：开关打开时使用独立只读连接池，关闭时回落 agent 主库。
+ * 行情库查询的连接选择：开关打开且专用只读连接已装配时使用该连接。
  *
- * <p>选择逻辑原先长在工具类里（各自注入两个数据源再分叉），下沉到这里后，
- * 消费方只面对一个入口：{@link #activeSource()} 返回本次查询应使用的数据源
- * 与它是否为专用只读连接。两个数据源都允许缺席（例如单测环境），缺席时
- * {@link #available()} 返回 false，调用方据此给出自己的失败语义。</p>
+ * <p>开关关闭，或开关打开但专用连接缺席时，{@link #available()} 返回 false。
+ * 这两种情况都拒绝回落到 agent 主库。消费方只面对一个入口：
+ * {@link #activeSource()} 返回本次查询应使用的专用只读数据源。
+ * 构造参数里的主库引用只用于兼容既有装配，选择逻辑不再使用它。</p>
  */
 public final class MarketDbQuerySourceSelector {
 
     /** 本次查询应使用的数据源与连接性质。 */
     public record ActiveSource(DataSource dataSource, boolean dedicatedReadOnly) {}
 
+    /** 历史构造参数：选择逻辑不再回落到该主库。 */
     private final DataSource mainSource;
     private final DataSource marketReadSource;
     private final boolean marketReadEnabled;
@@ -28,33 +29,24 @@ public final class MarketDbQuerySourceSelector {
         this.marketReadEnabled = marketReadEnabled;
     }
 
-    /** 两类连接是否至少有一类装配可用。 */
+    /** 开关打开且专用只读连接已装配时为 true；关闭或专用连接缺席时为 false，不抛异常。 */
     public boolean available() {
-        return activeSourceOrNull() != null;
+        return marketReadEnabled && marketReadSource != null;
     }
 
     /**
-     * 返回本次查询应使用的数据源。
+     * 返回本次查询应使用的专用只读数据源。
      *
-     * @throws IllegalStateException 开关打开但专用连接没有装配，或两类连接都不存在
+     * @throws IllegalStateException 开关关闭（拒绝回落到 agent 主库），或开关打开但专用连接没有装配
      */
     public ActiveSource activeSource() {
-        ActiveSource source = activeSourceOrNull();
-        if (source == null) {
+        if (!marketReadEnabled) {
+            throw new IllegalStateException("行情只读库未启用，拒绝回落到 agent 主库");
+        }
+        if (marketReadSource == null) {
             throw new IllegalStateException("market db query source is not wired");
         }
-        return source;
-    }
-
-    private ActiveSource activeSourceOrNull() {
-        if (marketReadEnabled) {
-            if (marketReadSource == null) {
-                throw new IllegalStateException(
-                        "alphafrog.market-read.enabled=true but marketReadDataSource is missing");
-            }
-            return new ActiveSource(marketReadSource, true);
-        }
-        return mainSource == null ? null : new ActiveSource(mainSource, false);
+        return new ActiveSource(marketReadSource, true);
     }
 
     @Override

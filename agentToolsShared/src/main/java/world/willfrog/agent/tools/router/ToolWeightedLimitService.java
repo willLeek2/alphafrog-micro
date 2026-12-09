@@ -30,9 +30,12 @@ import java.util.concurrent.TimeUnit;
  * 公共观测 endpoint。许可排队窗口见 {@link #DEFAULT_ACQUIRE_WAIT_SECONDS}。</p>
  *
  * <p>排队发生在调用方已经持有上游工具并发闸门（Langchain4j 侧的并发信号量）期间。
- * 上游闸门现行零等待：拿不到许可立刻失败。本方法给单次工具调用新增的最坏等待
- * 就是 {@link #DEFAULT_ACQUIRE_WAIT_SECONDS} 秒（配置 {@code acquireWaitSeconds}
- * 为正数时用配置值覆盖）。</p>
+ * 上游闸门 {@code LangchainToolConcurrencyThrottle} 开关默认关闭
+ * （{@code agent.langchain.tool.throttle.enabled} 默认 {@code false}），关闭时不排队、立即放行。
+ * 开关打开时该闸门默认最多等待 60 秒（{@code timeout-seconds} 默认 60）。
+ * 本方法再叠加权重许可排队窗口 {@link #DEFAULT_ACQUIRE_WAIT_SECONDS} 秒
+ * （配置 {@code acquireWaitSeconds} 为正数时用配置值覆盖）。
+ * 因此闸门开关打开时，单次工具调用最坏等待是上游闸门 60 秒加上本窗口 3 秒。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -92,6 +95,14 @@ public class ToolWeightedLimitService {
             return Optional.empty();
         }
         return Optional.of(new WeightLease(effectiveWeight, activeSemaphore, waitMillis));
+    }
+
+    /**
+     * 当前配置解析出的排队等待秒数。配置为空、0、负数时返回
+     * {@link #DEFAULT_ACQUIRE_WAIT_SECONDS}。
+     */
+    public int currentAcquireWaitSeconds() {
+        return resolveAcquireWaitSeconds(resolveConfig());
     }
 
     private int resolveAcquireWaitSeconds(AgentLlmProperties.ToolWeightedLimit config) {

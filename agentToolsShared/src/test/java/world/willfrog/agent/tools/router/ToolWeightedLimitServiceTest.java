@@ -64,6 +64,15 @@ class ToolWeightedLimitServiceTest {
     }
 
     @Test
+    void acquireWaitSeconds_nullZeroOrNegative_usesDefaultThree() {
+        assertEquals(ToolWeightedLimitService.DEFAULT_ACQUIRE_WAIT_SECONDS,
+                newService(2, 2, null).currentAcquireWaitSeconds());
+        assertEquals(3, newService(2, 2, 0).currentAcquireWaitSeconds());
+        assertEquals(3, newService(2, 2, -5).currentAcquireWaitSeconds());
+        assertEquals(1, newService(2, 2, 1).currentAcquireWaitSeconds());
+    }
+
+    @Test
     void noopLease_waitMillisIsZero() {
         AgentLlmProperties properties = new AgentLlmProperties();
         properties.getRuntime().getParallel().getToolWeightedLimit().setEnabled(false);

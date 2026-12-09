@@ -68,6 +68,7 @@ class AgentCreditServiceThrottleFilterTest {
                 "executePython".equalsIgnoreCase(name)
                         ? ToolCreditRuleLookup.EXECUTE_PYTHON
                         : ToolCreditRuleLookup.DEFAULT);
+        ToolCreditRuleLookup.bindExempt(name -> "checkParallelLimits".equals(name));
         lenient().when(modelCatalogService.resolveBaseRate(anyString())).thenReturn(0.0D);
     }
 
@@ -93,6 +94,16 @@ class AgentCreditServiceThrottleFilterTest {
         AgentRunEvent event = toolCallFinishedEvent(
                 "{\"tool_name\":\"checkParallelLimits\",\"cacheHit\":false}");
         assertEquals(0, service.calculateRunTotalCredits(run, List.of(event), ""));
+        assertEquals(true, ToolCreditRuleLookup.isCreditExempt("checkParallelLimits"));
+    }
+
+    @Test
+    void ordinaryTool_isNotCreditExempt() {
+        assertEquals(false, ToolCreditRuleLookup.isCreditExempt("getStockInfo"));
+        AgentRun run = emptyRun();
+        AgentRunEvent event = toolCallFinishedEvent(
+                "{\"tool_name\":\"getStockInfo\",\"cacheHit\":false}");
+        assertEquals(1, service.calculateRunTotalCredits(run, List.of(event), ""));
     }
 
     @Test

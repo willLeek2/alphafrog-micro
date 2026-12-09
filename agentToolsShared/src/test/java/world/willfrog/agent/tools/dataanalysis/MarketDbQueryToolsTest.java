@@ -23,19 +23,24 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
  * queryMarketDb 的管理员开关、连接装配与只读 SQL 执行。
  *
- * <p>CTE / 子查询 / 行数截断走内嵌 DuckDB：执行器会发 PostgreSQL 的
- * {@code SET LOCAL statement_timeout}，测试连接把这条语句吞掉，其余语句仍由 DuckDB 执行。</p>
+ * <p>CTE / 子查询 / 行数截断 / 系统目录走内嵌 DuckDB：执行器会发 PostgreSQL 的
+ * {@code SET LOCAL statement_timeout}，测试连接把这条语句吞掉，其余语句仍由 DuckDB 执行。
+ * 只读事务与语句超时用记录型连接和 JDBC 异常映射覆盖执行器真逻辑。</p>
  */
 class MarketDbQueryToolsTest {
 
@@ -85,8 +90,7 @@ class MarketDbQueryToolsTest {
     @Test
     void cteAndSubqueryRunOnEmbeddedDuckDb() throws Exception {
         installAdminRun();
-        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector",
-                new MarketDbQuerySourceSelector(embeddedDuckDb(), null, false));
+        installDedicatedDuckDb();
 
         JsonNode cte = read(tools.queryMarketDb(
                 "WITH x AS (SELECT 1 AS n) SELECT * FROM x", "INTERACTIVE"));
@@ -103,8 +107,7 @@ class MarketDbQueryToolsTest {
     @Test
     void interactiveTierTruncatesLargeResult() throws Exception {
         installAdminRun();
-        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector",
-                new MarketDbQuerySourceSelector(embeddedDuckDb(), null, false));
+        installDedicatedDuckDb();
 
         JsonNode body = read(tools.queryMarketDb(
                 "SELECT i FROM range(200) t(i)", "INTERACTIVE"));
@@ -113,6 +116,103 @@ class MarketDbQueryToolsTest {
         assertTrue(body.path("truncated").asBoolean());
         assertEquals(100, body.path("row_count").asInt());
         assertEquals(100, body.path("rows").size());
+    }
+
+    @Test
+    void marketReadDisabledRejectsEvenWhenMainSourceExists() throws Exception {
+        installAdminRun();
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector",
+                new MarketDbQuerySourceSelector(embeddedDuckDb(), embeddedDuckDb(), false));
+
+        JsonNode body = read(tools.queryMarketDb("SELECT 1", "INTERACTIVE"));
+
+        assertFalse(body.path("ok").asBoolean(), body.toString());
+        assertEquals("MARKET_DB_UNAVAILABLE", body.path("error").path("code").asText());
+    }
+
+    @Test
+    void selectorDisabledDoesNotFallBackToMainSource() {
+        DataSource main = mock(DataSource.class);
+        DataSource market = mock(DataSource.class);
+        MarketDbQuerySourceSelector selector = new MarketDbQuerySourceSelector(main, market, false);
+        assertFalse(selector.available());
+        IllegalStateException thrown = assertThrows(IllegalStateException.class, selector::activeSource);
+        assertEquals("行情只读库未启用，拒绝回落到 agent 主库", thrown.getMessage());
+    }
+
+    @Test
+    void selectorEnabledWithoutDedicatedSourceAvailableIsFalse() {
+        DataSource main = mock(DataSource.class);
+        MarketDbQuerySourceSelector selector = new MarketDbQuerySourceSelector(main, null, true);
+        assertFalse(selector.available());
+    }
+
+    @Test
+    void selectorEnabledReturnsDedicatedSource() {
+        DataSource main = mock(DataSource.class);
+        DataSource market = mock(DataSource.class);
+        MarketDbQuerySourceSelector selector = new MarketDbQuerySourceSelector(main, market, true);
+        assertTrue(selector.available());
+        MarketDbQuerySourceSelector.ActiveSource active = selector.activeSource();
+        assertEquals(market, active.dataSource());
+        assertTrue(active.dedicatedReadOnly());
+    }
+
+    @Test
+    void executeSetsConnectionReadOnly() throws Exception {
+        installAdminRun();
+        AtomicBoolean readOnlyObserved = new AtomicBoolean(false);
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector",
+                new MarketDbQuerySourceSelector(null, embeddedDuckDb(readOnlyObserved), true));
+
+        JsonNode body = read(tools.queryMarketDb("SELECT 1 AS n", "INTERACTIVE"));
+
+        assertTrue(body.path("ok").asBoolean(), body.toString());
+        assertTrue(readOnlyObserved.get(), "执行器应在查询前把连接设为只读");
+        assertEquals(1, body.path("row_count").asInt());
+    }
+
+    @Test
+    void timeoutSqlStateReturnsStatementTimeoutWithoutRows() throws Exception {
+        installAdminRun();
+        DataSource dataSource = mock(DataSource.class);
+        Connection connection = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        when(dataSource.getConnection()).thenReturn(connection);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(anyString())).thenThrow(
+                new SQLException("canceling statement due to statement timeout", "57014"));
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector",
+                new MarketDbQuerySourceSelector(null, dataSource, true));
+
+        JsonNode body = read(tools.queryMarketDb("SELECT 1", "INTERACTIVE"));
+
+        assertFalse(body.path("ok").asBoolean(), body.toString());
+        assertEquals("STATEMENT_TIMEOUT", body.path("error").path("code").asText());
+        assertTrue(body.path("data").isEmpty() || !body.path("data").has("rows")
+                || body.path("data").path("rows").isEmpty());
+        verify(connection).setReadOnly(true);
+        verify(statement).setQueryTimeout(30);
+    }
+
+    @Test
+    void informationSchemaQueryGoesThroughExecutor() throws Exception {
+        installAdminRun();
+        installDedicatedDuckDb();
+
+        JsonNode body = read(tools.queryMarketDb(
+                "SELECT schema_name FROM information_schema.schemata",
+                "INTERACTIVE"));
+
+        assertTrue(body.path("ok").asBoolean(), body.toString());
+        assertTrue(body.path("row_count").asInt() >= 1, body.toString());
+        String columns = body.path("columns").toString().toLowerCase();
+        assertTrue(columns.contains("schema_name"), columns);
+    }
+
+    private void installDedicatedDuckDb() {
+        ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector",
+                new MarketDbQuerySourceSelector(null, embeddedDuckDb(), true));
     }
 
     private void installAdminRun() {
@@ -131,10 +231,14 @@ class MarketDbQueryToolsTest {
      * 这样 CTE / 子查询可以在没有真实 PostgreSQL 的情况下跑通。
      */
     private static DataSource embeddedDuckDb() {
+        return embeddedDuckDb(null);
+    }
+
+    private static DataSource embeddedDuckDb(AtomicBoolean readOnlyObserved) {
         return new DataSource() {
             @Override
             public Connection getConnection() throws SQLException {
-                return wrapConnection(DriverManager.getConnection("jdbc:duckdb:"));
+                return wrapConnection(DriverManager.getConnection("jdbc:duckdb:"), readOnlyObserved);
             }
 
             @Override
@@ -177,7 +281,7 @@ class MarketDbQueryToolsTest {
         };
     }
 
-    private static Connection wrapConnection(Connection raw) {
+    private static Connection wrapConnection(Connection raw, AtomicBoolean readOnlyObserved) {
         return (Connection) Proxy.newProxyInstance(
                 Connection.class.getClassLoader(),
                 new Class<?>[]{Connection.class},
@@ -188,6 +292,12 @@ class MarketDbQueryToolsTest {
                             return wrapStatement((Statement) method.invoke(raw));
                         }
                         if ("setReadOnly".equals(method.getName())) {
+                            if (readOnlyObserved != null
+                                    && args != null
+                                    && args.length == 1
+                                    && Boolean.TRUE.equals(args[0])) {
+                                readOnlyObserved.set(true);
+                            }
                             try {
                                 return method.invoke(raw, args);
                             } catch (InvocationTargetException ignored) {

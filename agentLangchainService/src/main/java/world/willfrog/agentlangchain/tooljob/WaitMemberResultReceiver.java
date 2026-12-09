@@ -204,8 +204,6 @@ public class WaitMemberResultReceiver {
         return current;
     }
 
-    @org.springframework.beans.factory.annotation.Autowired
-
     /** 周期接结果：按成员行的下次查询时间取一批到点的成员。 */
     @Scheduled(fixedDelayString = "${agent.langchain.wait-member.receiver.poll-interval-ms:1000}")
     public void pollDueMembers() {

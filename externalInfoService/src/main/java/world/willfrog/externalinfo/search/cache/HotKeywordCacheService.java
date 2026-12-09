@@ -38,7 +38,7 @@ public class HotKeywordCacheService {
     private final AnswerAggregator answerAggregator;
     private final EmbeddingApiClient embeddingApiClient;
 
-    // 写入门槛的三个阈值：五分钟窗口内同一查询出现次数、不同运行数、不同用户数，运行时配置可覆盖
+    // 写入条件的三个阈值：五分钟窗口内同一查询出现次数、不同运行数、不同用户数，运行时配置可覆盖
     private final int minQueryCount;
     private final int minUniqueRuns;
     private final int minUniqueUsers;
@@ -97,7 +97,7 @@ public class HotKeywordCacheService {
     public boolean shouldFormHotCluster(String cacheKey, String query, String runId, String userId) {
         try {
             String keyHash = sha256(cacheKey);
-            // 写入门槛：五分钟窗口内该查询出现次数、不同运行数、不同用户数三项全部达标才写入，
+            // 写入条件：五分钟窗口内该查询出现次数、不同运行数、不同用户数三项全部达标才写入，
             // 阈值取运行时配置，不再要求该查询占全站窗口搜索量的比例。
             int queryCount = parseInt(redisTemplate.opsForValue().get(WINDOW_COUNT_PREFIX + keyHash + ":count"));
             if (queryCount < minQueryCount) {
@@ -206,7 +206,7 @@ public class HotKeywordCacheService {
             String usersKey = WINDOW_COUNT_PREFIX + keyHash + ":users";
 
             expireOnFirstIncrement(countKey, redisTemplate.opsForValue().increment(countKey));
-            // 全站五分钟窗口总搜索量仅作观测统计保留，不再参与写入门槛判定
+            // 全站五分钟窗口总搜索量仅作观测统计保留，不再参与写入条件判定
             expireOnFirstIncrement(GLOBAL_WINDOW_COUNT_KEY, redisTemplate.opsForValue().increment(GLOBAL_WINDOW_COUNT_KEY));
             if (runId != null && !runId.isBlank()) {
                 redisTemplate.opsForSet().add(runsKey, runId);

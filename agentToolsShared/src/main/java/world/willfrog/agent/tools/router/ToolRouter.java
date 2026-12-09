@@ -256,12 +256,14 @@ public class ToolRouter {
             String errorResult = invocationError(toolName, "Simulated failure for stress test");
             recordObservability(toolName, params, errorResult, 0, false, null);
             getOrCreateToolCallTimer(nvl(toolName)).record(0, TimeUnit.MILLISECONDS);
+            // 压测注入失败没有调用真实工具，防重计数不算这次。
             return ToolInvocationResult.builder()
                     .output(errorResult)
                     .outputPrompt(classified ? PromptText.runtimeData(errorResult) : null)
                     .success(false)
                     .durationMs(0)
                     .cacheMeta(null)
+                    .executed(false)
                     .build();
         }
 
@@ -275,7 +277,10 @@ public class ToolRouter {
             // toolCalls 预算按“模型发起了一次工具调用”计数，但真实资源占用可能远大于 1：
             // 例如批量行情查询一次请求里带多个资产，executePython 会占用沙箱工作线程。
             // WeightLease 让这些工具按有效权重参与限流，同时保持对模型暴露的工具调用次数语义不变。
+            // tryAcquire 内部会排队；失败时拿不到 WeightLease，用本次调用耗时作为排队等待毫秒。
+            long acquireStartedNanos = System.nanoTime();
             Optional<ToolWeightedLimitService.WeightLease> acquired = toolWeightedLimitService.tryAcquire(toolName, params);
+            long acquireWaitMillis = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - acquireStartedNanos));
             if (acquired.isEmpty()) {
                 int effectiveWeight = toolWeightedLimitService.previewEffectiveWeight(toolName, params);
                 PromptText rejection = classified ? prompts().weightLimit(toolName, effectiveWeight)
@@ -287,16 +292,19 @@ public class ToolRouter {
                  * 判定额度；权重层拒绝用独立的低基数 Micrometer 计数观测
                  * （tool.call.throttle.rejected{toolName, layer=weight_limit}），
                  * 与成功调用累加器完全分离。throttleRejected 标记随结果传给 executor，
-                 * 由其在 TOOL_CALL_FINISHED payload 写 creditsConsumed=0。
+                 * 由其在 TOOL_CALL_FINISHED payload 写 creditsConsumed=0，
+                 * 并把排队等待毫秒写进 FINISHED 的 params。
                  */
                 getOrCreateThrottleRejectionCounter(nvl(toolName), "weight_limit").increment();
                 return ToolInvocationResult.builder()
                         .output(errorResult)
                         .outputPrompt(classified ? rejection : null)
                         .success(false)
-                        .durationMs(0)
+                        .durationMs(acquireWaitMillis)
                         .cacheMeta(null)
                         .throttleRejected(true)
+                        .executed(false)
+                        .weightLimitWaitMillis(acquireWaitMillis)
                         .build();
             }
             weightLease = acquired;
@@ -389,6 +397,7 @@ public class ToolRouter {
                 .success(success)
                 .durationMs(durationMs)
                 .cacheMeta(cacheMeta)
+                .executed(!isCapabilityDisabled(result))
                 .build();
         } finally {
             weightLease.ifPresent(ToolWeightedLimitService.WeightLease::release);
@@ -679,7 +688,7 @@ public class ToolRouter {
             // 能力校验：searchWeb 必须显式开启 webSearch 能力，否则返回不可用响应
             if ("searchWeb".equals(toolName) && !AgentContext.isWebSearchEnabled()) {
                 // webSearch 是按 run 配置开放的能力，不是全局默认工具。
-                // 这里返回结构化不可用结果，让模型知道不能继续依赖搜索，而不是抛异常中断整个 run。
+                // 能力关闭时工具没有执行；invokeWithMeta 组装结果时会把 executed 标为 false。
                 result = PromptText.runtimeData(writeJson(Map.of(
                         "ok", false,
                         "tool", "searchWeb",
@@ -866,8 +875,8 @@ public class ToolRouter {
                 ));
                 case "getEtfAdj" -> {
                     if (!isAdjFactorEnabled()) {
-                        // ETF 复权因子是可灰度关闭的功能。禁用时返回标准 JSON，
-                        // 保证前端和 LLM 都能读到明确的 CAPABILITY_DISABLED，而不是把它当作服务异常。
+                        // ETF 复权因子关闭时返回 CAPABILITY_DISABLED；工具没有执行，
+                        // invokeWithMeta 组装结果时会把 executed 标为 false。
                         yield PromptText.runtimeData(writeJson(Map.of(
                                 "ok", false,
                                 "tool", "getEtfAdj",
@@ -1356,6 +1365,19 @@ public class ToolRouter {
         }
     }
 
+    /** 能力开关关闭返回的标准信封：error.code = CAPABILITY_DISABLED，工具没有执行。 */
+    private boolean isCapabilityDisabled(String result) {
+        if (result == null || result.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(result);
+            return "CAPABILITY_DISABLED".equals(node.path("error").path("code").asText());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     /**
      * 构建 "工具不支持" 的标准失败响应。
      */
@@ -1518,5 +1540,21 @@ public class ToolRouter {
          * throttle_layer=lc4j_semaphore。
          */
         private boolean throttleRejected;
+        /**
+         * 工具是否真正执行。限流拒绝、能力关闭、压测注入失败为 false。
+         * 未设置时视为已执行，避免旧 builder 漏写后防重次数全不算。
+         */
+        @lombok.Getter(lombok.AccessLevel.NONE)
+        private Boolean executed;
+        /**
+         * 权重限流排队等待毫秒。限流拒绝时由 Router 填入，executor 写入
+         * TOOL_CALL_FINISHED 的 params；不经 recordObservability，避免抬高 toolCalls。
+         */
+        private long weightLimitWaitMillis;
+
+        /** 未设置视为已执行。 */
+        public boolean isExecuted() {
+            return executed == null || Boolean.TRUE.equals(executed);
+        }
     }
 }

@@ -24,8 +24,9 @@ import java.util.Map;
  * 最后执行统计语句。语句能做什么以数据库只读账号自身的权限为准——
  * 只读事务、双重超时（数据库语句超时 + JDBC 查询超时）与行数上限
  * 收在 {@link MarketDbQueryExecutor} 里，使用者不用管；连接选择
- * （专用只读连接池或 agent 主库）由 common 装配层的
- * {@link MarketDbQuerySourceSelector} 决定。</p>
+ * 由 common 装配层的 {@link MarketDbQuerySourceSelector} 决定，
+ * 只用专用只读连接。行情只读库未启用或专用连接缺席时返回不可用，
+ * 拒绝回落到 agent 主库。</p>
  */
 @Component
 @Slf4j
