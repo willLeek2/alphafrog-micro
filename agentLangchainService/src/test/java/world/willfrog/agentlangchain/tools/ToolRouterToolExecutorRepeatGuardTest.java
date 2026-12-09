@@ -22,11 +22,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 执行器层防重计数：成功、权重限流拒绝、抛异常、能力关闭（executed=false）是否调用 afterSuccessfulInvoke。
+ * 本类检查执行器是否在工具执行后才累加防重计数。覆盖成功返回、权重限流拒绝、抛异常、能力关闭以及行情库不可用（executed 为 false）这些路径。
  */
 @ExtendWith(MockitoExtension.class)
 class ToolRouterToolExecutorRepeatGuardTest {
@@ -110,6 +111,31 @@ class ToolRouterToolExecutorRepeatGuardTest {
         executor.execute(request(), null);
 
         assertEquals(0, storedRepeatCount());
+    }
+
+    @Test
+    void marketDbUnavailable_threeIdenticalCalls_doNotBlockAndDoNotIncrement() {
+        String unavailable = "{\"ok\":false,\"error\":{\"code\":\"MARKET_DB_UNAVAILABLE\"}}";
+        when(toolRouter.invokeWithMeta(eq(TOOL), anyMap()))
+                .thenReturn(ToolRouter.ToolInvocationResult.builder()
+                        .output(unavailable)
+                        .success(false)
+                        .executed(false)
+                        .build());
+
+        ToolExecutionRequest request = request();
+        String first = executor.execute(request, null);
+        String second = executor.execute(request, null);
+        String third = executor.execute(request, null);
+
+        assertTrue(first.contains("MARKET_DB_UNAVAILABLE"));
+        assertTrue(second.contains("MARKET_DB_UNAVAILABLE"));
+        assertTrue(third.contains("MARKET_DB_UNAVAILABLE"));
+        assertFalse(first.contains("REPEATED_TOOL_CALL"));
+        assertFalse(second.contains("REPEATED_TOOL_CALL"));
+        assertFalse(third.contains("REPEATED_TOOL_CALL"));
+        assertEquals(0, storedRepeatCount());
+        verify(toolRouter, times(3)).invokeWithMeta(eq(TOOL), anyMap());
     }
 
     @Test

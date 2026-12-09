@@ -397,7 +397,7 @@ public class ToolRouter {
                 .success(success)
                 .durationMs(durationMs)
                 .cacheMeta(cacheMeta)
-                .executed(!isCapabilityDisabled(result))
+                .executed(!isUnexecutedResult(result))
                 .build();
         } finally {
             weightLease.ifPresent(ToolWeightedLimitService.WeightLease::release);
@@ -1365,14 +1365,18 @@ public class ToolRouter {
         }
     }
 
-    /** 能力开关关闭返回的标准信封：error.code = CAPABILITY_DISABLED，工具没有执行。 */
-    private boolean isCapabilityDisabled(String result) {
+    /**
+     * 结果信封表示这次调用没有执行工具，防重计数不算。
+     * 当前包括能力关闭（{@code CAPABILITY_DISABLED}）和行情只读库不可用（{@code MARKET_DB_UNAVAILABLE}）。
+     */
+    private boolean isUnexecutedResult(String result) {
         if (result == null || result.isBlank()) {
             return false;
         }
         try {
             JsonNode node = objectMapper.readTree(result);
-            return "CAPABILITY_DISABLED".equals(node.path("error").path("code").asText());
+            String code = node.path("error").path("code").asText();
+            return "CAPABILITY_DISABLED".equals(code) || "MARKET_DB_UNAVAILABLE".equals(code);
         } catch (Exception e) {
             return false;
         }
@@ -1541,7 +1545,7 @@ public class ToolRouter {
          */
         private boolean throttleRejected;
         /**
-         * 工具是否真正执行。限流拒绝、能力关闭、压测注入失败为 false。
+         * 工具是否真正执行。限流拒绝、能力关闭、行情库不可用、压测注入失败为 false。
          * 未设置时视为已执行，避免旧 builder 漏写后防重次数全不算。
          */
         @lombok.Getter(lombok.AccessLevel.NONE)

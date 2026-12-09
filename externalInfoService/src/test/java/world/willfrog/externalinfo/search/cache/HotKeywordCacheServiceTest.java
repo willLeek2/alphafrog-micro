@@ -125,7 +125,7 @@ class HotKeywordCacheServiceTest {
 
         String cacheKey = "intent=news|slots=asset=茅台";
         stubWindow(valueOps, setOps, cacheKey, 3, 2L, 2L);
-        // 全站窗口计数缺失也不影响判定：写入条件只看三项窗口指标
+        // 全站窗口计数缺失也不影响判定，因为写入只看三项窗口指标。
         assertTrue(service.shouldFormHotCluster(cacheKey, "茅台新闻", "run-1", "user-1"));
 
         stubWindow(valueOps, setOps, cacheKey, 2, 2L, 2L);

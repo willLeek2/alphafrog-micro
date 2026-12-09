@@ -38,7 +38,7 @@ public class HotKeywordCacheService {
     private final AnswerAggregator answerAggregator;
     private final EmbeddingApiClient embeddingApiClient;
 
-    // 写入条件的三个阈值：五分钟窗口内同一查询出现次数、不同运行数、不同用户数，运行时配置可覆盖
+    // 写入热词簇时核对三个阈值，分别是五分钟窗口内同一查询的出现次数、不同运行数和不同用户数。运行时配置可以覆盖这些数值。
     private final int minQueryCount;
     private final int minUniqueRuns;
     private final int minUniqueUsers;
@@ -97,8 +97,8 @@ public class HotKeywordCacheService {
     public boolean shouldFormHotCluster(String cacheKey, String query, String runId, String userId) {
         try {
             String keyHash = sha256(cacheKey);
-            // 写入条件：五分钟窗口内该查询出现次数、不同运行数、不同用户数三项全部达标才写入，
-            // 阈值取运行时配置，不再要求该查询占全站窗口搜索量的比例。
+            // 五分钟窗口内该查询的出现次数、不同运行数、不同用户数三项都达到阈值后才写入。
+            // 阈值取运行时配置。是否写入按这三项窗口指标判断，不按该查询占全站窗口搜索量的比例判断。
             int queryCount = parseInt(redisTemplate.opsForValue().get(WINDOW_COUNT_PREFIX + keyHash + ":count"));
             if (queryCount < minQueryCount) {
                 return false;

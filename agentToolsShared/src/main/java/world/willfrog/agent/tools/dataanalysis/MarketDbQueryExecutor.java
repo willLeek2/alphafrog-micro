@@ -13,7 +13,7 @@ import javax.sql.DataSource;
 /**
  * 在选定数据源上执行一条管理员只读 SELECT。
  * 同一条连接、同一个只读事务里设置语句超时，归还连接前恢复自动提交。
- * 行数上限两层生效：setMaxRows 兜底封顶（上限 +1 行用于判断是否截断），读取循环按上限收口。
+ * 行数上限分两层生效。setMaxRows 把可取行数封顶在上限加 1 行，用来判断结果是否被截断。读取循环按上限停止，不再继续取行。
  */
 public final class MarketDbQueryExecutor {
 

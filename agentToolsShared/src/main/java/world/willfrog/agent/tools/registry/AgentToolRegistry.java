@@ -424,7 +424,7 @@ public final class AgentToolRegistry {
     }
 
     /**
-     * 仅测试用：在当前线程把一条声明追加进 {@link #find(String)} / {@link #all()} 可见面，
+     * 这个方法只给测试使用。它在当前线程把一条声明追加进 {@link #find(String)} 和 {@link #all()} 能查到的名单，
      * {@code runnable} 结束后还原。生产启动路径不要调用。
      */
     public static void withTestDeclaration(ToolDeclaration declaration, Runnable runnable) {

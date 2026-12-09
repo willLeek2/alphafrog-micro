@@ -32,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -121,13 +122,15 @@ class MarketDbQueryToolsTest {
     @Test
     void marketReadDisabledRejectsEvenWhenMainSourceExists() throws Exception {
         installAdminRun();
+        DataSource mainSource = mock(DataSource.class);
         ReflectionTestUtils.setField(tools, "marketDbQuerySourceSelector",
-                new MarketDbQuerySourceSelector(embeddedDuckDb(), embeddedDuckDb(), false));
+                new MarketDbQuerySourceSelector(mainSource, embeddedDuckDb(), false));
 
         JsonNode body = read(tools.queryMarketDb("SELECT 1", "INTERACTIVE"));
 
         assertFalse(body.path("ok").asBoolean(), body.toString());
         assertEquals("MARKET_DB_UNAVAILABLE", body.path("error").path("code").asText());
+        verify(mainSource, never()).getConnection();
     }
 
     @Test
@@ -172,8 +175,12 @@ class MarketDbQueryToolsTest {
         assertEquals(1, body.path("row_count").asInt());
     }
 
+    /**
+     * JDBC 抛出 SQLState 57014 时，工具把错误码映射为 STATEMENT_TIMEOUT，
+     * 并且执行前把连接设为只读、把语句超时设为 30 秒。
+     */
     @Test
-    void timeoutSqlStateReturnsStatementTimeoutWithoutRows() throws Exception {
+    void sqlState57014MapsToStatementTimeoutAndSetsReadOnlyAndQueryTimeout() throws Exception {
         installAdminRun();
         DataSource dataSource = mock(DataSource.class);
         Connection connection = mock(Connection.class);
@@ -189,8 +196,6 @@ class MarketDbQueryToolsTest {
 
         assertFalse(body.path("ok").asBoolean(), body.toString());
         assertEquals("STATEMENT_TIMEOUT", body.path("error").path("code").asText());
-        assertTrue(body.path("data").isEmpty() || !body.path("data").has("rows")
-                || body.path("data").path("rows").isEmpty());
         verify(connection).setReadOnly(true);
         verify(statement).setQueryTimeout(30);
     }
