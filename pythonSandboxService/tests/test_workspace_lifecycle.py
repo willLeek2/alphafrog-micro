@@ -69,8 +69,12 @@ from app.store import (  # noqa: E402
     DELETE_STARTED,
     AdmissionExhaustedError,
     CompletionCandidate,
+    ContainerReclaimVerdict,
     DurableTaskStore,
     OperationConflictError,
+    RECLAIM_IN_FLIGHT,
+    RECLAIM_RECLAIMABLE,
+    RECLAIM_UNTOUCHED,
     request_payload_digest,
 )
 from tests.store_test_base import (  # noqa: E402
@@ -1288,6 +1292,299 @@ class DeleteContainerCheckTests(LifecycleStoreTest):
         self.assertTrue(verified)
         self.assertTrue(matched.stopped)
         self.assertTrue(matched.removed)
+
+
+class RestartSweepInFlightTests(LifecycleStoreTest):
+    """启动对账（reconcile_workspace_containers）对「判定为本部署遗留」的容器先查库再动手。
+
+    蓝绿切换并存时，旧实例正在执行的任务容器（任务运行中且租约仍有效，按数据库时钟）
+    必须放行不动，且不论容器本体是运行中还是已退出——旧实例做任务完成后的关闭核验
+    时可能还要读一个已退出的容器，所以有效租约同时阻止停止和删除；任务已终态、租约
+    已过期或为空、排队态异常窗口照旧回收（保持崩溃后重启的清理能力）；单个容器的
+    核对查询（分类查询或裁决查询）抛异常时该容器不碰并单独计数，且不中断整轮对账
+    （数据库不可达时每个容器都会走这条放行路径，属可接受的降级）；任务行不存在
+    （包括分类之后、裁决之前刚被删掉的竞态窗口）的容器一律不碰——这两条是既有
+    行为「查无此任务＝身份不符、绝不触碰」的回归钉。
+    """
+
+    class _FakeContainer:
+        def __init__(self, labels: dict):
+            self.labels = dict(labels)
+            self.id = "ctr-" + labels.get("com.alphafrog.sandbox.task-id", "x")[:8]
+            self.status = "running"
+            self.stopped = False
+            self.removed = False
+
+        def stop(self, timeout: int = 10) -> None:
+            self.stopped = True
+
+        def remove(self, force: bool = False) -> None:
+            self.removed = True
+
+    class _FakeClient:
+        def __init__(self, containers):
+            self._containers = containers
+            self.containers = self
+
+        def list(self, all=False, filters=None):  # noqa: A002 - docker API
+            return self._containers
+
+    def _matched_container(self, task_id: str, deployment: str = "deploy-test"):
+        """给任务持久化容器身份并伪造一个带完整标签、正在运行的容器。"""
+        identity = self.store.prepare_container_identity(task_id, deployment)
+        labels = {"com.alphafrog.role": "python-sandbox-worker", **identity}
+        return self._FakeContainer(labels)
+
+    def _sweep(self, containers, deployment: str = "deploy-test") -> dict:
+        from app.security import reconcile_workspace_containers
+
+        config = types.SimpleNamespace(deployment_id=deployment)
+        client = self._FakeClient(containers)
+        with patch("app.security.containers.build_docker_client", return_value=client):
+            return reconcile_workspace_containers(config, self.store)
+
+    def test_in_flight_task_container_is_left_running(self) -> None:
+        workspace_id = self.acquire_active_workspace("run-ift")
+        task = self.add_ws_task("run-ift", workspace_id)
+        self.begin(task)  # 运行中、租约 90 秒后到期（数据库时钟）
+        container = self._matched_container(task.task_id)
+
+        report = self._sweep([container])
+
+        self.assertFalse(container.stopped)
+        self.assertFalse(container.removed)
+        self.assertEqual(report["stopped"], 0)
+        self.assertEqual(report["in_flight_left_untouched"], 1)
+
+    def test_expired_lease_container_is_reclaimed(self) -> None:
+        workspace_id = self.acquire_active_workspace("run-ift2")
+        task = self.add_ws_task("run-ift2", workspace_id)
+        self.begin(task)
+        self.age_lease(task.task_id)  # 运行中但租约已过期：照旧回收
+        container = self._matched_container(task.task_id)
+
+        report = self._sweep([container])
+
+        self.assertTrue(container.stopped)
+        self.assertTrue(container.removed)
+        self.assertEqual(report["stopped"], 1)
+        self.assertEqual(report["in_flight_left_untouched"], 0)
+
+    def test_terminal_task_containers_are_reclaimed(self) -> None:
+        workspace_id = self.acquire_active_workspace("run-ift3")
+        failed = self.add_ws_task("run-ift3", workspace_id, call="c1")
+        self.begin(failed)
+        self.complete(failed, failed_result())
+        succeeded = self.add_ws_task("run-ift3", workspace_id, call="c2")
+        self.begin(succeeded)
+        self.complete(succeeded, ok_result())
+        failed_container = self._matched_container(failed.task_id)
+        succeeded_container = self._matched_container(succeeded.task_id)
+
+        report = self._sweep([failed_container, succeeded_container])
+
+        self.assertTrue(failed_container.stopped)
+        self.assertTrue(failed_container.removed)
+        self.assertTrue(succeeded_container.stopped)
+        self.assertTrue(succeeded_container.removed)
+        self.assertEqual(report["stopped"], 2)
+        self.assertEqual(report["in_flight_left_untouched"], 0)
+
+    def test_queued_task_container_is_reclaimed(self) -> None:
+        # 正常流程排队中不会有活容器；真出现了说明上次进程死在中间态，照旧回收。
+        workspace_id = self.acquire_active_workspace("run-ift4")
+        task = self.add_ws_task("run-ift4", workspace_id)
+        container = self._matched_container(task.task_id)
+
+        report = self._sweep([container])
+
+        self.assertTrue(container.stopped)
+        self.assertTrue(container.removed)
+        self.assertEqual(report["stopped"], 1)
+        self.assertEqual(report["in_flight_left_untouched"], 0)
+
+    def test_exited_container_with_live_lease_is_not_removed(self) -> None:
+        # 有效租约对已退出的容器同样生效：旧实例在任务完成后的关闭核验里
+        # 可能还要读它，所以既不停止也不删除，和在途运行中的容器一视同仁。
+        workspace_id = self.acquire_active_workspace("run-ift6")
+        task = self.add_ws_task("run-ift6", workspace_id)
+        self.begin(task)  # 运行中、租约在未来
+        container = self._matched_container(task.task_id)
+        container.status = "exited"
+
+        report = self._sweep([container])
+
+        self.assertFalse(container.stopped)
+        self.assertFalse(container.removed)
+        self.assertEqual(report["stopped"], 0)
+        self.assertEqual(report["in_flight_left_untouched"], 1)
+
+    def test_blank_lease_is_invalid_and_reclaimed(self) -> None:
+        # 运行中但租约为空（lease_expires_at 置 NULL）＝持有信息已不完整，
+        # 按无效租约处理，照旧回收，保持崩溃后重启的清理能力。
+        workspace_id = self.acquire_active_workspace("run-ift7")
+        task = self.add_ws_task("run-ift7", workspace_id)
+        self.begin(task)
+        self.sql(
+            "UPDATE alphafrog_sandbox_task SET lease_expires_at = NULL"
+            " WHERE task_id = %s",
+            (task.task_id,),
+        )
+        container = self._matched_container(task.task_id)
+
+        report = self._sweep([container])
+
+        self.assertTrue(container.stopped)
+        self.assertTrue(container.removed)
+        self.assertEqual(report["stopped"], 1)
+        self.assertEqual(report["in_flight_left_untouched"], 0)
+
+    def test_verdict_query_failure_leaves_container_untouched(self) -> None:
+        workspace_id = self.acquire_active_workspace("run-ift5")
+        task = self.add_ws_task("run-ift5", workspace_id)
+        self.begin(task)
+        container = self._matched_container(task.task_id)
+
+        with patch.object(
+            self.store,
+            "container_reclaim_verdict",
+            side_effect=RuntimeError("verdict query down"),
+        ):
+            report = self._sweep([container])
+
+        self.assertFalse(container.stopped)
+        self.assertFalse(container.removed)
+        self.assertEqual(report["stopped"], 0)
+        self.assertEqual(report["check_failed_left_untouched"], 1)
+        self.assertEqual(report["missing_row_left_untouched"], 0)
+
+    def test_verdict_query_failure_does_not_abort_round(self) -> None:
+        # 两个 matched 容器：第一个的裁决查询抛异常（不碰并计 check_failed），
+        # 第二个租约已过期、应照常停删——单个容器的查询失败不中断整轮对账。
+        workspace_id = self.acquire_active_workspace("run-ift8")
+        flaky = self.add_ws_task("run-ift8", workspace_id, call="c1")
+        self.begin(flaky)
+        expired = self.add_ws_task("run-ift8", workspace_id, call="c2")
+        self.begin(expired)
+        self.age_lease(expired.task_id)
+        flaky_container = self._matched_container(flaky.task_id)
+        expired_container = self._matched_container(expired.task_id)
+
+        original_verdict = self.store.container_reclaim_verdict
+
+        def flaky_verdict(task_id: str):
+            if task_id == flaky.task_id:
+                raise RuntimeError("verdict query down for one task")
+            return original_verdict(task_id)
+
+        with patch.object(
+            self.store,
+            "container_reclaim_verdict",
+            side_effect=flaky_verdict,
+        ):
+            report = self._sweep([flaky_container, expired_container])
+
+        self.assertFalse(flaky_container.stopped)
+        self.assertFalse(flaky_container.removed)
+        self.assertTrue(expired_container.stopped)
+        self.assertTrue(expired_container.removed)
+        self.assertEqual(report["stopped"], 1)
+        self.assertEqual(report["check_failed_left_untouched"], 1)
+        self.assertEqual(report["in_flight_left_untouched"], 0)
+
+    def test_classification_query_failure_does_not_abort_round(self) -> None:
+        # 分类阶段的 store.get 对某一个容器抛异常：该容器不碰并计 check_failed，
+        # 同轮其余容器照常核对与回收——整轮对账同样不中断。
+        workspace_id = self.acquire_active_workspace("run-ift9")
+        flaky = self.add_ws_task("run-ift9", workspace_id, call="c1")
+        self.begin(flaky)
+        expired = self.add_ws_task("run-ift9", workspace_id, call="c2")
+        self.begin(expired)
+        self.age_lease(expired.task_id)
+        flaky_container = self._matched_container(flaky.task_id)
+        expired_container = self._matched_container(expired.task_id)
+
+        original_get = self.store.get
+
+        def flaky_get(task_id: str):
+            if task_id == flaky.task_id:
+                raise RuntimeError("classification query down for one task")
+            return original_get(task_id)
+
+        with patch.object(self.store, "get", side_effect=flaky_get):
+            report = self._sweep([flaky_container, expired_container])
+
+        self.assertFalse(flaky_container.stopped)
+        self.assertFalse(flaky_container.removed)
+        self.assertTrue(expired_container.stopped)
+        self.assertTrue(expired_container.removed)
+        self.assertEqual(report["stopped"], 1)
+        self.assertEqual(report["check_failed_left_untouched"], 1)
+        self.assertEqual(report["mismatched"], 0)
+
+    def test_store_verdict_answers_untouched_for_missing_row(self) -> None:
+        # 存储层口径：查无任务行回答「不碰」（found=False），绝不判可回收——
+        # 这是「任何路径下无任务行都不停不删」在查询这一侧的钉子。
+        missing = self.store.container_reclaim_verdict(str(uuid.uuid4()))
+        self.assertFalse(missing.found)
+        self.assertEqual(missing.verdict, RECLAIM_UNTOUCHED)
+        # 对照：行存在且运行中、租约有效时回答「在途」，租约过期后回答「可回收」。
+        workspace_id = self.acquire_active_workspace("run-ift-verdict")
+        task = self.add_ws_task("run-ift-verdict", workspace_id)
+        self.begin(task)
+        in_flight = self.store.container_reclaim_verdict(task.task_id)
+        self.assertTrue(in_flight.found)
+        self.assertEqual(in_flight.verdict, RECLAIM_IN_FLIGHT)
+        self.assertTrue(in_flight.lease_alive)
+        self.age_lease(task.task_id)
+        expired = self.store.container_reclaim_verdict(task.task_id)
+        self.assertTrue(expired.found)
+        self.assertEqual(expired.verdict, RECLAIM_RECLAIMABLE)
+        self.assertFalse(expired.lease_alive)
+
+    def test_missing_row_at_verdict_stage_is_untouched(self) -> None:
+        # 竞态窗口：分类时行还在（判 matched），裁决查询时行刚被删掉——
+        # 查询成功但没有行＝不碰，绝不停、绝不删，并与查询异常的计数分开。
+        workspace_id = self.acquire_active_workspace("run-ift10")
+        task = self.add_ws_task("run-ift10", workspace_id)
+        self.begin(task)
+        container = self._matched_container(task.task_id)
+
+        def row_deleted_between_queries(task_id: str):
+            return ContainerReclaimVerdict(found=False, verdict=RECLAIM_UNTOUCHED)
+
+        with patch.object(
+            self.store,
+            "container_reclaim_verdict",
+            side_effect=row_deleted_between_queries,
+        ):
+            report = self._sweep([container])
+
+        self.assertFalse(container.stopped)
+        self.assertFalse(container.removed)
+        self.assertEqual(report["stopped"], 0)
+        self.assertEqual(report["missing_row_left_untouched"], 1)
+        self.assertEqual(report["check_failed_left_untouched"], 0)
+        self.assertEqual(report["mismatched"], 0)
+
+    def test_missing_task_row_is_mismatched_and_untouched(self) -> None:
+        container = self._FakeContainer(
+            {
+                "com.alphafrog.role": "python-sandbox-worker",
+                "com.alphafrog.sandbox.store-instance": self.store.instance_id,
+                "com.alphafrog.sandbox.deployment-id": "deploy-test",
+                "com.alphafrog.sandbox.task-id": str(uuid.uuid4()),
+                "com.alphafrog.sandbox.workspace-id": str(uuid.uuid4()),
+                "com.alphafrog.sandbox.workspace-generation": "1",
+            }
+        )
+
+        report = self._sweep([container])
+
+        self.assertFalse(container.stopped)
+        self.assertFalse(container.removed)
+        self.assertEqual(report["stopped"], 0)
+        self.assertEqual(report["mismatched"], 1)
 
 
 class ConfigWorkspaceValidationTests(unittest.TestCase):

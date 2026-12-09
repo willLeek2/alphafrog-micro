@@ -149,6 +149,34 @@ class CancelDecision:
     replayed: bool = False
 
 
+# 启动对账对「判定为本部署遗留」容器的三种裁决值：在途（任务运行中且租约有效，
+# 不论容器是否还在运行都不停不删）、可回收（照旧停止删除）、不碰（查无任务行，
+# 和分类阶段的「身份不符」同口径，绝不触碰）。默认值取「不碰」：查询半途出问题时
+# 宁可少回收一个容器，也不误删一个可能仍在服务的容器。
+RECLAIM_IN_FLIGHT = "in_flight"
+RECLAIM_RECLAIMABLE = "reclaimable"
+RECLAIM_UNTOUCHED = "untouched"
+
+
+@dataclass(frozen=True)
+class ContainerReclaimVerdict:
+    """启动对账的只读裁决：一个活容器对应的任务行还担不担得起它。
+
+    found 表示任务行是否存在；status、owner_instance_id 是行里的原值，lease_expires_at
+    已换成本地无时区 UTC；lease_alive 是用数据库时钟算出的租约是否仍有效。
+    verdict 取上面 RECLAIM_* 的值：只有「运行中且租约仍有效」判在途（清扫放行）；
+    查不到行判不碰（found=False，即使分类阶段行还在、裁决前刚被删掉也绝不触碰）；
+    其余——已终态、租约为空或已到期、排队中——判可回收。
+    """
+
+    found: bool
+    status: Optional[str] = None
+    owner_instance_id: Optional[str] = None
+    lease_expires_at: Optional[datetime] = None
+    lease_alive: bool = False
+    verdict: str = RECLAIM_UNTOUCHED
+
+
 def request_payload_digest(request: ExecuteRequest) -> str:
     """把请求体（去掉指纹字段）按固定顺序序列化后求 sha256。
 

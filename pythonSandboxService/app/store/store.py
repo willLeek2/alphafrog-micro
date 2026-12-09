@@ -36,10 +36,12 @@ from app.store.contracts import (
     DELETE_MISSING,
     CancelDecision,
     CompletionCandidate,
+    ContainerReclaimVerdict,
     CreateDecision,
     DeleteDecision,
     ExclusiveBegin,
     QueryDecision,
+    RECLAIM_UNTOUCHED,
     SealDecision,
 )
 
@@ -174,6 +176,18 @@ class DurableTaskStore:
     def record_container_id(self, task_id: str, container_id: Optional[str]) -> None:
         with self._pool.connection() as conn:
             tasks.record_container_id(conn, task_id=task_id, container_id=container_id)
+
+    def container_reclaim_verdict(self, task_id: str) -> ContainerReclaimVerdict:
+        """启动对账的只读裁决：任务状态与租约（按数据库时钟算）还撑不撑得起一个活容器。
+
+        查不到行（包括任务号不是 UUID 这种查不到的情形）判「不碰」，与分类函数
+        对「查无此任务」判身份不符、绝不触碰的既有口径一致；查询语句本身抛出的
+        异常向上传给调用方，由它放行容器并单独计数上报。
+        """
+        if not _is_uuid(task_id):
+            return ContainerReclaimVerdict(found=False, verdict=RECLAIM_UNTOUCHED)
+        with self._pool.connection() as conn:
+            return tasks.container_reclaim_verdict(conn, task_id=task_id)
 
     # ------------------------------------------------------------ 后台动作
 

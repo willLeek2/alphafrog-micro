@@ -17,7 +17,10 @@
 * 失联清扫（对账）：reconcile_workspace_containers(config, store) 只停止并
   删除「完整标签元组与库里的记录双向一致」的容器——其他部署的容器和只有
   通用标签的容器照常运行、绝不触碰。仲裁键是部署标识，「store-instance」
-  标签仍作为双向身份元组的一部分参与比对。
+  标签仍作为双向身份元组的一部分参与比对；判定为本部署遗留但任务仍在运行
+  （租约按数据库时钟仍有效）的容器也放行并计入 in_flight_left_untouched，
+  且不论容器本体是运行中还是已退出都不停不删（旧实例做任务完成后的关闭
+  核验时可能还要读一个已退出的容器），把租约拨到过去后重跑对账才会被回收。
 """
 
 from __future__ import annotations
@@ -210,6 +213,45 @@ class RestartSweepDockerTests(StoreTestBase):
         generic_name = f"af-sweep-generic-{uuid.uuid4().hex[:8]}"
         self._started_containers = [matched_name, foreign_name, generic_name]
 
+        # 在途容器：任务行运行中、租约在未来（数据库时钟），对账必须放行。
+        in_flight_workspace_id = self.store.acquire_workspace(
+            AcquireWorkspaceRequest(run_id="run-sweep-inflight")
+        ).workspace.workspace_id
+        in_flight_task_id = str(uuid.uuid4())
+        in_flight_decision = self.store.create_with_admission(Task(
+            task_id=in_flight_task_id,
+            status=TaskStatus.QUEUED,
+            request=ws_request("run-sweep-inflight", in_flight_workspace_id,
+                               call="inflight"),
+        ))
+        self.assertIsNone(in_flight_decision.workspace_result)
+        self.assertIsNotNone(self.store.begin_execution_exclusive(in_flight_task_id).task)
+        in_flight_labels = self.store.prepare_container_identity(
+            in_flight_task_id, self.config.deployment_id
+        )
+        in_flight_name = f"af-sweep-inflight-{uuid.uuid4().hex[:8]}"
+        self._started_containers.append(in_flight_name)
+
+        # 已退出的在途容器：任务行运行中、租约在未来，但容器本体已停止——
+        # 旧实例做任务完成后的关闭核验可能还要读它，对账绝不能停它或删它。
+        exited_workspace_id = self.store.acquire_workspace(
+            AcquireWorkspaceRequest(run_id="run-sweep-exited")
+        ).workspace.workspace_id
+        exited_task_id = str(uuid.uuid4())
+        exited_decision = self.store.create_with_admission(Task(
+            task_id=exited_task_id,
+            status=TaskStatus.QUEUED,
+            request=ws_request("run-sweep-exited", exited_workspace_id,
+                               call="exited"),
+        ))
+        self.assertIsNone(exited_decision.workspace_result)
+        self.assertIsNotNone(self.store.begin_execution_exclusive(exited_task_id).task)
+        exited_labels = self.store.prepare_container_identity(
+            exited_task_id, self.config.deployment_id
+        )
+        exited_name = f"af-sweep-exited-{uuid.uuid4().hex[:8]}"
+        self._started_containers.append(exited_name)
+
         def run_label_args(extra: dict) -> list[str]:
             return [
                 arg for key, value in {**base, **extra}.items()
@@ -223,26 +265,52 @@ class RestartSweepDockerTests(StoreTestBase):
                                 "not-this-deployment"}),
             # 只有通用 worker 标签、没有身份元组的容器：上报，但绝不停止。
             (generic_name, {}),
+            (in_flight_name, in_flight_labels),
+            (exited_name, exited_labels),
         ):
             started = _docker(
                 "run", "-d", "--name", name, *run_label_args(extra),
                 self.image, "sleep", "120",
             )
             self.assertEqual(started.returncode, 0, started.stderr)
+        # 把最后一个容器停掉，得到「已退出但任务仍在途」的状态。
+        stopped = _docker("stop", exited_name, timeout=60)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
 
         report = reconcile_workspace_containers(self.config, self.store)
 
         self.assertEqual(report["stopped"], 1)
+        self.assertEqual(report["in_flight_left_untouched"], 2)
         self.assertGreaterEqual(report["foreign"], 1)
         self.assertGreaterEqual(report["mismatched"], 1)
         # 匹配的容器已被停止并删除（inspect 不到）。
         gone = _docker("inspect", matched_name)
         self.assertNotEqual(gone.returncode, 0)
-        # 其他部署的容器和通用标签容器照常运行。
-        for name in (foreign_name, generic_name):
+        # 其他部署的容器、通用标签容器和运行中的在途容器照常运行。
+        for name in (foreign_name, generic_name, in_flight_name):
             state = _docker("inspect", "-f", "{{.State.Running}}", name)
             self.assertEqual(state.returncode, 0, state.stderr)
             self.assertEqual(state.stdout.strip(), "true")
+        # 已退出的在途容器仍在（没被删除），且保持退出状态。
+        exited_state = _docker(
+            "inspect", "-f", "{{.State.Running}} {{.State.Status}}", exited_name
+        )
+        self.assertEqual(exited_state.returncode, 0, exited_state.stderr)
+        self.assertEqual(exited_state.stdout.strip(), "false exited")
+
+        # 把两个在途任务的租约都拨到过去（数据库时钟），重跑对账：
+        # 这次按失联遗留回收——运行中的被停止删除，已退出的被直接删除。
+        self.sql(
+            "UPDATE alphafrog_sandbox_task SET lease_expires_at = now()"
+            " - interval '1 second' WHERE task_id IN (%s, %s)",
+            (in_flight_task_id, exited_task_id),
+        )
+        second = reconcile_workspace_containers(self.config, self.store)
+
+        self.assertEqual(second["stopped"], 2)
+        self.assertEqual(second["in_flight_left_untouched"], 0)
+        self.assertNotEqual(_docker("inspect", in_flight_name).returncode, 0)
+        self.assertNotEqual(_docker("inspect", exited_name).returncode, 0)
 
 
 if __name__ == "__main__":

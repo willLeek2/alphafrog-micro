@@ -975,7 +975,16 @@ async def lifespan(app: FastAPI):
         sweep_report = await asyncio.to_thread(
             reconcile_workspace_containers, config, task_store
         )
-        if sweep_report.get("stopped") or sweep_report.get("foreign"):
+        # 汇总行在有停删、有他部署容器、或有三类「放行不碰」（在途、查无任务行、
+        # 核对查询失败）时都打印：后三类是蓝绿切换并存、行竞态与数据库异常时的
+        # 正常信号，需要留痕方便排查。
+        if (
+            sweep_report.get("stopped")
+            or sweep_report.get("foreign")
+            or sweep_report.get("in_flight_left_untouched")
+            or sweep_report.get("missing_row_left_untouched")
+            or sweep_report.get("check_failed_left_untouched")
+        ):
             logger.info("WORKSPACE_CONTAINER_SWEEP %s", sweep_report)
     except Exception as sweep_error:
         logger.error(

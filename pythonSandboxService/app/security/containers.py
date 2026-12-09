@@ -3,7 +3,11 @@
 一个任务容器的身份是它创建时写上去的一组标签（com.alphafrog.sandbox.* 前缀）：
 存储实例号、任务号、部署标识，工作区任务再加工作区号与代次。服务启动时的清扫、
 删除工作区前的检查、任务结束后的核验，都拿这组标签和数据库里的记录比对，
-只处置身份完全对得上的容器，其它一律不碰并计数上报。
+只处置身份完全对得上的容器，其它一律不碰并计数上报。启动清扫对「身份对得上」的
+容器（不论本体是否还在运行）还会再查一次数据库里的任务状态与租约（按数据库时钟）：
+任务仍在运行且租约有效判在途，不停也不删（蓝绿切换并存时那是旧实例正在执行的
+任务，旧实例做任务完成后的关闭核验时可能还要读一个已退出的容器）；查无任务行、
+或单个容器的核对查询抛异常，同样不碰并单独计数，且不中断其余容器的处理。
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from typing import Dict
 
 from ..config import SandboxConfig
 from ..runtime_image_verify import build_docker_client
+from ..store.contracts import RECLAIM_IN_FLIGHT, RECLAIM_UNTOUCHED
 
 logger = logging.getLogger(__name__)
 
@@ -108,18 +113,74 @@ def reconcile_workspace_containers(config: SandboxConfig, store) -> dict:
     abandoned RUNNING tasks and their workspaces are handled by the
     lease-expiry sweep).
 
-    Returns counters: stopped / matched-left-running / foreign (other
-    deployment or store) / unlabeled-or-mismatched.
+    A MATCHED container gets one extra read-only database check before it
+    is stopped or removed — regardless of whether the container itself is
+    still running: while its task is RUNNING with a live lease (decided by
+    the database clock, the same clock the renewal and expiry sweeps use),
+    the container belongs to a task another instance of THIS deployment is
+    still executing (blue-green rolling restart), and an EXITED container
+    stays in place too because the old instance may still be running its
+    post-completion verification against it — counted as
+    "in_flight_left_untouched". A matched container whose task row has
+    vanished between classification and the verdict query is left
+    untouched as well (counted as "missing_row_left_untouched"), the same
+    hands-off answer classification gives for unknown tasks. Terminal
+    tasks, RUNNING tasks whose lease is blank or already expired, and
+    queued tasks all answer reclaimable, so the crash-restart cleanup
+    below keeps working.
+
+    The WHOLE check of one container (classification query + verdict
+    query) is exception-isolated: when either query raises, that one
+    container is left untouched — counted as
+    "check_failed_left_untouched" — and the sweep moves on to the next
+    container, so one container's database failure no longer aborts the
+    whole round (an unreachable database makes every container take this
+    path, which is the accepted degradation). Docker being unreachable
+    still propagates to the caller (the service logs an alarm and
+    continues; no workspace is auto-released — abandoned RUNNING tasks
+    and their workspaces are handled by the lease-expiry sweep).
+
+    Returns counters: stopped (reclaimed) / matched-left-running (stop
+    failed) / foreign (other deployment or store) /
+    unlabeled-or-mismatched / in-flight-left-untouched /
+    missing-row-left-untouched / check-failed-left-untouched.
     """
     client = build_docker_client()
     candidates = client.containers.list(
         all=True,
         filters={"label": "com.alphafrog.role=python-sandbox-worker"},
     )
-    report = {"stopped": 0, "matched_left_running": 0, "foreign": 0, "mismatched": 0}
+    report = {
+        "stopped": 0,
+        "matched_left_running": 0,
+        "foreign": 0,
+        "mismatched": 0,
+        "in_flight_left_untouched": 0,
+        "missing_row_left_untouched": 0,
+        "check_failed_left_untouched": 0,
+    }
     for container in candidates:
         labels = container.labels or {}
-        verdict = classify_workspace_container(labels, config, store)
+        task_id = labels.get("com.alphafrog.sandbox.task-id", "")
+        # Exception isolation for ONE container's whole check process
+        # (classification query + verdict query): a failing query leaves
+        # this container untouched and counted, then the sweep continues
+        # with the next container instead of failing the entire round.
+        try:
+            verdict = classify_workspace_container(labels, config, store)
+            reclaim = (
+                store.container_reclaim_verdict(task_id)
+                if verdict == "matched"
+                else None
+            )
+        except Exception as error:  # noqa: BLE001 - check failed = hands off
+            logger.error(
+                "WORKSPACE_CONTAINER_SWEEP_CHECK_FAILED task=%s"
+                " container=%s error=%s",
+                task_id, container.id, error,
+            )
+            report["check_failed_left_untouched"] += 1
+            continue
         if verdict == "foreign":
             # Never touch another deployment's or another state store's
             # container, even when every other label looks familiar.
@@ -130,6 +191,30 @@ def reconcile_workspace_containers(config: SandboxConfig, store) -> dict:
             # report and leave the container alone.
             report["mismatched"] += 1
             continue
+        # Matched: BOTH hands-off gates run before stop AND remove, for
+        # running and exited containers alike — an in-flight task may be
+        # executed by another instance (blue-green rolling restart) whose
+        # post-completion verification still reads an exited container,
+        # and a task row that vanished between the two queries must not
+        # turn this container into a reclaim either.
+        if reclaim.verdict == RECLAIM_IN_FLIGHT:
+            logger.info(
+                "WORKSPACE_CONTAINER_SWEEP_IN_FLIGHT task=%s"
+                " container=%s status=%s owner=%s lease_expires_at=%s",
+                task_id, container.id, container.status,
+                reclaim.owner_instance_id, reclaim.lease_expires_at,
+            )
+            report["in_flight_left_untouched"] += 1
+            continue
+        if reclaim.verdict == RECLAIM_UNTOUCHED or not reclaim.found:
+            logger.warning(
+                "WORKSPACE_CONTAINER_SWEEP_ROW_GONE task=%s container=%s",
+                task_id, container.id,
+            )
+            report["missing_row_left_untouched"] += 1
+            continue
+        # Reclaimable (terminal / blank or expired lease / queued):
+        # reclaim exactly as before the in-flight check existed.
         if container.status == "running":
             try:
                 container.stop(timeout=10)

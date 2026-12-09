@@ -29,9 +29,13 @@ from app.store.contracts import (
     AdmissionExhaustedError,
     CancelDecision,
     CompletionCandidate,
+    ContainerReclaimVerdict,
     CreateDecision,
     ExclusiveBegin,
     OperationConflictError,
+    RECLAIM_IN_FLIGHT,
+    RECLAIM_RECLAIMABLE,
+    RECLAIM_UNTOUCHED,
     build_canceled_result,
     build_queue_timeout_result,
     build_restart_failed_result,
@@ -493,6 +497,45 @@ def record_container_id(conn, *, task_id: str, container_id: Optional[str]) -> N
                 "UPDATE alphafrog_sandbox_task SET container_id = %s WHERE task_id = %s",
                 (container_id, task_id),
             )
+
+
+def container_reclaim_verdict(conn, *, task_id: str) -> ContainerReclaimVerdict:
+    """启动对账的只读裁决：数据库里的任务记录还担不担得起一个活容器。
+
+    租约是否仍有效用数据库时钟（now()）算，与续租、到期扫描同一个时钟；
+    只读、不写行、不上锁。裁决规则：
+    只有「运行中且租约仍有效」判在途（RECLAIM_IN_FLIGHT）——蓝绿切换并存时
+    这台容器是旧实例正在执行的任务，清扫必须放行（不论容器本体是否还在运行，
+    旧实例关闭核验可能还要读一个已退出的容器）；
+    查不到行判不碰（RECLAIM_UNTOUCHED）——与分类函数对「查无此任务」判身份
+    不符的既有口径一致，分类之后、裁决之前行刚被删掉的竞态也绝不触碰容器；
+    其余一律判可回收（RECLAIM_RECLAIMABLE）：已终态、运行中但租约为空或已
+    到期（持有实例已失联，保持崩溃后重启的清理能力）、排队中（正常流程到
+    不了，属异常窗口）。调用方对可回收的容器照旧停止删除。
+    """
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT status, owner_instance_id, lease_expires_at,
+                   (lease_expires_at IS NOT NULL AND lease_expires_at >= now()) AS lease_alive
+            FROM alphafrog_sandbox_task
+            WHERE task_id = %s
+            """,
+            (task_id,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return ContainerReclaimVerdict(found=False, verdict=RECLAIM_UNTOUCHED)
+    lease_alive = bool(row["lease_alive"])
+    in_flight = row["status"] == TaskStatus.RUNNING.value and lease_alive
+    return ContainerReclaimVerdict(
+        found=True,
+        status=row["status"],
+        owner_instance_id=row["owner_instance_id"],
+        lease_expires_at=from_db_time(row["lease_expires_at"]),
+        lease_alive=lease_alive,
+        verdict=RECLAIM_IN_FLIGHT if in_flight else RECLAIM_RECLAIMABLE,
+    )
 
 
 # ---------------------------------------------------------------- 规则 3：租约与清理
