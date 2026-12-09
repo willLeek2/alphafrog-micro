@@ -3,7 +3,9 @@ package world.willfrog.agent.platform.artifact;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
+import world.willfrog.agent.platform.storage.AgentStoragePaths;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -44,6 +46,32 @@ class RunRawRefLocalStoreTest {
 
     private RunRawRefLocalStore newStore() {
         return newStore(8_388_608L, 512, 536_870_912L);
+    }
+
+    @Test
+    void defaultRootDir_shouldNotPlaceIndexUnderJavaIoTmpdir() {
+        MockEnvironment env = new MockEnvironment();
+        AgentStoragePaths paths = new AgentStoragePaths(env);
+        String resolved = RunRawRefLocalStore.resolveRootDir(env, paths);
+        Path rootPath = Path.of(resolved).toAbsolutePath().normalize();
+        Path tmp = Path.of(System.getProperty("java.io.tmpdir")).toAbsolutePath().normalize();
+        Path index = rootPath.resolve(RunRawRefLocalStore.INDEX_FILE_NAME);
+
+        assertFalse(rootPath.startsWith(tmp), "raw-ref 根目录默认不得落在 java.io.tmpdir");
+        assertFalse(index.startsWith(tmp), "index.json 默认不得落在 java.io.tmpdir");
+        assertEquals(paths.artifactRoot().resolve("raw-ref"), rootPath);
+    }
+
+    @Test
+    void blankRootDirProperty_shouldFallBackLikeAgentStoragePaths() {
+        MockEnvironment env = new MockEnvironment();
+        env.setProperty(RunRawRefLocalStore.ROOT_DIR_KEY, "  ");
+        AgentStoragePaths paths = new AgentStoragePaths(env);
+        Path resolved = Path.of(RunRawRefLocalStore.resolveRootDir(env, paths)).toAbsolutePath().normalize();
+        Path tmp = Path.of(System.getProperty("java.io.tmpdir")).toAbsolutePath().normalize();
+
+        assertFalse(resolved.startsWith(tmp));
+        assertEquals(paths.artifactRoot().resolve("raw-ref"), resolved);
     }
 
     @Test

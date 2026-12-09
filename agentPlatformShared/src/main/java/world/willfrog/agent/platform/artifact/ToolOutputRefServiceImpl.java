@@ -26,7 +26,7 @@ import java.util.Optional;
 @RequiredArgsConstructor
 public class ToolOutputRefServiceImpl implements ToolOutputRefService {
 
-    private static final int DEFAULT_MAX_LIMIT = 4000;
+    private static final int DEFAULT_MAX_LIMIT = 30000;
     private static final long DEFAULT_RAW_REF_TTL_HOURS = 12L;
     private static final int DEFAULT_KEYWORD_WINDOW_RADIUS = 200;
     private static final int DEFAULT_KEYWORD_WINDOW_MAX_HITS = 20;

@@ -4,8 +4,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
+import world.willfrog.agent.platform.storage.AgentStoragePaths;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -54,6 +57,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class RunRawRefLocalStore {
 
     static final String INDEX_FILE_NAME = "index.json";
+    static final String ROOT_DIR_KEY = "agent.run.raw-ref.root-dir";
+    static final String DEFAULT_ROOT_DIR = AgentStoragePaths.DEFAULT_ARTIFACT_ROOT + "/raw-ref";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -74,15 +79,41 @@ public class RunRawRefLocalStore {
     /** Loaded when the disk index has been read at least once (lazily, once). */
     private volatile boolean indexLoaded = false;
 
+    @Autowired
     public RunRawRefLocalStore(
-            @Value("${agent.run.raw-ref.root-dir:${java.io.tmpdir}/alphafrog-raw-ref}") String rootDir,
+            Environment environment,
+            AgentStoragePaths storagePaths,
             @Value("${agent.run.raw-ref.max-entry-bytes:8388608}") long maxEntryBytes,
             @Value("${agent.run.raw-ref.max-entries-per-run:512}") int maxEntriesPerRun,
             @Value("${agent.run.raw-ref.max-total-bytes-per-run:536870912}") long maxTotalBytesPerRun) {
+        this(resolveRootDir(environment, storagePaths), maxEntryBytes, maxEntriesPerRun, maxTotalBytesPerRun);
+    }
+
+    public RunRawRefLocalStore(
+            String rootDir,
+            long maxEntryBytes,
+            int maxEntriesPerRun,
+            long maxTotalBytesPerRun) {
         this.rootDir = Path.of(rootDir).toAbsolutePath().normalize();
         this.maxEntryBytes = maxEntryBytes;
         this.maxEntriesPerRun = maxEntriesPerRun;
         this.maxTotalBytesPerRun = maxTotalBytesPerRun;
+    }
+
+    /**
+     * 解析原文存储根：显式 {@code agent.run.raw-ref.root-dir} 非空白时使用该值；
+     * 否则落在 {@link AgentStoragePaths#artifactRoot()} 下的 {@code raw-ref} 子目录。
+     * 空白串视为未设置。默认不落在 {@code java.io.tmpdir}。
+     */
+    static String resolveRootDir(Environment environment, AgentStoragePaths storagePaths) {
+        String configured = environment == null ? null : environment.getProperty(ROOT_DIR_KEY);
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
+        }
+        if (storagePaths != null) {
+            return storagePaths.artifactRoot().resolve("raw-ref").toString();
+        }
+        return DEFAULT_ROOT_DIR;
     }
 
     @PostConstruct

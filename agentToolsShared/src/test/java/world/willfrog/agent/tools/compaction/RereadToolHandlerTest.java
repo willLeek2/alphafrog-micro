@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
@@ -36,11 +37,11 @@ class RereadToolHandlerTest {
     }
 
     @Test
-    void rereadWithoutKeywordShouldRejectLimitAtOrBelowHalfResultThreshold() throws Exception {
+    void rereadWithoutKeywordShouldAllowLimitBelowFormerMinWindow() throws Exception {
         AgentLlmLocalConfigLoader loader = mock(AgentLlmLocalConfigLoader.class);
         AgentLlmProperties cfg = new AgentLlmProperties();
-        cfg.getTools().getResult().setMaxStringLength(2000);
-        cfg.getTools().getReread().setMaxLimit(4000);
+        cfg.getTools().getResult().setMaxStringLength(30000);
+        cfg.getTools().getReread().setMaxLimit(30000);
         when(loader.current()).thenReturn(Optional.of(cfg));
 
         RereadToolHandler handler = configure(new RereadToolHandler(new StubToolOutputRefService(), objectMapper, Optional.of(loader)));
@@ -50,10 +51,10 @@ class RereadToolHandlerTest {
                 new TypeReference<>() {}
         );
 
-        assertEquals(Boolean.FALSE, response.get("ok"));
+        assertEquals(Boolean.TRUE, response.get("ok"));
         @SuppressWarnings("unchecked")
-        Map<String, Object> error = (Map<String, Object>) response.get("error");
-        assertEquals("LIMIT_TOO_SMALL_WITHOUT_KEYWORD", error.get("code"));
+        Map<String, Object> data = (Map<String, Object>) response.get("data");
+        assertEquals("content", data.get("content"));
     }
 
     @Test
@@ -180,24 +181,36 @@ class RereadToolHandlerTest {
     }
 
     @Test
-    void rereadRangeBelowMinLimitShouldReject() throws Exception {
+    void rereadWithoutKeywordCanReadTruncatedOriginalInOneShot() throws Exception {
         AgentLlmLocalConfigLoader loader = mock(AgentLlmLocalConfigLoader.class);
         AgentLlmProperties cfg = new AgentLlmProperties();
-        cfg.getTools().getResult().setMaxStringLength(2000);
-        cfg.getTools().getReread().setRangeMinLimitWithoutKeyword(3000);
+        cfg.getTools().getResult().setMaxStringLength(30000);
+        cfg.getTools().getReread().setMaxLimit(30000);
         when(loader.current()).thenReturn(Optional.of(cfg));
 
-        RereadToolHandler handler = configure(new RereadToolHandler(new StubToolOutputRefService(), objectMapper, Optional.of(loader)));
+        String original = "z".repeat(30000);
+        ToolOutputRefService refService = mock(ToolOutputRefService.class);
+        when(refService.read(any(), any(), eq("raw-ref:truncated"), eq(0), eq(30000), isNull()))
+                .thenReturn(ToolOutputReadResult.builder()
+                        .content(original)
+                        .contentPrompt(world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(original))
+                        .hasMore(false)
+                        .nextOffset(30000)
+                        .totalLength(30000)
+                        .build());
+
+        RereadToolHandler handler = configure(new RereadToolHandler(refService, objectMapper, Optional.of(loader)));
 
         Map<String, Object> response = objectMapper.readValue(
-                handler.reread("raw-ref:1", null, 0, 2000),
+                handler.reread("raw-ref:truncated", null, 0, 30000),
                 new TypeReference<>() {}
         );
 
-        assertEquals(Boolean.FALSE, response.get("ok"));
+        assertEquals(Boolean.TRUE, response.get("ok"));
         @SuppressWarnings("unchecked")
-        Map<String, Object> error = (Map<String, Object>) response.get("error");
-        assertEquals("LIMIT_TOO_SMALL_WITHOUT_KEYWORD", error.get("code"));
+        Map<String, Object> data = (Map<String, Object>) response.get("data");
+        assertEquals(30000, ((String) data.get("content")).length());
+        assertEquals(Boolean.FALSE, data.get("hasMore"));
     }
 
     @Test

@@ -28,8 +28,7 @@ import java.util.Optional;
 @Component
 public class RereadToolHandler {
 
-    private static final int DEFAULT_RESULT_MAX_STRING_LENGTH = 2000;
-    private static final int DEFAULT_REREAD_MAX_LIMIT = 4000;
+    private static final int DEFAULT_REREAD_MAX_LIMIT = 30000;
 
     private final ToolOutputRefService toolOutputRefService;
     private final ObjectMapper objectMapper;
@@ -80,17 +79,8 @@ public class RereadToolHandler {
         int safeOffset = offset == null ? 0 : Math.max(0, offset);
         int safeLimit = limit == null ? 0 : Math.max(0, limit);
         if (keyword == null || keyword.isBlank()) {
-            int minUsefulLimit = effectiveRangeMinLimitWithoutKeyword();
             int maxRangeLimit = effectiveRangeMaxLimit();
             int effectiveLimit = safeLimit <= 0 ? effectiveRereadMaxLimit() : safeLimit;
-            if (effectiveLimit < minUsefulLimit) {
-                PromptText message = policy("rereadRangeTooSmallMessage", Map.of());
-                PromptText hint = policy("rereadRangeTooSmallHint", Map.of("minimumInclusive", String.valueOf(minUsefulLimit)));
-                return fail("LIMIT_TOO_SMALL_WITHOUT_KEYWORD", message.text(),
-                        Map.of("requestedLimit", safeLimit, "effectiveLimit", effectiveLimit,
-                                "minimumInclusive", minUsefulLimit, "hint", hint.text()),
-                        PromptText.concat(message, hint).sources());
-            }
             if (effectiveLimit > maxRangeLimit) {
                 PromptText message = policy("rereadRangeTooLargeMessage", Map.of());
                 return fail("LIMIT_TOO_LARGE_WITHOUT_KEYWORD", message.text(),
@@ -171,15 +161,6 @@ public class RereadToolHandler {
         return DocumentToolPromptPreparation.envelope(objectMapper, payload, sources);
     }
 
-    private int effectiveResultMaxStringLength() {
-        return localConfigLoader.flatMap(AgentLlmLocalConfigLoader::current)
-                .map(AgentLlmProperties::getTools)
-                .map(AgentLlmProperties.Tools::getResult)
-                .map(AgentLlmProperties.ToolResult::getMaxStringLength)
-                .filter(v -> v != null && v > 0)
-                .orElse(DEFAULT_RESULT_MAX_STRING_LENGTH);
-    }
-
     private int effectiveRereadMaxLimit() {
         return localConfigLoader.flatMap(AgentLlmLocalConfigLoader::current)
                 .map(AgentLlmProperties::getTools)
@@ -207,12 +188,4 @@ public class RereadToolHandler {
                 .orElse(effectiveRereadMaxLimit());
     }
 
-    private int effectiveRangeMinLimitWithoutKeyword() {
-        return localConfigLoader.flatMap(AgentLlmLocalConfigLoader::current)
-                .map(AgentLlmProperties::getTools)
-                .map(AgentLlmProperties.Tools::getReread)
-                .map(AgentLlmProperties.ToolReread::getRangeMinLimitWithoutKeyword)
-                .filter(v -> v != null && v > 0)
-                .orElse(effectiveResultMaxStringLength() / 2 + 1);
-    }
 }

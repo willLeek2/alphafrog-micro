@@ -110,6 +110,24 @@ class RawRefRereadCompositeChainTest {
         assertEquals("second", secondData.get("content"));
     }
 
+    @Test
+    void keywordLessRereadShouldReturnTruncatedOriginalInOneShot() throws Exception {
+        AgentContext.setRunId("run-oneshot");
+        AgentContext.setUserId("user-oneshot");
+        String original = "d".repeat(30000);
+        store.registerPrompt("run-oneshot", "user-oneshot", "截断原文",
+                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(original), 7200);
+
+        Map<String, Object> response = objectMapper.readValue(
+                handler.reread("raw_ref_001", null, 0, 30000), new TypeReference<>() {});
+        assertEquals(Boolean.TRUE, response.get("ok"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) response.get("data");
+        assertEquals(original, data.get("content"));
+        assertEquals(Boolean.FALSE, data.get("hasMore"));
+        assertEquals(30000, data.get("totalLength"));
+    }
+
     // ===== ② keyword / range 切片 =====
 
     @Test
@@ -120,7 +138,7 @@ class RawRefRereadCompositeChainTest {
         store.registerPrompt("run-slice", "user-slice", "长输出",
                 world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(longContent), 7200);
 
-        // range 模式第一段：offset=0 limit=1500（无 keyword 时 limit 必须 ≥1001，1500 合法）
+        // range 模式第一段：offset=0 limit=1500（无 keyword 已取消 1001 下限）
         Map<String, Object> first = objectMapper.readValue(
                 handler.reread("raw_ref_001", null, 0, 1500), new TypeReference<>() {});
         assertEquals(Boolean.TRUE, first.get("ok"));
