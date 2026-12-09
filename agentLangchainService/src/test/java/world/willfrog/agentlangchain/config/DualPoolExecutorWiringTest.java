@@ -8,6 +8,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import world.willfrog.agent.platform.capacity.PermitUsage;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
+import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agentlangchain.control.dualpool.CoordinationTurnProbe;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
@@ -17,6 +18,7 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -112,6 +114,13 @@ class DualPoolExecutorWiringTest {
             when(resolver.hardLimits())
                     .thenReturn(new LangchainRunExecutorLimits(4, 8, 50, "agent-langchain-run-"));
             return resolver;
+        }
+
+        @Bean
+        AgentLlmLocalConfigLoader hotConfig() {
+            AgentLlmLocalConfigLoader loader = mock(AgentLlmLocalConfigLoader.class);
+            when(loader.current()).thenReturn(Optional.empty());
+            return loader;
         }
     }
 }

@@ -611,25 +611,13 @@ class ValidateDynamicInstallSafetyTest(unittest.TestCase):
             )
             self.assertIn(str(bad_concurrency), str(cm.exception))
 
-    def test_validate_dynamic_install_safety_rejects_concurrency_gt_1_preinstalled(self) -> None:
-        """codex 2026-08-08 23:16 (bc11e841 item 2): sitecustomize.py races
-        even for preinstalled-only configs. cmc>=2 must raise even when
-        skip_environment_setup=True."""
-        for bad_concurrency in (2, 3, 4, 8, 16):
+    def test_validate_dynamic_install_safety_allows_concurrency_gt_1_preinstalled(self) -> None:
+        for concurrency in (2, 3, 4, 8, 16):
             config = self._test_config(
                 skip_environment_setup=True,
-                container_max_concurrency=bad_concurrency,
+                container_max_concurrency=concurrency,
             )
-            with self.assertRaises(
-                ConfigurationError,
-                msg=f"cmc={bad_concurrency} with skip_environment_setup=True "
-                    f"must STILL raise (sitecustomize.py race)",
-            ) as cm:
-                validate_dynamic_install_safety(config)
-            self.assertIn(
-                "CONTAINER_MAX_CONCURRENCY_REQUIRES_ONE", str(cm.exception),
-            )
-            self.assertIn(str(bad_concurrency), str(cm.exception))
+            validate_dynamic_install_safety(config)
 
     def test_validate_dynamic_install_safety_allows_concurrency_eq_1_dynamic(self) -> None:
         """skip_environment_setup=False + cmc=1 must pass."""

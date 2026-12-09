@@ -862,6 +862,8 @@ public class AgentLlmProperties {
         private Long memberReceiverBackoffMaxMs;
         @JsonAlias({"member-receiver-max-backoff-step", "member_receiver_max_backoff_step"})
         private Integer memberReceiverMaxBackoffStep;
+        @JsonAlias({"business-admission-limit", "business_admission_limit"})
+        private Integer businessAdmissionLimit;
 
         public String getNewRunSchedulerVersion() {
             return newRunSchedulerVersion;
@@ -989,6 +991,14 @@ public class AgentLlmProperties {
 
         public void setMemberReceiverMaxBackoffStep(Integer memberReceiverMaxBackoffStep) {
             this.memberReceiverMaxBackoffStep = memberReceiverMaxBackoffStep;
+        }
+
+        public Integer getBusinessAdmissionLimit() {
+            return businessAdmissionLimit;
+        }
+
+        public void setBusinessAdmissionLimit(Integer businessAdmissionLimit) {
+            this.businessAdmissionLimit = businessAdmissionLimit;
         }
     }
 
