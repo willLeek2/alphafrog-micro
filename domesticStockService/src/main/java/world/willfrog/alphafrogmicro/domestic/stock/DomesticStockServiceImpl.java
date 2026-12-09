@@ -312,11 +312,10 @@ public class DomesticStockServiceImpl extends DomesticStockServiceImplBase {
                             .setIndustry(stringValue(hit.get("industry")));
                     responseBuilder.addItems(itemBuilder.build());
                 }
-                if (responseBuilder.getItemsCount() > 0) {
-                    return responseBuilder.build();
-                }
+                // 引擎正常返回（包括零条）时直接以引擎结果为准，只有调用异常才回退关系库查询
+                return responseBuilder.build();
             } catch (Exception e) {
-                log.warn("MeiliSearch query failed for stock search query={}", normalizedQuery, e);
+                log.warn("MeiliSearch query failed for stock search query={}, fall back to DB", normalizedQuery, e);
             }
         }
         try {
@@ -376,11 +375,10 @@ public class DomesticStockServiceImpl extends DomesticStockServiceImplBase {
                     }
                     responseBuilder.addItems(itemBuilder.build());
                 }
-                if (responseBuilder.getItemsCount() > 0) {
-                    return responseBuilder.build();
-                }
+                // 引擎正常返回（包括零条）时直接以引擎结果为准，只有调用异常才回退关系库查询
+                return responseBuilder.build();
             } catch (Exception e) {
-                log.warn("MeiliSearch query failed for stock advanced search query={}", normalizedQuery, e);
+                log.warn("MeiliSearch query failed for stock advanced search query={}, fall back to DB", normalizedQuery, e);
             }
         }
         return searchStockESFromDb(normalizedQuery);

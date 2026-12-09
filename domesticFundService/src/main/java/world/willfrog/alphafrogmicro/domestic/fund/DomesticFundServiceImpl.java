@@ -416,13 +416,12 @@ public class DomesticFundServiceImpl extends DomesticFundServiceImplBase {
                     }
                     items.add(itemBuilder.build());
                 }
-                if (!items.isEmpty()) {
-                    return DomesticFundSearchResponse.newBuilder()
-                            .addAllItems(items)
-                            .build();
-                }
+                // 引擎正常返回（包括零条）时直接以引擎结果为准，只有调用异常才回退关系库查询
+                return DomesticFundSearchResponse.newBuilder()
+                        .addAllItems(items)
+                        .build();
             } catch (Exception e) {
-                log.warn("MeiliSearch query failed for fund search query={}", normalizedQuery, e);
+                log.warn("MeiliSearch query failed for fund search query={}, fall back to DB", normalizedQuery, e);
             }
         }
         List<FundInfo> fundInfoList = new ArrayList<>();
