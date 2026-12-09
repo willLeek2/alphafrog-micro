@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 按工具权重在单节点内发放并行许可。
@@ -21,8 +22,13 @@ import java.util.concurrent.Semaphore;
  * {@link Semaphore}；多实例部署时各节点各自按本节点 {@code maxWeight} 计数，
  * <em>不是</em>分布式容量保证，也不得宣传为「全集群封顶」。运维估算时使用公式：
  * {@code 全局权重许可近似 ≈ 实例数 × 每节点 maxWeight}。
- * {@code checkParallelLimits} / {@code searchWeb} 等豁免路径不占权重；本类本轮不新增
- * 公共观测 endpoint，权重/permit/超时/缓存/credit/路由行为保持不变。</p>
+ * {@code checkParallelLimits} / {@code searchWeb} 等豁免路径不占权重；本类不新增
+ * 公共观测 endpoint。许可排队窗口见 {@link #DEFAULT_ACQUIRE_WAIT_SECONDS}。</p>
+ *
+ * <p>排队发生在调用方已经持有上游工具并发闸门（Langchain4j 侧的并发信号量）期间。
+ * 上游闸门现行零等待：拿不到许可立刻失败。本方法给单次工具调用新增的最坏等待
+ * 就是 {@link #DEFAULT_ACQUIRE_WAIT_SECONDS} 秒（配置 {@code acquireWaitSeconds}
+ * 为正数时用配置值覆盖）。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -30,6 +36,8 @@ public class ToolWeightedLimitService {
 
     private static final int DEFAULT_MAX_WEIGHT = 12;
     private static final int DEFAULT_TOOL_WEIGHT = 2;
+    /** 权重许可排队窗口缺省秒数；配置未给出正数时使用。 */
+    public static final int DEFAULT_ACQUIRE_WAIT_SECONDS = 3;
 
     private final AgentLlmProperties llmProperties;
     private final ObjectMapper objectMapper;
@@ -66,10 +74,28 @@ public class ToolWeightedLimitService {
         }
 
         Semaphore activeSemaphore = resolveSemaphore(config);
-        if (!activeSemaphore.tryAcquire(effectiveWeight)) {
+        int waitSeconds = resolveAcquireWaitSeconds(config);
+        long startedNanos = System.nanoTime();
+        boolean acquired;
+        try {
+            acquired = activeSemaphore.tryAcquire(effectiveWeight, waitSeconds, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
             return Optional.empty();
         }
-        return Optional.of(new WeightLease(effectiveWeight, activeSemaphore));
+        long waitMillis = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+        if (!acquired) {
+            return Optional.empty();
+        }
+        return Optional.of(new WeightLease(effectiveWeight, activeSemaphore, waitMillis));
+    }
+
+    private int resolveAcquireWaitSeconds(AgentLlmProperties.ToolWeightedLimit config) {
+        Integer configured = config.getAcquireWaitSeconds();
+        if (configured != null && configured > 0) {
+            return configured;
+        }
+        return DEFAULT_ACQUIRE_WAIT_SECONDS;
     }
 
     public int previewEffectiveWeight(String toolName, Map<String, Object> params) {
@@ -212,18 +238,27 @@ public class ToolWeightedLimitService {
     }
 
     public static final class WeightLease {
-        private static final WeightLease NOOP = new WeightLease(0, null);
+        private static final WeightLease NOOP = new WeightLease(0, null, 0L);
 
         private final int weight;
         private final Semaphore semaphore;
+        private final long waitMillis;
 
-        private WeightLease(int weight, Semaphore semaphore) {
+        private WeightLease(int weight, Semaphore semaphore, long waitMillis) {
             this.weight = weight;
             this.semaphore = semaphore;
+            this.waitMillis = Math.max(0L, waitMillis);
         }
 
         static WeightLease noop() {
             return NOOP;
+        }
+
+        /**
+         * 本次为取得许可而排队等待的毫秒数。noop 租约为 0；立即取得时也是 0 或接近 0。
+         */
+        public long waitMillis() {
+            return waitMillis;
         }
 
         public void release() {

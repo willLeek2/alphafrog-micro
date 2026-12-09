@@ -1560,6 +1560,11 @@ public class AgentLlmProperties {
         private Boolean enabled;
         private Integer maxWeight;
         private Integer defaultWeight;
+        /**
+         * 单次权重许可排队等待的秒数。配置为正数时使用该值；未配置或非正数时，
+         * 运行时按 {@code ToolWeightedLimitService.DEFAULT_ACQUIRE_WAIT_SECONDS}（3 秒）处理。
+         */
+        private Integer acquireWaitSeconds;
         private java.util.Map<String, ToolWeightEntry> tools = new java.util.HashMap<>();
 
         public Boolean getEnabled() {
@@ -1584,6 +1589,14 @@ public class AgentLlmProperties {
 
         public void setDefaultWeight(Integer defaultWeight) {
             this.defaultWeight = defaultWeight;
+        }
+
+        public Integer getAcquireWaitSeconds() {
+            return acquireWaitSeconds;
+        }
+
+        public void setAcquireWaitSeconds(Integer acquireWaitSeconds) {
+            this.acquireWaitSeconds = acquireWaitSeconds;
         }
 
         public java.util.Map<String, ToolWeightEntry> getTools() {

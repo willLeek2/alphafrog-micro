@@ -44,22 +44,48 @@ public final class LangchainRepeatedToolCallGuard {
         return facts;
     }
 
-    /** 托管调用只取实际分支与次数；操作建议在当前原根版本下渲染。 */
+    /**
+     * 调用前只预览「若这次执行成功，累计次数会变成多少」，不改计数。
+     *
+     * <p>wouldBe = 当前已成功次数 + 1。第 1 次 allowed，第 2 次 repeated 但仍允许执行，
+     * 第 3 次（wouldBe &gt; {@link #DEFAULT_MAX_IDENTICAL_CALLS}）blocked。
+     * 真正累加发生在 {@link #afterSuccessfulInvoke}。</p>
+     */
     static Decision beforeInvokeFacts(String toolName, Map<String, Object> arguments, ObjectMapper objectMapper) {
         if (!isGuardedDatabaseTool(toolName)) {
             return Decision.allowed(toolName, 1);
         }
-        LangchainToolCallSignature signature = new LangchainToolCallSignature(
+        LangchainToolCallSignature signature = signatureOf(toolName, arguments, objectMapper);
+        int current = LangchainRepeatedToolCallContext.currentOrCreate().peek(signature);
+        int wouldBe = current + 1;
+        if (wouldBe > DEFAULT_MAX_IDENTICAL_CALLS) {
+            return Decision.blocked(toolName, wouldBe, "");
+        }
+        if (wouldBe > 1) {
+            return Decision.repeated(toolName, wouldBe, "");
+        }
+        return Decision.allowed(toolName, wouldBe);
+    }
+
+    /**
+     * 工具本体已经执行完毕后累加重复计数，且只统计受保护的数据库查询工具。
+     *
+     * <p>调用方必须在 invokeWithMeta / 工具本体返回之后调用。重复拦截、限流拒绝、
+     * 排队超时等未真正执行的路径不得调用本方法，否则被拒绝的请求会占掉成功配额。</p>
+     */
+    static void afterSuccessfulInvoke(String toolName, Map<String, Object> arguments, ObjectMapper objectMapper) {
+        if (!isGuardedDatabaseTool(toolName)) {
+            return;
+        }
+        LangchainRepeatedToolCallContext.currentOrCreate().increment(signatureOf(toolName, arguments, objectMapper));
+    }
+
+    private static LangchainToolCallSignature signatureOf(String toolName,
+                                                          Map<String, Object> arguments,
+                                                          ObjectMapper objectMapper) {
+        return new LangchainToolCallSignature(
                 toolName == null ? "" : toolName,
                 canonicalArguments(arguments, objectMapper));
-        int count = LangchainRepeatedToolCallContext.currentOrCreate().increment(signature);
-        if (count > DEFAULT_MAX_IDENTICAL_CALLS) {
-            return Decision.blocked(toolName, count, "");
-        }
-        if (count > 1) {
-            return Decision.repeated(toolName, count, "");
-        }
-        return Decision.allowed(toolName, count);
     }
 
     private static boolean isGuardedDatabaseTool(String toolName) {
