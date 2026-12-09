@@ -254,24 +254,13 @@ class BoundedExecWrapperTest(unittest.TestCase):
         )
         self._run_wrapper(script)
 
-        records = self._read_capture_bytes("finance-records.jsonl")
-        record_lines = [
-            line for line in records.decode("utf-8").split("\n") if line.strip()
-        ]
-        # Both report()-style and report_custom()-style payloads land in the
-        # record channel, in original order, marker stripped, no trailing
-        # newline inside the payload (§4.1 rawPayload definition).
-        self.assertEqual(record_lines, [payload_report, payload_custom])
-
         stdout_bin = self._read_capture_bytes("stdout.bin")
         self.assertIn(b"plain-before\n", stdout_bin)
         self.assertIn(b"plain-after\n", stdout_bin)
         self.assertIn(b"not-a-record", stdout_bin)
-        for line in stdout_bin.decode("utf-8").split("\n"):
-            self.assertFalse(
-                line.startswith(MARKER_FAMILY_PREFIX),
-                f"marker line leaked into ordinary stdout.bin: {line!r}",
-            )
+        stdout_text = stdout_bin.decode("utf-8")
+        self.assertIn(MARKER_V1_PREFIX + payload_report, stdout_text)
+        self.assertIn(MARKER_V1_PREFIX + payload_custom, stdout_text)
 
     def test_stdout_over_limit_keeps_draining_but_stops_storing(self) -> None:
         """§7.1 实施方式 4: when ordinary stdout exceeds its byte limit the

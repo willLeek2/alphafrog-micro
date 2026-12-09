@@ -197,7 +197,7 @@ def _encode_record(fields: Sequence[Tuple[str, Any]]) -> str:
         separators=(",", ":"),
         allow_nan=False,
     )
-    return MARKER + payload
+    return payload
 
 
 def _emit(fields: Sequence[Tuple[str, Any]]) -> str:

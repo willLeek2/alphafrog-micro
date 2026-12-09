@@ -687,11 +687,11 @@ class _StreamingStdoutClassifier:
             self.max_pending_bytes = len(self._pending)
 
     def _route_marker_line(self, line: bytes, terminated: bool) -> None:
-        """Marker branch of the frozen ``classify_line`` semantics."""
-        if terminated and line.startswith(MARKER_V1_PREFIX_BYTES):
-            self._records.add(line[len(MARKER_V1_PREFIX_BYTES):])
-        else:
-            self._audit.add(line)
+        """Keep the original line in stdout; no longer strip it into a side channel."""
+        if terminated:
+            self._sink.write(line + b"\n")
+        elif line:
+            self._sink.write(line)
 
     def _overflow_marker_line(self) -> None:
         """An unterminated marker line outran its bounded window.

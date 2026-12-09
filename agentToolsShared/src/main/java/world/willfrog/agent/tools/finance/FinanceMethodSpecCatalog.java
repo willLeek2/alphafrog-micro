@@ -1,10 +1,12 @@
 package world.willfrog.agent.tools.finance;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,28 +14,43 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
- * 加载 classpath 中的 canonical MethodSpec JSON 与索引，启动时复算摘要并校验。
+ * 加载 classpath 中已提交的 18 份 MethodSpec yaml，启动时计算摘要并建立索引。
  *
- * <p>只读构建产物 {@code finance/method-specs/v1/}，不回读 YAML。摘要不一致时 fail-fast，
- * 避免运行时使用与构建期不一致的方法定义。</p>
+ * <p>匹配目录直接读仓库内 yaml，不再依赖编译插件生成的 JSON。</p>
  */
 @Component
 @Slf4j
 public class FinanceMethodSpecCatalog {
 
-    private static final String INDEX_PATH = "finance/method-specs/v1/index.json";
     private static final String SPEC_PREFIX = "finance/method-specs/v1/";
+    private static final String[] SPEC_FILES = {
+            "cagr.yaml",
+            "annualized_volatility.yaml",
+            "sharpe_ratio.yaml",
+            "rolling_pe.yaml",
+            "price_to_book.yaml",
+            "index_pe_pb.yaml",
+            "dividend_yield.yaml",
+            "free_float_turnover.yaml",
+            "dupont_roe.yaml",
+            "forward_pe_peg.yaml",
+            "price_momentum.yaml",
+            "moving_average.yaml",
+            "etf_adj_return.yaml",
+            "fund_accum_nav_return.yaml",
+            "cb_daily_return.yaml",
+            "drawdown_sortino_calmar.yaml",
+            "cb_premium.yaml",
+            "ah_premium.yaml"
+    };
 
     private final ObjectMapper objectMapper;
     private final Map<String, FinanceMethodSpec> specsByIdentity;
@@ -68,53 +85,37 @@ public class FinanceMethodSpecCatalog {
                 .collect(Collectors.toList());
     }
 
+    @SuppressWarnings("unchecked")
     private Map<String, FinanceMethodSpec> loadCatalog() {
-        String indexJson = readClasspath(INDEX_PATH);
-        if (indexJson == null || indexJson.isBlank()) {
-            throw new IllegalStateException("Finance method-spec index not found on classpath: " + INDEX_PATH);
-        }
-        try {
-            List<IndexEntry> entries = objectMapper.readValue(indexJson, objectMapper.getTypeFactory()
-                    .constructCollectionType(List.class, IndexEntry.class));
-            Map<String, FinanceMethodSpec> result = new LinkedHashMap<>();
-            for (IndexEntry entry : entries) {
-                String resourcePath = SPEC_PREFIX + baseName(entry.methodId()) + ".json";
-                String canonicalJson = readClasspath(resourcePath);
-                if (canonicalJson == null || canonicalJson.isBlank()) {
-                    throw new IllegalStateException("Finance method-spec canonical JSON missing: " + resourcePath);
-                }
-                String recomputedDigest = computeDigest(canonicalJson);
-                if (!recomputedDigest.equals(entry.specDigest())) {
-                    throw new IllegalStateException(String.format(
-                            "Finance method-spec digest mismatch for %s@%s: index=%s, recomputed=%s",
-                            entry.methodId(), entry.version(), entry.specDigest(), recomputedDigest));
-                }
-                FinanceMethodSpec spec = parseCanonical(canonicalJson);
-                if (!spec.getMethodId().equals(entry.methodId())
-                        || !spec.getVersion().equals(entry.version())
-                        || !spec.getSpecDigest().equals(entry.specDigest())) {
-                    throw new IllegalStateException(String.format(
-                            "Finance method-spec identity mismatch: index=%s@%s/%s, canonical=%s@%s/%s",
-                            entry.methodId(), entry.version(), entry.specDigest(),
-                            spec.getMethodId(), spec.getVersion(), spec.getSpecDigest()));
-                }
-                result.put(identityKey(entry.methodId(), entry.version(), entry.specDigest()), spec);
+        Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+        Map<String, FinanceMethodSpec> result = new LinkedHashMap<>();
+        for (String fileName : SPEC_FILES) {
+            String resourcePath = SPEC_PREFIX + fileName;
+            String raw = readClasspath(resourcePath);
+            if (raw == null || raw.isBlank()) {
+                throw new IllegalStateException("Finance method-spec yaml missing: " + resourcePath);
             }
-            return Collections.unmodifiableMap(result);
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to parse finance method-spec index", e);
+            Object loaded = yaml.load(raw);
+            if (!(loaded instanceof Map<?, ?> rootRaw)) {
+                throw new IllegalStateException("Finance method-spec yaml root must be a mapping: " + resourcePath);
+            }
+            Map<String, Object> root = (Map<String, Object>) rootRaw;
+            String digest = computeDigestFromMap(root);
+            FinanceMethodSpec spec = parseCanonical(root, digest);
+            String key = identityKey(spec.getMethodId(), spec.getVersion(), spec.getSpecDigest());
+            if (result.containsKey(key)) {
+                throw new IllegalStateException("Duplicate finance method-spec identity: " + key);
+            }
+            result.put(key, spec);
         }
+        return Collections.unmodifiableMap(result);
     }
 
-    private String computeDigest(String canonicalJson) {
+    private String computeDigestFromMap(Map<String, Object> root) {
         try {
-            // 按 L144 不变式与协议 3.5：摘要对不含自身摘要字段的 canonical 字节求 SHA-256。
-            JsonNode node = objectMapper.readTree(canonicalJson);
-            if (node.isObject()) {
-                ((com.fasterxml.jackson.databind.node.ObjectNode) node).remove("specDigest");
-            }
-            // 使用 TreeMap 排序保证序列化顺序稳定，与构建插件保持一致。
-            Object sorted = objectMapper.convertValue(node, TreeMap.class);
+            Map<String, Object> copy = new LinkedHashMap<>(root);
+            copy.remove("specDigest");
+            Object sorted = objectMapper.convertValue(copy, TreeMap.class);
             ObjectMapper stableMapper = new ObjectMapper();
             stableMapper.configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
             byte[] bytes = stableMapper.writeValueAsBytes(sorted);
@@ -127,8 +128,7 @@ public class FinanceMethodSpecCatalog {
     }
 
     @SuppressWarnings("unchecked")
-    private FinanceMethodSpec parseCanonical(String canonicalJson) throws IOException {
-        Map<String, Object> root = objectMapper.readValue(canonicalJson, LinkedHashMap.class);
+    private FinanceMethodSpec parseCanonical(Map<String, Object> root, String specDigest) {
 
         FinanceMethodSpec.FinanceMethodSpecBuilder builder = FinanceMethodSpec.builder()
                 .schemaVersion(str(root.get("schemaVersion")))
@@ -136,7 +136,7 @@ public class FinanceMethodSpecCatalog {
                 .version(str(root.get("version")))
                 .displayName(str(root.get("displayName")))
                 .definition(str(root.get("definition")))
-                .specDigest(str(root.get("specDigest")));
+                .specDigest(specDigest);
 
         Object hints = root.get("resolverHints");
         if (hints instanceof Map) {
@@ -273,18 +273,7 @@ public class FinanceMethodSpecCatalog {
         }
     }
 
-    private static String baseName(String methodId) {
-        int idx = methodId.lastIndexOf('.');
-        return idx < 0 ? methodId : methodId.substring(idx + 1);
-    }
-
     private static String identityKey(String methodId, String version, String specDigest) {
         return methodId + "@" + version + "@" + specDigest;
-    }
-
-    /**
-     * 索引项 DTO，仅用于启动时反序列化。
-     */
-    public record IndexEntry(String methodId, String version, String specDigest, String resourcePath) {
     }
 }
