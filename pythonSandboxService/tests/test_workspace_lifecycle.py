@@ -1461,11 +1461,16 @@ class RestartSweepInFlightTests(LifecycleStoreTest):
     def test_verdict_query_failure_does_not_abort_round(self) -> None:
         # 两个 matched 容器：第一个的裁决查询抛异常（不碰并计 check_failed），
         # 第二个租约已过期、应照常停删——单个容器的查询失败不中断整轮对账。
-        workspace_id = self.acquire_active_workspace("run-ift8")
-        flaky = self.add_ws_task("run-ift8", workspace_id, call="c1")
-        self.begin(flaky)
-        expired = self.add_ws_task("run-ift8", workspace_id, call="c2")
-        self.begin(expired)
+        # 一个工作区同一时刻只允许一个任务执行，所以两个任务各占一个工作区，
+        # 并断言两个任务都真的进入了运行中：过期的那条才是「运行中但租约到期」。
+        flaky = self.add_ws_task(
+            "run-ift8-a", self.acquire_active_workspace("run-ift8-a"), call="c1"
+        )
+        self.assertIsNotNone(self.begin(flaky).task)
+        expired = self.add_ws_task(
+            "run-ift8-b", self.acquire_active_workspace("run-ift8-b"), call="c2"
+        )
+        self.assertIsNotNone(self.begin(expired).task)
         self.age_lease(expired.task_id)
         flaky_container = self._matched_container(flaky.task_id)
         expired_container = self._matched_container(expired.task_id)
@@ -1495,11 +1500,16 @@ class RestartSweepInFlightTests(LifecycleStoreTest):
     def test_classification_query_failure_does_not_abort_round(self) -> None:
         # 分类阶段的 store.get 对某一个容器抛异常：该容器不碰并计 check_failed，
         # 同轮其余容器照常核对与回收——整轮对账同样不中断。
-        workspace_id = self.acquire_active_workspace("run-ift9")
-        flaky = self.add_ws_task("run-ift9", workspace_id, call="c1")
-        self.begin(flaky)
-        expired = self.add_ws_task("run-ift9", workspace_id, call="c2")
-        self.begin(expired)
+        # 两个任务各占一个工作区（一个工作区同一时刻只允许一个任务执行），
+        # 并断言两个任务都真的进入了运行中：过期的那条才是「运行中但租约到期」。
+        flaky = self.add_ws_task(
+            "run-ift9-a", self.acquire_active_workspace("run-ift9-a"), call="c1"
+        )
+        self.assertIsNotNone(self.begin(flaky).task)
+        expired = self.add_ws_task(
+            "run-ift9-b", self.acquire_active_workspace("run-ift9-b"), call="c2"
+        )
+        self.assertIsNotNone(self.begin(expired).task)
         self.age_lease(expired.task_id)
         flaky_container = self._matched_container(flaky.task_id)
         expired_container = self._matched_container(expired.task_id)
