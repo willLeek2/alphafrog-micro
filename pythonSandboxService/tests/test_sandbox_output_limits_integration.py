@@ -7,8 +7,7 @@ Authoritative spec: 金融MethodSpec-V5-源码实施与Agent分工计划
   - §16.2 — these tests run via
     ``AF_RUN_DOCKER_TESTS=1 python3 -m unittest tests.test_sandbox_output_limits_integration -v``.
   - §18 stop conditions — unbounded user stdout/stderr must never reach the
-    ``session.run()`` return value, and model-facing/preview output must never
-    contain the finance marker prefix.
+    ``session.run()`` return value.
 
 All tests are skipped unless ``AF_RUN_DOCKER_TESTS=1`` (this repo has no
 pre-existing Docker-test convention, so the env-var guard requested by the
@@ -27,8 +26,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-
-MARKER_FAMILY_PREFIX = "__AF_FINANCE_RESULT_"  # §4.1 标记族前缀
 
 DOCKER_TESTS_ENABLED = os.environ.get("AF_RUN_DOCKER_TESTS") == "1"
 
@@ -112,22 +109,6 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
         self.fail(
             "runner result exposes no stdoutTruncated flag; field binding "
             "awaits CONTRACT_BASE_SHA (spec §7.1)"
-        )
-
-    def _model_facing_output(self, result: dict) -> str:
-        """The bounded model-facing/preview output exposed by the runner.
-
-        §7.1 (finance-records.jsonl 永不直接进入模型预览) and §18 (任一异步
-        preview 含金融 marker 必须停止上线). Exact field name awaits
-        CONTRACT_BASE_SHA.
-        """
-        for key in ("model_preview", "modelPreview", "preview"):
-            value = result.get(key)
-            if isinstance(value, str):
-                return value
-        self.fail(
-            "runner result exposes no model-facing/preview field; field "
-            "binding awaits CONTRACT_BASE_SHA (spec §7.1/§18)"
         )
 
     # ------------------------------------------------------------------
@@ -260,39 +241,6 @@ class SandboxOutputLimitsIntegrationTest(unittest.TestCase):
             )
         finally:
             container.close(task_result=None)
-
-    def test_marker_prefix_never_leaks_into_model_facing_output(self) -> None:
-        """§18 (任一异步 preview 含金融 marker 必须停止上线) + §7.1
-        (finance-records.jsonl 永不直接进入模型预览): user code prints marker
-        lines; the model-facing/preview output exposed by the runner must
-        never contain the marker family prefix. Exact bounded result field
-        awaits CONTRACT_BASE_SHA (see ``_model_facing_output``)."""
-        code = (
-            "import sys\n"
-            "sys.stdout.write('ordinary line\\n')\n"
-            "sys.stdout.write('__AF_FINANCE_RESULT_v1__'\n"
-            "    + '{\"sourceResolverToolCallId\":\"call-1\",\"kind\":\"CAGR\",\"value\":0.05}\\n')\n"
-            "sys.stdout.write('__AF_FINANCE_RESULT_v1__'\n"
-            "    + '{\"sourceResolverToolCallId\":\"call-2\",\"customKey\":\"自定义\"}\\n')\n"
-            "sys.stdout.flush()\n"
-        )
-        result = self._run_in_sandbox(
-            self.config,
-            "task-marker-leak",
-            ["dataset-it"],
-            code,
-            None,
-            None,
-        )
-
-        preview = self._model_facing_output(result)
-        self.assertNotIn(
-            MARKER_FAMILY_PREFIX,
-            preview,
-            "finance marker prefix leaked into model-facing/preview output "
-            "(spec §18 stop condition)",
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

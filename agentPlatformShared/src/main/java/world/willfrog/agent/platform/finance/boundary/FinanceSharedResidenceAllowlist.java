@@ -38,9 +38,6 @@ public final class FinanceSharedResidenceAllowlist {
     }
 
     private static final Set<String> ALLOWED = Collections.unmodifiableSet(new LinkedHashSet<>(Set.of(
-            "world.willfrog.agent.platform.finance.FinanceEnvironmentFact",
-            "world.willfrog.agent.platform.finance.FinanceEnvironmentVerifier",
-            "world.willfrog.agent.platform.finance.FinanceEvidenceLevel",
             "world.willfrog.agent.platform.finance.FinanceMethodResolution",
             "world.willfrog.agent.platform.finance.FinanceMethodResolutionPersistenceSink",
             "world.willfrog.agent.platform.finance.FinanceMethodResolutionPersister",
@@ -51,15 +48,6 @@ public final class FinanceSharedResidenceAllowlist {
             "world.willfrog.agent.platform.finance.FinanceMethodResolverClient",
             "world.willfrog.agent.platform.finance.FinanceMetricRecord",
             "world.willfrog.agent.platform.finance.FinanceRecordBatch",
-            "world.willfrog.agent.platform.finance.FinanceRecordChannelConfigLoader",
-            "world.willfrog.agent.platform.finance.FinanceRecordChannelLimits",
-            "world.willfrog.agent.platform.finance.FinanceRecordChannelMetadata",
-            "world.willfrog.agent.platform.finance.FinanceRecordChannelObservability",
-            "world.willfrog.agent.platform.finance.FinanceRecordChannelProcessor",
-            "world.willfrog.agent.platform.finance.FinanceRecordChannelProperties",
-            "world.willfrog.agent.platform.finance.FinanceRecordDecoder",
-            "world.willfrog.agent.platform.finance.FinanceRecordExtractionRequest",
-            "world.willfrog.agent.platform.finance.FinanceRecordExtractionResult",
             "world.willfrog.agent.platform.finance.FinanceRecordPersister",
             "world.willfrog.agent.platform.finance.FinanceRecordProcessingException",
             "world.willfrog.agent.platform.finance.FinanceRecordQuery",

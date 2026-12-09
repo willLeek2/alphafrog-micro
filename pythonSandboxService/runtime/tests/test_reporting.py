@@ -1,12 +1,8 @@
 # === work-package-B (ccqwen) ===
-"""Tests for alphafrog_finance.reporting (Spec §6, contract §4.1/§4.3, frozen
-at CONTRACT_BASE_SHA 7c695371). Field names/ordering are asserted against the
-canonical fixture pythonSandboxService/tests/fixtures/finance-record-channel-v1.json
-(SHA-256 19559b46…); the library never gets a second source of truth.
+"""Tests for alphafrog_finance.reporting.
 
-Run from pythonSandboxService/:
-
-    python3 -m unittest discover -s runtime/tests -p 'test_*.py' -v
+``report()`` / ``report_custom()`` print one compact JSON line to stdout.
+Field order is frozen here as ordinary JSON, not a marker prefix.
 """
 import contextlib
 import hashlib
@@ -33,16 +29,8 @@ from alphafrog_finance import (
     report,
     report_custom,
     sharpe,
-    MARKER,
 )
 from alphafrog_finance import reporting
-
-_SERVICE_ROOT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
-_CANONICAL_FIXTURE = os.path.join(
-    _SERVICE_ROOT, "tests", "fixtures", "finance-record-channel-v1.json"
-)
 
 _ENV_ID = "sha256:actual-runtime-example"
 _SPECS = {
@@ -63,9 +51,48 @@ _SPECS = {
 }
 
 
+_LIBRARY_RECORD_KEYS = [
+    "schemaVersion",
+    "methodId",
+    "methodVersion",
+    "specDigest",
+    "sourceResolverToolCallId",
+    "environmentId",
+    "value",
+    "unit",
+    "parameters",
+    "inputRefs",
+    "checks",
+    "evidence",
+]
+_CUSTOM_RECORD_KEYS = [
+    "schemaVersion",
+    "sourceResolverToolCallId",
+    "environmentId",
+    "value",
+    "unit",
+    "parameters",
+    "inputRefs",
+    "checks",
+    "formulaDescription",
+    "evidence",
+]
+_CUSTOM_CANONICAL_JSON = (
+    '{"schemaVersion":"1","sourceResolverToolCallId":"tool-call-resolver-2",'
+    '"environmentId":"sha256:actual-runtime-example","value":2.75,"unit":"score",'
+    '"parameters":{"lookbackTradingDays":37,"threshold":0.8},'
+    '"inputRefs":["dataset:2"],"checks":{"finite":true},'
+    '"formulaDescription":"37 个交易日内满足条件的自定义评分",'
+    '"evidence":"CUSTOM_WITH_CHECKS"}'
+)
+_CUSTOM_CANONICAL_BYTES = 358
+_CUSTOM_CANONICAL_DIGEST = (
+    "e280824002a4484ba012f2dbb6f9878dadb9c49097f3b2a7e1c3a492865c2e92"
+)
+
+
 def _payload_of(line: str) -> str:
-    if line.startswith(MARKER):
-        return line[len(MARKER):]
+    """Printed record line is the JSON body itself."""
     return line
 
 
@@ -107,7 +134,7 @@ class ReportingTestBase(unittest.TestCase):
 
 
 class TestReport(ReportingTestBase):
-    def test_emits_single_marker_line_to_stdout_and_returns_it(self):
+    def test_emits_single_json_line_to_stdout_and_returns_it(self):
         line, stdout = self.capture_report(
             self.cagr_result(),
             input_refs=["dataset:1"],
@@ -115,22 +142,16 @@ class TestReport(ReportingTestBase):
         )
         self.assertEqual(stdout, line + "\n")
         self.assertEqual(stdout.count("\n"), 1)
-        self.assertFalse(line.startswith(MARKER))
+        json.loads(line)
+        self.assertTrue(line.startswith("{"))
 
     def test_field_order_matches_canonical_library_record(self):
-        with open(_CANONICAL_FIXTURE, encoding="utf-8") as fh:
-            fixture = json.load(fh)
-        case1 = fixture["cases"][0]
-        fixture_payload = next(
-            l for l in case1["stdoutLines"] if l.startswith(MARKER)
-        )[len(MARKER):]
-        fixture_keys = list(json.loads(fixture_payload).keys())
         line, _ = self.capture_report(
             self.cagr_result(),
             input_refs=["dataset:1"],
             source_resolver_tool_call_id="tool-call-resolver-1",
         )
-        self.assertEqual(list(json.loads(_payload_of(line)).keys()), fixture_keys)
+        self.assertEqual(list(json.loads(_payload_of(line)).keys()), _LIBRARY_RECORD_KEYS)
 
     def test_triple_auto_filled_and_not_overridable(self):
         # report() exposes no parameter for the triple; it comes from specs.
@@ -200,13 +221,6 @@ class TestReport(ReportingTestBase):
 
 class TestReportCustom(ReportingTestBase):
     def test_custom_with_checks_field_order_and_evidence(self):
-        with open(_CANONICAL_FIXTURE, encoding="utf-8") as fh:
-            fixture = json.load(fh)
-        case2 = fixture["cases"][1]
-        fixture_payload = next(
-            l for l in case2["stdoutLines"] if l.startswith(MARKER)
-        )[len(MARKER):]
-        fixture_keys = list(json.loads(fixture_payload).keys())
         line, _ = self.capture_report_custom(
             2.75,
             formula_description="37 个交易日内满足条件的自定义评分",
@@ -217,26 +231,14 @@ class TestReportCustom(ReportingTestBase):
             source_resolver_tool_call_id="tool-call-resolver-2",
         )
         record = json.loads(_payload_of(line))
-        self.assertEqual(list(record.keys()), fixture_keys)
+        self.assertEqual(list(record.keys()), _CUSTOM_RECORD_KEYS)
         self.assertEqual(record["evidence"], "CUSTOM_WITH_CHECKS")
         self.assertEqual(record["unit"], "score")
         self.assertNotIn("outputUnit", record)
         for triple_key in ("methodId", "methodVersion", "specDigest"):
             self.assertNotIn(triple_key, record)
 
-    def test_custom_record_is_byte_identical_to_canonical_fixture(self):
-        """Strongest contract check: with the fixture's own inputs, the emitted
-        line must be byte-identical to the frozen canonical payload (358 bytes,
-        rawDigest e2808240…). The library record (case 1) cannot be reproduced
-        byte-exactly — the fixture is a format oracle with a pre-rounded value
-        and reduced checks — so byte identity is asserted for the custom case
-        only."""
-        with open(_CANONICAL_FIXTURE, encoding="utf-8") as fh:
-            fixture = json.load(fh)
-        case2 = fixture["cases"][1]
-        fixture_line = next(
-            l for l in case2["stdoutLines"] if l.startswith(MARKER)
-        )
+    def test_custom_record_is_byte_identical_to_canonical_json(self):
         line, _ = self.capture_report_custom(
             2.75,
             formula_description="37 个交易日内满足条件的自定义评分",
@@ -246,14 +248,12 @@ class TestReportCustom(ReportingTestBase):
             checks={"finite": True},
             source_resolver_tool_call_id="tool-call-resolver-2",
         )
-        self.assertEqual(line, fixture_line)
+        self.assertEqual(line, _CUSTOM_CANONICAL_JSON)
         payload = _payload_of(line)
-        self.assertEqual(
-            len(payload.encode("utf-8")), case2["expected"]["emittedRecordBytes"]
-        )
+        self.assertEqual(len(payload.encode("utf-8")), _CUSTOM_CANONICAL_BYTES)
         self.assertEqual(
             hashlib.sha256(payload.encode("utf-8")).hexdigest(),
-            case2["expected"]["rawDigests"][0],
+            _CUSTOM_CANONICAL_DIGEST,
         )
 
     def test_custom_unverified_when_checks_empty_or_none(self):
@@ -928,12 +928,12 @@ class TestNonFinitePayloadFailClosed(ReportingTestBase):
     """B must-fix 3 (codex bfcfebec): ``parameters`` is an OPEN object, so a
     caller-supplied NaN/±Infinity used to be emitted as the bare tokens
     ``NaN``/``Infinity`` — not valid JSON, and the Java consumer rejects the
-    whole batch (contract §7 step 6, §9 failure matrix). The marker encoder
+    whole batch (contract §7 step 6, §9 failure matrix). The JSON encoder
     now runs with ``allow_nan=False``: ``json.dumps`` raises ValueError
     BEFORE any bytes are produced and ``_emit`` prints only the fully-encoded
-    line, so the ValueError propagates with stdout COMPLETELY empty (no
-    partial marker) — the pre-emit invariant that the library never emits a
-    record E/Java would reject."""
+    line, so the ValueError propagates with stdout COMPLETELY empty — the
+    pre-emit invariant that the library never emits a record E/Java would
+    reject."""
 
     def assert_emits(self, fn):
         buf = io.StringIO()
@@ -947,7 +947,7 @@ class TestNonFinitePayloadFailClosed(ReportingTestBase):
             with self.assertRaises(ValueError):
                 fn()
         # Fail closed = stdout stays COMPLETELY empty, not even a partial
-        # marker prefix.
+        # JSON line.
         self.assertEqual(buf.getvalue(), "")
 
     def _custom(self, **overrides):

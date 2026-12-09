@@ -34,7 +34,6 @@ from .models import (
     ExecuteRequest,
     ExecuteResult,
     ExecutionEnvironment,
-    FinanceRecordChannel,
     ListWorkspaceExpiryCandidatesRequest,
     ListWorkspaceExpiryCandidatesResponse,
     InflightImageRefsResponse,
@@ -600,30 +599,6 @@ async def worker(worker_id: int):
             logger.error("Worker %s error: %s", worker_id, e)
 
 
-def _attach_finance_record_channel(result: ExecuteResult, channel, model_cls=None) -> ExecuteResult:
-    """Merge-safe §5.1 attach of the captured finance_record_channel.
-
-    The frozen consumer DTO field is declared by work package D (models.py
-    NOTE, owner split msg f4341b21); until it lands at owner merge the fully
-    VALIDATED channel is simply not attached, keeping the C write path
-    tolerant of the field's absence.  Once D's field exists on ExecuteResult
-    this attaches without any further change here.
-
-    Real-DTO branch (model_cls=None): ``model_copy(update=...)`` does NOT
-    validate/coerce, so the channel is explicitly validated against D's frozen
-    ``FinanceRecordChannel`` first — a malformed payload raises (fail-closed)
-    instead of bypassing the DTO as a raw dict.
-    """
-    if channel is None:
-        return result
-    cls = model_cls if model_cls is not None else ExecuteResult
-    if "finance_record_channel" not in getattr(cls, "model_fields", {}):
-        return result
-    if model_cls is None:
-        channel = FinanceRecordChannel.model_validate(channel)
-    return result.model_copy(update={"finance_record_channel": channel})
-
-
 def _safe_parse_execution_environment(payload):
     """260808-finance-methodspec-v5 work package D: best-effort parse.
 
@@ -813,11 +788,6 @@ async def _process_task_inner(task: Task, worker_id: int):
             # 上面的异常路径不构造这两个字段（默认 None）。
             collected_artifacts=result_dict.get("collected_artifacts"),
             skipped_artifacts=result_dict.get("skipped_artifacts"),
-        )
-        # §5.1: attach the validated channel from the §7.1 write path (the
-        # attach is merge-safe: it no-ops until D's frozen DTO field lands).
-        result = _attach_finance_record_channel(
-            result, result_dict.get("finance_record_channel")
         )
         # 取消终态由执行器直接判定：只有包装脚本观察到取消标记并因此停掉
         # 自己的子进程（容器确实是被取消停掉的），才写已取消；否则即使收到过

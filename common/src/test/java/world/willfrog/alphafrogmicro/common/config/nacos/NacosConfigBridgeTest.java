@@ -45,9 +45,9 @@ class NacosConfigBridgeTest {
         environment.setProperty("alphafrog.config.nacos.subscriptions[1].data-id", "agent-llm.json");
         environment.setProperty("alphafrog.config.nacos.subscriptions[1].group", "alphafrog-config");
         environment.setProperty("alphafrog.config.nacos.subscriptions[1].target-file", "/app/config-dynamic/agent-llm.json");
-        environment.setProperty("alphafrog.config.nacos.subscriptions[2].data-id", "finance-record-channel.json");
+        environment.setProperty("alphafrog.config.nacos.subscriptions[2].data-id", "agent-prompt-overlay.json");
         environment.setProperty("alphafrog.config.nacos.subscriptions[2].group", "alphafrog-config");
-        environment.setProperty("alphafrog.config.nacos.subscriptions[2].target-file", "/app/config-dynamic/finance-record-channel.local.json");
+        environment.setProperty("alphafrog.config.nacos.subscriptions[2].target-file", "/app/config-dynamic/agent-prompt-overlay.local.json");
 
         NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment);
         List<NacosConfigBridge.Subscription> subscriptions = invokeResolveSubscriptions(bridge);
@@ -57,8 +57,8 @@ class NacosConfigBridgeTest {
         assertEquals("/app/config-dynamic/code-refine.json", subscriptions.get(0).getTargetFile());
         assertEquals("agent-llm.json", subscriptions.get(1).getDataId());
         assertEquals("/app/config-dynamic/agent-llm.json", subscriptions.get(1).getTargetFile());
-        assertEquals("finance-record-channel.json", subscriptions.get(2).getDataId());
-        assertEquals("/app/config-dynamic/finance-record-channel.local.json", subscriptions.get(2).getTargetFile());
+        assertEquals("agent-prompt-overlay.json", subscriptions.get(2).getDataId());
+        assertEquals("/app/config-dynamic/agent-prompt-overlay.local.json", subscriptions.get(2).getTargetFile());
     }
 
     @Test

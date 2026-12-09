@@ -20,7 +20,6 @@ import world.willfrog.agent.platform.dataanalysis.*;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.exception.RunStartedAtMissingException;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
-import world.willfrog.agent.platform.finance.FinanceRecordChannelConfigLoader;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
 import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
@@ -174,9 +173,6 @@ public class SqlQueryTools {
 
     @Autowired(required = false)
     private DataAnalysisTerminalRecorder dataAnalysisTerminalRecorder;
-
-    @Autowired(required = false)
-    private FinanceRecordChannelConfigLoader financeRecordChannelConfigLoader;
 
     /** 主库连接。行情只读开关关闭时，行情 SQL 使用它。 */
     @Autowired(required = false)

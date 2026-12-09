@@ -104,7 +104,7 @@ abstract class WaitMemberResultReceiverTestSupport {
                 anyString(), any(), any(), any(), any(), any()))
                 .thenReturn("{\"ok\":true,\"stdout\":\"done\"}");
         // 既有接收器编排用例只替换正文；业务分类仍用真实 Python 适配器。
-        var classifier = new PythonSandboxJobResultAdapter(new FinanceToolResultFormatter(objectMapper), null);
+        var classifier = new PythonSandboxJobResultAdapter(new FinanceToolResultFormatter(objectMapper));
         SandboxJobResultAdapter textStub = new SandboxJobResultAdapter() {
             public boolean isSuccess(SandboxTerminalResultView terminal) { return classifier.isSuccess(terminal); }
             public String errorCodeOf(SandboxTerminalResultView terminal) { return classifier.errorCodeOf(terminal); }

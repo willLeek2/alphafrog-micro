@@ -208,11 +208,12 @@ class SandboxResourceUsage(BaseModel):
     missing_fields: List[str] = Field(default_factory=list)
 
 
-# 260808-finance-methodspec-v5 work package D-owned Pydantic classes.
-# 边界：ccmax D 拥有 class 定义；ccqwen C 只承载 ExecuteResult.finance_record_channel /
-# execution_environment 写入路径，不重定义（按 sub-task 01 thread f4341b21 + 3cbdbaac
-# 双向确认）。gateway presence-aware 映射负责 snake_case -> camelCase proto 转换，
-# runtime_environment.py 单源生成 environmentId / runtime-environment.json。
+# ExecutionEnvironment / FinanceRecordChannel live on the HTTP ExecuteResult
+# schema. gateway presence-aware mapping converts snake_case -> camelCase proto.
+# runtime_environment.py is the single source for environmentId /
+# runtime-environment.json. finance_record_channel is kept on ExecuteResult as
+# an optional default-None field so the pydantic/HTTP shape stays stable; the
+# sandbox never populates it (finance JSON stays on stdout).
 # model_config: 调用方传 snake_case 字段（与现有 ExecuteRequest/ExecuteResult 风格一致），
 # 不引入 alias，保持 Pydantic 内部表示 + JSON 序列化两端 snake_case 一致。
 class SandboxPackageApi(BaseModel):
@@ -309,9 +310,8 @@ class ExecuteResult(BaseModel):
     artifacts: Optional[dict] = None
     resource_usage: Optional[SandboxResourceUsage] = None
     retryable: Optional[bool] = None
-    # 260808-finance-methodspec-v5 work package D. Presence-aware:
-    # None = channel not active / pre-v5; non-None = v5 enabled (including empty
-    # but complete batch). Same convention applies to execution_environment.
+    # Optional default None so the HTTP/pydantic shape stays stable.
+    # The sandbox does not populate this field; finance results stay on stdout.
     finance_record_channel: Optional[FinanceRecordChannel] = None
     execution_environment: Optional[ExecutionEnvironment] = None
     # 014-new-03 产物收割回传。Presence-aware（同上）：None = 本次任务没有
@@ -439,9 +439,8 @@ class BoundedExecRequest(BaseModel):
 class BoundedExecResult(BaseModel):
     """§7.1 capture-result.json summary shape (wrapper layer, camelCase).
 
-    These are the wrapper's own reporting fields; the frozen consumer surface
-    is the §5.1 snake_case finance_record_channel built from them by
-    app.finance_record_channel.finance_channel_from_capture.
+    Wrapper-internal counters. Finance JSON is ordinary stdout; this summary
+    is not mapped onto ExecuteResult.finance_record_channel.
     """
 
     exitCode: int

@@ -25,13 +25,13 @@ from .bounded_exec_wrapper import (
     ENVELOPE_STDOUT_NAME,
 )
 from .cancel_registry import registry as cancel_registry
-from .capture_reader import ENVELOPE_FILE_NAMES
+from .capture_reader import (
+    ENVELOPE_FILE_NAMES,
+    decode_capture_envelope,
+    decode_capture_text,
+)
 from .config import SandboxConfig
 from .dataset_manifest import expand_dataset_ids
-from .finance_record_channel import (
-    decode_capture_text,
-    finance_channel_from_envelope,
-)
 from .platform_manifest import normalize_package_name
 from .resource_usage import SandboxResourceUsageCollector
 from .runtime_environment import (
@@ -1633,10 +1633,9 @@ def _read_capture_from_container(
     成单个 JSON 信封打到包装器运行自己的 stdout 上。本函数从同一份包装器
     输出里解析信封——用户代码退出之后，任务工作区里不会再执行任何东西。
 
-    信封解码后不再落任何宿主机临时目录：``finance_channel_from_envelope``
-    直接在内存里组装并做失败关闭的校验（14 键摘要形状、上限复核、摘要计
-    数器与报告流长度互相印证）。任何不一致都抛异常——任务失败，绝不报告
-    一个半成形的 finance_record_channel。
+    信封解码后不再落任何宿主机临时目录：``decode_capture_envelope``
+    直接在内存里组装并做失败关闭的校验（摘要形状、stdout/stderr 上限复核）。
+    任何不一致都抛异常——任务失败。
     """
     if wrapper_output.exit_code != 0:
         raise RuntimeError(
@@ -1657,7 +1656,7 @@ def _read_capture_from_container(
         )
 
     try:
-        return finance_channel_from_envelope(
+        return decode_capture_envelope(
             files,
             stdout_max_bytes=limits["stdoutMaxBytes"],
             stderr_max_bytes=limits["stderrMaxBytes"],
@@ -1684,13 +1683,12 @@ def _run_bounded_wrapper_path(
     """§7.1 steps 1-2/7-8 production path: install -> stage -> wrapper -> readback.
 
     Returns ``(result, finance_record_channel, phase_timings, cancel_observed)``
-    where ``result`` carries the child's exit code and the reassembled §4.2
-    bounded stdout (ordinary bytes first, then the COMPLETE record
-    lines)/stderr, the channel is the §5.1 snake_case dict built from the
-    capture summary, and ``cancel_observed`` is True iff the wrapper OBSERVED
-    the D11 cancel marker and, because of it, killed its own child process
-    group (d6841a2e rule 2 — the only evidence that justifies CANCELED for a
-    task whose child was actually running).
+    where ``result`` carries the child's exit code and the bounded stdout/
+    stderr, ``finance_record_channel`` is always ``None`` (finance JSON stays
+    on stdout; the HTTP field is left unset), and ``cancel_observed`` is True
+    iff the wrapper OBSERVED the D11 cancel file and, because of it, killed
+    its own child process group (d6841a2e rule 2 — the only evidence that
+    justifies CANCELED for a task whose child was actually running).
     """
     # §13/codex f86c66f5: validate the frozen snapshot FIRST — before
     # interpreter resolution or any session interaction — so the runner never
@@ -1754,11 +1752,10 @@ def _run_bounded_wrapper_path(
         stderr=decode_capture_text(artifacts["stderr_bytes"]),
     )
     # D11 (task #108): the wrapper's own observation flag, re-validated like
-    # every other summary field by finance_channel_from_envelope (bool type,
-    # part of the frozen 14-key shape).  False when the marker was never
-    # observed —
-    # including the rule-3 case where the child finished before the stop
-    # took effect and kept its genuine result.
+    # every other summary field by decode_capture_envelope (bool type).
+    # False when the cancel file was never observed — including the rule-3
+    # case where the child finished before the stop took effect and kept
+    # its genuine result.
     cancel_observed = bool(artifacts["summary"].get("cancelObserved", False))
     completion = json.loads(output.stdout).get("completion")
     if completion is not None:
@@ -1777,7 +1774,7 @@ def _run_bounded_wrapper_path(
             and not cancel_observed
             and 0 <= result.exit_code < 124
         )
-    return result, artifacts["channel"], phase_timings, cancel_observed
+    return result, None, phase_timings, cancel_observed
 
 
 # === end work-package-C =====================================================
@@ -2033,7 +2030,7 @@ def run_in_open_session(
             task_id,
             config,
             f"script_end exit_code={result.exit_code} stdout_len={len(result.stdout or '')} stderr_len={len(result.stderr or '')} "
-            f"wrapper={'on' if finance_record_channel is not None else 'off'}",
+            f"wrapper={'on' if bounded_path_selected else 'off'}",
         )
         # D11 (task #108): an observed cancel is its own exit reason; the
         # child's real exit code and captured bytes stay untouched in the
@@ -2198,8 +2195,8 @@ def run_in_open_session(
         "timings": timings,
         "container_id": actual_container_id,
         "resource_usage": resource_usage.model_dump(mode="json"),
-        # §5.1 write path: the snake_case channel built from the capture
-        # summary, or None when the run did not go through the wrapper.
+        # HTTP schema keeps this optional field; the wrapper no longer
+        # intercepts finance JSON, so the field stays unset (None).
         "finance_record_channel": finance_record_channel,
         # D11 (task #108): wrapper-observed cancellation evidence (d6841a2e
         # rule 2).  False on the legacy path and every error path; the store

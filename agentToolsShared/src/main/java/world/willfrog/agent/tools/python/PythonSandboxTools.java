@@ -25,19 +25,12 @@ import world.willfrog.agent.tools.sandboxjob.SandboxToolJobLifecycle;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
-import world.willfrog.agent.platform.finance.FinanceRecordChannelConfigLoader;
-import world.willfrog.agent.platform.finance.FinanceRecordChannelProcessor;
-import world.willfrog.agent.platform.finance.FinanceRecordDecoder;
-import world.willfrog.agent.platform.finance.FinanceRecordExtractionRequest;
-import world.willfrog.agent.platform.finance.FinanceRecordExtractionResult;
-import world.willfrog.agent.platform.finance.FinanceRecordProcessingException;
 import world.willfrog.agent.platform.finance.FinanceToolResultFormatter;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
-import world.willfrog.agent.tools.finance.FinanceResultModelAdapter;
 import world.willfrog.agent.workflow.AgentRunDatasetCsvWriter;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
@@ -169,15 +162,6 @@ public class PythonSandboxTools {
     @Autowired(required = false)
     private DataAnalysisTerminalRecorder dataAnalysisTerminalRecorder;
 
-    @Autowired(required = false)
-    private FinanceRecordChannelConfigLoader financeRecordChannelConfigLoader;
-
-    @Autowired(required = false)
-    private FinanceRecordChannelProcessor financeRecordChannelProcessor;
-
-    @Autowired(required = false)
-    private FinanceResultModelAdapter financeResultModelAdapter;
-
     private final FinanceToolResultFormatter financeToolResultFormatter;
 
     @Value("${agent.tool-job.fast-path-ms:1500}")
@@ -244,19 +228,16 @@ public class PythonSandboxTools {
                     current = new SandboxJobAdapters(
                             requestAdapter,
                             runnerAdapter,
-                            new PythonSandboxJobResultAdapter(financeToolResultFormatter, financeResultModelAdapter, terminalPromptTexts),
+                            new PythonSandboxJobResultAdapter(financeToolResultFormatter, terminalPromptTexts),
                             new PythonSandboxJobMeteringAdapter(objectMapper),
                             (context, terminal) -> {
                                 // 014-new-03：等待组成员接回路径（WaitMemberResultReceiver 拉到
                                 // 终态结果之后）在这里收割产物；成员身份由持久上下文显式传入。
-                                // 收割先于 finance：finance 失败会抛出阻断格式化，产物落袋不受它影响。
                                 if (runOutputArtifactHarvester != null) {
                                     runOutputArtifactHarvester.harvest(context.runId(), context.userId(),
                                             (TaskResultResponse) terminal.nativePayload());
                                 }
-                                return extractFinanceIfPresent(
-                                        context.runId(), context.userId(), context.todoId(), context.toolCallId(),
-                                        terminal.statusName(), (TaskResultResponse) terminal.nativePayload());
+                                return null;
                             },
                             new PythonSandboxJobPort(pythonSandboxService, requestAdapter, runnerAdapter,
                                     observability));
@@ -1103,18 +1084,11 @@ public class PythonSandboxTools {
             if (result == null) {
                 return resultLostFailure();
             }
-            // 共用的金融载荷判断：检测到载荷说明金融接线未就位，拒绝把带标记的输出交给模型。
-            if (FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-                return unavailableFinanceWiringFailure();
-            }
             return formatResultText(status, result, null);
         }
         if ("FAILED".equals(status)) {
             TaskResultResponse result = fetchTerminalResult(taskId);
             if (result != null) {
-                if (FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-                    return unavailableFinanceWiringFailure();
-                }
                 return formatResultText(status, result, null);
             }
             return formatter().formatFailureText(
@@ -1124,9 +1098,6 @@ public class PythonSandboxTools {
         if ("CANCELED".equals(status)) {
             TaskResultResponse result = fetchTerminalResult(taskId);
             if (result != null) {
-                if (FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-                    return unavailableFinanceWiringFailure();
-                }
                 return formatResultText(status, result, null);
             }
             return formatter().formatFailureText(
@@ -1177,10 +1148,6 @@ public class PythonSandboxTools {
         }
     }
 
-    private PromptText unavailableFinanceWiringFailure() {
-        return formatter().formatFailureText("", "", FinanceToolResultFormatter.FailureDetail.withPrompts("FINANCE_RECORD_DURABLE_WIRING_UNAVAILABLE", PromptText.runtimeData("结构化金融结果暂时无法安全保存"), false, terminalPolicies().instruction("pythonFinanceWiringAction")));
-    }
-
     private PromptText resultLostFailure() {
         return formatter().formatFailureText("", "", FinanceToolResultFormatter.FailureDetail.withPrompts("PYTHON_RESULT_LOST", PromptText.runtimeData("Python 执行结果已丢失"), false, terminalPolicies().instruction("pythonResultLostAction")));
     }
@@ -1199,15 +1166,14 @@ public class PythonSandboxTools {
      * 把一次已经确认终态的沙箱任务结果包成模型看到的那份 JSON。
      *
      * <p>同步执行与后台等待组成员接回共用 {@link PythonSandboxJobResultAdapter}。
-     * stdout 或通道元数据里带有金融记录时，先按冻结配置提取、落库，再把去掉标记后的正文交给格式化；
-     * 两参数入口给测试和旧调用方，身份字段为空时仍会按当前结果体判断要不要走通道。</p>
+     * 沙箱 stdout 按原文进入 JSON 信封；formatContext 只传 FailureDetail 或 null。</p>
      */
     public String formatTerminalResult(String status, TaskResultResponse result) {
         return formatTerminalResult(status, result, null, null, null, null);
     }
 
     /**
-     * 等待组成员接回：带上 Run、待办节点、工具调用身份，金融通道才能按同一套键落库。
+     * 等待组成员接回：带上 Run、待办节点、工具调用身份，保持与同步路径同一份 JSON。
      */
     public String formatTerminalResult(String status,
                                        TaskResultResponse result,
@@ -1215,9 +1181,7 @@ public class PythonSandboxTools {
                                        String userId,
                                        String todoId,
                                        String toolCallId) {
-        FinanceRecordExtractionResult finance = extractFinanceIfPresent(
-                runId, userId, todoId, toolCallId, status, result);
-        return formatResult(status, result, finance);
+        return formatResult(status, result, null);
     }
 
     /**
@@ -1226,95 +1190,19 @@ public class PythonSandboxTools {
     private String formatResult(
             String status,
             TaskResultResponse result,
-            FinanceRecordExtractionResult financeResult) {
+            Object formatContext) {
         return resultAdapter().formatTerminalResult(
-                runnerAdapter().toTerminalView(result, status), financeResult);
+                runnerAdapter().toTerminalView(result, status), formatContext);
     }
 
     public PromptText formatTerminalResultText(String status, TaskResultResponse result,
                                                String runId, String userId, String todoId, String toolCallId) {
-        FinanceRecordExtractionResult finance = extractFinanceIfPresent(runId, userId, todoId, toolCallId, status, result);
-        return formatResultText(status, result, finance);
+        return formatResultText(status, result, null);
     }
 
     private PromptText formatResultText(String status, TaskResultResponse result,
-                                       FinanceRecordExtractionResult financeResult) {
-        return resultAdapter().resolveTerminalText(runnerAdapter().toTerminalView(result, status), financeResult).output();
-    }
-
-    /**
-     * 等待组成员接回没有运行级锚点：stdout 或通道元数据带金融记录时，用当前冻结配置提取并落库。
-     * 没有金融载荷时返回空，格式化仍走普通 stdout。
-     */
-    private FinanceRecordExtractionResult extractFinanceIfPresent(
-            String runId,
-            String userId,
-            String todoId,
-            String toolCallId,
-            String status,
-            TaskResultResponse result) {
-        if (result == null
-                || !FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-            return null;
-        }
-        if (financeRecordChannelProcessor == null || financeRecordChannelConfigLoader == null) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_PROCESSOR_UNAVAILABLE",
-                    "Finance record processor/config loader is unavailable");
-        }
-        String snapshotJson = financeRecordChannelConfigLoader.frozenSnapshotJson();
-        if (snapshotJson == null || snapshotJson.isBlank()) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_CONFIG_SNAPSHOT_MISSING",
-                    "Finance record payload is present but the frozen configuration snapshot is missing");
-        }
-        String taskId = result.getTaskId();
-        return processFinanceWithSnapshot(
-                firstNonBlank(runId, AgentContext.getRunId()),
-                firstNonBlank(userId, AgentContext.getUserId()),
-                firstNonBlank(todoId, AgentContext.getTodoId()),
-                firstNonBlank(toolCallId, AgentContext.getToolCallId()),
-                taskId,
-                "wait-member",
-                status,
-                result,
-                snapshotJson);
-    }
-
-    private FinanceRecordExtractionResult processFinanceWithSnapshot(
-            String runId,
-            String userId,
-            String todoId,
-            String toolCallId,
-            String taskId,
-            String entryPoint,
-            String status,
-            TaskResultResponse result,
-            String snapshotJson) {
-        FinanceRecordChannelConfigLoader.Snapshot frozen =
-                financeRecordChannelConfigLoader.parseFrozenSnapshot(snapshotJson);
-        return financeRecordChannelProcessor.process(new FinanceRecordExtractionRequest(
-                runId,
-                userId,
-                todoId,
-                toolCallId,
-                entryPoint,
-                taskId,
-                status,
-                result.getExitCode(),
-                result.getStdout(),
-                result.getStderr(),
-                FinanceRecordProtoAdapter.channelMetadata(result),
-                FinanceRecordProtoAdapter.executionEnvironment(result),
-                frozen.targetEnvironment(),
-                frozen.limits()));
-    }
-
-    private static String firstNonBlank(String preferred, String fallback) {
-        if (preferred != null && !preferred.isBlank()) {
-            return preferred;
-        }
-        return fallback;
+                                       Object formatContext) {
+        return resultAdapter().resolveTerminalText(runnerAdapter().toTerminalView(result, status), formatContext).output();
     }
 
     private FinanceToolResultFormatter formatter() {

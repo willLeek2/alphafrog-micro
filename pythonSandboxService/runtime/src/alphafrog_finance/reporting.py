@@ -1,10 +1,11 @@
 # === work-package-B (ccqwen) ===
-"""Marker-line reporting for alphafrog_finance — the SOLE generator of
-``__AF_FINANCE_RESULT_v1__`` lines in the library (Spec §6, contract §4).
+"""JSON reporting for alphafrog_finance.
 
-Both ``report()`` and ``report_custom()`` share one encoder and one marker
-prefix (contract §4.1): each call writes a single line
-``__AF_FINANCE_RESULT_v1__`` + single-line JSON to stdout and returns it.
+Both ``report()`` and ``report_custom()`` share one encoder: each call
+writes a single line of compact JSON to stdout via ordinary ``print()``
+and returns that same string. Agent code reads finance results from
+executePython stdout; the library does not emit a separate result file
+or a dedicated intercept prefix.
 
 Field rules (contract §4.3, frozen at CONTRACT_BASE_SHA 7c695371):
   * ``schemaVersion="1"`` lives in each record JSON, never in channel metadata;
@@ -42,7 +43,6 @@ from typing import Any, List, Mapping, Optional, Sequence, Tuple
 from .checks import check_finite, check_unit
 from .models import FinanceMetricResult
 
-MARKER = "__AF_FINANCE_RESULT_v1__"
 SCHEMA_VERSION = "1"
 
 EVIDENCE_LIBRARY = "LIBRARY_CALL_DECLARED"
@@ -272,7 +272,7 @@ def _method_specs() -> Mapping[str, Mapping[str, Any]]:
 
 
 def _encode_record(fields: Sequence[Tuple[str, Any]]) -> str:
-    """MARKER + compact single-line JSON preserving the given field order.
+    """Compact single-line JSON preserving the given field order.
 
     The encoder runs with ``allow_nan=False`` (codex must-fix bfcfebec):
     ``parameters`` is an OPEN object, so a caller-supplied ``NaN``/``±Infinity``
@@ -281,8 +281,8 @@ def _encode_record(fields: Sequence[Tuple[str, Any]]) -> str:
     batch (contract §7 step 6, §9 failure matrix). With ``allow_nan=False``,
     ``json.dumps`` raises ValueError BEFORE any bytes are produced, and since
     ``_emit`` prints only the fully-encoded line, the ValueError propagates
-    with stdout completely empty (no partial marker). This is the pre-emit
-    guarantee: the library never emits a record E/Java would reject.
+    with stdout completely empty. This is the pre-emit guarantee: the library
+    never emits a record E/Java would reject.
     """
     payload = json.dumps(
         dict(fields),

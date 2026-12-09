@@ -19,16 +19,6 @@ agent:
     artifact-root: ${AF_AGENT_STORAGE_ARTIFACT_ROOT:}
     dataset-root: ${AF_AGENT_STORAGE_DATASET_ROOT:}
     observability-debug-file: ${AF_AGENT_STORAGE_OBSERVABILITY_DEBUG_FILE:}
-  finance-record-channel:
-    # 四段上限实测完成前保持关闭；动态配置只能在以下应用默认值和代码硬上限内缩小。
-    enabled: ${AF_FINANCE_RECORD_CHANNEL_ENABLED:false}
-    config-file: ${AF_FINANCE_RECORD_CHANNEL_CONFIG_FILE:}
-    config-refresh-interval-ms: ${AF_FINANCE_RECORD_CHANNEL_CONFIG_REFRESH_INTERVAL_MS:10000}
-    record-count-max: ${AF_FINANCE_RECORD_COUNT_MAX:128}
-    record-max-bytes: ${AF_FINANCE_RECORD_MAX_BYTES:16384}
-    record-channel-max-bytes: ${AF_FINANCE_RECORD_CHANNEL_MAX_BYTES:262144}
-    stdout-max-bytes: ${AF_FINANCE_STDOUT_MAX_BYTES:1048576}
-    stderr-max-bytes: ${AF_FINANCE_STDERR_MAX_BYTES:262144}
   tool-job:
     # 关闭（默认）时阻断双池长工具；打开后放开，并要求发起线程带着完整的工作项身份。
     durable-recovery-enabled: ${AF_AGENT_TOOL_JOB_DURABLE_RECOVERY_ENABLED:false}

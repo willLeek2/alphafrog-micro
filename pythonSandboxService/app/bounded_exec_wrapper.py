@@ -2,11 +2,12 @@
 
 Runs user code via ``subprocess.Popen`` in its OWN process group
 (``start_new_session``), continuously drains stdout and stderr into SEPARATE
-in-memory bounded buffers, splits the §4.1 finance record channel out of
-stdout, enforces the four output limits from ``effectiveOutputLimits`` —
-while ALWAYS keeping the pipes drained so the child never blocks on
-backpressure — kills the ENTIRE process group on timeout, and assembles the
-``capture-result.json`` summary before any cleanup.
+in-memory bounded buffers, enforces the output limits from
+``effectiveOutputLimits`` — while ALWAYS keeping the pipes drained so the
+child never blocks on backpressure — kills the ENTIRE process group on
+timeout, and assembles the ``capture-result.json`` summary before any
+cleanup. Finance ``report()`` lines stay in ordinary stdout; this wrapper
+does not split or strip them into a side channel.
 
 Invocation (pinned by ``tests/test_bounded_exec_wrapper.py``)::
 
@@ -32,43 +33,22 @@ the wrapper only needs the capture semantics.
 Bounded outputs are held IN MEMORY, never on disk (no capture directory is
 created under the task workspace)::
 
-    ordinary stdout   marker lines removed, capped at stdoutMaxBytes
-    stderr            capped at stderrMaxBytes
-    v1 record payloads  one per record (§4.1), marker and newline stripped;
-                      the WHOLE batch is dropped when the record channel
-                      exceeds its count limit or the JOINT
-                      recordChannelMaxBytes budget
-    unknown-marker audit lines  marker-family lines with an unknown version
-                      (plus malformed/unterminated v1 lines), kept verbatim
-                      for the backend format audit (§4.1/§4.2: Java audits
-                      UNSUPPORTED_MARKER_VERSION from these); shares the SAME
-                      single recordChannelMaxBytes budget as the known
-                      records — the combined stored bytes never exceed it
+    stdout   every user/library print byte, capped at stdoutMaxBytes
+    stderr   capped at stderrMaxBytes
 
 Because the buffers live in the wrapper's own memory, a malicious child
 cannot touch them at all: there is no capture directory to rename, replace,
 symlink or append to, and no readback path resolution ever happens.  The
-wrapper verifies its own invariants before reporting (counts, byte totals,
-the §4.2 batch digest, the joint budget, and the exact length of the
-reassembled report stream) and fails closed WITHOUT an envelope on any
-discrepancy.
+wrapper verifies its own invariants before reporting (stdout/stderr
+byte totals versus the frozen caps, and that reportable stdout equals
+ordinary stdout) and fails closed WITHOUT an envelope on any discrepancy.
 
-Over-limit semantics (§7.1 实施方式 4-5, contract §4.1/§4.2): when a limit is
-hit the wrapper keeps draining (the child must never see a full pipe) but
-stops storing.  Known v1 records and unknown-marker audit lines share ONE
-recordChannelMaxBytes budget (counted as written: payload+newline per known
-record line, line+newline per audit line); recordChannelMaxRecords counts v1
-records ONLY.  A v1 record that would exceed the count limit or the joint
-byte budget drops the WHOLE v1 batch (stored payloads cleared,
-``recordSetComplete=false``, non-empty ``dropReason``) without failing the
-task itself — but the audit lines are KEPT, because format-audit transport
-is independent of the record batch.  After a byte-budget drop the budget is
-exhausted and BOTH classes stop storing (``unknownMarkerTruncated=true``);
-after a count-only drop, unknown lines keep storing while the joint budget
-allows.  The reported metrics keep their frozen meanings: emittedRecordCount/
-emittedRecordBytes count v1 records only (raw payload bytes, no newline, no
-marker) and recordDigest stays the §4.2 batch digest over v1 raw payloads
-only.  Timeout (§7.1 实施方式 6): SIGKILL the entire process group so no orphan
+Over-limit semantics (§7.1 实施方式 4): when stdout or stderr exceeds its
+byte cap the wrapper keeps draining (the child must never see a full pipe)
+but stops storing. Finance JSON is ordinary stdout and shares
+``stdoutMaxBytes``. Capture-result.json still carries empty-batch zeros for
+the historical record-channel counters so the envelope shape stays stable.
+Timeout (§7.1 实施方式 6): SIGKILL the entire process group so no orphan
 grandchild survives in the reused container, then still report the summary —
 the timeout fact is carried by the non-zero ``exitCode`` (negative signal
 translation, e.g. -9 for SIGKILL).
@@ -119,17 +99,10 @@ have joined AND no live descendant remains, within
 non-zero WITHOUT emitting the envelope (a success summary would be a lie
 while a runaway grandchild still holds the stage).
 
-Streaming stdout classification (P0-3, codex 21aaf3b8): stdout is classified
-by a bounded line state machine (``_StreamingStdoutClassifier``) instead of
-the old ``pending + chunk`` accumulation: at line start at most the marker
-family prefix is buffered to decide marker-vs-ordinary; ordinary bytes stream
-immediately to the bounded sink (never accumulated); confirmed marker lines
-buffer up to the remaining joint record budget plus a small constant, and an
-overrun applies the SAME whole-batch-drop / unknown-truncated semantics as a
-completed over-limit line and then discards without buffering until the
-newline.  Pending bytes never exceed ``max(len(marker family prefix),
-remaining record budget + slack)`` regardless of how long an unterminated
-line grows.
+Stdout drain (P0-3): every user/library print byte is written to the
+bounded stdout sink in original order. There is no marker-line classifier
+and no side channel. A multi-megabyte unterminated write is still capped at
+``stdoutMaxBytes``.
 
 UID model (260817 simplification, frog 9dab5e2d): the sandbox container
 itself is CREATED as the unprivileged user (docker ``--user`` semantics,
@@ -141,13 +114,11 @@ privilege-drop machinery here (no preexec_fn, no capset/prctl UID chain —
 the previous root->child drop was removed wholesale).
 
 Wrapper-tail envelope: after the user child exits and the in-memory buffers
-are finalized, the wrapper reassembles the §4.2 report stream (bounded
-ordinary stdout first, then the complete record lines re-marked with the v1
-marker, then the unknown audit lines verbatim — the ONLY reordering §4.2
-allows), verifies its own capture invariants, and emits ONE envelope on its
-OWN stdout: ``{"files": {"capture-result.json": <b64>, "stdout": <b64
-REASSEMBLED>, "stderr": <b64>}}`` (base64+JSON is the only binary-safe way
-through llm_sandbox's strict UTF-8 ``execute_command`` decoding).
+are finalized, the wrapper verifies its own capture invariants and emits
+ONE envelope on its OWN stdout: ``{"files": {"capture-result.json": <b64>,
+"stdout": <b64 ordinary print bytes>, "stderr": <b64>}}`` (base64+JSON is
+the only binary-safe way through llm_sandbox's strict UTF-8
+``execute_command`` decoding).
 ``capture_reader`` is imported at wrapper process start, BEFORE the spawn
 (PIN 1): the preinstalled copy is bound into memory while no adversary is
 alive; after user code exits, NOTHING located in the task workspace is ever
@@ -173,19 +144,13 @@ import hashlib
 import json
 import os
 import signal
-import struct
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path, PurePosixPath
 
-from app.output_capture import (
-    MARKER_FAMILY_PREFIX_BYTES,
-    MARKER_V1_PREFIX_BYTES,
-    record_batch_digest,  # noqa: F401  re-exported: §4.1 cross-check binds it here
-    reassemble_bounded_stdout,
-)
+from app.output_capture import record_batch_digest  # noqa: F401  re-exported
 
 # === work-package-C: PIN 1 — pre-spawn binding of trusted modules ===========
 # The envelope-encoding module and the child-identity parser are imported
@@ -229,9 +194,7 @@ __all__ = [
 ]
 
 # The envelope rides the wrapper's own stdout with EXACTLY three entries:
-# the 14-key summary, the ALREADY-REASSEMBLED report stdout, and the bounded
-# raw stderr.  The record channel and the audit channel have been folded
-# into the reassembled stdout, so they no longer travel as separate files.
+# the capture summary, the bounded stdout, and the bounded raw stderr.
 CAPTURE_RESULT_FILE_NAME = "capture-result.json"
 ENVELOPE_STDOUT_NAME = "stdout"
 ENVELOPE_STDERR_NAME = "stderr"
@@ -293,15 +256,6 @@ _READ_CHUNK_SIZE = 1024 * 1024
 PROCESS_SWEEP_BUDGET_SECONDS = 3.0
 SWEEP_TERM_GRACE_SECONDS = 1.0
 SWEEP_POLL_INTERVAL_SECONDS = 0.05
-
-# P0-3: extra buffering allowed past the remaining joint record budget while a
-# marker line is still terminated: the v1 marker prefix itself (24 bytes) is
-# never counted against the budget, so a storeable v1 line can legitimately
-# run that many bytes past the remaining budget, plus its newline.
-_MARKER_LINE_SLACK = len(MARKER_V1_PREFIX_BYTES) + 1
-
-# 拼回报告流时每条已知记录行的框架开销：重新加上的 v1 标记加换行。
-_RECORD_LINE_FRAMING_BYTES = len(MARKER_V1_PREFIX_BYTES) + 1
 
 # prctl operations (Linux only; guarded everywhere else).
 _PR_SET_CHILD_SUBREAPER = 36
@@ -407,382 +361,6 @@ class _BoundedByteSink:
     def data(self) -> bytes:
         """The stored bytes so far (a copy — the buffer stays mutable)."""
         return bytes(self._buffer)
-
-
-class _JointByteBudget:
-    """The SINGLE ``recordChannelMaxBytes`` budget shared by both record-channel
-    classes (contract §4.1/§4.2).
-
-    Known v1 record payloads and unknown-marker audit lines draw from the SAME
-    budget; the combined stored bytes never exceed ``max_bytes``.  Bytes are
-    counted exactly as the stored lines would be serialized: ``len(payload)
-    + 1`` (payload + newline) per known record line, ``len(line) + 1`` (line +
-    newline) per audit line.
-
-    ``exhausted`` is set when the v1 batch is dropped ON THE BYTE BUDGET: the
-    budget is then frozen for BOTH classes (the audit truncation flag is set
-    and no further audit line is stored).  A count-only drop leaves the budget
-    open for audit lines.
-    """
-
-    __slots__ = ("max_bytes", "used", "exhausted")
-
-    def __init__(self, max_bytes: int) -> None:
-        self.max_bytes = max_bytes
-        self.used = 0
-        self.exhausted = False
-
-    def fits(self, size: int) -> bool:
-        return not self.exhausted and self.used + size <= self.max_bytes
-
-    def consume(self, size: int) -> None:
-        self.used += size
-
-
-class _RecordChannel:
-    """The v1 finance record batch channel (§4.1/§4.2).
-
-    Keeps rawPayloads one line each in an in-memory list while maintaining
-    the §4.2 counters (``emittedRecordCount`` / ``emittedRecordBytes`` —
-    rawPayload bytes only, no markers, no newlines) and the incremental batch
-    digest.  Each stored line consumes ``len(payload) + 1`` bytes of the
-    JOINT ``recordChannelMaxBytes`` budget it shares with the unknown-marker
-    audit lines.  Exceeding the count limit OR the joint byte budget drops
-    the WHOLE batch (§7.1 实施方式 5, §17 整批放弃): the stored payloads are
-    cleared, ``recordSetComplete`` becomes false with a non-empty
-    ``dropReason``; draining continues and later records are discarded.  The
-    audit lines are KEPT across a drop (format-audit transport is independent
-    of the record batch); a byte-budget drop additionally exhausts the joint
-    budget so BOTH classes stop storing.  Ordinary stdout/stderr are
-    unaffected and the task itself does not fail because of this.
-    """
-
-    __slots__ = (
-        "_max_records",
-        "_budget",
-        "_payloads",
-        "_hasher",
-        "_dropped",
-        "emitted_count",
-        "emitted_bytes",
-        "drop_reason",
-    )
-
-    def __init__(self, max_records: int, budget: _JointByteBudget) -> None:
-        self._max_records = max_records
-        self._budget = budget
-        self._payloads: list = []
-        self._hasher = hashlib.sha256()
-        self._dropped = False
-        self.emitted_count = 0
-        self.emitted_bytes = 0
-        self.drop_reason = ""
-
-    @property
-    def complete(self) -> bool:
-        return not self._dropped
-
-    @property
-    def dropped(self) -> bool:
-        return self._dropped
-
-    @property
-    def stored_payloads(self) -> list:
-        """The stored v1 raw payloads (empty once the batch was dropped)."""
-        return list(self._payloads)
-
-    @property
-    def record_digest(self) -> str:
-        """§4.2 recordDigest over the records stored before any drop."""
-        return self._hasher.hexdigest()
-
-    def add(self, payload: bytes) -> None:
-        if self._dropped:
-            return
-        if self.emitted_count + 1 > self._max_records:
-            self._drop(
-                f"recordChannelMaxRecords exceeded: limit={self._max_records}"
-            )
-            return
-        size = len(payload) + 1  # stored line: payload + newline
-        if not self._budget.fits(size):
-            self._drop(
-                f"recordChannelMaxBytes exceeded: limit={self._budget.max_bytes}"
-            )
-            # Budget exhausted by the drop: freeze BOTH classes (§4.1/§4.2).
-            self._budget.exhausted = True
-            return
-        self._payloads.append(payload)
-        self._budget.consume(size)
-        self.emitted_count += 1
-        self.emitted_bytes += len(payload)
-        self._hasher.update(struct.pack(">I", len(payload)))
-        self._hasher.update(payload)
-
-    def reject_overlong_v1_line(self) -> None:
-        """P0-3 overflow: an UNTERMINATED v1 line already proved too long to
-        ever fit (it ran past the remaining budget + slack without a newline).
-
-        Mirrors EXACTLY the failure branches of ``add()`` — same order (count
-        limit first), same dropReason strings — so streaming classification
-        cannot change the whole-batch-drop semantics.
-        """
-        if self._dropped:
-            return
-        if self.emitted_count + 1 > self._max_records:
-            self._drop(
-                f"recordChannelMaxRecords exceeded: limit={self._max_records}"
-            )
-            return
-        self._drop(
-            f"recordChannelMaxBytes exceeded: limit={self._budget.max_bytes}"
-        )
-        self._budget.exhausted = True
-
-    def _drop(self, reason: str) -> None:
-        self._dropped = True
-        self.drop_reason = reason
-        # §17 整批放弃: the discarded batch leaves nothing behind — the
-        # stored payloads are cleared, so the reassembled stdout carries no
-        # record lines for a dropped batch (exactly the old on-disk
-        # "delete finance-records.jsonl" outcome).
-        self._payloads.clear()
-
-
-class _UnknownMarkerAudit:
-    """Unknown-version marker-line audit store (contract §4.1/§4.2).
-
-    Keeps marker-FAMILY lines that are not well-formed v1 records (unknown
-    version prefix, or a v1 line missing its terminating newline) VERBATIM —
-    original marker prefix kept — so the Java side can audit
-    UNSUPPORTED_MARKER_VERSION.  Shares the JOINT ``recordChannelMaxBytes``
-    budget with the v1 record batch: a line is stored only while
-    ``len(line) + 1`` fits the remaining budget; otherwise the line is
-    discarded whole and ``truncated`` is set (a partial line would break the
-    line-oriented audit format).  After a v1 byte-budget drop the budget is
-    exhausted and ``truncated`` is set IMMEDIATELY — the audit channel is
-    frozen from that moment even if no further audit line arrives; after a
-    count-only drop, audit lines keep storing while the joint budget allows.
-    """
-
-    __slots__ = ("_budget", "_lines", "stored_lines", "stored_bytes",
-                 "truncated")
-
-    def __init__(self, budget: _JointByteBudget) -> None:
-        self._budget = budget
-        self._lines: list = []
-        self.stored_lines = 0
-        self.stored_bytes = 0
-        self.truncated = False
-
-    @property
-    def stored_lines_verbatim(self) -> list:
-        """The stored audit lines (each WITHOUT its terminating newline)."""
-        return list(self._lines)
-
-    def add(self, line: bytes) -> None:
-        size = len(line) + 1  # stored line: marker line + newline
-        if not self._budget.fits(size):
-            self.truncated = True
-            return
-        self._lines.append(line)
-        self._budget.consume(size)
-        self.stored_lines += 1
-        self.stored_bytes += size
-
-
-# === P0-3: bounded streaming line state machine (codex 21aaf3b8) ============
-# States for the stdout classifier.
-_LINE_START = 0    # at a line boundary; buffering at most the family prefix
-_ORDINARY = 1      # inside an ordinary line; bytes stream straight to the sink
-_MARKER = 2        # inside a confirmed marker line; bounded buffering
-_MARKER_DISCARD = 3  # an over-limit marker line; discard (counted) to newline
-
-
-class _StreamingStdoutClassifier:
-    """Bounded streaming replacement for the old ``pending + chunk`` splitter.
-
-    Semantics are EXACTLY the old ``classify_line`` semantics (marker
-    classification is by fixed byte prefix at line start; v1 records lose the
-    marker and the newline; unknown/malformed marker lines go verbatim to the
-    audit bucket; everything else is ordinary stdout) — but no unterminated
-    line can ever accumulate unbounded bytes:
-
-    * ``_LINE_START``: buffer ONLY while the bytes keep matching the marker
-      family prefix (at most ``len(MARKER_FAMILY_PREFIX_BYTES)`` bytes); a
-      mismatch flushes the buffered prefix to the ordinary sink and streams
-      on; a full match enters ``_MARKER``.
-    * ``_ORDINARY``: bytes stream IMMEDIATELY to the bounded sink (a newline
-      returns to ``_LINE_START``); ordinary data is never accumulated.
-    * ``_MARKER``: buffer up to the remaining joint record budget plus
-      ``_MARKER_LINE_SLACK``; a newline within the window routes the complete
-      line exactly like the old classifier; running past the window applies
-      the SAME whole-batch-drop / unknown-truncated decision the completed
-      over-limit line would have triggered, then discards.
-    * ``_MARKER_DISCARD``: count (never buffer) discarded bytes up to the
-      next newline.
-
-    Invariant: ``len(self._pending)`` never exceeds
-    ``max(len(MARKER_FAMILY_PREFIX_BYTES), recordChannelMaxBytes +
-    _MARKER_LINE_SLACK)``; ``max_pending_bytes`` records the observed maximum
-    for tests to instrument.  Single-threaded by construction: only the
-    stdout drain thread feeds it, and ``finalize()`` runs after that thread
-    has joined.
-    """
-
-    __slots__ = (
-        "_sink",
-        "_records",
-        "_audit",
-        "_budget",
-        "_pending",
-        "_state",
-        "max_pending_bytes",
-        "discarded_marker_bytes",
-    )
-
-    def __init__(self, sink, records, audit, budget: _JointByteBudget) -> None:
-        self._sink = sink
-        self._records = records
-        self._audit = audit
-        self._budget = budget
-        self._pending = b""
-        self._state = _LINE_START
-        self.max_pending_bytes = 0
-        self.discarded_marker_bytes = 0
-
-    def _track(self) -> None:
-        if len(self._pending) > self.max_pending_bytes:
-            self.max_pending_bytes = len(self._pending)
-
-    def _route_marker_line(self, line: bytes, terminated: bool) -> None:
-        """Keep the original line in stdout; no longer strip it into a side channel."""
-        if terminated:
-            self._sink.write(line + b"\n")
-        elif line:
-            self._sink.write(line)
-
-    def _overflow_marker_line(self) -> None:
-        """An unterminated marker line outran its bounded window.
-
-        The line can now never be stored (its length already exceeds the
-        remaining joint budget, and v1 payloads only shrink it by the 24-byte
-        marker, which the slack covers), so apply the exact decision the
-        completed over-limit line would have triggered, then discard to the
-        next newline without buffering.
-        """
-        if self._pending.startswith(MARKER_V1_PREFIX_BYTES):
-            self._records.reject_overlong_v1_line()
-        else:
-            self._audit.truncated = True
-        self._pending = b""
-        self._state = _MARKER_DISCARD
-
-    def feed(self, chunk: bytes) -> None:
-        prior = self._pending
-        data = prior + chunk if prior else chunk
-        n = len(data)
-        # Bytes below ``pos`` are already accounted for: in _MARKER the held
-        # bytes live in ``_pending`` (new bytes start AFTER them); at
-        # _LINE_START the held probe is re-matched from byte 0 because it was
-        # never emitted anywhere; _ORDINARY/_MARKER_DISCARD never hold bytes.
-        pos = len(prior) if self._state == _MARKER else 0
-        fam = MARKER_FAMILY_PREFIX_BYTES
-        fam_len = len(fam)
-        while pos < n:
-            state = self._state
-            if state == _LINE_START:
-                lim = min(fam_len, n - pos)
-                k = 0
-                while k < lim and data[pos + k] == fam[k]:
-                    k += 1
-                if k == fam_len:
-                    # Whole family prefix matched: confirmed marker line.
-                    self._pending = data[pos:pos + k]
-                    self._state = _MARKER
-                    pos += k
-                elif k == lim:
-                    # Chunk ended mid-prefix: keep matching on the next feed.
-                    self._pending = data[pos:pos + k]
-                    pos = n
-                else:
-                    # Mismatch: ordinary line.  Flush the buffered prefix and
-                    # stream on (the ORDINARY state never accumulates).
-                    if k:
-                        self._sink.write(data[pos:pos + k])
-                    self._pending = b""  # probe bytes are now emitted
-                    self._state = _ORDINARY
-                    pos += k
-                self._track()
-            elif state == _ORDINARY:
-                nl = data.find(b"\n", pos)
-                if nl == -1:
-                    self._sink.write(data[pos:])
-                    pos = n
-                else:
-                    self._sink.write(data[pos:nl + 1])
-                    pos = nl + 1
-                    self._state = _LINE_START
-            elif state == _MARKER:
-                cap = (
-                    self._budget.max_bytes - self._budget.used
-                ) + _MARKER_LINE_SLACK
-                room = cap - len(self._pending)
-                if room <= 0:
-                    self._overflow_marker_line()
-                    continue
-                nl = data.find(b"\n", pos)
-                if nl != -1 and (nl - pos) <= room:
-                    line = self._pending + data[pos:nl]
-                    self._pending = b""
-                    pos = nl + 1
-                    self._state = _LINE_START
-                    self._route_marker_line(line, True)
-                elif nl != -1:
-                    # Newline exists but beyond the window: fill the window,
-                    # then overflow.
-                    self._pending += data[pos:pos + room]
-                    pos += room
-                    self._overflow_marker_line()
-                else:
-                    take = min(room, n - pos)
-                    self._pending += data[pos:pos + take]
-                    pos += take
-                    if len(self._pending) >= cap:
-                        self._overflow_marker_line()
-                    else:
-                        self._track()
-            else:  # _MARKER_DISCARD
-                nl = data.find(b"\n", pos)
-                if nl == -1:
-                    self.discarded_marker_bytes += n - pos
-                    pos = n
-                else:
-                    self.discarded_marker_bytes += nl - pos
-                    pos = nl + 1
-                    self._state = _LINE_START
-                    self._pending = b""
-
-    def finalize(self) -> None:
-        """EOF: route the held remainder exactly like the old classifier did."""
-        state = self._state
-        pending = self._pending
-        self._pending = b""
-        self._state = _LINE_START
-        if state == _MARKER:
-            # Unterminated marker line (incl. a bare family prefix) is
-            # malformed -> audit bucket, as classify_line(line, False) did.
-            self._route_marker_line(pending, False)
-        elif pending:
-            # Partial family prefix or an ordinary tail: ordinary bytes.
-            self._sink.write(pending)
-        # Frozen post-EOF rule (the old wrapper applied it right after the
-        # final classify_line): a byte-budget drop exhausts the joint budget
-        # and freezes the audit class, so unknownMarkerTruncated becomes true
-        # even when no further audit line ever arrives (§4.1/§4.2).
-        if self._budget.exhausted:
-            self._audit.truncated = True
-# === end P0-3 ================================================================
 
 
 # === P0-2: bounded process-tree sweep (codex b39f5e6b / 1d81ca85) ===========
@@ -1478,43 +1056,11 @@ def _cancel_marker_exists(marker_path: str) -> bool:
         return False
 
 
-def _expected_reportable_stdout_length(summary: dict, ordinary: bytes) -> int:
-    """从摘要计数器推出 §4.2 报告流的期望长度。
-
-    布局（契约 §4.2 允许的唯一重排）：有界普通段在前，完整记录行加 v1 标记
-    在后，未知版本审计行原样在后；普通段不以换行结尾且后面还有标记行时补
-    一个换行分隔符（与 ``reassemble_bounded_stdout`` 的规则逐字一致）。整批
-    放弃（``recordSetComplete=false``）时被丢弃的批次不进报告流——计数器仍
-    报告丢弃前的存量，但报告流里一条记录行都没有，与旧的「删除批次文件」
-    行为逐字节一致。
-    """
-    ordinary_len = summary["ordinaryStdoutBytes"]
-    known_lines = summary["emittedRecordCount"] if summary["recordSetComplete"] else 0
-    known_bytes = summary["emittedRecordBytes"] if summary["recordSetComplete"] else 0
-    audit_lines = summary["unknownMarkerLines"]
-    separator = 0
-    if (
-        (known_lines or audit_lines)
-        and ordinary_len > 0
-        and not ordinary.endswith(b"\n")
-    ):
-        separator = 1
-    return (
-        ordinary_len
-        + separator
-        + known_bytes
-        + _RECORD_LINE_FRAMING_BYTES * known_lines
-        + summary["unknownMarkerBytes"]
-    )
-
-
 def _assert_capture_invariants(
     summary: dict,
     *,
     ordinary: bytes,
     stderr_bytes: bytes,
-    record_payloads: list,
-    audit_lines: list,
     limits: dict,
     reportable_stdout: bytes,
 ) -> None:
@@ -1522,15 +1068,11 @@ def _assert_capture_invariants(
 
     摘要和缓冲由同一段代码产出，任何分歧都是包装器自身的缺陷（或内存被
     破坏），不是可以带病转发的状态：任何一条不满足就抛
-    ``CaptureInvariantError``，调用方按现有失败路径退出且不输出信封——
-    与旧链路里宿主机侧「逐文件核验＋交叉核对摘要」的失败关闭语义一致，
-    只是从「落盘文件之间的一致性」变成「内存缓冲与摘要之间的一致性」。
+    ``CaptureInvariantError``，调用方按现有失败路径退出且不输出信封。
     断言消息只带名字/计数/上限，绝不含缓冲内容（§18）。
     """
     ordinary_cap = limits["stdoutMaxBytes"]
     stderr_cap = limits["stderrMaxBytes"]
-    record_cap = limits["recordChannelMaxBytes"]
-    max_records = limits["recordChannelMaxRecords"]
 
     if len(ordinary) != summary["ordinaryStdoutBytes"]:
         raise CaptureInvariantError(
@@ -1554,98 +1096,14 @@ def _assert_capture_invariants(
             f"capture invariant: stderr is {len(stderr_bytes)} bytes, over "
             f"stderrMaxBytes={stderr_cap}"
         )
-
-    complete = summary["recordSetComplete"]
-    if complete:
-        if summary["dropReason"] != "":
-            raise CaptureInvariantError(
-                "capture invariant: recordSetComplete=true but dropReason is "
-                f"non-empty ({summary['dropReason']!r})"
-            )
-        if len(record_payloads) != summary["emittedRecordCount"]:
-            raise CaptureInvariantError(
-                "capture invariant: summary declares emittedRecordCount="
-                f"{summary['emittedRecordCount']} but the record channel "
-                f"holds {len(record_payloads)} record(s)"
-            )
-        actual_bytes = sum(len(payload) for payload in record_payloads)
-        if actual_bytes != summary["emittedRecordBytes"]:
-            raise CaptureInvariantError(
-                "capture invariant: summary declares emittedRecordBytes="
-                f"{summary['emittedRecordBytes']} but the record channel "
-                f"holds {actual_bytes}"
-            )
-        actual_digest = record_batch_digest(record_payloads)
-        if actual_digest != summary["recordDigest"]:
-            raise CaptureInvariantError(
-                "capture invariant: recordDigest mismatch (summary "
-                f"{summary['recordDigest']}, buffers {actual_digest})"
-            )
-        if summary["emittedRecordCount"] > max_records:
-            raise CaptureInvariantError(
-                "capture invariant: summary declares emittedRecordCount="
-                f"{summary['emittedRecordCount']}, over "
-                f"recordChannelMaxRecords={max_records}"
-            )
-    else:
-        if not summary["dropReason"]:
-            raise CaptureInvariantError(
-                "capture invariant: recordSetComplete=false requires a "
-                "non-empty dropReason"
-            )
-        if record_payloads:
-            raise CaptureInvariantError(
-                "capture invariant: recordSetComplete=false but the record "
-                f"channel still holds {len(record_payloads)} record(s) — a "
-                "dropped batch must leave nothing behind"
-            )
-
-    if len(audit_lines) != summary["unknownMarkerLines"]:
+    if reportable_stdout != ordinary:
         raise CaptureInvariantError(
-            "capture invariant: summary declares unknownMarkerLines="
-            f"{summary['unknownMarkerLines']} but the audit channel holds "
-            f"{len(audit_lines)} line(s)"
+            "capture invariant: reportable stdout must equal ordinary stdout"
         )
-    audit_total = sum(len(line) + 1 for line in audit_lines)
-    if audit_total != summary["unknownMarkerBytes"]:
-        raise CaptureInvariantError(
-            "capture invariant: summary declares unknownMarkerBytes="
-            f"{summary['unknownMarkerBytes']} but the audit channel holds "
-            f"{audit_total} line bytes"
-        )
-    for line in audit_lines:
-        if not line.startswith(MARKER_FAMILY_PREFIX_BYTES):
-            raise CaptureInvariantError(
-                "capture invariant: audit line does not start with the "
-                "marker family prefix"
-            )
-
-    # 联合字节预算（§4.1/§4.2）：已知记录行（payload+换行，整批放弃时为 0）
-    # 与审计行（行+换行）合计不得超过 recordChannelMaxBytes。
-    joint_bytes = (
-        (summary["emittedRecordBytes"] + summary["emittedRecordCount"])
-        if complete
-        else 0
-    ) + audit_total
-    if joint_bytes > record_cap:
-        raise CaptureInvariantError(
-            "capture invariant: record-channel lines hold "
-            f"{joint_bytes} bytes jointly, over "
-            f"recordChannelMaxBytes={record_cap}"
-        )
-
-    # 报告流必须与摘要计数器逐字节对齐：总长度由
-    # _expected_reportable_stdout_length 从计数器推出，普通段必须是前缀。
-    expected_len = _expected_reportable_stdout_length(summary, ordinary)
-    if len(reportable_stdout) != expected_len:
+    if len(reportable_stdout) != summary["ordinaryStdoutBytes"]:
         raise CaptureInvariantError(
             f"capture invariant: reportable stdout is {len(reportable_stdout)} "
-            f"bytes, expected {expected_len} from the summary counters"
-        )
-    if reportable_stdout[:len(ordinary)] != ordinary:
-        raise CaptureInvariantError(
-            "capture invariant: the ordinary stdout segment is not the "
-            "prefix of the reportable stream"
+            f"bytes, expected {summary['ordinaryStdoutBytes']}"
         )
 
 
@@ -1669,7 +1127,7 @@ def run_bounded_capture(
     * ``envelope_contents`` — the THREE in-memory envelope entries (name ->
       bytes) ready for ``capture_reader.encode_capture_envelope``:
       ``capture-result.json`` (the summary serialized as JSON text),
-      ``stdout`` (the ALREADY-REASSEMBLED §4.2 report stream) and ``stderr``
+      ``stdout`` (bounded ordinary print bytes) and ``stderr``
       (the bounded raw bytes);
     * ``sweep_ok`` — False when the post-exit process-tree sweep exceeded its
       budget: the caller must exit non-zero WITHOUT emitting the envelope.
@@ -1725,8 +1183,6 @@ def run_bounded_capture(
         "cancelObserved": False,
     }
 
-    records: _RecordChannel | None = None
-    audit: _UnknownMarkerAudit | None = None
     proc: subprocess.Popen | None = None
     timed_out = False
     # D11: set ONLY by the deadline loop when it observes the cancel marker
@@ -1738,21 +1194,11 @@ def run_bounded_capture(
     try:
         stdout_sink = _BoundedByteSink(limits["stdoutMaxBytes"])
         stderr_sink = _BoundedByteSink(limits["stderrMaxBytes"])
-        # ONE joint recordChannelMaxBytes budget for the two record-channel
-        # classes: known v1 records and unknown-marker audit lines (§4.1/§4.2).
-        joint_budget = _JointByteBudget(limits["recordChannelMaxBytes"])
-        records = _RecordChannel(
-            limits["recordChannelMaxRecords"], joint_budget
-        )
-        audit = _UnknownMarkerAudit(joint_budget)
-
-        classifier = _StreamingStdoutClassifier(
-            stdout_sink, records, audit, joint_budget
-        )
 
         def on_stdout_chunk(chunk: bytes) -> None:
             # Single-threaded: only the stdout drain thread ever calls this.
-            classifier.feed(chunk)
+            # Every print byte stays in ordinary stdout, including finance JSON.
+            stdout_sink.write(chunk)
 
         def on_stderr_chunk(chunk: bytes) -> None:
             stderr_sink.write(chunk)
@@ -1857,9 +1303,7 @@ def run_bounded_capture(
             raise
         pgid = proc.pid  # after setsid(), the child is its own group leader
 
-        # Each drain thread owns its own objects (classifier/sinks/records/
-        # audit are touched by the stdout thread only, stderr_sink by the
-        # stderr thread only), so no lock is needed between them.
+        # Each drain thread owns its own sink, so no lock is needed between them.
         stdout_thread = threading.Thread(
             target=drain_pipe,
             args=(proc.stdout.fileno(), on_stdout_chunk),
@@ -1930,31 +1374,21 @@ def run_bounded_capture(
         _close_quietly(proc.stdout)
         _close_quietly(proc.stderr)
 
-        classifier.finalize()
-
-        # A byte-budget drop exhausts the joint budget and freezes the audit
-        # class: ``unknownMarkerTruncated`` becomes true at the drop itself,
-        # even when no further audit line arrives afterwards (§4.1/§4.2).
-        if joint_budget.exhausted:
-            audit.truncated = True
-
         summary.update(
             {
                 "ordinaryStdoutBytes": stdout_sink.stored_bytes,
                 "stderrBytes": stderr_sink.stored_bytes,
                 "stdoutTruncated": stdout_sink.truncated,
                 "stderrTruncated": stderr_sink.truncated,
-                "emittedRecordCount": records.emitted_count,
-                "emittedRecordBytes": records.emitted_bytes,
-                "recordSetComplete": records.complete,
-                "dropReason": records.drop_reason,
-                "recordDigest": records.record_digest,
-                "unknownMarkerLines": audit.stored_lines,
-                # Stored audit line bytes INCLUDING newlines (== joint-budget
-                # bytes used by the audit class).
-                "unknownMarkerBytes": audit.stored_bytes,
-                "unknownMarkerTruncated": audit.truncated,
-                # D11: whether THIS wrapper observed the marker and killed
+                "emittedRecordCount": 0,
+                "emittedRecordBytes": 0,
+                "recordSetComplete": True,
+                "dropReason": "",
+                "recordDigest": _EMPTY_BATCH_DIGEST,
+                "unknownMarkerLines": 0,
+                "unknownMarkerBytes": 0,
+                "unknownMarkerTruncated": False,
+                # D11: whether THIS wrapper observed the cancel file and killed
                 # its own child group (the only cancellation evidence).
                 "cancelObserved": canceled,
             }
@@ -1977,23 +1411,13 @@ def run_bounded_capture(
                 processTreeCleaned=sweep_ok,
             )
 
-        # --- 拼回与不变量断言（全部在内存里完成）-------------------------
         ordinary_bytes = stdout_sink.data
         stderr_bytes = stderr_sink.data
-        record_payloads = records.stored_payloads
-        audit_lines = audit.stored_lines_verbatim
-        # 契约 §4.2 规定的唯一重排：有界的普通段在前，完整记录行加 v1 标记
-        # 在后，未知版本审计行原样在后（跨类的原始交错顺序按设计不可恢复）。
-        reportable_stdout = reassemble_bounded_stdout(
-            ordinary_bytes, record_payloads, limits["stdoutMaxBytes"],
-            audit_lines,
-        )
+        reportable_stdout = ordinary_bytes
         _assert_capture_invariants(
             summary,
             ordinary=ordinary_bytes,
             stderr_bytes=stderr_bytes,
-            record_payloads=record_payloads,
-            audit_lines=audit_lines,
             limits=limits,
             reportable_stdout=reportable_stdout,
         )

@@ -319,8 +319,7 @@ def package_apis_wire_document(
     """构建 OCI ``com.alphafrog.runtime.packageApis`` 标签的 wire 形态文档。
 
     wire 形态与运行期 ``execution_environment.package_apis`` 一致：``name``
-    用模块名 ``alphafrog_finance``（Java 侧 FinanceEnvironmentVerifier /
-    FinanceRecordChannelConfigLoader 精确匹配这个名字），不是 PEP 503 归一
+    用模块名 ``alphafrog_finance``（与运行期 execution_environment 一致），不是 PEP 503 归一
     形态 ``alphafrog-finance``；归一只用于构建期清单身份比较。version 与
     apiVersion 来自已被 fail-closed 验证过的 runtime 源码常量。
     """

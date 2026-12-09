@@ -12,7 +12,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FinanceToolResultFormatterTest {
 
@@ -31,7 +30,7 @@ class FinanceToolResultFormatterTest {
                 List.of(new FinanceModelResult(
                         "复合年均增长率", 0.12468265, "ratio",
                         "按已明确的起止值和实际区间长度计算复合增长速度")),
-                List.of(new FinanceRecordExtractionResult.ModelNotice(
+                List.of(new FinanceToolResultFormatter.ModelNotice(
                         "FINANCE_RESULT_REJECTED", "部分记录没有被接收", "检查参数后重试")));
 
         assertThat(json).isEqualTo("{\"ok\":true,\"tool\":\"executePython\",\"data\":{"
@@ -112,37 +111,6 @@ class FinanceToolResultFormatterTest {
                 .doesNotContain("�");
         assertThat(root.path("data").has("stdout")).isFalse();
         assertPublicAllowlist(root);
-    }
-
-    @Test
-    void financeMarkerIsRejectedInsteadOfEnteringModelJson() {
-        assertThatThrownBy(() -> formatter.formatSuccess(
-                "prefix " + FinanceRecordDecoder.MARKER_V1 + "{}", List.of(), List.of()))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("finance marker");
-
-        assertThatThrownBy(() -> formatter.formatFailure(
-                "", FinanceRecordDecoder.MARKER_FAMILY + "v9__{}",
-                new FailureDetail("FAILED", "failed", false, "retry")))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("finance marker");
-
-        assertThatThrownBy(() -> formatter.formatSuccess(
-                "",
-                List.of(new FinanceModelResult(
-                        "method", 1, "ratio",
-                        "unsafe " + FinanceRecordDecoder.MARKER_V1 + "{}")),
-                List.of()))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("finance marker");
-
-        assertThatThrownBy(() -> formatter.formatSuccess(
-                "", List.of(),
-                List.of(new FinanceRecordExtractionResult.ModelNotice(
-                        "NOTICE", "unsafe " + FinanceRecordDecoder.MARKER_FAMILY,
-                        "retry"))))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("finance marker");
     }
 
     private void assertPublicAllowlist(JsonNode root) {

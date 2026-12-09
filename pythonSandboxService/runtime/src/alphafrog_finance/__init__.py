@@ -38,7 +38,7 @@ from .metrics import (
     sharpe,
 )
 from .models import FinanceMetricResult
-from .reporting import MARKER, report, report_custom
+from .reporting import report, report_custom
 
 __version__ = "1.0.0"
 __api_version__ = "1.0"
@@ -65,7 +65,6 @@ __all__ = [
     "FinanceMetricResult",
     "report",
     "report_custom",
-    "MARKER",
     "check_cagr",
     "check_finite",
     "check_sharpe",
