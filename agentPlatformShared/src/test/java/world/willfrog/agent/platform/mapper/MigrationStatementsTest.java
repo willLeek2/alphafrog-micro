@@ -89,16 +89,16 @@ class MigrationStatementsTest {
                 .doesNotContain(Stage3MigrationPlan.OLD_STORAGE_CLEANUP_SCRIPT);
         assertThat(chain).as("032 删除 7 张测试控制表，必须由用例单独整份执行一次")
                 .doesNotContain(Stage3MigrationPlan.TEST_CONTROL_TABLES_CLEANUP_SCRIPT);
-        assertThat(chain).as("033 新建收割产物表，必须由用例单独整份执行一次")
+        assertThat(chain).as("035 新建收割产物表，必须由用例单独整份执行一次")
                 .doesNotContain(Stage3MigrationPlan.RUN_ARTIFACT_SCRIPT);
     }
 
     /**
      * 把「真库用例到底应用了哪些脚本」摊开核对：升级链（到 025）∪ 两遍重跑的 007…021 与 027 ∪
-     * 升级链之后一次性执行的脚本（当前是 026、028、029、030、031、032 与 033），必须覆盖 upgrades 目录里排序不超过
-     * 033 的全部 SQL，且清单里每个名字都真实存在。
+     * 升级链之后一次性执行的脚本（当前是 026、028、029、030、031、032 与 035），必须覆盖 upgrades 目录里排序不超过
+     * 035 的全部 SQL，且清单里每个名字都真实存在。
      *
-     * <p>不写成「等于目录里的全部文件」：以后 033 之后新增迁移时，本用例还没有应用它，不该误报；
+     * <p>不写成「等于目录里的全部文件」：以后 035 之后新增迁移时，本用例还没有应用它，不该误报；
      * 要管的是「已应用范围内不能有缺口」。</p>
      */
     @Test
@@ -108,7 +108,7 @@ class MigrationStatementsTest {
                 .toList();
         String dropRepairIndex = "027_drop_agent_run_event_received_repair_index.sql";
         int lastAppliedIndex = ordered.indexOf(Stage3MigrationPlan.RUN_ARTIFACT_SCRIPT);
-        assertThat(lastAppliedIndex).as("033 必须在 upgrades 目录里").isNotNegative();
+        assertThat(lastAppliedIndex).as("035 必须在 upgrades 目录里").isNotNegative();
         assertThat(ordered).as("027 必须在 upgrades 目录里").contains(dropRepairIndex);
         List<String> mustApply = ordered.subList(0, lastAppliedIndex + 1);
 

@@ -54,7 +54,7 @@ public final class Stage3MigrationPlan {
             "032_agent_run_test_control_tables_cleanup_down.sql";
 
     /** 沙箱收割产物元数据表：IF NOT EXISTS，整份执行一次。 */
-    public static final String RUN_ARTIFACT_SCRIPT = "033_agent_run_artifact.sql";
+    public static final String RUN_ARTIFACT_SCRIPT = "035_agent_run_artifact.sql";
 
 
 
@@ -93,7 +93,7 @@ public final class Stage3MigrationPlan {
     /**
      * 升级链之后整份执行一次的脚本，按应用顺序排列。
      *
-     * <p>从 025 之后取到 033（含）：以后中间插入的新迁移（例如中间插入的 027）会自动进入候选
+     * <p>从 025 之后取到 035（含）：以后中间插入的新迁移（例如中间插入的 027）会自动进入候选
      * 清单，真库用例不会漏执行；同时排除已列进重跑清单的脚本（027 只重跑两遍，不再整份执行
      * 第三次）。如果目录顺序与计划对不上就报错，不静默跳过。</p>
      */
@@ -115,7 +115,7 @@ public final class Stage3MigrationPlan {
      * 7 张测试控制表的真库用例用：一次性脚本去掉 032，表还在。
      *
      * <p>032 会把这 7 张表删掉，验收用例就没有东西可测；所以它跑在 032 之前的结构上，
-     * 其余一次性脚本（含 031、033）照常应用，业务表与正式库一致。</p>
+     * 其余一次性脚本（含 031、035）照常应用，业务表与正式库一致。</p>
      */
     public static List<String> oneShotScriptsKeepingTestTables() {
         return oneShotScripts().stream()
