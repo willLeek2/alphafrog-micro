@@ -20,6 +20,7 @@ import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentConfigResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentToolResponse;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentAuthSupport;
+import world.willfrog.alphafrogmicro.frontend.service.agent.AgentStructuredRpc;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -123,6 +124,9 @@ public class AgentToolsController {
                             .setIsAdmin(caller.admin())
                             .build()
             );
+            if (AgentStructuredRpc.failed(resp.getSuccess(), resp.getErrorCode())) {
+                return ResponseEntity.status(AgentStructuredRpc.httpStatus(resp.getErrorCode())).build();
+            }
             HttpHeaders headers = new HttpHeaders();
             MediaType mediaType = MediaType.APPLICATION_OCTET_STREAM;
             try {
@@ -138,23 +142,9 @@ public class AgentToolsController {
             headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
             return ResponseEntity.ok().headers(headers).body(resp.getContent().toByteArray());
         } catch (RpcException e) {
-            String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
-            if (msg.contains("artifact not found") || msg.contains("run not found")) {
-                return ResponseEntity.status(404).build();
-            }
-            if (msg.contains("artifact too large")) {
-                return ResponseEntity.status(422).build();
-            }
             log.error("下载 artifact 失败: {}", e.getMessage());
             return ResponseEntity.status(502).build();
         } catch (Exception e) {
-            String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
-            if (msg.contains("artifact not found") || msg.contains("run not found")) {
-                return ResponseEntity.status(404).build();
-            }
-            if (msg.contains("artifact too large")) {
-                return ResponseEntity.status(422).build();
-            }
             log.error("下载 artifact 失败", e);
             return ResponseEntity.status(500).build();
         }

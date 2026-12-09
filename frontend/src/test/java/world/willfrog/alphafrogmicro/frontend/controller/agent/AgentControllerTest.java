@@ -16,6 +16,8 @@ import world.willfrog.alphafrogmicro.agent.idl.AgentRunResultMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunStatusMessage;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentDiagnosticReadCapabilitiesRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentDiagnosticReadCapabilitiesResponse;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentCallDetailRequest;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunResultRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunStatusRequest;
@@ -37,7 +39,6 @@ import world.willfrog.alphafrogmicro.frontend.model.agent.TraceDetailResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.TimelineResponse;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentRawTraceDetailMapper;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
-import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCallDetailBlobReader;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentExternalObservabilityMapper;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentRunResultCacheService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentAuthSupport;
@@ -51,7 +52,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
-import java.util.Optional;
 import java.util.Map;
 import java.util.zip.GZIPInputStream;
 
@@ -70,7 +70,6 @@ class AgentControllerTest {
     private AgentDubboService agentDubboService;
     private AuthService authService;
     private AgentRunResultCacheService runResultCacheService;
-    private AgentCallDetailBlobReader callDetailBlobReader;
     private AgentCreditGateway creditGateway;
     private AgentController controller;
     private Authentication authentication;
@@ -82,15 +81,12 @@ class AgentControllerTest {
         runResultCacheService = new AgentRunResultCacheService();
         ReflectionTestUtils.setField(runResultCacheService, "agentDubboService", agentDubboService);
         ReflectionTestUtils.setField(runResultCacheService, "cacheTtlSeconds", 30L);
-        callDetailBlobReader = mock(AgentCallDetailBlobReader.class);
         creditGateway = mock(AgentCreditGateway.class);
-        when(callDetailBlobReader.loadLlmCallDetail(any(), any())).thenReturn(Optional.empty());
-        when(callDetailBlobReader.loadToolCallDetail(any(), any())).thenReturn(Optional.empty());
-        when(callDetailBlobReader.loadLlmCallRawContent(any(), any())).thenReturn(Optional.empty());
-        when(callDetailBlobReader.loadLlmCallRawMeta(any(), any())).thenReturn(Optional.empty());
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
+                .thenReturn(okCallDetail("", "", "", "", ""));
         ObjectMapper objectMapper = new ObjectMapper();
         controller = new AgentController(new AgentAuthSupport(authService), creditGateway,
-                objectMapper, runResultCacheService, callDetailBlobReader, new AgentTracePartsService(),
+                objectMapper, runResultCacheService, new AgentTracePartsService(),
                 new AgentTimelineMergeService(objectMapper), mock(ExperimentResultMetricAssembler.class));
         ReflectionTestUtils.setField(controller, "agentDubboServiceLangchain", agentDubboService);
 
@@ -579,16 +575,13 @@ class AgentControllerTest {
 
     @Test
     void llmCallDetail_shouldReturnSafeDetail() {
-        String observability = """
-                {"summary":{},"diagnostics":{"llmTraces":[
-                  {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
-                   "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
-                   "outputText":"full-secret","reasoningText":"reason-secret","httpRequest":{"x":1}}
-                ],"toolTraces":[]}}
+        String trace = """
+                {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
+                 "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
+                 "outputText":"full-secret","reasoningText":"reason-secret","httpRequest":{"x":1}}
                 """;
-        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
-                AgentRunResultMessage.newBuilder().setObservabilityJson(observability).build()
-        );
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
+                .thenReturn(okCallDetail("llm", trace, "", "", ""));
 
         var response = controller.llmCallDetail(authentication, "run-1", "llm-1", false);
 
@@ -603,11 +596,8 @@ class AgentControllerTest {
 
     @Test
     void llmCallDetail_shouldReturnUnavailableWhenMissing() {
-        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
-                AgentRunResultMessage.newBuilder()
-                        .setObservabilityJson("{\"summary\":{},\"diagnostics\":{\"llmTraces\":[],\"toolTraces\":[]}}")
-                        .build()
-        );
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
+                .thenReturn(okCallDetail("llm", "", "", "", ""));
 
         var response = controller.llmCallDetail(authentication, "run-1", "missing", false);
 
@@ -617,14 +607,8 @@ class AgentControllerTest {
 
     @Test
     void toolCallDetail_shouldReturnUnavailableWhenTraceIdMismatch() {
-        String observability = """
-                {"summary":{},"diagnostics":{"llmTraces":[],"toolTraces":[
-                  {"traceId":"internal-trace-only","toolName":"searchAssetInfo","success":true,"output":"{}"}
-                ]}}
-                """;
-        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
-                AgentRunResultMessage.newBuilder().setObservabilityJson(observability).build()
-        );
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
+                .thenReturn(okCallDetail("tool", "", "", "", ""));
 
         var response = controller.toolCallDetail(authentication, "run-1", "sse-tool-call-id");
 
@@ -661,9 +645,8 @@ class AgentControllerTest {
         when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
                 AgentRunResultMessage.newBuilder().setId("run-1").setObservabilityJson(observability).build()
         );
-        when(callDetailBlobReader.loadLlmCallRawContent("run-1", "llm-1")).thenReturn(Optional.of(raw));
-        when(callDetailBlobReader.loadLlmCallRawMeta("run-1", "llm-1"))
-                .thenReturn(Optional.of("{\"createdAtMillis\":1000,\"expiresAtMillis\":9999999999999}"));
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class))).thenReturn(
+                okCallDetail("llm", "", "", raw, "{\"createdAtMillis\":1000,\"expiresAtMillis\":9999999999999}"));
 
         var response = controller.traceDetail(authentication, "run-1", "llm-1", true, 0);
 
@@ -717,8 +700,7 @@ class AgentControllerTest {
         assertEquals(null, detail.getHttpRequest());
         assertEquals(null, detail.getHttpResponse());
         assertEquals(null, detail.getCurlCommand());
-        verify(callDetailBlobReader, never()).loadLlmCallRawContent(any(), any());
-        verify(callDetailBlobReader, never()).loadLlmCallRawMeta(any(), any());
+        verify(agentDubboService, never()).getCallDetail(any(GetAgentCallDetailRequest.class));
     }
 
     @Test
@@ -732,8 +714,13 @@ class AgentControllerTest {
         when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
                 AgentRunResultMessage.newBuilder().setId("run-1").setObservabilityJson(observability).build()
         );
-        when(callDetailBlobReader.loadLlmCallRawMeta("run-1", "llm-expired"))
-                .thenReturn(Optional.of("{\"createdAtMillis\":1000,\"expiresAtMillis\":2000}"));
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class))).thenAnswer(invocation -> {
+            GetAgentCallDetailRequest request = invocation.getArgument(0);
+            if ("llm-expired".equals(request.getCallId())) {
+                return okCallDetail("llm", "", "", "", "{\"createdAtMillis\":1000,\"expiresAtMillis\":2000}");
+            }
+            return okCallDetail("llm", "", "", "", "");
+        });
 
         var missing = controller.traceDetail(authentication, "run-1", "llm-missing", true, 0);
         var expired = controller.traceDetail(authentication, "run-1", "llm-expired", true, 0);
@@ -763,7 +750,8 @@ class AgentControllerTest {
         when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
                 AgentRunResultMessage.newBuilder().setId("run-1").setObservabilityJson(observability).build()
         );
-        when(callDetailBlobReader.loadToolCallDetail("run-1", "tool-1")).thenReturn(Optional.of(detailJson));
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
+                .thenReturn(okCallDetail("tool", "", detailJson, detailJson, ""));
 
         var response = controller.traceDetail(authentication, "run-1", "tool-1", true, 0);
 
@@ -807,8 +795,8 @@ class AgentControllerTest {
         when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
                 AgentRunResultMessage.newBuilder().setId("run-1").setObservabilityJson(observability).build()
         );
-        when(callDetailBlobReader.loadLlmCallRawContent("run-1", "llm-large")).thenReturn(Optional.of(raw));
-        when(callDetailBlobReader.loadLlmCallRawMeta("run-1", "llm-large")).thenReturn(Optional.of(meta));
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
+                .thenReturn(okCallDetail("llm", "", "", raw, meta));
 
         var response = controller.traceDetail(authentication, "run-1", "llm-large", true, 65536);
         assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
@@ -839,18 +827,15 @@ class AgentControllerTest {
     @Test
     void llmCallDetail_adminWithThinking_returnsReasoningContent() {
         // admin user, blob has reasoningText → includeThinking=true 应映射到 reasoningContent
-        String observability = """
-                {"summary":{},"diagnostics":{"llmTraces":[
-                  {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
-                   "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
-                   "detailBlobStored":true}
-                ],"toolTraces":[]}}
+        String trace = """
+                {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
+                 "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
+                 "detailBlobStored":true}
                 """;
-        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
-                AgentRunResultMessage.newBuilder().setObservabilityJson(observability).build()
-        );
-        when(callDetailBlobReader.loadLlmCallDetail("run-1", "llm-1"))
-                .thenReturn(Optional.of("{\"type\":\"llm\",\"traceId\":\"llm-1\",\"reasoningText\":\"admin-reasoning-text\"}"));
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class))).thenReturn(
+                okCallDetail("llm", trace,
+                        "{\"type\":\"llm\",\"traceId\":\"llm-1\",\"reasoningText\":\"admin-reasoning-text\"}",
+                        "", ""));
 
         var response = controller.llmCallDetail(authentication, "run-1", "llm-1", true);
 
@@ -870,18 +855,15 @@ class AgentControllerTest {
         nonAdmin.setUserType(1); // 1 = 普通用户
         when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
 
-        String observability = """
-                {"summary":{},"diagnostics":{"llmTraces":[
-                  {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
-                   "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
-                   "detailBlobStored":true}
-                ],"toolTraces":[]}}
+        String trace = """
+                {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
+                 "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
+                 "detailBlobStored":true}
                 """;
-        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
-                AgentRunResultMessage.newBuilder().setObservabilityJson(observability).build()
-        );
-        when(callDetailBlobReader.loadLlmCallDetail("run-1", "llm-1"))
-                .thenReturn(Optional.of("{\"type\":\"llm\",\"traceId\":\"llm-1\",\"reasoningText\":\"leak-should-not-appear\"}"));
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class))).thenReturn(
+                okCallDetail("llm", trace,
+                        "{\"type\":\"llm\",\"traceId\":\"llm-1\",\"reasoningText\":\"leak-should-not-appear\"}",
+                        "", ""));
 
         var response = controller.llmCallDetail(authentication, "run-1", "llm-1", true);
 
@@ -897,17 +879,13 @@ class AgentControllerTest {
     @Test
     void llmCallDetail_adminWithThinkingButBlobMissing_returnsAvailableWithHint() {
         // admin + includeThinking=true + blob 缺：detailKind 仍为 AVAILABLE，reasoningContent=null，reasoningUnavailable=true
-        String observability = """
-                {"summary":{},"diagnostics":{"llmTraces":[
-                  {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
-                   "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
-                   "detailBlobStored":true}
-                ],"toolTraces":[]}}
+        String trace = """
+                {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
+                 "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
+                 "detailBlobStored":true}
                 """;
-        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
-                AgentRunResultMessage.newBuilder().setObservabilityJson(observability).build()
-        );
-        when(callDetailBlobReader.loadLlmCallDetail("run-1", "llm-1")).thenReturn(Optional.empty());
+        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
+                .thenReturn(okCallDetail("llm", trace, "", "", ""));
 
         var response = controller.llmCallDetail(authentication, "run-1", "llm-1", true);
 
@@ -938,8 +916,7 @@ class AgentControllerTest {
         verify(agentDubboService, never()).getResult(any(GetAgentRunResultRequest.class));
         verify(agentDubboService, never()).getSnapshotPartsMeta(any());
         verify(agentDubboService, never()).getSnapshotPart(any());
-        verify(callDetailBlobReader, never()).loadLlmCallRawContent(any(), any());
-        verify(callDetailBlobReader, never()).loadToolCallDetail(any(), any());
+        verify(agentDubboService, never()).getCallDetail(any());
     }
 
     @Test
@@ -968,7 +945,7 @@ class AgentControllerTest {
         assertFalse(json.contains("httpRequest"));
         assertFalse(json.contains("curlCommand"));
         assertEquals(ResponseCode.FORBIDDEN.getCode(), forbidden.getCode());
-        verify(callDetailBlobReader, never()).loadLlmCallRawContent(any(), any());
+        verify(agentDubboService, never()).getCallDetail(any(GetAgentCallDetailRequest.class));
     }
 
     @Test
@@ -1213,6 +1190,22 @@ class AgentControllerTest {
         GetMapping mapping = method.getAnnotation(GetMapping.class);
         assertNotNull(mapping);
         assertTrue(java.util.Arrays.asList(mapping.value()).contains(expectedPath));
+    }
+
+    private static GetAgentCallDetailResponse okCallDetail(String type,
+                                                          String traceJson,
+                                                          String detailJson,
+                                                          String rawContent,
+                                                          String rawMeta) {
+        return GetAgentCallDetailResponse.newBuilder()
+                .setSuccess(true)
+                .setErrorCode("OK")
+                .setType(type)
+                .setObservabilityTraceJson(traceJson)
+                .setDetailJson(detailJson)
+                .setRawContentJson(rawContent)
+                .setRawMetaJson(rawMeta)
+                .build();
     }
 
     private static byte[] gunzip(byte[] compressed) throws Exception {

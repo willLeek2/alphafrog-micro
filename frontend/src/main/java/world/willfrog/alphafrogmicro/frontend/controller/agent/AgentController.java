@@ -24,6 +24,8 @@ import world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.DeleteAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.DownloadAgentArtifactRequest;
 import world.willfrog.alphafrogmicro.agent.idl.DownloadAgentArtifactResponse;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentCallDetailRequest;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentDiagnosticReadCapabilitiesRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentDiagnosticReadCapabilitiesResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentArtifactPartRequest;
@@ -86,8 +88,8 @@ import world.willfrog.alphafrogmicro.frontend.model.agent.TraceSpanItem;
 import world.willfrog.alphafrogmicro.frontend.model.agent.TimelineResponse;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentAuthSupport;
 import world.willfrog.alphafrogmicro.frontend.service.agent.ExperimentResultMetricAssembler;
-import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCallDetailBlobReader;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCallDetailMapper;
+import world.willfrog.alphafrogmicro.frontend.service.agent.AgentStructuredRpc;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentEventEnvelopeMapper;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentExternalObservabilityMapper;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentRawTraceDetailMapper;
@@ -128,7 +130,6 @@ public class AgentController {
     private final AgentCreditGateway creditGateway;
     private final ObjectMapper objectMapper;
     private final AgentRunResultCacheService runResultCacheService;
-    private final AgentCallDetailBlobReader callDetailBlobReader;
     private final AgentTracePartsService tracePartsService;
     private final AgentTimelineMergeService timelineMergeService;
     private final ExperimentResultMetricAssembler experimentResultMetricAssembler;
@@ -355,6 +356,11 @@ public class AgentController {
                             .setMaxPartSize(maxPartSize)
                             .build()
             );
+            if (AgentStructuredRpc.failed(meta.getSuccess(), meta.getErrorCode())) {
+                return ResponseWrapper.error(
+                        AgentStructuredRpc.responseCode(meta.getErrorCode()),
+                        meta.getMessage());
+            }
             return ResponseWrapper.success(toSnapshotPartsMetaResponse(meta));
         } catch (RpcException e) {
             return handleRpcError(e, "查询 agent snapshot parts");
@@ -384,6 +390,11 @@ public class AgentController {
                             .setMaxPartSize(maxPartSize)
                             .build()
             );
+            if (AgentStructuredRpc.failed(part.getSuccess(), part.getErrorCode())) {
+                return snapshotPartError(
+                        AgentStructuredRpc.httpStatus(part.getErrorCode()),
+                        part.getErrorCode());
+            }
             byte[] content = part.getContent().toByteArray();
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
@@ -396,10 +407,10 @@ public class AgentController {
             return ResponseEntity.ok().headers(headers).body(content);
         } catch (RpcException e) {
             log.error("查询 agent snapshot part 失败: {}", e.getMessage());
-            return snapshotPartError(resolveSnapshotPartErrorStatus(e.getMessage()), "RPC_ERROR");
+            return snapshotPartError(502, "RPC_ERROR");
         } catch (Exception e) {
             log.error("查询 agent snapshot part 失败", e);
-            return snapshotPartError(resolveSnapshotPartErrorStatus(e.getMessage()), "ERROR");
+            return snapshotPartError(500, "ERROR");
         }
     }
 
@@ -1023,7 +1034,7 @@ public class AgentController {
                                 .httpResponse(null)
                                 .curlCommand(null)
                                 .build();
-                        return full ? enrichFullTraceResponse(response, runId, traceId, m, maxPartSize)
+                        return full ? enrichFullTraceResponse(response, userId, runId, traceId, admin, m, maxPartSize)
                                 : ResponseWrapper.success(response);
                     }
                 }
@@ -1052,7 +1063,7 @@ public class AgentController {
                                 .decisionLlmTraceId(emptyToNull(strVal(m.get("decisionLlmTraceId"))))
                                 .decisionExcerpt(null)
                                 .build();
-                        return full ? enrichFullTraceResponse(response, runId, traceId, m, maxPartSize)
+                        return full ? enrichFullTraceResponse(response, userId, runId, traceId, admin, m, maxPartSize)
                                 : ResponseWrapper.success(response);
                     }
                 }
@@ -1092,30 +1103,23 @@ public class AgentController {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
         try {
-            AgentRunResultMessage result = loadRunResult(userId, runId, caller.admin());
-            String obsJson = result.getObservabilityJson();
-            Map<String, Object> diagnostics = AgentCallDetailMapper.parseDiagnostics(obsJson);
-            if ("llm".equals(type)) {
-                return AgentCallDetailMapper.findLlmTrace(diagnostics, callId)
-                        .map(trace -> ResponseWrapper.success(
-                                AgentCallDetailMapper.resolveLlmDetail(
-                                        trace,
-                                        callId,
-                                        runId,
-                                        callDetailBlobReader.loadLlmCallDetail(runId, callId),
-                                        includeThinking)))
-                        .orElseGet(() -> ResponseWrapper.success(
-                                AgentCallDetailMapper.unavailable("llm", callId, runId)));
+            GetAgentCallDetailResponse resp = loadCallDetail(userId, runId, callId, type, caller.admin(), false);
+            if (AgentStructuredRpc.failed(resp.getSuccess(), resp.getErrorCode())) {
+                return ResponseWrapper.error(
+                        AgentStructuredRpc.responseCode(resp.getErrorCode()),
+                        resp.getMessage());
             }
-            return AgentCallDetailMapper.findToolTrace(diagnostics, callId)
-                    .map(trace -> ResponseWrapper.success(
-                            AgentCallDetailMapper.resolveToolDetail(
-                                    trace,
-                                    callId,
-                                    runId,
-                                    callDetailBlobReader.loadToolCallDetail(runId, callId))))
-                    .orElseGet(() -> ResponseWrapper.success(
-                            AgentCallDetailMapper.unavailable("tool", callId, runId)));
+            Optional<Map<String, Object>> trace = parseTraceJson(resp.getObservabilityTraceJson());
+            if (trace.isEmpty()) {
+                return ResponseWrapper.success(AgentCallDetailMapper.unavailable(type, callId, runId));
+            }
+            Optional<String> blob = blankToEmpty(resp.getDetailJson());
+            if ("llm".equals(type)) {
+                return ResponseWrapper.success(AgentCallDetailMapper.resolveLlmDetail(
+                        trace.get(), callId, runId, blob, includeThinking));
+            }
+            return ResponseWrapper.success(AgentCallDetailMapper.resolveToolDetail(
+                    trace.get(), callId, runId, blob));
         } catch (RpcException e) {
             return handleRpcError(e, "查询 call 详情");
         } catch (Exception e) {
@@ -1141,10 +1145,11 @@ public class AgentController {
             if (lookup.isEmpty()) {
                 return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, "trace 不存在");
             }
-            AgentRawTraceDetailMapper.FullTracePayload payload = resolveFullPayload(runId, traceId, lookup.get())
+            AgentRawTraceDetailMapper.FullTracePayload payload = resolveFullPayload(
+                    userId, runId, traceId, true, lookup.get())
                     .orElse(null);
             if (payload == null) {
-                return rawTraceMissingResponse(runId, traceId, lookup.get());
+                return rawTraceMissingResponse(userId, runId, traceId, true, lookup.get());
             }
             return ResponseWrapper.success(tracePartsService.describe(runId, traceId, payload, maxPartSize));
         } catch (RpcException e) {
@@ -1173,10 +1178,11 @@ public class AgentController {
             if (lookup.isEmpty()) {
                 return traceFullPartError(404, "TRACE_NOT_FOUND");
             }
-            AgentRawTraceDetailMapper.FullTracePayload payload = resolveFullPayload(runId, traceId, lookup.get())
+            AgentRawTraceDetailMapper.FullTracePayload payload = resolveFullPayload(
+                    userId, runId, traceId, true, lookup.get())
                     .orElse(null);
             if (payload == null) {
-                boolean expired = rawTraceExpired(runId, traceId, lookup.get());
+                boolean expired = rawTraceExpired(userId, runId, traceId, true, lookup.get());
                 return traceFullPartError(expired ? 410 : 404,
                         expired ? "RAW_TRACE_EXPIRED" : "RAW_TRACE_NOT_FOUND");
             }
@@ -1199,7 +1205,7 @@ public class AgentController {
             return ResponseEntity.ok().headers(headers).body(content);
         } catch (RpcException e) {
             log.error("查询 trace full part 失败: runId={}, traceId={}, err={}", runId, traceId, e.getMessage());
-            return traceFullPartError(resolveArtifactPartErrorStatus(e.getMessage()), "RPC_ERROR");
+            return traceFullPartError(502, "RPC_ERROR");
         } catch (Exception e) {
             log.error("查询 trace full part 失败: runId={}, traceId={}", runId, traceId, e);
             return traceFullPartError(500, "ERROR");
@@ -1207,14 +1213,17 @@ public class AgentController {
     }
 
     private ResponseWrapper<TraceDetailResponse> enrichFullTraceResponse(TraceDetailResponse response,
+                                                                         String userId,
                                                                          String runId,
                                                                          String traceId,
+                                                                         boolean admin,
                                                                          Map<?, ?> trace,
                                                                          int maxPartSize) {
         TraceLookup lookup = new TraceLookup(response.getType(), (Map<?, ?>) trace);
-        Optional<AgentRawTraceDetailMapper.FullTracePayload> payloadOpt = resolveFullPayload(runId, traceId, lookup);
+        Optional<AgentRawTraceDetailMapper.FullTracePayload> payloadOpt =
+                resolveFullPayload(userId, runId, traceId, admin, lookup);
         if (payloadOpt.isEmpty()) {
-            return rawTraceMissingResponse(runId, traceId, lookup);
+            return rawTraceMissingResponse(userId, runId, traceId, admin, lookup);
         }
         AgentRawTraceDetailMapper.FullTracePayload payload = payloadOpt.get();
         if (payload.thresholdBytes().length <= INLINE_FULL_MAX_BYTES) {
@@ -1225,36 +1234,51 @@ public class AgentController {
         return ResponseWrapper.success(response);
     }
 
-    private Optional<AgentRawTraceDetailMapper.FullTracePayload> resolveFullPayload(String runId,
+    private Optional<AgentRawTraceDetailMapper.FullTracePayload> resolveFullPayload(String userId,
+                                                                                   String runId,
                                                                                    String traceId,
+                                                                                   boolean admin,
                                                                                    TraceLookup lookup) {
+        GetAgentCallDetailResponse resp = loadCallDetail(userId, runId, traceId, lookup.type(), admin, true);
+        if (AgentStructuredRpc.failed(resp.getSuccess(), resp.getErrorCode())) {
+            return Optional.empty();
+        }
         if ("llm".equals(lookup.type())) {
-            Optional<String> raw = callDetailBlobReader.loadLlmCallRawContent(runId, traceId);
+            Optional<String> raw = blankToEmpty(resp.getRawContentJson());
             if (raw.isEmpty()) {
                 return Optional.empty();
             }
-            Map<String, Object> meta = callDetailBlobReader.loadLlmCallRawMeta(runId, traceId)
+            Map<String, Object> meta = blankToEmpty(resp.getRawMetaJson())
                     .map(json -> AgentRawTraceDetailMapper.parseMeta(objectMapper, json))
                     .orElseGet(LinkedHashMap::new);
             return Optional.of(AgentRawTraceDetailMapper.buildLlmPayload(objectMapper, runId, traceId, raw.get(), meta));
         }
         if ("tool".equals(lookup.type())) {
-            Optional<String> detail = callDetailBlobReader.loadToolCallDetail(runId, traceId);
+            Optional<String> detail = blankToEmpty(firstNonBlank(resp.getRawContentJson(), resp.getDetailJson()));
             return detail.map(json -> AgentRawTraceDetailMapper.buildToolPayload(objectMapper, runId, traceId, json));
         }
         return Optional.empty();
     }
 
-    private <T> ResponseWrapper<T> rawTraceMissingResponse(String runId, String traceId, TraceLookup lookup) {
-        if (rawTraceExpired(runId, traceId, lookup)) {
+    private <T> ResponseWrapper<T> rawTraceMissingResponse(String userId,
+                                                          String runId,
+                                                          String traceId,
+                                                          boolean admin,
+                                                          TraceLookup lookup) {
+        if (rawTraceExpired(userId, runId, traceId, admin, lookup)) {
             return ResponseWrapper.error(ResponseCode.DATA_EXPIRED, "RAW_TRACE_EXPIRED");
         }
         return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, "RAW_TRACE_NOT_FOUND");
     }
 
-    private boolean rawTraceExpired(String runId, String traceId, TraceLookup lookup) {
+    private boolean rawTraceExpired(String userId,
+                                   String runId,
+                                   String traceId,
+                                   boolean admin,
+                                   TraceLookup lookup) {
         if ("llm".equals(lookup.type())) {
-            Optional<String> metaJson = callDetailBlobReader.loadLlmCallRawMeta(runId, traceId);
+            GetAgentCallDetailResponse resp = loadCallDetail(userId, runId, traceId, "llm", admin, true);
+            Optional<String> metaJson = blankToEmpty(resp.getRawMetaJson());
             if (metaJson.isEmpty()) {
                 return false;
             }
@@ -1263,6 +1287,50 @@ public class AgentController {
             return expiresAt != null && System.currentTimeMillis() > expiresAt;
         }
         return boolVal(lookup.trace().get("detailBlobStored"));
+    }
+
+    private GetAgentCallDetailResponse loadCallDetail(String userId,
+                                                     String runId,
+                                                     String callId,
+                                                     String type,
+                                                     boolean admin,
+                                                     boolean includeRaw) {
+        return resolveService().getCallDetail(
+                GetAgentCallDetailRequest.newBuilder()
+                        .setUserId(nvl(userId))
+                        .setRunId(nvl(runId))
+                        .setCallId(nvl(callId))
+                        .setType(nvl(type))
+                        .setIsAdmin(admin)
+                        .setIncludeRaw(includeRaw)
+                        .build());
+    }
+
+    @SuppressWarnings("unchecked")
+    private Optional<Map<String, Object>> parseTraceJson(String json) {
+        if (json == null || json.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            Map<String, Object> trace = objectMapper.readValue(json, Map.class);
+            return Optional.of(trace);
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    private static Optional<String> blankToEmpty(String value) {
+        if (value == null || value.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(value);
+    }
+
+    private static String firstNonBlank(String first, String second) {
+        if (first != null && !first.isBlank()) {
+            return first;
+        }
+        return second;
     }
 
     private Optional<TraceLookup> findTrace(String obsJson, String traceId) {
@@ -1346,6 +1414,11 @@ public class AgentController {
                             .setIsAdmin(caller.admin())
                             .build()
             );
+            if (AgentStructuredRpc.failed(meta.getSuccess(), meta.getErrorCode())) {
+                return ResponseWrapper.error(
+                        AgentStructuredRpc.responseCode(meta.getErrorCode()),
+                        meta.getMessage());
+            }
             return ResponseWrapper.success(toArtifactPartsMetaResponse(meta));
         } catch (RpcException e) {
             return handleRpcError(e, "查询 artifact parts");
@@ -1377,6 +1450,11 @@ public class AgentController {
                             .setIsAdmin(caller.admin())
                             .build()
             );
+            if (AgentStructuredRpc.failed(part.getSuccess(), part.getErrorCode())) {
+                return artifactPartError(
+                        AgentStructuredRpc.httpStatus(part.getErrorCode()),
+                        part.getErrorCode());
+            }
             byte[] content = part.getContent().toByteArray();
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
@@ -1392,10 +1470,10 @@ public class AgentController {
             return ResponseEntity.ok().headers(headers).body(content);
         } catch (RpcException e) {
             log.error("查询 artifact part 失败: runId={}, artifactId={}, err={}", runId, artifactId, e.getMessage());
-            return artifactPartError(resolveArtifactPartErrorStatus(e.getMessage()), "RPC_ERROR");
+            return artifactPartError(502, "RPC_ERROR");
         } catch (Exception e) {
             log.error("查询 artifact part 失败: runId={}, artifactId={}", runId, artifactId, e);
-            return artifactPartError(resolveArtifactPartErrorStatus(e.getMessage()), "ERROR");
+            return artifactPartError(500, "ERROR");
         }
     }
 
@@ -1418,6 +1496,9 @@ public class AgentController {
                             .setIsAdmin(caller.admin())
                             .build()
             );
+            if (AgentStructuredRpc.failed(resp.getSuccess(), resp.getErrorCode())) {
+                return ResponseEntity.status(AgentStructuredRpc.httpStatus(resp.getErrorCode())).build();
+            }
             HttpHeaders headers = new HttpHeaders();
             MediaType mediaType = MediaType.APPLICATION_OCTET_STREAM;
             try {
@@ -1433,23 +1514,9 @@ public class AgentController {
             headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
             return ResponseEntity.ok().headers(headers).body(resp.getContent().toByteArray());
         } catch (RpcException e) {
-            String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
-            if (msg.contains("artifact not found") || msg.contains("run not found")) {
-                return ResponseEntity.status(404).build();
-            }
-            if (msg.contains("artifact too large")) {
-                return ResponseEntity.status(422).build();
-            }
             log.error("下载 artifact 失败: runId={}, artifactId={}, err={}", runId, artifactId, e.getMessage());
             return ResponseEntity.status(502).build();
         } catch (Exception e) {
-            String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
-            if (msg.contains("artifact not found") || msg.contains("run not found")) {
-                return ResponseEntity.status(404).build();
-            }
-            if (msg.contains("artifact too large")) {
-                return ResponseEntity.status(422).build();
-            }
             log.error("下载 artifact 失败: runId={}, artifactId={}", runId, artifactId, e);
             return ResponseEntity.status(500).build();
         }
@@ -1796,28 +1863,6 @@ public class AgentController {
         headers.setContentLength(0);
         headers.set("X-Artifact-Error", code);
         return ResponseEntity.status(status).headers(headers).body(new byte[0]);
-    }
-
-    private int resolveSnapshotPartErrorStatus(String message) {
-        String msg = message == null ? "" : message.toLowerCase();
-        if (msg.contains("run not found")) {
-            return 404;
-        }
-        if (msg.contains("part_index") || msg.contains("out of range") || msg.contains("snapshot has no parts")) {
-            return 400;
-        }
-        return 500;
-    }
-
-    private int resolveArtifactPartErrorStatus(String message) {
-        String msg = message == null ? "" : message.toLowerCase();
-        if (msg.contains("run not found") || msg.contains("artifact not found")) {
-            return 404;
-        }
-        if (msg.contains("part_index") || msg.contains("out of range") || msg.contains("has no parts")) {
-            return 400;
-        }
-        return 500;
     }
 
     private <T> ResponseWrapper<T> handleRpcError(RpcException e, String action) {

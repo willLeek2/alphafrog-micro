@@ -57,6 +57,9 @@ class AgentLangchainDubboServiceMethodsTest {
                 "sendMessage",
                 "listMessages",
                 "getSnapshotPartsMeta",
-                "getSnapshotPart");
+                "getSnapshotPart",
+                "debitCredits",
+                "settleCredits",
+                "getCallDetail");
     }
 }

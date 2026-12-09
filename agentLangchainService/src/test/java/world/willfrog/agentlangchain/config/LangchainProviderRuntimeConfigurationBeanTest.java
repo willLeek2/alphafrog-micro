@@ -1,9 +1,16 @@
 package world.willfrog.agentlangchain.config;
 
+import org.apache.ibatis.annotations.Mapper;
 import org.junit.jupiter.api.Test;
+import org.mybatis.spring.annotation.MapperScan;
+import org.springframework.context.annotation.Import;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.DatasetPersistedEvent;
+import world.willfrog.agentlangchain.credit.RemoteCreditMapper;
 
+import java.util.Arrays;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -63,5 +70,17 @@ class LangchainProviderRuntimeConfigurationBeanTest {
 
         assertTrue(registry.hasRunState("run-1"),
                 "factory-returned registry must immediately accept DatasetPersistedEvent");
+    }
+
+    @Test
+    void creditMapperScanRequiresMapperAnnotation() {
+        Import imported = LangchainProviderRuntimeConfiguration.class.getAnnotation(Import.class);
+        assertTrue(Arrays.asList(imported.value()).contains(AgentRemoteCreditMapperScan.class),
+                "运行配置应引入积分 Mapper 扫描，避免和业务接口共用无过滤的包扫描");
+        MapperScan scan = AgentRemoteCreditMapperScan.class.getAnnotation(MapperScan.class);
+        assertEquals(1, scan.basePackageClasses().length);
+        assertEquals(RemoteCreditMapper.class, scan.basePackageClasses()[0]);
+        assertEquals(Mapper.class, scan.annotationClass(),
+                "未指定 annotationClass 时，credit 包里带方法的接口都会被注册成映射");
     }
 }

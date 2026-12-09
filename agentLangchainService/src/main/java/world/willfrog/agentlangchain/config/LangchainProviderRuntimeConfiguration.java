@@ -23,7 +23,7 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
         "world.willfrog.alphafrogmicro.common.dao"
 })
 @ComponentScan(basePackages = "world.willfrog.agent.platform")
-@Import({AgentToolsAutoConfiguration.class, NacosConfigBridge.class})
+@Import({AgentToolsAutoConfiguration.class, NacosConfigBridge.class, AgentRemoteCreditMapperScan.class})
 public class LangchainProviderRuntimeConfiguration {
 
     /**
