@@ -6,10 +6,10 @@ Two surfaces are pinned here:
 1. ``app.config.load_config`` reads ``AF_SANDBOX_CHILD_USER`` into
    ``SandboxConfig.container_user`` (default ``alphafrog-sandbox``;
    empty/whitespace values are rejected fail-fast).
-2. ``app.sandbox_runner.create_sandbox_session`` forwards that user into the
-   container ``runtime_configs`` (docker ``--user`` semantics), so nothing
-   inside a sandbox container ever runs as root.  No llm-sandbox / Docker
-   dependency: the session class is patched out.
+2. ``app.security`` (``open_task_container`` → ``TaskContainer``) forwards
+   that user into the container ``runtime_configs`` (docker ``--user``
+   semantics), so nothing inside a sandbox container ever runs as root.
+   No llm-sandbox / Docker dependency: the session class is patched out.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ if "llm_sandbox" not in sys.modules:
     sys.modules["llm_sandbox.exceptions"] = _llm_sandbox_exceptions
 
 from app.config import load_config  # noqa: E402
-from app.sandbox_runner import create_sandbox_session  # noqa: E402
+from app.security import open_task_container  # noqa: E402
 
 GOOD_LOCAL_ID = "sha256:" + "ab" * 32
 
@@ -136,10 +136,9 @@ class ContainerUserConfigTest(_EnvIsolation):
 
 class _ContractFakeSession:
     """Open-session fake satisfying the post-open non-root contract:
-    open()/close() bookkeeping, a guardable container proxy (put_archive
-    + exec_run), and an in-container ``id`` that reports uid/gid 10000/
-    10001.  ``uid``/``gid``/``container`` let tests break the contract
-    on purpose."""
+    open()/close() bookkeeping, a container proxy (put_archive + exec_run),
+    and an in-container ``id`` that reports uid/gid 10000/10001.
+    ``uid``/``gid``/``container`` let tests break the contract on purpose."""
 
     def __init__(self, *args, **kwargs):
         self.constructor_kwargs = kwargs
@@ -171,8 +170,8 @@ class CreateSessionUserPassthroughTest(_EnvIsolation):
             session.constructor_kwargs = kwargs
             return session
 
-        with mock.patch("app.sandbox_runner.SandboxSession", side_effect=factory):
-            create_sandbox_session(config)
+        with mock.patch("app.security.session.SandboxSession", side_effect=factory):
+            open_task_container(config, task_id="t")
         return session
 
     def test_runtime_configs_carry_container_user(self):
@@ -207,7 +206,7 @@ class CreateSessionUserPassthroughTest(_EnvIsolation):
 
         config = replace(load_config(), skip_environment_setup=False)
         with self.assertRaises(ValueError) as raised:
-            create_sandbox_session(config)
+            open_task_container(config, task_id="t")
         message = str(raised.exception)
         self.assertIn("AF_SANDBOX_SKIP_ENVIRONMENT_SETUP", message)
         self.assertIn("non-root", message)
@@ -221,32 +220,15 @@ class CreateSessionUserPassthroughTest(_EnvIsolation):
         root_session._uid = 0
         root_session._gid = 0
         with mock.patch(
-            "app.sandbox_runner.SandboxSession",
+            "app.security.session.SandboxSession",
             side_effect=lambda *a, **kw: root_session,
         ):
             with self.assertRaisesRegex(Exception, "root"):
-                create_sandbox_session(load_config())
+                open_task_container(load_config(), task_id="t")
         self.assertEqual(
             root_session.closed, 1,
             "a failed post-open identity check MUST close the started "
             "container exactly once — otherwise it leaks",
-        )
-
-    def test_post_open_guard_failure_closes_session_once(self):
-        # Same lifecycle contract for a guard that cannot be installed
-        # (container proxy without exec_run — fail closed by design).
-        unguardable = _ContractFakeSession()
-        unguardable.container = SimpleNamespace(put_archive=lambda *a, **k: None)
-        with mock.patch(
-            "app.sandbox_runner.SandboxSession",
-            side_effect=lambda *a, **kw: unguardable,
-        ):
-            with self.assertRaisesRegex(Exception, "exec_run"):
-                create_sandbox_session(load_config())
-        self.assertEqual(
-            unguardable.closed, 1,
-            "a failed guard install MUST close the started container "
-            "exactly once — otherwise it leaks",
         )
 
 

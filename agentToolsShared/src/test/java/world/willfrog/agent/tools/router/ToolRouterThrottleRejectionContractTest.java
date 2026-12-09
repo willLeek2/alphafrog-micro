@@ -267,7 +267,6 @@ class ToolRouterThrottleRejectionContractTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
                 llmPropertiesWithAllEnabled(),
                 cacheService,
                 mock(RereadToolHandler.class),
@@ -287,7 +286,6 @@ class ToolRouterThrottleRejectionContractTest {
         AgentLlmProperties properties = new AgentLlmProperties();
         AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
         AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
-        execution.setStaticPrecheckEnabled(false);
         execution.setAdjFactorEnabled(false);
         runtime.setExecution(execution);
         properties.setRuntime(runtime);

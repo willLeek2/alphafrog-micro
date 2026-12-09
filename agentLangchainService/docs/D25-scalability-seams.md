@@ -12,6 +12,14 @@
 
 ## 2. 容量账本接缝 (7.1.1)
 
+> **2026-12-08 处置（删除 Java 侧容量账本）**：Java 侧容量账本已整体删除——接口 `DataAnalysisCapacityService`、
+> 实现 `DataAnalysisCapacityServiceImpl`、`CapacityAdmissionException`、准入状态、恢复报告、释放/恢复类型、
+> 启动恢复类 `ToolJobStartupRecovery` 以及配置 `max-units / max-active / max-heavy-active` 都不再存在。
+> 本节描述的接缝随之关闭，§2.2 的两条上限公式不再成立：并发与排队上限只在 Python Sandbox 一侧
+> （`AF_SANDBOX_MAX_CONCURRENCY` 等）。Java 保留的只有 `DataAnalysisCapacityProperties.classify`
+> 这套资源档位分类器（STANDARD=1 unit、HEAVY=3 units、内存上限），它是写进沙箱请求的线上契约，
+> 不是容量控制。下面的内容保留作历史记录。
+
 ### 2.1 接缝点
 
 - `DataAnalysisCapacityService` (interface, `agentPlatformShared/.../dataanalysis/`) — 当前实现 `DataAnalysisCapacityServiceImpl` 是单 Java 进程内 in-memory (`ConcurrentHashMap` ledger + `AtomicInteger` counters)，类注释 L27/L33-34 已自我声明。
@@ -98,7 +106,7 @@
 
 | 验收项 | 状态 | 落地 |
 |--------|------|------|
-| 容量账本调用方仅依赖可替换接口；内存为实现细节 | PASS | G1 闭合 `PythonSandboxTools:28` 接缝违规 (commit `9b131aef`)；5 个 consumer 全部仅依赖 interface；cast 检查 0 命中 |
+| 容量账本调用方仅依赖可替换接口；内存为实现细节 | PASS（历史） | G1 闭合 `PythonSandboxTools:28` 接缝违规 (commit `9b131aef`)；5 个 consumer 全部仅依赖 interface；cast 检查 0 命中。2026-12-08 账本整体删除，接缝关闭，见 §2 顶部处置说明 |
 | 并发公式与 per-node 限流已文档化；在途指标可观察或已列缺口 | PASS | 公式 §2.2 + §3.2；在途指标 §3.3 可观察 (`instanceId` + 10 字段)；Micrometer 缺口 §4 已列 |
 
 ## 7. 不在本 slice (其他 owner scope)

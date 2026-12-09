@@ -194,7 +194,7 @@ class WrapperMarkerSubprocessTest(unittest.TestCase):
 
     def decode_stdout(self, proc) -> bytes:
         files = self.decode_envelope(proc)["files"]
-        return base64.b64decode(files["stdout.bin"])
+        return base64.b64decode(files["stdout"])
 
     # --- rule 2: an OBSERVED marker is cancellation evidence ---------------
 
@@ -256,7 +256,7 @@ class WrapperMarkerSubprocessTest(unittest.TestCase):
         self.assertTrue(summary["cancelObserved"])
         self.assertNotEqual(summary["exitCode"], 0)
         self.assertIn(b"started", base64.b64decode(
-            self.decode_envelope(completed)["files"]["stdout.bin"]
+            self.decode_envelope(completed)["files"]["stdout"]
         ))
 
     # --- rule 3: a late marker never rewrites a genuine result -------------
@@ -302,7 +302,7 @@ class WrapperMarkerSubprocessTest(unittest.TestCase):
         self.assertFalse(summary["cancelObserved"])
         self.assertEqual(summary["exitCode"], 0)
         stdout_bytes = base64.b64decode(
-            self.decode_envelope(completed)["files"]["stdout.bin"]
+            self.decode_envelope(completed)["files"]["stdout"]
         )
         self.assertIn(b"ready", stdout_bytes)
         self.assertIn(b"done", stdout_bytes)
@@ -327,10 +327,8 @@ class WrapperMarkerSubprocessTest(unittest.TestCase):
         )
         # The binding gate runs BEFORE the spawn: the child never ran.
         self.assertFalse((self.work / task_id / "child_ran.txt").exists())
-        # ...and no summary was written.
-        self.assertFalse(
-            (self.input_dir / "capture" / "capture-result.json").exists()
-        )
+        # ...and no summary exists anywhere: it lives only in wrapper memory.
+        self.assertFalse((self.input_dir / "capture").exists())
 
     # --- backward compatibility ---------------------------------------------
 

@@ -99,12 +99,6 @@ class NacosConfigTest(unittest.TestCase):
             skip_environment_setup=True,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=2,
-            pool_max_size=2,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root="/sandbox/runs",
             compat_input_path_enabled=True,
         )
@@ -393,7 +387,7 @@ class UnconditionalConcurrencyInvariantTest(NacosConfigTest):
     wrapper injects it via Popen(env=...); the legacy per-task write of the
     GLOBAL /sandbox/sitecustomize.py is gone. The cmc==1 rule STILL holds,
     now driven solely by the dynamic-install venv mutation race
-    (PoolWorker.execution_environment captured once and never refreshed).
+    (the baked environment identity is captured once and never refreshed).
     Lifting cmc>1 is gated by S3B-04 and remains out of scope.
 
     The base config fails fast at construction; a violating single-field hot

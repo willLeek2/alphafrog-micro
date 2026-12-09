@@ -6,6 +6,22 @@
 
 如果只想调用接口，先看[认证与运行生命周期](../agent-run/auth-and-lifecycle.md)。如果正在处理断线重连或排障，再配合阅读 [SSE 事件流](../agent-run/sse-stream.md)和[查询与观测接口](../agent-run/reads-and-observability.md)。
 
+## 2026-12-08 处置说明：Java 侧容量账本已删除
+
+简化 Python 沙箱执行流程的改造（2026-12-08）删除了 Java 侧的「数据分析容量账本」。以前 `executePython` / `executeQuery` 在创建沙箱任务之前，要先向一个只存在于单个 Java 进程里的账本预留名额，任务结束再归还；现在排队与并发上限完全由 Python Sandbox 自己负责，Java 不再拦这一道。受这次改动影响，本文下面若干段落已经是历史描述，读的时候按这张表换算：
+
+| 本文写法 | 现在的事实 |
+|---|---|
+| 第 5 层「数据分析容量账本」`DataAnalysisCapacityServiceImpl` | 已删除。Java 只保留资源档位判定（`DataAnalysisCapacityProperties.classify`：STANDARD=1 unit、HEAVY=3 units，超过行数或字节硬上限直接拒绝），判定结果写进沙箱请求 |
+| 「容量账本 PREPARING / TASK_ATTACHED / PENDING_TRANSFERRED」 | 改为「资源档位凭证」（`DataAnalysisReservation`）：随派发证明一起持久化，新凭证只走 `PREPARING → TASK_ATTACHED → TERMINAL_CONFIRMED`；`RELEASED` / `PENDING_TRANSFERRED` 两个状态只为读懂旧证明保留 |
+| 终态收口里的 `RELEASE` 步骤、「容量释放」 | 已没有这一步。终态只做「把凭证规范成终态已确认 → 组织终态信封 → 幂等写用量记录」（`WaitMemberSettlement`） |
+| `ToolJobStartupRecovery`（启动时重建账本） | 已删除 |
+| 配置 `alphafrog.data-analysis.capacity.max-units` / `max-active` / `max-heavy-active` | 已删除。`agent.tool-job.durable-recovery-enabled` 保留，但只剩「双池长工具闸门」一个作用 |
+| 错误码 `DATA_ANALYSIS_SERVER_BUSY`、`SANDBOX_CAPACITY_WIRING_INCOMPLETE` | Java 不再产生；接线不完整的失败码改为 `SANDBOX_TOOL_WIRING_INCOMPLETE`。超过硬上限的 `DATA_ANALYSIS_TASK_TOO_LARGE` 仍会产生 |
+| 排障项「Java usedUnits/maxUnits/maxActive」 | 这些指标已不存在；并发与排队只在 Sandbox 的 worker/queue 指标里看 |
+
+另外要说明：本文第四、五、六节描述的「运行级锚点列 + `ToolJobReconciler` / `ToolJobFinalizer` / `ToolJobResumeService` 分步收口」是 V1.5 异步工具任务改造之前的路径，该改造合入之后已经改为「等待组成员行 + 派发证明」这一条路径。这部分会在 Outline 文档更新时统一改写，这次只标注、不重写。
+
 ## 一、先理解六层分别解决什么问题
 
 调度不是一个线程池，也不是一张状态表。六层分别拥有不同的资源和失败边界，通过 PostgreSQL 中的 Run、计划、事件和长任务锚点衔接。
@@ -16,10 +32,10 @@
 | 2. 规划与工作流路由 | 把用户目标变成一份计划，并冻结为 LINEAR 或 DAG | `LangchainLinearRunPipelineImpl`、`LangchainAiPlanner`、`LangchainWorkflowRouting` |
 | 3. Todo 与工具循环 | 执行一个 Todo，调用模型和工具，累计预算并产生节点事件 | `LangchainTodoNodeExecutor`、`LangchainLinearWorkflowExecutor`、`LangchainDagWorkflowExecutor`、`ToolRouter` |
 | 4. ToolJob 挂起、收尾与恢复 | 长工具未结束时保存恢复上下文；工具结束后可靠释放资源并让原 Run 继续 | `ToolJobAnchor`、`ToolJobReconciler`、`ToolJobFinalizer`、`ToolJobResumeService` |
-| 5. 数据分析容量账本 | 在创建 Sandbox 任务前按资源类别做准入，并保证容量最终只释放一次 | `DataAnalysisCapacityServiceImpl`、`DataAnalysisReservationState` |
+| 5. 数据分析资源档位判定 | 判定一次调用是 STANDARD 还是 HEAVY（决定内存上限与 unit 数），超过硬上限直接拒绝；排队与并发上限由第 6 层负责 | `DataAnalysisCapacityProperties`、`DataAnalysisReservation`（资源档位凭证） |
 | 6. Python Sandbox | 排队、创建隔离执行环境、运行代码、保存结果并响应查询与取消 | Sandbox Gateway、`pythonSandboxApi` 和 Python Sandbox 服务 |
 
-这六层不能合成一个“大调度器”。Run 槽位限制的是 Agent 工作流并发，数据分析容量限制的是 Sandbox 资源，Sandbox 自己还有执行队列。三者统计的是不同对象，排障时不能拿一个数字代替另一个数字。
+这六层不能合成一个“大调度器”。Run 槽位限制的是 Agent 工作流并发，资源档位判定决定单个沙箱任务的资源上限，Sandbox 自己还有执行队列与并发上限。三者统计的是不同对象，排障时不能拿一个数字代替另一个数字。
 
 ## 二、一次普通 Run 怎样流转
 
@@ -69,7 +85,7 @@ DAG 可以并行执行依赖已经满足的节点，并记录 DAG 节点状态�
 
 - LINEAR：允许快路径后持久挂起并自动恢复；
 - DAG：允许执行 Python，但长任务占用当前 DAG worker 阻塞等待；
-- DAG worker 丢失：后台只做终态收尾、容量释放和 Run 失败，不猜测恢复并行拓扑。
+- DAG worker 丢失：后台只做终态收尾、用量记录和 Run 失败，不猜测恢复并行拓扑。
 
 如果将来要让 DAG 长任务也释放 worker，必须先实现一对多 ToolJob、每个节点独立的 fencing token，以及完整 frontier checkpoint（并行执行边界检查点）；不能把 LINEAR 恢复逻辑直接套到 DAG 上。
 
@@ -81,13 +97,13 @@ DAG 可以并行执行依赖已经满足的节点，并记录 DAG 节点状态�
 Todo 调用 executePython
   → 校验当前 workflow 与发布配置
   → 冻结 operationId、requestFingerprint、数据集快照和超时
-  → 容量账本 PREPARING
+  → 资源档位凭证 PREPARING
   → PostgreSQL 保存 PREPARING ToolJob anchor
   → Gateway canonical createTask
-  → 写回 taskId，容量账本 TASK_ATTACHED
+  → 写回 taskId，资源档位凭证 TASK_ATTACHED
   → 快路径轮询
        ├─ 已终态：同步收尾并返回工具结果
-       └─ 仍运行：容量账本 PENDING_TRANSFERRED
+       └─ 仍运行：资源档位凭证 PENDING_TRANSFERRED（历史路径；现行路径直接带任务号写派发证明）
                  单条数据库 CAS（比较旧值后才更新）写 anchor 并把 Run 改为 WAITING_TOOL_JOB
                  持久化 LINEAR checkpoint
                  当前 worker 退出并释放 Run 槽位
@@ -106,10 +122,10 @@ Todo 调用 executePython
 | 状态组 | 状态 | 含义 |
 |---|---|---|
 | Run 状态 | `WAITING_TOOL_JOB` | 外部工具未完成，旧 Agent worker 必须退出 |
-| 容量 reservation | `PREPARING → TASK_ATTACHED → PENDING_TRANSFERRED → TERMINAL_CONFIRMED → RELEASED` | Sandbox 容量从创建前占用到终态释放的生命周期 |
+| 资源档位凭证（旧称容量 reservation） | 新凭证只走 `PREPARING → TASK_ATTACHED → TERMINAL_CONFIRMED`；`PENDING_TRANSFERRED`、`RELEASED` 只为读懂旧证明保留 | 记录这次调用的档位、unit 数与沙箱任务的绑定关系，终态时随信封写用量；不再代表名额占用 |
 | 恢复交接 | `READY → LAUNCHING → ACCEPTED → CONSUMED` | 谁可以启动恢复 worker，以及结果是否已被工作流接受和最终消费 |
 
-不能用其中一组状态替代另一组。例如 Run 已经是 `WAITING_TOOL_JOB`，并不代表容量已经释放；anchor 已经 `READY`，也不代表新的 worker 已经成功进入执行器。
+不能用其中一组状态替代另一组。例如 Run 已经是 `WAITING_TOOL_JOB`，并不代表沙箱任务已经结束；anchor 已经 `READY`，也不代表新的 worker 已经成功进入执行器。
 
 ## 五、ToolJob anchor 为什么是恢复真相源
 
@@ -118,7 +134,7 @@ Todo 调用 executePython
 - `operationId`、`requestFingerprint` 和创建请求，用来处理 create RPC 响应不确定；
 - `toolCallId`、attempt、Todo、sequence 和 checkpointVersion，用来隔离旧尝试；
 - 已完成 Todo、数据集注册表快照和工具预算，用来恢复原工作流上下文；
-- 容量 reservation 与估算，用来精确释放资源；
+- 资源档位凭证与估算，用来在终态时记录用量；
 - Sandbox 终态、结果摘要、完整结果引用和实际用量；
 - finalizer 已完成到哪一步；
 - 恢复 token、lease version、launcher owner 和数据库租约。
@@ -227,7 +243,7 @@ attempt、lease version 和原子更新日志，而不是手工把任意 `RECEIV
    `EXECUTING` 以及数据库租约是否已经过期，判断是否满足接管条件；
 6. 是否已经收到 `TOOL_CALL_SUSPENDED`、工具终态事件和 `WORKFLOW_RESUMED`；
 7. Redis due 索引是否丢失，以及 PostgreSQL 补扫是否正在重建；
-8. Run 槽位、Java 数据分析容量和 Sandbox worker/queue 指标分别是否耗尽。
+8. Run 槽位与 Sandbox worker/queue 指标分别是否耗尽（Java 侧已没有容量账本指标）。
 
 出现状态不一致时，以 PostgreSQL 持久记录和 CAS 结果为准；日志、Redis 热副本和单个进程的内存状态只用于解释“为什么还没推进”，不能反过来覆盖数据库事实。
 
@@ -243,14 +259,14 @@ Python Sandbox 在真正执行用户代码前还要通过一套只在 Linux 容�
 
 - `stdoutMaxBytes`：普通标准输出最大字节数；
 - `stderrMaxBytes`：标准错误最大字节数；
-- `recordChannelMaxBytes`：金融结构化记录文件与未知格式标记审计文件共同使用的字节预算；
+- `recordChannelMaxBytes`：金融结构化记录通道与未知格式标记审计通道（均在包装器进程内存里有界缓冲，不再落盘成临时文件）共同使用的字节预算；
 - `recordChannelMaxRecords`：结构化记录条数上限。
 
-结构化记录超过预算时，wrapper 会删除不完整的记录批，把 `recordSetComplete` 设为 `false`，
-并用非空 `dropReason` 说明为什么整批放弃；它不会把被截断的部分冒充完整结果。Python 服务读取
-捕获文件时会再次校验文件存在性、记录条数和联合字节数，Java finalizer 还会在发布用户结果前
-验证该通道的完整性和冻结快照。普通 stdout/stderr 与结构化记录分别计费，不能用把记录塞回
-stdout 的方式绕过记录预算。
+结构化记录超过预算时，wrapper 会清空已存记录批，把 `recordSetComplete` 设为 `false`，
+并用非空 `dropReason` 说明为什么整批放弃；它不会把被截断的部分冒充完整结果。Python 服务在
+内存里解析包装器输出的信封，再次校验摘要形状、记录条数、联合字节数与报告流长度，Java finalizer
+还会在发布用户结果前验证该通道的完整性和冻结快照。普通 stdout/stderr 与结构化记录分别计费，
+不能用把记录塞回 stdout 的方式绕过记录预算。
 
 这里也必须说明验证边界：macOS 宿主机没有 Linux capability 和 `/proc/self/status`，本地 fake
 测试只能证明调用顺序和失败关闭逻辑，不能证明真实容器已经成功降权。发布前仍需在获准的
@@ -321,7 +337,6 @@ Spring 终态事件不是持久消息，所以系统还用 `WorkspacePollingObse
 - `agentLangchainService/.../ToolJobReconciler.java`
 - `agentLangchainService/.../ToolJobFinalizer.java`
 - `agentLangchainService/.../ToolJobResumeService.java`
-- `agentLangchainService/.../ToolJobStartupRecovery.java`
 - `agentLangchainService/.../WorkspaceFinalizedEventListener.java`
 - `agentLangchainService/.../WorkspaceDumpScheduler.java`
 - `agentLangchainService/.../WorkspaceDumpService.java`
@@ -331,7 +346,8 @@ Spring 终态事件不是持久消息，所以系统还用 `WorkspacePollingObse
 - `agentPlatformShared/.../FinanceSharedResidenceAllowlist.java`
 - `agentToolsShared/.../PythonSandboxTools.java`
 - `agentToolsShared/.../SandboxJobWaitPolicy.java`
-- `agentToolsShared/.../DataAnalysisCapacityServiceImpl.java`
+- `agentToolsShared/.../DataAnalysisCapacityProperties.java`
+- `agentLangchainService/.../WaitMemberSettlement.java`
 - `pythonSandboxService/app/bounded_exec_wrapper.py`
 - `pythonSandboxService/app/capture_reader.py`
 - `pythonSandboxService/app/finance_record_channel.py`

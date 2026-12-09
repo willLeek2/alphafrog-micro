@@ -113,3 +113,7 @@ node_modules/
 # 260809-26Q3-stage1-w3 D13: task-local audit notes, not for owner code commit
 # (codex 531cc154 + Cindy 313d871e non-blocking)
 notes-w3/
+
+# pythonSandboxService/docker_build.sh 的本机构建产物（平台脚本清单、镜像库清单、
+# Image ID 等），每次构建重新生成
+pythonSandboxService/.runtime-build/

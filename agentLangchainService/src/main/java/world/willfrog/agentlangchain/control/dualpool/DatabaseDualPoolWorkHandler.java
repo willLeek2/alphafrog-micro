@@ -575,7 +575,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             return;
         }
         if (!drafts.isEmpty()) {
-            createTodoWorkItems(drafts, completed, turn);
+            createTodoWorkItems(drafts, completed, latestSegments, turn);
             return;
         }
         // 没有新节点可建、也没有失败：这一次协调只是在等已经在跑的节点，记一次被服务过。
@@ -680,6 +680,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
      */
     private void createTodoWorkItems(List<NodeWorkDraft> drafts,
                                      List<LangchainCompletedTodo> completed,
+                                     Map<String, NodeWorkItem> latestSegments,
                                      CoordinationTurn turn) {
         String runId = drafts.get(0).identity().runId();
         int perRunRoom = newNodesAllowed(runId, turn);
@@ -689,8 +690,8 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         int perTurnNewNodeLimit = turn.round.perTurnNewNodeLimit().intValue();
         int allowed = Math.min(Math.min(drafts.size(), perTurnNewNodeLimit), perRunRoom);
         Map<String, String> datasetRefs = datasetRefs(completed);
-        int toolCallsUsed = completed.stream().mapToInt(todo -> resultToolCalls(
-                runId, drafts.get(0).identity().planGeneration(), todo.getTodoId())).sum();
+        int toolCallsUsed = completed.stream().mapToInt(todo ->
+                resultToolCalls(latestSegments.get(todo.getTodoId()))).sum();
         for (NodeWorkDraft draft : drafts.stream().limit(allowed).toList()) {
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("kind", KIND_TODO);
@@ -730,7 +731,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             payload.put("completedContext", completed);
             payload.put("datasetRefs", datasetRefs(completed));
             payload.put("toolCallsUsed", completed.stream().mapToInt(todo ->
-                    resultToolCalls(run.getId(), generation, todo.getTodoId())).sum());
+                    resultToolCalls(latestSegments.get(todo.getTodoId()))).sum());
             createAndHint(identity, completed.size(), value(run.getRunControlVersion()), payload,
                     run.getSchedulerVersion(), turn);
             return;
@@ -1733,21 +1734,47 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         return refs;
     }
 
-    private int resultToolCalls(String runId, int generation, String nodeId) {
-        NodeWorkItem row = workItemStore.findByIdentity(identity(runId, generation, nodeId)).orElse(null);
-        return row == null ? 0 : segmentResult(row).path("toolCallsUsed").asInt(0);
+    /**
+     * 一个节点已经用掉的工具调用次数，必须传这个节点的最新分段。
+     *
+     * <p>节点正常结束时，次数写在分段的 {@code segmentResult.toolCallsUsed} 里。节点还在等沙箱
+     * 结果，或者恢复段执行失败时，这一段的载荷里没有 {@code segmentResult}，但带着节点循环检查点
+     * {@code nodeLoopCheckpoint}，它的 {@code toolCallsUsed} 记着挂起之前这个节点已经用掉的次数。
+     * 两种位置都读取，都读不到时按 0 计算。读取第 0 段，凡是挂起过的节点都会读成 0，而 Python 沙箱
+     * 工具每次调用都会挂起。</p>
+     */
+    private int resultToolCalls(NodeWorkItem latestSegment) {
+        if (latestSegment == null || latestSegment.getPayloadJson() == null) {
+            return 0;
+        }
+        JsonNode root;
+        try {
+            root = objectMapper.readTree(latestSegment.getPayloadJson());
+        } catch (Exception e) {
+            throw new IllegalStateException("dual_pool_segment_result_decode_failed", e);
+        }
+        JsonNode result = root.path("segmentResult");
+        if (result.isObject()) {
+            return result.path("toolCallsUsed").asInt(0);
+        }
+        return root.path("nodeLoopCheckpoint").path("toolCallsUsed").asInt(0);
     }
 
+    /**
+     * 运行失败时写进失败结果的工具调用次数：按计划里每个待办节点的最新分段累加。
+     *
+     * <p>这里不按分段状态筛选：失败收尾那一刻，有的节点还在等沙箱结果（最新分段是等待中），有的
+     * 节点恢复段已经执行失败，它们的次数只记在 {@code nodeLoopCheckpoint} 里，按状态筛掉就会把
+     * 已经执行过的次数算成 0。读不到计数的分段自然按 0 计入。</p>
+     */
     private int totalCommittedToolCalls(String runId, int generation, LangchainTodoPlan plan) {
         if (generation < 0 || plan == null || plan.getItems() == null) {
             return 0;
         }
+        Map<String, NodeWorkItem> latestSegments = latestSegmentsByNode(runId, generation);
         int total = 0;
         for (TodoItem item : plan.getItems()) {
-            NodeWorkItem row = workItemStore.findByIdentity(identity(runId, generation, item.getId())).orElse(null);
-            if (row != null && row.stateEnum() == NodeWorkItemState.RESULT_COMMITTED) {
-                total += segmentResult(row).path("toolCallsUsed").asInt(0);
-            }
+            total += resultToolCalls(latestSegments.get(item.getId()));
         }
         return total;
     }

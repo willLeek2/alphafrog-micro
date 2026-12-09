@@ -147,13 +147,6 @@ public interface WaitGroupStore {
     List<WaitMember> scanDueMembers(String deploymentId, String laneTag,
                                     OffsetDateTime now, int limit);
 
-    /** 启动恢复容量账本时分页核对尚未收尾的 Python 成员。 */
-    default List<WaitMember> scanUnresolvedPythonMembersForCapacity(String deploymentId,
-                                                                      String laneTag,
-                                                                      long afterMemberId, int limit) {
-        throw new UnsupportedOperationException("Python capacity member scan is not implemented");
-    }
-
     /** 到期的持久子代理创建/等待成员，由子代理协调器接回，不能交给 Python 作业接收器。 */
     default List<WaitMember> scanDueSubAgentMembers(OffsetDateTime now, int limit) {
         throw new UnsupportedOperationException("sub-agent member scan is not implemented");

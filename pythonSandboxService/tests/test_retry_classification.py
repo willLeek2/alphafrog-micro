@@ -68,7 +68,7 @@ class TerminalRetryClassificationTest(unittest.TestCase):
         task_missing = Task(
             task_id="task-1",
             status=TaskStatus.FAILED,
-            request=ExecuteRequest(dataset_id="dataset-1", code="print(1)"),
+            request=ExecuteRequest(dataset_ids=["dataset-1"], code="print(1)"),
         )
         task_false = task_missing.model_copy(update={"retryable": False})
 

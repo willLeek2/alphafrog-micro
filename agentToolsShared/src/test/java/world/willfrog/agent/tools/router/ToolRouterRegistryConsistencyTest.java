@@ -96,7 +96,6 @@ class ToolRouterRegistryConsistencyTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
                 llmPropertiesWithAllEnabled(),
                 mock(ToolResultCacheService.class),
                 mock(RereadToolHandler.class),
@@ -196,7 +195,6 @@ class ToolRouterRegistryConsistencyTest {
                 financeMethodTools,
                 loadToolGuideTool,
                 listMyDataTool,
-                new PythonStaticPrecheckService(),
                 llmPropertiesWithAllEnabled(),
                 cacheService,
                 rereadToolHandler,
@@ -252,7 +250,6 @@ class ToolRouterRegistryConsistencyTest {
         AgentLlmProperties properties = new AgentLlmProperties();
         AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
         AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
-        execution.setStaticPrecheckEnabled(false);
         execution.setAdjFactorEnabled(true);
         runtime.setExecution(execution);
         properties.setRuntime(runtime);
