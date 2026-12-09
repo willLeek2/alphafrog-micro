@@ -531,6 +531,7 @@ class FakeNacosConfigClient:
     call so tests can assert the chain resolution order. ``add_config_watcher``
     records (data_id, group, callback) triples so tests can assert
     per-candidate watcher registration and fire pushes by hand via ``fire``.
+    ``remove_config_watcher`` and ``close`` record leak-prevention calls.
     No nacos SDK import, no network.
     """
 
@@ -538,6 +539,9 @@ class FakeNacosConfigClient:
         self.contents = dict(contents or {})
         self.get_config_calls = []
         self.watchers = []  # list of (data_id, group, callback)
+        self.add_count = 0
+        self.remove_count = 0
+        self.close_count = 0
 
     def get_config(self, data_id, group):
         self.get_config_calls.append((data_id, group))
@@ -545,6 +549,17 @@ class FakeNacosConfigClient:
 
     def add_config_watcher(self, data_id, group, callback) -> None:
         self.watchers.append((data_id, group, callback))
+        self.add_count += 1
+
+    def remove_config_watcher(self, data_id, group, callback) -> None:
+        self.remove_count += 1
+        self.watchers = [
+            item for item in self.watchers
+            if not (item[0] == data_id and item[1] == group and item[2] == callback)
+        ]
+
+    def close(self) -> None:
+        self.close_count += 1
 
     def delete(self, data_id) -> None:
         self.contents.pop(data_id, None)
@@ -816,7 +831,6 @@ class StartNacosListenerChainTest(NacosConfigTest):
             created["client"] = client
 
             class _SignalingClient:
-                # The listener only uses get_config / add_config_watcher.
                 def get_config(self, data_id, group):
                     return client.get_config(data_id, group)
 
@@ -824,6 +838,12 @@ class StartNacosListenerChainTest(NacosConfigTest):
                     client.add_config_watcher(data_id, group, cb)
                     if len(client.watchers) >= expected_watchers:
                         registered.set()
+
+                def remove_config_watcher(self, data_id, group, cb):
+                    client.remove_config_watcher(data_id, group, cb)
+
+                def close(self):
+                    client.close()
 
             return _SignalingClient()
 
@@ -899,6 +919,67 @@ class StartNacosListenerChainTest(NacosConfigTest):
                 self.nacos_module._delete_cwd_nacos_sdk_cache()
             self.assertFalse(snapshot.exists())
             self.assertFalse(data.exists())
+
+    def test_three_disconnect_recoveries_keep_one_supervisor_and_stable_watchers(self) -> None:
+        contents = {self.MAIN_ID: json.dumps({"stdoutMaxBytes": 3333})}
+        env = {
+            "AF_CONFIG_NACOS_ENABLED": "true",
+            "AF_CONFIG_NACOS_GROUP": self.GROUP,
+            "AF_CONFIG_NACOS_DATA_ID": self.MAIN_ID,
+            "AF_LANE_TRAFFIC_SCOPE_ID": "",
+        }
+        dyn = self._make_dynamic()
+        clients: list[FakeNacosConfigClient] = []
+        recovered = threading.Event()
+        disconnects_remaining = {"n": 3}
+
+        class DisconnectingFake(FakeNacosConfigClient):
+            def __init__(self, payload=None) -> None:
+                super().__init__(payload)
+                self._applied_once = False
+
+            def get_config(self, data_id, group):
+                if self._applied_once and disconnects_remaining["n"] > 0:
+                    disconnects_remaining["n"] -= 1
+                    raise ConnectionError("simulated nacos disconnect")
+                self._applied_once = True
+                return super().get_config(data_id, group)
+
+            def add_config_watcher(self, data_id, group, callback) -> None:
+                super().add_config_watcher(data_id, group, callback)
+                if len(clients) >= 4 and len(self.watchers) >= 1:
+                    recovered.set()
+
+        def fake_client_factory(**kwargs):
+            client = DisconnectingFake(contents)
+            clients.append(client)
+            return client
+
+        def supervisor_count() -> int:
+            name = self.nacos_module._LISTENER_THREAD_NAME
+            return sum(
+                1 for t in threading.enumerate() if t.name == name and t.is_alive()
+            )
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            self.nacos_module, "_get_nacos_client", return_value=fake_client_factory
+        ), mock.patch.object(self.nacos_module, "_LISTENER_RETRY_SECONDS", 0.05):
+            self.nacos_module.start_nacos_listener(self._make_base_config(), dyn)
+            self.assertTrue(
+                recovered.wait(timeout=5),
+                "listener did not finish three disconnect recoveries in time",
+            )
+            # One more inner-loop period: a leaked reconnect would create a 5th client.
+            threading.Event().wait(timeout=0.25)
+            self.assertEqual(len(clients), 4)
+            self.assertEqual(supervisor_count(), 1)
+            self.assertEqual(sum(len(c.watchers) for c in clients), 1)
+            total_add = sum(c.add_count for c in clients)
+            total_remove = sum(c.remove_count for c in clients)
+            self.assertEqual(total_add - total_remove, 1)
+            self.assertLess(total_add, 4 * 3)
+            self.assertEqual(sum(c.close_count for c in clients[:-1]), 3)
+            self.assertEqual(clients[-1].close_count, 0)
 
 
 if __name__ == "__main__":

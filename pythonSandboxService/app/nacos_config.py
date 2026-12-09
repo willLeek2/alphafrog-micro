@@ -482,8 +482,14 @@ def _make_chain_config_watcher(
 
 
 _LISTENER_RETRY_SECONDS = 30.0
+_LISTENER_THREAD_NAME = "sandbox-nacos-config-listener"
 _listener_stop = threading.Event()
 _listener_thread: threading.Thread | None = None
+_listener_client_lock = threading.Lock()
+_listener_client: object | None = None
+_listener_watcher: Callable | None = None
+_listener_watch_data_ids: tuple[str, ...] = ()
+_listener_watch_group: str = ""
 
 
 def _delete_cwd_nacos_sdk_cache() -> None:
@@ -511,14 +517,101 @@ def _get_config_clearing_sdk_cache(
     return wrapped
 
 
-def stop_nacos_listener(*, timeout_seconds: float = 5.0) -> None:
-    """Signal the supervisor thread to exit and join it with a timeout."""
+def _close_nacos_client(
+    client: object | None,
+    data_ids: tuple[str, ...] | list[str],
+    group: str,
+    watcher: Callable | None,
+) -> None:
+    """Drop watchers and close one Nacos client before replacing it.
+
+    ``nacos-sdk-python`` 0.1.14 exposes ``remove_config_watcher`` and has
+    no ``stop``. ``close`` is also absent on that version; it is called
+    only when the object provides it (tests use a fake that records the
+    call). ``stop_subscribe`` belongs to naming and is not used here.
+    """
+    if client is None:
+        return
+    remover = getattr(client, "remove_config_watcher", None)
+    if callable(remover) and watcher is not None:
+        for candidate in data_ids:
+            try:
+                remover(candidate, group, watcher)
+            except Exception:
+                logger.exception(
+                    "Nacos listener failed to remove watcher data_id=%s group=%s",
+                    candidate,
+                    group,
+                )
+    for method_name in ("stop", "close"):
+        method = getattr(client, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            method()
+        except Exception:
+            logger.exception(
+                "Nacos listener failed to close client via %s", method_name
+            )
+        else:
+            break
+
+
+def _drop_listener_client() -> None:
+    global _listener_client, _listener_watcher
+    global _listener_watch_data_ids, _listener_watch_group
+    with _listener_client_lock:
+        client = _listener_client
+        watcher = _listener_watcher
+        data_ids = _listener_watch_data_ids
+        group = _listener_watch_group
+        _listener_client = None
+        _listener_watcher = None
+        _listener_watch_data_ids = ()
+        _listener_watch_group = ""
+    _close_nacos_client(client, data_ids, group, watcher)
+
+
+def _hold_listener_client(
+    client: object,
+    data_ids: list[str],
+    group: str,
+    watcher: Callable | None,
+) -> None:
+    global _listener_client, _listener_watcher
+    global _listener_watch_data_ids, _listener_watch_group
+    with _listener_client_lock:
+        _listener_client = client
+        _listener_watcher = watcher
+        _listener_watch_data_ids = tuple(data_ids)
+        _listener_watch_group = group
+
+
+def _join_listener_thread(*, timeout_seconds: float | None) -> None:
+    """Join the supervisor thread. Clear the handle only after it has exited."""
     global _listener_thread
-    _listener_stop.set()
     thread = _listener_thread
-    if thread is not None and thread.is_alive():
+    if (
+        thread is not None
+        and thread.is_alive()
+        and thread is not threading.current_thread()
+    ):
         thread.join(timeout=timeout_seconds)
-    _listener_thread = None
+    if thread is None or not thread.is_alive():
+        _listener_thread = None
+
+
+def stop_nacos_listener(*, timeout_seconds: float | None = 5.0) -> None:
+    """Signal the supervisor thread to exit and join it.
+
+    Process shutdown passes a finite timeout so a stuck SDK call cannot
+    hang forever. ``start_nacos_listener`` passes ``timeout_seconds=None``
+    so it waits until the previous supervisor has actually exited before
+    clearing the stop flag and starting a new thread.
+    """
+    _listener_stop.set()
+    _drop_listener_client()
+    _join_listener_thread(timeout_seconds=timeout_seconds)
 
 
 def start_nacos_listener(
@@ -559,7 +652,10 @@ def start_nacos_listener(
         logger.warning("Nacos listener not started: nacos-sdk-python unavailable")
         return
 
-    stop_nacos_listener(timeout_seconds=1.0)
+    # Join the previous supervisor until it exits. Do not clear the stop
+    # flag after a one-second wait: that lets a blocked old thread resume
+    # and leaves two threads named sandbox-nacos-config-listener.
+    stop_nacos_listener(timeout_seconds=None)
     _listener_stop.clear()
 
     address = os.getenv("NACOS_ADDRESS", "nacos:8848")
@@ -576,48 +672,54 @@ def start_nacos_listener(
     data_ids = _candidate_data_ids(data_id, lane)
 
     def _supervise() -> None:
-        while not _listener_stop.is_set():
-            try:
-                client = NacosClient(
-                    server_addresses=server_addresses,
-                    namespace=namespace,
-                    username=user,
-                    password=password,
-                )
-                safe_get = _get_config_clearing_sdk_cache(client.get_config)
-                _apply_resolved_chain_content(
-                    dynamic_config, safe_get, data_ids, group
-                )
-                on_config_change = _make_chain_config_watcher(
-                    dynamic_config, safe_get, data_ids, group
-                )
-                for candidate in data_ids:
-                    client.add_config_watcher(candidate, group, on_config_change)
-                logger.info(
-                    "NACOS_LISTENER_STARTED server=%s data_id=%s chain=%s group=%s namespace=%s",
-                    server_addresses,
-                    data_id,
-                    data_ids,
-                    group,
-                    namespace,
-                )
-                while not _listener_stop.wait(timeout=_LISTENER_RETRY_SECONDS):
-                    try:
-                        _apply_resolved_chain_content(
-                            dynamic_config, safe_get, data_ids, group
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Nacos listener disconnected; retrying full chain pull"
-                        )
-                        break
-            except Exception:
-                logger.exception("Nacos listener failed to start")
-                if _listener_stop.wait(timeout=_LISTENER_RETRY_SECONDS):
-                    return
+        try:
+            while not _listener_stop.is_set():
+                _drop_listener_client()
+                try:
+                    client = NacosClient(
+                        server_addresses=server_addresses,
+                        namespace=namespace,
+                        username=user,
+                        password=password,
+                    )
+                    _hold_listener_client(client, data_ids, group, None)
+                    safe_get = _get_config_clearing_sdk_cache(client.get_config)
+                    _apply_resolved_chain_content(
+                        dynamic_config, safe_get, data_ids, group
+                    )
+                    on_config_change = _make_chain_config_watcher(
+                        dynamic_config, safe_get, data_ids, group
+                    )
+                    for candidate in data_ids:
+                        client.add_config_watcher(candidate, group, on_config_change)
+                    _hold_listener_client(client, data_ids, group, on_config_change)
+                    logger.info(
+                        "NACOS_LISTENER_STARTED server=%s data_id=%s chain=%s group=%s namespace=%s",
+                        server_addresses,
+                        data_id,
+                        data_ids,
+                        group,
+                        namespace,
+                    )
+                    while not _listener_stop.wait(timeout=_LISTENER_RETRY_SECONDS):
+                        try:
+                            _apply_resolved_chain_content(
+                                dynamic_config, safe_get, data_ids, group
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Nacos listener disconnected; retrying full chain pull"
+                            )
+                            break
+                except Exception:
+                    logger.exception("Nacos listener failed to start")
+                    if _listener_stop.wait(timeout=_LISTENER_RETRY_SECONDS):
+                        return
+        finally:
+            _drop_listener_client()
 
     thread = threading.Thread(
-        target=_supervise, name="sandbox-nacos-config-listener", daemon=True
+        target=_supervise, name=_LISTENER_THREAD_NAME, daemon=True
     )
     _listener_thread = thread
     thread.start()
