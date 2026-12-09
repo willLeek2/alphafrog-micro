@@ -82,7 +82,6 @@ class ToolRouterFlexibleDatasetIdTest {
         AgentLlmProperties properties = new AgentLlmProperties();
         AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
         AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
-        execution.setStaticPrecheckEnabled(false);
         runtime.setExecution(execution);
         properties.setRuntime(runtime);
 
@@ -107,7 +106,6 @@ class ToolRouterFlexibleDatasetIdTest {
                 mock(FinanceMethodTools.class),
                 loadToolGuideTool,
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
                 properties,
                 cacheService,
                 mock(RereadToolHandler.class),

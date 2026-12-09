@@ -549,7 +549,7 @@ class PythonSandboxToolsTest {
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());
-        assertEquals(originalId, captor.getValue().getDatasetId());
+        assertEquals(originalId, captor.getValue().getDatasetIdsList().get(0));
         verify(loadToolGuide, never()).loadToolGuide(anyString());
         verify(loadToolGuide, times(0)).loadToolGuide(anyString());
     }
