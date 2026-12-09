@@ -93,12 +93,6 @@ class NacosConfigTest(unittest.TestCase):
             skip_environment_setup=True,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=2,
-            pool_max_size=2,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root="/sandbox/runs",
             compat_input_path_enabled=True,
         )
@@ -366,7 +360,15 @@ class ContainerMaxConcurrencyRegressionTest(NacosConfigTest):
 
 
 class UnconditionalConcurrencyInvariantTest(NacosConfigTest):
-    """cmc>1 is allowed only when dynamic install is off."""
+    """cmc>1 is allowed only when dynamic install is off.
+
+    D15 §4.2 made the per-task AF_TASK_* bootstrap task-local: it now travels
+    inside the wrapper-input.json (taskWorkspace + taskEnvironment) and the
+    wrapper injects it via Popen(env=...); the legacy per-task write of the
+    GLOBAL /sandbox/sitecustomize.py is gone. Dynamic install still mutates
+    the shared venv, so cmc>1 is rejected while skip_environment_setup=False.
+    When dynamic install is off, cmc>1 is accepted.
+    """
 
     def test_base_config_above_one_fails_fast_when_dynamic_install_on(self) -> None:
         with self.assertRaisesRegex(

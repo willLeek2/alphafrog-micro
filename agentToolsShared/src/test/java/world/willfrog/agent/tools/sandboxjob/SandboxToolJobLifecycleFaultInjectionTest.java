@@ -6,14 +6,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import world.willfrog.agent.platform.dataanalysis.CanonicalSandboxCreateSpec;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisEstimate;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReleaseOutcome;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservationState;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisRestoreOutcome;
 import world.willfrog.agent.platform.dataanalysis.ToolJobFaultInjector;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
@@ -21,7 +18,6 @@ import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 
-import java.time.Instant;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,8 +40,6 @@ class SandboxToolJobLifecycleFaultInjectionTest {
                 eq(fixture.identity.operationId()), anyString());
         order.verify(fixture.faults).hit("run-1", ToolJobFaultInjector.BEFORE_SANDBOX_SUBMIT);
         verifyNoInteractions(fixture.runner);
-        verify(fixture.capacity, never()).restoreReservation(any());
-        verify(fixture.capacity, never()).releaseReservation(any());
     }
 
     @Test
@@ -66,8 +60,6 @@ class SandboxToolJobLifecycleFaultInjectionTest {
         order.verify(fixture.faults).hit("run-1", ToolJobFaultInjector.AFTER_SANDBOX_ACCEPTED);
         // 中断没有变成创建不确定，也没有交出 Pending 信号让调用方保存带任务号的证明。
         verify(fixture.runner, never()).verdictOfFailure(any(), anyString());
-        verify(fixture.capacity, never()).restoreReservation(any());
-        verify(fixture.capacity, never()).releaseReservation(any());
         verifyNoMoreInteractions(fixture.members);
     }
 
@@ -87,14 +79,12 @@ class SandboxToolJobLifecycleFaultInjectionTest {
                 pending.getProof().reservationJson(), DataAnalysisReservation.class);
         assertEquals(DataAnalysisReservationState.TASK_ATTACHED, attached.state());
         assertEquals("task-1", attached.taskId());
-        verify(fixture.capacity).restoreReservation(attached);
         if (injectorPresent) {
-            var order = inOrder(fixture.faults, fixture.runner, fixture.capacity);
+            var order = inOrder(fixture.faults, fixture.runner);
             order.verify(fixture.faults).hit("run-1", ToolJobFaultInjector.BEFORE_SANDBOX_SUBMIT);
             order.verify(fixture.runner).createTask(Fixture.COMPLETE_REQUEST);
             order.verify(fixture.runner).verdictOf("accepted", Fixture.COMPLETE_REQUEST);
             order.verify(fixture.faults).hit("run-1", ToolJobFaultInjector.AFTER_SANDBOX_ACCEPTED);
-            order.verify(fixture.capacity).restoreReservation(attached);
         } else {
             verifyNoInteractions(fixture.faults);
         }
@@ -116,7 +106,6 @@ class SandboxToolJobLifecycleFaultInjectionTest {
         fixture.assertStoredPreparingRequest();
         verify(fixture.faults).hit("run-1", ToolJobFaultInjector.BEFORE_SANDBOX_SUBMIT);
         verifyNoMoreInteractions(fixture.faults);
-        verify(fixture.capacity, never()).restoreReservation(any());
     }
 
     @Test
@@ -155,7 +144,6 @@ class SandboxToolJobLifecycleFaultInjectionTest {
         assertEquals("WORKSPACE_DIRTY", pending.getProof().workspaceRefusalCode());
         verify(fixture.faults).hit("run-1", ToolJobFaultInjector.BEFORE_SANDBOX_SUBMIT);
         verifyNoMoreInteractions(fixture.faults);
-        verify(fixture.capacity, never()).restoreReservation(any());
     }
 
     @Test
@@ -163,24 +151,19 @@ class SandboxToolJobLifecycleFaultInjectionTest {
         Fixture fixture = new Fixture();
         when(fixture.members.recordMemberPreparing(anyLong(), anyString(), anyString(), anyString()))
                 .thenReturn(false);
-        when(fixture.capacity.releaseReservation(any())).thenReturn(DataAnalysisReleaseOutcome.RELEASED);
 
         assertTrue(fixture.dispatch().contains("WAIT_GROUP_PREPARING_NOT_RECORDED"));
 
         verifyNoInteractions(fixture.faults, fixture.runner);
-        verify(fixture.capacity).releaseReservation(any());
     }
 
     private static final class Fixture {
         private static final String COMPLETE_REQUEST = "{\"code\":\"print(1)\"}";
         private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
         private final DataAnalysisOperationIdentity identity = new DataAnalysisOperationIdentity("run-1", "call-1", 1);
-        private final DataAnalysisReservation reservation = new DataAnalysisReservation(identity.reservationId(), identity,
-                DataAnalysisResourceClass.STANDARD, 1, DataAnalysisReservationState.PREPARING, null, Instant.now());
         private final DataAnalysisEstimate estimate = new DataAnalysisEstimate(0, 0, 0, 0, 0,
                 List.of(), DataAnalysisResourceClass.STANDARD, 1);
         private final CanonicalSandboxCreateSpec spec;
-        private final DataAnalysisCapacityService capacity = mock(DataAnalysisCapacityService.class);
         private final WaitGroupStore members = mock(WaitGroupStore.class);
         private final ToolJobFaultInjector faults = mock(ToolJobFaultInjector.class);
         private final SandboxJobRunnerAdapter<String, String, String> runner;
@@ -198,16 +181,15 @@ class SandboxToolJobLifecycleFaultInjectionTest {
                     1024, 30_000, "python-test", digest, digest);
             runner = mock(SandboxJobRunnerAdapter.class);
             requestAdapter = mock(SandboxJobRequestAdapter.class);
-            when(capacity.reserve(identity, estimate)).thenReturn(reservation);
-            when(capacity.restoreReservation(any())).thenReturn(DataAnalysisRestoreOutcome.ALREADY_PRESENT_SAME);
-            when(requestAdapter.enrichWithCapacity("base", reservation, estimate, spec)).thenReturn(COMPLETE_REQUEST);
+            // 账本删除后 PREPARING 档位凭证由框架自己生成，桩只需覆盖请求装配与成员存储。
+            when(requestAdapter.enrichForDispatch("base", estimate, spec)).thenReturn(COMPLETE_REQUEST);
             when(requestAdapter.durableCreateRequestJson(COMPLETE_REQUEST)).thenReturn(COMPLETE_REQUEST);
             when(members.recordMemberPreparing(eq(1L), eq("member-1"), eq(identity.operationId()), anyString()))
                     .thenAnswer(call -> {
                         storedProof = WaitMemberDispatchProof.fromJson(mapper, call.getArgument(3)).orElseThrow();
                         return true;
                     });
-            deps = new SandboxToolJobLifecycle.LifecycleDeps(capacity, null, members,
+            deps = new SandboxToolJobLifecycle.LifecycleDeps(null, members,
                     injectorPresent ? faults : null, new SandboxJobObservability(null), mapper, 1000, 500, 1500);
         }
 
@@ -242,7 +224,7 @@ class SandboxToolJobLifecycleFaultInjectionTest {
                     "call-1", identity.operationId(), "segment");
             return SandboxToolJobLifecycle.dispatchWaitGroupMember(deps,
                     new SandboxToolJobLifecycle.WaitGroupDispatchRequest<>(member, identity, spec, estimate,
-                            "base", requestAdapter, runner, "executePython", System.currentTimeMillis(), null));
+                            "base", requestAdapter, runner, "executePython", System.currentTimeMillis()));
         }
     }
 }

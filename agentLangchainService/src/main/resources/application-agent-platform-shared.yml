@@ -201,11 +201,13 @@ agent:
   llm:
     runtime:
       execution:
-        static-precheck-enabled: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_PRECHECK_ENABLED:true}
         max-static-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_STATIC_RECOVERY_RETRIES:2}
         max-runtime-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_RUNTIME_RECOVERY_RETRIES:2}
         max-semantic-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_SEMANTIC_RECOVERY_RETRIES:1}
         max-total-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_TOTAL_RECOVERY_RETRIES:2}
+        # 源码正则预检已删除（原 static-precheck-enabled 开关随之删除）。
+        # 下面两个 static-fix-* 键现在只被 ToolSummaryService 当作工具结果摘要模型路由的兜底，
+        # 键名沿用历史，线上热配置里继续按原名配置即可。
         static-fix-endpoint: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_FIX_ENDPOINT:}
         static-fix-model: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_FIX_MODEL:}
         static-fix-temperature: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_FIX_TEMPERATURE:0.0}
@@ -254,26 +256,11 @@ agent:
     cache-ttl-seconds: ${AF_AGENT_SNAPSHOT_CACHE_TTL_SECONDS:3600}
     gzip-enabled: ${AF_AGENT_SNAPSHOT_GZIP_ENABLED:true}
 
-# Java 侧在调用 Sandbox 之前先做容量准入。默认值与 docker-compose 中
-# AF_SANDBOX_MAX_CONCURRENCY=20 对齐，避免 Java maxUnits=4 把请求提前挡在伸缩器之外；
-# 生产环境仍可根据宿主机内存独立下调这三个显式变量。
+# 排队与并发上限由 Python 沙箱服务自己负责，Java 侧不再做容量准入；
+# 下面的 capacity 前缀只剩资源档位阈值（行数/字节硬上限、STANDARD/HEAVY 分界与内存上限），
+# 全部沿用代码默认值，不在这里显式配置。
 alphafrog:
   data-analysis:
     # executeQuery 会话在途计数：updated_at 早于该秒数的残锚点不算在途。
     # 缺省 600，大于后台档进程上限 135 秒；排队变长时用环境变量调。
     session-stale-seconds: ${AF_DATA_ANALYSIS_SESSION_STALE_SECONDS:600}
-    capacity:
-      max-units: ${AF_DATA_ANALYSIS_CAPACITY_MAX_UNITS:20}
-      max-active: ${AF_DATA_ANALYSIS_CAPACITY_MAX_ACTIVE:20}
-      max-heavy-active: ${AF_DATA_ANALYSIS_CAPACITY_MAX_HEAVY_ACTIVE:6}
-
-# Non-production legacy create without capacity wiring.
-# Default false = fail-closed. Set true ONLY together with Gateway
-# `sandbox.gateway.allow-create-without-operation-id` and Python
-# `AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID` for annotated fixtures.
-# Enabling only this switch is not enough: the other layers still refuse.
-# NON-PRODUCTION ONLY — no global capacity admission, no idempotent recovery;
-# must not point at production Gateway/Python.
-sandbox:
-  create:
-    allow-legacy-without-capacity: ${AF_SANDBOX_ALLOW_LEGACY_WITHOUT_CAPACITY:false}

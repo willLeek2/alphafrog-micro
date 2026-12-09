@@ -1,137 +1,123 @@
 # === work-package-C (ccqwen) ===
-"""§7.1 step 7 capture readback: trusted in-memory artifact dump.
+"""采集结果的信封编码：有界缓冲 -> base64 -> 单个 JSON 文档。
 
-Wrapper-tail model (P0 fix: the reader is NEVER executed as a process
-inside the container).  ``app.bounded_exec_wrapper`` imports this module at
-wrapper process start, BEFORE the user child is spawned; after the child
-exits and the capture files are finalized the wrapper calls
-``read_capture_files(...)`` IN MEMORY with the four frozen §13 limits and
-emits the returned envelope on its OWN stdout.  After user code exits,
-NOTHING located in the user-writable task workspace is ever executed again,
-so user code cannot hijack the readback (the old CLI entry point is
-retired: no ``main()``, no ``__main__`` — the wrapper's nonzero-exit
-contract supersedes the old CLI exit-2/exit-1 contract).
+包装器（``app.bounded_exec_wrapper``）在进程启动时、用户子进程 spawn 之前
+导入本模块；子进程退出、三类内存缓冲定稿之后，包装器在内存里调用
+``encode_capture_envelope``，把最终结果编码成一个 JSON 文档打到自己的
+stdout 上。用户代码退出之后，任务工作区里不再执行或导入任何东西，所以
+用户代码无法劫持读回——本模块也不再有任何按路径读文件的入口（历史上的
+CLI 与逐文件核验读回已随「采集落文件」一起退役）。
 
-The four limit arguments are the FROZEN §13 snapshot the runner already
-validated (codex f86c66f5 / e083e181): the reader never trusts artifact
-self-reported summaries for limits — every present file is bounded against
-those caps BEFORE any content is read or encoded (§7.1 stop condition:
-outputs are bounded before anything else happens).
+信封之所以仍是 base64 + JSON：llm_sandbox 0.3.33 的 ``execute_command``
+对返回值做严格 UTF-8 解码并全量留在内存（docker 后端
+``_process_non_stream_output``），用户原始字节不能直接经它的返回值传输；
+base64 是纯 ASCII，可以安全通过这条通道。
 
-``read_capture_files`` returns ONE JSON-able document::
+信封形状::
 
-    {"files": {"capture-result.json": "<base64>", "stdout.bin": "<base64>", ...}}
+    {"files": {"capture-result.json": "<base64>", "stdout": "<base64>",
+               "stderr": "<base64>"}}
 
-containing exactly the capture files that exist under the capture dir,
-base64-encoded (pure ASCII, safe to transport through the container exec
-stdout channel).  File PRESENCE is significant: the host-side fail-closed
-reader (``app.finance_record_channel.read_capture_artifacts``) validates
-presence, byte lengths and record-channel consistency, so this module is a
-deliberately dumb byte mover — it never interprets, truncates, filters or
-fabricates artifacts, and an absent file is simply absent from the JSON.
+``stdout`` 是已经按金融方法规范 V5 契约 §4.2 拼回的报告流（有界的普通段
+在前、完整记录行加 v1 标记在后、未知版本审计行原样在后）；``stderr`` 是
+有界的原始字节；``capture-result.json`` 是 14 个固定键的摘要。三项都必然
+在 ``files`` 里——记录通道与审计通道的内容已经并入 ``stdout``，不再单独
+成文件。
 
-The user script runs with cwd = the task workspace, so MALICIOUS user code
-can rewrite, replace or symlink the capture files while it runs; the
-readback happens only after it exits.  Every present file is therefore
-lstat'd WITHOUT following symlinks, opened with ``O_NOFOLLOW``, fstat-
-checked to be a regular file (never a symlink, directory, FIFO or device),
-and its fstat size is checked against the caps BEFORE any read — through
-the SAME fd that is read, so there is no stat/read TOCTOU window.  The
-whole envelope is additionally bounded by the worst-case serialized JSON
-size (``_envelope_ceiling``) both projected from the fstat sizes and
-re-checked on the real document (belt and braces).
+四个上限参数是执行器已经校验过的 §13 冻结快照，编码器用它们推导信封的
+最坏序列化长度（``_envelope_ceiling``），并在真实文档上复核（双重保险）。
+所有错误消息只带名字/大小/上限，绝不带采集内容。
 
-The file-name whitelist is the §7.1 fixed capture layout; it is pinned to
-``app.bounded_exec_wrapper``'s constants by
-``tests/test_bounded_wrapper_wiring.py`` so the two sides cannot drift.
-
-P0-4 (codex 03b4d034): FD-PINNED readback.  ``read_capture_files_from_fds``
-is the production entry point used by the wrapper: the wrapper pre-opens the
-capture files BEFORE the child is spawned and keeps the fds open; after the
-child exits the readback re-reads EXACTLY those fds (fstat on the fd, cap
-checks BEFORE the first read byte, lseek to 0, size-bounded read) — there is
-ZERO path resolution after spawn, so a malicious child that renames,
-unlinks, replaces or symlinks anything under the capture directory while it
-runs cannot influence the readback at all.  The fds are caller-owned and are
-never closed here.  The path-based ``read_capture_files`` remains as the
-equally fail-closed unit/host surface.
-
-Stdlib only; the module itself writes nothing anywhere — the WRAPPER emits
-the envelope (exactly one JSON document on its stdout, zero other bytes)
-and, on failure, a SHORT diagnostic (type/message only, never artifact
-CONTENT — §18) to stderr plus a non-zero exit.
+只依赖标准库；本模块自身不写任何东西——信封由包装器发出（stdout 上恰好
+一个 JSON 文档，前后零字节），失败时由包装器写一条短的诊断（只含类型与
+消息，绝不含产物内容）到 stderr 并以非零码退出。
 """
 
 from __future__ import annotations
 
 import base64
-import errno
 import json
-import os
-import stat
-from pathlib import Path
 
-# §7.1 fixed capture layout (verbatim file names; keep in sync with
-# app.bounded_exec_wrapper constants — pinned by the wiring tests).
-CAPTURE_FILE_NAMES = (
+from app.output_capture import MARKER_V1_PREFIX_BYTES
+
+# 信封里三个固定条目名（与 app.bounded_exec_wrapper 的常量保持一致，
+# 由 tests/test_bounded_wrapper_wiring.py 钉住两侧不能漂移）。
+ENVELOPE_FILE_NAMES = (
     "capture-result.json",
-    "stdout.bin",
-    "stderr.bin",
-    "finance-records.jsonl",
-    "finance-records-unknown-marker.jsonl",
+    "stdout",
+    "stderr",
 )
 
-# capture-result.json is wrapper-produced (the 14 frozen summary keys, a few
-# hundred bytes at most); it can never LEGITIMATELY exceed this fixed small
-# cap, so the reader bounds it without any external limit argument.
+# capture-result.json 是包装器产出的 14 键摘要（最多几百字节），合法情况下
+# 不可能超过这个固定小上限；编码器用它兜底，不需要外部上限参数。
 CAPTURE_SUMMARY_MAX_BYTES = 65536
 
-# The two record-channel files share ONE joint budget (§4.1/§4.2).
-_RECORD_CHANNEL_FILE_NAMES = (
-    "finance-records.jsonl",
-    "finance-records-unknown-marker.jsonl",
-)
+# 拼回 stdout 的框架开销：每条已知记录行在原始 payload 之外多带
+# v1 标记（24 字节）与换行（1 字节）。
+_RECORD_LINE_FRAMING_BYTES = len(MARKER_V1_PREFIX_BYTES) + 1
 
-# Structural JSON overhead of the envelope document: computed once from the
-# exact serialization of an all-empty files map.  Every real document is
-# precisely this overhead plus the base64 payload lengths (pure ASCII, so no
-# JSON escaping ever changes a length).
+# 信封文档的结构性 JSON 开销：用「三个条目全空」的精确序列化长度算一次。
+# 真实文档的长度恰好等于这个开销加各条目 base64 后的长度（base64 是纯
+# ASCII，JSON 转义不会改变长度）。
 _ENVELOPE_OVERHEAD = len(
-    json.dumps({"files": {name: "" for name in CAPTURE_FILE_NAMES}})
+    json.dumps({"files": {name: "" for name in ENVELOPE_FILE_NAMES}})
 )
 
 
 def _base64_length(size: int) -> int:
-    """base64 inflates ``size`` bytes to exactly ``4 * ceil(size / 3)``."""
+    """base64 把 ``size`` 字节恰好膨胀到 ``4 * ceil(size / 3)``。"""
     return 4 * ((size + 2) // 3)
+
+
+def _reassembled_stdout_ceiling(
+    stdout_max_bytes: int,
+    record_channel_max_bytes: int,
+    record_channel_max_records: int,
+) -> int:
+    """拼回报告流的最坏长度。
+
+    组成：有界普通段（上限 ``stdout_max_bytes``）＋ 普通段与标记行之间的
+    一个换行分隔 ＋ 记录通道两个类别的行字节（已知记录的 payload+换行与
+    审计行的行+换行共同占 ``record_channel_max_bytes`` 预算）＋ 每条已知
+    记录行重新加上的 v1 标记（条数受 ``record_channel_max_records`` 约束）。
+    对每个参数都单调。
+    """
+    return (
+        stdout_max_bytes
+        + 1
+        + record_channel_max_bytes
+        + _RECORD_LINE_FRAMING_BYTES * record_channel_max_records
+    )
 
 
 def _envelope_ceiling(
     stdout_max_bytes: int,
     stderr_max_bytes: int,
     record_channel_max_bytes: int,
+    record_channel_max_records: int,
 ) -> int:
-    """Worst-case serialized length of the envelope JSON document.
+    """信封 JSON 文档的最坏序列化长度。
 
-    Every file contributes its base64 inflation at its cap: the summary at
-    ``CAPTURE_SUMMARY_MAX_BYTES``, stdout/stderr at their frozen caps, and
-    the two record-channel files draw from the SINGLE joint budget.  A joint
-    budget split across two files can carry one extra base64 padding group
-    more than a single file of the same total size, hence the final ``+ 4``.
-    Monotonic in each argument.
+    摘要按固定小上限计、stderr 按冻结上限计、拼回 stdout 按
+    ``_reassembled_stdout_ceiling`` 计，各贡献自己的 base64 膨胀。对每个
+    参数都单调。
     """
     return (
         _ENVELOPE_OVERHEAD
         + _base64_length(CAPTURE_SUMMARY_MAX_BYTES)
-        + _base64_length(stdout_max_bytes)
+        + _base64_length(
+            _reassembled_stdout_ceiling(
+                stdout_max_bytes,
+                record_channel_max_bytes,
+                record_channel_max_records,
+            )
+        )
         + _base64_length(stderr_max_bytes)
-        + _base64_length(record_channel_max_bytes)
-        + 4
     )
 
 
 def _validate_limit(name: str, value) -> int:
-    """Reject anything that is not an int >= 0 (bool is an int subclass)."""
+    """拒绝一切不是 int >= 0 的值（bool 是 int 的子类，同样拒绝）。"""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
             f"{name} must be an integer, got {type(value).__name__}"
@@ -141,52 +127,7 @@ def _validate_limit(name: str, value) -> int:
     return value
 
 
-def _open_regular_file(capture_path: Path, name: str):
-    """Open one capture entry fail-closed; return ``(fd, size)``.
-
-    Raises ``FileNotFoundError`` when the entry is ABSENT (lstat does not
-    follow symlinks) — an absent file is simply absent from the JSON.
-    Otherwise the entry must be a regular file: symlinks are rejected by the
-    lstat mode check AND by ``O_NOFOLLOW`` (ELOOP on macOS/Linux), and
-    directories,
-    FIFOs and devices are rejected by the mode checks.  ``O_NONBLOCK``
-    guarantees the open can never block on a FIFO swapped in between lstat
-    and open.  The size comes from ``fstat`` on the SAME fd that is later
-    read — no TOCTOU window between the size check and the read.
-    """
-    path = capture_path / name
-    entry = os.lstat(path)  # raises FileNotFoundError -> absent
-    if stat.S_ISLNK(entry.st_mode):
-        raise ValueError(f"capture file {name} is a symlink; rejected")
-    if not stat.S_ISREG(entry.st_mode):
-        raise ValueError(f"capture file {name} is not a regular file")
-    try:
-        fd = os.open(
-            str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        )
-    except OSError as exc:
-        # ELOOP: a symlink slipped in under O_NOFOLLOW; ENOENT: the entry
-        # disappeared between lstat and open (racing tamper).  Fail closed.
-        if exc.errno in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
-            raise ValueError(
-                f"capture file {name} rejected at open "
-                f"(errno={exc.errno})"
-            ) from exc
-        raise ValueError(
-            f"capture file {name} rejected at open (errno={exc.errno})"
-        ) from exc
-    try:
-        info = os.fstat(fd)
-    except OSError as exc:
-        os.close(fd)
-        raise ValueError(f"capture file {name} is not stat-able") from exc
-    if not stat.S_ISREG(info.st_mode):
-        os.close(fd)
-        raise ValueError(f"capture file {name} is not a regular file")
-    return fd, info.st_size
-
-
-def _finalize_capture_envelope(
+def encode_capture_envelope(
     contents: dict,
     *,
     stdout_max_bytes: int,
@@ -194,40 +135,59 @@ def _finalize_capture_envelope(
     record_channel_max_bytes: int,
     record_channel_max_records: int,
 ) -> dict:
-    """Shared fail-closed tail used by BOTH readback entry points.
+    """把包装器内存里的最终结果编码成 ``{"files": {name: base64}}`` 信封。
 
-    Runs AFTER the size-bounded reads only (every entry point has already
-    bounded each file against its cap, and the joint pair against the joint
-    budget, BEFORE the first read byte).  Re-validates the joint budget on
-    the real content lengths, bounds the record line count, base64-encodes,
-    and re-checks the serialized envelope against the ceiling — belt and
-    braces on top of the pre-read projections.  Raises ``ValueError`` on any
-    violation; messages carry names/sizes/caps only, never content (§18).
+    ``contents`` 必须恰好携带 :data:`ENVELOPE_FILE_NAMES` 三个条目（字节
+    值）：``capture-result.json``（14 键摘要的 JSON 文本）、``stdout``
+    （已按契约 §4.2 拼回的报告流）、``stderr``（有界原始字节）。三项缺一
+    不可——记录通道与审计通道已经并入 ``stdout``，信封里没有独立条目。
+
+    失败关闭的上限纪律：摘要字节数受固定小上限约束；整份文档先按条目
+    长度投影信封上限、再在真实序列化结果上复核，任何超限都抛
+    ``ValueError``（包装器据此走非零退出、不发信封的失败路径）。四个上限
+    是关键字必填、必须是非负 int（否则 ``ValueError``）。错误消息只带
+    名字/大小/上限，绝不含产物内容。
     """
-    ceiling = _envelope_ceiling(
-        stdout_max_bytes, stderr_max_bytes, record_channel_max_bytes
+    stdout_max_bytes = _validate_limit("stdout_max_bytes", stdout_max_bytes)
+    stderr_max_bytes = _validate_limit("stderr_max_bytes", stderr_max_bytes)
+    record_channel_max_bytes = _validate_limit(
+        "record_channel_max_bytes", record_channel_max_bytes
     )
-    joint_size = sum(
-        len(contents[name])
-        for name in _RECORD_CHANNEL_FILE_NAMES
-        if name in contents
+    record_channel_max_records = _validate_limit(
+        "record_channel_max_records", record_channel_max_records
     )
-    if joint_size > record_channel_max_bytes:
+    if not isinstance(contents, dict):
+        raise ValueError("envelope contents must be a dict of name -> bytes")
+
+    unknown = set(contents) - set(ENVELOPE_FILE_NAMES)
+    if unknown:
+        # 只报告名字集合，不回显任何内容。
         raise ValueError(
-            f"record channel files are {joint_size} bytes jointly, "
-            f"over record_channel_max_bytes {record_channel_max_bytes}"
+            "envelope contents hold unknown entry name(s): "
+            + ", ".join(sorted(unknown))
         )
-    records_content = contents.get("finance-records.jsonl")
-    if records_content is not None:
-        line_count = records_content.count(b"\n")
-        if records_content and not records_content.endswith(b"\n"):
-            line_count += 1  # trailing non-newline-terminated fragment
-        if line_count > record_channel_max_records:
+    missing = set(ENVELOPE_FILE_NAMES) - set(contents)
+    if missing:
+        raise ValueError(
+            "envelope contents lack entry: " + ", ".join(sorted(missing))
+        )
+    for name, content in contents.items():
+        if isinstance(content, str) or not isinstance(content, (bytes, bytearray)):
             raise ValueError(
-                "capture file finance-records.jsonl holds "
-                f"{line_count} line(s), over "
-                f"record_channel_max_records {record_channel_max_records}"
+                f"envelope entry {name} must be bytes, "
+                f"got {type(content).__name__}"
             )
+    if len(contents["capture-result.json"]) > CAPTURE_SUMMARY_MAX_BYTES:
+        raise ValueError(
+            "envelope entry capture-result.json is "
+            f"{len(contents['capture-result.json'])} bytes, over cap "
+            f"{CAPTURE_SUMMARY_MAX_BYTES}"
+        )
+
+    ceiling = _envelope_ceiling(
+        stdout_max_bytes, stderr_max_bytes, record_channel_max_bytes,
+        record_channel_max_records,
+    )
     projected = _ENVELOPE_OVERHEAD + sum(
         _base64_length(len(content)) for content in contents.values()
     )
@@ -237,9 +197,8 @@ def _finalize_capture_envelope(
         )
     document = {
         "files": {
-            name: base64.b64encode(contents[name]).decode("ascii")
-            for name in CAPTURE_FILE_NAMES
-            if name in contents
+            name: base64.b64encode(bytes(contents[name])).decode("ascii")
+            for name in ENVELOPE_FILE_NAMES
         }
     }
     serialized_length = len(json.dumps(document))
@@ -249,262 +208,3 @@ def _finalize_capture_envelope(
             f"ceiling {ceiling}"
         )
     return document
-
-
-def read_capture_files(
-    capture_dir,
-    *,
-    stdout_max_bytes,
-    stderr_max_bytes,
-    record_channel_max_bytes,
-    record_channel_max_records,
-) -> dict:
-    """Return ``{"files": {name: base64}}`` for every present capture file.
-
-    Fail-closed BEFORE any content is read (§7.1 stop condition, codex
-    f86c66f5 / e083e181): every present file must open ``O_NOFOLLOW``, be a
-    regular file per ``fstat`` on the read fd, and fit its cap by ``st_size``
-    BEFORE the first read byte:
-
-    * ``capture-result.json`` <= ``CAPTURE_SUMMARY_MAX_BYTES`` (fixed cap);
-    * ``stdout.bin`` <= ``stdout_max_bytes``, ``stderr.bin`` <=
-      ``stderr_max_bytes``;
-    * ``finance-records.jsonl`` + ``finance-records-unknown-marker.jsonl``
-      JOINT ``st_size`` <= ``record_channel_max_bytes``;
-    * the records file holds at most ``record_channel_max_records`` lines
-      (counted after the size-bounded read);
-    * the projected and the actual envelope document size both stay within
-      ``_envelope_ceiling(...)``.
-
-    All four limits are keyword-only, required ints >= 0 (ValueError
-    otherwise).  Raises ``ValueError`` when ``capture_dir`` is not a
-    directory: the wrapper always creates it before writing anything, so its
-    absence means the capture itself never ran and the host must fail the
-    task.  Error messages carry type/message only — never artifact content
-    (§18).
-    """
-    stdout_max_bytes = _validate_limit("stdout_max_bytes", stdout_max_bytes)
-    stderr_max_bytes = _validate_limit("stderr_max_bytes", stderr_max_bytes)
-    record_channel_max_bytes = _validate_limit(
-        "record_channel_max_bytes", record_channel_max_bytes
-    )
-    record_channel_max_records = _validate_limit(
-        "record_channel_max_records", record_channel_max_records
-    )
-
-    capture_path = Path(capture_dir)
-    if not capture_path.is_dir():
-        raise ValueError(f"capture directory missing: {capture_dir}")
-
-    opened: dict[str, tuple[int, int]] = {}
-    try:
-        for name in CAPTURE_FILE_NAMES:
-            try:
-                handle = _open_regular_file(capture_path, name)
-            except FileNotFoundError:
-                continue  # absent file = absent from the JSON
-            opened[name] = handle
-
-        # --- cap checks on the fstat sizes, BEFORE any content is read ----
-        for name, cap in (
-            ("capture-result.json", CAPTURE_SUMMARY_MAX_BYTES),
-            ("stdout.bin", stdout_max_bytes),
-            ("stderr.bin", stderr_max_bytes),
-        ):
-            if name in opened and opened[name][1] > cap:
-                raise ValueError(
-                    f"capture file {name} is {opened[name][1]} bytes, "
-                    f"over cap {cap}"
-                )
-        joint_size = sum(
-            opened[name][1]
-            for name in _RECORD_CHANNEL_FILE_NAMES
-            if name in opened
-        )
-        if joint_size > record_channel_max_bytes:
-            raise ValueError(
-                f"record channel files are {joint_size} bytes jointly, "
-                f"over record_channel_max_bytes {record_channel_max_bytes}"
-            )
-
-        # --- envelope bound projected from the fstat sizes (pre-read) -----
-        ceiling = _envelope_ceiling(
-            stdout_max_bytes, stderr_max_bytes, record_channel_max_bytes
-        )
-        projected = _ENVELOPE_OVERHEAD + sum(
-            _base64_length(size) for _, size in opened.values()
-        )
-        if projected > ceiling:
-            raise ValueError(
-                f"projected capture envelope is {projected} bytes, over "
-                f"ceiling {ceiling}"
-            )
-
-        # --- size-bounded reads through the already-validated fds ---------
-        contents: dict[str, bytes] = {}
-        for name in CAPTURE_FILE_NAMES:
-            if name not in opened:
-                continue
-            fd, size = opened.pop(name)
-            try:
-                handle = os.fdopen(fd, "rb")
-            except Exception:
-                opened[name] = (fd, size)  # keep the fd closeable
-                raise
-            with handle:
-                # Read at most the validated size: a racing writer can never
-                # grow the readback past the cap (never read_bytes() after a
-                # separate stat — the fd IS the validation).
-                contents[name] = handle.read(size)
-
-        return _finalize_capture_envelope(
-            contents,
-            stdout_max_bytes=stdout_max_bytes,
-            stderr_max_bytes=stderr_max_bytes,
-            record_channel_max_bytes=record_channel_max_bytes,
-            record_channel_max_records=record_channel_max_records,
-        )
-    finally:
-        for fd, _ in opened.values():
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-def _bounded_fd_read(fd: int, size: int) -> bytes:
-    """Read AT MOST ``size`` bytes from ``fd`` (already seeked to 0).
-
-    Never reads past the validated size, so a racing writer can never grow
-    the readback past a cap; returns fewer bytes only when the file hits EOF
-    early.
-    """
-    chunks = []
-    remaining = size
-    while remaining > 0:
-        chunk = os.read(fd, min(remaining, 1 << 20))
-        if not chunk:
-            break
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def read_capture_files_from_fds(
-    fds,
-    *,
-    stdout_max_bytes,
-    stderr_max_bytes,
-    record_channel_max_bytes,
-    record_channel_max_records,
-) -> dict:
-    """FD-pinned readback: ``{"files": {name: base64}}`` over PRE-OPENED fds.
-
-    ``fds`` maps capture file name -> already-open fd (int).  P0-4 (codex
-    03b4d034): the wrapper pre-opens the capture files before the child is
-    spawned and passes the still-open fds here after the child exits, so the
-    readback performs ZERO path resolution — rename/unlink/replace/symlink
-    attacks on the capture directory are structurally impossible to notice
-    because the paths are never consulted again.
-
-    Same fail-closed discipline as ``read_capture_files``: every held fd is
-    fstat-checked to be a regular file, bounded against its cap and the joint
-    record-channel budget BEFORE the first read byte, then seeked to 0 and
-    read through exactly that fd for at most the validated size; the envelope
-    ceiling is projected from the fstat sizes, then re-checked on the real
-    document.  The fds are CALLER-OWNED: this function never closes them
-    (closing here could let an error path double-close a fd the caller has
-    already reassigned).  Presence in the envelope means exactly "the caller
-    held that fd".
-
-    Unexpectedly invalid input (unknown name, non-int fd, dead fd, non-
-    regular file, unseekable fd) fails closed with ``ValueError``; messages
-    carry names/sizes/caps only, never artifact content (§18).
-    """
-    stdout_max_bytes = _validate_limit("stdout_max_bytes", stdout_max_bytes)
-    stderr_max_bytes = _validate_limit("stderr_max_bytes", stderr_max_bytes)
-    record_channel_max_bytes = _validate_limit(
-        "record_channel_max_bytes", record_channel_max_bytes
-    )
-    record_channel_max_records = _validate_limit(
-        "record_channel_max_records", record_channel_max_records
-    )
-    if not isinstance(fds, dict):
-        raise ValueError("fd map must be a dict of capture name -> fd")
-
-    caps = {
-        "capture-result.json": CAPTURE_SUMMARY_MAX_BYTES,
-        "stdout.bin": stdout_max_bytes,
-        "stderr.bin": stderr_max_bytes,
-    }
-    sizes: dict = {}
-    for name, fd in fds.items():
-        if name not in CAPTURE_FILE_NAMES:
-            # §18: an unknown name is untrusted input — never echo it.
-            raise ValueError("fd map holds an unknown capture file name")
-        if isinstance(fd, bool) or not isinstance(fd, int):
-            raise ValueError(
-                f"capture file {name} fd is not an integer file descriptor"
-            )
-        try:
-            info = os.fstat(fd)
-        except OSError as exc:
-            raise ValueError(
-                f"capture file {name} fd is not stat-able"
-            ) from exc
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(
-                f"capture file {name} fd is not a regular file"
-            )
-        sizes[name] = info.st_size
-
-    # --- cap checks on the fstat sizes, BEFORE any content is read --------
-    for name, cap in caps.items():
-        if name in sizes and sizes[name] > cap:
-            raise ValueError(
-                f"capture file {name} is {sizes[name]} bytes, "
-                f"over cap {cap}"
-            )
-    joint_size = sum(
-        sizes[name] for name in _RECORD_CHANNEL_FILE_NAMES if name in sizes
-    )
-    if joint_size > record_channel_max_bytes:
-        raise ValueError(
-            f"record channel files are {joint_size} bytes jointly, "
-            f"over record_channel_max_bytes {record_channel_max_bytes}"
-        )
-
-    # --- envelope bound projected from the fstat sizes (pre-read) ---------
-    ceiling = _envelope_ceiling(
-        stdout_max_bytes, stderr_max_bytes, record_channel_max_bytes
-    )
-    projected = _ENVELOPE_OVERHEAD + sum(
-        _base64_length(size) for size in sizes.values()
-    )
-    if projected > ceiling:
-        raise ValueError(
-            f"projected capture envelope is {projected} bytes, over "
-            f"ceiling {ceiling}"
-        )
-
-    # --- size-bounded reads through the ALREADY-VALIDATED fds -------------
-    contents: dict = {}
-    for name in CAPTURE_FILE_NAMES:
-        if name not in fds:
-            continue
-        fd = fds[name]
-        try:
-            os.lseek(fd, 0, os.SEEK_SET)
-        except OSError as exc:
-            raise ValueError(
-                f"capture file {name} fd is not seekable"
-            ) from exc
-        contents[name] = _bounded_fd_read(fd, sizes[name])
-
-    return _finalize_capture_envelope(
-        contents,
-        stdout_max_bytes=stdout_max_bytes,
-        stderr_max_bytes=stderr_max_bytes,
-        record_channel_max_bytes=record_channel_max_bytes,
-        record_channel_max_records=record_channel_max_records,
-    )

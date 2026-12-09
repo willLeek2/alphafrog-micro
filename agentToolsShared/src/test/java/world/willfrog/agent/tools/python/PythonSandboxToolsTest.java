@@ -8,11 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservationState;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
@@ -68,11 +64,6 @@ class PythonSandboxToolsTest {
     @BeforeEach
     void setUp() {
         tools = configure(new PythonSandboxTools(mapper));
-        world.willfrog.agent.platform.service.PythonRiskReviewService review =
-                mock(world.willfrog.agent.platform.service.PythonRiskReviewService.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(tools, "pythonRiskReviewService", review);
-        when(review.evaluate(any(), any(), any())).thenReturn(
-                new world.willfrog.agent.platform.service.PythonRiskReviewService.Evaluation(true, null, false));
         sandboxService = mock(PythonSandboxService.class);
         registry = mock(AgentRunDatasetRegistry.class);
         // executePython 是实例方法，registry 通过 setter 注入（业务路径是 Spring @Autowired(required=false)）
@@ -85,17 +76,10 @@ class PythonSandboxToolsTest {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
-        DataAnalysisCapacityService capacity = mock(DataAnalysisCapacityService.class);
+        // 账本删除后框架自己生成 PREPARING 档位凭证；这里只挂成员存储、终态记录器与档位阈值配置。
         WaitGroupStore members = mock(WaitGroupStore.class);
-        DataAnalysisOperationIdentity identity =
-                new DataAnalysisOperationIdentity("run-test", "legacy-fixture-call", 1);
-        when(capacity.reserve(any(), any())).thenReturn(new DataAnalysisReservation(
-                identity.reservationId(), identity, DataAnalysisResourceClass.STANDARD, 1,
-                DataAnalysisReservationState.PREPARING, null, java.time.Instant.now()));
         when(members.recordMemberPreparing(anyLong(), anyString(), anyString(), anyString()))
                 .thenReturn(true);
-        org.springframework.test.util.ReflectionTestUtils.setField(
-                tools, "dataAnalysisCapacityService", capacity);
         org.springframework.test.util.ReflectionTestUtils.setField(
                 tools, "waitGroupStore", members);
         org.springframework.test.util.ReflectionTestUtils.setField(
@@ -261,11 +245,11 @@ class PythonSandboxToolsTest {
         assertTrue(hasRunLevelNumber,
                 "pathManifestCsv related_dataset_ids 应该是 run-level number; got: " + mfCsv);
 
-        // datasetId (旧字段) 取第一个 mount 的 originalId = ds-a
-        assertEquals("ds-a", sent.getDatasetId());
+        // 协议里不再有 datasetId（单数）字段：首个 mount 的 originalId
+        // 就是 datasetIds 列表首项。
         // datasetIds (list) 含 caller 显式选中的 ds-a + m-x (manifest 也会被 mount)
         // m-x 是 sandbox 内 cross-ref 用，走 pathManifestCsv
-        assertTrue(sent.getDatasetIdsList().contains("ds-a"));
+        assertEquals("ds-a", sent.getDatasetIdsList().get(0));
     }
 
     @Test
@@ -342,10 +326,10 @@ class PythonSandboxToolsTest {
         assertTrue(mfCsv.contains("m-x"),
                 "pathManifestCsv 应含 m-x; got: " + mfCsv);
 
-        // datasetId (旧字段) 取第一个 mount 的 originalId，仍是 manifest 的 m-x
-        assertEquals("m-x", sent.getDatasetId());
+        // 协议里不再有 datasetId（单数）字段：首个 mount 的 originalId
+        //（仍是 manifest 的 m-x）就是 datasetIds 列表首项。
         // datasetIds 包含 manifest + 其 member datasets
-        assertTrue(sent.getDatasetIdsList().contains("m-x"));
+        assertEquals("m-x", sent.getDatasetIdsList().get(0));
         assertTrue(sent.getDatasetIdsList().contains("ds-a"));
     }
 
@@ -453,8 +437,9 @@ class PythonSandboxToolsTest {
         assertTrue(sent.getDatasetIdsList().contains("m-x"));
         assertTrue(sent.getDatasetIdsList().contains("ds-a"));
         assertTrue(sent.getDatasetIdsList().contains("ds-b"));
-        // primaryOriginalId 仍是 manifest (first explicit)
-        assertEquals("m-x", sent.getDatasetId());
+        // 协议里不再有 datasetId（单数）字段：primary（首个显式选中项，
+        // 这里是 manifest 的 m-x）就是 datasetIds 列表首项。
+        assertEquals("m-x", sent.getDatasetIdsList().get(0));
     }
 
     @Test

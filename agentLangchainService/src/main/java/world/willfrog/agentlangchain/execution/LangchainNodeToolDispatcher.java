@@ -24,7 +24,6 @@ import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
@@ -130,9 +129,6 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
             return toPending(request, pending);
         } catch (RuntimeException e) {
             ModelSendBlocks.rethrowIfBlocked(e);
-            if (e instanceof PythonRiskReplayEvidenceMissingException) {
-                throw e;
-            }
             if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
                 // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
                 // 不能在这里变成一次普通的工具失败文本。
@@ -200,9 +196,6 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
             throw new IllegalStateException("内联工具不能转后台作业：" + request.toolName(), pending);
         } catch (RuntimeException e) {
             ModelSendBlocks.rethrowIfBlocked(e);
-            if (e instanceof PythonRiskReplayEvidenceMissingException) {
-                throw e;
-            }
             if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
                 // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
                 // 不能在这里变成一次普通的工具失败文本。

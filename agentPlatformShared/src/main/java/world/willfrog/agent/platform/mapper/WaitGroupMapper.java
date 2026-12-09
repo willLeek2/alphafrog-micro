@@ -251,11 +251,6 @@ public interface WaitGroupMapper {
                                                   @Param("now") OffsetDateTime now,
                                                   @Param("limit") int limit);
 
-    List<WaitMember> scanUnresolvedPythonMembersForCapacity(@Param("deploymentId") String deploymentId,
-                                                             @Param("laneTag") String laneTag,
-                                                             @Param("afterMemberId") long afterMemberId,
-                                                             @Param("limit") int limit);
-
     List<WaitMember> scanDueSubAgentMembers(@Param("now") OffsetDateTime now,
                                             @Param("limit") int limit);
 

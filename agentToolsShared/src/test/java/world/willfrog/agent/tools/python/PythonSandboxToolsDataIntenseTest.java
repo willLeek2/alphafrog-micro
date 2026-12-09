@@ -20,7 +20,6 @@ import world.willfrog.alphafrogmicro.sandbox.idl.*;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -49,7 +48,6 @@ class PythonSandboxToolsDataIntenseTest {
 
     private PythonSandboxTools tools;
     private PythonSandboxService sandbox;
-    private DataAnalysisCapacityService capacity;
     private WaitGroupStore waitGroupStore;
     private DataAnalysisTerminalRecorder recorder;
     private AgentRunDatasetRegistry registry;
@@ -58,19 +56,12 @@ class PythonSandboxToolsDataIntenseTest {
     void setUp() throws Exception {
         ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
         tools = configure(new PythonSandboxTools(objectMapper));
-        world.willfrog.agent.platform.service.PythonRiskReviewService review =
-                mock(world.willfrog.agent.platform.service.PythonRiskReviewService.class);
-        inject("pythonRiskReviewService", review);
-        when(review.evaluate(any(), any(), any())).thenReturn(
-                new world.willfrog.agent.platform.service.PythonRiskReviewService.Evaluation(true, null, false));
         sandbox = mock(PythonSandboxService.class);
-        capacity = mock(DataAnalysisCapacityService.class);
         waitGroupStore = mock(WaitGroupStore.class);
         recorder = mock(DataAnalysisTerminalRecorder.class);
         registry = mock(AgentRunDatasetRegistry.class);
         inject("pythonSandboxService", sandbox);
         inject("agentRunDatasetRegistry", registry);
-        inject("dataAnalysisCapacityService", capacity);
         inject("waitGroupStore", waitGroupStore);
         inject("dataAnalysisCapacityProperties", new DataAnalysisCapacityProperties());
         inject("dataAnalysisTerminalRecorder", recorder);
@@ -93,7 +84,6 @@ class PythonSandboxToolsDataIntenseTest {
     @Test
     void aWaitGroupMemberCreatesOneTaskUnderThePersistedIdentityAndSkipsTheRunLevelRecord() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
         when(sandbox.createTask(any())).thenAnswer(invocation -> {
             ExecuteRequest request = invocation.getArgument(0);
             return ExecuteResponse.newBuilder().setTaskId("task-wg")
@@ -111,7 +101,10 @@ class PythonSandboxToolsDataIntenseTest {
                 .as("沙箱任务用的是整组落库时写进成员行的身份")
                 .isEqualTo(EXPECTED_MEMBER_OPERATION);
         assertThat(request.getValue().getRequestFingerprint()).startsWith("sha256:");
-        assertThat(request.getValue().getEstimatedRows()).isEqualTo(2L);
+        // 请求精简后请求本体只带幂等键与核心运行参数：预估值等规范字段只进派发证明，
+        // 不再写进请求；资源档位与内存上限是仅剩的两个运行参数，必须仍然在场。
+        assertThat(request.getValue().getResourceClass()).isEqualTo("STANDARD");
+        assertThat(request.getValue().getMemoryLimitBytes()).isPositive();
         assertThat(pending.getProof().operationId()).isEqualTo(EXPECTED_MEMBER_OPERATION);
         assertThat(pending.getProof().taskConfirmed()).isTrue();
         assertThat(pending.getProof().reservationJson()).contains("TASK_ATTACHED");
@@ -138,13 +131,11 @@ class PythonSandboxToolsDataIntenseTest {
 
         assertThat(output).contains("\"ok\":false").contains("WAIT_GROUP_OPERATION_IDENTITY_MISMATCH");
         verify(sandbox, never()).createTask(any());
-        verify(capacity, never()).reserve(any(), any());
     }
 
     @Test
-    void aWaitGroupMemberWhoseCreateOutcomeIsUnknownKeepsTheReservationAndTheAbsentTaskId() throws Exception {
+    void aWaitGroupMemberWhoseCreateOutcomeIsUnknownKeepsThePreparingProofAndTheAbsentTaskId() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
         when(sandbox.createTask(any())).thenThrow(new IllegalStateException("网关超时"));
         // 回查也失败：既拿到不确认，也拿不到「没建出来」的证明。
         when(sandbox.getTaskByOperationId(any())).thenThrow(new IllegalStateException("网关还是不通"));
@@ -155,14 +146,12 @@ class PythonSandboxToolsDataIntenseTest {
         assertThat(pending.getTaskId()).as("任务编号还没证实就不写一个出来").isNull();
         assertThat(pending.getProof().taskConfirmed()).isFalse();
         assertThat(pending.getProof().reservationJson())
-                .as("名额还留着，不能猜着释放").contains("PREPARING");
-        verify(capacity, never()).releaseReservation(any());
+                .as("档位凭证停在准备中，任务绑定关系留空").contains("PREPARING");
     }
 
     @Test
     void anAuthoritativeAbsentCreateLeavesSettlementToTheReceiver() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
         when(sandbox.createTask(any())).thenThrow(new IllegalStateException("网关拒绝"));
         when(sandbox.getTaskByOperationId(any())).thenReturn(
                 GetTaskByOperationIdResponse.newBuilder().setFound(false).build());
@@ -172,13 +161,11 @@ class PythonSandboxToolsDataIntenseTest {
 
         assertThat(pending.getTaskId()).isNull();
         assertThat(pending.getProof().reservationJson()).contains("PREPARING");
-        verify(capacity, never()).releaseReservation(any());
     }
 
     @Test
     void aWorkspaceRefusalWithNoExistingTaskIsSavedForExplicitMemberFailure() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
         when(sandbox.createTask(any())).thenReturn(ExecuteResponse.newBuilder()
                 .setWorkspaceResult(WorkspaceResult.WORKSPACE_DIRTY).build());
         when(sandbox.getTaskByOperationId(any())).thenReturn(
@@ -194,14 +181,11 @@ class PythonSandboxToolsDataIntenseTest {
         verify(waitGroupStore).recordMemberWorkspaceRefusal(anyLong(), anyString(),
                 eq(EXPECTED_MEMBER_OPERATION), anyString(), argThat(saved ->
                         saved.contains("WORKSPACE_DIRTY") && saved.contains("createRequestJson")));
-        verify(capacity, never()).releaseReservation(any());
     }
 
     @Test
     void aWorkspaceRefusalCannotHideAnAlreadyAcceptedTask() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
-        when(capacity.restoreReservation(any())).thenReturn(DataAnalysisRestoreOutcome.ADDED);
         AtomicReference<ExecuteRequest> original = new AtomicReference<>();
         when(sandbox.createTask(any())).thenAnswer(invocation -> {
             original.set(invocation.getArgument(0));
@@ -224,7 +208,6 @@ class PythonSandboxToolsDataIntenseTest {
     @Test
     void anErrorResponseCannotBeTreatedAsNoTaskWhenLookupIsUncertain() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
         when(sandbox.createTask(any())).thenReturn(ExecuteResponse.newBuilder()
                 .setError("gateway timeout after dispatch").build());
         when(sandbox.getTaskByOperationId(any())).thenReturn(GetTaskByOperationIdResponse.newBuilder()
@@ -236,7 +219,6 @@ class PythonSandboxToolsDataIntenseTest {
                 () -> invokeAsWaitGroupMember("print(1)", "1"));
 
         assertThat(pending.getTaskId()).isNull();
-        verify(capacity, never()).releaseReservation(any());
         verify(sandbox).getTaskByOperationId(argThat(request ->
                 EXPECTED_MEMBER_OPERATION.equals(request.getOperationId())));
     }
@@ -244,8 +226,6 @@ class PythonSandboxToolsDataIntenseTest {
     @Test
     void anErrorResponseCanBeConfirmedByTheStableOperationIdentity() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
-        when(capacity.restoreReservation(any())).thenReturn(DataAnalysisRestoreOutcome.ADDED);
         when(sandbox.createTask(any())).thenReturn(ExecuteResponse.newBuilder()
                 .setError("response was lost").build());
         when(sandbox.getTaskByOperationId(any())).thenAnswer(invocation -> {
@@ -261,13 +241,11 @@ class PythonSandboxToolsDataIntenseTest {
 
         assertThat(pending.getTaskId()).isEqualTo("task-created");
         assertThat(pending.getProof().taskConfirmed()).isTrue();
-        verify(capacity, never()).releaseReservation(any());
     }
 
     @Test
     void aTypedCreateErrorCannotConfirmEvenIfItCarriesMatchingTaskIdentity() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
         when(sandbox.createTask(any())).thenAnswer(invocation -> {
             ExecuteRequest request = invocation.getArgument(0);
             return ExecuteResponse.newBuilder().setTaskId("contradictory-task")
@@ -283,14 +261,11 @@ class PythonSandboxToolsDataIntenseTest {
 
         assertThat(pending.getTaskId()).isNull();
         verify(sandbox).getTaskByOperationId(any());
-        verify(capacity, never()).releaseReservation(any());
     }
 
     @Test
     void canceledMemberCannotCreateSandboxTaskWithoutDurableRequestProof() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
-        when(capacity.releaseReservation(any())).thenReturn(DataAnalysisReleaseOutcome.RELEASED);
         when(waitGroupStore.recordMemberPreparing(anyLong(), anyString(), anyString(), anyString()))
                 .thenReturn(false);
 
@@ -298,28 +273,23 @@ class PythonSandboxToolsDataIntenseTest {
 
         assertThat(output).contains("WAIT_GROUP_PREPARING_NOT_RECORDED");
         verify(sandbox, never()).createTask(any());
-        verify(capacity).releaseReservation(any());
     }
 
     @Test
-    void persistenceFailureBeforeCreateReleasesTheLocalReservation() throws Exception {
+    void persistenceFailureBeforeCreateReturnsPreparingNotRecordedWithoutCreatingTask() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
-        when(capacity.releaseReservation(any())).thenReturn(DataAnalysisReleaseOutcome.RELEASED);
         when(waitGroupStore.recordMemberPreparing(anyLong(), anyString(), anyString(), anyString()))
                 .thenThrow(new IllegalStateException("database unavailable"));
 
         String output = invokeAsWaitGroupMember("print(1)", "1");
 
         assertThat(output).contains("WAIT_GROUP_PREPARING_NOT_RECORDED");
-        verify(capacity).releaseReservation(any());
         verify(sandbox, never()).createTask(any());
     }
 
     @Test
-    void aRepeatedFailedPythonRequestIsBlockedBeforeCapacityAndSandboxDispatch() throws Exception {
+    void aRepeatedFailedPythonRequestIsBlockedBeforeSandboxDispatch() throws Exception {
         fixtureDataset();
-        when(capacity.reserve(any(), any())).thenReturn(preparingReservation(EXPECTED_MEMBER_OPERATION));
         when(sandbox.createTask(any())).thenAnswer(invocation -> {
             ExecuteRequest request = invocation.getArgument(0);
             return ExecuteResponse.newBuilder().setTaskId("task-wg")
@@ -334,7 +304,7 @@ class PythonSandboxToolsDataIntenseTest {
         String failedFingerprint = failedSpec.repairRequestFingerprint();
         assertThat(failedFingerprint).startsWith("sha256:");
 
-        // 修复回合的判定把已失败请求的指纹装进线程上下文；原样重放在名额预留与建任务之前就被拦下。
+        // 修复回合的判定把已失败请求的指纹装进线程上下文；原样重放在建任务之前就被拦下。
         AgentContext.setPythonRepairContext(new PythonRepairContext(1, List.of(failedFingerprint)));
         String repeated = invokeAsWaitGroupMember("print(1)", "1");
 
@@ -342,7 +312,6 @@ class PythonSandboxToolsDataIntenseTest {
                 .contains("\"ok\":false")
                 .contains("\"code\":\"REPEATED_FAILED_PYTHON_ATTEMPT\"")
                 .contains(failedFingerprint);
-        verify(capacity, times(1)).reserve(any(), any());
         verify(sandbox, times(1)).createTask(any());
         verify(waitGroupStore, times(1)).recordMemberPreparing(anyLong(), anyString(),
                 anyString(), anyString());
@@ -360,16 +329,6 @@ class PythonSandboxToolsDataIntenseTest {
                      WaitGroupMemberExecutionContext.install(member)) {
             return tools.executePython(code, datasetIds, null, null, 30);
         }
-    }
-
-    private DataAnalysisReservation preparingReservation(String operationId) {
-        // 预计算身份的形态就是 runId:持久调用身份:轮次，这里按同样形态造一条。
-        String[] parts = operationId.split(":");
-        DataAnalysisOperationIdentity identity = new DataAnalysisOperationIdentity(
-                parts[0], parts[1], Integer.parseInt(parts[2]));
-        return new DataAnalysisReservation(identity.reservationId(), identity,
-                DataAnalysisResourceClass.STANDARD, 1,
-                DataAnalysisReservationState.PREPARING, null, Instant.now());
     }
 
     private void fixtureDataset() throws Exception {

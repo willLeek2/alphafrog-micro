@@ -1,42 +1,44 @@
-"""Non-root container file copy + runtime no-root enforcement (260818).
+"""Non-root container file copy + runtime identity verification (260818).
 
 Why this module exists (grace review on 874b77ad): llm-sandbox 0.3.33's
 ``copy_to_runtime`` ends with ``_ensure_ownership``, which executes
 ``chown -R ...`` **as root** inside the container whenever a non-root
 ``runtime_configs["user"]`` is configured — and ``session.open()``'s
 ``environment_setup`` (active when AF_SANDBOX_SKIP_ENVIRONMENT_SETUP=false)
-calls it too. frog's decision for the 260818 simplification is that
+would call it too. frog's decision for the 260818 simplification is that
 NOTHING ever runs as root inside a sandbox container, so this module:
 
 * replaces the library copy path for every file the service stages:
   a tar whose single entry carries the CONTAINER USER's uid/gid and the
   source file's mode is handed to docker ``put_archive`` directly — no
   chown, no root exec, correct ownership at extraction time;
-* installs runtime guards that make "no root process in the container"
-  an enforced, testable contract instead of a code-review promise: the
-  backend session's ``_ensure_ownership`` is replaced with a raiser and
-  the container proxy's ``exec_run`` is wrapped so any keyword
-  ``user=`` request that still means root on either side (per the
-  shared strict parser from app.config) fails loudly.  Guards FAIL
-  CLOSED: if they cannot be installed at all, that is a contract break
-  (grace round-3 MUST-FIX 2), never a silent skip;
 * verifies the container's LIVE identity (``id -u``/``id -g``) right
   after ``session.open()``: uid/gid 0 is rejected for both config forms,
   and a numeric ``uid:gid`` spec must match the live values exactly
   (grace round-3 MUST-FIX 1) — identity is a checked runtime fact, not
   a config assumption.
+
+The container CREATION parameters are the single decision point for the
+no-root contract (non-root ``--user``, ``no-new-privileges:true``,
+``cap_drop ALL`` — see ``app.security.hardening.build_session_kwargs``),
+and ``app/config.py`` rejects a root container user at load time.  The
+library's two root paths are unreachable by construction: production code
+never calls ``copy_to_runtime`` (every staging goes through
+``copy_file_to_container`` here), and ``environment_setup`` is hard-rejected
+because ``build_session_kwargs`` refuses ``skip_environment_setup=false``
+(llm-sandbox 0.3.33's ``execute_command`` takes no ``user=`` argument, so
+there is no other exec-identity surface to guard).  A directory-scan test
+(``tests/test_container_copy.py``) pins that production code gains no new
+call sites into those library entry points.
 """
 
 from __future__ import annotations
 
 import io
-import os
 import posixpath
 import shlex
 import tarfile
 from pathlib import Path
-
-from .config import reject_root_container_user
 
 CONTAINER_IDENTITY_ATTR = "af_container_uid_gid"
 
@@ -219,94 +221,3 @@ def copy_file_to_container(session, source, dest_path: str) -> None:
         info.gname = ""
         tar.addfile(info, io.BytesIO(payload))
     container.put_archive(parent, stream.getvalue())
-
-
-def _forbidden_ensure_ownership(paths) -> None:
-    raise NonRootContractError(
-        "llm-sandbox _ensure_ownership invoked: it execs chown as root, "
-        "which the non-root container contract forbids"
-    )
-
-
-def _is_root_exec_user(user) -> bool:
-    """True iff a ``user=`` exec request still means root on either side.
-
-    Reuses the startup config parser (``reject_root_container_user``) so
-    the runtime guard and the config check share ONE grammar: ``root``,
-    ``0``, ``root:10001``, ``0:10001``, ``10000:root``, ``10000:0``,
-    ``root:root`` (and case variants) are all root spellings.  ``None``
-    or ``""`` means "the container's default user" — the container is
-    CREATED as the unprivileged user, so that stays allowed.
-    """
-    if user is None or user == "":
-        return False
-    if isinstance(user, int):
-        return user == 0
-    try:
-        reject_root_container_user(str(user))
-    except ValueError:
-        return True
-    return False
-
-
-def install_no_root_guards(session) -> None:
-    """Enforce the no-root contract on an OPEN session — FAIL CLOSED.
-
-    grace round-3 MUST-FIX 2: "no root process at runtime" is a contract,
-    so a guard that cannot be INSTALLED is a contract break, not a
-    degraded-but-okay state:
-
-    * the backend session's ``_ensure_ownership`` is replaced by a
-      raiser — if the assignment itself fails (exotic proxy), raise;
-    * the docker container proxy MUST be reachable and MUST expose
-      ``exec_run``; its ``exec_run`` is wrapped so any keyword
-      ``user=`` request that still means root on either side (per the
-      shared strict parser) is rejected.  Scope note: the guard covers
-      the keyword form used by the docker SDK and llm-sandbox; a
-      positional ``user`` argument is outside this contract and not
-      claimed.
-
-    Idempotent: installing twice keeps exactly one wrapper.
-    """
-    backend = getattr(session, "_backend_session", None) or session
-    try:
-        backend._ensure_ownership = _forbidden_ensure_ownership
-    except (AttributeError, TypeError) as error:
-        raise NonRootContractError(
-            "cannot install the _ensure_ownership root-chown guard on "
-            f"the session backend {type(backend).__name__!r}: the "
-            "non-root contract is enforced, not best-effort"
-        ) from error
-
-    container = _session_container(session)
-    if container is None:
-        raise NonRootContractError(
-            "session has no container object for the root-exec guard: "
-            "refusing to run without the non-root contract in force"
-        )
-    original = getattr(container, "exec_run", None)
-    if original is None:
-        raise NonRootContractError(
-            "the container proxy exposes no exec_run to guard: refusing "
-            "to run without the non-root contract in force"
-        )
-    if getattr(original, "_af_no_root_guard", False):
-        return  # already guarded — idempotent install
-
-    def guarded_exec_run(*args, **kwargs):
-        user = kwargs.get("user")
-        if _is_root_exec_user(user):
-            raise NonRootContractError(
-                f"exec_run requested as root inside the sandbox container "
-                f"(user={user!r})"
-            )
-        return original(*args, **kwargs)
-
-    guarded_exec_run._af_no_root_guard = True  # type: ignore[attr-defined]
-    try:
-        container.exec_run = guarded_exec_run
-    except (AttributeError, TypeError) as error:
-        raise NonRootContractError(
-            "cannot wrap the container proxy's exec_run with the root "
-            "guard: the non-root contract is enforced, not best-effort"
-        ) from error

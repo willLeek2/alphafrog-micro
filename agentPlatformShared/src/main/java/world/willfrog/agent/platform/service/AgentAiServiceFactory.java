@@ -76,23 +76,6 @@ public class AgentAiServiceFactory {
         return buildChatModelWithTemperature(resolved, temperatureOverride, null, true);
     }
 
-    /** 风险评分固定使用SDK客户端，关闭HTTP诊断正文；托管入口另行保存受限输入。 */
-    public ChatModel buildPythonRiskReviewModel(AgentLlmResolver.ResolvedLlm resolved) {
-        return buildPythonRiskReviewModel(resolved, false);
-    }
-
-    /** 风险审查复用原SDK约束和固定参数，每次发送前必须确认输入保存。 */
-    public ChatModel buildArchivedPythonRiskReviewModel(AgentLlmResolver.ResolvedLlm resolved) {
-        return buildPythonRiskReviewModel(resolved, true);
-    }
-
-    private ChatModel buildPythonRiskReviewModel(AgentLlmResolver.ResolvedLlm resolved, boolean archiveInput) {
-        if (resolved == null || isDashScopeEndpoint(resolved)) {
-            throw new IllegalArgumentException("Python 风险评分端点必须使用固定的 OpenAI 兼容客户端");
-        }
-        return buildChatModelWithTemperature(resolved, 0.0D, 256, archiveInput);
-    }
-
     public ChatModel buildChatModelWithTemperature(AgentLlmResolver.ResolvedLlm resolved,
                                                  Double temperatureOverride,
                                                  Integer maxTokensOverride) {

@@ -145,7 +145,7 @@ final class VersionedModelTestFixture {
 
     void inject(Object service) {
         ReflectionTestUtils.setField(service, "modelInputs", inputs);
-        if (service instanceof PythonRiskReviewService || service instanceof SearchEvidenceJudgeService
+        if (service instanceof SearchEvidenceJudgeService
                 || service instanceof AgentContextCompressor) {
             ReflectionTestUtils.setField(service, "promptPreparation", preparation());
         }
