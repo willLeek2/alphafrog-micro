@@ -1,0 +1,12 @@
+{
+  "fragment": "sqlFullScanAdvice",
+  "purpose": "sqlFullScanAdvice",
+  "bodyType": "FIXED",
+  "body": "请加 LIMIT、加过滤条件或改用聚合",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/resources/sandboxjob/duckdb_query_runner.py",
+    "kind": "APPLICATION_ADVICE"
+  }
+}

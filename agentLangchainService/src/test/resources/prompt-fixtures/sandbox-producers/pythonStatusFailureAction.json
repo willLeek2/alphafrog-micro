@@ -1,0 +1,12 @@
+{
+  "fragment": "pythonStatusFailureAction",
+  "purpose": "pythonStatusFailureAction",
+  "bodyType": "FIXED",
+  "body": "根据错误信息修正代码或输入后重试",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/python/PythonSandboxTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

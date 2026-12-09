@@ -1,0 +1,12 @@
+{
+  "fragment": "promoteCoverageEndAdvice",
+  "purpose": "promoteCoverageEndAdvice",
+  "bodyType": "FIXED",
+  "body": "coverage_end must be a valid YYYY-MM-DD date",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/dataset/PromoteDatasetTool.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

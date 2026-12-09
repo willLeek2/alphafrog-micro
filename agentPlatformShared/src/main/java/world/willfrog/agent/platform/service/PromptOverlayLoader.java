@@ -13,9 +13,11 @@ import org.springframework.context.ApplicationListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import world.willfrog.agent.platform.prompt.FrozenPromptOverlay;
 import world.willfrog.alphafrogmicro.common.config.ConfigLoadStateReporter;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalCachePaths;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -23,8 +25,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -81,6 +86,9 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     @Autowired(required = false)
     private MeterRegistry meterRegistry;
 
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
+
     private final Object reloadLock = new Object();
     private volatile String loadedPath = "";
     private volatile long loadedLastModified = Long.MIN_VALUE;
@@ -89,6 +97,9 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     private volatile String attemptedPath = "";
     private volatile long attemptedLastModified = Long.MIN_VALUE;
     private final AtomicLong overlayReloadFailureCount = new AtomicLong();
+    private final AtomicInteger overlayRevision = new AtomicInteger();
+    private volatile Map<String, String> appliedPrompts = Map.of();
+    private volatile String appliedOverlayJson = "";
     private volatile OverlayState state = OverlayState.defaultVersion();
 
     /** 当前覆盖生效状态，供审计与运维查询；默认版本状态表示覆盖未生效。 */
@@ -111,7 +122,23 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
 
     @Scheduled(fixedDelayString = "${agent.llm.prompt-overlay-refresh-interval-ms:10000}")
     public void refresh() {
-        reloadIfNeeded(false);
+        if (nacosMemoryConfigs == null) {
+            return;
+        }
+        Optional<byte[]> memory = nacosMemoryConfigs.get(DATA_ID);
+        if (memory.isEmpty()) {
+            return;
+        }
+        applyMemoryBytes(memory.get());
+    }
+
+    public FrozenPromptOverlay snapshotForRun(String environment, String scopeInstanceId) {
+        return FrozenPromptOverlay.capture(
+                overlayRevision.get(), appliedOverlayJson, environment, scopeInstanceId, appliedPrompts);
+    }
+
+    int overlayRevision() {
+        return overlayRevision.get();
     }
 
     @Override
@@ -165,6 +192,8 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
                 loadedBytes = new byte[0];
                 attemptedPath = "";
                 attemptedLastModified = Long.MIN_VALUE;
+                appliedPrompts = Map.of();
+                appliedOverlayJson = "";
                 state = OverlayState.defaultVersion();
                 if (wasApplied) {
                     log.warn("Prompt overlay file disappeared; fell back to default prompts: {}", path);
@@ -184,10 +213,9 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
                 OverlayDocument document = parse(bytes);
                 PromptAuthority authority = PromptAuthority.shared();
                 warnOnBaseDrift(document.baseBundleDigest, authority);
-                authority.applyOverlay(document.prompts(), document.toolDescriptions());
+                applyOverlayDocument(document, bytes, authority);
                 loadedPath = path.toString();
                 loadedLastModified = currentModified;
-                loadedBytes = bytes;
                 state = new OverlayState(
                         !document.prompts().isEmpty() || !document.toolDescriptions().isEmpty(),
                         authority.bundleDigest(),
@@ -211,6 +239,53 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
                 markReloadFailure("overlay_read_failed");
                 log.error("Failed to read prompt overlay from {}", path, e);
             }
+        }
+    }
+
+    private void applyMemoryBytes(byte[] bytes) {
+        synchronized (reloadLock) {
+            if (Arrays.equals(loadedBytes, bytes)) {
+                return;
+            }
+            try {
+                OverlayDocument document = parse(bytes);
+                PromptAuthority authority = PromptAuthority.shared();
+                warnOnBaseDrift(document.baseBundleDigest, authority);
+                applyOverlayDocument(document, bytes, authority);
+                state = new OverlayState(
+                        !document.prompts().isEmpty() || !document.toolDescriptions().isEmpty(),
+                        authority.bundleDigest(),
+                        authority.baseBundleDigest(),
+                        document.prompts().size(),
+                        document.toolDescriptions().size(),
+                        Instant.now());
+                reportState(bytes);
+                if (state.applied()) {
+                    log.info("Applied prompt overlay from memory: promptEntries={} toolDescriptionEntries={} effectiveDigest={}",
+                            document.prompts().size(), document.toolDescriptions().size(),
+                            state.effectiveBundleDigest());
+                }
+            } catch (PromptConfigurationException e) {
+                markReloadFailure(e.reason());
+                log.error("Rejected in-memory prompt overlay; retaining current effective prompts: {}",
+                        e.getMessage());
+            } catch (IOException e) {
+                markReloadFailure("overlay_read_failed");
+                log.error("Failed to parse in-memory prompt overlay", e);
+            }
+        }
+    }
+
+    private void applyOverlayDocument(OverlayDocument document, byte[] bytes, PromptAuthority authority) {
+        authority.applyOverlay(document.prompts(), document.toolDescriptions());
+        loadedBytes = Arrays.copyOf(bytes, bytes.length);
+        if (!document.prompts().isEmpty() || !document.toolDescriptions().isEmpty()) {
+            overlayRevision.incrementAndGet();
+            appliedPrompts = Map.copyOf(document.prompts());
+            appliedOverlayJson = new String(bytes, StandardCharsets.UTF_8);
+        } else {
+            appliedPrompts = Map.of();
+            appliedOverlayJson = "";
         }
     }
 

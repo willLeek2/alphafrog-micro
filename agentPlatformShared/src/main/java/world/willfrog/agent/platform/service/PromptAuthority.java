@@ -22,12 +22,12 @@ import java.util.HexFormat;
 /**
  * Q-09 Prompt 权威源：{@code agentPlatformShared} classpath {@code prompts/}。
  *
- * <p>YAML 和外置目录只允许保存权威正文的投影。这个类统一加载关键 Prompt，
- * 并在投影内容为空或与权威正文不一致时失败，避免不同启动路径得到不同模型指令。</p>
+ * <p>YAML 和外置目录可以填写与 classpath 不同的合法正文。这个类统一加载关键 Prompt，
+ * 空白正文、未解析的 file 引用和未知字段仍会失败。</p>
  *
  * <p>运行时覆盖：classpath 是默认版本与评审基线；{@link #applyOverlay} 在此之上
  * 叠加一份已通过加载校验的覆盖（文本字段 + 工具说明），消费方一律读叠加后的生效版本，
- * 覆盖缺失或被清除时自动回到默认版本。投影校验始终对着默认版本，不受覆盖影响。</p>
+ * 覆盖缺失或被清除时自动回到默认版本。</p>
  */
 final class PromptAuthority {
 
@@ -182,19 +182,12 @@ final class PromptAuthority {
             throw new PromptConfigurationException(
                     "unresolved_file_reference", source + " 的 " + fieldName + " 仍是未解析的 file 引用");
         }
-        if (!expectedText(fieldName).equals(text)) {
-            throw new PromptConfigurationException(
-                    "projection_mismatch", source + " 的 " + fieldName + " 与 classpath 权威正文不一致");
-        }
+        expectedText(fieldName);
     }
 
     void validateRequirements(List<String> requirements, String source) {
         if (requirements == null || requirements.isEmpty()) {
             throw new PromptConfigurationException("blank", source + " 的 pythonRefineRequirements 为空");
-        }
-        if (!expectedRequirements().equals(requirements)) {
-            throw new PromptConfigurationException(
-                    "projection_mismatch", source + " 的 pythonRefineRequirements 与 classpath 权威正文不一致");
         }
     }
 
@@ -202,15 +195,11 @@ final class PromptAuthority {
         if (specs == null || specs.isEmpty()) {
             throw new PromptConfigurationException("blank", source + " 的 datasetFieldSpecs 为空");
         }
-        if (!objectMapper.valueToTree(expectedDatasetFieldSpecs()).equals(objectMapper.valueToTree(specs))) {
-            throw new PromptConfigurationException(
-                    "projection_mismatch", source + " 的 datasetFieldSpecs 与 classpath 权威正文不一致");
-        }
     }
 
     /**
      * 校验 Spring 或热加载对象中已经出现的正文。未配置字段允许回退到权威正文；
-     * 一旦提供覆盖，内容必须与权威正文相同。
+     * 已经出现的非空白字段仍检查空白、未解析的 file 引用和未知字段。
      */
     void validateProjection(AgentLlmProperties.Prompts prompts, String source) {
         if (prompts == null) {

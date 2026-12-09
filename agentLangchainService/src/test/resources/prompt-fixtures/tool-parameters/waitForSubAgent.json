@@ -1,0 +1,12 @@
+{
+  "fragment": "tool.parameters.waitForSubAgent",
+  "purpose": "TOOL_PARAMETER_DESCRIPTIONS",
+  "bodyType": "FIXED",
+  "body": "{\"/properties/subAgentIds/description\":\"One or more ids returned by spawnSubAgent.\",\"/properties/timeoutMillis/description\":\"Optional wait duration in milliseconds; the server applies a bounded maximum.\"}",
+  "variables": [],
+  "source": {
+    "toolName": "waitForSubAgent",
+    "repository": "alphafrog-micro",
+    "kind": "JAVA_SCHEMA_DESCRIPTIONS"
+  }
+}

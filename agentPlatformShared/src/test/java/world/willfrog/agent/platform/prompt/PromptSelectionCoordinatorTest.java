@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunBindingStore;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.service.PromptOverlayLoader;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
@@ -48,7 +49,8 @@ class PromptSelectionCoordinatorTest {
         when(bindings.saved("root-1")).thenReturn(context("racing-old", GENERATION_B));
         when(bindings.savedPromptSelection("root-1")).thenReturn(selectionNode(original));
         when(runs.findById("root-1")).thenReturn(rootRun(""));
-        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(prompts, bindings, runs, json);
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
 
         PromptRunSelection prepared = coordinator.ensurePrepared(context("racing", GENERATION_A));
 
@@ -56,6 +58,7 @@ class PromptSelectionCoordinatorTest {
         verify(prompts, never()).getSelection(any());
         verify(prompts, never()).resolveSelection(any());
         verify(bindings, never()).confirmPromptSelection(any(), any());
+        verify(bindings, never()).confirmFrozenPromptOverlay(any(), any());
     }
 
     @Test
@@ -68,7 +71,8 @@ class PromptSelectionCoordinatorTest {
         when(bindings.saved("root-1")).thenReturn(context("racing", GENERATION_A).toBuilder()
                 .setTarget(target("prod", "platform-1", "main-beta", "racing", GENERATION_A)).build());
         when(runs.findById("root-1")).thenReturn(rootRun(""));
-        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(prompts, bindings, runs, json);
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
         ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
                 () -> coordinator.ensurePrepared(context("racing", GENERATION_A)));
         assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
@@ -85,13 +89,15 @@ class PromptSelectionCoordinatorTest {
         when(bindings.saved("root-1")).thenReturn(context("racing", GENERATION_A));
         when(bindings.savedPromptSelection("root-1")).thenReturn(selectionNode(original));
         when(runs.findById("root-1")).thenReturn(rootRun(""));
-        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(prompts, bindings, runs, json);
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
 
         PromptRunSelection prepared = coordinator.ensurePrepared(context("racing", GENERATION_A));
 
         assertEquals("lane-exp-1", prepared.racingSelection().getOrigin().getExperiment().getExperimentId());
         verify(prompts, never()).getSelection(any());
         verify(prompts, never()).resolveSelection(any());
+        verify(bindings, never()).confirmFrozenPromptOverlay(any(), any());
     }
 
     @Test
@@ -105,14 +111,23 @@ class PromptSelectionCoordinatorTest {
         when(bindings.savedPromptSelection("root-1")).thenReturn(null);
         when(runs.findById("root-1")).thenReturn(rootRun(""));
         when(prompts.resolveSelection(any())).thenReturn(resolved);
-        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(prompts, bindings, runs, json);
+        PromptSelectionCoordinator coordinator = new PromptSelectionCoordinator(
+                prompts, bindings, runs, json, overlayLoader());
 
         PromptRunSelection prepared = coordinator.ensurePrepared(context("racing", GENERATION_A));
 
         assertEquals("lane-exp-1", prepared.racingSelection().getOrigin().getExperiment().getExperimentId());
         verify(prompts).resolveSelection(any());
         verify(prompts, never()).getSelection(any());
+        verify(bindings).confirmFrozenPromptOverlay(any(), any());
         verify(bindings).confirmPromptSelection(any(), any());
+    }
+
+    private static PromptOverlayLoader overlayLoader() {
+        PromptOverlayLoader loader = mock(PromptOverlayLoader.class);
+        when(loader.snapshotForRun(any(), any())).thenAnswer(call ->
+                FrozenPromptOverlay.empty(call.getArgument(0), call.getArgument(1)));
+        return loader;
     }
 
     private JsonNode selectionNode(PromptSelection selection) {
