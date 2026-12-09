@@ -9,6 +9,7 @@ import world.willfrog.agentlangchain.config.LangchainServiceProperties;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
 import world.willfrog.agentlangchain.control.AgentLangchainOrchestrator;
 import world.willfrog.agentlangchain.control.LangchainRunConcurrencyScheduler;
+import world.willfrog.agentlangchain.control.dualpool.CoordinationTurnProbe;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRecoveryDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
@@ -18,6 +19,7 @@ import world.willfrog.agentlangchain.workspace.PythonWorkspaceRetentionCoordinat
 import world.willfrog.agent.platform.capacity.SchedulerBackpressureProbe;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 
+import javax.sql.DataSource;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -76,6 +78,13 @@ class AgentLangchainToolThrottleScopeControllerTest {
 
     @MockBean
     private AgentRunEventService runEventService;
+
+    // /scheduler 的运行期读数依赖：协调回合探针与数据库连接池。
+    @MockBean
+    private CoordinationTurnProbe coordinationTurnProbe;
+
+    @MockBean
+    private DataSource dataSource;
 
     @Test
     void toolThrottleExposesStablePerNodeScope() throws Exception {
