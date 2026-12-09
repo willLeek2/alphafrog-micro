@@ -1135,8 +1135,9 @@ class PackageApisWireDocumentTest(unittest.TestCase):
         self.assertNotEqual("alphafrog-finance", document[0]["name"])
 
     def test_compact_single_line_json_has_no_quote_conflict(self) -> None:
-        """Dockerfile 用单引号承载 LABEL 值：文档必须能写成不含单引号的
-        紧凑单行 JSON。"""
+        """文档作为单个 LABEL 值经构建参数传给 Dockerfile（值用双引号承载、
+        由 BuildKit 展开）：必须能写成不含换行的紧凑单行 JSON，且不含引号，
+        避免与标签值的引号冲突。"""
         module = self.module()
         document = module.package_apis_wire_document("1.0.0", "1.0")
         compact = json.dumps(document, separators=(",", ":"))

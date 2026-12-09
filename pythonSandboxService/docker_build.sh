@@ -304,6 +304,22 @@ require_sha256_value() {
   fi
 }
 
+# 构建后回读运行镜像的一个 OCI 标签并打印它的值（阶段 2 完成后立即调用）。
+# docker image inspect 自身失败（守护进程不可达、镜像已不存在）时，打印带本脚本
+# 前缀的报错并返回 1；调用方据此终止构建。这样失败时日志里能看出是「回读标签」
+# 这一步出的错，而不是只剩 docker 的原始报错。
+# 用法：value="$(read_runtime_oci_label "<镜像引用>" '<format>')" || exit 1
+read_runtime_oci_label() {
+  local image_ref="$1" format="$2" value
+  if ! value="$(docker image inspect --format "$format" "$image_ref")"; then
+    echo "[pythonSandbox] ERROR: runtime image label read-back FAILED (docker image inspect returned non-zero)." >&2
+    echo "[pythonSandbox]   image:  ${image_ref}" >&2
+    echo "[pythonSandbox]   format: ${format}" >&2
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+
 # NOTE (round-2 R2-2): the round-1 host-side inference of library-set.json
 # content from the lockfile (packages_json_from_lock) and its "future lockfile
 # optional apiVersion" placeholder design are REMOVED. The baked library set
@@ -716,9 +732,9 @@ print(match.group(1))
   # 必须与本次构建传入的 platformScriptsDigest、librarySetDigest、packageApis
   # 逐字节一致，且 packageApis 必须能按合法 JSON 数组解析。
   local actual_platform_scripts_label actual_library_set_label actual_package_apis_label
-  actual_platform_scripts_label="$(docker image inspect --format '{{index .Config.Labels "com.alphafrog.runtime.platformScriptsDigest"}}' "$image_digest")"
-  actual_library_set_label="$(docker image inspect --format '{{index .Config.Labels "com.alphafrog.librarySetDigest"}}' "$image_digest")"
-  actual_package_apis_label="$(docker image inspect --format '{{index .Config.Labels "com.alphafrog.runtime.packageApis"}}' "$image_digest")"
+  actual_platform_scripts_label="$(read_runtime_oci_label "$image_digest" '{{index .Config.Labels "com.alphafrog.runtime.platformScriptsDigest"}}')" || exit 1
+  actual_library_set_label="$(read_runtime_oci_label "$image_digest" '{{index .Config.Labels "com.alphafrog.librarySetDigest"}}')" || exit 1
+  actual_package_apis_label="$(read_runtime_oci_label "$image_digest" '{{index .Config.Labels "com.alphafrog.runtime.packageApis"}}')" || exit 1
   if [ "$actual_platform_scripts_label" != "$platform_scripts_digest" ]; then
     echo "[pythonSandbox] ERROR: runtime image label com.alphafrog.runtime.platformScriptsDigest mismatch." >&2
     echo "[pythonSandbox]   expected: ${platform_scripts_digest}" >&2
@@ -731,7 +747,8 @@ print(match.group(1))
     echo "[pythonSandbox]   actual:   ${actual_library_set_label}" >&2
     exit 1
   fi
-  if [ "$actual_package_apis_label" != "$package_apis_json" ] || ! python3 -c 'import json, sys; v = json.loads(sys.argv[1]); assert isinstance(v, list) and len(v) > 0' "$actual_package_apis_label"; then
+  # 形状核对用显式退出码，不用 assert：PYTHONOPTIMIZE 环境下 assert 会被整体跳过。
+  if [ "$actual_package_apis_label" != "$package_apis_json" ] || ! python3 -c 'import json, sys; v = json.loads(sys.argv[1]); sys.exit(0 if isinstance(v, list) and len(v) > 0 else 1)' "$actual_package_apis_label"; then
     echo "[pythonSandbox] ERROR: runtime image label com.alphafrog.runtime.packageApis invalid or mismatched." >&2
     echo "[pythonSandbox]   expected: ${package_apis_json}" >&2
     echo "[pythonSandbox]   actual:   ${actual_package_apis_label}" >&2

@@ -444,6 +444,38 @@ class TestPlatformPreinstallContract(unittest.TestCase):
             "构建阶段 2 完成后必须通过 docker image inspect 复核 packageApis 标签已正确展开",
         )
 
+    def test_docker_build_sh_reads_back_all_three_runtime_labels(self):
+        """构建阶段 2 完成后必须回读全部三个运行镜像标签（不止 packageApis），
+        回读命令自身失败时也要报出本脚本自己的错误行，不能只剩 docker 的
+        原始报错；packageApis 的形状核对不能依赖 assert（PYTHONOPTIMIZE 环境下
+        assert 会被整体跳过）。"""
+        build_text = DOCKER_BUILD_SH.read_text(encoding="utf-8")
+        for key in (
+            "com.alphafrog.runtime.platformScriptsDigest",
+            "com.alphafrog.librarySetDigest",
+            "com.alphafrog.runtime.packageApis",
+        ):
+            self.assertIn(
+                f'{{{{index .Config.Labels "{key}"}}}}',
+                build_text,
+                f"构建阶段 2 完成后必须回读标签 {key}",
+            )
+        self.assertIn(
+            "runtime OCI labels verified: platformScriptsDigest, librarySetDigest, packageApis",
+            build_text,
+            "三个标签全部核对通过后必须打印一行通过日志",
+        )
+        self.assertIn(
+            "runtime image label read-back FAILED",
+            build_text,
+            "回读命令自身失败时必须打印本脚本自己的错误行",
+        )
+        self.assertNotIn(
+            "assert isinstance(v, list)",
+            build_text,
+            "PYTHONOPTIMIZE 环境下 assert 会被跳过，形状核对必须用显式退出码",
+        )
+
     def test_docker_build_sh_adds_readable_version_tag(self):
         """阶段 2 在 :latest 之外再打 alphafrog-sandbox-runtime:<git 短号 12 位>
         （git 不可用时不打）；部署证据仍绑 --iidfile 的不可变 Image ID。"""

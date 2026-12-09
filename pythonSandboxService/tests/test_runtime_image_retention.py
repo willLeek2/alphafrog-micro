@@ -61,6 +61,19 @@ the exact flags the script passes. Fixture env hooks:
 * ``FAKE_DOCKER_INVENTORY_FILE``   inventory JSON document printed by the
                                    fake ``docker run`` inventory query
                                    (round-2 R2-2 gate tests).
+* ``FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE``
+                                   ``<label-key>=<value>``: the fake
+                                   ``docker build`` records THIS value for
+                                   that label instead of the ``--build-arg``
+                                   value (simulates a label that was not
+                                   expanded or carries a different value; used
+                                   by the post-build label read-back gate
+                                   tests).
+* ``FAKE_DOCKER_FAIL_LABEL_KEY``    ``docker image inspect --format '{{index
+                                   .Config.Labels "<key>"}}'`` fails (exit 1)
+                                   for exactly this ONE label key, so the
+                                   read-back failure branch is hit after the
+                                   build itself succeeded.
 * ``FAKE_DOCKER_CONTAINER_IP``     bridge IP answered for the sandbox
                                    service container probe (``docker
                                    inspect --format '{{range
@@ -349,6 +362,12 @@ case "$cmd" in
     if [ -n "${FAKE_DOCKER_ALIASES_FILE:-}" ]; then
       printf '%s %s\n' "$image_id" "$image_id" >> "$FAKE_DOCKER_ALIASES_FILE"
     fi
+    # FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE="<label-key>=<value>": record the
+    # given value for that label instead of the --build-arg value (label
+    # defect simulation for the post-build label read-back gate tests).
+    if [ -n "${FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE:-}" ]; then
+      labels_json="$(OVERRIDE="$FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); k,v=os.environ["OVERRIDE"].split("=",1); d[k]=v; print(json.dumps(d,separators=(",",":")))')"
+    fi
     # Persist OCI labels for subsequent `docker image inspect` (Tier2a gate).
     if [ -n "${FAKE_DOCKER_LABELS_FILE:-}" ] && [ "$labels_json" != "{}" ]; then
       FAKE_DOCKER_LABELS_FILE="$FAKE_DOCKER_LABELS_FILE" BUILD_ID="$image_id" BUILD_LABELS="$labels_json" python3 -c '
@@ -561,6 +580,16 @@ if [ "$cmd" = "inspect" ]; then
       fi
       case "$fmt" in
         *librarySetDigest*|*platformScriptsDigest*|*packageApis*)
+          # FAKE_DOCKER_FAIL_LABEL_KEY: this ONE label read-back fails.
+          if [ -n "${FAKE_DOCKER_FAIL_LABEL_KEY:-}" ]; then
+            case "$fmt" in
+              *"$FAKE_DOCKER_FAIL_LABEL_KEY"*)
+                echo "fake docker: label read-back failed for ${FAKE_DOCKER_FAIL_LABEL_KEY}" >&2
+                status=1
+                continue
+                ;;
+            esac
+          fi
           labels="{}"
           while read -r id lab; do
             if [ "$id" = "$canon" ]; then labels="$lab"; break; fi
@@ -2464,7 +2493,7 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
             ],
             document,
         )
-        # 紧凑单行形态（Dockerfile 单引号 LABEL 承载的前提：值内无换行）。
+        # 紧凑单行形态（Dockerfile 的 LABEL 用单个标签值承载的前提：值内无换行）。
         self.assertNotIn("\n", package_apis_file.read_text(encoding="utf-8").strip())
 
     def test_platform_scripts_manifest_matches_service_tree_digest(self) -> None:
@@ -2796,8 +2825,8 @@ class DeployLocalImageIdModeTest(RuntimeImageRetentionTestBase):
 class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):
     """260814 scheduler-03: docker_build.sh in local-image-id mode (default)
     skips the strict-release inputs (base digest / SBOM / external mapping)
-    but keeps the real gates (smoke + inventory) and prints the final
-    immutable Image ID for deploy config."""
+    but keeps the real gates (smoke + inventory + post-build OCI label
+    read-back) and prints the final immutable Image ID for deploy config."""
 
     def build_env_local(self, **overrides: str) -> dict:
         env = dict(self.env)
@@ -2839,6 +2868,76 @@ class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):
         self.assertNotIn("placeholder base digest + explicit dev switch", result.stderr)
         # The strict-release evidence mapping is not written in local mode.
         self.assertFalse(MAPPING_FILE.exists())
+
+    def test_post_build_label_read_back_reports_verified(self) -> None:
+        # 阶段 2 完成后回读三个运行镜像标签、且与传入值逐项一致时，打印一行通过日志。
+        env = self.build_env_local()
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn(
+            "runtime OCI labels verified: platformScriptsDigest, librarySetDigest, packageApis",
+            result.stdout,
+        )
+
+    def test_package_apis_label_left_unexpanded_fails_the_build(self) -> None:
+        # 2026-12-08 泳道第一次启动时的真实缺陷：BuildKit 不展开单引号里的变量，
+        # 标签里留着占位文字。构建后的回读必须让构建失败，并打印期望值与实际值。
+        env = self.build_env_local(
+            FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE=(
+                "com.alphafrog.runtime.packageApis=${AF_PACKAGE_APIS_JSON}"
+            )
+        )
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn(
+            "runtime image label com.alphafrog.runtime.packageApis invalid or mismatched",
+            result.stderr,
+        )
+        self.assertIn("actual:   ${AF_PACKAGE_APIS_JSON}", result.stderr)
+        self.assertNotIn("runtime OCI labels verified", result.stdout)
+        self.assertNotIn("verified local Image ID: ", result.stdout)
+
+    def test_platform_scripts_digest_label_mismatch_fails_the_build(self) -> None:
+        wrong_digest = "sha256:" + "0" * 64
+        env = self.build_env_local(
+            FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE=(
+                "com.alphafrog.runtime.platformScriptsDigest=" + wrong_digest
+            )
+        )
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn(
+            "runtime image label com.alphafrog.runtime.platformScriptsDigest mismatch.",
+            result.stderr,
+        )
+        self.assertIn("actual:   " + wrong_digest, result.stderr)
+        self.assertNotIn("runtime OCI labels verified", result.stdout)
+
+    def test_library_set_digest_label_mismatch_fails_the_build(self) -> None:
+        wrong_digest = "sha256:" + "0" * 64
+        env = self.build_env_local(
+            FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE=(OCI_LIBRARY_SET_LABEL + "=" + wrong_digest)
+        )
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn(
+            "runtime image label com.alphafrog.librarySetDigest mismatch.", result.stderr
+        )
+        self.assertIn("actual:   " + wrong_digest, result.stderr)
+        self.assertNotIn("runtime OCI labels verified", result.stdout)
+
+    def test_label_read_back_failure_fails_the_build(self) -> None:
+        # docker image inspect 自身失败（守护进程不可达、镜像已不存在）：构建以
+        # 退出码 1 结束，并带着本脚本自己的错误行，看得出是回读标签这一步出的错。
+        env = self.build_env_local(
+            FAKE_DOCKER_FAIL_LABEL_KEY="com.alphafrog.runtime.packageApis"
+        )
+        result = self.run_build_local(env)
+        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
+        self.assertIn("runtime image label read-back FAILED", result.stderr)
+        self.assertIn("com.alphafrog.runtime.packageApis", result.stderr)
+        self.assertNotIn("runtime OCI labels verified", result.stdout)
+        self.assertNotIn("verified local Image ID: ", result.stdout)
 
     def test_unknown_mode_fails_closed(self) -> None:
         env = self.build_env_local(AF_SANDBOX_IMAGE_VERIFY_MODE="bogus")
