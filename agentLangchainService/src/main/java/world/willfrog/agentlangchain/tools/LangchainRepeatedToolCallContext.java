@@ -55,6 +55,10 @@ public final class LangchainRepeatedToolCallContext {
             return scopeKey;
         }
 
+        int peek(LangchainToolCallSignature signature) {
+            return counts.getOrDefault(signature, 0);
+        }
+
         int increment(LangchainToolCallSignature signature) {
             int count = counts.getOrDefault(signature, 0) + 1;
             counts.put(signature, count);
