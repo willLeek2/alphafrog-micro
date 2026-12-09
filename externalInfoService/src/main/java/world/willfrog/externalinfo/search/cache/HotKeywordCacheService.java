@@ -2,8 +2,8 @@ package world.willfrog.externalinfo.search.cache;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.Data;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchAnswerMeta;
@@ -30,7 +30,6 @@ import java.util.concurrent.TimeUnit;
  * Redis 热点簇读写、聚类判定与统计更新服务。
  */
 @Component
-@RequiredArgsConstructor
 @Slf4j
 public class HotKeywordCacheService {
 
@@ -39,18 +38,34 @@ public class HotKeywordCacheService {
     private final AnswerAggregator answerAggregator;
     private final EmbeddingApiClient embeddingApiClient;
 
+    // 写入门槛的三个阈值：五分钟窗口内同一查询出现次数、不同运行数、不同用户数，运行时配置可覆盖
+    private final int minQueryCount;
+    private final int minUniqueRuns;
+    private final int minUniqueUsers;
+
     private static final String CLUSTER_KEY_PREFIX = "externalinfo:hot-cluster:";
     private static final String WINDOW_COUNT_PREFIX = "externalinfo:hot-window:";
     private static final String LOCK_PREFIX = "externalinfo:hot-lock:";
     private static final String GLOBAL_WINDOW_COUNT_KEY = "externalinfo:hot-window:global:count";
 
-    private static final int MIN_QUERY_COUNT = 3;
-    private static final int MIN_UNIQUE_RUNS = 2;
-    private static final int MIN_UNIQUE_USERS = 1;
-    private static final double MIN_STABILITY = 0.6;
-    private static final double MIN_EMBEDDING_SIMILARITY = 0.86;
     private static final int WINDOW_SECONDS = 300;
     private static final int LOCK_SECONDS = 5;
+
+    public HotKeywordCacheService(StringRedisTemplate redisTemplate,
+                                  ObjectMapper objectMapper,
+                                  AnswerAggregator answerAggregator,
+                                  EmbeddingApiClient embeddingApiClient,
+                                  @Value("${external-info.search.hot-cluster.min-query-count:3}") int minQueryCount,
+                                  @Value("${external-info.search.hot-cluster.min-unique-runs:2}") int minUniqueRuns,
+                                  @Value("${external-info.search.hot-cluster.min-unique-users:2}") int minUniqueUsers) {
+        this.redisTemplate = redisTemplate;
+        this.objectMapper = objectMapper;
+        this.answerAggregator = answerAggregator;
+        this.embeddingApiClient = embeddingApiClient;
+        this.minQueryCount = minQueryCount;
+        this.minUniqueRuns = minUniqueRuns;
+        this.minUniqueUsers = minUniqueUsers;
+    }
 
     public HotKeywordCacheResult findCluster(String cacheKey, String query) {
         try {
@@ -60,12 +75,13 @@ public class HotKeywordCacheService {
                 return null;
             }
             ClusterData cluster = objectMapper.readValue(payload, ClusterData.class);
-            if (cluster == null || cluster.getResponse() == null || cluster.getQueryEmbedding() == null
+            if (cluster == null || cluster.getResponse() == null
                     || cluster.getResponse().getResultOrigin() != WebSearchResultOrigin.WEB_SEARCH_RESULT_RUNTIME_DATA_VALUE) {
                 return null;
             }
-            List<Float> queryEmbedding = embedForCache(query);
-            if (queryEmbedding == null || cosineSimilarity(queryEmbedding, cluster.getQueryEmbedding()) < MIN_EMBEDDING_SIMILARITY) {
+            // 命中判断改为归一化文本直接比对（统一大小写与空白），命中路径不再调用远程词向量。
+            // 词向量只在写入热词簇时使用；旧簇缺少 queryText 时视为不命中，等待重新写入。
+            if (!normalizeQuery(query).equals(normalizeQuery(cluster.getQueryText()))) {
                 return null;
             }
             cluster.setLastAccessedAt(Instant.now().toString());
@@ -81,20 +97,18 @@ public class HotKeywordCacheService {
     public boolean shouldFormHotCluster(String cacheKey, String query, String runId, String userId) {
         try {
             String keyHash = sha256(cacheKey);
+            // 写入门槛：五分钟窗口内该查询出现次数、不同运行数、不同用户数三项全部达标才写入，
+            // 阈值取运行时配置，不再要求该查询占全站窗口搜索量的比例。
             int queryCount = parseInt(redisTemplate.opsForValue().get(WINDOW_COUNT_PREFIX + keyHash + ":count"));
-            if (queryCount < MIN_QUERY_COUNT) {
+            if (queryCount < minQueryCount) {
                 return false;
             }
             Long runSize = redisTemplate.opsForSet().size(WINDOW_COUNT_PREFIX + keyHash + ":runs");
-            if ((runSize == null ? 0 : runSize.intValue()) < MIN_UNIQUE_RUNS) {
+            if ((runSize == null ? 0 : runSize.intValue()) < minUniqueRuns) {
                 return false;
             }
             Long userSize = redisTemplate.opsForSet().size(WINDOW_COUNT_PREFIX + keyHash + ":users");
-            if ((userSize == null ? 0 : userSize.intValue()) < MIN_UNIQUE_USERS) {
-                return false;
-            }
-            int globalCount = parseInt(redisTemplate.opsForValue().get(GLOBAL_WINDOW_COUNT_KEY));
-            return globalCount > 0 && ((double) queryCount / globalCount) >= MIN_STABILITY;
+            return (userSize != null ? userSize.intValue() : 0) >= minUniqueUsers;
         } catch (Exception e) {
             log.warn("判定热点簇失败, cacheKey={}", cacheKey, e);
             return false;
@@ -139,6 +153,8 @@ public class HotKeywordCacheService {
                 cluster.setCreatedAt(now.toString());
             }
             cluster.setCanonicalQuery(canonicalQuery);
+            // 记录写入时的原始查询文本，供命中路径做归一化文本比对
+            cluster.setQueryText(query);
             cluster.setIntentTemplate(intentTemplate);
             cluster.setCacheKey(cacheKey);
             cluster.setScene(scene);
@@ -190,6 +206,7 @@ public class HotKeywordCacheService {
             String usersKey = WINDOW_COUNT_PREFIX + keyHash + ":users";
 
             expireOnFirstIncrement(countKey, redisTemplate.opsForValue().increment(countKey));
+            // 全站五分钟窗口总搜索量仅作观测统计保留，不再参与写入门槛判定
             expireOnFirstIncrement(GLOBAL_WINDOW_COUNT_KEY, redisTemplate.opsForValue().increment(GLOBAL_WINDOW_COUNT_KEY));
             if (runId != null && !runId.isBlank()) {
                 redisTemplate.opsForSet().add(runsKey, runId);
@@ -281,24 +298,12 @@ public class HotKeywordCacheService {
         }
     }
 
-    private double cosineSimilarity(List<Float> a, List<Float> b) {
-        if (a == null || b == null || a.isEmpty() || b.isEmpty() || a.size() != b.size()) {
-            return 0.0;
+    // 归一化查询文本：统一大小写、合并多余空白，用于命中路径的文本直接比对
+    private String normalizeQuery(String text) {
+        if (text == null || text.isBlank()) {
+            return "";
         }
-        double dot = 0.0;
-        double normA = 0.0;
-        double normB = 0.0;
-        for (int i = 0; i < a.size(); i++) {
-            double av = a.get(i);
-            double bv = b.get(i);
-            dot += av * bv;
-            normA += av * av;
-            normB += bv * bv;
-        }
-        if (normA <= 0 || normB <= 0) {
-            return 0.0;
-        }
-        return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+        return text.trim().toLowerCase().replaceAll("\\s+", " ");
     }
 
     private CachedResponse fromResponse(WebSearchResponse response) {
@@ -427,6 +432,8 @@ public class HotKeywordCacheService {
     @Data
     private static class ClusterData {
         private String canonicalQuery;
+        // 写入时的原始查询文本，命中判断按归一化后与其直接比对
+        private String queryText;
         private String intentTemplate;
         private String cacheKey;
         private String scene;
