@@ -1,9 +1,12 @@
 package world.willfrog.agentlangchain.config;
 
 import org.junit.jupiter.api.Test;
+import org.mybatis.spring.annotation.MapperScan;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.DatasetPersistedEvent;
+import world.willfrog.agentlangchain.credit.RemoteCreditMapper;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -63,5 +66,28 @@ class LangchainProviderRuntimeConfigurationBeanTest {
 
         assertTrue(registry.hasRunState("run-1"),
                 "factory-returned registry must immediately accept DatasetPersistedEvent");
+    }
+
+    @Test
+    void creditMapperScanRegistersOnlyTheAnnotatedMapper() {
+        MapperScan[] scans = LangchainProviderRuntimeConfiguration.class.getAnnotationsByType(MapperScan.class);
+        boolean scannedWholeCreditPackage = false;
+        boolean scannedRemoteCreditMapper = false;
+        for (MapperScan scan : scans) {
+            for (String packageName : scan.basePackages()) {
+                if ("world.willfrog.agentlangchain.credit".equals(packageName)) {
+                    scannedWholeCreditPackage = true;
+                }
+            }
+            for (Class<?> marker : scan.basePackageClasses()) {
+                if (marker == RemoteCreditMapper.class) {
+                    scannedRemoteCreditMapper = true;
+                }
+            }
+        }
+        assertFalse(scannedWholeCreditPackage,
+                "扫描整个 credit 包会把 RemoteCreditUserLookup 也注册成 Mapper，启动时出现两个同类型 Bean");
+        assertTrue(scannedRemoteCreditMapper,
+                "预扣结算只应注册带 @Mapper 的 RemoteCreditMapper");
     }
 }
