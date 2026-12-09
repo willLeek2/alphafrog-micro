@@ -59,7 +59,7 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
 
-    @Autowired
+    @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     private final ObjectMapper objectMapper;

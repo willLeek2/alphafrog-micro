@@ -94,7 +94,7 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     @Autowired(required = false)
     private MeterRegistry meterRegistry;
 
-    @Autowired
+    @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     private final Object reloadLock = new Object();

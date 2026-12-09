@@ -56,7 +56,7 @@ public class CodeRefineLocalConfigLoader implements ApplicationListener<NacosLoc
     @Value("${AF_CONFIG_NACOS_CODE_REFINE_DATA_ID:" + DATA_ID + "}")
     private String dataId = DATA_ID;
 
-    @Autowired
+    @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     private volatile CodeRefineProperties localConfig;

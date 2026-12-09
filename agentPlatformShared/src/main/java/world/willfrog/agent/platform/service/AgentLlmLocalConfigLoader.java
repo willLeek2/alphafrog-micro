@@ -112,7 +112,7 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
     @Autowired(required = false)
     private ApplicationEventPublisher eventPublisher;
 
-    @Autowired
+    @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     private volatile String loadedConfigPath = "";

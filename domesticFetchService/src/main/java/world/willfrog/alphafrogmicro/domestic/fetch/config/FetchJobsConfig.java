@@ -60,7 +60,7 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
 
-    @Autowired
+    @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
     
     // 配置数据

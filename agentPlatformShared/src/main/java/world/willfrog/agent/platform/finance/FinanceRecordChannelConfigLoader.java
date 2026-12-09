@@ -46,7 +46,7 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
     @Value("${AF_CONFIG_NACOS_FINANCE_RECORD_DATA_ID:" + DATA_ID + "}")
     private String dataId = DATA_ID;
 
-    @Autowired
+    @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     /**

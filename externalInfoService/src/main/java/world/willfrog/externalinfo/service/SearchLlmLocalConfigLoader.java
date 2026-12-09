@@ -63,7 +63,7 @@ public class SearchLlmLocalConfigLoader implements ApplicationListener<NacosLoca
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
 
-    @Autowired
+    @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
 
     private volatile SearchLlmProperties localConfig;
