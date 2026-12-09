@@ -3,6 +3,7 @@ package world.willfrog.agent.platform.context;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.prompt.FrozenPromptOverlay;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
 
 import java.time.LocalDate;
@@ -135,6 +136,30 @@ class AgentContextTest {
         assertEquals(selection, childSelection.get());
         AgentContext.clear();
         assertNull(AgentContext.getPromptRunSelection());
+    }
+
+    @Test
+    void captureAndRestore_shouldPreserveFrozenPromptOverlayInChildThread() throws Exception {
+        FrozenPromptOverlay freeze = FrozenPromptOverlay.capture(
+                2, "{\"formatVersion\":1,\"prompts\":{\"agentRunSystemPrompt\":\"frozen\"}}",
+                "beta", "platform-1", java.util.Map.of("agentRunSystemPrompt", "frozen"));
+        AgentContext.setFrozenPromptOverlay(freeze);
+        AgentContext.ContextSnapshot snapshot = AgentContext.captureRunContext();
+
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<FrozenPromptOverlay> childFreeze = new AtomicReference<>();
+        new Thread(() -> {
+            AgentContext.restoreRunContext(snapshot);
+            childFreeze.set(AgentContext.getFrozenPromptOverlay());
+            AgentContext.clear();
+            latch.countDown();
+        }).start();
+
+        latch.await();
+        assertEquals("frozen", childFreeze.get().text("agentRunSystemPrompt"));
+        assertEquals(2, childFreeze.get().overlayRevision());
+        AgentContext.clear();
+        assertNull(AgentContext.getFrozenPromptOverlay());
     }
 
     // ── debugObservabilitySessionId (task #62 A) ──

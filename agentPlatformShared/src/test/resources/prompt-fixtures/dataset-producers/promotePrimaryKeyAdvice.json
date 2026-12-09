@@ -1,0 +1,12 @@
+{
+  "fragment": "promotePrimaryKeyAdvice",
+  "purpose": "promotePrimaryKeyAdvice",
+  "bodyType": "FIXED",
+  "body": "primary_key must be a non-empty comma-separated column name list, e.g. trade_date,ts_code",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/dataset/PromoteDatasetTool.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

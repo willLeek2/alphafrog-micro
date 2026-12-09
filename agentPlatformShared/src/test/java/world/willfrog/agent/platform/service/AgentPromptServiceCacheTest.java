@@ -114,6 +114,10 @@ class AgentPromptServiceCacheTest {
         assertTrue(globalAt1 > 0 && globalAt2 > 0);
         assertEquals(prompt1.substring(0, globalAt1), prompt2.substring(0, globalAt2),
                 "不同模板下，时间基准前缀应字节级一致");
+        assertTrue(prompt1.substring(globalAt1).contains("searchIndex, queryFund"));
+        assertTrue(prompt2.substring(globalAt2).contains("differentTool"));
+        assertFalse(prompt1.substring(globalAt1).equals(prompt2.substring(globalAt2)),
+                "不同参数在全局指令之后的阶段正文应不同");
     }
 
     @Test

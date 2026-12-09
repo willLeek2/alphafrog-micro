@@ -1,0 +1,12 @@
+{
+  "fragment": "marketCbNoDailyDataAdvice",
+  "purpose": "marketCbNoDailyDataAdvice",
+  "bodyType": "FIXED",
+  "body": "该可转债在指定日期范围内无日线记录，请检查代码或调整起止日期。",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataSpecialAssetTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

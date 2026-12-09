@@ -1,0 +1,12 @@
+{
+  "fragment": "ragRawRefRedirectInstruction",
+  "purpose": "ragRawRefRedirectInstruction",
+  "bodyType": "FIXED",
+  "body": "rawRef must be passed to rereadToolResult, not loadDocument",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/rag/RagTools.java",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

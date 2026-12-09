@@ -1,0 +1,12 @@
+{
+  "fragment": "promoteSemanticRefsAdvice",
+  "purpose": "promoteSemanticRefsAdvice",
+  "bodyType": "FIXED",
+  "body": "semantic_refs must be comma-separated name@version entries, e.g. price_daily@1,adj_factor@2",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/dataset/PromoteDatasetTool.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

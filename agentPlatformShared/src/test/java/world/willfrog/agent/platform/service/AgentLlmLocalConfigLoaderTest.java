@@ -96,9 +96,9 @@ class AgentLlmLocalConfigLoaderTest {
         Files.writeString(summaryPromptFile, "divergent follow-up summary prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals(authorityText,
+        assertEquals("divergent follow-up summary prompt",
                 loader.current().orElseThrow().getPrompts().getFollowUpSummarySystemPrompt());
-        assertEquals(1L, loader.promptReloadFailureCount());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
@@ -200,8 +200,9 @@ class AgentLlmLocalConfigLoaderTest {
         Files.writeString(semanticPromptFile, "divergent semantic prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals(authorityText, loader.current().orElseThrow().getPrompts().getSemanticJudgeSystemPromptTemplate());
-        assertEquals(1L, loader.promptReloadFailureCount());
+        assertEquals("divergent semantic prompt",
+                loader.current().orElseThrow().getPrompts().getSemanticJudgeSystemPromptTemplate());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
@@ -316,9 +317,9 @@ class AgentLlmLocalConfigLoaderTest {
         Files.writeString(resolverPromptFile, "divergent resolver prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals(authorityText,
+        assertEquals("divergent resolver prompt",
                 loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPrompt());
-        assertEquals(1L, loader.promptReloadFailureCount());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test

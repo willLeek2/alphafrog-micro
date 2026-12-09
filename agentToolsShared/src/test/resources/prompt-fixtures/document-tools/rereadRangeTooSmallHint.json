@@ -1,0 +1,19 @@
+{
+  "fragment": "rereadRangeTooSmallHint",
+  "purpose": "rereadRangeTooSmallHint",
+  "bodyType": "TEMPLATE",
+  "body": "Set keyword for grep-style filtering, or set limit >= {{minimumInclusive}}",
+  "variables": [
+    {
+      "name": "minimumInclusive",
+      "required": true,
+      "allowEmpty": false,
+      "defaultValue": null
+    }
+  ],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/compaction/RereadToolHandler.java",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

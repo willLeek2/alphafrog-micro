@@ -1,0 +1,20 @@
+{
+  "fragment": "followUpSummaryDialogue",
+  "purpose": "followUpSummaryDialogue",
+  "bodyType": "TEMPLATE",
+  "body": "以下是用户与助手的历史对话：\n\n{{dialogue}}",
+  "variables": [
+    {
+      "name": "dialogue",
+      "required": true,
+      "allowEmpty": false,
+      "defaultValue": null
+    }
+  ],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentPlatformShared/src/main/java/world/willfrog/agent/platform/service/AgentContextCompressor.java",
+    "method": "formatAsDialogue",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

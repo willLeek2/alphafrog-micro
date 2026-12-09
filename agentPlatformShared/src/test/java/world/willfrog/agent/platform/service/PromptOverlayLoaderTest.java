@@ -5,6 +5,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -26,6 +27,7 @@ class PromptOverlayLoaderTest {
     @AfterEach
     void cleanUp() {
         authority.clearOverlay();
+        NacosMemoryConfigs.put(PromptOverlayLoader.DATA_ID, null);
     }
 
     private PromptOverlayLoader newLoader(String overlayFile) {
@@ -59,6 +61,7 @@ class PromptOverlayLoaderTest {
 
         assertTrue(loader.current().applied());
         assertTrue(authority.prompts().getAgentRunSystemPrompt().endsWith("第一版覆盖"));
+        assertEquals(1, loader.overlayRevision());
         assertEquals(1, loader.current().promptEntries());
         assertEquals(0, loader.current().toolDescriptionEntries());
         assertEquals(authority.bundleDigest(), loader.current().effectiveBundleDigest());
@@ -133,14 +136,27 @@ class PromptOverlayLoaderTest {
         assertTrue(authority.prompts().getAgentRunSystemPrompt().endsWith("有效第一版"));
         assertEquals(1L, loader.overlayReloadFailureCount());
 
-        // 文件没再变化时，轮询不重复解析拒绝，失败计数不增长；文件真正变化后重新尝试。
+        // 没有内存正文时 refresh 不再读盘；换一份坏文档写入内存后失败计数增加。
         loader.refresh();
         loader.refresh();
         assertEquals(1L, loader.overlayReloadFailureCount());
-        Files.writeString(file, "{\"formatVersion\": 1, \"prompts\": {\"anotherBadField\": \"y\"}}", StandardCharsets.UTF_8);
-        touch(file, 2_000);
+        NacosMemoryConfigs.put(PromptOverlayLoader.DATA_ID,
+                "{\"formatVersion\": 1, \"prompts\": {\"anotherBadField\": \"y\"}}".getBytes(StandardCharsets.UTF_8));
         loader.refresh();
         assertEquals(2L, loader.overlayReloadFailureCount());
+    }
+
+    @Test
+    void refreshAppliesInMemoryNacosBytes() throws Exception {
+        PromptOverlayLoader loader = newLoader(tempDir.resolve("unused.json").toString());
+        NacosMemoryConfigs.put(PromptOverlayLoader.DATA_ID,
+                overlayJson("\n内存覆盖", null).getBytes(StandardCharsets.UTF_8));
+
+        loader.refresh();
+
+        assertTrue(loader.current().applied());
+        assertTrue(authority.prompts().getAgentRunSystemPrompt().endsWith("内存覆盖"));
+        assertEquals(1, loader.overlayRevision());
     }
 
     private static void touch(Path file, long millis) throws Exception {

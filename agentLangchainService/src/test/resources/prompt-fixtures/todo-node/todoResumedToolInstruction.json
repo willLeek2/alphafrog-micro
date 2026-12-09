@@ -1,0 +1,13 @@
+{
+  "fragment": "todoResumedToolInstruction",
+  "purpose": "todoResumedToolInstruction",
+  "bodyType": "FIXED",
+  "body": "外部工具已在后台完成。下面是与原工具调用绑定的持久化结果。请使用该结果完成当前待办并给出完整回复；不要再次调用工具。",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentLangchainService/src/main/java/world/willfrog/agentlangchain/execution/LangchainTodoNodeExecutor.java",
+    "method": "executePreparedResumedToolResult",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

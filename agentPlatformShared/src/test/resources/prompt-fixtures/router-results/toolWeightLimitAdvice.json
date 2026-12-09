@@ -1,0 +1,12 @@
+{
+  "fragment": "toolWeightLimitAdvice",
+  "purpose": "toolWeightLimitAdvice",
+  "bodyType": "FIXED",
+  "body": "Tool weighted concurrency limit exceeded, retry later",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/router/ToolRouter.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

@@ -163,6 +163,12 @@ public interface AgentRunMapper {
                                @Param("bindingJson") String bindingJson,
                                @Param("selectionJson") String selectionJson);
 
+    /** 只保存相同根绑定下尚未确定或内容相同的覆盖正文冻结副本，保留其他运行扩展字段。 */
+    int confirmFrozenPromptOverlay(@Param("id") String id,
+                                   @Param("userId") String userId,
+                                   @Param("bindingJson") String bindingJson,
+                                   @Param("freezeJson") String freezeJson);
+
     int updateSnapshot(@Param("id") String id,
                        @Param("userId") String userId,
                        @Param("status") AgentRunStatus status,

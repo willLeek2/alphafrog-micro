@@ -1,0 +1,19 @@
+{
+  "fragment": "webSearchQueryRegion",
+  "purpose": "webSearchQueryRegion",
+  "bodyType": "TEMPLATE",
+  "body": "用户位于{{value}}",
+  "variables": [
+    {
+      "name": "value",
+      "required": true,
+      "allowEmpty": false,
+      "defaultValue": null
+    }
+  ],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "externalInfoService/src/main/java/world/willfrog/externalinfo/search/profile/GlobalUserProfileInjector.java",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

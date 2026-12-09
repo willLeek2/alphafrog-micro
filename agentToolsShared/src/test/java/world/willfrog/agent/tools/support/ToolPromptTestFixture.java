@@ -59,7 +59,7 @@ public final class ToolPromptTestFixture {
     private static PromptVersionBody imported(String fragment) {
         for (String group : List.of("document-tools", "market-delegates", "market-results", "sandbox-producers",
                 "dataset-producers", "terminal-results", "router-results")) {
-            String path = "/prompt-import/" + group + "/" + fragment + ".json";
+            String path = "/prompt-fixtures/" + group + "/" + fragment + ".json";
             try (var stream = ToolPromptTestFixture.class.getResourceAsStream(path)) {
                 if (stream == null) continue;
                 var body = new ObjectMapper().readTree(stream);

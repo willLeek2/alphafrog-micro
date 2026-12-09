@@ -1,0 +1,12 @@
+{
+  "fragment": "promoteFrequencyAdvice",
+  "purpose": "promoteFrequencyAdvice",
+  "bodyType": "FIXED",
+  "body": "frequency must be daily or single_period",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/dataset/PromoteDatasetTool.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

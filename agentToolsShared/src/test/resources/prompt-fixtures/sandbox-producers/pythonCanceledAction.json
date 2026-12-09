@@ -1,0 +1,12 @@
+{
+  "fragment": "pythonCanceledAction",
+  "purpose": "pythonCanceledAction",
+  "bodyType": "FIXED",
+  "body": "确认仍需计算后重新提交任务",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/python/PythonSandboxTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

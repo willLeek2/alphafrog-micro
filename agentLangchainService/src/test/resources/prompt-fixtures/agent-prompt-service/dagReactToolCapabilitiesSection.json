@@ -1,0 +1,20 @@
+{
+  "fragment": "dagReactToolCapabilitiesSection",
+  "purpose": "dagReactToolCapabilitiesSection",
+  "bodyType": "TEMPLATE",
+  "body": "\n\n## 本次 Run 实际开放的工具\n{{toolCapabilities}}",
+  "variables": [
+    {
+      "name": "toolCapabilities",
+      "required": true,
+      "allowEmpty": true,
+      "defaultValue": null
+    }
+  ],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentPlatformShared/src/main/java/world/willfrog/agent/platform/service/AgentPromptService.java",
+    "method": "dagReactStageInstruction",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

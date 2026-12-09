@@ -1,0 +1,12 @@
+{
+  "fragment": "marketQueryFailure",
+  "purpose": "marketQueryFailure",
+  "bodyType": "FIXED",
+  "body": "查询失败，请重试或更换工具。如果持续失败，请换一种方式完成任务。",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

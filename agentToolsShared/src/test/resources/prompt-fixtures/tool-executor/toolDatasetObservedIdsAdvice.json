@@ -1,0 +1,19 @@
+{
+  "fragment": "toolDatasetObservedIdsAdvice",
+  "purpose": "toolDatasetObservedIdsAdvice",
+  "bodyType": "TEMPLATE",
+  "body": "Observed raw ids available for lookup: {{rawIds}}. Resolve them through listMyData instead of passing them directly.",
+  "variables": [
+    {
+      "name": "rawIds",
+      "required": true,
+      "allowEmpty": false,
+      "defaultValue": null
+    }
+  ],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentLangchainService/src/main/java/world/willfrog/agentlangchain/tools/ToolRouterToolExecutor.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}
