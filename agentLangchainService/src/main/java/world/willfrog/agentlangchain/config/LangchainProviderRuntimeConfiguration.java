@@ -11,7 +11,6 @@ import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import world.willfrog.agent.tools.AgentToolsAutoConfiguration;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
-import world.willfrog.agentlangchain.credit.RemoteCreditMapper;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
 
 @Configuration
@@ -23,9 +22,8 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
         "world.willfrog.agent.platform.mapper",
         "world.willfrog.alphafrogmicro.common.dao"
 })
-@MapperScan(basePackageClasses = RemoteCreditMapper.class)
 @ComponentScan(basePackages = "world.willfrog.agent.platform")
-@Import({AgentToolsAutoConfiguration.class, NacosConfigBridge.class})
+@Import({AgentToolsAutoConfiguration.class, NacosConfigBridge.class, AgentRemoteCreditMapperScan.class})
 public class LangchainProviderRuntimeConfiguration {
 
     /**
