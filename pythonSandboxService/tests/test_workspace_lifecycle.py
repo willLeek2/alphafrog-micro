@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 import tempfile
@@ -1637,6 +1638,160 @@ class RestartSweepInFlightTests(LifecycleStoreTest):
         self.assertEqual(report["check_failed_left_untouched"], 0)
         # 身份不全或其他部署的容器不进入任务记录比对，整轮只有对照那一个容器查了库。
         classification_get.assert_called_once_with(expired.task_id)
+
+
+class DelayedSweepTests(LifecycleStoreTest):
+    """启动对账的补做（main._delayed_reconciliation）：启动后等两倍租约时长再对账一次。
+
+    启动对账放行的在途容器里，持有实例随后停止的那部分要等租约过期后才能回收。
+    补做对账等够两倍租约时长才动手；等待结束时租约仍有效的容器照旧放行，租约已经
+    过期的按遗留容器停掉并删除；Docker 不可用时只记错误日志、不抛出；等待期间实例
+    停止（协程被取消）就不再对账。等待用假的 asyncio.sleep 代替，不真的等。
+    """
+
+    class _Capture(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(level=logging.INFO)
+            self.lines: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.lines.append(record.getMessage())
+
+    def _running_container(self, task_id: str):
+        identity = self.store.prepare_container_identity(task_id, "deploy-test")
+        return RestartSweepInFlightTests._FakeContainer(
+            {"com.alphafrog.role": "python-sandbox-worker", **identity}
+        )
+
+    def _run_delayed(
+        self,
+        containers,
+        *,
+        lease_seconds: float = 90.0,
+        during_wait=None,
+        block: bool = False,
+        docker_error: Exception | None = None,
+    ):
+        """跑一次补做对账，返回（它要求等待的秒数列表，模块日志的正文列表）。
+
+        during_wait 在等待结束时执行，模拟等待期间发生的事（比如租约过期）；
+        block 为真时假的等待永不返回，用来测试等待期间被取消。
+        """
+        real_sleep = asyncio.sleep
+        waited: list[float] = []
+
+        async def fake_sleep(seconds, *args, **kwargs):
+            if seconds == lease_seconds * main._DELAYED_SWEEP_DELAY_FACTOR:
+                waited.append(seconds)
+                if block:
+                    await asyncio.get_running_loop().create_future()
+                if during_wait:
+                    during_wait()
+                return None
+            await real_sleep(seconds, *args, **kwargs)
+
+        async def cancelled_run():
+            pending = asyncio.create_task(main._delayed_reconciliation())
+            await real_sleep(0.01)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+
+        capture = self._Capture()
+        module_logger = logging.getLogger("app.main")
+        old_level = module_logger.level
+        module_logger.setLevel(logging.INFO)
+        module_logger.addHandler(capture)
+        docker_patch = (
+            patch("app.security.containers.build_docker_client", side_effect=docker_error)
+            if docker_error is not None
+            else patch(
+                "app.security.containers.build_docker_client",
+                return_value=RestartSweepInFlightTests._FakeClient(containers),
+            )
+        )
+        try:
+            with (
+                patch.object(
+                    main,
+                    "config",
+                    types.SimpleNamespace(deployment_id="deploy-test", store_lease_seconds=lease_seconds),
+                ),
+                patch.object(main, "task_store", self.store),
+                docker_patch,
+                patch("app.main.asyncio.sleep", fake_sleep),
+            ):
+                if block:
+                    asyncio.run(cancelled_run())
+                else:
+                    asyncio.run(main._delayed_reconciliation())
+        finally:
+            module_logger.removeHandler(capture)
+            module_logger.setLevel(old_level)
+        return waited, capture.lines
+
+    def test_waits_two_lease_periods_then_spares_live_task(self) -> None:
+        workspace_id = self.acquire_active_workspace("run-dly1")
+        task = self.add_ws_task("run-dly1", workspace_id)
+        self.begin(task)  # 运行中、租约有效：持有它的实例还在执行
+        container = self._running_container(task.task_id)
+
+        waited, lines = self._run_delayed([container])
+
+        self.assertEqual(waited, [180.0])  # 默认租约 90 秒 × 2
+        self.assertFalse(container.stopped)
+        self.assertFalse(container.removed)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("WORKSPACE_CONTAINER_SWEEP_DELAYED "))
+        self.assertIn("'stopped': 0", lines[0])
+        self.assertIn("'in_flight_left_untouched': 1", lines[0])
+
+    def test_delay_follows_configured_lease_seconds(self) -> None:
+        for lease_seconds, expected in ((30.0, 60.0), (120.0, 240.0)):
+            with self.subTest(lease_seconds=lease_seconds):
+                waited, _ = self._run_delayed([], lease_seconds=lease_seconds)
+                self.assertEqual(waited, [expected])
+
+    def test_reclaims_task_whose_lease_expired_during_the_wait(self) -> None:
+        workspace_id = self.acquire_active_workspace("run-dly2")
+        task = self.add_ws_task("run-dly2", workspace_id)
+        self.begin(task)
+        container = self._running_container(task.task_id)
+
+        # 启动时租约有效（启动对账放行），等待期间持有实例停止、不再续租，租约过期
+        waited, lines = self._run_delayed(
+            [container], during_wait=lambda: self.age_lease(task.task_id)
+        )
+
+        self.assertEqual(waited, [180.0])
+        self.assertTrue(container.stopped)
+        self.assertTrue(container.removed)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("WORKSPACE_CONTAINER_SWEEP_DELAYED "))
+        self.assertIn("'stopped': 1", lines[0])
+        self.assertIn("'in_flight_left_untouched': 0", lines[0])
+
+    def test_docker_failure_is_logged_and_not_raised(self) -> None:
+        waited, lines = self._run_delayed([], docker_error=RuntimeError("docker down"))
+
+        self.assertEqual(waited, [180.0])
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("WORKSPACE_CONTAINER_SWEEP_DELAYED_FAILED"))
+        self.assertIn("docker down", lines[0])
+
+    def test_cancelled_while_waiting_does_not_reconcile(self) -> None:
+        workspace_id = self.acquire_active_workspace("run-dly3")
+        task = self.add_ws_task("run-dly3", workspace_id)
+        self.begin(task)
+        self.age_lease(task.task_id)  # 就算是该回收的容器，取消后也不能动
+        container = self._running_container(task.task_id)
+
+        waited, lines = self._run_delayed([container], block=True)
+
+        self.assertEqual(waited, [180.0])
+        self.assertFalse(container.stopped)
+        self.assertFalse(container.removed)
+        self.assertEqual(lines, [])
 
 
 class ConfigWorkspaceValidationTests(unittest.TestCase):

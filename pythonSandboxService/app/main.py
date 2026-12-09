@@ -531,6 +531,38 @@ async def _lease_expiry_loop():
             logger.exception("lease expiry sweep error")
 
 
+# 启动对账的补做要等的秒数，按租约时长的倍数算（默认 90 秒 × 2 = 3 分钟）。
+_DELAYED_SWEEP_DELAY_FACTOR = 2.0
+
+
+async def _delayed_reconciliation():
+    """启动对账的补做：启动一段时间后再对账一次，回收这段时间里租约过期的遗留容器。
+
+    启动对账放行「任务运行中且租约仍有效」的容器，因为持有它的实例可能还在执行。
+    持有实例一旦停止就不再续租：它的任务租约最晚在一个租约时长后过期，随后由租约
+    到期扫描记失败；容器如果只等下次启动对账才回收，这期间一直占着主机资源。
+    这里在启动后等两倍租约时长再对账一次：仍在执行的容器租约有效，照旧放行；
+    持有实例已停止的容器租约已过期，按遗留容器停掉并删除。
+    等两倍而不是一倍：先停旧实例再起新实例的发布顺序下，启动时旧实例已经停止，
+    等一个租约时长就够；先起新实例、旧实例稍后才停的顺序下（测试泳道的滚动），
+    旧实例名下任务的租约要到它停止后一个租约时长才过期，所以多等一个租约时长。
+    只做一次，实例停止时随之取消；对账出错只记日志（容器不动，等下次启动对账回收）。
+    """
+    await asyncio.sleep(config.store_lease_seconds * _DELAYED_SWEEP_DELAY_FACTOR)
+    try:
+        sweep_report = await asyncio.to_thread(
+            reconcile_workspace_containers, config, task_store
+        )
+    except Exception as sweep_error:
+        logger.error(
+            "WORKSPACE_CONTAINER_SWEEP_DELAYED_FAILED error=%s (containers left"
+            " untouched; reclaimed at the next startup)",
+            sweep_error,
+        )
+        return
+    logger.info("WORKSPACE_CONTAINER_SWEEP_DELAYED %s", sweep_report)
+
+
 _RETENTION_SWEEP_INTERVAL_SECONDS = 24 * 3600.0
 
 
@@ -1017,6 +1049,9 @@ async def lifespan(app: FastAPI):
     lease_renew_task = asyncio.create_task(_lease_renew_loop())
     lease_expiry_task = asyncio.create_task(_lease_expiry_loop())
     retention_task = asyncio.create_task(_retention_sweep_loop())
+    # 启动对账放行的在途容器里，持有实例随后停止的那部分要等租约过期后才能回收：
+    # 启动后隔一段时间的补做对账（见 _delayed_reconciliation）。
+    delayed_sweep_task = asyncio.create_task(_delayed_reconciliation())
     yield
 
     # Shutdown workers and background sweeps
@@ -1025,6 +1060,7 @@ async def lifespan(app: FastAPI):
         lease_renew_task,
         lease_expiry_task,
         retention_task,
+        delayed_sweep_task,
     ):
         background_task.cancel()
     for worker_task in worker_tasks:
@@ -1035,6 +1071,7 @@ async def lifespan(app: FastAPI):
         lease_renew_task,
         lease_expiry_task,
         retention_task,
+        delayed_sweep_task,
         return_exceptions=True
     )
 
