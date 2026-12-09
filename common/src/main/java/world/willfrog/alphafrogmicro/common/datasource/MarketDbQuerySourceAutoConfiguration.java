@@ -21,10 +21,13 @@ public class MarketDbQuerySourceAutoConfiguration {
 
     @Bean
     public MarketDbQuerySourceSelector marketDbQuerySourceSelector(
-            ObjectProvider<DataSource> mainDataSource,
+            @Qualifier("dataSource") ObjectProvider<DataSource> mainDataSource,
             @Qualifier(MarketReadAutoConfiguration.DATA_SOURCE_BEAN_NAME)
             ObjectProvider<DataSource> marketReadDataSource,
             @Value("${alphafrog.market-read.enabled:false}") boolean marketReadEnabled) {
+        // 主库必须按 bean 名 dataSource 注入。行情只读打开后容器里同时有
+        // dataSource 与 marketReadDataSource 两个 DataSource；不带限定时
+        // getIfAvailable() 会因找不到唯一 bean 让应用启动失败。
         return new MarketDbQuerySourceSelector(
                 mainDataSource.getIfAvailable(),
                 marketReadDataSource.getIfAvailable(),
