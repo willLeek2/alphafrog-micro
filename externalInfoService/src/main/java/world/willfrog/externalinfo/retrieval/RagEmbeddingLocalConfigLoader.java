@@ -3,6 +3,7 @@ package world.willfrog.externalinfo.retrieval;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -13,12 +14,14 @@ import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.common.config.ConfigLoadStateReporter;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalCachePaths;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.common.utils.PlaceholderResolver;
 
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Optional;
 
 /**
@@ -32,6 +35,8 @@ import java.util.Optional;
 @Component
 @Slf4j
 public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosLocalConfigWrittenEvent> {
+
+    static final String DATA_ID = "rag-embedding.json";
 
     @Value("${alphafrog.rag.embedding.config-file:}")
     private String configFile;
@@ -47,6 +52,9 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
 
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
+
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
 
     private final ObjectMapper objectMapper;
     private volatile RagEmbeddingProperties localConfig;
@@ -66,17 +74,31 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
 
     @PostConstruct
     public void load() {
+        if (tryApplyMemory(true)) {
+            return;
+        }
         reloadIfNeeded(true);
     }
 
     @Scheduled(fixedDelayString = "${alphafrog.rag.embedding.config-refresh-interval-ms:10000}")
     public void refresh() {
+        if (tryApplyMemory(false)) {
+            return;
+        }
         reloadIfNeeded(false);
+    }
+
+    @PreDestroy
+    void clearReportedState() {
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, DATA_ID);
     }
 
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        applyNacosWrittenFile(event.getTargetFile());
+        if (event != null && DATA_ID.equals(event.getDataId()) && tryApplyMemory(true)) {
+            return;
+        }
+        applyNacosWrittenFile(event == null ? null : event.getTargetFile());
     }
 
     /**
@@ -105,6 +127,38 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
 
     private String resolvedConfigFile() {
         return NacosLocalCachePaths.isolate(configFile == null ? "" : configFile.trim(), laneTrafficScopeId);
+    }
+
+    private boolean tryApplyMemory(boolean force) {
+        if (nacosMemoryConfigs == null) {
+            return false;
+        }
+        Optional<byte[]> payload = nacosMemoryConfigs.get(DATA_ID);
+        if (payload.isEmpty()) {
+            return false;
+        }
+        byte[] bytes = payload.get();
+        synchronized (reloadLock) {
+            if (!force && Arrays.equals(bytes, loadedConfigBytes) && localConfig != null) {
+                reportState(loadedConfigBytes);
+                return true;
+            }
+            try {
+                RagEmbeddingProperties parsed = fileMapper().readValue(bytes, RagEmbeddingProperties.class);
+                PlaceholderResolver.resolve(parsed);
+                this.localConfig = parsed;
+                this.loadedConfigPath = "nacos-memory:" + DATA_ID;
+                this.loadedConfigLastModified = -1;
+                this.loadedConfigBytes = bytes;
+                reportState(bytes);
+                log.info("[RagEmbeddingLocalConfigLoader] 已加载 embedding 配置: memory model={} dimensions={}",
+                        localConfig.getModel().isBlank() ? "(默认)" : localConfig.getModel(),
+                        localConfig.getDimensions() == 0 ? "(默认)" : localConfig.getDimensions());
+            } catch (Exception e) {
+                log.error("[RagEmbeddingLocalConfigLoader] 从内存加载失败: {}", e.getMessage());
+            }
+            return true;
+        }
     }
 
     private void reloadIfNeeded(boolean force) {

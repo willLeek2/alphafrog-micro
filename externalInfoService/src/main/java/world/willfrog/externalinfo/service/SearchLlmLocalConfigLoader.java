@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,6 +16,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.common.config.ConfigLoadStateReporter;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalCachePaths;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.common.utils.PlaceholderResolver;
 import world.willfrog.externalinfo.config.SearchLlmProperties;
 
@@ -23,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -31,6 +34,8 @@ import java.util.Optional;
 @RequiredArgsConstructor
 @Slf4j
 public class SearchLlmLocalConfigLoader implements ApplicationListener<NacosLocalConfigWrittenEvent> {
+
+    static final String DATA_ID = "search-llm.json";
 
     private final ObjectMapper objectMapper;
 
@@ -52,6 +57,9 @@ public class SearchLlmLocalConfigLoader implements ApplicationListener<NacosLoca
     @Autowired(required = false)
     private StringRedisTemplate redisTemplate;
 
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
+
     private volatile SearchLlmProperties localConfig;
     private volatile String loadedConfigPath = "";
     private volatile long loadedConfigLastModified = Long.MIN_VALUE;
@@ -70,17 +78,31 @@ public class SearchLlmLocalConfigLoader implements ApplicationListener<NacosLoca
 
     @PostConstruct
     public void load() {
+        if (tryApplyMemory(true)) {
+            return;
+        }
         reloadIfNeeded(true);
     }
 
     @Scheduled(fixedDelayString = "${external-info.search-llm.config-refresh-interval-ms:10000}")
     public void refresh() {
+        if (tryApplyMemory(false)) {
+            return;
+        }
         reloadIfNeeded(false);
+    }
+
+    @PreDestroy
+    void clearReportedState() {
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, DATA_ID);
     }
 
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        applyNacosWrittenFile(event.getTargetFile());
+        if (event != null && DATA_ID.equals(event.getDataId()) && tryApplyMemory(true)) {
+            return;
+        }
+        applyNacosWrittenFile(event == null ? null : event.getTargetFile());
     }
 
     /**
@@ -108,6 +130,53 @@ public class SearchLlmLocalConfigLoader implements ApplicationListener<NacosLoca
 
     private String resolvedConfigFile() {
         return NacosLocalCachePaths.isolate(configFile == null ? "" : configFile.trim(), laneTrafficScopeId);
+    }
+
+    private boolean tryApplyMemory(boolean force) {
+        if (nacosMemoryConfigs == null) {
+            return false;
+        }
+        Optional<byte[]> payload = nacosMemoryConfigs.get(DATA_ID);
+        if (payload.isEmpty()) {
+            return false;
+        }
+        byte[] bytes = payload.get();
+        synchronized (reloadLock) {
+            if (!force && Arrays.equals(bytes, loadedConfigBytes) && localConfig != null) {
+                reportState(loadedConfigBytes);
+                return true;
+            }
+            try {
+                JsonNode root = objectMapper.readTree(bytes);
+                failIfLegacyConfig(root, "nacos-memory:" + DATA_ID);
+                SearchLlmProperties parsed = fileMapper().treeToValue(root, SearchLlmProperties.class);
+                PlaceholderResolver.resolve(parsed);
+                Path baseDir = resolvePromptBaseDir(memoryPathHint());
+                SearchLlmProperties sanitized = sanitize(parsed, "nacos-memory:" + DATA_ID);
+                Map<String, Long> promptFileTimes = resolvePromptFiles(sanitized, baseDir);
+                int providerCount = sanitized.getProviders().size();
+                int profileCount = sanitized.getFeatures().getMarketNews().getProfiles().size();
+                this.localConfig = sanitized;
+                this.loadedConfigPath = "nacos-memory:" + DATA_ID;
+                this.loadedConfigLastModified = Long.MIN_VALUE;
+                this.loadedConfigBytes = bytes;
+                this.loadedPromptFileModifiedTimes = promptFileTimes;
+                reportState(bytes);
+                log.info("Loaded local search config from memory (providers={}, marketNewsProfiles={})",
+                        providerCount, profileCount);
+            } catch (Exception e) {
+                log.error("Failed to load local search config from memory", e);
+            }
+            return true;
+        }
+    }
+
+    private Path memoryPathHint() {
+        String file = resolvedConfigFile();
+        if (file.isEmpty()) {
+            return null;
+        }
+        return Paths.get(file).toAbsolutePath().normalize();
     }
 
     private void reloadIfNeeded(boolean force) {

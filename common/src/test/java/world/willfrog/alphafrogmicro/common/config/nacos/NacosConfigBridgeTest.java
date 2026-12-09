@@ -87,8 +87,8 @@ class NacosConfigBridgeTest {
         // data-id 为空
         environment.setProperty("alphafrog.config.nacos.subscriptions[0].data-id", "");
         environment.setProperty("alphafrog.config.nacos.subscriptions[0].target-file", "/app/config-dynamic/test.json");
-        // target-file 为空
-        environment.setProperty("alphafrog.config.nacos.subscriptions[1].data-id", "valid.json");
+        // target-file 为空：仍订阅，只写内存、不写盘
+        environment.setProperty("alphafrog.config.nacos.subscriptions[1].data-id", "memory-only.json");
         environment.setProperty("alphafrog.config.nacos.subscriptions[1].target-file", "");
         // 有效
         environment.setProperty("alphafrog.config.nacos.subscriptions[2].data-id", "valid.json");
@@ -97,8 +97,9 @@ class NacosConfigBridgeTest {
         NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment);
         List<NacosConfigBridge.Subscription> subscriptions = invokeResolveSubscriptions(bridge);
 
-        assertEquals(1, subscriptions.size());
-        assertEquals("valid.json", subscriptions.get(0).getDataId());
+        assertEquals(2, subscriptions.size());
+        assertEquals("memory-only.json", subscriptions.get(0).getDataId());
+        assertEquals("valid.json", subscriptions.get(1).getDataId());
     }
 
     @Test
@@ -172,7 +173,7 @@ class NacosConfigBridgeTest {
     }
 
     @Test
-    void writeConfigToFile_shouldBackupExistingFile(@TempDir Path tempDir) throws Exception {
+    void writeConfigToFile_shouldNotLeaveBackupOnSuccess(@TempDir Path tempDir) throws Exception {
         NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment);
         Path targetFile = tempDir.resolve("test-config.json");
         String oldContent = "{\"old\":true}";
@@ -189,17 +190,14 @@ class NacosConfigBridgeTest {
         String readBack = Files.readString(targetFile);
         assertEquals(newContent, readBack);
 
-        // 验证备份文件存在
         List<Path> backups = Files.list(tempDir)
                 .filter(p -> p.getFileName().toString().startsWith("test-config.json.backup."))
                 .toList();
-        assertEquals(1, backups.size());
-        String backupContent = Files.readString(backups.get(0));
-        assertEquals(oldContent, backupContent);
+        assertEquals(0, backups.size());
     }
 
     @Test
-    void writeConfigToFile_shouldRestoreBackupOnFailure(@TempDir Path tempDir) throws Exception {
+    void writeConfigToFile_shouldKeepExistingFileWhenJsonInvalid(@TempDir Path tempDir) throws Exception {
         NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment);
         Path targetFile = tempDir.resolve("test-config.json");
         String oldContent = "{\"old\":true}";
@@ -213,9 +211,12 @@ class NacosConfigBridgeTest {
         String invalidJson = "{\"broken\":"; // 无效 JSON，readTree 会失败
         invokeWriteConfigToFile(bridge, sub, invalidJson);
 
-        // 失败后应该还原备份
         String readBack = Files.readString(targetFile);
         assertEquals(oldContent, readBack);
+        List<Path> backups = Files.list(tempDir)
+                .filter(p -> p.getFileName().toString().startsWith("test-config.json.backup."))
+                .toList();
+        assertEquals(0, backups.size());
     }
 
     // ==================== init 测试（mock ConfigService） ====================
@@ -698,6 +699,110 @@ class NacosConfigBridgeTest {
         } finally {
             System.setProperty("user.home", previousHome);
         }
+    }
+
+    @Test
+    void subscribe_shouldWriteMemorySnapshotAndNotLeaveBackup(@TempDir Path tempDir) throws Exception {
+        Path targetFile = tempDir.resolve("agent-llm.local.json");
+        Files.writeString(targetFile, "{\"from\":\"old\"}");
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment, null, memory);
+        injectValueField(bridge, "group", "alphafrog-config");
+
+        ConfigService mockConfigService = mock(ConfigService.class);
+        when(mockConfigService.getConfig(eq("agent-llm.json"), eq("alphafrog-config"), anyLong()))
+                .thenReturn("{\"from\":\"nacos\"}");
+        injectConfigService(bridge, mockConfigService);
+
+        invokeSubscribe(bridge, subscription("agent-llm.json", "alphafrog-config", targetFile));
+
+        assertEquals("{\"from\":\"nacos\"}", Files.readString(targetFile));
+        assertArrayEquals("{\"from\":\"nacos\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                memory.get("agent-llm.json").orElseThrow());
+        List<Path> backups = Files.list(tempDir)
+                .filter(p -> p.getFileName().toString().startsWith("agent-llm.local.json.backup."))
+                .toList();
+        assertEquals(0, backups.size());
+    }
+
+    @Test
+    void subscribe_shouldApplyMemoryOnlyWhenTargetFileBlank() throws Exception {
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment, null, memory);
+        injectValueField(bridge, "group", "alphafrog-config");
+
+        ConfigService mockConfigService = mock(ConfigService.class);
+        when(mockConfigService.getConfig(eq("agent-llm.json"), eq("alphafrog-config"), anyLong()))
+                .thenReturn("{\"from\":\"memory\"}");
+        injectConfigService(bridge, mockConfigService);
+
+        NacosConfigBridge.Subscription sub = new NacosConfigBridge.Subscription();
+        sub.setDataId("agent-llm.json");
+        sub.setGroup("alphafrog-config");
+        sub.setTargetFile("");
+        invokeSubscribe(bridge, sub);
+
+        assertArrayEquals("{\"from\":\"memory\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                memory.get("agent-llm.json").orElseThrow());
+    }
+
+    @Test
+    void init_shouldContinueOtherSubscriptionsWhenOneSubscribeFails(@TempDir Path tempDir) throws Exception {
+        Path okFile = tempDir.resolve("ok.json");
+        environment.setProperty("alphafrog.config.nacos.enabled", "true");
+        environment.setProperty("alphafrog.config.nacos.subscriptions[0].data-id", "fail.json");
+        environment.setProperty("alphafrog.config.nacos.subscriptions[0].target-file",
+                tempDir.resolve("fail.json").toString());
+        environment.setProperty("alphafrog.config.nacos.subscriptions[1].data-id", "ok.json");
+        environment.setProperty("alphafrog.config.nacos.subscriptions[1].target-file", okFile.toString());
+
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment, null, memory);
+        injectValueField(bridge, "enabled", true);
+        injectValueField(bridge, "group", "alphafrog-config");
+
+        ConfigService mockConfigService = mock(ConfigService.class);
+        when(mockConfigService.getConfig(eq("fail.json"), eq("alphafrog-config"), anyLong()))
+                .thenThrow(new com.alibaba.nacos.api.exception.NacosException(500, "subscribe-fail"));
+        when(mockConfigService.getConfig(eq("ok.json"), eq("alphafrog-config"), anyLong()))
+                .thenReturn("{\"ok\":true}");
+        injectConfigService(bridge, mockConfigService);
+
+        bridge.init();
+
+        assertTrue(memory.get("ok.json").isPresent());
+        assertTrue(memory.get("fail.json").isEmpty());
+        verify(mockConfigService).addListener(eq("ok.json"), eq("alphafrog-config"), any(Listener.class));
+        verify(mockConfigService, never()).addListener(eq("fail.json"), anyString(), any(Listener.class));
+    }
+
+    @Test
+    void refreshSubscriptions_shouldRetryFailedSubscriptionUntilActive(@TempDir Path tempDir) throws Exception {
+        Path failFile = tempDir.resolve("retry.json");
+        environment.setProperty("alphafrog.config.nacos.enabled", "true");
+        environment.setProperty("alphafrog.config.nacos.subscriptions[0].data-id", "retry.json");
+        environment.setProperty("alphafrog.config.nacos.subscriptions[0].target-file", failFile.toString());
+
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        NacosConfigBridge bridge = new NacosConfigBridge(objectMapper, environment, null, memory);
+        injectValueField(bridge, "enabled", true);
+        injectValueField(bridge, "group", "alphafrog-config");
+
+        ConfigService mockConfigService = mock(ConfigService.class);
+        when(mockConfigService.getConfig(eq("retry.json"), eq("alphafrog-config"), anyLong()))
+                .thenThrow(new com.alibaba.nacos.api.exception.NacosException(500, "first-fail"))
+                .thenReturn("{\"retried\":true}");
+        injectConfigService(bridge, mockConfigService);
+
+        bridge.init();
+        assertTrue(memory.get("retry.json").isEmpty());
+        verify(mockConfigService, never()).addListener(eq("retry.json"), anyString(), any(Listener.class));
+
+        bridge.refreshSubscriptions();
+
+        assertArrayEquals("{\"retried\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                memory.get("retry.json").orElseThrow());
+        verify(mockConfigService).addListener(eq("retry.json"), eq("alphafrog-config"), any(Listener.class));
     }
 
     private static Path isolatedCache(Path configured) {

@@ -8,10 +8,12 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.ApplicationListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -20,6 +22,7 @@ import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.alphafrogmicro.common.config.ConfigLoadStateReporter;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalCachePaths;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.common.utils.PlaceholderResolver;
 
 import java.io.IOException;
@@ -29,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,21 +43,22 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * 本地 LLM 配置热加载器 —— Nacos 推送的 {@code agent-llm.local.json} 通过此组件加载到内存。
+ * 本地 LLM 配置热加载器 —— Nacos 推送的 {@code agent-llm.json} 通过此组件加载到内存。
  *
  * <h2>加载机制</h2>
  * <ol>
  *   <li>Nacos 未启用时，启动通过 {@link #load()} 读 {@code agent.llm.config-file}</li>
  *   <li>Nacos 启用时，启动不读挂载目录里的种子文件。等
- *       {@link NacosLocalConfigWrittenEvent} 把生效内容写进同一路径后再加载。
+ *       {@link NacosMemoryConfigs} 出现该 dataId 的原始字节后再加载。
  *       种子文件里的调度器版本不能压过 Nacos 覆盖。</li>
- *   <li>之后每 10s（可配）轮询文件修改时间；Nacos 写盘也会立刻强制重读</li>
+ *   <li>之后每 10s（可配）消费内存快照；Nacos 推送成功也会立刻强制重读。
+ *       成功替换自身快照后发布 {@link AgentLlmSnapshotAppliedEvent}，不调用分发器。</li>
  * </ol>
  *
  * <h2>{@code file:} 前缀解析</h2>
  * <p>配置中像 {@code "agentRunSystemPrompt": "file:prompts/agent/agent_run_system.txt"} 的字段，
  * 会在首次加载和每次重载时解析为文件内容并内联到配置对象中。
- * 引用的 prompt 文件也参与变更检测——prompt 文件改了同样触发重载。</p>
+ * 磁盘上带 {@code file:} 前缀的提示词文件改动不再被定时轮询感知，除非配置中心再推一次。</p>
  *
  * <p>讲解材料见 {@code agent-working-docs/code-review/phase2/agent-run-overall/interview-comments-migrated.md}。</p>
  *
@@ -64,6 +69,8 @@ import java.util.function.Supplier;
 @RequiredArgsConstructor
 @Slf4j
 public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocalConfigWrittenEvent> {
+
+    static final String DATA_ID = "agent-llm.json";
 
     private final ObjectMapper objectMapper;
 
@@ -99,6 +106,12 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
     @Autowired(required = false)
     private MeterRegistry meterRegistry;
 
+    @Autowired(required = false)
+    private ApplicationEventPublisher eventPublisher;
+
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
+
     private volatile String loadedConfigPath = "";
     private volatile long loadedConfigLastModified = Long.MIN_VALUE;
     private volatile byte[] loadedConfigBytes = new byte[0];
@@ -117,8 +130,11 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
 
     @PostConstruct
     public void load() {
+        if (tryApplyMemory(true)) {
+            return;
+        }
         if (nacosEnabled) {
-            log.info("Nacos 已启用：跳过启动时加载本地种子文件，等 Nacos 把生效配置写入缓存后再加载");
+            log.info("Nacos 已启用：跳过启动时加载本地种子文件，等 Nacos 把生效配置写入内存快照后再加载");
             return;
         }
         reloadIfNeeded(true);
@@ -126,15 +142,26 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
 
     @Scheduled(fixedDelayString = "${agent.llm.config-refresh-interval-ms:10000}")
     public void refresh() {
+        if (tryApplyMemory(false)) {
+            return;
+        }
         if (nacosEnabled && !syncedFromNacos) {
             return;
         }
         reloadIfNeeded(false);
     }
 
+    @PreDestroy
+    void clearReportedState() {
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, DATA_ID);
+    }
+
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        applyNacosWrittenFile(event.getTargetFile());
+        if (event != null && DATA_ID.equals(event.getDataId()) && tryApplyMemory(true)) {
+            return;
+        }
+        applyNacosWrittenFile(event == null ? null : event.getTargetFile());
     }
 
     /**
@@ -172,6 +199,26 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         return NacosLocalCachePaths.isolate(configFile == null ? "" : configFile.trim(), laneTrafficScopeId);
     }
 
+    private boolean tryApplyMemory(boolean force) {
+        if (nacosMemoryConfigs == null) {
+            return false;
+        }
+        Optional<byte[]> payload = nacosMemoryConfigs.get(DATA_ID);
+        if (payload.isEmpty()) {
+            return false;
+        }
+        applyBytes(payload.get(), memoryPathHint(), Long.MIN_VALUE, force, true);
+        return true;
+    }
+
+    private Path memoryPathHint() {
+        String file = resolvedConfigFile();
+        if (file.isEmpty()) {
+            return null;
+        }
+        return Paths.get(file).toAbsolutePath().normalize();
+    }
+
     private void reloadIfNeeded(boolean force) {
         String file = resolvedConfigFile();
         if (file.isEmpty()) {
@@ -200,43 +247,11 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
                     reportState(loadedConfigBytes);
                     return;
                 }
+                byte[] bytes;
                 try (InputStream in = Files.newInputStream(path)) {
-                    byte[] bytes = in.readAllBytes();
-                    JsonNode tree = objectMapper.readTree(bytes);
-                    tree = preprocessAliasTree(tree);
-                    java.util.Set<String> topLevelSections = new java.util.LinkedHashSet<>();
-                    if (tree.isObject()) {
-                        tree.fieldNames().forEachRemaining(topLevelSections::add);
-                    }
-                    Set<String> explicitPromptFields = explicitPromptFields(tree);
-                    AgentLlmProperties parsed = llmFileMapper().treeToValue(tree, AgentLlmProperties.class);
-                    PlaceholderResolver.resolve(parsed);
-                    AgentLlmProperties sanitized = sanitize(parsed);
-                    Map<String, Long> promptFileTimes = resolvePromptFiles(
-                            sanitized, resolvePromptBaseDir(path), explicitPromptFields);
-                    this.localSnapshot = new LocalConfigSnapshot(
-                            sanitized, java.util.Collections.unmodifiableSet(topLevelSections));
-                    this.loadedConfigPath = normalizedPath;
-                    this.loadedConfigLastModified = currentModified;
-                    this.loadedConfigBytes = bytes;
-                    this.loadedPromptFileModifiedTimes = promptFileTimes;
-                    reportState(bytes);
-                    // 计算从 endpoints 中收集的模型数量
-                    int endpointModels = 0;
-                    if (sanitized.getEndpoints() != null) {
-                        for (AgentLlmProperties.Endpoint endpoint : sanitized.getEndpoints().values()) {
-                            if (endpoint != null && endpoint.getModels() != null) {
-                                endpointModels += endpoint.getModels().size();
-                            }
-                        }
-                    }
-                    log.info("Loaded local llm config from {} (endpoints={}, topLevelModels={}, endpointModels={}, newRunSchedulerVersion={})",
-                            path,
-                            sanitized.getEndpoints().size(),
-                            sanitized.getModels().size(),
-                            endpointModels,
-                            schedulerVersionOf(sanitized));
+                    bytes = in.readAllBytes();
                 }
+                applyBytesUnlocked(bytes, path, currentModified, false);
             } catch (PromptConfigurationException e) {
                 markPromptReloadFailure(e.reason());
                 log.error("Rejected local llm prompt projection from {}; retaining last valid snapshot: {}",
@@ -246,6 +261,73 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
                 log.error("Failed to load local llm config from {}", path, e);
             }
         }
+    }
+
+    private void applyBytes(byte[] bytes, Path pathHint, long lastModified, boolean force, boolean fromNacos) {
+        synchronized (reloadLock) {
+            if (!force && Arrays.equals(bytes, loadedConfigBytes) && localSnapshot.config() != null) {
+                reportState(loadedConfigBytes);
+                return;
+            }
+            try {
+                applyBytesUnlocked(bytes, pathHint, lastModified, fromNacos);
+            } catch (PromptConfigurationException e) {
+                markPromptReloadFailure(e.reason());
+                log.error("Rejected local llm prompt projection from {}; retaining last valid snapshot: {}",
+                        pathHint, e.getMessage());
+            } catch (IOException e) {
+                markPromptReloadFailure("config_read_or_parse_failed");
+                log.error("Failed to load local llm config from {}", pathHint, e);
+            }
+        }
+    }
+
+    private void applyBytesUnlocked(byte[] bytes, Path pathHint, long lastModified, boolean fromNacos)
+            throws IOException {
+        JsonNode tree = objectMapper.readTree(bytes);
+        tree = preprocessAliasTree(tree);
+        java.util.Set<String> topLevelSections = new java.util.LinkedHashSet<>();
+        if (tree.isObject()) {
+            tree.fieldNames().forEachRemaining(topLevelSections::add);
+        }
+        Set<String> explicitPromptFields = explicitPromptFields(tree);
+        AgentLlmProperties parsed = llmFileMapper().treeToValue(tree, AgentLlmProperties.class);
+        PlaceholderResolver.resolve(parsed);
+        AgentLlmProperties sanitized = sanitize(parsed);
+        Map<String, Long> promptFileTimes = resolvePromptFiles(
+                sanitized, resolvePromptBaseDir(pathHint), explicitPromptFields);
+        this.localSnapshot = new LocalConfigSnapshot(
+                sanitized, java.util.Collections.unmodifiableSet(topLevelSections));
+        this.loadedConfigPath = pathHint == null ? "nacos-memory:" + DATA_ID : pathHint.toString();
+        this.loadedConfigLastModified = lastModified;
+        this.loadedConfigBytes = bytes;
+        this.loadedPromptFileModifiedTimes = promptFileTimes;
+        if (fromNacos) {
+            syncedFromNacos = sanitized != null;
+        }
+        reportState(bytes);
+        publishSnapshotApplied(sanitized);
+        int endpointModels = 0;
+        if (sanitized.getEndpoints() != null) {
+            for (AgentLlmProperties.Endpoint endpoint : sanitized.getEndpoints().values()) {
+                if (endpoint != null && endpoint.getModels() != null) {
+                    endpointModels += endpoint.getModels().size();
+                }
+            }
+        }
+        log.info("Loaded local llm config from {} (endpoints={}, topLevelModels={}, endpointModels={}, newRunSchedulerVersion={})",
+                loadedConfigPath,
+                sanitized.getEndpoints().size(),
+                sanitized.getModels().size(),
+                endpointModels,
+                schedulerVersionOf(sanitized));
+    }
+
+    private void publishSnapshotApplied(AgentLlmProperties snapshot) {
+        if (eventPublisher == null || snapshot == null) {
+            return;
+        }
+        eventPublisher.publishEvent(new AgentLlmSnapshotAppliedEvent(this, snapshot));
     }
 
     private Set<String> explicitPromptFields(JsonNode tree) {
@@ -512,7 +594,7 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
             return;
         }
         String resolved = resolvePromptTextRequired(fieldName, getter.get(), baseDir, fileTimes);
-        authority.validateText(fieldName, resolved, "local prompt projection");
+        acceptPromptIgnoringProjectionMismatch(authority, fieldName, resolved);
         setter.accept(resolved);
     }
 
@@ -533,13 +615,13 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         }
         if (hasBody) {
             String resolved = resolvePromptTextRequired(bodyField, bodyGetter.get(), baseDir, fileTimes);
-            authority.validateText(bodyField, resolved, "local prompt projection");
+            acceptPromptIgnoringProjectionMismatch(authority, bodyField, resolved);
             bodySetter.accept(resolved);
             return;
         }
         if (hasFile) {
             String resolved = readPromptFileRequired(fileField, fileGetter.get(), baseDir, fileTimes);
-            authority.validateText(bodyField, resolved, "local prompt projection");
+            acceptPromptIgnoringProjectionMismatch(authority, bodyField, resolved);
             bodySetter.accept(resolved);
             return;
         }
@@ -604,14 +686,14 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
                     "ambiguous_body_and_file", "pythonRefineRequirements 与 pythonRefineRequirementsFile 不能同时配置");
         }
         if (hasBody) {
-            authority.validateRequirements(prompts.getPythonRefineRequirements(), "local prompt projection");
+            acceptRequirementsIgnoringProjectionMismatch(authority, prompts.getPythonRefineRequirements());
         } else if (hasFile) {
             List<String> requirements = readPromptLinesRequired(
                     "pythonRefineRequirementsFile", prompts.getPythonRefineRequirementsFile(), baseDir, fileTimes);
-            authority.validateRequirements(requirements, "local prompt projection");
+            acceptRequirementsIgnoringProjectionMismatch(authority, requirements);
             prompts.setPythonRefineRequirements(requirements);
         } else if (explicitFields.contains("pythonRefineRequirements")) {
-            authority.validateRequirements(prompts.getPythonRefineRequirements(), "local prompt projection");
+            acceptRequirementsIgnoringProjectionMismatch(authority, prompts.getPythonRefineRequirements());
         } else if (explicitFields.contains("pythonRefineRequirementsFile")) {
             readPromptLinesRequired(
                     "pythonRefineRequirementsFile", prompts.getPythonRefineRequirementsFile(), baseDir, fileTimes);
@@ -664,14 +746,14 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
                     "ambiguous_body_and_file", "datasetFieldSpecs 与 datasetFieldSpecsFile 不能同时配置");
         }
         if (hasBody) {
-            authority.validateDatasetFieldSpecs(prompts.getDatasetFieldSpecs(), "local prompt projection");
+            acceptDatasetSpecsIgnoringProjectionMismatch(authority, prompts.getDatasetFieldSpecs());
         } else if (hasFile) {
             List<AgentLlmProperties.DatasetFieldSpec> specs = readDatasetFieldSpecsRequired(
                     "datasetFieldSpecsFile", prompts.getDatasetFieldSpecsFile(), baseDir, fileTimes);
-            authority.validateDatasetFieldSpecs(specs, "local prompt projection");
+            acceptDatasetSpecsIgnoringProjectionMismatch(authority, specs);
             prompts.setDatasetFieldSpecs(specs);
         } else if (explicitFields.contains("datasetFieldSpecs")) {
-            authority.validateDatasetFieldSpecs(prompts.getDatasetFieldSpecs(), "local prompt projection");
+            acceptDatasetSpecsIgnoringProjectionMismatch(authority, prompts.getDatasetFieldSpecs());
         } else if (explicitFields.contains("datasetFieldSpecsFile")) {
             readDatasetFieldSpecsRequired(
                     "datasetFieldSpecsFile", prompts.getDatasetFieldSpecsFile(), baseDir, fileTimes);
@@ -745,6 +827,44 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
 
     private boolean hasText(String text) {
         return text != null && !text.trim().isEmpty();
+    }
+
+    /**
+     * 合法提示词差异（与 classpath 模板不完全相同）不再让整包配置不可用。
+     * 空白正文、未解析的 {@code file:} 引用等其它校验失败仍会拒绝这次加载。
+     */
+    private void acceptPromptIgnoringProjectionMismatch(PromptAuthority authority, String fieldName, String resolved) {
+        try {
+            authority.validateText(fieldName, resolved, "local prompt projection");
+        } catch (PromptConfigurationException e) {
+            if (!"projection_mismatch".equals(e.reason())) {
+                throw e;
+            }
+            log.info("Prompt field {} differs from classpath template; keeping configured text", fieldName);
+        }
+    }
+
+    private void acceptRequirementsIgnoringProjectionMismatch(PromptAuthority authority, List<String> requirements) {
+        try {
+            authority.validateRequirements(requirements, "local prompt projection");
+        } catch (PromptConfigurationException e) {
+            if (!"projection_mismatch".equals(e.reason())) {
+                throw e;
+            }
+            log.info("pythonRefineRequirements differs from classpath template; keeping configured list");
+        }
+    }
+
+    private void acceptDatasetSpecsIgnoringProjectionMismatch(
+            PromptAuthority authority, List<AgentLlmProperties.DatasetFieldSpec> specs) {
+        try {
+            authority.validateDatasetFieldSpecs(specs, "local prompt projection");
+        } catch (PromptConfigurationException e) {
+            if (!"projection_mismatch".equals(e.reason())) {
+                throw e;
+            }
+            log.info("datasetFieldSpecs differs from classpath template; keeping configured specs");
+        }
     }
 
     private ObjectMapper llmFileMapper() {

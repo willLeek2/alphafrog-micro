@@ -4,19 +4,23 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalCachePaths;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /** Loads Nacos-written JSON over application defaults, then clamps every value to code ceilings. */
@@ -24,14 +28,20 @@ import java.util.Set;
 @Slf4j
 public class FinanceRecordChannelConfigLoader implements ApplicationListener<NacosLocalConfigWrittenEvent> {
 
+    static final String DATA_ID = "finance-record-channel.json";
+
     private final ObjectMapper objectMapper;
     private final FinanceRecordChannelProperties defaults;
     private volatile Snapshot current;
     private volatile String loadedPath = "";
     private volatile long loadedLastModified = Long.MIN_VALUE;
+    private volatile byte[] loadedSourceBytes = new byte[0];
 
     @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
     private String laneTrafficScopeId;
+
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
 
     /**
      * Nacos 缓存文件是 camelCase。解析动态文件时用这份 mapper，不跟应用里可能被改成
@@ -50,17 +60,26 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
 
     @PostConstruct
     public void load() {
+        if (tryApplyMemory(true)) {
+            return;
+        }
         reloadIfNeeded(true);
     }
 
     @Scheduled(fixedDelayString = "${agent.finance-record-channel.config-refresh-interval-ms:10000}")
     public void refresh() {
+        if (tryApplyMemory(false)) {
+            return;
+        }
         reloadIfNeeded(false);
     }
 
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        applyNacosWrittenFile(event.getTargetFile());
+        if (event != null && DATA_ID.equals(event.getDataId()) && tryApplyMemory(true)) {
+            return;
+        }
+        applyNacosWrittenFile(event == null ? null : event.getTargetFile());
     }
 
     /**
@@ -161,6 +180,34 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
         }
     }
 
+    private boolean tryApplyMemory(boolean force) {
+        if (nacosMemoryConfigs == null) {
+            return false;
+        }
+        Optional<byte[]> payload = nacosMemoryConfigs.get(DATA_ID);
+        if (payload.isEmpty()) {
+            return false;
+        }
+        byte[] bytes = payload.get();
+        if (!force && Arrays.equals(bytes, loadedSourceBytes) && current != null) {
+            return true;
+        }
+        try {
+            DynamicConfig dynamic = fileMapper().readValue(bytes, DynamicConfig.class);
+            validateDynamic(dynamic);
+            current = sanitize(dynamic, "sha256:" + FinanceRecordDecoder.sha256Hex(bytes));
+            loadedPath = "nacos-memory:" + DATA_ID;
+            loadedLastModified = Long.MIN_VALUE;
+            loadedSourceBytes = bytes;
+            log.info("Loaded finance record channel config from memory (enabled={}, limitsClamped={})",
+                    current.limits().enabled(), current.limitsClamped());
+        } catch (Exception exception) {
+            log.error("Failed to load finance record channel config from memory; keeping last valid snapshot",
+                    exception);
+        }
+        return true;
+    }
+
     void reloadIfNeeded(boolean force) {
         String configured = resolvedConfigFile();
         if (configured.isEmpty()) {
@@ -183,6 +230,7 @@ public class FinanceRecordChannelConfigLoader implements ApplicationListener<Nac
             current = sanitize(dynamic, "sha256:" + FinanceRecordDecoder.sha256Hex(bytes));
             loadedPath = path.toString();
             loadedLastModified = modified;
+            loadedSourceBytes = bytes;
             log.info("Loaded finance record channel config from {} (enabled={}, limitsClamped={})",
                     path, current.limits().enabled(), current.limitsClamped());
         } catch (Exception exception) {
