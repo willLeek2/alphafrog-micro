@@ -223,12 +223,13 @@ public class DomesticStockServiceImpl extends DomesticStockServiceImplBase {
         builder.setTsCode(stockInfo.getTsCode()).setSymbol(stockInfo.getSymbol())
                 .setStockInfoId(-1).setName(stockInfo.getName());
 
+        // 地区、行业、市场、交易所四个字段按数据来源一一对应赋值，不做交叉赋值
         if (stockInfo.getArea() != null) {
-            builder.setMarket(stockInfo.getArea());
+            builder.setArea(stockInfo.getArea());
         }
 
         if (stockInfo.getIndustry() != null) {
-            builder.setExchange(stockInfo.getIndustry());
+            builder.setIndustry(stockInfo.getIndustry());
         }
 
         if (stockInfo.getFullName() != null) {
