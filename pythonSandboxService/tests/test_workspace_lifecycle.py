@@ -1596,6 +1596,48 @@ class RestartSweepInFlightTests(LifecycleStoreTest):
         self.assertEqual(report["stopped"], 0)
         self.assertEqual(report["mismatched"], 1)
 
+    def test_generic_label_and_other_deployment_containers_are_counted_apart(self) -> None:
+        # 三类「不是本部署遗留」的容器分开计数，都不停不删：
+        # ①只有通用角色标签、没有部署标识标签 → 身份不全，计入 mismatched；
+        # ②部署标识标签存在但值为空串 → 同样计入 mismatched；
+        # ③明确带着另一个部署的标识 → 计入 foreign。
+        # 对照：同一轮里本部署、任务运行中但租约已过期的容器照常回收。
+        workspace_id = self.acquire_active_workspace("run-ift11")
+        expired = self.add_ws_task("run-ift11", workspace_id)
+        self.begin(expired)
+        self.age_lease(expired.task_id)
+        other_task = self.add_ws_task(
+            "run-ift11-other", self.acquire_active_workspace("run-ift11-other"), call="c2"
+        )
+        other_labels = {
+            "com.alphafrog.role": "python-sandbox-worker",
+            **self.store.prepare_container_identity(other_task.task_id, "deploy-other"),
+        }
+        generic = self._FakeContainer({"com.alphafrog.role": "python-sandbox-worker"})
+        empty_deployment = self._FakeContainer({
+            "com.alphafrog.role": "python-sandbox-worker",
+            "com.alphafrog.sandbox.deployment-id": "",
+            "com.alphafrog.sandbox.task-id": str(uuid.uuid4()),
+        })
+        other = self._FakeContainer(other_labels)
+        expired_container = self._matched_container(expired.task_id)
+
+        with patch.object(self.store, "get", wraps=self.store.get) as classification_get:
+            report = self._sweep([generic, empty_deployment, other, expired_container])
+
+        for container in (generic, empty_deployment, other):
+            self.assertFalse(container.stopped)
+            self.assertFalse(container.removed)
+        self.assertTrue(expired_container.stopped)
+        self.assertTrue(expired_container.removed)
+        self.assertEqual(report["mismatched"], 2)
+        self.assertEqual(report["foreign"], 1)
+        self.assertEqual(report["stopped"], 1)
+        self.assertEqual(report["in_flight_left_untouched"], 0)
+        self.assertEqual(report["check_failed_left_untouched"], 0)
+        # 身份不全或其他部署的容器不进入任务记录比对，整轮只有对照那一个容器查了库。
+        classification_get.assert_called_once_with(expired.task_id)
+
 
 class ConfigWorkspaceValidationTests(unittest.TestCase):
     """启动阶段对可信根与部署身份的校验。"""

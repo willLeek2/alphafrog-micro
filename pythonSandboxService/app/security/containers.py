@@ -59,8 +59,11 @@ def classify_workspace_container(labels: Dict[str, str], config, store) -> str:
     """Full-tuple verdict of one live container's labels vs the records.
 
     Returns "matched" only when EVERY identity element agrees with a
-    persisted record in the database: the deployment identity (anything
-    else is "foreign" — another deployment's container, never touched), a
+    persisted record in the database: the deployment identity (a
+    container explicitly carrying ANOTHER deployment's id is "foreign"
+    — never touched; a container whose deployment label is missing or
+    empty — including containers carrying only the generic worker
+    labels — has an incomplete identity and answers "mismatched"), a
     known task id with a persisted container_identity tuple that
     matches the live labels in BOTH directions, and (for workspace
     tasks) the workspace id and generation recorded on the task's
@@ -69,6 +72,10 @@ def classify_workspace_container(labels: Dict[str, str], config, store) -> str:
     """
     task_id = labels.get("com.alphafrog.sandbox.task-id", "")
     deployment = labels.get("com.alphafrog.sandbox.deployment-id", "")
+    # 部署标识标签缺失或值为空串＝身份不全，按「身份不符」上报（与汇总里
+    # unlabeled-or-mismatched 的口径一致）：只有通用角色标签的容器走这里。
+    if not deployment:
+        return "mismatched"
     # 容器对账的实例身份改为部署标识（设计 3.5 节）：状态迁入 PostgreSQL 后
     # 记录跨进程共享，同一次部署内跨进程重启留下的容器也必须能被清扫，所以
     # 不再比对进程级的存储实例号；「store-instance」标签仍随持久化的身份
@@ -141,8 +148,9 @@ def reconcile_workspace_containers(config: SandboxConfig, store) -> dict:
     and their workspaces are handled by the lease-expiry sweep).
 
     Returns counters: stopped (reclaimed) / matched-left-running (stop
-    failed) / foreign (other deployment or store) /
-    unlabeled-or-mismatched / in-flight-left-untouched /
+    failed) / foreign (another deployment's container) /
+    unlabeled-or-mismatched (generic labels, missing or empty deployment
+    label, unknown task, tampered labels) / in-flight-left-untouched /
     missing-row-left-untouched / check-failed-left-untouched.
     """
     client = build_docker_client()
@@ -182,13 +190,14 @@ def reconcile_workspace_containers(config: SandboxConfig, store) -> dict:
             report["check_failed_left_untouched"] += 1
             continue
         if verdict == "foreign":
-            # Never touch another deployment's or another state store's
-            # container, even when every other label looks familiar.
+            # Never touch another deployment's container, even when every
+            # other label looks familiar.
             report["foreign"] += 1
             continue
         if verdict == "mismatched":
-            # Unknown task, identity never persisted, or tampered labels:
-            # report and leave the container alone.
+            # Generic labels only (no deployment label), unknown task,
+            # identity never persisted, or tampered labels: report and
+            # leave the container alone.
             report["mismatched"] += 1
             continue
         # Matched: BOTH hands-off gates run before stop AND remove, for
