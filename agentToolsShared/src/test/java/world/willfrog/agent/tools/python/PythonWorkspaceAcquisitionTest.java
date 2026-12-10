@@ -6,11 +6,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisCapacityService;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservationState;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
@@ -76,7 +72,6 @@ class PythonWorkspaceAcquisitionTest {
             assertThat(request.getRunId()).isEqualTo("run-a");
             assertThat(request.getWorkspaceId()).isEqualTo("workspace-a");
             assertThat(request.getWorkspaceGeneration()).isEqualTo("1");
-            assertThat(request.getDatasetId()).isEmpty();
             assertThat(request.getDatasetIdsList()).isEmpty();
             assertThat(request.getPathsDatasetCsv()).isEmpty();
             assertThat(request.getPathManifestCsv()).isEmpty();
@@ -128,7 +123,7 @@ class PythonWorkspaceAcquisitionTest {
     }
 
     @Test
-    void deletingRunDoesNotReviewOrAcquireAWorkspace() throws Exception {
+    void deletingRunDoesNotAcquireAWorkspace() throws Exception {
         Fixture fixture = fixture(true);
         AgentContext.setRunId("run-a");
         when(fixture.runs.isDeletionStarted("run-a")).thenReturn(true);
@@ -138,7 +133,6 @@ class PythonWorkspaceAcquisitionTest {
 
         assertThat(response.path("error").path("code").asText())
                 .isEqualTo("RUN_DELETION_IN_PROGRESS");
-        verify(fixture.review, never()).evaluate(any(), any(), any());
         verify(fixture.sandbox, never()).acquireWorkspace(any(AcquireWorkspaceRequest.class));
         verify(fixture.sandbox, never()).createTask(any(ExecuteRequest.class));
     }
@@ -156,7 +150,6 @@ class PythonWorkspaceAcquisitionTest {
             assertThat(response.path("error").path("code").asText())
                     .isEqualTo("EXPIRED".equals(lifecycle)
                             ? "WORKSPACE_EXPIRED" : "WORKSPACE_CLEANUP_IN_PROGRESS");
-            verify(fixture.review, never()).evaluate(any(), any(), any());
             verify(fixture.sandbox, never()).acquireWorkspace(any(AcquireWorkspaceRequest.class));
         }
     }
@@ -174,11 +167,6 @@ class PythonWorkspaceAcquisitionTest {
     private static Fixture fixture(boolean enabled) {
         AgentContext.setToolCallId("workspace-call");
         PythonSandboxTools tools = new PythonSandboxTools(new ObjectMapper().findAndRegisterModules());
-        world.willfrog.agent.platform.service.PythonRiskReviewService review =
-                mock(world.willfrog.agent.platform.service.PythonRiskReviewService.class);
-        ReflectionTestUtils.setField(tools, "pythonRiskReviewService", review);
-        when(review.evaluate(any(), any(), any())).thenReturn(
-                new world.willfrog.agent.platform.service.PythonRiskReviewService.Evaluation(true, null, false));
         PythonSandboxService sandbox = mock(PythonSandboxService.class);
         AgentRunDatasetRegistry registry = mock(AgentRunDatasetRegistry.class);
         AgentRunMapper runs = mock(AgentRunMapper.class);
@@ -187,16 +175,10 @@ class PythonWorkspaceAcquisitionTest {
         ReflectionTestUtils.setField(tools, "pythonSandboxService", sandbox);
         ReflectionTestUtils.setField(tools, "agentRunMapper", runs);
         ReflectionTestUtils.setField(tools, "deploymentIdentityProvider", deployment);
-        DataAnalysisCapacityService capacity = mock(DataAnalysisCapacityService.class);
-        DataAnalysisOperationIdentity identity =
-                new DataAnalysisOperationIdentity("run-a", "workspace-call", 1);
-        when(capacity.reserve(any(), any())).thenReturn(new DataAnalysisReservation(
-                identity.reservationId(), identity, DataAnalysisResourceClass.STANDARD, 1,
-                DataAnalysisReservationState.PREPARING, null, java.time.Instant.now()));
+        // 账本删除后框架自己生成 PREPARING 档位凭证；这里只挂成员存储、终态记录器与档位阈值配置。
         WaitGroupStore members = mock(WaitGroupStore.class);
         when(members.recordMemberPreparing(anyLong(), anyString(), anyString(), anyString()))
                 .thenReturn(true);
-        ReflectionTestUtils.setField(tools, "dataAnalysisCapacityService", capacity);
         ReflectionTestUtils.setField(tools, "waitGroupStore", members);
         ReflectionTestUtils.setField(tools, "dataAnalysisTerminalRecorder", mock(DataAnalysisTerminalRecorder.class));
         ReflectionTestUtils.setField(tools, "dataAnalysisCapacityProperties", new DataAnalysisCapacityProperties());
@@ -204,11 +186,10 @@ class PythonWorkspaceAcquisitionTest {
         AgentRun run = new AgentRun();
         run.setExt("{\"python_workspace_enabled\":" + enabled + "}");
         when(runs.findByIdForDeployment("run-a", "stable", null)).thenReturn(run);
-        return new Fixture(tools, sandbox, runs, review);
+        return new Fixture(tools, sandbox, runs);
     }
 
     private record Fixture(PythonSandboxTools tools, PythonSandboxService sandbox,
-                           AgentRunMapper runs,
-                           world.willfrog.agent.platform.service.PythonRiskReviewService review) {
+                           AgentRunMapper runs) {
     }
 }

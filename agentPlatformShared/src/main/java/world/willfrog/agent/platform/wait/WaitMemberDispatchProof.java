@@ -11,8 +11,8 @@ import java.util.Optional;
  * <p>旧路径把长工具的事实写在 Run 级的一份进度记录里，一条 Run 同时只放得下一个。新调度器版本允许
  * 同一轮模型回复里发起多个 {@code executePython}，所以事实挂在成员行上：一个成员一份，互相不覆盖。</p>
  *
- * <p>结果接收方拿到它才能做两件事：按后台任务编号收到终态结果，用同一份名额凭证把容量还回去。
- * 少了任何一项，这份证明都不算完整，容量也不允许释放。</p>
+ * <p>结果接收方拿到它才能做两件事：按后台任务编号收到终态结果，用同一份资源档位凭证与预估值
+ * 记录这次调用的用量。少了任何一项，这份证明都不算完整。</p>
  *
  * @param schemaVersion           证明格式版本；旧版与含完整请求的新版均可读
  * @param operationId             外部作业身份
@@ -20,7 +20,7 @@ import java.util.Optional;
  * @param requestFingerprint      canonical 请求指纹，用来核对终态结果确实属于这次调用
  * @param canonicalCreateSpecJson canonical 请求规格，用来重算指纹与核对
  * @param estimateJson            预估值
- * @param reservationJson         名额预留凭证
+ * @param reservationJson         资源档位凭证（容量准入账本删除之前是容量预留凭证，字段原样保留）
  * @param submittedAt             提交时刻，ISO-8601 文本；写成文本是为了读写两侧都不依赖 JSON 时间模块
  * @param createRequestJson       发往沙箱的完整请求；版本 2 起在调用前持久保存，供崩溃后原样重放
  * @param createRequestExpired    已结清成员所属工作区删盘后才写入；表明完整请求按保留期清除
@@ -75,7 +75,7 @@ public record WaitMemberDispatchProof(int schemaVersion,
         requestFingerprint = requireText(requestFingerprint, "canonical 请求指纹");
         canonicalCreateSpecJson = requireText(canonicalCreateSpecJson, "canonical 请求规格");
         estimateJson = requireText(estimateJson, "预估值");
-        reservationJson = requireText(reservationJson, "名额预留凭证");
+        reservationJson = requireText(reservationJson, "资源档位凭证");
         submittedAt = requireText(submittedAt, "提交时刻");
         taskId = taskId == null || taskId.isBlank() ? null : taskId.trim();
         if (Boolean.TRUE.equals(createRequestExpired)) {

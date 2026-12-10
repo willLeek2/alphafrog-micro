@@ -83,8 +83,7 @@ class ToolRouterUnexecutedResultContractTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
-                llmPropertiesWithStaticPrecheckOff(),
+                new AgentLlmProperties(),
                 cacheService,
                 mock(RereadToolHandler.class),
                 mock(AgentRunObservabilityService.class),
@@ -100,15 +99,5 @@ class ToolRouterUnexecutedResultContractTest {
         assertFalse(result.isExecuted());
         JsonNode root = objectMapper.readTree(result.getOutput());
         assertEquals("MARKET_DB_UNAVAILABLE", root.path("error").path("code").asText());
-    }
-
-    private AgentLlmProperties llmPropertiesWithStaticPrecheckOff() {
-        AgentLlmProperties properties = new AgentLlmProperties();
-        AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
-        AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
-        execution.setStaticPrecheckEnabled(false);
-        runtime.setExecution(execution);
-        properties.setRuntime(runtime);
-        return properties;
     }
 }

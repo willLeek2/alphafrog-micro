@@ -2,11 +2,11 @@
 
 Runs user code via ``subprocess.Popen`` in its OWN process group
 (``start_new_session``), continuously drains stdout and stderr into SEPARATE
-bounded files, splits the §4.1 finance record channel out of stdout, enforces
-the four output limits from ``effectiveOutputLimits`` — while ALWAYS keeping
-the pipes drained so the child never blocks on backpressure — kills the
-ENTIRE process group on timeout, and writes the ``capture-result.json``
-summary before any cleanup.
+in-memory bounded buffers, splits the §4.1 finance record channel out of
+stdout, enforces the four output limits from ``effectiveOutputLimits`` —
+while ALWAYS keeping the pipes drained so the child never blocks on
+backpressure — kills the ENTIRE process group on timeout, and assembles the
+``capture-result.json`` summary before any cleanup.
 
 Invocation (pinned by ``tests/test_bounded_exec_wrapper.py``)::
 
@@ -29,58 +29,29 @@ line 644)::
 runtime-environment schema belongs to work package D (runtime_environment.py);
 the wrapper only needs the capture semantics.
 
-Bounded outputs land under ``<wrapper-input dir>/capture/`` (created mode
-0700)::
+Bounded outputs are held IN MEMORY, never on disk (no capture directory is
+created under the task workspace)::
 
-    stdout.bin                            ordinary stdout, marker lines removed,
-                                          capped at stdoutMaxBytes
-    stderr.bin                            capped at stderrMaxBytes
-    finance-records.jsonl                 v1 rawPayloads, one per line (§4.1),
-                                          marker and trailing newline stripped;
-                                          DELETED when the record channel
-                                          exceeds its count limit or the JOINT
-                                          recordChannelMaxBytes budget
-    finance-records-unknown-marker.jsonl  marker-family lines with an unknown
-                                          version (plus malformed/unterminated
-                                          v1 lines), kept verbatim for the
-                                          backend format audit (§4.1/§4.2:
-                                          Java audits UNSUPPORTED_MARKER_VERSION
-                                          from these), never mixed into
-                                          stdout.bin; created lazily on the
-                                          first stored line, so it exists iff
-                                          at least one line was stored.  Shares
-                                          the SAME single recordChannelMaxBytes
-                                          budget as finance-records.jsonl —
-                                          the combined stored bytes of both
-                                          files never exceed it.
-    capture-result.json                   the §7.1 summary: the ten frozen
-                                          fields, the D11 cancelObserved
-                                          cancellation-evidence flag, plus
-                                          three internal unknown-marker
-                                          counters
-                                          (unknownMarkerLines /
-                                          unknownMarkerBytes /
-                                          unknownMarkerTruncated) that stay
-                                          out of the §5.1 channel mapping; the
-                                          summary's values feed the §5.1
-                                          snake_case
-                                          ExecuteResult.finance_record_channel
+    ordinary stdout   marker lines removed, capped at stdoutMaxBytes
+    stderr            capped at stderrMaxBytes
+    v1 record payloads  one per record (§4.1), marker and newline stripped;
+                      the WHOLE batch is dropped when the record channel
+                      exceeds its count limit or the JOINT
+                      recordChannelMaxBytes budget
+    unknown-marker audit lines  marker-family lines with an unknown version
+                      (plus malformed/unterminated v1 lines), kept verbatim
+                      for the backend format audit (§4.1/§4.2: Java audits
+                      UNSUPPORTED_MARKER_VERSION from these); shares the SAME
+                      single recordChannelMaxBytes budget as the known
+                      records — the combined stored bytes never exceed it
 
-All capture files are opened BEFORE the child is spawned (``O_NOFOLLOW``,
-mode 0600) and the wrapper KEEPS the fds: the summary is written through its
-pre-opened fd and the readback (§7.1 step 7) reads EXACTLY those fds —
-``capture_reader.read_capture_files_from_fds`` — so there is ZERO path
-resolution after the spawn: a malicious child that renames, unlinks,
-replaces or symlinks anything under the capture directory while it runs
-cannot influence the readback, because the paths are never consulted again.
-Honest same-uid limit (260818 review, grace): the user child shares the
-wrapper's uid, so it CAN open the very same inodes and rewrite/truncate
-them in place — fd pinning defeats path replacement, not same-inode
-writes.  That tampering is caught, not trusted: the fail-closed readback
-cross-checks each file's byte length and the record digest against the
-summary, so an in-place rewrite converges to a task FAILURE instead of a
-forged result (and the child could write arbitrary content to its own
-stdout anyway).
+Because the buffers live in the wrapper's own memory, a malicious child
+cannot touch them at all: there is no capture directory to rename, replace,
+symlink or append to, and no readback path resolution ever happens.  The
+wrapper verifies its own invariants before reporting (counts, byte totals,
+the §4.2 batch digest, the joint budget, and the exact length of the
+reassembled report stream) and fails closed WITHOUT an envelope on any
+discrepancy.
 
 Over-limit semantics (§7.1 实施方式 4-5, contract §4.1/§4.2): when a limit is
 hit the wrapper keeps draining (the child must never see a full pipe) but
@@ -88,19 +59,19 @@ stops storing.  Known v1 records and unknown-marker audit lines share ONE
 recordChannelMaxBytes budget (counted as written: payload+newline per known
 record line, line+newline per audit line); recordChannelMaxRecords counts v1
 records ONLY.  A v1 record that would exceed the count limit or the joint
-byte budget drops the WHOLE v1 batch (delete finance-records.jsonl,
+byte budget drops the WHOLE v1 batch (stored payloads cleared,
 ``recordSetComplete=false``, non-empty ``dropReason``) without failing the
-task itself — but the audit file is KEPT, because format-audit transport is
-independent of the record batch.  After a byte-budget drop the budget is
+task itself — but the audit lines are KEPT, because format-audit transport
+is independent of the record batch.  After a byte-budget drop the budget is
 exhausted and BOTH classes stop storing (``unknownMarkerTruncated=true``);
 after a count-only drop, unknown lines keep storing while the joint budget
 allows.  The reported metrics keep their frozen meanings: emittedRecordCount/
 emittedRecordBytes count v1 records only (raw payload bytes, no newline, no
 marker) and recordDigest stays the §4.2 batch digest over v1 raw payloads
 only.  Timeout (§7.1 实施方式 6): SIGKILL the entire process group so no orphan
-grandchild survives in the reused container, then still write
-``capture-result.json`` — the timeout fact is carried by the non-zero
-``exitCode`` (negative signal translation, e.g. -9 for SIGKILL).
+grandchild survives in the reused container, then still report the summary —
+the timeout fact is carried by the non-zero ``exitCode`` (negative signal
+translation, e.g. -9 for SIGKILL).
 
 Cancel marker (260809-26Q3 D11, task #108, d6841a2e rules): when the wrapper
 input carries ``cancelMarkerPath``, the deadline loop polls that path every
@@ -169,24 +140,28 @@ child with its own (already unprivileged) identity and there is NO
 privilege-drop machinery here (no preexec_fn, no capset/prctl UID chain —
 the previous root->child drop was removed wholesale).
 
-Wrapper-tail envelope (work-package-C rework, P0 fix): after the user child
-exits and the capture files are finalized, the wrapper performs the bounded
-readback IN MEMORY through ``capture_reader`` and emits the returned
-envelope on its OWN stdout.  ``capture_reader`` is
-imported at wrapper process start, BEFORE the spawn (PIN 1): the staged
-copy lives in the user-writable task workspace, and binding it pre-spawn —
-while no adversary is alive — is what makes it trusted; after user code
-exits, NOTHING located in the task workspace is ever executed or re-imported
-again, so overwriting the staged files post-spawn is harmless.  The wrapper's
-stdout carries EXACTLY ONE bounded envelope JSON document and zero other
-bytes (PIN 2); the wrapper still NEVER writes user output, record lines or
-payloads to its own streams in readable form — the envelope is base64 and
-bounded by ``capture_reader._envelope_ceiling`` (§18 stop condition).  On
-readback failure the wrapper writes a SHORT diagnostic (names/sizes/caps
-only, never capture content, §18) to stderr and exits non-zero; the host
-fails closed on the nonzero terminal.  The wrapper exit code reports wrapper
-success (capture-result.json written AND envelope emitted); the child's fate
-lives in capture-result.json.
+Wrapper-tail envelope: after the user child exits and the in-memory buffers
+are finalized, the wrapper reassembles the §4.2 report stream (bounded
+ordinary stdout first, then the complete record lines re-marked with the v1
+marker, then the unknown audit lines verbatim — the ONLY reordering §4.2
+allows), verifies its own capture invariants, and emits ONE envelope on its
+OWN stdout: ``{"files": {"capture-result.json": <b64>, "stdout": <b64
+REASSEMBLED>, "stderr": <b64>}}`` (base64+JSON is the only binary-safe way
+through llm_sandbox's strict UTF-8 ``execute_command`` decoding).
+``capture_reader`` is imported at wrapper process start, BEFORE the spawn
+(PIN 1): the preinstalled copy is bound into memory while no adversary is
+alive; after user code exits, NOTHING located in the task workspace is ever
+executed or re-imported again, so overwriting platform files post-spawn is
+harmless.  The wrapper's stdout carries EXACTLY ONE bounded envelope JSON
+document and zero other bytes (PIN 2); the wrapper still NEVER writes user
+output, record lines or payloads to its own streams in readable form — the
+envelope is base64 and bounded by ``capture_reader._envelope_ceiling``
+(§18 stop condition).  On an invariant violation or an envelope-encoding
+failure the wrapper writes a SHORT diagnostic (names/sizes/caps only, never
+capture content, §18) to stderr and exits non-zero with an EMPTY stdout; the
+host fails closed on the nonzero terminal.  The wrapper exit code reports
+wrapper success (invariants verified AND envelope emitted); the child's fate
+lives in capture-result.json inside the envelope.
 
 Stdlib only; importable without pydantic (``app/__init__.py`` stays empty).
 """
@@ -198,7 +173,6 @@ import hashlib
 import json
 import os
 import signal
-import stat
 import struct
 import subprocess
 import sys
@@ -210,17 +184,16 @@ from app.output_capture import (
     MARKER_FAMILY_PREFIX_BYTES,
     MARKER_V1_PREFIX_BYTES,
     record_batch_digest,  # noqa: F401  re-exported: §4.1 cross-check binds it here
+    reassemble_bounded_stdout,
 )
 
 # === work-package-C: PIN 1 — pre-spawn binding of trusted modules ===========
-# The readback module and the child-identity parser are imported HERE, at
-# wrapper process start, BEFORE the user child is spawned.  The staged copies
-# live in the user-writable task workspace, so user code may overwrite them
-# while it runs; these top-level imports bind the trusted copies into memory
-# while no adversary is alive.  After the child exits the wrapper calls the
-# IN-MEMORY modules only — it must NEVER lazily (re-)import them and NEVER
-# execute anything from the task workspace again; overwriting the staged
-# files post-spawn is harmless.
+# The envelope-encoding module and the child-identity parser are imported
+# HERE, at wrapper process start, BEFORE the user child is spawned.  These
+# top-level imports bind the preinstalled copies into memory while no
+# adversary is alive.  After the child exits the wrapper calls the IN-MEMORY
+# modules only — it must NEVER lazily (re-)import them and NEVER execute
+# anything from the task workspace again.
 from app import capture_reader
 # D15 §4.2.3 round-4 (codex 56976668 MUST-FIX #3): single payload contract
 # shared with models.BoundedExecRequest. payload_contract.py is stdlib-only
@@ -235,11 +208,9 @@ from app.payload_contract import (
 # === end work-package-C =====================================================
 
 __all__ = [
-    "CAPTURE_DIR_NAME",
-    "STDOUT_FILE_NAME",
-    "STDERR_FILE_NAME",
-    "RECORDS_FILE_NAME",
-    "UNKNOWN_MARKER_AUDIT_FILE_NAME",
+    "ENVELOPE_FILE_NAMES",
+    "ENVELOPE_STDOUT_NAME",
+    "ENVELOPE_STDERR_NAME",
     "CAPTURE_RESULT_FILE_NAME",
     "LIMIT_KEYS",
     "CANCEL_MARKER_FILE_NAME",
@@ -249,6 +220,7 @@ __all__ = [
     "SWEEP_TERM_GRACE_SECONDS",
     "SWEEP_POLL_INTERVAL_SECONDS",
     "WrapperInputError",
+    "CaptureInvariantError",
     "record_batch_digest",
     "parse_wrapper_input",
     "expected_cancel_marker_path",
@@ -256,12 +228,18 @@ __all__ = [
     "main",
 ]
 
-CAPTURE_DIR_NAME = "capture"
-STDOUT_FILE_NAME = "stdout.bin"
-STDERR_FILE_NAME = "stderr.bin"
-RECORDS_FILE_NAME = "finance-records.jsonl"
-UNKNOWN_MARKER_AUDIT_FILE_NAME = "finance-records-unknown-marker.jsonl"
+# The envelope rides the wrapper's own stdout with EXACTLY three entries:
+# the 14-key summary, the ALREADY-REASSEMBLED report stdout, and the bounded
+# raw stderr.  The record channel and the audit channel have been folded
+# into the reassembled stdout, so they no longer travel as separate files.
 CAPTURE_RESULT_FILE_NAME = "capture-result.json"
+ENVELOPE_STDOUT_NAME = "stdout"
+ENVELOPE_STDERR_NAME = "stderr"
+ENVELOPE_FILE_NAMES = (
+    CAPTURE_RESULT_FILE_NAME,
+    ENVELOPE_STDOUT_NAME,
+    ENVELOPE_STDERR_NAME,
+)
 
 # D15 §4.2.3 (Scenario B) round-2 (codex fe54d9f0 MUST-FIX core bug): the
 # wrapper writes a task-local LOADER bootstrap (loader_bootstrap.py) into
@@ -322,6 +300,9 @@ SWEEP_POLL_INTERVAL_SECONDS = 0.05
 # run that many bytes past the remaining budget, plus its newline.
 _MARKER_LINE_SLACK = len(MARKER_V1_PREFIX_BYTES) + 1
 
+# 拼回报告流时每条已知记录行的框架开销：重新加上的 v1 标记加换行。
+_RECORD_LINE_FRAMING_BYTES = len(MARKER_V1_PREFIX_BYTES) + 1
+
 # prctl operations (Linux only; guarded everywhere else).
 _PR_SET_CHILD_SUBREAPER = 36
 
@@ -380,34 +361,31 @@ class WrapperInputError(ValueError):
     """The wrapper-input.json file is missing or malformed."""
 
 
-def _open_capture_file(path: Path, *, text: bool = False):
-    """Open one capture file fail-closed BEFORE the child is spawned.
+class CaptureInvariantError(ValueError):
+    """A wrapper-internal capture invariant broke (counts/bytes/digest/layout).
 
-    ``O_NOFOLLOW`` rejects a symlink planted at the path (ELOOP); the file
-    is created 0600 and opened READ-WRITE because the same fd is later
-    re-read by the fd-pinned readback (zero path resolution after spawn).
+    The wrapper is the sole producer of the capture summary and of the
+    in-memory buffers it summarizes, so ANY divergence between them is a bug,
+    not a tolerate-and-forward situation: the wrapper fails closed with a
+    SHORT diagnostic and NO envelope instead of reporting a half-formed
+    channel.
     """
-    fd = os.open(
-        str(path),
-        os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-        0o600,
-    )
-    return os.fdopen(fd, "w" if text else "wb")
 
 
 class _BoundedByteSink:
-    """Byte sink storing at most ``max_bytes``.
+    """In-memory byte sink storing at most ``max_bytes``.
 
     After the cap is hit, further ``write()`` calls are accepted and discarded
     (the drain loop must never apply backpressure to the child): ``truncated``
     records that stored bytes were left out, ``stored_bytes`` counts only what
-    was actually written to the file.
+    was actually kept.  The backing ``bytearray`` never grows past the cap,
+    so memory use is bounded no matter how much the child floods.
     """
 
-    __slots__ = ("_file", "_max_bytes", "stored_bytes", "truncated")
+    __slots__ = ("_buffer", "_max_bytes", "stored_bytes", "truncated")
 
-    def __init__(self, fileobj, max_bytes: int) -> None:
-        self._file = fileobj
+    def __init__(self, max_bytes: int) -> None:
+        self._buffer = bytearray()
         self._max_bytes = max_bytes
         self.stored_bytes = 0
         self.truncated = False
@@ -422,19 +400,23 @@ class _BoundedByteSink:
         if len(data) > room:
             data = data[:room]
             self.truncated = True
-        self._file.write(data)
+        self._buffer += data
         self.stored_bytes += len(data)
+
+    @property
+    def data(self) -> bytes:
+        """The stored bytes so far (a copy — the buffer stays mutable)."""
+        return bytes(self._buffer)
 
 
 class _JointByteBudget:
     """The SINGLE ``recordChannelMaxBytes`` budget shared by both record-channel
-    files (contract §4.1/§4.2).
+    classes (contract §4.1/§4.2).
 
-    Known v1 record lines (``finance-records.jsonl``) and unknown-marker audit
-    lines (``finance-records-unknown-marker.jsonl``) draw from the SAME budget;
-    the combined bytes stored across both files never exceed ``max_bytes``.
-    Bytes are counted exactly as written to the files: ``len(payload) + 1``
-    (payload + newline) per known record line, ``len(line) + 1`` (line +
+    Known v1 record payloads and unknown-marker audit lines draw from the SAME
+    budget; the combined stored bytes never exceed ``max_bytes``.  Bytes are
+    counted exactly as the stored lines would be serialized: ``len(payload)
+    + 1`` (payload + newline) per known record line, ``len(line) + 1`` (line +
     newline) per audit line.
 
     ``exhausted`` is set when the v1 batch is dropped ON THE BYTE BUDGET: the
@@ -460,29 +442,36 @@ class _JointByteBudget:
 class _RecordChannel:
     """The v1 finance record batch channel (§4.1/§4.2).
 
-    Stores rawPayloads one line each in ``finance-records.jsonl`` while
-    maintaining the §4.2 counters (``emittedRecordCount`` /
-    ``emittedRecordBytes`` — rawPayload bytes only, no markers, no newlines)
-    and the incremental batch digest.  Each stored line consumes
-    ``len(payload) + 1`` bytes of the JOINT ``recordChannelMaxBytes`` budget
-    it shares with the unknown-marker audit file.  Exceeding the count limit
-    OR the joint byte budget drops the WHOLE batch (§7.1 实施方式 5, §17
-    整批放弃): the batch file is deleted, ``recordSetComplete`` becomes false
-    with a non-empty ``dropReason``; draining continues and later records are
-    discarded without touching the filesystem.  The audit file is KEPT across
-    a drop (format-audit transport is independent of the record batch); a
-    byte-budget drop additionally exhausts the joint budget so BOTH classes
-    stop storing.  Ordinary stdout/stderr are unaffected and the task itself
-    does not fail because of this.
+    Keeps rawPayloads one line each in an in-memory list while maintaining
+    the §4.2 counters (``emittedRecordCount`` / ``emittedRecordBytes`` —
+    rawPayload bytes only, no markers, no newlines) and the incremental batch
+    digest.  Each stored line consumes ``len(payload) + 1`` bytes of the
+    JOINT ``recordChannelMaxBytes`` budget it shares with the unknown-marker
+    audit lines.  Exceeding the count limit OR the joint byte budget drops
+    the WHOLE batch (§7.1 实施方式 5, §17 整批放弃): the stored payloads are
+    cleared, ``recordSetComplete`` becomes false with a non-empty
+    ``dropReason``; draining continues and later records are discarded.  The
+    audit lines are KEPT across a drop (format-audit transport is independent
+    of the record batch); a byte-budget drop additionally exhausts the joint
+    budget so BOTH classes stop storing.  Ordinary stdout/stderr are
+    unaffected and the task itself does not fail because of this.
     """
 
-    def __init__(
-        self, path: Path, max_records: int, budget: _JointByteBudget
-    ) -> None:
-        self._path = Path(path)
+    __slots__ = (
+        "_max_records",
+        "_budget",
+        "_payloads",
+        "_hasher",
+        "_dropped",
+        "emitted_count",
+        "emitted_bytes",
+        "drop_reason",
+    )
+
+    def __init__(self, max_records: int, budget: _JointByteBudget) -> None:
         self._max_records = max_records
         self._budget = budget
-        self._file = _open_capture_file(self._path)
+        self._payloads: list = []
         self._hasher = hashlib.sha256()
         self._dropped = False
         self.emitted_count = 0
@@ -498,9 +487,9 @@ class _RecordChannel:
         return self._dropped
 
     @property
-    def fileobj(self):
-        """The still-open capture fd (None after a drop closed+unlinked it)."""
-        return self._file
+    def stored_payloads(self) -> list:
+        """The stored v1 raw payloads (empty once the batch was dropped)."""
+        return list(self._payloads)
 
     @property
     def record_digest(self) -> str:
@@ -523,7 +512,7 @@ class _RecordChannel:
             # Budget exhausted by the drop: freeze BOTH classes (§4.1/§4.2).
             self._budget.exhausted = True
             return
-        self._file.write(payload + b"\n")
+        self._payloads.append(payload)
         self._budget.consume(size)
         self.emitted_count += 1
         self.emitted_bytes += len(payload)
@@ -553,27 +542,19 @@ class _RecordChannel:
     def _drop(self, reason: str) -> None:
         self._dropped = True
         self.drop_reason = reason
-        try:
-            self._file.close()
-        finally:
-            try:
-                os.unlink(self._path)
-            except OSError:
-                pass
-
-    def finalize(self) -> None:
-        if not self._file.closed:
-            self._file.flush()
-            self._file.close()
+        # §17 整批放弃: the discarded batch leaves nothing behind — the
+        # stored payloads are cleared, so the reassembled stdout carries no
+        # record lines for a dropped batch (exactly the old on-disk
+        # "delete finance-records.jsonl" outcome).
+        self._payloads.clear()
 
 
 class _UnknownMarkerAudit:
     """Unknown-version marker-line audit store (contract §4.1/§4.2).
 
-    Stores marker-FAMILY lines that are not well-formed v1 records (unknown
+    Keeps marker-FAMILY lines that are not well-formed v1 records (unknown
     version prefix, or a v1 line missing its terminating newline) VERBATIM —
-    original marker prefix kept, one newline-terminated line each — in
-    ``finance-records-unknown-marker.jsonl``, so the Java side can audit
+    original marker prefix kept — so the Java side can audit
     UNSUPPORTED_MARKER_VERSION.  Shares the JOINT ``recordChannelMaxBytes``
     budget with the v1 record batch: a line is stored only while
     ``len(line) + 1`` fits the remaining budget; otherwise the line is
@@ -582,44 +563,32 @@ class _UnknownMarkerAudit:
     exhausted and ``truncated`` is set IMMEDIATELY — the audit channel is
     frozen from that moment even if no further audit line arrives; after a
     count-only drop, audit lines keep storing while the joint budget allows.
-
-    The file is created lazily on the first STORED line, so a run with no
-    stored audit lines leaves no file behind — the reader relies on the
-    invariant: audit file exists iff ``unknownMarkerLines > 0``.
     """
 
-    __slots__ = ("_path", "_budget", "_file", "stored_lines", "stored_bytes",
+    __slots__ = ("_budget", "_lines", "stored_lines", "stored_bytes",
                  "truncated")
 
-    def __init__(self, path: Path, budget: _JointByteBudget) -> None:
-        self._path = Path(path)
+    def __init__(self, budget: _JointByteBudget) -> None:
         self._budget = budget
-        self._file = None
+        self._lines: list = []
         self.stored_lines = 0
         self.stored_bytes = 0
         self.truncated = False
 
     @property
-    def fileobj(self):
-        """The lazily-created capture fd (None iff no line was stored)."""
-        return self._file
+    def stored_lines_verbatim(self) -> list:
+        """The stored audit lines (each WITHOUT its terminating newline)."""
+        return list(self._lines)
 
     def add(self, line: bytes) -> None:
         size = len(line) + 1  # stored line: marker line + newline
         if not self._budget.fits(size):
             self.truncated = True
             return
-        if self._file is None:
-            self._file = _open_capture_file(self._path)
-        self._file.write(line + b"\n")
+        self._lines.append(line)
         self._budget.consume(size)
         self.stored_lines += 1
         self.stored_bytes += size
-
-    def finalize(self) -> None:
-        if self._file is not None and not self._file.closed:
-            self._file.flush()
-            self._file.close()
 
 
 # === P0-3: bounded streaming line state machine (codex 21aaf3b8) ============
@@ -1062,16 +1031,6 @@ def _close_quietly(fileobj) -> None:
         pass
     try:
         fileobj.close()
-    except (OSError, ValueError):
-        pass
-
-
-def _flush_quietly(fileobj) -> None:
-    if fileobj is None:
-        return
-    try:
-        if not fileobj.closed:
-            fileobj.flush()
     except (OSError, ValueError):
         pass
 
@@ -1519,12 +1478,182 @@ def _cancel_marker_exists(marker_path: str) -> bool:
         return False
 
 
+def _expected_reportable_stdout_length(summary: dict, ordinary: bytes) -> int:
+    """从摘要计数器推出 §4.2 报告流的期望长度。
+
+    布局（契约 §4.2 允许的唯一重排）：有界普通段在前，完整记录行加 v1 标记
+    在后，未知版本审计行原样在后；普通段不以换行结尾且后面还有标记行时补
+    一个换行分隔符（与 ``reassemble_bounded_stdout`` 的规则逐字一致）。整批
+    放弃（``recordSetComplete=false``）时被丢弃的批次不进报告流——计数器仍
+    报告丢弃前的存量，但报告流里一条记录行都没有，与旧的「删除批次文件」
+    行为逐字节一致。
+    """
+    ordinary_len = summary["ordinaryStdoutBytes"]
+    known_lines = summary["emittedRecordCount"] if summary["recordSetComplete"] else 0
+    known_bytes = summary["emittedRecordBytes"] if summary["recordSetComplete"] else 0
+    audit_lines = summary["unknownMarkerLines"]
+    separator = 0
+    if (
+        (known_lines or audit_lines)
+        and ordinary_len > 0
+        and not ordinary.endswith(b"\n")
+    ):
+        separator = 1
+    return (
+        ordinary_len
+        + separator
+        + known_bytes
+        + _RECORD_LINE_FRAMING_BYTES * known_lines
+        + summary["unknownMarkerBytes"]
+    )
+
+
+def _assert_capture_invariants(
+    summary: dict,
+    *,
+    ordinary: bytes,
+    stderr_bytes: bytes,
+    record_payloads: list,
+    audit_lines: list,
+    limits: dict,
+    reportable_stdout: bytes,
+) -> None:
+    """包装器内部的不变量断言：摘要与内存缓冲必须互相印证。
+
+    摘要和缓冲由同一段代码产出，任何分歧都是包装器自身的缺陷（或内存被
+    破坏），不是可以带病转发的状态：任何一条不满足就抛
+    ``CaptureInvariantError``，调用方按现有失败路径退出且不输出信封——
+    与旧链路里宿主机侧「逐文件核验＋交叉核对摘要」的失败关闭语义一致，
+    只是从「落盘文件之间的一致性」变成「内存缓冲与摘要之间的一致性」。
+    断言消息只带名字/计数/上限，绝不含缓冲内容（§18）。
+    """
+    ordinary_cap = limits["stdoutMaxBytes"]
+    stderr_cap = limits["stderrMaxBytes"]
+    record_cap = limits["recordChannelMaxBytes"]
+    max_records = limits["recordChannelMaxRecords"]
+
+    if len(ordinary) != summary["ordinaryStdoutBytes"]:
+        raise CaptureInvariantError(
+            "capture invariant: ordinary stdout holds "
+            f"{len(ordinary)} bytes but the summary declares "
+            f"ordinaryStdoutBytes={summary['ordinaryStdoutBytes']}"
+        )
+    if len(ordinary) > ordinary_cap:
+        raise CaptureInvariantError(
+            f"capture invariant: ordinary stdout is {len(ordinary)} bytes, "
+            f"over stdoutMaxBytes={ordinary_cap}"
+        )
+    if len(stderr_bytes) != summary["stderrBytes"]:
+        raise CaptureInvariantError(
+            "capture invariant: stderr holds "
+            f"{len(stderr_bytes)} bytes but the summary declares "
+            f"stderrBytes={summary['stderrBytes']}"
+        )
+    if len(stderr_bytes) > stderr_cap:
+        raise CaptureInvariantError(
+            f"capture invariant: stderr is {len(stderr_bytes)} bytes, over "
+            f"stderrMaxBytes={stderr_cap}"
+        )
+
+    complete = summary["recordSetComplete"]
+    if complete:
+        if summary["dropReason"] != "":
+            raise CaptureInvariantError(
+                "capture invariant: recordSetComplete=true but dropReason is "
+                f"non-empty ({summary['dropReason']!r})"
+            )
+        if len(record_payloads) != summary["emittedRecordCount"]:
+            raise CaptureInvariantError(
+                "capture invariant: summary declares emittedRecordCount="
+                f"{summary['emittedRecordCount']} but the record channel "
+                f"holds {len(record_payloads)} record(s)"
+            )
+        actual_bytes = sum(len(payload) for payload in record_payloads)
+        if actual_bytes != summary["emittedRecordBytes"]:
+            raise CaptureInvariantError(
+                "capture invariant: summary declares emittedRecordBytes="
+                f"{summary['emittedRecordBytes']} but the record channel "
+                f"holds {actual_bytes}"
+            )
+        actual_digest = record_batch_digest(record_payloads)
+        if actual_digest != summary["recordDigest"]:
+            raise CaptureInvariantError(
+                "capture invariant: recordDigest mismatch (summary "
+                f"{summary['recordDigest']}, buffers {actual_digest})"
+            )
+        if summary["emittedRecordCount"] > max_records:
+            raise CaptureInvariantError(
+                "capture invariant: summary declares emittedRecordCount="
+                f"{summary['emittedRecordCount']}, over "
+                f"recordChannelMaxRecords={max_records}"
+            )
+    else:
+        if not summary["dropReason"]:
+            raise CaptureInvariantError(
+                "capture invariant: recordSetComplete=false requires a "
+                "non-empty dropReason"
+            )
+        if record_payloads:
+            raise CaptureInvariantError(
+                "capture invariant: recordSetComplete=false but the record "
+                f"channel still holds {len(record_payloads)} record(s) — a "
+                "dropped batch must leave nothing behind"
+            )
+
+    if len(audit_lines) != summary["unknownMarkerLines"]:
+        raise CaptureInvariantError(
+            "capture invariant: summary declares unknownMarkerLines="
+            f"{summary['unknownMarkerLines']} but the audit channel holds "
+            f"{len(audit_lines)} line(s)"
+        )
+    audit_total = sum(len(line) + 1 for line in audit_lines)
+    if audit_total != summary["unknownMarkerBytes"]:
+        raise CaptureInvariantError(
+            "capture invariant: summary declares unknownMarkerBytes="
+            f"{summary['unknownMarkerBytes']} but the audit channel holds "
+            f"{audit_total} line bytes"
+        )
+    for line in audit_lines:
+        if not line.startswith(MARKER_FAMILY_PREFIX_BYTES):
+            raise CaptureInvariantError(
+                "capture invariant: audit line does not start with the "
+                "marker family prefix"
+            )
+
+    # 联合字节预算（§4.1/§4.2）：已知记录行（payload+换行，整批放弃时为 0）
+    # 与审计行（行+换行）合计不得超过 recordChannelMaxBytes。
+    joint_bytes = (
+        (summary["emittedRecordBytes"] + summary["emittedRecordCount"])
+        if complete
+        else 0
+    ) + audit_total
+    if joint_bytes > record_cap:
+        raise CaptureInvariantError(
+            "capture invariant: record-channel lines hold "
+            f"{joint_bytes} bytes jointly, over "
+            f"recordChannelMaxBytes={record_cap}"
+        )
+
+    # 报告流必须与摘要计数器逐字节对齐：总长度由
+    # _expected_reportable_stdout_length 从计数器推出，普通段必须是前缀。
+    expected_len = _expected_reportable_stdout_length(summary, ordinary)
+    if len(reportable_stdout) != expected_len:
+        raise CaptureInvariantError(
+            f"capture invariant: reportable stdout is {len(reportable_stdout)} "
+            f"bytes, expected {expected_len} from the summary counters"
+        )
+    if reportable_stdout[:len(ordinary)] != ordinary:
+        raise CaptureInvariantError(
+            "capture invariant: the ordinary stdout segment is not the "
+            "prefix of the reportable stream"
+        )
+
+
 def run_bounded_capture(
     *,
     script_path: str,
     timeout_seconds: float,
     limits: dict,
-    capture_dir: Path,
     task_workspace: str | None = None,
     persistent_workspace: str | None = None,
     task_environment: dict[str, str] | None = None,
@@ -1534,12 +1663,14 @@ def run_bounded_capture(
 ) -> tuple:
     """Run the user script under bounded capture.
 
-    Returns ``(summary, capture_files, sweep_ok)``:
+    Returns ``(summary, envelope_contents, sweep_ok)``:
 
     * ``summary`` — the 14 frozen capture-result.json fields;
-    * ``capture_files`` — the STILL-OPEN pre-spawn capture file objects
-      (name -> file object) the caller must read via
-      ``capture_reader.read_capture_files_from_fds`` and then close;
+    * ``envelope_contents`` — the THREE in-memory envelope entries (name ->
+      bytes) ready for ``capture_reader.encode_capture_envelope``:
+      ``capture-result.json`` (the summary serialized as JSON text),
+      ``stdout`` (the ALREADY-REASSEMBLED §4.2 report stream) and ``stderr``
+      (the bounded raw bytes);
     * ``sweep_ok`` — False when the post-exit process-tree sweep exceeded its
       budget: the caller must exit non-zero WITHOUT emitting the envelope.
 
@@ -1551,12 +1682,16 @@ def run_bounded_capture(
     observed only AFTER the child already exited changes nothing (rule 3 —
     the genuine exit result stands, ``cancelObserved`` stays false).
 
-    Writes ``capture-result.json`` through its pre-opened fd before
-    returning.  If the spawn itself failed the wrapper exits non-zero and
-    leaves NO summary — no child ever ran, so no result may be reported
-    (codex 02953ca7 "no child, no summary").
-    On any internal exception everything is closed and the exception is
-    re-raised.
+    Nothing is written to the filesystem: the classified output lives in
+    wrapper-private memory, so no capture directory exists for a malicious
+    child to tamper with.  Before returning, the summary is verified against
+    the buffers (``_assert_capture_invariants``) and the §4.2 report stream
+    is reassembled in memory; any divergence raises ``CaptureInvariantError``
+    (the caller fails closed without an envelope).  If the spawn itself
+    failed the wrapper exits non-zero and leaves NO summary — no child ever
+    ran, so no result may be reported (codex 02953ca7 "no child, no
+    summary").  On any internal exception everything is cleaned up and the
+    exception is re-raised.
 
     D15 §4.2 (Scenario B): ``task_workspace`` and ``task_environment`` carry
     the AF_TASK_* variables that previously lived in the shared global
@@ -1565,10 +1700,6 @@ def run_bounded_capture(
     child via Popen(env=...). Fail-closed: caller guarantees both are
     non-empty (parse_wrapper_input rejects missing required keys).
     """
-    capture_path = Path(capture_dir)
-    capture_path.mkdir(parents=True, exist_ok=True)
-    os.chmod(capture_path, 0o700)
-
     summary = {
         "exitCode": 127,  # spawn failure until the child's fate is known
         "ordinaryStdoutBytes": 0,
@@ -1594,8 +1725,6 @@ def run_bounded_capture(
         "cancelObserved": False,
     }
 
-    capture_files: dict = {}
-    result_file = stdout_file = stderr_file = None
     records: _RecordChannel | None = None
     audit: _UnknownMarkerAudit | None = None
     proc: subprocess.Popen | None = None
@@ -1604,34 +1733,18 @@ def run_bounded_capture(
     # while the child is still alive — the wrapper's own kill of its own
     # process group is the cancellation evidence (d6841a2e rule 2).
     canceled = False
-    spawned = False
     success = False
 
     try:
-        # --- pre-spawn capture file creation (fd-pinned readback, P0-4) ----
-        result_file = _open_capture_file(
-            capture_path / CAPTURE_RESULT_FILE_NAME, text=True
-        )
-        capture_files[CAPTURE_RESULT_FILE_NAME] = result_file
-        stdout_file = _open_capture_file(capture_path / STDOUT_FILE_NAME)
-        capture_files[STDOUT_FILE_NAME] = stdout_file
-        stderr_file = _open_capture_file(capture_path / STDERR_FILE_NAME)
-        capture_files[STDERR_FILE_NAME] = stderr_file
-
-        stdout_sink = _BoundedByteSink(stdout_file, limits["stdoutMaxBytes"])
-        stderr_sink = _BoundedByteSink(stderr_file, limits["stderrMaxBytes"])
+        stdout_sink = _BoundedByteSink(limits["stdoutMaxBytes"])
+        stderr_sink = _BoundedByteSink(limits["stderrMaxBytes"])
         # ONE joint recordChannelMaxBytes budget for the two record-channel
-        # files: known v1 records and unknown-marker audit lines (§4.1/§4.2).
+        # classes: known v1 records and unknown-marker audit lines (§4.1/§4.2).
         joint_budget = _JointByteBudget(limits["recordChannelMaxBytes"])
         records = _RecordChannel(
-            capture_path / RECORDS_FILE_NAME,
-            limits["recordChannelMaxRecords"],
-            joint_budget,
+            limits["recordChannelMaxRecords"], joint_budget
         )
-        capture_files[RECORDS_FILE_NAME] = records.fileobj
-        audit = _UnknownMarkerAudit(
-            capture_path / UNKNOWN_MARKER_AUDIT_FILE_NAME, joint_budget
-        )
+        audit = _UnknownMarkerAudit(joint_budget)
 
         classifier = _StreamingStdoutClassifier(
             stdout_sink, records, audit, joint_budget
@@ -1742,7 +1855,6 @@ def run_bounded_capture(
         except OSError:
             proc = None
             raise
-        spawned = True
         pgid = proc.pid  # after setsid(), the child is its own group leader
 
         # Each drain thread owns its own objects (classifier/sinks/records/
@@ -1838,8 +1950,8 @@ def run_bounded_capture(
                 "dropReason": records.drop_reason,
                 "recordDigest": records.record_digest,
                 "unknownMarkerLines": audit.stored_lines,
-                # Stored audit-file bytes INCLUDING newlines, exactly as
-                # written (== joint-budget bytes used by the audit class).
+                # Stored audit line bytes INCLUDING newlines (== joint-budget
+                # bytes used by the audit class).
                 "unknownMarkerBytes": audit.stored_bytes,
                 "unknownMarkerTruncated": audit.truncated,
                 # D11: whether THIS wrapper observed the marker and killed
@@ -1865,52 +1977,43 @@ def run_bounded_capture(
                 processTreeCleaned=sweep_ok,
             )
 
-        # Presence in the envelope means "the wrapper held that fd": a
-        # dropped record batch closed+unlinked its file, and the audit file
-        # exists iff at least one audit line was stored.
-        if records.dropped:
-            capture_files.pop(RECORDS_FILE_NAME, None)
-        if not (audit.fileobj is not None and audit.stored_lines > 0):
-            capture_files.pop(UNKNOWN_MARKER_AUDIT_FILE_NAME, None)
+        # --- 拼回与不变量断言（全部在内存里完成）-------------------------
+        ordinary_bytes = stdout_sink.data
+        stderr_bytes = stderr_sink.data
+        record_payloads = records.stored_payloads
+        audit_lines = audit.stored_lines_verbatim
+        # 契约 §4.2 规定的唯一重排：有界的普通段在前，完整记录行加 v1 标记
+        # 在后，未知版本审计行原样在后（跨类的原始交错顺序按设计不可恢复）。
+        reportable_stdout = reassemble_bounded_stdout(
+            ordinary_bytes, record_payloads, limits["stdoutMaxBytes"],
+            audit_lines,
+        )
+        _assert_capture_invariants(
+            summary,
+            ordinary=ordinary_bytes,
+            stderr_bytes=stderr_bytes,
+            record_payloads=record_payloads,
+            audit_lines=audit_lines,
+            limits=limits,
+            reportable_stdout=reportable_stdout,
+        )
+        envelope_contents = {
+            CAPTURE_RESULT_FILE_NAME: (
+                json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+            ENVELOPE_STDOUT_NAME: reportable_stdout,
+            ENVELOPE_STDERR_NAME: stderr_bytes,
+        }
 
         success = True
-        return summary, capture_files, sweep_ok
+        return summary, envelope_contents, sweep_ok
     finally:
-        # No child, no summary (codex 02953ca7 stop condition): when the
-        # spawn never happened a summary would fabricate a result.  Once a
-        # child ran, the summary is mandatory — even on internal failure it
-        # reports the frozen ``exitCode: 127`` spawn-failure state.
-        if result_file is not None and spawned:
-            try:
-                _write_capture_result_to_handle(result_file, summary)
-            except (OSError, ValueError):
-                pass
-        _flush_quietly(stdout_file)
-        _flush_quietly(stderr_file)
-        if records is not None:
-            _flush_quietly(records.fileobj)
-        if audit is not None:
-            _flush_quietly(audit.fileobj)
+        # 内存缓冲随函数返回或异常自然释放；唯一必须显式清理的是子进程的
+        # 管道对象（失败路径上 drain 线程可能还没来得及关闭它们）。
         if not success:
-            for handle in capture_files.values():
-                _close_quietly(handle)
             if proc is not None:
                 _close_quietly(proc.stdout)
                 _close_quietly(proc.stderr)
-
-
-def _write_capture_result_to_handle(handle, summary: dict) -> None:
-    """Write the §7.1 summary through its PRE-OPENED capture fd.
-
-    The fd was opened before the child spawned, so the write lands in the
-    genuine capture file even if the child renamed or replaced the capture
-    directory while it ran (fd-pinned readback, P0-4).
-    """
-    text = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
-    handle.seek(0)
-    handle.write(text)
-    handle.flush()
-    os.ftruncate(handle.fileno(), handle.tell())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1946,14 +2049,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     # === end D11 gate ========================================================
 
-    capture_dir = input_path.resolve().parent / CAPTURE_DIR_NAME
     completion_evidence: dict = {}
     try:
-        summary, capture_files, sweep_ok = run_bounded_capture(
+        summary, envelope_contents, sweep_ok = run_bounded_capture(
             script_path=parsed["script_path"],
             timeout_seconds=parsed["timeout_seconds"],
             limits=parsed["limits"],
-            capture_dir=capture_dir,
             task_workspace=parsed["task_workspace"],
             persistent_workspace=parsed.get("persistent_workspace"),
             task_environment=parsed["task_environment"],
@@ -1968,6 +2069,13 @@ def main(argv: list[str] | None = None) -> int:
         # (§18 stop condition — paths only).
         sys.stderr.write(f"bounded_exec_wrapper: {exc}\n")
         return 2
+    except CaptureInvariantError as exc:
+        # 摘要与内存缓冲互相矛盾是包装器自身的缺陷：按现有失败路径退出，
+        # 不输出信封。诊断只带计数/上限，绝不含采集内容（§18）。
+        sys.stderr.write(
+            f"bounded_exec_wrapper: capture invariant violated: {exc}\n"
+        )
+        return 1
     except Exception as exc:  # last-resort guard; type name only (§18)
         sys.stderr.write(
             f"bounded_exec_wrapper: internal error: {type(exc).__name__}\n"
@@ -1976,30 +2084,23 @@ def main(argv: list[str] | None = None) -> int:
 
     if not sweep_ok:
         # P0-2: a runaway descendant outlived the sweep budget — reporting
-        # success now would be a lie.  The summary is on disk; no envelope.
+        # success now would be a lie.  No envelope.
         sys.stderr.write(
             "bounded_exec_wrapper: process-tree sweep incomplete within "
             "budget\n"
         )
-        for handle in capture_files.values():
-            _close_quietly(handle)
         return 1
 
-    # === work-package-C: wrapper-tail readback (PIN 1 + PIN 2) =============
-    # The user child has exited and the capture files are finalized.  The
-    # trusted reader — bound into memory BEFORE the spawn (PIN 1, top-level
-    # import) — performs the bounded readback IN MEMORY with the four frozen
-    # §13 limits, through EXACTLY the fds opened before the spawn (zero path
-    # resolution after spawn).  Nothing located in the user-writable task
+    # === work-package-C: wrapper-tail envelope (PIN 1 + PIN 2) =============
+    # The user child has exited and the in-memory buffers are finalized.
+    # The trusted encoder — bound into memory BEFORE the spawn (PIN 1,
+    # top-level import) — bounds and base64-encodes the three entries with
+    # the four frozen §13 limits.  Nothing located in the user-writable task
     # workspace is executed or re-imported after user code ran: a user
-    # overwrite of the staged capture_reader.py (or of this wrapper file) is
-    # harmless.
+    # overwrite of platform files is harmless.
     try:
-        envelope = capture_reader.read_capture_files_from_fds(
-            {
-                name: handle.fileno()
-                for name, handle in capture_files.items()
-            },
+        envelope = capture_reader.encode_capture_envelope(
+            envelope_contents,
             stdout_max_bytes=parsed["limits"]["stdoutMaxBytes"],
             stderr_max_bytes=parsed["limits"]["stderrMaxBytes"],
             record_channel_max_bytes=parsed["limits"]["recordChannelMaxBytes"],
@@ -2008,16 +2109,13 @@ def main(argv: list[str] | None = None) -> int:
             ],
         )
     except (OSError, ValueError) as exc:
-        # Fail closed: SHORT diagnostic only — file names/sizes/caps, never
+        # Fail closed: SHORT diagnostic only — entry names/sizes/caps, never
         # capture CONTENT (§18).  The host fails the task on this nonzero
         # terminal exit; stdout stays EMPTY on the failure path.
         sys.stderr.write(
-            f"bounded_exec_wrapper: capture readback failed: {exc}\n"
+            f"bounded_exec_wrapper: capture envelope failed: {exc}\n"
         )
         return 1
-    finally:
-        for handle in capture_files.values():
-            _close_quietly(handle)
     # PIN 2: stdout carries EXACTLY ONE bounded envelope JSON document and
     # zero other bytes before or after it (no trailing newline).
     envelope["completion"] = completion_evidence

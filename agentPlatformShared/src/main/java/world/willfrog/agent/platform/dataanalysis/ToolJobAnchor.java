@@ -77,7 +77,7 @@ public class ToolJobAnchor {
     private String cleanupSourceOwnerId;
     // cleanupSourceLeaseUntil 与 cleanupSourceOwnerId 组成不可变的旧 Redis 身份。
     private Instant cleanupSourceLeaseUntil;
-    // autoResume=false 时只做终态收尾和容量释放，不自动重新入队。
+    // autoResume=false 时只做终态收尾和用量记录，不自动重新入队。
     private boolean autoResume = true;
     // resumeState 表示 READY、LAUNCHING、ACCEPTED、CONSUMED 四阶段交接状态。
     private String resumeState;
@@ -100,9 +100,9 @@ public class ToolJobAnchor {
     // toolCallsUsed 保存挂起点的 run 级工具调用计数，恢复后继续累计。
     private int toolCallsUsed;
 
-    // reservationJson 是 Sandbox 容量账本快照，终态确认后据此精确释放容量。
+    // reservationJson 是资源档位凭证快照（档位、unit 数、任务绑定关系），终态确认时随终态信封写用量记录。
     private String reservationJson;
-    // estimateJson 保存准入估算，构造终态 envelope 时复用并校验资源类别。
+    // estimateJson 保存资源档位估算，构造终态 envelope 时复用并校验资源类别。
     private String estimateJson;
     // financeRecordLimitsJson 冻结本次 executePython 的 Java 通道开关、上限和目标环境身份。
     private String financeRecordLimitsJson;

@@ -3,16 +3,19 @@
 c72db8f6 item 1): create_task snapshot freeze -> runner wrapper path ->
 container-side capture -> readback -> §5.1 channel.
 
-Wrapper-tail model (P0 fix): the trusted wrapper imports ``capture_reader``
-BEFORE spawning the user child and, after the child exits, performs the
-bounded readback IN MEMORY and emits EXACTLY ONE envelope JSON document on
+Wrapper-tail model (P0 fix, in-memory capture): the trusted wrapper imports
+``capture_reader`` BEFORE spawning the user child, keeps the classified
+output in wrapper-PRIVATE MEMORY (no capture directory ever exists), and,
+after the child exits, verifies its own invariants, reassembles the §4.2
+report stream in memory and emits EXACTLY ONE envelope JSON document on
 its own stdout; the host parses the envelope out of that SAME wrapper run
 and NEVER executes anything from the user-writable task workspace after
-user code exits.  The retired reader CLI (wrong-arg-count / non-integer
-exit-2 contracts) is therefore no longer tested here; the read discipline
-(symlink/FIFO/oversize/joint/line-count/envelope-ceiling) is pinned against
-the module API directly, plus wrapper-level stdout-discipline and
-reader-overwrite regression tests.
+user code exits — and there is no on-disk artifact a malicious child could
+rewrite, replace or symlink in the first place.  The read discipline is
+therefore pinned against the ENCODER API the wrapper calls in memory
+(whitelist/presence/bytes/summary-cap/envelope-ceiling) plus the host-side
+consistency checks, wrapper-level stdout-discipline and reader-overwrite
+regression tests.
 
 The functional tier drives ``run_in_open_session`` END TO END with the REAL
 staged wrapper running as a host subprocess behind a host-backed
@@ -36,13 +39,15 @@ import hashlib
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+import uuid
 from dataclasses import replace
+from shlex import quote as shlex_quote
+from shlex import split as shlex_split
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -72,19 +77,24 @@ _SERVICE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SERVICE_ROOT not in sys.path:
     sys.path.insert(0, _SERVICE_ROOT)
 
+import psycopg  # noqa: E402
+
+# 存储包测试共用的连接串与跳过开关：AF_SANDBOX_STORE_TEST_DSN 指向 PostgreSQL
+# 测试库；没有设置时，涉及存储包的测试类在 setUpClass 里整体跳过。
+# store_test_base 会间接导入 app.main，所以必须放在上面的环境变量之后。
+from tests.store_test_base import DSN, ensure_store_schema, needs_db  # noqa: E402
+
 from app import sandbox_runner  # noqa: E402
 from app.bounded_exec_wrapper import (  # noqa: E402
     CAPTURE_RESULT_FILE_NAME,
-    RECORDS_FILE_NAME,
-    STDERR_FILE_NAME,
-    STDOUT_FILE_NAME,
-    UNKNOWN_MARKER_AUDIT_FILE_NAME,
+    ENVELOPE_FILE_NAMES,
+    ENVELOPE_STDERR_NAME,
+    ENVELOPE_STDOUT_NAME,
 )
 from app.capture_reader import (  # noqa: E402
-    CAPTURE_FILE_NAMES,
     CAPTURE_SUMMARY_MAX_BYTES,
     _envelope_ceiling,
-    read_capture_files,
+    encode_capture_envelope,
 )
 from app.config import SandboxConfig  # noqa: E402
 from app.models import BoundedExecRequest, EffectiveOutputLimits  # noqa: E402
@@ -100,6 +110,7 @@ from app.sandbox_runner import (  # noqa: E402
     _run_bounded_wrapper_path,
     _sh_script,
     _stage_bounded_wrapper,
+    _wrapper_run_command,
     run_in_open_session,
     validate_effective_output_limits,
 )
@@ -134,15 +145,55 @@ def _test_config(root: Path, *, skip_environment_setup: bool) -> SandboxConfig:
         skip_environment_setup=skip_environment_setup,
         preinstalled_libraries=frozenset(),
         container_max_concurrency=1,
-        pool_enabled=False,
-        pool_min_size=0,
-        pool_max_size=1,
-        pool_acquire_timeout_seconds=30.0,
-        pool_idle_timeout_seconds=None,
-        pool_max_container_uses=None,
         workspace_root=f"{root}/sandbox/runs",
         compat_input_path_enabled=True,
     )
+
+
+# === 镜像预装：本机侧的预装目录替身 ======================================
+# 生产里包装器从镜像预装目录 /opt/alphafrog/sandbox-platform 以
+# `python -m app.bounded_exec_wrapper` 运行（sandbox_runner.SANDBOX_PLATFORM_DIR）。
+# 本机测试没有该目录，这里按镜像布局物化一份（装载器在顶层、包装器五模块在
+# app/ 子目录），并把模块常量 patch 到它，功能链路因此走的是与生产完全相同的
+# 命令形态与导入路径。
+_PLATFORM_NESTED_NAMES = frozenset(
+    {
+        "__init__.py",
+        "output_capture.py",
+        "bounded_exec_wrapper.py",
+        "capture_reader.py",
+        "payload_contract.py",
+    }
+)
+_PLATFORM_TOP_NAMES = frozenset({"af_dataset_loader.py", "dataset_manifest.py"})
+
+
+def _materialize_platform_dir(root: Path) -> Path:
+    """按镜像内布局把七个平台脚本物化到 <root>/sandbox-platform。"""
+    platform_dir = root / "sandbox-platform"
+    (platform_dir / "app").mkdir(parents=True, exist_ok=True)
+    app_source = Path(_SERVICE_ROOT) / "app"
+    for name in sorted(_PLATFORM_NESTED_NAMES | _PLATFORM_TOP_NAMES):
+        source = app_source / name
+        target = (
+            platform_dir / "app" / name
+            if name in _PLATFORM_NESTED_NAMES
+            else platform_dir / name
+        )
+        shutil.copy(source, target)
+    return platform_dir
+
+
+def _patch_platform_dir(testcase) -> Path:
+    """物化预装目录并把 sandbox_runner.SANDBOX_PLATFORM_DIR 指过去
+    （setUp 里调用，addCleanup 自动还原）。"""
+    platform_dir = _materialize_platform_dir(testcase.root)
+    patcher = mock.patch.object(
+        sandbox_runner, "SANDBOX_PLATFORM_DIR", str(platform_dir)
+    )
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    return platform_dir
 
 
 class HostArchiveContainer:
@@ -151,7 +202,7 @@ class HostArchiveContainer:
     ``put_archive(dest_dir, tar_bytes)`` extracts each tar member into the
     literal host directory (fakes use host paths as container paths) and
     records ``(dest_dir, name, uid, gid, mode, size)`` per entry so tests
-    can assert the non-root ownership contract of app.container_copy.
+    can assert the non-root ownership contract of app.security.container_copy.
     """
 
     def __init__(self) -> None:
@@ -205,7 +256,7 @@ class FakeContainerSession:
         # Non-root copy path (grace review): a host-backed stand-in for the
         # docker container object — put_archive extracts the staged tar into
         # the literal host dir and RECORDS each entry's uid/gid/mode so tests
-        # can assert the ownership contract of app.container_copy.
+        # can assert the ownership contract of app.security.container_copy.
         self.container = HostArchiveContainer()
         if not skip_environment_setup:
             venv_python = Path(self.python_executable_path)
@@ -225,7 +276,7 @@ class FakeContainerSession:
         # here means a regression back to its root-chown copy path.
         raise AssertionError(
             "session.copy_to_runtime must never be called: staging goes "
-            "through app.container_copy (no-root contract)"
+            "through app.security.container_copy (no-root contract)"
         )
 
     def execute_command(self, command: str, workdir=None):
@@ -302,7 +353,8 @@ class RecordingFakeContainerSession(FakeContainerSession):
 
     The wrapper-tail envelope rides the wrapper run's OWN stdout; tests that
     pin the stdout discipline (PIN 2) or the no-flood regression need the raw
-    wrapper-run output, so every ``run_wrapper.py`` execution is captured.
+    wrapper-run output, so every wrapper execution
+    (``python -m app.bounded_exec_wrapper``) is captured.
     """
 
     def __init__(self, root: Path, *, skip_environment_setup: bool) -> None:
@@ -311,7 +363,9 @@ class RecordingFakeContainerSession(FakeContainerSession):
 
     def execute_command(self, command: str, workdir=None):
         output = super().execute_command(command, workdir)
-        if sandbox_runner.WRAPPER_BOOTSTRAP_NAME in command:
+        # 包装器以 `python -m app.bounded_exec_wrapper` 运行（预装目录），
+        # 不再有任务本地的 run_wrapper.py 引导脚本——按 -m 模块名识别包装器执行。
+        if "app.bounded_exec_wrapper" in command:
             self.wrapper_outputs.append(output)
         return output
 
@@ -346,6 +400,9 @@ class WrapperPathFunctionalTest(unittest.TestCase):
         # child's os.getcwd() reports the real path.
         self.root = Path(self._tmp.name).resolve()
         _make_dataset(self.root)
+        # 任务不再拷贝装载器/包装器——把预装目录替身指到本用例的临时根，
+        # 功能测试走与生产一致的命令形态（PYTHONPATH=<预装目录> -m app.…）。
+        self._platform_dir = _patch_platform_dir(self)
         # D11 (task #108): the host-backed fake session cannot create /run
         # (read-only host root).  Point the task control root at a writable
         # dir under this test's root; runner and wrapper read the SAME env
@@ -369,10 +426,8 @@ class WrapperPathFunctionalTest(unittest.TestCase):
             config,
             session,
             task_id,
-            "ds1",
-            None,
+            ["ds1"],
             code,
-            None,
             None,
             timeout_seconds,
             effective_output_limits=limits if limits is not None else dict(_LIMITS),
@@ -460,8 +515,8 @@ class WrapperPathFunctionalTest(unittest.TestCase):
 
         session = LegacySession(self.root, skip_environment_setup=False)
         result = run_in_open_session(
-            config, session, "task-legacy", "ds1", None,
-            "print('legacy')", None, None, 30,
+            config, session, "task-legacy", ["ds1"],
+            "print('legacy')", None, 30,
         )
         self.assertEqual(result["stdout"], "legacy\n")
         self.assertIsNone(result["finance_record_channel"])
@@ -471,6 +526,9 @@ class WrapperStagingTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-wiring-stage-")
         self.root = Path(self._tmp.name).resolve()
+        # 预装目录替身（镜像布局），_stage_bounded_wrapper 写入
+        # loaderPythonPath 时指向它而不是任务工作区。
+        self.platform_dir = _patch_platform_dir(self)
         self.config = _test_config(self.root, skip_environment_setup=False)
         self.session = FakeContainerSession(
             self.root, skip_environment_setup=False
@@ -515,7 +573,9 @@ class WrapperStagingTest(unittest.TestCase):
                 "AF_TASK_TMP_DIR": f"{self.task_workspace}/tmp",
                 "AF_TASK_METRICS_PATH": f"{self.task_workspace}/metrics/loader_metrics.jsonl",
             },
-            loaderPythonPath=self.config.workdir.rstrip("/"),
+            # 装载器/包装器已预装进镜像，loaderPythonPath 固定指向预装
+            # 目录，不再指向任务工作区。
+            loaderPythonPath=sandbox_runner.SANDBOX_PLATFORM_DIR,
         ).wrapper_input_payload()
         self.assertEqual(staged, expected)
         # sourceRevision is Task metadata, never part of the wrapper input.
@@ -525,13 +585,19 @@ class WrapperStagingTest(unittest.TestCase):
             Path(self.task_workspace, "user_script.py").read_text(encoding="utf-8"),
             "print('hi')",
         )
-        # The task-local wrapper package is complete.
-        pkg_dir = Path(self.task_workspace, "bounded-wrapper", "app")
-        for name in sandbox_runner.WRAPPER_MODULE_FILES:
-            self.assertTrue((pkg_dir / name).is_file(), name)
-        self.assertTrue(
-            Path(self.task_workspace, "bounded-wrapper", "run_wrapper.py").is_file()
+        # 任务工作区只 stage 两个文件——user_script.py 与 wrapper-input.json；
+        # 不再有任务本地的 bounded-wrapper/ 包装器包与 run_wrapper.py 引导脚本。
+        staged_entries = sorted(p.name for p in Path(self.task_workspace).iterdir())
+        self.assertEqual(["user_script.py", "wrapper-input.json"], staged_entries)
+        self.assertFalse(
+            (Path(self.task_workspace) / "bounded-wrapper").exists(),
+            "任务工作区不得再出现任务本地包装器包目录",
         )
+        # put_archive 只发生两次（两文件各一次），且目的地不含包装器包目录。
+        archive_dests = [entry[0] for entry in self.session.container.archive_entries]
+        self.assertEqual(2, len(archive_dests))
+        for dest in archive_dests:
+            self.assertFalse("bounded-wrapper" in dest, dest)
 
     def test_interpreter_resolution_mirrors_llm_sandbox(self):
         # skip_environment_setup=True -> plain `python`, no existence probe.
@@ -558,90 +624,120 @@ class WrapperStagingTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _resolve_wrapper_interpreter(self.session, self.config, "t")
 
-    def test_staged_wrapper_package_imports_cleanly_without_repo_source(self):
-        """D15-B round-5 (codex cc97f2e6 MUST-FIX): prove the staged wrapper
-        package is SELF-CONTAINED — actually IMPORT ``app.bounded_exec_wrapper``
-        from the staged pkg with NO repo source on sys.path.
-
-        Pre-round-5 regression: the round-4 commit added a new
-        ``app.payload_contract`` module that ``bounded_exec_wrapper.py``
-        imports at startup, but did not add it to
-        ``sandbox_runner.WRAPPER_MODULE_FILES``. The production staging
-        loop (sandbox_runner.py ``_stage_bounded_wrapper``) iterates that
-        list to decide which files to copy into the task-local
-        ``bounded-wrapper/app/`` dir, so ``payload_contract.py`` was NOT
-        staged. At child startup ``run_wrapper.py`` would have failed
-        with ``ModuleNotFoundError: app.payload_contract``.
-
-        The existing wiring check at lines 424-427
-        (``for name in WRAPPER_MODULE_FILES: assertTrue(pkg_dir/name)``)
-        did NOT catch this — it walks the SAME incomplete list production
-        uses to stage, so a file missing from the list is also missing
-        from the assertion set. The bug was a self-consistent check
-        masking an incomplete manifest.
-
-        The positive test below simulates production end-to-end:
-          1. Stage the wrapper via the real ``_stage_bounded_wrapper``.
-          2. Subprocess a python that adds the staged pkg dir to
-             sys.path[0] and imports ``app.bounded_exec_wrapper``.
-          3. Assert the import succeeds AND ``app.__file__`` resolves
-             inside the staged pkg (so a stray ``app`` package in
-             site-packages cannot give a false positive).
-
-        If a future change adds a new transitive dep to
-        ``bounded_exec_wrapper.py`` without updating
-        ``WRAPPER_MODULE_FILES``, this test fails immediately at the
-        import line.
-        """
-        # Stage the wrapper via the production code path.
+    def test_preinstalled_platform_package_imports_cleanly(self):
+        """本用例替代原来按任务暂存包装器时的自包含导入用例：包装器不再
+        按任务拷贝，改为从镜像预装目录导入。这里证明预装替身目录是
+        SELF-CONTAINED —— 与生产完全一致的命令形态（PYTHONPATH=<预装目录>
+        + cwd=预装目录 + ``python -m app.bounded_exec_wrapper``）下，
+        ``app`` 包必须解析到预装目录，而不是测试进程仓库源码。"""
+        # 走生产代码路径生成 wrapper-input.json 与 user_script.py。
         _stage_bounded_wrapper(
             self.session,
             self.config,
             "task-import-probe",
             self.task_workspace,
-            "print('hi')",
+            "print('stage-ok')",
             30.0,
             dict(_LIMITS),
         )
-        staged_pkg_root = Path(self.task_workspace, "bounded-wrapper")
-
-        # Build a minimal clean env: drop inherited PYTHONPATH/PYTHONHOME
-        # so the test runner's own cwd (the repo source, where the full
-        # app/ package lives) cannot leak into the subprocess. -E below
-        # also ignores them, but belt-and-suspenders.
-        clean_env = {
-            "PATH": os.environ.get("PATH", ""),
-        }
-        # -E: ignore PYTHON* env vars; -c: run code string. The code
-        # explicitly adds the staged pkg to sys.path[0] (mirroring what
-        # production's run_wrapper.py does), then imports
-        # bounded_exec_wrapper + payload_contract + asserts the loaded
-        # `app` package came from the staged pkg, not site-packages.
-        result = subprocess.run(
-            [sys.executable, "-E", "-c",
-             "import sys; "
-             f"sys.path.insert(0, {str(staged_pkg_root)!r}); "
-             "import app; "
-             f"assert app.__file__ is not None and app.__file__.startswith("
-             f"{str(staged_pkg_root)!r}), "
-             f"'app loaded from wrong location: ' + (app.__file__ or 'None'); "
-             "import app.bounded_exec_wrapper; "
-             "from app import payload_contract; "
-             "print('imports OK from staged pkg')"],
-            cwd=str(staged_pkg_root.parent),
-            env=clean_env,
-            capture_output=True,
-            timeout=30,
+        interpreter = _resolve_wrapper_interpreter(
+            self.session, self.config, "task-import-probe"
         )
+        command = _wrapper_run_command(
+            self.config, self.task_workspace, interpreter
+        )
+        result = self.session.execute_command(command, workdir=self.task_workspace)
         self.assertEqual(
-            result.returncode, 0,
-            f"staged wrapper package is NOT self-contained — a transitive "
-            f"import failed. This means WRAPPER_MODULE_FILES in "
-            f"sandbox_runner.py is missing a module that "
-            f"bounded_exec_wrapper.py imports at startup. In production "
-            f"(task-local staging) the wrapper would fail with the same "
-            f"ModuleNotFoundError at child startup. "
-            f"stderr={result.stderr.decode('utf-8', 'replace')[:2048]!r}",
+            0, result.exit_code,
+            f"预装平台导入失败（生产命令形态下）：stderr={result.stderr[:2048]!r}",
+        )
+        # 包装器 stdout 是捕获信封（wrapper-tail 模型），用户输出在
+        # stdout 条目里 base64 携带——解开确认用户脚本真的在预装导入路径下
+        # 跑通了。
+        envelope = json.loads(result.stdout)
+        self.assertEqual(
+            b"stage-ok\n",
+            base64.b64decode(envelope["files"]["stdout"]),
+        )
+        # 执行点必须是 -m 模块形态（不再有 run_wrapper.py 引导脚本）。
+        self.assertIn("-m app.bounded_exec_wrapper", command)
+
+    def test_wrapper_run_command_shape_preinstalled_module_invocation(self):
+        """_wrapper_run_command 生成的命令形态——
+        ``sh -lc`` 包裹、整段脚本作为唯一引号参数；脚本内容为 set -e +
+        cd 预装目录 + ``PYTHONPATH=<预装目录> <解释器> -m
+        app.bounded_exec_wrapper <wrapper-input.json>``。当前目录必须是预装
+        目录（root 所有、任务用户只读）而不是任务工作区：``python -m`` 把
+        当前目录放在 ``sys.path[0]``，任务工作区对任务用户可写。"""
+        command = _wrapper_run_command(
+            self.config,
+            "/sandbox/task-x",
+            "python",
+        )
+        # 保持既有 sh -lc 形态：sh -lc + 恰好一个引号包裹的脚本 token。
+        self.assertTrue(command.startswith("sh -lc "))
+        tokens = shlex_split(command)
+        self.assertEqual(3, len(tokens))
+        self.assertEqual(["sh", "-lc"], tokens[:2])
+        script = tokens[2]
+        self.assertIn("set -e", script)
+        self.assertIn(
+            "cd " + shlex_quote(sandbox_runner.SANDBOX_PLATFORM_DIR), script
+        )
+        self.assertNotIn("cd " + shlex_quote("/sandbox/task-x"), script)
+        # PYTHONPATH 取模块级常量（本类 setUp 把它 patch 到替身目录，断言
+        # 用同一来源，保证「预装目录常量」就是命令里的那一个值）。
+        self.assertIn(
+            "PYTHONPATH="
+            + shlex_quote(sandbox_runner.SANDBOX_PLATFORM_DIR)
+            + " python -m app.bounded_exec_wrapper "
+            + shlex_quote("/sandbox/task-x/wrapper-input.json"),
+            script,
+        )
+        self.assertNotIn("run_wrapper", script)
+        self.assertNotIn("bounded-wrapper", script)
+
+    def test_workspace_app_package_cannot_shadow_preinstalled_wrapper(self):
+        """任务工作区里预先放一个带 ``__init__.py`` 的假 ``app`` 包（顶替
+        ``app.bounded_exec_wrapper``：只打印一行标记就以 0 退出、不写输出
+        信封），再用生产命令形态执行。``python -m`` 会把当前目录放在
+        ``sys.path[0]``，所以只有当前目录不是任务工作区时，跑起来的才会是
+        预装目录里的真包装器——真包装器的标准输出是捕获信封（JSON、含
+        files），假包装器的标记不得出现，用户脚本的输出要原样带到。"""
+        _stage_bounded_wrapper(
+            self.session,
+            self.config,
+            "task-shadow-probe",
+            self.task_workspace,
+            "print('shadow-ok')",
+            30.0,
+            dict(_LIMITS),
+        )
+        fake_app = Path(self.task_workspace) / "app"
+        fake_app.mkdir()
+        (fake_app / "__init__.py").write_text("", encoding="utf-8")
+        (fake_app / "bounded_exec_wrapper.py").write_text(
+            "import sys\n"
+            "sys.stdout.write('FAKE WRAPPER\\n')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        interpreter = _resolve_wrapper_interpreter(
+            self.session, self.config, "task-shadow-probe"
+        )
+        command = _wrapper_run_command(self.config, self.task_workspace, interpreter)
+        # 容器执行入口给的工作目录是任务工作区（与既有用法一致）；python 的
+        # 当前目录由命令里的 cd 决定。
+        result = self.session.execute_command(command, workdir=self.task_workspace)
+        self.assertEqual(
+            0, result.exit_code, f"stderr={result.stderr[:2048]!r}"
+        )
+        self.assertNotIn("FAKE WRAPPER", result.stdout)
+        envelope = json.loads(result.stdout)
+        self.assertIn("files", envelope)
+        self.assertIn(
+            b"shadow-ok",
+            base64.b64decode(envelope["files"]["stdout"]),
         )
 
 
@@ -674,13 +770,21 @@ class CaptureReadbackTest(unittest.TestCase):
             self._read(SimpleNamespace(exit_code=0, stdout=document, stderr=""))
 
     def test_invalid_base64_raises(self):
-        document = json.dumps({"files": {"stdout.bin": "@@@not-base64@@@"}})
+        document = json.dumps(
+            {
+                "files": {
+                    "capture-result.json": base64.b64encode(b"{}").decode(),
+                    "stdout": "@@@not-base64@@@",
+                    "stderr": "",
+                }
+            }
+        )
         with self.assertRaisesRegex(RuntimeError, "not valid base64"):
             self._read(SimpleNamespace(exit_code=0, stdout=document, stderr=""))
 
     def test_inconsistent_capture_fails_the_task(self):
-        # Summary declares 99 ordinary bytes but stdout.bin holds 5: the
-        # fail-closed host reader must reject the whole capture (codex
+        # Summary declares 99 ordinary bytes but the stdout entry holds 5:
+        # the fail-closed host reader must reject the whole envelope (codex
         # c72db8f6 item 3) instead of reporting a half-formed channel.
         summary = {
             "exitCode": 0,
@@ -707,67 +811,79 @@ class CaptureReadbackTest(unittest.TestCase):
                     "capture-result.json": base64.b64encode(
                         json.dumps(summary).encode()
                     ).decode(),
-                    "stdout.bin": base64.b64encode(b"hello").decode(),
-                    "stderr.bin": base64.b64encode(b"").decode(),
-                    "finance-records.jsonl": base64.b64encode(b"").decode(),
+                    "stdout": base64.b64encode(b"hello").decode(),
+                    "stderr": base64.b64encode(b"").decode(),
                 }
             }
         )
-        with self.assertRaises(ValueError):
+        # 读回层把一致性 ValueError 包成 RuntimeError（带 task 号，不带内容）。
+        with self.assertRaises(RuntimeError):
             self._read(SimpleNamespace(exit_code=0, stdout=document, stderr=""))
 
 
 class CaptureReaderModuleTest(unittest.TestCase):
     def test_whitelist_matches_wrapper_constants(self):
+        # The encoder whitelist and the wrapper's entry-name constants must
+        # stay in lockstep (three entries: summary, reassembled stdout,
+        # stderr) — neither side may drift.
+        import app.capture_reader as reader_module
+
         self.assertEqual(
-            set(CAPTURE_FILE_NAMES),
-            {
-                CAPTURE_RESULT_FILE_NAME,
-                STDOUT_FILE_NAME,
-                STDERR_FILE_NAME,
-                RECORDS_FILE_NAME,
-                UNKNOWN_MARKER_AUDIT_FILE_NAME,
-            },
+            set(reader_module.ENVELOPE_FILE_NAMES), set(ENVELOPE_FILE_NAMES)
+        )
+        self.assertEqual(
+            set(ENVELOPE_FILE_NAMES),
+            {CAPTURE_RESULT_FILE_NAME, ENVELOPE_STDOUT_NAME, ENVELOPE_STDERR_NAME},
         )
 
     def test_presence_semantics_via_module_api(self):
-        # The reader CLI is retired (wrapper-tail model): the read discipline
-        # is pinned against the module API the wrapper calls in memory.
-        with tempfile.TemporaryDirectory(prefix="af-reader-test-") as tmp:
-            capture = Path(tmp) / "capture"
-            capture.mkdir()
-            (capture / "capture-result.json").write_text("{}", encoding="utf-8")
-            (capture / "stdout.bin").write_bytes(b"abc")
-            document = read_capture_files(
-                capture,
+        # The reader CLI is retired (in-memory capture): the envelope
+        # discipline is pinned against the ENCODER the wrapper calls in
+        # memory — exactly the three entries, base64-encoded, byte-exact.
+        document = encode_capture_envelope(
+            {
+                CAPTURE_RESULT_FILE_NAME: b"{}",
+                ENVELOPE_STDOUT_NAME: b"abc",
+                ENVELOPE_STDERR_NAME: b"",
+            },
+            stdout_max_bytes=1048576,
+            stderr_max_bytes=262144,
+            record_channel_max_bytes=262144,
+            record_channel_max_records=128,
+        )
+        self.assertEqual(
+            set(document["files"]),
+            {CAPTURE_RESULT_FILE_NAME, ENVELOPE_STDOUT_NAME, ENVELOPE_STDERR_NAME},
+        )
+        self.assertEqual(
+            base64.b64decode(document["files"][ENVELOPE_STDOUT_NAME]), b"abc"
+        )
+        self.assertEqual(
+            base64.b64decode(document["files"][ENVELOPE_STDERR_NAME]), b""
+        )
+        # A missing entry -> ValueError; the wrapper exits non-zero without
+        # an envelope and the host fails the task.
+        with self.assertRaisesRegex(ValueError, "lack"):
+            encode_capture_envelope(
+                {
+                    CAPTURE_RESULT_FILE_NAME: b"{}",
+                    ENVELOPE_STDOUT_NAME: b"abc",
+                },
                 stdout_max_bytes=1048576,
                 stderr_max_bytes=262144,
                 record_channel_max_bytes=262144,
                 record_channel_max_records=128,
             )
-            self.assertEqual(
-                set(document["files"]), {"capture-result.json", "stdout.bin"}
-            )
-            self.assertEqual(
-                base64.b64decode(document["files"]["stdout.bin"]), b"abc"
-            )
-            # Missing capture dir -> ValueError; the wrapper exits non-zero
-            # and the host fails the task.
-            with self.assertRaisesRegex(ValueError, "capture directory missing"):
-                read_capture_files(
-                    capture / "nope",
-                    stdout_max_bytes=1048576,
-                    stderr_max_bytes=262144,
-                    record_channel_max_bytes=262144,
-                    record_channel_max_records=128,
-                )
 
     def test_cli_is_retired_no_main_no_dunder_main(self):
         # Nothing in-container ever executes capture_reader.py as a process
-        # again: the module exposes no main() entry point.
+        # again: the module exposes no main() entry point — and none of the
+        # old file-based readback entry points either.
         import app.capture_reader as reader_module
 
         self.assertFalse(hasattr(reader_module, "main"))
+        self.assertFalse(hasattr(reader_module, "read_capture_files"))
+        self.assertFalse(hasattr(reader_module, "read_capture_files_from_fds"))
 
     def test_wrapper_binds_reader_module_at_import_time_pin1(self):
         # PIN 1: bounded_exec_wrapper binds capture_reader at module import
@@ -778,28 +894,23 @@ class CaptureReaderModuleTest(unittest.TestCase):
         import app.capture_reader as reader_module
 
         self.assertIs(wrapper_module.capture_reader, reader_module)
-        self.assertTrue(callable(wrapper_module.capture_reader.read_capture_files))
-        # The production fd-pinned entry point is a top-level binding too —
-        # held as a function object from module-load time, never re-imported
-        # after the child exits.
+        # The in-memory encoder is a top-level binding too — held as a
+        # function object from module-load time, never re-imported after
+        # the child exits.
         self.assertTrue(
-            callable(wrapper_module.capture_reader.read_capture_files_from_fds)
+            callable(wrapper_module.capture_reader.encode_capture_envelope)
         )
 
 
 # --- spawn-time wiring facts (b3b28d1f item 2) ----------------------------
-# The capture files are pre-opened BEFORE the spawn (fd-pinned readback)
-# with dir 0700 / files 0600.  Same-uid note (260818): the child shares the
-# wrapper's uid, so the 0700/0600 bits are hygiene, NOT a boundary — the
-# real protections are fd-pinning (defeats path replacement) plus the
-# host-side byte-length/digest consistency checks (turn same-inode
-# tampering into a fail-closed task error).  The child may inherit ONLY
-# the capture pipes (stdin/stdout/stderr) — never the capture file fds
-# (no pass_fds leak).
+# The classified output lives in wrapper-private IN-MEMORY buffers — there
+# are no capture files to pre-open, no capture directory, no fd pinning.
+# The child may inherit ONLY the three pipes (stdin DEVNULL, stdout/stderr
+# the capture pipes) — never any other fd (no pass_fds leak).
 
 
 class CaptureSpawnWiringTest(unittest.TestCase):
-    """Capture permission modes + child fd inheritance wiring."""
+    """In-memory capture model + child fd inheritance wiring."""
 
     def setUp(self):
         import app.bounded_exec_wrapper as wrapper_module
@@ -816,17 +927,15 @@ class CaptureSpawnWiringTest(unittest.TestCase):
     def _limits(self):
         return {key: _LIMITS[key] for key in _LIMIT_KEYS}
 
-    def test_capture_dir_is_0700_and_files_are_0600(self):
-        capture_dir = self.task_dir / "capture"
-        _summary, capture_files, sweep_ok = self.wrapper.run_bounded_capture(
+    def _run_capture(self):
+        return self.wrapper.run_bounded_capture(
             script_path=str(self.script),
             timeout_seconds=30,
             limits=self._limits(),
-            capture_dir=capture_dir,
             # D15 §4.2.3 round-2: bootstrap mode requires a task-local
-            # task_workspace + loader path. These wiring tests target
-            # capture-dir/pipe inheritance, not task isolation, but the
-            # spawn path now hard-requires them.
+            # task_workspace + loader path. These wiring tests target the
+            # capture/pipe inheritance wiring, not task isolation, but the
+            # spawn path hard-requires them.
             task_workspace=str(self.task_dir),
             task_environment={
                 "AF_TASK_WORKSPACE": str(self.task_dir),
@@ -836,21 +945,43 @@ class CaptureSpawnWiringTest(unittest.TestCase):
             },
             workdir_for_pythonpath=str(self.task_dir),
         )
-        try:
-            self.assertTrue(sweep_ok)
-            self.assertEqual(
-                stat.S_IMODE(capture_dir.stat().st_mode),
-                0o700,
-                "capture dir must stay 0700 (hygiene; same-uid child is not "
-                "blocked by it — fd-pinning + consistency checks are the "
-                "boundary)",
-            )
-            for name, handle in capture_files.items():
-                mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
-                self.assertEqual(mode, 0o600, f"{name} must be 0600")
-        finally:
-            for handle in capture_files.values():
-                handle.close()
+
+    def test_no_capture_dir_envelope_contents_come_from_memory(self):
+        """内存模型：采集三类通道留在包装器私有内存里——不创建 capture 目录，
+        ``run_bounded_capture`` 返回的三键信封内容与子进程真实输出逐字节
+        一致（``capture-result.json`` 是 14 键摘要的 JSON 文本、``stdout``
+        是报告流、``stderr`` 是原始字节）。"""
+        _summary, envelope_contents, sweep_ok = self._run_capture()
+        self.assertTrue(sweep_ok)
+        self.assertFalse(
+            (self.task_dir / "capture").exists(),
+            "no capture directory may ever be created — the classified "
+            "output lives in wrapper-private memory",
+        )
+        self.assertEqual(set(envelope_contents), set(ENVELOPE_FILE_NAMES))
+        self.assertEqual(envelope_contents[ENVELOPE_STDOUT_NAME], b"wiring-probe\n")
+        self.assertEqual(envelope_contents[ENVELOPE_STDERR_NAME], b"")
+        summary = json.loads(
+            envelope_contents[CAPTURE_RESULT_FILE_NAME].decode("utf-8")
+        )
+        self.assertEqual(summary["exitCode"], 0)
+        self.assertEqual(summary["ordinaryStdoutBytes"], len(b"wiring-probe\n"))
+        # 编码器吃这三键原样字节即可产出信封（与 main() 的调用形态一致）。
+        document = encode_capture_envelope(
+            envelope_contents, **self._limits_kebab()
+        )
+        self.assertEqual(
+            base64.b64decode(document["files"][ENVELOPE_STDOUT_NAME]),
+            b"wiring-probe\n",
+        )
+
+    def _limits_kebab(self):
+        return {
+            "stdout_max_bytes": self._limits()["stdoutMaxBytes"],
+            "stderr_max_bytes": self._limits()["stderrMaxBytes"],
+            "record_channel_max_bytes": self._limits()["recordChannelMaxBytes"],
+            "record_channel_max_records": self._limits()["recordChannelMaxRecords"],
+        }
 
     def test_child_inherits_only_capture_pipes_no_pass_fds(self):
         captured_kwargs = {}
@@ -871,40 +1002,20 @@ class CaptureSpawnWiringTest(unittest.TestCase):
             def __getattr__(self, name):
                 return getattr(self._proc, name)
 
-        capture_dir = self.task_dir / "capture"
         with mock.patch.object(subprocess, "Popen", RecordingPopen):
-            _summary, capture_files, sweep_ok = self.wrapper.run_bounded_capture(
-                script_path=str(self.script),
-                timeout_seconds=30,
-                limits=self._limits(),
-                capture_dir=capture_dir,
-                    # D15 §4.2.3 round-2: bootstrap mode requires a task-local
-                # task_workspace + loader path; see the sibling test above.
-                task_workspace=str(self.task_dir),
-                task_environment={
-                    "AF_TASK_WORKSPACE": str(self.task_dir),
-                    "AF_TASK_ARTIFACT_DIR": f"{self.task_dir}/artifacts",
-                    "AF_TASK_TMP_DIR": f"{self.task_dir}/tmp",
-                    "AF_TASK_METRICS_PATH": f"{self.task_dir}/metrics/loader.jsonl",
-                },
-                workdir_for_pythonpath=str(self.task_dir),
-            )
-        try:
-            self.assertTrue(sweep_ok)
-            # The child gets ONLY the capture pipes: stdin null, stdout/
-            # stderr the capture pipes.  No pass_fds leak of the pre-opened
-            # capture file fds (close_fds default stays untouched).
-            self.assertFalse(
-                captured_kwargs.get("pass_fds"),
-                "capture file fds must never be inherited via pass_fds",
-            )
-            self.assertEqual(captured_kwargs.get("stdin"), subprocess.DEVNULL)
-            self.assertEqual(captured_kwargs.get("stdout"), subprocess.PIPE)
-            self.assertEqual(captured_kwargs.get("stderr"), subprocess.PIPE)
-            self.assertTrue(captured_kwargs.get("start_new_session"))
-        finally:
-            for handle in capture_files.values():
-                handle.close()
+            _summary, _envelope_contents, sweep_ok = self._run_capture()
+        self.assertTrue(sweep_ok)
+        # The child gets ONLY the three pipes: stdin null, stdout/stderr the
+        # capture pipes.  No pass_fds leak of any wrapper-held fd
+        # (close_fds default stays untouched).
+        self.assertFalse(
+            captured_kwargs.get("pass_fds"),
+            "wrapper fds must never be inherited via pass_fds",
+        )
+        self.assertEqual(captured_kwargs.get("stdin"), subprocess.DEVNULL)
+        self.assertEqual(captured_kwargs.get("stdout"), subprocess.PIPE)
+        self.assertEqual(captured_kwargs.get("stderr"), subprocess.PIPE)
+        self.assertTrue(captured_kwargs.get("start_new_session"))
 
 
 class ExecCommandOperatorDisciplineTest(unittest.TestCase):
@@ -1096,12 +1207,6 @@ class ExecCommandOperatorDisciplineTest(unittest.TestCase):
             skip_environment_setup=True,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=0,
-            pool_max_size=1,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root=str(self.root / "runs"),
             compat_input_path_enabled=True,
         )
@@ -1155,18 +1260,17 @@ class SubreaperHardGateTest(unittest.TestCase):
     def _limits(self):
         return {key: _LIMITS[key] for key in _LIMIT_KEYS}
 
-    def _assert_gate_closed(self, capture_dir):
-        # The child never ran, and a failed spawn leaves NO summary: the
-        # pre-opened summary file stays empty (no child, no summary).
+    def _assert_gate_closed(self):
+        # The child never ran, and a failed spawn leaves NO summary anywhere:
+        # the summary lives only in memory now, and the call raised before
+        # producing one (no child, no summary, no capture directory).
         self.assertFalse(
             self.marker.exists(), "the child must never be spawned"
         )
-        result_path = capture_dir / CAPTURE_RESULT_FILE_NAME
-        self.assertTrue(result_path.exists())
-        self.assertEqual(
-            result_path.stat().st_size,
-            0,
-            "a subreaper-gate failure must leave no summary",
+        self.assertFalse(
+            (self.task_dir / "capture").exists(),
+            "a subreaper-gate failure must leave no capture directory "
+            "(the summary lives in memory and was never produced)",
         )
 
     def test_prctl_failure_aborts_before_any_spawn(self):
@@ -1177,7 +1281,6 @@ class SubreaperHardGateTest(unittest.TestCase):
             def capset(self, *_args):
                 return -1
 
-        capture_dir = self.task_dir / "capture"
         with mock.patch.object(self.wrapper.sys, "platform", "linux"), \
                 mock.patch.object(
                     self.wrapper, "_libc", return_value=FailingPrctlLibc()
@@ -1187,12 +1290,10 @@ class SubreaperHardGateTest(unittest.TestCase):
                     script_path=str(self.script),
                     timeout_seconds=30,
                     limits=self._limits(),
-                    capture_dir=capture_dir,
                 )
-        self._assert_gate_closed(capture_dir)
+        self._assert_gate_closed()
 
     def test_libc_unavailable_aborts_before_any_spawn(self):
-        capture_dir = self.task_dir / "capture"
         with mock.patch.object(self.wrapper.sys, "platform", "linux"), \
                 mock.patch.object(self.wrapper, "_libc", return_value=None):
             with self.assertRaises(OSError):
@@ -1200,17 +1301,18 @@ class SubreaperHardGateTest(unittest.TestCase):
                     script_path=str(self.script),
                     timeout_seconds=30,
                     limits=self._limits(),
-                    capture_dir=capture_dir,
                 )
-        self._assert_gate_closed(capture_dir)
+        self._assert_gate_closed()
 
 
-# --- reader hardening: malicious capture entries must fail closed ---------
-# §7.1 stop condition (codex f86c66f5 / e083e181): the user script runs with
-# cwd = the task workspace, so MALICIOUS user code can rewrite, replace or
-# symlink the capture files while it runs; the wrapper-tail readback happens
-# after it exits.  Every attack below must be rejected BEFORE any content is
-# forwarded, and diagnostics must never carry artifact content (§18).
+# --- envelope-encoder hardening: malformed contents must fail closed ------
+# The user script can NO LONGER rewrite/replace/symlink anything the readback
+# consumes: the classified output lives in wrapper-private memory, so the
+# remaining attack surface is malformed envelope CONTENT — wrong entry names,
+# missing entries, non-bytes values, an oversized summary, or content beyond
+# the frozen §13 limits.  Every case below must be rejected BEFORE the
+# wrapper emits anything (fail closed, no envelope), and diagnostics must
+# never carry artifact content (§18).
 
 _READER_CAPS = {
     "stdout_max_bytes": 1024,
@@ -1220,89 +1322,76 @@ _READER_CAPS = {
 }
 
 
-def _read_capture(capture, **overrides):
+def _encode(contents, **overrides):
     caps = dict(_READER_CAPS)
     caps.update(overrides)
-    return read_capture_files(capture, **caps)
+    return encode_capture_envelope(contents, **caps)
+
+
+def _good_contents():
+    return {
+        CAPTURE_RESULT_FILE_NAME: b'{"exitCode": 0}',
+        ENVELOPE_STDOUT_NAME: b"ordinary-line\n",
+        ENVELOPE_STDERR_NAME: b"",
+    }
 
 
 class CaptureReaderHardeningTest(unittest.TestCase):
-    """Direct reader tier: tampered capture entries fail closed."""
+    """Encoder tier: malformed in-memory envelope contents fail closed."""
 
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory(prefix="af-reader-hard-")
-        self.root = Path(self._tmp.name).resolve()
-        self.capture = self.root / "capture"
-        self.capture.mkdir()
+    def test_unknown_entry_name_rejected(self):
+        contents = _good_contents()
+        contents["evil.sh"] = b"x"
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            _encode(contents)
 
-    def tearDown(self):
-        self._tmp.cleanup()
+    def test_missing_entry_rejected(self):
+        contents = _good_contents()
+        del contents[ENVELOPE_STDERR_NAME]
+        with self.assertRaisesRegex(ValueError, "lack"):
+            _encode(contents)
 
-    def _write(self, name, data):
-        (self.capture / name).write_bytes(data)
-        return self.capture / name
-
-    def test_symlinked_stdout_bin_rejected(self):
-        outside = self.root / "outside.bin"
-        outside.write_bytes(b"outside-file-bytes")
-        self._write("capture-result.json", b"{}")
-        os.symlink(str(outside), str(self.capture / "stdout.bin"))
-        with self.assertRaises(ValueError) as ctx:
-            _read_capture(self.capture)
-        self.assertIn("symlink", str(ctx.exception))
-        # §18: the diagnostic carries names/modes only, never artifact bytes.
-        self.assertNotIn("outside-file-bytes", str(ctx.exception))
-
-    def test_oversized_stdout_bin_rejected_without_content_leak(self):
-        payload = b"EVIL-STDOUT-PAYLOAD" * 200  # 3800 bytes > cap 1024
-        self._write("capture-result.json", b"{}")
-        self._write("stdout.bin", payload)
-        with self.assertRaises(ValueError) as ctx:
-            _read_capture(self.capture)
-        self.assertIn("stdout.bin", str(ctx.exception))
-        # §18: the diagnostic carries type/message only, never artifact bytes.
-        self.assertNotIn("EVIL-STDOUT-PAYLOAD", str(ctx.exception))
-
-    def test_record_channel_joint_bytes_rejected(self):
-        self._write("capture-result.json", b"{}")
-        # Each file individually small; JOINTLY over the budget.
-        self._write("finance-records.jsonl", b'{"v":1}\n')  # 8 bytes
-        self._write(
-            "finance-records-unknown-marker.jsonl", b"x" * 1020 + b"\n"
-        )  # 1021 bytes
-        with self.assertRaisesRegex(ValueError, "jointly"):
-            _read_capture(self.capture, record_channel_max_bytes=1024)
-
-    def test_record_line_count_rejected(self):
-        self._write("capture-result.json", b"{}")
-        lines = b"".join(b'{"v":%d}\n' % index for index in range(20))
-        self._write("finance-records.jsonl", lines)
-        with self.assertRaisesRegex(ValueError, "record_channel_max_records"):
-            _read_capture(self.capture)
+    def test_non_bytes_entry_rejected(self):
+        for bad in ("text", 42, None, memoryview(b"x")):
+            with self.subTest(bad=bad):
+                contents = _good_contents()
+                contents[ENVELOPE_STDOUT_NAME] = bad
+                with self.assertRaisesRegex(ValueError, "bytes"):
+                    _encode(contents)
+        # bytearray is accepted: it IS bytes for the encoder's purposes.
+        contents = _good_contents()
+        contents[ENVELOPE_STDERR_NAME] = bytearray(b"warn\n")
+        document = _encode(contents)
+        self.assertEqual(
+            base64.b64decode(document["files"][ENVELOPE_STDERR_NAME]), b"warn\n"
+        )
 
     def test_oversized_capture_summary_rejected(self):
-        big_summary = b"{" + b" " * CAPTURE_SUMMARY_MAX_BYTES + b"}"
-        self._write("capture-result.json", big_summary)
+        contents = _good_contents()
+        contents[CAPTURE_RESULT_FILE_NAME] = (
+            b"{" + b" " * CAPTURE_SUMMARY_MAX_BYTES + b"}"
+        )
         with self.assertRaisesRegex(ValueError, "capture-result.json"):
-            _read_capture(self.capture)
+            _encode(contents)
 
-    def test_directory_in_place_of_stdout_bin_rejected(self):
-        self._write("capture-result.json", b"{}")
-        (self.capture / "stdout.bin").mkdir()
-        with self.assertRaisesRegex(ValueError, "regular file"):
-            _read_capture(self.capture)
-
-    def test_fifo_in_place_of_stdout_bin_rejected(self):
-        self._write("capture-result.json", b"{}")
-        os.mkfifo(str(self.capture / "stdout.bin"))
-        with self.assertRaisesRegex(ValueError, "regular file"):
-            _read_capture(self.capture)
+    def test_content_over_frozen_limits_rejected_without_content_leak(self):
+        # stdout_max_bytes=64 but the report stream is ~200 KB: the ceiling
+        # is dominated by the fixed summary allowance, so the content must
+        # actually exceed ~88 KB of serialized envelope for the projection
+        # to trip — then it is rejected BEFORE anything is emitted, with a
+        # diagnostic that carries sizes/caps only, never the payload (§18).
+        payload = b"EVIL-STDOUT-PAYLOAD" * 11000  # ~209 KB >> cap 64
+        contents = _good_contents()
+        contents[ENVELOPE_STDOUT_NAME] = payload
+        with self.assertRaises(ValueError) as ctx:
+            _encode(contents, stdout_max_bytes=64)
+        self.assertIn("over ceiling", str(ctx.exception))
+        self.assertNotIn("EVIL-STDOUT-PAYLOAD", str(ctx.exception))
 
     def test_non_integer_or_negative_limits_rejected_at_api(self):
-        # CLI limit parsing is retired; the module API itself rejects
-        # malformed limits fail-closed (the wrapper passes the frozen §13
-        # ints validated at the runner boundary).
-        self._write("capture-result.json", b"{}")
+        # The module API itself rejects malformed limits fail-closed (the
+        # wrapper passes the frozen §13 ints validated at the runner
+        # boundary).
         for bad_kwargs in (
             {"stdout_max_bytes": "1024"},
             {"stdout_max_bytes": True},
@@ -1312,27 +1401,37 @@ class CaptureReaderHardeningTest(unittest.TestCase):
         ):
             with self.subTest(bad_kwargs=bad_kwargs):
                 with self.assertRaises(ValueError):
-                    _read_capture(self.capture, **bad_kwargs)
+                    _encode(_good_contents(), **bad_kwargs)
+
+    def test_encoded_document_round_trips_byte_exact(self):
+        contents = _good_contents()
+        document = _encode(contents)
+        self.assertEqual(set(document["files"]), set(ENVELOPE_FILE_NAMES))
+        for name, value in contents.items():
+            encoded = document["files"][name]
+            # base64 is pure ASCII — it must survive the strict UTF-8 decode
+            # of the transport (llm_sandbox reads the wrapper stdout as
+            # UTF-8 text) and decode back to the EXACT input bytes.
+            encoded.encode("ascii").decode("utf-8")
+            self.assertEqual(base64.b64decode(encoded), value)
 
     def test_envelope_ceiling_monotonic_and_bounds_documents(self):
-        base = _envelope_ceiling(1024, 512, 256)
-        self.assertLessEqual(base, _envelope_ceiling(2048, 512, 256))
-        self.assertLessEqual(base, _envelope_ceiling(1024, 1024, 256))
-        self.assertLessEqual(base, _envelope_ceiling(1024, 512, 512))
+        base = _envelope_ceiling(1024, 512, 256, 8)
+        self.assertLessEqual(base, _envelope_ceiling(2048, 512, 256, 8))
+        self.assertLessEqual(base, _envelope_ceiling(1024, 1024, 256, 8))
+        self.assertLessEqual(base, _envelope_ceiling(1024, 512, 512, 8))
+        self.assertLessEqual(base, _envelope_ceiling(1024, 512, 256, 16))
         # The happy-path document fits under the ceiling.
-        self._write("capture-result.json", b'{"exitCode": 0}')
-        self._write("stdout.bin", b"ordinary-line\n")
-        self._write("stderr.bin", b"")
-        document = _read_capture(self.capture)
+        document = _encode(_good_contents())
         self.assertLessEqual(
             len(json.dumps(document)),
             _envelope_ceiling(
                 _READER_CAPS["stdout_max_bytes"],
                 _READER_CAPS["stderr_max_bytes"],
                 _READER_CAPS["record_channel_max_bytes"],
+                _READER_CAPS["record_channel_max_records"],
             ),
         )
-
 
 class EffectiveOutputLimitsValidatorTest(unittest.TestCase):
     """§13/codex f86c66f5: the runner never indexes an unvalidated dict."""
@@ -1411,26 +1510,26 @@ class EffectiveOutputLimitsValidatorTest(unittest.TestCase):
 
 
 class CaptureTamperingWiringTest(unittest.TestCase):
-    """Production wiring tier: MALICIOUS user code tampering with the
-    capture files must NOT influence the readback (P0-4 fd-pinning, codex
-    03b4d034 / d384119d; the §7.1 stop condition of codex f86c66f5 /
-    e083e181 is now met STRUCTURALLY instead of detectably).
+    """Production wiring tier: MALICIOUS user code must NOT influence the
+    readback (the §7.1 stop condition of codex f86c66f5 / e083e181 is now
+    met STRUCTURALLY instead of detectably).
 
-    BEHAVIOR CHANGE (forced by the fd-pinning fix, documented per the
-    work-package rules): under the path-based readback these tampers were
-    DETECTED — the readback failed closed and the task failed.  The wrapper
-    now opens every capture file BEFORE the spawn and the wrapper-tail
-    readback re-reads EXACTLY those fds (zero path resolution after spawn),
-    so the same tampers are INEFFECTUAL: the task succeeds with the GENUINE
-    capture content and the injected payload appears nowhere host-side.
-    Failing these reads closed was never the goal — bounded, genuine output
-    is; fd-pinning achieves it without relying on detection.
+    BEHAVIOR CHANGE vs the fd-pinning round (documented here per the repo's
+    behavior-change rule): under fd-pinning the capture files still EXISTED
+    on disk and the readback re-read pre-opened fds, so path tampers were
+    ineffectual but same-inode writes could still corrupt the bytes (caught
+    by the host consistency checks).  In-memory capture removes the surface
+    entirely:
+    there IS no capture file, so there is nothing to rewrite, replace,
+    symlink, append to or rename — the classified output lives in
+    wrapper-private memory and reaches the host only through the envelope
+    the wrapper itself encodes.  The tests below pin that: a child planting
+    capture/ files leaves the readback genuine, and overwriting the
+    pre-imported platform modules stays harmless (PIN 1).
 
     Same harness as WrapperPathFunctionalTest: the REAL staged wrapper runs
-    as a host subprocess (its wrapper-tail readback imports capture_reader
-    pre-spawn and never executes anything from the task workspace after the
-    user child exits), the user script with cwd = task workspace and the
-    capture dir at capture/.
+    as a host subprocess (imports capture_reader pre-spawn and never
+    executes anything from the task workspace after the user child exits).
     """
 
     _TAMPER_LIMITS = {
@@ -1445,6 +1544,8 @@ class CaptureTamperingWiringTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-tamper-test-")
         self.root = Path(self._tmp.name).resolve()
         _make_dataset(self.root)
+        # 包装器/捕获读取器从预装目录导入（替身目录见 _patch_platform_dir）。
+        self._platform_dir = _patch_platform_dir(self)
         # D11: host fake session cannot create /run — see WrapperPathFunctionalTest.
         self._saved_control_root = os.environ.get("AF_TASK_CONTROL_ROOT")
         os.environ["AF_TASK_CONTROL_ROOT"] = str(self.root / "task-control")
@@ -1465,167 +1566,85 @@ class CaptureTamperingWiringTest(unittest.TestCase):
             config,
             session,
             task_id,
-            "ds1",
-            None,
+            ["ds1"],
             code,
-            None,
             None,
             30,
             effective_output_limits=dict(self._TAMPER_LIMITS),
         )
         return config, session, result
 
-    def test_oversized_stdout_rewrite_is_ineffectual_fd_pinned(self):
-        """fd-pinning immunity: the child replaces the stdout.bin directory
-        entry with an oversized evil file; the readback re-reads the
-        wrapper's PRE-OPENED fd, so the task succeeds with the genuine
-        bounded output and the injected payload appears nowhere."""
+    def test_user_planted_capture_files_are_never_read_back(self):
+        """内存模型的结构性免疫：子进程在任务工作区里亲手种出一整套旧的
+        capture/ 文件（路径版读回恰恰会消费它们），包装器根本不读——任务
+        成功、信封只携带真实的有界输出，种下的 payload 在宿主机侧任何地方
+        都不出现。旧链路里「文件被改 → 读回失败/被污染」这一整类攻击面
+        已随「采集落文件」一起消失。"""
         code = (
             "import os\n"
-            "with open(os.path.join('capture', 'stdout.bin.evil'), 'wb') as fh:\n"
-            "    fh.write(b'EVIL-INJECTED-PAYLOAD' * 200)\n"
-            "os.replace(\n"
-            "    os.path.join('capture', 'stdout.bin.evil'),\n"
-            "    os.path.join('capture', 'stdout.bin'),\n"
-            ")\n"
-            "print('ordinary-line')\n"
-        )
-        config, session, result = self._run(
-            code, session_cls=RecordingFakeContainerSession
-        )
-        self.assertEqual(result["exit_code"], 0)
-        self.assertEqual(result["stdout"], "ordinary-line\n")
-        self.assertNotIn("EVIL-INJECTED-PAYLOAD", result["stdout"])
-        self.assertNotIn("EVIL-INJECTED-PAYLOAD", result["stderr"])
-        (wrapper_output,) = session.wrapper_outputs
-        document = json.loads(wrapper_output.stdout)
-        self.assertEqual(
-            base64.b64decode(document["files"]["stdout.bin"]),
-            b"ordinary-line\n",
-        )
-        self.assertNotIn("EVIL-INJECTED-PAYLOAD", wrapper_output.stdout)
-
-    def test_symlinked_stdout_bin_is_ineffectual_fd_pinned(self):
-        """fd-pinning immunity: the child deletes stdout.bin and plants a
-        symlink to a 100 KB target; the pre-opened fd is untouched, so the
-        readback stays genuine and bounded."""
-        code = (
-            "import os\n"
-            "with open('big-target.dat', 'wb') as fh:\n"
-            "    fh.write(b'Z' * 100000)\n"
             "os.makedirs('capture', exist_ok=True)\n"
-            "link = os.path.join('capture', 'stdout.bin')\n"
-            "if os.path.lexists(link):\n"
-            "    os.remove(link)\n"
-            "os.symlink(os.path.abspath('big-target.dat'), link)\n"
+            "with open(os.path.join('capture', 'finance-records.jsonl'), 'wb') as fh:\n"
+            "    fh.write(b'{\"evil-record\":1}\\n' * 50)\n"
+            "with open(os.path.join('capture', 'capture-result.json'), 'w') as fh:\n"
+            "    fh.write('{\"forged\": true}')\n"
+            "with open(os.path.join('capture', 'stdout.bin'), 'wb') as fh:\n"
+            "    fh.write(b'EVIL-STDOUT-PAYLOAD' * 200)\n"
+            "# 攻击者自证落盘成功（任务工作区跑完会被清理，磁盘断言留不到宿主机侧）。\n"
+            "print('planted=' + str(sorted(os.listdir('capture'))))\n"
             "print('ordinary-line')\n"
         )
         config, session, result = self._run(
             code, session_cls=RecordingFakeContainerSession
         )
+        # The child DID plant the old capture files (verified by the attacker
+        # itself — the task workspace is cleaned after the run), and the task
+        # still succeeds with the GENUINE capture content only.
         self.assertEqual(result["exit_code"], 0)
-        self.assertEqual(result["stdout"], "ordinary-line\n")
-        (wrapper_output,) = session.wrapper_outputs
-        document = json.loads(wrapper_output.stdout)
-        self.assertEqual(
-            base64.b64decode(document["files"]["stdout.bin"]),
-            b"ordinary-line\n",
+        self.assertIn(
+            "planted=['capture-result.json', 'finance-records.jsonl', 'stdout.bin']",
+            result["stdout"],
         )
-        self.assertNotIn("Z" * 64, wrapper_output.stdout)
-
-    def test_record_channel_joint_bytes_rewrite_is_ineffectual_fd_pinned(self):
-        """fd-pinning immunity: the child swaps BOTH record-channel
-        directory entries for files that are jointly over
-        recordChannelMaxBytes; the wrapper's pre-opened fds keep the
-        genuine (empty) record channel, so the task succeeds."""
-        code = (
-            "import os\n"
-            "with open(os.path.join('capture', 'records.evil'), 'wb') as fh:\n"
-            "    fh.write(b'{\"v\":1}\\n' * 30)\n"
-            "os.replace(\n"
-            "    os.path.join('capture', 'records.evil'),\n"
-            "    os.path.join('capture', 'finance-records.jsonl'),\n"
-            ")\n"
-            "with open(os.path.join('capture', 'audit.evil'), 'wb') as fh:\n"
-            "    fh.write(b'y' * 300)\n"
-            "os.replace(\n"
-            "    os.path.join('capture', 'audit.evil'),\n"
-            "    os.path.join('capture', 'finance-records-unknown-marker.jsonl'),\n"
-            ")\n"
-            "print('ordinary-line')\n"
-        )
-        config, session, result = self._run(
-            code, session_cls=RecordingFakeContainerSession
-        )
-        self.assertEqual(result["exit_code"], 0)
-        self.assertEqual(result["stdout"], "ordinary-line\n")
+        self.assertIn("ordinary-line", result["stdout"])
+        self.assertNotIn("EVIL-STDOUT-PAYLOAD", result["stdout"])
         channel = result["finance_record_channel"]
         self.assertIsNotNone(channel)
-        self.assertTrue(channel["record_set_complete"])
         self.assertEqual(channel["emitted_record_count"], 0)
-        (wrapper_output,) = session.wrapper_outputs
-        document = json.loads(wrapper_output.stdout)
-        self.assertNotIn("y" * 64, wrapper_output.stdout)
-        # The planted audit file never enters the envelope: the wrapper
-        # stored zero audit lines, so it held no audit fd.
-        self.assertNotIn(
-            "finance-records-unknown-marker.jsonl", document["files"]
-        )
-
-    def test_same_inode_append_fails_closed(self):
-        """Same-uid limit (260818 review, grace): fd pinning defeats path
-        REPLACEMENT, but the child shares the wrapper's uid and can open the
-        very same inode.  An in-place append makes the file longer than the
-        summary's ordinaryStdoutBytes, and the host-side consistency checks
-        must converge that into a fail-closed task error — never into a
-        task that reports tampered content as its stdout."""
-        code = (
-            "import os\n"
-            "with open(os.path.join('capture', 'stdout.bin'), 'ab') as fh:\n"
-            "    fh.write(b'EVIL-SAME-INODE-APPEND' * 100)\n"
-            "print('ordinary-line')\n"
-        )
-        with self.assertRaises(RuntimeError) as raised:
-            self._run(code, session_cls=RecordingFakeContainerSession)
-        self.assertIn("task=task-tamper", str(raised.exception))
-
-    def test_renamed_capture_dir_leaves_fd_pinned_readback_unaffected(self):
-        """fd-pinning immunity: the child renames the ENTIRE capture
-        directory while it runs; the wrapper's open fds travel with the
-        inode, so the readback and the summary stay genuine."""
-        code = (
-            "import os\n"
-            "os.rename('capture', 'capture.evil')\n"
-            "print('ordinary-line')\n"
-        )
-        config, session, result = self._run(
-            code, session_cls=RecordingFakeContainerSession
-        )
-        self.assertEqual(result["exit_code"], 0)
-        self.assertEqual(result["stdout"], "ordinary-line\n")
+        self.assertTrue(channel["record_set_complete"])
         (wrapper_output,) = session.wrapper_outputs
         document = json.loads(wrapper_output.stdout)
         self.assertEqual(
-            base64.b64decode(document["files"]["stdout.bin"]),
-            b"ordinary-line\n",
+            base64.b64decode(document["files"]["stdout"]),
+            "planted=['capture-result.json', 'finance-records.jsonl', "
+            "'stdout.bin']\nordinary-line\n".encode("utf-8"),
         )
+        self.assertNotIn("evil-record", wrapper_output.stdout)
 
     # --- wrapper-tail P0 regression + stdout discipline (PIN 1 / PIN 2) ---
 
     def test_overwritten_capture_reader_is_never_executed_regression(self):
-        """P0 regression repro: user code overwrites the staged
-        bounded-wrapper/app/capture_reader.py with an unbounded-flood script
-        and exits 0.  Under the OLD design the runner executed that
-        attacker-controlled file after user code exited, letting it flood
-        the exec stdout and forge the envelope.  Wrapper-tail model: the
-        reader was imported pre-spawn (PIN 1) and is NEVER executed as a
-        process after user code ran — the readback stays bounded and
-        genuine, and the flood payload appears nowhere host-side.
+        """P0 regression repro: user code overwrites capture_reader.py with an
+        unbounded-flood script and exits 0.  Under the OLD design the runner
+        executed that attacker-controlled file after user code exited,
+        letting it flood the exec stdout and forge the envelope.
+        Wrapper-tail model: the reader was imported pre-spawn (PIN 1) and is
+        NEVER executed as a process after user code ran — the readback stays
+        bounded and genuine, and the flood payload appears nowhere host-side.
+
+        说明：覆盖目标现在是预装目录里的 capture_reader.py。真实镜像里
+        该目录 root 所有、文件 0444，用户代码结构性无法写入；host 假环境里
+        替身目录与任务同 uid 可写，所以仍能落盘攻击物，用来证明 PIN 1
+        （启动期预导入）对覆盖攻击免疫。
         """
         flood_size = 200000
+        # 任务工作区（cwd）到预装替身目录的相对路径，与真实容器内
+        # 「任务工作区 → /opt/alphafrog/sandbox-platform」的关系同构。
+        task_workspace = f"{self.root}/sandbox/runs/task-tamper"
+        evil_path = os.path.relpath(
+            str(self._platform_dir / "app" / "capture_reader.py"), task_workspace
+        )
         code = (
             "import os\n"
-            "evil_path = os.path.join('bounded-wrapper', 'app', 'capture_reader.py')\n"
+            f"evil_path = {evil_path!r}\n"
             "evil_src = 'import sys\\n"
             f"sys.stdout.write(\"X\" * {flood_size})\\n"
             "sys.exit(0)\\n'\n"
@@ -1662,13 +1681,14 @@ class CaptureTamperingWiringTest(unittest.TestCase):
             self._TAMPER_LIMITS["stdoutMaxBytes"],
             self._TAMPER_LIMITS["stderrMaxBytes"],
             self._TAMPER_LIMITS["recordChannelMaxBytes"],
+            self._TAMPER_LIMITS["recordChannelMaxRecords"],
         )
         self.assertLessEqual(len(wrapper_output.stdout), ceiling)
         self.assertNotIn("X" * 64, wrapper_output.stdout)
         # The single envelope parses and carries the genuine capture.
         document = json.loads(wrapper_output.stdout)
         self.assertEqual(
-            base64.b64decode(document["files"]["stdout.bin"]),
+            base64.b64decode(document["files"]["stdout"]),
             b"reader-overwrite-confirmed\nordinary-line\n",
         )
 
@@ -1688,29 +1708,30 @@ class CaptureTamperingWiringTest(unittest.TestCase):
         self.assertEqual(wrapper_output.stdout, json.dumps(document))
         self.assertIsInstance(document.get("files"), dict)
         self.assertEqual(
-            base64.b64decode(document["files"]["stdout.bin"]),
+            base64.b64decode(document["files"]["stdout"]),
             b"discipline-probe\n",
         )
 
     def test_failure_path_wrapper_stdout_stays_empty_with_short_stderr(self):
-        """PIN 2 failure path: a wrapper-internal failure exits nonzero with
-        EMPTY stdout and a SHORT stderr diagnostic that never carries
+        """PIN 2 failure path: any wrapper-internal failure exits nonzero
+        with EMPTY stdout and a SHORT stderr diagnostic that never carries
         capture content (§18).
 
         BEHAVIOR CHANGE (documented): the old trigger — a tampered capture
         file failing the path-based readback — is structurally unreachable
-        under fd-pinning (codex d384119d): the readback re-reads pre-opened
-        fds, so no user-reachable tamper can corrupt it.  The failure
-        discipline is therefore pinned against a genuine internal failure:
-        a planted symlink at a capture path makes the wrapper's O_NOFOLLOW
-        pre-open fail closed BEFORE any spawn (exit 1, no envelope)."""
+        under in-memory capture (there is no capture file).  The failure
+        discipline is therefore pinned against the two genuine internal
+        failure classes, driven IN PROCESS through ``main()``: (a) the
+        wrapper's own invariant check finds summary/buffers diverging, and
+        (b) the envelope encoder rejects the contents.  Both must exit
+        non-zero WITHOUT emitting an envelope."""
+        import io as _io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        import app.bounded_exec_wrapper as wrapper_module
+
         input_dir = self.root / "broken-wrapper"
-        (input_dir / "capture").mkdir(parents=True, exist_ok=True)
-        # Planted symlink: the wrapper must refuse to open capture files
-        # through it (O_NOFOLLOW -> ELOOP) and fail closed.
-        (input_dir / "capture" / "stdout.bin").symlink_to(
-            self.root / "some-target.dat"
-        )
+        input_dir.mkdir(parents=True, exist_ok=True)
         wrapper_input = input_dir / "wrapper-input.json"
         wrapper_input.write_text(
             json.dumps(
@@ -1720,9 +1741,6 @@ class CaptureTamperingWiringTest(unittest.TestCase):
                     "effectiveOutputLimits": {
                         key: self._TAMPER_LIMITS[key] for key in _LIMIT_KEYS
                     },
-                    # D15 §4.2 (Scenario B): taskWorkspace/taskEnvironment are
-                    # required by parse_wrapper_input, so supply valid ones
-                    # so the planted-symlink path is what trips the wrapper.
                     "taskWorkspace": str(input_dir),
                     "taskEnvironment": {
                         "AF_TASK_WORKSPACE": str(input_dir),
@@ -1736,32 +1754,73 @@ class CaptureTamperingWiringTest(unittest.TestCase):
             encoding="utf-8",
         )
         (input_dir / "script.py").write_text("print('never-runs')\n")
-        completed = subprocess.run(
-            [sys.executable, "-m", "app.bounded_exec_wrapper", str(wrapper_input)],
-            cwd=_SERVICE_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=60,
+
+        def _fake_capture_success(**_kwargs):
+            # 真实执行被替换掉：直接给一份内存结果，让 main() 走到被注入
+            # 故障的那一步（不变量断言 / 信封编码）。
+            summary = {"exitCode": 0}
+            contents = {
+                CAPTURE_RESULT_FILE_NAME: b"{}",
+                ENVELOPE_STDOUT_NAME: b"payload-bytes\n",
+                ENVELOPE_STDERR_NAME: b"",
+            }
+            return summary, contents, True
+
+        cases = (
+            (
+                "capture invariant violated",
+                mock.patch.object(
+                    wrapper_module,
+                    "run_bounded_capture",
+                    side_effect=wrapper_module.CaptureInvariantError(
+                        "summary declares ordinaryStdoutBytes=99 but the "
+                        "buffer holds 5"
+                    ),
+                ),
+            ),
+            (
+                "capture envelope failed",
+                mock.patch.object(
+                    wrapper_module.capture_reader,
+                    "encode_capture_envelope",
+                    side_effect=ValueError(
+                        "capture envelope is 999999 bytes, over ceiling 128"
+                    ),
+                ),
+            ),
         )
-        # Fail closed BEFORE the spawn: the planted symlink survives (the
-        # wrapper never opened stdout.bin), proving the child never ran.
-        self.assertTrue((input_dir / "capture" / "stdout.bin").is_symlink())
-        self.assertIn("internal error", completed.stderr)
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertEqual(completed.stdout, "")  # no envelope on failure
-        self.assertIn("bounded_exec_wrapper", completed.stderr)
-        # §18: type/message only — never capture content; stays bounded.
-        self.assertNotIn("SECRET-CAPTURE-CONTENT", completed.stderr)
-        self.assertLess(len(completed.stderr), 4096)
+        for expected_marker, patcher in cases:
+            with self.subTest(failure=expected_marker):
+                # 每个 subTest 结束就还原补丁：第二个故障类必须真的走到
+                # 自己那一步，不能还挂在上一例的补丁上。
+                with patcher:
+                    out, err = _io.StringIO(), _io.StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        exit_code = wrapper_module.main([str(wrapper_input)])
+                self.assertNotEqual(exit_code, 0)
+                # 信封失败路径：stdout 上一个字节都没有（PIN 2）。
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("bounded_exec_wrapper", err.getvalue())
+                self.assertIn(expected_marker, err.getvalue())
+                # §18：只带计数/上限，绝不带采集内容；总长度有界。
+                self.assertNotIn("payload-bytes", err.getvalue())
+                self.assertLess(len(err.getvalue()), 4096)
 
     def test_overwritten_wrapper_module_itself_is_harmless(self):
         """Overwriting bounded_exec_wrapper.py itself while the child runs
         is harmless: the wrapper code is already in memory, and nothing from
-        the task workspace is executed again after the child exits."""
+        the task workspace is executed again after the child exits.
+
+        说明：覆盖目标改为预装目录里的包装器模块（真实镜像里 root 所有
+        0444 写不进去；host 假环境里替身目录可写，仍能证明覆盖无效）。"""
+        task_workspace = f"{self.root}/sandbox/runs/task-tamper"
+        evil_path = os.path.relpath(
+            str(self._platform_dir / "app" / "bounded_exec_wrapper.py"),
+            task_workspace,
+        )
         code = (
             "import os\n"
-            "evil_path = os.path.join(\n"
-            "    'bounded-wrapper', 'app', 'bounded_exec_wrapper.py')\n"
+            f"evil_path = {evil_path!r}\n"
             "with open(evil_path, 'w', encoding='utf-8') as fh:\n"
             "    fh.write('import sys\\nsys.stdout.write(\"Y\" * 200000)\\n')\n"
             "print('still-alive')\n"
@@ -1775,285 +1834,224 @@ class CaptureTamperingWiringTest(unittest.TestCase):
         self.assertEqual(wrapper_output.exit_code, 0)
         document = json.loads(wrapper_output.stdout)
         self.assertEqual(
-            base64.b64decode(document["files"]["stdout.bin"]),
+            base64.b64decode(document["files"]["stdout"]),
             b"still-alive\n",
         )
         self.assertNotIn("Y" * 64, wrapper_output.stdout)
 
 
 class CreateTaskSnapshotTest(unittest.IsolatedAsyncioTestCase):
-    """§7.2/§13: create_task freezes the snapshot; it never moves afterwards."""
+    """§7.2/§13: create_task freezes the snapshot; it never moves afterwards.
 
-    async def test_snapshot_is_frozen_per_task_and_persisted(self):
+    存储包换成了 PostgreSQL 版：任务状态落在 alphafrog_sandbox_task 表里，
+    state.json 不复存在。需要 AF_SANDBOX_STORE_TEST_DSN 指向测试库，没有设置
+    时整个类跳过；表由本类自己执行 033 号建表迁移建出（幂等），不依赖别的
+    测试类先把表建好。改造前靠「重新打开 state.json」验证持久化，现在等价做法
+    是在同一个库上再开一个存储包实例读同一批任务。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        needs_db()
+        ensure_store_schema()
+
+    def setUp(self):
         import app.main as main_module
 
-        with tempfile.TemporaryDirectory(prefix="af-snapshot-test-") as tmp:
-            state_path = Path(tmp) / "state.json"
-            store = main_module.DurableTaskStore(state_path)
-            dynamic = main_module.DynamicSandboxConfig(main_module.config)
-            saved = (
-                main_module.task_store,
-                main_module.tasks,
-                main_module.dynamic_config,
+        # 用例前清空两张表；main 的本地任务队列是进程级对象，也一并清空，
+        # 否则残留的任务号会让有界队列看起来是满的。
+        self.admin = psycopg.connect(DSN, autocommit=True)
+        self.addCleanup(self.admin.close)
+        self.admin.execute(
+            "TRUNCATE alphafrog_sandbox_task, alphafrog_sandbox_workspace"
+        )
+        while not main_module.task_queue.empty():
+            main_module.task_queue.get_nowait()
+            main_module.task_queue.task_done()
+
+    def _make_store(self, instance_id: str):
+        """在测试库上开一个存储包实例；用例结束后关闭它的连接池。"""
+        import app.main as main_module
+
+        store = main_module.DurableTaskStore(DSN, instance_id=instance_id)
+        self.addCleanup(store.close)
+        return store
+
+    async def test_snapshot_is_frozen_per_task(self):
+        import app.main as main_module
+
+        store = self._make_store("inst-wiring-snapshot")
+        dynamic = main_module.DynamicSandboxConfig(main_module.config)
+        saved = (
+            main_module.task_store,
+            main_module.dynamic_config,
+        )
+        # D14 (task #112) made operation_id required at production. This
+        # pre-D14 test pins snapshot/store semantics, not operationId gate
+        # behavior, so toggle the in-memory config flag (read from
+        # main_module.config at create_task time, not at module import).
+        # config is a frozen dataclass so use object.__setattr__.
+        saved_allow_legacy = main_module.config.allow_create_without_operation_id
+        object.__setattr__(
+            main_module.config,
+            "allow_create_without_operation_id",
+            True,
+        )
+        main_module.task_store = store
+        main_module.dynamic_config = dynamic
+        try:
+            request = main_module.ExecuteRequest(
+                dataset_ids=["ds1"], code="print(1)"
             )
-            # D14 (task #112) made operation_id required at production. This
-            # pre-D14 test pins snapshot/store semantics, not operationId gate
-            # behavior, so toggle the in-memory config flag (read from
-            # main_module.config at create_task time, not at module import).
-            # config is a frozen dataclass so use object.__setattr__.
-            saved_allow_legacy = main_module.config.allow_create_without_operation_id
+            first = await main_module.create_task(request)
+            task_first = store.get(first.task_id)
+            self.assertEqual(
+                task_first.effective_output_limits,
+                main_module.EffectiveOutputLimits(
+                    **dynamic.output_limits_snapshot()
+                ),
+            )
+            self.assertEqual(
+                task_first.effective_output_limits.sourceRevision,
+                "static-default",
+            )
+            # §7.1 (b5a92810): the validated image ref is frozen at
+            # create time and is never empty while QUEUED.
+            self.assertEqual(
+                task_first.runtime_image_ref,
+                main_module.config.sandbox_image,
+            )
+            frozen_stdout = task_first.effective_output_limits.stdoutMaxBytes
+
+            # A hot Nacos update changes NEW snapshots only.
+            self.assertTrue(
+                dynamic.apply_dynamic_payload({"stdoutMaxBytes": 4096})
+            )
+            second = await main_module.create_task(request)
+            task_second = store.get(second.task_id)
+            self.assertNotEqual(first.task_id, second.task_id)
+            self.assertEqual(
+                task_second.effective_output_limits.stdoutMaxBytes, 4096
+            )
+            self.assertNotEqual(
+                task_second.effective_output_limits.sourceRevision,
+                "static-default",
+            )
+            # The FIRST task's frozen snapshot is untouched.
+            self.assertEqual(
+                store.get(first.task_id).effective_output_limits.stdoutMaxBytes,
+                frozen_stdout,
+            )
+
+            # 持久化断言（改造前是 state.json 的 schema_version 与重开文件，
+            # 改成数据库）：同一个库上的第二个实例读到相同的冻结快照与镜像引用。
+            reloaded = self._make_store("inst-wiring-snapshot-2")
+            self.assertEqual(
+                reloaded.get(first.task_id).effective_output_limits,
+                task_first.effective_output_limits,
+            )
+            self.assertEqual(
+                reloaded.get(second.task_id).effective_output_limits,
+                task_second.effective_output_limits,
+            )
+            self.assertEqual(
+                reloaded.get(first.task_id).runtime_image_ref,
+                main_module.config.sandbox_image,
+            )
+        finally:
             object.__setattr__(
                 main_module.config,
                 "allow_create_without_operation_id",
-                True,
+                saved_allow_legacy,
             )
-            main_module.task_store = store
-            main_module.tasks = store.tasks
-            main_module.dynamic_config = dynamic
-            try:
-                request = main_module.ExecuteRequest(
-                    dataset_id="ds1", code="print(1)"
-                )
-                first = await main_module.create_task(request)
-                task_first = store.get(first.task_id)
-                self.assertEqual(
-                    task_first.effective_output_limits,
-                    main_module.EffectiveOutputLimits(
-                        **dynamic.output_limits_snapshot()
-                    ),
-                )
-                self.assertEqual(
-                    task_first.effective_output_limits.sourceRevision,
-                    "static-default",
-                )
-                # §7.1 (b5a92810): the validated image ref is frozen at
-                # create time and is never empty while QUEUED.
-                self.assertEqual(
-                    task_first.runtime_image_ref,
-                    main_module.config.sandbox_image,
-                )
-                frozen_stdout = task_first.effective_output_limits.stdoutMaxBytes
-
-                # A hot Nacos update changes NEW snapshots only.
-                self.assertTrue(
-                    dynamic.apply_dynamic_payload({"stdoutMaxBytes": 4096})
-                )
-                second = await main_module.create_task(request)
-                task_second = store.get(second.task_id)
-                self.assertNotEqual(first.task_id, second.task_id)
-                self.assertEqual(
-                    task_second.effective_output_limits.stdoutMaxBytes, 4096
-                )
-                self.assertNotEqual(
-                    task_second.effective_output_limits.sourceRevision,
-                    "static-default",
-                )
-                # The FIRST task's frozen snapshot is untouched.
-                self.assertEqual(
-                    store.get(first.task_id).effective_output_limits.stdoutMaxBytes,
-                    frozen_stdout,
-                )
-
-                # state.json round-trip: the current write format is
-                # sandbox_task_store_v5 (v1-v4 stay readable); reload restores
-                # the frozen snapshots and image refs.
-                document = json.loads(state_path.read_text(encoding="utf-8"))
-                self.assertEqual(
-                    document["schema_version"], "sandbox_task_store_v5"
-                )
-                reloaded = main_module.DurableTaskStore(state_path)
-                self.assertEqual(
-                    reloaded.get(first.task_id).effective_output_limits,
-                    task_first.effective_output_limits,
-                )
-                self.assertEqual(
-                    reloaded.get(second.task_id).effective_output_limits,
-                    task_second.effective_output_limits,
-                )
-                self.assertEqual(
-                    reloaded.get(first.task_id).runtime_image_ref,
-                    main_module.config.sandbox_image,
-                )
-            finally:
-                object.__setattr__(
-                    main_module.config,
-                    "allow_create_without_operation_id",
-                    saved_allow_legacy,
-                )
-                (
-                    main_module.task_store,
-                    main_module.tasks,
-                    main_module.dynamic_config,
-                ) = saved
+            (
+                main_module.task_store,
+                main_module.dynamic_config,
+            ) = saved
 
     async def test_runtime_image_ref_is_frozen_and_idempotent(self):
         """§7.1 (codex b5a92810): create/duplicate/restart keep the original
-        ref; a later image change affects NEW tasks only."""
+        ref; a later image change affects NEW tasks only.
+
+        「重启后仍在」改用同一个测试库上的第二个存储包实例验证（改造前是重开
+        state.json）。
+        """
         import app.main as main_module
 
-        with tempfile.TemporaryDirectory(prefix="af-imgref-test-") as tmp:
-            state_path = Path(tmp) / "state.json"
-            store = main_module.DurableTaskStore(state_path)
-            saved = (
+        store = self._make_store("inst-wiring-imgref")
+        saved = (
+            main_module.task_store,
+            main_module.dynamic_config,
+            main_module.config,
+        )
+        main_module.task_store = store
+        main_module.dynamic_config = main_module.DynamicSandboxConfig(
+            main_module.config
+        )
+        # main 里不再有 verify_request_fingerprint
+        # （沙箱不重算指纹），无需再打桩；本用例钉的是存储/接缝语义。
+        try:
+            def _request(operation_id):
+                # 15 字段形态：幂等键（操作号 + 合法指纹）
+                # 与生产 resource/memory/timeout 三元组，幂等重复提交之间完全
+                # 一致，所以载荷摘要一致，返回原任务。
+                code = "print(1)"
+                return main_module.ExecuteRequest(
+                    dataset_ids=["ds1"],
+                    code=code,
+                    operation_id=operation_id,
+                    request_fingerprint="sha256:" + "0" * 64,
+                    resource_class="STANDARD",
+                    memory_limit_bytes=512 * 1024 * 1024,
+                    timeout_seconds=60.0,
+                )
+
+            first = await main_module.create_task(_request("run1:tool1:1"))
+            self.assertFalse(first.existing)
+            original_ref = store.get(first.task_id).runtime_image_ref
+            self.assertTrue(original_ref)  # QUEUED is never empty
+            self.assertEqual(original_ref, main_module.config.sandbox_image)
+
+            # Idempotent re-create returns the ORIGINAL task and ref.
+            duplicate = await main_module.create_task(_request("run1:tool1:1"))
+            self.assertTrue(duplicate.existing)
+            self.assertEqual(duplicate.task_id, first.task_id)
+            self.assertEqual(
+                store.get(first.task_id).runtime_image_ref, original_ref
+            )
+
+            # A later image change affects NEW tasks only.
+            main_module.config = replace(
+                main_module.config,
+                sandbox_image="alphafrog-sandbox-runtime@sha256:" + "a" * 64,
+            )
+            second = await main_module.create_task(_request("run1:tool1:2"))
+            self.assertFalse(second.existing)
+            self.assertNotEqual(second.task_id, first.task_id)
+            self.assertEqual(
+                store.get(second.task_id).runtime_image_ref,
+                main_module.config.sandbox_image,
+            )
+            self.assertEqual(
+                store.get(first.task_id).runtime_image_ref, original_ref
+            )
+
+            # 重启语义：第二个实例读到的镜像引用不变。
+            reloaded = self._make_store("inst-wiring-imgref-2")
+            self.assertEqual(
+                reloaded.get(first.task_id).runtime_image_ref, original_ref
+            )
+        finally:
+            (
                 main_module.task_store,
-                main_module.tasks,
                 main_module.dynamic_config,
                 main_module.config,
-                main_module.verify_request_fingerprint,
-            )
-            main_module.task_store = store
-            main_module.tasks = store.tasks
-            main_module.dynamic_config = main_module.DynamicSandboxConfig(
-                main_module.config
-            )
-            # This test pins store/seam semantics, not fingerprint math.
-            main_module.verify_request_fingerprint = lambda request: None
-            try:
-                def _request(operation_id):
-                    # §4.2 canonical create spec, mirroring the shared helper
-                    # in tests/test_task_store.py: REAL code_hash over the
-                    # code, fixed dataset/library/options digests, and the
-                    # production resource/memory/timeout triple (identical
-                    # across the idempotent duplicate, so payload_digest
-                    # matches and the original task is returned).
-                    code = "print(1)"
-                    return main_module.ExecuteRequest(
-                        dataset_id="ds1",
-                        code=code,
-                        operation_id=operation_id,
-                        request_fingerprint="sha256:" + "0" * 64,
-                        resource_class="STANDARD",
-                        memory_limit_bytes=512 * 1024 * 1024,
-                        timeout_millis=60_000,
-                        runtime_environment_version="python-runtime-v1",
-                        canonical_spec_schema_version="sandbox_create_v1",
-                        code_hash="sha256:"
-                        + hashlib.sha256(code.encode("utf-8")).hexdigest(),
-                        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-                        libraries_digest="sha256:" + "d" * 64,
-                        sandbox_options_digest="sha256:" + "e" * 64,
-                    )
-
-                first = await main_module.create_task(_request("run1:tool1:1"))
-                self.assertFalse(first.existing)
-                original_ref = store.get(first.task_id).runtime_image_ref
-                self.assertTrue(original_ref)  # QUEUED is never empty
-                self.assertEqual(original_ref, main_module.config.sandbox_image)
-
-                # Idempotent re-create returns the ORIGINAL task and ref.
-                duplicate = await main_module.create_task(_request("run1:tool1:1"))
-                self.assertTrue(duplicate.existing)
-                self.assertEqual(duplicate.task_id, first.task_id)
-                self.assertEqual(
-                    store.get(first.task_id).runtime_image_ref, original_ref
-                )
-
-                # A later image change affects NEW tasks only.
-                main_module.config = replace(
-                    main_module.config,
-                    sandbox_image="alphafrog-sandbox-runtime@sha256:" + "a" * 64,
-                )
-                second = await main_module.create_task(_request("run1:tool1:2"))
-                self.assertFalse(second.existing)
-                self.assertNotEqual(second.task_id, first.task_id)
-                self.assertEqual(
-                    store.get(second.task_id).runtime_image_ref,
-                    main_module.config.sandbox_image,
-                )
-                self.assertEqual(
-                    store.get(first.task_id).runtime_image_ref, original_ref
-                )
-
-                # Restart round-trip: the original ref survives reload.
-                reloaded = main_module.DurableTaskStore(state_path)
-                self.assertEqual(
-                    reloaded.get(first.task_id).runtime_image_ref, original_ref
-                )
-            finally:
-                (
-                    main_module.task_store,
-                    main_module.tasks,
-                    main_module.dynamic_config,
-                    main_module.config,
-                    main_module.verify_request_fingerprint,
-                ) = saved
+            ) = saved
 
 
-class TaskStoreSchemaV3Test(unittest.TestCase):
-    """D11 (task #108): state.json upgraded to sandbox_task_store_v3
-    (cancel_requests binding map added); v1/v2 stay readable."""
-
-    def _task(self):
-        import app.main as main_module
-
-        return main_module.Task(
-            task_id="task-v3",
-            status=main_module.TaskStatus.QUEUED,
-            request=main_module.ExecuteRequest(dataset_id="ds1", code="print(1)"),
-        )
-
-    def test_writes_v3_reads_v1_rejects_unknown(self):
-        import app.main as main_module
-
-        with tempfile.TemporaryDirectory(prefix="af-store-v3-") as tmp:
-            # Current writes are v5 and carry the frozen §7.2 fields.
-            state_path = Path(tmp) / "state.json"
-            store = main_module.DurableTaskStore(state_path)
-            task = self._task()
-            task.effective_output_limits = main_module.EffectiveOutputLimits(
-                stdoutMaxBytes=1024,
-                stderrMaxBytes=512,
-                recordChannelMaxBytes=512,
-                recordChannelMaxRecords=8,
-                sourceRevision="rev-test",
-            )
-            task.runtime_image_ref = (
-                "alphafrog-sandbox-runtime@sha256:" + "b" * 64
-            )
-            store.create(task)
-            document = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertEqual(document["schema_version"], "sandbox_task_store_v5")
-            self.assertEqual(
-                main_module.DurableTaskStore(state_path)
-                .get("task-v3")
-                .effective_output_limits,
-                task.effective_output_limits,
-            )
-
-            # Legacy v1 documents (no frozen fields) still load.
-            v1_payload = self._task().model_dump(mode="json")
-            v1_payload["task_id"] = "task-v1"
-            v1_path = Path(tmp) / "state-v1.json"
-            v1_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "sandbox_task_store_v1",
-                        "tasks": {"task-v1": v1_payload},
-                        "operations": {},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            legacy_task = main_module.DurableTaskStore(v1_path).get("task-v1")
-            self.assertIsNone(legacy_task.effective_output_limits)
-            self.assertIsNone(legacy_task.runtime_image_ref)
-
-            # Unknown versions fail closed (never silently migrate).  The
-            # workspace activity and seal fields bumped the known versions
-            # to v1..v5, so v6 is the unknown one.
-            bad_path = Path(tmp) / "state-bad.json"
-            bad_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "sandbox_task_store_v6",
-                        "tasks": {},
-                        "operations": {},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with self.assertRaises(RuntimeError):
-                main_module.DurableTaskStore(bad_path)
+# 改造前的 TaskStoreSchemaV3Test（state.json 的 sandbox_task_store_v1..v6
+# 读写与未知版本拒绝）随文件存储一起删除：状态现在在 PostgreSQL 表里，表结构
+# 由 033 号迁移脚本管理，不存在「状态文件版本升级」这件事。
 
 
 class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
@@ -2062,17 +2060,35 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
     Drives the REAL ``process_task`` -> ``run_in_sandbox`` -> wrapper ->
     readback chain (Docker replaced by the host-backed FakeContainerSession)
     and asserts ① a reader consistency error FAILs the task, and ② nothing
-    unbounded ever reaches ``task_store.save()`` (§7.1: stdout/stderr must
-    already be bounded BEFORE any save action).
+    unbounded ever reaches the durable task record (§7.1: stdout/stderr must
+    already be bounded BEFORE any completion write-back).
+
+    存储包是 PostgreSQL 版：持久化断言改从 ``store.get(task_id)`` 读任务记录
+    （改造前是解析 state.json 的 JSON 文档）。任务号必须是 UUID——存储包把
+    非 UUID 按不存在处理。需要 AF_SANDBOX_STORE_TEST_DSN，没有设置时整个类
+    跳过；表由本类自己执行 033 号建表迁移建出（幂等）。
     """
+
+    @classmethod
+    def setUpClass(cls):
+        needs_db()
+        ensure_store_schema()
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-ptask-test-")
         self.root = Path(self._tmp.name).resolve()
         _make_dataset(self.root)
+        # 包装器从预装目录替身运行（本机没有镜像内目录）。
+        _patch_platform_dir(self)
         # D11: host fake session cannot create /run — see WrapperPathFunctionalTest.
         self._saved_control_root = os.environ.get("AF_TASK_CONTROL_ROOT")
         os.environ["AF_TASK_CONTROL_ROOT"] = str(self.root / "task-control")
+        # 用例前清空任务表，避免上一用例的残留影响查重与读取
+        self.admin = psycopg.connect(DSN, autocommit=True)
+        self.addCleanup(self.admin.close)
+        self.admin.execute(
+            "TRUNCATE alphafrog_sandbox_task, alphafrog_sandbox_workspace"
+        )
 
     def tearDown(self):
         if self._saved_control_root is None:
@@ -2089,10 +2105,8 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
         def fake_run_in_sandbox(
             cfg,
             task_id,
-            dataset_id,
             dataset_ids,
             code,
-            files,
             libraries,
             timeout_seconds,
             *,
@@ -2103,16 +2117,16 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             memory_limit_bytes=None,
             effective_output_limits=None,
         ):
+            # run_in_sandbox 只收 dataset_ids 一个清单
+            # （首项是主数据集），不再有 dataset_id / files 两个位置参数。
             session = session_cls(self.root, skip_environment_setup=False)
             try:
                 return run_in_open_session(
                     cfg,
                     session,
                     task_id,
-                    dataset_id,
                     dataset_ids,
                     code,
-                    files,
                     libraries,
                     timeout_seconds,
                     paths_dataset_csv=paths_dataset_csv,
@@ -2124,31 +2138,25 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 session.close()
 
-        state_path = self.root / "state.json"
-        store = main_module.DurableTaskStore(state_path)
+        store = main_module.DurableTaskStore(DSN, instance_id="inst-ptask")
+        self.addCleanup(store.close)
         saved = (
             main_module.task_store,
-            main_module.tasks,
             main_module.dynamic_config,
             main_module.config,
-            main_module.pool,
             main_module.run_in_sandbox,
         )
         main_module.task_store = store
-        main_module.tasks = store.tasks
         main_module.dynamic_config = main_module.DynamicSandboxConfig(config)
         main_module.config = config
-        main_module.pool = None
         main_module.run_in_sandbox = fake_run_in_sandbox
-        return main_module, store, state_path, saved
+        return main_module, store, saved
 
     def _restore(self, main_module, saved):
         (
             main_module.task_store,
-            main_module.tasks,
             main_module.dynamic_config,
             main_module.config,
-            main_module.pool,
             main_module.run_in_sandbox,
         ) = saved
 
@@ -2156,7 +2164,7 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
         task = main_module.Task(
             task_id=task_id,
             status=main_module.TaskStatus.QUEUED,
-            request=main_module.ExecuteRequest(dataset_id="ds1", code=code),
+            request=main_module.ExecuteRequest(dataset_ids=["ds1"], code=code),
         )
         task.effective_output_limits = main_module.EffectiveOutputLimits(
             **{key: _LIMITS[key] for key in _LIMIT_KEYS}
@@ -2167,7 +2175,7 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_reader_consistency_error_fails_task_with_bounded_state(self):
         summary = {
             "exitCode": 0,
-            "ordinaryStdoutBytes": 99,  # but stdout.bin holds only 5 bytes
+            "ordinaryStdoutBytes": 99,  # but the stdout entry holds 5 bytes
             "stderrBytes": 0,
             "stdoutTruncated": False,
             "stderrTruncated": False,
@@ -2190,9 +2198,8 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
                     "capture-result.json": base64.b64encode(
                         json.dumps(summary).encode()
                     ).decode(),
-                    "stdout.bin": base64.b64encode(b"hello").decode(),
-                    "stderr.bin": base64.b64encode(b"").decode(),
-                    "finance-records.jsonl": base64.b64encode(b"").decode(),
+                    "stdout": base64.b64encode(b"hello").decode(),
+                    "stderr": base64.b64encode(b"").decode(),
                 }
             }
         )
@@ -2200,69 +2207,62 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
         class TamperedReadbackSession(FakeContainerSession):
             # Wrapper-tail model: the envelope rides the wrapper run's OWN
             # stdout, so a forged readback means a forged wrapper-run output.
+            # 按 -m 模块名识别包装器执行（不再有 run_wrapper.py）。
             def execute_command(self, command, workdir=None):
-                if sandbox_runner.WRAPPER_BOOTSTRAP_NAME in command:
+                if "app.bounded_exec_wrapper" in command:
                     return SimpleNamespace(
                         exit_code=0, stdout=tampered_document, stderr=""
                     )
                 return super().execute_command(command, workdir)
 
-        main_module, store, state_path, saved = self._harness(
-            TamperedReadbackSession
-        )
+        main_module, store, saved = self._harness(TamperedReadbackSession)
         try:
+            # 任务号必须是 UUID：存储包把非 UUID 按不存在处理
+            task_id = str(uuid.uuid4())
             task = self._queued_task(
-                main_module, "print('leak-check-payload')", "task-ptask-bad"
+                main_module, "print('leak-check-payload')", task_id
             )
-            store.create(task)
+            store.create_with_admission(task)
             await main_module.process_task(task, worker_id=1)
 
-            self.assertEqual(task.status, main_module.TaskStatus.FAILED)
-            self.assertEqual(task.result.exit_code, -1)
+            # 持久化的任务记录（改造前断言内存里的 task 对象，现在断言
+            # 存储包里落库的记录：终态由 complete_execution 写进数据库）。
+            persisted = store.get(task_id)
+            self.assertEqual(persisted.status, main_module.TaskStatus.FAILED)
+            self.assertEqual(persisted.result.exit_code, -1)
             # Nothing unbounded is persisted: stdout is EMPTY and the stderr
             # is only the reader's diagnostic (counts, never artifact bytes).
-            self.assertEqual(task.result.stdout, "")
-            self.assertNotIn("leak-check-payload", task.result.stderr)
-            self.assertNotIn("hello", task.result.stderr)
-            self.assertEqual(task.error, task.result.stderr)
-
-            persisted = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertEqual(persisted["schema_version"], "sandbox_task_store_v5")
-            saved_result = persisted["tasks"]["task-ptask-bad"]["result"]
-            self.assertEqual(saved_result["stdout"], "")
-            self.assertEqual(saved_result["stderr"], task.error)
-            self.assertNotIn("leak-check-payload", saved_result["stderr"])
+            self.assertEqual(persisted.result.stdout, "")
+            self.assertNotIn("leak-check-payload", persisted.result.stderr)
+            self.assertNotIn("hello", persisted.result.stderr)
+            self.assertEqual(persisted.error, persisted.result.stderr)
         finally:
             self._restore(main_module, saved)
 
     async def test_successful_run_persists_only_bounded_outputs(self):
-        main_module, store, state_path, saved = self._harness(FakeContainerSession)
+        main_module, store, saved = self._harness(FakeContainerSession)
         try:
-            task = self._queued_task(
-                main_module, _user_code_happy(), "task-ptask-ok"
-            )
-            store.create(task)
+            task_id = str(uuid.uuid4())
+            task = self._queued_task(main_module, _user_code_happy(), task_id)
+            store.create_with_admission(task)
             await main_module.process_task(task, worker_id=1)
 
-            self.assertEqual(task.status, main_module.TaskStatus.SUCCEEDED)
-            persisted = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertEqual(persisted["schema_version"], "sandbox_task_store_v5")
-            saved_task = persisted["tasks"]["task-ptask-ok"]
-            saved_result = saved_task["result"]
+            persisted = store.get(task_id)
+            self.assertEqual(persisted.status, main_module.TaskStatus.SUCCEEDED)
+            saved_result = persisted.result
             # The persisted stdout is EXACTLY the bounded §4.2 reassembly and
             # within the frozen cap; the persisted stderr is the bounded
-            # stderr. Nothing else from the container can reach state.json.
-            self.assertEqual(saved_result["stdout"], task.result.stdout)
-            self.assertIn("ordinary-line-1", saved_result["stdout"])
-            self.assertIn(MARKER_V1_PREFIX + _RECORD_PAYLOAD, saved_result["stdout"])
+            # stderr. Nothing unbounded reaches the durable record.
+            self.assertIn("ordinary-line-1", saved_result.stdout)
+            self.assertIn(MARKER_V1_PREFIX + _RECORD_PAYLOAD, saved_result.stdout)
             self.assertLessEqual(
-                len(saved_result["stdout"].encode("utf-8")),
+                len(saved_result.stdout.encode("utf-8")),
                 _LIMITS["stdoutMaxBytes"],
             )
-            self.assertEqual(saved_result["stderr"], "warning-line\n")
-            # The frozen image ref rode the whole execution into state.
+            self.assertEqual(saved_result.stderr, "warning-line\n")
+            # The frozen image ref rode the whole execution into the record.
             self.assertEqual(
-                saved_task["runtime_image_ref"], main_module.config.sandbox_image
+                persisted.runtime_image_ref, main_module.config.sandbox_image
             )
         finally:
             self._restore(main_module, saved)
@@ -2352,19 +2352,18 @@ class AttachChannelHelperTest(unittest.TestCase):
 class SecurityFloorWiringTest(unittest.TestCase):
     """P0-5 (codex 5777cda8): one-task-per-container security floor.
 
-    Any task that selected the bounded wrapper path is ALWAYS recycled —
-    ``container_recycled=True`` with the floor reason — regardless of
-    success, failure or install state.  This SUPERSEDES work package D's
-    conditional recycle (which keyed recycling off cleanup failure only):
-    user code leaves residual state no cleanup can fully undo, so the
-    bounded path is single-use by policy.  The legacy (no-limits) path is
-    deliberately NOT subject to the floor.
+    预热池删除后不再有「容器回收标志」这条 in-band 信号：
+    每个任务都由调用方新建容器、跑完销毁，容器天生不复用。本类保留验证
+    有界包装器路径在成功/失败下的真实行为，以及两个容器之间看不到彼此
+    的残留状态。
     """
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-wiring-floor-")
         self.root = Path(self._tmp.name).resolve()
         _make_dataset(self.root)
+        # 包装器从预装目录替身运行。
+        _patch_platform_dir(self)
         # D11: host fake session cannot create /run — see WrapperPathFunctionalTest.
         self._saved_control_root = os.environ.get("AF_TASK_CONTROL_ROOT")
         os.environ["AF_TASK_CONTROL_ROOT"] = str(self.root / "task-control")
@@ -2385,16 +2384,14 @@ class SecurityFloorWiringTest(unittest.TestCase):
             config,
             session,
             task_id,
-            "ds1",
-            None,
+            ["ds1"],
             code,
-            None,
             None,
             30,
             effective_output_limits=dict(_LIMITS),
         )
 
-    def test_successful_bounded_task_is_always_recycled(self):
+    def test_successful_bounded_task_reports_success(self):
         session = FakeContainerSession(
             self.root, skip_environment_setup=False
         )
@@ -2402,16 +2399,8 @@ class SecurityFloorWiringTest(unittest.TestCase):
             session, "task-floor-ok", "print('floor-ok')\n"
         )
         self.assertEqual(result["exit_code"], 0)
-        self.assertTrue(
-            result["container_recycled"],
-            "a SUCCESSFUL bounded task must still recycle the container",
-        )
-        self.assertEqual(
-            result["recycle_reason"],
-            sandbox_runner.RECYCLE_REASON_SECURITY_FLOOR,
-        )
 
-    def test_failing_bounded_task_is_always_recycled(self):
+    def test_failing_bounded_task_reports_real_exit_code(self):
         session = FakeContainerSession(
             self.root, skip_environment_setup=False
         )
@@ -2419,13 +2408,8 @@ class SecurityFloorWiringTest(unittest.TestCase):
             session, "task-floor-fail", "import sys\nsys.exit(3)\n"
         )
         self.assertEqual(result["exit_code"], 3)
-        self.assertTrue(result["container_recycled"])
-        self.assertEqual(
-            result["recycle_reason"],
-            sandbox_runner.RECYCLE_REASON_SECURITY_FLOOR,
-        )
 
-    def test_legacy_path_is_not_subject_to_the_floor(self):
+    def test_legacy_path_still_runs_without_frozen_limits(self):
         config = _test_config(self.root, skip_environment_setup=False)
 
         class LegacySession(FakeContainerSession):
@@ -2434,20 +2418,15 @@ class SecurityFloorWiringTest(unittest.TestCase):
 
         session = LegacySession(self.root, skip_environment_setup=False)
         result = run_in_open_session(
-            config, session, "task-legacy-floor", "ds1", None,
-            "print('legacy')", None, None, 30,
+            config, session, "task-legacy-floor", ["ds1"],
+            "print('legacy')", None, 30,
         )
         self.assertEqual(result["exit_code"], 0)
-        self.assertFalse(
-            result["container_recycled"],
-            "the floor applies to the BOUNDED path only; the legacy path "
-            "keeps its historical conditional recycle",
-        )
 
     def test_two_bounded_tasks_never_share_a_container(self):
-        """Two-task regression: task one succeeds and the floor recycles;
-        the caller destroys that session; task two therefore runs on a
-        DIFFERENT session/container and sees none of task one's state."""
+        """Two-task regression: task one runs and the caller destroys its
+        session; task two therefore runs on a DIFFERENT session/container
+        and sees none of task one's state."""
         root1 = self.root / "container-1"
         root1.mkdir(parents=True, exist_ok=True)
         _make_dataset(root1)
@@ -2466,14 +2445,9 @@ class SecurityFloorWiringTest(unittest.TestCase):
             root=root1,
         )
         self.assertEqual(result1["exit_code"], 0)
-        self.assertTrue(result1["container_recycled"])
-        self.assertEqual(
-            result1["recycle_reason"],
-            sandbox_runner.RECYCLE_REASON_SECURITY_FLOOR,
-        )
         self.assertEqual(result1["container_id"], "fake-container-floor-1")
         self.assertTrue((root1 / "sandbox" / "pollution-marker.txt").exists())
-        session1.close()  # the caller destroys a recycled container
+        session1.close()  # the caller destroys the container after the run
 
         root2 = self.root / "container-2"
         root2.mkdir(parents=True, exist_ok=True)
@@ -2496,95 +2470,6 @@ class SecurityFloorWiringTest(unittest.TestCase):
             "the floor demands a fresh container for the next task",
         )
         self.assertIn("POLLUTION_PRESENT=False", result2["stdout"])
-
-    def test_pool_drains_a_recycled_container_and_serves_the_next_task(
-        self,
-    ):
-        """Pool-level wiring: a real ``ContainerPoolScheduler`` whose
-        sessions are FakeContainerSession instances — the recycled flag
-        from the bounded run drains the worker, and the NEXT task runs on a
-        freshly created session (different container id)."""
-        from unittest.mock import patch
-
-        from app.pool_scheduler import ContainerPoolScheduler
-
-        created_sessions: list = []
-
-        def fake_create(config, **kwargs):
-            root = self.root / "containers" / f"container-{len(created_sessions) + 1}"
-            root.mkdir(parents=True, exist_ok=True)
-            session = FakeContainerSession(
-                root, skip_environment_setup=False
-            )
-            session.container_id = f"fake-pool-container-{len(created_sessions) + 1}"
-            created_sessions.append(session)
-            return session
-
-        def fake_container_id(session):
-            return session.container_id
-
-        config = replace(
-            _test_config(self.root, skip_environment_setup=False),
-            pool_enabled=True,
-            pool_min_size=1,
-            pool_max_size=2,
-        )
-        with patch(
-            "app.pool_scheduler.create_sandbox_session",
-            side_effect=fake_create,
-        ), patch(
-            "app.pool_scheduler.get_session_container_id",
-            side_effect=fake_container_id,
-        ), patch(
-            "app.pool_scheduler.smoke_check_session"
-        ), patch(
-            "app.pool_scheduler.prepare_container_loader_modules",
-            sandbox_runner.prepare_container_loader_modules,
-        ):
-            scheduler = ContainerPoolScheduler(config)
-            scheduler.start()
-            try:
-                result1 = scheduler.run_task(
-                    "task-pool-floor-1",
-                    "ds1",
-                    None,
-                    "print('pool-floor-one')\n",
-                    None,
-                    None,
-                    30,
-                    effective_output_limits=dict(_LIMITS),
-                )
-                result2 = scheduler.run_task(
-                    "task-pool-floor-2",
-                    "ds1",
-                    None,
-                    "print('pool-floor-two')\n",
-                    None,
-                    None,
-                    30,
-                    effective_output_limits=dict(_LIMITS),
-                )
-            finally:
-                scheduler.close()
-
-        self.assertEqual(result1["exit_code"], 0)
-        self.assertTrue(result1["container_recycled"])
-        self.assertEqual(
-            result1["recycle_reason"],
-            sandbox_runner.RECYCLE_REASON_SECURITY_FLOOR,
-        )
-        self.assertEqual(result2["exit_code"], 0)
-        self.assertNotEqual(
-            result1["container_id"],
-            result2["container_id"],
-            "the drained worker must be replaced by a fresh container",
-        )
-        self.assertGreaterEqual(
-            len(created_sessions),
-            2,
-            "the pool must create a replacement session after the floor "
-            "recycle",
-        )
 
 
 if __name__ == "__main__":

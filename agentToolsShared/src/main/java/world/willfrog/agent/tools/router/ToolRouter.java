@@ -33,7 +33,6 @@ import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
 import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
 import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -134,9 +133,7 @@ public class ToolRouter {
     private final LoadToolGuideTool loadToolGuideTool;
     /** 260623-harness-optimization-02: 列出当前 agent run 已落盘 dataset / manifest（listMyData） */
     private final ListMyDataTool listMyDataTool;
-    /** executePython 静态参数/代码预校验（B1） */
-    private final PythonStaticPrecheckService pythonStaticPrecheckService;
-    /** 运行时 LLM/执行配置（含 static-precheck-enabled） */
+    /** 运行时 LLM/执行配置（含 ETF 复权因子灰度开关） */
     private final AgentLlmProperties llmProperties;
     /** 工具结果缓存服务，按 toolName + params + scope 做去重缓存 */
     private final ToolResultCacheService toolResultCacheService;
@@ -547,22 +544,13 @@ public class ToolRouter {
         /*
          * executePython 是最容易把上游数据、模型生成代码和沙箱执行耦合在一起的工具。
          * 260623-harness-optimization-02: dataset_ids / manifest_ids 是两个独立编号空间，
-         * 这里先分别收集，再做静态预校验，最后才交给 PythonSandboxTools
-         * 的 5 形参 overload。这样可以在真正执行前拦截明显危险或无效的代码，
-         * 失败结果也仍然走统一 JSON 格式。空编号能否执行取决于工具取得的工作区身份，
-         * 不能仅凭静态入参判断。
+         * 这里先分别收集，再交给 PythonSandboxTools 的 5 形参 overload。
+         * 源码正则预检已删除：脚本不再按文本规则拦截，直接进沙箱执行。
+         * 空编号能否执行取决于工具取得的工作区身份，由 PythonSandboxTools 自己判断。
          */
         String code = str(params.get("code"), params.get("arg0"));
         String datasetIds = collectExecutePythonDatasetIds(params);
         String manifestIds = collectExecutePythonManifestIds(params);
-        if (isStaticPrecheckEnabled()) {
-            PythonStaticPrecheckService.Result precheck =
-                    pythonStaticPrecheckService.check(code, datasetIds, manifestIds, params);
-            if (!precheck.isPassed()) {
-                return classified ? prompts().precheck("executePython", precheck)
-                        : PromptText.runtimeData(precheckFailure("executePython", precheck));
-            }
-        }
         return selectOutput(classified, () -> pythonSandboxTools.executePython(
                 code,
                 datasetIds,
@@ -610,26 +598,6 @@ public class ToolRouter {
         ));
     }
 
-    private boolean isStaticPrecheckEnabled() {
-        if (localConfigLoader != null) {
-            Boolean local = localConfigLoader.current()
-                    .map(AgentLlmProperties::getRuntime)
-                    .map(AgentLlmProperties.Runtime::getExecution)
-                    .map(AgentLlmProperties.Execution::getStaticPrecheckEnabled)
-                    .orElse(null);
-            if (local != null) {
-                return local;
-            }
-        }
-        if (llmProperties.getRuntime() != null && llmProperties.getRuntime().getExecution() != null) {
-            Boolean enabled = llmProperties.getRuntime().getExecution().getStaticPrecheckEnabled();
-            if (enabled != null) {
-                return enabled;
-            }
-        }
-        return true;
-    }
-
     private boolean isAdjFactorEnabled() {
         if (localConfigLoader != null) {
             Boolean local = localConfigLoader.current()
@@ -648,25 +616,6 @@ public class ToolRouter {
             }
         }
         return false;
-    }
-
-    private String precheckFailure(String toolName, PythonStaticPrecheckService.Result precheck) {
-        Map<String, Object> details = new LinkedHashMap<>();
-        details.put("pre_validation_failed", true);
-        if (precheck.getReport() != null) {
-            details.put("report", precheck.getReport());
-        }
-        return writeJson(Map.of(
-                "ok", false,
-                "tool", nvl(toolName),
-                "data", Map.of(),
-                "error", Map.of(
-                        "code", nvl(precheck.getErrorCode()),
-                        "message", nvl(precheck.getMessage()),
-                        "details", details,
-                        "category", ToolFailureCategory.INVALID_ARGUMENT.name()
-                )
-        ));
     }
 
     private ToolResultCacheService.ToolExecutionOutcome executeDirect(String toolName, Map<String, Object> params) {
@@ -1041,8 +990,6 @@ public class ToolRouter {
                 ));
                 default -> PromptText.runtimeData(unsupported(toolName));
             };
-        } catch (PythonRiskReplayEvidenceMissingException missing) {
-            throw missing;
         } catch (ToolJobInjectedInterruption interruption) {
             // 一次性故障演练要求当前 worker 直接退出，不能被统一异常协议改写成工具失败 JSON。
             throw interruption;
@@ -1154,8 +1101,7 @@ public class ToolRouter {
      *
      * <p>与 {@link #collectExecutePythonDatasetIds} 形态一致，但走 manifest 命名空间：
      * manifest_ids / manifestIds / manifests / manifest_refs / manifestRefs。
-     * 拼接为逗号分隔字符串供 {@code PythonStaticPrecheckService.check} 与
-     * {@code PythonSandboxTools.executePython} 5 形参 overload 使用。</p>
+     * 拼接为逗号分隔字符串供 {@code PythonSandboxTools.executePython} 5 形参 overload 使用。</p>
      *
      * <p><b>非对称契约（）</b>：legacy 位置参数
      * {@code arg1} <b>不</b>进 manifest 命名空间 — 历史上 dataset / manifest 共用

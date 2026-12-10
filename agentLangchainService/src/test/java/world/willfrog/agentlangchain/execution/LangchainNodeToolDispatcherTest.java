@@ -11,7 +11,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
@@ -144,16 +143,6 @@ class LangchainNodeToolDispatcherTest {
         assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
                 failed -> assertThat(failed.reason())
                         .isEqualTo("wait_group_member_operation_identity_mismatch"));
-    }
-
-    @Test
-    void missingOriginalPythonRequestEscapesMemberDispatchAsRunFailure() {
-        executors.put(ToolJobAnchor.EXECUTE_PYTHON_TOOL, (request, memoryId) -> {
-            throw new PythonRiskReplayEvidenceMissingException(expectedOperationId());
-        });
-
-        assertThatThrownBy(() -> dispatcher.dispatch(asyncRequest()))
-                .isInstanceOf(PythonRiskReplayEvidenceMissingException.class);
     }
 
     // ==================== 同步工具与失败 ====================

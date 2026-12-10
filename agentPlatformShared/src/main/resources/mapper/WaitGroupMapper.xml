@@ -336,31 +336,6 @@
         LIMIT #{limit}
     </select>
 
-    <!-- 启动时恢复容量账本：未决成员，以及已取消/迟到但停机尚未确认的 Python 成员。 -->
-        <select id="scanUnresolvedPythonMembersForCapacity" resultMap="WaitMemberResultMap">
-        SELECT <include refid="TaskAsWaitMemberColumns"/>
-        FROM alphafrog_agent_async_tool_task t
-        JOIN alphafrog_agent_run r ON r.id = t.run_id
-        WHERE t.job_id &gt; #{afterMemberId}
-          AND r.deployment_id = #{deploymentId}
-          AND
-          <choose>
-            <when test="laneTag == null">
-              r.lane_tag IS NULL
-            </when>
-            <otherwise>
-              r.lane_tag = #{laneTag}
-            </otherwise>
-          </choose>
-          AND t.job_kind = 'SANDBOX_TOOL'
-          AND (t.state IN ('PENDING', 'RUNNING')
-               OR (t.state = 'CANCELED'
-                   AND (t.request_json &lt;&gt; '{}'::jsonb OR t.task_id IS NOT NULL)
-                   AND (t.stop_state IS NULL OR t.stop_state &lt;&gt; 'CONFIRMED')))
-        ORDER BY t.job_id
-        LIMIT #{limit}
-    </select>
-
     <!-- 创建前请求身份已落库、但旧派发线程退出前未记录 createTask 结论的成员。 -->
         <select id="scanPendingPythonMembersWithProof" resultMap="WaitMemberResultMap">
         SELECT <include refid="TaskAsWaitMemberColumns"/>

@@ -114,7 +114,6 @@ class AgentLlmLocalConfigLoaderTest {
                 {
                   "runtime": {
                     "execution": {
-                      "staticPrecheckEnabled": true,
                       "maxStaticRecoveryRetries": 2,
                       "maxRuntimeRecoveryRetries": 3,
                       "maxSemanticRecoveryRetries": 1,
@@ -137,7 +136,6 @@ class AgentLlmLocalConfigLoaderTest {
         var local = loader.current().orElseThrow();
         var execution = local.getRuntime().getExecution();
 
-        assertTrue(Boolean.TRUE.equals(execution.getStaticPrecheckEnabled()));
         assertEquals(2, execution.getMaxStaticRecoveryRetries());
         assertEquals(3, execution.getMaxRuntimeRecoveryRetries());
         assertEquals(1, execution.getMaxSemanticRecoveryRetries());
@@ -147,6 +145,41 @@ class AgentLlmLocalConfigLoaderTest {
         assertEquals(0.0D, execution.getStaticFixTemperature());
 
         assertEquals(authorityText, local.getPrompts().getSemanticJudgeSystemPromptTemplate());
+    }
+
+    @Test
+    void load_shouldTolerateStaleKeysLeftByDeletedFeatures() throws Exception {
+        // 线上热配置（Nacos 里的 agent-llm.json）不会跟着代码一起改：源码正则预检与远程模型
+        // 风险打分已经删除，但 Beta 热配置里仍带着 staticPrecheckEnabled 以及
+        // 风险打分的 python-risk-review。这样的残留键不能让整份配置加载失败，
+        // 否则泳道里的 agent 服务会退回代码默认值、模型路由全错。
+        Path configFile = tempDir.resolve("agent-llm.local.json");
+        Files.writeString(configFile, """
+                {
+                  "runtime": {
+                    "execution": {
+                      "staticPrecheckEnabled": true,
+                      "staticFixEndpoint": "openrouter"
+                    }
+                  },
+                  "agent": {
+                    "python-risk-review": {
+                      "enabled": true,
+                      "endpointName": "openrouter",
+                      "modelName": "x",
+                      "threshold": 50
+                    }
+                  }
+                }
+                """, StandardCharsets.UTF_8);
+
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
+        loader.load();
+
+        var execution = loader.current().orElseThrow().getRuntime().getExecution();
+        assertEquals("openrouter", execution.getStaticFixEndpoint());
+        assertTrue(loader.hotConfigIsAuthoritative());
     }
 
     @Test
@@ -161,7 +194,8 @@ class AgentLlmLocalConfigLoaderTest {
         Files.writeString(configFile, """
                 {
                   "runtime": {
-                    "execution": { "staticPrecheckEnabled": true }
+                    "execution": { "staticFixEndpoint": "openrouter" },
+                    "judge": { "semanticEnabled": true }
                   },
                   "prompts": {
                     "semanticJudgeSystemPromptTemplate": "file:prompts/judge/semantic_judge_system.txt"

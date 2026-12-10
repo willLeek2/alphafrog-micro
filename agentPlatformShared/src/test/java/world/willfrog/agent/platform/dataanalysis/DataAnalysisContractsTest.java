@@ -5,11 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Instant;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import org.junit.jupiter.api.Test;
-import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 
 class DataAnalysisContractsTest {
 
@@ -95,97 +92,6 @@ class DataAnalysisContractsTest {
                         DataAnalysisReservationState.PREPARING,
                         null,
                         Instant.parse("2026-07-12T00:00:00Z")));
-    }
-
-    @Test
-    void pendingDispatchRequiresMatchingReservationTask() {
-        DataAnalysisOperationIdentity identity = identity();
-        DataAnalysisReservation reservation = new DataAnalysisReservation(
-                identity.reservationId(),
-                identity,
-                DataAnalysisResourceClass.STANDARD,
-                1,
-                DataAnalysisReservationState.PENDING_TRANSFERRED,
-                "task-1",
-                Instant.parse("2026-07-12T00:00:00Z"));
-
-        PythonSandboxDispatchOutcome.Pending pending = new PythonSandboxDispatchOutcome.Pending(
-                "run-1:call-1:1",
-                createSpec(60_000L).requestFingerprint(),
-                "task-1",
-                10_000L,
-                1_000L,
-                AgentRunDatasetSnapshot.empty(),
-                reservation);
-
-        assertEquals("task-1", pending.taskId());
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new PythonSandboxDispatchOutcome.Pending(
-                        "run-1:call-1:1",
-                        createSpec(60_000L).requestFingerprint(),
-                        "task-2",
-                        10_000L,
-                        1_000L,
-                        AgentRunDatasetSnapshot.empty(),
-                        reservation));
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new PythonSandboxDispatchOutcome.Pending(
-                        "run-1:call-other:1",
-                        createSpec(60_000L).requestFingerprint(),
-                        "task-1",
-                        10_000L,
-                        1_000L,
-                        AgentRunDatasetSnapshot.empty(),
-                        reservation));
-    }
-
-    @Test
-    void recoveryReportCannotOpenWithConflicts() {
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new DataAnalysisCapacityRecoveryReport(
-                        1,
-                        1,
-                        0,
-                        1,
-                        4,
-                        1,
-                        false,
-                        false,
-                        List.of("reservation conflict"),
-                        DataAnalysisAdmissionState.OPEN));
-    }
-
-    @Test
-    void recoveryReportCannotOpenWhenHeavyLimitExceeded() {
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new DataAnalysisCapacityRecoveryReport(
-                        2,
-                        2,
-                        2,
-                        4,
-                        4,
-                        1,
-                        false,
-                        true,
-                        List.of(),
-                        DataAnalysisAdmissionState.OPEN));
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new DataAnalysisCapacityRecoveryReport(
-                        1,
-                        1,
-                        2,
-                        1,
-                        4,
-                        2,
-                        false,
-                        false,
-                        List.of(),
-                        DataAnalysisAdmissionState.RECOVERING));
     }
 
     @Test
@@ -320,17 +226,6 @@ class DataAnalysisContractsTest {
     }
 
     @Test
-    void releaseRequiresMatchingDurableTerminalProof() {
-        DataAnalysisReservation reservation = terminalReservation();
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new DataAnalysisReleaseRequest(
-                        reservation,
-                        null,
-                        DataAnalysisReleaseReason.SANDBOX_TERMINAL_CONFIRMED));
-    }
-
-    @Test
     void reservationStateFreezesTerminalProofLifecycle() {
         assertEquals(
                 true,
@@ -348,25 +243,6 @@ class DataAnalysisContractsTest {
                 false,
                 DataAnalysisReservationState.PENDING_TRANSFERRED.canTransitionTo(
                         DataAnalysisReservationState.RELEASED));
-    }
-
-    @Test
-    void restoreContractDistinguishesAddedSameAndConflict() {
-        StubCapacityService service = new StubCapacityService();
-        DataAnalysisReservation first = preparingReservation(
-                DataAnalysisResourceClass.STANDARD,
-                1);
-        DataAnalysisReservation conflicting = preparingReservation(
-                DataAnalysisResourceClass.HEAVY,
-                3);
-
-        assertEquals(DataAnalysisRestoreOutcome.ADDED, service.restoreReservation(first));
-        assertEquals(
-                DataAnalysisRestoreOutcome.ALREADY_PRESENT_SAME,
-                service.restoreReservation(first));
-        assertEquals(
-                DataAnalysisRestoreOutcome.CONFLICT,
-                service.restoreReservation(conflicting));
     }
 
     @Test
@@ -416,19 +292,6 @@ class DataAnalysisContractsTest {
                 Instant.parse("2026-07-12T00:00:00Z"));
     }
 
-    private DataAnalysisReservation preparingReservation(
-            DataAnalysisResourceClass resourceClass,
-            int capacityUnits) {
-        return new DataAnalysisReservation(
-                identity().reservationId(),
-                identity(),
-                resourceClass,
-                capacityUnits,
-                DataAnalysisReservationState.PREPARING,
-                null,
-                Instant.parse("2026-07-12T00:00:00Z"));
-    }
-
     private DataAnalysisResourceUsage usage(
             boolean complete,
             Long cpuMillis,
@@ -452,48 +315,5 @@ class DataAnalysisContractsTest {
                 complete,
                 null,
                 missingFields);
-    }
-
-    private static final class StubCapacityService implements DataAnalysisCapacityService {
-
-        private final Map<String, DataAnalysisReservation> reservations = new HashMap<>();
-
-        @Override
-        public DataAnalysisReservation reserve(
-                DataAnalysisOperationIdentity identity,
-                DataAnalysisEstimate estimate) {
-            throw new UnsupportedOperationException("not needed by restore contract test");
-        }
-
-        @Override
-        public DataAnalysisRestoreOutcome restoreReservation(DataAnalysisReservation reservation) {
-            DataAnalysisReservation existing = reservations.putIfAbsent(
-                    reservation.reservationId(),
-                    reservation);
-            if (existing == null) {
-                return DataAnalysisRestoreOutcome.ADDED;
-            }
-            return existing.equals(reservation)
-                    ? DataAnalysisRestoreOutcome.ALREADY_PRESENT_SAME
-                    : DataAnalysisRestoreOutcome.CONFLICT;
-        }
-
-        @Override
-        public DataAnalysisReleaseOutcome releaseReservation(DataAnalysisReleaseRequest request) {
-            throw new UnsupportedOperationException("not needed by restore contract test");
-        }
-
-        @Override
-        public DataAnalysisCapacityRecoveryReport recover(
-                List<DataAnalysisReservation> durableReservations,
-                int configuredMaxUnits,
-                int configuredMaxHeavyActive) {
-            throw new UnsupportedOperationException("not needed by restore contract test");
-        }
-
-        @Override
-        public DataAnalysisAdmissionState admissionState() {
-            return DataAnalysisAdmissionState.OPEN;
-        }
     }
 }

@@ -474,7 +474,8 @@ services:
       DB_RW_USER: ${DB_RW_USER:-${AF_DB_MAIN_USER:-alphafrog}}
       DB_RW_PASSWORD: ${DB_RW_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       NACOS_ADDRESS: nacos
-      ADMIN_MAGIC_PASSWORD: ${ADMIN_MAGIC_PASSWORD:-frog20191127StartFromBelieving}
+      # 创建管理员的口令只从部署环境读取。未设置时为空，服务不会把空值当成有效口令。
+      ADMIN_MAGIC_PASSWORD: ${ADMIN_MAGIC_PASSWORD:-}
       # Memory Optimization (Compressed)
       JAVA_OPTS: >-
         -XX:+UseSerialGC
@@ -626,8 +627,8 @@ services:
       AF_AGENT_REASONING_MAX_TOKENS: ${AF_AGENT_REASONING_MAX_TOKENS:-}
       AF_AGENT_REASONING_ENABLED: ${AF_AGENT_REASONING_ENABLED:-}
       AF_AGENT_REASONING_EXCLUDE: ${AF_AGENT_REASONING_EXCLUDE:-false}
-      # 工具任务持久化恢复：启动时重建容量账本并把准入从 RECOVERING 翻开。
-      # 关闭时无任何代码打开容量准入，executePython 会被 DATA_ANALYSIS_SERVER_BUSY 秒拒。
+      # 双池长工具开关：关闭（默认 false）时阻断双池长工具；Beta 泳道的工具任务测试控制面
+      # 把容器里这个变量为 true 当作可用证据（泳道部署时由部署控制器显式写入）。
       AF_AGENT_TOOL_JOB_DURABLE_RECOVERY_ENABLED: ${AF_AGENT_TOOL_JOB_DURABLE_RECOVERY_ENABLED:-true}
       LOGGING_LEVEL_AGENT: ${LOGGING_LEVEL_AGENT:-INFO}
       # Market-data dataset / manifest 开关
@@ -756,6 +757,14 @@ services:
     environment:
       AF_SANDBOX_DATA_DIR: /data/database_fetched
       AF_SANDBOX_DEBUG: ${AF_SANDBOX_DEBUG:-false}
+      # 任务与工作区状态存 PostgreSQL 主库：与其他服务同一组主库变量同源，
+      # 服务启动时据此拼连接串（也可用 AF_SANDBOX_STORE_DSN 直接给 libpq 连接串覆盖）。
+      # 两处都没有时服务启动即拒绝。
+      AF_DB_MAIN_HOST: ${AF_DB_MAIN_HOST:-host.docker.internal}
+      AF_DB_MAIN_PORT: ${AF_DB_MAIN_PORT:-5432}
+      AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
+      AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
+      AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
       AF_SANDBOX_MAX_CONCURRENCY: ${AF_SANDBOX_MAX_CONCURRENCY:-20}
       AF_SANDBOX_EXECUTION_TIMEOUT: ${AF_SANDBOX_EXECUTION_TIMEOUT:-5}
       # D13 release-binding (codex a1b749ad single-writer裁定): canonical companion
@@ -782,28 +791,25 @@ services:
       # 留空会被 python-sandbox-service 配置加载拒绝（fail-fast），默认 alphafrog-sandbox。
       AF_SANDBOX_CHILD_USER: ${AF_SANDBOX_CHILD_USER:-alphafrog-sandbox}
       # MethodSpec V5 §12 运行时镜像保留（pythonSandboxService/scripts/prune_runtime_images.sh）：
-      # 保护集 = 当前镜像 + 上一代镜像 + state.json 中 QUEUED/RUNNING 任务引用的镜像 + 运行中容器镜像。
+      # 保护集 = 当前镜像 + 上一代镜像 + 服务只读接口 /internal/inflight-image-refs
+      # 返回的 QUEUED/RUNNING 任务镜像引用 + 运行中容器镜像（宿主机上的清理脚本
+      # 直接向本服务发只读 HTTP 请求，不再读取 state.json 状态文件）。
       AF_CURRENT_RUNTIME_IMAGE: ${AF_CURRENT_RUNTIME_IMAGE:-}
       AF_PREVIOUS_RUNTIME_IMAGE: ${AF_PREVIOUS_RUNTIME_IMAGE:-}
-      AF_STATE_FILE: ${AF_STATE_FILE:-/data/sandbox_tasks/state.json}
       AF_SANDBOX_SKIP_ENVIRONMENT_SETUP: ${AF_SANDBOX_SKIP_ENVIRONMENT_SETUP:-true}
-      AF_SANDBOX_PREINSTALLED_LIBRARIES: ${AF_SANDBOX_PREINSTALLED_LIBRARIES:-numpy,pandas,matplotlib,scipy}
+      AF_SANDBOX_PREINSTALLED_LIBRARIES: ${AF_SANDBOX_PREINSTALLED_LIBRARIES:-numpy,pandas,matplotlib,scipy,duckdb}
       # Data-intense P0 保持一任务一容器，使内存上限与 resourceUsage 可归属到单个 attempt。
       AF_SANDBOX_CONTAINER_MAX_CONCURRENCY: ${AF_SANDBOX_CONTAINER_MAX_CONCURRENCY:-1}
-      AF_SANDBOX_POOL_ENABLED: ${AF_SANDBOX_POOL_ENABLED:-false}
-      AF_SANDBOX_POOL_MIN_SIZE: ${AF_SANDBOX_POOL_MIN_SIZE:-3}
-      AF_SANDBOX_POOL_MAX_SIZE: ${AF_SANDBOX_POOL_MAX_SIZE:-8}
-      AF_SANDBOX_POOL_ACQUIRE_TIMEOUT: ${AF_SANDBOX_POOL_ACQUIRE_TIMEOUT:-30}
-      AF_SANDBOX_POOL_IDLE_TIMEOUT: ${AF_SANDBOX_POOL_IDLE_TIMEOUT:-300}
-      AF_SANDBOX_POOL_MAX_CONTAINER_USES: ${AF_SANDBOX_POOL_MAX_CONTAINER_USES:-}
+      # 容器网络策略开关：true 时任务容器创建成断网容器。本轮只预留，默认保持现状；
+      # 启用留给后续安全专项。
+      AF_SANDBOX_CONTAINER_NETWORK_DISABLED: ${AF_SANDBOX_CONTAINER_NETWORK_DISABLED:-false}
       # 014-opt-04 排队期限：任务入队后等待调度的超时上限（秒），超时走 200-data
       # 终态。启动时经 load_config 读一次固化（改后需重启，无热更新）；生效值与
       # 来源从 python-sandbox /health 回读（queue_wait_timeout_seconds/_source）。
       AF_SANDBOX_QUEUE_WAIT_TIMEOUT: ${AF_SANDBOX_QUEUE_WAIT_TIMEOUT:-30}
       AF_SANDBOX_WORKSPACE_ROOT: /sandbox/runs
-      AF_SANDBOX_TASK_STORE_PATH: /data/sandbox_tasks/state.json
       AF_SANDBOX_COMPAT_INPUT_PATH: "true"
-      # 持久工作区（默认关闭）。开启时与预热池互斥（同真即拒绝启动）。
+      # 持久工作区（默认关闭）。
       # AF_SANDBOX_PERSISTENT_WORKSPACE_ROOT 是宿主绝对根目录：部署层把同一
       # 目录按【相同绝对路径】挂进服务容器（见下方 volumes）。服务在容器内
       # 以此值做可信根解析，并把它直接作为任务容器 bind 源交给宿主 Docker

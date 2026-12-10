@@ -1,58 +1,79 @@
-"""D11 (task #108) cancellation-semantics tests for app/task_store.py.
+"""D11（task #108）取消语义在 PostgreSQL 存储包上的行为对等测试。
 
-Unit under test: DurableTaskStore (single state.json file, one RLock,
-schema v3).  These tests pin the cancel_by_task_id / cancel_by_operation
-contracts, the durable cancelRequestId binding (replay and conflict), the
-pre-create tombstone and its adoption, the completion-evidence rules,
-restart recovery, admission rollback under QueueFull, and the synthetic
-CANCELED result shape.  The store API is synchronous, so plain
-unittest.TestCase is sufficient.  app/task_store.py only imports app.models
-(pydantic), so no llm_sandbox stubbing is needed.
+被测对象：app/store/store.py 的 DurableTaskStore（改造前是单个 state.json 文件加
+一把 RLock，现在状态持久在 PostgreSQL 里，表由 033 号迁移脚本建出）。本文件对应
+改造前的 tests/test_cancel_task_store.py，逐条保留它对可观察行为的断言：按任务号
+取消 / 按操作号取消的契约、「取消比创建先到」的墓碑及其迟到创建、执行器写回终态、
+登记回滚与并发去重、合成已取消结果的形状。
+
+改造后的已知差异（预期行为，不是缺陷，测试按新行为写断言）：
+1. 取消请求号不再落库——同一取消请求重复提交返回任务当前记录（第一次 CANCELED，
+   之后 ALREADY_TERMINAL）；「同一取消请求号指向不同目标要报 409」的行为取消。
+2. Task.cancellation_evidence 分级字段删除；终态由执行器直接判定，存储包原样落库。
+3. 取消比创建先到时，迟到的创建拿到墓碑原样返回，不再补写请求体/输出上限/镜像引用。
+4. 取消与超时的终态写回正常释放工作区（改造前标脏）；只有租约到期失联才标脏。
+5. recover_after_restart 删除：list_queued_tasks 只取排队中的任务，运行中任务
+   由 expire_leases 在租约到期后记失败。
+
+没有设置环境变量 AF_SANDBOX_STORE_TEST_DSN 时，继承 StoreTestBase 的测试类整体跳过。
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
-import tempfile
+import os
 import threading
 import unittest
-from pathlib import Path
+import uuid
 
-from app.models import (
+# 环境变量要在导入 app（经由 tests.store_test_base 间接导入 app.main）之前设好：
+# 配置加载阶段就要求显式给出镜像引用（D15 发布绑定）。本模块不连 Docker，只需要
+# 一个能通过校验的引用字符串。
+os.environ.setdefault(
+    "AF_SANDBOX_IMAGE",
+    "registry.local/alphafrog/runtime@sha256:" + "a" * 64,
+)
+os.environ.setdefault("AF_SANDBOX_IMAGE_VERIFY_MODE", "strict-release")
+
+from app.models import (  # noqa: E402
     CancelOutcome,
-    CancellationEvidence,
     EffectiveOutputLimits,
     ExecuteRequest,
     ExecuteResult,
     SandboxResourceUsage,
     Task,
     TaskStatus,
+    WorkspaceStatus,
 )
-from app.task_store import (
-    SCHEMA_VERSION_V3,
-    SCHEMA_VERSION_V5,
-    SYNTHETIC_EXIT_CODE,
-    CancelRequestBindingError,
+from app.store import (  # noqa: E402
     CompletionCandidate,
     DurableTaskStore,
     OperationConflictError,
-    _MISSING_MEASUREMENT_FIELDS,
     build_canceled_result,
     request_payload_digest,
 )
+from app.store.contracts import SYNTHETIC_EXIT_CODE, _MISSING_MEASUREMENT_FIELDS  # noqa: E402
+from tests.store_test_base import (  # noqa: E402
+    DSN,
+    FINGERPRINT_A,
+    FINGERPRINT_B,
+    StoreTestBase,
+    ws_request,
+)
 
 
-FINGERPRINT_A = "sha256:" + "a" * 64
-FINGERPRINT_B = "sha256:" + "b" * 64
 OPERATION_ID = "run-1:call-1:1"
 IMAGE_REF = "registry.local/alphafrog/runtime@sha256:" + "f" * 64
 
 
-def plain_request(code: str = "print(1)") -> ExecuteRequest:
-    """A request without operation identity (no idempotency validation)."""
-    return ExecuteRequest(dataset_id="dataset-1", code=code)
+def new_uuid() -> str:
+    """新任务号：存储包按 UUID 校验外部任务号，不是 UUID 一律按不存在处理。"""
+    return str(uuid.uuid4())
+
+
+def anonymous_request(code: str = "print(1)") -> ExecuteRequest:
+    """不带操作号的请求：没有重复识别，每次登记都是新任务。"""
+    return ExecuteRequest(dataset_ids=["dataset-1"], code=code)
 
 
 def identified_request(
@@ -60,29 +81,20 @@ def identified_request(
     fingerprint: str = FINGERPRINT_A,
     code: str = "print(1)",
 ) -> ExecuteRequest:
-    """A request carrying full canonical create-spec identity.
-
-    models.ExecuteRequest.validate_idempotency_identity requires operation_id
-    and request_fingerprint together PLUS the six canonical spec fields.
-    """
+    """带幂等键的请求：操作号和指纹（sha256:<64 位小写十六进制）必须一起给。"""
     return ExecuteRequest(
-        dataset_id="dataset-1",
+        dataset_ids=["dataset-1"],
         code=code,
         operation_id=operation_id,
         request_fingerprint=fingerprint,
         resource_class="STANDARD",
         memory_limit_bytes=512 * 1024 * 1024,
-        timeout_millis=60_000,
-        runtime_environment_version="python-runtime-v1",
-        canonical_spec_schema_version="sandbox_create_v1",
-        code_hash="sha256:" + hashlib.sha256(code.encode("utf-8")).hexdigest(),
-        immutable_dataset_snapshot_digest="sha256:" + "c" * 64,
-        libraries_digest="sha256:" + "d" * 64,
-        sandbox_options_digest="sha256:" + "e" * 64,
+        timeout_seconds=60.0,
     )
 
 
 def sample_limits() -> EffectiveOutputLimits:
+    """登记时冻结的输出上限样例（「取消比创建先到」时不该被补写进墓碑）。"""
     return EffectiveOutputLimits(
         stdoutMaxBytes=1024,
         stderrMaxBytes=2048,
@@ -92,251 +104,203 @@ def sample_limits() -> EffectiveOutputLimits:
     )
 
 
-class _TaskStoreTestBase(unittest.TestCase):
-    """Shared scaffolding: a fresh temp dir + DurableTaskStore per test."""
+def ok_result(stdout: str = "ok", exit_code: int = 0) -> ExecuteResult:
+    """执行器写回的真实结果样例（不带测量值，够本文件的断言用）。"""
+    return ExecuteResult(exit_code=exit_code, stdout=stdout, stderr="", dataset_dir="")
 
-    def setUp(self) -> None:
-        self._temp_dir = tempfile.TemporaryDirectory()
-        self.state_path = Path(self._temp_dir.name) / "state.json"
-        self.store = DurableTaskStore(self.state_path)
 
-    def tearDown(self) -> None:
-        self._temp_dir.cleanup()
+class CancelStoreTestBase(StoreTestBase):
+    """取消语义测试的公共基类：每个用例前两张表已清空，self.store 已注入。
 
-    def reload_store(self) -> DurableTaskStore:
-        """Simulate a service restart: a second store on the same file."""
-        return DurableTaskStore(self.state_path)
+    second_store 用来替代改造前的「重新打开 state.json」：同一数据库上另开一个
+    存储包实例，验证状态对重启后的实例同样可见。
+    """
 
-    def add_queued_task(
-        self, task_id: str, request: ExecuteRequest | None = None
-    ) -> Task:
+    def queued_task(self, request=None) -> Task:
+        """登记一条排队中的任务，返回登记结论里的任务对象（任务号为随机 UUID）。"""
         task = Task(
-            task_id=task_id,
+            task_id=new_uuid(),
             status=TaskStatus.QUEUED,
-            request=request if request is not None else plain_request(),
+            request=request if request is not None else anonymous_request(),
         )
-        self.store.create_with_admission(task)
-        return task
+        decision = self.store.create_with_admission(task)
+        self.assertFalse(decision.existing)
+        self.assertIsNotNone(decision.task)
+        return decision.task
+
+    def begin(self, task_id: str):
+        """排队 -> 运行中的独占开始；返回 ExclusiveBegin。"""
+        return self.store.begin_execution_exclusive(task_id)
+
+    def second_store(self, instance_id: str) -> DurableTaskStore:
+        """另开一个存储包实例（用例结束时自动关闭）。"""
+        reloaded = DurableTaskStore(DSN, instance_id=instance_id)
+        self.addCleanup(reloaded.close)
+        return reloaded
 
 
-class CancelByTaskIdTests(_TaskStoreTestBase):
+class CancelByTaskIdTests(CancelStoreTestBase):
     def test_cancel_queued_task_terminalizes_with_honest_result(self) -> None:
-        # Contract: canceling a QUEUED task durably terminalizes it to
-        # CANCELED with the honest synthetic result (nothing ever ran).
-        task = self.add_queued_task("task-q")
+        # 契约：排队中的任务被取消后立即落成 CANCELED 终态，结果是一份诚实的
+        # 合成取消结果（什么都没跑过）。改造前还断言 cancellation_evidence，
+        # 该字段已删除（预期行为变化 2）。
+        task = self.queued_task()
 
-        decision = self.store.cancel_by_task_id("cr-q1", "task-q", "USER_REQUEST")
+        decision = self.store.cancel_by_task_id("cancel-q1", task.task_id, "USER_REQUEST")
 
         self.assertEqual(decision.outcome, CancelOutcome.CANCELED.value)
-        self.assertEqual(decision.task_id, "task-q")
+        self.assertEqual(decision.task_id, task.task_id)
         self.assertEqual(decision.status, TaskStatus.CANCELED)
         self.assertFalse(decision.replayed)
 
-        self.assertEqual(task.status, TaskStatus.CANCELED)
-        self.assertEqual(
-            task.cancellation_evidence, CancellationEvidence.QUEUED_CANCEL
-        )
-        self.assertTrue(task.cancel_requested)
-        self.assertEqual(task.cancel_reason, "USER_REQUEST")
-        self.assertIsNotNone(task.finished_at)
-        self.assertFalse(task.retryable)
+        stored = self.store.get(task.task_id)
+        self.assertEqual(stored.status, TaskStatus.CANCELED)
+        self.assertTrue(stored.cancel_requested)
+        self.assertEqual(stored.cancel_reason, "USER_REQUEST")
+        self.assertIsNotNone(stored.finished_at)
+        self.assertFalse(stored.retryable)
 
-        result = task.result
+        result = stored.result
         self.assertIsNotNone(result)
         self.assertEqual(result.exit_code, SYNTHETIC_EXIT_CODE)
         self.assertEqual(result.resource_usage.exit_reason, "CANCELED")
         self.assertFalse(result.retryable)
+        # 资源档位取自任务自己的请求体（旧式请求缺省 STANDARD）。
         self.assertEqual(result.resource_usage.resource_class, "STANDARD")
 
-        # Durable: a restarted store sees the same terminal state.
-        reloaded = self.reload_store()
-        self.assertEqual(reloaded.get("task-q").status, TaskStatus.CANCELED)
+        # 持久：重启后的另一个存储包实例读到同样的终态。
+        reloaded = self.second_store("inst-reload")
+        self.assertEqual(reloaded.get(task.task_id).status, TaskStatus.CANCELED)
 
     def test_cancel_running_task_records_intent_only(self) -> None:
-        # Contract: canceling a RUNNING task only records the durable intent;
-        # the task stays RUNNING and NO result is fabricated.
-        task = self.add_queued_task("task-r")
-        self.assertTrue(self.store.begin_execution("task-r"))
+        # 契约：取消一个运行中的任务只落一条持久的取消意图；任务保持 RUNNING，
+        # 不编造任何结果，终态由执行器停掉容器后自己写回。
+        task = self.queued_task()
+        self.assertFalse(self.begin(task.task_id).busy)
 
-        decision = self.store.cancel_by_task_id("cr-r1", "task-r", "RUN_CANCELED")
+        decision = self.store.cancel_by_task_id("cancel-r1", task.task_id, "RUN_CANCELED")
 
         self.assertEqual(decision.outcome, CancelOutcome.CANCEL_INTENT_RECORDED.value)
-        self.assertEqual(decision.task_id, "task-r")
+        self.assertEqual(decision.task_id, task.task_id)
         self.assertEqual(decision.status, TaskStatus.RUNNING)
-        self.assertEqual(task.status, TaskStatus.RUNNING)
-        self.assertTrue(task.cancel_requested)
-        self.assertEqual(task.cancel_reason, "RUN_CANCELED")
-        self.assertIsNone(task.result)
-        self.assertIsNone(task.finished_at)
 
-        reloaded = self.reload_store()
-        reloaded_task = reloaded.get("task-r")
+        stored = self.store.get(task.task_id)
+        self.assertEqual(stored.status, TaskStatus.RUNNING)
+        self.assertTrue(stored.cancel_requested)
+        self.assertEqual(stored.cancel_reason, "RUN_CANCELED")
+        self.assertIsNone(stored.result)
+        self.assertIsNone(stored.finished_at)
+
+        reloaded = self.second_store("inst-reload")
+        reloaded_task = reloaded.get(task.task_id)
         self.assertEqual(reloaded_task.status, TaskStatus.RUNNING)
         self.assertTrue(reloaded_task.cancel_requested)
 
     def test_cancel_terminal_tasks_report_already_terminal(self) -> None:
-        # Contract: canceling an already-terminal task reports
-        # ALREADY_TERMINAL echoing the task's current status, unchanged.
-        succeeded = self.add_queued_task("task-s")
-        succeeded.status = TaskStatus.SUCCEEDED
-        self.store.save(succeeded)
-        failed = self.add_queued_task("task-f")
-        failed.status = TaskStatus.FAILED
-        self.store.save(failed)
-        self.add_queued_task("task-c")
-        self.store.cancel_by_task_id("cr-c1", "task-c", "USER_REQUEST")
+        # 契约：取消已经是终态的任务回答 ALREADY_TERMINAL，status 原样回显当前状态，
+        # 记录本身不变（手工写终态的两条不会被补上合成取消结果）。
+        succeeded = self.queued_task()
+        self.begin(succeeded.task_id)
+        self.store.complete_execution(
+            succeeded.task_id,
+            CompletionCandidate(status=TaskStatus.SUCCEEDED, result=ok_result("done")),
+        )
+        failed = self.queued_task()
+        self.begin(failed.task_id)
+        self.store.complete_execution(
+            failed.task_id,
+            CompletionCandidate(
+                status=TaskStatus.FAILED, result=ok_result("bad", exit_code=1), error="boom"
+            ),
+        )
+        canceled = self.queued_task()
+        self.store.cancel_by_task_id("cancel-term-c", canceled.task_id, "USER_REQUEST")
 
         cases = [
-            ("cr-term-s", "task-s", TaskStatus.SUCCEEDED),
-            ("cr-term-f", "task-f", TaskStatus.FAILED),
-            ("cr-term-c", "task-c", TaskStatus.CANCELED),
+            ("cancel-term-s", succeeded.task_id, TaskStatus.SUCCEEDED),
+            ("cancel-term-f", failed.task_id, TaskStatus.FAILED),
+            ("cancel-term-c", canceled.task_id, TaskStatus.CANCELED),
         ]
         for cancel_id, task_id, expected_status in cases:
             with self.subTest(task_id=task_id):
                 decision = self.store.cancel_by_task_id(cancel_id, task_id, "late")
-                self.assertEqual(
-                    decision.outcome, CancelOutcome.ALREADY_TERMINAL.value
-                )
+                self.assertEqual(decision.outcome, CancelOutcome.ALREADY_TERMINAL.value)
                 self.assertEqual(decision.task_id, task_id)
                 self.assertEqual(decision.status, expected_status)
-        # Terminal tasks stay untouched: no result fabricated for the manual ones.
-        self.assertIsNone(self.store.get("task-s").result)
-        self.assertIsNone(self.store.get("task-f").result)
+
+        stored_succeeded = self.store.get(succeeded.task_id)
+        self.assertEqual(stored_succeeded.result.exit_code, 0)
+        self.assertIsNone(stored_succeeded.error)
+        stored_failed = self.store.get(failed.task_id)
+        self.assertEqual(stored_failed.result.exit_code, 1)
+        self.assertEqual(stored_failed.error, "boom")
 
     def test_cancel_unknown_task_reports_not_found(self) -> None:
-        # Contract: an unknown taskId is the business NOT_FOUND (task_id None,
-        # no task created); the binding is still recorded so same-key replays
-        # stay stable.
-        decision = self.store.cancel_by_task_id("cr-nf", "task-ghost", "USER_REQUEST")
+        # 契约：不存在的任务号是业务上的 NOT_FOUND（task_id 为 None，不建任何记录）。
+        # 取消请求号不再落库（预期行为变化 1）：重复提交不再有 replayed 标记，
+        # 仍然稳定地回答 NOT_FOUND；内存字典与取消绑定表的内部断言改成查表行数。
+        ghost = new_uuid()
+        decision = self.store.cancel_by_task_id("cancel-nf", ghost, "USER_REQUEST")
 
         self.assertEqual(decision.outcome, CancelOutcome.NOT_FOUND.value)
         self.assertIsNone(decision.task_id)
         self.assertIsNone(decision.status)
         self.assertFalse(decision.replayed)
-        self.assertEqual(self.store.tasks, {})
+        self.assertEqual(self.fetchone("SELECT count(*) FROM alphafrog_sandbox_task")[0], 0)
 
-        self.assertIn("cr-nf", self.store.cancel_requests)
-        replay = self.store.cancel_by_task_id("cr-nf", "task-ghost", "USER_REQUEST")
-        self.assertTrue(replay.replayed)
+        replay = self.store.cancel_by_task_id("cancel-nf", ghost, "USER_REQUEST")
         self.assertEqual(replay.outcome, CancelOutcome.NOT_FOUND.value)
         self.assertIsNone(replay.task_id)
         self.assertIsNone(replay.status)
+        self.assertFalse(replay.replayed)
 
 
-class CancelBindingDurabilityTests(_TaskStoreTestBase):
-    def test_same_target_replay_returns_first_outcome_with_live_status(self) -> None:
-        # Contract: same cancel_request_id + same target replays the FIRST
-        # recorded outcome with replayed=True; status is a LIVE lookup that
-        # may legitimately advance between the original call and the replay.
-        self.add_queued_task("task-1")
-        first = self.store.cancel_by_task_id("cr-rep", "task-1", "USER_REQUEST")
+class CancelReplayTests(CancelStoreTestBase):
+    """改造前的 CancelBindingDurabilityTests：绑定与重放分级随取消请求号一起取消，
+    保留「同一取消请求重复提交」的可观察行为（预期行为变化 1）。"""
+
+    def test_repeat_cancel_returns_current_record(self) -> None:
+        # 契约：同一个取消请求号重复提交时返回任务当前记录。排队取消第一次
+        # CANCELED、之后 ALREADY_TERMINAL；运行中取消第一次只记意图，执行器写回
+        # 已取消终态后，重复提交回显的就是已取消的当前记录。
+        queued = self.queued_task()
+        first = self.store.cancel_by_task_id("cancel-rep", queued.task_id, "USER_REQUEST")
         self.assertEqual(first.outcome, CancelOutcome.CANCELED.value)
         self.assertFalse(first.replayed)
 
-        replay = self.store.cancel_by_task_id("cr-rep", "task-1", "USER_REQUEST")
-        self.assertTrue(replay.replayed)
-        self.assertEqual(replay.outcome, CancelOutcome.CANCELED.value)
-        self.assertEqual(replay.task_id, "task-1")
-        self.assertEqual(replay.status, TaskStatus.CANCELED)
+        again = self.store.cancel_by_task_id("cancel-rep", queued.task_id, "USER_REQUEST")
+        self.assertEqual(again.outcome, CancelOutcome.ALREADY_TERMINAL.value)
+        self.assertEqual(again.task_id, queued.task_id)
+        self.assertEqual(again.status, TaskStatus.CANCELED)
+        # 取消请求号不落库：重复提交不会被打上重放标记。
+        self.assertFalse(again.replayed)
 
-        # RUNNING variant: first outcome stays CANCEL_INTENT_RECORDED while
-        # the live status advances to CANCELED via completion evidence.
-        self.add_queued_task("task-2")
-        self.assertTrue(self.store.begin_execution("task-2"))
-        intent = self.store.cancel_by_task_id("cr-rep2", "task-2", "USER_REQUEST")
+        running = self.queued_task()
+        self.assertFalse(self.begin(running.task_id).busy)
+        intent = self.store.cancel_by_task_id("cancel-rep2", running.task_id, "USER_REQUEST")
         self.assertEqual(intent.outcome, CancelOutcome.CANCEL_INTENT_RECORDED.value)
         self.assertEqual(intent.status, TaskStatus.RUNNING)
 
-        observed = ExecuteResult(
-            exit_code=137,
-            stdout="",
-            stderr="",
-            dataset_dir="",
-            resource_usage=SandboxResourceUsage(
-                resource_class="STANDARD", exit_reason="KILLED"
-            ),
-            retryable=None,
-        )
+        # 执行器停掉容器后直接写已取消终态（终态由执行器判定，预期行为变化 2）。
         self.store.complete_execution(
-            "task-2",
+            running.task_id,
             CompletionCandidate(
-                status=TaskStatus.FAILED,
-                result=observed,
-                evidence=CancellationEvidence.MARKER_OBSERVED,
+                status=TaskStatus.CANCELED, result=build_canceled_result(running.request)
             ),
         )
-        replay2 = self.store.cancel_by_task_id("cr-rep2", "task-2", "USER_REQUEST")
-        self.assertTrue(replay2.replayed)
-        self.assertEqual(replay2.outcome, CancelOutcome.CANCEL_INTENT_RECORDED.value)
-        self.assertEqual(replay2.task_id, "task-2")
-        self.assertEqual(replay2.status, TaskStatus.CANCELED)
-
-    def test_rebinding_to_different_target_conflicts(self) -> None:
-        # Contract: a cancel_request_id is a DURABLE binding to one target
-        # identity; any different target (different task_id, different target
-        # type, different fingerprint) raises CancelRequestBindingError (409).
-        self.add_queued_task("task-1")
-        self.add_queued_task("task-2")
-        self.store.cancel_by_task_id("cr-bind", "task-1", "r")
-
-        with self.assertRaises(CancelRequestBindingError):
-            self.store.cancel_by_task_id("cr-bind", "task-2", "r")
-        with self.assertRaises(CancelRequestBindingError):
-            self.store.cancel_by_operation(
-                "cr-bind", OPERATION_ID, FINGERPRINT_A, "r"
-            )
-
-        request = identified_request(operation_id="run-2:call-2:1")
-        task3 = Task(task_id="task-3", status=TaskStatus.QUEUED, request=request)
-        self.store.create_with_admission(task3)
-        self.store.cancel_by_operation(
-            "cr-bind2", "run-2:call-2:1", FINGERPRINT_A, "r"
-        )
-        with self.assertRaises(CancelRequestBindingError):
-            self.store.cancel_by_task_id("cr-bind2", "task-1", "r")
-        with self.assertRaises(CancelRequestBindingError):
-            self.store.cancel_by_operation(
-                "cr-bind2", "run-2:call-2:1", FINGERPRINT_B, "r"
-            )
-
-        # Failed rebinds must not have altered the original targets.
-        self.assertEqual(self.store.get("task-2").status, TaskStatus.QUEUED)
-        self.assertEqual(self.store.get("task-3").status, TaskStatus.CANCELED)
-
-    def test_cancel_requests_survive_schema_v3_round_trip(self) -> None:
-        # Contract: cancel_requests are part of the durable document; after
-        # a restart the same-target replay still answers correctly.
-        # The CURRENT write format is v5 (the
-        # v3 document layout plus the workspaces registry, the
-        # store_instance_id and the workspace activity/seal fields);
-        # v3 files stay readable with the feature off.
-        self.add_queued_task("task-rt")
-        self.store.cancel_by_task_id("cr-rt", "task-rt", "USER_REQUEST")
-
-        document = json.loads(self.state_path.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], SCHEMA_VERSION_V5)
-        self.assertEqual(document["schema_version"], "sandbox_task_store_v5")
-        self.assertIn("cr-rt", document["cancel_requests"])
-        self.assertEqual(
-            document["cancel_requests"]["cr-rt"]["target_type"], "by_task_id"
-        )
-
-        reloaded = self.reload_store()
-        replay = reloaded.cancel_by_task_id("cr-rt", "task-rt", "USER_REQUEST")
-        self.assertTrue(replay.replayed)
-        self.assertEqual(replay.outcome, CancelOutcome.CANCELED.value)
+        replay = self.store.cancel_by_task_id("cancel-rep2", running.task_id, "USER_REQUEST")
+        self.assertEqual(replay.outcome, CancelOutcome.ALREADY_TERMINAL.value)
+        self.assertEqual(replay.task_id, running.task_id)
         self.assertEqual(replay.status, TaskStatus.CANCELED)
-        self.assertEqual(replay.task_id, "task-rt")
 
 
-class CancelByOperationTests(_TaskStoreTestBase):
+class CancelByOperationTests(CancelStoreTestBase):
     def test_unknown_operation_creates_pre_create_tombstone(self) -> None:
-        # Contract: canceling an UNKNOWN operation creates a durable
-        # pre-create tombstone (CANCELED, request None, honest result,
-        # PRE_CREATE_CANCEL evidence) bound in the operations index with a
-        # null payload_digest until adoption.
+        # 契约：取消一个还没登记的操作号会登记一条持久的「已取消」任务（墓碑）：
+        # 没有请求体、没有 started_at、有诚实的合成取消结果、取消登记齐全；
+        # 操作号到任务号的索引在数据库里可查。
         decision = self.store.cancel_by_operation(
-            "cr-pre1", "run-9:call-9:1", FINGERPRINT_A, "RUN_CANCELED"
+            "cancel-pre1", "run-9:call-9:1", FINGERPRINT_A, "RUN_CANCELED"
         )
 
         self.assertEqual(decision.outcome, CancelOutcome.CANCELED.value)
@@ -353,9 +317,6 @@ class CancelByOperationTests(_TaskStoreTestBase):
         self.assertIsNotNone(tombstone.finished_at)
         self.assertTrue(tombstone.cancel_requested)
         self.assertEqual(tombstone.cancel_reason, "RUN_CANCELED")
-        self.assertEqual(
-            tombstone.cancellation_evidence, CancellationEvidence.PRE_CREATE_CANCEL
-        )
         self.assertFalse(tombstone.retryable)
 
         result = tombstone.result
@@ -367,452 +328,360 @@ class CancelByOperationTests(_TaskStoreTestBase):
         self.assertEqual(result.resource_usage.resource_class, "UNKNOWN")
         self.assertFalse(result.retryable)
 
-        entry = self.store.operations["run-9:call-9:1"]
-        self.assertEqual(entry["task_id"], task_id)
-        self.assertEqual(entry["request_fingerprint"], FINGERPRINT_A)
-        self.assertIsNone(entry["payload_digest"])
+        # 改造前查内存字典 store.operations；现在查数据库里的操作号索引。
         self.assertEqual(self.store.get_by_operation_id("run-9:call-9:1").task_id, task_id)
+        stored_fingerprint = self.fetchone(
+            "SELECT request_fingerprint FROM alphafrog_sandbox_task WHERE operation_id = %s",
+            ("run-9:call-9:1",),
+        )[0]
+        self.assertEqual(stored_fingerprint, FINGERPRINT_A)
 
-        # The v3 load invariants accept the tombstone across a restart.
-        reloaded = self.reload_store()
-        self.assertEqual(reloaded.get(task_id).status, TaskStatus.CANCELED)
-        self.assertIsNone(reloaded.get(task_id).request)
+        # 重启后的实例同样能看到墓碑（改造前靠重开 state.json 验证）。
+        reloaded = self.second_store("inst-reload")
+        reloaded_tombstone = reloaded.get(task_id)
+        self.assertEqual(reloaded_tombstone.status, TaskStatus.CANCELED)
+        self.assertIsNone(reloaded_tombstone.request)
 
     def test_known_queued_task_canceled_via_operation(self) -> None:
-        # Contract: cancel_by_operation on a known QUEUED task has the same
-        # terminalizing semantics as cancel_by_task_id.
-        request = identified_request(operation_id="run-3:call-3:1")
-        task = Task(task_id="task-opq", status=TaskStatus.QUEUED, request=request)
-        self.store.create_with_admission(task)
+        # 契约：对已登记的排队任务按操作号取消，语义与按任务号取消一致；
+        # 指纹不对是冲突（409），任务保持原样。
+        task = self.queued_task(identified_request(operation_id="run-3:call-3:1"))
 
-        # Wrong fingerprint for a KNOWN operation is a conflict, task untouched.
         with self.assertRaises(OperationConflictError):
-            self.store.cancel_by_operation(
-                "cr-op0", "run-3:call-3:1", FINGERPRINT_B, "r"
-            )
-        self.assertEqual(task.status, TaskStatus.QUEUED)
+            self.store.cancel_by_operation("cancel-op0", "run-3:call-3:1", FINGERPRINT_B, "r")
+        self.assertEqual(self.store.get(task.task_id).status, TaskStatus.QUEUED)
 
         decision = self.store.cancel_by_operation(
-            "cr-op1", "run-3:call-3:1", FINGERPRINT_A, "USER_REQUEST"
+            "cancel-op1", "run-3:call-3:1", FINGERPRINT_A, "USER_REQUEST"
         )
         self.assertEqual(decision.outcome, CancelOutcome.CANCELED.value)
-        self.assertEqual(decision.task_id, "task-opq")
+        self.assertEqual(decision.task_id, task.task_id)
         self.assertEqual(decision.status, TaskStatus.CANCELED)
 
-        self.assertEqual(task.status, TaskStatus.CANCELED)
-        self.assertEqual(
-            task.cancellation_evidence, CancellationEvidence.QUEUED_CANCEL
-        )
-        self.assertFalse(task.retryable)
-        self.assertEqual(task.result.exit_code, SYNTHETIC_EXIT_CODE)
-        self.assertEqual(task.result.resource_usage.exit_reason, "CANCELED")
-        self.assertEqual(task.cancel_reason, "USER_REQUEST")
-        self.assertIsNotNone(task.finished_at)
+        stored = self.store.get(task.task_id)
+        self.assertEqual(stored.status, TaskStatus.CANCELED)
+        self.assertFalse(stored.retryable)
+        self.assertEqual(stored.result.exit_code, SYNTHETIC_EXIT_CODE)
+        self.assertEqual(stored.result.resource_usage.exit_reason, "CANCELED")
+        self.assertEqual(stored.cancel_reason, "USER_REQUEST")
+        self.assertTrue(stored.cancel_requested)
+        self.assertIsNotNone(stored.finished_at)
 
     def test_malformed_identity_rejected_before_any_state_change(self) -> None:
-        # Contract: malformed operation_id or fingerprint is a ValueError
-        # BEFORE the binding check — no task, no index entry, no binding, no
-        # persist.
+        # 契约：操作号或指纹不合格式时在动任何状态之前就抛 ValueError——
+        # 没有任务、没有索引记录、没有任何落库。改造前还断言没有状态文件，
+        # 改后改成查表行数。
         with self.assertRaises(ValueError):
-            self.store.cancel_by_operation("cr-bad1", "nocolons", FINGERPRINT_A, "r")
+            self.store.cancel_by_operation("cancel-bad1", "nocolons", FINGERPRINT_A, "r")
         with self.assertRaises(ValueError):
             self.store.cancel_by_operation(
-                "cr-bad2", "run-1:call-1:1", "not-a-sha256", "r"
+                "cancel-bad2", "run-1:call-1:1", "not-a-sha256", "r"
             )
 
-        self.assertEqual(self.store.tasks, {})
-        self.assertEqual(self.store.operations, {})
-        self.assertEqual(self.store.cancel_requests, {})
-        self.assertFalse(self.state_path.exists())
+        self.assertEqual(self.fetchone("SELECT count(*) FROM alphafrog_sandbox_task")[0], 0)
 
 
-class TombstoneAdoptionTests(_TaskStoreTestBase):
-    def test_adoption_fills_every_frozen_field_durably(self) -> None:
-        # Contract: the first matching consult ADOPTS a pre-create tombstone,
-        # filling request, fingerprint, payload digest, frozen output limits
-        # and image ref while keeping the stable taskId, the CANCELED state
-        # and the honest result — durably (survives reload).
+class PreCreateTombstoneTests(CancelStoreTestBase):
+    """改造前的 TombstoneAdoptionTests：改造后不再有「补写冻结字段」的采纳步骤，
+    保留墓碑对迟到创建/查询的回答行为（预期行为变化 3）。"""
+
+    def test_late_create_returns_tombstone_without_backfill(self) -> None:
+        # 契约（预期行为变化 3）：取消比创建先到时，迟到的创建按已有任务回答，
+        # 拿到的是墓碑本身——任务号、CANCELED 状态与取消登记保持不变；
+        # 改造前会把请求体、指纹、请求摘要、输出上限和镜像引用补写进这条记录，
+        # 改后一概不补（对外接口的回答相同）。
         operation_id = "run-4:call-4:1"
         pre = self.store.cancel_by_operation(
-            "cr-adopt", operation_id, FINGERPRINT_A, "RUN_CANCELED"
+            "cancel-adopt", operation_id, FINGERPRINT_A, "RUN_CANCELED"
         )
         tombstone_id = pre.task_id
 
-        request = identified_request(operation_id=operation_id)
-        limits = sample_limits()
-        decision = self.store.find_existing_or_adopt_tombstone(
-            request, limits, IMAGE_REF
+        late = Task(
+            task_id=new_uuid(),
+            status=TaskStatus.QUEUED,
+            request=identified_request(operation_id=operation_id),
         )
+        late.effective_output_limits = sample_limits()
+        late.runtime_image_ref = IMAGE_REF
+        decision = self.store.create_with_admission(late)
 
         self.assertIsNotNone(decision)
         self.assertTrue(decision.existing)
         self.assertEqual(decision.task.task_id, tombstone_id)
-        adopted = decision.task
-        self.assertEqual(adopted.status, TaskStatus.CANCELED)
-        self.assertEqual(adopted.request, request)
-        self.assertEqual(adopted.request_fingerprint, FINGERPRINT_A)
-        self.assertEqual(adopted.payload_digest, request_payload_digest(request))
-        self.assertEqual(adopted.effective_output_limits, limits)
-        self.assertEqual(adopted.runtime_image_ref, IMAGE_REF)
-        # Cancel bookkeeping and honest result are kept.
-        self.assertEqual(
-            adopted.cancellation_evidence, CancellationEvidence.PRE_CREATE_CANCEL
-        )
-        self.assertEqual(adopted.cancel_reason, "RUN_CANCELED")
-        self.assertEqual(adopted.result.exit_code, SYNTHETIC_EXIT_CODE)
-        self.assertEqual(
-            self.store.operations[operation_id]["payload_digest"],
-            request_payload_digest(request),
-        )
+        self.assertEqual(decision.task.status, TaskStatus.CANCELED)
 
-        # A late create_with_admission with the same identity also resolves to
-        # the adopted tombstone (idempotent, no admission).
-        late = Task(
-            task_id="task-late",
-            status=TaskStatus.QUEUED,
-            request=identified_request(operation_id=operation_id),
-        )
-        create_again = self.store.create_with_admission(late)
-        self.assertTrue(create_again.existing)
-        self.assertEqual(create_again.task.task_id, tombstone_id)
+        stored = self.store.get(tombstone_id)
+        self.assertIsNone(stored.request)
+        self.assertIsNone(stored.effective_output_limits)
+        self.assertIsNone(stored.runtime_image_ref)
+        self.assertIsNone(stored.payload_digest)
+        self.assertEqual(stored.cancel_reason, "RUN_CANCELED")
 
-        reloaded = self.reload_store()
+        # 登记前的只读查重同样原样返回墓碑。
+        consult = self.store.find_existing(identified_request(operation_id=operation_id))
+        self.assertIsNotNone(consult)
+        self.assertTrue(consult.existing)
+        self.assertEqual(consult.task.task_id, tombstone_id)
+        self.assertIsNone(consult.task.request)
+
+        # 持久：重启后的实例读到的仍然是没有请求体的已取消任务。
+        reloaded = self.second_store("inst-reload")
         reloaded_task = reloaded.get_by_operation_id(operation_id)
         self.assertEqual(reloaded_task.task_id, tombstone_id)
         self.assertEqual(reloaded_task.status, TaskStatus.CANCELED)
-        self.assertEqual(reloaded_task.request, request)
-        self.assertEqual(reloaded_task.payload_digest, request_payload_digest(request))
-        self.assertEqual(reloaded_task.effective_output_limits, limits)
-        self.assertEqual(reloaded_task.runtime_image_ref, IMAGE_REF)
+        self.assertIsNone(reloaded_task.request)
+        self.assertIsNone(reloaded_task.effective_output_limits)
+        self.assertIsNone(reloaded_task.runtime_image_ref)
 
     def test_different_fingerprint_on_tombstone_conflicts(self) -> None:
-        # Contract: a consult whose fingerprint differs from the tombstone's
-        # binding is a 409 conflict and must not mutate the tombstone.
-        pre = self.store.cancel_by_operation(
-            "cr-conf", "run-5:call-5:1", FINGERPRINT_A, "r"
-        )
+        # 契约：查重时指纹与墓碑登记的不一致是 409 冲突，且不改动墓碑本身。
+        pre = self.store.cancel_by_operation("cancel-conf", "run-5:call-5:1", FINGERPRINT_A, "r")
         conflicting = identified_request(
             operation_id="run-5:call-5:1", fingerprint=FINGERPRINT_B
         )
 
         with self.assertRaises(OperationConflictError):
-            self.store.find_existing_or_adopt_tombstone(
-                conflicting, sample_limits(), IMAGE_REF
-            )
+            self.store.find_existing(conflicting)
 
-        self.assertIsNone(self.store.operations["run-5:call-5:1"]["payload_digest"])
-        self.assertIsNone(self.store.get(pre.task_id).request)
+        tombstone = self.store.get(pre.task_id)
+        self.assertIsNone(tombstone.request)
+        self.assertIsNone(tombstone.payload_digest)
 
     def test_existing_normal_task_returned_without_mutation(self) -> None:
-        # Contract: for an existing NORMAL task the consult returns the
-        # existing-task decision without touching any field; unknown or
-        # absent operation identity returns None (create must proceed).
+        # 契约：对已登记的普通任务，查重返回已有任务且不改任何字段；
+        # 操作号未知或请求不带操作号时返回 None（创建流程继续）。
         request = identified_request(operation_id="run-6:call-6:1")
-        task = Task(task_id="task-normal", status=TaskStatus.QUEUED, request=request)
-        created = self.store.create_with_admission(task)
-        self.assertFalse(created.existing)
-        self.assertIsNone(task.effective_output_limits)
-        self.assertIsNone(task.runtime_image_ref)
+        task = self.queued_task(request)
 
-        consult = self.store.find_existing_or_adopt_tombstone(
-            request, sample_limits(), IMAGE_REF
-        )
+        consult = self.store.find_existing(request)
         self.assertIsNotNone(consult)
         self.assertTrue(consult.existing)
-        self.assertIs(consult.task, task)
-        # Not a tombstone: the consult must NOT fill frozen fields here.
-        self.assertIsNone(task.effective_output_limits)
-        self.assertIsNone(task.runtime_image_ref)
-        self.assertEqual(task.payload_digest, request_payload_digest(request))
+        self.assertEqual(consult.task.task_id, task.task_id)
+
+        # 不是墓碑：查重也不会补冻结字段；请求摘要是按请求体重算的。
+        stored = self.store.get(task.task_id)
+        self.assertIsNone(stored.effective_output_limits)
+        self.assertIsNone(stored.runtime_image_ref)
+        self.assertEqual(stored.payload_digest, request_payload_digest(request))
 
         self.assertIsNone(
-            self.store.find_existing_or_adopt_tombstone(
-                identified_request(operation_id="run-x:call-x:1"),
-                sample_limits(),
-                IMAGE_REF,
-            )
+            self.store.find_existing(identified_request(operation_id="run-x:call-x:1"))
         )
-        self.assertIsNone(
-            self.store.find_existing_or_adopt_tombstone(
-                plain_request(), sample_limits(), IMAGE_REF
-            )
-        )
+        self.assertIsNone(self.store.find_existing(anonymous_request()))
 
 
-class ExecutionTransitionTests(_TaskStoreTestBase):
+class ExecutionTransitionTests(CancelStoreTestBase):
     def test_begin_execution_refuses_canceled_task(self) -> None:
-        # Contract: begin_execution is the atomic QUEUED->RUNNING gate; a
-        # task canceled in the meantime (or unknown) is refused with False.
-        task = self.add_queued_task("task-be")
-        self.store.cancel_by_task_id("cr-be", "task-be", "USER_REQUEST")
-        self.assertFalse(self.store.begin_execution("task-be"))
-        self.assertEqual(task.status, TaskStatus.CANCELED)
-        self.assertFalse(self.store.begin_execution("task-ghost"))
+        # 契约：开始是「排队 -> 运行中」的原子闸门；任务已被取消（或任务号未知）
+        # 时拒绝开始（task 为 None 且不占工作区），调用方不要再碰它。
+        task = self.queued_task()
+        self.store.cancel_by_task_id("cancel-be", task.task_id, "USER_REQUEST")
 
-        live = self.add_queued_task("task-live")
-        self.assertTrue(self.store.begin_execution("task-live"))
-        self.assertEqual(live.status, TaskStatus.RUNNING)
-        self.assertIsNotNone(live.started_at)
+        refused = self.begin(task.task_id)
+        self.assertIsNone(refused.task)
+        self.assertFalse(refused.busy)
+        self.assertEqual(self.store.get(task.task_id).status, TaskStatus.CANCELED)
 
-    def test_marker_observed_with_intent_forces_canceled(self) -> None:
-        # Contract (d6841a2e + codex c6c49248): MARKER_OBSERVED evidence
-        # PLUS a durable cancel intent (cancel_requested True) forces
-        # CANCELED.  Without the intent the genuine result stands.
-        task = self.add_queued_task("task-mo")
-        task.cancel_requested = True  # cancel intent was already recorded
-        self.assertTrue(self.store.begin_execution("task-mo"))
-        usage = SandboxResourceUsage(
-            resource_class="STANDARD", exit_reason="KILLED", cpu_millis=12
-        )
+        self.assertIsNone(self.begin(new_uuid()).task)
+
+        live = self.queued_task()
+        begun = self.begin(live.task_id)
+        self.assertIsNotNone(begun.task)
+        self.assertEqual(begun.task.status, TaskStatus.RUNNING)
+        self.assertIsNotNone(begun.task.started_at)
+
+    def test_executor_canceled_completion_keeps_observations(self) -> None:
+        # 契约（预期行为变化 2 与 4）：改造前由存储包按 cancellation_evidence 分级
+        # 改写终态；改后终态由执行器直接判定、存储包原样落库——观察到取消标记停掉
+        # 容器时保留真实输出（退出码、部分输出），分类为已取消、不可重试、退出原因
+        # 改写为 CANCELED。写回终态即正常释放工作区（改造前标脏）。
+        ws = self.new_workspace("run-mo").workspace_id
+        task = self.queued_task(ws_request("run-mo", ws))
+        self.assertFalse(self.begin(task.task_id).busy)
+        intent = self.store.cancel_by_task_id("cancel-mo", task.task_id, "USER_REQUEST")
+        self.assertEqual(intent.outcome, CancelOutcome.CANCEL_INTENT_RECORDED.value)
+
         observed = ExecuteResult(
             exit_code=137,
             stdout="partial",
             stderr="err",
             dataset_dir="",
-            resource_usage=usage,
-            retryable=True,
+            resource_usage=SandboxResourceUsage(
+                resource_class="STANDARD", exit_reason="CANCELED", cpu_millis=12
+            ),
+            retryable=False,
         )
+        returned = self.store.complete_execution(
+            task.task_id,
+            CompletionCandidate(status=TaskStatus.CANCELED, result=observed),
+        )
+
+        self.assertEqual(returned.status, TaskStatus.CANCELED)
+        # 观察值保留，分类由执行器给定。
+        self.assertEqual(returned.result.exit_code, 137)
+        self.assertEqual(returned.result.stdout, "partial")
+        self.assertFalse(returned.result.retryable)
+        self.assertEqual(returned.result.resource_usage.exit_reason, "CANCELED")
+        self.assertEqual(returned.resource_usage.exit_reason, "CANCELED")
+        self.assertFalse(returned.retryable)
+        self.assertIsNone(returned.error)
+        self.assertIsNotNone(returned.finished_at)
+
+        work = self.store.get_workspace(ws)
+        self.assertEqual(work.status, WorkspaceStatus.ACTIVE)
+        self.assertIsNone(work.holder_task_id)
+
+    def test_canceled_before_start_writes_synthetic_result(self) -> None:
+        # 契约：执行器在开工前就被取消（改造前的 CANCELED_BEFORE_START 分支）时，
+        # 由执行器构造合成取消结果并写已取消终态；存储包原样落库。
+        task = self.queued_task()
+        self.assertFalse(self.begin(task.task_id).busy)
+        self.store.cancel_by_task_id("cancel-cbs", task.task_id, "USER_REQUEST")
 
         returned = self.store.complete_execution(
-            "task-mo",
+            task.task_id,
             CompletionCandidate(
-                status=TaskStatus.FAILED,
-                result=observed,
-                evidence=CancellationEvidence.MARKER_OBSERVED,
+                status=TaskStatus.CANCELED, result=build_canceled_result(task.request)
             ),
         )
 
-        self.assertIs(returned, task)
-        self.assertEqual(task.status, TaskStatus.CANCELED)
-        self.assertEqual(
-            task.cancellation_evidence, CancellationEvidence.MARKER_OBSERVED
-        )
-        # Observations kept, classification forced.
-        self.assertEqual(task.result.exit_code, 137)
-        self.assertEqual(task.result.stdout, "partial")
-        self.assertFalse(task.result.retryable)
-        self.assertEqual(task.result.resource_usage.exit_reason, "CANCELED")
-        self.assertEqual(task.resource_usage.exit_reason, "CANCELED")
-        self.assertFalse(task.retryable)
-        self.assertIsNone(task.error)
-        self.assertIsNotNone(task.finished_at)
+        self.assertEqual(returned.status, TaskStatus.CANCELED)
+        self.assertEqual(returned.result.exit_code, SYNTHETIC_EXIT_CODE)
+        self.assertEqual(returned.result.resource_usage.exit_reason, "CANCELED")
+        self.assertEqual(returned.result.resource_usage.resource_class, "STANDARD")
+        self.assertFalse(returned.result.retryable)
+        self.assertFalse(returned.retryable)
+        self.assertIsNotNone(returned.finished_at)
 
-    def test_canceled_before_start_with_intent_builds_canceled_result(self) -> None:
-        # Contract: CANCELED_BEFORE_START evidence PLUS cancel_requested=True
-        # replaces the candidate result with the honest build_canceled_result.
-        task = self.add_queued_task("task-cbs")
-        task.cancel_requested = True
-        self.assertTrue(self.store.begin_execution("task-cbs"))
-        never_ran = ExecuteResult(
-            exit_code=99, stdout="discarded", stderr="", dataset_dir="", retryable=True
+    def test_intent_recorded_but_genuine_result_stands(self) -> None:
+        # 契约（codex c6c49248 的对等断言）：运行中的任务带着取消意图但脚本赶在
+        # 停止生效前正常跑完时，真实结果照常生效——只有意图绝不编造取消终态
+        # （改造前的 evidence 无意图分支；改后分类整体移到执行器侧）。
+        task = self.queued_task()
+        self.assertFalse(self.begin(task.task_id).busy)
+        intent = self.store.cancel_by_task_id("cancel-genuine", task.task_id, "USER_REQUEST")
+        self.assertEqual(intent.outcome, CancelOutcome.CANCEL_INTENT_RECORDED.value)
+
+        returned = self.store.complete_execution(
+            task.task_id,
+            CompletionCandidate(status=TaskStatus.SUCCEEDED, result=ok_result()),
         )
 
-        self.store.complete_execution(
-            "task-cbs",
-            CompletionCandidate(
-                status=TaskStatus.FAILED,
-                result=never_ran,
-                evidence=CancellationEvidence.CANCELED_BEFORE_START,
-            ),
-        )
-
-        self.assertEqual(task.status, TaskStatus.CANCELED)
-        self.assertEqual(
-            task.cancellation_evidence, CancellationEvidence.CANCELED_BEFORE_START
-        )
-        self.assertEqual(task.result.exit_code, SYNTHETIC_EXIT_CODE)
-        self.assertEqual(task.result.resource_usage.exit_reason, "CANCELED")
-        self.assertEqual(task.result.resource_usage.resource_class, "STANDARD")
-        self.assertFalse(task.result.retryable)
-        self.assertFalse(task.retryable)
-
-    def test_evidence_without_intent_preserves_genuine_result(self) -> None:
-        # codex c6c49248: MARKER_OBSERVED or CANCELED_BEFORE_START evidence
-        # WITHOUT a durable cancel intent (cancel_requested=False) must NOT
-        # force CANCELED — a leftover marker or a stale stop signal must not
-        # fabricate a cancellation for a task that was never cancelled.
-        for evidence, label in (
-            (CancellationEvidence.MARKER_OBSERVED, "marker"),
-            (CancellationEvidence.CANCELED_BEFORE_START, "cbs"),
-        ):
-            with self.subTest(evidence=label):
-                task = self.add_queued_task(f"task-no-intent-{label}")
-                self.assertTrue(self.store.begin_execution(f"task-no-intent-{label}"))
-                result = ExecuteResult(
-                    exit_code=0, stdout="ok", stderr="", dataset_dir=""
-                )
-                self.store.complete_execution(
-                    f"task-no-intent-{label}",
-                    CompletionCandidate(
-                        status=TaskStatus.SUCCEEDED,
-                        result=result,
-                        evidence=evidence,
-                    ),
-                )
-                self.assertEqual(task.status, TaskStatus.SUCCEEDED)
-                self.assertEqual(task.result.exit_code, 0)
-                self.assertEqual(
-                    task.cancellation_evidence, CancellationEvidence.NONE
-                )
+        self.assertEqual(returned.status, TaskStatus.SUCCEEDED)
+        self.assertEqual(returned.result.exit_code, 0)
+        self.assertEqual(returned.result.stdout, "ok")
 
     def test_terminal_task_ignores_late_completion(self) -> None:
-        # Contract: an already-terminal task is returned as-is; a late
-        # completion (e.g. the cancel terminalized it first) changes nothing.
-        task = self.add_queued_task("task-term")
-        done = ExecuteResult(exit_code=0, stdout="ok", stderr="", dataset_dir="")
-        self.store.complete_execution(
-            "task-term", CompletionCandidate(status=TaskStatus.SUCCEEDED, result=done)
+        # 契约：已经终态的任务原样返回当前记录，迟到的写回改变不了任何东西。
+        # 改造前的用例直接对一个排队任务写终态（旧实现允许）；改后写回只作用于
+        # 本实例持有的运行中任务，所以补一条「排队任务的写回被丢弃」。
+        task = self.queued_task()
+        self.assertFalse(self.begin(task.task_id).busy)
+        finished = self.store.complete_execution(
+            task.task_id,
+            CompletionCandidate(status=TaskStatus.SUCCEEDED, result=ok_result()),
         )
-        self.assertEqual(task.status, TaskStatus.SUCCEEDED)
+        self.assertEqual(finished.status, TaskStatus.SUCCEEDED)
 
         late = ExecuteResult(exit_code=1, stdout="late", stderr="", dataset_dir="")
         returned = self.store.complete_execution(
-            "task-term",
-            CompletionCandidate(
-                status=TaskStatus.FAILED, result=late, error="late failure"
-            ),
+            task.task_id,
+            CompletionCandidate(status=TaskStatus.FAILED, result=late, error="late failure"),
         )
 
-        self.assertIs(returned, task)
-        self.assertEqual(task.status, TaskStatus.SUCCEEDED)
-        self.assertEqual(task.result.exit_code, 0)
-        self.assertIsNone(task.error)
+        self.assertEqual(returned.status, TaskStatus.SUCCEEDED)
+        self.assertEqual(returned.result.exit_code, 0)
+        self.assertIsNone(returned.error)
 
-    def test_snapshot_modification_does_not_affect_store(self) -> None:
-        """codex c6c49248: begin_execution returns a deep copy.  Mutating the
-        snapshot must never corrupt the store's authoritative Task."""
-        self.add_queued_task("task-snap-write")
-        snapshot = self.store.begin_execution("task-snap-write")
-        self.assertIsNotNone(snapshot)
+        fresh = self.queued_task()
+        dropped = self.store.complete_execution(
+            fresh.task_id,
+            CompletionCandidate(status=TaskStatus.FAILED, result=late, error="too early"),
+        )
+        self.assertEqual(dropped.status, TaskStatus.QUEUED)
+        self.assertIsNone(dropped.result)
+        self.assertIsNone(dropped.error)
 
-        snapshot.request.dataset_id = "corrupted"
-        authoritative = self.store.get("task-snap-write")
-        self.assertNotEqual(authoritative.request.dataset_id, "corrupted")
-
-    def test_store_mutation_after_snapshot_does_not_retroactively_change(self) -> None:
-        """codex c6c49248: a cancel (or any concurrent write) that mutates the
-        store Task AFTER begin_execution must NOT alter the snapshot that was
-        already handed to the execution path."""
-        task = self.add_queued_task("task-snap-read")
-        # Simulate cancel intent arriving before begin_execution.
-        task.cancel_requested = True
-        snapshot = self.store.begin_execution("task-snap-read")
-        self.assertIsNotNone(snapshot)
-        self.assertTrue(snapshot.cancel_requested)
-
-        # Later: the store Task is mutated (rogue mutation / reset).
-        authoritative = self.store.get("task-snap-read")
-        authoritative.cancel_requested = False
-        self.store.save(authoritative)
-
-        # The snapshot preserves the value it had when it was taken.
-        self.assertTrue(snapshot.cancel_requested)
-        self.assertFalse(self.store.get("task-snap-read").cancel_requested)
-
-    def test_invalid_evidence_or_status_rejected(self) -> None:
-        # Contract: completion status must be SUCCEEDED/FAILED and evidence
-        # must be NONE/CANCELED_BEFORE_START/MARKER_OBSERVED; anything else
-        # is a ValueError, and an unknown task id is a KeyError.
+    def test_invalid_completion_status_or_unknown_task_rejected(self) -> None:
+        # 契约：写回的终态必须是 SUCCEEDED / FAILED / CANCELED，否则 ValueError
+        # （状态校验在查任务之前，所以对不存在的任务号也先抛 ValueError）；
+        # 任务号不存在时是 KeyError。CANCELED 现在是执行器的合法终态（预期行为
+        # 变化 2），不再在拒绝名单里；改造前的 evidence 参数校验随字段一起删除。
         result = ExecuteResult(exit_code=0, stdout="", stderr="", dataset_dir="")
-        for bad_evidence in (
-            CancellationEvidence.QUEUED_CANCEL,
-            CancellationEvidence.PRE_CREATE_CANCEL,
-        ):
-            with self.subTest(evidence=bad_evidence):
-                with self.assertRaises(ValueError):
-                    self.store.complete_execution(
-                        "task-any",
-                        CompletionCandidate(
-                            status=TaskStatus.FAILED,
-                            result=result,
-                            evidence=bad_evidence,
-                        ),
-                    )
-        for bad_status in (TaskStatus.CANCELED, TaskStatus.QUEUED, TaskStatus.RUNNING):
+        ghost = new_uuid()
+        for bad_status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
             with self.subTest(status=bad_status):
                 with self.assertRaises(ValueError):
                     self.store.complete_execution(
-                        "task-any",
-                        CompletionCandidate(status=bad_status, result=result),
+                        ghost, CompletionCandidate(status=bad_status, result=result)
                     )
 
-        self.add_queued_task("task-known")
         with self.assertRaises(KeyError):
             self.store.complete_execution(
-                "task-ghost",
-                CompletionCandidate(status=TaskStatus.FAILED, result=result),
+                ghost, CompletionCandidate(status=TaskStatus.FAILED, result=result)
             )
 
 
-class RecoveryTests(_TaskStoreTestBase):
-    def test_recover_after_restart_requeues_queued_and_fails_running(self) -> None:
-        # Contract: recovery re-enqueues durable QUEUED tasks and terminalizes
-        # abandoned RUNNING tasks with the honest restart result
-        # (exit_reason UNKNOWN, retryable None = absent presence).
-        self.add_queued_task("task-q")
-        running = self.add_queued_task("task-r")
-        self.assertTrue(self.store.begin_execution("task-r"))
-        cancel_requested = self.add_queued_task("task-rc")
-        self.assertTrue(self.store.begin_execution("task-rc"))
-        intent = self.store.cancel_by_task_id("cr-rc", "task-rc", "USER_REQUEST")
-        self.assertEqual(intent.outcome, CancelOutcome.CANCEL_INTENT_RECORDED.value)
-        self.assertTrue(cancel_requested.cancel_requested)
+class RecoveryTests(CancelStoreTestBase):
+    def test_running_tasks_are_failed_by_expire_leases_and_queued_tasks_survive(self) -> None:
+        # 契约（预期行为变化 5）：改造前 recover_after_restart 在启动时把排队任务
+        # 重新入队、把失联的运行中任务记失败（诚实重启结果：退出原因未知、不作
+        # 可重试判断）；改后排队任务由 list_queued_tasks 取回，失联（租约到期）的
+        # 运行中任务由 expire_leases 记失败。带取消意图的运行中任务同样记失败：
+        # 停止从来没有被观察到（服务死了），强写已取消是编造证据；持久的取消意图
+        # 与原因在失败后仍然保留。
+        ws = self.new_workspace("run-recover").workspace_id
+        running = self.queued_task(ws_request("run-recover", ws))
+        # 带取消意图的任务不带工作区：一个工作区同时只能被一个任务占住开始，
+        # 两个运行中任务若共用工作区，第二个只会留在排队（busy）。
+        intent = self.queued_task(ws_request(None, None, call="c2"))
+        queued = self.queued_task(ws_request(None, None, call="q1"))
+        self.assertFalse(self.begin(running.task_id).busy)
+        self.assertFalse(self.begin(intent.task_id).busy)
+        decision = self.store.cancel_by_task_id("cancel-recover", intent.task_id, "USER_REQUEST")
+        self.assertEqual(decision.outcome, CancelOutcome.CANCEL_INTENT_RECORDED.value)
 
-        requeue = self.store.recover_after_restart()
-        self.assertEqual(requeue, ["task-q"])
+        # 重启后的实例：只有排队任务在重新入队名单里。
+        restored = self.second_store("inst-restored")
+        self.assertEqual([t.task_id for t in restored.list_queued_tasks()], [queued.task_id])
 
-        self.assertEqual(running.status, TaskStatus.FAILED)
-        self.assertIn("restarted", running.error)
-        self.assertEqual(running.result.exit_code, SYNTHETIC_EXIT_CODE)
-        self.assertEqual(running.result.resource_usage.exit_reason, "UNKNOWN")
-        self.assertIsNone(running.result.retryable)
-        self.assertIsNone(running.retryable)
-        self.assertIsNotNone(running.finished_at)
-
-        # A RUNNING task with a pending cancel ALSO becomes FAILED: the kill
-        # was never observed (the service died), so forcing CANCELED would be
-        # fabricated evidence (d6841a2e rule 4).  The restart outcome wins;
-        # the durable cancel intent and binding survive the restart.
-        self.assertEqual(cancel_requested.status, TaskStatus.FAILED)
-        self.assertTrue(cancel_requested.cancel_requested)
-        self.assertEqual(cancel_requested.cancel_reason, "USER_REQUEST")
-
-        reloaded = self.reload_store()
-        self.assertEqual(reloaded.get("task-r").status, TaskStatus.FAILED)
-        self.assertEqual(reloaded.get("task-rc").status, TaskStatus.FAILED)
-        self.assertEqual(reloaded.get("task-q").status, TaskStatus.QUEUED)
-        self.assertTrue(reloaded.get("task-rc").cancel_requested)
-        self.assertIn("cr-rc", reloaded.cancel_requests)
-
-
-class _SecondPersistFailsStore(DurableTaskStore):
-    """Test double: fails from the Nth _persist_locked call onward."""
-
-    def __init__(self, state_path: Path) -> None:
-        self.persist_call_count = 0
-        self.fail_from_call: int | None = None
-        super().__init__(state_path)
-
-    def _persist_locked(self) -> None:
-        self.persist_call_count += 1
-        if (
-            self.fail_from_call is not None
-            and self.persist_call_count >= self.fail_from_call
-        ):
-            raise OSError(
-                f"injected persist failure on call {self.persist_call_count}"
-            )
-        super()._persist_locked()
-
-
-class AdmissionRollbackTests(_TaskStoreTestBase):
-    def test_queue_full_admission_rolls_back_durably(self) -> None:
-        # Contract (codex 4334bc9d constraint 1): when admission raises
-        # (queue full) the just-written records are rolled back under the
-        # same lock — a rejected create leaves no durable trace.
-        task = Task(
-            task_id="task-qfull", status=TaskStatus.QUEUED, request=identified_request()
+        # 模拟持有实例失联：租约到期后被清理扫描记失败。
+        self.sql(
+            "UPDATE alphafrog_sandbox_task SET lease_expires_at = now() - interval '1 second' "
+            "WHERE status = 'RUNNING'"
         )
+        self.assertEqual(restored.expire_leases(), (2, 1, 0))
+
+        for task_id in (running.task_id, intent.task_id):
+            with self.subTest(task_id=task_id):
+                failed = restored.get(task_id)
+                self.assertEqual(failed.status, TaskStatus.FAILED)
+                self.assertEqual(failed.error, "OWNER_LOST")
+                self.assertTrue(failed.retryable)
+                self.assertEqual(failed.result.exit_code, SYNTHETIC_EXIT_CODE)
+                self.assertEqual(failed.result.resource_usage.exit_reason, "UNKNOWN")
+                self.assertIsNone(failed.result.retryable)
+                self.assertIsNotNone(failed.finished_at)
+
+        lost = restored.get(intent.task_id)
+        self.assertTrue(lost.cancel_requested)
+        self.assertEqual(lost.cancel_reason, "USER_REQUEST")
+        self.assertEqual(restored.get(queued.task_id).status, TaskStatus.QUEUED)
+
+        # 再开一个实例核对：失败结果对重启后的读者同样可见。
+        reloaded = self.second_store("inst-reload")
+        self.assertEqual(reloaded.get(running.task_id).status, TaskStatus.FAILED)
+        self.assertEqual(reloaded.get(intent.task_id).status, TaskStatus.FAILED)
+        self.assertTrue(reloaded.get(intent.task_id).cancel_requested)
+        self.assertEqual(reloaded.get(queued.task_id).status, TaskStatus.QUEUED)
+
+
+class AdmissionRollbackTests(CancelStoreTestBase):
+    def test_queue_full_admission_rolls_back_durably(self) -> None:
+        # 契约（codex 4334bc9d 约束 1）：admission 抛异常（队列满）时，刚写的记录
+        # 在同一个事务里回滚——被拒绝的登记不留任何持久痕迹。改造前还要靠重读
+        # state.json 验证；现在直接查表并另开实例核对。
+        task = Task(task_id=new_uuid(), status=TaskStatus.QUEUED, request=identified_request())
 
         def admit() -> None:
             raise asyncio.QueueFull()
@@ -820,47 +689,16 @@ class AdmissionRollbackTests(_TaskStoreTestBase):
         with self.assertRaises(asyncio.QueueFull):
             self.store.create_with_admission(task, admission=admit)
 
-        self.assertEqual(self.store.tasks, {})
-        self.assertEqual(self.store.operations, {})
-        reloaded = self.reload_store()
-        self.assertEqual(reloaded.tasks, {})
-        self.assertEqual(reloaded.operations, {})
-
-    def test_rollback_persist_failure_surfaces_persistence_error(self) -> None:
-        # Contract (codex 4334bc9d constraint 1): if the ROLLBACK persist
-        # fails, the task IS durable on disk (the first persist succeeded),
-        # so memory is restored to match the disk and the PERSISTENCE error
-        # propagates — never the QueueFull.
-        state_path = Path(self._temp_dir.name) / "state-persist-fail.json"
-        store = _SecondPersistFailsStore(state_path)
-        store.fail_from_call = 2  # call 1 = insert persist, call 2 = rollback
-        task = Task(
-            task_id="task-rb", status=TaskStatus.QUEUED, request=identified_request()
-        )
-
-        def admit() -> None:
-            raise asyncio.QueueFull()
-
-        with self.assertRaises(OSError) as raised:
-            store.create_with_admission(task, admission=admit)
-        self.assertIn("injected persist failure", str(raised.exception))
-        self.assertEqual(store.persist_call_count, 2)
-
-        # The first persist made the task durable; memory mirrors the disk.
-        restored = store.get("task-rb")
-        self.assertIsNotNone(restored)
-        self.assertEqual(restored.status, TaskStatus.QUEUED)
-        self.assertEqual(
-            store.operations[OPERATION_ID]["task_id"], "task-rb"
-        )
-        reloaded = DurableTaskStore(state_path)
-        self.assertIsNotNone(reloaded.get("task-rb"))
-        self.assertEqual(reloaded.operations[OPERATION_ID]["task_id"], "task-rb")
+        self.assertIsNone(self.store.get(task.task_id))
+        self.assertEqual(self.fetchone("SELECT count(*) FROM alphafrog_sandbox_task")[0], 0)
+        reloaded = self.second_store("inst-reload")
+        self.assertIsNone(reloaded.get(task.task_id))
+        self.assertIsNone(reloaded.get_by_operation_id(OPERATION_ID))
 
     def test_concurrent_same_operation_creates_admit_once(self) -> None:
-        # Contract (codex 4334bc9d constraint 1): the dedup check, insert and
-        # admission share ONE critical section — of 8 racing creates for the
-        # same operation exactly one is admitted, all resolve to one task.
+        # 契约（codex 4334bc9d 约束 1）：查重、插入和 admission 共享同一个临界区
+        # （数据库里的排队名额咨询锁）——8 个线程同时登记同一个操作号，恰好一个
+        # 被准入，全部解析到同一条任务。
         thread_count = 8
         barrier = threading.Barrier(thread_count)
         decisions: list = []
@@ -871,7 +709,7 @@ class AdmissionRollbackTests(_TaskStoreTestBase):
         def worker(index: int) -> None:
             try:
                 task = Task(
-                    task_id=f"task-race-{index}",
+                    task_id=new_uuid(),
                     status=TaskStatus.QUEUED,
                     request=identified_request(),
                 )
@@ -884,7 +722,7 @@ class AdmissionRollbackTests(_TaskStoreTestBase):
                 decision = self.store.create_with_admission(task, admission=admit)
                 with collected_lock:
                     decisions.append(decision)
-            except Exception as exc:  # noqa: BLE001 - report any thread failure
+            except Exception as exc:  # noqa: BLE001 - 线程里的任何失败都汇总给主线程
                 with collected_lock:
                     errors.append(exc)
 
@@ -908,20 +746,25 @@ class AdmissionRollbackTests(_TaskStoreTestBase):
         for decision in replayed:
             self.assertEqual(decision.task.task_id, winner_id)
         self.assertEqual(len(admissions), 1)
-        self.assertEqual(len(self.store.tasks), 1)
+        self.assertEqual(
+            self.fetchone(
+                "SELECT count(*) FROM alphafrog_sandbox_task WHERE operation_id = %s",
+                (OPERATION_ID,),
+            )[0],
+            1,
+        )
+        self.assertEqual(self.store.get_by_operation_id(OPERATION_ID).task_id, winner_id)
 
-        reloaded = self.reload_store()
-        self.assertEqual(len(reloaded.tasks), 1)
-        self.assertEqual(len(reloaded.operations), 1)
-        self.assertEqual(reloaded.operations[OPERATION_ID]["task_id"], winner_id)
+        reloaded = self.second_store("inst-reload")
+        self.assertEqual(reloaded.get_by_operation_id(OPERATION_ID).task_id, winner_id)
 
 
 class SyntheticResultShapeTests(unittest.TestCase):
     def test_build_canceled_result_shape(self) -> None:
-        # Contract: the single honest CANCELED result — synthetic exit code
-        # -1, empty streams, exit_reason CANCELED, retryable False, nothing
-        # measured (attribution_complete False, all 12 measurement fields
-        # listed as missing).
+        # 契约：唯一的诚实取消结果——合成退出码 -1、空输出流、退出原因 CANCELED、
+        # 不可重试、什么都没量过（attribution_complete False，12 个测量字段全部
+        # 列进 missing_fields）。构造函数随存储包搬进了 app/store/contracts.py，
+        # 形状与改造前一致。
         result = build_canceled_result(None)
         self.assertEqual(SYNTHETIC_EXIT_CODE, -1)
         self.assertEqual(result.exit_code, SYNTHETIC_EXIT_CODE)

@@ -15,7 +15,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
 /**
@@ -108,6 +107,8 @@ class LangchainArtifactFacadeServiceTest {
 
         assertEquals("artifact-1", response.getArtifactId());
         assertEquals("out.csv", response.getFilename());
+        assertEquals(true, response.getSuccess());
+        assertEquals("OK", response.getErrorCode());
     }
 
     @Test
@@ -205,6 +206,24 @@ class LangchainArtifactFacadeServiceTest {
     }
 
     @Test
+    void downloadTooLargeReturnsStructuredCode() {
+        AgentRun run = runWithArtifactsEnabled();
+        when(artifactService.extractRunId("artifact-1")).thenReturn("r1");
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
+        when(artifactService.loadArtifact(run, false, "artifact-1"))
+                .thenThrow(new IllegalStateException("artifact too large to download"));
+
+        var response = service.downloadArtifact(DownloadAgentArtifactRequest.newBuilder()
+                .setUserId("u1")
+                .setArtifactId("artifact-1")
+                .build());
+
+        assertEquals(false, response.getSuccess());
+        assertEquals("PAYLOAD_TOO_LARGE", response.getErrorCode());
+        assertEquals("内容过大，无法一次下载", response.getMessage());
+    }
+
+    @Test
     void downloadFailsClosedWithoutRequest() {
         AgentRun run = new AgentRun();
         run.setId("r1");
@@ -212,11 +231,12 @@ class LangchainArtifactFacadeServiceTest {
         when(artifactService.extractRunId("artifact-1")).thenReturn("r1");
         when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
 
-        assertThrows(IllegalArgumentException.class,
-                () -> service.downloadArtifact(DownloadAgentArtifactRequest.newBuilder()
-                        .setUserId("u1")
-                        .setArtifactId("artifact-1")
-                        .build()));
+        var response = service.downloadArtifact(DownloadAgentArtifactRequest.newBuilder()
+                .setUserId("u1")
+                .setArtifactId("artifact-1")
+                .build());
+        assertEquals(false, response.getSuccess());
+        assertEquals("ARTIFACT_NOT_FOUND", response.getErrorCode());
         verify(artifactService, never()).loadArtifact(any(), anyBoolean(), anyString());
     }
 
@@ -228,11 +248,12 @@ class LangchainArtifactFacadeServiceTest {
         when(artifactService.extractRunId("artifact-1")).thenReturn("r1");
         when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
 
-        assertThrows(IllegalArgumentException.class,
-                () -> service.getArtifactPartsMeta(GetAgentArtifactPartsRequest.newBuilder()
-                        .setUserId("u1")
-                        .setArtifactId("artifact-1")
-                        .build()));
+        var response = service.getArtifactPartsMeta(GetAgentArtifactPartsRequest.newBuilder()
+                .setUserId("u1")
+                .setArtifactId("artifact-1")
+                .build());
+        assertEquals(false, response.getSuccess());
+        assertEquals("ARTIFACT_NOT_FOUND", response.getErrorCode());
         verify(artifactService, never()).loadArtifactForParts(any(), anyBoolean(), anyString());
     }
 }

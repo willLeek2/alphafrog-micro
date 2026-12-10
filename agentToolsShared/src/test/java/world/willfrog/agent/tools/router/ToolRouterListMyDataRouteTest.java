@@ -65,7 +65,7 @@ class ToolRouterListMyDataRouteTest {
                 mock(DatasetQueryTools.class), mock(MarketDbQueryTools.class),
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class), mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(), llmPropertiesWithStaticPrecheck(false),
+                llmPropertiesWithExecution(),
                 cacheService, mock(RereadToolHandler.class), mock(AgentRunObservabilityService.class),
                 new ObjectMapper(), new SimpleMeterRegistry(), new StressTestProperties());
 
@@ -94,7 +94,7 @@ class ToolRouterListMyDataRouteTest {
                 mock(MarketDataTools.class), mock(RagTools.class), mock(SearchTools.class), python,
                 mock(DatasetQueryTools.class), mock(MarketDbQueryTools.class),
                 mock(FinanceMethodTools.class), mock(LoadToolGuideTool.class), mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(), llmPropertiesWithStaticPrecheck(false),
+                llmPropertiesWithExecution(),
                 cacheService, mock(RereadToolHandler.class), mock(AgentRunObservabilityService.class),
                 new ObjectMapper(), new SimpleMeterRegistry(), new StressTestProperties());
 
@@ -138,8 +138,7 @@ class ToolRouterListMyDataRouteTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 listMyDataTool,
-                new PythonStaticPrecheckService(),
-                llmPropertiesWithStaticPrecheck(true),
+                llmPropertiesWithExecution(),
                 cacheService,
                 mock(RereadToolHandler.class),
                 mock(AgentRunObservabilityService.class),
@@ -212,8 +211,7 @@ class ToolRouterListMyDataRouteTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 listMyDataTool,
-                new PythonStaticPrecheckService(),
-                llmPropertiesWithStaticPrecheck(true),
+                llmPropertiesWithExecution(),
                 cacheService,
                 mock(RereadToolHandler.class),
                 mock(AgentRunObservabilityService.class),
@@ -288,8 +286,7 @@ class ToolRouterListMyDataRouteTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 listMyDataTool,
-                new PythonStaticPrecheckService(),
-                llmPropertiesWithStaticPrecheck(true),
+                llmPropertiesWithExecution(),
                 cacheService,
                 mock(RereadToolHandler.class),
                 mock(AgentRunObservabilityService.class),
@@ -333,8 +330,7 @@ class ToolRouterListMyDataRouteTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
-                llmPropertiesWithStaticPrecheck(true),
+                llmPropertiesWithExecution(),
                 mock(ToolResultCacheService.class),
                 mock(RereadToolHandler.class),
                 mock(AgentRunObservabilityService.class),
@@ -348,11 +344,10 @@ class ToolRouterListMyDataRouteTest {
                 "listMyData 应只出现一次（no duplication）");
     }
 
-    private AgentLlmProperties llmPropertiesWithStaticPrecheck(boolean enabled) {
+    private AgentLlmProperties llmPropertiesWithExecution() {
         AgentLlmProperties properties = new AgentLlmProperties();
         AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
         AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
-        execution.setStaticPrecheckEnabled(enabled);
         runtime.setExecution(execution);
         properties.setRuntime(runtime);
         return properties;

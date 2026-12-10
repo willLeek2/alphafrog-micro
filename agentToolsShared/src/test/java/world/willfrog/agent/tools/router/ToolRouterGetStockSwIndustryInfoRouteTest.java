@@ -62,8 +62,7 @@ class ToolRouterGetStockSwIndustryInfoRouteTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
-                llmPropertiesWithStaticPrecheck(true),
+                llmPropertiesWithExecution(),
                 cacheService,
                 mock(RereadToolHandler.class),
                 mock(AgentRunObservabilityService.class),
@@ -109,8 +108,7 @@ class ToolRouterGetStockSwIndustryInfoRouteTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
-                llmPropertiesWithStaticPrecheck(true),
+                llmPropertiesWithExecution(),
                 cacheService,
                 mock(RereadToolHandler.class),
                 mock(AgentRunObservabilityService.class),
@@ -141,8 +139,7 @@ class ToolRouterGetStockSwIndustryInfoRouteTest {
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
-                llmPropertiesWithStaticPrecheck(true),
+                llmPropertiesWithExecution(),
                 mock(ToolResultCacheService.class),
                 mock(RereadToolHandler.class),
                 mock(AgentRunObservabilityService.class),
@@ -156,11 +153,10 @@ class ToolRouterGetStockSwIndustryInfoRouteTest {
                 "getStockSwIndustryInfo should appear exactly once (no duplication)");
     }
 
-    private AgentLlmProperties llmPropertiesWithStaticPrecheck(boolean enabled) {
+    private AgentLlmProperties llmPropertiesWithExecution() {
         AgentLlmProperties properties = new AgentLlmProperties();
         AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
         AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
-        execution.setStaticPrecheckEnabled(enabled);
         runtime.setExecution(execution);
         properties.setRuntime(runtime);
         return properties;

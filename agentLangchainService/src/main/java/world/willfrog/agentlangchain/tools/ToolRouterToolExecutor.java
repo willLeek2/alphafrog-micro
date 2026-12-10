@@ -13,7 +13,6 @@ import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.ExternalToolJobPendingException;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
@@ -188,8 +187,6 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                         // 工具已经跑完才累加防重计数；限流拒绝、能力关闭、压测注入失败未执行的路径不算次数。
                         LangchainRepeatedToolCallGuard.afterSuccessfulInvoke(request.name(), params, objectMapper);
                     }
-                } catch (PythonRiskReplayEvidenceMissingException missing) {
-                    throw missing;
                 } catch (ToolJobInjectedInterruption interruption) {
                     // 不发普通 FINISHED：当前 worker 要模拟在精确进程窗口退出，恢复链会接管。
                     throw interruption;

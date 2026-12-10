@@ -11,10 +11,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
 import world.willfrog.agent.platform.debug.DebugObservabilityRpcKeys;
-import world.willfrog.alphafrogmicro.agent.idl.AgentRunPersistentResourceEligibilityService;
-import world.willfrog.alphafrogmicro.agent.idl.CheckRunPersistentResourceEligibilityRequest;
-import world.willfrog.alphafrogmicro.agent.idl.CheckRunPersistentResourceEligibilityResponse;
-import world.willfrog.alphafrogmicro.agent.idl.RunPersistentResourceEligibility;
 import world.willfrog.alphafrogmicro.sandbox.idl.AcquireWorkspaceRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.AcquireWorkspaceResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.DeleteWorkspaceRequest;
@@ -35,8 +31,6 @@ import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -437,34 +431,20 @@ class PythonSandboxGatewayWorkspaceRpcTest {
     }
 
     // ------------------------------------------------------------------
-    // acquireWorkspace eligibility pre-check
+    // acquireWorkspace forwarding（不再有资格前置回查）
     // ------------------------------------------------------------------
 
     @Test
-    void acquireEligibilityAllowedForwardsExactlyOnce() {
+    void acquireForwardsExactlyOnePostWithoutEligibilityCallback() {
+        // 由原 acquireEligibilityAllowedForwardsExactlyOnce 改写：网关删除了
+        // 申请工作区前的 Run 持久资源资格回查（原经 Dubbo 调 agentLangchain 侧
+        // 的资格服务，拒绝时返回 WORKSPACE_RUN_INELIGIBLE），acquire 现在直接
+        // 转发沙箱：恰好一次 POST、没有任何资格调用。Run 级准入由 Java 调用方
+        // （PythonSandboxTools）在调 acquire 之前检查（工作区开关、删除已开始、
+        // 生命周期状态），并发删除由沙箱侧 SEALED 封口行在同一状态锁内仲裁。
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        AtomicInteger eligibilityCalls = new AtomicInteger();
-        AgentRunPersistentResourceEligibilityService counting =
-                new AgentRunPersistentResourceEligibilityService() {
-                    @Override
-                    public CheckRunPersistentResourceEligibilityResponse checkEligibility(
-                            CheckRunPersistentResourceEligibilityRequest request) {
-                        eligibilityCalls.incrementAndGet();
-                        assertEquals("run-1", request.getRunId());
-                        return CheckRunPersistentResourceEligibilityResponse.newBuilder()
-                                .setEligibility(RunPersistentResourceEligibility
-                                        .RUN_PERSISTENT_RESOURCE_ELIGIBILITY_ALLOWED)
-                                .build();
-                    }
-
-                    @Override
-                    public CompletableFuture<CheckRunPersistentResourceEligibilityResponse>
-                            checkEligibilityAsync(CheckRunPersistentResourceEligibilityRequest request) {
-                        return CompletableFuture.completedFuture(checkEligibility(request));
-                    }
-                };
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate, counting);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
         server.expect(once(), requestTo("http://sandbox/workspaces/acquire"))
                 .andRespond(withSuccess("""
                         {"workspace":{"workspace_id":"ws-1","workspace_generation":"1",
@@ -473,117 +453,99 @@ class PythonSandboxGatewayWorkspaceRpcTest {
         AcquireWorkspaceResponse response = gateway.acquireWorkspace(
                 AcquireWorkspaceRequest.newBuilder().setRunId("run-1").build());
         assertTrue(response.hasWorkspace());
-        assertEquals(1, eligibilityCalls.get(),
-                "the eligibility pre-check must be consulted exactly once");
-        server.verify(); // exactly one downstream POST
+        assertEquals("ws-1", response.getWorkspace().getWorkspaceId());
+        server.verify(); // exactly one downstream POST, no eligibility call in between
     }
 
-    @Test
-    void acquireEligibilityRefusedReturnsBusinessVerdictWithoutPost() {
-        RestTemplate restTemplate = new RestTemplate();
-        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate,
-                eligibilityStub(RunPersistentResourceEligibility
-                        .RUN_PERSISTENT_RESOURCE_ELIGIBILITY_REFUSED));
-        AcquireWorkspaceResponse response = gateway.acquireWorkspace(
-                AcquireWorkspaceRequest.newBuilder().setRunId("run-1").build());
-        assertFalse(response.hasWorkspace());
-        assertTrue(response.hasWorkspaceResult());
-        assertEquals(WorkspaceResult.WORKSPACE_RUN_INELIGIBLE, response.getWorkspaceResult());
-        assertFalse(response.hasErrorDetail());
-        assertEquals("", response.getError());
-        server.verify(); // no downstream call was made
-    }
+    // ------------------------------------------------------------------
+    // 下游 503 的分类映射（此前五个分支没有测试覆盖）
+    // ------------------------------------------------------------------
 
     @Test
-    void acquireEligibilityTemporarilyUnavailableFailsClosedWithoutPost() {
+    void acquire503MapsToOverloadedWithDownstreamStatus() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate,
-                eligibilityStub(RunPersistentResourceEligibility
-                        .RUN_PERSISTENT_RESOURCE_ELIGIBILITY_TEMPORARILY_UNAVAILABLE));
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+        server.expect(once(), requestTo("http://sandbox/workspaces/acquire"))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
         AcquireWorkspaceResponse response = gateway.acquireWorkspace(
                 AcquireWorkspaceRequest.newBuilder().setRunId("run-1").build());
-        assertFalse(response.hasWorkspace());
-        assertFalse(response.hasWorkspaceResult());
         assertTrue(response.hasErrorDetail());
         assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE,
                 response.getErrorDetail().getCategory());
+        assertEquals(503, response.getErrorDetail().getDownstreamHttpStatus());
+        assertFalse(response.getError().isBlank());
         server.verify();
     }
 
     @Test
-    void acquireEligibilityUnspecifiedFailsClosedWithoutPost() {
+    void delete503MapsToOverloadedWithDownstreamStatus() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate,
-                eligibilityStub(RunPersistentResourceEligibility
-                        .RUN_PERSISTENT_RESOURCE_ELIGIBILITY_UNSPECIFIED));
-        AcquireWorkspaceResponse response = gateway.acquireWorkspace(
-                AcquireWorkspaceRequest.newBuilder().setRunId("run-1").build());
-        assertFalse(response.hasWorkspace());
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+        server.expect(once(), requestTo("http://sandbox/workspaces/delete"))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        DeleteWorkspaceResponse response = gateway.deleteWorkspace(
+                DeleteWorkspaceRequest.newBuilder().setWorkspaceId("ws-1")
+                        .setIdempotencyKey("dk-1").build());
         assertTrue(response.hasErrorDetail());
         assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE,
                 response.getErrorDetail().getCategory());
+        assertEquals(503, response.getErrorDetail().getDownstreamHttpStatus());
+        assertFalse(response.getError().isBlank());
         server.verify();
     }
 
     @Test
-    void acquireEligibilityNullResponseFailsClosedWithoutPost() {
+    void seal503MapsToOverloadedWithDownstreamStatus() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        AgentRunPersistentResourceEligibilityService nullAnswering =
-                new AgentRunPersistentResourceEligibilityService() {
-                    @Override
-                    public CheckRunPersistentResourceEligibilityResponse checkEligibility(
-                            CheckRunPersistentResourceEligibilityRequest request) {
-                        return null;
-                    }
-
-                    @Override
-                    public CompletableFuture<CheckRunPersistentResourceEligibilityResponse>
-                            checkEligibilityAsync(CheckRunPersistentResourceEligibilityRequest request) {
-                        return CompletableFuture.completedFuture(null);
-                    }
-                };
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate, nullAnswering);
-        AcquireWorkspaceResponse response = gateway.acquireWorkspace(
-                AcquireWorkspaceRequest.newBuilder().setRunId("run-1").build());
-        assertFalse(response.hasWorkspace());
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+        server.expect(once(), requestTo("http://sandbox/workspaces/seal"))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        SealWorkspaceResponse response = gateway.sealWorkspace(
+                SealWorkspaceRequest.newBuilder().setRunId("run-1")
+                        .setIdempotencyKey("sk-1").build());
         assertTrue(response.hasErrorDetail());
         assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE,
                 response.getErrorDetail().getCategory());
+        assertEquals(503, response.getErrorDetail().getDownstreamHttpStatus());
+        assertFalse(response.getError().isBlank());
         server.verify();
     }
 
     @Test
-    void acquireEligibilityExceptionFailsClosedWithoutPost() {
+    void query503MapsToOverloadedWithDownstreamStatus() {
         RestTemplate restTemplate = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
-        // 超时与传输异常在 Dubbo 消费端都表现为 RpcException；这里用泛化
-        // RuntimeException 覆盖同一失败关闭路径。
-        AgentRunPersistentResourceEligibilityService throwing =
-                new AgentRunPersistentResourceEligibilityService() {
-                    @Override
-                    public CheckRunPersistentResourceEligibilityResponse checkEligibility(
-                            CheckRunPersistentResourceEligibilityRequest request) {
-                        throw new RuntimeException("simulated eligibility RPC failure");
-                    }
-
-                    @Override
-                    public CompletableFuture<CheckRunPersistentResourceEligibilityResponse>
-                            checkEligibilityAsync(CheckRunPersistentResourceEligibilityRequest request) {
-                        throw new RuntimeException("simulated eligibility RPC failure");
-                    }
-                };
-        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate, throwing);
-        AcquireWorkspaceResponse response = gateway.acquireWorkspace(
-                AcquireWorkspaceRequest.newBuilder().setRunId("run-1").build());
-        assertFalse(response.hasWorkspace());
-        assertFalse(response.hasWorkspaceResult());
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+        server.expect(once(), requestTo("http://sandbox/workspaces/query"))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        QueryWorkspaceResponse response = gateway.queryWorkspace(
+                QueryWorkspaceRequest.newBuilder().setRunId("run-1").build());
         assertTrue(response.hasErrorDetail());
         assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE,
                 response.getErrorDetail().getCategory());
+        assertEquals(503, response.getErrorDetail().getDownstreamHttpStatus());
+        assertFalse(response.getError().isBlank());
+        server.verify();
+    }
+
+    @Test
+    void candidates503MapsToOverloadedWithDownstreamStatus() {
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+        server.expect(once(), requestTo("http://sandbox/workspaces/expiry-candidates"))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        ListWorkspaceExpiryCandidatesResponse response = gateway.listWorkspaceExpiryCandidates(
+                ListWorkspaceExpiryCandidatesRequest.newBuilder()
+                        .setPageSize(10).setPageToken("").build());
+        assertTrue(response.hasErrorDetail());
+        assertEquals(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE,
+                response.getErrorDetail().getCategory());
+        assertEquals(503, response.getErrorDetail().getDownstreamHttpStatus());
+        assertFalse(response.getError().isBlank());
         server.verify();
     }
 
@@ -924,6 +886,8 @@ class PythonSandboxGatewayWorkspaceRpcTest {
         MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
         PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
         server.expect(once(), requestTo("http://sandbox/workspaces/expiry-candidates"))
+                .andExpect(jsonPath("$.page_size").value(2))
+                .andExpect(jsonPath("$.page_token").doesNotExist())
                 .andRespond(withSuccess("""
                         {"candidates":[
                           {"run_id":"run-1","workspace_id":"ws-1","workspace_generation":"1",
@@ -1043,61 +1007,78 @@ class PythonSandboxGatewayWorkspaceRpcTest {
                 "a local rejection MUST NOT emit any sandbox_http event");
     }
 
+    // ------------------------------------------------------------------
+    // acquire/delete 必须走工作区客户端（不占用长/短客户端）
+    // ------------------------------------------------------------------
+
+    @Test
+    void acquireAndDeleteRouteThroughWorkspaceClientOnly() {
+        // 新增：acquireWorkspace 与 deleteWorkspace 都改走
+        // sandboxWorkspaceHttpClient（此前它们占用 35 分钟长客户端）。long 与
+        // short 客户端的严格 mock 兜住任何意外路由，证明工作区操作不再跟
+        // 长任务/短查询抢连接。
+        RestTemplate longClient = new RestTemplate();
+        RestTemplate shortClient = new RestTemplate();
+        RestTemplate workspaceClient = new RestTemplate();
+        MockRestServiceServer workspaceServer = MockRestServiceServer.createServer(workspaceClient);
+        MockRestServiceServer.createServer(longClient); // strict: any long request throws
+        MockRestServiceServer.createServer(shortClient); // strict: any short request throws
+        PythonSandboxGatewayServiceImpl gateway = newGatewayDistinctClients(
+                longClient, shortClient, workspaceClient);
+
+        workspaceServer.expect(once(), requestTo("http://sandbox/workspaces/acquire"))
+                .andRespond(withSuccess("""
+                        {"workspace":{"workspace_id":"ws-1","workspace_generation":"1",
+                         "status":"active","owned_by_run_id":"run-1"}}
+                        """, MediaType.APPLICATION_JSON));
+        workspaceServer.expect(once(), requestTo("http://sandbox/workspaces/delete"))
+                .andRespond(withSuccess("""
+                        {"deleted":true,"retryable_failure":false}
+                        """, MediaType.APPLICATION_JSON));
+
+        AcquireWorkspaceResponse acquired = gateway.acquireWorkspace(
+                AcquireWorkspaceRequest.newBuilder().setRunId("run-1").build());
+        assertTrue(acquired.hasWorkspace());
+
+        DeleteWorkspaceResponse deleted = gateway.deleteWorkspace(
+                DeleteWorkspaceRequest.newBuilder().setWorkspaceId("ws-1")
+                        .setIdempotencyKey("dk-1").build());
+        assertTrue(deleted.getDeleted());
+
+        workspaceServer.verify();
+    }
+
     private static ExecuteRequest createRequest() {
         // The gateway locally rejects keyless creates (production
         // idempotency gate), so every shape test carries operation
         // identity; the mocked downstream never validates it.
+        // 规范字段（运行环境版本、规范版本、五个摘要、
+        // 容量单位数、毫秒超时、单数据集编号）已从协议删除，这里只带网关
+        // 仍转发的键。
         return ExecuteRequest.newBuilder()
-                .setDatasetId("dataset-1")
                 .setCode("print(1)")
                 .setOperationId("run-ws:call-1:1")
                 .setRequestFingerprint("sha256:" + "f".repeat(64))
-                .setRuntimeEnvironmentVersion("python-v1")
-                .setCanonicalSpecSchemaVersion("sandbox_create_v1")
-                .setCodeHash("sha256:" + "a".repeat(64))
-                .setImmutableDatasetSnapshotDigest("sha256:" + "b".repeat(64))
-                .setLibrariesDigest("sha256:" + "c".repeat(64))
-                .setSandboxOptionsDigest("sha256:" + "d".repeat(64))
-                .setTimeoutMillis(60000)
                 .setMemoryLimitBytes(512 * 1024 * 1024)
                 .setResourceClass("STANDARD")
-                .setCapacityUnits(1)
                 .build();
     }
 
     private PythonSandboxGatewayServiceImpl newGateway(RestTemplate restTemplate) {
-        // Default: the eligibility pre-check answers ALLOWED so the existing
-        // forwarding tests exercise the HTTP path unchanged.
-        return newGateway(restTemplate,
-                eligibilityStub(RunPersistentResourceEligibility
-                        .RUN_PERSISTENT_RESOURCE_ELIGIBILITY_ALLOWED));
-    }
-
-    private PythonSandboxGatewayServiceImpl newGateway(
-            RestTemplate restTemplate,
-            AgentRunPersistentResourceEligibilityService eligibilityService) {
+        // 构造器为三客户端（long/short/workspace）；资格前置回查已删除，
+        // 不再需要为用例注入资格桩。MockRestServiceServer 按请求拦截，三个 bean
+        // 传同一实例即可。
         PythonSandboxGatewayServiceImpl gateway =
-                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, new ObjectMapper());
+                new PythonSandboxGatewayServiceImpl(restTemplate, restTemplate, restTemplate, new ObjectMapper());
         ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
-        ReflectionTestUtils.setField(gateway, "runEligibilityService", eligibilityService);
         return gateway;
     }
 
-    private static AgentRunPersistentResourceEligibilityService eligibilityStub(
-            RunPersistentResourceEligibility verdict) {
-        return new AgentRunPersistentResourceEligibilityService() {
-            @Override
-            public CheckRunPersistentResourceEligibilityResponse checkEligibility(
-                    CheckRunPersistentResourceEligibilityRequest request) {
-                return CheckRunPersistentResourceEligibilityResponse.newBuilder()
-                        .setEligibility(verdict).build();
-            }
-
-            @Override
-            public CompletableFuture<CheckRunPersistentResourceEligibilityResponse>
-                    checkEligibilityAsync(CheckRunPersistentResourceEligibilityRequest request) {
-                return CompletableFuture.completedFuture(checkEligibility(request));
-            }
-        };
+    private PythonSandboxGatewayServiceImpl newGatewayDistinctClients(
+            RestTemplate longClient, RestTemplate shortClient, RestTemplate workspaceClient) {
+        PythonSandboxGatewayServiceImpl gateway =
+                new PythonSandboxGatewayServiceImpl(longClient, shortClient, workspaceClient, new ObjectMapper());
+        ReflectionTestUtils.setField(gateway, "sandboxUrl", "http://sandbox");
+        return gateway;
     }
 }

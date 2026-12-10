@@ -30,9 +30,9 @@ import world.willfrog.alphafrogmicro.frontend.filter.LaneWebFilter;
 import world.willfrog.alphafrogmicro.frontend.lane.LaneEntryProperties;
 
 /**
- * 钉主链授权行为：未登录的 /admin/create、/admin/login 必须穿透授权层进到控制器
- * （第一个管理员的唯一空库入口），其余 /admin/** 未登录仍由 entry point 回 401，
- * ERROR 派发放行（sendError 之后的 /error 派发不能再次吃掉响应）。
+ * 普通安全过滤链的授权行为：未登录可以访问 /admin/login。
+ * 未登录访问 /admin/create 和其他 /admin/** 时，入口直接返回 401，请求到不了控制器。
+ * ERROR 派发放行，sendError 之后的 /error 派发不能再次吃掉响应。
  */
 class AdminPublicEndpointsAuthorizationTest {
 
@@ -44,14 +44,14 @@ class AdminPublicEndpointsAuthorizationTest {
             .withUserConfiguration(TestConfiguration.class);
 
     @Test
-    void unauthenticatedAdminCreateAndLoginPassOrdinaryChainAuthorization() throws Exception {
+    void unauthenticatedAdminCreateIsRejectedAndLoginStaysPublic() throws Exception {
         runner.run(context -> {
             assertFalse(context.getStartupFailure() != null,
                     () -> String.valueOf(context.getStartupFailure()));
 
             Outcome create = execute(proxy(context), post("/admin/create"));
-            assertTrue(create.reachedEnd(), "POST /admin/create should reach controller, got " + create.status());
-            assertEquals(200, create.status());
+            assertFalse(create.reachedEnd(), "POST /admin/create must not reach controller unauthenticated");
+            assertEquals(401, create.status());
 
             Outcome login = execute(proxy(context), post("/admin/login"));
             assertTrue(login.reachedEnd(), "POST /admin/login should reach controller, got " + login.status());

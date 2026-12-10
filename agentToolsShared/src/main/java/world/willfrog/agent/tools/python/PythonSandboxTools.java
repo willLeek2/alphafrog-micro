@@ -15,7 +15,6 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.artifact.PersistentArtifactRegistry;
 import world.willfrog.agent.platform.dataanalysis.*;
-import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobObservability;
@@ -35,11 +34,9 @@ import world.willfrog.agent.platform.finance.FinanceRecordProcessingException;
 import world.willfrog.agent.platform.finance.FinanceToolResultFormatter;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
-import world.willfrog.agent.platform.service.PythonRiskReviewService;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
-import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.tools.finance.FinanceResultModelAdapter;
 import world.willfrog.agent.workflow.AgentRunDatasetCsvWriter;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
@@ -54,7 +51,6 @@ import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
-import com.google.protobuf.util.JsonFormat;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -174,17 +170,10 @@ public class PythonSandboxTools {
     private DebugObservabilityService debugObservabilityService;
 
     @Autowired(required = false)
-    private DataAnalysisCapacityService dataAnalysisCapacityService;
-
-    @Autowired(required = false)
     private WaitGroupStore waitGroupStore;
 
     @Autowired(required = false)
     private DataAnalysisCapacityProperties dataAnalysisCapacityProperties;
-
-
-    @Autowired
-    private PythonRiskReviewService pythonRiskReviewService;
 
     @Autowired(required = false)
     private ToolJobFaultInjector toolJobFaultInjector;
@@ -315,7 +304,7 @@ public class PythonSandboxTools {
     /** 生命周期框架的共享依赖束：每次调用现组，字段的可空语义与既有 null 检查一致。 */
     private SandboxToolJobLifecycle.LifecycleDeps lifecycleDeps() {
         return new SandboxToolJobLifecycle.LifecycleDeps(
-                dataAnalysisCapacityService, dataAnalysisTerminalRecorder,
+                dataAnalysisTerminalRecorder,
                 waitGroupStore, toolJobFaultInjector, observability(), objectMapper,
                 POLL_INTERVAL_MS, DAG_LEASE_RENEW_AHEAD_MILLIS, fastPathMs);
     }
@@ -630,21 +619,15 @@ public class PythonSandboxTools {
                     "manifestCsvBytes", pathManifestCsv.length()
             ));
 
-            // datasetId（单数）字段保留兼容旧接口，取挂载列表首项；完整列表通过 datasetIds（复数）重复字段传递。
+            // 挂载列表首项只用来打日志（primary=...）；协议里不再有
+            // datasetId（单数）字段，完整列表通过 datasetIds（复数）重复字段传递。
             String primaryOriginalId = originalIdsToMount.isEmpty() ? "" : originalIdsToMount.get(0);
             log.info("Executing python task for run-level ids: primary={}, total={}, datasetCount={}, manifestCount={}, relatedDatasetCount={}",
                     primaryOriginalId, originalIdsToMount.size(), resolvedDatasets.size(), resolvedManifests.size(), relatedDatasets.size());
 
-            // 持久操作号先于工作区取得确定；拒绝的脚本不能创建工作区或沙箱任务。
-            PromptText riskRefusal = reviewPythonBeforeWorkspace(runId, code);
-            if (riskRefusal != null) {
-                return riskRefusal;
-            }
-
             // --- 第五阶段：组装 ExecuteRequest 并创建沙箱任务 ---
             ExecuteRequest.Builder requestBuilder = ExecuteRequest.newBuilder()
-                    .setCode(nvl(code))
-                    .setDatasetId(primaryOriginalId);
+                    .setCode(nvl(code));
 
             if (workspaceEnabled) {
                 AcquireWorkspaceResponse acquired;
@@ -756,8 +739,6 @@ public class PythonSandboxTools {
             // 等待成员的后台作业已经交出去了。把它转成工具失败文本会让模型以为这次调用结束，
             // 而库里还没有记下这个成员已经派发，所以原样上抛，由派发器写进成员行。
             throw pending;
-        } catch (PythonRiskReplayEvidenceMissingException missing) {
-            throw missing;
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
             log.error("Execute python tool error", e);
@@ -765,82 +746,6 @@ public class PythonSandboxTools {
             return fail("executePython", "TOOL_ERROR", "Python sandbox invocation error", Map.of("message", nvl(e.getMessage())));
         }
     }
-
-    private PromptText reviewPythonBeforeWorkspace(String runId, String code) {
-        if (pythonRiskReviewService == null) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review service is unavailable", Map.of());
-        }
-        WaitGroupMemberExecutionContext.Snapshot member = WaitGroupMemberExecutionContext.current();
-        String toolCallId = member == null
-                ? AgentContext.getToolCallId() : member.durableToolCallId();
-        if (toolCallId == null || toolCallId.isBlank()) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review requires a durable tool call identity", Map.of());
-        }
-        String operationId;
-        try {
-            operationId = new DataAnalysisOperationIdentity(runId, toolCallId,
-                    DATA_ANALYSIS_ATTEMPT).operationId();
-        } catch (RuntimeException invalidIdentity) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review could not determine the durable operation identity", Map.of());
-        }
-        if (member != null && !operationId.equals(member.expectedOperationId())) {
-            return fail("executePython", "WAIT_GROUP_OPERATION_IDENTITY_MISMATCH",
-                    "The member's persisted operation identity does not match this call", Map.of());
-        }
-        PythonRiskReviewService.Evaluation evaluation;
-        try {
-            evaluation = pythonRiskReviewService.evaluate(operationId, runId, code);
-        } catch (PythonRiskReviewService.Unavailable unavailable) {
-            log.warn("Python 调用前审查不可用：run={} operation={}", runId, operationId, unavailable);
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review is temporarily unavailable", Map.of());
-        }
-        if (!evaluation.allowed()) {
-            return fail("executePython", "PYTHON_RISK_REJECTED",
-                    "Python script was rejected before Sandbox dispatch",
-                    Map.of("risk_score", evaluation.riskScore()));
-        }
-        if (evaluation.reused() && !hasTrustworthyReplayRequest(runId, operationId, code, member)) {
-            throw new PythonRiskReplayEvidenceMissingException(operationId);
-        }
-        return null;
-    }
-
-    private boolean hasTrustworthyReplayRequest(String runId, String operationId, String code,
-                                                WaitGroupMemberExecutionContext.Snapshot member) {
-        String requestJson;
-        try {
-            // 第二版长工具只在等待组成员上下文里执行；没有成员行就没有可核对的完整请求，
-            // 不能退回运行表锚点，那张表在迁移 031 之后已没有这一列。
-            if (member == null || waitGroupStore == null) {
-                return false;
-            }
-            var stored = waitGroupStore.findMemberByOperation(runId, operationId).orElse(null);
-            if (stored == null) {
-                return false;
-            }
-            WaitMemberDispatchProof proof = WaitMemberDispatchProof.fromJson(
-                    objectMapper, stored.getDispatchProofJson()).orElse(null);
-            if (proof == null || !proof.replayable() || !operationId.equals(proof.operationId())) {
-                return false;
-            }
-            requestJson = proof.createRequestJson();
-            if (requestJson == null || requestJson.isBlank()) {
-                return false;
-            }
-            ExecuteRequest.Builder original = ExecuteRequest.newBuilder();
-            JsonFormat.parser().merge(requestJson, original);
-            return operationId.equals(original.getOperationId()) && code.equals(original.getCode());
-        } catch (Exception malformed) {
-            ModelSendBlocks.rethrowIfBlocked(malformed);
-            log.warn("原 Python 完整请求无法确认：run={} operation={}", runId, operationId, malformed);
-            return false;
-        }
-    }
-
 
     // ==================== 两条路径共用的冻结事实 ====================
 
@@ -860,7 +765,7 @@ public class PythonSandboxTools {
     /**
      * 「这次调用在冻结事实这一步就被拒绝」时抛的内部异常。
      *
-     * <p>冻结这一步只有计算，不占名额、不碰沙箱，所以拒绝就是给模型一段可解释的失败文本。
+     * <p>冻结这一步只有计算，不碰沙箱、不落任何记录，所以拒绝就是给模型一段可解释的失败文本。
      * 用异常传出来，是为了让两条路径共用同一段计算，又不必把失败文本从计算里层层返回。</p>
      */
     private static final class DataIntenseRefusal extends RuntimeException {
@@ -921,16 +826,16 @@ public class PythonSandboxTools {
             /*
              * heavyOperationHints 只能描述“代码将执行高成本操作”这一事实，例如全量排序、
              * 大规模 join 或模型训练；它不是依赖库列表。旧实现把 numpy/pandas 等 libraries
-             * 直接塞进 hints，导致任何声明依赖库的小任务先被判为 HEAVY/3，随后容量服务又根据
-             * 被清空的 hints 判成 STANDARD/1。estimate 与 reservation 的 class/units 因而漂移，
-             * terminal envelope 无法通过一致性校验，容量也永远无法 RELEASE。
+             * 直接塞进 hints，导致任何声明依赖库的小任务先被判为 HEAVY/3，随后另一处又根据
+             * 被清空的 hints 判成 STANDARD/1。estimate 与派发证明里的 class/units 因而漂移，
+             * terminal envelope 无法通过一致性校验。
              *
              * 当前工具协议尚未提供可信的重操作提示，因此这里显式使用空列表。以后如果要增加
              * 静态代码分析或调用方声明，必须先得到同一个 immutable hints 列表，再同时用于
              * classify 和 DataAnalysisEstimate；严禁在两个阶段分别推断。
              */
             List<String> heavyOperationHints = List.of();
-            // 资源档位只在这里冻结一次；后续名额预留、沙箱请求和终态证明都复用它。
+            // 资源档位只在这里冻结一次；后续沙箱请求、派发证明和终态用量都复用它。
             decision = dataAnalysisCapacityProperties.classify(rows, bytes, heavyOperationHints);
             if (decision.outcome()
                     == DataAnalysisCapacityProperties.DataAnalysisResourceClassDecision.Outcome.REJECTED) {
@@ -959,7 +864,7 @@ public class PythonSandboxTools {
                 runtimeEnvironmentVersion,
                 sha256(baseRequest.getLibrariesList().stream().sorted().collect(Collectors.joining("\n"))),
                 sha256(""));
-        // 修复判重必须在名额预留与 Sandbox create 之前完成，避免原样重放占用配额。
+        // 修复判重必须在 Sandbox create 之前完成，避免同一份失败代码被原样重放。
         String pythonRequestFingerprint = spec.repairRequestFingerprint();
         PythonRepairContext repairContext = AgentContext.getPythonRepairContext();
         if (repairContext != null && repairContext.hasFailed(pythonRequestFingerprint)) {
@@ -976,9 +881,9 @@ public class PythonSandboxTools {
     /**
      * 新调度器版本上的一次 {@code executePython}：把这次调用建成沙箱后台任务，然后立刻交出去。
      *
-     * <p>名额预留之后的编排（创建证明落库、幂等创建、取消墓碑与派发证明移交）已下沉到
+     * <p>派发编排（创建证明落库、幂等创建、取消墓碑与派发证明移交）已下沉到
      * {@link SandboxToolJobLifecycle#dispatchWaitGroupMember}；这里只保留工具自有的
-     * 接线检查、成员身份比对与容量事实冻结（planCapacity）。</p>
+     * 接线检查、成员身份比对与资源档位冻结（planCapacity）。</p>
      */
     private PromptText submitForWaitGroup(WaitGroupMemberExecutionContext.Snapshot member,
                                       AgentRunDatasetSnapshot datasetSnapshot,
@@ -987,14 +892,14 @@ public class PythonSandboxTools {
                                       ExecuteRequest baseRequest,
                                       int timeoutSeconds,
                                       long toolStartMs) {
-        // 容量账本是写派发证明的前提：没有它就没有名额凭证可写，也没有人能把名额还回去。
+        // 终态记录器与成员存储是写派发证明的前提：没有它们就没有人负责收尾这次后台作业。
         if (!lifecycleDeps().wiringAvailable()) {
-            log.error("waitGroup.withoutCapacity: 成员调用缺少容量接线，拒绝建任务 member={}",
+            log.error("waitGroup.wiringIncomplete: 成员调用缺少接线，拒绝建任务 member={}",
                     member.describe());
-            emitSandboxToolTotal(toolStartMs, "ERROR", "SANDBOX_CAPACITY_WIRING_INCOMPLETE");
-            return fail("executePython", "SANDBOX_CAPACITY_WIRING_INCOMPLETE",
+            emitSandboxToolTotal(toolStartMs, "ERROR", "SANDBOX_TOOL_WIRING_INCOMPLETE");
+            return fail("executePython", "SANDBOX_TOOL_WIRING_INCOMPLETE",
                     "Python sandbox production wiring incomplete; a wait-group member "
-                            + "requires capacity reservation and a durable dispatch proof",
+                            + "requires a resource class decision and a durable dispatch proof",
                     Map.of());
         }
         // 外部作业身份由调度侧算好、整组落库时已经写进成员行。这里按同一份输入拼出身份对象，
@@ -1020,7 +925,7 @@ public class PythonSandboxTools {
                 new SandboxToolJobLifecycle.WaitGroupDispatchRequest<>(
                         member, identity, plan.spec(), plan.estimate(), baseRequest,
                         requestAdapter(), runnerAdapter(),
-                        "executePython", toolStartMs, null));
+                        "executePython", toolStartMs));
     }
 
     private void hitFaultPoint(String runId, String checkpoint) {
@@ -1110,7 +1015,7 @@ public class PythonSandboxTools {
      * <p>每个对象：GetDataObject 拿卡（version 固定取当前 ACTIVE）→ readAllObjectData 拉全量
      * part 并对拼接字节算 sha256 与版本行 content_checksum 比对（不一致即 fail-closed 拒绝，
      * 宁可报错不挂错文件）→ 校验通过后 parquetToCsv 转成 CSV（文件名 = 对象名.csv，校验和只对
-     * parquet part 字节算、不算 CSV）→ 写 rowCount 伴随元数据（容量预估的行数来源）→ 经
+     * parquet part 字节算、不算 CSV）→ 写 rowCount 伴随元数据（资源档位判定的行数来源）→ 经
      * DatasetPersistedEvent 登记为本 run 条目（来源 platform_object，originalId 即 ds_ 对象 id，
      * sortKey 即对象名.csv，沙箱内文件名由此而来）。part 临时文件转换后即删。</p>
      *
@@ -1176,7 +1081,7 @@ public class PythonSandboxTools {
             }
         }
 
-        // rowCount 伴随元数据：容量准入的行数来源（DatasetEntryMetadataReader 侧读 <stem>.meta.json）。
+        // rowCount 伴随元数据：资源档位判定的行数来源（DatasetEntryMetadataReader 侧读 <stem>.meta.json）。
         try {
             Files.createDirectories(objectDir);
             Path metaPath = objectDir.resolve(csvBaseName + ".meta.json");
@@ -1488,12 +1393,6 @@ public class PythonSandboxTools {
     /** 构造 {@code ok=false} 的标准 JSON 工具响应；{@code details} 供 LLM 或上层做结构化重试。 */
     private PromptText fail(String tool, String code, Object message, Map<String, Object> details) {
         return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), null);
-    }
-
-    /** 带失败类别的重载：构造点掌握具体原因（如容量准入的具体拒绝原因）时显式覆盖默认映射。 */
-    private PromptText fail(String tool, String code, Object message, Map<String, Object> details,
-                        ToolFailureCategory category) {
-        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), category);
     }
 
     /**

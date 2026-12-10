@@ -33,6 +33,7 @@ __all__ = [
     "raw_digest",
     "record_batch_digest",
     "bounded_ordinary_stdout",
+    "reassemble_bounded_stdout",
 ]
 
 # §4.1 标记族前缀 / 首版标记 (contract lines 213-220).
@@ -143,3 +144,77 @@ def bounded_ordinary_stdout(raw: bytes, max_ordinary_bytes: int) -> tuple[bytes,
         return raw, False
     bounded = b"".join(ordinary_parts)[:max_ordinary_bytes] + b"".join(marker_lines)
     return bounded, True
+
+
+def reassemble_bounded_stdout(
+    ordinary_bytes: bytes,
+    record_payloads: list[bytes],
+    stdout_max_bytes: int,
+    unknown_marker_lines: list[bytes] = (),
+) -> bytes:
+    """Rebuild the reportable stdout stream per contract §4.2.
+
+    Layout (the ONLY reordering §4.2 allows): bounded ordinary stdout first,
+    then the known record lines re-marked with the v1 marker in original
+    order, then the unknown-marker audit lines VERBATIM (original marker
+    prefix kept) in original order, so the Java side can audit
+    UNSUPPORTED_MARKER_VERSION (§4.1/§4.2).  Cross-class interleaving order
+    is not recoverable from the classified channel layout by design.
+
+    ``ordinary_bytes`` is the wrapper's ALREADY-CAPPED ordinary stdout and
+    is trusted as the sole consumer of the ``stdoutMaxBytes`` budget; this
+    function raises if it ever exceeds the cap (wrapper invariant) instead
+    of re-capping anything.  Each record payload is re-prefixed with the v1
+    marker and a terminating newline (§4.1 framing: rawPayload excludes
+    both) and appended IN FULL in original emission order: records have
+    their own joint ``recordChannelMaxBytes`` / ``recordChannelMaxRecords``
+    budget that the wrapper already enforced (over-limit drops the whole
+    batch rather than truncating lines), so applying the ordinary cap a
+    second time would silently strip complete record lines whenever ordinary
+    stdout sits at its limit — forbidden by §4.2, which says the bounded
+    ordinary stdout comes first and the COMPLETE record lines follow, with
+    the ordinary truncation expressed by ``stdout_truncated=true``.  Unknown
+    audit lines share that same joint record-channel budget (already enforced
+    by the wrapper) and likewise never consume the ordinary cap a second
+    time.  The total length is therefore at most ordinary cap + joint
+    record-channel cap + framing.
+    """
+    if stdout_max_bytes < 0:
+        raise ValueError("stdout_max_bytes must be >= 0")
+    ordinary = bytes(ordinary_bytes)
+    if len(ordinary) > stdout_max_bytes:
+        raise ValueError(
+            "ordinary stdout bytes exceed stdout_max_bytes; the bounded "
+            "wrapper must cap ordinary stdout before reassembly"
+        )
+    stream = ordinary
+    if (
+        (record_payloads or unknown_marker_lines)
+        and ordinary
+        and not ordinary.endswith(b"\n")
+    ):
+        # Channel-separation framing: the wrapper flushes a child's final
+        # unterminated line as ordinary bytes without adding a newline, so
+        # the ordinary capture can end mid-line.  Every marker line (a
+        # re-marked known record OR an unknown audit line) must START on its
+        # own line — otherwise consumer-side marker detection sees a mid-line
+        # marker (framing violation) and the transport check rejects the
+        # record block.  The separator applies when ANY marker line follows.
+        # Terminating the ordinary tail here is part of the §4.2 reassembly
+        # layout, not a mutation of the ordinary bytes themselves.
+        stream += b"\n"
+    for payload in record_payloads:
+        payload = bytes(payload)
+        if b"\n" in payload:
+            raise ValueError("record payload must be a single line (no newline)")
+        stream += MARKER_V1_PREFIX_BYTES + payload + b"\n"
+    for line in unknown_marker_lines:
+        line = bytes(line)
+        if not line:
+            raise ValueError("unknown marker line must not be empty")
+        if b"\n" in line:
+            raise ValueError("unknown marker line must be a single line")
+        # VERBATIM transport: the original marker-family prefix is already
+        # part of the stored line; only the terminating newline is restored.
+        stream += line + b"\n"
+    return stream
