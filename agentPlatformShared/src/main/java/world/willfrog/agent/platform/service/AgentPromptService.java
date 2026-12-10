@@ -216,8 +216,7 @@ public class AgentPromptService {
 
     private PromptText renderToolCapabilities(RootPrompts root, Collection<String> toolNames) {
         List<String> ordered = new ArrayList<>();
-        if (toolNames.contains("checkParallelLimits")) ordered.add("checkParallelLimits");
-        toolNames.stream().filter(name -> visibleCapability(name) && !"checkParallelLimits".equals(name))
+        toolNames.stream().filter(AgentPromptService::visibleCapability)
                 .distinct().sorted().forEach(ordered::add);
         if (ordered.isEmpty()) return PromptText.runtimeData("");
         Map<String, String> expected = new LinkedHashMap<>();
@@ -978,12 +977,9 @@ public class AgentPromptService {
      * <p><b>设计要点（2026-05-25 PL-A 重构）</b>：</p>
      * <ul>
      *   <li>不再硬编码"单次最多 2 个"或"默认最多 3 个"——
-     *       统一引导 LLM 先调用 {@code checkParallelLimits} 工具获取当前生效的批量上限。
-     *       这样运行时改了 Nacos 配置后无需改 prompt。</li>
-     *   <li>{@code checkParallelLimits} 排在第一位，确保 LLM 优先看到。
-     *       同时给出 fallback 规则："如果工具列表中未见 checkParallelLimits 或调用失败，默认不批量"。</li>
+     *       批量由行情工具内部按现有拆批逻辑拆开。</li>
      *   <li>每个支持批量的工具（如 getIndexDaily、searchAssetInfo 等）的描述中注明
-     *       "具体上限先调用 checkParallelLimits 查询"。</li>
+     *       由本工具内部拆批，不要先调用限额查询工具。</li>
      *   <li>未知或缺说明的工具直接失败，禁止无描述工具静默进入 Prompt。</li>
      * </ul>
      *
@@ -997,11 +993,8 @@ public class AgentPromptService {
         }
         Map<String, String> catalog = toolCapabilityCatalog();
         List<String> ordered = new ArrayList<>();
-        if (toolNames.contains("checkParallelLimits")) {
-            ordered.add("checkParallelLimits");
-        }
         toolNames.stream()
-                .filter(name -> visibleCapability(name) && !"checkParallelLimits".equals(name))
+                .filter(AgentPromptService::visibleCapability)
                 .distinct()
                 .sorted()
                 .forEach(ordered::add);

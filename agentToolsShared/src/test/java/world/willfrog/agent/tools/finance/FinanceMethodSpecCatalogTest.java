@@ -12,10 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 校验 {@link FinanceMethodSpecCatalog} 能从构建产物加载 canonical JSON、复算摘要并建立索引。
- *
- * <p>测试依赖 Maven generate-resources 阶段生成的 {@code target/generated-resources/finance/method-specs/v1/}
- * 目录，该目录已通过 pom.xml 的 resource 配置加入测试 classpath。</p>
+ * 校验 {@link FinanceMethodSpecCatalog} 能从仓库内已提交 yaml 加载规格并建立索引。
  */
 class FinanceMethodSpecCatalogTest {
 

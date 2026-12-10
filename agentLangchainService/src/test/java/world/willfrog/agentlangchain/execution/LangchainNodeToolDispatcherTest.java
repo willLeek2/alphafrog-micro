@@ -64,9 +64,6 @@ class LangchainNodeToolDispatcherTest {
         ReflectionTestUtils.setField(dispatcher, "rootTreeCallBudget", treeBudget);
         dispatcher.dispatch(new NodeToolDispatcher.DispatchRequest(
                 RUN_ID, SEGMENT, 77L, 0, "unknown-member", "unknown-call", "notATool", "{}"));
-        executors.put("checkParallelLimits", (request, memoryId) -> "{}");
-        dispatcher.dispatch(new NodeToolDispatcher.DispatchRequest(
-                RUN_ID, SEGMENT, 77L, 1, "limit-member", "limit-call", "checkParallelLimits", "{}"));
         verifyNoInteractions(treeBudget);
 
         executors.put("normalTool", (request, memoryId) -> "done");
@@ -386,20 +383,6 @@ class LangchainNodeToolDispatcherTest {
         assertThatThrownBy(() -> dispatcher.dispatchInline(inlineRequest(0, "call-a", "getStockDaily")))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("内联工具不能转后台作业：getStockDaily");
-    }
-
-    @Test
-    void checkParallelLimitsStaysOutsideTheTreeToolBudgetOnTheInlinePath() {
-        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
-        ReflectionTestUtils.setField(dispatcher, "rootTreeCallBudget", treeBudget);
-        executors.put("checkParallelLimits", (request, memoryId) -> "{}");
-        executors.put("getStockDaily", (request, memoryId) -> "done");
-
-        dispatcher.dispatchInline(inlineRequest(0, "limit-call", "checkParallelLimits"));
-        verifyNoInteractions(treeBudget);
-
-        dispatcher.dispatchInline(inlineRequest(1, "call-a", "getStockDaily"));
-        verify(treeBudget).beforeInlineToolCall(SEGMENT, 0, 1, "call-a");
     }
 
     @Test

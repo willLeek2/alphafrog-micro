@@ -2,7 +2,7 @@
   "fragment": "marketBatchLimitAdvice",
   "purpose": "marketBatchLimitAdvice",
   "bodyType": "FIXED",
-  "body": "Call checkParallelLimits before batching, then split the request into batches no larger than max_items.",
+  "body": "The market tools split oversized batches internally. Do not call a separate limits-query tool first; keep each request within the tool's own batch capacity.",
   "variables": [],
   "source": {
     "repository": "alphafrog-micro",

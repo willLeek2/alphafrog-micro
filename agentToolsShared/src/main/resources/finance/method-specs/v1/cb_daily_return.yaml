@@ -12,8 +12,8 @@ resolverHints:
 parameters:
   pctChgs:
     type: array
-    required: true
-    meaning: 按日期升序排列的日涨跌幅（百分比数值）序列，缺值日传 null
+    required: false
+    meaning: 按日期升序排列的日涨跌幅（百分比数值）序列，缺值日传 null。计算结果不回写整条序列。
   window:
     type: integer
     required: false

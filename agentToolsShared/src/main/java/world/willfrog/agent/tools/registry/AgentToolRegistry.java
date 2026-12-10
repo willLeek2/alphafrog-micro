@@ -51,7 +51,7 @@ public final class AgentToolRegistry {
         NONE, SEARCH, INFO, DATASET
     }
 
-    /** checkParallelLimits 响应中的并行上限说明组（与 MarketDataTools 响应组名单对照校验）。 */
+    /** 行情工具内部拆批使用的并行上限说明组。 */
     public enum ParallelGroup {
         SEARCH, DAILY, CALENDAR, ADVANCED
     }
@@ -63,7 +63,7 @@ public final class AgentToolRegistry {
 
     /** canonical 规格覆盖来源。NONE=Bean 反射；其余为各 catalog helper 或手工构建。 */
     public enum CanonicalSpec {
-        NONE, MARKET_ADVANCED, PARALLEL_LIMITS, MANUAL_FINANCE, MANUAL_SUB_AGENT
+        NONE, MARKET_ADVANCED, MANUAL_FINANCE, MANUAL_SUB_AGENT
     }
 
     /**
@@ -312,10 +312,6 @@ public final class AgentToolRegistry {
                     Compression.ELIGIBLE, null, CacheFamily.SEARCH,
                     Set.of(ParallelGroup.SEARCH, ParallelGroup.ADVANCED), BatchCountKeys.QUERY,
                     CanonicalSpec.MARKET_ADVANCED, "MarketDataTools", Set.of(Dependency.MARKET_TARGET))),
-            weightExemptReadOnly(new ToolDeclaration("checkParallelLimits", Domain.META, CapabilityGate.NONE,
-                    Compression.EXEMPT, "元工具，响应体为限流说明且体量小，不进入压缩机制（现状如此）",
-                    CacheFamily.NONE, Set.of(), BatchCountKeys.NONE, CanonicalSpec.PARALLEL_LIMITS, "MarketDataTools"))
-                    .withCreditExempt(true),
             guardedReadOnly(new ToolDeclaration("getTradingDaysSummary", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_INDEX))),

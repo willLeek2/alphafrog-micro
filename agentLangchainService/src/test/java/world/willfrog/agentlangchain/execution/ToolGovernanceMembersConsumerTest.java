@@ -96,10 +96,8 @@ class ToolGovernanceMembersConsumerTest {
         assertEquals(ToolRetrySafety.UNSAFE, catalog.safetyOf("futureWriteTool"));
 
         assertEquals(ToolCreditRuleLookup.EXECUTE_PYTHON, ToolCreditRuleLookup.of("executePython"));
-        assertTrue(ToolCreditRuleLookup.isCreditExempt("checkParallelLimits"));
         assertFalse(ToolCreditRuleLookup.isCreditExempt("getStockDaily"));
         assertTrue(ToolWeightedLimitService.isWeightLimitExempt("searchWeb"));
-        assertTrue(ToolWeightedLimitService.isWeightLimitExempt("checkParallelLimits"));
         assertFalse(ToolWeightedLimitService.isWeightLimitExempt("getStockDaily"));
     }
 }

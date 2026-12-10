@@ -9,6 +9,7 @@ import world.willfrog.agent.tools.dataset.DatasetWriter;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticEtfShareSizeItem;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticEtfShareSizesByTsCodeAndDateRangeRequest;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticEtfShareSizesByTsCodeAndDateRangeResponse;
+import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundNavItem;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundNavsByTsCodeAndDateRangeRequest;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundNavsByTsCodeAndDateRangeResponse;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundService;
@@ -79,6 +80,16 @@ final class MarketDataFundEtfTools {
                     Map.of("includeDataset", support.nvl(includeDataset)));
         }
         try {
+            if (datasetMode && datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
+                var reused = datasetRegistry.findReusable(
+                        "fund_nav", normalizedTsCode, normalizedStart, normalizedEnd, FUND_NAV_DATASET_HEADERS);
+                if (reused.isPresent()) {
+                    return support.okPrompt("getOffExchangeAssetDaily", withOffExchangeAsset(
+                            support.datasetDataFromMeta(
+                                    normalizedTsCode, normalizedStart, normalizedEnd,
+                                    FUND_NAV_DATASET_HEADERS, reused.get())));
+                }
+            }
             DomesticFundNavsByTsCodeAndDateRangeResponse response =
                     domesticFundService.getDomesticFundNavsByTsCodeAndDateRange(
                             DomesticFundNavsByTsCodeAndDateRangeRequest.newBuilder()
@@ -122,30 +133,15 @@ final class MarketDataFundEtfTools {
     }
 
     /**
-     * 整段净值序列写数据集（fund_nav）：先查登记表复用，未命中再写入并登记。
+     * 整段净值序列写数据集（fund_nav）。调用方已查过登记表；此方法只负责写入并登记。
      *
-     * <p>累计净值区间收益类方法需要整段序列，20 行预览不够；此路径仅在
+     * <p>累计净值区间收益类方法需要整段序列，默认路径的 20 行预览不够；此路径仅在
      * includeDataset=true 且数据集启用时进入，默认查询路径不受影响。</p>
      */
     private PromptText offExchangeNavDatasetResponse(DomesticFundNavsByTsCodeAndDateRangeResponse response,
                                                  String tsCode,
                                                  String start,
                                                  String end) {
-        if (datasetRegistry.isEnabled()) {
-            var reused = datasetRegistry.findReusable("fund_nav", tsCode, start, end, FUND_NAV_DATASET_HEADERS);
-            if (reused.isPresent()) {
-                // 复用命中报数据集实际覆盖区间（超集复用时与请求窗口不同），与 getStockDaily
-                // 复用分支的 datasetDataFromMeta 语义一致——rows 是数据集实际行数，区间必须配套，
-                // 否则下游按「首行到末行」算区间收益会把长窗口当成请求窗口。
-                String metaStart = reused.get().getStartDate();
-                String metaEnd = reused.get().getEndDate();
-                return support.okPrompt("getOffExchangeAssetDaily", fundNavDatasetData(
-                        tsCode,
-                        metaStart == null || metaStart.isBlank() ? start : metaStart,
-                        metaEnd == null || metaEnd.isBlank() ? end : metaEnd,
-                        reused.get().getDatasetId(), reused.get().getRowCount(), "reused", true));
-            }
-        }
         String runId = AgentContext.getRunId();
         String prefix = (runId != null ? runId : "shared") + "-fundnav";
         String datasetId = datasetWriter.writeDataset("fund_nav", prefix, tsCode, start, end,
@@ -159,28 +155,35 @@ final class MarketDataFundEtfTools {
             datasetRegistry.registerDataset("fund_nav", tsCode, start, end,
                     FUND_NAV_DATASET_HEADERS, datasetId, response.getItemsCount());
         }
-        return support.okPrompt("getOffExchangeAssetDaily", fundNavDatasetData(
-                tsCode, start, end, datasetId, response.getItemsCount(), "created", false));
+        return support.okPrompt("getOffExchangeAssetDaily", withOffExchangeAsset(
+                support.datasetData(
+                        tsCode,
+                        start,
+                        end,
+                        FUND_NAV_DATASET_HEADERS,
+                        datasetId,
+                        response.getItemsCount(),
+                        "created",
+                        false,
+                        MarketDataTools.selectDailyResultRows(fundNavPreviewRows(response.getItemsList())))));
     }
 
-    private Map<String, Object> fundNavDatasetData(String tsCode,
-                                                   String startDate,
-                                                   String endDate,
-                                                   String datasetId,
-                                                   int rows,
-                                                   String source,
-                                                   boolean cacheHit) {
-        Map<String, Object> data = new LinkedHashMap<>();
-        data.put("ts_code", tsCode);
-        data.put("start_date", startDate);
-        data.put("end_date", endDate);
+    private List<Map<String, Object>> fundNavPreviewRows(List<DomesticFundNavItem> items) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (DomesticFundNavItem item : items) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ts_code", item.getTsCode());
+            row.put("nav_date", item.getNavDate());
+            row.put("unit_nav", item.getUnitNav());
+            row.put("accum_nav", item.hasAccumNav() ? item.getAccumNav() : null);
+            row.put("adj_nav", item.getAdjNav());
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private static Map<String, Object> withOffExchangeAsset(Map<String, Object> data) {
         data.put("asset_type", "off_exchange_fund");
-        data.put("rows", rows);
-        data.put("fields", FUND_NAV_DATASET_HEADERS);
-        data.put("source", source);
-        data.put("cache_hit", cacheHit);
-        data.put("dataset_id", support.nvl(datasetId));
-        data.put("dataset_ids", datasetId == null || datasetId.isBlank() ? List.of() : List.of(datasetId));
         return data;
     }
 

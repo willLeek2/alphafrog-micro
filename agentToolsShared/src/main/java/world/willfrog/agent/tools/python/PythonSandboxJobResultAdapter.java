@@ -1,14 +1,10 @@
 package world.willfrog.agent.tools.python;
 
-import world.willfrog.agent.platform.finance.FinanceRecordDecoder;
-import world.willfrog.agent.platform.finance.FinanceRecordExtractionResult;
-import world.willfrog.agent.platform.finance.FinanceRecordProcessingException;
 import world.willfrog.agent.platform.finance.FinanceToolResultFormatter;
 import world.willfrog.agent.platform.prompt.TerminalResultPromptTexts;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.agent.tools.finance.FinanceResultModelAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResultAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxTerminalResultView;
 import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
@@ -20,25 +16,20 @@ import java.util.List;
  *
  * <p>格式化逻辑从原 {@code PythonSandboxTools.formatResult} 逐字搬入：进程 exit code 为 0
  * 时走成功包装；非零时仍附带 stdout/stderr 到失败详情，方便模型读取输出内容的同时
- * 识别执行失败。finance 记录通道的提取结果经 formatContext 传入（没有通道时为 null）。</p>
+ * 识别执行失败。formatContext 只接受 {@link FinanceToolResultFormatter.FailureDetail} 或 null。</p>
  */
 public final class PythonSandboxJobResultAdapter implements SandboxJobResultAdapter {
 
     private final FinanceToolResultFormatter financeToolResultFormatter;
-    private final FinanceResultModelAdapter financeResultModelAdapter;
     private final TerminalResultPromptTexts promptTexts;
 
-    public PythonSandboxJobResultAdapter(
-            FinanceToolResultFormatter financeToolResultFormatter,
-            FinanceResultModelAdapter financeResultModelAdapter) {
-        this(financeToolResultFormatter, financeResultModelAdapter, null);
+    public PythonSandboxJobResultAdapter(FinanceToolResultFormatter financeToolResultFormatter) {
+        this(financeToolResultFormatter, null);
     }
 
     public PythonSandboxJobResultAdapter(FinanceToolResultFormatter financeToolResultFormatter,
-                                         FinanceResultModelAdapter financeResultModelAdapter,
                                          TerminalResultPromptTexts promptTexts) {
         this.financeToolResultFormatter = financeToolResultFormatter;
-        this.financeResultModelAdapter = financeResultModelAdapter;
         this.promptTexts = promptTexts;
     }
 
@@ -83,37 +74,17 @@ public final class PythonSandboxJobResultAdapter implements SandboxJobResultAdap
 
     private <T> T formatTerminalResult(SandboxTerminalResultView result, Object formatContext, boolean withSources,
                                         SuccessFormat<T> successFormat, FailureFormat<T> failureFormat) {
-        // 普通收尾保留既有失败提示；分类始终由本适配器决定，提示不能覆盖错误码。
-        FinanceRecordExtractionResult financeResult = formatContext instanceof FinanceRecordExtractionResult extraction
-                ? extraction : null;
         FinanceToolResultFormatter.FailureDetail guidance = formatContext instanceof FinanceToolResultFormatter.FailureDetail detail
                 ? detail : null;
-        if (formatContext != null && financeResult == null && guidance == null) {
+        if (formatContext != null && guidance == null) {
             throw new IllegalArgumentException("Unsupported Python result format context");
         }
-        String stdout = financeResult == null
-                ? nvl(result.stdout()) : financeResult.ordinaryStdout();
-        // stderr 的标记隔离单点：financeResult 非空时用 processor 的剥离结果；
-        // 为空时按标记族前缀静态剥离——report() 的返回值可能被用户代码再打印到 stderr，
-        // 那种形态标准输出干净、不会进入提取流程，这里只做隔离兜底，不做提取。
-        // 剥离方法 null 进 null 出，这里包 nvl 保持与旧口径一致（null 归一成空串）。
-        String stderr = financeResult != null
-                ? financeResult.ordinaryStderr()
-                : nvl(FinanceRecordDecoder.stripMarkerLines(result.stderr()));
+        String stdout = nvl(result.stdout());
+        String stderr = nvl(result.stderr());
 
         if ("SUCCEEDED".equals(result.statusName())
                 && result.exitCode() != null && result.exitCode() == 0) {
-            if (financeResult == null) {
-                return successFormat.format(stdout, List.of(), List.of());
-            }
-            if (financeResultModelAdapter == null) {
-                throw new FinanceRecordProcessingException(
-                        "FINANCE_RESULT_PROJECTOR_UNAVAILABLE",
-                        "Finance result projector is unavailable");
-            }
-            FinanceResultModelAdapter.ProjectionBatch projection =
-                    financeResultModelAdapter.project(financeResult);
-            return successFormat.format(stdout, projection.results(), projection.notices());
+            return successFormat.format(stdout, List.of(), List.of());
         }
 
         boolean dirty = isWorkspaceDirty(result.statusName(), result.nativePayload());
@@ -150,7 +121,7 @@ public final class PythonSandboxJobResultAdapter implements SandboxJobResultAdap
     @FunctionalInterface
     private interface SuccessFormat<T> {
         T format(String stdout, List<FinanceToolResultFormatter.FinanceModelResult> results,
-                 List<FinanceRecordExtractionResult.ModelNotice> notices);
+                 List<FinanceToolResultFormatter.ModelNotice> notices);
     }
 
     @FunctionalInterface

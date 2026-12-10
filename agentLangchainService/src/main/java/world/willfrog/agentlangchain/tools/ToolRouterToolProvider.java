@@ -60,7 +60,7 @@ import static world.willfrog.agent.platform.service.AgentRunObservabilityService
  *       {@link AgentContext}，供后续 {@link ToolRouter} 记 observability；</li>
  *   <li>{@link ToolCatalogBuilder} 从 {@link MarketDataTools} 等 Bean 反射生成 spec，并按
  *       webSearch / codeInterpreter 开关过滤，再 {@code mergeCanonical} 合入
- *       {@code checkParallelLimits}（避免 0 参数 {@code @Tool} 反射漏注册）；</li>
+ *       advanced 行情工具规格（避免反射漏注册）；</li>
  *   <li>返回的 {@link ToolProviderResult} 中，所有 spec 共享一个 {@link ToolRouterToolExecutor} 实例。</li>
  * </ol>
  *

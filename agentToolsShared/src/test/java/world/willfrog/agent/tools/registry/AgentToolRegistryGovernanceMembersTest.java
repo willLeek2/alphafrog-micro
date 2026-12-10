@@ -29,8 +29,6 @@ class AgentToolRegistryGovernanceMembersTest {
         assertEquals(AgentToolRegistry.CreditRule.EXECUTE_PYTHON,
                 AgentToolRegistry.require("executePython").creditRule());
         assertTrue(AgentToolRegistry.require("searchWeb").weightLimitExempt());
-        assertTrue(AgentToolRegistry.require("checkParallelLimits").weightLimitExempt());
-        assertTrue(AgentToolRegistry.require("checkParallelLimits").creditExempt());
         assertFalse(AgentToolRegistry.require("getStockDaily").creditExempt());
         assertTrue(AgentToolRegistry.require("queryMarketDb").repeatGuarded());
         assertEquals(AgentToolRegistry.RetrySafety.READ_ONLY,
@@ -99,7 +97,6 @@ class AgentToolRegistryGovernanceMembersTest {
     void registryBind_exposesExecutePythonCreditRuleByName() {
         assertEquals(ToolCreditRuleLookup.EXECUTE_PYTHON, ToolCreditRuleLookup.of("executePython"));
         assertEquals(ToolCreditRuleLookup.DEFAULT, ToolCreditRuleLookup.of("getStockDaily"));
-        assertTrue(ToolCreditRuleLookup.isCreditExempt("checkParallelLimits"));
         assertFalse(ToolCreditRuleLookup.isCreditExempt("getStockDaily"));
     }
 }

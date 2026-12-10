@@ -7,6 +7,8 @@ import org.springframework.transaction.annotation.Transactional;
 import world.willfrog.agent.platform.mapper.FinanceMethodResolutionMapper;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,8 +81,7 @@ public class FinanceMethodResolutionPersister {
             content.put("targetEnvironmentId", row.getTargetEnvironmentId());
             content.put("targetPackageApiJson", parseJson(row.getTargetPackageApiJson()));
             content.put("resolutionPayloadJson", parseJson(row.getResolutionPayloadJson()));
-            return FinanceRecordDecoder.sha256Hex(
-                    objectMapper.writeValueAsString(content).getBytes(StandardCharsets.UTF_8));
+            return sha256Hex(objectMapper.writeValueAsString(content).getBytes(StandardCharsets.UTF_8));
         } catch (Exception exception) {
             throw new FinanceRecordProcessingException(
                     "FINANCE_RESOLUTION_DIGEST_FAILED",
@@ -128,4 +129,12 @@ public class FinanceMethodResolutionPersister {
     }
 
     private static boolean blank(String value) { return value == null || value.isBlank(); }
+
+    private static String sha256Hex(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (Exception exception) {
+            throw new IllegalStateException("SHA-256 unavailable", exception);
+        }
+    }
 }

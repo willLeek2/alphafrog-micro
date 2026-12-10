@@ -10,11 +10,6 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import org.slf4j.LoggerFactory;
 import world.willfrog.agent.tools.sandboxjob.*;
-import world.willfrog.agent.platform.finance.*;
-import world.willfrog.agent.platform.mapper.FinanceRecordBatchMapper;
-import world.willfrog.agent.platform.mapper.FinanceMetricRecordMapper;
-import world.willfrog.agent.tools.finance.FinanceResultModelAdapter;
-import world.willfrog.agent.tools.finance.FinanceResultModelProjector;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -87,68 +82,6 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
         assertThat(capturedRequest().memberState()).isEqualTo(WaitMemberState.FAILED);
         assertThat(capturedRequest().resultRefJson()).contains("PYTHON_EXECUTION_FAILED")
                 .doesNotContain("WORKSPACE_DIRTY", "本任务未执行", "新的 Run");
-    }
-
-    @Test
-    void financialPersistenceFailureDefersAndReplayKeepsOnlyOneBatch() throws Exception {
-        PythonSandboxTools python = installRealAdapters();
-        FinanceRecordBatchMapper batches = Mockito.mock(FinanceRecordBatchMapper.class);
-        FinanceMetricRecordMapper records = Mockito.mock(FinanceMetricRecordMapper.class);
-        AtomicReference<FinanceRecordBatch> persisted = new AtomicReference<>();
-        when(batches.insertIgnore(any())).thenAnswer(invocation -> {
-            FinanceRecordBatch batch = invocation.getArgument(0);
-            return persisted.compareAndSet(null, batch) ? 1 : 0;
-        });
-        when(batches.findByIdentity(any(), any(), any())).thenAnswer(invocation -> persisted.get());
-        when(records.listByBatch(any(), any(), any())).thenReturn(List.of());
-        // 不完整的通道信息产生审计批次；真实处理器仍必须先保存再把标记清理后的正文给模型。
-        FinanceRecordPersister persister = Mockito.spy(new FinanceRecordPersister(batches, records));
-        Mockito.doThrow(new IllegalStateException("database unavailable")).doCallRealMethod()
-                .when(persister).persist(any(), any());
-        FinanceRecordChannelProcessor processor = new FinanceRecordChannelProcessor(
-                new FinanceRecordDecoder(objectMapper), new FinanceRecordSchemaValidator(),
-                new FinanceEnvironmentVerifier(), Mockito.mock(FinanceMethodResolutionQuery.class),
-                persister, Mockito.mock(FinanceRecordChannelObservability.class), objectMapper,
-                ToolJobPromptTestFixture.policies());
-        ReflectionTestUtils.setField(python, "financeRecordChannelProcessor", processor);
-        FinanceRecordChannelProperties properties = new FinanceRecordChannelProperties();
-        properties.setEnabled(true);
-        ReflectionTestUtils.setField(python, "financeRecordChannelConfigLoader",
-                new FinanceRecordChannelConfigLoader(objectMapper, properties));
-        ReflectionTestUtils.setField(python, "financeResultModelAdapter", new FinanceResultModelAdapter(
-                objectMapper, Mockito.mock(FinanceResultModelProjector.class)));
-        // 重新组装，把刚接好的真实财务投影器绑定进结果适配器。
-        ReflectionTestUtils.setField(python, "sandboxJobAdapters", null);
-        SandboxJobAdapterRegistry.clearForTests();
-        ReflectionTestUtils.invokeMethod(python, "registerSandboxJobAdapters");
-        givenDueMember();
-        AgentRun run = run(AgentRunStatus.EXECUTING);
-        run.setUserId("user-1");
-        when(ownership.findOwnedRun(RUN_ID)).thenReturn(run);
-        status("SUCCEEDED");
-        when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(
-                TaskResultResponse.newBuilder().setTaskId("task-1").setStatus("SUCCEEDED")
-                        .setStdout("__AF_FINANCE_RESULT_v1__{\"value\":0.1}\nrows=5")
-                        .setFinanceRecordChannel(world.willfrog.alphafrogmicro.sandbox.idl.FinanceRecordChannelMetadata
-                                .newBuilder().setEmittedRecordCount(1)).build());
-        completion(false, WaitMemberState.SUCCEEDED, null);
-
-        receiver.round();
-        verify(waitGroupStore, never()).completeMember(any());
-        verify(settlement, never()).settlePrompt(any(), any(), any(), any(), any(), any());
-        receiver.round();
-        receiver.round();
-
-        verify(batches, times(2)).insertIgnore(any());
-        verify(batches).findByIdentity(eq(RUN_ID), eq("node-1"), eq("tc-1"));
-        assertThat(persisted.get()).isNotNull();
-        ArgumentCaptor<MemberCompletionRequest> saved = ArgumentCaptor.forClass(MemberCompletionRequest.class);
-        verify(waitGroupStore, times(2)).completeMember(saved.capture());
-        assertThat(saved.getAllValues()).allSatisfy(request -> {
-            assertThat(request.memberState()).isEqualTo(WaitMemberState.SUCCEEDED);
-            assertThat(request.resultRefJson()).contains("rows=5")
-                    .doesNotContain(FinanceRecordDecoder.MARKER_FAMILY);
-        });
     }
 
     /** 按回合读的参数改完下一轮就生效：批次从 8 改成 3，下一次扫描就按 3 要。 */

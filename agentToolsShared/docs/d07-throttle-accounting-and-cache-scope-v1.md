@@ -21,12 +21,7 @@
 
 ## 2. 元工具豁免
 
-`checkParallelLimits` 保持既有豁免且与计费口径一致：
-
-- 不消耗 maxToolCalls 成功预算（预算检查跳过）；
-- 不写入业务 tool trace（观测记录跳过）；
-- 不产生按次工具执行 credit（汇总侧按工具名跳过）；
-- 权重限流对其发 noop 租约（豁免的是容量占用，与计费语义正交）。
+`checkParallelLimits` 已从工具目录删除。原先按该工具名跳过预算、业务 tool trace 和按次 credit 的豁免不再适用。
 
 ## 3. 匿名 / 缺身份的缓存作用域（Risks 3.3.2）
 

@@ -129,7 +129,6 @@ class ToolRouterRegistryConsistencyTest {
 
     private ToolRouter.ToolInvocationResult invokeTool(String toolName) throws Exception {
         MarketDataTools marketDataTools = mock(MarketDataTools.class);
-        when(marketDataTools.checkParallelLimits()).thenReturn(okJson("checkParallelLimits"));
         when(marketDataTools.getStockInfo(anyString())).thenReturn(okJson("getStockInfo"));
         when(marketDataTools.getStockDaily(anyString(), anyString(), anyString(), anyString())).thenReturn(okJson("getStockDaily"));
         when(marketDataTools.getStockSwIndustryInfo(anyString())).thenReturn(okJson("getStockSwIndustryInfo"));
@@ -236,14 +235,9 @@ class ToolRouterRegistryConsistencyTest {
             case "rereadToolResult" -> Map.of("rawRef", "ref");
             case "listMyData" -> Map.of("query_type", "dataset");
             case "promoteDatasetToPlatform" -> Map.of(
-                    "dataset_number", 1,
+                    "dataset_id", "1",
                     "name", "promote_demo",
-                    "description", "demo dataset promoted from run",
-                    "semantic_refs", "price_daily@1",
-                    "primary_key", "trade_date",
-                    "coverage_scope", "A股股票日线演示",
-                    "coverage_start", "2024-01-01",
-                    "coverage_end", "2024-01-31");
+                    "description", "demo dataset promoted from run");
             default -> Map.of();
         };
     }

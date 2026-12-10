@@ -50,7 +50,7 @@ class ToolWeightedLimitForceCheckContractTest {
     @Test
     void noneFamilyControlTools_countOne() {
         // 选取两个 batchCountKeys=NONE 的工具作为控制组
-        for (String toolName : Set.of("checkParallelLimits", "resolveFinanceMethods")) {
+        for (String toolName : Set.of("resolveFinanceMethods")) {
             Map<String, Object> params = Map.of("keyword", "a|b");
             int count = invokeCountBatchItems(toolName, params);
             assertEquals(1, count, toolName + " 的 NONE 批量计数应为 1");

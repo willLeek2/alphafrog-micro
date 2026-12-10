@@ -2,7 +2,7 @@
   "fragment": "marketParallelFallbackRule",
   "purpose": "marketParallelFallbackRule",
   "bodyType": "FIXED",
-  "body": "If checkParallelLimits is unavailable, assume batch/parallel querying is disabled and call tools with one item at a time.",
+  "body": "If an internal batch split still fails, call the tool with one item at a time.",
   "variables": [],
   "source": {
     "repository": "alphafrog-micro",

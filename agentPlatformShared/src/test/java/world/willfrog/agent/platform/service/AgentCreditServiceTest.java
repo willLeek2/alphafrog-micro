@@ -62,7 +62,7 @@ class AgentCreditServiceTest {
                 "executePython".equalsIgnoreCase(name)
                         ? ToolCreditRuleLookup.EXECUTE_PYTHON
                         : ToolCreditRuleLookup.DEFAULT);
-        ToolCreditRuleLookup.bindExempt(name -> "checkParallelLimits".equals(name));
+        ToolCreditRuleLookup.bindExempt(name -> false);
     }
 
     @Test

@@ -11,13 +11,8 @@
 #
 # Round-2 (R2-1/R2-2) TWO-PHASE build orchestrated by docker_build.sh:
 #   phase 1 (stage runtime-install): install the locked library set, then pip
-#     install the REAL alphafrog_finance distribution from runtime/ -- its
-#     _generated/ method_specs.json + docstrings.py + call_samples.py are
-#     BUILD PRODUCTS written host-side by docker_build.sh
-#     (runtime/scripts/generate_method_bindings.py against work package A's
-#     canonical JSON, with --package-version) BEFORE the build; hand-copied
-#     method triples are forbidden (Spec §6). A generator failure aborts the
-#     build;
+#     install the REAL alphafrog_finance distribution from runtime/. Method
+#     triples live as static metadata in alphafrog_finance.reporting;
 #   BETWEEN the phases docker_build.sh runs, via `docker run` against the
 #     phase-1 image: the smoke gate (scripts/smoke_runtime_image.py under the
 #     SYSTEM python AND the compat venv) and the inventory query
@@ -89,19 +84,13 @@ RUN set -eux; \
     mkdir -p /sandbox/.sandbox-pip-cache
 
 # The alphafrog_finance distribution source (work package B, byte-exact).
-# runtime/src/alphafrog_finance/_generated/{method_specs.json,docstrings.py,
-# call_samples.py} are generated host-side by docker_build.sh BEFORE this
-# build (generate_method_bindings.py against A's canonical method-spec JSON,
-# with --package-version from alphafrog_finance.__version__); they are
-# gitignored, never committed, and a generator failure aborts the build
-# before `docker build` ever runs. The registry swap (Spec §6) makes the
-# installed package resolve ALL method identity from these build products.
+# Method triples (methodId / methodVersion / specDigest) are static metadata
+# in alphafrog_finance.reporting.
 COPY runtime/ /opt/alphafrog/build/runtime/
 
 # REAL pip install of the alphafrog_finance distribution: metadata name
-# alphafrog_finance, dynamic version == alphafrog_finance.__version__, wheel
-# package data carries the generated method_specs.json (Spec §6). Non-zero
-# exit aborts the build.
+# alphafrog_finance, dynamic version == alphafrog_finance.__version__.
+# Non-zero exit aborts the build.
 RUN python -m pip install --no-cache-dir /opt/alphafrog/build/runtime
 
 # Post-build gate helpers. docker_build.sh invokes them via `docker run`

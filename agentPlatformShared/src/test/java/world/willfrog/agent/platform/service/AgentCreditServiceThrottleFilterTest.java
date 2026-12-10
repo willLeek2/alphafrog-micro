@@ -27,7 +27,7 @@ import static org.mockito.Mockito.lenient;
  * <p>验证 {@link AgentCreditService#calculateRunTotalCredits} 对以下事件的计费口径：</p>
  * <ul>
  *   <li>rejected_by_throttle=true 的事件一律 0 credit（优先于显式 creditsConsumed）；</li>
- *   <li>toolName=checkParallelLimits 的元工具事件不计 credit；</li>
+ *   <li>被限流拒绝的事件不计 credit；</li>
  *   <li>显式 creditsConsumed >= 0 时直接使用该值；</li>
  *   <li>cacheHit=true 时 0 credit；</li>
  *   <li>普通工具按 defaultToolCost；executePython 按 executePythonCost。</li>
@@ -68,7 +68,7 @@ class AgentCreditServiceThrottleFilterTest {
                 "executePython".equalsIgnoreCase(name)
                         ? ToolCreditRuleLookup.EXECUTE_PYTHON
                         : ToolCreditRuleLookup.DEFAULT);
-        ToolCreditRuleLookup.bindExempt(name -> "checkParallelLimits".equals(name));
+        ToolCreditRuleLookup.bindExempt(name -> false);
         lenient().when(modelCatalogService.resolveBaseRate(anyString())).thenReturn(0.0D);
     }
 
@@ -86,15 +86,6 @@ class AgentCreditServiceThrottleFilterTest {
         AgentRunEvent event = toolCallFinishedEvent(
                 "{\"tool_name\":\"getStockInfo\",\"rejected_by_throttle\":true,\"creditsConsumed\":7}");
         assertEquals(0, service.calculateRunTotalCredits(run, List.of(event), ""));
-    }
-
-    @Test
-    void checkParallelLimits_consumesZero() {
-        AgentRun run = emptyRun();
-        AgentRunEvent event = toolCallFinishedEvent(
-                "{\"tool_name\":\"checkParallelLimits\",\"cacheHit\":false}");
-        assertEquals(0, service.calculateRunTotalCredits(run, List.of(event), ""));
-        assertEquals(true, ToolCreditRuleLookup.isCreditExempt("checkParallelLimits"));
     }
 
     @Test
@@ -153,7 +144,6 @@ class AgentCreditServiceThrottleFilterTest {
                 toolCallFinishedEvent("{\"tool_name\":\"executePython\",\"cacheHit\":false}"),          // 5
                 toolCallFinishedEvent("{\"tool_name\":\"searchStock\",\"cacheHit\":true}"),            // 0
                 toolCallFinishedEvent("{\"tool_name\":\"getStockInfo\",\"rejected_by_throttle\":true}"), // 0
-                toolCallFinishedEvent("{\"tool_name\":\"checkParallelLimits\",\"cacheHit\":false}"),    // 0
                 toolCallFinishedEvent("{\"tool_name\":\"getIndexInfo\",\"creditsConsumed\":3}")       // 3
         );
         assertEquals(9, service.calculateRunTotalCredits(run, events, ""));

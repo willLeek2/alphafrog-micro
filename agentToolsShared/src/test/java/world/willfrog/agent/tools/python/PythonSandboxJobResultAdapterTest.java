@@ -12,7 +12,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PythonSandboxJobResultAdapterTest {
 
     private final PythonSandboxJobResultAdapter adapter = new PythonSandboxJobResultAdapter(
-            new FinanceToolResultFormatter(new ObjectMapper()), null);
+            new FinanceToolResultFormatter(new ObjectMapper()));
 
     @Test
     void queuedTaskSkippedAfterDirtyWorkspaceHasExplicitNonRetryableFailure() {

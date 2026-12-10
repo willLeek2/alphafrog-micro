@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
@@ -21,9 +22,12 @@ import world.willfrog.alphafrogmicro.domestic.idl.DomesticStockDailyByTsCodeAndD
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticStockDailyItem;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticStockService;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.StringJoiner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -48,6 +52,16 @@ class MarketDataToolsAdvancedTest {
     private DomesticIndexService indexService;
     private SwIndustryMemberDao swIndustryMemberDao;
     private AgentLlmLocalConfigLoader localConfigLoader;
+
+    @TempDir
+    Path tempDir;
+
+    private static final List<String> DAILY_HEADERS = List.of(
+            "ts_code", "trade_date", "open", "high", "low", "close",
+            "pre_close", "change", "pct_chg", "vol", "amount");
+    private static final String ADVANCED_INDEX_QUERY = """
+            {"asset_type":"stock","conditions":[{"type":"index_component","index_code":"000300.SH","start_date":"20240101","end_date":"20241231"}]}
+            """;
 
     @BeforeEach
     void setUp() {
@@ -283,6 +297,8 @@ class MarketDataToolsAdvancedTest {
         DatasetRegistry datasetRegistry = mock(DatasetRegistry.class);
         when(datasetWriter.isEnabled()).thenReturn(true);
         when(datasetRegistry.isEnabled()).thenReturn(true);
+        when(datasetRegistry.findReusable(anyString(), anyString(), anyString(), anyString(), anyList()))
+                .thenReturn(Optional.empty());
         when(datasetWriter.writeDataset(
                 anyString(), anyString(), anyString(), anyString(), anyString(), anyList(), anyList(), any()
         )).thenReturn("test-dataset-id-789");
@@ -337,6 +353,139 @@ class MarketDataToolsAdvancedTest {
                 eq("stock_daily_advanced"), anyString(), eq("20240101"), eq("20240131"), anyList(),
                 eq("test-dataset-id-789"), anyInt()
         );
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void advancedDailyCreatedKeepsAllPreviewRowsWhenAtMost100() throws Exception {
+        MarketDataTools toolsWithWriter = toolsWithDatasetWriter();
+        stubSingleConstituentIndex();
+        when(stockService.getStockDailyByTsCodeAndDateRange(any()))
+                .thenReturn(stockDailyResponse("000001.SZ", MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT));
+
+        Map<String, Object> data = castMap(objectMapper.readValue(
+                toolsWithWriter.getExchangeAssetDaily(
+                        null, "stock", "20240101", "20240131", "raw_ohlc", "advanced", ADVANCED_INDEX_QUERY),
+                new TypeReference<Map<String, Object>>() {}).get("data"));
+
+        assertEquals("created", data.get("source"));
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT, ((Number) data.get("row_count")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT, preview.size());
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void advancedDailyCreatedKeepsTenPreviewRowsWhenAtLeast101() throws Exception {
+        MarketDataTools toolsWithWriter = toolsWithDatasetWriter();
+        stubSingleConstituentIndex();
+        when(stockService.getStockDailyByTsCodeAndDateRange(any()))
+                .thenReturn(stockDailyResponse("000001.SZ", MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1));
+
+        Map<String, Object> data = castMap(objectMapper.readValue(
+                toolsWithWriter.getExchangeAssetDaily(
+                        null, "stock", "20240101", "20240131", "raw_ohlc", "advanced", ADVANCED_INDEX_QUERY),
+                new TypeReference<Map<String, Object>>() {}).get("data"));
+
+        assertEquals("created", data.get("source"));
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1, ((Number) data.get("row_count")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+        assertEquals(20240111L, ((Number) preview.get(9).get("trade_date")).longValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void advancedDailyReuseReadsPreviewRowsFromPersistedCsv() throws Exception {
+        int totalRows = MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1;
+        writeDailyCsv("group-advanced.csv", totalRows);
+        DatasetWriter datasetWriter = mock(DatasetWriter.class);
+        DatasetRegistry datasetRegistry = mock(DatasetRegistry.class);
+        when(datasetWriter.isEnabled()).thenReturn(true);
+        when(datasetRegistry.isEnabled()).thenReturn(true);
+        when(datasetRegistry.findReusable(eq("stock_daily_advanced"), anyString(),
+                eq("20240101"), eq("20240131"), anyList()))
+                .thenReturn(Optional.of(DatasetRegistry.DatasetMeta.builder()
+                        .datasetId("ds-adv-reuse")
+                        .rowCount(totalRows)
+                        .startDate("20240101")
+                        .endDate("20240131")
+                        .path(tempDir.toString())
+                        .dataFileName("group-advanced.csv")
+                        .columns(DAILY_HEADERS)
+                        .build()));
+        MarketDataTools toolsWithWriter = new MarketDataTools(
+                datasetWriter, datasetRegistry, null, null, new AgentLlmProperties(), objectMapper);
+        ReflectionTestUtils.setField(toolsWithWriter, "domesticStockService", stockService);
+        ReflectionTestUtils.setField(toolsWithWriter, "domesticIndexService", indexService);
+        ReflectionTestUtils.setField(toolsWithWriter, "swIndustryMemberDao", swIndustryMemberDao);
+        ReflectionTestUtils.setField(toolsWithWriter, "localConfigLoader", localConfigLoader);
+        stubSingleConstituentIndex();
+
+        Map<String, Object> data = castMap(objectMapper.readValue(
+                toolsWithWriter.getExchangeAssetDaily(
+                        null, "stock", "20240101", "20240131", "raw_ohlc", "advanced", ADVANCED_INDEX_QUERY),
+                new TypeReference<Map<String, Object>>() {}).get("data"));
+
+        assertEquals("reused", data.get("source"));
+        assertEquals(totalRows, ((Number) data.get("row_count")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        verify(stockService, never()).getStockDailyByTsCodeAndDateRange(any());
+        verify(datasetWriter, never()).writeDataset(
+                anyString(), anyString(), anyString(), anyString(), anyString(), anyList(), anyList(), any());
+    }
+
+    private MarketDataTools toolsWithDatasetWriter() {
+        DatasetWriter datasetWriter = mock(DatasetWriter.class);
+        DatasetRegistry datasetRegistry = mock(DatasetRegistry.class);
+        when(datasetWriter.isEnabled()).thenReturn(true);
+        when(datasetRegistry.isEnabled()).thenReturn(true);
+        when(datasetRegistry.findReusable(anyString(), anyString(), anyString(), anyString(), anyList()))
+                .thenReturn(Optional.empty());
+        when(datasetWriter.writeDataset(
+                anyString(), anyString(), anyString(), anyString(), anyString(), anyList(), anyList(), any()
+        )).thenReturn("ds-adv-created");
+        MarketDataTools toolsWithWriter = new MarketDataTools(
+                datasetWriter, datasetRegistry, null, null, new AgentLlmProperties(), objectMapper);
+        ReflectionTestUtils.setField(toolsWithWriter, "domesticStockService", stockService);
+        ReflectionTestUtils.setField(toolsWithWriter, "domesticIndexService", indexService);
+        ReflectionTestUtils.setField(toolsWithWriter, "swIndustryMemberDao", swIndustryMemberDao);
+        ReflectionTestUtils.setField(toolsWithWriter, "localConfigLoader", localConfigLoader);
+        return toolsWithWriter;
+    }
+
+    private void stubSingleConstituentIndex() {
+        when(indexService.getDomesticIndexWeightByTsCodeAndDateRange(argThat(this::matchesIndexWeightRequest)))
+                .thenReturn(DomesticIndexWeightByTsCodeAndDateRangeResponse.newBuilder()
+                        .addItems(indexWeightItem("000300.SH", "000001.SZ", "20240115", 5.0))
+                        .build());
+    }
+
+    private DomesticStockDailyByTsCodeAndDateRangeResponse stockDailyResponse(String tsCode, int rows) {
+        DomesticStockDailyByTsCodeAndDateRangeResponse.Builder builder =
+                DomesticStockDailyByTsCodeAndDateRangeResponse.newBuilder();
+        for (int i = 0; i < rows; i++) {
+            builder.addItems(DomesticStockDailyItem.newBuilder()
+                    .setTsCode(tsCode).setTradeDate(20240102L + i)
+                    .setOpen(10.0).setHigh(10.5).setLow(9.8).setClose(10.2)
+                    .setPreClose(10.0).setChange(0.2).setPctChg(2.0).setVol(1000.0).setAmount(10000.0)
+                    .build());
+        }
+        return builder.build();
+    }
+
+    private Path writeDailyCsv(String fileName, int totalRows) throws Exception {
+        Path csv = tempDir.resolve(fileName);
+        StringJoiner lines = new StringJoiner("\n");
+        lines.add(String.join(",", DAILY_HEADERS));
+        for (int i = 0; i < totalRows; i++) {
+            lines.add("000001.SZ," + (20240102L + i) + ",10,11,9,10.2,10,0.2,2.0,100,200");
+        }
+        Files.writeString(csv, lines + "\n");
+        return csv;
     }
 
     private long toTimestamp(String date) {

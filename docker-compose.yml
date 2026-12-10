@@ -600,8 +600,6 @@ services:
       # Agent LLM 配置（使用 agentLangchainService/config 作为共享静态 prompt/config 目录）
       AF_AGENT_LLM_CONFIG_FILE: ${AF_AGENT_LLM_CONFIG_FILE:-/app/config-dynamic/agent-llm.local.json}
       AF_AGENT_PROMPT_OVERLAY_FILE: ${AF_AGENT_PROMPT_OVERLAY_FILE:-/app/config-dynamic/agent-prompt-overlay.local.json}
-      AF_FINANCE_RECORD_CHANNEL_CONFIG_FILE: ${AF_FINANCE_RECORD_CHANNEL_CONFIG_FILE:-/app/config-dynamic/finance-record-channel.local.json}
-      AF_FINANCE_RECORD_CHANNEL_ENABLED: "false"
       AF_AGENT_ACCEPTANCE_FIXTURE_ENABLED: ${AF_AGENT_ACCEPTANCE_FIXTURE_ENABLED:-false}
       AF_AGENT_TOOL_JOB_FAULT_INJECTION_ENABLED: ${AF_AGENT_TOOL_JOB_FAULT_INJECTION_ENABLED:-false}
       AF_AGENT_TOOL_JOB_FAULT_INJECTION_ALLOW_PROCESS_HALT: ${AF_AGENT_TOOL_JOB_FAULT_INJECTION_ALLOW_PROCESS_HALT:-false}

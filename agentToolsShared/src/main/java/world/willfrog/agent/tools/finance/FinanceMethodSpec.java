@@ -10,9 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 金融方法规范的不可变运行时模型。字段直接对应 canonical JSON 的顶层键。
- *
- * <p>本类只保存已经构建插件校验和整理后的数据；运行时不再解析 YAML 或 schema。</p>
+ * 金融方法规范的不可变运行时模型。字段对应仓库内已提交 yaml 的顶层键。
  */
 @Getter
 @Builder(toBuilder = true)
@@ -49,7 +47,7 @@ public final class FinanceMethodSpec {
     @Builder.Default
     private final List<String> sourceRefs = Collections.emptyList();
 
-    /** 构建期写入的 specDigest；运行时 {@link FinanceMethodSpecCatalog} 会复算并校验。 */
+    /** 由 yaml 内容计算的 specDigest，供按三元组查找。 */
     private final String specDigest;
 
     /**

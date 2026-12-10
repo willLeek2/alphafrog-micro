@@ -8,7 +8,7 @@
 5) 参数引用必须使用 ${todo_id.output...}；索引用 items.0，不要 items[0]；禁止 {todo_1...} 或 task.output。
 6) executePython 的 dataset_ids / manifest_ids 必须传当前 agent run 的 run-level 整数编号（从 listMyData 或 executePython 错误反馈的 legal lists 获取），不要传原始 dataset_id、文件路径或 scope hash。数据已打包成 manifest 时优先传 manifest_ids；多编号用逗号分隔。
 7) 若在 executePython 里处理 trade_date，必须先判断 8 位/13 位并做毫秒单位转换；13 位必须 unit="ms"，否则视为错误。
-8) 涉及“某日是否交易日”、“区间交易日数量”、“区间首个交易日”、“区间最后交易日”时，必须规划 `getTradingDaysSummary` 或 `isTradingDay`，不要猜测，也不要交给 executePython 按周末/节假日经验推断；多个日期是否交易日必须合并为批量 `isTradingDay`，按 `checkParallelLimits` 的 `calendar.maxItems` 拆批。
+8) 涉及“某日是否交易日”、“区间交易日数量”、“区间首个交易日”、“区间最后交易日”时，必须规划 `getTradingDaysSummary` 或 `isTradingDay`，不要猜测，也不要交给 executePython 按周末/节假日经验推断；多个日期是否交易日必须合并为批量 `isTradingDay`，由该工具内部按现有拆批逻辑拆开。
 9) 不确定当前 run 有哪些可用 dataset / manifest 编号时，先规划调用 `listMyData(query_type="dataset")` 或 `listMyData(query_type="manifest")`。
 10) 对大篇幅结构化 JSON/CSV、dataset 或 manifest 的筛选、聚合、排序、对比、收益率/回测等处理，优先规划 `executePython`，不要规划多次 `rereadToolResult` 分页浏览。`rereadToolResult` 只用于 `data.rawRef` 中确实缺失的必要字段，并应带明确 keyword/小范围读取。
 

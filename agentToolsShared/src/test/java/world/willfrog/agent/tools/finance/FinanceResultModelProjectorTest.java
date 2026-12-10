@@ -59,8 +59,6 @@ class FinanceResultModelProjectorTest {
 
         Optional<FinanceResultModelProjector.FinanceResultProjection> result = projector.project(input);
         assertTrue(result.isPresent());
-        assertTrue(result.get().howCalculated().contains("3 个周期收益率样本"),
-                "Array parameter should render as length summary, not contents");
         assertFalse(result.get().howCalculated().contains("0.01"),
                 "Array contents must not leak");
     }

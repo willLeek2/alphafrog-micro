@@ -43,7 +43,6 @@
   ],
   "pathFields": [],
   "toolNames": [
-    "checkParallelLimits",
     "executePython",
     "getEtfAdj",
     "getExchangeAssetDaily",

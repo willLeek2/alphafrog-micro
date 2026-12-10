@@ -585,11 +585,9 @@ class PythonSandboxGatewayServiceImplTest {
         assertEquals("1.0", pkg.getApiVersion());
     }
 
-    // 260808-finance-methodspec-v5 work package D: parent present with all
-    // default-valued fields is "v5 enabled, empty batch". This is the contract
-    // for sandbox runs that emit no __AF_FINANCE_RESULT_v1__ markers. Parent
-    // must still be set so downstream sees hasFinanceRecordChannel() == true;
-    // internal field defaults use proto3 zero values.
+    // req02 IDL: HTTP 带空的 finance_record_channel 对象时，proto 仍设置父字段
+    // presence（hasFinanceRecordChannel() == true），内部用 proto3 零值。
+    // 运行路径不再填充该对象；本用例只覆盖网关 JSON→proto 映射。
     @Test
     void getTaskResultShouldBridgeEmptyFinanceRecordChannelBatch() {
         RestTemplate restTemplate = new RestTemplate();

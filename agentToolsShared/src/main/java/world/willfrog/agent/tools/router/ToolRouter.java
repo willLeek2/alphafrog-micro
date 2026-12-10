@@ -225,13 +225,8 @@ public class ToolRouter {
     }
 
     private ToolInvocationResult invokeWithMeta(String toolName, Map<String, Object> params, boolean classified) {
-        /*
-         * checkParallelLimits 是让模型查询工具并行限制的元工具。它应该暴露给模型，
-         * 但不能消耗 run 的 toolCalls 预算，也不能写入业务 tool trace；否则模型每次
-         * 遵守 prompt 先查限制，都会无意义地污染预算和统计。
-         */
         // 预算检查：可能抛出 RunBudgetExceededException 中断本次工具调用
-        if (budgetService != null && !"checkParallelLimits".equals(toolName)) {
+        if (budgetService != null) {
             budgetService.checkBeforeToolCall();
         }
         debugLog("tool invoke request: runId={}, tool={}, params={}",
@@ -356,27 +351,24 @@ public class ToolRouter {
         ToolResultCacheService.CacheMeta cacheMeta = cached.getCacheMeta();
         // 记录观测 trace（参数、结果摘要、耗时、缓存命中信息）。
         // AgentRunObservabilityService 会把大输出拆到 Redis detail blob，snapshot 中只保留安全索引。
-        // checkParallelLimits 是工具目录自检，不计入 run 级 tool_calls 预算/统计，也不提供展开详情。
-        if (!"checkParallelLimits".equals(toolName)) {
-            Map<String, Object> observed;
-            if ("searchWeb".equals(toolName)) {
-                // 服务端单独组装观测对象，缓存及搜索请求使用各自参数。
-                observed = new LinkedHashMap<>(originalParams);
-                observed.put("requested_parameters", originalParams);
-                observed.put("actual_parameters", preparedSearch == null ? Map.of() : preparedSearch.parameters());
-                if (preparedSearch != null) observed.put("experiment", preparedSearch.experimentDetails());
-                if (preparationFailure != null) {
-                    Map<String, Object> source = new LinkedHashMap<>(preparationFailure.error().getObjectLocatorMap());
-                    source.putAll(preparationFailure.error().getDetailsMap());
-                    observed.put("experiment", source);
-                    observed.put("preparation_error_code", preparationFailure.error().getCode());
-                }
-            } else {
-                observed = new LinkedHashMap<>(actualParams == null ? Map.of() : actualParams);
+        Map<String, Object> observed;
+        if ("searchWeb".equals(toolName)) {
+            // 服务端单独组装观测对象，缓存及搜索请求使用各自参数。
+            observed = new LinkedHashMap<>(originalParams);
+            observed.put("requested_parameters", originalParams);
+            observed.put("actual_parameters", preparedSearch == null ? Map.of() : preparedSearch.parameters());
+            if (preparedSearch != null) observed.put("experiment", preparedSearch.experimentDetails());
+            if (preparationFailure != null) {
+                Map<String, Object> source = new LinkedHashMap<>(preparationFailure.error().getObjectLocatorMap());
+                source.putAll(preparationFailure.error().getDetailsMap());
+                observed.put("experiment", source);
+                observed.put("preparation_error_code", preparationFailure.error().getCode());
             }
-            observed.put("weightLimitWaitMillis", weightLimitWaitMillis);
-            recordObservability(toolName, observed, observabilityResult, durationMs, success, cacheMeta);
+        } else {
+            observed = new LinkedHashMap<>(actualParams == null ? Map.of() : actualParams);
         }
+        observed.put("weightLimitWaitMillis", weightLimitWaitMillis);
+        recordObservability(toolName, observed, observabilityResult, durationMs, success, cacheMeta);
 
         // 按 toolName 分桶上报耗时指标
         getOrCreateToolCallTimer(nvl(toolName)).record(durationMs, TimeUnit.MILLISECONDS);
@@ -482,8 +474,7 @@ public class ToolRouter {
      * 为准；实际执行仍由 executeDirect 中的能力校验决定。</p>
      *
      * <p>语义注意：searchWeb 还要受 AgentContext.isWebSearchEnabled 控制；
-     * getEtfAdj 还要受 adjFactorEnabled 控制；checkParallelLimits 是元工具，
-     * 返回当前配置下的批量上限。</p>
+     * getEtfAdj 还要受 adjFactorEnabled 控制。</p>
      *
      * @return 不可变的工具名集合
      */
@@ -657,10 +648,6 @@ public class ToolRouter {
             }
             // 统一入口负责兼容参数别名（ts_code/code 等），工具实现层只接收标准参数。
             result = switch (toolName) {
-                // checkParallelLimits 是“给模型看的工具目录说明”，只读配置，不访问业务数据。
-                // 它必须和其它工具走同一个路由入口，模型才能通过 tool-calling 正常调用。
-                case "checkParallelLimits" -> selectOutput(classified, () -> marketDataTools.checkParallelLimits(),
-                        () -> marketDataTools.checkParallelLimitsPrompt());
                 case "getStockInfo" -> selectOutput(classified, () -> marketDataTools.getStockInfo(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("stock_code"), params.get("arg0"))
                 ),
@@ -955,26 +942,18 @@ public class ToolRouter {
                 case "promoteDatasetToPlatform" -> promoteDatasetTool == null
                         ? PromptText.runtimeData(promoteUnavailable(toolName))
                         : selectOutput(classified, () -> promoteDatasetTool.promoteDatasetToPlatform(
-                                toIntOrNull(params.get("dataset_number"), params.get("datasetNumber"), params.get("arg0")),
+                                str(params.get("dataset_id"), params.get("datasetId"),
+                                        params.get("dataset_number"), params.get("datasetNumber"),
+                                        params.get("arg0")),
                                 str(params.get("name"), params.get("arg1")),
-                                str(params.get("description"), params.get("arg2")),
-                                str(params.get("semantic_refs"), params.get("semanticRefs"), params.get("arg3")),
-                                str(params.get("primary_key"), params.get("primaryKey"), params.get("arg4")),
-                                str(params.get("coverage_scope"), params.get("coverageScope"), params.get("arg5")),
-                                str(params.get("coverage_start"), params.get("coverageStart"), params.get("arg6")),
-                                str(params.get("coverage_end"), params.get("coverageEnd"), params.get("arg7")),
-                                str(params.get("frequency"), params.get("arg8"))
+                                str(params.get("description"), params.get("arg2"))
                 ),
                         () -> promoteDatasetTool.promoteDatasetToPlatformPrompt(
-                                toIntOrNull(params.get("dataset_number"), params.get("datasetNumber"), params.get("arg0")),
+                                str(params.get("dataset_id"), params.get("datasetId"),
+                                        params.get("dataset_number"), params.get("datasetNumber"),
+                                        params.get("arg0")),
                                 str(params.get("name"), params.get("arg1")),
-                                str(params.get("description"), params.get("arg2")),
-                                str(params.get("semantic_refs"), params.get("semanticRefs"), params.get("arg3")),
-                                str(params.get("primary_key"), params.get("primaryKey"), params.get("arg4")),
-                                str(params.get("coverage_scope"), params.get("coverageScope"), params.get("arg5")),
-                                str(params.get("coverage_start"), params.get("coverageStart"), params.get("arg6")),
-                                str(params.get("coverage_end"), params.get("coverageEnd"), params.get("arg7")),
-                                str(params.get("frequency"), params.get("arg8"))
+                                str(params.get("description"), params.get("arg2"))
                 ));
                 case "rereadToolResult" -> selectOutput(classified, () -> rereadToolHandler.reread(
                         str(params.get("rawRef"), params.get("raw_ref"), params.get("arg0")),

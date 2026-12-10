@@ -177,15 +177,15 @@ class PythonSandboxToolsTest {
         assertEquals(3, details.path("illegal_dataset_refs").size());
         assertEquals(1, details.path("legal_dataset_numbers").get(0).asInt());
         assertEquals(1, details.path("legal_manifest_numbers").get(0).asInt());
-        // input "abc" → reason not_an_integer
-        boolean sawNotInt = false;
+        // input "abc" 不是整数也不是已登记 originalId → no_dataset_with_this_original_id
+        boolean sawOriginalMiss = false;
         for (JsonNode ref : details.path("illegal_dataset_refs")) {
             if ("abc".equals(ref.path("input").asText())) {
-                assertEquals("not_an_integer", ref.path("reason").asText());
-                sawNotInt = true;
+                assertEquals("no_dataset_with_this_original_id", ref.path("reason").asText());
+                sawOriginalMiss = true;
             }
         }
-        assertTrue(sawNotInt, "abc 应当标记为 not_an_integer");
+        assertTrue(sawOriginalMiss, "abc 应当标记为 no_dataset_with_this_original_id");
         verify(sandboxService, never()).createTask(any());
     }
 
@@ -523,5 +523,34 @@ class PythonSandboxToolsTest {
         assertFalse(root.path("ok").asBoolean());
         assertEquals("MANIFEST_MEMBERS_UNAVAILABLE", root.path("error").path("code").asText());
         verify(sandboxService, never()).createTask(any());
+    }
+
+    @Test
+    void originalDatasetIdMountsWithoutLoadToolGuide() throws Exception {
+        String originalId = "stock_daily-000001.SZ-20240101-20240105-abcd1234";
+        AgentRunDatasetEntry ds = datasetEntry(1, originalId, "a.csv");
+        when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
+        when(registry.listManifestNumbers("run-test")).thenReturn(List.of());
+        when(registry.snapshot("run-test"))
+                .thenReturn(new world.willfrog.agent.workflow.AgentRunDatasetSnapshot(
+                        List.of(ds), List.of()));
+        ExecuteResponse createResp = ExecuteResponse.newBuilder().setTaskId("task-oid").build();
+        when(sandboxService.createTask(any())).thenReturn(createResp);
+        when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class)))
+                .thenReturn(TaskStatusResponse.newBuilder().setStatus("SUCCEEDED").build());
+        when(sandboxService.getTaskResult(any(GetTaskResultRequest.class)))
+                .thenReturn(TaskResultResponse.newBuilder()
+                        .setExitCode(0).setStdout("ok").setStderr("")
+                        .setDatasetDir("/sandbox/runs/task-oid/input").build());
+
+        world.willfrog.agent.tools.docs.LoadToolGuideTool loadToolGuide =
+                mock(world.willfrog.agent.tools.docs.LoadToolGuideTool.class);
+        executeAsMember("print('oid')", originalId, null, null);
+
+        ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
+        verify(sandboxService, times(1)).createTask(captor.capture());
+        assertEquals(originalId, captor.getValue().getDatasetIdsList().get(0));
+        verify(loadToolGuide, never()).loadToolGuide(anyString());
+        verify(loadToolGuide, times(0)).loadToolGuide(anyString());
     }
 }

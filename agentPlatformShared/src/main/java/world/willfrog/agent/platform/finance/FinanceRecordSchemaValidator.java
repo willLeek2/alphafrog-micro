@@ -31,13 +31,12 @@ public class FinanceRecordSchemaValidator {
         }
     }
 
-    public ValidationResult validate(FinanceRecordDecoder.DecodedRecord record) {
+    public ValidationResult validate(JsonNode node) {
         List<String> errors = new ArrayList<>();
-        if (record.decodeError() != null) {
-            errors.add(record.decodeError());
+        if (node == null || !node.isObject()) {
+            errors.add("RECORD_JSON_NOT_OBJECT");
             return new ValidationResult(false, errors);
         }
-        JsonNode node = record.json();
         Set<ValidationMessage> messages = schema.validate(node);
         messages.stream()
                 .map(ValidationMessage::getMessage)

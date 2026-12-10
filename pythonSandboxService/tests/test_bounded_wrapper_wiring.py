@@ -35,7 +35,6 @@ suite needs the service requirements like the other runner/main suites.)
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import os
 import shutil
@@ -98,7 +97,6 @@ from app.capture_reader import (  # noqa: E402
 )
 from app.config import SandboxConfig  # noqa: E402
 from app.models import BoundedExecRequest, EffectiveOutputLimits  # noqa: E402
-from app.output_capture import MARKER_V1_PREFIX, record_batch_digest  # noqa: E402
 from app.sandbox_runner import (  # noqa: E402
     _create_task_control_dir,
     _exec_checked_argv,
@@ -382,7 +380,7 @@ def _user_code_happy() -> str:
         "import sys\n"
         "\n"
         "print('ordinary-line-1')\n"
-        f"sys.stdout.write({MARKER_V1_PREFIX!r} + {_RECORD_PAYLOAD!r} + '\\n')\n"
+        f"print({_RECORD_PAYLOAD!r})\n"
         "sys.stdout.flush()\n"
         "print('ordinary-line-2')\n"
         "sys.stderr.write('warning-line\\n')\n"
@@ -434,57 +432,32 @@ class WrapperPathFunctionalTest(unittest.TestCase):
         )
         return config, session, result
 
-    def test_happy_path_reassembles_stdout_and_builds_channel(self):
+    def test_happy_path_keeps_finance_json_on_ordinary_stdout(self):
         config, session, result = self._run(_user_code_happy())
         task_workspace = f"{config.workspace_root}/task-wire"
 
         self.assertEqual(result["exit_code"], 0)
-        channel = result["finance_record_channel"]
-        self.assertIsNotNone(channel)
-        payload_bytes = _RECORD_PAYLOAD.encode("utf-8")
-        self.assertEqual(
-            channel,
-            {
-                "emitted_record_count": 1,
-                "emitted_record_bytes": len(payload_bytes),
-                "record_set_complete": True,
-                "drop_reason": "",
-                "record_digest": record_batch_digest([payload_bytes]),
-                "stdout_truncated": False,
-                "stderr_truncated": False,
-            },
-        )
-        # §4.2 reassembly: bounded ordinary stdout FIRST (original order),
-        # then the complete re-marked record line.
+        self.assertIsNone(result["finance_record_channel"])
         self.assertEqual(
             result["stdout"],
             "ordinary-line-1\n"
+            f"{_RECORD_PAYLOAD}\n"
             "ordinary-line-2\n"
             f"AF_TASK_WORKSPACE={task_workspace}\n"
-            f"cwd={task_workspace}\n"
-            f"{MARKER_V1_PREFIX}{_RECORD_PAYLOAD}\n",
+            f"cwd={task_workspace}\n",
         )
         self.assertEqual(result["stderr"], "warning-line\n")
-        # sitecustomize equivalence: AF_TASK_* env + chdir reached the child.
         self.assertIn(f"AF_TASK_WORKSPACE={task_workspace}", result["stdout"])
         self.assertIn(f"cwd={task_workspace}", result["stdout"])
-        # Production timings added by the wrapper path.
         for key in ("wrapper_stage_ms", "wrapper_exec_ms", "capture_read_ms"):
             self.assertIn(key, result["timings"])
-        # The wrapper path never touches the legacy session.run API.
         self.assertEqual(session.installed_libraries, [])
 
-    def test_nonzero_exit_still_reports_channel(self):
+    def test_nonzero_exit_still_reports_stdout(self):
         code = "import sys\nprint('before')\nsys.exit(3)\n"
         _, _, result = self._run(code)
         self.assertEqual(result["exit_code"], 3)
-        channel = result["finance_record_channel"]
-        self.assertEqual(channel["emitted_record_count"], 0)
-        self.assertEqual(
-            channel["record_digest"],
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        )
-        self.assertTrue(channel["record_set_complete"])
+        self.assertIsNone(result["finance_record_channel"])
         self.assertEqual(result["stdout"], "before\n")
 
     def test_timeout_is_carried_by_nonzero_exit_code(self):
@@ -493,7 +466,7 @@ class WrapperPathFunctionalTest(unittest.TestCase):
         code = "import time\nprint('starting', flush=True)\ntime.sleep(10)\n"
         _, _, result = self._run(code, timeout_seconds=1)
         self.assertNotEqual(result["exit_code"], 0)
-        self.assertIsNotNone(result["finance_record_channel"])
+        self.assertIsNone(result["finance_record_channel"])
         self.assertEqual(result["stdout"], "starting\n")
 
     def test_frozen_stdout_limit_reaches_the_wrapper(self):
@@ -501,10 +474,9 @@ class WrapperPathFunctionalTest(unittest.TestCase):
         limits["stdoutMaxBytes"] = 64
         code = "print('x' * 200)\nprint('tail-marker')\n"
         _, _, result = self._run(code, limits=limits)
-        channel = result["finance_record_channel"]
-        self.assertTrue(channel["stdout_truncated"])
+        self.assertIsNone(result["finance_record_channel"])
         # Ordinary stdout was bounded by the FROZEN per-task limit.
-        self.assertLessEqual(len(result["stdout"].encode("utf-8")), 64 + 4096)
+        self.assertLessEqual(len(result["stdout"].encode("utf-8")), 64)
 
     def test_legacy_path_is_untouched_without_limits(self):
         config = _test_config(self.root, skip_environment_setup=False)
@@ -1606,10 +1578,7 @@ class CaptureTamperingWiringTest(unittest.TestCase):
         )
         self.assertIn("ordinary-line", result["stdout"])
         self.assertNotIn("EVIL-STDOUT-PAYLOAD", result["stdout"])
-        channel = result["finance_record_channel"]
-        self.assertIsNotNone(channel)
-        self.assertEqual(channel["emitted_record_count"], 0)
-        self.assertTrue(channel["record_set_complete"])
+        self.assertIsNone(result["finance_record_channel"])
         (wrapper_output,) = session.wrapper_outputs
         document = json.loads(wrapper_output.stdout)
         self.assertEqual(
@@ -1665,7 +1634,7 @@ class CaptureTamperingWiringTest(unittest.TestCase):
         self.assertEqual(
             result["stdout"], "reader-overwrite-confirmed\nordinary-line\n"
         )
-        self.assertIsNotNone(result["finance_record_channel"])
+        self.assertIsNone(result["finance_record_channel"])
         # The flood payload appears NOWHERE in host-side readback.
         flood = "X" * flood_size
         self.assertNotIn(flood, result["stdout"])
@@ -2254,7 +2223,8 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             # within the frozen cap; the persisted stderr is the bounded
             # stderr. Nothing unbounded reaches the durable record.
             self.assertIn("ordinary-line-1", saved_result.stdout)
-            self.assertIn(MARKER_V1_PREFIX + _RECORD_PAYLOAD, saved_result.stdout)
+            self.assertIn(_RECORD_PAYLOAD, saved_result.stdout)
+            self.assertIsNone(saved_result.finance_record_channel)
             self.assertLessEqual(
                 len(saved_result.stdout.encode("utf-8")),
                 _LIMITS["stdoutMaxBytes"],
@@ -2268,85 +2238,17 @@ class ProcessTaskPersistenceTest(unittest.IsolatedAsyncioTestCase):
             self._restore(main_module, saved)
 
 
-class AttachChannelHelperTest(unittest.TestCase):
-    """Merge-safe §5.1 attach (D declares the DTO field at owner merge)."""
+class ExecuteResultChannelFieldTest(unittest.TestCase):
+    """HTTP ExecuteResult keeps finance_record_channel optional and unset."""
 
-    def _result(self):
+    def test_field_exists_and_defaults_to_none(self):
         import app.main as main_module
 
-        return main_module.ExecuteResult(
+        self.assertIn("finance_record_channel", main_module.ExecuteResult.model_fields)
+        result = main_module.ExecuteResult(
             exit_code=0, stdout="ok", stderr="", dataset_dir="/d"
         )
-
-    def test_none_channel_returns_same_instance(self):
-        import app.main as main_module
-
-        result = self._result()
-        self.assertIs(
-            main_module._attach_finance_record_channel(result, None), result
-        )
-
-    def test_missing_field_returns_same_instance(self):
-        import app.main as main_module
-
-        # Tolerance branch: a DTO without the field (pre-merge shape) gets the
-        # result back unchanged. Owner merge 2026-08-09: the REAL ExecuteResult
-        # now declares the field (D landed), so this uses a fieldless stub.
-        class _NoFieldResult:
-            model_fields: dict = {}
-
-        result = _NoFieldResult()
-        self.assertIs(
-            main_module._attach_finance_record_channel(
-                result, {"emitted_record_count": 0}, model_cls=_NoFieldResult
-            ),
-            result,
-        )
-
-    def test_real_execute_result_attaches_channel_post_merge(self):
-        import app.main as main_module
-        from app.models import FinanceRecordChannel
-
-        # Owner merge 2026-08-09: D's frozen §5.1 field now exists on the real
-        # ExecuteResult, so the validated channel attaches with no model_cls.
-        self.assertIn("finance_record_channel", main_module.ExecuteResult.model_fields)
-        result = self._result()
-        updated = main_module._attach_finance_record_channel(
-            result, {"emitted_record_count": 0}
-        )
-        # codex 40f2f2f2: model_copy(update=...) does not validate/coerce, so
-        # the attach helper must validate explicitly — the stored value is a
-        # TYPED FinanceRecordChannel, never a raw dict.
-        self.assertIsInstance(updated.finance_record_channel, FinanceRecordChannel)
-        self.assertEqual(updated.finance_record_channel.emitted_record_count, 0)
-        self.assertTrue(updated.finance_record_channel.record_set_complete)
-
-    def test_real_execute_result_malformed_channel_fail_closed(self):
-        import app.main as main_module
-
-        # codex 40f2f2f2: malformed channel payloads MUST raise against D's
-        # frozen DTO instead of bypassing it as an unvalidated raw dict.
-        result = self._result()
-        with self.assertRaises(Exception) as cm:
-            main_module._attach_finance_record_channel(
-                result, {"emitted_record_count": "not-an-int"}
-            )
-        self.assertIn("emitted_record_count", str(cm.exception))
-        # Original result untouched.
         self.assertIsNone(result.finance_record_channel)
-
-    def test_present_field_attaches_channel(self):
-        import app.main as main_module
-
-        class StubResult(main_module.ExecuteResult):
-            finance_record_channel: dict | None = None
-
-        channel = {"emitted_record_count": 0}
-        result = StubResult(exit_code=0, stdout="ok", stderr="", dataset_dir="/d")
-        updated = main_module._attach_finance_record_channel(
-            result, channel, model_cls=StubResult
-        )
-        self.assertEqual(updated.finance_record_channel, channel)
 
 
 class SecurityFloorWiringTest(unittest.TestCase):

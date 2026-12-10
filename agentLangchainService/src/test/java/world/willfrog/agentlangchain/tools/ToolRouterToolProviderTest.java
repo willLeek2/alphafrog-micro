@@ -220,7 +220,7 @@ class ToolRouterToolProviderTest {
         assertFalse(toolNames.contains("searchWeb"));
         assertFalse(toolNames.contains("executePython"));
         assertTrue(toolNames.contains("getStockInfo"));
-        assertTrue(toolNames.contains("checkParallelLimits"));
+        assertFalse(toolNames.contains("checkParallelLimits"));
         assertTrue(toolNames.contains("ragSearch"));
         assertTrue(toolNames.contains("listMyData"));
         assertTrue(toolNames.contains("rereadToolResult"));
@@ -253,13 +253,11 @@ class ToolRouterToolProviderTest {
         Map<String, ToolSpecification> specsByName = result.tools().keySet().stream()
                 .collect(Collectors.toMap(ToolSpecification::name, specification -> specification));
 
-        assertTrue(specsByName.containsKey("checkParallelLimits"));
-        assertTrue(specsByName.get("checkParallelLimits").description().contains("maxItems"));
+        assertFalse(specsByName.containsKey("checkParallelLimits"));
         assertTrue(specsByName.containsKey("getTradingDaysSummary"));
         assertTrue(specsByName.containsKey("isTradingDay"));
         assertTrue(specsByName.get("getTradingDaysSummary").description().contains("YYYYMMDD"));
         assertTrue(specsByName.get("isTradingDay").description().contains("calendar_record_found"));
-        assertTrue(specsByName.get("isTradingDay").description().contains("calendar.maxItems"));
         assertTrue(specsByName.get("isTradingDay").description().contains("data.mode=batch"));
         assertTrue(specsByName.containsKey("rereadToolResult"));
         String rereadDescription = specsByName.get("rereadToolResult").description();
@@ -268,7 +266,7 @@ class ToolRouterToolProviderTest {
         assertTrue(rereadDescription.contains("offset"));
 
         String dailyDescription = specsByName.get("getExchangeAssetDaily").description();
-        assertTrue(dailyDescription.contains("checkParallelLimits"));
+        assertFalse(dailyDescription.contains("checkParallelLimits"));
         assertFalse(dailyDescription.contains("默认最多2个"));
         assertFalse(dailyDescription.contains("默认最多3个"));
     }

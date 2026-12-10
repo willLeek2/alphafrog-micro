@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
@@ -23,15 +24,21 @@ import world.willfrog.alphafrogmicro.domestic.idl.ListedAssetAdjFactorItem;
 import world.willfrog.alphafrogmicro.domestic.idl.ListedAssetAdjFactorRequest;
 import world.willfrog.alphafrogmicro.domestic.idl.ListedAssetAdjFactorResponse;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.StringJoiner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -50,18 +57,26 @@ class MarketDataToolsFundEtfToolsTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    private static final List<String> FUND_NAV_HEADERS = List.of(
+            "ts_code", "nav_date", "unit_nav", "accum_nav", "adj_nav");
+
     private DomesticFundService fundService;
     private DomesticListedAssetService listedAssetService;
+    private DatasetWriter datasetWriter;
+    private DatasetRegistry datasetRegistry;
     private AgentLlmLocalConfigLoader localConfigLoader;
     private AgentLlmProperties llmProperties;
     private MarketDataTools tools;
+
+    @TempDir
+    Path tempDir;
 
     @BeforeEach
     void setUp() {
         fundService = mock(DomesticFundService.class);
         listedAssetService = mock(DomesticListedAssetService.class);
-        DatasetWriter datasetWriter = mock(DatasetWriter.class);
-        DatasetRegistry datasetRegistry = mock(DatasetRegistry.class);
+        datasetWriter = mock(DatasetWriter.class);
+        datasetRegistry = mock(DatasetRegistry.class);
         localConfigLoader = mock(AgentLlmLocalConfigLoader.class);
         when(localConfigLoader.current()).thenReturn(Optional.empty());
         when(datasetWriter.isEnabled()).thenReturn(false);
@@ -105,6 +120,36 @@ class MarketDataToolsFundEtfToolsTest {
 
     private void enableAdjFactor() {
         llmProperties.getRuntime().getExecution().setAdjFactorEnabled(true);
+    }
+
+    private void enableFundNavDataset() {
+        when(datasetWriter.isEnabled()).thenReturn(true);
+        when(datasetRegistry.isEnabled()).thenReturn(true);
+    }
+
+    private DomesticFundNavsByTsCodeAndDateRangeResponse fundNavResponse(int rows) {
+        DomesticFundNavsByTsCodeAndDateRangeResponse.Builder builder =
+                DomesticFundNavsByTsCodeAndDateRangeResponse.newBuilder();
+        for (int i = 0; i < rows; i++) {
+            builder.addItems(DomesticFundNavItem.newBuilder()
+                    .setTsCode("110022.OF")
+                    .setNavDate(MS_20240102 + i)
+                    .setUnitNav(1.234)
+                    .setAdjNav(1.567)
+                    .build());
+        }
+        return builder.build();
+    }
+
+    private Path writeFundNavCsv(String fileName, int totalRows) throws Exception {
+        Path csv = tempDir.resolve(fileName);
+        StringJoiner lines = new StringJoiner("\n");
+        lines.add(String.join(",", FUND_NAV_HEADERS));
+        for (int i = 0; i < totalRows; i++) {
+            lines.add("110022.OF," + (MS_20240102 + i) + ",1.234,,1.567");
+        }
+        Files.writeString(csv, lines + "\n");
+        return csv;
     }
 
     // ---------- getOffExchangeAssetDaily ----------
@@ -152,6 +197,85 @@ class MarketDataToolsFundEtfToolsTest {
             assertEquals(MS_20240101, req.getStartDateTimestamp());
             assertEquals(MS_20240331, req.getEndDateTimestamp());
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void offExchangeDatasetCreatedKeepsAllPreviewRowsWhenAtMost100() throws Exception {
+        enableFundNavDataset();
+        when(datasetRegistry.findReusable(eq("fund_nav"), eq("110022.OF"),
+                eq("20240101"), eq("20240331"), eq(FUND_NAV_HEADERS)))
+                .thenReturn(Optional.empty());
+        when(datasetWriter.writeDataset(eq("fund_nav"), anyString(), eq("110022.OF"),
+                eq("20240101"), eq("20240331"), anyList(), eq(FUND_NAV_HEADERS), any()))
+                .thenReturn("ds-fund-100");
+        when(fundService.getDomesticFundNavsByTsCodeAndDateRange(any()))
+                .thenReturn(fundNavResponse(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT));
+
+        Map<String, Object> data = dataOf(objectMapper.readValue(
+                tools.getOffExchangeAssetDaily("110022.OF", "20240101", "20240331", "true"),
+                new TypeReference<>() {}));
+
+        assertEquals("created", data.get("source"));
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = previewRowsOf(data);
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT, preview.size());
+        assertEquals(MS_20240102, ((Number) preview.get(0).get("nav_date")).longValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void offExchangeDatasetCreatedKeepsTenPreviewRowsWhenAtLeast101() throws Exception {
+        enableFundNavDataset();
+        when(datasetRegistry.findReusable(eq("fund_nav"), eq("110022.OF"),
+                eq("20240101"), eq("20240331"), eq(FUND_NAV_HEADERS)))
+                .thenReturn(Optional.empty());
+        when(datasetWriter.writeDataset(eq("fund_nav"), anyString(), eq("110022.OF"),
+                eq("20240101"), eq("20240331"), anyList(), eq(FUND_NAV_HEADERS), any()))
+                .thenReturn("ds-fund-101");
+        when(fundService.getDomesticFundNavsByTsCodeAndDateRange(any()))
+                .thenReturn(fundNavResponse(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1));
+
+        Map<String, Object> data = dataOf(objectMapper.readValue(
+                tools.getOffExchangeAssetDaily("110022.OF", "20240101", "20240331", "true"),
+                new TypeReference<>() {}));
+
+        assertEquals("created", data.get("source"));
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = previewRowsOf(data);
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void offExchangeDatasetReuseReadsPreviewRowsFromPersistedCsv() throws Exception {
+        enableFundNavDataset();
+        int totalRows = MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1;
+        writeFundNavCsv("110022.OF.csv", totalRows);
+        when(datasetRegistry.findReusable(eq("fund_nav"), eq("110022.OF"),
+                eq("20240101"), eq("20240331"), eq(FUND_NAV_HEADERS)))
+                .thenReturn(Optional.of(DatasetRegistry.DatasetMeta.builder()
+                        .datasetId("ds-fund-reuse")
+                        .rowCount(totalRows)
+                        .startDate("20240101")
+                        .endDate("20240331")
+                        .path(tempDir.toString())
+                        .dataFileName("110022.OF.csv")
+                        .columns(FUND_NAV_HEADERS)
+                        .build()));
+
+        Map<String, Object> data = dataOf(objectMapper.readValue(
+                tools.getOffExchangeAssetDaily("110022.OF", "20240101", "20240331", "true"),
+                new TypeReference<>() {}));
+
+        assertEquals("reused", data.get("source"));
+        assertEquals(totalRows, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = previewRowsOf(data);
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+        assertEquals("110022.OF", preview.get(0).get("ts_code"));
+        verify(fundService, never()).getDomesticFundNavsByTsCodeAndDateRange(any());
+        verify(datasetWriter, never()).writeDataset(eq("fund_nav"), anyString(), anyString(),
+                anyString(), anyString(), anyList(), anyList(), any());
     }
 
     @Test

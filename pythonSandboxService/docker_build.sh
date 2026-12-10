@@ -16,19 +16,16 @@ IMAGE_TAG="${1:-${IMAGE_TAG:-alphafrog-python-sandbox:latest}}"
 #      methodSpecIndexDigest is COMPUTED here from the canonical index.json
 #      BYTES (never taken on trust); an optionally supplied
 #      METHOD_SPEC_INDEX_DIGEST env value is a cross-check only and must
-#      equal the computed digest or the build fails closed; then
-#      runtime/scripts/generate_method_bindings.py runs BEFORE the build and
-#      writes runtime/src/alphafrog_finance/_generated/{method_specs.json,
-#      docstrings.py,call_samples.py} with --package-version extracted from
-#      alphafrog_finance.__version__ (hand-copied method triples are
-#      forbidden, Spec §6); a generator failure aborts the build;
+#      equal the computed digest or the build fails closed. The computed
+#      digest is baked into image labels; method triples live as static
+#      metadata inside alphafrog_finance.reporting;
 #   3. PHASE 1 `docker build --target runtime-install --iidfile`: installs
 #      the locked library set, then pip-installs the REAL alphafrog_finance
-#      distribution from runtime/ (with the generated bindings);
+#      distribution from runtime/;
 #   4. SMOKE GATE (R2-1): scripts/smoke_runtime_image.py runs via `docker run`
 #      against the phase-1 image under BOTH the system python and the compat
-#      venv (import + version/apiVersion + the three frozen bindings
-#      VERBATIM); any failure aborts;
+#      venv (import + version/apiVersion + frozen method specs + 18 public
+#      metric functions); any failure aborts;
 #   5. INVENTORY GATE (R2-2): scripts/runtime_image_inventory.py queries the
 #      image's ACTUAL executing interpreter via `docker run` (PEP 503 names +
 #      real versions of every installed package + alphafrog_finance
@@ -94,8 +91,8 @@ IMAGE_TAG="${1:-${IMAGE_TAG:-alphafrog-python-sandbox:latest}}"
 #                            agentToolsShared/target/generated-resources/
 #                            finance/method-specs/v1 (A's build output).
 #                            Missing inputs fail CLOSED: this is a hard build
-#                            material (the distribution cannot install without
-#                            generated bindings), not a release-time
+#                            material used to compute and bake
+#                            methodSpecIndexDigest, not a release-time
 #                            placeholder -- the dev switch does NOT admit it.
 #
 # Artifacts are written to pythonSandboxService/.runtime-build/.
@@ -459,13 +456,21 @@ build_runtime_image() {
   fi
 
   # 4) Canonical method-spec inputs gate (R2-1): work package A's canonical
-  #    generated JSON is a HARD build material -- the alphafrog_finance
-  #    distribution cannot install without generated bindings (hand-copied
-  #    triples are forbidden, Spec §6). Missing inputs fail CLOSED here; the
-  #    dev switch does NOT admit this (it is not a release-time placeholder).
-  #    The gate covers ALL FIVE canonical files: index.json (the authoritative
-  #    manifest), resolver-catalog.json and the three frozen method specs.
-  local canonical_dir="${METHOD_SPEC_CANONICAL_DIR:-$REPO_ROOT/agentToolsShared/target/generated-resources/finance/method-specs/v1}"
+  #    generated JSON is a HARD build material used to compute
+  #    methodSpecIndexDigest and bake index.json into the image. Missing
+  #    inputs fail CLOSED here; the dev switch does NOT admit this (it is
+  #    not a release-time placeholder). The gate covers ALL FIVE canonical
+  #    files: index.json (the authoritative manifest), resolver-catalog.json
+  #    and the three frozen method specs.
+  local canonical_dir="${METHOD_SPEC_CANONICAL_DIR:-}"
+  if [ -z "$canonical_dir" ]; then
+    canonical_dir="$REPO_ROOT/agentToolsShared/target/generated-resources/finance/method-specs/v1"
+    if [ ! -d "$canonical_dir" ]; then
+      # Git checkout on the test machine has no Maven target/; the tracked
+      # A-canonical fixture is byte-identical to that generated output.
+      canonical_dir="$SCRIPT_DIR/runtime/tests/fixtures/a-generated-resources-v1"
+    fi
+  fi
   local canonical_file
   if [ ! -d "$canonical_dir" ]; then
     echo "[pythonSandbox] ERROR: METHOD_SPEC_CANONICAL_DIR is not a directory: $canonical_dir" >&2
@@ -505,48 +510,7 @@ build_runtime_image() {
     echo "[pythonSandbox] METHOD_SPEC_INDEX_DIGEST cross-check OK (matches the computed digest)"
   fi
 
-  # 5) Build-time bindings generator (R2-1 + registry swap): BEFORE
-  #    pip-installing the distribution, generate ALL THREE build products
-  #    into runtime/src/alphafrog_finance/_generated/ (method_specs.json,
-  #    docstrings.py, call_samples.py) from the A-canonical inputs. The
-  #    installed package resolves ALL method identity from these products
-  #    (Spec §6 registry swap; hand-maintained identity is forbidden).
-  #    --package-version is extracted fail-closed from
-  #    alphafrog_finance.__version__ so the generator can verify every
-  #    libraryBinding apiCompatRange against the actual package version. The
-  #    generator is fail-closed (non-zero exit, no partial output on ANY
-  #    problem) and its failure aborts the build before `docker build` runs.
-  local generator_script="$SCRIPT_DIR/runtime/scripts/generate_method_bindings.py"
-  local generated_dir="$SCRIPT_DIR/runtime/src/alphafrog_finance/_generated"
-  local package_init="$SCRIPT_DIR/runtime/src/alphafrog_finance/__init__.py"
-  local package_version
-  if ! package_version="$(python3 -c '
-import re, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as fh:
-        source = fh.read()
-except OSError:
-    sys.exit(1)
-match = re.search(r"^__version__\s*=\s*\"([^\"]+)\"", source, re.MULTILINE)
-if match is None:
-    sys.exit(1)
-print(match.group(1))
-' "$package_init")" || [ -z "$package_version" ]; then
-    echo "[pythonSandbox] ERROR: cannot extract __version__ from $package_init (fail-closed, Spec §6)." >&2
-    exit 1
-  fi
-  if ! python3 "$generator_script" \
-      --canonical-dir "$canonical_dir" \
-      --out "$generated_dir/method_specs.json" \
-      --docstrings-out "$generated_dir/docstrings.py" \
-      --call-samples-out "$generated_dir/call_samples.py" \
-      --package-version "$package_version"; then
-    echo "[pythonSandbox] ERROR: method-bindings generator FAILED (fail-closed, Spec §12 R2-1)." >&2
-    echo "[pythonSandbox]   No build product was written; the build aborts before docker build." >&2
-    exit 1
-  fi
-
-  # 6) buildRevision, e.g. git:<commit> (Spec §12); empty outside a git checkout.
+  # 5) buildRevision, e.g. git:<commit> (Spec §12); empty outside a git checkout.
   local build_revision=""
   if git -C "$REPO_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
     build_revision="git:$(git -C "$REPO_ROOT" rev-parse --verify HEAD)"

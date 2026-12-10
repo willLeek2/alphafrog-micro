@@ -59,7 +59,6 @@ FIXTURE_CANONICAL_DIR = (
     / "fixtures"
     / "a-generated-resources-v1"
 )
-GENERATOR = SANDBOX_SERVICE_ROOT / "runtime" / "scripts" / "generate_method_bindings.py"
 MANIFEST_SCRIPT = SANDBOX_SERVICE_ROOT / "scripts" / "build_runtime_manifest.py"
 LOCK_FILE = SANDBOX_SERVICE_ROOT / "requirements-image.lock"
 
@@ -518,33 +517,6 @@ class TestThreeStageBuildDockerE2E(unittest.TestCase):
             cls.context,
             ignore=shutil.ignore_patterns("__pycache__", ".runtime-build"),
         )
-        # Materialize the three generated build products inside the context
-        # copy, exactly as docker_build.sh does host-side before the build.
-        generated_dir = (
-            cls.context / "runtime" / "src" / "alphafrog_finance" / "_generated"
-        )
-        generated_dir.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(cls.context / "runtime" / "scripts" / "generate_method_bindings.py"),
-                "--canonical-dir",
-                str(FIXTURE_CANONICAL_DIR),
-                "--out",
-                str(generated_dir / "method_specs.json"),
-                "--docstrings-out",
-                str(generated_dir / "docstrings.py"),
-                "--call-samples-out",
-                str(generated_dir / "call_samples.py"),
-                "--package-version",
-                "1.0.0",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"generator failed in test setup: {proc.stderr}")
 
         # Stage .runtime-build inputs for the phase-2 Dockerfile COPYs.
         build_dir = cls.context / ".runtime-build"

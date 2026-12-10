@@ -17,12 +17,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AgentToolRegistryContractTest {
 
     @Test
-    void declaredToolNames_hasExactly31UniqueNames() {
+    void declaredToolNames_hasExactly30UniqueNames() {
         Set<String> names = AgentToolRegistry.declaredToolNames();
-        // 需求 06 拆 executeQuery 为 queryDataset + queryMarketDb，30 -> 31；
-        // 需求 05 删 checkParallelLimits 后回到 30。
-        assertEquals(31, names.size(), "生产声明面应保持 31 个工具名");
-        assertEquals(31, names.stream().distinct().count(), "工具名必须唯一");
+        assertEquals(30, names.size(), "生产声明面应保持 30 个工具名");
+        assertEquals(30, names.stream().distinct().count(), "工具名必须唯一");
     }
 
     @Test
@@ -181,13 +179,6 @@ class AgentToolRegistryContractTest {
     }
 
     @Test
-    void canonicalParallelLimits_matchesFrozenGroundTruth() {
-        Set<String> expected = Set.of("checkParallelLimits");
-        Set<String> actual = AgentToolRegistry.namesWithCanonicalSpec(AgentToolRegistry.CanonicalSpec.PARALLEL_LIMITS);
-        assertEquals(expected, actual);
-    }
-
-    @Test
     void canonicalManualFinance_matchesFrozenGroundTruth() {
         Set<String> expected = Set.of("resolveFinanceMethods");
         Set<String> actual = AgentToolRegistry.namesWithCanonicalSpec(AgentToolRegistry.CanonicalSpec.MANUAL_FINANCE);
@@ -298,8 +289,8 @@ class AgentToolRegistryContractTest {
                 AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.IDEMPOTENT));
         assertEquals(Set.of("spawnSubAgent", "promoteDatasetToPlatform"),
                 AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.UNSAFE));
-        assertEquals(26, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
-                "其余 26 个工具为 READ_ONLY");
+        assertEquals(25, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
+                "其余 25 个工具为 READ_ONLY");
     }
 
     @Test
@@ -310,7 +301,7 @@ class AgentToolRegistryContractTest {
 
     @Test
     void weightLimitExempt_matchesFrozenGroundTruth() {
-        assertEquals(Set.of("searchWeb", "checkParallelLimits"),
+        assertEquals(Set.of("searchWeb"),
                 AgentToolRegistry.namesWeightLimitExempt());
     }
 
@@ -338,8 +329,8 @@ class AgentToolRegistryContractTest {
 
     @Test
     void creditExempt_matchesFrozenGroundTruth() {
-        assertEquals(Set.of("checkParallelLimits"), AgentToolRegistry.namesCreditExempt());
-        assertEquals(true, AgentToolRegistry.require("checkParallelLimits").creditExempt());
+        assertEquals(Set.of(), AgentToolRegistry.namesCreditExempt());
         assertEquals(false, AgentToolRegistry.require("getStockDaily").creditExempt());
+        assertEquals(false, AgentToolRegistry.require("searchWeb").creditExempt());
     }
 }

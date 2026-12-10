@@ -403,7 +403,7 @@
       }
     },
     "result": {
-      "max-string-length": 2000,
+      "max-string-length": 30000,
       "summary-model": "moonshotai/kimi-k2.5",
       "summary-endpoint": "openrouter"
     },
@@ -411,7 +411,7 @@
       "max-retries": 3
     },
     "reread": {
-      "max-limit": 2000
+      "max-limit": 30000
     },
     "raw-ref": {
       "ttl-hours": 12

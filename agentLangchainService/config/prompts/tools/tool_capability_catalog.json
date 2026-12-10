@@ -1,14 +1,13 @@
 {
   "getStockInfo": "查询股票基本信息；已知多个代码时可按运行时工具规范传入。",
-  "getStockDaily": "查询股票日线数据；只有当前能力清单同时提供限制查询能力并已取得限制时才可批量，否则逐项调用。",
+  "getStockDaily": "查询股票日线数据；批量由本工具内部按现有拆批逻辑拆开。",
   "getStockSwIndustryInfo": "查询股票所属申万行业信息。",
   "searchStock": "按关键词搜索股票代码；从可见结果中按名称和市场选择匹配项，不要默认取第一条。只有用户给出要匹配的名称、代码片段或拼音时使用。用户没有给出匹配词、只要代码和名称时，改用 queryMarketDb 查询行情库里的股票表。",
   "searchFund": "搜索场外公募基金基本信息，不用于场内 ETF。",
   "getIndexInfo": "查询指数基本信息；已知多个代码时可按运行时工具规范传入。",
-  "getIndexDaily": "查询指数日线数据；多个代码可用 | 分隔（如 tsCode=\"000300.SH|000905.SH\"）或传 JSON 数组。只有当前能力清单同时提供限制查询能力并已取得限制时才可批量，否则逐项调用。",
+  "getIndexDaily": "查询指数日线数据；多个代码可用 | 分隔（如 tsCode=\"000300.SH|000905.SH\"）或传 JSON 数组。批量由本工具内部按现有拆批逻辑拆开。",
   "searchIndex": "按关键词搜索指数代码；多个关键词可用 | 分隔（如 keyword=\"沪深300|中证500\"）或传 JSON 数组；从可见结果中优先选择名称匹配且本地行情可用的候选。",
   "searchAssetInfo": "统一搜索股票、ETF、指数和场外基金；ETF 筛选使用 assetTypes=etf，场外基金使用 assetTypes=off_exchange_fund。",
-  "checkParallelLimits": "查询当前批量和并行限制；调用方只能按返回的当前限制拆批，查询失败或结果不可解析时不得猜测上限。",
   "getTradingDaysSummary": "查询闭区间内交易日数量以及首尾交易日。",
   "isTradingDay": "判断一个或多个日期是否交易日；缺少日历记录时不得直接判为非交易日。",
   "getExchangeAssetDaily": "查询股票、ETF 或指数等场内资产日线数据。",
@@ -27,7 +26,7 @@
   "loadToolGuide": "按需加载当前工具允许访问的沙箱、数据清单或高级市场数据指南。",
   "rereadToolResult": "对已压缩工具结果做关键词命中窗口或区间定向回读：keyword 返回每个命中位置前后一段字符并标注原文偏移，不用于全量分页浏览。",
   "listMyData": "列出当前 Run 可见的数据集或清单整数编号，并附当前用户的平台数据对象（ds_ 标识，可直接传给 executePython）；供后续数据分析使用。",
-  "promoteDatasetToPlatform": "把当前 Run 的数据集提升为当前用户私有的平台数据对象（直接登记，不走审核）；名称、描述、语义定义引用（逗号分隔 name@version）、主键列、覆盖范围与起止日期（YYYY-MM-DD）、更新频率（daily 或 single_period）全部必填；成功后以 ds_ id 在 listMyData 平台区可见并可直接挂载复用。",
+  "promoteDatasetToPlatform": "把当前 Run 的数据集提升为当前用户私有的平台数据对象（直接登记，不走审核）；表格标识、名称、说明三个字段必填；成功后以 ds_ id 可直接挂载复用。",
   "spawnSubAgent": "为一个独立且边界清楚的目标启动子代理；子代理共享当前 Run 的预算、取消状态和可观测信息，并且不能继续创建子代理。",
   "waitForSubAgent": "等待当前 Run 已启动的一个或多个子代理；超时只结束本次等待，不会取消仍在运行的子代理。"
 }

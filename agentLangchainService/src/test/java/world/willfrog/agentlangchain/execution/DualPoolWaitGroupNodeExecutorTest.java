@@ -114,7 +114,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         AgentLlmLocalConfigLoader config = mock(AgentLlmLocalConfigLoader.class);
         when(config.current()).thenReturn(Optional.empty());
         SimpleMeterRegistry meters = new SimpleMeterRegistry();
-        ToolOutputCompactionService compaction = new ToolOutputCompactionService(null, null, config, objectMapper);
+        ToolOutputCompactionService compaction = new ToolOutputCompactionService(null, config, objectMapper);
         ToolResultCacheService cache = new ToolResultCacheService(null, objectMapper, config, compaction, meters);
         cache.init();
         AgentLlmProperties properties = new AgentLlmProperties();
@@ -593,7 +593,7 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
         }
         assertThat(model.lastRequest().stream().filter(SystemMessage.class::isInstance)
                 .map(SystemMessage.class::cast).map(SystemMessage::text))
-                .anySatisfy(text -> assertThat(text).contains("16个工具调用", "单次批量参数数量不同"));
+                .anySatisfy(text -> assertThat(text).contains("16个工具调用", "一次请求里的批量参数数量不同"));
         JsonNode payload = nextPayload(0, 1);
         NodeSegmentCheckpoint saved = NodeSegmentCheckpoint.read(payload);
         assertThat(saved.modelTurn()).isEqualTo(2);

@@ -25,8 +25,7 @@ import java.util.concurrent.TimeUnit;
  * {@link Semaphore}；多实例部署时各节点各自按本节点 {@code maxWeight} 计数，
  * <em>不是</em>分布式容量保证，也不得宣传为「全集群封顶」。运维估算时使用公式：
  * {@code 全局权重许可近似 ≈ 实例数 × 每节点 maxWeight}。
- * 登记表里 {@code weightLimitExempt=true} 的工具（当前是 {@code checkParallelLimits} /
- * {@code searchWeb}）不占权重；本类不新增
+ * 登记表里 {@code weightLimitExempt=true} 的工具（当前是 {@code searchWeb}）不占权重；本类不新增
  * 公共观测 endpoint。许可排队窗口见 {@link #DEFAULT_ACQUIRE_WAIT_SECONDS}。</p>
  *
  * <p>排队发生在调用方已经持有上游工具并发闸门（Langchain4j 侧的并发信号量）期间。
