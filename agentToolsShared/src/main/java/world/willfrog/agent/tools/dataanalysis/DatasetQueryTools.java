@@ -11,6 +11,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
 import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
+import world.willfrog.agent.tools.datafrog.PlatformObjectRestoreException;
 import world.willfrog.agent.tools.datafrog.PlatformObjectRunFiles;
 import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
@@ -254,6 +255,10 @@ public class DatasetQueryTools {
         } catch (UnsupportedDatasetFormatException unsupported) {
             return fail("UNSUPPORTED_DATASET_FORMAT", unsupported.getMessage(),
                     Map.of("retryable", false));
+        } catch (PlatformObjectRestoreException restoreFailure) {
+            Map<String, Object> details = new LinkedHashMap<>(restoreFailure.details());
+            details.put("retryable", true);
+            return fail(restoreFailure.errorCode(), restoreFailure.getMessage(), details);
         } catch (SQLException sqlFailure) {
             String message = sqlFailure.getMessage() == null ? "查询执行失败" : sqlFailure.getMessage();
             return fail("SQL_FAILED", message, Map.of("retryable", true));

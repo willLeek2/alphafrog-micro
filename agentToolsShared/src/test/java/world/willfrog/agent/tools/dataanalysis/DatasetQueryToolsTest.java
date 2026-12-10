@@ -9,6 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.tools.support.ToolPromptTestFixture;
+import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
@@ -300,6 +301,25 @@ class DatasetQueryToolsTest {
 
         assertFalse(body.path("ok").asBoolean(), body.toString());
         assertEquals("PLATFORM_OBJECT_UNAVAILABLE", body.path("error").path("code").asText());
+    }
+
+    @Test
+    void uncachedPlatformObjectMissingFileReturnsMountUnavailableCode() throws Exception {
+        Path csv = tempDir.resolve("platform_objects").resolve("ds_big")
+                .resolve("uncached-aaaa").resolve("data.csv");
+        Files.createDirectories(csv.getParent());
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forPlatformObject(
+                1, "ds_big", csv.toString(), "x", "data.csv");
+        when(registry.findDatasetByNumber(RUN_ID, 1)).thenReturn(Optional.of(entry));
+        ReflectionTestUtils.setField(tools, "platformObjectContentCache",
+                mock(PlatformObjectContentCache.class));
+
+        JsonNode body = read(tools.queryDataset("SELECT 1", "1", "INTERACTIVE"));
+
+        assertFalse(body.path("ok").asBoolean(), body.toString());
+        assertEquals("PLATFORM_OBJECT_UNAVAILABLE", body.path("error").path("code").asText());
+        assertEquals("超过上限的对象副本已被清理，需要重新挂载",
+                body.path("error").path("message").asText());
     }
 
     @Test

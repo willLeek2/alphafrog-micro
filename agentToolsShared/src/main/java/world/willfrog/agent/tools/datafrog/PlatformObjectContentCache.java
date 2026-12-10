@@ -29,7 +29,8 @@ import java.util.concurrent.ExecutionException;
  * 命中返回已落盘 CSV 路径，未命中则下载分片、校验摘要、转换成表格后原子落盘。
  *
  * <p>容量：总容量 5GB、单条 512MB、最多 512 条。超过单条上限的对象不进缓存，仍返回本次转换出的表格路径。
- * 淘汰按总容量加最近访问时间；正在拷贝到沙箱的文件暂不淘汰。</p>
+ * 淘汰按总容量加最近访问时间。防淘汰标记在工具返回时解除，因此「正在拷贝到沙箱的文件暂不淘汰」
+ * 只覆盖到工具返回为止；后台沙箱任务之后读取这些文件时不再受标记保护。</p>
  */
 @Component
 @Slf4j
@@ -268,8 +269,8 @@ public class PlatformObjectContentCache {
         entries.put(key, entry);
         evictIfNeeded();
         if (!entries.containsKey(key)) {
-            // 刚写入的条目在淘汰后仍应保留：若被挤出说明容量不足且自身不在拷贝中。
-            // 文件已落盘；调用方仍可使用本次路径。
+            // 刚写入时还没有防淘汰标记。其余条目若都带着标记且总量超限，
+            // 容量清理可能删掉这个刚落盘的文件；调用方拿到的路径此时可能已经不存在。
             return csv;
         }
         return csv;

@@ -314,6 +314,85 @@ class MarketDataSpecialAssetToolsTest {
                 anyString(), anyString(), anyList(), anyList(), any());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void ahDailyCreatedKeepsAllPreviewRowsWhenAtMost100() throws Exception {
+        when(datasetRegistry.findReusable(eq("stk_ah"), eq("000001.SZ"),
+                eq("20240101"), eq("20240331"), eq(STK_AH_HEADERS)))
+                .thenReturn(Optional.empty());
+        when(datasetWriter.writeDataset(eq("stk_ah"), anyString(), eq("000001.SZ"),
+                eq("20240101"), eq("20240331"), anyList(), eq(STK_AH_HEADERS), any()))
+                .thenReturn("ds-ah-100");
+        when(stockService.getStkAhByTsCodeAndDateRange(any()))
+                .thenReturn(stkAhResponse(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT));
+
+        Map<String, Object> data = dataOf(parse(tools.getSpecialAssetDaily(
+                "000001.SZ", "ah", "20240101", "20240331")));
+
+        assertEquals("created", data.get("source"));
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT, preview.size());
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        assertEquals(20240102L + MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT - 1,
+                ((Number) preview.get(preview.size() - 1).get("trade_date")).longValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void ahDailyCreatedKeepsTenPreviewRowsWhenAtLeast101() throws Exception {
+        when(datasetRegistry.findReusable(eq("stk_ah"), eq("000001.SZ"),
+                eq("20240101"), eq("20240331"), eq(STK_AH_HEADERS)))
+                .thenReturn(Optional.empty());
+        when(datasetWriter.writeDataset(eq("stk_ah"), anyString(), eq("000001.SZ"),
+                eq("20240101"), eq("20240331"), anyList(), eq(STK_AH_HEADERS), any()))
+                .thenReturn("ds-ah-101");
+        when(stockService.getStkAhByTsCodeAndDateRange(any()))
+                .thenReturn(stkAhResponse(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1));
+
+        Map<String, Object> data = dataOf(parse(tools.getSpecialAssetDaily(
+                "000001.SZ", "ah", "20240101", "20240331")));
+
+        assertEquals("created", data.get("source"));
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        assertEquals(20240111L, ((Number) preview.get(9).get("trade_date")).longValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void ahDailyReuseReadsPreviewRowsFromPersistedCsv() throws Exception {
+        int totalRows = MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1;
+        writeAhCsv("000001.SZ.csv", totalRows);
+        DatasetRegistry.DatasetMeta meta = DatasetRegistry.DatasetMeta.builder()
+                .datasetId("ds-ah-reuse")
+                .rowCount(totalRows)
+                .startDate("20240101")
+                .endDate("20240331")
+                .path(tempDir.toString())
+                .dataFileName("000001.SZ.csv")
+                .columns(STK_AH_HEADERS)
+                .build();
+        when(datasetRegistry.findReusable(eq("stk_ah"), eq("000001.SZ"),
+                eq("20240101"), eq("20240331"), eq(STK_AH_HEADERS)))
+                .thenReturn(Optional.of(meta));
+
+        Map<String, Object> data = dataOf(parse(tools.getSpecialAssetDaily(
+                "000001.SZ", "ah", "20240101", "20240331")));
+
+        assertEquals("reused", data.get("source"));
+        assertEquals(totalRows, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+        assertEquals("000001.SZ", preview.get(0).get("ts_code"));
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        verify(stockService, never()).getStkAhByTsCodeAndDateRange(any());
+        verify(datasetWriter, never()).writeDataset(eq("stk_ah"), anyString(), anyString(),
+                anyString(), anyString(), anyList(), anyList(), any());
+    }
+
     private DomesticCbDailyByTsCodeAndDateRangeResponse cbDailyResponse(int rows) {
         DomesticCbDailyByTsCodeAndDateRangeResponse.Builder builder =
                 DomesticCbDailyByTsCodeAndDateRangeResponse.newBuilder();
@@ -334,6 +413,31 @@ class MarketDataSpecialAssetToolsTest {
         lines.add(String.join(",", CB_DAILY_HEADERS));
         for (int i = 0; i < totalRows; i++) {
             lines.add("110059.SH," + (20240102L + i) + ",,,,128.5,,,,,1.2");
+        }
+        Files.writeString(csv, lines + "\n");
+        return csv;
+    }
+
+    private DomesticStkAhByTsCodeAndDateRangeResponse stkAhResponse(int rows) {
+        DomesticStkAhByTsCodeAndDateRangeResponse.Builder builder =
+                DomesticStkAhByTsCodeAndDateRangeResponse.newBuilder();
+        for (int i = 0; i < rows; i++) {
+            builder.addItems(StkAhItem.newBuilder()
+                    .setTsCode("000001.SZ")
+                    .setHkCode("00001.HK")
+                    .setTradeDate(20240102L + i)
+                    .setClose(10.2)
+                    .build());
+        }
+        return builder.build();
+    }
+
+    private Path writeAhCsv(String fileName, int totalRows) throws Exception {
+        Path csv = tempDir.resolve(fileName);
+        StringJoiner lines = new StringJoiner("\n");
+        lines.add(String.join(",", STK_AH_HEADERS));
+        for (int i = 0; i < totalRows; i++) {
+            lines.add("000001.SZ,00001.HK," + (20240102L + i) + ",10.2,9.8,0.1,0.1,1.04,4.0");
         }
         Files.writeString(csv, lines + "\n");
         return csv;

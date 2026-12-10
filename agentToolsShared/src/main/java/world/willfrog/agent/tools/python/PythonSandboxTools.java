@@ -38,6 +38,7 @@ import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 import world.willfrog.agent.workflow.DatasetPersistedEvent;
 import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
 import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
+import world.willfrog.agent.tools.datafrog.PlatformObjectRestoreException;
 import world.willfrog.agent.tools.datafrog.PlatformObjectRunFiles;
 import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
@@ -695,6 +696,10 @@ public class PythonSandboxTools {
             // 等待成员的后台作业已经交出去了。把它转成工具失败文本会让模型以为这次调用结束，
             // 而库里还没有记下这个成员已经派发，所以原样上抛，由派发器写进成员行。
             throw pending;
+        } catch (PlatformObjectRestoreException restoreFailure) {
+            emitSandboxToolTotal(toolStartMs, "ERROR", restoreFailure.errorCode());
+            return fail("executePython", restoreFailure.errorCode(),
+                    restoreFailure.getMessage(), restoreFailure.details());
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
             log.error("Execute python tool error", e);
