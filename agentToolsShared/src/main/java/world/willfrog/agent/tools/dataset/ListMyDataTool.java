@@ -15,7 +15,6 @@ import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
-import world.willfrog.datafrog.idl.DataObjectCard;
 
 import java.io.IOException;
 import java.nio.charset.CharacterCodingException;
@@ -344,71 +343,6 @@ public class ListMyDataTool {
             }
         }
         return filtered;
-    }
-
-    /**
-     * 014-data-04：组装「平台数据对象」区。数据源是 DataFrogObjectClient.listMyDataObjects
-     * （014-data-04 起 ListDataObjects 带服务端 filter_owner 等值过滤，owner 固定取当前登录
-     * 用户，不接受工具参数传入；bob 节点 c 裁定 d61398da）。平台侧不可用时列表主流程不失败：
-     * run 级条目仍完整返回，且「空平台区 + 不可用说明」必须写进返回给模型的结果文本
-     * （platform_objects_note），不能只打日志。
-     */
-    private void attachPlatformObjects(Map<String, Object> data) {
-        if (dataFrogObjectClient == null) {
-            data.put("platform_objects", List.of());
-            data.put("platform_object_count", 0);
-            data.put("platform_objects_note",
-                    "platform objects unavailable: DataFrog channel is not wired in this deployment");
-            return;
-        }
-        String userId = AgentContext.getUserId();
-        if (userId == null || userId.isBlank()) {
-            data.put("platform_objects", List.of());
-            data.put("platform_object_count", 0);
-            data.put("platform_objects_note",
-                    "platform objects unavailable: no current user context in this run");
-            return;
-        }
-        try {
-            List<Map<String, Object>> platformObjects = new ArrayList<>();
-            for (DataObjectCard card : dataFrogObjectClient.listMyDataObjects(userId)) {
-                platformObjects.add(platformObjectView(card));
-            }
-            data.put("platform_objects", platformObjects);
-            data.put("platform_object_count", platformObjects.size());
-        } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            log.warn("listMyData 平台对象区查询失败: {}", e.getMessage());
-            data.put("platform_objects", List.of());
-            data.put("platform_object_count", 0);
-            data.put("platform_objects_note",
-                    "platform objects temporarily unavailable: " + nvl(e.getMessage()));
-        }
-    }
-
-    /** 平台对象条目视图：ds_ id、名称、描述、覆盖终点、断言汇总文案（014-data-04）。 */
-    private static Map<String, Object> platformObjectView(DataObjectCard card) {
-        Map<String, Object> view = new LinkedHashMap<>();
-        view.put("id", card.getId());
-        view.put("name", card.getName());
-        view.put("description", card.getDescription());
-        view.put("coverageEnd", card.getCoverageEnd());
-        view.put("assertionStatus", assertionStatusText(card.getAssertionStatus()));
-        return view;
-    }
-
-    /** 断言汇总枚举的中文文案；认不出的值按「断言状态未知」呈现。 */
-    private static String assertionStatusText(world.willfrog.datafrog.idl.AssertionStatus status) {
-        if (status == null) {
-            return "断言状态未知";
-        }
-        return switch (status) {
-            case NO_ASSERTIONS -> "未登记断言";
-            case PASS -> "断言全部通过";
-            case PARTIAL -> "断言部分通过";
-            case FAIL -> "断言未通过";
-            default -> "断言状态未知";
-        };
     }
 
     private Map<String, Object> buildGrepResult(String runId,

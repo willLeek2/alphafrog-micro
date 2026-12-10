@@ -12,8 +12,7 @@
 
 估值/财务/券商预测的生产数据尚未入库，⑥⑦ 的真实样本在 ``alphafrog_stock_report_rc``
 与 022 迁移新建的 ``alphafrog_stock_fina_indicator`` 灌数后补，当前用合成数据钉契约。
-方法Id↔函数 的绑定门槛由 ``test_generated_bindings.py`` / ``test_generate_method_bindings.py``
-的冻结面覆盖，本文件不重复。
+方法标识由 ``alphafrog_finance.metrics`` 包内静态规格给出；本文件不重复绑定生成器测试。
 """
 import math
 import unittest

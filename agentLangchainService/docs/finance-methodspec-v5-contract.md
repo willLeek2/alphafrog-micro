@@ -220,7 +220,7 @@ __AF_FINANCE_RESULT_
 __AF_FINANCE_RESULT_v1__
 ```
 
-`report()` 和 `report_custom()` 都输出首版标记。未知版本行进入后台格式审计，不能混回模型普通 stdout。
+当前 `report()` 与 `report_custom()` 通过普通 `print()` 输出一行 JSON，不再写该前缀。结果里的 `finance_record_channel` 字段仍保留，取值为空。
 
 ### 4.2 字节和摘要
 
@@ -270,7 +270,7 @@ fixture 至少同时包含一条合法 CAGR、一条参数不含年度语义的�
 公共库记录示例：
 
 ```text
-__AF_FINANCE_RESULT_v1__{"schemaVersion":"1","methodId":"finance.growth.cagr","methodVersion":"1.0.0","specDigest":"sha256:spec-example","sourceResolverToolCallId":"tool-call-resolver-1","environmentId":"sha256:actual-runtime-example","value":0.12468265,"unit":"ratio","parameters":{"beginningValue":100.0,"endingValue":160.0,"periods":4},"inputRefs":["dataset:1"],"checks":{"finite":true},"evidence":"LIBRARY_CALL_DECLARED"}
+{"schemaVersion":"1","methodId":"finance.growth.cagr","methodVersion":"1.0.0","specDigest":"sha256:spec-example","sourceResolverToolCallId":"tool-call-resolver-1","environmentId":"sha256:actual-runtime-example","value":0.12468265,"unit":"ratio","parameters":{"beginningValue":100.0,"endingValue":160.0,"periods":4},"inputRefs":["dataset:1"],"checks":{"finite":true},"evidence":"LIBRARY_CALL_DECLARED"}
 ```
 
 该 rawPayload 固定为 401 个 UTF-8 字节：
@@ -287,7 +287,7 @@ Python HTTP 保留受限 stdout/stderr、完整性元数据和实际环境，字
 ```json
 {
   "exit_code": 0,
-  "stdout": "rows=5\n__AF_FINANCE_RESULT_v1__{...}",
+  "stdout": "rows=5\n{...}",
   "stderr": "",
   "dataset_dir": "/sandbox/input",
   "finance_record_channel": {

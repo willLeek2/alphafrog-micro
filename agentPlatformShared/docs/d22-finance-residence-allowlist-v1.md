@@ -45,7 +45,7 @@ D22 §4.1 给出两条可选路径：①外迁接缝（shared 只留 SPI/DTO，�
 | FQCN | 类型 | 职责 | 依赖方向 / 消费者 | 外迁触发 |
 |---|---|---|---|---|
 | `...platform.finance.FinanceRecordChannelProcessor` | 实现类 | 同步/异步解析金融标记、校验、关联解析建议并持久化 | agentToolsShared:PythonSandboxTools（同步链）与 agentLangchainService:ToolJobFinalizer（异步链）双链注入 | 通道改独立服务时随迁 |
-| `...platform.finance.FinanceRecordDecoder` | 实现类 | 从 stdout 提取 `__AF_FINANCE_RESULT_v1__` 标记行并算原始摘要 | agentLangchainService:ToolJobFinalizer 引用标记常量 | 随通道 |
+| `...platform.finance.FinanceRecordDecoder` | 实现类 | 已从仓库删除。历史职责是从 stdout 提取 `__AF_FINANCE_RESULT_v1__` 标记行并算原始摘要 | 不再驻留 | 通道实现已删除 |
 | `...platform.finance.FinanceRecordSchemaValidator` | 实现类 | 金融记录 JSON Schema 校验 + 有限数值检查 | 仅包内（被 Processor 使用） | 随通道 |
 | `...platform.finance.FinanceRecordPersister` | 实现类 | 事务 + 幂等写入一个批次及其记录 | 仅包内（被 Processor 委托） | 随持久化拆模块 |
 | `...platform.finance.FinanceRecordQuery` | 实现类 | 按 runId/批次查询 renderable 记录 | agentLangchainService:FinanceResultComposer 消费 | 随查询面 |

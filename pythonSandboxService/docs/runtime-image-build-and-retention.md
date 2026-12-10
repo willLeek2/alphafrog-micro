@@ -353,14 +353,10 @@ TWO-PHASE build:
    must exist and contain `resolver-catalog.json` plus the three frozen
    method specs — a HARD build material; missing inputs fail closed with NO
    dev-switch escape;
-2. `runtime/scripts/generate_method_bindings.py` runs host-side BEFORE the
-   build and writes
-   `runtime/src/alphafrog_finance/_generated/method_specs.json` (gitignored
-   build product; hand-copied triples are forbidden, Spec §6). Generator
-   failure aborts the build;
-3. PHASE 1 (`--target runtime-install`, `--iidfile`): installs the lock set,
-   then pip-installs the REAL distribution from `runtime/`;
-4. SMOKE GATE: `scripts/smoke_runtime_image.py` runs via `docker run` against
+2. PHASE 1 (`--target runtime-install`, `--iidfile`): installs the lock set,
+   then pip-installs the REAL distribution from `runtime/`. Host-side
+   `generate_method_bindings.py` is no longer part of this build;
+3. SMOKE GATE: `scripts/smoke_runtime_image.py` runs via `docker run` against
    the phase-1 image under BOTH interpreters (system python and
    `/sandbox/.sandbox-venv/bin/python`): import `alphafrog_finance`,
    `__version__ == "1.0.0"`, `__api_version__ == "1.0"`, and the three
@@ -369,7 +365,7 @@ TWO-PHASE build:
    methodVersion `1.0.0`, specDigests
    `sha256:cff05d88…`, `sha256:2843745f…`, `sha256:fccc1f0f…`). Any failure
    aborts the build;
-5. PHASE 2 cannot put the bare local `sha256:<Image ID>` directly in
+4. PHASE 2 cannot put the bare local `sha256:<Image ID>` directly in
    Dockerfile `FROM`: BuildKit interprets it as a registry reference. The
    script therefore creates a process-unique local tag from the phase-1 ID,
    immediately verifies with `docker image inspect` that the tag resolves to
