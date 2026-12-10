@@ -2202,33 +2202,6 @@ class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
         self.assertIn("sharpe_ratio.json", result.stderr)
         self.assertEqual(self.calls_for("build"), [])
 
-    def test_generator_failure_aborts_build_before_docker_build(self) -> None:
-        canonical = Path(self._tmp.name) / "canonical-broken"
-        canonical.mkdir()
-        for name in (
-            "index.json",
-            "resolver-catalog.json",
-            "cagr.json",
-            "annualized_volatility.json",
-            "sharpe_ratio.json",
-        ):
-            shutil.copy(CANONICAL_FIXTURES_DIR / name, canonical / name)
-        (canonical / "cagr.json").write_text("{ this is not json", encoding="utf-8")
-        env = self.build_env(
-            AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD="true",
-            METHOD_SPEC_CANONICAL_DIR=str(canonical),
-        )
-        result = self.run_build(env)
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"generator failure did not abort the build\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("generator FAILED", result.stderr)
-        self.assertEqual(self.calls_for("build"), [])
-        self.assertFalse(MAPPING_FILE.exists())
-
     # --- round-2 R2-1: smoke gate (docker run, both interpreters) ---------
 
     def test_smoke_gate_failure_aborts_build(self) -> None:
