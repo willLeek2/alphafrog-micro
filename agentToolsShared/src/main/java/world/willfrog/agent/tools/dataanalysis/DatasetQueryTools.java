@@ -11,6 +11,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
 import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
+import world.willfrog.agent.tools.datafrog.PlatformObjectRunFiles;
 import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
 import world.willfrog.agent.tools.prompt.ProducerPromptTexts;
@@ -229,6 +230,7 @@ public class DatasetQueryTools {
                                     "platform_object_ids", flexible.unmountedPlatformObjectIds()));
                 }
             }
+            PlatformObjectRunFiles.ensurePresent(platformObjectContentCache, resolvedDatasets, pinnedCachePaths);
             QueryOutcome outcome = runQuery(sql, resolvedDatasets, tierLimits);
             log.debug("dataset query finished in {} ms", System.currentTimeMillis() - toolStartMs);
             Map<String, Object> body = new LinkedHashMap<>();
@@ -277,7 +279,6 @@ public class DatasetQueryTools {
             world.willfrog.datafrog.idl.DataObjectCard card = dataFrogObjectClient.getDataObject(objectId);
             Path csvPath = platformObjectContentCache.resolve(
                     objectId, card.getCurrentVersion(), card.getContentChecksum());
-            platformObjectContentCache.beginSandboxCopy(csvPath);
             pinnedCachePaths.add(csvPath);
             eventPublisher.publishEvent(new DatasetPersistedEvent(
                     this, runId, objectId, csvPath.toString(), null, csvPath.getFileName().toString(),

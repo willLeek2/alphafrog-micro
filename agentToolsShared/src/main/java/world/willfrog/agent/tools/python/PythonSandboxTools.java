@@ -38,6 +38,7 @@ import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 import world.willfrog.agent.workflow.DatasetPersistedEvent;
 import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
 import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
+import world.willfrog.agent.tools.datafrog.PlatformObjectRunFiles;
 import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
 import world.willfrog.alphafrogmicro.sandbox.idl.*;
@@ -554,6 +555,7 @@ public class PythonSandboxTools {
             // 方便沙箱内 Python 代码按 run 级编号交叉引用任意 manifest。
             List<AgentRunDatasetEntry> allDatasets = new ArrayList<>(resolvedDatasets);
             allDatasets.addAll(relatedDatasets);
+            PlatformObjectRunFiles.ensurePresent(platformObjectContentCache, allDatasets, pinnedCachePaths);
             AgentRunDatasetSnapshot subSnapshot = new AgentRunDatasetSnapshot(allDatasets, resolvedManifests);
             // 仅处理工作区已有文件时没有新的输入要挂载。头部-only CSV 也不能发送：
             // Sandbox 会把“给了 CSV 却没有任何数据行”判为配置错误，阻止用户代码运行。
@@ -1022,7 +1024,6 @@ public class PythonSandboxTools {
                     "Platform object is unavailable: " + cacheFailure.getMessage(),
                     Map.of("object_id", objectId));
         }
-        platformObjectContentCache.beginSandboxCopy(csvPath);
         pinnedCachePaths.add(csvPath);
 
         Path objectDir = csvPath.getParent();

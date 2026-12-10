@@ -93,17 +93,17 @@ public class PlatformObjectContentCache {
         CacheKey key = new CacheKey(objectId, version, contentChecksum);
         Path hit = lookupHit(key);
         if (hit != null) {
-            return hit;
+            return pinForCaller(hit);
         }
         CompletableFuture<Path> created = new CompletableFuture<>();
         CompletableFuture<Path> existing = inflight.putIfAbsent(key, created);
         if (existing != null) {
-            return joinInflight(existing);
+            return pinForCaller(joinInflight(existing));
         }
         try {
             Path path = loadAndStore(key);
             created.complete(path);
-            return path;
+            return pinForCaller(path);
         } catch (RuntimeException failure) {
             created.completeExceptionally(failure);
             throw failure;
@@ -113,6 +113,41 @@ public class PlatformObjectContentCache {
         } finally {
             inflight.remove(key, created);
         }
+    }
+
+    /**
+     * 按第一次挂载留下的 CSV 路径还原三段键再解析。目录名是 {@code v<版本>-<摘要>}。
+     * 对象当前版本变化时仍回到第一次挂载的目录；文件不在则按该版本重新下载。
+     */
+    public Path resolveFromRegisteredCsv(Path csvPath) {
+        if (csvPath == null) {
+            throw new IllegalArgumentException("csvPath must not be null");
+        }
+        Path normalized = csvPath.toAbsolutePath().normalize();
+        Path versionDir = normalized.getParent();
+        if (versionDir == null) {
+            throw new IllegalArgumentException("csvPath has no parent directory: " + csvPath);
+        }
+        String dirName = versionDir.getFileName().toString();
+        if (!dirName.startsWith("v")) {
+            throw new IllegalArgumentException("registered csv directory is not v<version>-<checksum>: " + dirName);
+        }
+        int dash = dirName.indexOf('-');
+        if (dash <= 1 || dash >= dirName.length() - 1) {
+            throw new IllegalArgumentException("registered csv directory is not v<version>-<checksum>: " + dirName);
+        }
+        int version;
+        try {
+            version = Integer.parseInt(dirName.substring(1, dash));
+        } catch (NumberFormatException failure) {
+            throw new IllegalArgumentException("registered csv directory has no integer version: " + dirName, failure);
+        }
+        String checksum = dirName.substring(dash + 1);
+        Path objectDir = versionDir.getParent();
+        if (objectDir == null) {
+            throw new IllegalArgumentException("registered csv path is missing object id: " + csvPath);
+        }
+        return resolve(objectDir.getFileName().toString(), version, checksum);
     }
 
     /** 标记该 CSV 正在拷贝到沙箱：淘汰时跳过，拷贝结束后再进入淘汰。 */
@@ -130,6 +165,19 @@ public class PlatformObjectContentCache {
         }
         Path normalized = csvPath.toAbsolutePath().normalize();
         sandboxCopyPins.computeIfPresent(normalized, (path, count) -> count <= 1 ? null : count - 1);
+    }
+
+    private Path pinForCaller(Path csvPath) {
+        beginSandboxCopy(csvPath);
+        return csvPath;
+    }
+
+    int sandboxCopyPinCount(Path csvPath) {
+        if (csvPath == null) {
+            return 0;
+        }
+        Integer pins = sandboxCopyPins.get(csvPath.toAbsolutePath().normalize());
+        return pins == null ? 0 : pins;
     }
 
     long cachedEntryCount() {

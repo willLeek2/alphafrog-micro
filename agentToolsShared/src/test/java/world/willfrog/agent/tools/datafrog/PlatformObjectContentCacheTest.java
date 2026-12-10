@@ -79,10 +79,15 @@ class PlatformObjectContentCacheTest {
         stubDownload("ds_a", 1, "aaa", "h,v\n1,2\n");
         Path first = cache.resolve("ds_a", 1, "aaa");
         assertTrue(Files.isRegularFile(first));
+        assertEquals(1, cache.sandboxCopyPinCount(first));
         assertEquals(1, downloadCount.get());
         Path second = cache.resolve("ds_a", 1, "aaa");
         assertEquals(first, second);
+        assertEquals(2, cache.sandboxCopyPinCount(second));
         assertEquals(1, downloadCount.get());
+        cache.endSandboxCopy(first);
+        cache.endSandboxCopy(second);
+        assertEquals(0, cache.sandboxCopyPinCount(first));
         verify(client, times(1)).readAllObjectData(eq("ds_a"), eq(1), any());
     }
 
@@ -90,10 +95,12 @@ class PlatformObjectContentCacheTest {
     void storedChecksumMismatchTreatedAsMiss() throws Exception {
         stubDownload("ds_a", 1, "aaa", "h,v\n1,2\n");
         Path csv = cache.resolve("ds_a", 1, "aaa");
+        cache.endSandboxCopy(csv);
         Path meta = csv.getParent().resolve("meta.json");
         Files.writeString(meta, "{\"contentChecksum\":\"other\",\"objectId\":\"ds_a\",\"version\":1}",
                 StandardCharsets.UTF_8);
-        cache.resolve("ds_a", 1, "aaa");
+        Path again = cache.resolve("ds_a", 1, "aaa");
+        cache.endSandboxCopy(again);
         assertEquals(2, downloadCount.get());
     }
 
@@ -126,7 +133,13 @@ class PlatformObjectContentCacheTest {
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             Future<Path> two = pool.submit(() -> cache.resolve("ds_a", 1, "aaa"));
             release.countDown();
-            assertEquals(one.get(5, TimeUnit.SECONDS), two.get(5, TimeUnit.SECONDS));
+            Path first = one.get(5, TimeUnit.SECONDS);
+            Path second = two.get(5, TimeUnit.SECONDS);
+            assertEquals(first, second);
+            assertEquals(2, cache.sandboxCopyPinCount(first), "cache hit waiter and downloader each pin once");
+            cache.endSandboxCopy(first);
+            cache.endSandboxCopy(second);
+            assertEquals(0, cache.sandboxCopyPinCount(first));
             assertEquals(1, downloadCount.get());
         } finally {
             pool.shutdownNow();
@@ -139,9 +152,9 @@ class PlatformObjectContentCacheTest {
         stubDownload("ds_old", 1, "c1", "01234567890123456789");
         stubDownload("ds_mid", 1, "c2", "01234567890123456789");
         stubDownload("ds_new", 1, "c3", "01234567890123456789");
-        Path oldCsv = cache.resolve("ds_old", 1, "c1");
-        cache.resolve("ds_mid", 1, "c2");
-        cache.resolve("ds_new", 1, "c3");
+        Path oldCsv = resolveThenRelease("ds_old", 1, "c1");
+        resolveThenRelease("ds_mid", 1, "c2");
+        resolveThenRelease("ds_new", 1, "c3");
         assertFalse(Files.exists(oldCsv), "least recently used entry should be evicted");
         assertFalse(cache.isCached("ds_old", 1, "c1"));
         assertTrue(cache.isCached("ds_new", 1, "c3"));
@@ -171,12 +184,13 @@ class PlatformObjectContentCacheTest {
         stubDownload("ds_other", 1, "c2", "other");
         stubDownload("ds_third", 1, "c3", "third");
         Path pinned = cache.resolve("ds_pin", 1, "c1");
-        cache.beginSandboxCopy(pinned);
-        cache.resolve("ds_other", 1, "c2");
+        Path other = cache.resolve("ds_other", 1, "c2");
+        cache.endSandboxCopy(other);
         assertTrue(Files.exists(pinned), "file being copied to sandbox is not evicted");
         assertTrue(cache.isCached("ds_pin", 1, "c1"));
         cache.endSandboxCopy(pinned);
-        cache.resolve("ds_third", 1, "c3");
+        Path third = cache.resolve("ds_third", 1, "c3");
+        cache.endSandboxCopy(third);
         assertFalse(cache.isCached("ds_pin", 1, "c1"),
                 "unpinned LRU entry can be evicted after copy ends");
         assertFalse(Files.exists(pinned));
@@ -188,6 +202,8 @@ class PlatformObjectContentCacheTest {
         stubDownload("ds_a", 2, "v2sum", "h\n2\n");
         Path v1 = cache.resolve("ds_a", 1, "v1sum");
         Path v2 = cache.resolve("ds_a", 2, "v2sum");
+        cache.endSandboxCopy(v1);
+        cache.endSandboxCopy(v2);
         assertNotEquals(v1.getParent(), v2.getParent());
         assertTrue(v1.getParent().getFileName().toString().contains("v1-"));
         assertTrue(v2.getParent().getFileName().toString().contains("v2-"));
@@ -214,11 +230,43 @@ class PlatformObjectContentCacheTest {
             return null;
         }).when(client).parquetToCsv(any(), any());
         Path first = cache.resolve("ds_big", 1, "big");
+        cache.endSandboxCopy(first);
         assertTrue(Files.isRegularFile(first));
         assertFalse(cache.isCached("ds_big", 1, "big"));
-        cache.resolve("ds_big", 1, "big");
+        Path second = cache.resolve("ds_big", 1, "big");
+        cache.endSandboxCopy(second);
         assertEquals(2, downloadCount.get(), "uncached object is downloaded again");
         verify(client, times(2)).readAllObjectData(eq("ds_big"), eq(1), any());
+    }
+
+    @Test
+    void missingCsvRedownloadsIntoTheSameDirectory() throws Exception {
+        stubDownload("ds_a", 1, "aaa", "h,v\n1,2\n");
+        Path first = cache.resolve("ds_a", 1, "aaa");
+        cache.endSandboxCopy(first);
+        Files.delete(first);
+        Path restored = cache.resolveFromRegisteredCsv(first);
+        cache.endSandboxCopy(restored);
+        assertEquals(first, restored);
+        assertTrue(Files.isRegularFile(restored));
+        assertEquals(2, downloadCount.get());
+    }
+
+    @Test
+    void missingCsvAfterVersionChangeStillUsesFirstMountDirectory() throws Exception {
+        stubDownload("ds_a", 1, "aaa", "h,v\n1,2\n");
+        stubDownload("ds_a", 2, "bbb", "h,v\n3,4\n");
+        Path first = cache.resolve("ds_a", 1, "aaa");
+        cache.endSandboxCopy(first);
+        Files.delete(first);
+        Path current = cache.resolve("ds_a", 2, "bbb");
+        cache.endSandboxCopy(current);
+        Path restored = cache.resolveFromRegisteredCsv(first);
+        cache.endSandboxCopy(restored);
+        assertEquals(first, restored);
+        assertTrue(first.getParent().getFileName().toString().contains("v1-"));
+        assertNotEquals(current, restored);
+        assertEquals(3, downloadCount.get());
     }
 
     @Test
@@ -226,5 +274,11 @@ class PlatformObjectContentCacheTest {
         assertEquals(5L * 1024 * 1024 * 1024, PlatformObjectContentCache.DEFAULT_MAX_TOTAL_BYTES);
         assertEquals(512L * 1024 * 1024, PlatformObjectContentCache.DEFAULT_MAX_ENTRY_BYTES);
         assertEquals(512, PlatformObjectContentCache.DEFAULT_MAX_ENTRIES);
+    }
+
+    private Path resolveThenRelease(String objectId, int version, String checksum) {
+        Path csv = cache.resolve(objectId, version, checksum);
+        cache.endSandboxCopy(csv);
+        return csv;
     }
 }
