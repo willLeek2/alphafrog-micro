@@ -80,6 +80,8 @@ public final class FrozenPromptOverlay {
     }
 
     public PromptVersionSource source(String fragment, String purpose) {
+        // racing 把 PromptVersionSource.valueSourceJson 解析成 ValueSource 协议对象。
+        // 覆盖层摘要留在根记录 ext.prompt_overlay_freeze.valueSourceJson。
         return new PromptVersionSource(
                 environment,
                 scopeInstanceId,
@@ -88,7 +90,7 @@ public final class FrozenPromptOverlay {
                 purpose,
                 null,
                 null,
-                valueSourceJson,
+                null,
                 SELECTION_KEY,
                 null,
                 fragment,

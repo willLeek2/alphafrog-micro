@@ -92,6 +92,7 @@ class AgentPromptTextReaderTest {
                 bodies.get("agentRunSystemPrompt").source().promptId());
         assertEquals(FrozenPromptOverlay.SELECTION_KEY,
                 bodies.get("agentRunSystemPrompt").source().selectionKey());
+        assertNull(bodies.get("agentRunSystemPrompt").source().valueSourceJson());
     }
 
     @Test
