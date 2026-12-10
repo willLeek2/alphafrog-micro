@@ -13,6 +13,7 @@ import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditApplication;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AgentCreditLedger;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.agent.platform.tools.ToolCreditRuleLookup;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -110,6 +111,10 @@ public class AgentCreditService {
                 continue;
             }
             String toolName = firstString(payload.get("toolName"), payload.get("tool_name"));
+            // 登记表 creditExempt=true 的工具不产生按次工具执行 credit
+            if (ToolCreditRuleLookup.isCreditExempt(toolName)) {
+                continue;
+            }
             Integer payloadCredits = firstInt(payload.get("creditsConsumed"), payload.get("credits_consumed"));
             if (payloadCredits != null && payloadCredits >= 0) {
                 toolCredits += payloadCredits;
@@ -139,10 +144,18 @@ public class AgentCreditService {
     }
 
     public int calculateToolCredits(String toolName, boolean cacheHit) {
+        return calculateToolCreditsForRule(ToolCreditRuleLookup.of(toolName), cacheHit);
+    }
+
+    /**
+     * 按计费规则档计算工具单价。规则名与工具登记表 {@code CreditRule} 同名；
+     * 单价仍从配置读取。
+     */
+    public int calculateToolCreditsForRule(String creditRuleName, boolean cacheHit) {
         if (cacheHit) {
             return 0;
         }
-        if ("executePython".equalsIgnoreCase(nvl(toolName))) {
+        if (ToolCreditRuleLookup.EXECUTE_PYTHON.equals(creditRuleName)) {
             return Math.max(0, executePythonCost);
         }
         return Math.max(0, defaultToolCost);

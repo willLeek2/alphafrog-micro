@@ -276,11 +276,10 @@ public class DomesticIndexServiceImpl extends DomesticIndexServiceImplBase {
                             .setHasDaily(intValue(hit.get("has_daily")));
                     responseBuilder.addItems(itemBuilder.build());
                 }
-                if (responseBuilder.getItemsCount() > 0) {
-                    return responseBuilder.build();
-                }
+                // 引擎正常返回（包括零条）时直接以引擎结果为准，只有调用异常才回退关系库查询
+                return responseBuilder.build();
             } catch (Exception e) {
-                log.warn("MeiliSearch query failed for index search query={}", normalizedQuery, e);
+                log.warn("MeiliSearch query failed for index search query={}, fall back to DB", normalizedQuery, e);
             }
         }
         List<IndexInfo> indexInfoList;

@@ -115,7 +115,7 @@ public class AgentContext {
     private static final ThreadLocal<Boolean> WEB_SEARCH_ENABLED_HOLDER = new ThreadLocal<>();
     /**
      * 当前运行是否把行情库查询写进模型可见的工具说明。
-     * 这个变量一直有值，默认 false，模型看不到 executeQuery。
+     * 这个变量一直有值，默认 false，模型看不到 queryMarketDb。
      * 管理员运行在渲染工具之前写成 true。
      */
     private static final ThreadLocal<Boolean> MARKET_QUERY_VISIBLE_HOLDER =
@@ -126,8 +126,8 @@ public class AgentContext {
      */
     private static final ThreadLocal<WebSearchConfig> WEB_SEARCH_CONFIG_HOLDER = new ThreadLocal<>();
     /**
-     * Planner 从用户目标中抽取的实体列表(如"沪深300"、"中证500"),
-     * 后续搜索证据相关性判断、引用筛选等环节会用到。
+     * Planner 从用户目标中抽取的实体列表(如"沪深300"、"中证500")。
+     * 网页搜索结果 payload 会带上 requested_entities。
      */
     private static final ThreadLocal<List<String>> EXTRACTED_ENTITIES_HOLDER = new ThreadLocal<>();
 
@@ -144,7 +144,7 @@ public class AgentContext {
 
     /**
      * 当前 Run 的 execution 阶段生效配置（endpoint / model / providerOrder 已合并请求参数与本地 fallback）。
-     * 供 search_evidence_judge 等没有独立 stage 配置的环节退化使用，避免落到 deprecated runtime.judge.routes。
+     * 供工具摘要压缩等需要沿用当前 execution 阶段模型的环节读取。
      */
     private static final ThreadLocal<StageLlmConfig> EFFECTIVE_EXECUTION_STAGE_CONFIG_HOLDER = new ThreadLocal<>();
 
@@ -416,12 +416,12 @@ public class AgentContext {
         MARKET_QUERY_VISIBLE_HOLDER.set(visible);
     }
 
-    /** 一直返回 true 或 false。缺省是 false，模型看不到 executeQuery。 */
+    /** 一直返回 true 或 false。缺省是 false，模型看不到 queryMarketDb。 */
     public static Boolean getMarketQueryVisible() {
         return Boolean.TRUE.equals(MARKET_QUERY_VISIBLE_HOLDER.get());
     }
 
-    /** 默认隐藏。只有明确写成 true 时，模型工具清单才保留 executeQuery。 */
+    /** 默认隐藏。只有明确写成 true 时，模型工具清单才保留 queryMarketDb。 */
     public static boolean isMarketQueryHidden() {
         return !Boolean.TRUE.equals(getMarketQueryVisible());
     }
@@ -542,8 +542,7 @@ public class AgentContext {
 
     /**
      * 设置当前 Run 的 execution 阶段生效配置。
-     * 由 AgentRunExecutor 在解析合并完请求参数、本地 fallback 后写入，
-     * 供 search_evidence_judge 等无独立 stage 配置的环节退化使用。
+     * 由 AgentRunExecutor 在解析合并完请求参数、本地 fallback 后写入。
      */
     public static void setEffectiveExecutionStageConfig(StageLlmConfig config) {
         if (config == null) {

@@ -211,7 +211,7 @@ class PythonRepairRoundPlannerTest {
         when(tasks.listRecentByNodeAttempt(anyString(), anyInt(), anyString(), anyInt(), eq(TOOL), anyInt()))
                 .thenReturn(List.of(groupedFailedRow(3L, 80L, "NON_ZERO_EXIT")));
         AsyncToolTask queryRow = groupedRow(4L, 81L, "SUCCEEDED", resultJson(true, null, null, null));
-        queryRow.setToolName("executeQuery");
+        queryRow.setToolName("waitForSubAgent");
         when(tasks.listRecentByNodeAttemptAllTools(anyString(), anyInt(), anyString(), anyInt(), anyInt()))
                 .thenReturn(List.of(queryRow));
 

@@ -268,12 +268,6 @@ public interface AgentRunMapper {
     // 以下方法是跨线程、跨进程恢复的数据库仲裁面。返回 0 不是普通“没更新”，而是调用者已经失去
     // 对该 operation/status/token/version 的所有权；上层必须停止，不能靠无条件 update 强行覆盖。
 
-    /**
-     * executeQuery 会话串行：在当前事务内按 user_id 取 PostgreSQL 事务级咨询锁。
-     * 锁键是 {@code hashtextextended(userId, 0)}，与 Beta 工具任务控制面同一函数，避免 32 位 hashtext 碰撞。
-     * 必须与后续计数、claim UPDATE 落在同一 Spring 事务里，否则语句一提交锁就释放。
-     */
-    int lockExecuteQuerySession(@Param("userId") String userId);
 
     /**
      * 条件更新 Run 状态：只有当前状态等于 expectedStatus 时才更新。

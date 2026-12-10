@@ -1,6 +1,7 @@
 [
   "executePython",
-  "executeQuery",
+  "queryDataset",
+  "queryMarketDb",
   "getEtfAdj",
   "getExchangeAssetDaily",
   "getFinancialReport",

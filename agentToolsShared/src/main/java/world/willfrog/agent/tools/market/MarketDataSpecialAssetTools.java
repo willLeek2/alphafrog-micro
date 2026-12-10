@@ -111,6 +111,9 @@ final class MarketDataSpecialAssetTools {
         if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
             var reused = datasetRegistry.findReusable("cb_daily", tsCode, startDate, endDate, CB_DAILY_HEADERS);
             if (reused.isPresent()) {
+                // 与 getExchangeAssetDaily 同一套复用查询：类型、代码、起止、列这五个参数
+                // 与下面 registerDataset 走同一套 SHA-256 键。命中则跳过 writeDataset
+                // （该方法每次会生成新 datasetId）和 registerDataset。
                 // 复用命中报数据集实际覆盖区间（超集复用时与请求窗口不同），语义对齐
                 // getStockDaily 复用分支：rows 是数据集实际行数，区间必须配套。
                 return support.okPrompt(tool, specialAssetData(
@@ -174,6 +177,7 @@ final class MarketDataSpecialAssetTools {
         if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
             var reused = datasetRegistry.findReusable("stk_ah", tsCode, startDate, endDate, STK_AH_HEADERS);
             if (reused.isPresent()) {
+                // 与 fetchCbDaily / getExchangeAssetDaily 同一套登记表复用门，命中后不再写文件、不再登记。
                 return support.okPrompt(tool, specialAssetData(
                         tsCode,
                         reusedMetaDate(reused.get().getStartDate(), startDate),

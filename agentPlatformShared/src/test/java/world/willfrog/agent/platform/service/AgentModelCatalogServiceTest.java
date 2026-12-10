@@ -39,11 +39,6 @@ class AgentModelCatalogServiceTest {
         // modelMetadata 已迁移到 endpoint.models
         openrouter.setModels(Map.of("openai/gpt-5.2", metadata));
 
-        AgentLlmProperties.JudgeRoute route = new AgentLlmProperties.JudgeRoute();
-        route.setEndpointName("openrouter");
-        route.setModels(List.of("openai/gpt-5.2"));
-        properties.getRuntime().getJudge().setRoutes(List.of(route));
-
         when(localConfigLoader.current()).thenReturn(Optional.empty());
 
         AgentModelCatalogService service = new AgentModelCatalogService(properties, localConfigLoader);

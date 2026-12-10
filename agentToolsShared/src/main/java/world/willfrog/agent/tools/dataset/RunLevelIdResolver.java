@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * run 级局部编号的拆分与解析归集：executePython 与 executeQuery 共用同一份语义。
+ * run 级局部编号的拆分与解析归集：executePython 与 queryDataset 共用同一份语义。
  *
  * <p>编号语义：模型传入的是当前 Run 内由 listMyData 分配的整数编号（dataset 与 manifest
  * 两套独立编号空间），不是持久化层的原始 ID，也不是磁盘路径。拆分兼容逗号分隔纯数字串

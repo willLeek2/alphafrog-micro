@@ -112,6 +112,8 @@ class ToolRouterThrottleFinishedContractTest {
                         .output(errorJson)
                         .success(false)
                         .throttleRejected(true)
+                        .executed(false)
+                        .weightLimitWaitMillis(150L)
                         .build());
 
         ToolExecutionRequest request = ToolExecutionRequest.builder()
@@ -132,6 +134,10 @@ class ToolRouterThrottleFinishedContractTest {
         assertEquals(Boolean.TRUE, payload.get("rejected_by_throttle"));
         assertEquals("weight_limit", payload.get("throttle_layer"));
         assertEquals(false, payload.get("success"));
+        assertEquals(150L, payload.get("weightLimitWaitMillis"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> finishedArgs = (Map<String, Object>) payload.get("arguments");
+        assertEquals(150L, finishedArgs.get("weightLimitWaitMillis"));
 
         verify(toolThrottle, never()).recordExecution(anyString(), anyLong());
         verify(toolThrottle).release(any());

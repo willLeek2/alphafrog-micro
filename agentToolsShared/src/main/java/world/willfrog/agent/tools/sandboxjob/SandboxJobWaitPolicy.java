@@ -6,7 +6,7 @@ import java.util.Locale;
 import java.util.Optional;
 
 /**
- * 沙箱后台长工具在当前生效工作流下的等待策略（executePython 与 executeQuery 共用）。
+ * 沙箱后台长工具在当前生效工作流下的等待策略（executePython 使用）。
  *
  * <p>LINEAR 可以把长任务转交给 durable pending 生命周期；DAG 节点必须留在当前
  * worker 内阻塞等待，避免生成无法安全恢复的 DAG frontier。</p>

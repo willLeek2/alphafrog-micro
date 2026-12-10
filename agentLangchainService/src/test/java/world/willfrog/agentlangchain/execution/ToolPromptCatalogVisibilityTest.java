@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ToolPromptCatalogVisibilityTest {
 
-    private static final String AUTHORITATIVE = "改用 executeQuery 查询行情库里的股票表";
+    private static final String AUTHORITATIVE = "改用 queryMarketDb 查询行情库里的股票表";
 
     @AfterEach
     void clearContext() {
@@ -24,6 +24,7 @@ class ToolPromptCatalogVisibilityTest {
         AgentContext.setMarketQueryVisible(false);
         PromptText actual = ToolPromptCatalog.modelDescription(authoritativeText(), "searchStock");
 
+        assertFalse(actual.text().contains("queryMarketDb"));
         assertFalse(actual.text().contains("executeQuery"));
         assertFalse(actual.text().contains("行情库"));
         assertTrue(actual.text().contains("关键词"));

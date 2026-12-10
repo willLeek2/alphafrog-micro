@@ -17,7 +17,7 @@ import world.willfrog.alphafrogmicro.sandbox.idl.TaskStatusResponse;
 import java.util.Set;
 
 /**
- * Python 沙箱的统一作业端口：executePython 与 executeQuery 共用同一套沙箱 RPC 面。
+ * Python 沙箱的统一作业端口：executePython 使用这一套沙箱 RPC 面。
  *
  * <p>两个工具发送的都是同一种创建请求，只是渲染出来的运行器脚本不同；因此一份端口实现
  * 就能同时服务两种任务类型，按任务类型分别登记两次即可。创建、状态与终态的判定复用

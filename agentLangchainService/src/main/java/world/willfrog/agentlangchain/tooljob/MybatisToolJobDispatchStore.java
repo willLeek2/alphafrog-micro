@@ -21,8 +21,7 @@ import world.willfrog.agentlangchain.control.dualpool.DualPoolToolJobExecutionCo
  *
  * <p>旧实现把派发事实写在运行表的锚点列上；本次改造删掉该列之后，
  * 事实只存在任务行：请求快照在 {@code request_json}、任务编号在 {@code task_id}、
- * 资源档位凭证在 {@code reservation_json}。本类只做三件事：调用前的能力与上下文检查、
- * executeQuery 会话准入加成员证明的同一事务提交、原样重放前的续占。</p>
+ * 资源档位凭证在 {@code reservation_json}。本类做调用前的能力与上下文检查。</p>
  */
 @Service
 @Slf4j
@@ -32,19 +31,16 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
     private final WaitGroupMapper waitGroupMapper;
     private final ToolJobConfig config;
     private final ObjectMapper objectMapper;
-    private final int sessionStaleSeconds;
 
     public MybatisToolJobDispatchStore(
             AgentRunMapper agentRunMapper,
             WaitGroupMapper waitGroupMapper,
             ToolJobConfig config,
-            ObjectMapper objectMapper,
-            @Value("${alphafrog.data-analysis.session-stale-seconds:600}") int sessionStaleSeconds) {
+            ObjectMapper objectMapper) {
         this.agentRunMapper = agentRunMapper;
         this.waitGroupMapper = waitGroupMapper;
         this.config = config;
         this.objectMapper = objectMapper;
-        this.sessionStaleSeconds = sessionStaleSeconds > 0 ? sessionStaleSeconds : 600;
     }
 
     @Override
@@ -82,83 +78,6 @@ public class MybatisToolJobDispatchStore implements ToolJobDispatchStore {
             log.error("Python sandbox invocation rejected because scheduler version is unavailable: runId={}",
                     runId, e);
             return true;
-        }
-    }
-
-    @Override
-    @Transactional
-    public boolean prepareExecuteQueryMember(String runId, long groupId, String memberIdentity,
-                                             String toolName, WaitMemberDispatchProof proof) {
-        if (proof == null || proof.taskConfirmed() || proof.workspaceRefused()) {
-            return false;
-        }
-        // 会话锁的键是 user_id，必须先从运行表取；运行已终态时直接放弃。
-        AgentRun run = agentRunMapper.findById(runId);
-        if (run == null || run.getStatus() != AgentRunStatus.EXECUTING) {
-            return false;
-        }
-        String userId = run.getUserId();
-        if (userId == null || userId.isBlank()) {
-            throw new SessionQueryAdmissionException(
-                    "SESSION_USER_ID_MISSING",
-                    "alphafrog_agent_run.user_id is missing; cannot serialize executeQuery by session",
-                    false);
-        }
-        agentRunMapper.lockExecuteQuerySession(userId);
-        ensureSessionFree(userId, toolName, proof.operationId());
-        // 成员行与工作项行进入同一把行锁，随后才允许写成员证明。
-        if (waitGroupMapper.lockPreparingSqlMemberContext(runId, groupId, memberIdentity) == null) {
-            return false;
-        }
-        String proofJson = proof.toJson(objectMapper);
-        if (waitGroupMapper.countPreparingSqlMemberOwner(runId, groupId, memberIdentity,
-                proof.operationId(), proofJson) != 1) {
-            return false;
-        }
-        return waitGroupMapper.recordMemberPreparing(groupId, memberIdentity,
-                proof.operationId(), proofJson) == 1;
-    }
-
-    @Override
-    @Transactional
-    public boolean renewExecuteQueryReplayClaim(String runId, long groupId, String memberIdentity,
-                                                String toolName, String operationId, String requestFingerprint,
-                                                String createRequestJson, long planGeneration,
-                                                long runControlVersion) {
-        AgentRun run = agentRunMapper.findById(runId);
-        if (run == null) {
-            return false;
-        }
-        String userId = run.getUserId();
-        if (userId == null || userId.isBlank()) {
-            throw new SessionQueryAdmissionException(
-                    "SESSION_USER_ID_MISSING",
-                    "alphafrog_agent_run.user_id is missing; cannot serialize executeQuery by session",
-                    false);
-        }
-        agentRunMapper.lockExecuteQuerySession(userId);
-        ensureSessionFree(userId, toolName, operationId);
-        return waitGroupMapper.renewExecuteQueryReplayClaim(runId, groupId, memberIdentity, toolName,
-                operationId, requestFingerprint, createRequestJson,
-                planGeneration, runControlVersion) == 1;
-    }
-
-    /**
-     * 同一用户同一时刻只允许一条 executeQuery 在途。
-     *
-     * <p>在途判断直接数任务行：其它非终态运行上待派发或执行中的查询，以及本运行里
-     * 别的查询成员都会命中；当前操作自己的行排除在外，否则原样重放永远看不到空闲。
-     * 还没有请求快照、也没有任务编号的草稿行不算占用；它们和当前这次派发属于同一批，
-     * 混进来会让同批成员互相误判。陈旧行按任务行的更新时刻排除，避免崩溃残留永久挡住会话。</p>
-     */
-    private void ensureSessionFree(String userId, String toolName, String currentOperationId) {
-        int inFlight = waitGroupMapper.countInFlightExecuteQueryByUser(
-                userId, toolName, currentOperationId, sessionStaleSeconds);
-        if (inFlight > 0) {
-            throw new SessionQueryAdmissionException(
-                    "SESSION_QUERY_IN_PROGRESS",
-                    "another executeQuery is already running in this session; wait for it to finish or retry shortly",
-                    true);
         }
     }
 }

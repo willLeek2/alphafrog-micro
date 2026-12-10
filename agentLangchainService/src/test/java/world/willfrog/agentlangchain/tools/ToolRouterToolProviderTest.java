@@ -21,7 +21,6 @@ import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentPromptService;
-import world.willfrog.agent.platform.service.SearchEvidenceJudgeService;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
@@ -30,7 +29,8 @@ import world.willfrog.agent.tools.dataset.ManifestWriter;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.router.ToolRouter;
@@ -69,7 +69,8 @@ class ToolRouterToolProviderTest {
     private RagTools ragTools;
     private SearchTools searchTools;
     private PythonSandboxTools pythonSandboxTools;
-    private SqlQueryTools sqlQueryTools;
+    private DatasetQueryTools datasetQueryTools;
+    private MarketDbQueryTools marketDbQueryTools;
     private ListMyDataTool listMyDataTool;
     private PromoteDatasetTool promoteDatasetTool;
     private LoadToolGuideTool loadToolGuideTool;
@@ -87,9 +88,10 @@ class ToolRouterToolProviderTest {
                 objectMapper
         );
         ragTools = new RagTools(objectMapper);
-        searchTools = new SearchTools(objectMapper, mock(SearchEvidenceJudgeService.class));
+        searchTools = new SearchTools(objectMapper);
         pythonSandboxTools = new PythonSandboxTools(objectMapper);
-        sqlQueryTools = new SqlQueryTools(objectMapper);
+        datasetQueryTools = new DatasetQueryTools(objectMapper);
+        marketDbQueryTools = new MarketDbQueryTools(objectMapper);
         listMyDataTool = new ListMyDataTool(objectMapper);
         promoteDatasetTool = new PromoteDatasetTool(objectMapper);
         loadToolGuideTool = new LoadToolGuideTool(objectMapper);
@@ -101,7 +103,8 @@ class ToolRouterToolProviderTest {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,
@@ -190,7 +193,7 @@ class ToolRouterToolProviderTest {
         AgentContext.setRunId("child-run-1");
         when(bridge.isChildRun("child-run-1")).thenReturn(true);
         ToolRouterToolProvider childProvider = new ToolRouterToolProvider(
-                toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools,
+                toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper, eventService,
                 new LangchainToolConcurrencyThrottle(false, 20, 60),
                 mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),

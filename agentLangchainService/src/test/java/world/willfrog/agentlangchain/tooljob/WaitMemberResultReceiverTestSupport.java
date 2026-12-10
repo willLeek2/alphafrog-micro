@@ -23,7 +23,6 @@ import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxJobPort;
 import world.willfrog.agent.tools.python.PythonSandboxJobRequestAdapter;
 import world.willfrog.agent.tools.python.PythonSandboxJobResultAdapter;
@@ -124,10 +123,6 @@ abstract class WaitMemberResultReceiverTestSupport {
                 stubRunner, null);
         SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
                 new PythonSandboxJobRequestAdapter(), stubRunner, textStub, null, null, stubPort));
-        // 查询工具与 Python 工具共用同一个沙箱端口实现，只是登记的工具名不同。
-        SandboxJobAdapterRegistry.register(new SandboxJobAdapters(
-                new world.willfrog.agent.tools.dataanalysis.SqlQueryJobRequestAdapter(), stubRunner,
-                textStub, null, null, stubPort));
     }
 
     @AfterEach
@@ -140,9 +135,6 @@ abstract class WaitMemberResultReceiverTestSupport {
         PythonSandboxTools python = ToolJobPromptTestFixture.configureTool(new PythonSandboxTools(objectMapper));
         ReflectionTestUtils.setField(python, "pythonSandboxService", sandboxService);
         ReflectionTestUtils.invokeMethod(python, "registerSandboxJobAdapters");
-        SqlQueryTools query = ToolJobPromptTestFixture.configureTool(new SqlQueryTools(objectMapper));
-        ReflectionTestUtils.setField(query, "pythonSandboxService", sandboxService);
-        ReflectionTestUtils.invokeMethod(query, "registerSandboxJobAdapters");
         return python;
     }
 

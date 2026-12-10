@@ -11,14 +11,16 @@ import java.util.List;
 import javax.sql.DataSource;
 
 /**
- * 在已有主库连接上执行一条已检查过的 SELECT。
+ * 在选定数据源上执行一条管理员只读 SELECT。
  * 同一条连接、同一个只读事务里设置语句超时，归还连接前恢复自动提交。
+ * 行数上限分两层生效。setMaxRows 把可取行数封顶在上限加 1 行，用来判断结果是否被截断。读取循环按上限停止，不再继续取行。
  */
 public final class MarketDbQueryExecutor {
 
-    public record Rows(List<String> columns, List<List<Object>> rows) {}
+    /** truncated 表示结果超过行数上限被封顶，未取回的部分被丢弃。 */
+    public record Rows(List<String> columns, List<List<Object>> rows, boolean truncated) {}
 
-    public Rows execute(DataSource dataSource, String sql, int timeoutSeconds, int appliedLimit) {
+    public Rows execute(DataSource dataSource, String sql, int timeoutSeconds, int rowCap) {
         try (Connection connection = dataSource.getConnection()) {
             boolean committed = false;
             try {
@@ -27,9 +29,9 @@ public final class MarketDbQueryExecutor {
                 try (Statement statement = connection.createStatement()) {
                     statement.execute("SET LOCAL statement_timeout = '" + timeoutSeconds + "s'");
                     statement.setQueryTimeout(timeoutSeconds);
-                    statement.setMaxRows(appliedLimit);
+                    statement.setMaxRows(rowCap + 1);
                     try (ResultSet resultSet = statement.executeQuery(sql)) {
-                        Rows rows = read(resultSet, appliedLimit);
+                        Rows rows = read(resultSet, rowCap);
                         connection.commit();
                         committed = true;
                         return rows;
@@ -48,21 +50,22 @@ public final class MarketDbQueryExecutor {
         }
     }
 
-    private static Rows read(ResultSet resultSet, int appliedLimit) throws SQLException {
+    private static Rows read(ResultSet resultSet, int rowCap) throws SQLException {
         ResultSetMetaData metaData = resultSet.getMetaData();
         List<String> columns = new ArrayList<>();
         for (int index = 1; index <= metaData.getColumnCount(); index++) {
             columns.add(metaData.getColumnLabel(index));
         }
         List<List<Object>> rows = new ArrayList<>();
-        while (resultSet.next() && rows.size() < appliedLimit) {
+        while (resultSet.next() && rows.size() < rowCap) {
             List<Object> row = new ArrayList<>();
             for (int index = 1; index <= metaData.getColumnCount(); index++) {
                 row.add(normalize(resultSet.getObject(index)));
             }
             rows.add(row);
         }
-        return new Rows(columns, rows);
+        boolean truncated = rows.size() == rowCap && resultSet.next();
+        return new Rows(columns, rows, truncated);
     }
 
     static Object normalize(Object value) {

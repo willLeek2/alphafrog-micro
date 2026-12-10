@@ -44,7 +44,6 @@
   "pathFields": [],
   "toolNames": [
     "executePython",
-    "executeQuery",
     "getEtfAdj",
     "getExchangeAssetDaily",
     "getFinancialReport",
@@ -62,6 +61,8 @@
     "loadDocument",
     "loadToolGuide",
     "promoteDatasetToPlatform",
+    "queryDataset",
+    "queryMarketDb",
     "ragSearch",
     "rereadToolResult",
     "resolveFinanceMethods",
