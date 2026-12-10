@@ -1,0 +1,19 @@
+{
+  "fragment": "marketFinancialReportTypeAdvice",
+  "purpose": "marketFinancialReportTypeAdvice",
+  "bodyType": "TEMPLATE",
+  "body": "Unknown reportType: {{reportType}}. Must be one of: income, balancesheet, cashflow, express, fina_indicator, report_rc",
+  "variables": [
+    {
+      "name": "reportType",
+      "required": true,
+      "allowEmpty": true,
+      "defaultValue": null
+    }
+  ],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataFinancialTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

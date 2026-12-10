@@ -1,0 +1,12 @@
+{
+  "fragment": "marketParallelSearchArgumentFormat",
+  "purpose": "marketParallelSearchArgumentFormat",
+  "bodyType": "FIXED",
+  "body": "Use | separated values or JSON arrays. Do not use comma-separated values.",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

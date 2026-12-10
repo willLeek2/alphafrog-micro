@@ -1,0 +1,12 @@
+{
+  "fragment": "pythonLegacyWiringAdvice",
+  "purpose": "pythonLegacyWiringAdvice",
+  "bodyType": "FIXED",
+  "body": "Python sandbox production wiring incomplete; refuses Legacy create without capacity reservation and operationId. Non-production fixtures must enable the documented Legacy compatibility switches as a group (no global capacity admission / no idempotent recovery).",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/python/PythonSandboxTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

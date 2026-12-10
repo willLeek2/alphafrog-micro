@@ -1,6 +1,5 @@
 package world.willfrog.externalinfo.search;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -43,22 +42,28 @@ public final class WebSearchPromptTestFixture {
                         .setDefaultRevision(1).setValueSource(ValueSource.newBuilder().setKind(ValueSourceKind.ORDINARY_DEFAULT))).build();
         Map<String, PromptVersion> versions = new LinkedHashMap<>();
         PromptSetVersion.Builder set = PromptSetVersion.newBuilder().setReference(setRef);
+        Map<String, String> fixtureBodies = Map.of(
+                "webSearchProfileHeader", "用户画像：",
+                "webSearchProfileTimezone", "时区 {{value}}",
+                "webSearchProfileRegion", "地区 {{value}}",
+                "webSearchProfileLanguage", "使用{{value}}回答",
+                "webSearchProfileStyle", "回答风格 {{value}}",
+                "webSearchQueryRegion", "用户位于{{value}}",
+                "webSearchQueryLanguage", "使用{{value}}");
         for (String key : List.of("webSearchProfileHeader", "webSearchProfileTimezone", "webSearchProfileRegion",
                 "webSearchProfileLanguage", "webSearchProfileStyle", "webSearchQueryRegion", "webSearchQueryLanguage")) {
-            try (var stream = getClass().getResourceAsStream("/prompt-import/web-search/" + key + ".json")) {
-                JsonNode json = mapper.readTree(stream);
-                var version = PromptVersion.newBuilder().setReference(PromptVersionRef.newBuilder().setScope(scope)
-                        .setPromptId(key).setVersion(1)).setPurpose(key).setBody(json.path("body").asText())
-                        .setBodyType(json.path("bodyType").asText().equals("FIXED")
-                                ? PromptBodyType.PROMPT_BODY_FIXED : PromptBodyType.PROMPT_BODY_TEMPLATE);
-                for (JsonNode variable : json.path("variables")) {
-                    version.addVariables(PromptVariableDeclaration.newBuilder().setName(variable.path("name").asText())
-                            .setRequired(variable.path("required").asBoolean()).setAllowEmpty(variable.path("allowEmpty").asBoolean()));
-                }
-                versions.put(key, version.build());
-                set.addMembers(PromptSetMember.newBuilder().setFragmentName(key).setExpectedPurpose(key)
-                        .setVersion(version.getReference()));
+            String body = fixtureBodies.get(key);
+            boolean template = body.contains("{{");
+            var version = PromptVersion.newBuilder().setReference(PromptVersionRef.newBuilder().setScope(scope)
+                    .setPromptId(key).setVersion(1)).setPurpose(key).setBody(body)
+                    .setBodyType(template ? PromptBodyType.PROMPT_BODY_TEMPLATE : PromptBodyType.PROMPT_BODY_FIXED);
+            if (template) {
+                version.addVariables(PromptVariableDeclaration.newBuilder().setName("value")
+                        .setRequired(true).setAllowEmpty(false));
             }
+            versions.put(key, version.build());
+            set.addMembers(PromptSetMember.newBuilder().setFragmentName(key).setExpectedPurpose(key)
+                    .setVersion(version.getReference()));
         }
         RacingService service = Mockito.mock(RacingService.class);
         RacingError denied = RacingError.newBuilder().setCode("FORBIDDEN")

@@ -10,8 +10,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FetchJobsConfigTest {
+
+    @Test
+    void init_shouldFailWhenNacosEnabledButMemoryConfigsMissing() {
+        FetchJobsConfig loader = new FetchJobsConfig();
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, loader::init);
+        assertTrue(ex.getMessage().contains("NacosMemoryConfigs"));
+    }
 
     @Test
     void refreshScheduleShouldDefaultToTenSeconds() throws Exception {

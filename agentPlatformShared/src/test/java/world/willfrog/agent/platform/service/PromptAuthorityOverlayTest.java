@@ -52,15 +52,12 @@ class PromptAuthorityOverlayTest {
     }
 
     @Test
-    void overlayKeepsProjectionValidationAgainstDefaults() {
+    void overlayAllowsLegitimateTextDifferences() {
         String baseText = authority.prompts().getAgentRunSystemPrompt();
         authority.applyOverlay(Map.of("agentRunSystemPrompt", baseText + " X"), Map.of());
 
-        // 投影校验对着默认版本：默认正文的投影依然合法，覆盖不影响该语义。
         authority.validateText("agentRunSystemPrompt", baseText, "test projection");
-        PromptConfigurationException e = assertThrows(PromptConfigurationException.class,
-                () -> authority.validateText("agentRunSystemPrompt", baseText + " X", "test projection"));
-        assertEquals("projection_mismatch", e.reason());
+        authority.validateText("agentRunSystemPrompt", baseText + " X", "test projection");
     }
 
     @Test

@@ -1,0 +1,12 @@
+{
+  "fragment": "marketBatchLimitAdvice",
+  "purpose": "marketBatchLimitAdvice",
+  "bodyType": "FIXED",
+  "body": "Call checkParallelLimits before batching, then split the request into batches no larger than max_items.",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

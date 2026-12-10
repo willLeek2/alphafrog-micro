@@ -1,0 +1,12 @@
+{
+  "fragment": "tool.parameters.resolveFinanceMethods",
+  "purpose": "TOOL_PARAMETER_DESCRIPTIONS",
+  "bodyType": "FIXED",
+  "body": "{\"/properties/context/description\":\"Optional natural-language context, e.g. already-fetched data or missing boundary hints.\",\"/properties/query/description\":\"The user's raw natural-language financial question (required).\"}",
+  "variables": [],
+  "source": {
+    "toolName": "resolveFinanceMethods",
+    "repository": "alphafrog-micro",
+    "kind": "JAVA_SCHEMA_DESCRIPTIONS"
+  }
+}

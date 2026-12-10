@@ -1,0 +1,12 @@
+{
+  "fragment": "marketExchangeAdvice",
+  "purpose": "marketExchangeAdvice",
+  "bodyType": "FIXED",
+  "body": "exchange must be SSE, SZSE, or BSE",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataFundEtfTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

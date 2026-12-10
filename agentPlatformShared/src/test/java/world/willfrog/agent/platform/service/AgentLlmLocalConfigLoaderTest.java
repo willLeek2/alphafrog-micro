@@ -6,9 +6,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.AfterEach;
 import world.willfrog.agent.platform.context.AgentContext;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.util.PromptFileLoader;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -22,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AgentLlmLocalConfigLoaderTest {
@@ -70,7 +73,7 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     @Test
-    void refresh_shouldRetainLastSnapshotWhenFollowUpSummaryProjectionDrifts() throws Exception {
+    void refresh_shouldAcceptFollowUpSummaryWhenProjectionDiffers() throws Exception {
         Path promptsDir = tempDir.resolve("prompts").resolve("agent");
         Files.createDirectories(promptsDir);
         Path summaryPromptFile = promptsDir.resolve("follow_up_summary_system.txt");
@@ -96,9 +99,66 @@ class AgentLlmLocalConfigLoaderTest {
         Files.writeString(summaryPromptFile, "divergent follow-up summary prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals(authorityText,
+        assertEquals("divergent follow-up summary prompt",
                 loader.current().orElseThrow().getPrompts().getFollowUpSummarySystemPrompt());
-        assertEquals(1L, loader.promptReloadFailureCount());
+        assertEquals(0L, loader.promptReloadFailureCount());
+    }
+
+    @Test
+    void load_shouldPublishSnapshotAppliedEventAfterReplacingOwnSnapshot() throws Exception {
+        Path configFile = tempDir.resolve("agent-llm.local.json");
+        Files.writeString(configFile, """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } }
+                }
+                """, StandardCharsets.UTF_8);
+
+        java.util.concurrent.atomic.AtomicReference<AgentLlmSnapshotAppliedEvent> captured =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ApplicationEventPublisher publisher = event -> {
+            if (event instanceof AgentLlmSnapshotAppliedEvent applied) {
+                captured.set(applied);
+            }
+        };
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
+        ReflectionTestUtils.setField(loader, "eventPublisher", publisher);
+        loader.load();
+
+        AgentLlmSnapshotAppliedEvent event = captured.get();
+        assertTrue(event != null);
+        assertEquals("DUAL_POOL_V2",
+                event.getSnapshot().getRuntime().getScheduler().getNewRunSchedulerVersion());
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+    }
+
+    @Test
+    void refresh_shouldConsumeNacosMemoryConfigsInsteadOfFileMtime() throws Exception {
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        memory.put("agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+        ReflectionTestUtils.setField(loader, "nacosMemoryConfigs", memory);
+
+        loader.load();
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+        assertTrue(loader.hotConfigIsAuthoritative());
+
+        memory.put("agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "LEGACY" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        loader.refresh();
+        assertEquals("LEGACY",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
     }
 
     @Test
@@ -183,7 +243,7 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     @Test
-    void refresh_shouldRetainLastSnapshotWhenSemanticProjectionDrifts() throws Exception {
+    void refresh_shouldAcceptSemanticPromptWhenProjectionDiffers() throws Exception {
         Path promptsDir = tempDir.resolve("prompts").resolve("judge");
         Files.createDirectories(promptsDir);
         Path semanticPromptFile = promptsDir.resolve("semantic_judge_system.txt");
@@ -212,8 +272,9 @@ class AgentLlmLocalConfigLoaderTest {
         Files.writeString(semanticPromptFile, "divergent semantic prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals(authorityText, loader.current().orElseThrow().getPrompts().getSemanticJudgeSystemPromptTemplate());
-        assertEquals(1L, loader.promptReloadFailureCount());
+        assertEquals("divergent semantic prompt",
+                loader.current().orElseThrow().getPrompts().getSemanticJudgeSystemPromptTemplate());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
@@ -302,7 +363,7 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     @Test
-    void refresh_shouldRetainLastSnapshotWhenFinanceProjectionDrifts() throws Exception {
+    void refresh_shouldAcceptFinancePromptWhenProjectionDiffers() throws Exception {
         Path promptsDir = tempDir.resolve("prompts").resolve("finance");
         Files.createDirectories(promptsDir);
         Path resolverPromptFile = promptsDir.resolve("finance_method_resolver_system.txt");
@@ -328,9 +389,9 @@ class AgentLlmLocalConfigLoaderTest {
         Files.writeString(resolverPromptFile, "divergent resolver prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals(authorityText,
+        assertEquals("divergent resolver prompt",
                 loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPrompt());
-        assertEquals(1L, loader.promptReloadFailureCount());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
@@ -1023,6 +1084,53 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     @Test
+    void load_shouldFailWhenNacosEnabledButMemoryConfigsMissing() {
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, loader::load);
+        assertTrue(ex.getMessage().contains("NacosMemoryConfigs"));
+    }
+
+    @Test
+    void overridableDataId_shouldBeUsedForMemoryGetAndEventMatch() {
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        memory.put("custom-agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+        ReflectionTestUtils.setField(loader, "nacosMemoryConfigs", memory);
+        ReflectionTestUtils.setField(loader, "dataId", "custom-agent-llm.json");
+
+        loader.load();
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+
+        memory.put("agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "LEGACY" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        loader.onApplicationEvent(new world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent(
+                this, "", "agent-llm.json", "agent-llm.json", "test"));
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+
+        memory.put("custom-agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "LEGACY" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        loader.onApplicationEvent(new world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent(
+                this, "", "custom-agent-llm.json", "custom-agent-llm.json", "test"));
+        assertEquals("LEGACY",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+    }
+
+    @Test
     void nacosEnabled_shouldIgnoreSeedFileUntilNacosWritesTheCache() throws Exception {
         Path configFile = tempDir.resolve("agent-llm.local.json");
         Files.writeString(configFile, """
@@ -1034,6 +1142,7 @@ class AgentLlmLocalConfigLoaderTest {
         AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+        ReflectionTestUtils.setField(loader, "nacosMemoryConfigs", new NacosMemoryConfigs());
 
         loader.load();
         assertTrue(loader.current().isEmpty(), "Nacos 启用时不得把种子文件 LEGACY 载入内存");

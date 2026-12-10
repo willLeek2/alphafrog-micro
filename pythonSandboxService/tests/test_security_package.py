@@ -184,9 +184,17 @@ class BuildSessionKwargsTests(unittest.TestCase):
             build_session_kwargs(config)
         self.assertIn("AF_SANDBOX_SKIP_ENVIRONMENT_SETUP", str(raised.exception))
 
-    def test_more_than_one_task_per_container_is_rejected(self):
+    def test_more_than_one_task_per_container_is_rejected_when_dynamic_install_on(self):
         with self.assertRaises(ConfigurationError):
-            build_session_kwargs(_config(self.root, container_max_concurrency=2))
+            build_session_kwargs(_config(
+                self.root,
+                skip_environment_setup=False,
+                container_max_concurrency=2,
+            ))
+
+    def test_more_than_one_task_per_container_is_allowed_when_dynamic_install_off(self):
+        kwargs = build_session_kwargs(_config(self.root, container_max_concurrency=2))
+        self.assertIn("runtime_configs", kwargs)
 
 
 class TaskContainerOpenTests(unittest.TestCase):

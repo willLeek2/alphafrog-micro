@@ -1,0 +1,12 @@
+{
+  "fragment": "marketParallelAdvancedArgumentFormat",
+  "purpose": "marketParallelAdvancedArgumentFormat",
+  "bodyType": "FIXED",
+  "body": "conditions use | separated index_code/stock_code/industry_code values. Dates must be YYYYMMDD or NONE. getExchangeAssetDaily advanced only supports stock asset_type.",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

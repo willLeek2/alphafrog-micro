@@ -1,0 +1,12 @@
+{
+  "fragment": "promoteMountedObjectAdvice",
+  "purpose": "promoteMountedObjectAdvice",
+  "bodyType": "FIXED",
+  "body": "this dataset is already a platform object mount; reference its ds_ id directly",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/dataset/PromoteDatasetTool.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

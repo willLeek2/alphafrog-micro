@@ -489,6 +489,15 @@ class MainD13ConfigFailFastTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         load_config()
 
+    def test_millis_only_converts_to_seconds_without_defaulting_1800(self) -> None:
+        env = {
+            "AF_SANDBOX_MAX_TASK_TIMEOUT_MILLIS": "900000",
+            "AF_SANDBOX_EXECUTION_TIMEOUT": "5",
+        }
+        with patch.dict(os.environ, env):
+            os.environ.pop("AF_SANDBOX_MAX_TASK_TIMEOUT_SECONDS", None)
+            self.assertEqual(load_config().max_task_timeout_seconds, 900.0)
+
     def test_companion_millis_absent_still_permitted_for_dev(self) -> None:
         # 没有发布绑定的开发/测试环境继续可用；发布环境的「必须携带」由
         # 发布绑定提交里的 compose 契约测试强制（codex a1b749ad），

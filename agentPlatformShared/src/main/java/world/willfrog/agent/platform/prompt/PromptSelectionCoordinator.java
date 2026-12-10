@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunBindingStore;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.service.PromptOverlayLoader;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClientConfiguration;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
@@ -37,13 +38,15 @@ public final class PromptSelectionCoordinator {
     private final ExperimentRunBindingStore bindings;
     private final AgentRunMapper runs;
     private final ObjectMapper json;
+    private final PromptOverlayLoader overlayLoader;
 
     public PromptSelectionCoordinator(RacingPromptClient prompts, ExperimentRunBindingStore bindings,
-                                       AgentRunMapper runs, ObjectMapper json) {
+                                       AgentRunMapper runs, ObjectMapper json, PromptOverlayLoader overlayLoader) {
         this.prompts = Objects.requireNonNull(prompts);
         this.bindings = Objects.requireNonNull(bindings);
         this.runs = Objects.requireNonNull(runs);
         this.json = Objects.requireNonNull(json);
+        this.overlayLoader = Objects.requireNonNull(overlayLoader);
     }
 
     public PromptRunSelection ensurePrepared(RuntimeCallContext confirmedContext) {
@@ -76,6 +79,9 @@ public final class PromptSelectionCoordinator {
                     .build());
             requireSelection(actual, confirmedContext);
             PromptRunSelection result = PromptRunSelection.fromRacing(actual, referenceDate);
+            FrozenPromptOverlay freeze = overlayLoader.snapshotForRun(
+                    target.getEnvironment(), target.getTargetScopeInstanceId());
+            bindings.confirmFrozenPromptOverlay(confirmedContext, freeze.toExtMap());
             bindings.confirmPromptSelection(confirmedContext, result.toExtMap());
             return result;
         } catch (RuntimeException failure) {

@@ -1,0 +1,12 @@
+{
+  "fragment": "rereadRangeTooSmallMessage",
+  "purpose": "rereadRangeTooSmallMessage",
+  "bodyType": "FIXED",
+  "body": "rereadToolResult without keyword must use configured minimum range limit, or provide keyword for filtered reread",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/compaction/RereadToolHandler.java",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

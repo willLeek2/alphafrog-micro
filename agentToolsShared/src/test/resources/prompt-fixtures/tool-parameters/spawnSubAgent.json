@@ -1,0 +1,12 @@
+{
+  "fragment": "tool.parameters.spawnSubAgent",
+  "purpose": "TOOL_PARAMETER_DESCRIPTIONS",
+  "bodyType": "FIXED",
+  "body": "{\"/properties/context/description\":\"Optional bounded context that helps complete the goal.\",\"/properties/goal/description\":\"Concrete child-agent goal. Required and non-blank.\"}",
+  "variables": [],
+  "source": {
+    "toolName": "spawnSubAgent",
+    "repository": "alphafrog-micro",
+    "kind": "JAVA_SCHEMA_DESCRIPTIONS"
+  }
+}

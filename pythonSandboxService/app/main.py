@@ -49,7 +49,7 @@ from .models import (
     WorkspaceDeleteOutcome,
     WorkspaceStatus,
 )
-from .nacos_config import DynamicSandboxConfig, start_nacos_listener
+from .nacos_config import DynamicSandboxConfig, start_nacos_listener, stop_nacos_listener
 from .retry_classification import classify_terminal_retryable
 from .runtime_image_verify import (
     build_docker_client,
@@ -1074,6 +1074,8 @@ async def lifespan(app: FastAPI):
         delayed_sweep_task,
         return_exceptions=True
     )
+
+    stop_nacos_listener(timeout_seconds=5.0)
 
     # D11 (task #108): stop accepting cancel-marker writes.  wait=False:
     # marker writes are best-effort by contract and must never hang shutdown.

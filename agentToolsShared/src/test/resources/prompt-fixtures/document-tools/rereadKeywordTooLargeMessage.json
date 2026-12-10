@@ -1,0 +1,12 @@
+{
+  "fragment": "rereadKeywordTooLargeMessage",
+  "purpose": "rereadKeywordTooLargeMessage",
+  "bodyType": "FIXED",
+  "body": "rereadToolResult keyword mode limit must not exceed configured keyword max limit",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/compaction/RereadToolHandler.java",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

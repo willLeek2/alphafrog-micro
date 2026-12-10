@@ -1,0 +1,12 @@
+{
+  "fragment": "promoteDatasetLookupAdvice",
+  "purpose": "promoteDatasetLookupAdvice",
+  "bodyType": "FIXED",
+  "body": "dataset_number is not a valid run-level dataset number; use listMyData first",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/dataset/PromoteDatasetTool.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

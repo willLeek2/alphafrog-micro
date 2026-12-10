@@ -1,0 +1,12 @@
+{
+  "fragment": "pythonResultLostAction",
+  "purpose": "pythonResultLostAction",
+  "bodyType": "FIXED",
+  "body": "重新提交计算任务",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/python/PythonSandboxJobResultAdapter.java",
+    "kind": "APPLICATION_ADVICE"
+  }
+}

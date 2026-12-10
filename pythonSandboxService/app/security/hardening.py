@@ -19,47 +19,36 @@ class ConfigurationError(RuntimeError):
 
 
 def validate_dynamic_install_safety(config: SandboxConfig) -> None:
-    """Spec §8 L1019 + codex (A) plan 2026-08-08 23:06 safety invariant.
-
-    finance-methodspec-v5 enforces ``container_max_concurrency == 1`` for
-    every config (regardless of skip_environment_setup). D15 §4.2 (Scenario B)
-    removed the per-task write of AF_TASK_* into the SHARED global
-    ``/sandbox/sitecustomize.py``: those vars now travel inside the
-    task-local wrapper-input.json and the wrapper injects them per-child via
-    Popen(env=...). That eliminates the sitecustomize race as a concurrency
-    blocker. The cmc==1 invariant STILL holds, now driven solely by the
-    dynamic-install venv race described below — lifting cmc>1 is gated by
-    S3B-04 and out of scope for D15.
+    """Reject containerMaxConcurrency>1 while dynamic install is on.
 
     Dynamic install (skip_environment_setup=False) mutates the shared venv
-    via ``session.install()``: a second task in the same container would
-    read an environment captured before the previous task's install while
-    the container's actual venv had already been mutated. To prevent that
-    drift, exactly one task per container. Raise ``ConfigurationError``
-    (with a stable code) if the invariant is violated. Callers that mutate
-    config dynamically (Nacos hot-reload, etc.) MUST re-run this check
-    before accepting the new config; failing closed prevents silent
-    throughput drift that would corrupt environment identity under the
-    surface.
-
-    codex 2026-08-08 23:16 (bc11e841 item 2): the original plan only
-    enforced this for skip_environment_setup=False; the per-task bootstrap
-    race (now eliminated by D15 §4.2) required extending it to all configs.
-    The cmc==1 rule continues to apply to ALL SandboxConfig instances
-    because of the venv mutation race alone.
+    via ``session.install()``. The baked environment identity is captured
+    once and never refreshed, so a second task in the same container would
+    read a stale environmentId. D15 §4.2 moved AF_TASK_* into the
+    task-local wrapper-input.json, so the historical sitecustomize race is
+    no longer a concurrency blocker. When dynamic install is off
+    (skip_environment_setup=True), a value greater than 1 is allowed.
+    Callers that mutate config dynamically (Nacos hot-reload, etc.) MUST
+    re-run this check before accepting the new config.
     """
-    if config.container_max_concurrency != 1:
+    if config.container_max_concurrency < 1:
         raise ConfigurationError(
             "CONTAINER_MAX_CONCURRENCY_REQUIRES_ONE: "
             f"container_max_concurrency={config.container_max_concurrency} "
-            "is not allowed. Dynamic install (skip_environment_setup=False) "
-            "mutates the shared venv via session.install(); a second task "
-            "in the same container would read a stale environmentId while "
-            "the container's venv had already been mutated. (D15 §4.2 "
-            "removed the historical sitecustomize.py race as a concurrency "
-            "blocker; lifting cmc>1 is gated by S3B-04 and remains out of "
-            "scope.) Both invariants collapse to: one task per container "
-            "at a time."
+            "must be >= 1."
+        )
+    if config.container_max_concurrency > 1 and not config.skip_environment_setup:
+        raise ConfigurationError(
+            "CONTAINER_MAX_CONCURRENCY_REQUIRES_ONE: "
+            f"container_max_concurrency={config.container_max_concurrency} "
+            "is not allowed while dynamic install is on "
+            "(skip_environment_setup=False). Dynamic install mutates the "
+            "shared venv via session.install(); the baked environment "
+            "identity is captured once and never refreshed, so a second "
+            "task in the same container would read a stale environmentId "
+            "while the container's venv had already been mutated. "
+            "containerMaxConcurrency>1 is allowed only when dynamic "
+            "install is off (skip_environment_setup=True)."
         )
 
 

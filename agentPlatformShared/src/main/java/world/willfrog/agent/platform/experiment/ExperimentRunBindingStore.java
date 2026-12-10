@@ -88,6 +88,39 @@ public final class ExperimentRunBindingStore {
         throw failure("PERSISTENCE_UNCONFIRMED", "根运行提示词选择尚未确认保存");
     }
 
+    /** 提交覆盖正文冻结副本并独立重读后返回；写入结果未知时读回原结果。 */
+    public void confirmFrozenPromptOverlay(RuntimeCallContext confirmedContext, Map<String, Object> freezeMap) {
+        if (confirmedContext == null || !confirmedContext.hasRoot()
+                || freezeMap == null || freezeMap.isEmpty()) {
+            throw failure("INVALID_ARGUMENT", "提示词覆盖冻结缺少根归属或明确内容");
+        }
+        JsonNode freeze = json.valueToTree(freezeMap);
+        RuntimeException writeFailure = null;
+        try {
+            transaction.executeWithoutResult(status -> {
+                Binding saved = read(confirmedContext.getRoot().getRootId());
+                requireSameBinding(saved.context(), confirmedContext);
+                runs.confirmFrozenPromptOverlay(saved.root().getId(), saved.root().getUserId(),
+                        saved.node().toString(), freeze.toString());
+            });
+        } catch (RuntimeException ex) {
+            writeFailure = ex;
+        }
+        try {
+            Binding actual = transaction.execute(status -> read(confirmedContext.getRoot().getRootId()));
+            if (actual == null) throw failure("PERSISTENCE_UNCONFIRMED", "根记录重读结果为空");
+            requireSameBinding(actual.context(), confirmedContext);
+            if (freeze.equals(JSON_VALUES, actual.overlayFreeze())) return;
+            if (actual.overlayFreeze() != null) throw failure("REVISION_CONFLICT", "根运行已经保存另一份提示词覆盖冻结");
+        } catch (RacingCallException ex) {
+            throw ex;
+        } catch (RuntimeException ex) {
+            throw failure("PERSISTENCE_UNCONFIRMED", "无法确认根运行提示词覆盖冻结的保存结果");
+        }
+        if (writeFailure instanceof RacingCallException known) throw known;
+        throw failure("PERSISTENCE_UNCONFIRMED", "根运行提示词覆盖冻结尚未确认保存");
+    }
+
     public JsonNode savedPromptSelection(String runId) {
         return read(runId).selection();
     }
@@ -109,7 +142,8 @@ public final class ExperimentRunBindingStore {
                     || !"agent_run".equals(context.getRoot().getOwnerKind())) {
                 throw failure("SCOPE_MISMATCH", "持久实验上下文与根运行归属不一致");
             }
-            return new Binding(root, context, node, ext.get("prompt_selection"));
+            return new Binding(root, context, node, ext.get("prompt_selection"),
+                    ext.get("prompt_overlay_freeze"));
         } catch (RacingCallException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -132,5 +166,6 @@ public final class ExperimentRunBindingStore {
         return RacingCallException.failure(code, message);
     }
 
-    private record Binding(AgentRun root, RuntimeCallContext context, JsonNode node, JsonNode selection) { }
+    private record Binding(AgentRun root, RuntimeCallContext context, JsonNode node, JsonNode selection,
+                           JsonNode overlayFreeze) { }
 }

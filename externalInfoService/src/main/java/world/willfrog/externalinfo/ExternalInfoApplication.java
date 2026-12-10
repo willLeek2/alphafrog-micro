@@ -6,11 +6,12 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Import;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoConfiguration;
 
 @SpringBootApplication
 @EnableDubbo
 @EnableScheduling
-@Import(NacosConfigBridge.class)
+@Import({NacosMemoryConfigsAutoConfiguration.class, NacosConfigBridge.class})
 public class ExternalInfoApplication {
     public static void main(String[] args) {
         SpringApplication.run(ExternalInfoApplication.class, args);

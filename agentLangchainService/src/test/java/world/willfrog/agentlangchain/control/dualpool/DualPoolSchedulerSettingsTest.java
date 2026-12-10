@@ -108,9 +108,9 @@ class DualPoolSchedulerSettingsTest {
         assertThat(low.rejection()).contains("热配置").contains("不成立");
     }
 
-    /** 某一层只写了一个值：整对跳过这一层，不用「这一层一个、下一层另一个」拼出一对。 */
+    /** 环境属性只写低水位时，与代码默认高水位跨层配对后采用。 */
     @Test
-    void aLevelThatWritesOnlyOneOfThePairIsSkippedAsAWhole() {
+    void aLevelThatWritesOnlyOneWatermarkPairsWithTheNextLayer() {
         AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
         scheduler.setGlobalUnfinishedHighWatermark(40);
         scheduler.setGlobalUnfinishedLowWatermark(150);
@@ -119,14 +119,28 @@ class DualPoolSchedulerSettingsTest {
         DualPoolSchedulerSettings.Setting low = settings.globalUnfinishedLowWatermark();
         DualPoolSchedulerSettings.Setting high = settings.globalUnfinishedHighWatermark();
 
-        assertThat(high.intValue()).as("三层里只有代码默认那一对写全了").isEqualTo(128);
-        assertThat(low.intValue()).isEqualTo(96);
+        assertThat(high.intValue()).as("环境属性只写低水位 90 时，高水位与代码默认 128 配对").isEqualTo(128);
+        assertThat(low.intValue()).isEqualTo(90);
         assertThat(high.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_DEFAULT);
-        assertThat(low.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_DEFAULT);
+        assertThat(low.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_PROPERTY);
         assertThat(high.rejection()).as("为什么没用热配置写的高水位 40，读数里要说得出")
                 .contains("热配置").contains("不成立");
-        assertThat(low.rejection()).as("环境属性只写了低水位，也要说清是这一层没写全")
-                .contains("环境属性").contains("没写全");
+    }
+
+    /** 业务名额走热配置，读数标明可以在运行期改。 */
+    @Test
+    void businessAdmissionLimitIsHotChangeable() {
+        AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
+        scheduler.setBusinessAdmissionLimit(4);
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.hot(scheduler,
+                DualPoolSchedulerSettings.KEY_BUSINESS_ADMISSION_LIMIT, "100");
+
+        DualPoolSchedulerSettings.Setting setting = settings.snapshot()
+                .get(DualPoolSchedulerSettings.KEY_BUSINESS_ADMISSION_LIMIT);
+
+        assertThat(setting.intValue()).isEqualTo(4);
+        assertThat(setting.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_HOT_CONFIG);
+        assertThat(setting.hotChangeable()).isTrue();
     }
 
     /** 低水位与高水位相等是成立的组合：含义是「降到高水位才恢复」。 */
