@@ -16,7 +16,8 @@ class MarketReadAutoConfigurationTest {
     @Test
     void disabledByDefault_shouldRegisterNoMarketReadBeans() {
         runner().run(ctx -> {
-            assertThat(ctx).doesNotHaveBean(MarketReadAutoConfiguration.DATA_SOURCE_BEAN_NAME);
+            assertThat(ctx).doesNotHaveBean(MarketReadAutoConfiguration.HOLDER_BEAN_NAME);
+            assertThat(ctx).doesNotHaveBean(MarketReadDataSourceHolder.class);
             assertThat(ctx).doesNotHaveBean(HikariDataSource.class);
             assertThat(ctx).doesNotHaveBean(MarketReadResultGuard.class);
             assertThat(ctx).doesNotHaveBean(MarketReadDataSourceProperties.class);
@@ -26,7 +27,8 @@ class MarketReadAutoConfigurationTest {
     @Test
     void enabledFalse_shouldRegisterNoMarketReadBeans() {
         runner().withPropertyValues("alphafrog.market-read.enabled=false").run(ctx -> {
-            assertThat(ctx).doesNotHaveBean(MarketReadAutoConfiguration.DATA_SOURCE_BEAN_NAME);
+            assertThat(ctx).doesNotHaveBean(MarketReadAutoConfiguration.HOLDER_BEAN_NAME);
+            assertThat(ctx).doesNotHaveBean(MarketReadDataSourceHolder.class);
             assertThat(ctx).doesNotHaveBean(HikariDataSource.class);
             assertThat(ctx).doesNotHaveBean(MarketReadResultGuard.class);
         });
@@ -48,10 +50,12 @@ class MarketReadAutoConfigurationTest {
                 "alphafrog.datasource.market-read.hikari.initialization-fail-timeout=-1"
         ).run(ctx -> {
             assertThat(ctx).hasNotFailed();
-            assertThat(ctx).hasBean(MarketReadAutoConfiguration.DATA_SOURCE_BEAN_NAME);
+            assertThat(ctx).hasBean(MarketReadAutoConfiguration.HOLDER_BEAN_NAME);
             assertThat(ctx).hasSingleBean(MarketReadResultGuard.class);
+            assertThat(ctx).doesNotHaveBean(HikariDataSource.class);
             HikariDataSource dataSource = ctx.getBean(
-                    MarketReadAutoConfiguration.DATA_SOURCE_BEAN_NAME, HikariDataSource.class);
+                    MarketReadAutoConfiguration.HOLDER_BEAN_NAME, MarketReadDataSourceHolder.class)
+                    .hikariDataSource();
             assertThat(dataSource.getJdbcUrl()).isEqualTo("jdbc:postgresql://10.0.0.101:5432/alphafrog-v3");
             assertThat(dataSource.getUsername()).isEqualTo("alphafrog_market_reader");
             assertThat(dataSource.getMaximumPoolSize()).isEqualTo(5);
@@ -75,7 +79,8 @@ class MarketReadAutoConfigurationTest {
         ).run(ctx -> {
             assertThat(ctx).hasNotFailed();
             HikariDataSource dataSource = ctx.getBean(
-                    MarketReadAutoConfiguration.DATA_SOURCE_BEAN_NAME, HikariDataSource.class);
+                    MarketReadAutoConfiguration.HOLDER_BEAN_NAME, MarketReadDataSourceHolder.class)
+                    .hikariDataSource();
             assertThat(MarketReadConnectionTarget.parse(dataSource.getJdbcUrl()).database())
                     .isEqualTo("alphafrog_beta");
         });

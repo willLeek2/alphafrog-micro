@@ -55,7 +55,7 @@ public final class ToolExecutorPromptPreparation {
     PromptText appendDatasetAdvice(PromptText output, String toolName, boolean registryUnavailable,
                                    Map<String, String> datasetRefs) {
         String name = toolName == null ? "" : toolName;
-        boolean query = "executeQuery".equals(name);
+        boolean query = "queryDataset".equals(name);
         PromptText base = read("toolDatasetRetryAdvice", Map.of("toolName", name,
                 "expectedIds", query ? "dataset_ids" : "dataset_ids / manifest_ids",
                 "rawIdKinds", query ? "dataset_id" : "dataset_id / manifest_id"));

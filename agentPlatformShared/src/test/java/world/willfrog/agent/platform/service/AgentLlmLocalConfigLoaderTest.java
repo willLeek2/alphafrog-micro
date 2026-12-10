@@ -162,7 +162,7 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     @Test
-    void load_shouldParseNewExecutionJudgeAndSemanticPromptFields() throws Exception {
+    void load_shouldParseNewExecutionAndSemanticPromptFields() throws Exception {
         Path promptsDir = tempDir.resolve("prompts").resolve("judge");
         Files.createDirectories(promptsDir);
         Path semanticPromptFile = promptsDir.resolve("semantic_judge_system.txt");
@@ -181,18 +181,6 @@ class AgentLlmLocalConfigLoaderTest {
                       "staticFixEndpoint": "openrouter",
                       "staticFixModel": "openai/gpt-5.2",
                       "staticFixTemperature": 0.0
-                    },
-                    "judge": {
-                      "semanticEnabled": true,
-                      "maxAttempts": 3,
-                      "failOpen": false,
-                      "blockOnInsufficientEvidence": true,
-                      "routes": [
-                        {
-                          "endpointName": "openrouter",
-                          "models": ["openai/gpt-5.2"]
-                        }
-                      ]
                     }
                   },
                   "prompts": {
@@ -207,7 +195,6 @@ class AgentLlmLocalConfigLoaderTest {
 
         var local = loader.current().orElseThrow();
         var execution = local.getRuntime().getExecution();
-        var judge = local.getRuntime().getJudge();
 
         assertEquals(2, execution.getMaxStaticRecoveryRetries());
         assertEquals(3, execution.getMaxRuntimeRecoveryRetries());
@@ -216,14 +203,6 @@ class AgentLlmLocalConfigLoaderTest {
         assertEquals("openrouter", execution.getStaticFixEndpoint());
         assertEquals("openai/gpt-5.2", execution.getStaticFixModel());
         assertEquals(0.0D, execution.getStaticFixTemperature());
-
-        assertTrue(Boolean.TRUE.equals(judge.getSemanticEnabled()));
-        assertEquals(3, judge.getMaxAttempts());
-        assertFalse(Boolean.TRUE.equals(judge.getFailOpen()));
-        assertTrue(Boolean.TRUE.equals(judge.getBlockOnInsufficientEvidence()));
-        assertEquals(1, judge.getRoutes().size());
-        assertEquals("openrouter", judge.getRoutes().get(0).getEndpointName());
-        assertEquals("openai/gpt-5.2", judge.getRoutes().get(0).getModels().get(0));
 
         assertEquals(authorityText, local.getPrompts().getSemanticJudgeSystemPromptTemplate());
     }

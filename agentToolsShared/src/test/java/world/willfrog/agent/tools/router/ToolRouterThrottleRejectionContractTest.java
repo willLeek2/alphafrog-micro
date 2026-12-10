@@ -19,7 +19,8 @@ import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -80,6 +81,8 @@ class ToolRouterThrottleRejectionContractTest {
         // 结果语义
         assertFalse(result.isSuccess());
         assertTrue(result.isThrottleRejected());
+        assertFalse(result.isExecuted());
+        assertTrue(result.getWeightLimitWaitMillis() >= 0L);
         JsonNode root = objectMapper.readTree(result.getOutput());
         assertEquals("TOOL_WEIGHT_LIMIT_EXCEEDED", root.path("error").path("code").asText());
         assertEquals(6, root.path("error").path("details").path("effectiveWeight").asInt());
@@ -129,6 +132,7 @@ class ToolRouterThrottleRejectionContractTest {
 
         assertTrue(result.isSuccess());
         assertFalse(result.isThrottleRejected());
+        assertTrue(result.isExecuted());
         assertEquals(okJson, result.getOutput());
 
         // observability 被记录一次
@@ -184,6 +188,33 @@ class ToolRouterThrottleRejectionContractTest {
                 anyString(), anyString(), anyString(), anyMap(), anyString(), anyLong(), anyBoolean(),
                 anyBoolean(), anyBoolean(), anyString(), anyString(), anyLong(), anyLong(), anyString()
         );
+    }
+
+    @Test
+    void capabilityDisabled_getEtfAdj_marksNotExecuted() throws Exception {
+        ToolRouter router = createRouter(passingLimitService("getEtfAdj"));
+        stubCachePassthrough("getEtfAdj");
+
+        ToolRouter.ToolInvocationResult result = router.invokeWithMeta("getEtfAdj",
+                Map.of("tsCode", "510300.SH", "startDate", "20240101", "endDate", "20240131"));
+
+        assertFalse(result.isSuccess());
+        assertFalse(result.isExecuted());
+        assertFalse(result.isThrottleRejected());
+        JsonNode root = objectMapper.readTree(result.getOutput());
+        assertEquals("CAPABILITY_DISABLED", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void capabilityDisabled_searchWeb_marksNotExecuted() throws Exception {
+        ToolRouter router = createRouter(passingLimitService("searchWeb"));
+
+        ToolRouter.ToolInvocationResult result = router.invokeWithMeta("searchWeb", Map.of("query", "foo"));
+
+        assertFalse(result.isSuccess());
+        assertFalse(result.isExecuted());
+        JsonNode root = objectMapper.readTree(result.getOutput());
+        assertEquals("CAPABILITY_DISABLED", root.path("error").path("code").asText());
     }
 
     // ── D07 Router→cache scope 接线反测：resolveScope 回归为 global 时此处应失败 ──
@@ -263,7 +294,7 @@ class ToolRouterThrottleRejectionContractTest {
                 mock(RagTools.class),
                 mock(SearchTools.class),
                 mock(PythonSandboxTools.class),
-                mock(SqlQueryTools.class),
+                mock(DatasetQueryTools.class), mock(MarketDbQueryTools.class),
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),

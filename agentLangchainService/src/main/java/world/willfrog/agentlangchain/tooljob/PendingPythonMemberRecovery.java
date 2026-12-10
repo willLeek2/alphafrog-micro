@@ -7,8 +7,6 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
-import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
-import world.willfrog.agent.platform.dataanalysis.SessionQueryAdmissionException;
 import world.willfrog.agent.platform.wait.WaitGroup;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
@@ -49,9 +47,6 @@ public class PendingPythonMemberRecovery {
     private final ObjectMapper objectMapper;
     private final RunOwnershipGateway ownership;
     private long scanCursor;
-
-    @Autowired
-    private ToolJobDispatchStore queryAdmission;
 
     @Autowired
     public PendingPythonMemberRecovery(WaitGroupStore groups, NodeWorkItemStore workItems,
@@ -142,7 +137,7 @@ public class PendingPythonMemberRecovery {
         if (WaitMemberDurableRequestResolver.hasValidRequest(proof, adapters.request())) {
             WaitMemberDurableRequestResolver.Resolution resolution =
                     WaitMemberDurableRequestResolver.resolveOutcome(proof, port, adapters.request(),
-                            () -> renewQueryReplayClaim(member, group, run, proof));
+                            () -> true);
             if (resolution.workspaceRefusalCode() != null) {
                 groups.recordMemberWorkspaceRefusal(member.getGroupId(), member.getMemberIdentity(),
                         proof.operationId(), proof.requestFingerprint(),
@@ -186,22 +181,5 @@ public class PendingPythonMemberRecovery {
         }
     }
 
-    private boolean renewQueryReplayClaim(WaitMember member, WaitGroup group,
-                                          AgentRun run,
-                                          WaitMemberDispatchProof proof) {
-        if (!ToolJobAnchor.EXECUTE_QUERY_TOOL.equals(member.getToolName())) {
-            return true;
-        }
-        if (queryAdmission == null) return false;
-        try {
-            return queryAdmission.renewExecuteQueryReplayClaim(member.getRunId(), member.getGroupId(),
-                    member.getMemberIdentity(), member.getToolName(),
-                    proof.operationId(), proof.requestFingerprint(),
-                    proof.createRequestJson(), group.getPlanGeneration(), run.getRunControlVersion());
-        } catch (SessionQueryAdmissionException busy) {
-            log.info("待派发查询继续保留原请求，下一轮重新准入：member={} code={}", member.getId(), busy.code());
-            return false;
-        }
-    }
 
 }

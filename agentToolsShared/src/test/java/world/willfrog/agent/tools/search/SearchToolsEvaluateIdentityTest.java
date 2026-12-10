@@ -7,7 +7,6 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.experiment.AgentExperimentClient;
-import world.willfrog.agent.platform.service.SearchEvidenceJudgeService;
 import world.willfrog.racing.idl.EvaluationValue;
 import world.willfrog.racing.idl.RuntimeIdentity;
 import world.willfrog.racing.idl.ValueSource;
@@ -46,7 +45,7 @@ class SearchToolsEvaluateIdentityTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<AgentExperimentClient> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(experiments);
-        SearchTools tools = new SearchTools(new ObjectMapper(), mock(SearchEvidenceJudgeService.class), provider);
+        SearchTools tools = new SearchTools(new ObjectMapper(), provider);
         ReflectionTestUtils.setField(tools, "maxResultsExperimentId", "exp-1");
 
         SearchTools.PreparedSearchArguments prepared = tools.prepareArguments(
@@ -73,7 +72,7 @@ class SearchToolsEvaluateIdentityTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<AgentExperimentClient> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(experiments);
-        SearchTools tools = new SearchTools(new ObjectMapper(), mock(SearchEvidenceJudgeService.class), provider);
+        SearchTools tools = new SearchTools(new ObjectMapper(), provider);
         ReflectionTestUtils.setField(tools, "maxResultsExperimentId", "exp-1");
 
         SearchTools.PreparedSearchArguments prepared = tools.prepareArguments(

@@ -150,6 +150,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
             // FINISHED 事件只用于前端展示收尾，必须带 creditsConsumed=0 和可区分的拒绝标记
             boolean throttleRejected = false;
             String throttleLayer = null;
+            long weightLimitWaitMillis = 0L;
 
             ToolThrottleResult throttleResult = toolThrottle.tryAcquire(request.name());
             if (!throttleResult.acquired() && throttleResult.failureReason() != null) {
@@ -181,6 +182,10 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     if (result.isThrottleRejected()) {
                         throttleRejected = true;
                         throttleLayer = "weight_limit";
+                        weightLimitWaitMillis = result.getWeightLimitWaitMillis();
+                    } else if (result.isExecuted()) {
+                        // 工具已经跑完才累加防重计数；限流拒绝、能力关闭、压测注入失败未执行的路径不算次数。
+                        LangchainRepeatedToolCallGuard.afterSuccessfulInvoke(request.name(), params, objectMapper);
                     }
                 } catch (ToolJobInjectedInterruption interruption) {
                     // 不发普通 FINISHED：当前 worker 要模拟在精确进程窗口退出，恢复链会接管。
@@ -221,6 +226,8 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     outputPrompt = withSources ? PromptText.runtimeData(output) : null;
                     success = false;
                     log.warn("Tool invocation failed: tool={}, runId={}", request.name(), AgentContext.getRunId(), e);
+                    // 异常也是执行结果，要计数
+                    LangchainRepeatedToolCallGuard.afterSuccessfulInvoke(request.name(), params, objectMapper);
                 } finally {
                     if (throttleResult.acquired()) {
                         toolThrottle.release(throttleResult);
@@ -234,7 +241,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                 toolThrottle.recordExecution(request.name(), durationMs);
             }
             emitToolCallFinished(toolCallId, request.name(), params, success, output, durationMs,
-                    throttleRejected, throttleLayer);
+                    throttleRejected, throttleLayer, weightLimitWaitMillis);
 
             Map<String, String> datasetRefs = LangchainDatasetRefContext.snapshot();
             DatasetRefRegistry.registerFromJson(output, datasetRefs);
@@ -312,7 +319,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      * 其他工具没有跨进程持久作业，继续保留模型原始 id。</p>
      */
     private String durableToolCallId(String toolName, String rawToolCallId) {
-        // 是否「会转后台」以描述符注册表为准（executePython、executeQuery），不再按名单硬编码。
+        // 是否「会转后台」以描述符注册表为准（executePython），不再按名单硬编码。
         if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL) {
             return rawToolCallId;
         }
@@ -331,9 +338,9 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         if (!needsDatasetRetryHint(output)) return output;
         String lower = output.toLowerCase();
         StringBuilder hint = new StringBuilder(output);
-        // 提示按实际工具名生成：executePython 与 executeQuery 共用这套 run 级编号约定。
+        // 提示按实际工具名生成：executePython 与 queryDataset 共用这套 run 级编号约定。
         hint.append("\n\n_retry_hint_: ").append(toolName).append(" failed because the run-level dataset_ids/manifest_ids are missing, invalid, or unavailable. ");
-        if ("executeQuery".equals(toolName)) {
+        if ("queryDataset".equals(toolName)) {
             hint.append(toolName).append(" expects current run-level integer dataset_ids, not raw dataset_id strings, paths, or scope hashes. ");
         } else {
             hint.append(toolName).append(" expects current run-level integer dataset_ids / manifest_ids, not raw dataset_id / manifest_id strings, paths, or scope hashes. ");
@@ -434,12 +441,13 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      */
     private void emitToolCallFinished(String toolCallId, String toolName, Map<String, Object> arguments,
                                       boolean success, String output, long durationMs) {
-        emitToolCallFinished(toolCallId, toolName, arguments, success, output, durationMs, false, null);
+        emitToolCallFinished(toolCallId, toolName, arguments, success, output, durationMs, false, null, 0L);
     }
 
     private void emitToolCallFinished(String toolCallId, String toolName, Map<String, Object> arguments,
                                       boolean success, String output, long durationMs,
-                                      boolean throttleRejected, String throttleLayer) {
+                                      boolean throttleRejected, String throttleLayer,
+                                      long weightLimitWaitMillis) {
         String runId = AgentContext.getRunId();
         String userId = AgentContext.getUserId();
         if (runId == null || userId == null) {
@@ -458,10 +466,16 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
              * 限流拒绝时工具没有真正执行，显式写 creditsConsumed=0，让
              * AgentCreditService 不按默认工具单价扣费；rejected_by_throttle /
              * throttle_layer 供前端与汇总侧区分「执行失败」与「限流拒绝」。
+             * weightLimitWaitMillis 写入 params，让排队等待时长能被观测到，
+             * 且不经 recordObservability，避免抬高 toolCalls。
              */
             payload.put("creditsConsumed", 0);
             payload.put("rejected_by_throttle", true);
             payload.put("throttle_layer", throttleLayer);
+            payload.put("weightLimitWaitMillis", weightLimitWaitMillis);
+            Map<String, Object> paramsWithWait = new HashMap<>(arguments == null ? Map.of() : arguments);
+            paramsWithWait.put("weightLimitWaitMillis", weightLimitWaitMillis);
+            payload.put("arguments", paramsWithWait);
         }
         String phase = AgentContext.getPhase();
         if (phase != null && !phase.isBlank()) {

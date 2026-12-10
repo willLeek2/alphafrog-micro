@@ -7,6 +7,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
+import world.willfrog.agent.platform.tools.ToolCreditRuleLookup;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
@@ -18,7 +19,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.lenient;
 
 /**
  * D07 AgentCreditService 限流/元工具 credit 过滤契约测试。
@@ -63,7 +64,12 @@ class AgentCreditServiceThrottleFilterTest {
         );
         ReflectionTestUtils.setField(service, "defaultToolCost", 1);
         ReflectionTestUtils.setField(service, "executePythonCost", 5);
-        when(modelCatalogService.resolveBaseRate(anyString())).thenReturn(0.0D);
+        ToolCreditRuleLookup.bind(name ->
+                "executePython".equalsIgnoreCase(name)
+                        ? ToolCreditRuleLookup.EXECUTE_PYTHON
+                        : ToolCreditRuleLookup.DEFAULT);
+        ToolCreditRuleLookup.bindExempt(name -> "checkParallelLimits".equals(name));
+        lenient().when(modelCatalogService.resolveBaseRate(anyString())).thenReturn(0.0D);
     }
 
     @Test
@@ -88,6 +94,16 @@ class AgentCreditServiceThrottleFilterTest {
         AgentRunEvent event = toolCallFinishedEvent(
                 "{\"tool_name\":\"checkParallelLimits\",\"cacheHit\":false}");
         assertEquals(0, service.calculateRunTotalCredits(run, List.of(event), ""));
+        assertEquals(true, ToolCreditRuleLookup.isCreditExempt("checkParallelLimits"));
+    }
+
+    @Test
+    void ordinaryTool_isNotCreditExempt() {
+        assertEquals(false, ToolCreditRuleLookup.isCreditExempt("getStockInfo"));
+        AgentRun run = emptyRun();
+        AgentRunEvent event = toolCallFinishedEvent(
+                "{\"tool_name\":\"getStockInfo\",\"cacheHit\":false}");
+        assertEquals(1, service.calculateRunTotalCredits(run, List.of(event), ""));
     }
 
     @Test
@@ -104,6 +120,13 @@ class AgentCreditServiceThrottleFilterTest {
         AgentRunEvent event = toolCallFinishedEvent(
                 "{\"tool_name\":\"executePython\",\"cacheHit\":false}");
         assertEquals(5, service.calculateRunTotalCredits(run, List.of(event), ""));
+    }
+
+    @Test
+    void calculateToolCreditsForRule_usesExecutePythonTier() {
+        assertEquals(5, service.calculateToolCreditsForRule(ToolCreditRuleLookup.EXECUTE_PYTHON, false));
+        assertEquals(1, service.calculateToolCreditsForRule(ToolCreditRuleLookup.DEFAULT, false));
+        assertEquals(0, service.calculateToolCreditsForRule(ToolCreditRuleLookup.EXECUTE_PYTHON, true));
     }
 
     @Test

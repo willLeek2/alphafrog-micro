@@ -19,7 +19,8 @@ import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
@@ -92,7 +93,7 @@ class ToolRouterRegistryConsistencyTest {
                 mock(RagTools.class),
                 mock(SearchTools.class),
                 mock(PythonSandboxTools.class),
-                mock(SqlQueryTools.class),
+                mock(DatasetQueryTools.class), mock(MarketDbQueryTools.class),
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
@@ -154,13 +155,15 @@ class ToolRouterRegistryConsistencyTest {
         when(ragTools.ragSearch(anyString(), anyString(), anyString(), anyString(), anyInt())).thenReturn(okJson("ragSearch"));
         when(ragTools.loadDocument(anyString())).thenReturn(okJson("loadDocument"));
 
-        SearchTools searchTools = spy(new SearchTools(new ObjectMapper(), null));
+        SearchTools searchTools = spy(new SearchTools(new ObjectMapper()));
         doReturn(okJson("searchWeb")).when(searchTools).searchWebPrepared(any());
 
         PythonSandboxTools pythonSandboxTools = mock(PythonSandboxTools.class);
         when(pythonSandboxTools.executePython(anyString(), anyString(), anyString(), anyString(), any())).thenReturn(okJson("executePython"));
-        SqlQueryTools sqlQueryTools = mock(SqlQueryTools.class);
-        when(sqlQueryTools.executeQuery(any(), any(), any())).thenReturn(okJson("executeQuery"));
+        DatasetQueryTools datasetQueryTools = mock(DatasetQueryTools.class);
+        when(datasetQueryTools.queryDataset(any(), any(), any())).thenReturn(okJson("queryDataset"));
+        MarketDbQueryTools marketDbQueryTools = mock(MarketDbQueryTools.class);
+        when(marketDbQueryTools.queryMarketDb(any(), any())).thenReturn(okJson("queryMarketDb"));
 
         FinanceMethodTools financeMethodTools = mock(FinanceMethodTools.class);
         when(financeMethodTools.resolveFinanceMethods(anyString(), anyString())).thenReturn(okJson("resolveFinanceMethods"));
@@ -191,7 +194,8 @@ class ToolRouterRegistryConsistencyTest {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 financeMethodTools,
                 loadToolGuideTool,
                 listMyDataTool,
@@ -212,6 +216,8 @@ class ToolRouterRegistryConsistencyTest {
     private Map<String, Object> toolSpecificParams(String toolName) {
         return switch (toolName) {
             case "executePython" -> Map.of("code", "print(1)");
+            case "queryDataset" -> Map.of("sql", "SELECT 1", "dataset_ids", "1", "product_tier", "INTERACTIVE");
+            case "queryMarketDb" -> Map.of("sql", "SELECT 1", "product_tier", "INTERACTIVE");
             case "searchWeb" -> Map.of("query", "q");
             case "getStockDaily", "getIndexDaily", "getOffExchangeAssetDaily",
                  "getEtfAdj", "getListedAssetShareSize" -> Map.of("tsCode", "000001.SZ", "startDateStr", "20240101", "endDateStr", "20240105");

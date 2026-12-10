@@ -54,7 +54,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
         dispatcher.requiresOperationId = true;
         model.enqueue(AiMessage.from(List.of(
                 toolCall("call-a", "executePython", "{}"),
-                toolCall("call-b", "executeQuery", "{}"))));
+                toolCall("call-b", "executePython", "{}"))));
         AcceptanceReleasePolicy policy =
                 AcceptanceReleasePolicy.parse("fx-1",
                                 "{\"rules\":[{\"for\":{\"planGeneration\":3,\"nodeId\":\"todo_1\",\"nodeAttempt\":0,\"segmentSequence\":0,\"modelTurn\":0,\"memberSeq\":0},"
@@ -120,12 +120,12 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
                 """, objectMapper).orElseThrow();
 
         dispatcher.requiresOperationId = true;
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executePython", "{}"))));
         long firstGroup = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) executor.executeSegment(
                 segment(segmentIdentity(0), startPayload(), List.of(), policy))).groupId();
 
         // 下一段：模型又用了同一个编号 call-a。
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executePython", "{}"))));
         long secondGroup = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) executor.executeSegment(
                 segment(segmentIdentity(1), startPayload(), List.of(), policy))).groupId();
 
@@ -147,7 +147,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
                 {"rules":[{"for":{"planGeneration":3,"nodeId":"todo_1","nodeAttempt":0,"segmentSequence":0,"modelTurn":0,"memberSeq":0},"fail":"这个节点上这条按失败算"}]}
                 """, objectMapper).orElseThrow();
         dispatcher.requiresOperationId = true;
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executePython", "{}"))));
 
         long otherNode = ((DualPoolWaitGroupNodeExecutor.Outcome.Suspended) executor.executeSegment(
                 segment(new NodeWorkItemIdentity(RUN_ID, GENERATION, "todo_2", 0, 0), startPayload(),
@@ -295,7 +295,7 @@ class DualPoolWaitGroupNodeExecutorAcceptanceTest extends DualPoolWaitGroupNodeE
     @Test
     void aFailureRuleOnAnInPlaceMemberAppliesWhenTheMemberIsWritten() {
         dispatcher.requiresOperationId = true;
-        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executeQuery", "{}"))));
+        model.enqueue(AiMessage.from(List.of(toolCall("call-a", "executePython", "{}"))));
         AcceptanceReleasePolicy policy =
                 AcceptanceReleasePolicy.parse("fx-1",
                                 "{\"rules\":[{\"for\":{\"planGeneration\":3,\"nodeId\":\"todo_1\","

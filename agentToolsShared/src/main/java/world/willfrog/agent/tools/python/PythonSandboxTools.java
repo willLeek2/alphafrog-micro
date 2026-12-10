@@ -980,7 +980,7 @@ public class PythonSandboxTools {
             List<AgentRunDatasetEntry> resolved,
             List<Map<String, Object>> illegal,
             boolean allowEmptyTokens) {
-        // 解析归集语义与 executeQuery 共用 RunLevelIdResolver，这里只留委托。
+        // 解析归集语义与 queryDataset 共用 RunLevelIdResolver，这里只留委托。
         RunLevelIdResolver.resolveRunLevelNumbers(tokens, registry, runId, kind, resolved, illegal, allowEmptyTokens);
     }
 
@@ -1255,7 +1255,7 @@ public class PythonSandboxTools {
      * 会去重并保持首次出现顺序，避免重复挂载同一 dataset。
      */
     private String[] parseDatasetIds(String datasetIds) {
-        // 拆分语义与 executeQuery 共用 RunLevelIdResolver.parseIds，这里只留委托。
+        // 拆分语义与 queryDataset 共用 RunLevelIdResolver.parseIds，这里只留委托。
         return RunLevelIdResolver.parseIds(datasetIds);
     }
 

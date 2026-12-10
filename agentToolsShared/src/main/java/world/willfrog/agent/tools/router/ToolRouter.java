@@ -30,7 +30,8 @@ import world.willfrog.agent.tools.compaction.ToolOutputCompactionService;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
@@ -122,8 +123,10 @@ public class ToolRouter {
     private final SearchTools searchTools;
     /** Python 沙箱执行工具集（executePython） */
     private final PythonSandboxTools pythonSandboxTools;
-    /** SQL 取数工具集（executeQuery）：沙箱内固定 DuckDB 运行器 */
-    private final SqlQueryTools sqlQueryTools;
+    /** 数据集统计工具集（queryDataset）：进程内 DuckDB 执行 */
+    private final DatasetQueryTools datasetQueryTools;
+    /** 管理员行情库查询工具集（queryMarketDb）：只读 PostgreSQL 同步执行 */
+    private final MarketDbQueryTools marketDbQueryTools;
     /** 金融方法建议工具（resolveFinanceMethods），只读建议工具。 */
     private final FinanceMethodTools financeMethodTools;
     /** 平台工具指南加载工具（loadToolGuide） */
@@ -250,12 +253,14 @@ public class ToolRouter {
             String errorResult = invocationError(toolName, "Simulated failure for stress test");
             recordObservability(toolName, params, errorResult, 0, false, null);
             getOrCreateToolCallTimer(nvl(toolName)).record(0, TimeUnit.MILLISECONDS);
+            // 压测注入失败没有调用真实工具，防重计数不算这次。
             return ToolInvocationResult.builder()
                     .output(errorResult)
                     .outputPrompt(classified ? PromptText.runtimeData(errorResult) : null)
                     .success(false)
                     .durationMs(0)
                     .cacheMeta(null)
+                    .executed(false)
                     .build();
         }
 
@@ -269,7 +274,10 @@ public class ToolRouter {
             // toolCalls 预算按“模型发起了一次工具调用”计数，但真实资源占用可能远大于 1：
             // 例如批量行情查询一次请求里带多个资产，executePython 会占用沙箱工作线程。
             // WeightLease 让这些工具按有效权重参与限流，同时保持对模型暴露的工具调用次数语义不变。
+            // tryAcquire 内部会排队；失败时拿不到 WeightLease，用本次调用耗时作为排队等待毫秒。
+            long acquireStartedNanos = System.nanoTime();
             Optional<ToolWeightedLimitService.WeightLease> acquired = toolWeightedLimitService.tryAcquire(toolName, params);
+            long acquireWaitMillis = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - acquireStartedNanos));
             if (acquired.isEmpty()) {
                 int effectiveWeight = toolWeightedLimitService.previewEffectiveWeight(toolName, params);
                 PromptText rejection = classified ? prompts().weightLimit(toolName, effectiveWeight)
@@ -281,20 +289,26 @@ public class ToolRouter {
                  * 判定额度；权重层拒绝用独立的低基数 Micrometer 计数观测
                  * （tool.call.throttle.rejected{toolName, layer=weight_limit}），
                  * 与成功调用累加器完全分离。throttleRejected 标记随结果传给 executor，
-                 * 由其在 TOOL_CALL_FINISHED payload 写 creditsConsumed=0。
+                 * 由其在 TOOL_CALL_FINISHED payload 写 creditsConsumed=0，
+                 * 并把排队等待毫秒写进 FINISHED 的 params。
                  */
                 getOrCreateThrottleRejectionCounter(nvl(toolName), "weight_limit").increment();
                 return ToolInvocationResult.builder()
                         .output(errorResult)
                         .outputPrompt(classified ? rejection : null)
                         .success(false)
-                        .durationMs(0)
+                        .durationMs(acquireWaitMillis)
                         .cacheMeta(null)
                         .throttleRejected(true)
+                        .executed(false)
+                        .weightLimitWaitMillis(acquireWaitMillis)
                         .build();
             }
             weightLease = acquired;
         }
+        long weightLimitWaitMillis = weightLease
+                .map(ToolWeightedLimitService.WeightLease::waitMillis)
+                .orElse(0L);
 
         try {
         Map<String, Object> originalParams = params == null ? Map.of() : new LinkedHashMap<>(params);
@@ -344,7 +358,7 @@ public class ToolRouter {
         // AgentRunObservabilityService 会把大输出拆到 Redis detail blob，snapshot 中只保留安全索引。
         // checkParallelLimits 是工具目录自检，不计入 run 级 tool_calls 预算/统计，也不提供展开详情。
         if (!"checkParallelLimits".equals(toolName)) {
-            Map<String, Object> observed = actualParams;
+            Map<String, Object> observed;
             if ("searchWeb".equals(toolName)) {
                 // 服务端单独组装观测对象，缓存及搜索请求使用各自参数。
                 observed = new LinkedHashMap<>(originalParams);
@@ -357,7 +371,10 @@ public class ToolRouter {
                     observed.put("experiment", source);
                     observed.put("preparation_error_code", preparationFailure.error().getCode());
                 }
+            } else {
+                observed = new LinkedHashMap<>(actualParams == null ? Map.of() : actualParams);
             }
+            observed.put("weightLimitWaitMillis", weightLimitWaitMillis);
             recordObservability(toolName, observed, observabilityResult, durationMs, success, cacheMeta);
         }
 
@@ -377,6 +394,7 @@ public class ToolRouter {
                 .success(success)
                 .durationMs(durationMs)
                 .cacheMeta(cacheMeta)
+                .executed(!isUnexecutedResult(result))
                 .build();
         } finally {
             weightLease.ifPresent(ToolWeightedLimitService.WeightLease::release);
@@ -550,21 +568,33 @@ public class ToolRouter {
     }
 
     /**
-     * executeQuery 的参数归集：sql / dataset_ids / product_tier 三个参数，
+     * queryDataset 的参数归集：sql / dataset_ids / product_tier 三个参数，
      * 别名兼容（argN 与驼峰）与 executePython 保持同一层处理。
      */
-    private PromptText invokeExecuteQuery(Map<String, Object> params, boolean classified) {
-        return selectOutput(classified, () -> sqlQueryTools.executeQuery(
+    private PromptText invokeQueryDataset(Map<String, Object> params, boolean classified) {
+        return selectOutput(classified, () -> datasetQueryTools.queryDataset(
                 str(params.get("sql"), params.get("arg0")),
                 str(params.get("dataset_ids"), params.get("datasetIds"), params.get("arg1")),
-                str(params.get("product_tier"), params.get("productTier"), params.get("arg2")),
-                str(params.get("query_target"), params.get("queryTarget"), params.get("arg3"))
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg2"))
         ),
-                () -> sqlQueryTools.executeQueryPrompt(
+                () -> datasetQueryTools.queryDatasetPrompt(
                 str(params.get("sql"), params.get("arg0")),
                 str(params.get("dataset_ids"), params.get("datasetIds"), params.get("arg1")),
-                str(params.get("product_tier"), params.get("productTier"), params.get("arg2")),
-                str(params.get("query_target"), params.get("queryTarget"), params.get("arg3"))
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg2"))
+        ));
+    }
+
+    /**
+     * queryMarketDb 的参数归集：sql / product_tier 两个参数，别名兼容同上。
+     */
+    private PromptText invokeQueryMarketDb(Map<String, Object> params, boolean classified) {
+        return selectOutput(classified, () -> marketDbQueryTools.queryMarketDb(
+                str(params.get("sql"), params.get("arg0")),
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg1"))
+        ),
+                () -> marketDbQueryTools.queryMarketDbPrompt(
+                str(params.get("sql"), params.get("arg0")),
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg1"))
         ));
     }
 
@@ -607,7 +637,7 @@ public class ToolRouter {
             // 能力校验：searchWeb 必须显式开启 webSearch 能力，否则返回不可用响应
             if ("searchWeb".equals(toolName) && !AgentContext.isWebSearchEnabled()) {
                 // webSearch 是按 run 配置开放的能力，不是全局默认工具。
-                // 这里返回结构化不可用结果，让模型知道不能继续依赖搜索，而不是抛异常中断整个 run。
+                // 能力关闭时工具没有执行；invokeWithMeta 组装结果时会把 executed 标为 false。
                 result = PromptText.runtimeData(writeJson(Map.of(
                         "ok", false,
                         "tool", "searchWeb",
@@ -794,8 +824,8 @@ public class ToolRouter {
                 ));
                 case "getEtfAdj" -> {
                     if (!isAdjFactorEnabled()) {
-                        // ETF 复权因子是可灰度关闭的功能。禁用时返回标准 JSON，
-                        // 保证前端和 LLM 都能读到明确的 CAPABILITY_DISABLED，而不是把它当作服务异常。
+                        // ETF 复权因子关闭时返回 CAPABILITY_DISABLED；工具没有执行，
+                        // invokeWithMeta 组装结果时会把 executed 标为 false。
                         yield PromptText.runtimeData(writeJson(Map.of(
                                 "ok", false,
                                 "tool", "getEtfAdj",
@@ -894,7 +924,8 @@ public class ToolRouter {
                         str(params.get("context"), params.get("arg1"))
                 ));
                 case "executePython" -> invokeExecutePython(params, classified);
-                case "executeQuery" -> invokeExecuteQuery(params, classified);
+                case "queryDataset" -> invokeQueryDataset(params, classified);
+                case "queryMarketDb" -> invokeQueryMarketDb(params, classified);
                 case "loadToolGuide" -> selectOutput(classified, () -> loadToolGuideTool.loadToolGuide(
                         str(params.get("topic"), params.get("arg0"))
                 ),
@@ -1281,6 +1312,24 @@ public class ToolRouter {
     }
 
     /**
+     * 结果信封表示这次调用没有执行工具，防重计数不算。
+     * 当前包括能力关闭（{@code CAPABILITY_DISABLED}）和行情只读库不可用（{@code MARKET_DB_UNAVAILABLE}）。
+     * 这两个错误码只在工具没有执行时返回。
+     */
+    private boolean isUnexecutedResult(String result) {
+        if (result == null || result.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(result);
+            String code = node.path("error").path("code").asText();
+            return "CAPABILITY_DISABLED".equals(code) || "MARKET_DB_UNAVAILABLE".equals(code);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
      * 构建 "工具不支持" 的标准失败响应。
      */
     private String unsupported(String toolName) {
@@ -1442,5 +1491,21 @@ public class ToolRouter {
          * throttle_layer=lc4j_semaphore。
          */
         private boolean throttleRejected;
+        /**
+         * 工具是否真正执行。限流拒绝、能力关闭、行情库不可用、压测注入失败为 false。
+         * 未设置时视为已执行，避免旧 builder 漏写后防重次数全不算。
+         */
+        @lombok.Getter(lombok.AccessLevel.NONE)
+        private Boolean executed;
+        /**
+         * 权重限流排队等待毫秒。限流拒绝时由 Router 填入，executor 写入
+         * TOOL_CALL_FINISHED 的 params；不经 recordObservability，避免抬高 toolCalls。
+         */
+        private long weightLimitWaitMillis;
+
+        /** 未设置视为已执行。 */
+        public boolean isExecuted() {
+            return executed == null || Boolean.TRUE.equals(executed);
+        }
     }
 }

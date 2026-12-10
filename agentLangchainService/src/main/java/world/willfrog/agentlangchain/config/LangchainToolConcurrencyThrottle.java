@@ -5,18 +5,20 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agentlangchain.execution.ToolThrottleResult;
 
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
+import world.willfrog.agent.tools.registry.AgentToolRegistry.ToolDeclaration;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 用公平 {@link Semaphore} 限制 executePython 的前台并发。
+ * 用公平 {@link Semaphore} 限制登记表里 {@code concurrencyThrottled=true} 的工具前台并发。
  *
- * <p>当前 allowlist 固定为 executePython，其他工具直接通过。permit 的作用范围是工具
+ * <p>当前只有 executePython 登记为需要闸门，其他工具直接通过。permit 的作用范围是工具
  * 调用入口，数据库里的持久容量预留由其他机制负责，同步工具也不会因此自动获得
  * 后台恢复能力。等待时间、超时数和执行耗时按工具累计，供观测与后续自适应使用。</p>
  *
@@ -30,7 +32,6 @@ import java.util.concurrent.atomic.AtomicLong;
 public class LangchainToolConcurrencyThrottle {
 
     private final boolean enabled;
-    private final Set<String> throttledTools;
     private final Semaphore semaphore;
     private final long timeoutSeconds;
     private final int maxPermits;
@@ -49,8 +50,6 @@ public class LangchainToolConcurrencyThrottle {
         this.enabled = enabled;
         this.timeoutSeconds = timeoutSeconds;
         this.maxPermits = Math.max(1, maxConcurrent);
-        // 当前固定只匹配 executePython 这一个工具名。
-        this.throttledTools = Set.of("executePython");
         this.semaphore = new Semaphore(this.maxPermits, true); // 公平模式按等待顺序发 permit。
     }
 
@@ -60,7 +59,7 @@ public class LangchainToolConcurrencyThrottle {
      * @return 只有真正取得 permit 时 acquired 才为 true；调用 release 前必须检查该标志。
      */
     public ToolThrottleResult tryAcquire(String toolName) {
-        if (!enabled || !throttledTools.contains(toolName)) {
+        if (!enabled || !isConcurrencyThrottled(toolName)) {
             return ToolThrottleResult.notThrottled(toolName);
         }
 
@@ -133,6 +132,20 @@ public class LangchainToolConcurrencyThrottle {
         metrics.put("execMsTotal", toLongMap(execMsTotal));
         metrics.put("execCount", toLongMap(execCount));
         return metrics;
+    }
+
+    /**
+     * 按工具登记表判断是否纳入前台并发闸门。未登记返回 false。
+     */
+    public static boolean isConcurrencyThrottled(String toolName) {
+        return AgentToolRegistry.find(toolName)
+                .map(ToolDeclaration::concurrencyThrottled)
+                .orElse(false);
+    }
+
+    /** 直接读一条声明上的并发闸门成员标记。 */
+    public static boolean isConcurrencyThrottled(ToolDeclaration declaration) {
+        return declaration != null && declaration.concurrencyThrottled();
     }
 
     private static Map<String, Long> toLongMap(Map<String, AtomicLong> source) {

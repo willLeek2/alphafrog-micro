@@ -231,21 +231,6 @@ public class AgentModelCatalogService {
         return new ArrayList<>(deduplicated);
     }
 
-    private List<AgentLlmProperties.JudgeRoute> chooseRoutes(AgentLlmProperties base, AgentLlmProperties local) {
-        List<AgentLlmProperties.JudgeRoute> localRoutes = local == null || local.getRuntime() == null
-                || local.getRuntime().getJudge() == null
-                ? List.of()
-                : local.getRuntime().getJudge().getRoutes();
-        if (localRoutes != null && !localRoutes.isEmpty()) {
-            return localRoutes;
-        }
-        List<AgentLlmProperties.JudgeRoute> baseRoutes = base == null || base.getRuntime() == null
-                || base.getRuntime().getJudge() == null
-                ? List.of()
-                : base.getRuntime().getJudge().getRoutes();
-        return baseRoutes == null ? List.of() : baseRoutes;
-    }
-
     /**
      * 从 endpoints 下的 models 中收集模型元信息。
      */

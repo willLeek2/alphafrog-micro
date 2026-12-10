@@ -8,7 +8,8 @@ import java.util.Map;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.docs.DocumentToolPromptPreparation;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataPromptPolicy;
@@ -32,7 +33,8 @@ public final class ToolPromptTestFixture {
             ReflectionTestUtils.setField(tool, "promptPolicy", new MarketDataPromptPolicy(reader));
         } else if (tool instanceof RereadToolHandler || tool instanceof RagTools || tool instanceof LoadToolGuideTool) {
             ReflectionTestUtils.setField(tool, "promptPreparation", new DocumentToolPromptPreparation(reader));
-        } else if (tool instanceof PythonSandboxTools || tool instanceof SqlQueryTools) {
+        } else if (tool instanceof PythonSandboxTools || tool instanceof DatasetQueryTools
+                || tool instanceof MarketDbQueryTools) {
             ReflectionTestUtils.setField(tool, "promptTexts", new ProducerPromptTexts(reader));
             if (tool instanceof PythonSandboxTools) {
                 ReflectionTestUtils.setField(tool, "terminalPromptTexts",

@@ -145,29 +145,6 @@ class LangchainNodeToolDispatcherTest {
                         .isEqualTo("wait_group_member_operation_identity_mismatch"));
     }
 
-    @Test
-    void anExecuteQueryMemberIsDispatchedWithThePersistedOperationIdentity() {
-        String expectedOperationId = queryExpectedOperationId();
-        AtomicReference<WaitGroupMemberExecutionContext.Snapshot> seen = new AtomicReference<>();
-        executors.put(ToolJobAnchor.EXECUTE_QUERY_TOOL, (request, memoryId) -> {
-            seen.set(WaitGroupMemberExecutionContext.current());
-            throw new WaitGroupMemberPendingException(
-                    proof(expectedOperationId, "task-q"), "沙箱任务已交出");
-        });
-
-        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatch(queryRequest());
-
-        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Pending.class,
-                pending -> {
-                    assertThat(pending.operationId()).isEqualTo(expectedOperationId);
-                    assertThat(pending.taskId()).isEqualTo("task-q");
-                });
-        assertThat(seen.get()).as("派发期间工具层能看到成员上下文").isNotNull();
-        assertThat(seen.get().expectedOperationId()).isEqualTo(expectedOperationId);
-        assertThat(WaitGroupMemberExecutionContext.current())
-                .as("派发结束后上下文必须恢复，不能留给同一线程上的下一次调用").isNull();
-    }
-
     // ==================== 同步工具与失败 ====================
 
     @Test
@@ -435,17 +412,6 @@ class LangchainNodeToolDispatcherTest {
     }
 
     // ==================== 测试脚手架 ====================
-
-    private NodeToolDispatcher.DispatchRequest queryRequest() {
-        return new NodeToolDispatcher.DispatchRequest(RUN_ID, SEGMENT, 77L, 2, MEMBER_IDENTITY,
-                "call-q", ToolJobAnchor.EXECUTE_QUERY_TOOL, "{}");
-    }
-
-    private String queryExpectedOperationId() {
-        String durableCallId = DurableToolCallIds.forTool(
-                ToolJobAnchor.EXECUTE_QUERY_TOOL, "call-q", SEGMENT);
-        return new DataAnalysisOperationIdentity(RUN_ID, durableCallId, 1).operationId();
-    }
 
     private NodeToolDispatcher.InlineDispatchRequest inlineRequest(int callIndex, String callId, String toolName) {
         return new NodeToolDispatcher.InlineDispatchRequest(RUN_ID, SEGMENT, 0, callIndex, callId,

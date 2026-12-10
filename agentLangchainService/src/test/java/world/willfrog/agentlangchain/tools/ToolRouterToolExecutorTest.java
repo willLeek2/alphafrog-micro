@@ -50,11 +50,13 @@ class ToolRouterToolExecutorTest {
         // 设置 AgentContext
         AgentContext.setRunId("run-123");
         AgentContext.setUserId("user-456");
+        LangchainRepeatedToolCallContext.clear();
     }
 
     @AfterEach
     void tearDown() {
         AgentContext.clear();
+        LangchainRepeatedToolCallContext.clear();
     }
 
     @Test

@@ -868,9 +868,6 @@
         hashtextextended 返回 64 位，避免 hashtext 的 32 位碰撞。
         用 SELECT 1 包一层，是因为 pg_advisory_xact_lock 返回 void，MyBatis 不能把它当成 int 读。
     -->
-    <select id="lockExecuteQuerySession" resultType="int">
-        SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(#{userId}, 0))) AS acquired
-    </select>
 
     <update id="casUpdateStatus">
         UPDATE alphafrog_agent_run
