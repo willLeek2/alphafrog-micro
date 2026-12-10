@@ -848,6 +848,20 @@ public class MarketDataTools {
                         Map.of("start_date", normalizedStart, "end_date", normalizedEnd));
             }
 
+            List<String> headers = new ArrayList<>(DAILY_DATASET_HEADERS);
+            String stableTsCode = buildAdvancedStableIdentity(request.getCanonicalQuery(), stockCodes);
+            if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
+                Optional<DatasetRegistry.DatasetMeta> reused = datasetRegistry.findReusable(
+                        "stock_daily_advanced", stableTsCode, normalizedStart, normalizedEnd, headers);
+                if (reused.isPresent()) {
+                    return okPrompt("getExchangeAssetDaily", advancedDailyResponse(
+                            datasetDataFromMeta(stableTsCode, normalizedStart, normalizedEnd, headers, reused.get()),
+                            stockCodes,
+                            request,
+                            reused.get().getRowCount()));
+                }
+            }
+
             AdvancedDailyFetchResult fetchResult = fetchStockDailyForCodes(
                     stockCodes, normalizedStart, normalizedEnd);
             if (!fetchResult.errors().isEmpty()) {
@@ -860,21 +874,22 @@ public class MarketDataTools {
                         Map.of("matched_stocks", stockCodes));
             }
 
-            List<String> headers = new ArrayList<>(DAILY_DATASET_HEADERS);
             String datasetId = writeAdvancedDailyDataset(
                     "stock_daily_advanced", request.getCanonicalQuery(), stockCodes, normalizedStart, normalizedEnd, headers, fetchResult.items());
-            Map<String, Object> data = new LinkedHashMap<>();
-            data.put("mode", "advanced");
-            data.put("asset_type", "stock");
-            data.put("row_count", fetchResult.items().size());
-            data.put("dataset_id", nvl(datasetId));
-            data.put("dataset_ids", datasetId == null || datasetId.isBlank() ? List.of() : List.of(datasetId));
-            data.put("matched_stocks", stockCodes);
-            data.put("matched_stock_count", stockCodes.size());
-            data.put("start_date", normalizedStart);
-            data.put("end_date", normalizedEnd);
-            data.put("conditions_meta", request.getCanonicalQuery().get("conditions"));
-            return okPrompt("getExchangeAssetDaily", data);
+            List<Map<String, Object>> previewRows = selectDailyResultRows(
+                    stockDailyPreviewRows(fetchResult.items(), List.of()));
+            Map<String, Object> data = datasetData(
+                    stableTsCode,
+                    normalizedStart,
+                    normalizedEnd,
+                    headers,
+                    datasetId,
+                    fetchResult.items().size(),
+                    datasetWriter.isEnabled() ? "created" : "inline",
+                    false,
+                    previewRows);
+            return okPrompt("getExchangeAssetDaily", advancedDailyResponse(
+                    data, stockCodes, request, fetchResult.items().size()));
         } catch (AdvancedSearchException e) {
             return failPrompt("getExchangeAssetDaily", e.getCode(), e.getMessage(), Map.of());
         } catch (Exception e) {
@@ -2158,7 +2173,7 @@ public class MarketDataTools {
         return List.copyOf(allRows.subList(0, Math.min(DAILY_PREVIEW_ROW_LIMIT, allRows.size())));
     }
 
-    private Map<String, Object> datasetData(String tsCode,
+    Map<String, Object> datasetData(String tsCode,
                                             String startDate,
                                             String endDate,
                                             List<String> fields,
@@ -2206,7 +2221,7 @@ public class MarketDataTools {
         }
     }
 
-    private Map<String, Object> datasetDataFromMeta(String tsCode,
+    Map<String, Object> datasetDataFromMeta(String tsCode,
                                                     String requestedStartDate,
                                                     String requestedEndDate,
                                                     List<String> fields,
@@ -2843,9 +2858,8 @@ public class MarketDataTools {
      * {@code dataset_id} 由 {@link DatasetWriter} 生成（格式含 runId 前缀和 UUID），
      * 与内部 group identity 是不同概念。</p>
      *
-     * <p><b>注意</b>：当前实现不隐式复用已有 dataset（每次调用都会生成新的 datasetId
-     * 并写入）。stable identity 的作用是避免相同条件+相同成员集合因调用时机不同而
-     * 产生不同的 registry meta 路径。</p>
+     * <p>调用方在写入前按同一 {@code stableTsCode} 查询登记表；命中则跳过本方法。
+     * stable identity 让写盘与登记指向同一路径。</p>
      */
     private String writeAdvancedDailyDataset(String datasetKind,
                                              Map<String, Object> canonicalQuery,
@@ -2872,6 +2886,19 @@ public class MarketDataTools {
             datasetRegistry.registerDataset(datasetKind, stableTsCode, startDateStr, endDateStr, headers, datasetId, items.size());
         }
         return datasetId;
+    }
+
+    private Map<String, Object> advancedDailyResponse(Map<String, Object> data,
+                                                      List<String> stockCodes,
+                                                      AdvancedSearchRequest request,
+                                                      int rowCount) {
+        data.put("mode", "advanced");
+        data.put("asset_type", "stock");
+        data.put("row_count", rowCount);
+        data.put("matched_stocks", stockCodes);
+        data.put("matched_stock_count", stockCodes.size());
+        data.put("conditions_meta", request.getCanonicalQuery().get("conditions"));
+        return data;
     }
 
     /**

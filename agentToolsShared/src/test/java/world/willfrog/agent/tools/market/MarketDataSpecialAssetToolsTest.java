@@ -6,6 +6,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.SetOperations;
@@ -22,9 +23,12 @@ import world.willfrog.alphafrogmicro.domestic.idl.DomesticStockService;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticStkAhByTsCodeAndDateRangeResponse;
 import world.willfrog.alphafrogmicro.domestic.idl.StkAhItem;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.StringJoiner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -55,6 +59,9 @@ class MarketDataSpecialAssetToolsTest {
     private DatasetWriter datasetWriter;
     private DatasetRegistry datasetRegistry;
     private MarketDataSpecialAssetTools tools;
+
+    @TempDir
+    Path tempDir;
 
     @BeforeEach
     void setUp() {
@@ -226,6 +233,110 @@ class MarketDataSpecialAssetToolsTest {
         assertEquals(expectedMetaKey, getKeyCaptor.getValue());
         assertEquals(expectedMetaKey, setKeyCaptor.getValue());
         assertEquals(getKeyCaptor.getValue(), setKeyCaptor.getValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void cbDailyCreatedKeepsAllPreviewRowsWhenAtMost100() throws Exception {
+        when(datasetRegistry.findReusable(eq("cb_daily"), eq("110059.SH"),
+                eq("20240101"), eq("20240331"), eq(CB_DAILY_HEADERS)))
+                .thenReturn(Optional.empty());
+        when(datasetWriter.writeDataset(eq("cb_daily"), anyString(), eq("110059.SH"),
+                eq("20240101"), eq("20240331"), anyList(), eq(CB_DAILY_HEADERS), any()))
+                .thenReturn("ds-cb-100");
+        when(stockService.getCbDailyByTsCodeAndDateRange(any()))
+                .thenReturn(cbDailyResponse(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT));
+
+        Map<String, Object> data = dataOf(parse(tools.getSpecialAssetDaily(
+                "110059.SH", "cb", "20240101", "20240331")));
+
+        assertEquals("created", data.get("source"));
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT, preview.size());
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        assertEquals(20240102L + MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT - 1,
+                ((Number) preview.get(preview.size() - 1).get("trade_date")).longValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void cbDailyCreatedKeepsTenPreviewRowsWhenAtLeast101() throws Exception {
+        when(datasetRegistry.findReusable(eq("cb_daily"), eq("110059.SH"),
+                eq("20240101"), eq("20240331"), eq(CB_DAILY_HEADERS)))
+                .thenReturn(Optional.empty());
+        when(datasetWriter.writeDataset(eq("cb_daily"), anyString(), eq("110059.SH"),
+                eq("20240101"), eq("20240331"), anyList(), eq(CB_DAILY_HEADERS), any()))
+                .thenReturn("ds-cb-101");
+        when(stockService.getCbDailyByTsCodeAndDateRange(any()))
+                .thenReturn(cbDailyResponse(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1));
+
+        Map<String, Object> data = dataOf(parse(tools.getSpecialAssetDaily(
+                "110059.SH", "cb", "20240101", "20240331")));
+
+        assertEquals("created", data.get("source"));
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        assertEquals(20240111L, ((Number) preview.get(9).get("trade_date")).longValue());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void cbDailyReuseReadsPreviewRowsFromPersistedCsv() throws Exception {
+        int totalRows = MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1;
+        writeCbCsv("110059.SH.csv", totalRows);
+        DatasetRegistry.DatasetMeta meta = DatasetRegistry.DatasetMeta.builder()
+                .datasetId("ds-cb-reuse")
+                .rowCount(totalRows)
+                .startDate("20240101")
+                .endDate("20240331")
+                .path(tempDir.toString())
+                .dataFileName("110059.SH.csv")
+                .columns(CB_DAILY_HEADERS)
+                .build();
+        when(datasetRegistry.findReusable(eq("cb_daily"), eq("110059.SH"),
+                eq("20240101"), eq("20240331"), eq(CB_DAILY_HEADERS)))
+                .thenReturn(Optional.of(meta));
+
+        Map<String, Object> data = dataOf(parse(tools.getSpecialAssetDaily(
+                "110059.SH", "cb", "20240101", "20240331")));
+
+        assertEquals("reused", data.get("source"));
+        assertEquals(totalRows, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = (List<Map<String, Object>>) data.get("preview_rows");
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+        assertEquals("110059.SH", preview.get(0).get("ts_code"));
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        verify(stockService, never()).getCbDailyByTsCodeAndDateRange(any());
+        verify(datasetWriter, never()).writeDataset(eq("cb_daily"), anyString(), anyString(),
+                anyString(), anyString(), anyList(), anyList(), any());
+    }
+
+    private DomesticCbDailyByTsCodeAndDateRangeResponse cbDailyResponse(int rows) {
+        DomesticCbDailyByTsCodeAndDateRangeResponse.Builder builder =
+                DomesticCbDailyByTsCodeAndDateRangeResponse.newBuilder();
+        for (int i = 0; i < rows; i++) {
+            builder.addItems(CbDailyItem.newBuilder()
+                    .setTsCode("110059.SH")
+                    .setTradeDate(20240102L + i)
+                    .setClose(128.5)
+                    .setPremium("1.2")
+                    .build());
+        }
+        return builder.build();
+    }
+
+    private Path writeCbCsv(String fileName, int totalRows) throws Exception {
+        Path csv = tempDir.resolve(fileName);
+        StringJoiner lines = new StringJoiner("\n");
+        lines.add(String.join(",", CB_DAILY_HEADERS));
+        for (int i = 0; i < totalRows; i++) {
+            lines.add("110059.SH," + (20240102L + i) + ",,,,128.5,,,,,1.2");
+        }
+        Files.writeString(csv, lines + "\n");
+        return csv;
     }
 
     private Map<String, Object> parse(String json) throws Exception {
