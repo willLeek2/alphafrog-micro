@@ -14,7 +14,8 @@ import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -102,7 +103,8 @@ class ToolRouterFlexibleDatasetIdTest {
                 mock(RagTools.class),
                 mock(SearchTools.class),
                 pythonSandboxTools,
-                mock(SqlQueryTools.class),
+                mock(DatasetQueryTools.class),
+                mock(MarketDbQueryTools.class),
                 mock(FinanceMethodTools.class),
                 loadToolGuideTool,
                 mock(ListMyDataTool.class),
