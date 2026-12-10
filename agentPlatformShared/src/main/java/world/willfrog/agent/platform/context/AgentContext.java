@@ -6,6 +6,7 @@ import java.util.Map;
 import java.util.Objects;
 
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.prompt.FrozenPromptOverlay;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
 import world.willfrog.agent.platform.config.RunStageConfig;
 import world.willfrog.agent.platform.config.StageLlmConfig;
@@ -156,6 +157,9 @@ public class AgentContext {
 
     /** D02：Run 创建时冻结的 Prompt 版本、摘要和参考日期。 */
     private static final ThreadLocal<PromptRunSelection> PROMPT_RUN_SELECTION_HOLDER = new ThreadLocal<>();
+
+    /** 该次运行创建时冻结的覆盖正文副本。 */
+    private static final ThreadLocal<FrozenPromptOverlay> FROZEN_PROMPT_OVERLAY_HOLDER = new ThreadLocal<>();
 
     /**
      * DashScope thinking 内容：从流式响应中提取的 reasoning_content。
@@ -602,6 +606,22 @@ public class AgentContext {
         PROMPT_RUN_SELECTION_HOLDER.remove();
     }
 
+    public static FrozenPromptOverlay getFrozenPromptOverlay() {
+        return FROZEN_PROMPT_OVERLAY_HOLDER.get();
+    }
+
+    public static void setFrozenPromptOverlay(FrozenPromptOverlay overlay) {
+        if (overlay == null) {
+            FROZEN_PROMPT_OVERLAY_HOLDER.remove();
+        } else {
+            FROZEN_PROMPT_OVERLAY_HOLDER.set(overlay);
+        }
+    }
+
+    public static void clearFrozenPromptOverlay() {
+        FROZEN_PROMPT_OVERLAY_HOLDER.remove();
+    }
+
     /** 设置流式响应中提取的 thinking 内容(DashScope reasoning_content 等)。 */
     public static void setThinkingContent(String content) {
         THINKING_CONTENT_HOLDER.set(content);
@@ -826,6 +846,7 @@ public class AgentContext {
                 getWorkflow(),
                 getDataFreshness(),
                 getPromptRunSelection(),
+                getFrozenPromptOverlay(),
                 getLastMileHint(),
                 getDebugObservabilitySessionId(),
                 getToolJobResumeToken(),
@@ -915,6 +936,11 @@ public class AgentContext {
         } else {
             setPromptRunSelection(snapshot.promptRunSelection());
         }
+        if (snapshot.frozenPromptOverlay() == null) {
+            clearFrozenPromptOverlay();
+        } else {
+            setFrozenPromptOverlay(snapshot.frozenPromptOverlay());
+        }
         // last-mile hint:子线程的 LLM 调用也需要继承,否则在并行 DAG 子节点里 hint 看不到
         if (snapshot.lastMileHintPrompt() != null) {
             if (!Objects.equals(snapshot.lastMileHint(), snapshot.lastMileHintPrompt().text())) {
@@ -979,6 +1005,7 @@ public class AgentContext {
         clearEffectiveExecutionStageConfig();
         clearDataFreshness();
         clearPromptRunSelection();
+        clearFrozenPromptOverlay();
         clearThinkingContent();
         clearStreamingProgress();
         clearLastMileHint();
@@ -1039,6 +1066,7 @@ public class AgentContext {
             String workflow,
             AgentLlmProperties.DataFreshness dataFreshness,
             PromptRunSelection promptRunSelection,
+            FrozenPromptOverlay frozenPromptOverlay,
             String lastMileHint,
             String debugObservabilitySessionId,
             String toolJobResumeToken,
@@ -1054,7 +1082,7 @@ public class AgentContext {
                                String lastMileHint, String debugObservabilitySessionId,
                                String toolJobResumeToken, Long toolJobResumeLeaseVersion) {
             this(runId, userId, debugMode, webSearchEnabled, webSearchConfig, extractedEntities, reasoningEffort,
-                    stageConfig, effectiveExecutionStageConfig, workflow, dataFreshness, promptRunSelection,
+                    stageConfig, effectiveExecutionStageConfig, workflow, dataFreshness, promptRunSelection, null,
                     lastMileHint, debugObservabilitySessionId, toolJobResumeToken, toolJobResumeLeaseVersion, null, null);
         }
     }

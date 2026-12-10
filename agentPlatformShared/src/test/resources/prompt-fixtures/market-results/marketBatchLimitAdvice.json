@@ -1,0 +1,12 @@
+{
+  "fragment": "marketBatchLimitAdvice",
+  "purpose": "marketBatchLimitAdvice",
+  "bodyType": "FIXED",
+  "body": "The market tools split oversized batches internally. Do not call a separate limits-query tool first; keep each request within the tool's own batch capacity.",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

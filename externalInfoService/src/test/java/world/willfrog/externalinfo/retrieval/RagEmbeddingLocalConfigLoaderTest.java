@@ -10,12 +10,22 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RagEmbeddingLocalConfigLoaderTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void load_shouldFailWhenNacosEnabledButMemoryConfigsMissing() {
+        RagEmbeddingLocalConfigLoader loader = new RagEmbeddingLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, loader::load);
+        assertTrue(ex.getMessage().contains("NacosMemoryConfigs"));
+    }
 
     @Test
     void laneProcess_shouldReadIsolatedCacheAndIgnoreSharedPath() throws Exception {

@@ -12,12 +12,22 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SearchLlmLocalConfigLoaderTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void load_shouldFailWhenNacosEnabledButMemoryConfigsMissing() {
+        SearchLlmLocalConfigLoader loader = new SearchLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "nacosEnabled", true);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class, loader::load);
+        assertTrue(ex.getMessage().contains("NacosMemoryConfigs"));
+    }
 
     @Test
     void load_shouldFailForLegacyMarketNewsSchema() throws Exception {

@@ -1,0 +1,20 @@
+{
+  "fragment": "dynamicContextPrefix",
+  "purpose": "dynamicContextPrefix",
+  "bodyType": "TEMPLATE",
+  "body": "今天是{{date}}。",
+  "variables": [
+    {
+      "name": "date",
+      "required": true,
+      "allowEmpty": false,
+      "defaultValue": null
+    }
+  ],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentPlatformShared/src/main/java/world/willfrog/agent/platform/service/AgentPromptService.java",
+    "method": "dynamicContextPrefix",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

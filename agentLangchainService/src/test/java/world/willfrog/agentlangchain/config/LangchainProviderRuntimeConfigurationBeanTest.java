@@ -7,6 +7,7 @@ import org.springframework.context.annotation.Import;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.DatasetPersistedEvent;
 import world.willfrog.agentlangchain.credit.RemoteCreditMapper;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoConfiguration;
 
 import java.util.Arrays;
 
@@ -24,7 +25,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * （task #45 压测 39/39 全失败直接根因，见 exec B audit 报告 §5）。
  *
  * <p>本测试不启动 Spring 容器（{@code LangchainProviderRuntimeConfiguration} 上挂的
- * {@code @EnableDubbo} / {@code @MapperScan} / {@code @Import(NacosConfigBridge.class)} 等
+ * {@code @EnableDubbo} / {@code @MapperScan} / {@code @Import(NacosConfigBridge.class)} 与
+ * {@code NacosMemoryConfigsAutoConfiguration} 等
  * 会拉进整套中间件连接）。通过直接调用 {@code @Bean} 方法验证：
  * <ol>
  *   <li>返回值非 null</li>
@@ -75,6 +77,8 @@ class LangchainProviderRuntimeConfigurationBeanTest {
     @Test
     void creditMapperScanRequiresMapperAnnotation() {
         Import imported = LangchainProviderRuntimeConfiguration.class.getAnnotation(Import.class);
+        assertTrue(Arrays.asList(imported.value()).contains(NacosMemoryConfigsAutoConfiguration.class),
+                "运行配置应引入配置中心内存快照自动配置");
         assertTrue(Arrays.asList(imported.value()).contains(AgentRemoteCreditMapperScan.class),
                 "运行配置应引入积分 Mapper 扫描，避免和业务接口共用无过滤的包扫描");
         MapperScan scan = AgentRemoteCreditMapperScan.class.getAnnotation(MapperScan.class);

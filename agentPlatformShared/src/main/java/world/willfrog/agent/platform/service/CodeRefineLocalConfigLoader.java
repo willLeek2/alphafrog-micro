@@ -3,6 +3,7 @@ package world.willfrog.agent.platform.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,12 +16,14 @@ import world.willfrog.agent.platform.config.CodeRefineProperties;
 import world.willfrog.alphafrogmicro.common.config.ConfigLoadStateReporter;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalCachePaths;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.common.utils.PlaceholderResolver;
 
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Optional;
 
 /**
@@ -31,6 +34,8 @@ import java.util.Optional;
 @Component
 @Slf4j
 public class CodeRefineLocalConfigLoader implements ApplicationListener<NacosLocalConfigWrittenEvent> {
+
+    static final String DATA_ID = "code-refine.json";
 
     private final ObjectMapper objectMapper;
     private final StringRedisTemplate redisTemplate;
@@ -44,6 +49,15 @@ public class CodeRefineLocalConfigLoader implements ApplicationListener<NacosLoc
 
     @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
     private String laneTrafficScopeId;
+
+    @Value("${alphafrog.config.nacos.enabled:false}")
+    private boolean nacosEnabled;
+
+    @Value("${AF_CONFIG_NACOS_CODE_REFINE_DATA_ID:" + DATA_ID + "}")
+    private String dataId = DATA_ID;
+
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
 
     private volatile CodeRefineProperties localConfig;
     private volatile String loadedConfigPath = "";
@@ -73,17 +87,32 @@ public class CodeRefineLocalConfigLoader implements ApplicationListener<NacosLoc
 
     @PostConstruct
     public void load() {
+        requireMemoryConfigsWhenNacosEnabled();
+        if (tryApplyMemory(true)) {
+            return;
+        }
         reloadIfNeeded(true);
     }
 
     @Scheduled(fixedDelayString = "${agent.flow.code-refine.config-refresh-interval-ms:10000}")
     public void refresh() {
+        if (tryApplyMemory(false)) {
+            return;
+        }
         reloadIfNeeded(false);
+    }
+
+    @PreDestroy
+    void clearReportedState() {
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, resolvedDataId());
     }
 
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        applyNacosWrittenFile(event.getTargetFile());
+        if (event != null && resolvedDataId().equals(event.getDataId()) && tryApplyMemory(true)) {
+            return;
+        }
+        applyNacosWrittenFile(event == null ? null : event.getTargetFile());
     }
 
     /**
@@ -108,6 +137,46 @@ public class CodeRefineLocalConfigLoader implements ApplicationListener<NacosLoc
     private String resolvedConfigFile() {
         String configured = properties.getConfigFile() == null ? "" : properties.getConfigFile().trim();
         return NacosLocalCachePaths.isolate(configured, laneTrafficScopeId);
+    }
+
+    private String resolvedDataId() {
+        return dataId == null || dataId.isBlank() ? DATA_ID : dataId;
+    }
+
+    private void requireMemoryConfigsWhenNacosEnabled() {
+        if (nacosEnabled && nacosMemoryConfigs == null) {
+            throw new IllegalStateException(
+                    "alphafrog.config.nacos.enabled=true 时必须注入 NacosMemoryConfigs，禁止回落读盘");
+        }
+    }
+
+    private boolean tryApplyMemory(boolean force) {
+        if (nacosMemoryConfigs == null) {
+            return false;
+        }
+        Optional<byte[]> payload = nacosMemoryConfigs.get(resolvedDataId());
+        if (payload.isEmpty()) {
+            return false;
+        }
+        byte[] bytes = payload.get();
+        if (!force && Arrays.equals(bytes, loadedConfigBytes) && localConfig != null) {
+            reportState(loadedConfigBytes);
+            return true;
+        }
+        try {
+            CodeRefineProperties parsed = fileMapper().readValue(bytes, CodeRefineProperties.class);
+            PlaceholderResolver.resolve(parsed);
+            this.localConfig = sanitize(parsed);
+            this.loadedConfigPath = "nacos-memory:" + resolvedDataId();
+            this.loadedConfigLastModified = Long.MIN_VALUE;
+            this.loadedConfigBytes = bytes;
+            log.info("Loaded local code refine config from memory (maxAttempts={})",
+                    this.localConfig.getMaxAttempts());
+            reportState(bytes);
+        } catch (Exception e) {
+            log.error("Failed to load local code refine config from memory", e);
+        }
+        return true;
     }
 
     private void reloadIfNeeded(boolean force) {
@@ -189,6 +258,6 @@ public class CodeRefineLocalConfigLoader implements ApplicationListener<NacosLoc
      */
     private void reportState(byte[] contentBytes) {
         ConfigLoadStateReporter.report(redisTemplate, serviceName, instanceId,
-                "code-refine.json", loadedConfigPath, contentBytes);
+                resolvedDataId(), loadedConfigPath, contentBytes);
     }
 }

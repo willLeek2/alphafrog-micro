@@ -1,0 +1,12 @@
+{
+  "fragment": "sqlOutputTooLargeAdvice",
+  "purpose": "sqlOutputTooLargeAdvice",
+  "bodyType": "FIXED",
+  "body": "请收窄查询（加过滤、减少列或降低行数）后重试",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/resources/sandboxjob/duckdb_query_runner.py",
+    "kind": "APPLICATION_ADVICE"
+  }
+}

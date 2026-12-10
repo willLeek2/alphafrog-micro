@@ -160,13 +160,31 @@ class AgentPromptServiceTest {
     }
 
     @Test
-    void financeMethodResolverTemplate_shouldRejectDivergentStaticProjection() {
+    void financeMethodResolverTemplate_shouldUseDivergentStaticProjection() {
         AgentLlmProperties.Prompts prompts = properties.getPrompts();
         prompts.setFinanceMethodResolverSystemPrompt("direct resolver template {{RESOLVER_CATALOG}}");
 
-        PromptConfigurationException error = assertThrows(
-                PromptConfigurationException.class, service::financeMethodResolverSystemPromptTemplate);
-        assertTrue(error.getMessage().contains("projection_mismatch"));
+        assertEquals("direct resolver template {{RESOLVER_CATALOG}}",
+                service.financeMethodResolverSystemPromptTemplate());
+    }
+
+    @Test
+    void composeSystemPrompt_shouldAppendStageTextAfterGlobal() throws Exception {
+        String composed = (String) composeSystemPrompt.invoke(service, "阶段指令");
+        int globalAt = composed.indexOf("专业金融分析代理");
+        int stageAt = composed.indexOf("阶段指令");
+        assertTrue(globalAt > 0, "应包含全局指令");
+        assertTrue(stageAt > globalAt, "阶段正文应追加在全局指令之后");
+    }
+
+    @Test
+    void composeSystemPrompt_shouldNotDuplicateGlobalWhenStageEqualsGlobal() throws Exception {
+        String global = PromptAuthority.shared().prompts().getAgentRunSystemPrompt();
+        String composed = (String) composeSystemPrompt.invoke(service, global);
+        int first = composed.indexOf(global);
+        int second = composed.indexOf(global, first + global.length());
+        assertTrue(first >= 0, "应包含全局指令");
+        assertEquals(-1, second, "与全局指令相同的入参不得再拼接一遍");
     }
 
     @Test

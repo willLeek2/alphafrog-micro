@@ -1,0 +1,12 @@
+{
+  "fragment": "marketAssetDateFormatAdvice",
+  "purpose": "marketAssetDateFormatAdvice",
+  "bodyType": "FIXED",
+  "body": "Invalid tsCode or date range, use YYYYMMDD",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataFundEtfTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

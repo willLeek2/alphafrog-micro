@@ -4,6 +4,7 @@
 - 基线 SHA：`ab895e8c1f2cb938862447e06aca9d4d2765b8e9`；branch `kimi/260809-26q3-stage1-w5-d22`。
 - 代码入口：`world.willfrog.agent.platform.finance.boundary.FinanceSharedResidenceAllowlist`（封闭清单）+ `FinanceSharedResidenceArchTest`（fail-closed 架构测试，同包 test 侧）。
 - 关联：D22 计划文档 §4.1 / §6 红线 1；codex 裁定（48b1447e：清单=封闭集合非先例；a81f8a99：交付物=文档+静态精确 FQCN 清单+架构测试）；D04（存储门面，同属边界治理，无文件重叠）。
+- 后续变化：金融记录通道实现已从仓库删除。下文簇 B、簇 C、簇 D 列出的类不再驻留。簇 A 的金融方法解析仍然保留。
 
 ---
 

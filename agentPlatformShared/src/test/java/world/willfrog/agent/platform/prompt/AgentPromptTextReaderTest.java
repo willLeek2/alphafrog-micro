@@ -3,6 +3,8 @@ package world.willfrog.agent.platform.prompt;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.context.AgentContext;
@@ -12,6 +14,9 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
+import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
+import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
+import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 import world.willfrog.racing.idl.PromptScope;
 import world.willfrog.racing.idl.PromptSelection;
 import world.willfrog.racing.idl.PromptSelectionOrigin;
@@ -24,6 +29,7 @@ import world.willfrog.racing.idl.ValueSource;
 import world.willfrog.racing.idl.ValueSourceKind;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -57,6 +63,36 @@ class AgentPromptTextReaderTest {
         assertEquals(DATE, root.referenceDate());
         assertEquals("sel-1", root.selection().racingSelection().getSelectionId());
         assertEquals("racing-old", root.selection().racingSelection().getTarget().getTargetDeploymentId());
+        assertNull(root.frozenOverlay());
+    }
+
+    @Test
+    void readMergesFrozenOverlayOverRacingCollection() {
+        AgentContext.setRunId("root-1");
+        PromptSelection saved = selection("racing", GENERATION_A);
+        ExperimentRunContextFactory contexts = mock(ExperimentRunContextFactory.class,
+                withSettings().mockMaker("mock-maker-inline"));
+        AgentRunMapper runs = mock(AgentRunMapper.class);
+        when(contexts.current(eq("root-1"), any())).thenReturn(context("racing", GENERATION_A));
+        when(runs.findById("root-1")).thenReturn(rootRun(saved, "覆盖后的全局指令"));
+        RacingPromptSetReader remote = mock(RacingPromptSetReader.class, withSettings().mockMaker("mock-maker-inline"));
+        PromptVersionBody racing = new PromptVersionBody(
+                new PromptVersionSource("beta", "platform-1", "agentRunSystemPrompt", 1,
+                        "agentRunSystemPrompt", "sel-1", null, null,
+                        PromptSelectionCoordinator.SELECTION_KEY, null, "agentRunSystemPrompt", null),
+                PromptBodyType.FIXED, "集合里的全局指令", List.of());
+        when(remote.readFragments(any(), any(), any())).thenReturn(Map.of("agentRunSystemPrompt", racing));
+        AgentPromptTextReader reader = new AgentPromptTextReader(contexts, runs, json, remote);
+
+        AgentPromptTextReader.RootPrompts root = reader.current();
+        Map<String, PromptVersionBody> bodies = reader.read(root, Map.of("agentRunSystemPrompt", "agentRunSystemPrompt"));
+
+        assertEquals("覆盖后的全局指令", bodies.get("agentRunSystemPrompt").body());
+        assertEquals("agentRunSystemPrompt",
+                bodies.get("agentRunSystemPrompt").source().promptId());
+        assertEquals("sel-1", bodies.get("agentRunSystemPrompt").source().selectionId());
+        assertEquals(PromptSelectionCoordinator.SELECTION_KEY,
+                bodies.get("agentRunSystemPrompt").source().selectionKey());
     }
 
     @Test
@@ -77,11 +113,21 @@ class AgentPromptTextReaderTest {
     }
 
     private AgentRun rootRun(PromptSelection selection) {
+        return rootRun(selection, null);
+    }
+
+    private AgentRun rootRun(PromptSelection selection, String overlayText) {
         AgentRun run = new AgentRun();
         run.setId("root-1");
         ObjectNode ext = json.createObjectNode();
         ext.set("prompt_selection", json.valueToTree(PromptRunSelection.fromRacing(selection, DATE).toExtMap()));
         ext.put(PromptSelectionCoordinator.REFERENCE_DATE_FIELD, DATE.toString());
+        if (overlayText != null) {
+            FrozenPromptOverlay freeze = FrozenPromptOverlay.capture(
+                    1, "{\"formatVersion\":1,\"prompts\":{\"agentRunSystemPrompt\":\"" + overlayText + "\"}}",
+                    "beta", "platform-1", Map.of("agentRunSystemPrompt", overlayText));
+            ext.set(FrozenPromptOverlay.EXT_KEY, json.valueToTree(freeze.toExtMap()));
+        }
         run.setExt(ext.toString());
         return run;
     }

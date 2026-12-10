@@ -253,28 +253,6 @@ public class AgentPromptService {
                         instructions("toolCapabilities", capabilities)));
     }
 
-    // 系统正文保持稳定，阶段专属正文通过带来源的阶段接口提供。
-    public PromptText agentRunSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText todoPlannerSystemPromptText(String toolWhitelist, int maxTodos) { return reactSystemPromptText(); }
-    public PromptText workflowFinalSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText workflowTodoRecoverySystemPromptText() { return reactSystemPromptText(); }
-    public PromptText parallelPlannerSystemPromptText(String toolWhitelist, int maxTasks, int maxSubSteps,
-            int maxParallelTasks, int maxSubAgents) { return reactSystemPromptText(); }
-    public PromptText parallelPlannerSystemPromptText(String toolWhitelist, int maxTasks, int maxSubSteps,
-            int maxParallelTasks, int maxSubAgents, int candidateIndex, int candidateCount) { return reactSystemPromptText(); }
-    public PromptText parallelFinalSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText parallelPatchPlannerSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText planJudgeSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText planJudgeRuntimeSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText semanticJudgeSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText subAgentPlannerSystemPromptText(String tools, int maxSteps) { return reactSystemPromptText(); }
-    public PromptText subAgentSummarySystemPromptText() { return reactSystemPromptText(); }
-    public PromptText pythonRefineSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText orchestratorPlanningSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText orchestratorSummarySystemPromptText() { return reactSystemPromptText(); }
-    public PromptText dagReactSystemPromptText() { return reactSystemPromptText(); }
-    public PromptText dagRecoveryJudgeSystemPromptText() { return reactSystemPromptText(); }
-
     public List<PromptText> pythonRefineRequirementsTexts() {
         return requirementTexts(textReader().current());
     }
@@ -1240,10 +1218,10 @@ public class AgentPromptService {
      * 日期按运行上下文或当前日期计算，使相对年份随时间更新。</p>
      * <p>schema2通过reactSystemPromptText读取原根集合。</p>
      *
-     * @param ignoredSpecificPrompt 兼容参数
-     * @return 时间基准、数据时效与全局指令组成的系统正文
+     * @param specificPrompt 阶段专属正文；非空白且与本次读出的全局指令不同时追加在全局指令之后
+     * @return 时间基准、数据时效、全局指令，以及符合条件时追加的阶段正文
      */
-    private String composeSystemPrompt(String ignoredSpecificPrompt) {
+    private String composeSystemPrompt(String specificPrompt) {
         requireLegacyTextPath();
         String global = firstNonBlank(currentPrompts().getAgentRunSystemPrompt(), "");
 
@@ -1273,6 +1251,9 @@ public class AgentPromptService {
         // 第二段：全局 agent 角色定义（跨阶段共享，利于 KV 缓存）
         if (!global.isBlank()) {
             parts.add(global);
+        }
+        if (specificPrompt != null && !specificPrompt.isBlank() && !specificPrompt.equals(global)) {
+            parts.add(specificPrompt);
         }
         return String.join("\n", parts).trim();
     }
@@ -1356,13 +1337,12 @@ public class AgentPromptService {
     }
 
     /**
-     * 返回 classpath 权威 Prompt，并验证运行时出现的静态/热加载投影。
+     * 返回当前消费用 Prompt：权威正文叠加已经出现且非空白的外置字段。
      *
-     * <p>本地配置仍可只列出部分字段；未列出的字段直接使用权威正文。列出的正文必须与权威源
-     * 逐字一致，否则 loader 拒绝候选快照。这里再做一道消费前校验，防止测试替身或未来调用
-     * 绕过加载器。</p>
+     * <p>本地配置仍可只列出部分字段；未列出的字段使用权威正文。已经出现的非空白字段
+     * 通过空白、未解析 file 引用和未知字段检查后进入消费结果。</p>
      *
-     * @return 权威 Prompt 的防御性副本（永不为 null）
+     * @return 叠加后的 Prompt 副本（永不为 null）
      */
     private AgentLlmProperties.Prompts currentPrompts() {
         requireLegacyTextPath();
@@ -1374,7 +1354,140 @@ public class AgentPromptService {
             promptAuthority.validateProjection(
                     localSnapshot.config().getPrompts(), "local prompt projection");
         }
-        return promptAuthority.prompts();
+        AgentLlmProperties.Prompts result = promptAuthority.prompts();
+        overlayNonBlank(result, properties.getPrompts());
+        if (localSnapshot != null
+                && localSnapshot.config() != null
+                && localSnapshot.topLevelSections().contains("prompts")) {
+            overlayNonBlank(result, localSnapshot.config().getPrompts());
+        }
+        return result;
+    }
+
+    private void overlayNonBlank(AgentLlmProperties.Prompts target, AgentLlmProperties.Prompts source) {
+        if (source == null) {
+            return;
+        }
+        if (hasText(source.getAgentRunSystemPrompt())) {
+            target.setAgentRunSystemPrompt(source.getAgentRunSystemPrompt());
+        }
+        if (hasText(source.getFollowUpSummarySystemPrompt())) {
+            target.setFollowUpSummarySystemPrompt(source.getFollowUpSummarySystemPrompt());
+        }
+        if (hasText(source.getTodoPlannerSystemPromptTemplate())) {
+            target.setTodoPlannerSystemPromptTemplate(source.getTodoPlannerSystemPromptTemplate());
+        }
+        if (hasText(source.getWorkflowFinalSystemPrompt())) {
+            target.setWorkflowFinalSystemPrompt(source.getWorkflowFinalSystemPrompt());
+        }
+        if (hasText(source.getWorkflowTodoRecoverySystemPrompt())) {
+            target.setWorkflowTodoRecoverySystemPrompt(source.getWorkflowTodoRecoverySystemPrompt());
+        }
+        if (hasText(source.getParallelPlannerSystemPromptTemplate())) {
+            target.setParallelPlannerSystemPromptTemplate(source.getParallelPlannerSystemPromptTemplate());
+        }
+        if (hasText(source.getParallelFinalSystemPrompt())) {
+            target.setParallelFinalSystemPrompt(source.getParallelFinalSystemPrompt());
+        }
+        if (hasText(source.getParallelPatchPlannerSystemPromptTemplate())) {
+            target.setParallelPatchPlannerSystemPromptTemplate(source.getParallelPatchPlannerSystemPromptTemplate());
+        }
+        if (hasText(source.getPlanJudgeSystemPromptTemplate())) {
+            target.setPlanJudgeSystemPromptTemplate(source.getPlanJudgeSystemPromptTemplate());
+        }
+        if (hasText(source.getPlanJudgeRuntimeSystemPromptTemplate())) {
+            target.setPlanJudgeRuntimeSystemPromptTemplate(source.getPlanJudgeRuntimeSystemPromptTemplate());
+        }
+        if (hasText(source.getSemanticJudgeSystemPromptTemplate())) {
+            target.setSemanticJudgeSystemPromptTemplate(source.getSemanticJudgeSystemPromptTemplate());
+        }
+        if (hasText(source.getSubAgentPlannerSystemPromptTemplate())) {
+            target.setSubAgentPlannerSystemPromptTemplate(source.getSubAgentPlannerSystemPromptTemplate());
+        }
+        if (hasText(source.getSubAgentSummarySystemPrompt())) {
+            target.setSubAgentSummarySystemPrompt(source.getSubAgentSummarySystemPrompt());
+        }
+        if (hasText(source.getPythonRefineSystemPrompt())) {
+            target.setPythonRefineSystemPrompt(source.getPythonRefineSystemPrompt());
+        }
+        if (hasText(source.getPythonRefineOutputInstruction())) {
+            target.setPythonRefineOutputInstruction(source.getPythonRefineOutputInstruction());
+        }
+        if (hasText(source.getFinanceMethodResolverSystemPrompt())) {
+            target.setFinanceMethodResolverSystemPrompt(source.getFinanceMethodResolverSystemPrompt());
+        }
+        if (hasText(source.getOrchestratorPlanningSystemPrompt())) {
+            target.setOrchestratorPlanningSystemPrompt(source.getOrchestratorPlanningSystemPrompt());
+        }
+        if (hasText(source.getOrchestratorSummarySystemPrompt())) {
+            target.setOrchestratorSummarySystemPrompt(source.getOrchestratorSummarySystemPrompt());
+        }
+        if (hasText(source.getDagReactSystemPrompt())) {
+            target.setDagReactSystemPrompt(source.getDagReactSystemPrompt());
+        }
+        if (hasText(source.getDagModeGuidancePrompt())) {
+            target.setDagModeGuidancePrompt(source.getDagModeGuidancePrompt());
+        }
+        if (hasText(source.getPlanningStrategyStage())) {
+            target.setPlanningStrategyStage(source.getPlanningStrategyStage());
+        }
+        if (hasText(source.getPlanningTodosStage())) {
+            target.setPlanningTodosStage(source.getPlanningTodosStage());
+        }
+        if (hasText(source.getDagRecoveryJudgeSystemPromptTemplate())) {
+            target.setDagRecoveryJudgeSystemPromptTemplate(source.getDagRecoveryJudgeSystemPromptTemplate());
+        }
+        if (hasText(source.getPlanningAnalysisStage())) {
+            target.setPlanningAnalysisStage(source.getPlanningAnalysisStage());
+        }
+        if (hasText(source.getPlanningStructuredStage())) {
+            target.setPlanningStructuredStage(source.getPlanningStructuredStage());
+        }
+        if (hasText(source.getPlanningLinearModeGuidance())) {
+            target.setPlanningLinearModeGuidance(source.getPlanningLinearModeGuidance());
+        }
+        if (hasText(source.getPlanningDagModeGuidance())) {
+            target.setPlanningDagModeGuidance(source.getPlanningDagModeGuidance());
+        }
+        if (hasText(source.getPlanningLinearConstraint())) {
+            target.setPlanningLinearConstraint(source.getPlanningLinearConstraint());
+        }
+        if (hasText(source.getPythonRepairStageInstruction())) {
+            target.setPythonRepairStageInstruction(source.getPythonRepairStageInstruction());
+        }
+        if (hasText(source.getEmptyOutputRecoveryStageInstruction())) {
+            target.setEmptyOutputRecoveryStageInstruction(source.getEmptyOutputRecoveryStageInstruction());
+        }
+        if (hasText(source.getBudgetLastMileStageInstruction())) {
+            target.setBudgetLastMileStageInstruction(source.getBudgetLastMileStageInstruction());
+        }
+        if (hasText(source.getTodoRetryContextInstruction())) {
+            target.setTodoRetryContextInstruction(source.getTodoRetryContextInstruction());
+        }
+        if (hasText(source.getPythonRepairContextInstruction())) {
+            target.setPythonRepairContextInstruction(source.getPythonRepairContextInstruction());
+        }
+        if (hasText(source.getToolSummarySystemPrompt())) {
+            target.setToolSummarySystemPrompt(source.getToolSummarySystemPrompt());
+        }
+        if (hasText(source.getToolSummaryUserPromptTemplate())) {
+            target.setToolSummaryUserPromptTemplate(source.getToolSummaryUserPromptTemplate());
+        }
+        if (hasText(source.getToolCapabilityCatalog())) {
+            target.setToolCapabilityCatalog(source.getToolCapabilityCatalog());
+        }
+        if (source.getPythonRefineRequirements() != null && !source.getPythonRefineRequirements().isEmpty()) {
+            target.setPythonRefineRequirements(new ArrayList<>(source.getPythonRefineRequirements()));
+        }
+        if (source.getDatasetFieldSpecs() != null && !source.getDatasetFieldSpecs().isEmpty()) {
+            target.setDatasetFieldSpecs(CATALOG_MAPPER.convertValue(
+                    source.getDatasetFieldSpecs(),
+                    new TypeReference<List<AgentLlmProperties.DatasetFieldSpec>>() { }));
+        }
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     private AgentLlmProperties.DataFreshness currentDataFreshness() {

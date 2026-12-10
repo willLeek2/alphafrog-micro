@@ -256,6 +256,9 @@ public final class LangchainTestFixtures {
             var versions = new java.util.LinkedHashMap<String, PromptVersionBody>();
             for (var draft : PromptBootstrapExporter.exportCurrentProcess()
                     .classpathBaseline().fragments()) {
+                if (draft.bodyType() == null) {
+                    continue;
+                }
                 versions.put(draft.fragment(), new PromptVersionBody(
                         source(draft.fragment(), draft.purpose()), draft.bodyType(), draft.body(), draft.variables().stream().map(variable ->
                                 new PromptVariableDeclaration(
@@ -264,7 +267,7 @@ public final class LangchainTestFixtures {
             for (String name : java.util.List.of("agentTimeReferenceSystemPrompt", "dynamicContextPrefix",
                     "dagReactToolCapabilitiesSection", "dataFreshnessInstruction")) {
                 try (var stream = LangchainTestFixtures.class.getResourceAsStream(
-                        "/prompt-import/agent-prompt-service/" + name + ".json")) {
+                        "/prompt-fixtures/agent-prompt-service/" + name + ".json")) {
                     if (stream == null) throw new AssertionError("missing explicit fixture import " + name);
                     var body = json.readTree(stream);
                     var variables = new java.util.ArrayList<PromptVariableDeclaration>();
@@ -279,11 +282,11 @@ public final class LangchainTestFixtures {
                             body.path("body").asText(), variables));
                 } catch (java.io.IOException failure) { throw new AssertionError(failure); }
             }
-            // 附加政策和工具参数采用实际导入文件中的固定版本。
+            // 附加政策和工具参数采用测试夹具中的固定版本。
             for (String group : java.util.List.of("execution", "tool-parameters", "tool-executor", "sandbox-producers", "terminal-results", "router-results", "planning", "background-results")) {
                 try {
                     var resolver = new org.springframework.core.io.support.PathMatchingResourcePatternResolver();
-                    for (var resource : resolver.getResources("classpath*:prompt-import/" + group + "/*.json")) {
+                    for (var resource : resolver.getResources("classpath*:prompt-fixtures/" + group + "/*.json")) {
                         try (var stream = resource.getInputStream()) {
                             var body = json.readTree(stream);
                             String name = body.path("fragment").asText();

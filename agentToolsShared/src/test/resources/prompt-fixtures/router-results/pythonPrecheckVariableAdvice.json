@@ -1,0 +1,12 @@
+{
+  "fragment": "pythonPrecheckVariableAdvice",
+  "purpose": "pythonPrecheckVariableAdvice",
+  "bodyType": "FIXED",
+  "body": "代码引用了 dataset_id 变量但未定义，请先赋值后再使用",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/router/PythonStaticPrecheckService.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

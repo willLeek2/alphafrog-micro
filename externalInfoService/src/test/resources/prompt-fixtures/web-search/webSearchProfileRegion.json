@@ -1,0 +1,19 @@
+{
+  "fragment": "webSearchProfileRegion",
+  "purpose": "webSearchProfileRegion",
+  "bodyType": "TEMPLATE",
+  "body": "地区 {{value}}",
+  "variables": [
+    {
+      "name": "value",
+      "required": true,
+      "allowEmpty": false,
+      "defaultValue": null
+    }
+  ],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "externalInfoService/src/main/java/world/willfrog/externalinfo/search/profile/GlobalUserProfileInjector.java",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

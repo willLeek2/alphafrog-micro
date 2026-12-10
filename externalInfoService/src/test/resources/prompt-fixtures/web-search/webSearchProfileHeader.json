@@ -1,0 +1,12 @@
+{
+  "fragment": "webSearchProfileHeader",
+  "purpose": "webSearchProfileHeader",
+  "bodyType": "FIXED",
+  "body": "用户画像：",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "externalInfoService/src/main/java/world/willfrog/externalinfo/search/profile/GlobalUserProfileInjector.java",
+    "kind": "JAVA_INSTRUCTION"
+  }
+}

@@ -32,11 +32,11 @@ import java.util.function.LongPredicate;
  *
  * <p>哪些能边跑边改、改了影响谁，逐个说清：<b>按回合读</b>的（恢复批次、扫描配额、提醒容量、退避初值
  * 与上限、成员结果接收的批次与退避）改完下一轮生效；<b>只影响新事的</b>（每回合新增节点上限、全局高低
- * 水位、每 Run 未完成上限、等待组成员上限）改完只作用于之后新建的节点或成员，已经在跑的那些不受影响；
- * <b>创建时定死的</b>（新 Run 的调度器版本）只在创建 Run 那一刻读一次并写进数据库，之后这条 Run 永远按
- * 它自己的版本跑。最后一类只能在启动时生效（线程池大小、许可上限、队列容量、扫描间隔、租约时长、
- * 线程名前缀、启动补扫页数），改了要重启：读数里报的是各组件构造完之后真正在用的值，不是后来从属性源
- * 读回来的请求值（见 {@link FrozenEffectiveSettings}）。</p>
+ * 水位、每 Run 未完成上限、等待组成员上限、业务名额）改完只作用于之后新建的节点、成员或根运行，已经
+ * 在跑的那些不受影响；<b>创建时定死的</b>（新 Run 的调度器版本）只在创建 Run 那一刻读一次并写进数据库，
+ * 之后这条 Run 永远按它自己的版本跑。最后一类只能在启动时生效（线程池大小、协调与节点许可上限、
+ * 队列容量、扫描间隔、租约时长、线程名前缀、启动补扫页数），改了要重启：读数里报的是各组件构造完
+ * 之后真正在用的值，不是后来从属性源读回来的请求值（见 {@link FrozenEffectiveSettings}）。</p>
  */
 @Component
 public class DualPoolSchedulerSettings {
@@ -66,8 +66,9 @@ public class DualPoolSchedulerSettings {
     public static final String KEY_MEMBER_RECEIVER_BACKOFF_MAX_MS = "agent.langchain.wait-member.receiver.backoff-max-ms";
     public static final String KEY_MEMBER_RECEIVER_MAX_BACKOFF_STEP = "agent.langchain.wait-member.receiver.max-backoff-step";
 
-    /** 启动时定死的那些参数：只在启动时读一次，组件构造完之后就固定了。 */
+    /** 业务名额：热配置 {@code runtime.scheduler.businessAdmissionLimit} 可在运行期改。 */
     public static final String KEY_BUSINESS_ADMISSION_LIMIT = "agent.langchain.dual-pool.business-admission-limit";
+    /** 启动时定死的那些参数：只在启动时读一次，组件构造完之后就固定了。 */
     public static final String KEY_HINT_DRAIN_INTERVAL_MS = "agent.langchain.dual-pool.hint-drain-interval-ms";
     public static final String KEY_COORDINATION_DEFER_RETRY_MS = "agent.langchain.dual-pool.coordination-defer-retry-ms";
     public static final String KEY_HINT_QUEUE_FULL_RETRY_MS = "agent.langchain.dual-pool.hint-queue-full-retry-ms";
@@ -362,18 +363,7 @@ public class DualPoolSchedulerSettings {
 
     /** 与上面同一份解析，只是复用调用方已经取好的那一份热配置快照（一次读数里只取一份）。 */
     private RoundSettings round(Resolver resolver) {
-        Pair watermarks = resolvePair(resolver, "水位",
-                AgentLlmProperties.Scheduler::getGlobalUnfinishedHighWatermark,
-                AgentLlmProperties.Scheduler::getGlobalUnfinishedLowWatermark,
-                KEY_GLOBAL_HIGH_WATERMARK, KEY_GLOBAL_LOW_WATERMARK,
-                128L, 96L,
-                // 只有 −1 是特殊值：两个都写 −1 表示不限。其余负值不合法；
-                // 0 的含义保持不变（未完成数 ≥ 0 恒成立，等于一直暂停）。
-                value -> value >= 0L || value == -1L,
-                (high, low) -> (high == -1L && low == -1L)
-                        || (high >= 0L && low >= 0L && low <= high),
-                "只能是不小于 0 的整数，或两个都写 −1 表示不限",
-                "两个值都为 −1，或都不小于 0 且低水位不高于高水位");
+        Pair watermarks = resolveWatermarkPair(resolver);
         Pair recoveryBackoff = resolvePair(resolver, "恢复退避",
                 AgentLlmProperties.Scheduler::getRecoveryBackoffBaseMs,
                 AgentLlmProperties.Scheduler::getRecoveryBackoffMaxMs,
@@ -425,8 +415,110 @@ public class DualPoolSchedulerSettings {
                         value -> value >= 1, 6, "必须是大于 0 的整数", true));
     }
 
-    /** 成对参数解析出来的一对取值：同一个层里两个值一起成立，才采用这一层。 */
+    /** 成对参数解析出来的一对取值：退避毫秒两侧来源相同；水位允许跨层配对后两侧来源分记。 */
     private record Pair(Setting first, Setting second) { }
+
+    private record WatermarkLayer(Long high, Long low, String source, String levelName) { }
+
+    private static final long DEFAULT_HIGH_WATERMARK = 128L;
+    private static final long DEFAULT_LOW_WATERMARK = 96L;
+    private static final String WATERMARK_VALUE_REQUIREMENT =
+            "只能是不小于 0 的整数，或两个都写 −1 表示不限";
+    private static final String WATERMARK_PAIR_REQUIREMENT =
+            "两个值都为 −1，或都不小于 0 且低水位不高于高水位";
+
+    /**
+     * 高低水位跨层配对：某一层两个键都空表示这一层没有配置，按层覆盖。某一层只填写一侧
+     * 非负整数时，未填写一侧与下一层已采用的值配对；低水位不高于高水位则采用，两侧来源分记。
+     * 单侧 {@code -1}，或配对后低水位大于高水位，拒绝该组合并回退到下一层已采用的成对值。
+     * 恢复退避、成员接收退避仍走 {@link #resolvePair}，不套用这条规则。
+     */
+    private Pair resolveWatermarkPair(Resolver resolver) {
+        List<String> rejections = new ArrayList<>();
+        List<WatermarkLayer> layers = List.of(
+                new WatermarkLayer(
+                        asLong(resolver.hotValue(AgentLlmProperties.Scheduler::getGlobalUnfinishedHighWatermark)),
+                        asLong(resolver.hotValue(AgentLlmProperties.Scheduler::getGlobalUnfinishedLowWatermark)),
+                        SOURCE_HOT_CONFIG, "热配置里的水位"),
+                new WatermarkLayer(
+                        number(property(KEY_GLOBAL_HIGH_WATERMARK)),
+                        number(property(KEY_GLOBAL_LOW_WATERMARK)),
+                        SOURCE_PROPERTY, "环境属性里的水位"),
+                new WatermarkLayer(
+                        DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK,
+                        SOURCE_DEFAULT, "代码默认的水位"));
+        Pair resolved = resolveWatermarkFrom(layers, 0, rejections);
+        if (resolved != null) {
+            return resolved;
+        }
+        rejections.add("三层都没有成立的水位组合，按保守值收尾");
+        return new Pair(
+                new Setting(DEFAULT_HIGH_WATERMARK, SOURCE_FALLBACK, true, join(rejections)),
+                new Setting(DEFAULT_HIGH_WATERMARK, SOURCE_FALLBACK, true, join(rejections)));
+    }
+
+    private Pair resolveWatermarkFrom(List<WatermarkLayer> layers, int index, List<String> rejections) {
+        if (index >= layers.size()) {
+            return null;
+        }
+        WatermarkLayer layer = layers.get(index);
+        Long high = layer.high();
+        Long low = layer.low();
+        if (high == null && low == null) {
+            return resolveWatermarkFrom(layers, index + 1, rejections);
+        }
+        if ((high != null && !watermarkValueValid(high))
+                || (low != null && !watermarkValueValid(low))) {
+            rejections.add(layer.levelName() + "的值不合法（" + WATERMARK_VALUE_REQUIREMENT
+                    + "）：第一个=" + high + "，第二个=" + low);
+            return resolveWatermarkFrom(layers, index + 1, rejections);
+        }
+        if ((high != null && high == UNLIMITED_WATERMARK && low == null)
+                || (low != null && low == UNLIMITED_WATERMARK && high == null)) {
+            rejections.add(layer.levelName() + "只填了一个 −1，不限容量必须两侧同填：第一个="
+                    + high + "，第二个=" + low);
+            return resolveWatermarkFrom(layers, index + 1, rejections);
+        }
+        if (high != null && low != null) {
+            if (watermarkPairValid(high, low)) {
+                return new Pair(
+                        new Setting(high, layer.source(), true, join(rejections)),
+                        new Setting(low, layer.source(), true, join(rejections)));
+            }
+            rejections.add(layer.levelName() + "这一对不成立（" + WATERMARK_PAIR_REQUIREMENT
+                    + "）：第一个=" + high + "，第二个=" + low);
+            return resolveWatermarkFrom(layers, index + 1, rejections);
+        }
+        Pair rest = resolveWatermarkFrom(layers, index + 1, rejections);
+        if (rest == null) {
+            rejections.add(layer.levelName() + "这一对没写全（" + WATERMARK_VALUE_REQUIREMENT
+                    + "）：第一个=" + high + "，第二个=" + low);
+            return null;
+        }
+        long filledHigh = high != null ? high : rest.first().longValue();
+        long filledLow = low != null ? low : rest.second().longValue();
+        String highSource = high != null ? layer.source() : rest.first().source();
+        String lowSource = low != null ? layer.source() : rest.second().source();
+        if (watermarkPairValid(filledHigh, filledLow)) {
+            return new Pair(
+                    new Setting(filledHigh, highSource, true, join(rejections)),
+                    new Setting(filledLow, lowSource, true, join(rejections)));
+        }
+        rejections.add(layer.levelName() + "配对后不成立（" + WATERMARK_PAIR_REQUIREMENT
+                + "）：第一个=" + filledHigh + "，第二个=" + filledLow);
+        return new Pair(
+                new Setting(rest.first().value(), rest.first().source(), true, join(rejections)),
+                new Setting(rest.second().value(), rest.second().source(), true, join(rejections)));
+    }
+
+    private static boolean watermarkValueValid(long value) {
+        return value >= 0L || value == UNLIMITED_WATERMARK;
+    }
+
+    private static boolean watermarkPairValid(long high, long low) {
+        return (high == UNLIMITED_WATERMARK && low == UNLIMITED_WATERMARK)
+                || (high >= 0L && low >= 0L && low <= high);
+    }
 
     /**
      * 成对参数按层解析：同一层里两个值都读得出、各自合法、组合也成立，才整对采用这一层；否则整对跳到
@@ -539,10 +631,14 @@ public class DualPoolSchedulerSettings {
         snapshot.put(KEY_MEMBER_RECEIVER_BACKOFF_MAX_MS, round.memberReceiverBackoffMaxMs());
         snapshot.put(KEY_MEMBER_RECEIVER_MAX_BACKOFF_STEP, round.memberReceiverMaxBackoffStep());
 
+        snapshot.put(KEY_BUSINESS_ADMISSION_LIMIT, resolver.integer(
+                KEY_BUSINESS_ADMISSION_LIMIT,
+                AgentLlmProperties.Scheduler::getBusinessAdmissionLimit,
+                value -> value >= 1, 100, "必须是大于 0 的整数", true));
+
         // 以下这些只能在启动时生效：写进线程池、许可台账、队列与定时任务之后就不再变。
         // 报的是各组件构造完之后真正在用的值（登记见 FrozenEffectiveSettings），请求值单独留一份：
         // 属性源在启动之后变过、或者组件做了归一化时，两个数不一样，读数要能看出来。
-        snapshot.put(KEY_BUSINESS_ADMISSION_LIMIT, frozen(resolver, KEY_BUSINESS_ADMISSION_LIMIT, 100));
         snapshot.put(KEY_HINT_DRAIN_INTERVAL_MS, frozen(resolver, KEY_HINT_DRAIN_INTERVAL_MS, 50));
         snapshot.put(KEY_COORDINATION_DEFER_RETRY_MS, frozen(resolver, KEY_COORDINATION_DEFER_RETRY_MS, 1000));
         snapshot.put(KEY_HINT_QUEUE_FULL_RETRY_MS, frozen(resolver, KEY_HINT_QUEUE_FULL_RETRY_MS, 5000));
