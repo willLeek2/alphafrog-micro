@@ -108,7 +108,10 @@ public final class AgentPromptTextReader {
                                                  String text, PromptVersionBody original) {
         List<PromptVariableDeclaration> variables = variablesFor(text, original);
         PromptBodyType type = variables.isEmpty() ? PromptBodyType.FIXED : PromptBodyType.TEMPLATE;
-        return new PromptVersionBody(freeze.source(fragment, purpose), type, text, variables);
+        // 覆盖只替换发给模型的正文。发给 racing 的来源仍用集合里已确认的版本；
+        // 冻结副本留在根记录 ext.prompt_overlay_freeze。
+        PromptVersionSource source = original != null ? original.source() : freeze.source(fragment, purpose);
+        return new PromptVersionBody(source, type, text, variables);
     }
 
     private static List<PromptVariableDeclaration> variablesFor(String text, PromptVersionBody original) {

@@ -88,11 +88,11 @@ class AgentPromptTextReaderTest {
         Map<String, PromptVersionBody> bodies = reader.read(root, Map.of("agentRunSystemPrompt", "agentRunSystemPrompt"));
 
         assertEquals("覆盖后的全局指令", bodies.get("agentRunSystemPrompt").body());
-        assertEquals("agent-prompt-overlay:agentRunSystemPrompt",
+        assertEquals("agentRunSystemPrompt",
                 bodies.get("agentRunSystemPrompt").source().promptId());
-        assertEquals(FrozenPromptOverlay.SELECTION_KEY,
+        assertEquals("sel-1", bodies.get("agentRunSystemPrompt").source().selectionId());
+        assertEquals(PromptSelectionCoordinator.SELECTION_KEY,
                 bodies.get("agentRunSystemPrompt").source().selectionKey());
-        assertNull(bodies.get("agentRunSystemPrompt").source().valueSourceJson());
     }
 
     @Test
