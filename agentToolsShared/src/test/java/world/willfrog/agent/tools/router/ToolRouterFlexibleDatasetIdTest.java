@@ -46,7 +46,8 @@ class ToolRouterFlexibleDatasetIdTest {
         when(pythonSandboxTools.executePython(anyString(), anyString(), any(), any(), isNull()))
                 .thenReturn("{\"ok\":true,\"tool\":\"executePython\"}");
         LoadToolGuideTool loadToolGuideTool = mock(LoadToolGuideTool.class);
-        ToolRouter router = newRouter(pythonSandboxTools, loadToolGuideTool, mock(PromoteDatasetTool.class));
+        ToolRouter router = newRouter(
+                pythonSandboxTools, loadToolGuideTool, mock(PromoteDatasetTool.class), mock(DatasetQueryTools.class));
 
         String originalId = "stock_daily-000001.SZ-20240101-20240105-abcd1234";
         router.invokeWithMeta("executePython", Map.of("code", "print(1)", "dataset_ids", originalId));
@@ -58,12 +59,34 @@ class ToolRouterFlexibleDatasetIdTest {
     }
 
     @Test
+    void queryDatasetOriginalDatasetIdDoesNotCallLoadToolGuide() {
+        DatasetQueryTools datasetQueryTools = mock(DatasetQueryTools.class);
+        when(datasetQueryTools.queryDataset(anyString(), anyString(), anyString()))
+                .thenReturn("{\"ok\":true,\"tool\":\"queryDataset\"}");
+        LoadToolGuideTool loadToolGuideTool = mock(LoadToolGuideTool.class);
+        ToolRouter router = newRouter(
+                mock(PythonSandboxTools.class), loadToolGuideTool, mock(PromoteDatasetTool.class), datasetQueryTools);
+
+        String originalId = "stock_daily-000001.SZ-20240101-20240105-abcd1234";
+        router.invokeWithMeta("queryDataset", Map.of(
+                "sql", "SELECT avg(close) FROM t1",
+                "dataset_ids", originalId,
+                "product_tier", "INTERACTIVE"));
+
+        verify(datasetQueryTools, times(1)).queryDataset(
+                eq("SELECT avg(close) FROM t1"), eq(originalId), eq("INTERACTIVE"));
+        verify(loadToolGuideTool, never()).loadToolGuide(anyString());
+        verify(loadToolGuideTool, times(0)).loadToolGuide(anyString());
+    }
+
+    @Test
     void promoteDatasetRouterKeepsOriginalDatasetId() {
         PromoteDatasetTool promoteDatasetTool = mock(PromoteDatasetTool.class);
         when(promoteDatasetTool.promoteDatasetToPlatform(anyString(), anyString(), anyString()))
                 .thenReturn("{\"ok\":true,\"tool\":\"promoteDatasetToPlatform\"}");
         LoadToolGuideTool loadToolGuideTool = mock(LoadToolGuideTool.class);
-        ToolRouter router = newRouter(mock(PythonSandboxTools.class), loadToolGuideTool, promoteDatasetTool);
+        ToolRouter router = newRouter(
+                mock(PythonSandboxTools.class), loadToolGuideTool, promoteDatasetTool, mock(DatasetQueryTools.class));
 
         String originalId = "stock_daily-000001.SZ-20240101-20240105-abcd1234";
         router.invokeWithMeta("promoteDatasetToPlatform", Map.of(
@@ -79,7 +102,8 @@ class ToolRouterFlexibleDatasetIdTest {
     private ToolRouter newRouter(
             PythonSandboxTools pythonSandboxTools,
             LoadToolGuideTool loadToolGuideTool,
-            PromoteDatasetTool promoteDatasetTool) {
+            PromoteDatasetTool promoteDatasetTool,
+            DatasetQueryTools datasetQueryTools) {
         AgentLlmProperties properties = new AgentLlmProperties();
         AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
         AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
@@ -103,7 +127,7 @@ class ToolRouterFlexibleDatasetIdTest {
                 mock(RagTools.class),
                 mock(SearchTools.class),
                 pythonSandboxTools,
-                mock(DatasetQueryTools.class),
+                datasetQueryTools,
                 mock(MarketDbQueryTools.class),
                 mock(FinanceMethodTools.class),
                 loadToolGuideTool,

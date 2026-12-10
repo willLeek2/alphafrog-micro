@@ -11,9 +11,11 @@ import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.tools.support.ToolPromptTestFixture;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
+import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
@@ -272,6 +274,46 @@ class DatasetQueryToolsTest {
 
         assertTrue(body.path("ok").asBoolean(), body.toString());
         assertEquals(2, body.path("row_count").asInt());
+    }
+
+    @Test
+    void originalDatasetIdResolvesTheSameMountedTable() throws Exception {
+        Path csv = tempDir.resolve("t.csv");
+        Files.writeString(csv, "id,value\n1,10\n2,20\n");
+        String originalId = "run-dataset-query-stock-000001.SZ-20260608-20260612-abcd1234";
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forDataset(1, originalId, csv.toString(), "000001.SZ", "t.csv");
+        when(registry.snapshot(RUN_ID)).thenReturn(new AgentRunDatasetSnapshot(List.of(entry), List.of()));
+        when(registry.listDatasetNumbers(RUN_ID)).thenReturn(List.of(1));
+
+        JsonNode body = read(tools.queryDataset("SELECT * FROM t1", originalId, "INTERACTIVE"));
+
+        assertTrue(body.path("ok").asBoolean(), body.toString());
+        assertEquals(2, body.path("row_count").asInt());
+    }
+
+    @Test
+    void unmountedPlatformObjectWithoutChannelFailsClosed() throws Exception {
+        when(registry.snapshot(RUN_ID)).thenReturn(AgentRunDatasetSnapshot.empty());
+        when(registry.listDatasetNumbers(RUN_ID)).thenReturn(List.of());
+
+        JsonNode body = read(tools.queryDataset("SELECT 1", "ds_unmounted_object", "INTERACTIVE"));
+
+        assertFalse(body.path("ok").asBoolean(), body.toString());
+        assertEquals("PLATFORM_OBJECT_UNAVAILABLE", body.path("error").path("code").asText());
+    }
+
+    @Test
+    void missingIntegerNumberStillReturnsIllegalRunLevelIds() throws Exception {
+        when(registry.snapshot(RUN_ID)).thenReturn(AgentRunDatasetSnapshot.empty());
+        when(registry.findDatasetByNumber(RUN_ID, 99)).thenReturn(Optional.empty());
+        when(registry.listDatasetNumbers(RUN_ID)).thenReturn(List.of());
+
+        JsonNode body = read(tools.queryDataset("SELECT 1", "99", "INTERACTIVE"));
+
+        assertFalse(body.path("ok").asBoolean(), body.toString());
+        assertEquals("ILLEGAL_RUN_LEVEL_IDS", body.path("error").path("code").asText());
+        assertEquals("no_dataset_with_this_run_level_number",
+                body.path("error").path("details").path("illegal_dataset_refs").get(0).path("reason").asText());
     }
 
     @Test

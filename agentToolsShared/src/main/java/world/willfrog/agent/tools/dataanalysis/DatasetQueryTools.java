@@ -7,13 +7,18 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import org.springframework.context.ApplicationEventPublisher;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
+import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
 import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
 import world.willfrog.agent.tools.prompt.ProducerPromptTexts;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
+import world.willfrog.agent.workflow.DatasetPersistedEvent;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -68,6 +73,15 @@ public class DatasetQueryTools {
 
     @Autowired(required = false)
     private AgentRunDatasetRegistry agentRunDatasetRegistry;
+
+    @Autowired(required = false)
+    private DataFrogObjectClient dataFrogObjectClient;
+
+    @Autowired(required = false)
+    private PlatformObjectContentCache platformObjectContentCache;
+
+    @Autowired(required = false)
+    private ApplicationEventPublisher eventPublisher;
 
     @Autowired(required = false)
     private ProducerPromptTexts promptTexts;
@@ -126,8 +140,9 @@ public class DatasetQueryTools {
     }
 
     /**
-     * LangChain4j 暴露给模型的入口：SQL 文本、run 级数据集编号、产品档位。
-     * 方法名即工具名；说明正文在目录构建时覆盖成权威文件。
+     * LangChain4j 暴露给模型的入口：SQL 文本、数据集标识、产品档位。
+     * {@code dataset_ids} 接受运行内整数编号、本轮已登记的原始 {@code dataset_id}，
+     * 以及尚未挂载的 {@code ds_} 平台对象标识。方法名即工具名；说明正文在目录构建时覆盖成权威文件。
      */
     @Tool
     public String queryDataset(String sql, String dataset_ids, String product_tier) {
@@ -140,6 +155,20 @@ public class DatasetQueryTools {
 
     private PromptText execute(String sql, String datasetIds, String productTier) {
         long toolStartMs = System.currentTimeMillis();
+        List<Path> pinnedCachePaths = new ArrayList<>();
+        try {
+            return executeWithPinnedCache(sql, datasetIds, productTier, toolStartMs, pinnedCachePaths);
+        } finally {
+            if (platformObjectContentCache != null) {
+                for (Path pinned : pinnedCachePaths) {
+                    platformObjectContentCache.endSandboxCopy(pinned);
+                }
+            }
+        }
+    }
+
+    private PromptText executeWithPinnedCache(String sql, String datasetIds, String productTier,
+                                              long toolStartMs, List<Path> pinnedCachePaths) {
         String tier = productTier == null || productTier.isBlank()
                 ? "INTERACTIVE"
                 : productTier.trim().toUpperCase(Locale.ROOT);
@@ -163,10 +192,10 @@ public class DatasetQueryTools {
             return fail("MISSING_IDS", "dataset_ids is empty; at least one is required",
                     Map.of("retryable", true));
         }
-        List<AgentRunDatasetEntry> resolvedDatasets = new ArrayList<>();
-        List<Map<String, Object>> illegalRefs = new ArrayList<>();
-        RunLevelIdResolver.resolveRunLevelNumbers(parsedDatasetNumbers, registry, runId, "dataset",
-                resolvedDatasets, illegalRefs, false);
+        RunLevelIdResolver.FlexibleIdResolution flexible = RunLevelIdResolver.resolveFlexibleIds(
+                parsedDatasetNumbers, registry, runId, "dataset", false);
+        List<AgentRunDatasetEntry> resolvedDatasets = new ArrayList<>(flexible.resolved());
+        List<Map<String, Object>> illegalRefs = new ArrayList<>(flexible.illegal());
         if (!illegalRefs.isEmpty()) {
             Map<String, Object> details = new LinkedHashMap<>();
             details.put("illegal_dataset_refs", illegalRefs);
@@ -189,41 +218,78 @@ public class DatasetQueryTools {
                     Map.of("retryable", true, "max_concurrent", maxConcurrentQueries));
         }
         try {
-                QueryOutcome outcome = runQuery(sql, resolvedDatasets, tierLimits);
-                log.debug("dataset query finished in {} ms", System.currentTimeMillis() - toolStartMs);
-                Map<String, Object> body = new LinkedHashMap<>();
-                body.put("ok", true);
-                body.put("product_tier", tier);
-                body.put("columns", outcome.columns());
-                body.put("rows", outcome.rows());
-                body.put("row_count", outcome.rows().size());
-                body.put("row_cap", tierLimits.rowCap());
-                body.put("truncated", outcome.truncated());
-                return PromptText.runtimeData(objectMapper.writeValueAsString(body));
-            } catch (QueryTimeoutException timeout) {
-                return fail("STATEMENT_TIMEOUT",
-                        "语句超过本档位时限，没有返回部分结果",
-                        Map.of("retryable", true,
-                                "statement_timeout_seconds", statementTimeoutSeconds(tierLimits)));
-            } catch (QueryResultTooLargeException tooLarge) {
-                return fail("QUERY_RESULT_TOO_LARGE",
-                        "结果体积超过单次返回上限，请收窄查询（减少列或行）后重试",
-                        Map.of("retryable", true, "result_size_cap_bytes", RESULT_SIZE_CAP_BYTES));
-            } catch (UnsupportedDatasetFormatException unsupported) {
-                return fail("UNSUPPORTED_DATASET_FORMAT", unsupported.getMessage(),
-                        Map.of("retryable", false));
-            } catch (SQLException sqlFailure) {
-                String message = sqlFailure.getMessage() == null ? "查询执行失败" : sqlFailure.getMessage();
-                return fail("SQL_FAILED", message, Map.of("retryable", true));
-            } catch (Exception failure) {
-                log.error("Dataset query tool error", failure);
-                return fail("TOOL_ERROR", "本地查询执行错误",
-                        Map.of("message", failure.getMessage() == null ? "" : failure.getMessage()));
+            if (!flexible.unmountedPlatformObjectIds().isEmpty()) {
+                try {
+                    resolvedDatasets.addAll(mountUnmountedPlatformObjects(
+                            runId, flexible.unmountedPlatformObjectIds(), pinnedCachePaths));
+                } catch (IllegalStateException mountFailure) {
+                    return fail("PLATFORM_OBJECT_UNAVAILABLE",
+                            mountFailure.getMessage(),
+                            Map.of("retryable", true,
+                                    "platform_object_ids", flexible.unmountedPlatformObjectIds()));
+                }
             }
-        finally {
+            QueryOutcome outcome = runQuery(sql, resolvedDatasets, tierLimits);
+            log.debug("dataset query finished in {} ms", System.currentTimeMillis() - toolStartMs);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("ok", true);
+            body.put("product_tier", tier);
+            body.put("columns", outcome.columns());
+            body.put("rows", outcome.rows());
+            body.put("row_count", outcome.rows().size());
+            body.put("row_cap", tierLimits.rowCap());
+            body.put("truncated", outcome.truncated());
+            return PromptText.runtimeData(objectMapper.writeValueAsString(body));
+        } catch (QueryTimeoutException timeout) {
+            return fail("STATEMENT_TIMEOUT",
+                    "语句超过本档位时限，没有返回部分结果",
+                    Map.of("retryable", true,
+                            "statement_timeout_seconds", statementTimeoutSeconds(tierLimits)));
+        } catch (QueryResultTooLargeException tooLarge) {
+            return fail("QUERY_RESULT_TOO_LARGE",
+                    "结果体积超过单次返回上限，请收窄查询（减少列或行）后重试",
+                    Map.of("retryable", true, "result_size_cap_bytes", RESULT_SIZE_CAP_BYTES));
+        } catch (UnsupportedDatasetFormatException unsupported) {
+            return fail("UNSUPPORTED_DATASET_FORMAT", unsupported.getMessage(),
+                    Map.of("retryable", false));
+        } catch (SQLException sqlFailure) {
+            String message = sqlFailure.getMessage() == null ? "查询执行失败" : sqlFailure.getMessage();
+            return fail("SQL_FAILED", message, Map.of("retryable", true));
+        } catch (Exception failure) {
+            log.error("Dataset query tool error", failure);
+            return fail("TOOL_ERROR", "本地查询执行错误",
+                    Map.of("message", failure.getMessage() == null ? "" : failure.getMessage()));
+        } finally {
             querySlots.release();
             activeUserQueries.remove(userId);
         }
+    }
+
+    private List<AgentRunDatasetEntry> mountUnmountedPlatformObjects(
+            String runId, List<String> platformObjectIds, List<Path> pinnedCachePaths) {
+        if (dataFrogObjectClient == null || eventPublisher == null || platformObjectContentCache == null
+                || agentRunDatasetRegistry == null) {
+            throw new IllegalStateException(
+                    "Platform object channel is not wired; ds_ ids cannot be mounted in this deployment");
+        }
+        List<AgentRunDatasetEntry> mounted = new ArrayList<>(platformObjectIds.size());
+        for (String objectId : platformObjectIds) {
+            world.willfrog.datafrog.idl.DataObjectCard card = dataFrogObjectClient.getDataObject(objectId);
+            Path csvPath = platformObjectContentCache.resolve(
+                    objectId, card.getCurrentVersion(), card.getContentChecksum());
+            platformObjectContentCache.beginSandboxCopy(csvPath);
+            pinnedCachePaths.add(csvPath);
+            eventPublisher.publishEvent(new DatasetPersistedEvent(
+                    this, runId, objectId, csvPath.toString(), null, csvPath.getFileName().toString(),
+                    DatasetPersistedEvent.SOURCE_PLATFORM_OBJECT));
+            AgentRunDatasetEntry entry = agentRunDatasetRegistry.snapshot(runId).datasets().stream()
+                    .filter(e -> objectId.equals(e.originalId()))
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Platform object CSV was not registered into the run registry: " + objectId));
+            mounted.add(entry);
+        }
+        return mounted;
     }
 
     /** 单条查询的产物：列、行与是否因行数上限被截断。 */

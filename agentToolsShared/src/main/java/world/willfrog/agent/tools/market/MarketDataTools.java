@@ -28,11 +28,16 @@ import world.willfrog.agent.tools.market.advanced.AdvancedSearchDatasetWriter;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchEngine;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchException;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
+import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
 import world.willfrog.alphafrogmicro.common.pojo.domestic.index.SwIndustryMember;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.*;
 
+import java.io.BufferedReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -151,6 +156,13 @@ public class MarketDataTools {
 
     @Autowired
     private MarketDataPromptPolicy promptPolicy;
+
+    /**
+     * 当前运行的数据集登记表。取数结果在同一层附带运行内编号 {@code agent_run_dataset_id}；
+     * 取不到编号时省略该字段，不让取数工具失败。
+     */
+    @Autowired(required = false)
+    private AgentRunDatasetRegistry agentRunDatasetRegistry;
 
     /** 申万行业成分 DAO，用于新工具 getStockSwIndustryInfo 及 advanced 行业成分日线拉取。 */
     private final SwIndustryMemberDao swIndustryMemberDao;
@@ -2165,10 +2177,33 @@ public class MarketDataTools {
         data.put("cache_hit", cacheHit);
         data.put("dataset_id", nvl(datasetId));
         data.put("dataset_ids", datasetId == null || datasetId.isBlank() ? List.of() : List.of(datasetId));
+        putRunLevelDatasetNumber(data, datasetId);
         if (previewRows != null && !previewRows.isEmpty()) {
             data.put("preview_rows", previewRows);
         }
         return data;
+    }
+
+    /**
+     * 在 {@code datasetData} 同一层写入本轮登记表里的运行内编号。
+     * 登记表未装配、当前没有运行、或该 {@code dataset_id} 尚未登记时省略字段。
+     */
+    private void putRunLevelDatasetNumber(Map<String, Object> data, String datasetId) {
+        if (data == null || datasetId == null || datasetId.isBlank() || agentRunDatasetRegistry == null) {
+            return;
+        }
+        String runId = AgentContext.getRunId();
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        try {
+            Optional<Integer> number = agentRunDatasetRegistry.resolveDatasetNumber(runId, datasetId);
+            if (number.isPresent()) {
+                data.put("agent_run_dataset_id", number.get());
+            }
+        } catch (RuntimeException ignored) {
+            // 编号查询失败时省略字段，取数结果本身仍返回。
+        }
     }
 
     private Map<String, Object> datasetDataFromMeta(String tsCode,
@@ -2185,8 +2220,111 @@ public class MarketDataTools {
                 meta.getRowCount(),
                 "reused",
                 true,
-                List.of()
+                previewRowsFromPersistedDataset(meta)
         );
+    }
+
+    /**
+     * 复用已落盘表格时，按与新建路径相同的规则截取预览：不超过 100 行返回全量，不少于 101 行返回前 10 行。
+     * 只按行读取表头加最多 101 条数据行，不为预览把整张表复制到内存。
+     * 文件缺失或读失败时不写入预览，取数结果本身仍返回 {@code dataset_id} 与行数。
+     */
+    List<Map<String, Object>> previewRowsFromPersistedDataset(DatasetRegistry.DatasetMeta meta) {
+        Path csvPath = persistedDatasetCsv(meta);
+        if (csvPath == null || !Files.isRegularFile(csvPath)) {
+            return List.of();
+        }
+        try (BufferedReader reader = Files.newBufferedReader(csvPath, StandardCharsets.UTF_8)) {
+            String headerLine = reader.readLine();
+            if (headerLine == null || headerLine.isBlank()) {
+                return List.of();
+            }
+            List<String> headers = parseCsvLine(headerLine);
+            List<Map<String, Object>> rows = new ArrayList<>();
+            int readCap = DAILY_FULL_BODY_ROW_LIMIT + 1;
+            String line;
+            while (rows.size() < readCap && (line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                List<String> values = parseCsvLine(line);
+                Map<String, Object> row = new LinkedHashMap<>();
+                for (int column = 0; column < headers.size(); column++) {
+                    String header = headers.get(column);
+                    String raw = column < values.size() ? values.get(column) : "";
+                    row.put(header, coerceDailyCsvValue(header, raw));
+                }
+                rows.add(row);
+            }
+            return selectDailyResultRows(rows);
+        } catch (Exception failure) {
+            log.warn("Failed to read reused dataset preview from {}", csvPath, failure);
+            return List.of();
+        }
+    }
+
+    private static Path persistedDatasetCsv(DatasetRegistry.DatasetMeta meta) {
+        if (meta == null || meta.getPath() == null || meta.getPath().isBlank()) {
+            return null;
+        }
+        String fileName = meta.getDataFileName();
+        if (fileName == null || fileName.isBlank()) {
+            String datasetId = meta.getDatasetId();
+            fileName = (datasetId == null || datasetId.isBlank() ? "data" : datasetId) + ".csv";
+        }
+        return Path.of(meta.getPath()).resolve(fileName);
+    }
+
+    static List<String> parseCsvLine(String line) {
+        List<String> fields = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean quoted = false;
+        for (int index = 0; index < line.length(); index++) {
+            char ch = line.charAt(index);
+            if (quoted) {
+                if (ch == '"') {
+                    if (index + 1 < line.length() && line.charAt(index + 1) == '"') {
+                        current.append('"');
+                        index++;
+                    } else {
+                        quoted = false;
+                    }
+                } else {
+                    current.append(ch);
+                }
+            } else if (ch == '"') {
+                quoted = true;
+            } else if (ch == ',') {
+                fields.add(current.toString());
+                current.setLength(0);
+            } else {
+                current.append(ch);
+            }
+        }
+        fields.add(current.toString());
+        return fields;
+    }
+
+    private static Object coerceDailyCsvValue(String header, String raw) {
+        if (raw == null || raw.isBlank()) {
+            return raw;
+        }
+        if ("trade_date".equals(header) || "vol".equals(header)) {
+            try {
+                return Long.parseLong(raw);
+            } catch (NumberFormatException ignored) {
+                return raw;
+            }
+        }
+        if (List.of("open", "high", "low", "close", "pre_close", "change", "pct_chg", "amount")
+                .contains(header)) {
+            try {
+                return Double.parseDouble(raw);
+            } catch (NumberFormatException ignored) {
+                return raw;
+            }
+        }
+        return raw;
     }
 
     long convertToMsTimestamp(String dateStr) {
