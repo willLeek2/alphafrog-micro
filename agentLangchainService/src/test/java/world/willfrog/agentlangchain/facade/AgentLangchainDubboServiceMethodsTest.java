@@ -44,6 +44,7 @@ class AgentLangchainDubboServiceMethodsTest {
                 "pauseRun",
                 "resumeRun",
                 "getResult",
+                "batchGetRunMetrics",
                 "getStatus",
                 "listTools",
                 "listArtifacts",

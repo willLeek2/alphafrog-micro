@@ -140,6 +140,27 @@ message GetAgentRunCostRequest {
   string id = 2;
 }
 
+// 内部只读：一次查询一批根运行的状态、时间与总费用。单条 GetRun / GetRunCost 仍保留给旧网关。
+message BatchGetRunMetricsRequest {
+  string user_id = 1;
+  repeated string ids = 2;
+  bool is_admin = 3;
+}
+
+message AgentRunMetricsItem {
+  string id = 1;
+  bool found = 2;
+  string status = 3;
+  string started_at = 4;
+  string completed_at = 5;
+  double total_cost = 6;
+  bool has_total_cost = 7;
+}
+
+message BatchGetRunMetricsResponse {
+  repeated AgentRunMetricsItem items = 1;
+}
+
 message AgentLlmCallCostMessage {
   string trace_id = 1;
   string generation_id = 2;
@@ -623,6 +644,7 @@ service AgentDubboService {
   rpc ResumeRun(ResumeAgentRunRequest) returns (AgentRunMessage);
   rpc GetResult(GetAgentRunResultRequest) returns (AgentRunResultMessage);
   rpc GetRunCost(GetAgentRunCostRequest) returns (AgentRunCostMessage);
+  rpc BatchGetRunMetrics(BatchGetRunMetricsRequest) returns (BatchGetRunMetricsResponse);
   rpc GetStatus(GetAgentRunStatusRequest) returns (AgentRunStatusMessage);
   rpc ListTools(ListAgentToolsRequest) returns (ListAgentToolsResponse);
   rpc ListArtifacts(ListAgentArtifactsRequest) returns (ListAgentArtifactsResponse);
