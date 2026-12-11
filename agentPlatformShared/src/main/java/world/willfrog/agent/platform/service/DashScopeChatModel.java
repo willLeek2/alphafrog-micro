@@ -22,8 +22,6 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.input.ArchivingChatModel;
-
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -75,11 +73,6 @@ public class DashScopeChatModel implements ChatModel {
 
     @Setter
     private AgentRunBudgetService budgetService;
-
-    /** 构建完成、交给调用方之前为每次模型调用建立独立逻辑编号。 */
-    public ChatModel withInputArchiving() {
-        return new ArchivingChatModel(this, endpointName);
-    }
 
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {

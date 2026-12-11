@@ -91,8 +91,7 @@ public final class ModelSendBlocks {
             return false;
         }
         return switch (code) {
-            case ModelSendBlocked.MODEL_INPUT_UNCONFIRMED,
-                    ModelSendBlocked.PROMPT_UNREADABLE,
+            case ModelSendBlocked.PROMPT_UNREADABLE,
                     ModelSendBlocked.PROMPT_VARIABLE_INVALID,
                     ModelSendBlocked.PROMPT_SOURCE_MISSING -> true;
             default -> false;

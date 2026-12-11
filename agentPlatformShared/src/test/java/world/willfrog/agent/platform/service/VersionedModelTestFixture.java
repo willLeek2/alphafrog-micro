@@ -9,38 +9,28 @@ import java.util.Map;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.experiment.ExperimentRunContextFactory;
-import world.willfrog.agent.platform.input.AgentModelInputs;
-import world.willfrog.agent.platform.input.ArchivingChatModel;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.agent.platform.prompt.DefaultPromptVariantSelector;
 import world.willfrog.agent.platform.prompt.LightweightPromptPreparation;
-import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputStore;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVariableDeclaration;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
-import world.willfrog.racing.idl.RuntimeCallContext;
-import world.willfrog.racing.idl.RootIdentity;
-import world.willfrog.racing.idl.TargetIdentity;
 
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
-import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.withSettings;
 
 /**
- * 为业务测试提供版本读取、根上下文与输入作用域替身。
- * 版本校验、渲染和作用域使用实际实现；模型边界发送不再同步写库。
+ * 为业务测试提供版本读取替身。
+ * 版本校验和渲染使用实际实现；发送不再经过模型输入拦截。
  */
 final class VersionedModelTestFixture {
     private final Map<String, PromptVersionBody> versions = new LinkedHashMap<>();
     private final AgentPromptTextReader reader;
     private final AgentPromptTextReader.RootPrompts root;
-    private final AgentModelInputs inputs;
 
     VersionedModelTestFixture() {
         root = mock(AgentPromptTextReader.RootPrompts.class, withSettings().mockMaker("mock-maker-inline"));
@@ -60,28 +50,6 @@ final class VersionedModelTestFixture {
                     }
                     return CALLS_REAL_METHODS.answer(call);
                 }));
-        ExperimentRunContextFactory contexts = mock(ExperimentRunContextFactory.class,
-                withSettings().mockMaker("mock-maker-inline").defaultAnswer(call -> {
-            if (call.getMethod().getName().equals("current")) {
-                return RuntimeCallContext.newBuilder().setCurrentRunId(call.getArgument(0))
-                        .setRoot(RootIdentity.newBuilder().setOwnerNamespace("alphafrog").setOwnerKind("agent_run")
-                                .setOwnerScopeInstanceId("fixture-alpha-scope").setOwnerRouteTag("fixture-alpha-route")
-                                .setRootId("fixture-root"))
-                        .setTarget(TargetIdentity.newBuilder().setEnvironment("test")
-                                .setTargetScopeInstanceId("shared-fixture-scope").setTargetRouteTag("fixture-route")
-                                .setTargetDeploymentId("fixture-deployment").setExpectedTargetGenerationId("fixture-generation"))
-                        .setOperationId(call.getArgument(1)).build();
-            }
-            return RETURNS_DEFAULTS.answer(call);
-        }));
-        RacingInputClient client = mock(RacingInputClient.class, withSettings().mockMaker("mock-maker-inline")
-                .defaultAnswer(call -> {
-                    if (call.getMethod().getName().equals("boundTo")) return (ModelInputStore) attempt ->
-                            new ModelInputStore.Confirmation("fixture", attempt.attemptId(),
-                                    attempt.sha256(), attempt.utf8Length());
-                    return RETURNS_DEFAULTS.answer(call);
-                }));
-        inputs = new AgentModelInputs(contexts, client);
         for (var draft : PromptBootstrapExporter.exportCurrentProcess().classpathBaseline().fragments()) {
             if (draft.bodyType() == null) {
                 continue;
@@ -177,21 +145,19 @@ final class VersionedModelTestFixture {
     }
 
     void inject(Object service) {
-        ReflectionTestUtils.setField(service, "modelInputs", inputs);
         if (service instanceof AgentContextCompressor) {
             ReflectionTestUtils.setField(service, "promptPreparation", preparation());
         }
         if (AgentContext.getRunId() == null) AgentContext.setRunId("fixture-run");
     }
 
-    /** 保留业务测试的模型响应替身，并在已建立的输入作用域内转发到队列模型。 */
+    /** 保留业务测试的模型响应替身，直接转发到队列模型。 */
     ChatModel archived(ChatModel responseModel, String endpoint) {
-        ChatModel boundary = new ChatModel() {
+        return new ChatModel() {
             @Override public ModelProvider provider() { return ModelProvider.OPEN_AI; }
             @Override public ChatResponse doChat(ChatRequest request) {
                 return responseModel.chat(request.messages());
             }
         };
-        return new ArchivingChatModel(boundary, endpoint);
     }
 }

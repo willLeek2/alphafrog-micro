@@ -9,14 +9,12 @@ import dev.langchain4j.model.openai.OpenAiChatRequestParameters;
 import java.nio.CharBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.input.AgentModelInputs;
 import world.willfrog.agent.platform.input.PromptMessage;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.agent.workflow.StructuredPlanningSupport;
@@ -24,9 +22,6 @@ import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
@@ -39,11 +34,9 @@ public final class PlanningPromptPreparation {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     private final AgentPromptTextReader reader;
-    private final AgentModelInputs inputs;
 
-    public PlanningPromptPreparation(AgentPromptTextReader reader, AgentModelInputs inputs) {
+    public PlanningPromptPreparation(AgentPromptTextReader reader) {
         this.reader = reader;
-        this.inputs = inputs;
     }
 
     /** 管理员只维护固定键的说明文字，协议字段、类型和约束由Java生成。 */
@@ -109,16 +102,6 @@ public final class PlanningPromptPreparation {
         return PromptText.concat(prefix, PromptText.runtimeData("\n"), stage,
                 PromptText.runtimeData("\n\n历史对话压缩内容：\n"), history,
                 PromptText.runtimeData("\n\n当前轮次用户需求：" + userGoal));
-    }
-
-    public ModelInputScope open(String endpoint, List<PromptMessage> messages, AgentContext.StructuredOutputSpec spec) {
-        List<ModelInputSource> sources = new ArrayList<>(PromptMessage.toModelInputSources(messages).parts());
-        if (spec != null) {
-            if (spec.instructionSources().isEmpty()) throw missing("规划输出结构说明没有版本来源");
-            sources.add(new ModelInputSource("/response_format", ModelInputSource.Origin.APPLICATION_INSTRUCTION,
-                    spec.instructionSources()));
-        }
-        return inputs.open(endpoint, new ModelInputSources(sources));
     }
 
     /** 核对实际SDK消息后保留原请求参数，仅补本次规划明确生成的结构字段。 */

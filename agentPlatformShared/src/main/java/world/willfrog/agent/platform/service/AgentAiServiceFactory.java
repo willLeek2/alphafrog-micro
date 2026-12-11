@@ -9,8 +9,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
-import world.willfrog.agent.platform.input.ArchivingChatModel;
-
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,22 +66,15 @@ public class AgentAiServiceFactory {
         return buildChatModelWithTemperature(resolved, temperatureOverride, null);
     }
 
-    /** 托管输入入口：每次实际HTTP发送先取得保存确认，旧入口仍沿用原行为。 */
+    /** 与 {@link #buildChatModelWithTemperature} 相同，保留归档入口名称供调用方继续使用。 */
     public ChatModel buildArchivedChatModelWithTemperature(AgentLlmResolver.ResolvedLlm resolved,
                                                            Double temperatureOverride) {
-        return buildChatModelWithTemperature(resolved, temperatureOverride, null, true);
+        return buildChatModelWithTemperature(resolved, temperatureOverride, null);
     }
 
     public ChatModel buildChatModelWithTemperature(AgentLlmResolver.ResolvedLlm resolved,
                                                  Double temperatureOverride,
                                                  Integer maxTokensOverride) {
-        return buildChatModelWithTemperature(resolved, temperatureOverride, maxTokensOverride, false);
-    }
-
-    private ChatModel buildChatModelWithTemperature(AgentLlmResolver.ResolvedLlm resolved,
-                                                  Double temperatureOverride,
-                                                  Integer maxTokensOverride,
-                                                  boolean archiveInput) {
         String apiKey = isBlank(resolved.apiKey()) ? openAiApiKey : resolved.apiKey();
         if (isBlank(apiKey)) {
             throw new IllegalArgumentException("LLM api key 未配置: endpoint=" + resolved.endpointName());
@@ -91,8 +82,7 @@ public class AgentAiServiceFactory {
         double finalTemperature = temperatureOverride == null ? (temperature == null ? 0.7D : temperature) : temperatureOverride;
         int effectiveMaxTokens = resolveMaxTokens(resolved, maxTokensOverride);
         if (isDashScopeEndpoint(resolved)) {
-            DashScopeChatModel model = buildDashScopeChatModel(resolved, apiKey, finalTemperature, effectiveMaxTokens);
-            return archiveInput ? model.withInputArchiving() : model;
+            return buildDashScopeChatModel(resolved, apiKey, finalTemperature, effectiveMaxTokens);
         }
         OpenAiChatModel.OpenAiChatModelBuilder builder = OpenAiChatModel.builder()
                 .apiKey(apiKey)
@@ -108,8 +98,7 @@ public class AgentAiServiceFactory {
         if (!headers.isEmpty()) {
             builder.customHeaders(headers);
         }
-        ChatModel model = builder.build();
-        return archiveInput ? new ArchivingChatModel(model, resolved.endpointName()) : model;
+        return builder.build();
     }
 
     public ChatModel buildChatModelWithProviderOrderAndTemperature(AgentLlmResolver.ResolvedLlm resolved,
@@ -122,30 +111,6 @@ public class AgentAiServiceFactory {
                                                                            List<String> providerOrder,
                                                                            Double temperatureOverride,
                                                                            Integer maxTokensOverride) {
-        return buildChatModelWithProviderOrderAndTemperature(resolved, providerOrder, temperatureOverride,
-                maxTokensOverride, false);
-    }
-
-    public ChatModel buildArchivedChatModelWithProviderOrderAndTemperature(AgentLlmResolver.ResolvedLlm resolved,
-                                                                         List<String> providerOrder,
-                                                                         Double temperatureOverride) {
-        return buildArchivedChatModelWithProviderOrderAndTemperature(resolved, providerOrder, temperatureOverride, null);
-    }
-
-    /** 显式托管入口与原入口共用端点选择、供应商顺序和参数处理。 */
-    public ChatModel buildArchivedChatModelWithProviderOrderAndTemperature(AgentLlmResolver.ResolvedLlm resolved,
-                                                                         List<String> providerOrder,
-                                                                         Double temperatureOverride,
-                                                                         Integer maxTokensOverride) {
-        return buildChatModelWithProviderOrderAndTemperature(resolved, providerOrder, temperatureOverride,
-                maxTokensOverride, true);
-    }
-
-    private ChatModel buildChatModelWithProviderOrderAndTemperature(AgentLlmResolver.ResolvedLlm resolved,
-                                                                   List<String> providerOrder,
-                                                                   Double temperatureOverride,
-                                                                   Integer maxTokensOverride,
-                                                                   boolean archiveInput) {
         List<String> normalizedProviderOrder = sanitizeProviderOrder(providerOrder);
         int effectiveMaxTokens = resolveMaxTokens(resolved, maxTokensOverride);
         // ALP-25: 对所有端点使用 OpenRouterProviderRoutedChatModel 以支持 HTTP 捕获
@@ -155,8 +120,7 @@ public class AgentAiServiceFactory {
                 throw new IllegalArgumentException("LLM api key 未配置: endpoint=" + resolved.endpointName());
             }
             double finalTemperature = temperatureOverride == null ? (temperature == null ? 0.7D : temperature) : temperatureOverride;
-            DashScopeChatModel model = buildDashScopeChatModel(resolved, apiKey, finalTemperature, effectiveMaxTokens);
-            return archiveInput ? model.withInputArchiving() : model;
+            return buildDashScopeChatModel(resolved, apiKey, finalTemperature, effectiveMaxTokens);
         }
         if (shouldUseProviderRoutedModel(resolved)) {
             String apiKey = isBlank(resolved.apiKey()) ? openAiApiKey : resolved.apiKey();
@@ -183,9 +147,24 @@ public class AgentAiServiceFactory {
                     latencyWindow
             );
             model.setBudgetService(budgetService);
-            return archiveInput ? model.withInputArchiving() : model;
+            return model;
         }
-        return buildChatModelWithTemperature(resolved, temperatureOverride, maxTokensOverride, archiveInput);
+        return buildChatModelWithTemperature(resolved, temperatureOverride, maxTokensOverride);
+    }
+
+    public ChatModel buildArchivedChatModelWithProviderOrderAndTemperature(AgentLlmResolver.ResolvedLlm resolved,
+                                                                         List<String> providerOrder,
+                                                                         Double temperatureOverride) {
+        return buildArchivedChatModelWithProviderOrderAndTemperature(resolved, providerOrder, temperatureOverride, null);
+    }
+
+    /** 与带供应商顺序的构建入口共用端点选择、供应商顺序和参数处理。 */
+    public ChatModel buildArchivedChatModelWithProviderOrderAndTemperature(AgentLlmResolver.ResolvedLlm resolved,
+                                                                         List<String> providerOrder,
+                                                                         Double temperatureOverride,
+                                                                         Integer maxTokensOverride) {
+        return buildChatModelWithProviderOrderAndTemperature(resolved, providerOrder, temperatureOverride,
+                maxTokensOverride);
     }
 
     public ChatModel buildChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved, List<String> providerOrder) {
@@ -195,25 +174,6 @@ public class AgentAiServiceFactory {
     public ChatModel buildChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved,
                                                      List<String> providerOrder,
                                                      Integer maxTokensOverride) {
-        return buildChatModelWithProviderOrder(resolved, providerOrder, maxTokensOverride, false);
-    }
-
-    public ChatModel buildArchivedChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved,
-                                                             List<String> providerOrder) {
-        return buildArchivedChatModelWithProviderOrder(resolved, providerOrder, null);
-    }
-
-    /** 输入作用域在实际发送时读取，保存完整输入后才发送。 */
-    public ChatModel buildArchivedChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved,
-                                                             List<String> providerOrder,
-                                                             Integer maxTokensOverride) {
-        return buildChatModelWithProviderOrder(resolved, providerOrder, maxTokensOverride, true);
-    }
-
-    private ChatModel buildChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved,
-                                                      List<String> providerOrder,
-                                                      Integer maxTokensOverride,
-                                                      boolean archiveInput) {
         String apiKey = isBlank(resolved.apiKey()) ? openAiApiKey : resolved.apiKey();
         if (isBlank(apiKey)) {
             throw new IllegalArgumentException("LLM api key 未配置: endpoint=" + resolved.endpointName());
@@ -222,8 +182,7 @@ public class AgentAiServiceFactory {
         int effectiveMaxTokens = resolveMaxTokens(resolved, maxTokensOverride);
         // ALP-25: 对所有端点使用 OpenRouterProviderRoutedChatModel 以支持 HTTP 捕获
         if (isDashScopeEndpoint(resolved)) {
-            DashScopeChatModel model = buildDashScopeChatModel(resolved, apiKey, temperature, effectiveMaxTokens);
-            return archiveInput ? model.withInputArchiving() : model;
+            return buildDashScopeChatModel(resolved, apiKey, temperature, effectiveMaxTokens);
         }
         if (shouldUseProviderRoutedModel(resolved)) {
             Map<String, String> headers = buildCustomHeaders(resolved);
@@ -245,7 +204,7 @@ public class AgentAiServiceFactory {
                     latencyWindow
             );
             model.setBudgetService(budgetService);
-            return archiveInput ? model.withInputArchiving() : model;
+            return model;
         }
 
         OpenAiChatModel.OpenAiChatModelBuilder builder = OpenAiChatModel.builder()
@@ -261,8 +220,19 @@ public class AgentAiServiceFactory {
         if (!headers.isEmpty()) {
             builder.customHeaders(headers);
         }
-        ChatModel model = builder.build();
-        return archiveInput ? new ArchivingChatModel(model, resolved.endpointName()) : model;
+        return builder.build();
+    }
+
+    public ChatModel buildArchivedChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved,
+                                                             List<String> providerOrder) {
+        return buildArchivedChatModelWithProviderOrder(resolved, providerOrder, null);
+    }
+
+    /** 与带供应商顺序的构建入口相同，保留归档入口名称供调用方继续使用。 */
+    public ChatModel buildArchivedChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved,
+                                                             List<String> providerOrder,
+                                                             Integer maxTokensOverride) {
+        return buildChatModelWithProviderOrder(resolved, providerOrder, maxTokensOverride);
     }
 
     private Map<String, String> buildCustomHeaders(AgentLlmResolver.ResolvedLlm resolved) {

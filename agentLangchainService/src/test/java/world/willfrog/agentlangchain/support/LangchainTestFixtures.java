@@ -7,8 +7,6 @@ import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.service.tool.ToolProvider;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunContextFactory;
-import world.willfrog.agent.platform.input.AgentModelInputs;
-import world.willfrog.agent.platform.input.ArchivingChatModel;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.agent.platform.prompt.DefaultPromptVariantSelector;
@@ -17,9 +15,7 @@ import world.willfrog.agent.platform.prompt.PromptSelectionCoordinator;
 import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.service.PromptBootstrapExporter;
 import world.willfrog.agentlangchain.execution.ToolPromptCatalog;
-import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputStore;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVariableDeclaration;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
@@ -110,7 +106,6 @@ public final class LangchainTestFixtures {
         var fixture = new VersionedNodeInputs();
         org.springframework.test.util.ReflectionTestUtils.setField(executor, "promptService", fixture.prompts);
         org.springframework.test.util.ReflectionTestUtils.setField(executor, "promptReader", fixture.reader);
-        org.springframework.test.util.ReflectionTestUtils.setField(executor, "modelInputs", fixture.inputs);
         org.springframework.test.util.ReflectionTestUtils.setField(executor, "toolPrompts", new ToolPromptCatalog(fixture.reader));
         return executor;
     }
@@ -125,7 +120,7 @@ public final class LangchainTestFixtures {
                 new DefaultPromptVariantSelector(), fixture.reader),
                 new LangchainPlanningStructuredOutputSettings(properties, loader), mapper);
         org.springframework.test.util.ReflectionTestUtils.setField(planner, "promptPreparation",
-                new world.willfrog.agentlangchain.planning.PlanningPromptPreparation(fixture.reader, fixture.inputs));
+                new world.willfrog.agentlangchain.planning.PlanningPromptPreparation(fixture.reader));
         return planner;
     }
 
@@ -159,9 +154,9 @@ public final class LangchainTestFixtures {
 
     public static final String NODE_ENDPOINT = "fixture-node-endpoint";
 
-    /** 在已建立的输入作用域内转发到队列模型替身。 */
+    /** 转发到队列模型替身，发送不再经过模型输入拦截。 */
     public static ChatModel archivedNodeModel(ChatModel delegate) {
-        ChatModel boundary = new ChatModel() {
+        return new ChatModel() {
             @Override public ModelProvider provider() {
                 return ModelProvider.OPEN_AI;
             }
@@ -172,12 +167,10 @@ public final class LangchainTestFixtures {
                 return delegate.chat(request);
             }
         };
-        return new ArchivingChatModel(boundary, NODE_ENDPOINT);
     }
 
     public static final class VersionedNodeInputs {
         private final AgentPromptTextReader reader;
-        private final AgentModelInputs inputs;
         private final AgentPromptService prompts;
 
         public VersionedNodeInputs() {
@@ -281,18 +274,12 @@ public final class LangchainTestFixtures {
             prompts = new AgentPromptService(llmProperties(), new AgentLlmLocalConfigLoader(json),
                     new DefaultPromptVariantSelector(), reader);
             world.willfrog.agent.platform.context.AgentContext.setRunId(root.getRootId());
-            var storage = mock(RacingInputClient.class, org.mockito.Mockito.withSettings().mockMaker("mock-maker-inline"));
-            when(storage.boundTo(any())).thenReturn(attempt ->
-                    new ModelInputStore.Confirmation(
-                            "fixture-" + attempt.attemptId(), attempt.attemptId(), attempt.sha256(), attempt.utf8Length()));
-            inputs = new AgentModelInputs(contexts, storage);
         }
 
         public AgentPromptService prompts() { return prompts; }
         public AgentPromptTextReader reader() { return reader; }
 
         public <T> T configureDualPool(T executor) {
-            org.springframework.test.util.ReflectionTestUtils.setField(executor, "modelInputs", inputs);
             org.springframework.test.util.ReflectionTestUtils.setField(executor, "promptTexts", reader);
             org.springframework.test.util.ReflectionTestUtils.setField(executor, "toolPrompts", new ToolPromptCatalog(reader));
             return executor;

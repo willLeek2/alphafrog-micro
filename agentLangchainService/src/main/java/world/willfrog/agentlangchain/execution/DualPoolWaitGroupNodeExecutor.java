@@ -26,13 +26,10 @@ import world.willfrog.agent.platform.dataanalysis.PythonRepairContext;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.input.AgentModelInputs;
 import world.willfrog.agent.platform.input.PromptMessage;
 import world.willfrog.agent.platform.input.PromptMessageCodec;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
 import world.willfrog.agent.platform.wait.MemberCompletionRequest;
 import world.willfrog.agent.platform.wait.MemberCompletionResult;
 import world.willfrog.agent.platform.wait.WaitGroup;
@@ -107,8 +104,6 @@ public class DualPoolWaitGroupNodeExecutor {
     private static final String PYTHON_TOOL_NAME = ToolJobAnchor.EXECUTE_PYTHON_TOOL;
 
     private final AgentPromptService promptService;
-    @Autowired
-    private AgentModelInputs modelInputs;
     @Autowired
     private AgentPromptTextReader promptTexts;
     @Autowired
@@ -678,8 +673,8 @@ public class DualPoolWaitGroupNodeExecutor {
 
     private AiMessage chatOnce(SegmentExecution input, List<PromptMessage> messages,
                                int modelTurn, int maxMembers) {
-        if (modelInputs == null || promptTexts == null || toolPrompts == null) {
-            throw sourceMissing("节点输入保存和正文准备组件未配置");
+        if (promptTexts == null || toolPrompts == null) {
+            throw sourceMissing("节点正文准备组件未配置");
         }
         // 已用和剩余每次都会变。附在已经堆叠的正文末尾并留下，下一次请求才能沿用前面的工具结果。
         appendCurrentToolBudget(messages, input.identity().runId());
@@ -700,8 +695,6 @@ public class DualPoolWaitGroupNodeExecutor {
             AgentContext.clearLastMileHint();
         }
         var tools = toolPrompts.prepare(visibleToolSpecifications(identity.runId(), input.request().getToolSpecifications()));
-        List<ModelInputSource> sources = new ArrayList<>(PromptMessage.toModelInputSources(actualMessages).parts());
-        sources.addAll(tools.sources().parts());
         ChatRequest chatRequest = ChatRequest.builder()
                 .messages(actualMessages.stream().map(PromptMessage::message).toList())
                 .toolSpecifications(tools.specifications()).build();
@@ -711,7 +704,7 @@ public class DualPoolWaitGroupNodeExecutor {
         var parentSpec = AgentContext.getStructuredOutputSpec();
         AgentContext.clearStructuredOutputSpec();
         ChatResponse response;
-        try (var ignored = modelInputs.open(input.request().getExecutionEndpointName(), new ModelInputSources(sources))) {
+        try {
             response = model.chat(chatRequest);
         } finally {
             if (parentSpec == null) AgentContext.clearStructuredOutputSpec();

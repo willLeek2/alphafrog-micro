@@ -12,13 +12,11 @@ import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.entity.AgentRunMessage;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.input.AgentModelInputs;
 import world.willfrog.agent.platform.input.PromptMessage;
 import world.willfrog.agent.platform.prompt.LightweightPromptPreparation;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 
 import java.util.ArrayList;
@@ -52,8 +50,6 @@ public class AgentContextCompressor {
     private final AgentLlmProperties llmProperties;
     @Autowired
     private LightweightPromptPreparation promptPreparation;
-    @Autowired
-    private AgentModelInputs modelInputs;
 
     /**
      * 最大历史消息数（轮数 * 2，因为每轮包含 user + assistant 两条消息）。
@@ -368,11 +364,7 @@ public class AgentContextCompressor {
             }
             List<PromptMessage> messagesWithSources = List.of(PromptMessage.system(prepared.system()), PromptMessage.user(prepared.user()));
             List<ChatMessage> chatMessages = messagesWithSources.stream().map(PromptMessage::message).toList();
-            ChatResponse response;
-            if (modelInputs == null) throw missingInputs();
-            try (ModelInputScope ignored = modelInputs.open(selected.endpointName(), PromptMessage.toModelInputSources(messagesWithSources))) {
-                response = selected.model().chat(chatMessages);
-            }
+            ChatResponse response = selected.model().chat(chatMessages);
             String summary = response == null || response.aiMessage() == null ? "" : nvl(response.aiMessage().text());
             return trimToMaxChars(summary, config.summaryMaxChars());
         } catch (Exception e) {

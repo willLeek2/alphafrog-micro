@@ -5,25 +5,19 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
-import dev.langchain4j.model.ModelProvider;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.output.TokenUsage;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StageLlmConfig;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.finance.FinanceMethodResolverClient;
-import world.willfrog.agent.platform.input.AgentModelInputs;
 import world.willfrog.agent.platform.input.PromptMessage;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptTemplateRenderer;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
@@ -34,7 +28,6 @@ import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.LinkedHashMap;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
@@ -60,8 +53,6 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
     private final FinanceMethodResolverModelResolver resolverModelResolver;
     private final AgentPromptService promptService;
     private final AgentRunObservabilityService observabilityService;
-    @Autowired
-    private AgentModelInputs modelInputs;
 
     @Override
     public ResolverResult resolve(String query, String context, String catalogFragment) {
@@ -154,23 +145,11 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
             List<PromptMessage> messagesWithSources = List.of(PromptMessage.system(systemPrompt),
                     PromptMessage.runtimeData(new UserMessage(userPayload)));
             List<ChatMessage> messages = messagesWithSources.stream().map(PromptMessage::message).toList();
-            List<ModelInputSource> sourceParts = new ArrayList<>(PromptMessage.toModelInputSources(messagesWithSources).parts());
-            // 为返回OTHER的自有模型登记其实际发送的结构字段。
-            // 此结构仅包含协议字段；DashScope以json_object发送。
-            if (selected.model().provider() == ModelProvider.OTHER) {
-                sourceParts.add(new ModelInputSource("/response_format", ModelInputSource.Origin.RUNTIME_DATA, List.of()));
-            }
-            ModelInputSources sources = new ModelInputSources(sourceParts);
             int maxAttempts = resolveMaxAttempts(bounds);
 
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                 try {
-                    if (modelInputs == null) {
-                        throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING, "金融解析缺少输入保存组件");
-                    }
-                    try (ModelInputScope ignored = modelInputs.open(selected.endpointName(), sources)) {
-                        lastResponse = selected.model().chat(messages);
-                    }
+                    lastResponse = selected.model().chat(messages);
                     String text = lastResponse.aiMessage() == null ? "" : nvl(lastResponse.aiMessage().text());
                     String rejection = checkResponse(text, responseMaxBytes, maxCandidates);
                     if (rejection == null) {

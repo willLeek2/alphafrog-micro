@@ -6,14 +6,12 @@ import java.util.Map;
 import org.springframework.context.annotation.Import;
 import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
-import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClientConfiguration;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputInvocation;
 import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
 import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
@@ -22,16 +20,14 @@ import world.willfrog.racing.idl.PromptSelection;
 import world.willfrog.racing.idl.RuntimeCallContext;
 import world.willfrog.racing.idl.TargetIdentity;
 
-/** 网页搜索显式接收原根绑定；正文与保存客户端继续由平台核对权限及目标。 */
+/** 网页搜索显式接收原根绑定；正文客户端继续由平台核对权限及目标。发送时不再建立模型输入作用域。 */
 @Component
 @Import(RacingPromptClientConfiguration.class)
 public final class SearchPromptPreparation {
     private final RacingPromptSetReader reader;
-    private final RacingInputClient inputs;
 
-    public SearchPromptPreparation(RacingPromptSetReader reader, RacingInputClient inputs) {
+    public SearchPromptPreparation(RacingPromptSetReader reader) {
         this.reader = reader;
-        this.inputs = inputs;
     }
 
     public Binding bind(WebSearchRequest request) {
@@ -51,7 +47,7 @@ public final class SearchPromptPreparation {
                     || selection.getSelectedTarget().getPromptSetVersion().getVersion() <= 0) {
                 throw missing("网页搜索运行身份与原根选择不一致");
             }
-            return new Binding(context, selection, reader, inputs);
+            return new Binding(context, selection, reader);
         } catch (Exception failure) {
             ModelSendBlocks.rethrowIfBlocked(failure);
             if (failure instanceof RacingCallException racing) {
@@ -73,15 +69,11 @@ public final class SearchPromptPreparation {
     }
 
     public record Binding(RuntimeCallContext context, PromptSelection selection,
-                          RacingPromptSetReader reader, RacingInputClient inputs) {
+                          RacingPromptSetReader reader) {
         public Map<String, PromptText> render(Map<String, Map<String, String>> values) {
             Map<String, String> purposes = new LinkedHashMap<>();
             values.keySet().forEach(fragment -> purposes.put(fragment, fragment));
             return reader.renderFragments(context, selection, purposes, values);
-        }
-
-        public ModelInputInvocation invocation(String endpoint, ModelInputSources sources) {
-            return ModelInputInvocation.start(endpoint, sources, inputs.boundTo(context));
         }
     }
 

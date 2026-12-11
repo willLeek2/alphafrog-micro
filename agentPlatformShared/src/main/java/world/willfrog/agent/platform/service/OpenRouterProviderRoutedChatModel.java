@@ -22,7 +22,6 @@ import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.exception.ProviderChatException;
 import world.willfrog.agent.platform.exception.ProviderFailureCategory;
 import world.willfrog.agent.platform.exception.RunBudgetException;
-import world.willfrog.agent.platform.input.ArchivingChatModel;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
 import java.io.BufferedReader;
@@ -113,11 +112,6 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
 
     @Setter
     private AgentRunBudgetService budgetService;
-
-    /** 构建完成、交给调用方之前为每次模型调用建立独立逻辑编号，HTTP重试复用该编号。 */
-    public ChatModel withInputArchiving() {
-        return new ArchivingChatModel(this, endpointName);
-    }
 
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {

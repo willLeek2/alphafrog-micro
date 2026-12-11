@@ -194,7 +194,7 @@ public class SearchTools {
             if (resp.hasModelSendBlock()) {
                 var block = resp.getModelSendBlock();
                 if (!ModelSendBlocks.isBlockedCode(block.getCode())) {
-                    throw new ModelSendBlockedException(ModelSendBlocked.MODEL_INPUT_UNCONFIRMED,
+                    throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
                             "外部搜索返回的发送阻止原因无效");
                 }
                 throw new ModelSendBlockedException(block.getCode(), block.getReason(),

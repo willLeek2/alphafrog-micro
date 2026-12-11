@@ -16,23 +16,18 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.input.AgentModelInputs;
 import world.willfrog.agent.platform.input.PromptMessage;
 import world.willfrog.agent.platform.input.PromptMessageCodec;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 
-/** SDK管理工具循环；每次调用模型时装配消息来源与线程内归档作用域。 */
+/** SDK管理工具循环；每次调用模型时装配消息来源。 */
 final class LangchainTodoPromptModel implements ChatModel {
     private final ChatModel delegate;
     private final PromptText system;
     private final PromptText user;
-    private final String endpoint;
-    private final AgentModelInputs inputs;
     private final ToolPromptCatalog tools;
     private final AgentPromptTextReader reader;
     private final RootTreeCallBudget budget;
@@ -41,10 +36,10 @@ final class LangchainTodoPromptModel implements ChatModel {
     private final String runId;
 
     LangchainTodoPromptModel(ChatModel delegate, PromptText system, PromptText user, String endpoint,
-                            AgentModelInputs inputs, ToolPromptCatalog tools, AgentPromptTextReader reader,
+                            ToolPromptCatalog tools, AgentPromptTextReader reader,
                             RootTreeCallBudget budget, boolean includeToolBudget, String runId, Runnable ensureRunnable) {
-        if (delegate == null || inputs == null || endpoint == null || endpoint.isBlank()) {
-            throw missing("节点模型缺少归档模型、端点或输入保存组件");
+        if (delegate == null || endpoint == null || endpoint.isBlank()) {
+            throw missing("节点模型缺少端点");
         }
         // 本次调用直接提供两条初始消息及其来源。
         PromptMessage.system(system);
@@ -52,8 +47,6 @@ final class LangchainTodoPromptModel implements ChatModel {
         this.delegate = delegate;
         this.system = system;
         this.user = user;
-        this.endpoint = endpoint;
-        this.inputs = inputs;
         this.tools = tools;
         this.reader = reader;
         this.budget = budget;
@@ -83,7 +76,6 @@ final class LangchainTodoPromptModel implements ChatModel {
             messages.add(PromptMessage.user(hint));
             AgentContext.clearLastMileHint();
         }
-        List<ModelInputSource> sources = new ArrayList<>(PromptMessage.toModelInputSources(messages).parts());
         ChatRequest.Builder actual = request.toBuilder().messages(messages.stream().map(PromptMessage::message).toList());
         if (request.toolSpecifications() != null && !request.toolSpecifications().isEmpty()) {
             if (tools == null) throw missing("实际工具定义尚未接入正文来源");
@@ -95,11 +87,10 @@ final class LangchainTodoPromptModel implements ChatModel {
                 actual.parameters(parameters.overrideWith(ChatRequestParameters.builder()
                         .toolSpecifications(prepared.specifications()).build()));
             }
-            sources.addAll(prepared.sources().parts());
         }
         var parentSpec = AgentContext.getStructuredOutputSpec();
         AgentContext.clearStructuredOutputSpec();
-        try (var ignored = inputs.open(endpoint, new ModelInputSources(sources))) {
+        try {
             return delegate.doChat(actual.build());
         } finally {
             if (parentSpec == null) AgentContext.clearStructuredOutputSpec();

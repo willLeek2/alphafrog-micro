@@ -114,9 +114,7 @@ public class PerplexityBackend implements SearchBackend {
 
             HttpClient client = httpClientFactory.newClient(
                     Duration.ofSeconds(resolveConnectTimeout(config)));
-            RetryResult result = retry.sendWithRetry(client, requestBuilder.build(), name(), requestBody,
-                    SearchPromptPreparation.requireBinding(context).invocation(
-                            "web-search/" + name(), prepared.sources()));
+            RetryResult result = retry.sendWithRetry(client, requestBuilder.build(), name());
 
             if (!result.ok()) {
                 if (result.isHttpFailure()) {
