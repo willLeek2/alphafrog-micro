@@ -26,10 +26,6 @@ public class LoadToolGuideTool {
 
     @Tool
     public String loadToolGuide(@P(value = "指南主题，必填：python_sandbox|dataset_manifest|advanced_market_data|execute_python_tips|finance_method_knowledge", required = true) String topic) {
-        return loadToolGuidePrompt(topic).text();
-    }
-
-    public PromptText loadToolGuidePrompt(String topic) {
         String normalized = topic == null ? "" : topic.trim();
         if (normalized.isBlank() || !VALID_TOPICS.contains(normalized)) {
             Map<String, Object> error = new LinkedHashMap<>();
@@ -38,7 +34,7 @@ public class LoadToolGuideTool {
             error.put("details", Map.of("topic", normalized));
             ToolFailureCategory.putCategoryIfResolved(error, "INVALID_TOPIC", null);
             return DocumentToolPromptPreparation.envelope(objectMapper,
-                    Map.of("ok", false, "tool", "loadToolGuide", "data", Map.of(), "error", error), List.of());
+                    Map.of("ok", false, "tool", "loadToolGuide", "data", Map.of(), "error", error), List.of()).text();
         }
         if (promptPreparation == null) {
             throw DocumentToolPromptPreparation.missing("工具指南缺少原根正文读取组件");
@@ -54,6 +50,6 @@ public class LoadToolGuideTool {
         payload.put("tool", "loadToolGuide");
         payload.put("data", data);
         payload.put("error", null);
-        return DocumentToolPromptPreparation.envelope(objectMapper, payload, guide.sources());
+        return DocumentToolPromptPreparation.envelope(objectMapper, payload, guide.sources()).text();
     }
 }

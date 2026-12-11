@@ -5,14 +5,13 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+/** 工具输出读取结果：只返回正文或读窗口，不再承载提示词来源。 */
 @Data
 @Builder
 @NoArgsConstructor
 @AllArgsConstructor
 public class ToolOutputReadResult {
     private String content;
-    @com.fasterxml.jackson.annotation.JsonIgnore
-    private world.willfrog.alphafrogmicro.common.racing.prompt.PromptText contentPrompt;
     private boolean hasMore;
     private int nextOffset;
     private int totalLength;
@@ -20,6 +19,6 @@ public class ToolOutputReadResult {
     private Integer hitCount;
 
     public ToolOutputReadResult(String content, boolean hasMore, int nextOffset, int totalLength) {
-        this(content, null, hasMore, nextOffset, totalLength, null);
+        this(content, hasMore, nextOffset, totalLength, null);
     }
 }

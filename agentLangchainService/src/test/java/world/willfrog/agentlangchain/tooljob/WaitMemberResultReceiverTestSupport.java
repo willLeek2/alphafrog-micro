@@ -94,7 +94,7 @@ abstract class WaitMemberResultReceiverTestSupport {
                         "agent.langchain.wait-member.receiver.backoff-max-ms", "15000",
                         "agent.langchain.wait-member.receiver.max-backoff-step", "6"),
                 4096, 1000L, new FrozenEffectiveSettings());
-        Mockito.lenient().when(settlement.settlePrompt(any(), any(), any(), any(), any(), any()))
+        Mockito.lenient().when(settlement.settleResolved(any(), any(), any(), any(), any(), any()))
                 .thenReturn(new WaitMemberSettlement.Outcome(true, null));
 
         Mockito.lenient().when(waitGroupStore.rescheduleMember(anyLong(), anyString(), any(), anyInt()))
@@ -107,12 +107,6 @@ abstract class WaitMemberResultReceiverTestSupport {
         SandboxJobResultAdapter textStub = new SandboxJobResultAdapter() {
             public boolean isSuccess(SandboxTerminalResultView terminal) { return classifier.isSuccess(terminal); }
             public String errorCodeOf(SandboxTerminalResultView terminal) { return classifier.errorCodeOf(terminal); }
-            public world.willfrog.alphafrogmicro.common.racing.prompt.PromptText formatTerminalResultText(
-                    SandboxTerminalResultView terminal, Object ignored) {
-                // 本接收器测试替身明确产生普通 stdout 事实，真实建议分支另用真实适配器。
-                return world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(
-                        formatTerminalResult(terminal, ignored));
-            }
             public String formatTerminalResult(SandboxTerminalResultView terminal, Object ignored) {
                 return pythonSandboxTools.formatTerminalResult(terminal.statusName(),
                         (TaskResultResponse) terminal.nativePayload(), RUN_ID, null, "node-1", "tc-1");

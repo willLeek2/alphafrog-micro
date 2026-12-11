@@ -85,15 +85,15 @@ public class WaitMemberSettlement {
         return settleCore(member, proof, statusName, result, preview, finishedAt, null, null);
     }
 
-    public Outcome settlePrompt(WaitMember member, WaitMemberDispatchProof proof, String statusName,
-                                SandboxTerminalResultView result, SandboxJobResultAdapter.ResolvedPromptResult resolved,
-                                String finishedAt) {
+    public Outcome settleResolved(WaitMember member, WaitMemberDispatchProof proof, String statusName,
+                                  SandboxTerminalResultView result, SandboxJobResultAdapter.ResolvedResult resolved,
+                                  String finishedAt) {
         if (resolved == null || resolved.output() == null) {
             throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
                     world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING,
                     "wait-member-terminal-result");
         }
-        return settleCore(member, proof, statusName, result, resolved.output().text(), finishedAt, resolved, null);
+        return settleCore(member, proof, statusName, result, resolved.output(), finishedAt, resolved, null);
     }
 
     public Outcome settleBlocked(WaitMember member, WaitMemberDispatchProof proof, String statusName,
@@ -105,7 +105,7 @@ public class WaitMemberSettlement {
 
     private Outcome settleCore(WaitMember member, WaitMemberDispatchProof proof, String statusName,
                                 SandboxTerminalResultView result, String preview, String finishedAt,
-                                SandboxJobResultAdapter.ResolvedPromptResult resolved,
+                                SandboxJobResultAdapter.ResolvedResult resolved,
                                 world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
         DataAnalysisReservation stored;
         DataAnalysisEstimate estimate;
@@ -187,7 +187,7 @@ public class WaitMemberSettlement {
                                             String statusName,
                                             SandboxTerminalResultView result,
                                             String preview,
-                                            String finishedAt, SandboxJobResultAdapter.ResolvedPromptResult resolved,
+                                            String finishedAt, SandboxJobResultAdapter.ResolvedResult resolved,
                                             world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
         String taskId = result.taskId();
         if (taskId == null || taskId.isBlank()) {
@@ -240,7 +240,7 @@ public class WaitMemberSettlement {
                                                   String statusName,
                                                   SandboxTerminalResultView result,
                                                   String preview,
-                                                  String finishedAt, SandboxJobResultAdapter.ResolvedPromptResult resolved,
+                                                  String finishedAt, SandboxJobResultAdapter.ResolvedResult resolved,
                                                   world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked blocked) {
         try {
             Instant terminalAt = parseSandboxFinishedAt(finishedAt);
@@ -273,8 +273,9 @@ public class WaitMemberSettlement {
                     reservation,
                     usage,
                     terminalAt,
-                    true, resolved != null && java.util.Objects.equals(trimmedPreview, preview)
-                            ? BackgroundPromptResults.encode(resolved.output()) : null);
+                    true,
+                    // 工具结果不再携带提示词来源：终态信封的该字段没有读取方，固定留空。
+                    null);
         } catch (Exception e) {
             log.warn("成员的终态信封组织不出来：member={} reason={}", member.getMemberIdentity(), e.getMessage());
             return null;

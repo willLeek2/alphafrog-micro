@@ -40,7 +40,8 @@ final class LangchainTodoUserMessageBuilder {
                 facts.append("摘要: ");
                 parts.add(PromptText.runtimeData(facts.toString()));
                 facts.setLength(0);
-                parts.add(todo.attributedText(safe(todo.getSummary()) + "\n输出: "
+                // 已完成节点的输出属于运行数据：正文照旧拼进用户消息，不再沿用它自己的来源。
+                parts.add(PromptText.runtimeData(safe(todo.getSummary()) + "\n输出: "
                         + safe(todo.displayOutput()) + "\n\n"));
             }
         }
@@ -125,7 +126,7 @@ final class LangchainTodoUserMessageBuilder {
                 facts.setLength(0);
                 String result = safe(todo.getSummary()) + "\n";
                 if (!todo.displayOutput().isBlank()) result += "  输出: " + todo.displayOutput() + "\n";
-                parts.add(todo.attributedText(result));
+                parts.add(PromptText.runtimeData(result));
             }
         }
         parts.add(PromptText.runtimeData(facts.toString()));

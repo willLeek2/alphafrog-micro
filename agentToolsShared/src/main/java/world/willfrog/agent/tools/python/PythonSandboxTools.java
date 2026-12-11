@@ -3,7 +3,6 @@ package world.willfrog.agent.tools.python;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.tools.prompt.ProducerPromptTexts;
 import world.willfrog.agent.platform.prompt.TerminalResultPromptTexts;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.langchain4j.agent.tool.Tool;
 import jakarta.annotation.PostConstruct;
@@ -45,7 +44,6 @@ import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
 import world.willfrog.alphafrogmicro.sandbox.idl.*;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
 import com.google.protobuf.util.JsonFormat;
 import java.nio.charset.StandardCharsets;
@@ -341,7 +339,6 @@ public class PythonSandboxTools {
             }
             return ext.path("generate_artifacts").asBoolean(false);
         } catch (Exception readFailure) {
-            ModelSendBlocks.rethrowIfBlocked(readFailure);
             log.warn("读取 Run 的产物开关失败，按未开启处理: runId={} err={}", runId, readFailure.getMessage());
             return false;
         }
@@ -353,7 +350,7 @@ public class PythonSandboxTools {
      */
     @Tool
     public String executePython(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
-        return executePythonPrompt(code, dataset_ids, manifest_ids, libraries, timeout_seconds).text();
+        return executePythonInternal(code, dataset_ids, manifest_ids, libraries, timeout_seconds);
     }
 
     /**
@@ -362,7 +359,7 @@ public class PythonSandboxTools {
      * 分别在各自编号空间中解析，不会再按旧逻辑串行混查。
      */
     public String executePython(String code, String dataset_ids, String libraries, Integer timeout_seconds) {
-        return executePythonPrompt(code, dataset_ids, null, libraries, timeout_seconds).text();
+        return executePythonInternal(code, dataset_ids, null, libraries, timeout_seconds);
     }
 
     /**
@@ -378,15 +375,7 @@ public class PythonSandboxTools {
      * 返回值始终是 JSON 字符串：{@code ok=true} 时 {@code data} 含 stdout/stderr 等字段；
      * {@code ok=false} 时 {@code error.code} 标识失败类型，{@code error.details} 附带结构化上下文。
      */
-    public PromptText executePythonPrompt(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
-        return executePythonInternal(code, dataset_ids, manifest_ids, libraries, timeout_seconds);
-    }
-
-    public PromptText executePythonPrompt(String code, String dataset_ids, String libraries, Integer timeout_seconds) {
-        return executePythonPrompt(code, dataset_ids, null, libraries, timeout_seconds);
-    }
-
-    private PromptText executePythonInternal(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
+    private String executePythonInternal(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
         long toolStartMs = System.currentTimeMillis();
         List<java.nio.file.Path> pinnedCachePaths = new ArrayList<>();
         try {
@@ -594,7 +583,6 @@ public class PythonSandboxTools {
                     acquired = pythonSandboxService.acquireWorkspace(
                             AcquireWorkspaceRequest.newBuilder().setRunId(runId).build());
                 } catch (Exception acquireFailure) {
-                    ModelSendBlocks.rethrowIfBlocked(acquireFailure);
                     log.warn("当前 Run 暂不能取得 Python 工作区: run={}", runId, acquireFailure);
                     return fail("executePython", "WORKSPACE_ACQUIRE_UNAVAILABLE",
                             "Python workspace acquisition is temporarily unavailable", Map.of());
@@ -702,8 +690,9 @@ public class PythonSandboxTools {
             emitSandboxToolTotal(toolStartMs, "ERROR", restoreFailure.errorCode());
             return fail("executePython", restoreFailure.errorCode(),
                     restoreFailure.getMessage(), restoreFailure.details());
+        } catch (world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException blocked) {
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             log.error("Execute python tool error", e);
             emitSandboxToolTotal(toolStartMs, "ERROR", "TOOL_ERROR");
             return fail("executePython", "TOOL_ERROR", "Python sandbox invocation error", Map.of("message", nvl(e.getMessage())));
@@ -740,12 +729,12 @@ public class PythonSandboxTools {
     private static final class DataIntenseRefusal extends RuntimeException {
 
         private final String code;
-        private final Object promptMessage;
+        private final String message;
         private final Map<String, Object> details;
 
-        DataIntenseRefusal(String code, Object message, Map<String, Object> details) {
-            super(message instanceof PromptText text ? text.text() : String.valueOf(message));
-            this.promptMessage = message;
+        DataIntenseRefusal(String code, String message, Map<String, Object> details) {
+            super(message);
+            this.message = message;
             this.code = code;
             this.details = details == null ? Map.of() : details;
         }
@@ -854,7 +843,7 @@ public class PythonSandboxTools {
      * {@link SandboxToolJobLifecycle#dispatchWaitGroupMember}；这里只保留工具自有的
      * 接线检查、成员身份比对与资源档位冻结（planCapacity）。</p>
      */
-    private PromptText submitForWaitGroup(WaitGroupMemberExecutionContext.Snapshot member,
+    private String submitForWaitGroup(WaitGroupMemberExecutionContext.Snapshot member,
                                       AgentRunDatasetSnapshot datasetSnapshot,
                                       List<AgentRunDatasetEntry> datasets,
                                       List<AgentRunDatasetEntry> manifests,
@@ -887,9 +876,9 @@ public class PythonSandboxTools {
             plan = planCapacity(identity.operationId(), datasetSnapshot, datasets, manifests,
                     baseRequest, timeoutSeconds);
         } catch (DataIntenseRefusal refusal) {
-            return fail("executePython", refusal.code(), refusal.promptMessage, refusal.details());
+            return fail("executePython", refusal.code(), refusal.message, refusal.details());
         }
-        return SandboxToolJobLifecycle.dispatchWaitGroupMemberText(
+        return SandboxToolJobLifecycle.dispatchWaitGroupMember(
                 lifecycleDeps(),
                 new SandboxToolJobLifecycle.WaitGroupDispatchRequest<>(
                         member, identity, plan.spec(), plan.estimate(), baseRequest,
@@ -909,7 +898,6 @@ public class PythonSandboxTools {
                     .digest((value == null ? "" : value).getBytes(StandardCharsets.UTF_8));
             return "sha256:" + java.util.HexFormat.of().formatHex(digest);
         } catch (Exception impossible) {
-            ModelSendBlocks.rethrowIfBlocked(impossible);
             throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
     }
@@ -1063,7 +1051,6 @@ public class PythonSandboxTools {
             persistentArtifactRegistry.registerExternal("dataset", objectId, "platform_object",
                     objectDir.toAbsolutePath().normalize(), PLATFORM_OBJECT_ARTIFACT_TTL_HOURS, false);
         } catch (Exception registrationFailure) {
-            ModelSendBlocks.rethrowIfBlocked(registrationFailure);
             log.warn("平台对象 CSV 目录持久化登记失败（不影响本次挂载）: objectId={} err={}",
                     objectId, registrationFailure.getMessage());
         }
@@ -1085,7 +1072,7 @@ public class PythonSandboxTools {
      *   <li>其余状态（如 RUNNING）：返回 {@code null}，由轮询循环继续等待</li>
      * </ul>
      */
-    private PromptText terminalOutput(String taskId, TaskStatusResponse statusResp) {
+    private String terminalOutput(String taskId, TaskStatusResponse statusResp) {
         String status = statusResp.getStatus();
         if ("SUCCEEDED".equals(status)) {
             TaskResultResponse result = fetchTerminalResult(taskId);
@@ -1099,18 +1086,20 @@ public class PythonSandboxTools {
             if (result != null) {
                 return formatResultText(status, result, null);
             }
-            return formatter().formatFailureText(
+            return formatter().formatFailure(
                     "", nvl(statusResp.getError()),
-                    FinanceToolResultFormatter.FailureDetail.withPrompts("PYTHON_EXECUTION_FAILED", PromptText.runtimeData("Python 执行失败"), true, terminalPolicies().instruction("pythonStatusFailureAction")));
+                    new FinanceToolResultFormatter.FailureDetail("PYTHON_EXECUTION_FAILED", "Python 执行失败", true,
+                            terminalPolicies().instruction("pythonStatusFailureAction").text()));
         }
         if ("CANCELED".equals(status)) {
             TaskResultResponse result = fetchTerminalResult(taskId);
             if (result != null) {
                 return formatResultText(status, result, null);
             }
-            return formatter().formatFailureText(
+            return formatter().formatFailure(
                     "", "",
-                    FinanceToolResultFormatter.FailureDetail.withPrompts("PYTHON_EXECUTION_CANCELED", PromptText.runtimeData("Python 执行已取消"), false, terminalPolicies().instruction("pythonCanceledAction")));
+                    new FinanceToolResultFormatter.FailureDetail("PYTHON_EXECUTION_CANCELED", "Python 执行已取消", false,
+                            terminalPolicies().instruction("pythonCanceledAction").text()));
         }
         if ("NOT_FOUND".equals(status)) {
             return resultLostFailure();
@@ -1139,7 +1128,6 @@ public class PythonSandboxTools {
             }
             return result;
         } catch (Exception exception) {
-            ModelSendBlocks.rethrowIfBlocked(exception);
             fetchStatus = "ERROR";
             log.warn("Unable to fetch terminal sandbox result: taskId={}, error={}",
                     taskId, exception.getMessage());
@@ -1156,8 +1144,10 @@ public class PythonSandboxTools {
         }
     }
 
-    private PromptText resultLostFailure() {
-        return formatter().formatFailureText("", "", FinanceToolResultFormatter.FailureDetail.withPrompts("PYTHON_RESULT_LOST", PromptText.runtimeData("Python 执行结果已丢失"), false, terminalPolicies().instruction("pythonResultLostAction")));
+    private String resultLostFailure() {
+        return formatter().formatFailure("", "",
+                new FinanceToolResultFormatter.FailureDetail("PYTHON_RESULT_LOST", "Python 执行结果已丢失", false,
+                        terminalPolicies().instruction("pythonResultLostAction").text()));
     }
 
     /**
@@ -1203,14 +1193,10 @@ public class PythonSandboxTools {
                 runnerAdapter().toTerminalView(result, status), formatContext);
     }
 
-    public PromptText formatTerminalResultText(String status, TaskResultResponse result,
-                                               String runId, String userId, String todoId, String toolCallId) {
-        return formatResultText(status, result, null);
-    }
-
-    private PromptText formatResultText(String status, TaskResultResponse result,
-                                       Object formatContext) {
-        return resultAdapter().resolveTerminalText(runnerAdapter().toTerminalView(result, status), formatContext).output();
+    private String formatResultText(String status, TaskResultResponse result,
+                                    Object formatContext) {
+        return resultAdapter().formatTerminalResult(
+                runnerAdapter().toTerminalView(result, status), formatContext);
     }
 
     private FinanceToolResultFormatter formatter() {
@@ -1223,20 +1209,20 @@ public class PythonSandboxTools {
     }
 
     /** 构造 {@code ok=false} 的标准 JSON 工具响应；{@code details} 供 LLM 或上层做结构化重试。 */
-    private PromptText fail(String tool, String code, Object message, Map<String, Object> details) {
-        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), null);
+    private String fail(String tool, String code, Object message, Map<String, Object> details) {
+        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), null).text();
     }
 
     /**
      * 构造 {@code ok=false} 的 JSON 工具响应，可在失败时仍附带部分 {@code data}
      *（例如 exit code 非零但 stdout 有内容的场景）。
      */
-    private PromptText fail(String tool,
+    private String fail(String tool,
                         String code,
                         Object message,
                         Map<String, Object> details,
                         Map<String, Object> data) {
-        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, data, null);
+        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, data, null).text();
     }
 
     private String nvl(String text) {
@@ -1255,10 +1241,10 @@ public class PythonSandboxTools {
         return terminalPromptTexts;
     }
 
-    private PromptText policy(String fragment) {
+    private String policy(String fragment) {
         if (promptTexts == null) throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
                 world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING, "producer-policy");
-        return promptTexts.policy(fragment);
+        return promptTexts.policy(fragment).text();
     }
 
 }

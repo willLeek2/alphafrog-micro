@@ -1,11 +1,7 @@
 package world.willfrog.agentlangchain.execution;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.agent.platform.input.PromptMessage;
-import world.willfrog.agent.platform.input.PromptMessageCodec;
-import dev.langchain4j.data.message.ToolExecutionResultMessage;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.invocation.InvocationContext;
@@ -113,22 +109,21 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
                 .map(WaitGroupMemberExecutionContext::install).orElse(null)) {
             if (executor instanceof ToolRouterToolExecutor routerExecutor) {
                 ToolRouterToolExecutor.InvocationResult result =
-                        routerExecutor.executeWithPromptResult(executionRequest, null);
+                        routerExecutor.executeWithResult(executionRequest, null);
                 String output = result.output() == null ? "" : result.output();
                 // 业务拒绝无需创建沙箱任务；原失败正文进入成员结果，不能因同步返回而改成成功。
-                return result.success() ? new DispatchOutcome.Completed(output, result.outputPrompt())
-                        : new DispatchOutcome.Failed(output, result.outputPrompt());
+                return result.success() ? new DispatchOutcome.Completed(output)
+                        : new DispatchOutcome.Failed(output);
             }
             var result = executor.executeWithContext(executionRequest, null);
             String output = result.resultText() == null ? "" : result.resultText();
-            var source = PromptMessageCodec.fromSourceAttributes(
-                    ToolExecutionResultMessage.from(executionRequest, output), result.attributes());
-            return new DispatchOutcome.Completed(output, source.origin() == PromptMessage.Origin.UNKNOWN
-                    ? null : new PromptText(output, source.sources()));
+            return new DispatchOutcome.Completed(output);
         } catch (WaitGroupMemberPendingException pending) {
             return toPending(request, pending);
+        } catch (ModelSendBlockedException blocked) {
+            // 工具读取提示词失败或输入留存未确认：停止本次模型发送，不能退化成普通工具失败。
+            throw blocked;
         } catch (RuntimeException e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
                 // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
                 // 不能在这里变成一次普通的工具失败文本。
@@ -180,22 +175,21 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
         try {
             if (executor instanceof ToolRouterToolExecutor routerExecutor) {
                 ToolRouterToolExecutor.InvocationResult result =
-                        routerExecutor.executeWithPromptResult(executionRequest, null);
+                        routerExecutor.executeWithResult(executionRequest, null);
                 String output = result.output() == null ? "" : result.output();
-                return result.success() ? new DispatchOutcome.Completed(output, result.outputPrompt())
-                        : new DispatchOutcome.Failed(output, result.outputPrompt());
+                return result.success() ? new DispatchOutcome.Completed(output)
+                        : new DispatchOutcome.Failed(output);
             }
             var result = executor.executeWithContext(executionRequest, null);
             String output = result.resultText() == null ? "" : result.resultText();
-            var source = PromptMessageCodec.fromSourceAttributes(
-                    ToolExecutionResultMessage.from(executionRequest, output), result.attributes());
-            return new DispatchOutcome.Completed(output, source.origin() == PromptMessage.Origin.UNKNOWN
-                    ? null : new PromptText(output, source.sources()));
+            return new DispatchOutcome.Completed(output);
         } catch (WaitGroupMemberPendingException pending) {
             // 声明为当场返回的工具却想转后台，说明工具分类与实现不一致；不能静默改成背景作业。
             throw new IllegalStateException("内联工具不能转后台作业：" + request.toolName(), pending);
+        } catch (ModelSendBlockedException blocked) {
+            // 工具读取提示词失败或输入留存未确认：停止本次模型发送，不能退化成普通工具失败。
+            throw blocked;
         } catch (RuntimeException e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
                 // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
                 // 不能在这里变成一次普通的工具失败文本。
@@ -211,7 +205,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
     /** 记录本次拒绝或异常的状态事实。 */
     private static DispatchOutcome.Failed failureData(String reason) {
-        return new DispatchOutcome.Failed(reason, PromptText.runtimeData(reason));
+        return new DispatchOutcome.Failed(reason);
     }
 
     private void countToolCall(DispatchRequest request) {

@@ -105,11 +105,10 @@ class DualPoolWaitGroupNodeExecutorTest extends DualPoolWaitGroupNodeExecutorTes
                 .setWorkspaceResult(WorkspaceResult.WORKSPACE_DIRTY).build());
         AtomicReference<String> originalOutput = new AtomicReference<>();
         doAnswer(invocation -> {
-            world.willfrog.alphafrogmicro.common.racing.prompt.PromptText output =
-                    (world.willfrog.alphafrogmicro.common.racing.prompt.PromptText) invocation.callRealMethod();
-            originalOutput.set(output.text());
+            String output = (String) invocation.callRealMethod();
+            originalOutput.set(output);
             return output;
-        }).when(pythonTools).executePythonPrompt(any(), any(), any(), any(), any());
+        }).when(pythonTools).executePython(any(), any(), any(), any(), any());
 
         AgentLlmLocalConfigLoader config = mock(AgentLlmLocalConfigLoader.class);
         when(config.current()).thenReturn(Optional.empty());

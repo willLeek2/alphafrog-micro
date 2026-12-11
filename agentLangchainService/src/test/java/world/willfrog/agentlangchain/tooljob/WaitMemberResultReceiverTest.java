@@ -178,8 +178,8 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
         assertThat(request.externalOperationId()).isEqualTo("op-1");
         assertThat(request.resultRefJson())
                 .as("载荷与同步执行那条路用同一个写入方：同样的入参得到同样的 JSON")
-                .isEqualTo(WaitMemberResultPayload.encodePrompt(objectMapper, "executePython", "tc-1",
-                        true, world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("{\"ok\":true,\"stdout\":\"done\"}"),
+                .isEqualTo(WaitMemberResultPayload.encode(objectMapper, "executePython", "tc-1",
+                        true, "{\"ok\":true,\"stdout\":\"done\"}",
                         java.util.Map.of("taskId", "task-1"), 4096));
 
         verify(recoveryDispatcher).wake(99L);
@@ -204,7 +204,7 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
         receiver.round();
 
         verify(waitGroupStore, never()).completeMember(any());
-        verify(settlement, never()).settlePrompt(any(), any(), any(), any(), any(), any());
+        verify(settlement, never()).settleResolved(any(), any(), any(), any(), any(), any());
         assertThat(receiver.snapshot())
                 .containsEntry("waitMemberReceiverDeferredTotal", 1L)
                 .containsEntry("waitMemberReceiverFailuresTotal", 1L);
@@ -380,7 +380,7 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
         receiver.round();
 
         verify(waitGroupStore, never()).completeMember(any());
-        verify(settlement, never()).settlePrompt(any(), any(), any(), any(), any(), any());
+        verify(settlement, never()).settleResolved(any(), any(), any(), any(), any(), any());
         assertThat(receiver.snapshot()).containsEntry("waitMemberReceiverDeferredTotal", 1L);
     }
 
@@ -398,7 +398,7 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
 
         receiver.round();
 
-        verify(settlement, never()).settlePrompt(any(), any(), any(), any(), any(), any());
+        verify(settlement, never()).settleResolved(any(), any(), any(), any(), any(), any());
         verify(waitGroupStore, never()).completeMember(any());
     }
 
@@ -426,7 +426,7 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
 
         receiver.round();
 
-        verify(settlement, never()).settlePrompt(any(), any(), any(), any(), any(), any());
+        verify(settlement, never()).settleResolved(any(), any(), any(), any(), any(), any());
         verify(waitGroupStore, never()).completeMember(any());
         assertThat(receiver.snapshot()).containsEntry("waitMemberReceiverDeferredTotal", 1L);
     }
@@ -441,7 +441,7 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
 
         receiver.round();
 
-        verify(settlement, never()).settlePrompt(any(), any(), any(), any(), any(), any());
+        verify(settlement, never()).settleResolved(any(), any(), any(), any(), any(), any());
         verify(waitGroupStore, never()).completeMember(any());
     }
 
@@ -563,7 +563,7 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
         givenDueMember();
         status("SUCCEEDED");
         result("SUCCEEDED", 0, "done");
-        Mockito.lenient().when(settlement.settlePrompt(any(), any(), any(), any(), any(), any()))
+        Mockito.lenient().when(settlement.settleResolved(any(), any(), any(), any(), any(), any()))
                 .thenReturn(new WaitMemberSettlement.Outcome(false, "release:NOT_FOUND"));
 
         receiver.round();
@@ -587,11 +587,11 @@ class WaitMemberResultReceiverTest extends WaitMemberResultReceiverTestSupport {
         receiver.round();
 
         ArgumentCaptor<String> statusName = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<SandboxJobResultAdapter.ResolvedPromptResult> preview =
-                ArgumentCaptor.forClass(SandboxJobResultAdapter.ResolvedPromptResult.class);
-        verify(settlement).settlePrompt(any(), any(), statusName.capture(), any(), preview.capture(), any());
+        ArgumentCaptor<SandboxJobResultAdapter.ResolvedResult> preview =
+                ArgumentCaptor.forClass(SandboxJobResultAdapter.ResolvedResult.class);
+        verify(settlement).settleResolved(any(), any(), statusName.capture(), any(), preview.capture(), any());
         assertThat(statusName.getValue()).isEqualTo("SUCCEEDED");
-        assertThat(preview.getValue().output().text())
+        assertThat(preview.getValue().output())
                 .as("交给收尾的正文与写进成员结果的是同一份")
                 .isEqualTo("{\"ok\":true,\"stdout\":\"done\"}");
     }

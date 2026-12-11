@@ -1,7 +1,6 @@
 package world.willfrog.agent.tools.market;
 
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
@@ -59,10 +58,6 @@ final class MarketDataSpecialAssetTools {
     }
 
     String getSpecialAssetDaily(String tsCode, String assetType, String startDate, String endDate) {
-        return getSpecialAssetDailyPrompt(tsCode, assetType, startDate, endDate).text();
-    }
-
-    PromptText getSpecialAssetDailyPrompt(String tsCode, String assetType, String startDate, String endDate) {
         String tool = "getSpecialAssetDaily";
         String normalizedTsCode = support.nvl(tsCode).trim();
         String normalizedStart = support.compactDate(startDate);
@@ -71,12 +66,12 @@ final class MarketDataSpecialAssetTools {
         long endMs = support.convertToMsTimestamp(normalizedEnd);
         String type = normalizeAssetType(assetType);
         if (type == null) {
-            return support.failPrompt(tool, "INVALID_ARGUMENT",
+            return support.fail(tool, "INVALID_ARGUMENT",
                     support.policy("marketSpecialAssetTypeAdvice"),
                     Map.of("assetType", support.nvl(assetType), "allowed", List.of("cb", "ah")));
         }
         if (normalizedTsCode.isBlank() || startMs <= 0 || endMs <= 0) {
-            return support.failPrompt(tool, "INVALID_ARGUMENT",
+            return support.fail(tool, "INVALID_ARGUMENT",
                     support.policy("marketAssetDateFormatAdvice"),
                     Map.of("ts_code", normalizedTsCode, "start_date", normalizedStart, "end_date", normalizedEnd));
         }
@@ -84,9 +79,11 @@ final class MarketDataSpecialAssetTools {
             return "cb".equals(type)
                     ? fetchCbDaily(normalizedTsCode, normalizedStart, normalizedEnd)
                     : fetchStkAh(normalizedTsCode, normalizedStart, normalizedEnd);
+        } catch (ModelSendBlockedException blocked) {
+            // try 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成工具失败
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return support.failPrompt(tool, "TOOL_ERROR", support.policy("marketQueryFailure"),
+            return support.fail(tool, "TOOL_ERROR", support.policy("marketQueryFailure"),
                     Map.of("message", support.nvl(e.getMessage())));
         }
     }
@@ -101,7 +98,7 @@ final class MarketDataSpecialAssetTools {
         };
     }
 
-    private PromptText fetchCbDaily(String tsCode, String startDate, String endDate) {
+    private String fetchCbDaily(String tsCode, String startDate, String endDate) {
         String tool = "getSpecialAssetDaily";
         if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
             var reused = datasetRegistry.findReusable("cb_daily", tsCode, startDate, endDate, CB_DAILY_HEADERS);
@@ -111,7 +108,7 @@ final class MarketDataSpecialAssetTools {
                 // （该方法每次会生成新 datasetId）和 registerDataset。
                 // 复用命中报数据集实际覆盖区间（超集复用时与请求窗口不同），语义对齐
                 // getStockDaily 复用分支：rows 是数据集实际行数，区间必须配套。
-                return support.okPrompt(tool, withAssetType(
+                return support.ok(tool, withAssetType(
                         support.datasetDataFromMeta(tsCode, startDate, endDate, CB_DAILY_HEADERS, reused.get()),
                         "cb"));
             }
@@ -123,7 +120,7 @@ final class MarketDataSpecialAssetTools {
                         .setEndDate(support.convertToMsTimestamp(endDate))
                         .build());
         if (response.getItemsCount() <= 0) {
-            return support.failPrompt(tool, "NO_DATA",
+            return support.fail(tool, "NO_DATA",
                     support.policy("marketCbNoDailyDataAdvice"),
                     Map.of("ts_code", tsCode, "asset_type", "cb",
                             "start_date", startDate, "end_date", endDate));
@@ -149,26 +146,26 @@ final class MarketDataSpecialAssetTools {
                 datasetRegistry.registerDataset("cb_daily", tsCode, startDate, endDate,
                         CB_DAILY_HEADERS, datasetId, items.size());
             }
-            return support.okPrompt(tool, withAssetType(
+            return support.ok(tool, withAssetType(
                     support.datasetData(
                             tsCode, startDate, endDate, CB_DAILY_HEADERS, datasetId, items.size(),
                             "created", false, MarketDataTools.selectDailyResultRows(cbDailyPreviewRows(items))),
                     "cb"));
         }
-        return support.okPrompt(tool, withAssetType(
+        return support.ok(tool, withAssetType(
                 support.datasetData(
                         tsCode, startDate, endDate, CB_DAILY_HEADERS, "", items.size(),
                         "inline", false, MarketDataTools.selectDailyResultRows(cbDailyPreviewRows(items))),
                 "cb"));
     }
 
-    private PromptText fetchStkAh(String tsCode, String startDate, String endDate) {
+    private String fetchStkAh(String tsCode, String startDate, String endDate) {
         String tool = "getSpecialAssetDaily";
         if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
             var reused = datasetRegistry.findReusable("stk_ah", tsCode, startDate, endDate, STK_AH_HEADERS);
             if (reused.isPresent()) {
                 // 与 fetchCbDaily / getExchangeAssetDaily 同一套登记表复用门，命中后不再写文件、不再登记。
-                return support.okPrompt(tool, withAssetType(
+                return support.ok(tool, withAssetType(
                         support.datasetDataFromMeta(tsCode, startDate, endDate, STK_AH_HEADERS, reused.get()),
                         "ah"));
             }
@@ -180,7 +177,7 @@ final class MarketDataSpecialAssetTools {
                         .setEndDate(support.convertToMsTimestamp(endDate))
                         .build());
         if (response.getItemsCount() <= 0) {
-            return support.failPrompt(tool, "NO_DATA",
+            return support.fail(tool, "NO_DATA",
                     support.policy("marketAhNoDailyDataAdvice"),
                     Map.of("ts_code", tsCode, "asset_type", "ah",
                             "start_date", startDate, "end_date", endDate));
@@ -202,13 +199,13 @@ final class MarketDataSpecialAssetTools {
                 datasetRegistry.registerDataset("stk_ah", tsCode, startDate, endDate,
                         STK_AH_HEADERS, datasetId, items.size());
             }
-            return support.okPrompt(tool, withAssetType(
+            return support.ok(tool, withAssetType(
                     support.datasetData(
                             tsCode, startDate, endDate, STK_AH_HEADERS, datasetId, items.size(),
                             "created", false, MarketDataTools.selectDailyResultRows(stkAhPreviewRows(items))),
                     "ah"));
         }
-        return support.okPrompt(tool, withAssetType(
+        return support.ok(tool, withAssetType(
                 support.datasetData(
                         tsCode, startDate, endDate, STK_AH_HEADERS, "", items.size(),
                         "inline", false, MarketDataTools.selectDailyResultRows(stkAhPreviewRows(items))),
