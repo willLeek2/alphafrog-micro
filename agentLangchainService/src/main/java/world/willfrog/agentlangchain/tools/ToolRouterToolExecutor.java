@@ -26,7 +26,7 @@ import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolToolJobExecutionContext;
 import world.willfrog.agentlangchain.execution.ToolThrottleResult;
 import world.willfrog.agentlangchain.execution.WaitMemberResultPayload;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -187,10 +187,10 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     log.warn("Tool invocation rejected by run budget: tool={} runId={} dimension={} {}/{}",
                             request.name(), AgentContext.getRunId(), budget.getDimension(),
                             budget.getActual(), budget.getLimit());
-                } catch (ModelSendBlockedException blocked) {
-                    // 工具读取提示词失败或输入留存未确认：停止本次模型发送，不能退化成普通工具失败信封。
-                    throw blocked;
                 } catch (Exception e) {
+                    // 批量工具的阻止发送异常可能被 CompletableFuture.join() 包成 CompletionException：
+                    // 先按原因链识别并原样上抛，不能退化成普通工具失败信封。
+                    ModelSendBlocks.rethrowIfBlocked(e);
                     // 其余异常收敛为带上游/系统故障类别的标准失败信封，不再退化为裸文本。
                     output = SandboxJobResponses.fail(objectMapper, request.name(),
                             "TOOL_INVOCATION_ERROR", e.getMessage(), Map.of(),

@@ -84,6 +84,8 @@ public final class ToolPromptCatalog {
             }
             return new Prepared(prepared, new ModelInputSources(sources));
         } catch (RuntimeException failure) {
+            // 工具说明读取会抛出不同码的发送阻止异常（来源缺失、正文不可读、变量非法）；
+            // catch 里先原样上抛，保留原码与原原因，不改写成统一的来源缺失。
             ModelSendBlocks.rethrowIfBlocked(failure);
             throw blocked();
         }
@@ -122,7 +124,6 @@ public final class ToolPromptCatalog {
             }
             return result;
         } catch (Exception failure) {
-            ModelSendBlocks.rethrowIfBlocked(failure);
             throw blocked();
         }
     }

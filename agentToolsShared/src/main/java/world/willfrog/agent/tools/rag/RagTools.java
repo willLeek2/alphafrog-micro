@@ -141,6 +141,8 @@ public class RagTools {
         } catch (ModelSendBlockedException blocked) {
             throw blocked;
         } catch (Exception e) {
+            // 结果信封要求正文与指令来源一起编码，远程检索也在同一 try 内；
+            // 阻止原因被包装时先按原因链识别，不能改写成普通工具失败。
             ModelSendBlocks.rethrowIfBlocked(e);
             return SandboxJobResponses.fail(objectMapper, "ragSearch", "TOOL_ERROR",
                     nvl(e.getMessage()), Map.of());
@@ -204,6 +206,8 @@ public class RagTools {
         } catch (ModelSendBlockedException blocked) {
             throw blocked;
         } catch (Exception e) {
+            // 重定向建议在 try 内读取提示词正文；读取失败或原因被包装时必须停止发送，
+            // 不能改写成普通工具失败。
             ModelSendBlocks.rethrowIfBlocked(e);
             // 文档读取走网络取回正文，异常基本都是网络/IO 一类的上游或系统故障，显式归类。
             return SandboxJobResponses.fail(objectMapper, "loadDocument", "TOOL_ERROR",

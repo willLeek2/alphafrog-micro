@@ -14,7 +14,6 @@ import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.dataset.DatasetManifest;
@@ -1052,8 +1051,6 @@ public class MarketDataTools {
                     ListedAssetAdjFactorResponse adjResponse = domesticListedAssetService.getListedAssetAdjFactors(adjRequest);
                     adjResponse.getItemsList().forEach(item -> adjFactorMap.put(item.getTradeDate(), item.getAdjFactor()));
                 } catch (Exception e) {
-                    // 嵌套的复权因子读取若携带发送阻止异常，必须原样上抛，不能被当成“跳过复权列”的普通告警。
-                    ModelSendBlocks.rethrowIfBlocked(e);
                     log.warn("Adj factor fetch failed for {}, continuing without: {}", tsCode, e.getMessage());
                 }
             }
@@ -1683,8 +1680,6 @@ public class MarketDataTools {
                 Map<String, Object> queryMap = objectMapper.readValue(raw, new TypeReference<Map<String, Object>>() {});
                 params.put("advancedQuery", queryMap);
             } catch (Exception e) {
-                // 这里只解析 JSON，不读提示词；保留识别用于把被包装的发送阻止异常原样上抛。
-                ModelSendBlocks.rethrowIfBlocked(e);
                 throw new AdvancedSearchException("INVALID_ARGUMENT", "advancedQuery JSON is invalid.");
             }
         } else if (!raw.isBlank()) {
@@ -2383,8 +2378,6 @@ public class MarketDataTools {
         try {
             return objectMapper.writeValueAsString(actual.value());
         } catch (Exception failure) {
-            // 序列化路径仍保留发送阻止异常识别：被包装时也要原样上抛，不能退化成普通工具失败。
-            ModelSendBlocks.rethrowIfBlocked(failure);
             return "{\"ok\":false,\"tool\":\"unknown\",\"error\":{\"code\":\"JSON_SERIALIZE_ERROR\",\"message\":\""
                     + escapeJson(nvl(failure.getMessage())) + "\"}}";
         }
@@ -2673,8 +2666,6 @@ public class MarketDataTools {
                             errors.add(code + ": interrupted");
                             return new AdvancedDailyFetchResult(List.of(), errors);
                         } catch (Exception e) {
-                            // 并发取数工作线程位于嵌套路径，发送阻止异常不能被收进普通错误列表。
-                            ModelSendBlocks.rethrowIfBlocked(e);
                             errors.add(code + ": " + nvl(e.getMessage()));
                             return new AdvancedDailyFetchResult(List.of(), errors);
                         } finally {

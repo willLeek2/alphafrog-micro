@@ -1,7 +1,7 @@
 package world.willfrog.agentlangchain.execution;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.invocation.InvocationContext;
@@ -120,10 +120,10 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
             return new DispatchOutcome.Completed(output);
         } catch (WaitGroupMemberPendingException pending) {
             return toPending(request, pending);
-        } catch (ModelSendBlockedException blocked) {
-            // 工具读取提示词失败或输入留存未确认：停止本次模型发送，不能退化成普通工具失败。
-            throw blocked;
         } catch (RuntimeException e) {
+            // 工具读取提示词失败或输入留存未确认时要停止本次模型发送。批量工具的异常可能被
+            // CompletableFuture.join() 包成 CompletionException，按原因链识别后再原样上抛。
+            ModelSendBlocks.rethrowIfBlocked(e);
             if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
                 // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
                 // 不能在这里变成一次普通的工具失败文本。
@@ -186,10 +186,10 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
         } catch (WaitGroupMemberPendingException pending) {
             // 声明为当场返回的工具却想转后台，说明工具分类与实现不一致；不能静默改成背景作业。
             throw new IllegalStateException("内联工具不能转后台作业：" + request.toolName(), pending);
-        } catch (ModelSendBlockedException blocked) {
-            // 工具读取提示词失败或输入留存未确认：停止本次模型发送，不能退化成普通工具失败。
-            throw blocked;
         } catch (RuntimeException e) {
+            // 批量工具的阻止发送异常可能被 CompletableFuture.join() 包成 CompletionException：
+            // 先按原因链识别并原样上抛，不能退化成普通工具失败。
+            ModelSendBlocks.rethrowIfBlocked(e);
             if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
                 // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
                 // 不能在这里变成一次普通的工具失败文本。

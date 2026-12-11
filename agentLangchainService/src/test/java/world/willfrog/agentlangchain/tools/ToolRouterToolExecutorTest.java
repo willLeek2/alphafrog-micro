@@ -20,6 +20,7 @@ import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.util.Map;
+import java.util.concurrent.CompletionException;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -371,5 +372,41 @@ class ToolRouterToolExecutorTest {
                 () -> executor.executeWithResult(request, null));
 
         assertSame(blocked, thrown, "阻止发送的异常必须原样向上抛出，不能被收成普通工具失败");
+    }
+
+    @Test
+    void wrappedBlockedFailureIsRethrownInsteadOfFailureEnvelope() {
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-blocked-wrapped")
+                .name("getStockInfo")
+                .arguments("{\"symbol\":\"000001.SZ\"}")
+                .build();
+        // 批量工具在工作线程里抛出的阻止异常经 CompletableFuture.join() 包装后到达执行器。
+        ModelSendBlockedException blocked = new ModelSendBlockedException(
+                ModelSendBlocked.PROMPT_SOURCE_MISSING, "批量行情读取政策失败");
+        when(toolRouter.invokeWithMeta("getStockInfo", Map.of("symbol", "000001.SZ")))
+                .thenThrow(new CompletionException(blocked));
+
+        ModelSendBlockedException thrown = assertThrows(ModelSendBlockedException.class,
+                () -> executor.executeWithResult(request, null));
+
+        assertEquals(ModelSendBlocked.PROMPT_SOURCE_MISSING, thrown.code(),
+                "按原因链识别出的发送阻止原因码必须保留");
+    }
+
+    @Test
+    void ordinaryFailureStillBecomesToolInvocationErrorEnvelope() {
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-ordinary-failure")
+                .name("getStockInfo")
+                .arguments("{\"symbol\":\"000001.SZ\"}")
+                .build();
+        when(toolRouter.invokeWithMeta("getStockInfo", Map.of("symbol", "000001.SZ")))
+                .thenThrow(new IllegalStateException("boom"));
+
+        ToolRouterToolExecutor.InvocationResult result = executor.executeWithResult(request, null);
+
+        assertFalse(result.success());
+        assertTrue(result.output().contains("TOOL_INVOCATION_ERROR"));
     }
 }

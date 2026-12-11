@@ -307,7 +307,6 @@ public class ToolRouter {
                     cached = executeCached(toolName, actualParams,
                             () -> executePreparedSearch(prepared));
                 } catch (RacingCallException failure) {
-                    ModelSendBlocks.rethrowIfBlocked(failure);
                     preparationFailure = failure;
                     preparationDurationMs = Math.max(0L, System.currentTimeMillis() - preparationStarted);
                     String failureBody = writeJson(Map.of("ok", false, "tool", "searchWeb", "data", Map.of(),
@@ -792,10 +791,10 @@ public class ToolRouter {
             // 与上面的 pending 一样，这里也不能把信号改写成工具失败 JSON，否则当前分段会继续跑模型，
             // 而库里已经有了一条「这个成员在执行中」的记录。
             throw pending;
-        } catch (ModelSendBlockedException blocked) {
-            // 提示词来源或发送前检查失败必须原样上抛，不能改写成普通工具失败 JSON。
-            throw blocked;
         } catch (Exception e) {
+            // 批量行情工具在工作线程里读取政策片段，CompletableFuture.join() 会把阻止发送的异常
+            // 包成 CompletionException；必须先按原因链识别并原样上抛，不能改写成普通工具失败 JSON。
+            ModelSendBlocks.rethrowIfBlocked(e);
             // 普通工具异常转换为标准失败 JSON，避免对 LLM 暴露 Java 异常信息
             // 具体堆栈仍在服务日志中，模型只拿到可解释的 error.message。
             debugLog("tool invoke exception: runId={}, tool={}, error={}",

@@ -15,7 +15,6 @@ import world.willfrog.agent.platform.storage.AgentStoragePaths;
 import world.willfrog.alphafrogmicro.sandbox.idl.CollectedArtifactFile;
 import world.willfrog.alphafrogmicro.sandbox.idl.SkippedArtifactFile;
 import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -171,7 +170,6 @@ public class RunOutputArtifactHarvester {
             log.info("收割产物已登记: runId={} taskId={} filename={} path={} ttlHours={}",
                     runId, taskId, filename, target, ttlHours);
         } catch (Exception registrationFailure) {
-            ModelSendBlocks.rethrowIfBlocked(registrationFailure);
             log.warn("收割产物登记失败（不影响任务结果）: runId={} taskId={} filename={} err={}",
                     runId, taskId, filename, registrationFailure.getMessage());
         }
@@ -208,7 +206,6 @@ public class RunOutputArtifactHarvester {
                     .build();
             agentRunArtifactPersister.persist(row);
         } catch (Exception persistFailure) {
-            ModelSendBlocks.rethrowIfBlocked(persistFailure);
             log.warn("收割产物写入主库失败（不影响任务结果）: runId={} taskId={} filename={} err={}",
                     runId, taskId, filename, persistFailure.getMessage());
         }
@@ -237,7 +234,6 @@ public class RunOutputArtifactHarvester {
             AgentRun run = agentRunMapper.findById(runId);
             return run == null ? null : run.getUserId();
         } catch (Exception lookupFailure) {
-            ModelSendBlocks.rethrowIfBlocked(lookupFailure);
             log.warn("查询 Run 归属用户失败: runId={} err={}", runId, lookupFailure.getMessage());
             return null;
         }
@@ -291,7 +287,6 @@ public class RunOutputArtifactHarvester {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes == null ? new byte[0] : bytes);
             return java.util.HexFormat.of().formatHex(digest);
         } catch (Exception impossible) {
-            ModelSendBlocks.rethrowIfBlocked(impossible);
             throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
     }
