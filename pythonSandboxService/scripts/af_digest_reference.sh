@@ -2,11 +2,10 @@
 # === work-package-H (ccqwen) ===
 #
 # Shared digest-reference validation for MethodSpec V5 Spec §12 (single
-# source of truth for the shell entry points deploy_latest.sh and
-# docker_build.sh; the Python entry points app/config.py and
-# scripts/build_runtime_manifest.py implement IDENTICAL semantics and all
-# four are pinned by the same accept/reject vectors in
-# pythonSandboxService/tests/digest_reference_vectors.py).
+# source of truth for the shell entry point docker_build.sh; the Python
+# entry points app/config.py and scripts/build_runtime_manifest.py implement
+# IDENTICAL semantics and all three are pinned by the same accept/reject
+# vectors in pythonSandboxService/tests/digest_reference_vectors.py).
 #
 # Semantics: a pinned runtime image ref must be EXACTLY
 #   <repository>@sha256:<64 LOWERCASE hex>

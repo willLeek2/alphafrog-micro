@@ -14,6 +14,8 @@ what the committed scripts actually do; read them together with this doc:
 - `Dockerfile.runtime`, `docker_build.sh`, `requirements-image.lock` — build
   wiring described below.
 
+注（2026-12-11）：仓库根目录的一键发布脚本 `deploy_latest.sh` 已经删除。本文里凡是写「`deploy_latest.sh` 在发布前拒绝或核对什么」的句子，记录的是删除前的设计；现在仓库里没有脚本在发布时做这些核对，现行发布入口见下文「7. Deployment wiring」里的「发布入口」一条。镜像构建脚本、清理脚本和共享校验函数的描述不受影响。
+
 Golden rule (Spec §12 实施要求, line 1311): **agents never push to origin and
 never invent production values**. Base-image digests, SBOM digests and
 registry references are pinned by frog (the human release owner) at release
@@ -25,10 +27,9 @@ Hardening round: the release gates are **fail-closed**. A runtime build with
 missing or placeholder release inputs fails by default; the only escape hatch
 is the explicit, independent dev switch
 `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD=true/1` (never implicit), and even
-then the build is marked `releasable=false` and `deploy_latest.sh` refuses to
-deploy it unless the same explicit switch is set. Digest-reference validation
+then the build is marked `releasable=false`. Digest-reference validation
 is unified across all entry points (`app/config.py`,
-`scripts/build_runtime_manifest.py`, `deploy_latest.sh`,
+`scripts/build_runtime_manifest.py`,
 `docker_build.sh`): a pinned runtime image ref must be EXACTLY
 `<repo>@sha256:<64 lowercase hex>` — anchored full match, lowercase only —
 pinned by the shared vectors in `tests/digest_reference_vectors.py`.
@@ -210,9 +211,9 @@ Release gate: every entry carries `releasable`. `docker_build.sh` passes
 `--incomplete-input NAME` for each release input that was missing or a
 `REPLACE_WITH_...` placeholder (`BASE_IMAGE_DIGEST`,
 `METHOD_SPEC_INDEX_DIGEST`, `SBOM_DIGEST`); any incomplete input forces
-`releasable=false`. `deploy_latest.sh` refuses to deploy when the mapping is
-absent-`releasable`, `releasable=false`, or unparseable (fail-closed),
-unless the explicit `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD` switch is set.
+`releasable=false`. 发布时的拒绝（映射缺少 `releasable`、`releasable=false`
+或无法解析时拒绝发布）原本由仓库根目录的 `deploy_latest.sh` 执行；该脚本已经删除，
+现在仓库里没有脚本在发布时做这项核对。
 
 `buildRevision` is `git:<commit>` of the checkout (empty outside git).
 
@@ -257,8 +258,8 @@ identical to `scripts/build_runtime_manifest.py::validate_af_sandbox_image`
   full match over the entire string, lowercase-only hex. Uppercase hex, 63/65
   hex chars, a missing `@sha256:`, trailing extra hex or `:latest`, leading/
   trailing whitespace, and empty values are all rejected. The identical
-  semantics are implemented in `scripts/build_runtime_manifest.py`,
-  `deploy_latest.sh` and `docker_build.sh` (shared shell validator
+  semantics are implemented in `scripts/build_runtime_manifest.py` and
+  `docker_build.sh` (shared shell validator
   `scripts/af_digest_reference.sh`) and pinned by the shared accept/reject
   vectors in `tests/digest_reference_vectors.py`.
 - A bare tag is rejected unless the independent, explicit switch
@@ -311,17 +312,15 @@ Spec §12 lines 1309–1310: 保留脚本默认只显示计划，显式 `--apply
   environment: the host-side prune script reads them from the service's
   read-only interface `GET /internal/inflight-image-refs`.
 - `docker.env.example`: same variables with safe defaults and comments, plus
-  the build/deploy-time release-gate escape hatch
+  the build-time release-gate escape hatch
   `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD` (empty default; never implicit).
-- `deploy_latest.sh`: before deploying the sandbox service/runtime image it
-  verifies that `AF_SANDBOX_IMAGE` is an anchored, lowercase-only digest
-  reference (bare tags only with the explicit dev switch) and that the build
-  artifact `.runtime-build/image-digest-mapping.json` is releasable
-  (fail-closed: a missing/unparseable `releasable` flag refuses the deploy;
-  the only escape hatch is the explicit
-  `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD` switch). After deployment it runs
-  `prune_runtime_images.sh` in PLAN mode. Actual deletion is frog's explicit
-  act: `bash pythonSandboxService/scripts/prune_runtime_images.sh --apply`.
+- 发布入口：仓库根目录的一键发布脚本 `deploy_latest.sh` 已经删除。测试环境和
+  生产环境的发布都从开发机经 `deploy/beta/af-beta-remote.sh`、
+  `deploy/prod/af-prod-remote.sh` 调用目标机器上的接待程序完成。仓库里没有脚本
+  在发布时核对 `AF_SANDBOX_IMAGE` 的摘要写法，也没有脚本在发布时核对构建产物
+  `.runtime-build/image-digest-mapping.json` 是否可发布。发布结束后也不再自动
+  运行 `prune_runtime_images.sh` 的计划模式；实际删除旧镜像仍由发布负责人
+  显式执行：`bash pythonSandboxService/scripts/prune_runtime_images.sh --apply`。
 
 ## 8. Release responsibilities
 
@@ -390,6 +389,8 @@ external mapping — all three carry the SAME verified set.
 
 ### R2-3 — deploy target binding
 
+注：本节记录的是当时的设计。`deploy_latest.sh` 已经删除，这里描述的发布前核对现在没有脚本执行；下文按历史记录保留。
+
 `deploy_latest.sh` refuses to deploy unless the deploy target is PROVABLY the
 built image: the mapping file must exist and parse; the chosen
 `AF_SANDBOX_IMAGE` must resolve via `docker inspect` to an immutable image
@@ -437,18 +438,18 @@ other's escape hatches.
   the frozen ref comes from `AF_SANDBOX_IMAGE` only.
 - `docker_build.sh` in this mode runs the real gates (import checks, smoke
   gate, inventory gate) and prints the final immutable Image ID for deploy
-  config; the strict-release inputs (base digest, SBOM, external mapping,
-  Tier2a) are not build success conditions and the mapping is not written.
-- `deploy_latest.sh` in this mode validates the ID shape and requires
-  `docker inspect` to resolve to EXACTLY the configured ID (plus the optional
-  tag check). The D15 mapping/Tier2a chain is skipped; the script never
-  downgrades itself to tag mode.
+  config; the strict-release inputs (base digest, SBOM, external mapping)
+  are not build success conditions and the mapping is not written.
+- 删除前的 `deploy_latest.sh` 在这个模式下校验本机镜像编号的写法，并要求
+  `docker inspect` 解析出的编号与配置的编号完全一致（可选再做标签复核），
+  跳过 D15 映射和 Tier2a 检查，也不会自动退回按标签发布。该脚本已经删除，
+  这项发布前核对现在没有脚本执行。
 
 ### strict-release（未来仓库发布链，Spec §12）
 
 The pre-existing digest-reference policy (anchored lowercase
 `repo@sha256:<64hex>` + the explicit `AF_SANDBOX_IMAGE_ALLOW_DEV_TAG`
-switch) and the full D15 registry digest / SBOM / mapping / Tier2a chain
+switch) and the full D15 registry digest / SBOM / mapping chain
 remain unchanged, selected explicitly with
 `AF_SANDBOX_IMAGE_VERIFY_MODE=strict-release`. `AF_SANDBOX_IMAGE_TAG_CHECK`
 is rejected in this mode.

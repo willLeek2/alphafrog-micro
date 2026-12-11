@@ -193,8 +193,8 @@ class DataIntenseRuntimeTest(unittest.TestCase):
 
 class ConfigDigestReferenceSharedVectorsTest(unittest.TestCase):
     """app/config.py must implement the SAME anchored, lowercase-only digest
-    semantics as scripts/build_runtime_manifest.py and the shell entry points
-    (deploy_latest.sh / docker_build.sh), pinned by the shared vectors in
+    semantics as scripts/build_runtime_manifest.py and the shell entry point
+    (docker_build.sh), pinned by the shared vectors in
     tests/digest_reference_vectors.py (Spec §12 hardening)."""
 
     def test_shared_accept_vectors_fullmatch(self) -> None:
