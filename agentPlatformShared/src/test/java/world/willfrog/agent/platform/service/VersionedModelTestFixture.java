@@ -1,16 +1,10 @@
 package world.willfrog.agent.platform.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import dev.langchain4j.data.message.ChatMessage;
-import dev.langchain4j.data.message.SystemMessage;
-import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.ModelProvider;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
@@ -24,8 +18,6 @@ import world.willfrog.agent.platform.prompt.LightweightPromptPreparation;
 import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputAttempt;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
 import world.willfrog.alphafrogmicro.common.racing.input.ModelInputStore;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVariableDeclaration;
@@ -41,13 +33,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.withSettings;
 
 /**
- * 为业务测试提供版本读取、根上下文与输入存储替身。
- * 版本校验、渲染、作用域和保存确认使用实际实现；模型边界发送简化消息JSON。
+ * 为业务测试提供版本读取、根上下文与输入作用域替身。
+ * 版本校验、渲染和作用域使用实际实现；模型边界发送不再同步写库。
  */
 final class VersionedModelTestFixture {
     private final Map<String, PromptVersionBody> versions = new LinkedHashMap<>();
-    final List<ModelInputAttempt> saved = new ArrayList<>();
-    boolean rejectSave;
     private final AgentPromptTextReader reader;
     private final AgentModelInputs inputs;
 
@@ -85,12 +75,9 @@ final class VersionedModelTestFixture {
         }));
         RacingInputClient client = mock(RacingInputClient.class, withSettings().mockMaker("mock-maker-inline")
                 .defaultAnswer(call -> {
-                    if (call.getMethod().getName().equals("boundTo")) return (ModelInputStore) attempt -> {
-                        saved.add(attempt);
-                        if (rejectSave) throw new IllegalStateException("fixture store rejected input");
-                        return new ModelInputStore.Confirmation("fixture-" + saved.size(),
-                                attempt.attemptId(), attempt.sha256(), attempt.utf8Length());
-                    };
+                    if (call.getMethod().getName().equals("boundTo")) return (ModelInputStore) attempt ->
+                            new ModelInputStore.Confirmation("fixture", attempt.attemptId(),
+                                    attempt.sha256(), attempt.utf8Length());
                     return RETURNS_DEFAULTS.answer(call);
                 }));
         inputs = new AgentModelInputs(contexts, client);
@@ -141,25 +128,11 @@ final class VersionedModelTestFixture {
         if (AgentContext.getRunId() == null) AgentContext.setRunId("fixture-run");
     }
 
-    /** 保留业务测试的模型响应替身，同时真实校验本次来源和保存确认先于模型边界调用。 */
+    /** 保留业务测试的模型响应替身，并在已建立的输入作用域内转发到队列模型。 */
     ChatModel archived(ChatModel responseModel, String endpoint) {
         ChatModel boundary = new ChatModel() {
             @Override public ModelProvider provider() { return ModelProvider.OPEN_AI; }
             @Override public ChatResponse doChat(ChatRequest request) {
-                List<Map<String, String>> messages = new ArrayList<>();
-                for (ChatMessage message : request.messages()) {
-                    if (message instanceof SystemMessage system) {
-                        messages.add(Map.of("role", "system", "content", system.text()));
-                    } else if (message instanceof UserMessage user) {
-                        messages.add(Map.of("role", "user", "content", user.singleText()));
-                    } else throw new AssertionError("fixture only accepts the existing lightweight text messages");
-                }
-                try {
-                    String json = new ObjectMapper().writeValueAsString(Map.of("messages", messages));
-                    ModelInputScope.currentRequired().beforeSend(json);
-                } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
-                    throw new AssertionError(failure);
-                }
                 return responseModel.chat(request.messages());
             }
         };

@@ -2,11 +2,8 @@ package world.willfrog.alphafrogmicro.common.racing.input;
 
 import java.util.Objects;
 import java.util.UUID;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
-/** 一次逻辑调用的不可变输入上下文；每次HTTP发送各自保存独立尝试。 */
+/** 一次逻辑调用的不可变输入上下文。 */
 public record ModelInputInvocation(UUID logicalCallId, String endpointName,
                                    ModelInputSources sources, ModelInputStore store) {
     public ModelInputInvocation {
@@ -23,32 +20,5 @@ public record ModelInputInvocation(UUID logicalCallId, String endpointName,
 
     public ModelInputInvocation nextLogicalCall() {
         return start(endpointName, sources, store);
-    }
-
-    public ModelInputStore.Confirmation beforeSend(String finalJson) {
-        ModelInputAttempt attempt;
-        ModelInputStore.Confirmation saved;
-        try {
-            attempt = ModelInputAttempt.create(logicalCallId, endpointName, finalJson, sources);
-            saved = store.storeConfirmed(attempt);
-        } catch (RuntimeException failure) {
-            ModelSendBlocked original = ModelSendBlocks.find(failure).orElse(null);
-            if (original != null) {
-                throw new ModelSendBlockedException(original.code(), original.reason(), original.racingFailure());
-            }
-            // 向模型库传递稳定错误，保护远程异常中的正文。
-            throw unconfirmed();
-        }
-        if (saved == null || saved.recordId() == null || saved.recordId().isBlank()
-                || !attempt.attemptId().equals(saved.attemptId())
-                || !attempt.sha256().equals(saved.sha256()) || attempt.utf8Length() != saved.utf8Length()) {
-            throw unconfirmed();
-        }
-        return saved;
-    }
-
-    private static ModelSendBlockedException unconfirmed() {
-        return new ModelSendBlockedException(ModelSendBlocked.MODEL_INPUT_UNCONFIRMED,
-                "本次实际模型输入尚未确认保存");
     }
 }

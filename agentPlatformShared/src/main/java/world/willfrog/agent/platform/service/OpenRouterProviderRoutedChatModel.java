@@ -24,7 +24,6 @@ import world.willfrog.agent.platform.exception.ProviderFailureCategory;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.input.ArchivingChatModel;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -115,11 +114,8 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
     @Setter
     private AgentRunBudgetService budgetService;
 
-    private volatile boolean inputArchivingEnabled;
-
-    /** 构建完成、交给调用方之前启用归档，HTTP重试复用本次逻辑调用编号。 */
+    /** 构建完成、交给调用方之前为每次模型调用建立独立逻辑编号，HTTP重试复用该编号。 */
     public ChatModel withInputArchiving() {
-        inputArchivingEnabled = true;
         return new ArchivingChatModel(this, endpointName);
     }
 
@@ -654,9 +650,6 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                 HttpRequest.Builder httpRequestBuilder = buildHttpRequest(
                         requestUrl, apiKey, customHeaders, currentRequestJson, requestTimeout);
                 HttpRequest httpRequest = httpRequestBuilder.build();
-                if (inputArchivingEnabled) {
-                    ModelInputScope.currentRequired().beforeSend(currentRequestJson);
-                }
                 HttpResponse<java.io.InputStream> httpResponse = HTTP_CLIENT.send(
                         httpRequest,
                         HttpResponse.BodyHandlers.ofInputStream()

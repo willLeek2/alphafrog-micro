@@ -74,15 +74,9 @@ class AgentContextCompressorPromptAuthorityTest {
 
         assertEquals(template.replace("{{maxChars}}", "321"), rendered);
         assertFalse(rendered.contains("{{maxChars}}"), "动态字符上限占位符必须完全渲染");
-        assertEquals("followUpSummarySystemPrompt", versioned.saved.get(0).sources().parts().get(0).versions().get(0).promptId());
 
         history.setRole(AgentRunMessage.ROLE_SYSTEM);
         assertEquals(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                assertThrows(ModelSendBlockedException.class,
-                        () -> compressor.buildCompressedContext(List.of(history), "新问题")).code());
-        history.setRole(AgentRunMessage.ROLE_USER);
-        versioned.rejectSave = true;
-        assertEquals(ModelSendBlocked.MODEL_INPUT_UNCONFIRMED,
                 assertThrows(ModelSendBlockedException.class,
                         () -> compressor.buildCompressedContext(List.of(history), "新问题")).code());
         verify(model, times(1)).chat(anyList());

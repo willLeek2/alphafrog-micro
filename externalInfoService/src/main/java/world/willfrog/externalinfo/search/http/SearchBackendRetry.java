@@ -77,7 +77,6 @@ public class SearchBackendRetry {
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                invocation.beforeSend(finalJson);
                 HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
                 lastResponse = response;
                 lastError = null;

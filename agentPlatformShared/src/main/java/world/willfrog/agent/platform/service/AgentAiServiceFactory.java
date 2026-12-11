@@ -1,7 +1,6 @@
 package world.willfrog.agent.platform.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import dev.langchain4j.http.client.HttpClientBuilderLoader;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import lombok.RequiredArgsConstructor;
@@ -11,7 +10,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.input.ArchivingChatModel;
-import world.willfrog.agent.platform.input.ArchivingHttpClientBuilder;
 
 import java.util.HashMap;
 import java.util.List;
@@ -105,9 +103,6 @@ public class AgentAiServiceFactory {
                 // LC4j 内置 logRequests/logResponses 会打全量 HTTP body；langchain 压测时保持关闭
                 .logRequests(false)
                 .logResponses(false);
-        if (archiveInput) {
-            builder.httpClientBuilder(new ArchivingHttpClientBuilder(HttpClientBuilderLoader.loadHttpClientBuilder()));
-        }
 
         Map<String, String> headers = buildCustomHeaders(resolved);
         if (!headers.isEmpty()) {
@@ -261,9 +256,6 @@ public class AgentAiServiceFactory {
                 .temperature(temperature)
                 .logRequests(false)
                 .logResponses(false);
-        if (archiveInput) {
-            builder.httpClientBuilder(new ArchivingHttpClientBuilder(HttpClientBuilderLoader.loadHttpClientBuilder()));
-        }
 
         Map<String, String> headers = buildCustomHeaders(resolved);
         if (!headers.isEmpty()) {
