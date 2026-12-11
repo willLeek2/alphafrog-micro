@@ -37,10 +37,13 @@ import java.time.LocalDate;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -115,9 +118,28 @@ class PromptCatalogLateStartSelfHealTest {
         assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, rootDown.code());
         assertEquals("根运行提示词选择或本地保存尚未确认", rootDown.reason());
 
+        @SuppressWarnings("unchecked")
+        AtomicReference<ProcessDefaultPromptCatalog> attachedCatalog =
+                (AtomicReference<ProcessDefaultPromptCatalog>) ReflectionTestUtils.getField(
+                        ProcessDefaultPromptCatalog.class, "INSTANCE");
+        assertNotNull(attachedCatalog);
+        assertSame(catalog, attachedCatalog.get(), "平台不可达阶段登记的进程目录必须是当前实例");
+        PromptAuthority authorityBeforeRefresh = PromptAuthority.shared();
+        Object catalogOverlayBeforeRefresh = ReflectionTestUtils.getField(catalog, "overlayLoader");
+        Object coordinatorOverlayBeforeRefresh = ReflectionTestUtils.getField(coordinator, "overlayLoader");
+        assertSame(overlayLoader, catalogOverlayBeforeRefresh);
+        assertSame(overlayLoader, coordinatorOverlayBeforeRefresh);
+
         platformReachable.set(true);
         catalog.refresh();
         overlayLoader.refresh();
+
+        assertSame(catalog, attachedCatalog.get(), "refresh 之后不得换成新的进程目录实例");
+        assertSame(authorityBeforeRefresh, PromptAuthority.shared(), "refresh 之后不得重建 PromptAuthority");
+        assertSame(overlayLoader, ReflectionTestUtils.getField(catalog, "overlayLoader"),
+                "refresh 之后进程目录持有的覆盖加载器必须仍是同一实例");
+        assertSame(overlayLoader, ReflectionTestUtils.getField(coordinator, "overlayLoader"),
+                "refresh 之后选择协调器持有的覆盖加载器必须仍是同一实例");
 
         assertTrue(catalog.loaded());
         assertTrue(overlayLoader.current().applied());
