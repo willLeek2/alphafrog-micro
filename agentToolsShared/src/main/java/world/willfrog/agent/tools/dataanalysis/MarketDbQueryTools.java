@@ -1,7 +1,6 @@
 package world.willfrog.agent.tools.dataanalysis;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import dev.langchain4j.agent.tool.Tool;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -68,14 +67,10 @@ public class MarketDbQueryTools {
      */
     @Tool
     public String queryMarketDb(String sql, String product_tier) {
-        return queryMarketDbPrompt(sql, product_tier).text();
+        return execute(sql, product_tier);
     }
 
-    public PromptText queryMarketDbPrompt(String sql, String productTier) {
-        return execute(sql, productTier);
-    }
-
-    private PromptText execute(String sql, String productTier) {
+    private String execute(String sql, String productTier) {
         String tier = productTier == null || productTier.isBlank()
                 ? "INTERACTIVE"
                 : productTier.trim().toUpperCase(Locale.ROOT);
@@ -87,7 +82,7 @@ public class MarketDbQueryTools {
         if (sql == null || sql.isBlank()) {
             return fail("MISSING_SQL", "sql is required", Map.of("retryable", true));
         }
-        PromptText denied = rejectUnlessAdmin();
+        String denied = rejectUnlessAdmin();
         if (denied != null) {
             return denied;
         }
@@ -113,7 +108,7 @@ public class MarketDbQueryTools {
             body.put("row_count", result.rows().size());
             body.put("row_cap", tierLimits.rowCap());
             body.put("truncated", result.truncated());
-            return PromptText.runtimeData(objectMapper.writeValueAsString(body));
+            return objectMapper.writeValueAsString(body);
         } catch (com.fasterxml.jackson.core.JsonProcessingException serializeFailure) {
             return fail("TOOL_ERROR", "查询结果序列化失败",
                     Map.of("retryable", false));
@@ -129,7 +124,7 @@ public class MarketDbQueryTools {
     }
 
     /** 没有管理员标记时返回拒绝；可以继续时返回 null。这里不打开行情库连接。 */
-    private PromptText rejectUnlessAdmin() {
+    private String rejectUnlessAdmin() {
         String runId = AgentContext.getRunId();
         if (runId == null || runId.isBlank() || agentRunMapper == null) {
             return fail("MARKET_DB_UNAVAILABLE",
@@ -145,13 +140,13 @@ public class MarketDbQueryTools {
         return null;
     }
 
-    private PromptText fail(String code, Object message, Map<String, Object> details) {
-        return ProducerPromptTexts.failure(objectMapper, "queryMarketDb", code, message, details, Map.of(), null);
+    private String fail(String code, Object message, Map<String, Object> details) {
+        return ProducerPromptTexts.failure(objectMapper, "queryMarketDb", code, message, details, Map.of(), null).text();
     }
 
-    private PromptText policy(String fragment) {
+    private String policy(String fragment) {
         if (promptTexts == null) throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
                 world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING, "producer-policy");
-        return promptTexts.policy(fragment);
+        return promptTexts.policy(fragment).text();
     }
 }

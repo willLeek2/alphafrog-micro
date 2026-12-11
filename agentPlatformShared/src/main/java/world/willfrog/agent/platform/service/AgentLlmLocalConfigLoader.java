@@ -321,8 +321,11 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         if (fromNacos) {
             syncedFromNacos = sanitized != null;
         }
-        reportState(bytes);
+        // 先发布进程内快照应用事件，让 DualPoolDispatcher 立刻把业务准入名额切到新值；
+        // 再写 Redis 状态键（一次网络往返）。反过来做的话，往返期间健康读数已是新上限、
+        // 实际准入仍是旧上限，新建运行可能被误拒。
         publishSnapshotApplied(sanitized);
+        reportState(bytes);
         int endpointModels = 0;
         if (sanitized.getEndpoints() != null) {
             for (AgentLlmProperties.Endpoint endpoint : sanitized.getEndpoints().values()) {
@@ -507,7 +510,13 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
                                                   Path baseDir,
                                                   Set<String> explicitFields) {
         Map<String, Long> fileTimes = new LinkedHashMap<>();
-        if (cfg == null || cfg.getPrompts() == null || baseDir == null || explicitFields.isEmpty()) {
+        if (cfg == null || cfg.getPrompts() == null || explicitFields.isEmpty()) {
+            return fileTimes;
+        }
+        if (baseDir == null) {
+            // 内存来源且没有配置来源父目录时，file: 引用无法解析成绝对路径。以前直接跳过
+            // 解析，file: 前缀原样进入生效配置；现在拒绝这次加载，保留上一份有效快照。
+            rejectExplicitFileReferencesWithoutBaseDir(cfg.getPrompts(), explicitFields);
             return fileTimes;
         }
         AgentLlmProperties.Prompts prompts = cfg.getPrompts();
@@ -597,6 +606,33 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         resolveDatasetSpecs(prompts, explicitFields, baseDir, fileTimes, authority);
 
         return fileTimes;
+    }
+
+    /**
+     * 基目录为空时，显式配置的 {@code file:} 字段无法解析成文件路径。
+     *
+     * <p>拒绝整次加载而不是把 {@code file:} 前缀原样当成正文：否则提示词正文会变成
+     * 一串路径字符串，而且没有任何告警。抛出 {@link PromptConfigurationException}
+     * 后由调用方记录失败原因并保留上一份有效快照。</p>
+     */
+    private void rejectExplicitFileReferencesWithoutBaseDir(AgentLlmProperties.Prompts prompts,
+                                                            Set<String> explicitFields) {
+        JsonNode promptsTree = llmFileMapper().valueToTree(prompts);
+        for (String fieldName : explicitFields) {
+            JsonNode value = promptsTree.path(fieldName);
+            if (!value.isTextual()) {
+                continue;
+            }
+            String fileRef = stripFilePrefix(value.asText());
+            if (fileRef == null) {
+                continue;
+            }
+            throw new PromptConfigurationException(
+                    "prompt_file_base_dir_missing",
+                    fieldName + " 使用 file: 引用（" + fileRef
+                            + "），但没有可用的提示词基目录；请配置 agent.llm.prompt-base-dir"
+                            + "，或让配置来源带有可用的父目录");
+        }
     }
 
     private void resolveDirect(String fieldName,

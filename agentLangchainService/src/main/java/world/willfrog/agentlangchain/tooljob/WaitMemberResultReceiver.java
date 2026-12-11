@@ -1,7 +1,6 @@
 package world.willfrog.agentlangchain.tooljob;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -429,8 +428,8 @@ public class WaitMemberResultReceiver {
             return;
         }
         String code = proof.workspaceRefusalCode();
-        String resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
-                member.getToolCallId(), false, PromptText.runtimeData("Python workspace rejected the task: " + code),
+        String resultJson = WaitMemberResultPayload.encode(objectMapper, member.getToolName(),
+                member.getToolCallId(), false, "Python workspace rejected the task: " + code,
                 Map.of("errorCode", code, "errorDetail", "Python workspace rejected the task: " + code,
                         WaitMemberResultPayload.EXIT_REASON, WaitMemberResultPayload.WORKSPACE_REFUSAL,
                         "retryable", false, WaitMemberResultPayload.REPAIR_PENDING, false), maxMemberResultChars);
@@ -515,9 +514,9 @@ public class WaitMemberResultReceiver {
                         + member.getToolName()));
         // 端口已经给出工具中立、校验过的终态视图；业务解释由成员工具自己的适配器负责。
         SandboxTerminalResultView terminalView = terminal.result();
-        SandboxJobResultAdapter.ResolvedPromptResult resolved;
+        SandboxJobResultAdapter.ResolvedResult resolved;
         try (var context = BackgroundPromptContext.open(run, group.getNodeId(), null, member.getToolCallId())) {
-            resolved = adapters.resolveTerminalText(
+            resolved = adapters.resolveTerminal(
                     new SandboxJobAdapters.TerminalContext(member.getRunId(), run.getUserId(),
                             group.getNodeId(), member.getToolCallId()), terminalView);
         } catch (RuntimeException failure) {
@@ -541,7 +540,7 @@ public class WaitMemberResultReceiver {
             finishBlockedMember(current, run, proof, saved);
             return;
         }
-        String output = resolved.output().text();
+        String output = resolved.output();
         // 结果太大时载荷会把它改写成失败：成员行也跟着落失败，两处结论必须一致。
         boolean oversized = WaitMemberResultPayload.tooLarge(output, maxMemberResultChars);
         boolean success = resolved.success() && !oversized;
@@ -593,13 +592,13 @@ public class WaitMemberResultReceiver {
                                 && WaitMemberResultPayload.NON_ZERO_EXIT.equalsIgnoreCase(exitReason));
             }
         }
-        String resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
+        String resultJson = WaitMemberResultPayload.encode(objectMapper, member.getToolName(),
                 member.getToolCallId(), success, resolved.output(), extra, maxMemberResultChars);
 
         // 先把这次后台作业的账收干净再写成员终态：名额还回去、用量记下来。收尾没成时这条成员
         // 保持执行中，下一轮拿同一份证明重来（两步都是幂等的），绝不出现「成员已经落终态、
         // 名额还挂在账上」这种没人会再回来处理的状态。
-        WaitMemberSettlement.Outcome settled = settlement.settlePrompt(member, proof,
+        WaitMemberSettlement.Outcome settled = settlement.settleResolved(member, proof,
                 terminal.statusName(), terminal.result(), resolved, terminal.finishedAt());
         if (!settled.ok()) {
             settlementFailures.incrementAndGet();
@@ -674,12 +673,7 @@ public class WaitMemberResultReceiver {
      */
     private MemberCompletionResult persistMemberCompletion(MemberCompletionRequest request, WaitMember member,
                                                            String taskId) {
-        try {
-            return waitGroupStore.completeMember(request);
-        } catch (RuntimeException e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            throw e;
-        }
+        return waitGroupStore.completeMember(request);
     }
 
     /** 到点的成员还没结论：按退避推后下次查询时间。 */

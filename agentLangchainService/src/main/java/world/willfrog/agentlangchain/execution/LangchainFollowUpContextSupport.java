@@ -57,6 +57,8 @@ public class LangchainFollowUpContextSupport {
             }
             return result.dialogueContextPrompt();
         } catch (Exception e) {
+            // 历史上下文压缩会读取提示词；读取失败必须停止本次发送，
+            // 不能降级成空上下文继续调用模型。
             ModelSendBlocks.rethrowIfBlocked(e);
             log.warn("Failed to build follow-up dialogue context for runId={}: {}", runId, e.getMessage());
             return PromptText.runtimeData("");

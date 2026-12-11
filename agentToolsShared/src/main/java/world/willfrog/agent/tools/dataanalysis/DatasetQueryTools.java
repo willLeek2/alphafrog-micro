@@ -1,7 +1,6 @@
 package world.willfrog.agent.tools.dataanalysis;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import dev.langchain4j.agent.tool.Tool;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -148,14 +147,10 @@ public class DatasetQueryTools {
      */
     @Tool
     public String queryDataset(String sql, String dataset_ids, String product_tier) {
-        return queryDatasetPrompt(sql, dataset_ids, product_tier).text();
+        return execute(sql, dataset_ids, product_tier);
     }
 
-    public PromptText queryDatasetPrompt(String sql, String datasetIds, String productTier) {
-        return execute(sql, datasetIds, productTier);
-    }
-
-    private PromptText execute(String sql, String datasetIds, String productTier) {
+    private String execute(String sql, String datasetIds, String productTier) {
         long toolStartMs = System.currentTimeMillis();
         List<Path> pinnedCachePaths = new ArrayList<>();
         try {
@@ -169,8 +164,8 @@ public class DatasetQueryTools {
         }
     }
 
-    private PromptText executeWithPinnedCache(String sql, String datasetIds, String productTier,
-                                              long toolStartMs, List<Path> pinnedCachePaths) {
+    private String executeWithPinnedCache(String sql, String datasetIds, String productTier,
+                                          long toolStartMs, List<Path> pinnedCachePaths) {
         String tier = productTier == null || productTier.isBlank()
                 ? "INTERACTIVE"
                 : productTier.trim().toUpperCase(Locale.ROOT);
@@ -242,7 +237,7 @@ public class DatasetQueryTools {
             body.put("row_count", outcome.rows().size());
             body.put("row_cap", tierLimits.rowCap());
             body.put("truncated", outcome.truncated());
-            return PromptText.runtimeData(objectMapper.writeValueAsString(body));
+            return objectMapper.writeValueAsString(body);
         } catch (QueryTimeoutException timeout) {
             return fail("STATEMENT_TIMEOUT",
                     "语句超过本档位时限，没有返回部分结果",
@@ -465,13 +460,13 @@ public class DatasetQueryTools {
         return userId == null || userId.isBlank() ? "anonymous" : userId;
     }
 
-    private PromptText fail(String code, Object message, Map<String, Object> details) {
-        return ProducerPromptTexts.failure(objectMapper, "queryDataset", code, message, details, Map.of(), null);
+    private String fail(String code, Object message, Map<String, Object> details) {
+        return ProducerPromptTexts.failure(objectMapper, "queryDataset", code, message, details, Map.of(), null).text();
     }
 
-    private PromptText policy(String fragment) {
+    private String policy(String fragment) {
         if (promptTexts == null) throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
                 world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING, "producer-policy");
-        return promptTexts.policy(fragment);
+        return promptTexts.policy(fragment).text();
     }
 }

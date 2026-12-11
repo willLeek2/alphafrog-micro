@@ -2,8 +2,6 @@ package world.willfrog.agent.tools.dataset;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.tools.prompt.ProducerPromptTexts;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import com.google.protobuf.ByteString;
 import dev.langchain4j.agent.tool.P;
 import dev.langchain4j.agent.tool.Tool;
@@ -85,10 +83,6 @@ public class PromoteDatasetTool {
             @P(value = "平台对象名称", required = true) String name,
             @P(value = "平台对象描述（必填，非空）", required = true) String description
     ) {
-        return promoteDatasetToPlatformPrompt(dataset_id, name, description).text();
-    }
-
-    public PromptText promoteDatasetToPlatformPrompt(String dataset_id, String name, String description) {
         try {
             String runId = AgentContext.getRunId();
             String userId = AgentContext.getUserId();
@@ -195,14 +189,13 @@ public class PromoteDatasetTool {
             data.put("note", "对象已登记为当前用户私有平台对象（不走审核）");
             return ok(data);
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             log.error("promoteDatasetToPlatform failed", e);
             return fail("TOOL_ERROR", "promoteDatasetToPlatform invocation error",
                     Map.of("message", nvl(e.getMessage())));
         }
     }
 
-    private PromptText ok(Map<String, Object> data) {
+    private String ok(Map<String, Object> data) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("ok", true);
         payload.put("tool", "promoteDatasetToPlatform");
@@ -211,7 +204,7 @@ public class PromoteDatasetTool {
         return writeJson(payload);
     }
 
-    private PromptText fail(String code, Object message, Map<String, Object> details) {
+    private String fail(String code, Object message, Map<String, Object> details) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("ok", false);
         payload.put("tool", "promoteDatasetToPlatform");
@@ -224,13 +217,12 @@ public class PromoteDatasetTool {
         return writeJson(payload);
     }
 
-    private PromptText writeJson(Object payload) {
+    private String writeJson(Object payload) {
         try {
-            return ProducerPromptTexts.json(objectMapper, payload);
+            return ProducerPromptTexts.json(objectMapper, payload).text();
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return PromptText.runtimeData("{\"ok\":false,\"tool\":\"promoteDatasetToPlatform\",\"error\":{\"code\":\"JSON_SERIALIZE_ERROR\",\"message\":\""
-                    + escapeJson(nvl(e.getMessage())) + "\"}}");
+            return "{\"ok\":false,\"tool\":\"promoteDatasetToPlatform\",\"error\":{\"code\":\"JSON_SERIALIZE_ERROR\",\"message\":\""
+                    + escapeJson(nvl(e.getMessage())) + "\"}}";
         }
     }
 

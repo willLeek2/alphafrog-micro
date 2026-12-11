@@ -86,8 +86,7 @@ class RawRefRereadCompositeChainTest {
         AgentContext.setUserId("user-chain");
         String content = "line1\nline2-needle\nline3";
 
-        String shortId = store.registerPrompt("run-chain", "user-chain", "大输出",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(content), 7200);
+        String shortId = store.register("run-chain", "user-chain", "大输出", content, 7200);
         assertEquals("raw_ref_001", shortId, "首发号必须生成 raw_ref_001");
 
         // 工具层 reread 全链路读回：ok=true、内容一字不差
@@ -100,8 +99,7 @@ class RawRefRereadCompositeChainTest {
         assertEquals(Boolean.FALSE, data.get("hasMore"));
 
         // 第二次注册：短 ID 递增，且两条都保持可读
-        String shortId2 = store.registerPrompt("run-chain", "user-chain", "大输出2",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("second"), 7200);
+        String shortId2 = store.register("run-chain", "user-chain", "大输出2", "second", 7200);
         assertEquals("raw_ref_002", shortId2);
         Map<String, Object> second = objectMapper.readValue(
                 handler.reread("raw_ref_002", null, null, null), new TypeReference<>() {});
@@ -115,8 +113,7 @@ class RawRefRereadCompositeChainTest {
         AgentContext.setRunId("run-oneshot");
         AgentContext.setUserId("user-oneshot");
         String original = "d".repeat(30000);
-        store.registerPrompt("run-oneshot", "user-oneshot", "截断原文",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(original), 7200);
+        store.register("run-oneshot", "user-oneshot", "截断原文", original, 7200);
 
         Map<String, Object> response = objectMapper.readValue(
                 handler.reread("raw_ref_001", null, 0, 30000), new TypeReference<>() {});
@@ -135,8 +132,7 @@ class RawRefRereadCompositeChainTest {
         AgentContext.setRunId("run-slice");
         AgentContext.setUserId("user-slice");
         String longContent = "abcdefghij".repeat(300); // 3000 字符
-        store.registerPrompt("run-slice", "user-slice", "长输出",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(longContent), 7200);
+        store.register("run-slice", "user-slice", "长输出", longContent, 7200);
 
         // range 模式第一段：offset=0 limit=1500（无 keyword 已取消 1001 下限）
         Map<String, Object> first = objectMapper.readValue(
@@ -161,8 +157,7 @@ class RawRefRereadCompositeChainTest {
         // keyword 模式（014-opt-10 起为命中窗口）：经短 ID→内容→窗口提取全链，
         // 两处命中（下标 6 与 22）在半径内合并成一段，段头标注每个命中的原文偏移
         AgentContext.setRunId("run-kw");
-        store.registerPrompt("run-kw", "user-slice", "kw",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("alpha\nneedle-one\nbeta\nneedle-two\n"), 7200);
+        store.register("run-kw", "user-slice", "kw", "alpha\nneedle-one\nbeta\nneedle-two\n", 7200);
         Map<String, Object> kw = objectMapper.readValue(
                 handler.reread("raw_ref_001", "needle", null, null), new TypeReference<>() {});
         assertEquals(Boolean.TRUE, kw.get("ok"));
@@ -187,8 +182,7 @@ class RawRefRereadCompositeChainTest {
         AgentContext.setRunId("run-resume");
         AgentContext.setUserId("user-resume");
         String content = ("NEEDLE" + "f".repeat(50)).repeat(24) + "NEEDLE"; // 1350 字符，命中 0/56/.../1344
-        store.registerPrompt("run-resume", "user-resume", "密集命中",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(content), 7200);
+        store.register("run-resume", "user-resume", "密集命中", content, 7200);
 
         Map<String, Object> first = objectMapper.readValue(
                 handler.reread("raw_ref_001", "NEEDLE", null, null), new TypeReference<>() {});
@@ -225,8 +219,7 @@ class RawRefRereadCompositeChainTest {
         AgentContext.setRunId("run-blankkw");
         AgentContext.setUserId("user-blankkw");
         String content = "alpha\nneedle-one\nbeta\nneedle-two\n"; // 33 字符
-        store.registerPrompt("run-blankkw", "user-blankkw", "混合",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(content), 7200);
+        store.register("run-blankkw", "user-blankkw", "混合", content, 7200);
 
         for (String blank : new String[] {"", "   "}) {
             Map<String, Object> response = objectMapper.readValue(
@@ -249,8 +242,7 @@ class RawRefRereadCompositeChainTest {
     void wrongOrBlankUserShouldBeRejectedAtContentLayer() {
         AgentContext.setRunId("run-guard");
         AgentContext.setUserId("user-guard");
-        store.registerPrompt("run-guard", "user-guard", "秘密",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("top-secret-content"), 7200);
+        store.register("run-guard", "user-guard", "秘密", "top-secret-content", 7200);
 
         // 同 run 但 userId 错误：短 ID 属于该 run 也不放行——内容层四值校验
         // fail-closed。归属拒绝有独立消息（"does not belong to current
@@ -274,8 +266,7 @@ class RawRefRereadCompositeChainTest {
     void crossRunShortIdShouldNotResolve() {
         AgentContext.setRunId("run-A");
         AgentContext.setUserId("user-A");
-        store.registerPrompt("run-A", "user-A", "A 的输出",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("content-A"), 7200);
+        store.register("run-A", "user-A", "A 的输出", "content-A", 7200);
 
         // 另一个 run 拿着同样的短 ID：索引按 (runId, ref) 隔离，解析必须直接失败
         AgentContext.setRunId("run-B");
@@ -288,8 +279,7 @@ class RawRefRereadCompositeChainTest {
 
     @Test
     void belongsToRunShouldDistinguishRuns() {
-        store.registerPrompt("run-owner", "user-1", "输出",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("content"), 7200);
+        store.register("run-owner", "user-1", "输出", "content", 7200);
         assertTrue(store.belongsToRun("run-owner", "raw_ref_001"));
         assertFalse(store.belongsToRun("run-other", "raw_ref_001"), "别的 run 不得认领该 shortId");
         assertFalse(store.belongsToRun(null, "raw_ref_001"));
@@ -302,8 +292,7 @@ class RawRefRereadCompositeChainTest {
     void terminalCleanupShouldFailClosedOnContentAndRemoveFiles() throws Exception {
         AgentContext.setRunId("run-decay");
         AgentContext.setUserId("user-decay");
-        store.registerPrompt("run-decay", "user-decay", "会清理的",
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("decay-content"), 7200);
+        store.register("run-decay", "user-decay", "会清理的", "decay-content", 7200);
         Path runDir = rawRefRoot.resolve("run-decay");
         assertTrue(Files.isDirectory(runDir));
 

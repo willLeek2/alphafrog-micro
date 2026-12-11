@@ -1,8 +1,5 @@
 package world.willfrog.agent.tools.market;
 
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
@@ -53,17 +50,13 @@ final class MarketDataFundEtfTools {
     }
 
     String getOffExchangeAssetDaily(String tsCode, String startDate, String endDate, String includeDataset) {
-        return getOffExchangeAssetDailyPrompt(tsCode, startDate, endDate, includeDataset).text();
-    }
-
-    PromptText getOffExchangeAssetDailyPrompt(String tsCode, String startDate, String endDate, String includeDataset) {
         String normalizedTsCode = support.nvl(tsCode).trim();
         String normalizedStart = support.compactDate(startDate);
         String normalizedEnd = support.compactDate(endDate);
         long startMs = support.convertToMsTimestamp(normalizedStart);
         long endMs = support.convertToMsTimestamp(normalizedEnd);
         if (normalizedTsCode.isBlank() || startMs <= 0 || endMs <= 0) {
-            return support.failPrompt("getOffExchangeAssetDaily", "INVALID_ARGUMENT",
+            return support.fail("getOffExchangeAssetDaily", "INVALID_ARGUMENT",
                     support.policy("marketAssetDateFormatAdvice"),
                     Map.of("ts_code", normalizedTsCode, "start_date", normalizedStart, "end_date", normalizedEnd));
         }
@@ -75,7 +68,7 @@ final class MarketDataFundEtfTools {
         } else if ("true".equals(flag)) {
             datasetMode = true;
         } else {
-            return support.failPrompt("getOffExchangeAssetDaily", "INVALID_ARGUMENT",
+            return support.fail("getOffExchangeAssetDaily", "INVALID_ARGUMENT",
                     support.policy("marketOffExchangeDatasetAdvice"),
                     Map.of("includeDataset", support.nvl(includeDataset)));
         }
@@ -84,7 +77,7 @@ final class MarketDataFundEtfTools {
                 var reused = datasetRegistry.findReusable(
                         "fund_nav", normalizedTsCode, normalizedStart, normalizedEnd, FUND_NAV_DATASET_HEADERS);
                 if (reused.isPresent()) {
-                    return support.okPrompt("getOffExchangeAssetDaily", withOffExchangeAsset(
+                    return support.ok("getOffExchangeAssetDaily", withOffExchangeAsset(
                             support.datasetDataFromMeta(
                                     normalizedTsCode, normalizedStart, normalizedEnd,
                                     FUND_NAV_DATASET_HEADERS, reused.get())));
@@ -98,7 +91,7 @@ final class MarketDataFundEtfTools {
                                     .setEndDateTimestamp(endMs)
                                     .build());
             if (response.getItemsCount() <= 0) {
-                return support.failPrompt("getOffExchangeAssetDaily", "NO_DATA", "No fund nav data found", Map.of(
+                return support.fail("getOffExchangeAssetDaily", "NO_DATA", "No fund nav data found", Map.of(
                         "ts_code", normalizedTsCode, "start_date", normalizedStart, "end_date", normalizedEnd));
             }
             if (datasetMode && datasetWriter.isEnabled()) {
@@ -124,10 +117,9 @@ final class MarketDataFundEtfTools {
             if (datasetMode) {
                 data.put("dataset_note", "includeDataset=true 但数据集写入未启用，返回轻量预览");
             }
-            return support.okPrompt("getOffExchangeAssetDaily", data);
+            return support.ok("getOffExchangeAssetDaily", data);
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return support.failPrompt("getOffExchangeAssetDaily", "TOOL_ERROR", "Error fetching fund nav data",
+            return support.fail("getOffExchangeAssetDaily", "TOOL_ERROR", "Error fetching fund nav data",
                     Map.of("message", support.nvl(e.getMessage())));
         }
     }
@@ -138,7 +130,7 @@ final class MarketDataFundEtfTools {
      * <p>累计净值区间收益类方法需要整段序列，默认路径的 20 行预览不够；此路径仅在
      * includeDataset=true 且数据集启用时进入，默认查询路径不受影响。</p>
      */
-    private PromptText offExchangeNavDatasetResponse(DomesticFundNavsByTsCodeAndDateRangeResponse response,
+    private String offExchangeNavDatasetResponse(DomesticFundNavsByTsCodeAndDateRangeResponse response,
                                                  String tsCode,
                                                  String start,
                                                  String end) {
@@ -155,7 +147,7 @@ final class MarketDataFundEtfTools {
             datasetRegistry.registerDataset("fund_nav", tsCode, start, end,
                     FUND_NAV_DATASET_HEADERS, datasetId, response.getItemsCount());
         }
-        return support.okPrompt("getOffExchangeAssetDaily", withOffExchangeAsset(
+        return support.ok("getOffExchangeAssetDaily", withOffExchangeAsset(
                 support.datasetData(
                         tsCode,
                         start,
@@ -188,12 +180,8 @@ final class MarketDataFundEtfTools {
     }
 
     String getEtfAdj(String tsCode, String startDate, String endDate) {
-        return getEtfAdjPrompt(tsCode, startDate, endDate).text();
-    }
-
-    PromptText getEtfAdjPrompt(String tsCode, String startDate, String endDate) {
         if (!support.isAdjFactorEnabled()) {
-            return support.failPrompt("getEtfAdj", "CAPABILITY_DISABLED",
+            return support.fail("getEtfAdj", "CAPABILITY_DISABLED",
                     "ETF adj factor is disabled (adjFactorEnabled=false)", Map.of("adjFactorEnabled", false));
         }
         String normalizedTsCode = support.nvl(tsCode).trim();
@@ -202,7 +190,7 @@ final class MarketDataFundEtfTools {
         long startMs = support.convertToMsTimestamp(normalizedStart);
         long endMs = support.convertToMsTimestamp(normalizedEnd);
         if (normalizedTsCode.isBlank() || startMs <= 0 || endMs <= 0) {
-            return support.failPrompt("getEtfAdj", "INVALID_ARGUMENT", support.policy("marketAssetDateFormatAdvice"),
+            return support.fail("getEtfAdj", "INVALID_ARGUMENT", support.policy("marketAssetDateFormatAdvice"),
                     Map.of("ts_code", normalizedTsCode, "start_date", normalizedStart, "end_date", normalizedEnd));
         }
         try {
@@ -213,7 +201,7 @@ final class MarketDataFundEtfTools {
                             .setEndDate(endMs)
                             .build());
             if (response.getItemsCount() <= 0) {
-                return support.failPrompt("getEtfAdj", "NO_DATA", "No ETF adj factor data found", Map.of(
+                return support.fail("getEtfAdj", "NO_DATA", "No ETF adj factor data found", Map.of(
                         "ts_code", normalizedTsCode, "start_date", normalizedStart, "end_date", normalizedEnd));
             }
             List<Map<String, Object>> previewRows = new ArrayList<>();
@@ -230,19 +218,14 @@ final class MarketDataFundEtfTools {
             data.put("asset_type", "etf");
             data.put("rows", response.getItemsCount());
             data.put("preview_rows", previewRows);
-            return support.okPrompt("getEtfAdj", data);
+            return support.ok("getEtfAdj", data);
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return support.failPrompt("getEtfAdj", "TOOL_ERROR", "Error fetching ETF adj factors",
+            return support.fail("getEtfAdj", "TOOL_ERROR", "Error fetching ETF adj factors",
                     Map.of("message", support.nvl(e.getMessage())));
         }
     }
 
     String getListedAssetShareSize(String tsCode, String startDate, String endDate, String exchange) {
-        return getListedAssetShareSizePrompt(tsCode, startDate, endDate, exchange).text();
-    }
-
-    PromptText getListedAssetShareSizePrompt(String tsCode, String startDate, String endDate, String exchange) {
         String normalizedTsCode = support.nvl(tsCode).trim();
         String normalizedStart = support.compactDate(startDate);
         String normalizedEnd = support.compactDate(endDate);
@@ -250,12 +233,12 @@ final class MarketDataFundEtfTools {
         long startMs = support.convertToMsTimestamp(normalizedStart);
         long endMs = support.convertToMsTimestamp(normalizedEnd);
         if (normalizedTsCode.isBlank() || startMs <= 0 || endMs <= 0) {
-            return support.failPrompt("getListedAssetShareSize", "INVALID_ARGUMENT",
+            return support.fail("getListedAssetShareSize", "INVALID_ARGUMENT",
                     support.policy("marketAssetDateFormatAdvice"),
                     Map.of("ts_code", normalizedTsCode, "start_date", normalizedStart, "end_date", normalizedEnd));
         }
         if (!normalizedExchange.isBlank() && !Set.of("SSE", "SZSE", "BSE").contains(normalizedExchange)) {
-            return support.failPrompt("getListedAssetShareSize", "INVALID_ARGUMENT",
+            return support.fail("getListedAssetShareSize", "INVALID_ARGUMENT",
                     support.policy("marketExchangeAdvice"), Map.of("exchange", support.nvl(exchange)));
         }
         try {
@@ -273,7 +256,7 @@ final class MarketDataFundEtfTools {
                         .toList();
             }
             if (items.isEmpty()) {
-                return support.failPrompt("getListedAssetShareSize", "NO_DATA", "No ETF share size data found", Map.of(
+                return support.fail("getListedAssetShareSize", "NO_DATA", "No ETF share size data found", Map.of(
                         "ts_code", normalizedTsCode, "start_date", normalizedStart,
                         "end_date", normalizedEnd, "exchange", normalizedExchange));
             }
@@ -296,10 +279,9 @@ final class MarketDataFundEtfTools {
             }
             data.put("rows", items.size());
             data.put("preview_rows", previewRows);
-            return support.okPrompt("getListedAssetShareSize", data);
+            return support.ok("getListedAssetShareSize", data);
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return support.failPrompt("getListedAssetShareSize", "TOOL_ERROR", "Error fetching ETF share size",
+            return support.fail("getListedAssetShareSize", "TOOL_ERROR", "Error fetching ETF share size",
                     Map.of("message", support.nvl(e.getMessage())));
         }
     }

@@ -1,5 +1,6 @@
 package world.willfrog.agent.tools.datafrog;
 
+import org.apache.dubbo.rpc.RpcException;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 
 import java.nio.file.Files;
@@ -48,8 +49,7 @@ public final class PlatformObjectRunFiles {
                 throw new PlatformObjectRestoreException(
                         PlatformObjectRestoreException.CODE_UNAVAILABLE,
                         PlatformObjectRestoreException.UNCACHED_COPY_REMOVED,
-                        Map.of("object_id", entry.originalId(),
-                                "registered_path", registered.toString()));
+                        Map.of("object_id", entry.originalId()));
             }
             if (alreadyPinned.contains(registered) && Files.isRegularFile(registered)) {
                 continue;
@@ -65,7 +65,16 @@ public final class PlatformObjectRunFiles {
                                 "expected_checksum", mismatch.expected(),
                                 "actual_checksum", mismatch.actual()),
                         mismatch);
-            } catch (RuntimeException failure) {
+            } catch (RpcException rpcFailure) {
+                // Dubbo 远程调用失败仍按「对象不可用」处理，保留 object_id 便于定位。
+                throw new PlatformObjectRestoreException(
+                        PlatformObjectRestoreException.CODE_UNAVAILABLE,
+                        "Platform object is unavailable: " + rpcFailure.getMessage(),
+                        Map.of("object_id", entry.originalId()),
+                        rpcFailure);
+            } catch (IllegalArgumentException | IllegalStateException failure) {
+                // 只包住缓存路径可预期的输入/状态错误；其它运行时异常原样抛出，
+                // 避免把程序错误误报成「平台对象不可用」。
                 throw new PlatformObjectRestoreException(
                         PlatformObjectRestoreException.CODE_UNAVAILABLE,
                         "Platform object is unavailable: " + failure.getMessage(),

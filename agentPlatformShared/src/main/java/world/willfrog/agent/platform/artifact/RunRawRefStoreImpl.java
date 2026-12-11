@@ -39,12 +39,6 @@ public class RunRawRefStoreImpl implements RunRawRefStore {
     }
 
     @Override
-    public String registerPrompt(String runId, String userId, String displayName,
-                                 world.willfrog.alphafrogmicro.common.racing.prompt.PromptText content, long ttlSeconds) {
-        return localStore.registerPrompt(runId, userId, displayName, content, ttlSeconds, true);
-    }
-
-    @Override
     public String read(String runId, String userId, String shortId) {
         return localStore.read(runId, userId, shortId);
     }
@@ -52,10 +46,9 @@ public class RunRawRefStoreImpl implements RunRawRefStore {
     @Override
     public ToolOutputReadResult read(String runId, String userId, String shortId,
                                      int offset, int limit, String keyword) {
-        ToolOutputReadResult original = localStore.readWithSources(runId, userId, shortId);
-        String content = original.getContent();
+        String content = localStore.read(runId, userId, shortId);
         if (keyword != null && !keyword.isBlank()) {
-            return readKeywordWindows(original, content, keyword, offset, limit);
+            return readKeywordWindows(content, keyword, offset, limit);
         }
         int total = content.length();
         int safeOffset = Math.max(0, Math.min(offset, total));
@@ -63,9 +56,6 @@ public class RunRawRefStoreImpl implements RunRawRefStore {
         int end = Math.min(total, safeOffset + capped);
         return ToolOutputReadResult.builder()
                 .content(content.substring(safeOffset, end))
-                .contentPrompt(original.getContentPrompt() == null ? null
-                        : new world.willfrog.alphafrogmicro.common.racing.prompt.PromptText(
-                                content.substring(safeOffset, end), original.getContentPrompt().sources()))
                 .hasMore(end < total)
                 .nextOffset(end)
                 .totalLength(total)
@@ -78,7 +68,7 @@ public class RunRawRefStoreImpl implements RunRawRefStore {
      * 字符下标，窗口选好后不再做第二次截取，limit 只是本次返回文本的字符
      * 上限；窗口半径与命中数上限读取同一组配置（缺省 200 与 20）。
      */
-    private ToolOutputReadResult readKeywordWindows(ToolOutputReadResult original, String content,
+    private ToolOutputReadResult readKeywordWindows(String content,
                                                     String keyword, int offset, int limit) {
         KeywordWindowExtractor.Result result = KeywordWindowExtractor.extract(
                 content, keyword, Math.max(0, offset),
@@ -101,9 +91,6 @@ public class RunRawRefStoreImpl implements RunRawRefStore {
         }
         return ToolOutputReadResult.builder()
                 .content(text)
-                .contentPrompt(original.getContentPrompt() == null ? null
-                        : new world.willfrog.alphafrogmicro.common.racing.prompt.PromptText(
-                                text, original.getContentPrompt().sources()))
                 .hasMore(hasMore)
                 .nextOffset(nextOffset)
                 .totalLength(content.length())

@@ -413,7 +413,8 @@ public class AgentPromptService {
      * 新消费方必须把相应阶段正文放入 User Message。
      *
      * <p>模板中的 {@code {{toolWhitelist}}} 和 {@code {{maxTodos}}} 占位符会被替换为实际值。
-     * 模板正文来自 shared classpath 权威文件；Nacos / 外置文件只能提供逐字一致的投影。
+     * 模板正文默认来自 shared classpath 权威文件；Nacos / 外置文件提供的正文允许与权威文件不同，
+     * 不再要求逐字一致的投影，只有空白正文、未解析的 file: 引用等配置错误才会拒绝加载。
      * 最终由 {@link #composeSystemPrompt(String)} 返回稳定时间/全局层，不再把渲染正文并入 System。</p>
      *
      * @param toolWhitelist 可用工具名列表，逗号分隔，如 "searchIndex,getIndexDaily,executePython"

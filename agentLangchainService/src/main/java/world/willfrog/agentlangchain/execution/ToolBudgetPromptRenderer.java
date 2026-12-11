@@ -18,8 +18,9 @@ public final class ToolBudgetPromptRenderer {
         return reader.render(body, data, Map.of());
     }
 
-    public static PromptText rejection(AgentPromptTextReader reader, String dimension, long used, long limit,
-                                       com.fasterxml.jackson.databind.ObjectMapper json) {
+    /** 预算拒绝信封只交正文：建议措辞仍来自所选指令版本，来源不随工具结果保存。 */
+    public static String rejection(AgentPromptTextReader reader, String dimension, long used, long limit,
+                                   com.fasterxml.jackson.databind.ObjectMapper json) {
         String label = switch (dimension == null ? "" : dimension) {
             case "tool_calls" -> "工具调用次数";
             case "wall_clock_ms" -> "运行时间";
@@ -28,7 +29,7 @@ public final class ToolBudgetPromptRenderer {
         };
         String fragment = "toolBudgetRejection";
         var body = reader.read(reader.current(), Map.of(fragment, fragment)).get(fragment);
-        PromptText message = reader.render(body, Map.of("dimensionLabel", label), Map.of());
-        return WaitMemberResultPayload.budgetRejectionPrompt(dimension, used, limit, message, json);
+        String message = reader.render(body, Map.of("dimensionLabel", label), Map.of()).text();
+        return WaitMemberResultPayload.budgetRejectionText(dimension, used, limit, message, json);
     }
 }

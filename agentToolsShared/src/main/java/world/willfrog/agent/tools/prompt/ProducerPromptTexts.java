@@ -37,9 +37,11 @@ public final class ProducerPromptTexts {
         error.put("details", details == null ? Map.of() : details);
         world.willfrog.agent.platform.failure.ToolFailureCategory.putCategoryIfResolved(error, code, category);
         payload.put("error", error);
-        try { return json(mapper, payload); }
-        catch (Exception failure) {
-            world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks.rethrowIfBlocked(failure);
+        try {
+            return json(mapper, payload);
+        } catch (world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException blocked) {
+            throw blocked;
+        } catch (Exception failure) {
             throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
                     world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING,
                     "工具结果正文与来源无法一起编码");
