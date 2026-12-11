@@ -19,7 +19,6 @@ class MarketReadAutoConfigurationTest {
             assertThat(ctx).doesNotHaveBean(MarketReadAutoConfiguration.HOLDER_BEAN_NAME);
             assertThat(ctx).doesNotHaveBean(MarketReadDataSourceHolder.class);
             assertThat(ctx).doesNotHaveBean(HikariDataSource.class);
-            assertThat(ctx).doesNotHaveBean(MarketReadResultGuard.class);
             assertThat(ctx).doesNotHaveBean(MarketReadDataSourceProperties.class);
         });
     }
@@ -30,7 +29,6 @@ class MarketReadAutoConfigurationTest {
             assertThat(ctx).doesNotHaveBean(MarketReadAutoConfiguration.HOLDER_BEAN_NAME);
             assertThat(ctx).doesNotHaveBean(MarketReadDataSourceHolder.class);
             assertThat(ctx).doesNotHaveBean(HikariDataSource.class);
-            assertThat(ctx).doesNotHaveBean(MarketReadResultGuard.class);
         });
     }
 
@@ -51,7 +49,7 @@ class MarketReadAutoConfigurationTest {
         ).run(ctx -> {
             assertThat(ctx).hasNotFailed();
             assertThat(ctx).hasBean(MarketReadAutoConfiguration.HOLDER_BEAN_NAME);
-            assertThat(ctx).hasSingleBean(MarketReadResultGuard.class);
+            assertThat(ctx).hasSingleBean(MarketReadDataSourceHolder.class);
             assertThat(ctx).doesNotHaveBean(HikariDataSource.class);
             HikariDataSource dataSource = ctx.getBean(
                     MarketReadAutoConfiguration.HOLDER_BEAN_NAME, MarketReadDataSourceHolder.class)

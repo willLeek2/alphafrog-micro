@@ -130,14 +130,6 @@
             <resource>
                 <directory>src/main/resources</directory>
             </resource>
-            <resource>
-                <directory>${project.basedir}/../deploy/gray</directory>
-                <includes>
-                    <include>gray-rules.schema.json</include>
-                </includes>
-                <targetPath>META-INF/alphafrog/gray</targetPath>
-                <filtering>false</filtering>
-            </resource>
         </resources>
         <plugins>
             <plugin>
