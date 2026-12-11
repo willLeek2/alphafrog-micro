@@ -20,9 +20,4 @@ public class MarketReadAutoConfiguration {
     public MarketReadDataSourceHolder marketReadDataSourceHolder(MarketReadDataSourceProperties properties) {
         return new MarketReadDataSourceHolder(MarketReadDataSourceFactory.create(properties));
     }
-
-    @Bean
-    public MarketReadResultGuard marketReadResultGuard(MarketReadDataSourceProperties properties) {
-        return new MarketReadResultGuard(properties.getLimits());
-    }
 }

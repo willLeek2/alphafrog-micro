@@ -7,7 +7,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * {@code alphafrog.datasource.market-read} 只读数据源与返回量上限。
  *
  * <p>url / username / password 无默认值：漏设时启动失败，不会静默连到主库或 beta 库。
- * 端口默认值只出现在各服务 yaml 的占位符里（任务 3-2），不在本类兜底。</p>
+ * 端口默认值只出现在各服务 yaml 的占位符里，不在本类兜底。</p>
  */
 @Data
 @ConfigurationProperties(prefix = "alphafrog.datasource.market-read")

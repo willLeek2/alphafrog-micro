@@ -209,9 +209,8 @@ def build_external_digest_mapping(
     """Build the external ``imageDigest -> {...}`` mapping.
 
     Generated only after the immutable image ID/digest is known, and keyed by
-    that digest: the entry KEY is the recorded immutable image ID that
-    deploy_latest.sh proves identical to the deploy target (R2-3 target
-    binding). It is consumed by deploy config and audit queries. It never
+    that digest: the entry KEY is the recorded immutable image ID.
+    It is consumed by deploy config and audit queries. It never
     writes anything back into ``image_labels`` (no self-reference): the
     mapping lives outside the image. ``image_labels`` is accepted purely as
     informational input and is left untouched.

@@ -54,7 +54,11 @@ class FrontendApplicationTest {
             "world.willfrog.alphafrogmicro.common"
     }, excludeFilters = @ComponentScan.Filter(type = FilterType.ASSIGNABLE_TYPE, classes = FrontendApplication.class))
     @EnableConfigurationProperties(AuthObservabilityProperties.class)
-    @MapperScan("world.willfrog.alphafrogmicro.common.dao")
+    @MapperScan({
+            "world.willfrog.alphafrogmicro.common.dao.user",
+            "world.willfrog.alphafrogmicro.common.dao.agent",
+            "world.willfrog.alphafrogmicro.common.dao.config"
+    })
     static class TestFrontendApplication {
     }
 }

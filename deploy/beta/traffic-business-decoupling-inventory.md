@@ -1,8 +1,8 @@
 # 流量分发与业务逻辑解耦：现状清单（三列盘点）
 
-> 2026-09-13，dpsk-alen-mbp 整理。范围＝主 Beta 会拉起的业务服务，逐处核对到文件和类。
+> 2026-09-13 整理。范围是主 Beta 会拉起的业务服务，逐处核对到文件和类。
 > 行号参照 `refactor/agent-codebase-refine` 分支 commit `a23a2a5e`（与本文件同批合入）。
-> 目的：为「业务逻辑不感知自己在哪个环境启动」这一改进提供完整底账（对应需求 02-beta-代码改动需求-0913-02 的改动三第 1 步）。
+> 目的：为「业务逻辑不感知自己在哪个环境启动」这一改进提供完整底账。
 > 口径：**列 A＝流量分发**（选实例、贴 dubbo 标签、读部署身份/泳道环境变量）；**列 B＝数据所有权**（哪一代进程允许动哪一行，即部署身份进入 SQL 条件的栅栏）；**列 C＝纯业务**（恢复、检查点、工具、账户等只管处理给定任务的代码）。C 本身不是问题，问题是 C 里出现在 A 或 B 的位置。
 
 ## 0. 结论摘要
@@ -11,7 +11,7 @@
   - **agentLangchainService**：列 B 的栅栏调用点 42 处（39 处 `ForDeployment` 变体＋3 处 `ForDeploymentGeneration`）、分布在 15 个类；注入部署身份 Provider 的类 16 个（构造器 9＋字段 7）。列 A 的泳道上下文重建（`RunLaneContextScope`、DAG 工作线程）也在这里。
   - **frontend**：列 A 的入口泳道过滤器（这是流量分发**应该**待的位置，属于要保留的既有先例，不是要拆的对象）。
 - 其他业务服务（admin、portfolio、fetch、sandbox-gw、externalInfo、domestic 各服务）**已隔离**：不读泳道/部署身份、不写部署身份 SQL 条件；Dubbo 标签路由完全靠 `common` 里全局注册的两个 SPI 过滤器，业务代码零参与。唯一例外是 logback 配置里把 `AF_DEPLOYMENT_ID` 用作日志标识（观测用途，见 §8）。
-- `common` 是分发机制自身的基础设施（泳道上下文＋两个 SPI 过滤器＋部署身份类型），**保留**；`betaDeploymentController` 是身份/标签的**注入源**（写容器环境变量与 provider 参数），需求明确不在本次改动范围。
+- `common` 是分发机制自身的基础设施（泳道上下文＋两个 SPI 过滤器＋部署身份类型），**保留**。测试机部署身份与标签由宿主机编排器在拉起容器时注入。仓库内 Java 模块 `betaDeploymentController` 已删除。
 
 ## 1. agentLangchainService（列 B 主战场，列 A 少量）
 
@@ -47,7 +47,7 @@
 
 注入 `DeploymentIdentityProvider` 的 16 个类（构造器 9：WorkflowStartupRecovery、DeploymentGenerationReaper、DeploymentIdentityStartupVerifier、AgentServiceShutdownState、LangchainToolJobCheckpointCoordinator、AgentLangchainRunService、LangchainFollowUpService、LangchainRunControlService、ToolJobAnchorService；字段 `@Autowired(required=false)` 7：WorkflowCheckpointService、LangchainLinearRunPipelineImpl、ToolJobFinalizer、ToolJobCheckpointFailureRecoveryService、ToolJobResumeLauncherImpl、ToolJobCheckpointService、ToolJobContinuationTracker）。
 
-其中属于「agent 恢复样板路径」、需求点名要摘掉注入的：`WorkflowCheckpointService`、线性执行器（`LangchainLinearRunPipelineImpl`）、`ToolJobResumeLauncherImpl`（长工具恢复链路）、以及 DAG 执行器的泳道搬运。
+其中属于「agent 恢复样板路径」、需要摘掉注入的：`WorkflowCheckpointService`、线性执行器（`LangchainLinearRunPipelineImpl`）、`ToolJobResumeLauncherImpl`（长工具恢复链路）、以及 DAG 执行器的泳道搬运。
 
 ### 列 C：纯业务（本身不动，只是当前落在 A/B 路径上）
 恢复与检查点：`WorkflowStartupRecovery`、`WorkflowCheckpointService`、`LangchainLinearRunPipelineImpl`、`LangchainToolJobCheckpointCoordinator`、`ToolJobResumeLauncherImpl`、`ToolJobCheckpointService`、`ToolJobCheckpointFailureRecoveryService`、`ToolJobContinuationTracker`；长工具：`ToolJobFinalizer`、`ToolJobAnchorService`、`ToolJobResumeService`；控制：`LangchainRunControlService`；账户/额度不在本模块。
@@ -62,7 +62,7 @@
 | `config/SecurityConfig.java:30,66-67,111-112` | 安全链 | LaneWebFilter 挂在 JwtAuthFilter 之后 |
 | `controller/agent/AgentController.java:243-257` | 创建 Run | HTTP→Dubbo 调用不显式传泳道，泳道隐式依赖 Dubbo 附件（这是设计内行为：标签由出站过滤器贴） |
 
-备注：frontend 是"办入口的事"的既有先例（需求点名参照），列 A 内容集中且正交，**不是要拆的对象**；它没有列 B 内容。
+备注：frontend 是"办入口的事"的既有先例，列 A 内容集中且正交，**不是要拆的对象**；它没有列 B 内容。
 
 ## 3. agentPlatformShared（列 B 的 SQL 声明端 + 一处 A/B/C 交叉点）
 
@@ -92,10 +92,9 @@
 - **Python 沙箱进程**（`pythonSandboxService/app/nacos_config.py:410-425,541-543,572-573`）：有与 Java 侧镜像的泳道配置链。需求明示沙箱不再加环境感知，仅在清单登记，不动。
 - **agentToolsShared**：`tools/python/PythonSandboxTools.java:1359-1379` 写 RpcContext（SESSION_ID/RUN_ID/SESSION_DIR）是调试观测，与泳道无关；不列为耦合。
 
-## 6. betaDeploymentController（注入源，本次不改）
+## 6. 测试机部署身份注入（宿主机编排器）
 
-- `infra/DockerComposeContainerRuntime.java:307-343,448-507`：向容器写 `AF_DEPLOYMENT_ID / AF_DEPLOYMENT_GENERATION_ID / AF_LANE_TAG / AF_LANE_TRAFFIC_SCOPE_ID / AF_LANE_ENTRY_ENABLED`；provider parameters `dubbo.tag=trafficScopeId`（非 main-beta）、`zone=beta`。
-- `core/BetaDeploymentService.java` 等：部署单与代际调度（trafficScopeId 占位、状态推进）。需求明确不改控制器滚动协议。
+仓库内 Java 模块 `betaDeploymentController` 已删除。测试机拉起业务容器时，部署身份与 Dubbo 标签由宿主机编排器写入容器环境变量与 provider 参数。约定见 `deploy/beta/beta-deployment-traffic-governance-contract.md`。
 
 ## 7. 待确认清单
 
@@ -109,7 +108,7 @@
 
 各服务 `logback-spring.xml:21` 用 `${AF_DEPLOYMENT_ID:-stable}` 作日志标识；`deploy/otel`、`docker-compose.yml` 有对应注入。这是观测用途，与业务行为无关，保留（解耦检查时以"业务包源码不引用"为准，不波及日志配置）。
 
-## 9. 下一步（对应需求改动三第 2、3 步）
+## 9. 下一步
 
 - **agent**（样板）：把上表列 A 的入站"恢复泳道/部署范围"与列 B 的"当前进程能处理哪些行"两类判定收进新增 `gateway` 子包；恢复/检查点/控制等业务包不再注入 `DeploymentIdentityProvider`、不再按"有没有部署身份"分叉 SQL，条件只用业务字段（runId、userId、status、租约 token、operationId）。
 - **frontend**：现状已符合"分发在入口"，只需按结论补 `gateway` 子包的目录归置（或标注"已符合，不改造"）。
