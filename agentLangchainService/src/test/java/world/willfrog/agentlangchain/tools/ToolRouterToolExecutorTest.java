@@ -16,6 +16,8 @@ import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.util.Map;
 
@@ -352,5 +354,22 @@ class ToolRouterToolExecutorTest {
         assertTrue(output.contains("manifest_ids"));
         assertTrue(output.contains("RUN_LEVEL_IDS_UNAVAILABLE"));
         assertTrue(output.contains("do not keep retrying the same raw ids"));
+    }
+
+    @Test
+    void execute_blockedModelSendPropagatesInsteadOfBecomingToolFailureEnvelope() {
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-blocked")
+                .name("getStockInfo")
+                .arguments("{}")
+                .build();
+        ModelSendBlockedException blocked = new ModelSendBlockedException(
+                ModelSendBlocked.PROMPT_SOURCE_MISSING, "提示词读取失败");
+        when(toolRouter.invokeWithMeta("getStockInfo", Map.of())).thenThrow(blocked);
+
+        ModelSendBlockedException thrown = assertThrows(ModelSendBlockedException.class,
+                () -> executor.executeWithResult(request, null));
+
+        assertSame(blocked, thrown, "阻止发送的异常必须原样向上抛出，不能被收成普通工具失败");
     }
 }
