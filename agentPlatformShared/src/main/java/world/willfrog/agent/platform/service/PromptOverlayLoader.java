@@ -437,7 +437,10 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     }
 
     private void clearOverlayStateUnlocked() {
-        PromptAuthority.shared().clearOverlay();
+        PromptAuthority authority = PromptAuthority.shared();
+        if (authority.hasLoadedBase()) {
+            authority.clearOverlay();
+        }
         loadedPath = "";
         loadedLastModified = Long.MIN_VALUE;
         loadedBytes = new byte[0];

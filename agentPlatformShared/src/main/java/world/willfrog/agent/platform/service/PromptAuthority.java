@@ -442,7 +442,11 @@ final class PromptAuthority {
         synchronized (this) {
             this.overlayTexts = Map.of();
             this.overlayTools = Map.of();
-            swapEffective(baseSnapshot());
+            if (base == null) {
+                cached = null;
+                return;
+            }
+            swapEffective(base);
         }
     }
 
