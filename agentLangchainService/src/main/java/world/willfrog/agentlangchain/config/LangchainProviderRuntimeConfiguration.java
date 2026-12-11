@@ -21,7 +21,8 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoC
 @EnableAsync
 @MapperScan({
         "world.willfrog.agent.platform.mapper",
-        "world.willfrog.alphafrogmicro.common.dao"
+        "world.willfrog.alphafrogmicro.common.dao.user",
+        "world.willfrog.alphafrogmicro.common.dao.agent"
 })
 @ComponentScan(basePackages = "world.willfrog.agent.platform")
 @Import({
