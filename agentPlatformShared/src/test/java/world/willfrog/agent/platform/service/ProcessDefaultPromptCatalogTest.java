@@ -7,16 +7,14 @@ import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
 import world.willfrog.alphafrogmicro.common.racing.RacingClientSettings;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
-import world.willfrog.alphafrogmicro.common.racing.RacingTransport;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
+import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
 import world.willfrog.racing.idl.GetPromptSetDefaultRequest;
 import world.willfrog.racing.idl.PromptScope;
 import world.willfrog.racing.idl.PromptSetDefault;
-import world.willfrog.racing.idl.PromptSetDefaultReply;
 import world.willfrog.racing.idl.PromptSetVersionRef;
 import world.willfrog.racing.idl.RacingError;
-import world.willfrog.racing.idl.RacingService;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -84,19 +82,22 @@ class ProcessDefaultPromptCatalogTest {
     /**
      * 进程默认集合走 {@code GetPromptSetDefault}：只读指针、不带根运行。
      * 需要根运行的运行角色方法（{@code GetPromptSelection} / {@code ResolvePromptSelection}）不能替代。
-     * 平台返回 {@code FORBIDDEN} 时，客户端先记成 {@code PROMPT_UNREADABLE}，目录再转成 {@code PROMPT_SOURCE_MISSING}。
+     * 客户端把平台 {@code FORBIDDEN} 记成 {@code PROMPT_UNREADABLE} 后，目录再转成 {@code PROMPT_SOURCE_MISSING}。
      */
     @Test
     void refreshNow_getPromptSetDefaultForbidden_shouldMapToPromptSourceMissingWithoutRuntimeRoot() {
-        RacingService service = mock(RacingService.class, withSettings().mockMaker("mock-maker-inline"));
-        when(service.getPromptSetDefault(any(GetPromptSetDefaultRequest.class))).thenReturn(
-                PromptSetDefaultReply.newBuilder()
-                        .setError(RacingError.newBuilder().setCode("FORBIDDEN").setMessage("runtime role denied"))
-                        .build());
-        RacingClientSettings settings = new RacingClientSettings(completeSettings()::get);
-        RacingPromptClient client = new RacingPromptClient(new RacingTransport(service, settings));
+        RacingPromptClient client = mock(RacingPromptClient.class, withSettings().mockMaker("mock-maker-inline"));
         RacingPromptSetReader reader = mock(RacingPromptSetReader.class, withSettings().mockMaker("mock-maker-inline"));
-        ProcessDefaultPromptCatalog catalog = new ProcessDefaultPromptCatalog(client, reader, settings, null);
+        when(client.getSetDefault(any(GetPromptSetDefaultRequest.class))).thenThrow(
+                new ModelSendBlockedException(
+                        ModelSendBlocked.PROMPT_UNREADABLE,
+                        "平台拒绝默认集合读取",
+                        RacingFailure.from(RacingError.newBuilder()
+                                .setCode("FORBIDDEN")
+                                .setMessage("runtime role denied")
+                                .build())));
+        ProcessDefaultPromptCatalog catalog = new ProcessDefaultPromptCatalog(
+                client, reader, new RacingClientSettings(completeSettings()::get), null);
 
         ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class, catalog::refreshNow);
 
@@ -104,7 +105,7 @@ class ProcessDefaultPromptCatalogTest {
         assertEquals("FORBIDDEN", failure.racingFailure().code());
         assertEquals("平台拒绝默认集合读取", failure.reason());
         ArgumentCaptor<GetPromptSetDefaultRequest> request = ArgumentCaptor.forClass(GetPromptSetDefaultRequest.class);
-        verify(service).getPromptSetDefault(request.capture());
+        verify(client).getSetDefault(request.capture());
         assertFalse(request.getValue().getContext().hasRoot());
         assertEquals("alphafrog.agent", request.getValue().getBusinessName());
     }

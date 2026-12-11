@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
@@ -34,6 +35,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class RacingPromptClientTest {
@@ -70,6 +72,31 @@ class RacingPromptClientTest {
         assertEquals("set-1", actual.getVersion().getPromptSetId());
         assertEquals(4, actual.getVersion().getVersion());
         assertEquals(2, actual.getRevision());
+    }
+
+    @Test
+    void getSetDefaultKeepsPlatformForbiddenWithoutRoot() {
+        RacingService service = mock(RacingService.class);
+        when(service.getPromptSetDefault(any())).thenReturn(PromptSetDefaultReply.newBuilder()
+                .setError(RacingError.newBuilder().setCode("FORBIDDEN").setMessage("runtime role denied"))
+                .build());
+        ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class,
+                () -> client(service).getSetDefault(GetPromptSetDefaultRequest.newBuilder()
+                        .setContext(RuntimeCallContext.newBuilder()
+                                .setTarget(target("beta", "platform-1", "main-beta", "racing", GENERATION_A))
+                                .setCurrentRunId("process-default-catalog")
+                                .setOperationId("process-default-catalog")
+                                .setCallerGenerationId(GENERATION_A).build())
+                        .setScope(PromptScope.newBuilder().setEnvironment("beta").setScopeInstanceId("platform-1"))
+                        .setBusinessName("alphafrog.agent")
+                        .build()));
+        assertEquals(ModelSendBlocked.PROMPT_UNREADABLE, failure.code());
+        assertEquals("FORBIDDEN", failure.racingFailure().code());
+        assertEquals("平台拒绝默认集合读取", failure.reason());
+        ArgumentCaptor<GetPromptSetDefaultRequest> request =
+                ArgumentCaptor.forClass(GetPromptSetDefaultRequest.class);
+        verify(service).getPromptSetDefault(request.capture());
+        assertFalse(request.getValue().getContext().hasRoot());
     }
 
     @Test
