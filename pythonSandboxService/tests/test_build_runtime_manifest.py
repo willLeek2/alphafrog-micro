@@ -451,8 +451,7 @@ class DigestReferenceSharedVectorsTest(unittest.TestCase):
 
     The vectors live in tests/digest_reference_vectors.py and are the same
     ones used against app/config.py (test_data_intense_runtime.py) and the
-    shell entry points deploy_latest.sh / docker_build.sh
-    (test_runtime_image_retention.py).
+    shell entry point docker_build.sh (test_runtime_image_retention.py).
     """
 
     def module(self) -> "object":

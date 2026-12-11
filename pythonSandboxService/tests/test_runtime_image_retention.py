@@ -102,9 +102,7 @@ served response (status + body), so the fail-closed branches (unreachable,
 non-200, invalid JSON, wrong shape) are exercised against a real HTTP
 round-trip.
 
-The stub also emulates just enough of ``docker compose`` (version/up/ps -q)
-and ``docker inspect -f`` health probes for deploy_latest.sh --deploy-only
-end-to-end gate tests, a ``docker build`` that writes the iidfile, and a
+The stub also emulates a ``docker build`` that writes the iidfile, and a
 ``docker run`` that serves the round-2 smoke/inventory gates (R2-1/R2-2):
 ``FAKE_DOCKER_FAIL=run`` makes every ``docker run`` fail.
 
@@ -139,13 +137,10 @@ from pathlib import Path
 
 SANDBOX_SERVICE_ROOT = Path(__file__).resolve().parents[1]
 PRUNE_SCRIPT = SANDBOX_SERVICE_ROOT / "scripts" / "prune_runtime_images.sh"
-REPO_ROOT = SANDBOX_SERVICE_ROOT.parent
-DEPLOY_SCRIPT = REPO_ROOT / "deploy_latest.sh"
 DOCKER_BUILD_SCRIPT = SANDBOX_SERVICE_ROOT / "docker_build.sh"
 RUNTIME_BUILD_DIR = SANDBOX_SERVICE_ROOT / ".runtime-build"
 MAPPING_FILE = RUNTIME_BUILD_DIR / "image-digest-mapping.json"
 IIDFILE = RUNTIME_BUILD_DIR / "image-id"
-LIBRARY_SET_FILE = RUNTIME_BUILD_DIR / "library-set.json"
 OCI_LIBRARY_SET_LABEL = "com.alphafrog.librarySetDigest"
 
 # Shared accept/reject vectors (single source of truth pinning identical
@@ -189,8 +184,6 @@ FAKE_BUILD_IMAGE_ID = "sha256:" + "de" * 32
 # build phase a downstream read-back/scan targeted, and a label read-back
 # pointed at the wrong phase cannot see the final image's labels.
 FAKE_INSTALL_IMAGE_ID = "sha256:" + "ad" * 32
-# A DIFFERENT immutable image ID for target-binding mismatch regressions.
-OTHER_IMAGE_ID = "sha256:" + "d3" * 32
 # Where the mutable :latest tag is retargeted in the SBOM drift regressions:
 # between phase-2 completion and the syft read a concurrent/manual build can
 # re-tag latest at a DIFFERENT image (Spec §12 immutable same-origin).
@@ -236,15 +229,6 @@ DEFAULT_INVENTORY = {
     "duplicateNames": [],
 }
 
-# Legal non-placeholder digests for fabricated deploy mapping entries
-# (all five fields deploy_latest.sh R2-3 checks before admitting a deploy).
-LEGAL_ENTRY_DIGESTS = {
-    "baseImageDigest": "sha256:" + "b0" * 32,
-    "lockDigest": "sha256:" + "c0" * 32,
-    "librarySetDigest": "sha256:" + "d0" * 32,
-    "sbomDigest": "sha256:" + "e0" * 32,
-    "methodSpecIndexDigest": "sha256:" + "f0" * 32,
-}
 
 # Tags (one per image) -- the "tag" identifier namespace.
 TAGS = {
@@ -395,7 +379,7 @@ case "$cmd" in
     if [ -n "${FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE:-}" ]; then
       labels_json="$(OVERRIDE="$FAKE_DOCKER_BUILD_LABEL_VALUE_OVERRIDE" LABEL_JSON="$labels_json" python3 -c 'import json,os; d=json.loads(os.environ["LABEL_JSON"]); k,v=os.environ["OVERRIDE"].split("=",1); d[k]=v; print(json.dumps(d,separators=(",",":")))')"
     fi
-    # Persist OCI labels for subsequent `docker image inspect` (Tier2a gate).
+    # Persist OCI labels for subsequent `docker image inspect` label read-back.
     if [ -n "${FAKE_DOCKER_LABELS_FILE:-}" ] && [ "$labels_json" != "{}" ]; then
       FAKE_DOCKER_LABELS_FILE="$FAKE_DOCKER_LABELS_FILE" BUILD_ID="$image_id" BUILD_LABELS="$labels_json" python3 -c '
 import json, os
@@ -471,21 +455,6 @@ open(path, "w", encoding="utf-8").write("\n".join(rows) + "\n")
     esac
     exit 0
     ;;
-  compose)
-    # Minimal `docker compose` emulation for deploy_latest.sh --deploy-only
-    # gate tests: answer version/ps -q so the deploy wait-loop resolves fast.
-    case "${1:-}" in
-      version)
-        echo "Docker Compose version v2.0.0-fake"
-        ;;
-      ps)
-        if [ "${2:-}" = "-q" ]; then
-          echo "fakecid-${3:-svc}"
-        fi
-        ;;
-    esac
-    exit 0
-    ;;
   ps)
     if [ "${FAKE_DOCKER_FAIL:-}" = "ps" ]; then
       echo "fake docker: ps failed" >&2
@@ -496,8 +465,8 @@ open(path, "w", encoding="utf-8").write("\n".join(rows) + "\n")
   image)
     case "${1:-}" in
       inspect)
-        # Used both by the phase-bridge equality check and the D15 Tier2a OCI
-        # label probe. Fall through into the shared inspect implementation.
+        # Used both by the phase-bridge equality check and the post-build OCI
+        # label read-back probe. Fall through into the shared inspect implementation.
         shift
         set -- inspect "$@"
         cmd="inspect"
@@ -550,10 +519,6 @@ if [ "$cmd" = "inspect" ]; then
         --format)
           if [ "$#" -gt 0 ]; then fmt="$1"; shift; fi
           ;;
-        -f)
-          # deploy_latest.sh wait-loop uses the short form `inspect -f`.
-          if [ "$#" -gt 0 ]; then fmt="$1"; shift; fi
-          ;;
         -*) ;;
         *) refs="${refs}${arg}"$'\n' ;;
       esac
@@ -566,11 +531,7 @@ if [ "$cmd" = "inspect" ]; then
         status=1
         continue
       fi
-      # deploy_latest.sh wait-loop probes (short-form `-f`) are answered
-      # directly; the fake compose container IDs are not resolvable images.
       case "$fmt" in
-        *State.Health*) echo "healthy"; continue ;;
-        *State.Running*) echo "true"; continue ;;
         *NetworkSettings*)
           # prune_runtime_images.sh default-URL derivation probes the sandbox
           # service container's bridge IP with this format. FAKE_DOCKER_
@@ -815,106 +776,6 @@ class RuntimeImageRetentionTestBase(unittest.TestCase):
         """Make the fake ``docker inspect`` resolve ``ref`` to ``image_id``."""
         with open(self.env["FAKE_DOCKER_ALIASES_FILE"], "a", encoding="utf-8") as fh:
             fh.write(f"{ref} {image_id}\n")
-
-    def register_image_id(self, image_id: str) -> None:
-        """Ensure bare immutable image IDs resolve in fake ``docker inspect``."""
-        images_path = Path(self.env["FAKE_DOCKER_IMAGES_FILE"])
-        existing = images_path.read_text(encoding="utf-8")
-        if image_id not in existing.splitlines():
-            images_path.write_text(existing.rstrip("\n") + "\n" + image_id + "\n", encoding="utf-8")
-        self.add_alias(image_id, image_id)
-
-    def set_image_labels(self, image_id: str, labels: dict) -> None:
-        """Merge ``labels`` into the fake docker Labels fixture for ``image_id``."""
-        path = Path(self.env["FAKE_DOCKER_LABELS_FILE"])
-        rows: list[str] = []
-        found = False
-        if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                parts = line.split(" ", 1)
-                if parts[0] == image_id:
-                    existing = json.loads(parts[1]) if len(parts) > 1 else {}
-                    existing.update(labels)
-                    rows.append(image_id + " " + json.dumps(existing, separators=(",", ":")))
-                    found = True
-                else:
-                    rows.append(line)
-        if not found:
-            rows.append(image_id + " " + json.dumps(labels, separators=(",", ":")))
-        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
-
-    def write_library_set_file(self, library_set_digest: str = LEGAL_ENTRY_DIGESTS["librarySetDigest"]) -> None:
-        RUNTIME_BUILD_DIR.mkdir(parents=True, exist_ok=True)
-        LIBRARY_SET_FILE.write_text(
-            json.dumps(
-                {
-                    "apiVersion": "1.0",
-                    "librarySetDigest": library_set_digest,
-                    "packages": [],
-                }
-            ),
-            encoding="utf-8",
-        )
-
-    def write_iidfile(self, image_id: str = FAKE_BUILD_IMAGE_ID) -> None:
-        RUNTIME_BUILD_DIR.mkdir(parents=True, exist_ok=True)
-        IIDFILE.write_text(image_id + "\n", encoding="utf-8")
-
-    def write_mapping_file(self, mapping) -> None:
-        """Write the build-artifact image-digest-mapping.json consumed by the
-        deploy_latest.sh R2-3 target-binding gate (str == raw bytes, dict ==
-        JSON-serialized). Removes the build dir again during cleanup."""
-        RUNTIME_BUILD_DIR.mkdir(parents=True, exist_ok=True)
-        if isinstance(mapping, str):
-            MAPPING_FILE.write_text(mapping, encoding="utf-8")
-        else:
-            MAPPING_FILE.write_text(json.dumps(mapping), encoding="utf-8")
-        self.addCleanup(shutil.rmtree, str(RUNTIME_BUILD_DIR), True)
-
-    def write_deploy_build_artifacts(
-        self,
-        mapping=None,
-        *,
-        image_id: str = FAKE_BUILD_IMAGE_ID,
-        library_set_digest: str | None = None,
-        install_oci_label: bool = True,
-    ) -> None:
-        """Write mapping + iidfile + library-set.json and optional OCI label.
-
-        D15-A deploy gates require all three build artifacts before the
-        historical mapping/releasable assertions can fire.
-        """
-        if mapping is None:
-            mapping = self.bound_mapping(image_id=image_id)
-        if library_set_digest is None:
-            if isinstance(mapping, dict):
-                entry = mapping.get("images", {}).get(image_id) or {}
-                library_set_digest = entry.get(
-                    "librarySetDigest", LEGAL_ENTRY_DIGESTS["librarySetDigest"]
-                )
-            else:
-                library_set_digest = LEGAL_ENTRY_DIGESTS["librarySetDigest"]
-        self.write_mapping_file(mapping)
-        self.write_iidfile(image_id)
-        self.write_library_set_file(library_set_digest)
-        self.register_image_id(image_id)
-        if install_oci_label:
-            self.set_image_labels(
-                image_id, {OCI_LIBRARY_SET_LABEL: library_set_digest}
-            )
-
-    def bound_mapping(self, image_id: str = FAKE_BUILD_IMAGE_ID, **entry_overrides) -> dict:
-        """A single-entry mapping whose entry BINDS ``image_id`` (its key) and
-        carries all-legal non-placeholder digests; ``entry_overrides`` mutates
-        individual entry fields (e.g. releasable=False, placeholder digests)."""
-        entry = dict(LEGAL_ENTRY_DIGESTS)
-        entry["buildRevision"] = "git:" + "00" * 20
-        entry["incompleteInputs"] = []
-        entry["releasable"] = True
-        entry.update(entry_overrides)
-        return {"schemaVersion": "1", "images": {image_id: entry}}
 
     def run_prune(self, *args: str) -> subprocess.CompletedProcess:
         if not PRUNE_SCRIPT.is_file():
@@ -1461,486 +1322,6 @@ class ShellDigestReferenceSharedVectorTest(RuntimeImageRetentionTestBase):
                 self.shell_verdict("af_is_valid_dev_reference", ref),
                 f"digest-shaped value admitted by the dev grammar: {ref!r}",
             )
-
-
-class DeployLatestImageGateTest(RuntimeImageRetentionTestBase):
-    """Item 1 at the deploy entry point: deploy_latest.sh must enforce the
-    anchored, lowercase-only digest-reference semantics (same shared vectors)
-    and keep the explicit dev-tag allow switch explicit-only (round-2 R2-4:
-    the dev switch admits ONLY syntactically valid bare references).
-
-    Success-path tests additionally satisfy the R2-3 target-binding gate:
-    the fake inspect resolves every reference under test to the one image ID
-    bound by a releasable mapping entry (setUp)."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        refs = [ACCEPT_REFS[0], "alphafrog-sandbox-runtime:latest", *VALID_DEV_REFERENCES]
-        for ref in refs:
-            self.add_alias(ref, FAKE_BUILD_IMAGE_ID)
-        self.write_deploy_build_artifacts(self.bound_mapping())
-
-    def deploy_env(self, **overrides: str) -> dict:
-        env = dict(self.env)
-        for key in (
-            "AF_SANDBOX_IMAGE",
-            "AF_SANDBOX_IMAGE_ALLOW_DEV_TAG",
-            "AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD",
-            "AF_SANDBOX_IMAGE_VERIFY_MODE",
-            "AF_SANDBOX_IMAGE_TAG_CHECK",
-        ):
-            env.pop(key, None)
-        # These deploy tests pin the Spec §12 strict-release path; the
-        # 260814 default (local-image-id) is covered by
-        # DeployLocalImageIdModeTest below.
-        env["AF_SANDBOX_IMAGE_VERIFY_MODE"] = "strict-release"
-        env.update(overrides)
-        return env
-
-    def run_deploy(self, env: dict, *args: str) -> subprocess.CompletedProcess:
-        self.assertTrue(DEPLOY_SCRIPT.is_file(), f"missing: {DEPLOY_SCRIPT}")
-        return subprocess.run(
-            ["bash", str(DEPLOY_SCRIPT), *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-
-    def test_deploy_rejects_shared_reject_vectors(self) -> None:
-        for value, reason in REJECT_REFS:
-            env = self.deploy_env(AF_SANDBOX_IMAGE=value)
-            result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-            self.assertEqual(
-                result.returncode,
-                1,
-                f"reject vector reached deployment ({reason}): {value!r}\n"
-                f"stdout={result.stdout}\nstderr={result.stderr}",
-            )
-            self.assertIn("AF_SANDBOX_IMAGE", result.stderr)
-
-    def test_deploy_accepts_valid_digest_reference_full_run(self) -> None:
-        env = self.deploy_env(AF_SANDBOX_IMAGE=ACCEPT_REFS[0])
-        result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"valid digest ref rejected or deploy failed\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_bare_tag_without_dev_switch(self) -> None:
-        env = self.deploy_env(AF_SANDBOX_IMAGE="alphafrog-sandbox-runtime:latest")
-        result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("AF_SANDBOX_IMAGE", result.stderr)
-
-    def test_deploy_accepts_bare_tag_only_with_explicit_dev_switch(self) -> None:
-        env = self.deploy_env(
-            AF_SANDBOX_IMAGE="alphafrog-sandbox-runtime:latest",
-            AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true",
-        )
-        result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-
-    def test_deploy_rejects_unset_image_without_dev_switch(self) -> None:
-        env = self.deploy_env()
-        result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("AF_SANDBOX_IMAGE", result.stderr)
-
-    def test_deploy_rejects_empty_image_even_with_dev_switch(self) -> None:
-        # R2-4: empty is ALWAYS rejected -- the dev switch is not a bypass.
-        env = self.deploy_env(AF_SANDBOX_IMAGE="", AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true")
-        result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("AF_SANDBOX_IMAGE", result.stderr)
-
-    def test_deploy_accepts_valid_dev_reference_full_run(self) -> None:
-        for ref in VALID_DEV_REFERENCES:
-            env = self.deploy_env(
-                AF_SANDBOX_IMAGE=ref, AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true"
-            )
-            result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-            self.assertEqual(
-                result.returncode,
-                0,
-                f"valid dev reference rejected or deploy failed ({ref!r})\n"
-                f"stdout={result.stdout}\nstderr={result.stderr}",
-            )
-            self.assertIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_valid_dev_reference_without_dev_switch(self) -> None:
-        for ref in VALID_DEV_REFERENCES:
-            env = self.deploy_env(AF_SANDBOX_IMAGE=ref)
-            result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-            self.assertEqual(
-                result.returncode,
-                1,
-                f"bare reference deployed without the dev switch: {ref!r}\n"
-                f"stdout={result.stdout}\nstderr={result.stderr}",
-            )
-
-    def test_deploy_rejects_malformed_refs_under_dev_switch(self) -> None:
-        # R2-4: with the dev switch ON, malformed classes (whitespace/control
-        # chars, wrong digest lengths, uppercase digests, digest-shaped but
-        # invalid, garbage) are STILL rejected -- never deployed.
-        for value, reason in MALFORMED_UNDER_DEV_REFS:
-            if "\x00" in value:
-                continue  # NUL is unrepresentable in argv; python surfaces only
-            env = self.deploy_env(
-                AF_SANDBOX_IMAGE=value, AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true"
-            )
-            result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-            self.assertEqual(
-                result.returncode,
-                1,
-                f"malformed ref deployed under the dev switch ({reason}): {value!r}\n"
-                f"stdout={result.stdout}\nstderr={result.stderr}",
-            )
-            self.assertIn("AF_SANDBOX_IMAGE", result.stderr)
-
-    def test_deploy_rejects_malformed_refs_without_dev_switch(self) -> None:
-        for value, reason in MALFORMED_UNDER_DEV_REFS:
-            if "\x00" in value:
-                continue  # NUL is unrepresentable in argv; python surfaces only
-            env = self.deploy_env(AF_SANDBOX_IMAGE=value)
-            result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-            self.assertEqual(
-                result.returncode,
-                1,
-                f"malformed ref deployed ({reason}): {value!r}\n"
-                f"stdout={result.stdout}\nstderr={result.stderr}",
-            )
-
-    def test_digest_ref_still_runs_tier2a_when_dev_allow_permission_set(self) -> None:
-        # Permission switch alone must NOT skip Tier2a for a digest publish.
-        env = self.deploy_env(
-            AF_SANDBOX_IMAGE=ACCEPT_REFS[0],
-            AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true",
-        )
-        result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        combined = result.stdout + result.stderr
-        self.assertNotIn("skipping Tier2a gate", combined)
-        self.assertIn("D15_TIER2A_PASS", combined)
-        self.assertIn("Deployment completed", result.stdout)
-
-    def test_digest_ref_with_dev_allow_fails_on_oci_label_mismatch(self) -> None:
-        # Digest + leftover AF_SANDBOX_IMAGE_ALLOW_DEV_TAG=true must still
-        # enforce OCI librarySetDigest == library-set.json.
-        self.set_image_labels(
-            FAKE_BUILD_IMAGE_ID,
-            {OCI_LIBRARY_SET_LABEL: "sha256:" + "11" * 32},
-        )
-        env = self.deploy_env(
-            AF_SANDBOX_IMAGE=ACCEPT_REFS[0],
-            AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true",
-        )
-        result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
-        combined = result.stdout + result.stderr
-        self.assertIn("Tier2a", combined)
-        self.assertIn("OCI label", combined)
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_bare_tag_with_dev_allow_skips_tier2a_only(self) -> None:
-        env = self.deploy_env(
-            AF_SANDBOX_IMAGE="alphafrog-sandbox-runtime:latest",
-            AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true",
-        )
-        result = self.run_deploy(env, "--deploy-only", "python-sandbox-service")
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        combined = result.stdout + result.stderr
-        self.assertIn("skipping Tier2a gate", combined)
-        self.assertIn("Deployment completed", result.stdout)
-
-
-class DeployReleaseGateTest(RuntimeImageRetentionTestBase):
-    """Item 3 at the deploy entry point: deploy_latest.sh must refuse to
-    deploy a non-releasable build (fail-closed); the only escape hatch is the
-    explicit AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD switch."""
-
-    IMAGE_DIGEST = FAKE_BUILD_IMAGE_ID
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.assertFalse(
-            RUNTIME_BUILD_DIR.exists(),
-            f"unexpected pre-existing build dir: {RUNTIME_BUILD_DIR}",
-        )
-        # R2-3 target binding: the deploy gate resolves the chosen reference
-        # via `docker inspect`; make it resolve to the immutable image ID the
-        # fabricated mapping entries bind (their key).
-        self.add_alias(ACCEPT_REFS[0], FAKE_BUILD_IMAGE_ID)
-
-    def write_mapping(self, mapping) -> None:
-        # Keep the historical helper name, but always install the D15-A
-        # iidfile + library-set + OCI label companions so reverse tests still
-        # reach their intended mapping/releasable assertions.
-        library_set_digest = LEGAL_ENTRY_DIGESTS["librarySetDigest"]
-        if isinstance(mapping, dict):
-            entry = (mapping.get("images") or {}).get(FAKE_BUILD_IMAGE_ID) or {}
-            digest = entry.get("librarySetDigest") if isinstance(entry, dict) else None
-            if isinstance(digest, str) and digest.startswith("sha256:") and len(digest) == 71:
-                library_set_digest = digest
-        self.write_deploy_build_artifacts(
-            mapping,
-            image_id=FAKE_BUILD_IMAGE_ID,
-            library_set_digest=library_set_digest,
-        )
-
-    def mapping(self, releasable, incomplete=()) -> dict:
-        entry = {
-            "baseImageDigest": "sha256:" + "b0" * 32,
-            "lockDigest": "sha256:" + "c0" * 32,
-            "librarySetDigest": "sha256:" + "d0" * 32,
-            "sbomDigest": "sha256:" + "e0" * 32,
-            "methodSpecIndexDigest": "sha256:" + "f0" * 32,
-            "buildRevision": "git:" + "00" * 20,
-            "incompleteInputs": list(incomplete),
-        }
-        if releasable is not None:
-            entry["releasable"] = releasable
-        return {"schemaVersion": "1", "images": {self.IMAGE_DIGEST: entry}}
-
-    def run_deploy_with_releasable_gate(self, **extra_env: str) -> subprocess.CompletedProcess:
-        env = dict(self.env)
-        for key in ("AF_SANDBOX_IMAGE", "AF_SANDBOX_IMAGE_ALLOW_DEV_TAG", "AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD"):
-            env.pop(key, None)
-        # These deploy-gate tests pin the Spec §12 strict-release path.
-        env["AF_SANDBOX_IMAGE_VERIFY_MODE"] = "strict-release"
-        env["AF_SANDBOX_IMAGE"] = ACCEPT_REFS[0]
-        env.update(extra_env)
-        return subprocess.run(
-            ["bash", str(DEPLOY_SCRIPT), "--deploy-only", "python-sandbox-service"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-
-    def test_deploy_rejects_non_releasable_build_artifact(self) -> None:
-        self.write_mapping(self.mapping(False, ["BASE_IMAGE_DIGEST", "SBOM_DIGEST"]))
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"non-releasable build was deployed\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("releasable", result.stderr)
-        # Refused BEFORE any compose/deployment activity.
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_legacy_mapping_without_releasable_key(self) -> None:
-        # Fail-closed: a mapping that predates the releasable key is NOT
-        # releasable by implication.
-        self.write_mapping(self.mapping(None))
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("releasable", result.stderr)
-
-    def test_deploy_rejects_corrupt_mapping(self) -> None:
-        self.write_mapping("{ this is not json")
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(result.returncode, 1)
-
-    def test_deploy_rejects_mapping_with_no_images(self) -> None:
-        self.write_mapping({"schemaVersion": "1", "images": {}})
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(result.returncode, 1)
-
-    def test_non_releasable_deploy_allowed_only_with_explicit_dev_switch(self) -> None:
-        self.write_mapping(self.mapping(False, ["BASE_IMAGE_DIGEST"]))
-        result = self.run_deploy_with_releasable_gate(
-            AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD="true"
-        )
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        combined = result.stdout + result.stderr
-        self.assertIn("WARNING", combined)
-        self.assertIn("releasable", combined)
-        self.assertIn("Deployment completed", result.stdout)
-
-    def test_deploy_accepts_releasable_build_artifact(self) -> None:
-        self.write_mapping(self.mapping(True))
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("Deployment completed", result.stdout)
-
-    # --- round-2 R2-3 target-binding regressions -------------------------
-    # The deploy target must be provably identical to EXACTLY ONE mapping
-    # entry; every failure class below aborts BEFORE any deployment, and the
-    # dev switches never relax target binding (only the releasable verdict).
-
-    def test_deploy_rejects_missing_mapping_file(self) -> None:
-        # No build-artifact mapping at all: identity cannot be proven.
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"deploy proceeded without the build-artifact mapping\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("image-digest-mapping.json", result.stderr)
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_unrelated_mapping_entry(self) -> None:
-        # Entries exist but NONE binds the chosen target: the entry key is a
-        # different immutable image ID and no imageRef matches the chosen ref.
-        self.write_mapping(self.bound_mapping(image_id=OTHER_IMAGE_ID))
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"unrelated mapping entry was deployed\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_multiple_entries_none_binding_the_target(self) -> None:
-        # Multiple entries, none matching the chosen target -> still no-match.
-        mapping = self.bound_mapping(image_id=OTHER_IMAGE_ID)
-        mapping["images"]["sha256:" + "a9" * 32] = dict(
-            LEGAL_ENTRY_DIGESTS,
-            buildRevision="git:" + "11" * 20,
-            incompleteInputs=[],
-            releasable=True,
-        )
-        self.write_mapping(mapping)
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(result.returncode, 1)
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_multiple_entries_claiming_the_target(self) -> None:
-        # Two entries BOTH correspond to the chosen target (one via its key ==
-        # inspected ID, one via a recorded imageRef): binding must be UNIQUE.
-        mapping = self.bound_mapping()
-        mapping["images"][OTHER_IMAGE_ID] = dict(
-            LEGAL_ENTRY_DIGESTS,
-            buildRevision="git:" + "11" * 20,
-            incompleteInputs=[],
-            releasable=True,
-            imageRef=ACCEPT_REFS[0],
-        )
-        self.write_mapping(mapping)
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"ambiguous target binding was deployed\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_target_mismatch_recorded_id_differs_from_inspected(self) -> None:
-        # The entry corresponds to the chosen ref (via imageRef) but binds a
-        # DIFFERENT immutable image ID than docker inspect resolves: the
-        # deploy target is NOT the built image -> fail closed.
-        # D15-A HARD gate runs first and refuses because inspected_id has no
-        # mapping entry (R2-3 identity); diagnostics still carry the inspected
-        # immutable ID.
-        self.write_mapping(
-            self.bound_mapping(image_id=OTHER_IMAGE_ID, imageRef=ACCEPT_REFS[0])
-        )
-        # Companion artifacts bind the inspected ID; mapping identity still fails.
-        self.write_iidfile(FAKE_BUILD_IMAGE_ID)
-        self.write_library_set_file(LEGAL_ENTRY_DIGESTS["librarySetDigest"])
-        self.set_image_labels(
-            FAKE_BUILD_IMAGE_ID,
-            {OCI_LIBRARY_SET_LABEL: LEGAL_ENTRY_DIGESTS["librarySetDigest"]},
-        )
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"target mismatch was deployed\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        # Diagnostics carry the inspected immutable ID (§18: public image ID,
-        # no secrets) and the fail-closed marker.
-        self.assertIn(FAKE_BUILD_IMAGE_ID, result.stderr)
-        self.assertIn("R2-3", result.stderr)
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_unresolvable_target_image(self) -> None:
-        # docker inspect cannot resolve the chosen ref -> no immutable ID to
-        # bind -> fail closed.
-        self.write_deploy_build_artifacts(self.bound_mapping())
-        self.env["FAKE_DOCKER_FAIL_INSPECT_REF"] = ACCEPT_REFS[0]
-        result = self.run_deploy_with_releasable_gate()
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"unresolvable deploy target was deployed\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("docker inspect", result.stderr)
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_placeholder_or_malformed_entry_digests(self) -> None:
-        # Every one of the five entry digests must be a LEGAL non-placeholder
-        # sha256 value; otherwise the entry is not releasable (fail closed,
-        # no dev switch here).
-        bad_values = (
-            "REPLACE_WITH_VERIFIED_BASE_IMAGE_DIGEST",  # placeholder token
-            "sha256:" + "B0" * 32,                      # uppercase hex
-            "sha256:" + "00" * 31,                      # 62 hex chars
-        )
-        for field in (
-            "baseImageDigest",
-            "lockDigest",
-            "librarySetDigest",
-            "sbomDigest",
-            "methodSpecIndexDigest",
-        ):
-            for bad in bad_values:
-                # Keep companion library-set.json legal so the failure lands on
-                # mapping/HARD integrity of the mapping entry itself.
-                self.write_deploy_build_artifacts(
-                    self.bound_mapping(**{field: bad}),
-                    library_set_digest=LEGAL_ENTRY_DIGESTS["librarySetDigest"],
-                )
-                result = self.run_deploy_with_releasable_gate()
-                self.assertEqual(
-                    result.returncode,
-                    1,
-                    f"entry with bad {field}={bad!r} was deployed\n"
-                    f"stdout={result.stdout}\nstderr={result.stderr}",
-                )
-                combined = result.stderr
-                self.assertTrue(
-                    ("releasable" in combined)
-                    or ("librarySetDigest" in combined)
-                    or ("HARD" in combined)
-                    or ("mismatch" in combined),
-                    f"expected integrity fail-closed marker missing for {field}={bad!r}\n"
-                    f"stderr={result.stderr}",
-                )
-                self.assertNotIn("Deployment completed", result.stdout)
 
 
 class DockerBuildReleaseGateTest(RuntimeImageRetentionTestBase):
@@ -2565,9 +1946,9 @@ class SyftImmutableIdRegressionTest(DockerBuildReleaseGateTest):
     653674d9): after phase 2 obtains the iidfile's exact immutable image ID,
     syft must scan EXACTLY that ID -- never the mutable :latest tag, which a
     concurrent/manual build can retarget between phase-2 completion and the
-    syft read. The SBOM/mapping evidence and the deploy gate bind ONLY the
-    immutable ID; the local convenience tag stays a NON-evidence alias and
-    never enters the SBOM/mapping/deploy chain -- even under tag drift."""
+    syft read. The SBOM/mapping evidence binds ONLY the immutable ID; the
+    local convenience tag stays a NON-evidence alias and never enters the
+    SBOM/mapping chain -- even under tag drift."""
 
     LATEST_TAG = "alphafrog-sandbox-runtime:latest"
 
@@ -2588,28 +1969,6 @@ class SyftImmutableIdRegressionTest(DockerBuildReleaseGateTest):
             f"stdout={result.stdout}\nstderr={result.stderr}",
         )
         return result
-
-    def run_deploy_gate(self, image: str, **extra_env: str) -> subprocess.CompletedProcess:
-        env = dict(self.env)
-        for key in (
-            "AF_SANDBOX_IMAGE",
-            "AF_SANDBOX_IMAGE_ALLOW_DEV_TAG",
-            "AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD",
-        ):
-            env.pop(key, None)
-        env["AF_SANDBOX_IMAGE"] = image
-        # These deploy-gate tests pin the Spec §12 strict-release path.
-        env["AF_SANDBOX_IMAGE_VERIFY_MODE"] = "strict-release"
-        env.update(extra_env)
-        self.assertTrue(DEPLOY_SCRIPT.is_file(), f"missing: {DEPLOY_SCRIPT}")
-        return subprocess.run(
-            ["bash", str(DEPLOY_SCRIPT), "--deploy-only", "python-sandbox-service"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
 
     def test_syft_argv_is_exactly_the_iidfile_id_even_if_latest_drifts(self) -> None:
         self.run_verified_build_with_drifting_latest()
@@ -2651,54 +2010,6 @@ class SyftImmutableIdRegressionTest(DockerBuildReleaseGateTest):
         self.assertTrue(entry["releasable"])
         self.assertEqual(entry["incompleteInputs"], [])
 
-    def test_deploy_rejects_drifted_latest_against_this_builds_mapping(self) -> None:
-        # The build's mapping binds ONLY the iidfile ID. After the tag
-        # drifts, deploying :latest targets the drifted image, which the
-        # mapping does NOT bind -> fail closed (no evidence for that image).
-        self.run_verified_build_with_drifting_latest()
-        result = self.run_deploy_gate(
-            self.LATEST_TAG, AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true"
-        )
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"drifted :latest was deployed against this build's mapping\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_rejects_tag_derived_evidence_for_another_image(self) -> None:
-        # Evidence derived ONLY from the mutable tag (an entry keyed by the
-        # drifted ID and recorded under the tag) cannot authorize deploying
-        # THIS build's image.
-        self.add_alias(self.LATEST_TAG, DRIFTED_IMAGE_ID)
-        self.add_alias(ACCEPT_REFS[0], FAKE_BUILD_IMAGE_ID)
-        self.write_mapping_file(
-            self.bound_mapping(image_id=DRIFTED_IMAGE_ID, imageRef=self.LATEST_TAG)
-        )
-        result = self.run_deploy_gate(ACCEPT_REFS[0])
-        self.assertEqual(
-            result.returncode,
-            1,
-            f"tag-derived evidence authorized an unrelated image\n"
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertNotIn("Deployment completed", result.stdout)
-
-    def test_deploy_still_accepts_this_build_via_digest_reference(self) -> None:
-        # Positive control for the drift scenario: a digest reference that
-        # resolves to the SAME immutable iidfile ID remains deployable --
-        # the binding is the ID, never the tag.
-        self.run_verified_build_with_drifting_latest()
-        self.add_alias(ACCEPT_REFS[0], FAKE_BUILD_IMAGE_ID)
-        result = self.run_deploy_gate(ACCEPT_REFS[0])
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"stdout={result.stdout}\nstderr={result.stderr}",
-        )
-        self.assertIn("Deployment completed", result.stdout)
-
     def test_malformed_iidfile_fails_closed_before_phase_bridge_syft_and_mapping(self) -> None:
         # 两个阶段的 --iidfile ID 都必须通过 sha256 校验：阶段 1 的 ID 在进入
         # 桥接 tag 之前核对，阶段 2 的 ID 在进入 SBOM/外部映射之前核对。
@@ -2723,118 +2034,6 @@ class SyftImmutableIdRegressionTest(DockerBuildReleaseGateTest):
                 self.assertIn(expected_marker, result.stderr)
                 self.assertEqual(self.syft_calls(), [])
                 self.assertFalse(MAPPING_FILE.exists())
-
-
-class DeployLocalImageIdModeTest(RuntimeImageRetentionTestBase):
-    """260814 scheduler-03: deploy_latest.sh local-image-id mode (the new
-    default). The configured AF_SANDBOX_IMAGE must BE a bare local Image ID
-    (sha256:<64hex>) and docker inspect must resolve to exactly that ID; tags
-    and repo digests are rejected without any dev-allow escape, and the
-    strict-release mapping/Tier2a chain is not required."""
-
-    def run_deploy_local(self, **extra_env: str) -> subprocess.CompletedProcess:
-        env = dict(self.env)
-        for key in (
-            "AF_SANDBOX_IMAGE",
-            "AF_SANDBOX_IMAGE_ALLOW_DEV_TAG",
-            "AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD",
-            "AF_SANDBOX_IMAGE_VERIFY_MODE",
-            "AF_SANDBOX_IMAGE_TAG_CHECK",
-        ):
-            env.pop(key, None)
-        env.update(extra_env)
-        self.assertTrue(DEPLOY_SCRIPT.is_file(), f"missing: {DEPLOY_SCRIPT}")
-        return subprocess.run(
-            ["bash", str(DEPLOY_SCRIPT), "--deploy-only", "python-sandbox-service"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-
-    def test_default_mode_accepts_matching_local_image_id(self) -> None:
-        # IMAGE_CURRENT is served by the fake `docker images` file, so a bare
-        # ID inspect resolves to itself. No verify-mode env -> default
-        # local-image-id. No mapping/iidfile artifacts exist in this fixture,
-        # so acceptance also proves the strict chain is not required.
-        result = self.run_deploy_local(AF_SANDBOX_IMAGE=IMAGE_CURRENT)
-        self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
-        self.assertIn("已校验本机 Image ID", result.stdout)
-        self.assertIn(IMAGE_CURRENT, result.stdout)
-
-    def test_explicit_local_mode_matches_same(self) -> None:
-        result = self.run_deploy_local(
-            AF_SANDBOX_IMAGE=IMAGE_CURRENT,
-            AF_SANDBOX_IMAGE_VERIFY_MODE="local-image-id",
-        )
-        self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
-
-    def test_bare_tag_rejected_even_with_dev_switch(self) -> None:
-        # local-image-id IS the single-machine contract; there is no
-        # AF_SANDBOX_IMAGE_ALLOW_DEV_TAG escape in this mode.
-        self.add_alias("alphafrog-sandbox-runtime:latest", IMAGE_CURRENT)
-        result = self.run_deploy_local(
-            AF_SANDBOX_IMAGE="alphafrog-sandbox-runtime:latest",
-            AF_SANDBOX_IMAGE_ALLOW_DEV_TAG="true",
-        )
-        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
-        self.assertIn("local-image-id 模式要求", result.stderr)
-
-    def test_repo_digest_rejected_in_local_mode(self) -> None:
-        digest = "registry.local/alphafrog/runtime@sha256:" + "a1" * 32
-        result = self.run_deploy_local(AF_SANDBOX_IMAGE=digest)
-        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
-        self.assertIn("local-image-id 模式要求", result.stderr)
-
-    def test_missing_image_fails_closed(self) -> None:
-        # Not in the fake images file and no alias -> inspect fails -> refuse.
-        missing_id = "sha256:" + "ff" * 32
-        result = self.run_deploy_local(AF_SANDBOX_IMAGE=missing_id)
-        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
-        self.assertIn("docker inspect", result.stderr)
-
-    def test_mismatched_resolution_fails_closed(self) -> None:
-        # Configured ID resolves (via alias) to a DIFFERENT image ID.
-        self.add_alias(IMAGE_CURRENT, IMAGE_OLD_RUNTIME)
-        result = self.run_deploy_local(AF_SANDBOX_IMAGE=IMAGE_CURRENT)
-        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
-        self.assertIn("解析到不同镜像", result.stderr)
-
-    def test_tag_check_matching_passes(self) -> None:
-        self.add_alias("alphafrog-sandbox-runtime:latest", IMAGE_CURRENT)
-        result = self.run_deploy_local(
-            AF_SANDBOX_IMAGE=IMAGE_CURRENT,
-            AF_SANDBOX_IMAGE_TAG_CHECK="alphafrog-sandbox-runtime:latest",
-        )
-        self.assertEqual(result.returncode, 0, f"stdout={result.stdout}\nstderr={result.stderr}")
-        self.assertIn("标签复核通过", result.stdout)
-
-    def test_tag_check_drift_fails_closed(self) -> None:
-        self.add_alias("alphafrog-sandbox-runtime:latest", IMAGE_OLD_RUNTIME)
-        result = self.run_deploy_local(
-            AF_SANDBOX_IMAGE=IMAGE_CURRENT,
-            AF_SANDBOX_IMAGE_TAG_CHECK="alphafrog-sandbox-runtime:latest",
-        )
-        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
-        self.assertIn("不一致", result.stderr)
-
-    def test_unknown_mode_rejected(self) -> None:
-        result = self.run_deploy_local(
-            AF_SANDBOX_IMAGE=IMAGE_CURRENT,
-            AF_SANDBOX_IMAGE_VERIFY_MODE="bogus",
-        )
-        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
-        self.assertIn("AF_SANDBOX_IMAGE_VERIFY_MODE", result.stderr)
-
-    def test_strict_release_does_not_accept_local_id(self) -> None:
-        # Cross-mode independence: a bare local Image ID is NOT a digest
-        # reference; strict-release must keep rejecting it.
-        result = self.run_deploy_local(
-            AF_SANDBOX_IMAGE=IMAGE_CURRENT,
-            AF_SANDBOX_IMAGE_VERIFY_MODE="strict-release",
-        )
-        self.assertEqual(result.returncode, 1, f"stdout={result.stdout}\nstderr={result.stderr}")
 
 
 class DockerBuildLocalImageIdModeTest(RuntimeImageRetentionTestBase):

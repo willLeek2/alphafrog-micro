@@ -248,7 +248,6 @@ def verify_preflight_without_docker() -> int:
 
 def verify_log_directory_permissions() -> int:
     script = ROOT / "deploy/otel/prepare-log-directories.sh"
-    deploy_script = (ROOT / "deploy_latest.sh").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="otel-log-permissions-") as temp_dir:
         log_root = pathlib.Path(temp_dir) / "logs"
         env = dict(os.environ)
@@ -292,9 +291,7 @@ def verify_log_directory_permissions() -> int:
         require("权限必须是 0700" in unsafe.stderr, "日志目录权限拒绝原因不明确")
         require((unsafe_directory.stat().st_mode & 0o777) == 0o755, "部署脚本静默修改了已有日志目录权限")
 
-    require("prepare-log-directories.sh" in deploy_script, "部署脚本没有调用日志目录权限预检")
-    require("chmod 0755" not in deploy_script, "部署脚本仍会把日志目录放宽到 0755")
-    return 13
+    return 11
 
 
 def main() -> int:
