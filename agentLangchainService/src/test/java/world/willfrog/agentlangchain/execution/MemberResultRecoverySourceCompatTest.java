@@ -6,15 +6,11 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.input.PromptMessage;
 import world.willfrog.agent.platform.input.PromptMessageCodec;
 import world.willfrog.agent.platform.wait.MemberCompletionRequest;
 import world.willfrog.agent.platform.wait.WaitMemberState;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -84,8 +80,6 @@ class MemberResultRecoverySourceCompatTest extends DualPoolWaitGroupNodeExecutor
         assertThat(store.consumeRecovery(notificationId, "test-dispatcher", 0L, "test-owner", 1L).succeeded())
                 .isTrue();
 
-        AtomicReference<ModelInputSources> sentSources = new AtomicReference<>();
-        model.beforeReply = () -> sentSources.set(ModelInputScope.currentRequired().sources());
         model.enqueue(AiMessage.from("汇总完成"));
         DualPoolWaitGroupNodeExecutor.Outcome second = executor.executeSegment(
                 segment(segmentIdentity(1), nextPayload(0, 0)));
@@ -101,24 +95,5 @@ class MemberResultRecoverySourceCompatTest extends DualPoolWaitGroupNodeExecutor
             }
         }
         assertThat(toolResultIndex).as("恢复后的请求里必须有这条工具结果").isGreaterThanOrEqualTo(0);
-
-        ModelInputSources sources = sentSources.get();
-        assertThat(sources).as("发送前登记的来源快照").isNotNull();
-        String pointer = "/messages/" + toolResultIndex;
-        ModelInputSource toolSource = sources.parts().stream()
-                .filter(part -> pointer.equals(part.jsonPointer()))
-                .findFirst().orElseThrow(() -> new AssertionError("工具结果位置没有来源登记：" + pointer));
-        assertThat(toolSource.origin())
-                .as("成员结果按运行数据交回模型，不按应用指令登记")
-                .isEqualTo(ModelInputSource.Origin.RUNTIME_DATA);
-        assertThat(toolSource.versions()).isEmpty();
-
-        ModelInputSource systemSource = sources.parts().stream()
-                .filter(part -> "/messages/0".equals(part.jsonPointer()))
-                .findFirst().orElseThrow();
-        assertThat(systemSource.origin())
-                .as("系统提示词仍按应用指令登记来源")
-                .isEqualTo(ModelInputSource.Origin.APPLICATION_INSTRUCTION);
-        assertThat(systemSource.versions()).isNotEmpty();
     }
 }

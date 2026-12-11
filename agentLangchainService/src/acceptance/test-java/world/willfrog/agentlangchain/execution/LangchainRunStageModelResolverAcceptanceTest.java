@@ -106,7 +106,7 @@ class LangchainRunStageModelResolverAcceptanceTest {
                 return ChatResponse.builder().aiMessage(AiMessage.from("真")).build();
             }
         };
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 any(), any(), nullable(Double.class), nullable(Integer.class))).thenReturn(real);
 
         LangchainRunStageModelResolver.StageModels models = resolver.resolve(run());
@@ -118,7 +118,7 @@ class LangchainRunStageModelResolverAcceptanceTest {
                 .chat(ChatRequest.builder().messages(List.of(UserMessage.from("继续"))).build());
 
         assertThat(response.aiMessage().text()).isEqualTo("真");
-        verify(aiServiceFactory).buildArchivedChatModelWithProviderOrderAndTemperature(
+        verify(aiServiceFactory).buildChatModelWithProviderOrderAndTemperature(
                 any(), any(), nullable(Double.class), nullable(Integer.class));
     }
 
@@ -130,7 +130,7 @@ class LangchainRunStageModelResolverAcceptanceTest {
                 .thenReturn(new AgentLlmResolver.ResolvedLlm(
                         "openrouter", "https://example.test", "some-model", "k", null, List.of(), 4096));
         ChatModel realModel = mock(ChatModel.class);
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 any(), any(), nullable(Double.class), nullable(Integer.class))).thenReturn(realModel);
 
         LangchainRunStageModelResolver.StageModels models = resolver.resolve(run());
@@ -166,14 +166,14 @@ class LangchainRunStageModelResolverAcceptanceTest {
             assertThat(AgentContext.getReasoningEffort()).isEqualTo("high");
             return ChatResponse.builder().aiMessage(AiMessage.from("ok")).build();
         });
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 any(), any(), nullable(Double.class), nullable(Integer.class))).thenReturn(captured);
 
         LangchainRunStageModelResolver.StageModels models = resolver.resolve(run());
         AgentContext.clearReasoningEffort();
         models.planningModel().doChat(ChatRequest.builder().messages(List.of(UserMessage.from("q"))).build());
         assertThat(AgentContext.getReasoningEffort()).isNull();
-        verify(aiServiceFactory).buildArchivedChatModelWithProviderOrderAndTemperature(
+        verify(aiServiceFactory).buildChatModelWithProviderOrderAndTemperature(
                 any(), any(), eq(0.2D), eq(111));
     }
 

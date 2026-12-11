@@ -28,7 +28,10 @@ import world.willfrog.agent.platform.dataanalysis.DataAnalysisObservabilityQuery
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisObservabilityReadMode;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisObservabilitySnapshot;
 import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactMessage;
+import world.willfrog.alphafrogmicro.agent.idl.AgentRunMetricsItem;
+import world.willfrog.alphafrogmicro.agent.idl.BatchGetRunMetricsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentDiagnosticReadCapabilitiesRequest;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCostRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunResultRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunStatusRequest;
@@ -374,6 +377,118 @@ class LangchainRunReadServiceTest {
         assertEquals(0.012, response.getTotalCost());
         assertTrue(response.getPersisted());
         verify(runCostService).buildAndPersist(run, "{\"diagnostics\":{}}");
+    }
+
+    @Test
+    void batchGetRunMetricsMarksMissingAndForeignIdsNotFoundAndKeepsReadableItems() {
+        AgentRun own = run("{\"run_provider\":\"langchain\"}");
+        own.setStartedAt(OffsetDateTime.parse("2026-12-01T01:00:00Z"));
+        own.setCompletedAt(OffsetDateTime.parse("2026-12-01T01:05:00Z"));
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(own);
+        when(runMapper.findByIdAndUser("missing", "u1")).thenReturn(null);
+        when(runMapper.findByIdAndUser("foreign", "u1")).thenReturn(null);
+        when(observabilityService.loadObservabilityJson("r1", own.getSnapshotJson())).thenReturn("{\"diagnostics\":{}}");
+        when(runCostService.buildAndPersist(own, "{\"diagnostics\":{}}")).thenReturn(
+                world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage.newBuilder()
+                        .setId("r1")
+                        .setTotalCost(0.25)
+                        .setHasTotalCost(true)
+                        .build());
+
+        var response = service.batchGetRunMetrics(BatchGetRunMetricsRequest.newBuilder()
+                .setUserId("u1")
+                .addIds("r1")
+                .addIds("missing")
+                .addIds("foreign")
+                .build());
+
+        assertEquals(3, response.getItemsCount());
+        AgentRunMetricsItem ownItem = response.getItems(0);
+        assertEquals("r1", ownItem.getId());
+        assertTrue(ownItem.getFound());
+        assertEquals("COMPLETED", ownItem.getStatus());
+        assertEquals(own.getStartedAt().toString(), ownItem.getStartedAt());
+        assertEquals(own.getCompletedAt().toString(), ownItem.getCompletedAt());
+        assertTrue(ownItem.getHasTotalCost());
+        assertEquals(0.25, ownItem.getTotalCost());
+        assertFalse(response.getItems(1).getFound());
+        assertEquals("missing", response.getItems(1).getId());
+        assertFalse(response.getItems(2).getFound());
+        assertEquals("foreign", response.getItems(2).getId());
+        verify(runMapper, never()).findById(anyString());
+    }
+
+    @Test
+    void batchGetRunMetricsAdminCanReadOtherUsersRun() {
+        AgentRun foreign = run("{\"run_provider\":\"langchain\"}");
+        foreign.setUserId("owner");
+        foreign.setId("foreign");
+        when(runMapper.findById("foreign")).thenReturn(foreign);
+        when(observabilityService.loadObservabilityJson("foreign", foreign.getSnapshotJson()))
+                .thenReturn("{\"diagnostics\":{}}");
+        when(runCostService.buildAndPersist(foreign, "{\"diagnostics\":{}}")).thenReturn(
+                world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage.newBuilder()
+                        .setId("foreign")
+                        .setTotalCost(1.5)
+                        .setHasTotalCost(true)
+                        .build());
+
+        var response = service.batchGetRunMetrics(BatchGetRunMetricsRequest.newBuilder()
+                .setUserId("admin-user")
+                .addIds("foreign")
+                .setIsAdmin(true)
+                .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertTrue(response.getItems(0).getFound());
+        assertEquals("foreign", response.getItems(0).getId());
+        assertEquals(1.5, response.getItems(0).getTotalCost());
+        verify(runMapper).findById("foreign");
+        verify(runMapper, never()).findByIdAndUser("foreign", "admin-user");
+        verify(eventService, never()).shouldMarkExpired(foreign);
+    }
+
+    @Test
+    void batchGetRunMetricsContentMatchesGetRunAndGetRunCost() {
+        AgentRun own = run("{\"run_provider\":\"langchain\"}");
+        own.setStartedAt(OffsetDateTime.parse("2026-12-02T08:00:00Z"));
+        own.setCompletedAt(OffsetDateTime.parse("2026-12-02T08:10:00Z"));
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(own);
+        when(observabilityService.loadObservabilityJson("r1", own.getSnapshotJson())).thenReturn("{\"diagnostics\":{}}");
+        when(runCostService.buildAndPersist(own, "{\"diagnostics\":{}}")).thenReturn(
+                world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage.newBuilder()
+                        .setId("r1")
+                        .setTotalCost(0.012)
+                        .setHasTotalCost(true)
+                        .build());
+
+        var runMessage = service.getRun(GetAgentRunRequest.newBuilder()
+                .setUserId("u1")
+                .setId("r1")
+                .build());
+        var costMessage = service.getRunCost(GetAgentRunCostRequest.newBuilder()
+                .setUserId("u1")
+                .setId("r1")
+                .build());
+        var batch = service.batchGetRunMetrics(BatchGetRunMetricsRequest.newBuilder()
+                .setUserId("u1")
+                .addIds("r1")
+                .build());
+
+        AgentRunMetricsItem item = batch.getItems(0);
+        assertTrue(item.getFound());
+        assertEquals(runMessage.getStatus(), item.getStatus());
+        assertEquals(runMessage.getStartedAt(), item.getStartedAt());
+        assertEquals(runMessage.getCompletedAt(), item.getCompletedAt());
+        assertEquals(costMessage.getHasTotalCost(), item.getHasTotalCost());
+        assertEquals(costMessage.getTotalCost(), item.getTotalCost());
+    }
+
+    @Test
+    void batchGetRunMetricsRequiresUserId() {
+        assertThrows(IllegalArgumentException.class, () -> service.batchGetRunMetrics(
+                BatchGetRunMetricsRequest.newBuilder().addIds("r1").build()));
+        verifyNoInteractions(runMapper);
     }
 
     @Test

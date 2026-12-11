@@ -34,6 +34,8 @@ import world.willfrog.alphafrogmicro.agent.idl.GetAgentCreditsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentCreditsResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentDiagnosticReadCapabilitiesRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentDiagnosticReadCapabilitiesResponse;
+import world.willfrog.alphafrogmicro.agent.idl.BatchGetRunMetricsRequest;
+import world.willfrog.alphafrogmicro.agent.idl.BatchGetRunMetricsResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCostRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsRequest;
@@ -161,6 +163,11 @@ public class AgentLangchainDubboServiceImpl extends DubboAgentDubboServiceTriple
     @Override
     public AgentRunCostMessage getRunCost(GetAgentRunCostRequest request) {
         return runReadService.getRunCost(request);
+    }
+
+    @Override
+    public BatchGetRunMetricsResponse batchGetRunMetrics(BatchGetRunMetricsRequest request) {
+        return runReadService.batchGetRunMetrics(request);
     }
 
     @Override

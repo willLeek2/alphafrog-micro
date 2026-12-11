@@ -1,6 +1,8 @@
 package world.willfrog.agent.tools.python;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -9,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 260623-harness-optimization-03: 回归测试 —— executePython tool description 通过 classpath 加载后
  * 必须对齐 run-level 编号语义，且不暴露旧路径/originalId。
  */
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class PythonSandboxToolsDescriptionRegressionTest {
 
     @Test

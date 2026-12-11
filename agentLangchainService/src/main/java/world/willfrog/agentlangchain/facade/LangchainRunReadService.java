@@ -44,6 +44,9 @@ import world.willfrog.alphafrogmicro.agent.idl.ApplyAgentCreditsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ApplyAgentCreditsResponse;
 import world.willfrog.alphafrogmicro.agent.idl.ExportAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ExportAgentRunResponse;
+import world.willfrog.alphafrogmicro.agent.idl.AgentRunMetricsItem;
+import world.willfrog.alphafrogmicro.agent.idl.BatchGetRunMetricsRequest;
+import world.willfrog.alphafrogmicro.agent.idl.BatchGetRunMetricsResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentConfigRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentConfigResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentCreditsRequest;
@@ -303,7 +306,60 @@ public class LangchainRunReadService {
 
     public world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage getRunCost(GetAgentRunCostRequest request) {
         AgentRun run = requireReadableRun(request.getId(), request.getUserId());
-        String observabilityJson = nvl(agentObservabilityService.loadObservabilityJson(run.getId(), run.getSnapshotJson()));
+        return buildRunCost(run);
+    }
+
+    /**
+     * 按根运行编号批量返回状态、开始时间、完成时间和总费用。
+     * 权限与 {@link #getRun} 相同：普通用户只能读自己的运行，管理员可读他人运行。
+     * 编号不存在或当前用户不可读时该项标为未找到，整批其余项照常返回。
+     * 已找到项的字段取值与逐条 {@link #getRun}、{@link #getRunCost} 相同。
+     */
+    public BatchGetRunMetricsResponse batchGetRunMetrics(BatchGetRunMetricsRequest request) {
+        requireUserId(request.getUserId());
+        BatchGetRunMetricsResponse.Builder builder = BatchGetRunMetricsResponse.newBuilder();
+        for (String id : request.getIdsList()) {
+            builder.addItems(readOneRunMetrics(id, request.getUserId(), request.getIsAdmin()));
+        }
+        return builder.build();
+    }
+
+    private AgentRunMetricsItem readOneRunMetrics(String id, String userId, boolean isAdmin) {
+        AgentRun run;
+        try {
+            run = isAdmin ? requireReadableRunForAdmin(id) : requireReadableRun(id, userId);
+        } catch (IllegalArgumentException ignored) {
+            return notFoundRunMetrics(id);
+        }
+        world.willfrog.alphafrogmicro.agent.idl.AgentRunMessage runMessage =
+                AgentLangchainRunMessageMapper.toRunMessage(run);
+        AgentRunMetricsItem.Builder item = AgentRunMetricsItem.newBuilder()
+                .setId(nvl(run.getId()))
+                .setFound(true)
+                .setStatus(runMessage.getStatus())
+                .setStartedAt(runMessage.getStartedAt())
+                .setCompletedAt(runMessage.getCompletedAt());
+        try {
+            world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage cost = buildRunCost(run);
+            if (cost.getHasTotalCost()) {
+                item.setTotalCost(cost.getTotalCost()).setHasTotalCost(true);
+            }
+        } catch (RuntimeException ignored) {
+            // 费用读取失败时仍返回运行状态与时间，与网关单条 getRunCost 失败后费用留空一致。
+        }
+        return item.build();
+    }
+
+    private AgentRunMetricsItem notFoundRunMetrics(String id) {
+        return AgentRunMetricsItem.newBuilder()
+                .setId(nvl(id))
+                .setFound(false)
+                .build();
+    }
+
+    private world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage buildRunCost(AgentRun run) {
+        String observabilityJson = nvl(agentObservabilityService.loadObservabilityJson(
+                run.getId(), run.getSnapshotJson()));
         return runCostService.buildAndPersist(run, observabilityJson);
     }
 

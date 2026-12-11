@@ -2,6 +2,7 @@ package world.willfrog.agent.platform.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
@@ -10,6 +11,7 @@ import java.time.LocalDate;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,8 +21,14 @@ class PromptAuthorityOverlayTest {
 
     private final PromptAuthority authority = PromptAuthority.shared();
 
+    @BeforeEach
+    void installTestingAuthority() {
+        PromptAuthorityTestingExtension.install();
+    }
+
     @AfterEach
     void cleanUp() {
+        PromptAuthorityTestingExtension.install();
         authority.clearOverlay();
     }
 
@@ -49,6 +57,15 @@ class PromptAuthorityOverlayTest {
         authority.clearOverlay();
 
         assertEquals(baseText, authority.prompts().getAgentRunSystemPrompt());
+    }
+
+    @Test
+    void clearOverlayDoesNotReadClasspathWhenBaseAbsent() {
+        PromptAuthority.installSharedTestingLoader(resource -> null);
+
+        authority.clearOverlay();
+
+        assertFalse(authority.hasLoadedBase());
     }
 
     @Test

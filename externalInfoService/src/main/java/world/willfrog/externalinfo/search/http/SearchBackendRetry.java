@@ -1,9 +1,7 @@
 package world.willfrog.externalinfo.search.http;
 
 import lombok.extern.slf4j.Slf4j;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputInvocation;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.externalinfo.search.SearchPromptPreparation;
 import org.springframework.stereotype.Component;
 import world.willfrog.externalinfo.config.SearchLlmProperties;
 
@@ -63,12 +61,6 @@ public class SearchBackendRetry {
     public RetryResult sendWithRetry(HttpClient client,
                                      HttpRequest request,
                                      String backendName) {
-        throw SearchPromptPreparation.missing("网页搜索发送缺少实际输入及保存上下文");
-    }
-
-    public RetryResult sendWithRetry(HttpClient client, HttpRequest request, String backendName,
-                                     String finalJson, ModelInputInvocation invocation) {
-        if (invocation == null || finalJson == null) throw SearchPromptPreparation.missing("网页搜索发送缺少完整输入");
         long startMs = System.currentTimeMillis();
         int maxAttempts = Math.max(1, config.maxAttempts());
         long delayMs = Math.max(0, config.delayMs());
@@ -77,7 +69,6 @@ public class SearchBackendRetry {
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                invocation.beforeSend(finalJson);
                 HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
                 lastResponse = response;
                 lastError = null;

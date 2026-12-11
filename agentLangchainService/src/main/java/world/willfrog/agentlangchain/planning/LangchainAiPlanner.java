@@ -25,7 +25,6 @@ import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 
@@ -312,7 +311,7 @@ public class LangchainAiPlanner {
                                 dev.langchain4j.service.AiServices.builder(LangchainPlannerAiService.class)
                                 .chatModel(planningModel(request, attempt, "single"))
                                 .chatRequestTransformer(actual -> preparation().request(actual, snapshot, spec)), system).build();
-                try (ModelInputScope ignored = preparation().open(request.getPlanningEndpointName(), snapshot, spec)) {
+                try {
                     beforePlanningModelCall(request, attempt, "single");
                     LangchainTodoPlan plan = parseValidateTodoPlan(service.plan(userMessage.text()), mode, maxTodos,
                             descriptions.expectedToolsEnabled());
@@ -368,10 +367,8 @@ public class LangchainAiPlanner {
         AgentContext.StructuredOutputSpec spec = AgentContext.getStructuredOutputSpec();
         ChatRequest actual = preparation().request(ChatRequest.builder()
                 .messages(snapshot.stream().map(PromptMessage::message).toList()).build(), snapshot, spec);
-        try (ModelInputScope ignored = preparation().open(request.getPlanningEndpointName(), snapshot, spec)) {
-            beforePlanningModelCall(request, attempt, phase);
-            return planningModel(request, attempt, phase).chat(actual);
-        }
+        beforePlanningModelCall(request, attempt, phase);
+        return planningModel(request, attempt, phase).chat(actual);
     }
 
     private PlanningPromptPreparation preparation() {

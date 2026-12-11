@@ -4,7 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import world.willfrog.agent.platform.artifact.ToolOutputRefService;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
@@ -37,6 +39,7 @@ import static org.mockito.Mockito.mock;
  * <p>保证：能力门控关闭时按注册表元数据精确移除；能力门控开启时目录与注册表声明一一对应；
  * 任何构建出来的工具名都必须是已声明的（fail-closed）。</p>
  */
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class ToolCatalogBuilderRegistryContractTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -93,7 +96,7 @@ class ToolCatalogBuilderRegistryContractTest {
                 loadToolGuideTool, rereadToolHandler, true, true);
         for (ToolSpecification spec : specs) {
             assertEquals(ToolDescriptionTexts.require(spec.name()), spec.description(),
-                    spec.name() + " 的目录说明必须等于权威文件");
+                    spec.name() + " 的目录说明必须等于进程默认集合正文");
         }
     }
 

@@ -1,58 +1,39 @@
 package world.willfrog.agent.platform.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import dev.langchain4j.data.message.ChatMessage;
-import dev.langchain4j.data.message.SystemMessage;
-import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.ModelProvider;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.experiment.ExperimentRunContextFactory;
-import world.willfrog.agent.platform.input.AgentModelInputs;
-import world.willfrog.agent.platform.input.ArchivingChatModel;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.agent.platform.prompt.DefaultPromptVariantSelector;
 import world.willfrog.agent.platform.prompt.LightweightPromptPreparation;
-import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputAttempt;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputStore;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVariableDeclaration;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
-import world.willfrog.racing.idl.RuntimeCallContext;
-import world.willfrog.racing.idl.RootIdentity;
-import world.willfrog.racing.idl.TargetIdentity;
 
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
-import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.withSettings;
 
 /**
- * 为业务测试提供版本读取、根上下文与输入存储替身。
- * 版本校验、渲染、作用域和保存确认使用实际实现；模型边界发送简化消息JSON。
+ * 为业务测试提供版本读取替身。
+ * 版本校验和渲染使用实际实现；发送不再经过模型输入拦截。
  */
 final class VersionedModelTestFixture {
     private final Map<String, PromptVersionBody> versions = new LinkedHashMap<>();
-    final List<ModelInputAttempt> saved = new ArrayList<>();
-    boolean rejectSave;
     private final AgentPromptTextReader reader;
-    private final AgentModelInputs inputs;
+    private final AgentPromptTextReader.RootPrompts root;
 
     VersionedModelTestFixture() {
-        var root = mock(AgentPromptTextReader.RootPrompts.class, withSettings().mockMaker("mock-maker-inline"));
+        root = mock(AgentPromptTextReader.RootPrompts.class, withSettings().mockMaker("mock-maker-inline"));
         reader = mock(AgentPromptTextReader.class, withSettings().mockMaker("mock-maker-inline")
                 .defaultAnswer(call -> {
                     if (call.getMethod().getName().equals("current")) return root;
@@ -69,39 +50,65 @@ final class VersionedModelTestFixture {
                     }
                     return CALLS_REAL_METHODS.answer(call);
                 }));
-        ExperimentRunContextFactory contexts = mock(ExperimentRunContextFactory.class,
-                withSettings().mockMaker("mock-maker-inline").defaultAnswer(call -> {
-            if (call.getMethod().getName().equals("current")) {
-                return RuntimeCallContext.newBuilder().setCurrentRunId(call.getArgument(0))
-                        .setRoot(RootIdentity.newBuilder().setOwnerNamespace("alphafrog").setOwnerKind("agent_run")
-                                .setOwnerScopeInstanceId("fixture-alpha-scope").setOwnerRouteTag("fixture-alpha-route")
-                                .setRootId("fixture-root"))
-                        .setTarget(TargetIdentity.newBuilder().setEnvironment("test")
-                                .setTargetScopeInstanceId("shared-fixture-scope").setTargetRouteTag("fixture-route")
-                                .setTargetDeploymentId("fixture-deployment").setExpectedTargetGenerationId("fixture-generation"))
-                        .setOperationId(call.getArgument(1)).build();
+        for (var draft : PromptBootstrapExporter.exportCurrentProcess().classpathBaseline().fragments()) {
+            if (draft.bodyType() == null) {
+                continue;
             }
-            return RETURNS_DEFAULTS.answer(call);
-        }));
-        RacingInputClient client = mock(RacingInputClient.class, withSettings().mockMaker("mock-maker-inline")
-                .defaultAnswer(call -> {
-                    if (call.getMethod().getName().equals("boundTo")) return (ModelInputStore) attempt -> {
-                        saved.add(attempt);
-                        if (rejectSave) throw new IllegalStateException("fixture store rejected input");
-                        return new ModelInputStore.Confirmation("fixture-" + saved.size(),
-                                attempt.attemptId(), attempt.sha256(), attempt.utf8Length());
-                    };
-                    return RETURNS_DEFAULTS.answer(call);
-                }));
-        inputs = new AgentModelInputs(contexts, client);
+            versions.put(draft.fragment(), new PromptVersionBody(
+                    source(draft.fragment(), draft.purpose()),
+                    draft.bodyType(),
+                    draft.body(),
+                    draft.variables().stream().map(variable ->
+                            new PromptVariableDeclaration(
+                                    variable.name(), variable.required(), variable.allowEmpty(), variable.defaultValue()
+                            )).toList()));
+        }
+        versions.put("tool.marketQueryHidden.description.searchStock", new PromptVersionBody(
+                source("tool.marketQueryHidden.description.searchStock", "TOOL_DESCRIPTION"),
+                PromptBodyType.FIXED,
+                PromptBatchBodies.body("tool.marketQueryHidden.description.searchStock"),
+                java.util.List.of()));
+        versions.put("tool.marketQueryHidden.capability.searchStock", new PromptVersionBody(
+                source("tool.marketQueryHidden.capability.searchStock", "TOOL_CAPABILITY"),
+                PromptBodyType.FIXED,
+                PromptBatchBodies.body("tool.marketQueryHidden.capability.searchStock"),
+                java.util.List.of()));
+        for (String name : java.util.List.of("agentTimeReferenceSystemPrompt", "dynamicContextPrefix",
+                "dagReactToolCapabilitiesSection", "dataFreshnessInstruction")) {
+            try (var stream = VersionedModelTestFixture.class.getResourceAsStream(
+                    "/prompt-fixtures/agent-prompt-service/" + name + ".json")) {
+                if (stream == null) {
+                    throw new AssertionError("缺少夹具 " + name);
+                }
+                var body = new com.fasterxml.jackson.databind.ObjectMapper().readTree(stream);
+                var variables = new java.util.ArrayList<PromptVariableDeclaration>();
+                body.path("variables").forEach(variable -> variables.add(
+                        new PromptVariableDeclaration(
+                                variable.path("name").asText(), variable.path("required").asBoolean(),
+                                variable.path("allowEmpty").asBoolean(),
+                                variable.hasNonNull("defaultValue") ? variable.path("defaultValue").asText() : null)));
+                versions.put(name, new PromptVersionBody(
+                        source(name, body.path("purpose").asText()),
+                        PromptBodyType.valueOf(body.path("bodyType").asText()),
+                        body.path("body").asText(), variables));
+            } catch (java.io.IOException failure) {
+                throw new AssertionError(failure);
+            }
+        }
+        org.mockito.Mockito.lenient().when(root.referenceDate()).thenReturn(java.time.LocalDate.now());
+        org.mockito.Mockito.lenient().when(root.freshness()).thenReturn(null);
     }
 
     PromptVersionBody version(String fragment, String text, String... variables) {
-        return new PromptVersionBody(new PromptVersionSource("test", "shared-fixture-scope", fragment, 7,
-                fragment, "fixture-selection", null, null, "fixture-key", null, fragment, null),
+        return new PromptVersionBody(source(fragment, fragment),
                 variables.length == 0 ? PromptBodyType.FIXED : PromptBodyType.TEMPLATE, text,
                 java.util.Arrays.stream(variables).map(name ->
                         new PromptVariableDeclaration(name, true, true, null)).toList());
+    }
+
+    private static PromptVersionSource source(String fragment, String purpose) {
+        return new PromptVersionSource("test", "shared-fixture-scope", fragment, 7,
+                purpose, "fixture-selection", null, null, "fixture-key", null, fragment, null);
     }
 
     void put(String fragment, String body, String... variables) {
@@ -121,6 +128,10 @@ final class VersionedModelTestFixture {
         }
     }
 
+    AgentPromptTextReader.RootPrompts root() {
+        return root;
+    }
+
     AgentPromptService promptService() {
         return promptService(new AgentLlmProperties(), mock(AgentLlmLocalConfigLoader.class));
     }
@@ -134,35 +145,19 @@ final class VersionedModelTestFixture {
     }
 
     void inject(Object service) {
-        ReflectionTestUtils.setField(service, "modelInputs", inputs);
         if (service instanceof AgentContextCompressor) {
             ReflectionTestUtils.setField(service, "promptPreparation", preparation());
         }
         if (AgentContext.getRunId() == null) AgentContext.setRunId("fixture-run");
     }
 
-    /** 保留业务测试的模型响应替身，同时真实校验本次来源和保存确认先于模型边界调用。 */
+    /** 保留业务测试的模型响应替身，直接转发到队列模型。 */
     ChatModel archived(ChatModel responseModel, String endpoint) {
-        ChatModel boundary = new ChatModel() {
+        return new ChatModel() {
             @Override public ModelProvider provider() { return ModelProvider.OPEN_AI; }
             @Override public ChatResponse doChat(ChatRequest request) {
-                List<Map<String, String>> messages = new ArrayList<>();
-                for (ChatMessage message : request.messages()) {
-                    if (message instanceof SystemMessage system) {
-                        messages.add(Map.of("role", "system", "content", system.text()));
-                    } else if (message instanceof UserMessage user) {
-                        messages.add(Map.of("role", "user", "content", user.singleText()));
-                    } else throw new AssertionError("fixture only accepts the existing lightweight text messages");
-                }
-                try {
-                    String json = new ObjectMapper().writeValueAsString(Map.of("messages", messages));
-                    ModelInputScope.currentRequired().beforeSend(json);
-                } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
-                    throw new AssertionError(failure);
-                }
                 return responseModel.chat(request.messages());
             }
         };
-        return new ArchivingChatModel(boundary, endpoint);
     }
 }

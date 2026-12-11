@@ -1,7 +1,5 @@
 package world.willfrog.agentlangchain.support;
 
-import dev.langchain4j.data.message.SystemMessage;
-import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.ModelProvider;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
@@ -9,19 +7,15 @@ import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.service.tool.ToolProvider;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunContextFactory;
-import world.willfrog.agent.platform.input.AgentModelInputs;
-import world.willfrog.agent.platform.input.ArchivingChatModel;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.agent.platform.prompt.DefaultPromptVariantSelector;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
 import world.willfrog.agent.platform.prompt.PromptSelectionCoordinator;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.service.PromptBootstrapExporter;
 import world.willfrog.agentlangchain.execution.ToolPromptCatalog;
-import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputStore;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVariableDeclaration;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
@@ -56,6 +50,10 @@ import static org.mockito.Mockito.when;
 
 public final class LangchainTestFixtures {
 
+    static {
+        PromptAuthorityTestingExtension.install();
+    }
+
     private LangchainTestFixtures() {
     }
 
@@ -67,7 +65,7 @@ public final class LangchainTestFixtures {
         planning.setStructuredOutput(structuredOutput);
         runtime.setPlanning(planning);
         properties.setRuntime(runtime);
-        // Prompt 正文统一从 agentPlatformShared classpath 权威目录加载；测试预置数据不再造第二份正文。
+        // Prompt 正文统一从进程默认集合读取；测试预置数据不再造第二份正文。
         properties.setPrompts(new AgentLlmProperties.Prompts());
         return properties;
     }
@@ -108,7 +106,6 @@ public final class LangchainTestFixtures {
         var fixture = new VersionedNodeInputs();
         org.springframework.test.util.ReflectionTestUtils.setField(executor, "promptService", fixture.prompts);
         org.springframework.test.util.ReflectionTestUtils.setField(executor, "promptReader", fixture.reader);
-        org.springframework.test.util.ReflectionTestUtils.setField(executor, "modelInputs", fixture.inputs);
         org.springframework.test.util.ReflectionTestUtils.setField(executor, "toolPrompts", new ToolPromptCatalog(fixture.reader));
         return executor;
     }
@@ -123,7 +120,7 @@ public final class LangchainTestFixtures {
                 new DefaultPromptVariantSelector(), fixture.reader),
                 new LangchainPlanningStructuredOutputSettings(properties, loader), mapper);
         org.springframework.test.util.ReflectionTestUtils.setField(planner, "promptPreparation",
-                new world.willfrog.agentlangchain.planning.PlanningPromptPreparation(fixture.reader, fixture.inputs));
+                new world.willfrog.agentlangchain.planning.PlanningPromptPreparation(fixture.reader));
         return planner;
     }
 
@@ -157,67 +154,23 @@ public final class LangchainTestFixtures {
 
     public static final String NODE_ENDPOINT = "fixture-node-endpoint";
 
-    /** 使用简化消息JSON确认保存顺序，再调用队列模型替身。 */
+    /** 转发到队列模型替身，发送不再经过模型输入拦截。 */
     public static ChatModel archivedNodeModel(ChatModel delegate) {
-        ChatModel boundary = new ChatModel() {
+        return new ChatModel() {
             @Override public ModelProvider provider() {
                 return ModelProvider.OPEN_AI;
             }
             @Override public dev.langchain4j.model.chat.request.ChatRequestParameters defaultRequestParameters() {
                 return dev.langchain4j.model.openai.OpenAiChatRequestParameters.builder().build();
             }
-            @Override public ChatResponse doChat(
-                    ChatRequest request) {
-                var messages = new java.util.ArrayList<java.util.Map<String, Object>>();
-                for (var message : request.messages()) {
-                    if (message instanceof SystemMessage system) {
-                        messages.add(java.util.Map.of("role", "system", "content", system.text()));
-                    } else if (message instanceof UserMessage user) {
-                        messages.add(java.util.Map.of("role", "user", "content", user.singleText()));
-                    } else if (message instanceof dev.langchain4j.data.message.AiMessage ai) {
-                        var value = new java.util.LinkedHashMap<String, Object>();
-                        value.put("role", "assistant");
-                        if (ai.text() != null) value.put("content", ai.text());
-                        if (ai.hasToolExecutionRequests()) value.put("tool_calls", ai.toolExecutionRequests().stream().map(tool ->
-                                java.util.Map.of("id", tool.id() == null ? "" : tool.id(), "type", "function", "function",
-                                        java.util.Map.of("name", tool.name(), "arguments", tool.arguments()))).toList());
-                        messages.add(value);
-                    } else if (message instanceof dev.langchain4j.data.message.ToolExecutionResultMessage tool) {
-                        messages.add(java.util.Map.of("role", "tool", "tool_call_id", tool.id(),
-                                "name", tool.toolName(), "content", tool.text()));
-                    } else throw new AssertionError("未支持的既有模型消息 " + message.getClass());
-                }
-                try {
-                    var body = new java.util.LinkedHashMap<String, Object>();
-                    body.put("messages", messages);
-                    if (request.toolSpecifications() != null && !request.toolSpecifications().isEmpty()) {
-                        body.put("tools", request.toolSpecifications().stream().map(tool -> {
-                            var function = new java.util.LinkedHashMap<String, Object>();
-                            function.put("name", tool.name());
-                            if (tool.description() != null) function.put("description", tool.description());
-                            if (tool.parameters() != null) function.put("parameters",
-                                    dev.langchain4j.internal.JsonSchemaElementJsonUtils.toMap(tool.parameters()));
-                            return java.util.Map.of("type", "function", "function", function);
-                        }).toList());
-                    }
-                    if (request.parameters() instanceof dev.langchain4j.model.openai.OpenAiChatRequestParameters openAi
-                            && openAi.customParameters() != null && openAi.customParameters().containsKey("response_format")) {
-                        body.put("response_format", openAi.customParameters().get("response_format"));
-                    }
-                    var json = new ObjectMapper().writeValueAsString(body);
-                    ModelInputScope.currentRequired().beforeSend(json);
-                } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
-                    throw new AssertionError(failure);
-                }
+            @Override public ChatResponse doChat(ChatRequest request) {
                 return delegate.chat(request);
             }
         };
-        return new ArchivingChatModel(boundary, NODE_ENDPOINT);
     }
 
     public static final class VersionedNodeInputs {
         private final AgentPromptTextReader reader;
-        private final AgentModelInputs inputs;
         private final AgentPromptService prompts;
 
         public VersionedNodeInputs() {
@@ -320,18 +273,13 @@ public final class LangchainTestFixtures {
             reader = new AgentPromptTextReader(contexts, runs, json, remote);
             prompts = new AgentPromptService(llmProperties(), new AgentLlmLocalConfigLoader(json),
                     new DefaultPromptVariantSelector(), reader);
-            var storage = mock(RacingInputClient.class, org.mockito.Mockito.withSettings().mockMaker("mock-maker-inline"));
-            when(storage.boundTo(any())).thenReturn(attempt ->
-                    new ModelInputStore.Confirmation(
-                            "fixture-" + attempt.attemptId(), attempt.attemptId(), attempt.sha256(), attempt.utf8Length()));
-            inputs = new AgentModelInputs(contexts, storage);
+            world.willfrog.agent.platform.context.AgentContext.setRunId(root.getRootId());
         }
 
         public AgentPromptService prompts() { return prompts; }
         public AgentPromptTextReader reader() { return reader; }
 
         public <T> T configureDualPool(T executor) {
-            org.springframework.test.util.ReflectionTestUtils.setField(executor, "modelInputs", inputs);
             org.springframework.test.util.ReflectionTestUtils.setField(executor, "promptTexts", reader);
             org.springframework.test.util.ReflectionTestUtils.setField(executor, "toolPrompts", new ToolPromptCatalog(reader));
             return executor;

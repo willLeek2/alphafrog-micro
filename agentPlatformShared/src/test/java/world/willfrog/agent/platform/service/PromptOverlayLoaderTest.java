@@ -2,6 +2,7 @@ package world.willfrog.agent.platform.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -38,8 +39,14 @@ class PromptOverlayLoaderTest {
     private final PromptAuthority authority = PromptAuthority.shared();
     private NacosMemoryConfigs memory;
 
+    @BeforeEach
+    void installTestingAuthority() {
+        PromptAuthorityTestingExtension.install();
+    }
+
     @AfterEach
     void cleanUp() {
+        PromptAuthorityTestingExtension.install();
         authority.clearOverlay();
         if (memory != null) {
             memory.remove(PromptOverlayLoader.DATA_ID);
@@ -117,6 +124,17 @@ class PromptOverlayLoaderTest {
 
         assertFalse(loader.current().applied());
         assertEquals(authority.baseBundleDigest(), authority.bundleDigest());
+    }
+
+    @Test
+    void missingFileDoesNotReadClasspathWhenProcessBaseAbsent() {
+        PromptAuthority.installSharedTestingLoader(resource -> null);
+        PromptOverlayLoader loader = newLoader(tempDir.resolve("absent.json").toString());
+
+        loader.load();
+
+        assertFalse(loader.current().applied());
+        assertFalse(authority.hasLoadedBase());
     }
 
     @Test

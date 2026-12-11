@@ -25,6 +25,12 @@
             <version>1.0-SNAPSHOT</version>
         </dependency>
         <dependency>
+            <groupId>world.willfrog</groupId>
+            <artifactId>racing-client</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter</artifactId>
         </dependency>
@@ -136,6 +142,13 @@
                         <goals>
                             <goal>test-jar</goal>
                         </goals>
+                        <configuration>
+                            <!-- mock-maker-subclass 只服务本模块测试；打进 test-jar 会覆盖
+                                 agentToolsShared 的 MockMaker，导致 final 类无法 mock。 -->
+                            <excludes>
+                                <exclude>mockito-extensions/**</exclude>
+                            </excludes>
+                        </configuration>
                     </execution>
                 </executions>
             </plugin>

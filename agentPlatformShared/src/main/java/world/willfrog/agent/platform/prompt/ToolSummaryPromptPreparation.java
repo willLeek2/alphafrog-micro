@@ -1,6 +1,5 @@
 package world.willfrog.agent.platform.prompt;
 
-import java.util.List;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.UUID;
@@ -10,23 +9,17 @@ import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.experiment.ExperimentRunBindingStore;
 import world.willfrog.agent.platform.experiment.ExperimentRunContextFactory;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
-import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClientConfiguration;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputInvocation;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputStore;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptTemplateRenderer;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.racing.idl.RuntimeCallContext;
 
-/** 工具总结只读取原根集合的两个片段，渲染后为本次独立调用建立来源作用域。 */
+/** 工具总结只读取原根集合的两个片段并渲染，发送时不再建立模型输入作用域。 */
 @Component
 @Import(RacingPromptClientConfiguration.class)
 public final class ToolSummaryPromptPreparation {
@@ -35,14 +28,12 @@ public final class ToolSummaryPromptPreparation {
     private final ExperimentRunContextFactory contexts;
     private final ExperimentRunBindingStore bindings;
     private final RacingPromptSetReader reader;
-    private final RacingInputClient inputs;
 
     public ToolSummaryPromptPreparation(ExperimentRunContextFactory contexts, ExperimentRunBindingStore bindings,
-            RacingPromptSetReader reader, RacingInputClient inputs) {
+            RacingPromptSetReader reader) {
         this.contexts = contexts;
         this.bindings = bindings;
         this.reader = reader;
-        this.inputs = inputs;
     }
 
     public Prepared prepare(String toolName, String rawOutput, String todoGoal) {
@@ -75,7 +66,7 @@ public final class ToolSummaryPromptPreparation {
                 sources.addAll(rawPrompt.sources());
                 user = new PromptText(user.text(), sources);
             }
-            return new Prepared(context, system, user, inputs.boundTo(context));
+            return new Prepared(context, system, user);
         } catch (RuntimeException failure) {
             ModelSendBlocks.rethrowIfBlocked(failure);
             if (failure instanceof RacingCallException racing) {
@@ -99,14 +90,7 @@ public final class ToolSummaryPromptPreparation {
                 "工具总结使用的原始结果尚未明确保存来源");
     }
 
-    public record Prepared(RuntimeCallContext context, PromptText system, PromptText user, ModelInputStore store) {
-        public ModelInputScope openInputScope(String endpointName) {
-            ModelInputSources sources = new ModelInputSources(List.of(
-                    new ModelInputSource("/messages/0", ModelInputSource.Origin.APPLICATION_INSTRUCTION, system.sources()),
-                    new ModelInputSource("/messages/1", ModelInputSource.Origin.APPLICATION_INSTRUCTION, user.sources())));
-            return ModelInputScope.open(ModelInputInvocation.start(endpointName, sources, store));
-        }
-
+    public record Prepared(RuntimeCallContext context, PromptText system, PromptText user) {
         @Override
         public String toString() {
             return "Prepared[systemSources=" + system.sources().size() + ", userSources=" + user.sources().size() + "]";

@@ -9,7 +9,6 @@ import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.io.ClassPathResource;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
-import world.willfrog.agent.platform.util.PromptFileLoader;
 
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -33,7 +32,7 @@ class ActivePromptRunLevelContractTest {
             "prompts/python/python_refine_system.txt",
             "prompts/python/python_refine_requirements.txt",
             "prompts/todo/dag_react_system.txt",
-            "prompts/todo/dag_react_system_default.txt",
+            "prompts/todo/dag_react_system.txt",
             "prompts/todo/todo_planner_system.txt",
             "prompts/workflow/workflow_todo_recovery_system.txt",
             "prompts/sub_agent/sub_agent_planner_system.txt",
@@ -50,7 +49,7 @@ class ActivePromptRunLevelContractTest {
             "prompts/python/python_refine_requirements.txt",
     })
     void activePromptFiles_shouldTeachRunLevelIds(String path) {
-        String prompt = PromptFileLoader.load(path);
+        String prompt = PromptBatchBodies.loadResource(path);
         assertFalse(prompt.isBlank(), path + " 必须可加载");
         assertTrue(containsRunLevelInstruction(prompt),
                 path + " 必须说明 run-level 编号机制");
@@ -65,7 +64,7 @@ class ActivePromptRunLevelContractTest {
             "prompts/python/python_refine_requirements.txt",
     })
     void activePromptFiles_shouldMentionCsvIndexes(String path) {
-        String prompt = PromptFileLoader.load(path);
+        String prompt = PromptBatchBodies.loadResource(path);
         assertFalse(prompt.isBlank(), path + " 必须可加载");
         assertTrue(prompt.contains("paths_dataset.csv"),
                 path + " 必须说明 paths_dataset.csv");
@@ -78,7 +77,7 @@ class ActivePromptRunLevelContractTest {
             "prompts/agent/agent_run_system.txt",
             "prompts/python/execute_python_tool_description.txt",
             "prompts/todo/dag_react_system.txt",
-            "prompts/todo/dag_react_system_default.txt",
+            "prompts/todo/dag_react_system.txt",
             "prompts/todo/todo_planner_system.txt",
             "prompts/workflow/workflow_todo_recovery_system.txt",
             "prompts/sub_agent/sub_agent_planner_system.txt",
@@ -87,7 +86,7 @@ class ActivePromptRunLevelContractTest {
             "prompts/python/python_refine_requirements.txt",
     })
     void activePromptFiles_shouldNotContainOldContractPatterns(String path) {
-        String prompt = PromptFileLoader.load(path);
+        String prompt = PromptBatchBodies.loadResource(path);
         assertFalse(prompt.isBlank(), path + " 必须可加载");
         assertFalse(prompt.contains("data.dataset_id"),
                 path + " 不得出现旧 data.dataset_id 引用");
@@ -148,7 +147,7 @@ class ActivePromptRunLevelContractTest {
             "prompts/sub_agent/sub_agent_planner_system.txt",
     })
     void activePromptFiles_shouldTeachRawRefRereadTool(String path) {
-        String prompt = PromptFileLoader.load(path);
+        String prompt = PromptBatchBodies.loadResource(path);
         assertFalse(prompt.isBlank(), path + " 必须可加载");
         assertTrue(prompt.contains("rereadToolResult"),
                 path + " 必须说明 rawRef 使用 rereadToolResult");
@@ -160,10 +159,10 @@ class ActivePromptRunLevelContractTest {
     @ValueSource(strings = {
             "prompts/agent/agent_run_system.txt",
             "prompts/todo/dag_react_system.txt",
-            "prompts/todo/dag_react_system_default.txt",
+            "prompts/todo/dag_react_system.txt",
     })
     void stableAndGenericPromptLayers_shouldRemainCapabilityNeutral(String path) {
-        String prompt = PromptFileLoader.load(path);
+        String prompt = PromptBatchBodies.loadResource(path);
         assertFalse(prompt.isBlank(), path + " 必须可加载");
         for (String toolName : new String[]{
                 "executePython", "listMyData", "searchWeb", "checkParallelLimits",

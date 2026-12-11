@@ -7,7 +7,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
-import world.willfrog.agent.platform.input.AgentModelInputs;
 import world.willfrog.agent.platform.input.ManagedPromptAiServices;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.agent.platform.service.AgentPromptService;
@@ -49,8 +48,6 @@ public class LangchainTodoNodeExecutor {
     @Autowired(required = false)
     private StageModelExtension stageModelExtension = StageModelExtension.NONE;
     @Autowired
-    private AgentModelInputs modelInputs;
-    @Autowired
     private AgentPromptTextReader promptReader;
     @Autowired
     private ToolPromptCatalog toolPrompts;
@@ -89,7 +86,7 @@ public class LangchainTodoNodeExecutor {
                 () -> ModelCallIdentity.answer(request.getRunId(), request.planGenerationOrDefault()));
         return new LangchainTodoPromptModel(model, system, user,
                 request.getFinalAnswerEndpointName(),
-                modelInputs, toolPrompts, promptReader, rootTreeCallBudget, false, request.getRunId(),
+                toolPrompts, promptReader, rootTreeCallBudget, false, request.getRunId(),
                 () -> ensureRunnable(request));
     }
 

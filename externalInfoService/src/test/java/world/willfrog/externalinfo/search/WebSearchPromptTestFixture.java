@@ -1,25 +1,20 @@
 package world.willfrog.externalinfo.search;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Consumer;
 import org.mockito.Mockito;
 import world.willfrog.alphafrogmicro.common.racing.*;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.racing.idl.*;
 
-/** 既有搜索测试使用真实正文客户端及保存客户端，仅替换平台RPC。 */
+/** 既有搜索测试使用真实正文客户端，仅替换平台RPC。 */
 public final class WebSearchPromptTestFixture {
     public final PromptSelection selection;
     public final RuntimeCallContext context;
     public final SearchPromptPreparation preparation;
-    public final List<StoreModelInputRequest> saved = new ArrayList<>();
     public boolean denyRead;
-    public boolean denySave;
-    public Consumer<StoreModelInputRequest> onSave = request -> { };
 
     public WebSearchPromptTestFixture(ObjectMapper mapper) throws Exception {
         String generation = "gen-" + "1".repeat(64);
@@ -78,18 +73,9 @@ public final class WebSearchPromptTestFixture {
             return ReadPromptVersionsReply.newBuilder().setActualTarget(actual).setVersions(PromptVersionList.newBuilder()
                     .addAllVersions(request.getVersionsList().stream().map(v -> versions.get(v.getVersion().getPromptId())).toList())).build();
         });
-        Mockito.when(service.storeModelInput(Mockito.any())).thenAnswer(invocation -> {
-            StoreModelInputRequest request = invocation.getArgument(0);
-            saved.add(request);
-            onSave.accept(request);
-            if (denySave) return StoreModelInputReply.newBuilder().setError(denied).build();
-            return StoreModelInputReply.newBuilder().setActualTarget(actual).setStored(ModelInputReceipt.newBuilder()
-                    .setModelInputId("saved-" + saved.size()).setLogicalCallId(request.getLogicalCallId())
-                    .setAttemptUuid(request.getAttemptUuid()).setSha256(request.getSha256()).setUtf8Length(request.getUtf8Length())).build();
-        });
         RacingTransport transport = new RacingTransport(service, new RacingClientSettings(settings::get));
         RacingPromptClient prompts = new RacingPromptClient(transport);
-        preparation = new SearchPromptPreparation(new RacingPromptSetReader(prompts), new RacingInputClient(transport));
+        preparation = new SearchPromptPreparation(new RacingPromptSetReader(prompts));
     }
 
     public WebSearchRequest request(String query) {

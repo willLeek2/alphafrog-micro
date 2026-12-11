@@ -11,7 +11,6 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
-import world.willfrog.agent.platform.util.PromptFileLoader;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 
 import java.nio.charset.StandardCharsets;
@@ -40,7 +39,7 @@ class AgentLlmLocalConfigLoaderTest {
     void clearModelContext() { AgentContext.clear(); }
 
     @Test
-    void realLocalExample_shouldResolveEveryConfiguredPromptProjection() throws Exception {
+    void realLocalExample_shouldKeepRestOfConfigWhenPromptFilesAreIgnored() throws Exception {
         Path root = repositoryRoot();
         Path example = root.resolve("agentLangchainService/config/agent-llm.local.example.json");
         ObjectMapper mapper = new ObjectMapper();
@@ -49,44 +48,35 @@ class AgentLlmLocalConfigLoaderTest {
 
         loader.load();
 
-        AgentLlmProperties.Prompts prompts = loader.current().orElseThrow().getPrompts();
-        var configured = mapper.readTree(Files.readString(example)).path("prompts");
-        configured.fieldNames().forEachRemaining(field -> {
-            try {
-                if ("pythonRefineRequirementsFile".equals(field)) {
-                    assertFalse(prompts.getPythonRefineRequirements().isEmpty());
-                    return;
-                }
-                if ("datasetFieldSpecsFile".equals(field)) {
-                    assertFalse(prompts.getDatasetFieldSpecs().isEmpty());
-                    return;
-                }
-                String bodyField = field.endsWith("File")
-                        ? field.substring(0, field.length() - "File".length())
-                        : field;
-                String getter = "get" + Character.toUpperCase(bodyField.charAt(0)) + bodyField.substring(1);
-                Object value = AgentLlmProperties.Prompts.class.getMethod(getter).invoke(prompts);
-                assertTrue(value instanceof String && !((String) value).isBlank(),
-                        "示例字段未解析为正文: " + field);
-            } catch (ReflectiveOperationException e) {
-                throw new AssertionError("示例字段没有对应正文 getter: " + field, e);
-            }
-        });
-        PromptAuthority.shared().validateProjection(prompts, "real local example");
+        var local = loader.current().orElseThrow();
+        assertEquals("openrouter", local.getDefaultEndpoint());
+        assertEquals("moonshotai/kimi-k2.5", local.getDefaultModel());
+        assertEquals("https://openrouter.ai/api/v1",
+                local.getEndpoints().get("openrouter").getBaseUrl());
+        AgentLlmProperties.Prompts prompts = local.getPrompts();
+        assertNull(prompts.getAgentRunSystemPrompt());
+        assertEquals("prompts/python/python_refine_requirements.txt",
+                prompts.getPythonRefineRequirementsFile());
+        assertEquals("prompts/python/dataset_field_specs.json",
+                prompts.getDatasetFieldSpecsFile());
+        assertTrue(prompts.getPythonRefineRequirements() == null
+                || prompts.getPythonRefineRequirements().isEmpty());
+        assertTrue(prompts.getDatasetFieldSpecs() == null
+                || prompts.getDatasetFieldSpecs().isEmpty());
         assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
-    void refresh_shouldAcceptFollowUpSummaryWhenProjectionDiffers() throws Exception {
+    void refresh_shouldKeepConfigWhenPromptFileContentChanges() throws Exception {
         Path promptsDir = tempDir.resolve("prompts").resolve("agent");
         Files.createDirectories(promptsDir);
         Path summaryPromptFile = promptsDir.resolve("follow_up_summary_system.txt");
-        String authorityText = authorityText("prompts/agent/follow_up_summary_system.txt");
-        Files.writeString(summaryPromptFile, authorityText, StandardCharsets.UTF_8);
+        Files.writeString(summaryPromptFile, "original follow-up", StandardCharsets.UTF_8);
 
         Path configFile = tempDir.resolve("agent-llm.local.json");
         Files.writeString(configFile, """
                 {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } },
                   "prompts": {
                     "followUpSummarySystemPrompt": "file:prompts/agent/follow_up_summary_system.txt"
                   }
@@ -96,15 +86,17 @@ class AgentLlmLocalConfigLoaderTest {
         AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         loader.load();
-        assertEquals(authorityText,
-                loader.current().orElseThrow().getPrompts().getFollowUpSummarySystemPrompt());
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+        assertNull(loader.current().orElseThrow().getPrompts().getFollowUpSummarySystemPrompt());
 
         Thread.sleep(5L);
         Files.writeString(summaryPromptFile, "divergent follow-up summary prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals("divergent follow-up summary prompt",
-                loader.current().orElseThrow().getPrompts().getFollowUpSummarySystemPrompt());
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+        assertNull(loader.current().orElseThrow().getPrompts().getFollowUpSummarySystemPrompt());
         assertEquals(0L, loader.promptReloadFailureCount());
     }
 
@@ -205,7 +197,7 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     @Test
-    void refresh_shouldRejectExplicitFileReferenceWhenPromptBaseDirMissingAndRetainLastSnapshot() {
+    void refresh_shouldKeepRestOfConfigWhenPromptBaseDirMissingAndFileRefsAreIgnored() {
         NacosMemoryConfigs memory = new NacosMemoryConfigs();
         memory.put("agent-llm.json", """
                 {
@@ -222,8 +214,8 @@ class AgentLlmLocalConfigLoaderTest {
         assertEquals("DUAL_POOL_V2",
                 loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
 
-        // 内存来源没有配置文件父目录，也没有配置 agent.llm.prompt-base-dir：
-        // 显式 file: 字段无法解析成文件路径，本次加载必须被拒绝。
+        // 内存来源没有配置文件父目录，也没有配置 agent.llm.prompt-base-dir。
+        // prompts 整节的 file: 引用被忽略并清空，其余热配置照常保存。
         memory.put("agent-llm.json", """
                 {
                   "runtime": { "scheduler": { "newRunSchedulerVersion": "LEGACY" } },
@@ -232,14 +224,14 @@ class AgentLlmLocalConfigLoaderTest {
                 """.getBytes(StandardCharsets.UTF_8));
         loader.refresh();
 
-        var retained = loader.current().orElseThrow();
-        assertEquals("DUAL_POOL_V2",
-                retained.getRuntime().getScheduler().getNewRunSchedulerVersion(),
-                "拒绝加载后必须保留上一份有效快照");
-        assertNull(retained.getPrompts().getAgentRunSystemPrompt(),
-                "被拒绝的 file: 引用不得原样进入生效配置");
-        assertEquals(1L, loader.promptReloadFailureCount());
-        assertEquals(1.0D, meterRegistry.counter(
+        var applied = loader.current().orElseThrow();
+        assertEquals("LEGACY",
+                applied.getRuntime().getScheduler().getNewRunSchedulerVersion(),
+                "忽略 prompts 本地文件引用后，其余热配置仍应生效");
+        assertNull(applied.getPrompts().getAgentRunSystemPrompt(),
+                "未解析的 file: 引用不得原样进入生效配置");
+        assertEquals(0L, loader.promptReloadFailureCount());
+        assertEquals(0.0D, meterRegistry.counter(
                 "agent.prompt.config.reload.failures", "reason", "prompt_file_base_dir_missing").count());
     }
 
@@ -286,7 +278,8 @@ class AgentLlmLocalConfigLoaderTest {
         assertEquals("openai/gpt-5.2", execution.getStaticFixModel());
         assertEquals(0.0D, execution.getStaticFixTemperature());
 
-        assertEquals(authorityText, local.getPrompts().getSemanticJudgeSystemPromptTemplate());
+        assertNull(local.getPrompts().getSemanticJudgeSystemPromptTemplate());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
@@ -348,14 +341,17 @@ class AgentLlmLocalConfigLoaderTest {
         AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         loader.load();
-        assertEquals(authorityText, loader.current().orElseThrow().getPrompts().getSemanticJudgeSystemPromptTemplate());
+        assertEquals("openrouter",
+                loader.current().orElseThrow().getRuntime().getExecution().getStaticFixEndpoint());
+        assertNull(loader.current().orElseThrow().getPrompts().getSemanticJudgeSystemPromptTemplate());
 
         Thread.sleep(5L);
         Files.writeString(semanticPromptFile, "divergent semantic prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals("divergent semantic prompt",
-                loader.current().orElseThrow().getPrompts().getSemanticJudgeSystemPromptTemplate());
+        assertEquals("openrouter",
+                loader.current().orElseThrow().getRuntime().getExecution().getStaticFixEndpoint());
+        assertNull(loader.current().orElseThrow().getPrompts().getSemanticJudgeSystemPromptTemplate());
         assertEquals(0L, loader.promptReloadFailureCount());
     }
 
@@ -441,7 +437,8 @@ class AgentLlmLocalConfigLoaderTest {
         var prompts = loader.current().orElseThrow().getPrompts();
         assertEquals("file:prompts/finance/finance_method_resolver_system.txt",
                 prompts.getFinanceMethodResolverSystemPromptFile());
-        assertEquals(authorityText, prompts.getFinanceMethodResolverSystemPrompt());
+        assertNull(prompts.getFinanceMethodResolverSystemPrompt());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
@@ -464,15 +461,15 @@ class AgentLlmLocalConfigLoaderTest {
         AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         loader.load();
-        assertEquals(authorityText,
-                loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPrompt());
+        assertNull(loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPrompt());
+        assertEquals("file:prompts/finance/finance_method_resolver_system.txt",
+                loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPromptFile());
 
         Thread.sleep(5L);
         Files.writeString(resolverPromptFile, "divergent resolver prompt", StandardCharsets.UTF_8);
         loader.refresh();
 
-        assertEquals("divergent resolver prompt",
-                loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPrompt());
+        assertNull(loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPrompt());
         assertEquals(0L, loader.promptReloadFailureCount());
     }
 
@@ -514,32 +511,40 @@ class AgentLlmLocalConfigLoaderTest {
         loader.load();
 
         var prompts = loader.current().orElseThrow().getPrompts();
-        assertEquals(authorityText, prompts.getPlanningStrategyStage());
+        assertTrue(prompts.getPlanningStrategyStage() == null
+                || prompts.getPlanningStrategyStage().isBlank());
         assertEquals(promptFile.toString(), prompts.getPlanningStrategyStageFile());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
-    void load_shouldRejectBlankFileFieldWhenItIsTheOnlyConfiguredSource() throws Exception {
+    void load_shouldKeepConfigWhenBlankFileFieldIsTheOnlyConfiguredSource() throws Exception {
         Path configFile = tempDir.resolve("agent-llm.local.json");
         Files.writeString(configFile, """
-                {"prompts":{"planningStrategyStageFile":"   "}}
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } },
+                  "prompts": { "planningStrategyStageFile": "   " }
+                }
                 """, StandardCharsets.UTF_8);
 
         AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         loader.load();
 
-        assertTrue(loader.current().isEmpty());
-        assertEquals(1L, loader.promptReloadFailureCount());
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
-    void load_shouldRejectAmbiguousBodyAndFileAndExposeMetric() throws Exception {
+    void load_shouldKeepInlineBodyWhenBodyAndFileAreBothPresent() throws Exception {
         String authorityText = authorityText("prompts/todo/planning_strategy_stage.txt");
         Path promptFile = tempDir.resolve("planning_strategy_stage.txt");
         Files.writeString(promptFile, authorityText, StandardCharsets.UTF_8);
         ObjectMapper mapper = new ObjectMapper();
         var root = mapper.createObjectNode();
+        var runtime = root.putObject("runtime").putObject("scheduler");
+        runtime.put("newRunSchedulerVersion", "DUAL_POOL_V2");
         var promptsNode = root.putObject("prompts");
         promptsNode.put("planningStrategyStage", authorityText);
         promptsNode.put("planningStrategyStageFile", promptFile.toString());
@@ -552,9 +557,12 @@ class AgentLlmLocalConfigLoaderTest {
         ReflectionTestUtils.setField(loader, "meterRegistry", meterRegistry);
         loader.load();
 
-        assertTrue(loader.current().isEmpty(), "歧义候选不能成为当前快照");
-        assertEquals(1L, loader.promptReloadFailureCount());
-        assertEquals(1.0D, meterRegistry.counter(
+        var local = loader.current().orElseThrow();
+        assertEquals("DUAL_POOL_V2", local.getRuntime().getScheduler().getNewRunSchedulerVersion());
+        assertEquals(authorityText, local.getPrompts().getPlanningStrategyStage());
+        assertEquals(promptFile.toString(), local.getPrompts().getPlanningStrategyStageFile());
+        assertEquals(0L, loader.promptReloadFailureCount());
+        assertEquals(0.0D, meterRegistry.counter(
                 "agent.prompt.config.reload.failures", "reason", "ambiguous_body_and_file").count());
     }
 
@@ -575,23 +583,60 @@ class AgentLlmLocalConfigLoaderTest {
         loader.load();
 
         var prompts = loader.current().orElseThrow().getPrompts();
-        assertEquals(authorityText, prompts.getFinanceMethodResolverSystemPrompt());
+        assertNull(prompts.getFinanceMethodResolverSystemPrompt());
         assertNull(prompts.getFinanceMethodResolverSystemPromptFile());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
-    void load_shouldRejectMissingPromptFileInsteadOfSubmittingBlankSnapshot() throws Exception {
+    void load_shouldKeepRestOfConfigWhenPromptLocalFilesAreMissing() throws Exception {
         Path configFile = tempDir.resolve("agent-llm.local.json");
         Files.writeString(configFile, """
-                {"prompts":{"dagReactSystemPrompt":"file:missing/dag.txt"}}
+                {
+                  "defaultEndpoint": "openrouter",
+                  "defaultModel": "openai/gpt-5.2",
+                  "endpoints": {
+                    "openrouter": {
+                      "baseUrl": "https://openrouter.example/v1",
+                      "apiKey": "test-key",
+                      "models": { "openai/gpt-5.2": { "displayName": "GPT" } }
+                    }
+                  },
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } },
+                  "prompts": {
+                    "agentRunSystemPrompt": "file:prompts/missing/agent_run_system.txt",
+                    "dagReactSystemPrompt": "file:missing/dag.txt",
+                    "pythonRefineRequirementsFile": "prompts/python/python_refine_requirements.txt",
+                    "datasetFieldSpecsFile": "prompts/python/dataset_field_specs.json",
+                    "financeMethodResolverSystemPromptFile": "file:prompts/finance/missing.txt"
+                  }
+                }
                 """, StandardCharsets.UTF_8);
 
         AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         loader.load();
 
-        assertTrue(loader.current().isEmpty());
-        assertEquals(1L, loader.promptReloadFailureCount());
+        var local = loader.current().orElseThrow();
+        assertEquals("openrouter", local.getDefaultEndpoint());
+        assertEquals("openai/gpt-5.2", local.getDefaultModel());
+        assertEquals("https://openrouter.example/v1",
+                local.getEndpoints().get("openrouter").getBaseUrl());
+        assertEquals("DUAL_POOL_V2",
+                local.getRuntime().getScheduler().getNewRunSchedulerVersion());
+        assertNull(local.getPrompts().getAgentRunSystemPrompt());
+        assertNull(local.getPrompts().getDagReactSystemPrompt());
+        assertEquals("prompts/python/python_refine_requirements.txt",
+                local.getPrompts().getPythonRefineRequirementsFile());
+        assertEquals("prompts/python/dataset_field_specs.json",
+                local.getPrompts().getDatasetFieldSpecsFile());
+        assertEquals("file:prompts/finance/missing.txt",
+                local.getPrompts().getFinanceMethodResolverSystemPromptFile());
+        assertTrue(local.getPrompts().getPythonRefineRequirements() == null
+                || local.getPrompts().getPythonRefineRequirements().isEmpty());
+        assertTrue(local.getPrompts().getDatasetFieldSpecs() == null
+                || local.getPrompts().getDatasetFieldSpecs().isEmpty());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
@@ -648,11 +693,17 @@ class AgentLlmLocalConfigLoaderTest {
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         loader.load();
 
-        AgentPromptService promptService = new AgentPromptService(new AgentLlmProperties(), loader);
-        String template = promptService.financeMethodResolverSystemPromptTemplate();
+        assertNull(loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPrompt());
+        assertEquals("file:prompts/finance/finance_method_resolver_system.txt",
+                loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPromptFile());
+
+        VersionedModelTestFixture versioned = new VersionedModelTestFixture();
+        versioned.put("financeMethodResolverSystemPrompt", localTemplate, "RESOLVER_CATALOG");
+        AgentPromptService promptService = versioned.promptService(new AgentLlmProperties(), loader);
+        String template = promptService.financeMethodResolverSystemPromptVersion().body();
         assertEquals(localTemplate, template);
 
-        String rendered = promptService.financeMethodResolverSystemPrompt("COMPACT-CATALOG");
+        String rendered = promptService.financeMethodResolverSystemPromptText("COMPACT-CATALOG").text();
         assertTrue(rendered.contains("金融方法建议器"));
         assertTrue(rendered.contains("COMPACT-CATALOG"));
         assertFalse(rendered.contains("{{RESOLVER_CATALOG}}"));
@@ -698,7 +749,7 @@ class AgentLlmLocalConfigLoaderTest {
         AgentLlmResolver.ResolvedLlm resolved = new AgentLlmResolver.ResolvedLlm(
                 "e2e-endpoint", "https://e2e.example.com/v1", "e2e-model", "key", "", java.util.List.of(), null);
         org.mockito.Mockito.when(aiServiceFactory.resolveLlm("e2e-endpoint", "e2e-model")).thenReturn(resolved);
-        org.mockito.Mockito.when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        org.mockito.Mockito.when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList(),
                 org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyInt()))
                 .thenReturn(versioned.archived(chatModel, "e2e-endpoint"));
@@ -721,11 +772,8 @@ class AgentLlmLocalConfigLoaderTest {
         assertEquals(expectedDigest, ok.resolverPromptVersion());
         assertEquals(localTemplate, promptService.financeMethodResolverSystemPromptVersion().body());
 
-        byte[] classpathBytes;
-        try (java.io.InputStream is = getClass().getResourceAsStream(
-                "/prompts/finance/finance_method_resolver_system.txt")) {
-            classpathBytes = is == null ? new byte[0] : is.readAllBytes();
-        }
+        byte[] classpathBytes = PromptBatchBodies.loadResource(
+                "prompts/finance/finance_method_resolver_system.txt").getBytes(StandardCharsets.UTF_8);
         String classpathDigest = java.util.HexFormat.of().formatHex(
                 java.security.MessageDigest.getInstance("SHA-256").digest(classpathBytes));
         assertEquals(classpathDigest, ok.resolverPromptVersion(),
@@ -911,7 +959,8 @@ class AgentLlmLocalConfigLoaderTest {
         var local = loader.current().orElseThrow();
         assertEquals("file:prompts/todo/dag_mode_guidance.txt",
                 local.getPrompts().getDagModeGuidancePromptFile());
-        assertEquals(authorityText, local.getPrompts().getDagModeGuidancePrompt());
+        assertNull(local.getPrompts().getDagModeGuidancePrompt());
+        assertEquals(0L, loader.promptReloadFailureCount());
     }
 
     @Test
@@ -1422,7 +1471,7 @@ class AgentLlmLocalConfigLoaderTest {
                 "local-endpoint", "https://local.example.com/v1", "local-model", "key", "", java.util.List.of(), null);
         org.mockito.Mockito.when(aiServiceFactory.resolveLlm(
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenReturn(resolved);
-        org.mockito.Mockito.when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        org.mockito.Mockito.when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList(),
                 org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyInt()))
                 .thenReturn(versioned.archived(chatModel, "local-endpoint"));
@@ -1587,7 +1636,7 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     private static String authorityText(String path) {
-        String text = PromptFileLoader.load(path);
+        String text = PromptBatchBodies.loadResource(path);
         assertFalse(text.isBlank(), "测试所需权威 Prompt 必须存在: " + path);
         return text;
     }

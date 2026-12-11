@@ -7,7 +7,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRunMessage;
-import world.willfrog.agent.platform.util.PromptFileLoader;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
@@ -32,7 +31,7 @@ class AgentContextCompressorPromptAuthorityTest {
     @Test
     void summarySystemPrompt_shouldRenderSelectedVersionWithOnlyDynamicLimitInJava() {
         var versioned = new VersionedModelTestFixture();
-        String template = PromptFileLoader.load("prompts/agent/follow_up_summary_system.txt");
+        String template = PromptBatchBodies.loadResource("prompts/agent/follow_up_summary_system.txt");
         versioned.put("followUpSummarySystemPrompt", template, "maxChars");
         versioned.putImported("followUpSummaryDialogue");
         AgentLlmProperties properties = new AgentLlmProperties();
@@ -51,7 +50,7 @@ class AgentContextCompressorPromptAuthorityTest {
         var route = new AgentLlmResolver.ResolvedLlm("summary-endpoint", "https://example.invalid", "summary-model",
                 "fixture-key", null, List.of(), 256);
         when(factory.resolveLlm("summary-endpoint", "summary-model")).thenReturn(route);
-        when(factory.buildArchivedChatModelWithTemperature(eq(route), anyDouble()))
+        when(factory.buildChatModelWithTemperature(eq(route), anyDouble()))
                 .thenReturn(versioned.archived(model, "summary-endpoint"));
         when(model.chat(anyList())).thenReturn(ChatResponse.builder().aiMessage(new AiMessage("摘要结果")).build());
         AgentContextCompressor compressor = new AgentContextCompressor(factory, loader, properties);
@@ -74,15 +73,9 @@ class AgentContextCompressorPromptAuthorityTest {
 
         assertEquals(template.replace("{{maxChars}}", "321"), rendered);
         assertFalse(rendered.contains("{{maxChars}}"), "动态字符上限占位符必须完全渲染");
-        assertEquals("followUpSummarySystemPrompt", versioned.saved.get(0).sources().parts().get(0).versions().get(0).promptId());
 
         history.setRole(AgentRunMessage.ROLE_SYSTEM);
         assertEquals(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                assertThrows(ModelSendBlockedException.class,
-                        () -> compressor.buildCompressedContext(List.of(history), "新问题")).code());
-        history.setRole(AgentRunMessage.ROLE_USER);
-        versioned.rejectSave = true;
-        assertEquals(ModelSendBlocked.MODEL_INPUT_UNCONFIRMED,
                 assertThrows(ModelSendBlockedException.class,
                         () -> compressor.buildCompressedContext(List.of(history), "新问题")).code());
         verify(model, times(1)).chat(anyList());

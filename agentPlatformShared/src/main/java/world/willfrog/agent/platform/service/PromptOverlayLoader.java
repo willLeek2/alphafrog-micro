@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>Nacos 推送的 {@code agent-prompt-overlay.json} 通过此组件生效：
  * 配置中心把覆盖文档写入进程内内存快照，本组件消费快照后交给
  * {@link PromptAuthority#applyOverlay} 叠加成生效版本，全程不需要重启服务。
+ * 指纹与叠加基准来自进程默认集合，不来自仓库批次清单。
  * 内存快照才是生效来源；本地文件只是磁盘缓存。</p>
  *
  * <h2>覆盖文档格式（formatVersion 1）</h2>
@@ -52,7 +53,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * }</pre>
  * <p>版本指纹沿用权威体系的整体摘要：叠加后重算，与默认版本指纹可直接比对；
  * Nacos 自身的版本号只是传输元数据。文档缺失、为空或任一加载校验不过时，
- * 保持当前生效版本不变；内存快照或本地文件被删除视为覆盖撤下，回落 classpath 默认版本。
+ * 保持当前生效版本不变；内存快照或本地文件被删除视为覆盖撤下，回落进程默认集合。
  * 内容未变时仍用已加载的原始字节续期副本状态，不读磁盘。</p>
  *
  * <p>解析走 {@code JsonNode} 字面量键，不绑定 POJO 字段名。应用 ObjectMapper
@@ -254,6 +255,7 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
                 byte[] bytes = Files.readAllBytes(path);
                 OverlayDocument document = parse(bytes);
                 PromptAuthority authority = PromptAuthority.shared();
+                ensureProcessDefaultBase(authority);
                 warnOnBaseDrift(document.baseBundleDigest, authority);
                 applyOverlayDocument(document, bytes, authority);
                 loadedPath = path.toString();
@@ -296,6 +298,7 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
             try {
                 OverlayDocument document = parse(bytes);
                 PromptAuthority authority = PromptAuthority.shared();
+                ensureProcessDefaultBase(authority);
                 warnOnBaseDrift(document.baseBundleDigest, authority);
                 applyOverlayDocument(document, bytes, authority);
                 state = new OverlayState(
@@ -321,6 +324,23 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
                 markReloadFailure("overlay_read_failed");
                 log.error("Failed to parse in-memory prompt overlay", e);
             }
+        }
+    }
+
+    /**
+     * 覆盖叠加的基线是进程默认集合。默认集合尚未读到时拒绝本次覆盖，
+     * 保留上一次成功结果；从未成功过则新根运行按覆盖无法确认失败。
+     */
+    private void ensureProcessDefaultBase(PromptAuthority authority) {
+        if (authority.hasLoadedBase()) {
+            return;
+        }
+        try {
+            ProcessDefaultPromptCatalog.ensureBaseLoaded();
+        } catch (RuntimeException failure) {
+            throw new PromptConfigurationException(
+                    "prompt_source_missing",
+                    "覆盖叠加缺少进程默认集合");
         }
     }
 
@@ -410,7 +430,7 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     }
 
     /**
-     * 内存快照里已经没有这份 dataId，且当前覆盖仍在生效时，回落到 classpath 默认版本。
+     * 内存快照里已经没有这份 dataId，且当前覆盖仍在生效时，回落到进程默认集合。
      * 在途运行持有的 {@link FrozenPromptOverlay} 不受影响。
      */
     private void fallBackToDefaultIfApplied() {
@@ -427,7 +447,10 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     }
 
     private void clearOverlayStateUnlocked() {
-        PromptAuthority.shared().clearOverlay();
+        PromptAuthority authority = PromptAuthority.shared();
+        if (authority.hasLoadedBase()) {
+            authority.clearOverlay();
+        }
         loadedPath = "";
         loadedLastModified = Long.MIN_VALUE;
         loadedBytes = new byte[0];

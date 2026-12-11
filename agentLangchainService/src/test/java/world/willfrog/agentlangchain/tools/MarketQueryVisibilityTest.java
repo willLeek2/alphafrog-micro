@@ -3,15 +3,18 @@ package world.willfrog.agentlangchain.tools;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.service.MarketQueryTexts;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class MarketQueryVisibilityTest {
 
     @AfterEach
@@ -53,17 +56,13 @@ class MarketQueryVisibilityTest {
                 .findFirst()
                 .orElseThrow()
                 .description();
-        assertFalse(containsMarketWords(stock));
-        assertFalse(stock.contains("queryMarketDb"));
-        assertFalse(stock.contains("executeQuery"));
-        assertTrue(stock.contains("关键词"));
+        assertEquals("原说明", stock);
         assertTrue(visible.stream()
                 .filter(spec -> "executePython".equals(spec.name()))
                 .findFirst()
                 .orElseThrow()
                 .description()
                 .equals("保持"));
-        assertFalse(containsMarketWords(MarketQueryTexts.hiddenCapability("searchStock")));
     }
 
     @Test
@@ -82,13 +81,5 @@ class MarketQueryVisibilityTest {
         assertTrue(admin.stream().anyMatch(spec -> "queryDataset".equals(spec.name())));
         AgentContext.clear();
         assertFalse(AgentContext.getMarketQueryVisible());
-    }
-
-    private static boolean containsMarketWords(String text) {
-        return text.contains("market_db")
-                || text.contains("market_tables")
-                || text.contains("market_schema")
-                || text.contains("行情库")
-                || text.contains("管理员");
     }
 }
