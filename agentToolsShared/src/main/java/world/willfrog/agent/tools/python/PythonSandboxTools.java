@@ -472,6 +472,8 @@ public class PythonSandboxTools {
                     platformDatasets = resolvePlatformObjects(
                             runId, flexibleDatasets.unmountedPlatformObjectIds(), pinnedCachePaths);
                 } catch (PlatformObjectResolutionException resolutionFailure) {
+                    // 首次挂载失败与恢复失败共用同一指标：错误码取本次解析失败的 code。
+                    emitSandboxToolTotal(toolStartMs, "ERROR", resolutionFailure.code());
                     return fail("executePython", resolutionFailure.code(),
                             resolutionFailure.getMessage(), resolutionFailure.details());
                 }

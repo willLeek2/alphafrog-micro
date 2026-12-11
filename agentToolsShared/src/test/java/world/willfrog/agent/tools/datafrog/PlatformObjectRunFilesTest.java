@@ -1,5 +1,6 @@
 package world.willfrog.agent.tools.datafrog;
 
+import org.apache.dubbo.rpc.RpcException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,6 +15,9 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -87,6 +91,9 @@ class PlatformObjectRunFilesTest {
                 () -> PlatformObjectRunFiles.ensurePresent(cache, List.of(entry), new ArrayList<>()));
         assertEquals(PlatformObjectRestoreException.CODE_UNAVAILABLE, failure.errorCode());
         assertEquals(PlatformObjectRestoreException.UNCACHED_COPY_REMOVED, failure.getMessage());
+        assertEquals("ds_big", failure.details().get("object_id"));
+        assertFalse(failure.details().containsKey("registered_path"),
+                "错误详情不应再携带本地路径: " + failure.details());
         assertEquals(0, cache.sandboxCopyPinCount(first));
         assertEquals(1, downloadCount.get());
     }
@@ -105,6 +112,55 @@ class PlatformObjectRunFilesTest {
                 () -> PlatformObjectRunFiles.ensurePresent(cache, List.of(entry), new ArrayList<>()));
         assertEquals(PlatformObjectRestoreException.CODE_UNAVAILABLE, failure.errorCode());
         assertTrue(failure.getMessage().contains("object version no longer exists"));
+        assertEquals("ds_a", failure.details().get("object_id"));
+        assertFalse(failure.details().containsKey("registered_path"));
+    }
+
+    @Test
+    void checksumMismatchUsesDedicatedCodeWithBothChecksums() throws Exception {
+        // 登记目录的摘要是 aaa，远端返回的卡上摘要是 bbb：校验不一致必须 fail-closed 拒绝。
+        stubDownload("ds_mismatch", 1, "bbb", "h,v\n1,2\n");
+        Path registered = root.resolve("platform_objects").resolve("ds_mismatch")
+                .resolve("v1-aaa").resolve("data.csv");
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forPlatformObject(
+                1, "ds_mismatch", registered.toString(), "UNCERTAIN", "data.csv");
+        PlatformObjectRestoreException failure = assertThrows(PlatformObjectRestoreException.class,
+                () -> PlatformObjectRunFiles.ensurePresent(cache, List.of(entry), new ArrayList<>()));
+        assertEquals(PlatformObjectRestoreException.CODE_CHECKSUM_MISMATCH, failure.errorCode());
+        assertEquals("aaa", failure.details().get("expected_checksum"));
+        assertEquals("bbb", failure.details().get("actual_checksum"));
+        assertEquals("ds_mismatch", failure.details().get("object_id"));
+        assertFalse(failure.details().containsKey("registered_path"));
+    }
+
+    @Test
+    void rpcFailureIsWrappedAsMountUnavailableWithObjectId() throws Exception {
+        when(client.readAllObjectData(eq("ds_rpc"), eq(1), any()))
+                .thenThrow(new RpcException("DataFrog RPC 调用超时"));
+        Path registered = root.resolve("platform_objects").resolve("ds_rpc")
+                .resolve("v1-aaa").resolve("data.csv");
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forPlatformObject(
+                1, "ds_rpc", registered.toString(), "UNCERTAIN", "data.csv");
+        PlatformObjectRestoreException failure = assertThrows(PlatformObjectRestoreException.class,
+                () -> PlatformObjectRunFiles.ensurePresent(cache, List.of(entry), new ArrayList<>()));
+        assertEquals(PlatformObjectRestoreException.CODE_UNAVAILABLE, failure.errorCode());
+        assertTrue(failure.getMessage().contains("DataFrog RPC 调用超时"));
+        assertEquals("ds_rpc", failure.details().get("object_id"));
+        assertFalse(failure.details().containsKey("registered_path"));
+        assertInstanceOf(RpcException.class, failure.getCause());
+    }
+
+    @Test
+    void otherRuntimeFailurePropagatesUnwrapped() throws Exception {
+        NullPointerException unexpected = new NullPointerException("unexpected programmer error");
+        when(client.readAllObjectData(eq("ds_bug"), eq(1), any())).thenThrow(unexpected);
+        Path registered = root.resolve("platform_objects").resolve("ds_bug")
+                .resolve("v1-aaa").resolve("data.csv");
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forPlatformObject(
+                1, "ds_bug", registered.toString(), "UNCERTAIN", "data.csv");
+        NullPointerException thrown = assertThrows(NullPointerException.class,
+                () -> PlatformObjectRunFiles.ensurePresent(cache, List.of(entry), new ArrayList<>()));
+        assertSame(unexpected, thrown, "非缓存预期异常的运行时错误必须原样抛出");
     }
 
     private void stubOversizedDownload(String objectId, int version, String checksum, String csvBody) {

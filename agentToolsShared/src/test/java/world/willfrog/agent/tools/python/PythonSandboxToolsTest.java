@@ -10,11 +10,14 @@ import org.mockito.ArgumentCaptor;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
+import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
+import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
+import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskResultRequest;
@@ -24,6 +27,7 @@ import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.TaskStatusResponse;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -34,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -552,5 +557,75 @@ class PythonSandboxToolsTest {
         assertEquals(originalId, captor.getValue().getDatasetIdsList().get(0));
         verify(loadToolGuide, never()).loadToolGuide(anyString());
         verify(loadToolGuide, times(0)).loadToolGuide(anyString());
+    }
+
+    @Test
+    void firstMountFailureReportsToolTotalWithResolutionCode() throws Exception {
+        when(registry.listDatasetNumbers("run-test")).thenReturn(List.of());
+        when(registry.listManifestNumbers("run-test")).thenReturn(List.of());
+        when(registry.snapshot("run-test")).thenReturn(AgentRunDatasetSnapshot.empty());
+        DebugObservabilityService observability = enableObservability();
+
+        String result = tools.executePython("print(1)", "ds_unwired_channel", null, null, null);
+        JsonNode root = mapper.readTree(result);
+        assertFalse(root.path("ok").asBoolean(), root.toString());
+        assertEquals("PLATFORM_OBJECT_CHANNEL_UNAVAILABLE", root.path("error").path("code").asText());
+
+        Map<String, Object> total = toolTotalPayload(observability);
+        assertEquals("ERROR", total.get("status"));
+        assertEquals("PLATFORM_OBJECT_CHANNEL_UNAVAILABLE", total.get("errorCategory"),
+                "首次挂载失败应上报与错误信封一致的错误码");
+        verify(sandboxService, never()).createTask(any());
+    }
+
+    @Test
+    void uncachedPlatformObjectMissingFileReturnsRemountHintAtToolLayer() throws Exception {
+        java.nio.file.Path uncachedCsv = tempDir.resolve("platform_objects").resolve("ds_big")
+                .resolve("uncached-aaaa").resolve("data.csv");
+        java.nio.file.Files.createDirectories(uncachedCsv.getParent());
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forPlatformObject(
+                1, "ds_big", uncachedCsv.toString(), "UNCERTAIN", "data.csv");
+        when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
+        when(registry.listManifestNumbers("run-test")).thenReturn(List.of());
+        when(registry.findDatasetByNumber("run-test", 1)).thenReturn(Optional.of(entry));
+        when(registry.snapshot("run-test"))
+                .thenReturn(new AgentRunDatasetSnapshot(List.of(entry), List.of()));
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "platformObjectContentCache", mock(PlatformObjectContentCache.class));
+        DebugObservabilityService observability = enableObservability();
+
+        String result = tools.executePython("print(1)", "1", null, null, null);
+        JsonNode root = mapper.readTree(result);
+        assertFalse(root.path("ok").asBoolean(), root.toString());
+        assertEquals("PLATFORM_OBJECT_UNAVAILABLE", root.path("error").path("code").asText());
+        assertEquals("超过上限的对象副本已被清理，需要重新挂载",
+                root.path("error").path("message").asText());
+        assertEquals("ds_big", root.path("error").path("details").path("object_id").asText());
+        assertFalse(root.path("error").path("details").has("registered_path"),
+                "错误详情不应再携带本地路径: " + root.path("error"));
+
+        Map<String, Object> total = toolTotalPayload(observability);
+        assertEquals("ERROR", total.get("status"));
+        assertEquals("PLATFORM_OBJECT_UNAVAILABLE", total.get("errorCategory"),
+                "恢复失败应上报 restoreFailure.errorCode()");
+        verify(sandboxService, never()).createTask(any());
+    }
+
+    private DebugObservabilityService enableObservability() {
+        DebugObservabilityService observability = mock(DebugObservabilityService.class);
+        when(observability.isEnabled()).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "debugObservabilityService", observability);
+        return observability;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> toolTotalPayload(DebugObservabilityService observability) {
+        ArgumentCaptor<Map<String, Object>> payloads = ArgumentCaptor.forClass(Map.class);
+        verify(observability, atLeastOnce()).emit(payloads.capture());
+        return payloads.getAllValues().stream()
+                .filter(payload -> "sandbox_tool_total".equals(payload.get("eventType")))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("没有上报 sandbox_tool_total 指标"));
     }
 }

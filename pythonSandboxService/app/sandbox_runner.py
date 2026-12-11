@@ -458,17 +458,16 @@ def _prepare_task_workspace(
     paths_dataset_csv: str | None = None,
     path_manifest_csv: str | None = None,
 ) -> str:
-    """Create task-scoped workspace and copy datasets. Returns the task workspace path.
+    """创建任务专属工作区并复制数据集，返回任务工作区路径。
 
-    260808-finance-methodspec-v5 work package D (codex (A) plan 2026-08-08 23:06):
-    the container-global ``<workdir>/runtime-environment.json`` is written once
-    per container by ``initialize_runtime_environment()`` and shared by every
-    task in that container. Sitecustomize.py no longer overrides
-    ``AF_RUNTIME_ENVIRONMENT_FILE`` per task because concurrent tasks would
-    race on the same global sitecustomize.py (and the cleanup path deleted
-    it under their feet). Dynamic-install safety is enforced at config
-    validation time (container_max_concurrency == 1), so concurrent tasks
-    cannot mutate the shared venv out from under each other.
+    需求 02 合入后每个任务新建一次性容器，容器内只有当前任务在运行：
+    ``<workdir>/runtime-environment.json`` 由
+    ``initialize_runtime_environment()`` 在每个容器里写一次，天然只属于
+    当前任务；Sitecustomize.py 也不再按任务覆盖
+    ``AF_RUNTIME_ENVIRONMENT_FILE``。因此不存在多个任务并发读写同一份
+    容器全局运行环境的竞态。实际并发由启动环境变量
+    ``AF_SANDBOX_MAX_CONCURRENCY`` 决定；``container_max_concurrency``
+    不再参与运行时调度，只在创建容器时参与启动配置校验。
     """
     task_workspace = f"{config.workspace_root}/{task_id}"
     task_input = f"{task_workspace}/input"

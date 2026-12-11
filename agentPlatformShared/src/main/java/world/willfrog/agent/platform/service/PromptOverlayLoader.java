@@ -203,6 +203,11 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
         return dataId == null || dataId.isBlank() ? DATA_ID : dataId;
     }
 
+    /** 内存来源在状态键里的路径标识；内存分支没有磁盘路径可用。 */
+    private String memoryPathIdentifier() {
+        return "nacos-memory:" + resolvedDataId();
+    }
+
     private void requireMemoryConfigsWhenNacosEnabled() {
         if (nacosEnabled && nacosMemoryConfigs == null) {
             throw new IllegalStateException(
@@ -282,6 +287,9 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
     private void applyMemoryBytes(byte[] bytes) {
         synchronized (reloadLock) {
             if (Arrays.equals(loadedBytes, bytes)) {
+                // 内容没变时也要把来源路径改回内存标识：此前可能刚从文件分支加载过同一份字节，
+                // 否则状态键会继续上报上一次的文件路径。
+                loadedPath = memoryPathIdentifier();
                 reportState(loadedBytes);
                 return;
             }
@@ -297,6 +305,8 @@ public class PromptOverlayLoader implements ApplicationListener<NacosLocalConfig
                         document.prompts().size(),
                         document.toolDescriptions().size(),
                         Instant.now());
+                // 内存分支没有磁盘路径；上报内存来源标识，避免状态键沿用上一次文件路径或空串。
+                loadedPath = memoryPathIdentifier();
                 reportState(bytes);
                 if (state.applied()) {
                     log.info("Applied prompt overlay from memory: promptEntries={} toolDescriptionEntries={} effectiveDigest={}",

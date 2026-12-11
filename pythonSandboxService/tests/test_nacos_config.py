@@ -908,19 +908,78 @@ class StartNacosListenerChainTest(NacosConfigTest):
         )
         self.assertEqual(client.get_config_calls, [(self.MAIN_ID, self.GROUP)])
 
-    def test_delete_cwd_nacos_sdk_cache_removes_snapshot_and_data(self) -> None:
+    def test_delete_cwd_nacos_sdk_cache_removes_only_candidate_files(self) -> None:
         import tempfile
 
+        data_id = "lane-demo.python-sandbox.json"
+        group = "alphafrog-beta-config"
+        namespace = "beta-ns"
+        candidate = self.nacos_module._nacos_sdk_cache_file_name(
+            data_id, group, namespace
+        )
         with tempfile.TemporaryDirectory() as tmp:
             snapshot = Path(tmp) / "nacos-data" / "snapshot"
             data = Path(tmp) / "nacos-data" / "data"
             snapshot.mkdir(parents=True)
             data.mkdir(parents=True)
-            (snapshot / "x").write_text("1", encoding="utf-8")
+            candidate_files = [snapshot / candidate, data / candidate]
+            other_files = [
+                snapshot / "python-sandbox.json+other-group+",
+                data / "python-sandbox.json+other-group+",
+                snapshot / "lane-demo.python-sandbox.json+alphafrog-beta-config+other-ns",
+                data / "nested" / "keep.txt",
+            ]
+            for path in [*candidate_files, *other_files]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("cached", encoding="utf-8")
             with mock.patch.object(self.nacos_module.Path, "cwd", return_value=Path(tmp)):
-                self.nacos_module._delete_cwd_nacos_sdk_cache()
-            self.assertFalse(snapshot.exists())
-            self.assertFalse(data.exists())
+                self.nacos_module._delete_cwd_nacos_sdk_cache(
+                    data_id, group, namespace
+                )
+            for path in candidate_files:
+                self.assertFalse(path.exists(), path)
+            for path in other_files:
+                self.assertTrue(path.exists(), path)
+                self.assertEqual(path.read_text(encoding="utf-8"), "cached")
+            # 其它缓存文件还在，目录本身不能被整个删掉。
+            self.assertTrue(snapshot.is_dir())
+            self.assertTrue(data.is_dir())
+
+    def test_get_config_clearing_sdk_cache_deletes_candidate_before_fetch(self) -> None:
+        import tempfile
+
+        data_id = "python-sandbox.json"
+        group = "alphafrog-beta-config"
+        namespace = ""
+        candidate = self.nacos_module._nacos_sdk_cache_file_name(
+            data_id, group, namespace
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "nacos-data" / "snapshot"
+            data = Path(tmp) / "nacos-data" / "data"
+            snapshot.mkdir(parents=True)
+            data.mkdir(parents=True)
+            candidate_files = [snapshot / candidate, data / candidate]
+            other_file = snapshot / "other.json+other-group+"
+            for path in [*candidate_files, other_file]:
+                path.write_text("cached", encoding="utf-8")
+            seen_at_fetch = []
+
+            def fake_get_config(fetch_data_id, fetch_group):
+                self.assertEqual(fetch_data_id, data_id)
+                self.assertEqual(fetch_group, group)
+                seen_at_fetch.append([path.exists() for path in candidate_files])
+                return "content"
+
+            with mock.patch.object(self.nacos_module.Path, "cwd", return_value=Path(tmp)):
+                wrapped = self.nacos_module._get_config_clearing_sdk_cache(
+                    fake_get_config, namespace
+                )
+                self.assertEqual(wrapped(data_id, group), "content")
+            self.assertEqual(seen_at_fetch, [[False, False]])
+            for path in candidate_files:
+                self.assertFalse(path.exists(), path)
+            self.assertTrue(other_file.exists())
 
     def test_three_disconnect_recoveries_keep_one_supervisor_and_stable_watchers(self) -> None:
         contents = {self.MAIN_ID: json.dumps({"stdoutMaxBytes": 3333})}

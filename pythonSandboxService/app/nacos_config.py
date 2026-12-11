@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -71,30 +70,26 @@ def _derive_source_revision(payload: Mapping[str, object]) -> str:
 
 
 class DynamicSandboxConfig:
-    """Mutable holder for config values that may be updated at runtime.
+    """运行时可变配置的持有者。
 
-    The base ``SandboxConfig`` dataclass is frozen and loaded once at startup.
-    Values that need Nacos hot-reload are mirrored here; new container workers
-    pick up the current value when they are created.
+    基础 ``SandboxConfig`` 数据类在启动时加载一次后冻结；需要从 Nacos
+    热加载的值镜像在这里。
 
-    Whole-object semantics (Spec §7.2, contract §13):
-      - A complete, immutable last-known-good snapshot is always retained.
-      - An incoming payload is applied only if the ENTIRE payload validates
-        (JSON object; every present known key has a valid type/range). Any
-        invalid payload keeps the last-known-good wholesale.
-      - Values above the static hard ceilings (``HARD_OUTPUT_LIMIT_CEILINGS``)
-        are clamped DOWN to the ceiling and an event is logged; dynamic config
-        can never raise a limit above its ceiling.
-      - Config load order: application defaults -> whole valid dynamic values
-        -> shrink to code hard ceilings.
-      - Tasks freeze ``output_limits_snapshot()`` at creation time and must
-        not re-read this hot config during execution.
-      - ``containerMaxConcurrency`` greater than 1 is allowed only when
-        dynamic install is off (``skip_environment_setup=True``). Dynamic
-        install still mutates the shared venv, so a second concurrent task
-        in the same container would see a stale environment identity.
-        Existing pool workers keep the slot count they were created with;
-        new workers pick up the current value.
+    需求 02 合入后，每个任务都会新建一次性容器，代码里没有池化工作单元
+    （pool worker）；工作协程只在启动时创建一次，实际并发由启动环境变量
+    ``AF_SANDBOX_MAX_CONCURRENCY`` 决定。``containerMaxConcurrency``
+    动态配置项目前只参与整包配置校验（类型、范围，以及动态安装开启时
+    只接受 1），运行时没有代码读取它的生效值。
+
+    整份对象语义（Spec §7.2，冻结契约 §13）：
+      - 始终保留一份完整、不可变的 last-known-good 快照。
+      - 只有整份 payload 通过校验（JSON 对象；每个出现的已知键类型和范围
+        合法）才会应用；任何非法 payload 都整份保留 last-known-good。
+      - 高于静态硬上限（``HARD_OUTPUT_LIMIT_CEILINGS``）的值会被下调到
+        上限并记录日志；动态配置永远不能把上限抬高到硬上限之上。
+      - 配置加载顺序：应用默认值 -> 整份合法动态值 -> 按代码硬上限缩小。
+      - 任务在创建时冻结 ``output_limits_snapshot()``，执行期间不得重新
+        读取这份热配置。
     """
 
     def __init__(self, config: SandboxConfig) -> None:
@@ -110,8 +105,9 @@ class DynamicSandboxConfig:
         ):
             raise ValueError(
                 "container_max_concurrency must be 1 while dynamic install "
-                "is on (skip_environment_setup=False): the shared venv "
-                "mutation race is still open"
+                "is on (skip_environment_setup=False): the historical "
+                "contract range keeps this value at 1; actual concurrency "
+                "is set by AF_SANDBOX_MAX_CONCURRENCY"
             )
         self._snapshot = self._initial_snapshot(config)
 
@@ -195,8 +191,9 @@ class DynamicSandboxConfig:
             if value > 1 and not self._allows_concurrency_above_one():
                 logger.warning(
                     "DYNAMIC_CONFIG_REJECTED container_max_concurrency=%s: "
-                    "dynamic install is on, shared venv mutation race is "
-                    "still open; keeping %s",
+                    "dynamic install is on, the historical contract range "
+                    "only accepts 1; the dynamic value is not read at "
+                    "runtime; keeping %s",
                     value,
                     old,
                 )
@@ -253,6 +250,10 @@ class DynamicSandboxConfig:
 
         # Phase 1: validate every present known key. Any failure rejects the
         # WHOLE payload (last-known-good retained, nothing partially applied).
+        # 需求 02 合入后每个任务新建一次性容器，运行时没有代码读取
+        # containerMaxConcurrency 的生效值；下面保留的取值域校验只决定
+        # 发布值是否被接受，不影响实际并发（实际并发由启动环境变量
+        # AF_SANDBOX_MAX_CONCURRENCY 决定）。
         errors: list[str] = []
         if KEY_CONTAINER_MAX_CONCURRENCY in payload:
             raw = payload[KEY_CONTAINER_MAX_CONCURRENCY]
@@ -262,7 +263,8 @@ class DynamicSandboxConfig:
                 errors.append(
                     f"containerMaxConcurrency={raw!r} must be 1 while "
                     "dynamic install is on (skip_environment_setup=False): "
-                    "the shared venv mutation race is still open"
+                    "the historical contract range keeps this value at 1 "
+                    "and the dynamic value is not read at runtime"
                 )
         for key in OUTPUT_LIMIT_KEYS:
             if key in payload:
@@ -492,26 +494,45 @@ _listener_watch_data_ids: tuple[str, ...] = ()
 _listener_watch_group: str = ""
 
 
-def _delete_cwd_nacos_sdk_cache() -> None:
-    """Remove Python Nacos SDK snapshot and failover dirs under the cwd.
+def _nacos_sdk_cache_file_name(data_id: str, group: str, namespace: str = "") -> str:
+    """本次候选在 Python Nacos SDK 本地缓存里的文件名。
 
-    ``nacos-sdk-python`` 0.1.14 ``get_config`` reads ``nacos-data/snapshot``
-    and ``nacos-data/data`` relative to the process working directory. The
-    constructor has no ``no_snapshot=True`` argument, so these directories
-    are deleted before each ``get_config``.
+    ``nacos-sdk-python`` 0.1.14 用 ``"+".join([data_id, group, namespace])``
+    生成缓存键，再把它直接当文件名使用。
     """
+    return "+".join((data_id, group, namespace))
+
+
+def _delete_cwd_nacos_sdk_cache(
+    data_id: str,
+    group: str,
+    namespace: str = "",
+) -> None:
+    """只删除本次候选在 Python Nacos SDK 本地缓存里的文件。
+
+    ``nacos-sdk-python`` 0.1.14 的 ``get_config`` 会先读
+    ``nacos-data/data/<data_id>+<group>+<namespace>``（故障转移目录），
+    再读 ``nacos-data/snapshot`` 下的同名缓存；构造函数没有
+    ``no_snapshot=True`` 参数。因此每次 ``get_config`` 前删掉这个候选
+    自己的两份缓存文件，避免读到上次进程留下的旧内容。其它候选（不同
+    data id、group 或 namespace）的缓存文件保持不动，不再整目录删除。
+    """
+    cache_key = _nacos_sdk_cache_file_name(data_id, group, namespace)
     cwd = Path.cwd()
     for name in ("snapshot", "data"):
-        path = cwd / "nacos-data" / name
-        if path.exists():
-            shutil.rmtree(path, ignore_errors=True)
+        path = cwd / "nacos-data" / name / cache_key
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("NACOS_SDK_CACHE_DELETE_FAILED path=%s", path)
 
 
 def _get_config_clearing_sdk_cache(
     get_config: Callable[[str, str], str | None],
+    namespace: str = "",
 ) -> Callable[[str, str], str | None]:
     def wrapped(data_id: str, group: str) -> str | None:
-        _delete_cwd_nacos_sdk_cache()
+        _delete_cwd_nacos_sdk_cache(data_id, group, namespace)
         return get_config(data_id, group)
 
     return wrapped
@@ -683,7 +704,7 @@ def start_nacos_listener(
                         password=password,
                     )
                     _hold_listener_client(client, data_ids, group, None)
-                    safe_get = _get_config_clearing_sdk_cache(client.get_config)
+                    safe_get = _get_config_clearing_sdk_cache(client.get_config, namespace)
                     _apply_resolved_chain_content(
                         dynamic_config, safe_get, data_ids, group
                     )
