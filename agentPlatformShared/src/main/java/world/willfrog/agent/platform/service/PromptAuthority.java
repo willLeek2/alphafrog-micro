@@ -3,7 +3,6 @@ package world.willfrog.agent.platform.service;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
-import world.willfrog.agent.platform.util.PromptFileLoader;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -20,12 +19,12 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 
 /**
- * Q-09 Prompt 权威源：{@code agentPlatformShared} classpath {@code prompts/}。
+ * Prompt 权威源：仓库批次清单 {@code prompt-import/stage2-batch.json}。
  *
- * <p>YAML 和外置目录可以填写与 classpath 不同的合法正文。这个类统一加载关键 Prompt，
+ * <p>YAML 和外置目录可以填写与基线不同的合法正文。这个类统一加载关键 Prompt，
  * 空白正文、未解析的 file 引用和未知字段仍会失败。</p>
  *
- * <p>运行时覆盖：classpath 是默认版本与评审基线；{@link #applyOverlay} 在此之上
+ * <p>运行时覆盖：批次清单是默认版本与评审基线；{@link #applyOverlay} 在此之上
  * 叠加一份已通过加载校验的覆盖（文本字段 + 工具说明），消费方一律读叠加后的生效版本，
  * 覆盖缺失或被清除时自动回到默认版本。</p>
  */
@@ -74,7 +73,7 @@ final class PromptAuthority {
     private static final String DATASET_SPECS_RESOURCE = "prompts/python/dataset_field_specs.json";
     private static final String TOOL_DESCRIPTION_INDEX = "prompts/tools/tool_description_index.json";
     private static final String EXECUTE_PYTHON_DESCRIPTION = "prompts/python/execute_python_tool_description.txt";
-    private static final PromptAuthority SHARED = new PromptAuthority(PromptFileLoader::load, new ObjectMapper());
+    private static final PromptAuthority SHARED = new PromptAuthority(PromptBatchBodies::loadResource, new ObjectMapper());
 
     private final Function<String, String> resourceLoader;
     private final ObjectMapper objectMapper;
@@ -94,6 +93,10 @@ final class PromptAuthority {
 
     static PromptAuthority shared() {
         return SHARED;
+    }
+
+    static Map<String, String> textFieldResources() {
+        return TEXT_FIELDS;
     }
 
     /** 捕获生效正文及classpath辅助资源，供只读导出使用。 */

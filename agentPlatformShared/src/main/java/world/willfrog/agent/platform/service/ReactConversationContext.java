@@ -40,7 +40,7 @@ import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
  * <p>当消息数超过 {@code maxMessages} 时，自动移除最早的非系统消息，
  * 保持上下文窗口在可控范围内。</p>
  *
- * @see AgentPromptService#dynamicContextPrefix()
+ * @see AgentPromptService#dynamicContextPrefixText()
  */
 public class ReactConversationContext {
 

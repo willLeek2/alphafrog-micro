@@ -39,10 +39,11 @@ import static org.mockito.Mockito.withSettings;
 final class VersionedModelTestFixture {
     private final Map<String, PromptVersionBody> versions = new LinkedHashMap<>();
     private final AgentPromptTextReader reader;
+    private final AgentPromptTextReader.RootPrompts root;
     private final AgentModelInputs inputs;
 
     VersionedModelTestFixture() {
-        var root = mock(AgentPromptTextReader.RootPrompts.class, withSettings().mockMaker("mock-maker-inline"));
+        root = mock(AgentPromptTextReader.RootPrompts.class, withSettings().mockMaker("mock-maker-inline"));
         reader = mock(AgentPromptTextReader.class, withSettings().mockMaker("mock-maker-inline")
                 .defaultAnswer(call -> {
                     if (call.getMethod().getName().equals("current")) return root;
@@ -81,14 +82,55 @@ final class VersionedModelTestFixture {
                     return RETURNS_DEFAULTS.answer(call);
                 }));
         inputs = new AgentModelInputs(contexts, client);
+        for (var draft : PromptBootstrapExporter.exportCurrentProcess().classpathBaseline().fragments()) {
+            if (draft.bodyType() == null) {
+                continue;
+            }
+            versions.put(draft.fragment(), new PromptVersionBody(
+                    source(draft.fragment(), draft.purpose()),
+                    draft.bodyType(),
+                    draft.body(),
+                    draft.variables().stream().map(variable ->
+                            new PromptVariableDeclaration(
+                                    variable.name(), variable.required(), variable.allowEmpty(), variable.defaultValue()
+                            )).toList()));
+        }
+        for (String name : java.util.List.of("agentTimeReferenceSystemPrompt", "dynamicContextPrefix",
+                "dagReactToolCapabilitiesSection", "dataFreshnessInstruction")) {
+            try (var stream = VersionedModelTestFixture.class.getResourceAsStream(
+                    "/prompt-fixtures/agent-prompt-service/" + name + ".json")) {
+                if (stream == null) {
+                    throw new AssertionError("缺少夹具 " + name);
+                }
+                var body = new com.fasterxml.jackson.databind.ObjectMapper().readTree(stream);
+                var variables = new java.util.ArrayList<PromptVariableDeclaration>();
+                body.path("variables").forEach(variable -> variables.add(
+                        new PromptVariableDeclaration(
+                                variable.path("name").asText(), variable.path("required").asBoolean(),
+                                variable.path("allowEmpty").asBoolean(),
+                                variable.hasNonNull("defaultValue") ? variable.path("defaultValue").asText() : null)));
+                versions.put(name, new PromptVersionBody(
+                        source(name, body.path("purpose").asText()),
+                        PromptBodyType.valueOf(body.path("bodyType").asText()),
+                        body.path("body").asText(), variables));
+            } catch (java.io.IOException failure) {
+                throw new AssertionError(failure);
+            }
+        }
+        org.mockito.Mockito.lenient().when(root.referenceDate()).thenReturn(java.time.LocalDate.now());
+        org.mockito.Mockito.lenient().when(root.freshness()).thenReturn(null);
     }
 
     PromptVersionBody version(String fragment, String text, String... variables) {
-        return new PromptVersionBody(new PromptVersionSource("test", "shared-fixture-scope", fragment, 7,
-                fragment, "fixture-selection", null, null, "fixture-key", null, fragment, null),
+        return new PromptVersionBody(source(fragment, fragment),
                 variables.length == 0 ? PromptBodyType.FIXED : PromptBodyType.TEMPLATE, text,
                 java.util.Arrays.stream(variables).map(name ->
                         new PromptVariableDeclaration(name, true, true, null)).toList());
+    }
+
+    private static PromptVersionSource source(String fragment, String purpose) {
+        return new PromptVersionSource("test", "shared-fixture-scope", fragment, 7,
+                purpose, "fixture-selection", null, null, "fixture-key", null, fragment, null);
     }
 
     void put(String fragment, String body, String... variables) {
@@ -106,6 +148,10 @@ final class VersionedModelTestFixture {
                     "以下是用户与助手的历史对话：\n\n{{dialogue}}", "dialogue"));
             default -> throw new AssertionError("missing explicit fixture version " + fragment);
         }
+    }
+
+    AgentPromptTextReader.RootPrompts root() {
+        return root;
     }
 
     AgentPromptService promptService() {

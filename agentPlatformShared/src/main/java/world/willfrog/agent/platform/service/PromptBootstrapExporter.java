@@ -277,12 +277,12 @@ public final class PromptBootstrapExporter {
                 new CoverageGap("GUIDES", List.of("agent_guides/python_sandbox.md", "agent_guides/dataset_manifest.md",
                         "agent_guides/execute_python_tips.md", "agent_guides/advanced_market_data.md"),
                         "四份随包指南及/data/agent_guides覆盖未登记在Authority，需要另外捕获实际读取来源"),
-                new CoverageGap("JAVA_INSTRUCTIONS", List.of("AgentPromptService.composeSystemPrompt",
-                        "AgentPromptService.firstNonBlank", "AgentPromptService.pythonRefineDatasetFieldGuide",
+                new CoverageGap("JAVA_INSTRUCTIONS", List.of("AgentPromptService.reactSystemPromptText",
+                        "AgentPromptService.firstNonBlank", "AgentPromptService.pythonRefineDatasetFieldGuideText",
                         "GlobalUserProfileInjector", "ToolRouterToolExecutor", "StructuredPlanningSupport", "ToolCatalogBuilder"),
                         "Java包装、纠正建议及参数说明不在本次资源快照内；清单不宣称穷尽散落指令"),
-                new CoverageGap("UNREGISTERED_RESOURCES", List.of("prompts/search/market_news_query.txt",
-                        "prompts/todo/dag_react_system_default.txt"), "这两个随包资源未进入Authority登记，未作为本次快照正文导出"),
+                new CoverageGap("UNREGISTERED_RESOURCES", List.of("externalInfoService/config/prompts/search/market_news_query.txt"),
+                        "外部信息服务自有检索模板未进入Authority登记，未作为本次快照正文导出"),
                 new CoverageGap("BASELINE_CONSUMER", List.of("AgentContextCompressor.buildSummarySystemPrompt"),
                         "该入口当前直接读取classpath基线，Authority进程生效副本不等于所有消费者已经使用该副本"));
     }

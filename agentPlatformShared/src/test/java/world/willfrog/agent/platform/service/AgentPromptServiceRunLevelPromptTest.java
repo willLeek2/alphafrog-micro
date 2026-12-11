@@ -1,7 +1,6 @@
 package world.willfrog.agent.platform.service;
 
 import org.junit.jupiter.api.Test;
-import world.willfrog.agent.platform.util.PromptFileLoader;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,7 +13,7 @@ class AgentPromptServiceRunLevelPromptTest {
 
     @Test
     void agentRunSystemPromptClasspathFile_shouldRemainCapabilityNeutral() {
-        String prompt = PromptFileLoader.load("prompts/agent/agent_run_system.txt");
+        String prompt = PromptBatchBodies.loadResource("prompts/agent/agent_run_system.txt");
         assertFalse(prompt.isBlank(), "classpath agent_run_system.txt 必须可加载");
         assertFalse(prompt.contains("paths_dataset.csv"),
                 "稳定 System 不得携带只有 executePython 开放时才适用的数据路径规则");
@@ -28,7 +27,7 @@ class AgentPromptServiceRunLevelPromptTest {
 
     @Test
     void agentRunSystemPromptClasspathFile_shouldNotContainOldPaths() {
-        String prompt = PromptFileLoader.load("prompts/agent/agent_run_system.txt");
+        String prompt = PromptBatchBodies.loadResource("prompts/agent/agent_run_system.txt");
         assertFalse(prompt.contains("/sandbox/input/"),
                 "system prompt 不得出现旧 /sandbox/input/ 路径");
         assertFalse(prompt.contains("data.dataset_id"),
@@ -41,7 +40,7 @@ class AgentPromptServiceRunLevelPromptTest {
 
     @Test
     void executePythonToolDescriptionClasspathFile_shouldContainRunLevelInstructions() {
-        String desc = PromptFileLoader.load("prompts/python/execute_python_tool_description.txt");
+        String desc = PromptBatchBodies.loadResource("prompts/python/execute_python_tool_description.txt");
         assertFalse(desc.isBlank(), "classpath execute_python_tool_description.txt 必须可加载");
         assertTrue(desc.contains("agent run-level numbers"),
                 "tool description 必须说明 agent run-level 编号");
@@ -59,7 +58,7 @@ class AgentPromptServiceRunLevelPromptTest {
 
     @Test
     void executePythonToolDescriptionClasspathFile_shouldNotContainOldPaths() {
-        String desc = PromptFileLoader.load("prompts/python/execute_python_tool_description.txt");
+        String desc = PromptBatchBodies.loadResource("prompts/python/execute_python_tool_description.txt");
         assertFalse(desc.contains("/sandbox/input/<dataset_id>"),
                 "tool description 不得出现旧 /sandbox/input/<dataset_id> 路径");
         assertFalse(desc.contains("originalId"),

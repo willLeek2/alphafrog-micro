@@ -59,7 +59,7 @@ import java.util.function.Supplier;
  *
  * <p>讲解材料见 {@code agent-working-docs/code-review/phase2/agent-run-overall/interview-comments-migrated.md}。</p>
  *
- * @see AgentPromptService#currentPrompts() 消费方
+ * @see AgentPromptService 运行时正文入口
  * @see AgentLlmProperties 配置结构定义
  */
 @Component

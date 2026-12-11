@@ -16,7 +16,7 @@ public final class ToolCapabilityPromptRenderer {
     public static String render(AgentPromptService promptService,
                                 List<ToolSpecification> specifications) {
         List<String> names = names(specifications);
-        return names.isEmpty() ? "" : promptService.renderToolCapabilities(names);
+        return names.isEmpty() ? "" : renderText(promptService, specifications).text();
     }
 
     public static PromptText renderText(AgentPromptService promptService, List<ToolSpecification> specifications) {

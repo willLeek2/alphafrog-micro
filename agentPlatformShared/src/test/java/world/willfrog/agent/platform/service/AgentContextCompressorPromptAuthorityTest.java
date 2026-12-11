@@ -7,7 +7,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRunMessage;
-import world.willfrog.agent.platform.util.PromptFileLoader;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
@@ -32,7 +31,7 @@ class AgentContextCompressorPromptAuthorityTest {
     @Test
     void summarySystemPrompt_shouldRenderSelectedVersionWithOnlyDynamicLimitInJava() {
         var versioned = new VersionedModelTestFixture();
-        String template = PromptFileLoader.load("prompts/agent/follow_up_summary_system.txt");
+        String template = PromptBatchBodies.loadResource("prompts/agent/follow_up_summary_system.txt");
         versioned.put("followUpSummarySystemPrompt", template, "maxChars");
         versioned.putImported("followUpSummaryDialogue");
         AgentLlmProperties properties = new AgentLlmProperties();

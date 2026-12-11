@@ -9,7 +9,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
-import world.willfrog.agent.platform.util.PromptFileLoader;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 
 import java.nio.charset.StandardCharsets;
@@ -612,11 +611,17 @@ class AgentLlmLocalConfigLoaderTest {
         ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
         loader.load();
 
-        AgentPromptService promptService = new AgentPromptService(new AgentLlmProperties(), loader);
-        String template = promptService.financeMethodResolverSystemPromptTemplate();
+        assertNull(loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPrompt());
+        assertEquals("file:prompts/finance/finance_method_resolver_system.txt",
+                loader.current().orElseThrow().getPrompts().getFinanceMethodResolverSystemPromptFile());
+
+        VersionedModelTestFixture versioned = new VersionedModelTestFixture();
+        versioned.put("financeMethodResolverSystemPrompt", localTemplate, "RESOLVER_CATALOG");
+        AgentPromptService promptService = versioned.promptService(new AgentLlmProperties(), loader);
+        String template = promptService.financeMethodResolverSystemPromptVersion().body();
         assertEquals(localTemplate, template);
 
-        String rendered = promptService.financeMethodResolverSystemPrompt("COMPACT-CATALOG");
+        String rendered = promptService.financeMethodResolverSystemPromptText("COMPACT-CATALOG").text();
         assertTrue(rendered.contains("金融方法建议器"));
         assertTrue(rendered.contains("COMPACT-CATALOG"));
         assertFalse(rendered.contains("{{RESOLVER_CATALOG}}"));
@@ -685,11 +690,8 @@ class AgentLlmLocalConfigLoaderTest {
         assertEquals(expectedDigest, ok.resolverPromptVersion());
         assertEquals(localTemplate, promptService.financeMethodResolverSystemPromptVersion().body());
 
-        byte[] classpathBytes;
-        try (java.io.InputStream is = getClass().getResourceAsStream(
-                "/prompts/finance/finance_method_resolver_system.txt")) {
-            classpathBytes = is == null ? new byte[0] : is.readAllBytes();
-        }
+        byte[] classpathBytes = PromptBatchBodies.loadResource(
+                "prompts/finance/finance_method_resolver_system.txt").getBytes(StandardCharsets.UTF_8);
         String classpathDigest = java.util.HexFormat.of().formatHex(
                 java.security.MessageDigest.getInstance("SHA-256").digest(classpathBytes));
         assertEquals(classpathDigest, ok.resolverPromptVersion(),
@@ -1552,7 +1554,7 @@ class AgentLlmLocalConfigLoaderTest {
     }
 
     private static String authorityText(String path) {
-        String text = PromptFileLoader.load(path);
+        String text = PromptBatchBodies.loadResource(path);
         assertFalse(text.isBlank(), "测试所需权威 Prompt 必须存在: " + path);
         return text;
     }

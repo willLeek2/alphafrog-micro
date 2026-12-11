@@ -275,6 +275,7 @@ public final class LangchainTestFixtures {
             reader = new AgentPromptTextReader(contexts, runs, json, remote);
             prompts = new AgentPromptService(llmProperties(), new AgentLlmLocalConfigLoader(json),
                     new DefaultPromptVariantSelector(), reader);
+            world.willfrog.agent.platform.context.AgentContext.setRunId(root.getRootId());
             var storage = mock(RacingInputClient.class, org.mockito.Mockito.withSettings().mockMaker("mock-maker-inline"));
             when(storage.boundTo(any())).thenReturn(attempt ->
                     new ModelInputStore.Confirmation(
