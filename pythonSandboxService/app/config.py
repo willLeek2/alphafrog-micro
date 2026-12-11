@@ -61,8 +61,8 @@ HARD_OUTPUT_LIMIT_CEILINGS: dict[str, int] = {
 # validate_af_sandbox_image with identical semantics. They are implemented here
 # (plain stdlib, no pydantic) because scripts/ is not an importable package.
 # The identical semantics are also pinned over the same accept/reject vectors
-# (tests/digest_reference_vectors.py) for the shell entry points
-# (deploy_latest.sh / docker_build.sh via scripts/af_digest_reference.sh).
+# (tests/digest_reference_vectors.py) for the shell entry point
+# (docker_build.sh via scripts/af_digest_reference.sh).
 #
 # A pinned runtime image ref must be EXACTLY ``<repo>@sha256:<64 lowercase
 # hex>``: anchored full match over the ENTIRE string (no leading/trailing

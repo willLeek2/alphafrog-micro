@@ -67,8 +67,7 @@ IMAGE_TAG="${1:-${IMAGE_TAG:-alphafrog-python-sandbox:latest}}"
 #   escape hatch is the explicit, independent dev switch
 #   AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD=true/1 (never implicit): it lets a
 #   structural dev build proceed, but the external digest mapping is then
-#   marked releasable=false and deploy_latest.sh refuses to deploy it unless
-#   the same explicit switch is set there too.
+#   marked releasable=false.
 #   methodSpecIndexDigest is NOT a release input: it is computed from the
 #   canonical index.json bytes (a HARD build material below), so it can never
 #   be missing once the canonical gate passes.
@@ -140,9 +139,8 @@ Runtime target (Spec §12) environment inputs:
 Release gate (fail-closed): missing/placeholder release inputs abort the
 runtime build. The ONLY escape hatch is the explicit dev switch
   AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD=true|1
-which allows a structural dev build but marks it releasable=false
-(deploy_latest.sh refuses non-releasable builds unless the same switch is
-set). The switch is never implicit.
+which allows a structural dev build but marks it releasable=false.
+The switch is never implicit.
 
 Build order: canonical inputs (five-file gate + index digest computed from
 bytes) -> bindings generator (three build products) -> pip install (phase 1)
@@ -344,7 +342,7 @@ build_runtime_image() {
   # the officially supported single-machine mode: the build still runs the
   # import checks, smoke gate and inventory gate, prints the final immutable
   # Image ID for deploy config, and does NOT require the registry release
-  # inputs (base digest / SBOM / external mapping / Tier2a). strict-release
+  # inputs (base digest / SBOM / external mapping). strict-release
   # keeps the full Spec §12 release chain as the build success condition.
   local verify_mode="${AF_SANDBOX_IMAGE_VERIFY_MODE:-local-image-id}"
   case "$verify_mode" in
@@ -443,11 +441,11 @@ build_runtime_image() {
       for incomplete_name in "${incomplete_inputs[@]}"; do
         echo "[pythonSandbox]   - ${incomplete_name} (missing or REPLACE_WITH_... placeholder)" >&2
       done
-      echo "[pythonSandbox] A build with incomplete release inputs is NOT releasable and is refused by" >&2
-      echo "[pythonSandbox] deploy_latest.sh; it must not proceed by default. frog pins the verified" >&2
-      echo "[pythonSandbox] values at release time. For a structural DEV build only, set the explicit" >&2
-      echo "[pythonSandbox] switch AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD=true (or 1); the artifacts are" >&2
-      echo "[pythonSandbox] then marked releasable=false and remain undeployable without that switch." >&2
+      echo "[pythonSandbox] A build with incomplete release inputs is NOT releasable and must not be" >&2
+      echo "[pythonSandbox] deployed by default. frog pins the verified values at release time. For a" >&2
+      echo "[pythonSandbox] structural DEV build only, set the explicit switch" >&2
+      echo "[pythonSandbox] AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD=true (or 1); the artifacts are then" >&2
+      echo "[pythonSandbox] marked releasable=false (dev-only, never production)." >&2
       exit 1
     fi
     echo "[pythonSandbox] WARNING: release gate bypassed ONLY because the explicit dev switch" >&2
@@ -761,9 +759,8 @@ build_runtime_image() {
   #     is consumed by deploy config and audit queries. Incomplete release
   #     inputs are recorded so the entry carries releasable=false (release
   #     gate). The entry BINDS the immutable image ID (its key) and records
-  #     the SAME immutable ID as its imageRef alias, so deploy_latest.sh can
-  #     prove the deploy target identical to EXACTLY ONE mapping entry (R2-3
-  #     target binding). The MUTABLE :latest tag is deliberately NOT
+  #     the SAME immutable ID as its imageRef alias, so the entry identifies
+  #     exactly one immutable image. The MUTABLE :latest tag is deliberately NOT
   #     recorded: a mutable tag can drift to another image between build and
   #     deploy, so it is never digest evidence (Spec §12 immutable
   #     same-origin; build_runtime_manifest.py rejects non-immutable

@@ -13,7 +13,11 @@ import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityPro
         "world.willfrog.alphafrogmicro.common"
 })
 @EnableDubbo
-@MapperScan("world.willfrog.alphafrogmicro.common.dao")
+@MapperScan({
+        "world.willfrog.alphafrogmicro.common.dao.user",
+        "world.willfrog.alphafrogmicro.common.dao.agent",
+        "world.willfrog.alphafrogmicro.common.dao.config"
+})
 @EnableConfigurationProperties(AuthObservabilityProperties.class)
 public class FrontendApplication {
 

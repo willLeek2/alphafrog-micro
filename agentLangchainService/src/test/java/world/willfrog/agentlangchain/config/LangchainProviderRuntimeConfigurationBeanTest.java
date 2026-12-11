@@ -75,6 +75,15 @@ class LangchainProviderRuntimeConfigurationBeanTest {
     }
 
     @Test
+    void mapperScanIncludesSwIndustryMemberOwnerPackage() {
+        MapperScan scan = LangchainProviderRuntimeConfiguration.class.getAnnotation(MapperScan.class);
+        assertTrue(
+                Arrays.asList(scan.value()).contains(
+                        "world.willfrog.alphafrogmicro.common.dao.domestic.index"),
+                "编排服务必须扫描指数服务里的申万行业成员表接口，否则行情工具启动失败");
+    }
+
+    @Test
     void creditMapperScanRequiresMapperAnnotation() {
         Import imported = LangchainProviderRuntimeConfiguration.class.getAnnotation(Import.class);
         assertTrue(Arrays.asList(imported.value()).contains(NacosMemoryConfigsAutoConfiguration.class),
