@@ -16,14 +16,15 @@
 #     AF_OTEL_VICTORIALOGS_ENDPOINT 指生产机，值在 .env，本文件不写 IP）。
 #
 # 不在这里出现的，以及为什么：
-#   - nacos：不本地起，业务容器注册到生产 Nacos（控制器配置
-#     AF_BETA_NACOS_SERVER_ADDRESS=<生产机私网IP>:8848，值在控制器主机配置里，
+#   - nacos：不本地起，业务容器注册到生产 Nacos（宿主机编排器配置
+#     AF_BETA_NACOS_SERVER_ADDRESS=<生产机私网IP>:8848，值在宿主机编排器配置里，
 #     本文件与 .env 均不写 IP）。生产 Nacos 需发布 8848+9848 并对 Beta 放行。
 #   - postgres：用宿主机已有的 PG，容器经 host.docker.internal 访问；
 #     宿主 PG 需要 listen_addresses 覆盖 docker 网段，pg_hba 放行 172.16.0.0/12。
 #   - 业务服务（frontend/agent/admin/portfolio/stock/fetch/沙箱两件套）：
-#     由 betaDeploymentController 按部署单拉起，控制器本身也是宿主机进程
-#     （运行方式见 deploy/beta/），不进本文件。
+#     由宿主机编排器（接待命令 af-beta）按当前 Beta 部署文档拉起，
+#     编排器本身也是宿主机进程（运行方式见 deploy/beta/），不进本文件。
+#     仓库内 Java 模块 betaDeploymentController 已删除。
 #   - trace 不经 collector：服务环境文件直设
 #     AF_OTEL_TRACES_ENDPOINT=http://<生产机私网IP>:4318 发生产 jaeger。
 services:
@@ -129,7 +130,7 @@ services:
       AF_OTEL_FILE_STORAGE_DIRECTORY: /var/lib/otelcol
     volumes:
       - ./deploy/otel/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
-      # 与控制器给各服务挂的日志目录同一绝对路径（控制器 state-root 约定）
+      # 与宿主机编排器给各服务挂的日志目录同一绝对路径（state-root 约定）
       - /var/lib/alphafrog-beta/data/logs:/var/log/apps:ro
       - alphafrog_beta_otelcoldata:/var/lib/otelcol
     restart: unless-stopped

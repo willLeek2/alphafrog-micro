@@ -6,12 +6,11 @@ SAME anchored, lowercase-only semantics:
 
 * ``app/config.py``                       (is_digest_reference / validate_sandbox_image)
 * ``scripts/build_runtime_manifest.py``   (is_digest_reference / validate_af_sandbox_image)
-* ``deploy_latest.sh``                    (via scripts/af_digest_reference.sh)
 * ``pythonSandboxService/docker_build.sh`` (via scripts/af_digest_reference.sh)
 
 This module is the single source of truth for the accept/reject vectors used
-by the H test files; the shell entry points receive these exact strings via
-subprocess, so all four entry points are pinned to identical semantics.
+by the H test files; the shell entry point receives these exact strings via
+subprocess, so all three entry points are pinned to identical semantics.
 
 Semantics: a pinned runtime image ref must be EXACTLY
 ``<repo>@sha256:<64 lowercase hex>`` -- anchored full match over the entire
@@ -86,8 +85,8 @@ SHA256_REJECT = [
 # The explicit dev-allow switch admits ONLY syntactically VALID bare
 # tag/references (no digest). These vector sets are the single source of
 # truth shared by the config surface (app/config.py), the manifest surface
-# (scripts/build_runtime_manifest.py) and the deploy surface
-# (deploy_latest.sh via scripts/af_digest_reference.sh).
+# (scripts/build_runtime_manifest.py) and the shell build surface
+# (docker_build.sh via scripts/af_digest_reference.sh).
 
 # ACCEPTED under the explicit dev switch (never without it).
 VALID_DEV_REFERENCES = [
