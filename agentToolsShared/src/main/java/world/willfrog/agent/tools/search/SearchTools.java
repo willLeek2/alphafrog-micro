@@ -10,7 +10,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResultOrigin;
@@ -161,17 +160,7 @@ public class SearchTools {
         return new PreparedSearchArguments(req, actual, discriminator, details);
     }
 
-    public PromptText searchWebPrompt(String query, String scene, String backend, String strength,
-            boolean skipHotCache, boolean skipRagPrefetch, String timeRangeStart, String timeRangeEnd, int maxResults) {
-        return searchWebPreparedPrompt(prepareArguments(query, scene, backend, strength, skipHotCache,
-                skipRagPrefetch, timeRangeStart, timeRangeEnd, maxResults));
-    }
-
     public String searchWebPrepared(PreparedSearchArguments prepared) {
-        return searchWebPreparedPrompt(prepared).text();
-    }
-
-    public PromptText searchWebPreparedPrompt(PreparedSearchArguments prepared) {
         WebSearchRequest req = prepared.request();
         {
             if (promptReader == null) throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
@@ -223,7 +212,7 @@ public class SearchTools {
                 payload.put("error", err);
                 payload.put("data", preparedDetails(prepared));
                 payload.putAll(usageStatus);
-                return PromptText.runtimeData(objectMapper.writeValueAsString(payload));
+                return objectMapper.writeValueAsString(payload);
             }
 
             // 组装 hits
@@ -294,12 +283,16 @@ public class SearchTools {
             payload.put("tool", "searchWeb");
             payload.put("data", data);
             payload.putAll(usageStatus);
-            return PromptText.runtimeData(objectMapper.writeValueAsString(payload));
+            return objectMapper.writeValueAsString(payload);
+        } catch (ModelSendBlockedException blocked) {
+            throw blocked;
         } catch (Exception e) {
+            // 远程搜索调用与结果序列化在同一 try 内；直接抛出的阻止异常见上一个 catch，
+            // 这里保留识别是为了兼容远程调用层把阻止原因包在外层异常里的情况。
+            ModelSendBlocks.rethrowIfBlocked(e);
             if (searchInvoked && usage != null && !usageStatus.containsKey("usage_attempt_id")) {
                 usageStatus = reportUsage(usage, usageResult(e));
             }
-            ModelSendBlocks.rethrowIfBlocked(e);
             // RPC或序列化异常保留原失败；已发起的搜索按该结果返回。
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("ok", false);
@@ -311,7 +304,7 @@ public class SearchTools {
                     "category", ToolFailureCategory.UPSTREAM_OR_SYSTEM.name()
             ));
             payload.putAll(usageStatus);
-            return PromptText.runtimeData(writeJson(payload));
+            return writeJson(payload);
         }
     }
 

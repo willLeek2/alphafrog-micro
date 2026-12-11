@@ -1,8 +1,7 @@
 package world.willfrog.agent.tools.sandboxjob;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import world.willfrog.agent.platform.dataanalysis.CanonicalSandboxCreateSpec;
@@ -88,16 +87,6 @@ public final class SandboxToolJobLifecycle {
 
     public static <REQ> String dispatchWaitGroupMember(
             LifecycleDeps deps, WaitGroupDispatchRequest<REQ> req, MemberPreparingWriter writer) {
-        return dispatchWaitGroupMemberTyped(deps, req, req.runner(), writer).text();
-    }
-
-    public static <REQ> PromptText dispatchWaitGroupMemberText(
-            LifecycleDeps deps, WaitGroupDispatchRequest<REQ> req) {
-        return dispatchWaitGroupMemberText(deps, req, null);
-    }
-
-    public static <REQ> PromptText dispatchWaitGroupMemberText(
-            LifecycleDeps deps, WaitGroupDispatchRequest<REQ> req, MemberPreparingWriter writer) {
         return dispatchWaitGroupMemberTyped(deps, req, req.runner(), writer);
     }
 
@@ -107,7 +96,7 @@ public final class SandboxToolJobLifecycle {
      * <p>返回字符串时表示这次调用当场就结束了，内容是给模型看的失败文本；建好任务、或建任务
      * 结果还不明确时用挂起信号返回，不走这里。</p>
      */
-    private static <REQ, RESP, L> PromptText dispatchWaitGroupMemberTyped(
+    private static <REQ, RESP, L> String dispatchWaitGroupMemberTyped(
             LifecycleDeps deps, WaitGroupDispatchRequest<REQ> req,
             SandboxJobRunnerAdapter<REQ, RESP, L> runner, MemberPreparingWriter writer) {
         WaitGroupMemberExecutionContext.Snapshot member = req.member();
@@ -173,8 +162,9 @@ public final class SandboxToolJobLifecycle {
             } else {
                 verdict = runner.verdictOf(response, request);
             }
+        } catch (ModelSendBlockedException blocked) {
+            throw blocked;
         } catch (Exception createFailure) {
-            ModelSendBlocks.rethrowIfBlocked(createFailure);
             verdict = runner.verdictOfFailure(createFailure, request);
         }
         if (workspaceRefusalCode != null && verdict instanceof SandboxCreateVerdict.Absent) {
@@ -264,7 +254,6 @@ public final class SandboxToolJobLifecycle {
         try {
             return objectMapper.writeValueAsString(value);
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             throw new IllegalStateException(what + "写不成 JSON", e);
         }
     }
@@ -290,9 +279,9 @@ public final class SandboxToolJobLifecycle {
     }
 
     /** 编码本流程产生的协议和所有权拒绝事实。 */
-    private static PromptText factFailure(ObjectMapper mapper, String tool, String code,
-                                          String message, Map<String, Object> details) {
-        return PromptText.runtimeData(SandboxJobResponses.fail(mapper, tool, code, message, details));
+    private static String factFailure(ObjectMapper mapper, String tool, String code,
+                                      String message, Map<String, Object> details) {
+        return SandboxJobResponses.fail(mapper, tool, code, message, details);
     }
 
     /** 命中验收故障点；未注入故障器时静默跳过。 */

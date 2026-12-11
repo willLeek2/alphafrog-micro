@@ -111,8 +111,7 @@ abstract class DualPoolWaitGroupNodeExecutorTestSupport {
 
     Long completeMember(long groupId, String toolCallId, String output) {
         String resultJson = WaitMemberResultPayload.encode(objectMapper, toolCallId, toolCallId, true,
-                output, world.willfrog.agent.platform.input.PromptMessageCodec.sourceAttributes(
-                        world.willfrog.agent.platform.input.PromptMessage.Origin.RUNTIME_DATA, List.of()), 1024 * 1024);
+                output, Map.of(), 1024 * 1024);
         return store.completeMember(new MemberCompletionRequest(groupId, toolCallId,
                 WaitMemberState.SUCCEEDED, resultJson, null, GENERATION, 0L, 0L)).notificationId();
     }
@@ -252,8 +251,7 @@ abstract class DualPoolWaitGroupNodeExecutorTestSupport {
                 return outcome;
             }
             String output = outputs.getOrDefault(request.toolName(), "结果:" + request.toolName());
-            return new DispatchOutcome.Completed(output,
-                    world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(output));
+            return new DispatchOutcome.Completed(output);
         }
 
         @Override
@@ -272,8 +270,7 @@ abstract class DualPoolWaitGroupNodeExecutorTestSupport {
                 return outcome;
             }
             String output = outputs.getOrDefault(request.toolName(), "结果:" + request.toolName());
-            return new DispatchOutcome.Completed(output,
-                    world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(output));
+            return new DispatchOutcome.Completed(output);
         }
 
         @Override

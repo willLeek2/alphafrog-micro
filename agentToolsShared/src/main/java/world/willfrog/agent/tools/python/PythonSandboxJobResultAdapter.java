@@ -2,9 +2,6 @@ package world.willfrog.agent.tools.python;
 
 import world.willfrog.agent.platform.finance.FinanceToolResultFormatter;
 import world.willfrog.agent.platform.prompt.TerminalResultPromptTexts;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResultAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxTerminalResultView;
 import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
@@ -62,18 +59,6 @@ public final class PythonSandboxJobResultAdapter implements SandboxJobResultAdap
 
     @Override
     public String formatTerminalResult(SandboxTerminalResultView result, Object formatContext) {
-        return formatTerminalResult(result, formatContext, false,
-                financeToolResultFormatter::formatSuccess, financeToolResultFormatter::formatFailure);
-    }
-
-    @Override
-    public PromptText formatTerminalResultText(SandboxTerminalResultView result, Object formatContext) {
-        return formatTerminalResult(result, formatContext, true,
-                financeToolResultFormatter::formatSuccessText, financeToolResultFormatter::formatFailureText);
-    }
-
-    private <T> T formatTerminalResult(SandboxTerminalResultView result, Object formatContext, boolean withSources,
-                                        SuccessFormat<T> successFormat, FailureFormat<T> failureFormat) {
         FinanceToolResultFormatter.FailureDetail guidance = formatContext instanceof FinanceToolResultFormatter.FailureDetail detail
                 ? detail : null;
         if (formatContext != null && guidance == null) {
@@ -82,51 +67,37 @@ public final class PythonSandboxJobResultAdapter implements SandboxJobResultAdap
         String stdout = nvl(result.stdout());
         String stderr = nvl(result.stderr());
 
-        if ("SUCCEEDED".equals(result.statusName())
-                && result.exitCode() != null && result.exitCode() == 0) {
-            return successFormat.format(stdout, List.of(), List.of());
+        if (isSuccess(result)) {
+            return financeToolResultFormatter.formatSuccess(stdout, List.of(), List.of());
         }
 
         boolean dirty = isWorkspaceDirty(result.statusName(), result.nativePayload());
         boolean resultLost = "RESULT_LOST".equals(result.statusName());
         boolean retryable = !dirty && !resultLost && Boolean.TRUE.equals(result.retryable());
         String errorCode = errorCodeOf(result);
-        String message = "RESULT_LOST".equals(result.statusName()) ? "沙箱结果永久丢失"
-                : dirty ? "同一 Run 的前一个任务失败，工作区已标脏；本任务未执行"
-                : "CANCELED".equals(result.statusName())
-                ? "Python 执行已取消" : "Python 执行失败";
-        String action = resultLost ? "重新提交计算任务"
-                : dirty ? "检查前一个任务的失败原因后，使用新的 Run 重新执行"
-                : retryable ? "根据 stderr 修正代码或输入后重试"
-                : "检查输入和资源限制；如问题持续，请联系管理员";
         FinanceToolResultFormatter.FailureDetail detail;
         if (guidance != null) {
             detail = new FinanceToolResultFormatter.FailureDetail(errorCode, guidance.message(), retryable,
-                    guidance.action(), guidance.messagePrompt(), guidance.actionPrompt());
-        } else if (withSources) {
-            if (promptTexts == null) {
-                throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                        "Python终态操作建议未配置正文来源");
-            }
-            String fragment = resultLost ? "pythonResultLostAction" : dirty ? "pythonWorkspaceDirtyAction"
-                    : retryable ? "pythonRetryableFailureAction" : "pythonNonRetryableFailureAction";
-            detail = FinanceToolResultFormatter.FailureDetail.withPrompts(errorCode, PromptText.runtimeData(message),
-                    retryable, promptTexts.instruction(fragment));
+                    guidance.action());
         } else {
+            String message = resultLost ? "沙箱结果永久丢失"
+                    : dirty ? "同一 Run 的前一个任务失败，工作区已标脏；本任务未执行"
+                    : "CANCELED".equals(result.statusName())
+                    ? "Python 执行已取消" : "Python 执行失败";
+            String action;
+            if (promptTexts != null) {
+                String fragment = resultLost ? "pythonResultLostAction" : dirty ? "pythonWorkspaceDirtyAction"
+                        : retryable ? "pythonRetryableFailureAction" : "pythonNonRetryableFailureAction";
+                action = promptTexts.instruction(fragment).text();
+            } else {
+                action = resultLost ? "重新提交计算任务"
+                        : dirty ? "检查前一个任务的失败原因后，使用新的 Run 重新执行"
+                        : retryable ? "根据 stderr 修正代码或输入后重试"
+                        : "检查输入和资源限制；如问题持续，请联系管理员";
+            }
             detail = new FinanceToolResultFormatter.FailureDetail(errorCode, message, retryable, action);
         }
-        return failureFormat.format(stdout, stderr, detail);
-    }
-
-    @FunctionalInterface
-    private interface SuccessFormat<T> {
-        T format(String stdout, List<FinanceToolResultFormatter.FinanceModelResult> results,
-                 List<FinanceToolResultFormatter.ModelNotice> notices);
-    }
-
-    @FunctionalInterface
-    private interface FailureFormat<T> {
-        T format(String stdout, String stderr, FinanceToolResultFormatter.FailureDetail failure);
+        return financeToolResultFormatter.formatFailure(stdout, stderr, detail);
     }
 
     private static String nvl(String text) {

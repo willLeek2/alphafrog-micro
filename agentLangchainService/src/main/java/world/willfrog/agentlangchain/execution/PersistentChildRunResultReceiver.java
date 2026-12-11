@@ -1,6 +1,5 @@
 package world.willfrog.agentlangchain.execution;
 
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -174,8 +173,8 @@ public class PersistentChildRunResultReceiver {
     private void finishWithMetadata(WaitMember member, JsonNode proof, boolean success,
                         String output, Map<String, Object> extra) {
         // 此处只组合持久子运行的状态、模型回答和诊断事实。
-        String payload = WaitMemberResultPayload.encodePrompt(json, member.getToolName(), member.getToolCallId(),
-                success, PromptText.runtimeData(output), extra, maxResultChars);
+        String payload = WaitMemberResultPayload.encode(json, member.getToolName(), member.getToolCallId(),
+                success, output, extra, maxResultChars);
         MemberCompletionResult completed = waitGroups.completeMember(new MemberCompletionRequest(
                 member.getGroupId(), member.getMemberIdentity(),
                 WaitMemberResultPayload.succeeded(payload, json) ? WaitMemberState.SUCCEEDED : WaitMemberState.FAILED,

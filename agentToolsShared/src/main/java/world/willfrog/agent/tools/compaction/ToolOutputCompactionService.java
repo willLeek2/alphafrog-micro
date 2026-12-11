@@ -13,10 +13,6 @@ import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -39,26 +35,16 @@ public class ToolOutputCompactionService {
     private final ObjectMapper objectMapper;
 
     public CompactionResult compact(String toolName, String rawOutput, String todoGoal) {
-        return compact(toolName, rawOutput, null, todoGoal);
-    }
-
-    public CompactionResult compactPrompt(String toolName, PromptText rawPrompt, String todoGoal) {
-        if (rawPrompt == null) throw missingSource();
-        return compact(toolName, rawPrompt.text(), rawPrompt, todoGoal);
-    }
-
-    private CompactionResult compact(String toolName, String rawOutput, PromptText rawPrompt, String todoGoal) {
         if (!CompactionEligibleTools.isEligible(toolName) || blank(rawOutput)) {
-            return passThrough(rawOutput, rawPrompt);
+            return passThrough(rawOutput);
         }
         if (rawOutput.length() <= effectiveMaxLength()) {
-            return passThrough(rawOutput, rawPrompt);
+            return passThrough(rawOutput);
         }
         String logicalId = firstNonBlank(AgentContext.getToolCallId(), toolName, "tool-output");
         String displayName = nvl(toolName);
-        PersistentArtifactRegistration registration = rawPrompt == null
-                ? toolOutputRefService.registerRawOutput(logicalId, displayName, rawOutput)
-                : toolOutputRefService.registerRawPrompt(logicalId, displayName, rawPrompt);
+        PersistentArtifactRegistration registration =
+                toolOutputRefService.registerRawOutput(logicalId, displayName, rawOutput);
         String rawRef = registration.getArtifactId();
         RawPayloadLocator locator = registration.getLocator();
         int maxChars = effectiveMaxLength();
@@ -67,24 +53,13 @@ public class ToolOutputCompactionService {
         Map<String, Object> datasetFields = extractDatasetFields(rawOutput);
         SerializedOutput modelOutput = buildModelOutput(toolName, preview, rawRef, compactSearchItems, datasetFields);
         SerializedOutput cacheTemplate = buildModelOutput(toolName, preview, "", compactSearchItems, datasetFields);
-        List<PromptVersionSource> actualSources = rawPrompt == null ? List.of() : rawPrompt.sources();
         return CompactionResult.builder()
                 .modelOutput(modelOutput.text())
-                .modelPrompt(rawPrompt == null ? null : new PromptText(modelOutput.text(),
-                        modelOutput.includesPayload() ? actualSources : List.of()))
                 .cacheTemplate(cacheTemplate.text())
-                .cacheTemplatePrompt(rawPrompt == null ? null : new PromptText(cacheTemplate.text(),
-                        cacheTemplate.includesPayload() ? actualSources : List.of()))
                 .rawLocator(locator)
                 .compactionApplied(true)
                 .observabilityOutput(rawOutput)
-                .observabilityPrompt(rawPrompt)
                 .build();
-    }
-
-    public PromptText rebindPromptForCacheHit(PromptText cacheTemplate, RawPayloadLocator locator) {
-        if (cacheTemplate == null) throw missingSource();
-        return new PromptText(rebindForCacheHit(cacheTemplate.text(), locator), cacheTemplate.sources());
     }
 
     public String rebindForCacheHit(String cacheTemplate, RawPayloadLocator locator) {
@@ -118,16 +93,13 @@ public class ToolOutputCompactionService {
         }
     }
 
-    private CompactionResult passThrough(String rawOutput, PromptText rawPrompt) {
+    private CompactionResult passThrough(String rawOutput) {
         return CompactionResult.builder()
                 .modelOutput(rawOutput)
-                .modelPrompt(rawPrompt)
                 .cacheTemplate(rawOutput)
-                .cacheTemplatePrompt(rawPrompt)
                 .rawLocator(null)
                 .compactionApplied(false)
                 .observabilityOutput(rawOutput)
-                .observabilityPrompt(rawPrompt)
                 .build();
     }
 
@@ -331,26 +303,15 @@ public class ToolOutputCompactionService {
         return text == null ? "" : text;
     }
 
-    private static ModelSendBlockedException missingSource() {
-        return new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                "工具结果压缩缺少已分类的正文来源");
-    }
-
     private record SerializedOutput(String text, boolean includesPayload) { }
 
     @Data
     @Builder
     public static class CompactionResult {
         private String modelOutput;
-        @com.fasterxml.jackson.annotation.JsonIgnore
-        private PromptText modelPrompt;
         private String cacheTemplate;
-        @com.fasterxml.jackson.annotation.JsonIgnore
-        private PromptText cacheTemplatePrompt;
         private RawPayloadLocator rawLocator;
         private boolean compactionApplied;
         private String observabilityOutput;
-        @com.fasterxml.jackson.annotation.JsonIgnore
-        private PromptText observabilityPrompt;
     }
 }

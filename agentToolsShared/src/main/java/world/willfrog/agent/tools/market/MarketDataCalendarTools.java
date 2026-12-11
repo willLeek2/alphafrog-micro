@@ -1,17 +1,11 @@
 package world.willfrog.agent.tools.market;
 
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
-
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexService;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradingDayStatusRequest;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradingDayStatusResponse;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradingDaysCountRequest;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradingDaysCountResponse;
 
-import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,17 +23,13 @@ final class MarketDataCalendarTools {
     }
 
     String getTradingDaysSummary(String startDate, String endDate, String exchange) {
-        return getTradingDaysSummaryPrompt(startDate, endDate, exchange).text();
-    }
-
-    PromptText getTradingDaysSummaryPrompt(String startDate, String endDate, String exchange) {
         String normalizedStart = support.normalizeStrictDate(startDate);
         String normalizedEnd = support.normalizeStrictDate(endDate);
         long startMs = support.convertStrictDateToMsTimestamp(normalizedStart);
         long endMs = support.convertStrictDateToMsTimestamp(normalizedEnd);
         String normalizedExchange = support.normalizeExchange(exchange);
         if (startMs <= 0 || endMs <= 0 || startMs > endMs) {
-            return support.failPrompt("getTradingDaysSummary", "INVALID_ARGUMENT",
+            return support.fail("getTradingDaysSummary", "INVALID_ARGUMENT",
                     support.policy("marketCalendarRangeAdvice"), Map.of(
                             "exchange", normalizedExchange,
                             "start_date", support.nvl(startDate),
@@ -61,22 +51,17 @@ final class MarketDataCalendarTools {
             data.put("first_trading_date", response.getFirstTradingDate());
             data.put("last_trading_date", response.getLastTradingDate());
             data.put("calendar_source", "alphafrog_trade_calendar");
-            return support.okPrompt("getTradingDaysSummary", data);
+            return support.ok("getTradingDaysSummary", data);
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return support.failPrompt("getTradingDaysSummary", "TOOL_ERROR", "Error fetching trading day summary",
+            return support.fail("getTradingDaysSummary", "TOOL_ERROR", "Error fetching trading day summary",
                     Map.of("message", support.nvl(e.getMessage())));
         }
     }
 
     String isTradingDay(String date, String exchange) {
-        return isTradingDayPrompt(date, exchange).text();
-    }
-
-    PromptText isTradingDayPrompt(String date, String exchange) {
         int maxItems = support.resolveMaxParallelCalendarQueries();
         List<String> dates = support.parseBatchValues(date);
-        PromptText limitError = support.batchLimitFailureIfExceededPrompt("isTradingDay", "date", dates, maxItems);
+        String limitError = support.batchLimitFailureIfExceeded("isTradingDay", "date", dates, maxItems);
         if (limitError != null) {
             return limitError;
         }
@@ -86,12 +71,12 @@ final class MarketDataCalendarTools {
         return isTradingDaySingle(dates.isEmpty() ? date : dates.get(0), exchange);
     }
 
-    private PromptText isTradingDaySingle(String date, String exchange) {
+    private String isTradingDaySingle(String date, String exchange) {
         String normalizedDate = support.normalizeStrictDate(date);
         long dateMs = support.convertStrictDateToMsTimestamp(normalizedDate);
         String normalizedExchange = support.normalizeExchange(exchange);
         if (dateMs <= 0) {
-            return support.failPrompt("isTradingDay", "INVALID_ARGUMENT", support.policy("marketCalendarDateAdvice"), Map.of(
+            return support.fail("isTradingDay", "INVALID_ARGUMENT", support.policy("marketCalendarDateAdvice"), Map.of(
                     "exchange", normalizedExchange, "date", support.nvl(date)));
         }
         try {
@@ -106,42 +91,39 @@ final class MarketDataCalendarTools {
             data.put("is_trading_day", response.getTradingDay());
             data.put("calendar_record_found", response.getCalendarRecordFound());
             data.put("calendar_source", "alphafrog_trade_calendar");
-            return support.okPrompt("isTradingDay", data);
+            return support.ok("isTradingDay", data);
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return support.failPrompt("isTradingDay", "TOOL_ERROR", "Error checking trading day",
+            return support.fail("isTradingDay", "TOOL_ERROR", "Error checking trading day",
                     Map.of("message", support.nvl(e.getMessage())));
         }
     }
 
-    private PromptText batchIsTradingDay(List<String> dates, String exchange) {
+    private String batchIsTradingDay(List<String> dates, String exchange) {
         String normalizedExchange = support.normalizeExchange(exchange);
         List<CompletableFuture<CalendarRow>> futures = dates.stream()
                 .map(date -> support.supplyAsyncWithAgentContext(() -> {
-                    PromptText response = isTradingDaySingle(date, normalizedExchange);
-                    Map<String, Object> payload = support.readJsonMap(response.text());
+                    String response = isTradingDaySingle(date, normalizedExchange);
+                    Map<String, Object> payload = support.readJsonMap(response);
                     Map<String, Object> row = new LinkedHashMap<>();
                     row.put("date", date);
                     row.put("ok", Boolean.TRUE.equals(payload.get("ok")));
                     row.put("data", support.readNestedMap(payload.get("data")));
                     row.put("error", support.readNestedMap(payload.get("error")));
-                    return new CalendarRow(row, response.sources());
+                    return new CalendarRow(row);
                 }))
                 .toList();
         List<CalendarRow> completed = futures.stream().map(CompletableFuture::join).toList();
         List<Map<String, Object>> results = completed.stream().map(CalendarRow::row).toList();
         long successCount = results.stream().filter(item -> Boolean.TRUE.equals(item.get("ok"))).count();
-        PromptText result = support.okPrompt("isTradingDay", Map.of(
+        String result = support.ok("isTradingDay", Map.of(
                 "mode", "batch",
                 "dates", dates,
                 "exchange", normalizedExchange,
                 "results", results,
                 "success_count", successCount,
                 "failure_count", Math.max(0, results.size() - successCount)));
-        List<PromptVersionSource> sources = new ArrayList<>(result.sources());
-        completed.forEach(row -> sources.addAll(row.sources()));
-        return new PromptText(result.text(), List.copyOf(new LinkedHashSet<>(sources)));
+        return result;
     }
 
-    private record CalendarRow(Map<String, Object> row, List<PromptVersionSource> sources) { }
+    private record CalendarRow(Map<String, Object> row) { }
 }

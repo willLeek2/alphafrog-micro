@@ -7,6 +7,8 @@ import org.junit.jupiter.api.AfterEach;
 import world.willfrog.agent.platform.context.AgentContext;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
@@ -14,6 +16,8 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -151,6 +155,84 @@ class AgentLlmLocalConfigLoaderTest {
         loader.refresh();
         assertEquals("LEGACY",
                 loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+    }
+
+    @Test
+    void load_shouldPublishSnapshotAppliedEventBeforeReportingStateKey() throws Exception {
+        Path configFile = tempDir.resolve("agent-llm.local.json");
+        Files.writeString(configFile, """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } }
+                }
+                """, StandardCharsets.UTF_8);
+
+        java.util.List<String> callOrder = new CopyOnWriteArrayList<>();
+        ApplicationEventPublisher publisher = event -> {
+            if (event instanceof AgentLlmSnapshotAppliedEvent) {
+                callOrder.add("snapshot-applied");
+            }
+        };
+        StringRedisTemplate redis = org.mockito.Mockito.mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> ops = org.mockito.Mockito.mock(ValueOperations.class);
+        org.mockito.Mockito.when(redis.opsForValue()).thenReturn(ops);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            callOrder.add("state-reported");
+            return null;
+        }).when(ops).set(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(Duration.class));
+
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
+        ReflectionTestUtils.setField(loader, "eventPublisher", publisher);
+        ReflectionTestUtils.setField(loader, "redisTemplate", redis);
+        ReflectionTestUtils.setField(loader, "serviceName", "agent-platform");
+        ReflectionTestUtils.setField(loader, "instanceId", "pod-1");
+
+        loader.load();
+
+        assertEquals(java.util.List.of("snapshot-applied", "state-reported"), callOrder,
+                "快照应用事件必须先于 Redis 状态键写入，否则状态键往返期间业务准入仍是旧上限");
+    }
+
+    @Test
+    void refresh_shouldKeepRestOfConfigWhenPromptBaseDirMissingAndFileRefsAreIgnored() {
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        memory.put("agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "DUAL_POOL_V2" } }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        AgentLlmLocalConfigLoader loader = new AgentLlmLocalConfigLoader(new ObjectMapper());
+        ReflectionTestUtils.setField(loader, "nacosMemoryConfigs", memory);
+        ReflectionTestUtils.setField(loader, "meterRegistry", meterRegistry);
+
+        loader.load();
+        assertEquals("DUAL_POOL_V2",
+                loader.current().orElseThrow().getRuntime().getScheduler().getNewRunSchedulerVersion());
+
+        // 内存来源没有配置文件父目录，也没有配置 agent.llm.prompt-base-dir。
+        // prompts 整节的 file: 引用被忽略并清空，其余热配置照常保存。
+        memory.put("agent-llm.json", """
+                {
+                  "runtime": { "scheduler": { "newRunSchedulerVersion": "LEGACY" } },
+                  "prompts": { "agentRunSystemPrompt": "file:prompts/agent/agent_run_system.txt" }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        loader.refresh();
+
+        var applied = loader.current().orElseThrow();
+        assertEquals("LEGACY",
+                applied.getRuntime().getScheduler().getNewRunSchedulerVersion(),
+                "忽略 prompts 本地文件引用后，其余热配置仍应生效");
+        assertNull(applied.getPrompts().getAgentRunSystemPrompt(),
+                "未解析的 file: 引用不得原样进入生效配置");
+        assertEquals(0L, loader.promptReloadFailureCount());
+        assertEquals(0.0D, meterRegistry.counter(
+                "agent.prompt.config.reload.failures", "reason", "prompt_file_base_dir_missing").count());
     }
 
     @Test

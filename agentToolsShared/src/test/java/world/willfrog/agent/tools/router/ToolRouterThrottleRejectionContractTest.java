@@ -24,6 +24,8 @@ import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.search.SearchTools;
+import world.willfrog.agent.tools.support.ToolPromptTestFixture;
+import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 
 import java.util.Map;
 import java.util.Optional;
@@ -106,6 +108,42 @@ class ToolRouterThrottleRejectionContractTest {
                 .tag("toolName", "getStockInfo")
                 .timer();
         assertNull(timer, "限流拒绝不应注册/记录 tool.call Timer");
+    }
+
+    @Test
+    void weightRejection_usesPromptPolicyTextVerbatim() throws Exception {
+        ToolWeightedLimitService limitService = mock(ToolWeightedLimitService.class);
+        when(limitService.tryAcquire(eq("getStockInfo"), anyMap())).thenReturn(Optional.empty());
+        when(limitService.previewEffectiveWeight(eq("getStockInfo"), anyMap())).thenReturn(6);
+
+        // 生产路径：路由器注入了 ToolRouterPromptPreparation 时，拒绝正文必须从政策片段读取，
+        // 而不是走 ToolRouter 内置的英文兜底文案。
+        AgentPromptTextReader reader = ToolPromptTestFixture.reader();
+        ToolRouter router = createRouter(limitService);
+        org.springframework.test.util.ReflectionTestUtils.setField(router, "promptPreparation",
+                new ToolRouterPromptPreparation(reader, objectMapper));
+
+        ToolRouter.ToolInvocationResult result =
+                router.invokeWithMeta("getStockInfo", Map.of("tsCode", "000001.SZ"));
+
+        assertTrue(result.isThrottleRejected());
+        JsonNode root = objectMapper.readTree(result.getOutput());
+        assertEquals("TOOL_WEIGHT_LIMIT_EXCEEDED", root.path("error").path("code").asText());
+        // 逐字比较政策正文；正文来自测试资源 prompt-fixtures/router-results/toolWeightLimitAdvice.json 的 body。
+        assertEquals(routerResultBody("toolWeightLimitAdvice"), root.path("error").path("message").asText());
+        assertEquals(6, root.path("error").path("details").path("effectiveWeight").asInt());
+
+        // 证明生产路径确实按 fragment 名走了政策读取，而不是直接拼了内置兜底。
+        verify(reader).read(any(AgentPromptTextReader.RootPrompts.class),
+                eq(Map.of("toolWeightLimitAdvice", "toolWeightLimitAdvice")));
+    }
+
+    private String routerResultBody(String fragment) throws Exception {
+        try (var stream = getClass().getResourceAsStream(
+                "/prompt-fixtures/router-results/" + fragment + ".json")) {
+            assertNotNull(stream, "测试资源缺失：" + fragment);
+            return objectMapper.readTree(stream).path("body").asText();
+        }
     }
 
     @Test

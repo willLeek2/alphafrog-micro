@@ -317,8 +317,11 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         if (fromNacos) {
             syncedFromNacos = sanitized != null;
         }
-        reportState(bytes);
+        // 先发布进程内快照应用事件，让 DualPoolDispatcher 立刻把业务准入名额切到新值；
+        // 再写 Redis 状态键（一次网络往返）。反过来做的话，往返期间健康读数已是新上限、
+        // 实际准入仍是旧上限，新建运行可能被误拒。
         publishSnapshotApplied(sanitized);
+        reportState(bytes);
         int endpointModels = 0;
         if (sanitized.getEndpoints() != null) {
             for (AgentLlmProperties.Endpoint endpoint : sanitized.getEndpoints().values()) {

@@ -169,8 +169,18 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
                 }
             }
         }
-        int limit = Math.max(1, hotLimit != null ? hotLimit : startupBusinessAdmissionLimit);
-        permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, limit);
+        if (hotLimit == null) {
+            // 快照里没有该字段：沿用启动值，与构造时的行为一致。
+            permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, startupBusinessAdmissionLimit);
+            return;
+        }
+        if (hotLimit < 1) {
+            // 小于 1 的热改值不生效：不更新准入上限记录，保留上一份有效值，并明确拒绝。
+            log.warn("拒绝应用小于 1 的业务准入上限，保留上一份有效值: rejectedLimit={} currentLimit={}",
+                    hotLimit, permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).limit());
+            return;
+        }
+        permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, hotLimit);
     }
 
     /**

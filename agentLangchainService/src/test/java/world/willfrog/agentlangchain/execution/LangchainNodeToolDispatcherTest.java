@@ -19,9 +19,12 @@ import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -173,6 +176,31 @@ class LangchainNodeToolDispatcherTest {
 
         assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
                 failed -> assertThat(failed.reason()).isEqualTo("数据源连不上"));
+    }
+
+    @Test
+    void wrappedBlockedFailureStopsTheDispatch() {
+        executors.put("getStockDaily", (request, memoryId) -> {
+            // 批量行情工具在工作线程里抛出的阻止异常经 CompletableFuture.join() 包装。
+            throw new CompletionException(new ModelSendBlockedException(
+                    ModelSendBlocked.PROMPT_SOURCE_MISSING, "repro"));
+        });
+
+        assertThatThrownBy(() -> dispatcher.dispatch(
+                new NodeToolDispatcher.DispatchRequest(RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY,
+                        "call-a", "getStockDaily", "{}")))
+                .isInstanceOf(ModelSendBlockedException.class);
+    }
+
+    @Test
+    void wrappedBlockedFailureStopsTheInlineDispatch() {
+        executors.put("getStockDaily", (request, memoryId) -> {
+            throw new CompletionException(new ModelSendBlockedException(
+                    ModelSendBlocked.PROMPT_SOURCE_MISSING, "repro"));
+        });
+
+        assertThatThrownBy(() -> dispatcher.dispatchInline(inlineRequest(0, "call-a", "getStockDaily")))
+                .isInstanceOf(ModelSendBlockedException.class);
     }
 
     @Test

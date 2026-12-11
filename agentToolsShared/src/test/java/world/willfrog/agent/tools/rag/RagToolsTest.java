@@ -153,12 +153,6 @@ class RagToolsTest {
         private String registeredContent;
 
         @Override
-        public String registerPrompt(String runId, String userId, String displayName,
-                world.willfrog.alphafrogmicro.common.racing.prompt.PromptText content, long ttlSeconds) {
-            return register(runId, userId, displayName, content.text(), ttlSeconds);
-        }
-
-        @Override
         public String register(String runId, String userId, String displayName, String content, long ttlSeconds) {
             this.registeredContent = content;
             return "raw_ref_001";

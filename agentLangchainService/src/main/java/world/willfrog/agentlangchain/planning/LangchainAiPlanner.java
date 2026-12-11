@@ -25,7 +25,6 @@ import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 
@@ -258,7 +257,6 @@ public class LangchainAiPlanner {
                 );
                 return plan;
             } catch (StructuredPlanningSupport.StructuredPlanningException e) {
-                ModelSendBlocks.rethrowIfBlocked(e);
                 lastError = e;
                 log.warn(
                         "[LangchainAiPlanner] runId={} planning attempt {} failed: {} {}",
@@ -321,7 +319,6 @@ public class LangchainAiPlanner {
                             nvl(request.getRunId()), attempt, plan.getItems().size());
                     return plan;
                 } catch (StructuredPlanningSupport.StructuredPlanningException e) {
-                    ModelSendBlocks.rethrowIfBlocked(e);
                     lastError = e;
                     log.warn("[LangchainAiPlanner] runId={} legacy planning attempt {} failed: {} {}",
                             nvl(request.getRunId()), attempt, e.category(), e.getMessage());

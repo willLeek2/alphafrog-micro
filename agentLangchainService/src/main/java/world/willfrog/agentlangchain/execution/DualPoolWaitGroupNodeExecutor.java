@@ -27,7 +27,6 @@ import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.input.PromptMessage;
-import world.willfrog.agent.platform.input.PromptMessageCodec;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.agent.platform.wait.MemberCompletionRequest;
@@ -596,7 +595,7 @@ public class DualPoolWaitGroupNodeExecutor {
         return false;
     }
 
-    /** 把一次当场返回的工具结果写成与助手消息配对的结果消息。 */
+    /** 把一次当场返回的工具结果写成与助手消息配对的结果消息；工具结果一律按运行数据发送。 */
     private PromptMessage inlineResultMessage(WaitMemberDraft draft,
                                               ToolExecutionRequest call,
                                               NodeToolDispatcher.DispatchOutcome outcome) {
@@ -609,18 +608,12 @@ public class DualPoolWaitGroupNodeExecutor {
                 return PromptMessage.runtimeData(ToolExecutionResultMessage.from(
                         callId, draft.getToolName(), detail));
             }
-            if (completed.outputPrompt() != null && !completed.outputPrompt().sources().isEmpty()) {
-                return PromptMessage.toolResult(callId, draft.getToolName(), completed.outputPrompt());
-            }
             return PromptMessage.runtimeData(ToolExecutionResultMessage.from(
                     callId, draft.getToolName(), output));
         }
         NodeToolDispatcher.DispatchOutcome.Failed failed =
                 (NodeToolDispatcher.DispatchOutcome.Failed) outcome;
         String reason = failed.reason() == null ? "" : failed.reason();
-        if (failed.reasonPrompt() != null && !failed.reasonPrompt().sources().isEmpty()) {
-            return PromptMessage.toolResult(callId, draft.getToolName(), failed.reasonPrompt());
-        }
         return PromptMessage.runtimeData(ToolExecutionResultMessage.from(
                 callId, draft.getToolName(), reason));
     }
@@ -635,8 +628,8 @@ public class DualPoolWaitGroupNodeExecutor {
     private PromptMessage budgetRejectedMessage(WaitMemberDraft draft,
                                                 ToolExecutionRequest call,
                                                 RunBudgetException budget) {
-        return PromptMessage.toolResult(inlineCallId(call, draft.getMemberSeq()), draft.getToolName(),
-                budgetRejection(budget));
+        return PromptMessage.runtimeData(ToolExecutionResultMessage.from(
+                inlineCallId(call, draft.getMemberSeq()), draft.getToolName(), budgetRejection(budget)));
     }
 
     private void appendBudgetRejected(List<WaitMemberDraft> drafts,
@@ -646,15 +639,15 @@ public class DualPoolWaitGroupNodeExecutor {
         if (drafts.isEmpty()) {
             return;
         }
-        PromptText rejection = budgetRejection(budget);
+        String rejection = budgetRejection(budget);
         for (WaitMemberDraft draft : drafts) {
             ToolExecutionRequest call = calls.get(draft.getMemberSeq());
-            messages.add(PromptMessage.toolResult(inlineCallId(call, draft.getMemberSeq()),
-                    draft.getToolName(), rejection));
+            messages.add(PromptMessage.runtimeData(ToolExecutionResultMessage.from(
+                    inlineCallId(call, draft.getMemberSeq()), draft.getToolName(), rejection)));
         }
     }
 
-    private PromptText budgetRejection(RunBudgetException budget) {
+    private String budgetRejection(RunBudgetException budget) {
         return ToolBudgetPromptRenderer.rejection(promptTexts, budget.getDimension(),
                 budget.getActual(), budget.getLimit(), objectMapper);
     }
@@ -762,7 +755,7 @@ public class DualPoolWaitGroupNodeExecutor {
             ToolExecutionRequest call = calls.get(index);
             String callId = call.id() == null || call.id().isBlank()
                     ? SYNTHETIC_CALL_ID_PREFIX + index : call.id();
-            messages.add(PromptMessage.toolResult(callId, call.name(), new PromptText(output, refusal.sources())));
+            messages.add(PromptMessage.runtimeData(ToolExecutionResultMessage.from(callId, call.name(), output)));
         }
     }
 
@@ -825,19 +818,11 @@ public class DualPoolWaitGroupNodeExecutor {
         }
     }
 
+    /** 成员结果一律按运行数据交回模型；旧载荷里的来源属性不再读取。 */
     private PromptMessage memberResultMessage(WaitMember member) {
         var message = ToolExecutionResultMessage.from(messageToolCallId(member), member.getToolName(),
                 WaitMemberResultPayload.modelText(member.getResultRefJson(), objectMapper));
-        try {
-            JsonNode payload = objectMapper.readTree(member.getResultRefJson());
-            JsonNode source = payload == null ? null : payload.get(PromptMessageCodec.SOURCE_ATTRIBUTE_KEY);
-            if (source == null) return PromptMessage.unknown(message);
-            if (!source.isTextual()) throw sourceMissing("等待成员来源属性损坏");
-            return PromptMessageCodec.fromSourceAttributes(message, Map.of(PromptMessageCodec.SOURCE_ATTRIBUTE_KEY, source.textValue()));
-        } catch (Exception failure) {
-            ModelSendBlocks.rethrowIfBlocked(failure);
-            throw sourceMissing("等待成员结果来源无法读取");
-        }
+        return PromptMessage.runtimeData(message);
     }
 
     private ModelSendBlockedException blockedMemberResult(String resultRefJson) {
@@ -991,7 +976,7 @@ public class DualPoolWaitGroupNodeExecutor {
                 } catch (RunBudgetException budget) {
                     // 预留额度被拒：工具与子运行都没有执行，与派发路径同款的结构化拒绝载荷
                     // （dimension/used/limit 从捕获处透传），恢复时渲染成拒绝信封而非「工具调用失败」。
-                    String resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
+                    String resultJson = WaitMemberResultPayload.encode(objectMapper, member.getToolName(),
                             member.getToolCallId(), false, ToolBudgetPromptRenderer.rejection(promptTexts,
                                     budget.getDimension(), budget.getActual(), budget.getLimit(), objectMapper),
                             budgetFailure("run_budget_exceeded", budget),
@@ -1025,8 +1010,8 @@ public class DualPoolWaitGroupNodeExecutor {
                         case NOT_FOUND -> "sub_agent_not_found";
                         case RESERVED -> throw new IllegalStateException("已预留不能写失败结果");
                     };
-                    String resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
-                            member.getToolCallId(), false, PromptText.runtimeData(""), Map.of("errorCode", errorCode),
+                    String resultJson = WaitMemberResultPayload.encode(objectMapper, member.getToolName(),
+                            member.getToolCallId(), false, "", Map.of("errorCode", errorCode),
                             maxMemberResultChars);
                     MemberCompletionResult completed = waitGroupStore.completeMember(new MemberCompletionRequest(
                             suspended.groupId(), member.getMemberIdentity(), WaitMemberState.FAILED,
@@ -1122,10 +1107,10 @@ public class DualPoolWaitGroupNodeExecutor {
                                 call.arguments()));
                 if (outcome instanceof NodeToolDispatcher.DispatchOutcome.Completed completed) {
                     notificationId = keepNotification(notificationId, completeMember(input, modelTurn,
-                            releaseBatch, member, true, completed.output(), resultSources(completed.outputPrompt()), call.arguments()));
+                            releaseBatch, member, true, completed.output(), Map.of(), call.arguments()));
                 } else if (outcome instanceof NodeToolDispatcher.DispatchOutcome.Failed failed) {
                     notificationId = keepNotification(notificationId, completeMember(input, modelTurn,
-                            releaseBatch, member, false, failed.reason(), resultSources(failed.reasonPrompt()), call.arguments()));
+                            releaseBatch, member, false, failed.reason(), Map.of(), call.arguments()));
                 } else if (outcome instanceof NodeToolDispatcher.DispatchOutcome.Pending pending) {
                     // 后台作业已经建出来了。成员从「待派发」进入「执行中」，并把派发证明与下次查询
                     // 时间写上：证明留给结果接收方收尾，查询时间让接收方能找到这个成员。
@@ -1194,8 +1179,6 @@ public class DualPoolWaitGroupNodeExecutor {
                                        ReleaseBatch releaseBatch,
                                        List<WaitMember> members,
                                        Map<String, Object> failure) {
-        Map<String, Object> attributedFailure = new LinkedHashMap<>(failure);
-        attributedFailure.putAll(resultSources(PromptText.runtimeData("")));
         Long notificationId = null;
         for (WaitMember member : members) {
             if (member.terminal() || member.stateEnum() == WaitMemberState.RUNNING
@@ -1203,13 +1186,13 @@ public class DualPoolWaitGroupNodeExecutor {
                 continue;
             }
             notificationId = keepNotification(notificationId, completeMember(input, modelTurn,
-                    releaseBatch, member, false, "", attributedFailure, null));
+                    releaseBatch, member, false, "", failure, null));
         }
         return notificationId;
     }
 
     private static Map<String, Object> frameworkFailure(String errorCode) {
-        Map<String, Object> extra = new LinkedHashMap<>(resultSources(PromptText.runtimeData("")));
+        Map<String, Object> extra = new LinkedHashMap<>();
         extra.put("errorCode", errorCode);
         return extra;
     }
@@ -1287,17 +1270,10 @@ public class DualPoolWaitGroupNodeExecutor {
         String resultJson;
         if ("run_budget_exceeded".equals(extra.get("errorCode")) && (output == null || output.isBlank())
                 && extra.get("used") instanceof Number used && extra.get("limit") instanceof Number limit) {
-            PromptText rejection = ToolBudgetPromptRenderer.rejection(promptTexts,
+            String rejection = ToolBudgetPromptRenderer.rejection(promptTexts,
                     String.valueOf(extra.get("dimension")), used.longValue(), limit.longValue(), objectMapper);
-            resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
+            resultJson = WaitMemberResultPayload.encode(objectMapper, member.getToolName(),
                     member.getToolCallId(), success, rejection, extra, maxMemberResultChars);
-        } else if (extra.containsKey(PromptMessageCodec.SOURCE_ATTRIBUTE_KEY)) {
-            var attributed = PromptMessageCodec.fromSourceAttributes(ToolExecutionResultMessage.from(
-                    messageToolCallId(member), member.getToolName(), output == null ? "" : output), extra);
-            if (attributed.origin() == PromptMessage.Origin.UNKNOWN) throw sourceMissing("工具结果仍缺少明确来源");
-            resultJson = WaitMemberResultPayload.encodePrompt(objectMapper, member.getToolName(),
-                    member.getToolCallId(), success, new PromptText(output == null ? "" : output, attributed.sources()),
-                    extra, maxMemberResultChars);
         } else {
             resultJson = WaitMemberResultPayload.encode(objectMapper, member.getToolName(),
                     member.getToolCallId(), success, output, extra, maxMemberResultChars);
@@ -1323,11 +1299,6 @@ public class DualPoolWaitGroupNodeExecutor {
             releaseBatch.recordImmediateApplied(facts, outcome);
         }
         return result.notificationId();
-    }
-
-    private static Map<String, Object> resultSources(PromptText prompt) {
-        return prompt == null ? Map.of() : PromptMessageCodec.sourceAttributes(prompt.sources().isEmpty()
-                ? PromptMessage.Origin.RUNTIME_DATA : PromptMessage.Origin.APPLICATION_INSTRUCTION, prompt.sources());
     }
 
     /** 通知只引用最终保存结果；活动事务交给发布器在提交后读取，回滚不发送。 */
@@ -1447,8 +1418,6 @@ public class DualPoolWaitGroupNodeExecutor {
         patch.put("kind", KIND_TODO);
         patch.put("success", success);
         patch.put("output", output);
-        // 成功分支仅由本段模型最终回复进入，工具结果仍留在带来源的消息中。
-        if (success) patch.put("outputSourceJson", LangchainCompletedTodo.modelOutputSourceJson());
         patch.put("summary", summary);
         patch.put("failureReason", failureReason);
         patch.put("failureMetadata", failureMetadata);

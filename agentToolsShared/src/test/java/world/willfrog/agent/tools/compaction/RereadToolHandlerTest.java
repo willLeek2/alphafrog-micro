@@ -193,7 +193,6 @@ class RereadToolHandlerTest {
         when(refService.read(any(), any(), eq("raw-ref:truncated"), eq(0), eq(30000), isNull()))
                 .thenReturn(ToolOutputReadResult.builder()
                         .content(original)
-                        .contentPrompt(world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(original))
                         .hasMore(false)
                         .nextOffset(30000)
                         .totalLength(30000)
@@ -230,7 +229,6 @@ class RereadToolHandlerTest {
         when(largeStore.read(eq("run-range"), eq("user-range"), eq("raw_ref_001"), eq(0), eq(6000), isNull()))
                 .thenReturn(ToolOutputReadResult.builder()
                         .content(sb.toString())
-                        .contentPrompt(world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData(sb.toString()))
                         .hasMore(false).nextOffset(6000).totalLength(6000).build());
 
         RereadToolHandler handler = configure(new RereadToolHandler(
@@ -371,7 +369,6 @@ class RereadToolHandlerTest {
             }
             return ToolOutputReadResult.builder()
                     .content("content")
-                    .contentPrompt(world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("content"))
                     .hasMore(false)
                     .nextOffset(7)
                     .totalLength(7)
@@ -418,7 +415,6 @@ class RereadToolHandlerTest {
             requireOwner(runId, userId);
             return ToolOutputReadResult.builder()
                     .content("short-content")
-                    .contentPrompt(world.willfrog.alphafrogmicro.common.racing.prompt.PromptText.runtimeData("short-content"))
                     .hasMore(false)
                     .nextOffset(13)
                     .totalLength(13)

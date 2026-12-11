@@ -137,7 +137,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
                 .contains("这个场景要造一条失败成员")
                 .contains("done");
         // 名额与用量照常收尾：被点名按失败收尾不等于这次调用没发生过。
-        verify(settlement).settlePrompt(any(), any(), any(), any(), any(), any());
+        verify(settlement).settleResolved(any(), any(), any(), any(), any(), any());
         assertThat(receiver.snapshot()).containsEntry("waitMemberReceiverDesignatedFailuresTotal", 1L);
     }
 
@@ -162,7 +162,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
                 .contains("acceptance_fixture_policy_peer_unknown")
                 .contains("tc-missing");
         ArgumentCaptor<String> settledStatus = ArgumentCaptor.forClass(String.class);
-        verify(settlement).settlePrompt(any(), any(), settledStatus.capture(), any(), any(), any());
+        verify(settlement).settleResolved(any(), any(), settledStatus.capture(), any(), any(), any());
         assertThat(settledStatus.getValue())
                 .as("按沙箱自己的终态结算，名额与用量照实记")
                 .isEqualTo("SUCCEEDED");
@@ -192,7 +192,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
         assertThat(capturedRequest().resultRefJson())
                 .contains("acceptance_fixture_policy_unreadable")
                 .contains("acceptance_fixture_identity_changed");
-        verify(settlement).settlePrompt(any(), any(), eq("SUCCEEDED"), any(), any(), any());
+        verify(settlement).settleResolved(any(), any(), eq("SUCCEEDED"), any(), any(), any());
         verify(waitGroupStore, never()).rescheduleMember(anyLong(), anyString(), any(), anyInt());
         assertThat(receiver.snapshot())
                 .containsEntry("waitMemberReceiverCompletedTotal", 1L)
@@ -206,7 +206,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
         policyOf(peerRule("tc-missing"));
         status("SUCCEEDED");
         result("SUCCEEDED", 0, "done");
-        when(settlement.settlePrompt(any(), any(), any(), any(), any(), any()))
+        when(settlement.settleResolved(any(), any(), any(), any(), any(), any()))
                 .thenReturn(new WaitMemberSettlement.Outcome(false, "reservation_busy"));
 
         receiver.round();
@@ -217,7 +217,7 @@ class WaitMemberResultReceiverAcceptanceTest extends WaitMemberResultReceiverTes
                 .containsEntry("waitMemberReceiverPolicyRefusalsTotal", 0L)
                 .containsEntry("waitMemberReceiverDeferredTotal", 1L);
 
-        when(settlement.settlePrompt(any(), any(), any(), any(), any(), any()))
+        when(settlement.settleResolved(any(), any(), any(), any(), any(), any()))
                 .thenReturn(new WaitMemberSettlement.Outcome(true, null));
         completion(true, WaitMemberState.FAILED, null);
         receiver.round();

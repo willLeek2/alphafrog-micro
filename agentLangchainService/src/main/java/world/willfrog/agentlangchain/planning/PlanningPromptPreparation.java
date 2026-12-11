@@ -62,6 +62,8 @@ public final class PlanningPromptPreparation {
             }
             return new SchemaDescriptions(values, text.sources());
         } catch (Exception failure) {
+            // 结构校验失败会抛出带具体原因的阻止异常；先原样上抛，保留具体原因，
+            // 不改写成笼统的读取失败。
             ModelSendBlocks.rethrowIfBlocked(failure);
             throw unreadable("规划结构说明无法按严格JSON字典读取");
         }

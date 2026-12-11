@@ -1701,7 +1701,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                 .sequence(item.getSequence())
                 .description(item.getDescription())
                 .output(output)
-                .outputSourceJson(result.path("outputSourceJson").asText(null))
                 .modelOutput(output)
                 .summary(result.path("summary").asText(output))
                 .build();
@@ -1719,7 +1718,6 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
                     .description(node.path("description").asText(""))
                     .modelOutput(node.path("modelOutput").asText(""))
                     .output(node.path("output").asText(""))
-                    .outputSourceJson(node.path("outputSourceJson").asText(null))
                     .summary(node.path("summary").asText(""))
                     .build());
         }
@@ -1786,8 +1784,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         patch.put("kind", kind);
         patch.put("success", result.isSuccess());
         patch.put("output", result.getOutput() == null ? "" : result.getOutput());
-        // 此处成功结果仅来自节点模型执行（含原有长工具恢复续轮）。
-        if (result.isSuccess()) patch.put("outputSourceJson", LangchainCompletedTodo.modelOutputSourceJson());
+        // 此处成功结果仅来自节点模型执行（含原有长工具恢复续轮），不再随结果写提示词来源。
         patch.put("summary", result.getSummary() == null ? "" : result.getSummary());
         patch.put("failureReason", result.getFailureReason() == null ? "" : result.getFailureReason());
         patch.put("failureMetadata", result.getFailureMetadata() == null ? Map.of() : result.getFailureMetadata());

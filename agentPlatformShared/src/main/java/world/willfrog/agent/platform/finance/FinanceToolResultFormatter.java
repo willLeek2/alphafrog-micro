@@ -1,10 +1,8 @@
 package world.willfrog.agent.platform.finance;
 
-import world.willfrog.agent.platform.prompt.TerminalResultPromptTexts;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
-import org.springframework.beans.factory.annotation.Autowired;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalEnvelope;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 
@@ -13,8 +11,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 
 /**
  * Serializes the byte-identical model-facing {@code executePython} result used by sync and async
@@ -37,16 +33,9 @@ public class FinanceToolResultFormatter {
                     "缩小计算范围或分批执行后重试");
 
     private final ObjectMapper objectMapper;
-    private final TerminalResultPromptTexts promptTexts;
 
     public FinanceToolResultFormatter(ObjectMapper objectMapper) {
-        this(objectMapper, null);
-    }
-
-    @Autowired
-    public FinanceToolResultFormatter(ObjectMapper objectMapper, TerminalResultPromptTexts promptTexts) {
         this.objectMapper = objectMapper;
-        this.promptTexts = promptTexts;
     }
 
     /**
@@ -56,17 +45,11 @@ public class FinanceToolResultFormatter {
             String ordinaryStdout,
             List<FinanceModelResult> results,
             List<ModelNotice> notices) {
-        return formatSuccessValue(ordinaryStdout, results, notices, false).output();
+        return formatSuccessValue(ordinaryStdout, results, notices);
     }
 
-    public PromptText formatSuccessText(String ordinaryStdout, List<FinanceModelResult> results,
-                                        List<ModelNotice> notices) {
-        var formatted = formatSuccessValue(ordinaryStdout, results, notices, true);
-        return new PromptText(formatted.output(), formatted.sources());
-    }
-
-    private FormattedSuccess formatSuccessValue(String ordinaryStdout, List<FinanceModelResult> results,
-                                          List<ModelNotice> notices, boolean withSources) {
+    private String formatSuccessValue(String ordinaryStdout, List<FinanceModelResult> results,
+                                      List<ModelNotice> notices) {
         List<FinanceModelResult> includedResults = new ArrayList<>();
         List<ModelNotice> includedNotices = new ArrayList<>();
         boolean omittedStructuredContent = false;
@@ -101,7 +84,7 @@ public class FinanceToolResultFormatter {
         }
 
         if (omittedStructuredContent) {
-            var truncation = withSources ? truncationNotice() : SUMMARY_TRUNCATED_NOTICE;
+            ModelNotice truncation = SUMMARY_TRUNCATED_NOTICE;
             makeRoomForTruncationNotice(includedResults, includedNotices, truncation);
             includedNotices.add(truncation);
         }
@@ -109,15 +92,7 @@ public class FinanceToolResultFormatter {
         String fittedStdout = fitText(
                 ordinaryStdout,
                 value -> successPayload(value, includedResults, includedNotices));
-        List<PromptVersionSource> sources = new ArrayList<>();
-        if (withSources) {
-            for (var notice : includedNotices) {
-                sources.addAll(TerminalResultPromptTexts.sources(notice.message(), notice.action(),
-                        notice.messagePrompt(), notice.actionPrompt()));
-            }
-        }
-        return new FormattedSuccess(writeBounded(successPayload(fittedStdout, includedResults, includedNotices)),
-                sources.stream().distinct().toList());
+        return writeBounded(successPayload(fittedStdout, includedResults, includedNotices));
     }
 
     /**
@@ -138,19 +113,6 @@ public class FinanceToolResultFormatter {
                 ordinaryStdout,
                 value -> failurePayload(value, fittedStderr, failure));
         return writeBounded(failurePayload(fittedStdout, fittedStderr, failure));
-    }
-
-    public PromptText formatFailureText(String ordinaryStdout, String stderr, FailureDetail failure) {
-        if (failure == null) throw TerminalResultPromptTexts.missing("终态失败缺少明确说明");
-        var sources = TerminalResultPromptTexts.sources(failure.message(), failure.action(),
-                failure.messagePrompt(), failure.actionPrompt());
-        return new PromptText(formatFailure(ordinaryStdout, stderr, failure), sources);
-    }
-
-    private ModelNotice truncationNotice() {
-        if (promptTexts == null) throw TerminalResultPromptTexts.missing("金融结果截断建议未配置正文来源");
-        return ModelNotice.withPrompts(SUMMARY_TRUNCATED_NOTICE.code(),
-                PromptText.runtimeData(SUMMARY_TRUNCATED_NOTICE.message()), promptTexts.instruction("financeSummaryTruncatedAction"));
     }
 
     private void makeRoomForTruncationNotice(
@@ -310,8 +272,6 @@ public class FinanceToolResultFormatter {
         Map<String, Object> create(String value);
     }
 
-    private record FormattedSuccess(String output, List<PromptVersionSource> sources) { }
-
     /** Model-safe projection produced by the canonical MethodSpec projector. */
     public record FinanceModelResult(
             String method,
@@ -321,19 +281,7 @@ public class FinanceToolResultFormatter {
     }
 
     /** Model-facing warning or notice attached to a successful executePython envelope. */
-    public record ModelNotice(String code, String message, String action,
-                              PromptText messagePrompt, PromptText actionPrompt) {
-        /** 兼容构造只提供文字，来源保持未知。 */
-        public ModelNotice(String code, String message, String action) {
-            this(code, message, action, null, null);
-        }
-
-        public static ModelNotice withPrompts(String code, PromptText message, PromptText action) {
-            if (message == null || action == null) {
-                throw TerminalResultPromptTexts.missing("金融结果通知缺少明确正文来源");
-            }
-            return new ModelNotice(code, message.text(), action.text(), message, action);
-        }
+    public record ModelNotice(String code, String message, String action) {
     }
 
     /** Public, actionable failure details; no backend metadata is accepted. */
@@ -341,19 +289,6 @@ public class FinanceToolResultFormatter {
             String code,
             String message,
             boolean retryable,
-            String action,
-            PromptText messagePrompt,
-            PromptText actionPrompt) {
-        /** 兼容构造中的说明与操作建议保留未知来源。 */
-        public FailureDetail(String code, String message, boolean retryable, String action) {
-            this(code, message, retryable, action, null, null);
-        }
-
-        public static FailureDetail withPrompts(String code, PromptText message, boolean retryable, PromptText action) {
-            if (message == null || action == null) {
-                throw TerminalResultPromptTexts.missing("终态失败缺少明确正文来源");
-            }
-            return new FailureDetail(code, message.text(), retryable, action.text(), message, action);
-        }
+            String action) {
     }
 }

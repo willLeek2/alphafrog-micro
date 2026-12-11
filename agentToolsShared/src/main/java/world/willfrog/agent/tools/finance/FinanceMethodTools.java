@@ -1,7 +1,6 @@
 package world.willfrog.agent.tools.finance;
 
 import world.willfrog.agent.tools.prompt.ProducerPromptTexts;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import dev.langchain4j.agent.tool.P;
 import dev.langchain4j.agent.tool.Tool;
 import lombok.extern.slf4j.Slf4j;
@@ -10,7 +9,6 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.platform.finance.FinanceMethodResolutionSink;
 import world.willfrog.agent.platform.finance.FinanceMethodResolverClient;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
@@ -73,20 +71,15 @@ public class FinanceMethodTools {
     public String resolveFinanceMethods(
             @P(value = "用户自然语言问题，必填", required = true) String query,
             @P(value = "可选自然语言上下文") String context) {
-        return resolveFinanceMethodsPrompt(query, context).text();
-    }
-
-    public PromptText resolveFinanceMethodsPrompt(String query, String context) {
         try {
             return resolveFinanceMethodsInternal(query, context);
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             log.error("resolveFinanceMethods failed", e);
             return fail("TOOL_ERROR", "Failed to resolve finance methods: " + nvl(e.getMessage()));
         }
     }
 
-    private PromptText resolveFinanceMethodsInternal(String query, String context) {
+    private String resolveFinanceMethodsInternal(String query, String context) {
         if (query == null || query.isBlank()) {
             return fail("INVALID_INPUT", "query is required");
         }
@@ -183,7 +176,7 @@ public class FinanceMethodTools {
         return targetEnvironmentProvider.currentTargetEnvironment().orElse(null);
     }
 
-    private PromptText ok(Map<String, Object> data) {
+    private String ok(Map<String, Object> data) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("ok", true);
         payload.put("tool", "resolveFinanceMethods");
@@ -192,7 +185,7 @@ public class FinanceMethodTools {
         return writeJson(payload);
     }
 
-    private PromptText fail(String code, String message) {
+    private String fail(String code, String message) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("ok", false);
         payload.put("tool", "resolveFinanceMethods");
@@ -206,13 +199,12 @@ public class FinanceMethodTools {
         return writeJson(payload);
     }
 
-    private PromptText writeJson(Object payload) {
+    private String writeJson(Object payload) {
         try {
-            return ProducerPromptTexts.json(objectMapper, payload);
+            return ProducerPromptTexts.json(objectMapper, payload).text();
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return PromptText.runtimeData("{\"ok\":false,\"tool\":\"resolveFinanceMethods\",\"error\":{\"code\":\"JSON_SERIALIZE_ERROR\",\"message\":\""
-                    + escapeJson(nvl(e.getMessage())) + "\"}}");
+            return "{\"ok\":false,\"tool\":\"resolveFinanceMethods\",\"error\":{\"code\":\"JSON_SERIALIZE_ERROR\",\"message\":\""
+                    + escapeJson(nvl(e.getMessage())) + "\"}}";
         }
     }
 

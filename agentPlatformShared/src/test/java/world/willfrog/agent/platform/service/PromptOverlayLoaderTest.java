@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -219,6 +220,46 @@ class PromptOverlayLoaderTest {
         verify(ops, times(2)).set(
                 eq("config:state:agent-platform:pod-1:agent-prompt-overlay.json"),
                 anyString(),
+                eq(Duration.ofSeconds(30)));
+    }
+
+    @Test
+    void memoryBranchShouldReportMemorySourcePathInStateKey() throws Exception {
+        PromptOverlayLoader loader = newLoader(tempDir.resolve("unused.json").toString());
+        ValueOperations<String, String> ops = attachReporter(loader);
+        memory.put(PromptOverlayLoader.DATA_ID,
+                overlayJson("\n内存覆盖", null).getBytes(StandardCharsets.UTF_8));
+
+        loader.refresh();
+
+        assertTrue(loader.current().applied());
+        verify(ops).set(
+                eq("config:state:agent-platform:pod-1:agent-prompt-overlay.json"),
+                argThat(value -> value.contains(
+                        "\"configPath\":\"nacos-memory:agent-prompt-overlay.json\"")),
+                eq(Duration.ofSeconds(30)));
+    }
+
+    @Test
+    void unchangedMemoryBytesShouldReplacePreviousFileSourcePathInStateKey() throws Exception {
+        Path file = tempDir.resolve("agent-prompt-overlay.json");
+        byte[] payload = overlayJson("\n同一份覆盖", null).getBytes(StandardCharsets.UTF_8);
+        Files.write(file, payload);
+        PromptOverlayLoader loader = newLoader(file.toString());
+        ValueOperations<String, String> ops = attachReporter(loader);
+
+        // 先由文件分支应用，状态键里的来源是文件路径。
+        loader.load();
+        assertTrue(loader.current().applied());
+
+        // 内存出现同一份字节时走「内容未变」分支，状态键仍必须改报内存来源标识。
+        memory.put(PromptOverlayLoader.DATA_ID, payload);
+        loader.refresh();
+
+        verify(ops).set(
+                eq("config:state:agent-platform:pod-1:agent-prompt-overlay.json"),
+                argThat(value -> value.contains(
+                        "\"configPath\":\"nacos-memory:agent-prompt-overlay.json\"")),
                 eq(Duration.ofSeconds(30)));
     }
 

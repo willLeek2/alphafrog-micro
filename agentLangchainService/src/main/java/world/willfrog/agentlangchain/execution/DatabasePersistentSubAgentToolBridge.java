@@ -1,7 +1,5 @@
 package world.willfrog.agentlangchain.execution;
 
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -160,18 +158,18 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
     public NodeToolDispatcher.DispatchOutcome dispatch(NodeToolDispatcher.DispatchRequest request) {
         if (request == null || !availableForRun(request.runId())
                 || (!SPAWN.equals(request.toolName()) && !WAIT.equals(request.toolName()))) {
-            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_tool_not_available", PromptText.runtimeData("sub_agent_tool_not_available"));
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_tool_not_available");
         }
         WaitMember member = waitGroupStore.findMemberByIdentity(request.groupId(), request.memberIdentity())
                 .orElse(null);
         if (member == null || member.stateEnum() != WaitMemberState.RUNNING
                 || !request.runId().equals(member.getRunId())) {
-            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_wait_member_missing", PromptText.runtimeData("sub_agent_wait_member_missing"));
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_wait_member_missing");
         }
         JsonNode proof = parseProof(member.getDispatchProofJson());
         if (!sameProofIdentity(proof, member.getExternalOperationId(), request.runId(),
                 request.groupId(), request.memberIdentity(), request.toolName())) {
-            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_dispatch_proof_mismatch", PromptText.runtimeData("sub_agent_dispatch_proof_mismatch"));
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_dispatch_proof_mismatch");
         }
         if (SPAWN.equals(request.toolName())) {
             String childRunId = proof.path("childRunId").asText("");
@@ -179,13 +177,13 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             if (view.isEmpty() || !request.runId().equals(view.get().parentRunId())
                     || !Objects.equals(view.get().parentWaitGroupId(), request.groupId())
                     || !request.memberIdentity().equals(view.get().parentMemberIdentity())) {
-                return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_creation_intent_missing", PromptText.runtimeData("sub_agent_creation_intent_missing"));
+                return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_creation_intent_missing");
             }
             if ("ACCEPTED".equals(view.get().intentState()) && view.get().childRunStatus() != null) {
                 String output = json(Map.of("ok", true, "tool", SPAWN,
                         "data", Map.of("subAgentId", childRunId, "runId", request.runId(),
                                 "status", "ACCEPTED"), "error", Map.of()));
-                return new NodeToolDispatcher.DispatchOutcome.Completed(output, PromptText.runtimeData(output));
+                return new NodeToolDispatcher.DispatchOutcome.Completed(output);
             }
             return new NodeToolDispatcher.DispatchOutcome.Pending(member.getExternalOperationId(),
                     childRunId, member.getDispatchProofJson());
@@ -199,18 +197,15 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             NodeToolDispatcher.InlineDispatchRequest request) {
         if (request == null || !SPAWN.equals(request.toolName())
                 || !availableForRun(request.runId())) {
-            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_tool_not_available",
-                    PromptText.runtimeData("sub_agent_tool_not_available"));
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_tool_not_available");
         }
         SpawnArguments arguments = parseSpawn(request.argumentsJson());
         if (arguments == null) {
-            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_invalid_request",
-                    PromptText.runtimeData("sub_agent_invalid_request"));
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_invalid_request");
         }
         AgentRun parent = runMapper.findById(request.runId());
         if (parent == null || childFlag(parent)) {
-            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_tool_not_available",
-                    PromptText.runtimeData("sub_agent_tool_not_available"));
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_tool_not_available");
         }
         if (transactions == null || runEventService == null) {
             throw new IllegalStateException("子 Run 内联创建缺少事务或创建服务");
@@ -258,13 +253,12 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
             throw new IllegalStateException("子 Run 内联创建事务没有返回结果");
         }
         if (reservation.outcome() == ChildRunReservation.Outcome.LIMIT_EXCEEDED) {
-            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_limit_exceeded",
-                    PromptText.runtimeData("sub_agent_limit_exceeded"));
+            return new NodeToolDispatcher.DispatchOutcome.Failed("sub_agent_limit_exceeded");
         }
         String output = json(Map.of("ok", true, "tool", SPAWN,
                 "data", Map.of("subAgentId", reservation.childRunId(), "runId", parent.getId(),
                         "status", "ACCEPTED"), "error", Map.of()));
-        return new NodeToolDispatcher.DispatchOutcome.Completed(output, PromptText.runtimeData(output));
+        return new NodeToolDispatcher.DispatchOutcome.Completed(output);
     }
 
     /**
