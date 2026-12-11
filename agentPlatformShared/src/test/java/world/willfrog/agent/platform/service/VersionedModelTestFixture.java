@@ -95,6 +95,16 @@ final class VersionedModelTestFixture {
                                     variable.name(), variable.required(), variable.allowEmpty(), variable.defaultValue()
                             )).toList()));
         }
+        versions.put("tool.marketQueryHidden.description.searchStock", new PromptVersionBody(
+                source("tool.marketQueryHidden.description.searchStock", "TOOL_DESCRIPTION"),
+                PromptBodyType.FIXED,
+                PromptBatchBodies.body("tool.marketQueryHidden.description.searchStock"),
+                java.util.List.of()));
+        versions.put("tool.marketQueryHidden.capability.searchStock", new PromptVersionBody(
+                source("tool.marketQueryHidden.capability.searchStock", "TOOL_CAPABILITY"),
+                PromptBodyType.FIXED,
+                PromptBatchBodies.body("tool.marketQueryHidden.capability.searchStock"),
+                java.util.List.of()));
         for (String name : java.util.List.of("agentTimeReferenceSystemPrompt", "dynamicContextPrefix",
                 "dagReactToolCapabilitiesSection", "dataFreshnessInstruction")) {
             try (var stream = VersionedModelTestFixture.class.getResourceAsStream(

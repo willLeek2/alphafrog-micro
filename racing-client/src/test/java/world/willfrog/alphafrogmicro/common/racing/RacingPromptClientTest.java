@@ -10,6 +10,8 @@ import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.racing.idl.GetPromptSelectionRequest;
+import world.willfrog.racing.idl.GetPromptSetDefaultRequest;
+import world.willfrog.racing.idl.PromptSetDefaultReply;
 import world.willfrog.racing.idl.PromptExperimentSource;
 import world.willfrog.racing.idl.PromptScope;
 import world.willfrog.racing.idl.PromptSelection;
@@ -41,6 +43,33 @@ class RacingPromptClientTest {
     @AfterEach
     void restoreLane() {
         LaneContext.clear();
+    }
+
+    @Test
+    void getSetDefaultAcceptsReplyWithoutRoot() {
+        RacingService service = mock(RacingService.class);
+        PromptScope scope = PromptScope.newBuilder().setEnvironment("beta").setScopeInstanceId("platform-1").build();
+        PromptSetVersionRef version = PromptSetVersionRef.newBuilder().setScope(scope)
+                .setPromptSetId("set-1").setVersion(4).build();
+        when(service.getPromptSetDefault(any())).thenReturn(PromptSetDefaultReply.newBuilder()
+                .setDefaultSet(PromptSetDefault.newBuilder().setScope(scope).setBusinessName("alphafrog.agent")
+                        .setVersion(version).setRevision(2))
+                .setActualTarget(RuntimeIdentity.newBuilder().setEnvironment("beta")
+                        .setScopeInstanceId("platform-1").setRouteTag("main-beta")
+                        .setDeploymentId("racing").setActualTargetGenerationId(GENERATION_A))
+                .build());
+        PromptSetDefault actual = client(service).getSetDefault(GetPromptSetDefaultRequest.newBuilder()
+                .setContext(RuntimeCallContext.newBuilder()
+                        .setTarget(target("beta", "platform-1", "main-beta", "racing", GENERATION_A))
+                        .setCurrentRunId("process-default-catalog")
+                        .setOperationId("process-default-catalog")
+                        .setCallerGenerationId(GENERATION_A).build())
+                .setScope(scope)
+                .setBusinessName("alphafrog.agent")
+                .build());
+        assertEquals("set-1", actual.getVersion().getPromptSetId());
+        assertEquals(4, actual.getVersion().getVersion());
+        assertEquals(2, actual.getRevision());
     }
 
     @Test

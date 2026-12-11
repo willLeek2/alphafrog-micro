@@ -12,11 +12,13 @@ import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVariableDeclarat
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 import world.willfrog.racing.idl.GetPromptSelectionRequest;
+import world.willfrog.racing.idl.GetPromptSetDefaultRequest;
 import world.willfrog.racing.idl.PromptInstructionSource;
 import world.willfrog.racing.idl.PromptSelection;
 import world.willfrog.racing.idl.PromptSelectionReply;
 import world.willfrog.racing.idl.PromptSetMember;
 import world.willfrog.racing.idl.PromptSetDefault;
+import world.willfrog.racing.idl.PromptSetDefaultReply;
 import world.willfrog.racing.idl.PromptSetVersion;
 import world.willfrog.racing.idl.PromptSetVersionRef;
 import world.willfrog.racing.idl.PromptSetVersionReply;
@@ -105,6 +107,28 @@ public final class RacingPromptClient {
             requireText(member.getExpectedPurpose(), "集合片段缺少预期用途");
         }
         return version;
+    }
+
+    /** 读取当前环境默认集合指针，不需要根运行编号。 */
+    public PromptSetDefault getSetDefault(GetPromptSetDefaultRequest request) {
+        require(request != null && request.hasContext(), "默认集合读取缺少上下文");
+        requireContext(request.getContext(), false);
+        require(request.hasScope(), "默认集合缺少资源范围");
+        requireScope(request.getScope());
+        requireText(request.getBusinessName(), "默认集合缺少业务名称");
+        PromptSetDefaultReply reply = call(request.getContext(),
+                (service, confirmed) -> service.getPromptSetDefault(
+                        request.toBuilder().setContext(confirmed).build()),
+                RacingPromptClient::setDefaultIdentity);
+        PromptSetDefault value = reply.getDefaultSet();
+        require(value.hasScope() && value.hasVersion(), "默认集合返回缺少范围或版本");
+        requireScope(value.getScope());
+        requireSetRef(value.getVersion());
+        requireText(value.getBusinessName(), "默认集合返回缺少业务名称");
+        require(request.getBusinessName().equals(value.getBusinessName()), "默认集合业务名称不一致");
+        require(sameScope(request.getScope(), value.getScope()), "默认集合资源范围不一致");
+        require(value.getRevision() > 0, "默认集合缺少真实修订");
+        return value;
     }
 
     /** 默认定位用于首次选择；已有根记录始终返回原选择。 */
@@ -247,6 +271,13 @@ public final class RacingPromptClient {
         require(reply != null, "平台没有返回集合读取结果");
         if (reply.hasError()) throw unreadable("平台拒绝集合读取", RacingFailure.from(reply.getError()));
         require(reply.hasVersion() && reply.hasActualTarget(), "集合读取回复不完整");
+        return reply.getActualTarget();
+    }
+
+    private static RuntimeIdentity setDefaultIdentity(PromptSetDefaultReply reply) {
+        require(reply != null, "平台没有返回默认集合");
+        if (reply.hasError()) throw unreadable("平台拒绝默认集合读取", RacingFailure.from(reply.getError()));
+        require(reply.hasDefaultSet() && reply.hasActualTarget(), "默认集合回复不完整");
         return reply.getActualTarget();
     }
 

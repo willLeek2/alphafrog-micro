@@ -61,15 +61,16 @@ class PromptStage2BatchListTest {
 
     @Test
     @Order(4)
-    void hiddenSearchStock_shouldOmitAdminMarketDbSentence() {
-        String description = PromptStage2BatchCatalog.bodyOf(
-                PromptStage2BatchCatalog.document(), PromptStage2BatchCatalog.HIDDEN_DESCRIPTION_KEY);
-        String capability = PromptStage2BatchCatalog.bodyOf(
-                PromptStage2BatchCatalog.document(), PromptStage2BatchCatalog.HIDDEN_CAPABILITY_KEY);
+    void hiddenSearchStock_shouldMatchCommittedFileHashes() throws Exception {
+        JsonNode items = JSON.readTree(readCommittedJson()).path("items");
+        String description = bodyOf(items, PromptStage2BatchCatalog.HIDDEN_DESCRIPTION_KEY);
+        String capability = bodyOf(items, PromptStage2BatchCatalog.HIDDEN_CAPABILITY_KEY);
         assertFalse(description.contains(QUERY_MARKET_DB_ROUTE));
         assertFalse(capability.contains(QUERY_MARKET_DB_ROUTE));
-        assertEquals(MarketQueryTexts.hiddenDescription("searchStock"), description);
-        assertEquals(MarketQueryTexts.hiddenCapability("searchStock"), capability);
+        assertEquals("f819f9891b2de887250d489253b645fb0fe84ae96bd08efab10634b9543b0407", sha256(description));
+        assertEquals("d68189130f8b9a2f1cc961561aea785fb22986efeceb4f5f02eb2932feffcef7", sha256(capability));
+        assertEquals(PromptBatchBodies.body(PromptStage2BatchCatalog.HIDDEN_DESCRIPTION_KEY), description);
+        assertEquals(PromptBatchBodies.body(PromptStage2BatchCatalog.HIDDEN_CAPABILITY_KEY), capability);
     }
 
     private static String readCommittedJson() throws IOException {
@@ -89,7 +90,7 @@ class PromptStage2BatchListTest {
     private static Path repositoryBatchFile() {
         Path current = Path.of("").toAbsolutePath().normalize();
         while (current != null) {
-            Path candidate = current.resolve("agentPlatformShared/src/main/resources")
+            Path candidate = current.resolve("agentPlatformShared/src/test/resources")
                     .resolve(PromptStage2BatchCatalog.RESOURCE_PATH);
             if (Files.isRegularFile(candidate) || Files.isDirectory(current.resolve("agentPlatformShared"))) {
                 return candidate;
@@ -106,6 +107,15 @@ class PromptStage2BatchListTest {
             }
         }
         throw new AssertionError("批次清单没有 " + fragment);
+    }
+
+    private static String sha256(String body) {
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            return java.util.HexFormat.of().formatHex(digest.digest(body.getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("JDK 缺少 SHA-256", impossible);
+        }
     }
 
     private record MapDocument(String json, int memberCount, int itemCount, Set<String> keys, int hiddenKeyCount) {

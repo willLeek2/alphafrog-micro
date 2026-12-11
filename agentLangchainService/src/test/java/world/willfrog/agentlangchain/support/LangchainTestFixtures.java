@@ -14,6 +14,7 @@ import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 import world.willfrog.agent.platform.prompt.DefaultPromptVariantSelector;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
 import world.willfrog.agent.platform.prompt.PromptSelectionCoordinator;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.service.PromptBootstrapExporter;
 import world.willfrog.agentlangchain.execution.ToolPromptCatalog;
 import world.willfrog.alphafrogmicro.common.racing.RacingInputClient;
@@ -52,6 +53,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public final class LangchainTestFixtures {
+
+    static {
+        PromptAuthorityTestingExtension.install();
+    }
 
     private LangchainTestFixtures() {
     }

@@ -11,10 +11,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 第二阶段删除本地提示词文件后，classpath 权威正文改从仓库批次清单读取。
- * 字段名、工具说明、隐藏说明、能力目录与需求清单都来自同一份 JSON。
+ * 单元测试从仓库批次清单读取正文。运行时程序包不加载这份清单。
  */
-final class PromptBatchBodies {
+public final class PromptBatchBodies {
     static final String BATCH_RESOURCE = "prompt-import/stage2-batch.json";
     static final String DATASET_SPECS_IMPORT = "prompt-import/dataset_field_specs.json";
 
@@ -24,7 +23,7 @@ final class PromptBatchBodies {
     private PromptBatchBodies() {
     }
 
-    static String loadResource(String classpathPath) {
+    public static String loadResource(String classpathPath) {
         if (classpathPath == null || classpathPath.isBlank()) {
             return "";
         }
@@ -41,6 +40,10 @@ final class PromptBatchBodies {
             throw new PromptConfigurationException("authority_missing_or_blank", "批次清单没有 " + key);
         }
         return text;
+    }
+
+    static Map<String, String> members() {
+        return SNAPSHOT.byKey;
     }
 
     private static Snapshot loadSnapshot() {

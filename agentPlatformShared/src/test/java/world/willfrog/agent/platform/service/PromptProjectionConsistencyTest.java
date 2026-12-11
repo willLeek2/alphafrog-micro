@@ -22,10 +22,13 @@ class PromptProjectionConsistencyTest {
 
     @Test
     void batchList_shouldRemainTheCommittedAuthority() throws Exception {
-        Path batch = repositoryRoot().resolve("agentPlatformShared/src/main/resources")
+        Path batch = repositoryRoot().resolve("agentPlatformShared/src/test/resources")
                 .resolve(PromptStage2BatchCatalog.RESOURCE_PATH);
         assertTrue(Files.isRegularFile(batch), "仓库批次清单必须保留");
         assertTrue(Files.size(batch) > 0);
+        Path runtime = repositoryRoot().resolve("agentPlatformShared/src/main/resources")
+                .resolve(PromptStage2BatchCatalog.RESOURCE_PATH);
+        assertTrue(Files.notExists(runtime), "运行时程序包不得携带批次清单");
     }
 
     private static List<Path> regularFiles(Path root) throws IOException {

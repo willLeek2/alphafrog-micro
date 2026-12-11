@@ -215,14 +215,20 @@ public class AgentPromptService {
                 .distinct().sorted().forEach(ordered::add);
         if (ordered.isEmpty()) return PromptText.runtimeData("");
         Map<String, String> expected = new LinkedHashMap<>();
-        ordered.forEach(name -> expected.put("tool.capability." + name, "TOOL_CAPABILITY"));
+        for (String name : ordered) {
+            if (AgentContext.isMarketQueryHidden() && MarketQueryTexts.rewrites(name)) {
+                expected.put("tool.marketQueryHidden.capability." + name, "TOOL_CAPABILITY");
+            } else {
+                expected.put("tool.capability." + name, "TOOL_CAPABILITY");
+            }
+        }
         Map<String, PromptVersionBody> bodies = textReader().read(root, expected);
         List<PromptText> lines = new ArrayList<>();
         for (String name : ordered) {
-            PromptText capability = textReader().render(bodies.get("tool.capability." + name), Map.of(), Map.of());
-            if (AgentContext.isMarketQueryHidden() && MarketQueryTexts.rewrites(name)) {
-                capability = PromptText.runtimeData(MarketQueryTexts.hiddenCapability(name));
-            }
+            String fragment = AgentContext.isMarketQueryHidden() && MarketQueryTexts.rewrites(name)
+                    ? "tool.marketQueryHidden.capability." + name
+                    : "tool.capability." + name;
+            PromptText capability = textReader().render(bodies.get(fragment), Map.of(), Map.of());
             lines.add(PromptText.concat(PromptText.runtimeData("- " + name + ": "), capability));
         }
         return joinTexts(lines, "\n");

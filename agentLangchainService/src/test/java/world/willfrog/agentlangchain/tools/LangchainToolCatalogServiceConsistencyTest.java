@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
@@ -35,6 +37,7 @@ import static org.mockito.Mockito.mock;
 /**
  * 对外 API 目录（LangchainToolCatalogService）与运行时共享构建路径的一致性契约测试。
  */
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class LangchainToolCatalogServiceConsistencyTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();

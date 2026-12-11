@@ -3,6 +3,7 @@ package world.willfrog.agent.platform.service;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.util.PromptFileLoader;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -19,14 +20,14 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 
 /**
- * Prompt 权威源：仓库批次清单 {@code prompt-import/stage2-batch.json}。
+ * 进程内提示词生效视图：基线来自实验平台环境默认集合，覆盖叠在这份基线之上。
  *
- * <p>YAML 和外置目录可以填写与基线不同的合法正文。这个类统一加载关键 Prompt，
- * 空白正文、未解析的 file 引用和未知字段仍会失败。</p>
+ * <p>运行时不从仓库批次清单加载正文。批次清单只给评审、发布和单元测试使用。
+ * 进程默认集合由 {@link ProcessDefaultPromptCatalog} 懒加载后写入本类；
+ * {@link #applyOverlay} 在已加载的默认集合之上叠加覆盖。</p>
  *
- * <p>运行时覆盖：批次清单是默认版本与评审基线；{@link #applyOverlay} 在此之上
- * 叠加一份已通过加载校验的覆盖（文本字段 + 工具说明），消费方一律读叠加后的生效版本，
- * 覆盖缺失或被清除时自动回到默认版本。</p>
+ * <p>YAML 和外置目录可以填写与基线不同的合法正文。空白正文、未解析的 file 引用
+ * 和未知字段仍会失败。</p>
  */
 final class PromptAuthority {
 
@@ -73,14 +74,16 @@ final class PromptAuthority {
     private static final String DATASET_SPECS_RESOURCE = "prompts/python/dataset_field_specs.json";
     private static final String TOOL_DESCRIPTION_INDEX = "prompts/tools/tool_description_index.json";
     private static final String EXECUTE_PYTHON_DESCRIPTION = "prompts/python/execute_python_tool_description.txt";
-    private static final PromptAuthority SHARED = new PromptAuthority(PromptBatchBodies::loadResource, new ObjectMapper());
+    private static final PromptAuthority SHARED = new PromptAuthority(PromptFileLoader::load, new ObjectMapper());
 
-    private final Function<String, String> resourceLoader;
+    private Function<String, String> resourceLoader;
     private final ObjectMapper objectMapper;
     /** 生效快照：默认版本叠加运行时覆盖后的结果；未叠加时等于默认快照。 */
     private volatile AuthoritySnapshot cached;
-    /** 默认快照：只读 classpath 权威资源，是投影校验与覆盖叠加的基线，一经加载不再变化。 */
+    /** 默认快照：环境默认集合正文，是覆盖叠加的基线。 */
     private volatile AuthoritySnapshot base;
+    private Map<String, String> overlayTexts = Map.of();
+    private Map<String, String> overlayTools = Map.of();
     /** 近期生效版本的指纹留存：推送新覆盖后，在途 Run 冻结的旧指纹仍可通过一致性校验。 */
     private final ArrayDeque<SelectionDigest> digestHistory = new ArrayDeque<>();
     private static final int DIGEST_HISTORY_LIMIT = 8;
@@ -118,6 +121,86 @@ final class PromptAuthority {
     /** 仅供同包测试注入受控 classpath 读取行为。 */
     static PromptAuthority forTesting(Function<String, String> resourceLoader) {
         return new PromptAuthority(resourceLoader, new ObjectMapper());
+    }
+
+    /** 单测把 SHARED 基线换成测试加载器；生产代码不得调用。 */
+    public static void installSharedTestingLoader(Function<String, String> loader) {
+        SHARED.resetLoader(loader);
+    }
+
+    boolean hasLoadedBase() {
+        return base != null;
+    }
+
+    void ensureBaseFromLoader() {
+        baseSnapshot();
+    }
+
+    private void resetLoader(Function<String, String> loader) {
+        synchronized (this) {
+            this.resourceLoader = loader;
+            this.base = null;
+            this.cached = null;
+            this.overlayTexts = Map.of();
+            this.overlayTools = Map.of();
+            this.digestHistory.clear();
+        }
+    }
+
+    /**
+     * 用环境默认集合成员正文替换基线。已叠加的覆盖会按字段重新应用到新基线。
+     */
+    void replaceBaseFromMembers(Map<String, String> fragmentBodies) {
+        if (fragmentBodies == null || fragmentBodies.isEmpty()) {
+            throw new PromptConfigurationException("authority_blank", "默认集合没有成员正文");
+        }
+        Map<String, String> texts = new LinkedHashMap<>();
+        TEXT_FIELDS.forEach((field, resource) -> {
+            if ("toolCapabilityCatalog".equals(field)) {
+                return;
+            }
+            String body = fragmentBodies.get(field);
+            if (body == null || body.isBlank()) {
+                throw new PromptConfigurationException("authority_missing_or_blank", "默认集合缺少 " + field);
+            }
+            texts.put(field, body);
+        });
+        Map<String, String> capabilities = new LinkedHashMap<>();
+        Map<String, String> tools = new LinkedHashMap<>();
+        List<String> requirementLines = new ArrayList<>();
+        fragmentBodies.forEach((key, body) -> {
+            if (key.startsWith("tool.capability.")) {
+                capabilities.put(key.substring("tool.capability.".length()), body);
+            } else if (key.startsWith("tool.description.")) {
+                tools.put(key.substring("tool.description.".length()), body);
+            } else if (key.startsWith("pythonRefineRequirements.")) {
+                requirementLines.add(body);
+            }
+        });
+        if (tools.isEmpty()) {
+            throw new PromptConfigurationException("authority_blank", "默认集合没有工具说明");
+        }
+        if (requirementLines.isEmpty()) {
+            throw new PromptConfigurationException("authority_blank", "默认集合没有 pythonRefineRequirements");
+        }
+        try {
+            texts.put("toolCapabilityCatalog", objectMapper.writeValueAsString(capabilities) + "\n");
+        } catch (Exception e) {
+            throw new PromptConfigurationException("authority_parse_failed", "默认集合能力目录无法写成 JSON");
+        }
+        AgentLlmProperties.Prompts prompts = new AgentLlmProperties.Prompts();
+        prompts.setPythonRefineRequirements(List.copyOf(requirementLines));
+        prompts.setDatasetFieldSpecs(readDatasetSpecs(datasetSpecsText()));
+        applyTexts(prompts, texts);
+        AuthoritySnapshot snapshot = new AuthoritySnapshot(Map.copyOf(texts), prompts, Map.copyOf(tools));
+        synchronized (this) {
+            this.base = snapshot;
+            if (overlayTexts.isEmpty() && overlayTools.isEmpty()) {
+                this.cached = snapshot;
+            } else {
+                installEffective(snapshot, overlayTexts, overlayTools);
+            }
+        }
     }
 
     AgentLlmProperties.Prompts prompts() {
@@ -348,23 +431,30 @@ final class PromptAuthority {
         }
         validateOverlay(overlayTexts, overlayTools);
         synchronized (this) {
-            AuthoritySnapshot baseSnap = baseSnapshot();
-            Map<String, String> texts = new LinkedHashMap<>(baseSnap.texts());
-            texts.putAll(overlayTexts);
-            Map<String, String> tools = new LinkedHashMap<>(baseSnap.toolDescriptions());
-            tools.putAll(overlayTools);
-            AgentLlmProperties.Prompts prompts = copyPrompts(baseSnap.prompts());
-            applyTexts(prompts, texts);
-            AuthoritySnapshot effective = new AuthoritySnapshot(Map.copyOf(texts), prompts, Map.copyOf(tools));
-            swapEffective(effective);
+            this.overlayTexts = Map.copyOf(overlayTexts);
+            this.overlayTools = Map.copyOf(overlayTools);
+            installEffective(baseSnapshot(), this.overlayTexts, this.overlayTools);
         }
     }
 
-    /** 清除覆盖，回到 classpath 默认版本；此前生效版本的指纹进入留存历史。 */
+    /** 清除覆盖，回到进程默认集合；此前生效版本的指纹进入留存历史。 */
     void clearOverlay() {
         synchronized (this) {
+            this.overlayTexts = Map.of();
+            this.overlayTools = Map.of();
             swapEffective(baseSnapshot());
         }
+    }
+
+    private void installEffective(AuthoritySnapshot baseSnap, Map<String, String> promptTexts,
+                                  Map<String, String> toolDescriptions) {
+        Map<String, String> texts = new LinkedHashMap<>(baseSnap.texts());
+        texts.putAll(promptTexts);
+        Map<String, String> tools = new LinkedHashMap<>(baseSnap.toolDescriptions());
+        tools.putAll(toolDescriptions);
+        AgentLlmProperties.Prompts prompts = copyPrompts(baseSnap.prompts());
+        applyTexts(prompts, texts);
+        swapEffective(new AuthoritySnapshot(Map.copyOf(texts), prompts, Map.copyOf(tools)));
     }
 
     private void swapEffective(AuthoritySnapshot next) {
@@ -517,6 +607,14 @@ final class PromptAuthority {
         return text.substring(0, end);
     }
 
+    private String datasetSpecsText() {
+        String imported = PromptFileLoader.load("prompt-import/dataset_field_specs.json");
+        if (imported != null && !imported.isBlank()) {
+            return imported;
+        }
+        return requireResource(DATASET_SPECS_RESOURCE);
+    }
+
     private String requireResource(String resource) {
         String text = resourceLoader.apply(resource);
         if (text == null || text.isBlank()) {
@@ -613,9 +711,9 @@ final class PromptAuthority {
                 .forEach(entry -> canonical.append(entry.getKey()).append('\n')
                         .append(entry.getValue()).append('\n'));
         canonical.append(REQUIREMENTS_RESOURCE).append('\n')
-                .append(requireResource(REQUIREMENTS_RESOURCE)).append('\n')
+                .append(String.join("\n", snapshot.prompts().getPythonRefineRequirements())).append('\n')
                 .append(DATASET_SPECS_RESOURCE).append('\n')
-                .append(requireResource(DATASET_SPECS_RESOURCE));
+                .append(datasetSpecsText());
         snapshot.toolDescriptions().entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
                 .forEach(entry -> canonical.append("toolDescription:").append(entry.getKey()).append('\n')

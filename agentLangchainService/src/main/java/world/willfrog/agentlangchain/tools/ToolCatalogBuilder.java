@@ -28,7 +28,7 @@ import java.util.stream.Collectors;
 /**
  * 构建 run 级工具目录。能力过滤统一取自 {@link AgentToolRegistry} 的门控元数据，
  * 保证运行时目录、对外 API 目录与注册表的单一真相源一致。
- * 写给模型的工具说明在拼装完成后覆盖成 classpath 权威文件，反射只提供参数结构。
+ * 写给模型的工具说明在拼装完成后覆盖成进程默认集合正文，反射只提供参数结构。
  */
 final class ToolCatalogBuilder {
 
@@ -73,8 +73,8 @@ final class ToolCatalogBuilder {
     }
 
     /**
-     * 反射只负责参数结构；写给模型的说明一律覆盖成 classpath 权威文件正文。
-     * 权威文件缺失时直接失败，不再在 Java 里放备用副本。
+     * 反射只负责参数结构；写给模型的说明一律覆盖成进程默认集合正文。
+     * 默认集合尚未读取时失败，不再在 Java 里放备用副本。
      */
     private static List<ToolSpecification> applyAuthorityDescriptions(List<ToolSpecification> specifications) {
         List<ToolSpecification> result = new ArrayList<>(specifications.size());

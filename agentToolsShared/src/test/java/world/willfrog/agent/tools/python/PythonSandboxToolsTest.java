@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import org.mockito.ArgumentCaptor;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
@@ -53,6 +55,7 @@ import static org.mockito.Mockito.when;
  *   <li>CSV 占位符 /__AF_INPUT__/ 在 CSV 内容中</li>
  * </ul>
  */
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class PythonSandboxToolsTest {
 
     private PythonSandboxTools tools;

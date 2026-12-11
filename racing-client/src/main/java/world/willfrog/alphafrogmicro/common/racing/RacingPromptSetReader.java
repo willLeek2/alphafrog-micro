@@ -87,6 +87,25 @@ public final class RacingPromptSetReader {
         return Collections.unmodifiableMap(result);
     }
 
+    /** 读取集合全部成员正文；命中缓存的版本不再远程读取。 */
+    public Map<String, String> readMemberBodies(RuntimeCallContext context, PromptSetVersionRef version) {
+        PromptSetVersion set = readSet(context, version);
+        List<PromptVersionRead> versionReads = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        set.getMembersList().forEach(member -> {
+            names.add(member.getFragmentName());
+            versionReads.add(PromptVersionRead.newBuilder().setVersion(member.getVersion())
+                    .setExpectedPurpose(member.getExpectedPurpose()).build());
+        });
+        require(!names.isEmpty(), "默认集合没有成员");
+        List<PromptVersion> versions = readVersions(context, versionReads);
+        Map<String, String> bodies = new LinkedHashMap<>();
+        for (int i = 0; i < names.size(); i++) {
+            bodies.put(names.get(i), versions.get(i).getBody());
+        }
+        return Collections.unmodifiableMap(bodies);
+    }
+
     /** 命中缓存则不再远程读取集合版本定义。 */
     public PromptSetVersion readSet(RuntimeCallContext context, PromptSetVersionRef version) {
         require(context != null && version != null && version.getVersion() > 0, "读取集合缺少上下文或明确版本");

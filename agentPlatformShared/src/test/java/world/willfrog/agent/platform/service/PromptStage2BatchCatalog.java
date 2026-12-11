@@ -24,7 +24,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 按 classpath 基线导出第二阶段批次清单：导出工具片段，另加两条 searchStock 隐藏说明。
+ * 按测试加载的批次清单导出第二阶段清单：导出工具片段，另加两条 searchStock 隐藏说明。
  */
 final class PromptStage2BatchCatalog {
     static final String BASELINE_COMMIT = "c241f5c0f2f04ab021faac354af274368543c039";
@@ -44,15 +44,19 @@ final class PromptStage2BatchCatalog {
     }
 
     static Map<String, Object> document() {
+        return documentFrom(PromptAuthority.forTesting(PromptBatchBodies::loadResource));
+    }
+
+    static Map<String, Object> documentFrom(PromptAuthority authority) {
         List<Map<String, Object>> items = new ArrayList<>();
-        for (var draft : PromptBootstrapExporter.exportCurrentProcess().classpathBaseline().fragments()) {
+        for (var draft : PromptBootstrapExporter.export(authority).classpathBaseline().fragments()) {
             items.add(createPromptItem(draft.fragment(), draft.purpose(), draft.body(), draft.bodyType(),
                     draft.variables(), draft.utf8Sha256()));
         }
         items.add(hiddenItem(HIDDEN_DESCRIPTION_KEY, "TOOL_DESCRIPTION",
-                MarketQueryTexts.hiddenDescription("searchStock")));
+                PromptBatchBodies.body(HIDDEN_DESCRIPTION_KEY)));
         items.add(hiddenItem(HIDDEN_CAPABILITY_KEY, "TOOL_CAPABILITY",
-                MarketQueryTexts.hiddenCapability("searchStock")));
+                PromptBatchBodies.body(HIDDEN_CAPABILITY_KEY)));
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("baselineCommit", BASELINE_COMMIT);
         root.put("memberCount", items.size());
@@ -80,7 +84,7 @@ final class PromptStage2BatchCatalog {
                 # 第二阶段批次清单成员数
 
                 基线提交 `%s`。
-                批次文件 `agentPlatformShared/src/main/resources/prompt-import/stage2-batch.json`。
+                批次文件 `agentPlatformShared/src/test/resources/prompt-import/stage2-batch.json`。
                 成员数：%d。
                 导出工具 `PromptBootstrapExporter` 生成 %d 条。另外两条隐藏说明是 `tool.marketQueryHidden.description.searchStock` 与 `tool.marketQueryHidden.capability.searchStock`。
                 本清单不调用把默认集合指针切到新版本的接口，也不对实验平台执行批次写入。
