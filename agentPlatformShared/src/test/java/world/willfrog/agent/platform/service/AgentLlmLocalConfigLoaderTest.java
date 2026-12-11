@@ -667,7 +667,7 @@ class AgentLlmLocalConfigLoaderTest {
         AgentLlmResolver.ResolvedLlm resolved = new AgentLlmResolver.ResolvedLlm(
                 "e2e-endpoint", "https://e2e.example.com/v1", "e2e-model", "key", "", java.util.List.of(), null);
         org.mockito.Mockito.when(aiServiceFactory.resolveLlm("e2e-endpoint", "e2e-model")).thenReturn(resolved);
-        org.mockito.Mockito.when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        org.mockito.Mockito.when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList(),
                 org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyInt()))
                 .thenReturn(versioned.archived(chatModel, "e2e-endpoint"));
@@ -1389,7 +1389,7 @@ class AgentLlmLocalConfigLoaderTest {
                 "local-endpoint", "https://local.example.com/v1", "local-model", "key", "", java.util.List.of(), null);
         org.mockito.Mockito.when(aiServiceFactory.resolveLlm(
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenReturn(resolved);
-        org.mockito.Mockito.when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        org.mockito.Mockito.when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList(),
                 org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyInt()))
                 .thenReturn(versioned.archived(chatModel, "local-endpoint"));

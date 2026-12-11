@@ -66,12 +66,6 @@ public class AgentAiServiceFactory {
         return buildChatModelWithTemperature(resolved, temperatureOverride, null);
     }
 
-    /** 与 {@link #buildChatModelWithTemperature} 相同，保留归档入口名称供调用方继续使用。 */
-    public ChatModel buildArchivedChatModelWithTemperature(AgentLlmResolver.ResolvedLlm resolved,
-                                                           Double temperatureOverride) {
-        return buildChatModelWithTemperature(resolved, temperatureOverride, null);
-    }
-
     public ChatModel buildChatModelWithTemperature(AgentLlmResolver.ResolvedLlm resolved,
                                                  Double temperatureOverride,
                                                  Integer maxTokensOverride) {
@@ -152,21 +146,6 @@ public class AgentAiServiceFactory {
         return buildChatModelWithTemperature(resolved, temperatureOverride, maxTokensOverride);
     }
 
-    public ChatModel buildArchivedChatModelWithProviderOrderAndTemperature(AgentLlmResolver.ResolvedLlm resolved,
-                                                                         List<String> providerOrder,
-                                                                         Double temperatureOverride) {
-        return buildArchivedChatModelWithProviderOrderAndTemperature(resolved, providerOrder, temperatureOverride, null);
-    }
-
-    /** 与带供应商顺序的构建入口共用端点选择、供应商顺序和参数处理。 */
-    public ChatModel buildArchivedChatModelWithProviderOrderAndTemperature(AgentLlmResolver.ResolvedLlm resolved,
-                                                                         List<String> providerOrder,
-                                                                         Double temperatureOverride,
-                                                                         Integer maxTokensOverride) {
-        return buildChatModelWithProviderOrderAndTemperature(resolved, providerOrder, temperatureOverride,
-                maxTokensOverride);
-    }
-
     public ChatModel buildChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved, List<String> providerOrder) {
         return buildChatModelWithProviderOrder(resolved, providerOrder, null);
     }
@@ -221,18 +200,6 @@ public class AgentAiServiceFactory {
             builder.customHeaders(headers);
         }
         return builder.build();
-    }
-
-    public ChatModel buildArchivedChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved,
-                                                             List<String> providerOrder) {
-        return buildArchivedChatModelWithProviderOrder(resolved, providerOrder, null);
-    }
-
-    /** 与带供应商顺序的构建入口相同，保留归档入口名称供调用方继续使用。 */
-    public ChatModel buildArchivedChatModelWithProviderOrder(AgentLlmResolver.ResolvedLlm resolved,
-                                                             List<String> providerOrder,
-                                                             Integer maxTokensOverride) {
-        return buildChatModelWithProviderOrder(resolved, providerOrder, maxTokensOverride);
     }
 
     private Map<String, String> buildCustomHeaders(AgentLlmResolver.ResolvedLlm resolved) {

@@ -136,7 +136,7 @@ public class DatasetQueryTools {
         initQuerySlots();
     }
 
-    /** 写给模型的完整说明只维护在 classpath 权威文件里，目录构建时覆盖成权威正文。 */
+    /** 写给模型的完整说明从进程默认集合读取，目录构建时覆盖成生效正文。 */
     public static String loadToolDescription() {
         return world.willfrog.agent.platform.service.ToolDescriptionTexts.require("queryDataset");
     }
@@ -144,7 +144,7 @@ public class DatasetQueryTools {
     /**
      * LangChain4j 暴露给模型的入口：SQL 文本、数据集标识、产品档位。
      * {@code dataset_ids} 接受运行内整数编号、本轮已登记的原始 {@code dataset_id}，
-     * 以及尚未挂载的 {@code ds_} 平台对象标识。方法名即工具名；说明正文在目录构建时覆盖成权威文件。
+     * 以及尚未挂载的 {@code ds_} 平台对象标识。方法名即工具名；说明正文在目录构建时覆盖成进程默认集合正文。
      */
     @Tool
     public String queryDataset(String sql, String dataset_ids, String product_tier) {

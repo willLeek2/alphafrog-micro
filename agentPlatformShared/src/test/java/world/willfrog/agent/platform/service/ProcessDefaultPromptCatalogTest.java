@@ -2,25 +2,32 @@ package world.willfrog.agent.platform.service;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
 import world.willfrog.alphafrogmicro.common.racing.RacingClientSettings;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
+import world.willfrog.alphafrogmicro.common.racing.RacingTransport;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.racing.idl.GetPromptSetDefaultRequest;
 import world.willfrog.racing.idl.PromptScope;
 import world.willfrog.racing.idl.PromptSetDefault;
+import world.willfrog.racing.idl.PromptSetDefaultReply;
 import world.willfrog.racing.idl.PromptSetVersionRef;
+import world.willfrog.racing.idl.RacingError;
+import world.willfrog.racing.idl.RacingService;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -72,6 +79,34 @@ class ProcessDefaultPromptCatalogTest {
 
         ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class, catalog::refreshNow);
         assertEquals(ModelSendBlocked.PROMPT_SOURCE_MISSING, failure.code());
+    }
+
+    /**
+     * 进程默认集合走 {@code GetPromptSetDefault}：只读指针、不带根运行。
+     * 需要根运行的运行角色方法（{@code GetPromptSelection} / {@code ResolvePromptSelection}）不能替代。
+     * 平台返回 {@code FORBIDDEN} 时，客户端先记成 {@code PROMPT_UNREADABLE}，目录再转成 {@code PROMPT_SOURCE_MISSING}。
+     */
+    @Test
+    void refreshNow_getPromptSetDefaultForbidden_shouldMapToPromptSourceMissingWithoutRuntimeRoot() {
+        RacingService service = mock(RacingService.class, withSettings().mockMaker("mock-maker-inline"));
+        when(service.getPromptSetDefault(any(GetPromptSetDefaultRequest.class))).thenReturn(
+                PromptSetDefaultReply.newBuilder()
+                        .setError(RacingError.newBuilder().setCode("FORBIDDEN").setMessage("runtime role denied"))
+                        .build());
+        RacingClientSettings settings = new RacingClientSettings(completeSettings()::get);
+        RacingPromptClient client = new RacingPromptClient(new RacingTransport(service, settings));
+        RacingPromptSetReader reader = mock(RacingPromptSetReader.class, withSettings().mockMaker("mock-maker-inline"));
+        ProcessDefaultPromptCatalog catalog = new ProcessDefaultPromptCatalog(client, reader, settings, null);
+
+        ModelSendBlockedException failure = assertThrows(ModelSendBlockedException.class, catalog::refreshNow);
+
+        assertEquals(ModelSendBlocked.PROMPT_SOURCE_MISSING, failure.code());
+        assertEquals("FORBIDDEN", failure.racingFailure().code());
+        assertEquals("平台拒绝默认集合读取", failure.reason());
+        ArgumentCaptor<GetPromptSetDefaultRequest> request = ArgumentCaptor.forClass(GetPromptSetDefaultRequest.class);
+        verify(service).getPromptSetDefault(request.capture());
+        assertFalse(request.getValue().getContext().hasRoot());
+        assertEquals("alphafrog.agent", request.getValue().getBusinessName());
     }
 
     @Test

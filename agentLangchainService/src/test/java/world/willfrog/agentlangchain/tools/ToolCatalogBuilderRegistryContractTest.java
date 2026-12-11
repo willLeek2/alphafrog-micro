@@ -96,7 +96,7 @@ class ToolCatalogBuilderRegistryContractTest {
                 loadToolGuideTool, rereadToolHandler, true, true);
         for (ToolSpecification spec : specs) {
             assertEquals(ToolDescriptionTexts.require(spec.name()), spec.description(),
-                    spec.name() + " 的目录说明必须等于权威文件");
+                    spec.name() + " 的目录说明必须等于进程默认集合正文");
         }
     }
 

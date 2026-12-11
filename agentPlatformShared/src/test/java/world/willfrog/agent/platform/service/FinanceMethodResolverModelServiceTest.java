@@ -276,7 +276,7 @@ class FinanceMethodResolverModelServiceTest {
         AgentLlmResolver.ResolvedLlm resolved = new AgentLlmResolver.ResolvedLlm(
                 "dashscope", null, "qwen-lite", "key", "cn", List.of(), null);
         when(aiServiceFactory.resolveLlm("dashscope", "qwen-lite")).thenReturn(resolved);
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 any(), anyList(), anyDouble(), anyInt())).thenAnswer(call -> versioned.archived(model,
                         call.getArgument(0, AgentLlmResolver.ResolvedLlm.class).endpointName()));
         when(model.chat(anyList())).thenReturn(jsonResponse("{\"status\":\"NO_ADVICE\",\"candidates\":[]}"));
@@ -394,10 +394,10 @@ class FinanceMethodResolverModelServiceTest {
                 "default-endpoint", "https://openrouter.ai/api/v1", "default-model", "key", "", List.of(), null);
         when(aiServiceFactory.resolveLlm("broken-endpoint", "broken-model")).thenReturn(broken);
         when(aiServiceFactory.resolveLlm("default-endpoint", "default-model")).thenReturn(fallback);
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 org.mockito.ArgumentMatchers.eq(broken), anyList(), anyDouble(), anyInt()))
                 .thenThrow(new IllegalStateException("stage route misconfigured"));
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 org.mockito.ArgumentMatchers.eq(fallback), anyList(), anyDouble(), anyInt()))
                 .thenAnswer(call -> versioned.archived(model,
                         call.getArgument(0, AgentLlmResolver.ResolvedLlm.class).endpointName()));
@@ -604,7 +604,7 @@ class FinanceMethodResolverModelServiceTest {
         AgentLlmResolver.ResolvedLlm resolved = new AgentLlmResolver.ResolvedLlm(
                 "resolver-endpoint", "https://example.com/v1", "resolver-model", "key", "", List.of(), null);
         when(aiServiceFactory.resolveLlm("resolver-endpoint", "resolver-model")).thenReturn(resolved);
-        when(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+        when(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                 any(), anyList(), anyDouble(), anyInt())).thenAnswer(call -> versioned.archived(model,
                         call.getArgument(0, AgentLlmResolver.ResolvedLlm.class).endpointName()));
         return newService();

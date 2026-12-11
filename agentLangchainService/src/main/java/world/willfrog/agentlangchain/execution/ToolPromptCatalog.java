@@ -100,7 +100,7 @@ public final class ToolPromptCatalog {
 
     /**
      * 非管理员运行发给模型的是隐藏说明，正文来自当前根运行的集合键。
-     * 工具这一格仍保留原来的版本来源。来源列表空了，执行请求会在发出前被拒绝。
+     * 工具这一格仍保留原来的版本来源。
      */
     static PromptText modelDescription(PromptText authoritative, String toolName, PromptText hidden) {
         if (authoritative == null) {

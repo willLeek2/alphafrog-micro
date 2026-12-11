@@ -382,10 +382,10 @@ public class AgentContextCompressor {
             AgentLlmResolver.ResolvedLlm resolved = aiServiceFactory.resolveLlm(config.summaryEndpoint(), config.summaryModel());
             Double temperature = config.summaryTemperature() <= 0 ? DEFAULT_SUMMARY_TEMPERATURE : config.summaryTemperature();
             if (config.summaryProviderOrder() != null && !config.summaryProviderOrder().isEmpty()) {
-                return new SummaryModel(aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                return new SummaryModel(aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                         resolved, config.summaryProviderOrder(), temperature), resolved.endpointName());
             }
-            return new SummaryModel(aiServiceFactory.buildArchivedChatModelWithTemperature(resolved, temperature), resolved.endpointName());
+            return new SummaryModel(aiServiceFactory.buildChatModelWithTemperature(resolved, temperature), resolved.endpointName());
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
             log.warn("Failed to build summary model: {}", e.getMessage());

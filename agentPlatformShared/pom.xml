@@ -142,6 +142,13 @@
                         <goals>
                             <goal>test-jar</goal>
                         </goals>
+                        <configuration>
+                            <!-- mock-maker-subclass 只服务本模块测试；打进 test-jar 会覆盖
+                                 agentToolsShared 的 MockMaker，导致 final 类无法 mock。 -->
+                            <excludes>
+                                <exclude>mockito-extensions/**</exclude>
+                            </excludes>
+                        </configuration>
                     </execution>
                 </executions>
             </plugin>

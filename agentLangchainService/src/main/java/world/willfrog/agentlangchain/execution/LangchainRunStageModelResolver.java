@@ -182,7 +182,7 @@ public class LangchainRunStageModelResolver {
         var providerOrder = mergeProviderOrder(
                 resolveStageProviderOrder(execStageCfg, userProviderOrder), resolvedLlm.validProviders());
         ChatModel executionModel = wrapStageReasoning(
-                aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                         resolvedLlm, providerOrder, execStageCfg.getTemperature(), execStageCfg.getMaxTokens()),
                 execStageCfg.getReasoningEffort());
 
@@ -198,7 +198,7 @@ public class LangchainRunStageModelResolver {
             planningProviderOrder = mergeProviderOrder(
                     resolveStageProviderOrder(planningStageCfg, userProviderOrder), planningResolved.validProviders());
             planningModel = wrapStageReasoning(
-                    aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                    aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                             planningResolved, planningProviderOrder, planningStageCfg.getTemperature(),
                             planningStageCfg.getMaxTokens()),
                     planningStageCfg.getReasoningEffort());
@@ -216,7 +216,7 @@ public class LangchainRunStageModelResolver {
             var finalProviderOrder = mergeProviderOrder(
                     resolveStageProviderOrder(finalAnswerStageCfg, userProviderOrder), finalResolved.validProviders());
             finalAnswerModel = wrapStageReasoning(
-                    aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                    aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                             finalResolved, finalProviderOrder, finalAnswerStageCfg.getTemperature(),
                             finalAnswerStageCfg.getMaxTokens()),
                     finalAnswerStageCfg.getReasoningEffort());
@@ -259,7 +259,7 @@ public class LangchainRunStageModelResolver {
             String executionEndpointName,
             String finalAnswerEndpointName) {
 
-        /** 兼容构造缺少端点证明，归档入口会拒绝该请求。 */
+        /** 兼容构造不填执行端点与终答端点名称。 */
         public StageModels(ChatModel planningModel, ChatModel executionModel, ChatModel finalAnswerModel,
                            String planningEndpointName, String planningModelName, List<String> planningProviderOrder,
                            RunReleasePolicy releasePolicy) {

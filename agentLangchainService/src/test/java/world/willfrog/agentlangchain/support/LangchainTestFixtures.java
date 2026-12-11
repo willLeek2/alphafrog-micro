@@ -65,7 +65,7 @@ public final class LangchainTestFixtures {
         planning.setStructuredOutput(structuredOutput);
         runtime.setPlanning(planning);
         properties.setRuntime(runtime);
-        // Prompt 正文统一从 agentPlatformShared classpath 权威目录加载；测试预置数据不再造第二份正文。
+        // Prompt 正文统一从进程默认集合读取；测试预置数据不再造第二份正文。
         properties.setPrompts(new AgentLlmProperties.Prompts());
         return properties;
     }

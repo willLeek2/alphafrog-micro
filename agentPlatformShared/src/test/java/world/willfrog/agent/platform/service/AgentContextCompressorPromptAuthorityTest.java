@@ -50,7 +50,7 @@ class AgentContextCompressorPromptAuthorityTest {
         var route = new AgentLlmResolver.ResolvedLlm("summary-endpoint", "https://example.invalid", "summary-model",
                 "fixture-key", null, List.of(), 256);
         when(factory.resolveLlm("summary-endpoint", "summary-model")).thenReturn(route);
-        when(factory.buildArchivedChatModelWithTemperature(eq(route), anyDouble()))
+        when(factory.buildChatModelWithTemperature(eq(route), anyDouble()))
                 .thenReturn(versioned.archived(model, "summary-endpoint"));
         when(model.chat(anyList())).thenReturn(ChatResponse.builder().aiMessage(new AiMessage("摘要结果")).build());
         AgentContextCompressor compressor = new AgentContextCompressor(factory, loader, properties);

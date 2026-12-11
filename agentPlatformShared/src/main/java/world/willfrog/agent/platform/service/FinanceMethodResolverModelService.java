@@ -241,7 +241,7 @@ public class FinanceMethodResolverModelService implements FinanceMethodResolverC
                 int maxTokens = cfg.getMaxTokens() != null && cfg.getMaxTokens() > 0
                         ? cfg.getMaxTokens()
                         : DEFAULT_MAX_TOKENS;
-                ChatModel model = aiServiceFactory.buildArchivedChatModelWithProviderOrderAndTemperature(
+                ChatModel model = aiServiceFactory.buildChatModelWithProviderOrderAndTemperature(
                         resolved, providerOrder, 0.0D, maxTokens);
                 RouteInfo route = new RouteInfo(
                         resolveProviderType(resolved),

@@ -90,9 +90,9 @@ public class PythonSandboxTools {
     private static final long PLATFORM_OBJECT_ARTIFACT_TTL_HOURS = 12L;
 
     /**
-     * 写给模型的完整说明只维护在 classpath 权威文件里。
-     * {@code @Tool} 不再放正文：LangChain4j 反射只要方法签名，目录构建时再覆盖成权威正文。
-     * 文件缺失或为空时加载直接失败，不再在 Java 里放第二份说明。
+     * 写给模型的完整说明从进程默认集合读取。
+     * {@code @Tool} 不再放正文：LangChain4j 反射只要方法签名，目录构建时再覆盖成生效正文。
+     * 默认集合尚未读取或该工具缺少正文时加载直接失败，不再在 Java 里放第二份说明。
      */
     public static String loadToolDescription() {
         return ToolDescriptionTexts.require("executePython");
@@ -349,7 +349,7 @@ public class PythonSandboxTools {
 
     /**
      * LangChain4j 暴露给 LLM 的五参数入口；参数名与权威说明中的字段一一对应。
-     * 方法上的 {@code @Tool} 不再带正文，目录构建时会覆盖成权威文件。
+     * 方法上的 {@code @Tool} 不再带正文，目录构建时会覆盖成进程默认集合正文。
      */
     @Tool
     public String executePython(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
