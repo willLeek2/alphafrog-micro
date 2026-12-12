@@ -696,9 +696,9 @@ services:
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
       AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
       AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
-      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
-      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
-      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
+      DB_RW_URL: ${DB_RW_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
+      DB_RW_USER: ${DB_RW_USER:-${AF_DB_MAIN_USER:-alphafrog}}
+      DB_RW_PASSWORD: ${DB_RW_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
       # 热点 WebSearch 缓存与统计使用 Redis；默认连接本 compose 内的 redis 服务
       AF_REDIS_HOST: redis
       AF_REDIS_PORT: 6379

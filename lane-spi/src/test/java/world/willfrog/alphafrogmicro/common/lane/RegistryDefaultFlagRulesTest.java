@@ -41,6 +41,32 @@ class RegistryDefaultFlagRulesTest {
     }
 
     @Test
+    void productionForm_registerTrue_leavesProductionDefaultUntouched() {
+        RegistryConfig singular = singular();
+        RegistryConfig production = registeringProduction();
+
+        RegistryDefaultFlagRules.apply(List.of(singular, production));
+
+        assertThat(production.isDefault()).isNull();
+        assertThat(production.isRegister()).isTrue();
+        assertThat(singular.isDefault()).isNull();
+        assertThat(singular.getId()).isNull();
+        assertThat(RegistryDefaultFlagRules.findById(List.of(singular, production), "beta")).isNull();
+    }
+
+    @Test
+    void productionForm_registerUnset_leavesProductionDefaultUntouched() {
+        RegistryConfig singular = singular();
+        RegistryConfig production = named("production", "nacos://127.0.0.1:8848?group=DEFAULT_GROUP");
+        production.setRegister(null);
+
+        RegistryDefaultFlagRules.apply(List.of(singular, production));
+
+        assertThat(production.isDefault()).isNull();
+        assertThat(production.isRegister()).isNull();
+    }
+
+    @Test
     void productionOnly_leavesSingleRegistryUntouched() {
         RegistryConfig singular = singular();
         singular.setDefault(true);
@@ -104,6 +130,31 @@ class RegistryDefaultFlagRulesTest {
         }
     }
 
+    @Test
+    void applicationModel_productionForm_getDefaultRegistriesKeepsProduction() {
+        FrameworkModel frameworkModel = new FrameworkModel();
+        ApplicationModel applicationModel = frameworkModel.newApplication();
+        try {
+            ConfigManager configManager = applicationModel.getApplicationConfigManager();
+            configManager.setApplication(new ApplicationConfig("registry-flag-production"));
+            RegistryConfig singular = singular();
+            RegistryConfig production = registeringProduction();
+            configManager.addRegistries(List.of(singular, production));
+
+            RegistryDefaultFlagRules.apply(configManager.getRegistries());
+            BetaFallbackRegistryClusterRules.apply(configManager.getRegistries());
+
+            assertThat(configManager.getRegistry("beta")).isEmpty();
+            assertThat(configManager.getDefaultRegistries())
+                    .anyMatch(registry -> "production".equals(registry.getId()));
+            assertThat(production.isDefault()).isNull();
+            assertThat(production.getCluster()).isNull();
+        } finally {
+            applicationModel.destroy();
+            frameworkModel.destroy();
+        }
+    }
+
     private static RegistryConfig singular() {
         RegistryConfig registry = new RegistryConfig();
         registry.setAddress("nacos://127.0.0.1:8848");
@@ -120,6 +171,13 @@ class RegistryDefaultFlagRulesTest {
         registry.setRegister(false);
         registry.setUseAsConfigCenter(false);
         registry.setUseAsMetadataCenter(false);
+        return registry;
+    }
+
+    private static RegistryConfig registeringProduction() {
+        RegistryConfig registry = named("production", "nacos://127.0.0.1:8848?group=DEFAULT_GROUP");
+        registry.setRegister(true);
+        registry.setPreferred(true);
         return registry;
     }
 }

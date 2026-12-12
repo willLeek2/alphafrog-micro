@@ -9,8 +9,10 @@ import java.util.Collection;
  *
  * <p>存在 {@code id=beta} 时，只有它作为未指定编号的引用的默认订阅目标；单数
  * {@code dubbo.registry} 绑出来的对象和 {@code id=production} 都不是默认。没有 beta、
- * 但有 production 时，只把 production 的 default 设为 false，不改其它对象的 id。两个
- * 具名对象都不存在时不改。</p>
+ * 但有 production 时，仅当 production 明确 {@code register=false}（测试环境双注册中心里
+ * 只订阅不注册的那一份，对应 {@code RegistryConfig#isRegister()} 为 {@code false}）才把
+ * 它的 default 设为 false。生产拓扑和测试机关闭双注册中心时，production 允许注册，保持不动。
+ * 两个具名对象都不存在时不改。</p>
  */
 public final class RegistryDefaultFlagRules {
 
@@ -32,7 +34,7 @@ public final class RegistryDefaultFlagRules {
             }
             return;
         }
-        if (production != null) {
+        if (production != null && Boolean.FALSE.equals(production.isRegister())) {
             production.setDefault(false);
         }
     }
