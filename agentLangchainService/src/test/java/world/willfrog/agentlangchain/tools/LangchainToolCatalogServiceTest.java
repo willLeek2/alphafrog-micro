@@ -3,7 +3,9 @@ package world.willfrog.agentlangchain.tools;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
@@ -17,6 +19,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class LangchainToolCatalogServiceTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -33,6 +36,7 @@ class LangchainToolCatalogServiceTest {
         );
         LangchainToolCatalogService service = new LangchainToolCatalogService(
                 marketDataTools,
+                null,
                 null,
                 null,
                 null,
@@ -76,6 +80,7 @@ class LangchainToolCatalogServiceTest {
                 null,
                 null,
                 null,
+                null,
                 new ListMyDataTool(objectMapper),
                 null,
                 null,
@@ -97,6 +102,7 @@ class LangchainToolCatalogServiceTest {
     @Test
     void listToolMessages_shouldExposeResolveFinanceMethodsAlways() throws Exception {
         LangchainToolCatalogService service = new LangchainToolCatalogService(
+                null,
                 null,
                 null,
                 null,

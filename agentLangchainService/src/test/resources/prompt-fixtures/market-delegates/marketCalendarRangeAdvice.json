@@ -1,0 +1,12 @@
+{
+  "fragment": "marketCalendarRangeAdvice",
+  "purpose": "marketCalendarRangeAdvice",
+  "bodyType": "FIXED",
+  "body": "Invalid date range, please use YYYYMMDD and ensure startDate <= endDate.",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataCalendarTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

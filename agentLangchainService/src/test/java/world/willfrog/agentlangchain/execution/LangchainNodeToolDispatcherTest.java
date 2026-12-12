@@ -11,21 +11,25 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
+import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.exception.RunInterruptedException;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -63,9 +67,6 @@ class LangchainNodeToolDispatcherTest {
         ReflectionTestUtils.setField(dispatcher, "rootTreeCallBudget", treeBudget);
         dispatcher.dispatch(new NodeToolDispatcher.DispatchRequest(
                 RUN_ID, SEGMENT, 77L, 0, "unknown-member", "unknown-call", "notATool", "{}"));
-        executors.put("checkParallelLimits", (request, memoryId) -> "{}");
-        dispatcher.dispatch(new NodeToolDispatcher.DispatchRequest(
-                RUN_ID, SEGMENT, 77L, 1, "limit-member", "limit-call", "checkParallelLimits", "{}"));
         verifyNoInteractions(treeBudget);
 
         executors.put("normalTool", (request, memoryId) -> "done");
@@ -144,39 +145,6 @@ class LangchainNodeToolDispatcherTest {
                         .isEqualTo("wait_group_member_operation_identity_mismatch"));
     }
 
-    @Test
-    void anExecuteQueryMemberIsDispatchedWithThePersistedOperationIdentity() {
-        String expectedOperationId = queryExpectedOperationId();
-        AtomicReference<WaitGroupMemberExecutionContext.Snapshot> seen = new AtomicReference<>();
-        executors.put(ToolJobAnchor.EXECUTE_QUERY_TOOL, (request, memoryId) -> {
-            seen.set(WaitGroupMemberExecutionContext.current());
-            throw new WaitGroupMemberPendingException(
-                    proof(expectedOperationId, "task-q"), "沙箱任务已交出");
-        });
-
-        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatch(queryRequest());
-
-        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Pending.class,
-                pending -> {
-                    assertThat(pending.operationId()).isEqualTo(expectedOperationId);
-                    assertThat(pending.taskId()).isEqualTo("task-q");
-                });
-        assertThat(seen.get()).as("派发期间工具层能看到成员上下文").isNotNull();
-        assertThat(seen.get().expectedOperationId()).isEqualTo(expectedOperationId);
-        assertThat(WaitGroupMemberExecutionContext.current())
-                .as("派发结束后上下文必须恢复，不能留给同一线程上的下一次调用").isNull();
-    }
-
-    @Test
-    void missingOriginalPythonRequestEscapesMemberDispatchAsRunFailure() {
-        executors.put(ToolJobAnchor.EXECUTE_PYTHON_TOOL, (request, memoryId) -> {
-            throw new PythonRiskReplayEvidenceMissingException(expectedOperationId());
-        });
-
-        assertThatThrownBy(() -> dispatcher.dispatch(asyncRequest()))
-                .isInstanceOf(PythonRiskReplayEvidenceMissingException.class);
-    }
-
     // ==================== 同步工具与失败 ====================
 
     @Test
@@ -211,6 +179,31 @@ class LangchainNodeToolDispatcherTest {
     }
 
     @Test
+    void wrappedBlockedFailureStopsTheDispatch() {
+        executors.put("getStockDaily", (request, memoryId) -> {
+            // 批量行情工具在工作线程里抛出的阻止异常经 CompletableFuture.join() 包装。
+            throw new CompletionException(new ModelSendBlockedException(
+                    ModelSendBlocked.PROMPT_SOURCE_MISSING, "repro"));
+        });
+
+        assertThatThrownBy(() -> dispatcher.dispatch(
+                new NodeToolDispatcher.DispatchRequest(RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY,
+                        "call-a", "getStockDaily", "{}")))
+                .isInstanceOf(ModelSendBlockedException.class);
+    }
+
+    @Test
+    void wrappedBlockedFailureStopsTheInlineDispatch() {
+        executors.put("getStockDaily", (request, memoryId) -> {
+            throw new CompletionException(new ModelSendBlockedException(
+                    ModelSendBlocked.PROMPT_SOURCE_MISSING, "repro"));
+        });
+
+        assertThatThrownBy(() -> dispatcher.dispatchInline(inlineRequest(0, "call-a", "getStockDaily")))
+                .isInstanceOf(ModelSendBlockedException.class);
+    }
+
+    @Test
     void aControlSignalIsRethrownInsteadOfBecomingText() {
         executors.put("getStockDaily", (request, memoryId) -> {
             throw new RunInterruptedException("CANCEL_REQUESTED");
@@ -223,50 +216,136 @@ class LangchainNodeToolDispatcherTest {
     }
 
     @Test
-    void theSubAgentToolsAreRejectedWithoutTouchingTheCatalog() {
-        executors.put("spawnSubAgent", (request, memoryId) -> "不该走到这里");
-
-        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatch(
-                new NodeToolDispatcher.DispatchRequest(RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY,
-                        "call-a", "spawnSubAgent", "{}"));
-
-        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
-                failed -> assertThat(failed.reason()).isEqualTo("sub_agent_tool_not_available:spawnSubAgent"));
-    }
-
-    @Test
     @SuppressWarnings("unchecked")
-    void enabledSubAgentToolUsesPersistentBridgeInsteadOfLegacyCatalog() {
+    void legacySpawnMemberStillUsesThePersistentBridge() {
         PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
         ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
         when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
         when(bridge.availableForRun(RUN_ID)).thenReturn(true);
         NodeToolDispatcher.DispatchRequest request = new NodeToolDispatcher.DispatchRequest(
-                RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY, "call-a", "spawnSubAgent", "{\"goal\":\"查资料\"}");
-        when(bridge.dispatch(request)).thenReturn(new NodeToolDispatcher.DispatchOutcome.Completed("child-1"));
+                RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY, "call-a", "spawnSubAgent", "{}");
+        when(bridge.dispatch(request)).thenReturn(
+                new NodeToolDispatcher.DispatchOutcome.Completed("{\"subAgentId\":\"child-1\"}"));
         executors.put("spawnSubAgent", (toolRequest, memoryId) -> {
+            throw new AssertionError("旧创建成员不得落到进程内工具目录");
+        });
+
+        NodeToolDispatcher.DispatchOutcome outcome =
+                new LangchainNodeToolDispatcher(toolProvider(), objectMapper, bridgeProvider).dispatch(request);
+
+        assertThat(outcome).isInstanceOf(NodeToolDispatcher.DispatchOutcome.Completed.class);
+    }
+
+    @Test
+    void waitWithoutABridgeIsRejectedBeforeTouchingTheCatalog() {
+        executors.put("waitForSubAgent", (request, memoryId) -> "不该走到这里");
+
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatch(
+                new NodeToolDispatcher.DispatchRequest(RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY,
+                        "call-a", "waitForSubAgent", "{}"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
+                failed -> assertThat(failed.reason()).isEqualTo("sub_agent_tool_not_available:waitForSubAgent"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void enabledWaitToolUsesPersistentBridgeInsteadOfLegacyCatalog() {
+        PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
+        ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
+        when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
+        when(bridge.availableForRun(RUN_ID)).thenReturn(true);
+        NodeToolDispatcher.DispatchRequest request = new NodeToolDispatcher.DispatchRequest(
+                RUN_ID, SEGMENT, 77L, 0, MEMBER_IDENTITY, "call-a", "waitForSubAgent", "{}");
+        when(bridge.dispatch(request)).thenReturn(new NodeToolDispatcher.DispatchOutcome.Pending(
+                "sub-agent-tool:op", null, "{\"schemaVersion\":\"sub_agent_wait_v1\"}"));
+        executors.put("waitForSubAgent", (toolRequest, memoryId) -> {
             throw new AssertionError("V2 不得执行旧进程内子代理工具");
         });
 
         NodeToolDispatcher.DispatchOutcome outcome =
                 new LangchainNodeToolDispatcher(toolProvider(), objectMapper, bridgeProvider).dispatch(request);
 
-        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Completed.class,
-                completed -> assertThat(completed.output()).isEqualTo("child-1"));
+        assertThat(outcome).isInstanceOf(NodeToolDispatcher.DispatchOutcome.Pending.class);
     }
 
     @Test
-    void subAgentOperationIdentityIsStableAndScopedToEachSegmentAndTool() {
-        String spawnId = dispatcher.stableOperationId("spawnSubAgent", "call-a", SEGMENT).orElseThrow();
-        assertThat(dispatcher.requiresStableOperationId("spawnSubAgent")).isTrue();
+    @SuppressWarnings("unchecked")
+    void spawnOnTheInlinePathUsesTheSameTransactionBridge() {
+        PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
+        ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
+        when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
+        when(bridge.availableForRun(RUN_ID)).thenReturn(true);
+        NodeToolDispatcher.DispatchOutcome.Completed created =
+                new NodeToolDispatcher.DispatchOutcome.Completed("{\"subAgentId\":\"child-1\"}");
+        when(bridge.dispatchInlineSpawn(org.mockito.ArgumentMatchers.any())).thenReturn(created);
+        executors.put("spawnSubAgent", (toolRequest, memoryId) -> {
+            throw new AssertionError("创建子 Run 不得落到旧进程内工具目录");
+        });
+
+        NodeToolDispatcher.DispatchOutcome outcome =
+                new LangchainNodeToolDispatcher(toolProvider(), objectMapper, bridgeProvider)
+                        .dispatchInline(inlineRequest(0, "call-a", "spawnSubAgent"));
+
+        assertThat(outcome).isSameAs(created);
+        org.mockito.Mockito.verify(bridge).dispatchInlineSpawn(
+                org.mockito.ArgumentMatchers.argThat(request ->
+                        RUN_ID.equals(request.runId()) && "spawnSubAgent".equals(request.toolName())));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void spawnOnTheInlinePathSpendsOneTreeToolCall() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
+        ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
+        when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
+        when(bridge.availableForRun(RUN_ID)).thenReturn(true);
+        when(bridge.dispatchInlineSpawn(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new NodeToolDispatcher.DispatchOutcome.Completed("{}"));
+        LangchainNodeToolDispatcher dispatcherWithBridge =
+                new LangchainNodeToolDispatcher(toolProvider(), objectMapper, bridgeProvider);
+        ReflectionTestUtils.setField(dispatcherWithBridge, "rootTreeCallBudget", treeBudget);
+
+        dispatcherWithBridge.dispatchInline(inlineRequest(2, "call-a", "spawnSubAgent"));
+
+        verify(treeBudget).beforeInlineToolCall(SEGMENT, 0, 2, "call-a");
+        org.mockito.Mockito.verify(bridge)
+                .dispatchInlineSpawn(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void spawnOnTheInlinePathStopsWhenTheTreeToolBudgetIsSpent() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        doThrow(new RunBudgetException("tool_calls", 31, 30, false))
+                .when(treeBudget).beforeInlineToolCall(SEGMENT, 0, 0, "call-a");
+        PersistentSubAgentToolBridge bridge = mock(PersistentSubAgentToolBridge.class);
+        ObjectProvider<PersistentSubAgentToolBridge> bridgeProvider = mock(ObjectProvider.class);
+        when(bridgeProvider.getIfAvailable()).thenReturn(bridge);
+        when(bridge.availableForRun(RUN_ID)).thenReturn(true);
+        LangchainNodeToolDispatcher dispatcherWithBridge =
+                new LangchainNodeToolDispatcher(toolProvider(), objectMapper, bridgeProvider);
+        ReflectionTestUtils.setField(dispatcherWithBridge, "rootTreeCallBudget", treeBudget);
+
+        assertThatThrownBy(() -> dispatcherWithBridge.dispatchInline(
+                inlineRequest(0, "call-a", "spawnSubAgent")))
+                .isInstanceOf(RunBudgetException.class);
+
+        org.mockito.Mockito.verify(bridge, org.mockito.Mockito.never())
+                .dispatchInlineSpawn(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void onlyTheWaitToolRequiresAStableOperationIdentity() {
+        assertThat(dispatcher.requiresStableOperationId("spawnSubAgent")).isFalse();
+        assertThat(dispatcher.stableOperationId("spawnSubAgent", "call-a", SEGMENT)).isPresent();
         assertThat(dispatcher.requiresStableOperationId("waitForSubAgent")).isTrue();
-        assertThat(dispatcher.stableOperationId("spawnSubAgent", "call-a", SEGMENT)).contains(spawnId);
-        assertThat(dispatcher.stableOperationId("waitForSubAgent", "call-a", SEGMENT).orElseThrow())
-                .isNotEqualTo(spawnId);
-        assertThat(dispatcher.stableOperationId("spawnSubAgent", "call-a",
+        String waitId = dispatcher.stableOperationId("waitForSubAgent", "call-a", SEGMENT).orElseThrow();
+        assertThat(dispatcher.stableOperationId("waitForSubAgent", "call-a",
                 new NodeWorkItemIdentity(RUN_ID, 3, "todo_2", 1, 0)).orElseThrow())
-                .isNotEqualTo(spawnId);
-        assertThat(dispatcher.stableOperationId("spawnSubAgent", null, SEGMENT)).isEmpty();
+                .isNotEqualTo(waitId);
+        assertThat(dispatcher.stableOperationId("waitForSubAgent", null, SEGMENT)).isEmpty();
     }
 
     @Test
@@ -279,17 +358,75 @@ class LangchainNodeToolDispatcherTest {
                 failed -> assertThat(failed.reason()).isEqualTo("unknown_tool:notInCatalog"));
     }
 
-    // ==================== 测试脚手架 ====================
+    // ==================== 当场返回的内联路径 ====================
 
-    private NodeToolDispatcher.DispatchRequest queryRequest() {
-        return new NodeToolDispatcher.DispatchRequest(RUN_ID, SEGMENT, 77L, 2, MEMBER_IDENTITY,
-                "call-q", ToolJobAnchor.EXECUTE_QUERY_TOOL, "{}");
+    @Test
+    void anInlineToolRunsWithoutWaitGroupContextAndSpendsOneTreeToolCall() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        ReflectionTestUtils.setField(dispatcher, "rootTreeCallBudget", treeBudget);
+        AtomicReference<WaitGroupMemberExecutionContext.Snapshot> seen = new AtomicReference<>();
+        executors.put("getStockDaily", (request, memoryId) -> {
+            seen.set(WaitGroupMemberExecutionContext.current());
+            return "{\"ok\":true}";
+        });
+
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatchInline(inlineRequest(
+                0, "call-a", "getStockDaily"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Completed.class,
+                completed -> assertThat(completed.output()).isEqualTo("{\"ok\":true}"));
+        assertThat(seen.get()).as("内联工具不该看到等待成员上下文").isNull();
+        verify(treeBudget).beforeInlineToolCall(SEGMENT, 0, 0, "call-a");
     }
 
-    private String queryExpectedOperationId() {
-        String durableCallId = DurableToolCallIds.forTool(
-                ToolJobAnchor.EXECUTE_QUERY_TOOL, "call-q", SEGMENT);
-        return new DataAnalysisOperationIdentity(RUN_ID, durableCallId, 1).operationId();
+    @Test
+    void anInlineToolWithoutACallIdGetsATurnScopedSyntheticRequestId() {
+        executors.put("getStockDaily", (request, memoryId) -> request.id());
+
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatchInline(inlineRequest(
+                2, null, "getStockDaily"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Completed.class,
+                completed -> assertThat(completed.output()).isEqualTo("inlinecall-2"));
+    }
+
+    @Test
+    void waitToolCannotRunOnTheInlinePath() {
+        executors.put("waitForSubAgent", (request, memoryId) -> "不该走到这里");
+
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatchInline(inlineRequest(
+                0, "call-a", "waitForSubAgent"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
+                failed -> assertThat(failed.reason())
+                        .isEqualTo("sub_agent_wait_requires_wait_member:waitForSubAgent"));
+    }
+
+    @Test
+    void anInlineToolThatTriesToGoBackgroundIsRejectedLoudly() {
+        executors.put("getStockDaily", (request, memoryId) -> {
+            throw new WaitGroupMemberPendingException(proof("op-1", "task-1"), "想转后台");
+        });
+
+        assertThatThrownBy(() -> dispatcher.dispatchInline(inlineRequest(0, "call-a", "getStockDaily")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("内联工具不能转后台作业：getStockDaily");
+    }
+
+    @Test
+    void anUnknownInlineToolIsReportedByName() {
+        NodeToolDispatcher.DispatchOutcome outcome = dispatcher.dispatchInline(inlineRequest(
+                0, "call-a", "notInCatalog"));
+
+        assertThat(outcome).isInstanceOfSatisfying(NodeToolDispatcher.DispatchOutcome.Failed.class,
+                failed -> assertThat(failed.reason()).isEqualTo("unknown_tool:notInCatalog"));
+    }
+
+    // ==================== 测试脚手架 ====================
+
+    private NodeToolDispatcher.InlineDispatchRequest inlineRequest(int callIndex, String callId, String toolName) {
+        return new NodeToolDispatcher.InlineDispatchRequest(RUN_ID, SEGMENT, 0, callIndex, callId,
+                toolName, "{}");
     }
 
     private NodeToolDispatcher.DispatchRequest asyncRequest() {

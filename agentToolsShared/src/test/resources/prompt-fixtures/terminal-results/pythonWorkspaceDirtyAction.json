@@ -1,0 +1,12 @@
+{
+  "fragment": "pythonWorkspaceDirtyAction",
+  "purpose": "pythonWorkspaceDirtyAction",
+  "bodyType": "FIXED",
+  "body": "检查前一个任务的失败原因后，使用新的 Run 重新执行",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/python/PythonSandboxJobResultAdapter.java",
+    "kind": "APPLICATION_ADVICE"
+  }
+}

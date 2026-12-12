@@ -3,19 +3,18 @@ package world.willfrog.agent.platform.capacity;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import world.willfrog.agent.platform.mapper.SchedulerStateMapper;
+
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * {@link SchedulerStateStore} 的 MyBatis 实现。
  *
- * <p>判定走 {@link SchedulerPausePolicy}，输入里的暂停标记来自数据库，不是内存推断；写入后把库里的
- * 实际状态读回来返回，调用方据此上报指标与事件。</p>
- *
- * <p>判定本身在一个独立事务里完成，并且先锁住全局那一行：容量状态是「读—判定—写」三步，
- * 只读不锁时两个线程会各自拿着同一份旧标记判定，后写的那个可以把前一个刚做出的暂停或恢复撤销掉。
- * 用独立事务是因为它可能与调用方的事务并存，行锁要一直持到判定写回为止。</p>
+ * <p>容量判定是一条带 {@code INSERT ... ON CONFLICT ... DO UPDATE ... RETURNING} 的语句：
+ * 计数、读旧标记、算新标记、写回在同一句里完成，由数据库对同一作用域键的行锁串行。没有
+ * 「读—判定—写」三步之间的窗口，也就不需要调用方先锁行。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -23,40 +22,61 @@ import world.willfrog.agent.platform.mapper.SchedulerStateMapper;
 public class MybatisSchedulerStateStore implements SchedulerStateStore {
 
     /** 全局容量状态固定一条记录，作用域就是它。 */
-    public static final String GLOBAL_SCOPE = "GLOBAL";
+    public static final String GLOBAL_SCOPE = SchedulerCapacityScope.GLOBAL;
 
     private final SchedulerStateMapper mapper;
 
+    /** 已经做过一次预读的作用域：预读之后不再重复读，稳态每个回合只剩判定语句一条写库动作。 */
+    private final Set<String> scopePreReadDone = ConcurrentHashMap.newKeySet();
+
     @Override
     public SchedulerCapacityState loadCapacity() {
-        return mapper.loadCapacityState(GLOBAL_SCOPE);
+        return loadCapacity(GLOBAL_SCOPE);
     }
 
     @Override
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public SchedulerPauseDecision decideAndRecord(long unfinishedCount,
-                                                  int highWatermark,
-                                                  int lowWatermark) {
-        SchedulerCapacityState current = mapper.lockCapacityState(GLOBAL_SCOPE);
-        if (current == null) {
-            throw new IllegalStateException(
-                    "全局容量状态记录不存在：迁移里应当已经写入 GLOBAL 这一行，缺了说明库没建好");
+    public SchedulerCapacityState loadCapacity(String scopeKey) {
+        return mapper.loadCapacityState(scopeKey);
+    }
+
+    @Override
+    @Transactional
+    public SchedulerPauseDecision decideAndRecord(String deploymentId, String laneTag,
+                                                  int highWatermark, int lowWatermark) {
+        if (deploymentId == null || deploymentId.isBlank()) {
+            throw new IllegalArgumentException("部署标识不能为空");
         }
-        boolean currentlyPaused = current.paused();
-        SchedulerPauseDecision decision = SchedulerPausePolicy.decide(
-                currentlyPaused, unfinishedCount, highWatermark, lowWatermark);
-        SchedulerCapacityState stored = mapper.applyCapacityDecision(
-                GLOBAL_SCOPE, unfinishedCount, decision.paused(), highWatermark, lowWatermark);
+        String scopeKey = SchedulerCapacityScope.scopeKey(laneTag);
+        warnIfScopeMissing(scopeKey);
+        SchedulerCapacityState stored = mapper.decideAndRecord(
+                scopeKey, deploymentId, laneTag, highWatermark, lowWatermark);
         if (stored == null) {
-            throw new IllegalStateException("容量状态写入没有返回结果行");
+            throw new IllegalStateException("容量状态判定没有返回结果行: scope=" + scopeKey);
         }
-        if (stored.paused() != decision.paused()) {
-            // 库里的值才是权威：写进去的和算出来的不一致说明数据库那条记录被别的东西改了。
-            throw new IllegalStateException("容量状态写入后的暂停标记与判定结果不一致：判定 "
-                    + decision.paused() + "，库里 " + stored.paused());
-        }
-        log.debug("全局新增暂停判定：{}", decision.describe());
+        boolean changed = Boolean.TRUE.equals(stored.getLastFlip());
+        SchedulerPauseDecision decision = new SchedulerPauseDecision(
+                stored.paused(), changed,
+                stored.getUnfinishedCount() == null ? 0L : stored.getUnfinishedCount(),
+                highWatermark, lowWatermark);
+        log.debug("新增暂停判定: scope={} {}", scopeKey, decision.describe());
         return decision;
+    }
+
+    /**
+     * 作用域第一次出现时预读一次容量行，缺行就告警：迁移里已经写好 GLOBAL 行，缺了说明库被改过。
+     * 判定语句会自动建行继续工作，但这条日志要让人能发现。
+     *
+     * <p>不论行是否存在，第一次预读之后都把这个作用域记为已见过，以后不再预读：稳态每个回合
+     * 只有判定语句一条。代价是作用域行在本进程第一次判定之后被删除时，本进程不会再告警
+     * （下一次判定自动建行），重启后的进程会再告警一次；这条限制写在预审包的限制清单里。</p>
+     */
+    private void warnIfScopeMissing(String scopeKey) {
+        if (!scopePreReadDone.add(scopeKey)) {
+            return;
+        }
+        if (mapper.loadCapacityState(scopeKey) == null) {
+            log.warn("调度容量状态行不存在，判定语句将自动按默认值建行: scope={}", scopeKey);
+        }
     }
 
     @Override

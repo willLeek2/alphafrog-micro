@@ -8,7 +8,7 @@ import java.util.Optional;
 /**
  * 通用节点工作项的持久化与领取接口：节点侧拿结果、Run 协调回合派活，两边都经过它。
  *
- * <p>它的职责边界：只做「一行工作项的状态迁移与条件更新」，不解释编排语义。怎么算下一个节点、什么时候终结一张图，
+ * <p>它的职责范围：只做「一行工作项的状态迁移与条件更新」，不解释编排语义。怎么算下一个节点、什么时候终结一张图，
  * 由 Run 协调回合决定；节点池只按工作项上的内容干活。</p>
  *
  * <p>写入分工：节点侧只提交「带完整身份与版本的分段结果」；一个分段结果只有这一条路能写进去。Run 协调回合读到
@@ -67,36 +67,6 @@ public interface NodeWorkItemStore {
                                                    String externalSideEffectRef);
 
     /**
-     * 长工具已经转入后台后，把当前执行分段持久化为等待态。Run 必须已经处于
-     * {@code WAITING_TOOL_JOB}，工具锚点必须仍绑定同一工作项身份与版本。
-     */
-    NodeWorkItemMutationResult suspendForToolJob(NodeWorkItemIdentity identity,
-                                                 NodeWorkItemVersions versions,
-                                                 String claimant,
-                                                 String operationId,
-                                                 String toolCallId,
-                                                 int attempt);
-
-    /**
-     * 工具终态完成收尾后，把 Run 恢复为执行中，并把原工作项推进到可恢复态。
-     * Run、工具锚点和工作项在一个数据库事务里一起推进。
-     */
-    NodeWorkItemMutationResult promoteToolJobResumable(NodeWorkItemIdentity identity,
-                                                       NodeWorkItemVersions versions,
-                                                       String operationId,
-                                                       String anchorJson,
-                                                       String resumePayloadJson);
-
-    /**
-     * 可恢复分段提交结果时，同时清理精确匹配的工具锚点。条件不匹配时两边都不改。
-     */
-    NodeWorkItemMutationResult commitResumedToolJobResult(NodeWorkItemIdentity identity,
-                                                          NodeWorkItemVersions versions,
-                                                          String operationId,
-                                                          String payloadPatchJson,
-                                                          String externalSideEffectRef);
-
-    /**
      * 启动恢复专用：把一段死在「已领取/执行中」的分段放回可领取状态，并把领取代际加一废掉旧领取者。
      *
      * <p>只在调用方已经取得这条 Run 的服务租约之后使用。分段的执行路径由载荷与等待组事实决定，
@@ -111,10 +81,6 @@ public interface NodeWorkItemStore {
                                                      SchedulerVersion schedulerVersion);
 
     /** 服务退出打断了恢复分段时，精确核对锚点与领取代际后重新开放领取。 */
-    NodeWorkItemMutationResult requeueInterruptedToolJob(NodeWorkItemIdentity identity,
-                                                         NodeWorkItemVersions versions,
-                                                         String operationId);
-
     /** 报执行失败：执行中 → 执行失败。只有执行基础设施自己出错走这条。 */
     NodeWorkItemMutationResult reportExecutionFailure(NodeWorkItemIdentity identity,
                                                       int claimEpoch,
@@ -180,6 +146,14 @@ public interface NodeWorkItemStore {
     /** 数据库里未完成的工作项总数：背压四个数之一。 */
     int countUnfinished();
 
+    /**
+     * 本部署、本泳道下的未完成工作项数。
+     *
+     * <p>容量判定与背压的本泳道读数用它：按运行表的部署标识与泳道过滤，泳道为空时只取
+     * 主表 {@code lane_tag} 为空的行。</p>
+     */
+    int countUnfinishedByDeployment(String deploymentId, String laneTag);
+
     int countUnfinishedByRun(String runId);
 
     /**
@@ -212,26 +186,23 @@ public interface NodeWorkItemStore {
      *
      * <p>未完成状态过滤与 {@link #listUnfinishedByRunSchedulerVersion} 相同。扫描条数必须为正数。</p>
      */
-    List<NodeWorkItem> listUnfinishedByRunSchedulerVersionForDeployment(
+    List<NodeWorkItem> listUnfinishedByRunSchedulerVersionInScope(
             SchedulerVersion schedulerVersion,
             String deploymentId,
-            String deploymentGenerationId,
             String laneTag,
             int limit);
 
     /** 按 Run 的调度器版本统计未完成分段，再限定在本进程所属的部署身份与泳道。 */
-    int countUnfinishedByRunSchedulerVersionForDeployment(SchedulerVersion schedulerVersion,
+    int countUnfinishedByRunSchedulerVersionInScope(SchedulerVersion schedulerVersion,
                                                           String deploymentId,
-                                                          String deploymentGenerationId,
                                                           String laneTag);
 
     /**
-     * 本部署、本代际、本泳道里，运行已经是终态、但还有未完成分段的运行编号。
+     * 本部署、本泳道里，运行已经是终态、但还有未完成分段的运行编号。
      *
      * <p>终态含完成、部分完成、失败、取消、过期。扫描条数必须为正数。同一条运行只出现一次。</p>
      */
     List<String> listTerminalRunIdsWithUnfinishedWork(String deploymentId,
-                                                      String deploymentGenerationId,
                                                       String laneTag,
                                                       int limit);
 

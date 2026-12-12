@@ -44,7 +44,7 @@ class RunServiceLeaseKeeperTest {
     private static final String DEPLOYMENT_ID = "beta-test";
     private static final String GENERATION = "gen-" + "a".repeat(64);
     private static final ServiceOwnershipScope SCOPE =
-            new ServiceOwnershipScope(DEPLOYMENT_ID, GENERATION, null);
+            new ServiceOwnershipScope(DEPLOYMENT_ID, null);
 
     private RunServiceLeaseStore leaseStore;
     private DualPoolRunAdmissionRegistry admissionRegistry;
@@ -63,6 +63,7 @@ class RunServiceLeaseKeeperTest {
         ownership = Mockito.mock(RunOwnershipGateway.class);
         Mockito.lenient().when(ownership.requireIdentity())
                 .thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION));
+        Mockito.lenient().when(ownership.currentDeploymentId()).thenReturn(DEPLOYMENT_ID);
         settings = TestSchedulerSettings.propertyOnly();
         frozenEffectiveSettings = new FrozenEffectiveSettings();
         keeper = new RunServiceLeaseKeeper(leaseStore, admissionRegistry, identity, ownership, settings,
@@ -96,6 +97,31 @@ class RunServiceLeaseKeeperTest {
                 .containsEntry("serviceLeaseRenewRounds", 1L)
                 .containsEntry("serviceLeaseTtlSeconds", 120L)
                 .containsEntry("serviceLeaseRenewIntervalMs", 40_000L);
+    }
+
+    /**
+     * 续期范围只带部署与泳道，不再带部署代际：同一部署、同一泳道里跨代际的运行也归本进程续。
+     *
+     * <p>进程泳道取自调度参数（{@code AF_LANE_TRAFFIC_SCOPE_ID}）；部署身份里的代际号只用于观测，
+     * 不进续期范围对象。</p>
+     */
+    @Test
+    void theRenewScopeCarriesDeploymentAndLaneButNotGeneration() {
+        DualPoolSchedulerSettings laneSettings =
+                TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", "lane-x");
+        RunServiceLeaseKeeper laneKeeper = new RunServiceLeaseKeeper(
+                leaseStore, admissionRegistry, identity, ownership, laneSettings,
+                120L, 512, 40_000L, new FrozenEffectiveSettings());
+        ServiceOwnershipScope laneScope = new ServiceOwnershipScope(DEPLOYMENT_ID, "lane-x");
+        when(leaseStore.listOwnedWithLiveRun(OWNER, 512)).thenReturn(List.of(lease("run-a", 1L)));
+        when(leaseStore.renewOwned(eq(OWNER), any(Duration.class), eq(laneScope))).thenReturn(1);
+        when(leaseStore.renew(eq("run-a"), eq(OWNER), eq(1L), any(Duration.class), eq(laneScope)))
+                .thenReturn(true);
+
+        assertThat(laneKeeper.renewOwnedOnce()).isEqualTo(1);
+
+        verify(leaseStore).renewOwned(eq(OWNER), any(Duration.class), eq(laneScope));
+        verify(leaseStore).renew(eq("run-a"), eq(OWNER), eq(1L), any(Duration.class), eq(laneScope));
     }
 
     /**

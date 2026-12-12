@@ -1,3 +1,3 @@
 world.willfrog.alphafrogmicro.common.datasource.MarketReadAutoConfiguration
-world.willfrog.alphafrogmicro.common.gray.GrayAutoConfiguration
-world.willfrog.alphafrogmicro.common.racing.RacingClientConfiguration
+world.willfrog.alphafrogmicro.common.datasource.MarketDbQuerySourceAutoConfiguration
+world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoConfiguration

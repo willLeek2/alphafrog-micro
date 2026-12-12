@@ -2,21 +2,30 @@ package world.willfrog.agent.tools.dataset;
 
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
+import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 /**
- * run 级局部编号的拆分与解析归集：executePython 与 executeQuery 共用同一份语义。
+ * run 级局部编号的拆分与解析归集：executePython 与 queryDataset 共用同一份语义。
  *
  * <p>编号语义：模型传入的是当前 Run 内由 listMyData 分配的整数编号（dataset 与 manifest
  * 两套独立编号空间），不是持久化层的原始 ID，也不是磁盘路径。拆分兼容逗号分隔纯数字串
  * 与 JSON 数组字符串两种形态；解析把编号映射为 {@link AgentRunDatasetEntry}，无法解析的
  * token 记入 illegal 列表供调用方回填错误提示。</p>
+ *
+ * <p>{@link #resolveFlexibleIds} 在现有整数解析之上增加两类本地识别：本轮已经登记的原始
+ * {@code dataset_id} 按 originalId 取条目；尚未挂载的 {@code ds_} 前缀写入未挂载列表，
+ * 交给调用方去挂载。解析器只做本地反查，不发远程请求。</p>
  */
 public final class RunLevelIdResolver {
+
+    /** 平台数据对象标识前缀：尚未挂载的此类 token 写入未挂载列表。 */
+    public static final String PLATFORM_OBJECT_ID_PREFIX = "ds_";
 
     private RunLevelIdResolver() {
     }
@@ -92,6 +101,88 @@ public final class RunLevelIdResolver {
                         "reason", "no_" + kind + "_with_this_run_level_number"
                 ));
             }
+        }
+    }
+
+    /**
+     * 灵活标识解析：整数走现有方法；已登记的原始 dataset_id 按 originalId 取条目；
+     * {@code ds_} 前缀且尚未挂载的标识写入未挂载列表。解析器不发远程请求。
+     */
+    public static FlexibleIdResolution resolveFlexibleIds(
+            String[] tokens,
+            AgentRunDatasetRegistry registry,
+            String runId,
+            String kind,
+            boolean allowEmptyTokens) {
+        List<AgentRunDatasetEntry> resolved = new ArrayList<>();
+        List<Map<String, Object>> illegal = new ArrayList<>();
+        List<String> unmounted = new ArrayList<>();
+        if (tokens == null || tokens.length == 0) {
+            return new FlexibleIdResolution(resolved, illegal, unmounted);
+        }
+        AgentRunDatasetSnapshot snapshot = registry.snapshot(runId);
+        for (String token : tokens) {
+            if (!allowEmptyTokens && (token == null || token.isBlank())) {
+                continue;
+            }
+            if (token == null) {
+                continue;
+            }
+            try {
+                Integer.parseInt(token);
+                resolveRunLevelNumbers(
+                        new String[]{token}, registry, runId, kind, resolved, illegal, allowEmptyTokens);
+                continue;
+            } catch (NumberFormatException ignored) {
+                // 非整数：再按原始标识或平台对象前缀分类。
+            }
+            Optional<AgentRunDatasetEntry> byOriginal = findByOriginalId(snapshot, kind, token);
+            if (byOriginal.isPresent()) {
+                resolved.add(byOriginal.get());
+                continue;
+            }
+            if (!"manifest".equals(kind) && token.startsWith(PLATFORM_OBJECT_ID_PREFIX)) {
+                if (!unmounted.contains(token)) {
+                    unmounted.add(token);
+                }
+                continue;
+            }
+            illegal.add(Map.of(
+                    "input", token,
+                    "reason", "no_" + kind + "_with_this_original_id"
+            ));
+        }
+        return new FlexibleIdResolution(resolved, illegal, unmounted);
+    }
+
+    private static Optional<AgentRunDatasetEntry> findByOriginalId(
+            AgentRunDatasetSnapshot snapshot, String kind, String originalId) {
+        if (snapshot == null || originalId == null) {
+            return Optional.empty();
+        }
+        List<AgentRunDatasetEntry> pool = "manifest".equals(kind)
+                ? snapshot.manifests()
+                : snapshot.datasets();
+        return pool.stream()
+                .filter(entry -> originalId.equals(entry.originalId()))
+                .findFirst();
+    }
+
+    /**
+     * {@link #resolveFlexibleIds} 的归集结果。
+     *
+     * @param resolved                     已解析到的 run 级条目，顺序与入参中可解析 token 首次出现顺序一致
+     * @param illegal                      无法解析的 token
+     * @param unmountedPlatformObjectIds   尚未挂载的 {@code ds_} 标识，交给调用方挂载
+     */
+    public record FlexibleIdResolution(
+            List<AgentRunDatasetEntry> resolved,
+            List<Map<String, Object>> illegal,
+            List<String> unmountedPlatformObjectIds) {
+        public FlexibleIdResolution {
+            resolved = List.copyOf(resolved);
+            illegal = List.copyOf(illegal);
+            unmountedPlatformObjectIds = List.copyOf(unmountedPlatformObjectIds);
         }
     }
 }

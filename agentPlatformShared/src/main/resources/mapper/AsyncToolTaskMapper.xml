@@ -1,0 +1,204 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.AsyncToolTaskMapper">
+
+    <resultMap id="AsyncToolTaskMap" type="world.willfrog.agent.platform.asynctask.AsyncToolTask">
+        <id property="jobId" column="job_id"/>
+        <result property="jobKind" column="job_kind"/>
+        <result property="runId" column="run_id"/>
+        <result property="workItemId" column="work_item_id"/>
+        <result property="groupId" column="group_id"/>
+        <result property="memberSeq" column="member_seq"/>
+        <result property="memberIdentity" column="member_identity"/>
+        <result property="toolCallId" column="tool_call_id"/>
+        <result property="toolName" column="tool_name"/>
+        <result property="externalOperationId" column="external_operation_id"/>
+        <result property="state" column="state"/>
+        <result property="requestJson" column="request_json"/>
+        <result property="taskId" column="task_id"/>
+        <result property="reservationJson" column="reservation_json"/>
+        <result property="resultRefJson" column="result_ref_json"/>
+        <result property="schemaVersion" column="schema_version"/>
+        <result property="ownerInstanceId" column="owner_instance_id"/>
+        <result property="leaseExpiresAt" column="lease_expires_at"/>
+        <result property="claimEpoch" column="claim_epoch"/>
+        <result property="nextPollAt" column="next_poll_at"/>
+        <result property="pollCount" column="poll_count"/>
+        <result property="backoffStep" column="backoff_step"/>
+        <result property="stopState" column="stop_state"/>
+        <result property="stopAttemptCount" column="stop_attempt_count"/>
+        <result property="stopLastError" column="stop_last_error"/>
+        <result property="timeoutAt" column="timeout_at"/>
+        <result property="finishedAt" column="finished_at"/>
+        <result property="createdAt" column="created_at"/>
+        <result property="updatedAt" column="updated_at"/>
+    </resultMap>
+
+    <!--
+      列名一律带表别名 t。修复回合判定要 JOIN 等待组，等待组与任务行都有 run_id、state、
+      created_at；不带别名时 PostgreSQL 会报 column reference "run_id" is ambiguous。
+    -->
+    <sql id="Columns">
+        t.job_id,
+        t.job_kind,
+        t.run_id,
+        t.work_item_id,
+        t.group_id,
+        t.member_seq,
+        t.member_identity,
+        t.tool_call_id,
+        t.tool_name,
+        t.external_operation_id,
+        t.state,
+        t.request_json::text AS request_json,
+        t.task_id,
+        t.reservation_json::text AS reservation_json,
+        t.result_ref_json::text AS result_ref_json,
+        t.schema_version,
+        t.owner_instance_id,
+        t.lease_expires_at,
+        t.claim_epoch,
+        t.next_poll_at,
+        t.poll_count,
+        t.backoff_step,
+        t.stop_state,
+        t.stop_attempt_count,
+        t.stop_last_error,
+        t.timeout_at,
+        t.finished_at,
+        t.created_at,
+        t.updated_at
+    </sql>
+
+    <select id="findByJobId" resultMap="AsyncToolTaskMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.job_id = #{jobId}
+    </select>
+
+    <!--
+      修复回合判定：同一次节点尝试下某种工具的任务行，最新在前。
+      工作项主键按分段自增，同一节点尝试的前序分段各有各的工作项，所以不能按工作项编号
+      查历史失败行；改为经等待组把运行、计划代际、节点与节点尝试四元组对上。
+    -->
+    <select id="listRecentByNodeAttempt" resultMap="AsyncToolTaskMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run_wait_group g ON g.id = t.group_id AND g.run_id = t.run_id
+        WHERE t.run_id = #{runId}
+          AND g.plan_generation = #{planGeneration}
+          AND g.node_id = #{nodeId}
+          AND g.node_attempt = #{nodeAttempt}
+          AND t.tool_name = #{toolName}
+        ORDER BY t.job_id DESC
+        LIMIT #{limit}
+    </select>
+
+    <select id="listRecentByNodeAttemptAllTools" resultMap="AsyncToolTaskMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_async_tool_task t
+        JOIN alphafrog_agent_run_wait_group g ON g.id = t.group_id AND g.run_id = t.run_id
+        WHERE t.run_id = #{runId}
+          AND g.plan_generation = #{planGeneration}
+          AND g.node_id = #{nodeId}
+          AND g.node_attempt = #{nodeAttempt}
+        ORDER BY t.job_id DESC
+        LIMIT #{limit}
+    </select>
+
+    <update id="requestStopByRun">
+        UPDATE alphafrog_agent_async_tool_task
+        SET state = 'CANCELED',
+            finished_at = CURRENT_TIMESTAMP,
+            stop_state = 'PENDING',
+            next_poll_at = CURRENT_TIMESTAMP,
+            lease_expires_at = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE run_id = #{runId}
+          AND state IN ('PENDING', 'RUNNING')
+          AND stop_state IS NULL
+    </update>
+
+    <select id="scanStopDue" resultMap="AsyncToolTaskMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_async_tool_task t
+        WHERE t.stop_state IN ('PENDING', 'CLAIMED')
+          -- 到期时刻为空视为立刻到期：停机意图不允许因为少写一个时刻而永远扫不到。
+          AND (t.next_poll_at IS NULL OR t.next_poll_at &lt;= #{now})
+          AND (t.lease_expires_at IS NULL OR t.lease_expires_at &lt;= #{now})
+          AND t.job_id &gt; #{afterJobId}
+          -- 只取本部署、本泳道的待停任务。必须带部署标识：蓝绿另一组实例领走后
+          -- 归属检查返回空，重试用尽会把 stop_state 写成已确认，真正归属的实例
+          -- 再也停不掉那个沙箱作业。泳道按现有约定匹配：进程泳道为空时只取空值。
+          AND EXISTS (
+              SELECT 1 FROM alphafrog_agent_run r
+               WHERE r.id = t.run_id
+                 AND r.deployment_id = #{deploymentId}
+                 AND
+                 <choose>
+                     <when test="laneTag == null">
+                         r.lane_tag IS NULL
+                     </when>
+                     <otherwise>
+                         r.lane_tag = #{laneTag}
+                     </otherwise>
+                 </choose>
+          )
+        ORDER BY t.job_id
+        LIMIT #{limit}
+    </select>
+
+    <update id="claimStop">
+        UPDATE alphafrog_agent_async_tool_task
+        SET stop_state = 'CLAIMED',
+            owner_instance_id = #{owner},
+            lease_expires_at = #{leaseUntil},
+            claim_epoch = claim_epoch + 1,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE job_id = #{jobId}
+          AND stop_state IN ('PENDING', 'CLAIMED')
+          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now})
+    </update>
+
+    <update id="finishStop">
+        UPDATE alphafrog_agent_async_tool_task
+        SET stop_state = 'CONFIRMED',
+            -- 停机确认时把沙箱任务编号写回任务行：取消之后 attach 语句不再命中（它只认待执行/执行中），
+            -- 不在这里写，处理侧永远看不到「这次停的是哪个作业」。查无作业时保持原值（空）。
+            task_id = COALESCE(NULLIF(#{taskId}::varchar, ''), task_id),
+            stop_last_error = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE job_id = #{jobId}
+          AND owner_instance_id = #{owner}
+          AND claim_epoch = #{claimEpoch}
+          AND stop_state = 'CLAIMED'
+    </update>
+
+    <update id="abandonStop">
+        UPDATE alphafrog_agent_async_tool_task
+        SET stop_state = 'CONFIRMED',
+            stop_last_error = #{reason},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE job_id = #{jobId}
+          AND owner_instance_id = #{owner}
+          AND claim_epoch = #{claimEpoch}
+          AND stop_state = 'CLAIMED'
+    </update>
+
+    <update id="retryStop">
+        UPDATE alphafrog_agent_async_tool_task
+        SET stop_state = 'PENDING',
+            stop_attempt_count = stop_attempt_count + 1,
+            stop_last_error = #{lastError},
+            next_poll_at = #{nextPollAt},
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE job_id = #{jobId}
+          AND owner_instance_id = #{owner}
+          AND claim_epoch = #{claimEpoch}
+          AND stop_state = 'CLAIMED'
+    </update>
+
+</mapper>

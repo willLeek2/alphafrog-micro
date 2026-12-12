@@ -18,6 +18,7 @@ import world.willfrog.alphafrogmicro.agent.idl.AgentRunEventMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunStatusMessage;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentRunEventsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentRunEventsResponse;
+import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 
 import java.io.IOException;
 import java.lang.reflect.Constructor;
@@ -26,7 +27,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -51,6 +56,7 @@ class AgentSseServiceTest {
 
     @AfterEach
     void shutdown() {
+        LaneContext.clear();
         service.shutdown();
     }
 
@@ -126,6 +132,30 @@ class AgentSseServiceTest {
         assertTrue(service.isTerminalStatus("TIMED_OUT"));
         assertFalse(service.isTerminalStatus("CANCELING"));
         assertFalse(service.isTerminalStatus(null));
+    }
+
+    @Test
+    void statusLoadOnPoolThread_shouldSeeConnectTimeLane() throws Exception {
+        AgentDubboService dubbo = mock(AgentDubboService.class);
+        ReflectionTestUtils.setField(service, "agentDubboService", dubbo);
+        AtomicReference<String> seenLane = new AtomicReference<>();
+        when(dubbo.getStatus(any())).thenAnswer(invocation -> {
+            seenLane.set(LaneContext.trafficScopeId());
+            return status("EXECUTING", "", 0);
+        });
+
+        LaneContext.setTrafficScopeId("lane-sse");
+        AgentSseService.SseSession session = (AgentSseService.SseSession) createAndRegisterSession(
+                service, "run-lane", new RecordingEmitter());
+        LaneContext.clear();
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(() -> service.loadStatusForSession(session)).get(5, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals("lane-sse", seenLane.get());
     }
 
     @Test

@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ToolPromptCatalogVisibilityTest {
 
-    private static final String AUTHORITATIVE = "改用 executeQuery 查询行情库里的股票表";
+    private static final String AUTHORITATIVE = "改用 queryMarketDb 查询行情库里的股票表";
 
     @AfterEach
     void clearContext() {
@@ -22,8 +22,10 @@ class ToolPromptCatalogVisibilityTest {
     @Test
     void hiddenRunReplacesAuthoritativeStockSearchDescription() {
         AgentContext.setMarketQueryVisible(false);
-        PromptText actual = ToolPromptCatalog.modelDescription(authoritativeText(), "searchStock");
+        PromptText hidden = PromptText.instruction("按关键词搜索股票名称或代码", authoritativeText().sources().get(0));
+        PromptText actual = ToolPromptCatalog.modelDescription(authoritativeText(), "searchStock", hidden);
 
+        assertFalse(actual.text().contains("queryMarketDb"));
         assertFalse(actual.text().contains("executeQuery"));
         assertFalse(actual.text().contains("行情库"));
         assertTrue(actual.text().contains("关键词"));
@@ -34,7 +36,7 @@ class ToolPromptCatalogVisibilityTest {
     void adminRunKeepsAuthoritativeDescriptionAndItsSource() {
         AgentContext.setMarketQueryVisible(true);
         PromptText authoritative = authoritativeText();
-        PromptText actual = ToolPromptCatalog.modelDescription(authoritative, "searchStock");
+        PromptText actual = ToolPromptCatalog.modelDescription(authoritative, "searchStock", hiddenText());
 
         assertEquals(authoritative, actual);
     }
@@ -43,7 +45,7 @@ class ToolPromptCatalogVisibilityTest {
     void hiddenRunKeepsOtherToolDescriptions() {
         AgentContext.setMarketQueryVisible(false);
         PromptText authoritative = authoritativeText();
-        PromptText actual = ToolPromptCatalog.modelDescription(authoritative, "executePython");
+        PromptText actual = ToolPromptCatalog.modelDescription(authoritative, "executePython", hiddenText());
 
         assertEquals(authoritative, actual);
     }
@@ -52,5 +54,9 @@ class ToolPromptCatalogVisibilityTest {
         return PromptText.instruction(AUTHORITATIVE, new PromptVersionSource(
                 "beta", "scope", "prompt", 1, "TOOL_DESCRIPTION",
                 null, null, null, null, null, null, null));
+    }
+
+    private static PromptText hiddenText() {
+        return PromptText.instruction("按关键词搜索股票名称或代码", authoritativeText().sources().get(0));
     }
 }

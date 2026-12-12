@@ -1,6 +1,6 @@
 package world.willfrog.agent.platform.service;
 
-import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
@@ -8,10 +8,12 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.ApplicationListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -20,50 +22,52 @@ import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.alphafrogmicro.common.config.ConfigLoadStateReporter;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalCachePaths;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosLocalConfigWrittenEvent;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.common.utils.PlaceholderResolver;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * 本地 LLM 配置热加载器 —— Nacos 推送的 {@code agent-llm.local.json} 通过此组件加载到内存。
+ * 本地 LLM 配置热加载器 —— Nacos 推送的 {@code agent-llm.json} 通过此组件加载到内存。
  *
  * <h2>加载机制</h2>
  * <ol>
  *   <li>Nacos 未启用时，启动通过 {@link #load()} 读 {@code agent.llm.config-file}</li>
  *   <li>Nacos 启用时，启动不读挂载目录里的种子文件。等
- *       {@link NacosLocalConfigWrittenEvent} 把生效内容写进同一路径后再加载。
+ *       {@link NacosMemoryConfigs} 出现该 dataId 的原始字节后再加载。
  *       种子文件里的调度器版本不能压过 Nacos 覆盖。</li>
- *   <li>之后每 10s（可配）轮询文件修改时间；Nacos 写盘也会立刻强制重读</li>
+ *   <li>之后每 10s（可配）消费内存快照；Nacos 推送成功也会立刻强制重读。
+ *       成功替换自身快照后发布 {@link AgentLlmSnapshotAppliedEvent}，不调用分发器。</li>
  * </ol>
  *
- * <h2>{@code file:} 前缀解析</h2>
- * <p>配置中像 {@code "agentRunSystemPrompt": "file:prompts/agent/agent_run_system.txt"} 的字段，
- * 会在首次加载和每次重载时解析为文件内容并内联到配置对象中。
- * 引用的 prompt 文件也参与变更检测——prompt 文件改了同样触发重载。</p>
+ * <h2>热配置 {@code prompts} 节的本地文件引用</h2>
+ * <p>加载器忽略整节 {@code prompts} 的本地文件引用：带 {@code file:} / {@code file://} / {@code @file:}
+ * 前缀的正文，以及不带前缀的专用路径字段 {@code pythonRefineRequirementsFile}、
+ * {@code datasetFieldSpecsFile}。这些条目不读盘、不内联；带前缀的正文在快照里清空，
+ * 避免未解析引用进入消费路径。文件缺失时仍保存模型地址等其余热配置。</p>
  *
  * <p>讲解材料见 {@code agent-working-docs/code-review/phase2/agent-run-overall/interview-comments-migrated.md}。</p>
  *
- * @see AgentPromptService#currentPrompts() 消费方
+ * @see AgentPromptService 运行时正文入口
  * @see AgentLlmProperties 配置结构定义
  */
 @Component
 @RequiredArgsConstructor
 @Slf4j
 public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocalConfigWrittenEvent> {
+
+    static final String DATA_ID = "agent-llm.json";
 
     private final ObjectMapper objectMapper;
 
@@ -76,7 +80,9 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
     @Value("${agent.llm.config-file:}")
     private String configFile;
 
+    /** 保留该配置项以便存量 YAML 仍能绑定；加载器不再按它解析 prompts 本地文件。 */
     @Value("${agent.llm.prompt-base-dir:}")
+    @SuppressWarnings("unused")
     private String promptBaseDir;
 
     @Value("${spring.application.name:agent-platform}")
@@ -88,6 +94,9 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
     @Value("${alphafrog.config.nacos.enabled:false}")
     private boolean nacosEnabled;
 
+    @Value("${AF_CONFIG_NACOS_AGENT_LLM_DATA_ID:" + DATA_ID + "}")
+    private String dataId = DATA_ID;
+
     @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
     private String laneTrafficScopeId;
 
@@ -98,6 +107,12 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
 
     @Autowired(required = false)
     private MeterRegistry meterRegistry;
+
+    @Autowired(required = false)
+    private ApplicationEventPublisher eventPublisher;
+
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
 
     private volatile String loadedConfigPath = "";
     private volatile long loadedConfigLastModified = Long.MIN_VALUE;
@@ -117,8 +132,12 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
 
     @PostConstruct
     public void load() {
+        requireMemoryConfigsWhenNacosEnabled();
+        if (tryApplyMemory(true)) {
+            return;
+        }
         if (nacosEnabled) {
-            log.info("Nacos 已启用：跳过启动时加载本地种子文件，等 Nacos 把生效配置写入缓存后再加载");
+            log.info("Nacos 已启用：跳过启动时加载本地种子文件，等 Nacos 把生效配置写入内存快照后再加载");
             return;
         }
         reloadIfNeeded(true);
@@ -126,15 +145,26 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
 
     @Scheduled(fixedDelayString = "${agent.llm.config-refresh-interval-ms:10000}")
     public void refresh() {
+        if (tryApplyMemory(false)) {
+            return;
+        }
         if (nacosEnabled && !syncedFromNacos) {
             return;
         }
         reloadIfNeeded(false);
     }
 
+    @PreDestroy
+    void clearReportedState() {
+        ConfigLoadStateReporter.clear(redisTemplate, serviceName, instanceId, resolvedDataId());
+    }
+
     @Override
     public void onApplicationEvent(NacosLocalConfigWrittenEvent event) {
-        applyNacosWrittenFile(event.getTargetFile());
+        if (event != null && resolvedDataId().equals(event.getDataId()) && tryApplyMemory(true)) {
+            return;
+        }
+        applyNacosWrittenFile(event == null ? null : event.getTargetFile());
     }
 
     /**
@@ -172,6 +202,37 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         return NacosLocalCachePaths.isolate(configFile == null ? "" : configFile.trim(), laneTrafficScopeId);
     }
 
+    private String resolvedDataId() {
+        return dataId == null || dataId.isBlank() ? DATA_ID : dataId;
+    }
+
+    private void requireMemoryConfigsWhenNacosEnabled() {
+        if (nacosEnabled && nacosMemoryConfigs == null) {
+            throw new IllegalStateException(
+                    "alphafrog.config.nacos.enabled=true 时必须注入 NacosMemoryConfigs，禁止回落读盘");
+        }
+    }
+
+    private boolean tryApplyMemory(boolean force) {
+        if (nacosMemoryConfigs == null) {
+            return false;
+        }
+        Optional<byte[]> payload = nacosMemoryConfigs.get(resolvedDataId());
+        if (payload.isEmpty()) {
+            return false;
+        }
+        applyBytes(payload.get(), memoryPathHint(), Long.MIN_VALUE, force, true);
+        return true;
+    }
+
+    private Path memoryPathHint() {
+        String file = resolvedConfigFile();
+        if (file.isEmpty()) {
+            return null;
+        }
+        return Paths.get(file).toAbsolutePath().normalize();
+    }
+
     private void reloadIfNeeded(boolean force) {
         String file = resolvedConfigFile();
         if (file.isEmpty()) {
@@ -200,43 +261,11 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
                     reportState(loadedConfigBytes);
                     return;
                 }
+                byte[] bytes;
                 try (InputStream in = Files.newInputStream(path)) {
-                    byte[] bytes = in.readAllBytes();
-                    JsonNode tree = objectMapper.readTree(bytes);
-                    tree = preprocessAliasTree(tree);
-                    java.util.Set<String> topLevelSections = new java.util.LinkedHashSet<>();
-                    if (tree.isObject()) {
-                        tree.fieldNames().forEachRemaining(topLevelSections::add);
-                    }
-                    Set<String> explicitPromptFields = explicitPromptFields(tree);
-                    AgentLlmProperties parsed = llmFileMapper().treeToValue(tree, AgentLlmProperties.class);
-                    PlaceholderResolver.resolve(parsed);
-                    AgentLlmProperties sanitized = sanitize(parsed);
-                    Map<String, Long> promptFileTimes = resolvePromptFiles(
-                            sanitized, resolvePromptBaseDir(path), explicitPromptFields);
-                    this.localSnapshot = new LocalConfigSnapshot(
-                            sanitized, java.util.Collections.unmodifiableSet(topLevelSections));
-                    this.loadedConfigPath = normalizedPath;
-                    this.loadedConfigLastModified = currentModified;
-                    this.loadedConfigBytes = bytes;
-                    this.loadedPromptFileModifiedTimes = promptFileTimes;
-                    reportState(bytes);
-                    // 计算从 endpoints 中收集的模型数量
-                    int endpointModels = 0;
-                    if (sanitized.getEndpoints() != null) {
-                        for (AgentLlmProperties.Endpoint endpoint : sanitized.getEndpoints().values()) {
-                            if (endpoint != null && endpoint.getModels() != null) {
-                                endpointModels += endpoint.getModels().size();
-                            }
-                        }
-                    }
-                    log.info("Loaded local llm config from {} (endpoints={}, topLevelModels={}, endpointModels={}, newRunSchedulerVersion={})",
-                            path,
-                            sanitized.getEndpoints().size(),
-                            sanitized.getModels().size(),
-                            endpointModels,
-                            schedulerVersionOf(sanitized));
+                    bytes = in.readAllBytes();
                 }
+                applyBytesUnlocked(bytes, path, currentModified, false);
             } catch (PromptConfigurationException e) {
                 markPromptReloadFailure(e.reason());
                 log.error("Rejected local llm prompt projection from {}; retaining last valid snapshot: {}",
@@ -248,13 +277,72 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         }
     }
 
-    private Set<String> explicitPromptFields(JsonNode tree) {
-        if (tree == null || !tree.isObject() || !tree.path("prompts").isObject()) {
-            return Set.of();
+    private void applyBytes(byte[] bytes, Path pathHint, long lastModified, boolean force, boolean fromNacos) {
+        synchronized (reloadLock) {
+            if (!force && Arrays.equals(bytes, loadedConfigBytes) && localSnapshot.config() != null) {
+                reportState(loadedConfigBytes);
+                return;
+            }
+            try {
+                applyBytesUnlocked(bytes, pathHint, lastModified, fromNacos);
+            } catch (PromptConfigurationException e) {
+                markPromptReloadFailure(e.reason());
+                log.error("Rejected local llm prompt projection from {}; retaining last valid snapshot: {}",
+                        pathHint, e.getMessage());
+            } catch (IOException e) {
+                markPromptReloadFailure("config_read_or_parse_failed");
+                log.error("Failed to load local llm config from {}", pathHint, e);
+            }
         }
-        Set<String> fields = new java.util.LinkedHashSet<>();
-        tree.path("prompts").fieldNames().forEachRemaining(fields::add);
-        return java.util.Collections.unmodifiableSet(fields);
+    }
+
+    private void applyBytesUnlocked(byte[] bytes, Path pathHint, long lastModified, boolean fromNacos)
+            throws IOException {
+        JsonNode tree = objectMapper.readTree(bytes);
+        tree = preprocessAliasTree(tree);
+        java.util.Set<String> topLevelSections = new java.util.LinkedHashSet<>();
+        if (tree.isObject()) {
+            tree.fieldNames().forEachRemaining(topLevelSections::add);
+        }
+        AgentLlmProperties parsed = llmFileMapper().treeToValue(tree, AgentLlmProperties.class);
+        PlaceholderResolver.resolve(parsed);
+        AgentLlmProperties sanitized = sanitize(parsed);
+        Map<String, Long> promptFileTimes = resolvePromptFiles(sanitized);
+        this.localSnapshot = new LocalConfigSnapshot(
+                sanitized, java.util.Collections.unmodifiableSet(topLevelSections));
+        this.loadedConfigPath = pathHint == null ? "nacos-memory:" + resolvedDataId() : pathHint.toString();
+        this.loadedConfigLastModified = lastModified;
+        this.loadedConfigBytes = bytes;
+        this.loadedPromptFileModifiedTimes = promptFileTimes;
+        if (fromNacos) {
+            syncedFromNacos = sanitized != null;
+        }
+        // 先发布进程内快照应用事件，让 DualPoolDispatcher 立刻把业务准入名额切到新值；
+        // 再写 Redis 状态键（一次网络往返）。反过来做的话，往返期间健康读数已是新上限、
+        // 实际准入仍是旧上限，新建运行可能被误拒。
+        publishSnapshotApplied(sanitized);
+        reportState(bytes);
+        int endpointModels = 0;
+        if (sanitized.getEndpoints() != null) {
+            for (AgentLlmProperties.Endpoint endpoint : sanitized.getEndpoints().values()) {
+                if (endpoint != null && endpoint.getModels() != null) {
+                    endpointModels += endpoint.getModels().size();
+                }
+            }
+        }
+        log.info("Loaded local llm config from {} (endpoints={}, topLevelModels={}, endpointModels={}, newRunSchedulerVersion={})",
+                loadedConfigPath,
+                sanitized.getEndpoints().size(),
+                sanitized.getModels().size(),
+                endpointModels,
+                schedulerVersionOf(sanitized));
+    }
+
+    private void publishSnapshotApplied(AgentLlmProperties snapshot) {
+        if (eventPublisher == null || snapshot == null) {
+            return;
+        }
+        eventPublisher.publishEvent(new AgentLlmSnapshotAppliedEvent(this, snapshot));
     }
 
     private void markPromptReloadFailure(String reason) {
@@ -274,7 +362,7 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
 
     private void reportState(byte[] contentBytes) {
         ConfigLoadStateReporter.report(redisTemplate, serviceName, instanceId,
-                "agent-llm.json", loadedConfigPath, contentBytes);
+                resolvedDataId(), loadedConfigPath, contentBytes);
     }
 
     /**
@@ -398,327 +486,61 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         }
     }
 
-    private Path resolvePromptBaseDir(Path configPath) {
-        if (hasText(promptBaseDir)) {
-            return Paths.get(promptBaseDir).toAbsolutePath().normalize();
+    /**
+     * 忽略热配置 {@code prompts} 整节的本地文件引用：不读盘、不因文件缺失拒绝其余配置。
+     * 带 {@code file:} 前缀的正文清空，避免未解析引用进入消费路径。
+     * {@code pythonRefineRequirementsFile}、{@code datasetFieldSpecsFile} 等专用路径字段保留字面量，不读文件。
+     */
+    private Map<String, Long> resolvePromptFiles(AgentLlmProperties cfg) {
+        if (cfg != null && cfg.getPrompts() != null) {
+            ignorePromptSectionLocalFileRefs(cfg.getPrompts());
         }
-        return configPath == null ? null : configPath.getParent();
+        return new LinkedHashMap<>();
     }
 
-    private Map<String, Long> resolvePromptFiles(AgentLlmProperties cfg,
-                                                  Path baseDir,
-                                                  Set<String> explicitFields) {
-        Map<String, Long> fileTimes = new LinkedHashMap<>();
-        if (cfg == null || cfg.getPrompts() == null || baseDir == null || explicitFields.isEmpty()) {
-            return fileTimes;
-        }
-        AgentLlmProperties.Prompts prompts = cfg.getPrompts();
-        PromptAuthority authority = PromptAuthority.shared();
-
-        resolveDirect("agentRunSystemPrompt", prompts::getAgentRunSystemPrompt,
-                prompts::setAgentRunSystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("followUpSummarySystemPrompt", prompts::getFollowUpSummarySystemPrompt,
-                prompts::setFollowUpSummarySystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("todoPlannerSystemPromptTemplate", prompts::getTodoPlannerSystemPromptTemplate,
-                prompts::setTodoPlannerSystemPromptTemplate, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("workflowFinalSystemPrompt", prompts::getWorkflowFinalSystemPrompt,
-                prompts::setWorkflowFinalSystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("workflowTodoRecoverySystemPrompt", prompts::getWorkflowTodoRecoverySystemPrompt,
-                prompts::setWorkflowTodoRecoverySystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("parallelPlannerSystemPromptTemplate", prompts::getParallelPlannerSystemPromptTemplate,
-                prompts::setParallelPlannerSystemPromptTemplate, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("parallelFinalSystemPrompt", prompts::getParallelFinalSystemPrompt,
-                prompts::setParallelFinalSystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("parallelPatchPlannerSystemPromptTemplate", prompts::getParallelPatchPlannerSystemPromptTemplate,
-                prompts::setParallelPatchPlannerSystemPromptTemplate, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("planJudgeSystemPromptTemplate", prompts::getPlanJudgeSystemPromptTemplate,
-                prompts::setPlanJudgeSystemPromptTemplate, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("planJudgeRuntimeSystemPromptTemplate", prompts::getPlanJudgeRuntimeSystemPromptTemplate,
-                prompts::setPlanJudgeRuntimeSystemPromptTemplate, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("semanticJudgeSystemPromptTemplate", prompts::getSemanticJudgeSystemPromptTemplate,
-                prompts::setSemanticJudgeSystemPromptTemplate, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("subAgentPlannerSystemPromptTemplate", prompts::getSubAgentPlannerSystemPromptTemplate,
-                prompts::setSubAgentPlannerSystemPromptTemplate, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("subAgentSummarySystemPrompt", prompts::getSubAgentSummarySystemPrompt,
-                prompts::setSubAgentSummarySystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("pythonRefineSystemPrompt", prompts::getPythonRefineSystemPrompt,
-                prompts::setPythonRefineSystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("pythonRefineOutputInstruction", prompts::getPythonRefineOutputInstruction,
-                prompts::setPythonRefineOutputInstruction, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("orchestratorPlanningSystemPrompt", prompts::getOrchestratorPlanningSystemPrompt,
-                prompts::setOrchestratorPlanningSystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("orchestratorSummarySystemPrompt", prompts::getOrchestratorSummarySystemPrompt,
-                prompts::setOrchestratorSummarySystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("planningAnalysisStage", prompts::getPlanningAnalysisStage,
-                prompts::setPlanningAnalysisStage, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("planningStructuredStage", prompts::getPlanningStructuredStage,
-                prompts::setPlanningStructuredStage, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("planningLinearModeGuidance", prompts::getPlanningLinearModeGuidance,
-                prompts::setPlanningLinearModeGuidance, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("planningDagModeGuidance", prompts::getPlanningDagModeGuidance,
-                prompts::setPlanningDagModeGuidance, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("planningLinearConstraint", prompts::getPlanningLinearConstraint,
-                prompts::setPlanningLinearConstraint, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("pythonRepairStageInstruction", prompts::getPythonRepairStageInstruction,
-                prompts::setPythonRepairStageInstruction, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("emptyOutputRecoveryStageInstruction", prompts::getEmptyOutputRecoveryStageInstruction,
-                prompts::setEmptyOutputRecoveryStageInstruction, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("budgetLastMileStageInstruction", prompts::getBudgetLastMileStageInstruction,
-                prompts::setBudgetLastMileStageInstruction, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("todoRetryContextInstruction", prompts::getTodoRetryContextInstruction,
-                prompts::setTodoRetryContextInstruction, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("pythonRepairContextInstruction", prompts::getPythonRepairContextInstruction,
-                prompts::setPythonRepairContextInstruction, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("toolSummarySystemPrompt", prompts::getToolSummarySystemPrompt,
-                prompts::setToolSummarySystemPrompt, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("toolSummaryUserPromptTemplate", prompts::getToolSummaryUserPromptTemplate,
-                prompts::setToolSummaryUserPromptTemplate, explicitFields, baseDir, fileTimes, authority);
-        resolveDirect("toolCapabilityCatalog", prompts::getToolCapabilityCatalog,
-                prompts::setToolCapabilityCatalog, explicitFields, baseDir, fileTimes, authority);
-
-        resolvePaired("dagModeGuidancePrompt", prompts::getDagModeGuidancePrompt,
-                prompts::setDagModeGuidancePrompt, "dagModeGuidancePromptFile",
-                prompts::getDagModeGuidancePromptFile, explicitFields, baseDir, fileTimes, authority);
-        resolvePaired("dagReactSystemPrompt", prompts::getDagReactSystemPrompt,
-                prompts::setDagReactSystemPrompt, "dagReactSystemPromptFile",
-                prompts::getDagReactSystemPromptFile, explicitFields, baseDir, fileTimes, authority);
-        resolvePaired("dagRecoveryJudgeSystemPromptTemplate", prompts::getDagRecoveryJudgeSystemPromptTemplate,
-                prompts::setDagRecoveryJudgeSystemPromptTemplate, "dagRecoveryJudgeSystemPromptFile",
-                prompts::getDagRecoveryJudgeSystemPromptFile, explicitFields, baseDir, fileTimes, authority);
-        resolvePaired("financeMethodResolverSystemPrompt", prompts::getFinanceMethodResolverSystemPrompt,
-                prompts::setFinanceMethodResolverSystemPrompt, "financeMethodResolverSystemPromptFile",
-                prompts::getFinanceMethodResolverSystemPromptFile, explicitFields, baseDir, fileTimes, authority);
-        resolvePaired("planningStrategyStage", prompts::getPlanningStrategyStage,
-                prompts::setPlanningStrategyStage, "planningStrategyStageFile",
-                prompts::getPlanningStrategyStageFile, explicitFields, baseDir, fileTimes, authority);
-        resolvePaired("planningTodosStage", prompts::getPlanningTodosStage,
-                prompts::setPlanningTodosStage, "planningTodosStageFile",
-                prompts::getPlanningTodosStageFile, explicitFields, baseDir, fileTimes, authority);
-
-        resolveRequirements(prompts, explicitFields, baseDir, fileTimes, authority);
-        resolveDatasetSpecs(prompts, explicitFields, baseDir, fileTimes, authority);
-
-        return fileTimes;
+    private void ignorePromptSectionLocalFileRefs(AgentLlmProperties.Prompts prompts) {
+        clearIfFilePrefixed(prompts::getAgentRunSystemPrompt, prompts::setAgentRunSystemPrompt);
+        clearIfFilePrefixed(prompts::getFollowUpSummarySystemPrompt, prompts::setFollowUpSummarySystemPrompt);
+        clearIfFilePrefixed(prompts::getTodoPlannerSystemPromptTemplate, prompts::setTodoPlannerSystemPromptTemplate);
+        clearIfFilePrefixed(prompts::getWorkflowFinalSystemPrompt, prompts::setWorkflowFinalSystemPrompt);
+        clearIfFilePrefixed(prompts::getWorkflowTodoRecoverySystemPrompt, prompts::setWorkflowTodoRecoverySystemPrompt);
+        clearIfFilePrefixed(prompts::getParallelPlannerSystemPromptTemplate, prompts::setParallelPlannerSystemPromptTemplate);
+        clearIfFilePrefixed(prompts::getParallelFinalSystemPrompt, prompts::setParallelFinalSystemPrompt);
+        clearIfFilePrefixed(prompts::getParallelPatchPlannerSystemPromptTemplate, prompts::setParallelPatchPlannerSystemPromptTemplate);
+        clearIfFilePrefixed(prompts::getPlanJudgeSystemPromptTemplate, prompts::setPlanJudgeSystemPromptTemplate);
+        clearIfFilePrefixed(prompts::getPlanJudgeRuntimeSystemPromptTemplate, prompts::setPlanJudgeRuntimeSystemPromptTemplate);
+        clearIfFilePrefixed(prompts::getSemanticJudgeSystemPromptTemplate, prompts::setSemanticJudgeSystemPromptTemplate);
+        clearIfFilePrefixed(prompts::getSubAgentPlannerSystemPromptTemplate, prompts::setSubAgentPlannerSystemPromptTemplate);
+        clearIfFilePrefixed(prompts::getSubAgentSummarySystemPrompt, prompts::setSubAgentSummarySystemPrompt);
+        clearIfFilePrefixed(prompts::getPythonRefineSystemPrompt, prompts::setPythonRefineSystemPrompt);
+        clearIfFilePrefixed(prompts::getPythonRefineOutputInstruction, prompts::setPythonRefineOutputInstruction);
+        clearIfFilePrefixed(prompts::getOrchestratorPlanningSystemPrompt, prompts::setOrchestratorPlanningSystemPrompt);
+        clearIfFilePrefixed(prompts::getOrchestratorSummarySystemPrompt, prompts::setOrchestratorSummarySystemPrompt);
+        clearIfFilePrefixed(prompts::getPlanningAnalysisStage, prompts::setPlanningAnalysisStage);
+        clearIfFilePrefixed(prompts::getPlanningStructuredStage, prompts::setPlanningStructuredStage);
+        clearIfFilePrefixed(prompts::getPlanningLinearModeGuidance, prompts::setPlanningLinearModeGuidance);
+        clearIfFilePrefixed(prompts::getPlanningDagModeGuidance, prompts::setPlanningDagModeGuidance);
+        clearIfFilePrefixed(prompts::getPlanningLinearConstraint, prompts::setPlanningLinearConstraint);
+        clearIfFilePrefixed(prompts::getPythonRepairStageInstruction, prompts::setPythonRepairStageInstruction);
+        clearIfFilePrefixed(prompts::getEmptyOutputRecoveryStageInstruction, prompts::setEmptyOutputRecoveryStageInstruction);
+        clearIfFilePrefixed(prompts::getBudgetLastMileStageInstruction, prompts::setBudgetLastMileStageInstruction);
+        clearIfFilePrefixed(prompts::getTodoRetryContextInstruction, prompts::setTodoRetryContextInstruction);
+        clearIfFilePrefixed(prompts::getPythonRepairContextInstruction, prompts::setPythonRepairContextInstruction);
+        clearIfFilePrefixed(prompts::getToolSummarySystemPrompt, prompts::setToolSummarySystemPrompt);
+        clearIfFilePrefixed(prompts::getToolSummaryUserPromptTemplate, prompts::setToolSummaryUserPromptTemplate);
+        clearIfFilePrefixed(prompts::getToolCapabilityCatalog, prompts::setToolCapabilityCatalog);
+        clearIfFilePrefixed(prompts::getDagModeGuidancePrompt, prompts::setDagModeGuidancePrompt);
+        clearIfFilePrefixed(prompts::getDagReactSystemPrompt, prompts::setDagReactSystemPrompt);
+        clearIfFilePrefixed(prompts::getDagRecoveryJudgeSystemPromptTemplate, prompts::setDagRecoveryJudgeSystemPromptTemplate);
+        clearIfFilePrefixed(prompts::getFinanceMethodResolverSystemPrompt, prompts::setFinanceMethodResolverSystemPrompt);
+        clearIfFilePrefixed(prompts::getPlanningStrategyStage, prompts::setPlanningStrategyStage);
+        clearIfFilePrefixed(prompts::getPlanningTodosStage, prompts::setPlanningTodosStage);
     }
 
-    private void resolveDirect(String fieldName,
-                               Supplier<String> getter,
-                               Consumer<String> setter,
-                               Set<String> explicitFields,
-                               Path baseDir,
-                               Map<String, Long> fileTimes,
-                               PromptAuthority authority) {
-        if (!explicitFields.contains(fieldName)) {
-            return;
+    private void clearIfFilePrefixed(Supplier<String> getter, Consumer<String> setter) {
+        if (stripFilePrefix(getter.get()) != null) {
+            setter.accept(null);
         }
-        String resolved = resolvePromptTextRequired(fieldName, getter.get(), baseDir, fileTimes);
-        authority.validateText(fieldName, resolved, "local prompt projection");
-        setter.accept(resolved);
-    }
-
-    private void resolvePaired(String bodyField,
-                               Supplier<String> bodyGetter,
-                               Consumer<String> bodySetter,
-                               String fileField,
-                               Supplier<String> fileGetter,
-                               Set<String> explicitFields,
-                               Path baseDir,
-                               Map<String, Long> fileTimes,
-                               PromptAuthority authority) {
-        boolean hasBody = explicitFields.contains(bodyField) && hasText(bodyGetter.get());
-        boolean hasFile = explicitFields.contains(fileField) && hasText(fileGetter.get());
-        if (hasBody && hasFile) {
-            throw new PromptConfigurationException(
-                    "ambiguous_body_and_file", bodyField + " 与 " + fileField + " 不能同时配置非空值");
-        }
-        if (hasBody) {
-            String resolved = resolvePromptTextRequired(bodyField, bodyGetter.get(), baseDir, fileTimes);
-            authority.validateText(bodyField, resolved, "local prompt projection");
-            bodySetter.accept(resolved);
-            return;
-        }
-        if (hasFile) {
-            String resolved = readPromptFileRequired(fileField, fileGetter.get(), baseDir, fileTimes);
-            authority.validateText(bodyField, resolved, "local prompt projection");
-            bodySetter.accept(resolved);
-            return;
-        }
-        if (explicitFields.contains(bodyField)) {
-            resolvePromptTextRequired(bodyField, bodyGetter.get(), baseDir, fileTimes);
-        }
-        if (explicitFields.contains(fileField)) {
-            readPromptFileRequired(fileField, fileGetter.get(), baseDir, fileTimes);
-        }
-    }
-
-    private String resolvePromptTextRequired(String fieldName,
-                                             String value,
-                                             Path baseDir,
-                                             Map<String, Long> fileTimes) {
-        if (!hasText(value)) {
-            throw new PromptConfigurationException("blank", fieldName + " 为空");
-        }
-        String raw = value.trim();
-        String pathRef = stripFilePrefix(raw);
-        if (pathRef == null) {
-            return value;
-        }
-        return readPromptFileRequired(fieldName, pathRef, baseDir, fileTimes);
-    }
-
-    private String readPromptFileRequired(String fieldName,
-                                          String fileRef,
-                                          Path baseDir,
-                                          Map<String, Long> fileTimes) {
-        Path filePath = resolveFilePath(stripFilePrefixOrSelf(fileRef), baseDir);
-        if (filePath == null) {
-            throw new PromptConfigurationException("file_path_blank", fieldName + " 的文件路径为空");
-        }
-        try {
-            recordFileModifiedTime(filePath, fileTimes);
-            String text = Files.readString(filePath, StandardCharsets.UTF_8);
-            if (text.isBlank()) {
-                throw new PromptConfigurationException("file_blank", fieldName + " 的文件内容为空: " + filePath);
-            }
-            return text;
-        } catch (PromptConfigurationException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new PromptConfigurationException(
-                    "file_read_failed", fieldName + " 的文件读取失败: " + filePath + " (" + e.getClass().getSimpleName() + ")");
-        }
-    }
-
-    private void resolveRequirements(AgentLlmProperties.Prompts prompts,
-                                     Set<String> explicitFields,
-                                     Path baseDir,
-                                     Map<String, Long> fileTimes,
-                                     PromptAuthority authority) {
-        boolean hasBody = explicitFields.contains("pythonRefineRequirements")
-                && prompts.getPythonRefineRequirements() != null
-                && !prompts.getPythonRefineRequirements().isEmpty();
-        boolean hasFile = explicitFields.contains("pythonRefineRequirementsFile")
-                && hasText(prompts.getPythonRefineRequirementsFile());
-        if (hasBody && hasFile) {
-            throw new PromptConfigurationException(
-                    "ambiguous_body_and_file", "pythonRefineRequirements 与 pythonRefineRequirementsFile 不能同时配置");
-        }
-        if (hasBody) {
-            authority.validateRequirements(prompts.getPythonRefineRequirements(), "local prompt projection");
-        } else if (hasFile) {
-            List<String> requirements = readPromptLinesRequired(
-                    "pythonRefineRequirementsFile", prompts.getPythonRefineRequirementsFile(), baseDir, fileTimes);
-            authority.validateRequirements(requirements, "local prompt projection");
-            prompts.setPythonRefineRequirements(requirements);
-        } else if (explicitFields.contains("pythonRefineRequirements")) {
-            authority.validateRequirements(prompts.getPythonRefineRequirements(), "local prompt projection");
-        } else if (explicitFields.contains("pythonRefineRequirementsFile")) {
-            readPromptLinesRequired(
-                    "pythonRefineRequirementsFile", prompts.getPythonRefineRequirementsFile(), baseDir, fileTimes);
-        }
-    }
-
-    private List<String> readPromptLinesRequired(String fieldName,
-                                                 String fileRef,
-                                                 Path baseDir,
-                                                 Map<String, Long> fileTimes) {
-        Path filePath = resolveFilePath(stripFilePrefixOrSelf(fileRef), baseDir);
-        if (filePath == null) {
-            throw new PromptConfigurationException("file_path_blank", fieldName + " 的文件路径为空");
-        }
-        try {
-            recordFileModifiedTime(filePath, fileTimes);
-            List<String> lines = Files.readAllLines(filePath, StandardCharsets.UTF_8);
-            List<String> out = new ArrayList<>();
-            for (String line : lines) {
-                String trimmed = line == null ? "" : line.trim();
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                    continue;
-                }
-                out.add(trimmed);
-            }
-            if (out.isEmpty()) {
-                throw new PromptConfigurationException("file_blank", fieldName + " 的文件没有有效条目: " + filePath);
-            }
-            return out;
-        } catch (PromptConfigurationException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new PromptConfigurationException(
-                    "file_read_failed", fieldName + " 的文件读取失败: " + filePath + " (" + e.getClass().getSimpleName() + ")");
-        }
-    }
-
-    private void resolveDatasetSpecs(AgentLlmProperties.Prompts prompts,
-                                     Set<String> explicitFields,
-                                     Path baseDir,
-                                     Map<String, Long> fileTimes,
-                                     PromptAuthority authority) {
-        boolean hasBody = explicitFields.contains("datasetFieldSpecs")
-                && prompts.getDatasetFieldSpecs() != null
-                && !prompts.getDatasetFieldSpecs().isEmpty();
-        boolean hasFile = explicitFields.contains("datasetFieldSpecsFile")
-                && hasText(prompts.getDatasetFieldSpecsFile());
-        if (hasBody && hasFile) {
-            throw new PromptConfigurationException(
-                    "ambiguous_body_and_file", "datasetFieldSpecs 与 datasetFieldSpecsFile 不能同时配置");
-        }
-        if (hasBody) {
-            authority.validateDatasetFieldSpecs(prompts.getDatasetFieldSpecs(), "local prompt projection");
-        } else if (hasFile) {
-            List<AgentLlmProperties.DatasetFieldSpec> specs = readDatasetFieldSpecsRequired(
-                    "datasetFieldSpecsFile", prompts.getDatasetFieldSpecsFile(), baseDir, fileTimes);
-            authority.validateDatasetFieldSpecs(specs, "local prompt projection");
-            prompts.setDatasetFieldSpecs(specs);
-        } else if (explicitFields.contains("datasetFieldSpecs")) {
-            authority.validateDatasetFieldSpecs(prompts.getDatasetFieldSpecs(), "local prompt projection");
-        } else if (explicitFields.contains("datasetFieldSpecsFile")) {
-            readDatasetFieldSpecsRequired(
-                    "datasetFieldSpecsFile", prompts.getDatasetFieldSpecsFile(), baseDir, fileTimes);
-        }
-    }
-
-    private List<AgentLlmProperties.DatasetFieldSpec> readDatasetFieldSpecsRequired(String fieldName,
-                                                                                     String fileRef,
-                                                                                     Path baseDir,
-                                                                                     Map<String, Long> fileTimes) {
-        Path filePath = resolveFilePath(stripFilePrefixOrSelf(fileRef), baseDir);
-        if (filePath == null) {
-            throw new PromptConfigurationException("file_path_blank", fieldName + " 的文件路径为空");
-        }
-        try (InputStream in = Files.newInputStream(filePath)) {
-            recordFileModifiedTime(filePath, fileTimes);
-            List<AgentLlmProperties.DatasetFieldSpec> specs = objectMapper.readValue(
-                    in, new TypeReference<List<AgentLlmProperties.DatasetFieldSpec>>() { });
-            if (specs == null || specs.isEmpty()) {
-                throw new PromptConfigurationException("file_blank", fieldName + " 的文件没有字段定义: " + filePath);
-            }
-            return specs;
-        } catch (PromptConfigurationException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new PromptConfigurationException(
-                    "file_read_failed", fieldName + " 的文件读取失败: " + filePath + " (" + e.getClass().getSimpleName() + ")");
-        }
-    }
-
-    private void recordFileModifiedTime(Path filePath, Map<String, Long> fileTimes) {
-        try {
-            fileTimes.put(filePath.toString(), Files.getLastModifiedTime(filePath).toMillis());
-        } catch (Exception e) {
-            fileTimes.put(filePath.toString(), -1L);
-        }
-    }
-
-    private Path resolveFilePath(String pathRef, Path baseDir) {
-        if (!hasText(pathRef)) {
-            return null;
-        }
-        Path path = Paths.get(pathRef.trim());
-        if (!path.isAbsolute()) {
-            path = baseDir.resolve(pathRef.trim());
-        }
-        return path.toAbsolutePath().normalize();
     }
 
     private String stripFilePrefix(String text) {
@@ -738,11 +560,6 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         return null;
     }
 
-    private String stripFilePrefixOrSelf(String text) {
-        String stripped = stripFilePrefix(text);
-        return stripped == null ? text : stripped;
-    }
-
     private boolean hasText(String text) {
         return text != null && !text.trim().isEmpty();
     }
@@ -756,6 +573,11 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
             if (llmFileMapper == null) {
                 ObjectMapper copy = objectMapper.copy();
                 copy.setPropertyNamingStrategy(PropertyNamingStrategies.LOWER_CAMEL_CASE);
+                // 线上热配置会带着已经删掉的功能才认识的键（例如随源码正则预检一起删除的
+                // staticPrecheckEnabled）。忽略未知键，不让整份配置因为一个残留键加载失败；
+                // Spring Boot 自动装配的 ObjectMapper 本来就是这个行为，这里显式写出来，
+                // 让它不依赖注入进来的 mapper 是怎么配的。
+                copy.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
                 llmFileMapper = copy;
             }
             return llmFileMapper;
@@ -824,20 +646,8 @@ public class AgentLlmLocalConfigLoader implements ApplicationListener<NacosLocal
         if (cfg.getRuntime().getPlanning() == null) {
             cfg.getRuntime().setPlanning(null);
         }
-        if (cfg.getRuntime().getJudge() == null) {
-            cfg.getRuntime().setJudge(null);
-        }
         if (cfg.getRuntime().getRunBudget() == null) {
             cfg.getRuntime().setRunBudget(null);
-        }
-        if (cfg.getRuntime().getJudge().getRoutes() == null) {
-            cfg.getRuntime().getJudge().setRoutes(null);
-        } else {
-            for (AgentLlmProperties.JudgeRoute route : cfg.getRuntime().getJudge().getRoutes()) {
-                if (route != null && route.getModels() == null) {
-                    route.setModels(null);
-                }
-            }
         }
         if (cfg.getPrompts().getPythonRefineRequirements() == null) {
             cfg.getPrompts().setPythonRefineRequirements(null);

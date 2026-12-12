@@ -16,9 +16,9 @@ resolverHints:
 parameters:
   returns:
     type: array
-    required: true
+    required: false
     items: {type: number}
-    meaning: 周期收益率序列，按时间先后排列，长度至少为 2
+    meaning: 周期收益率序列，按时间先后排列，长度至少为 2。计算结果不回写整条序列。
   riskFreeRate:
     type: number
     required: false
@@ -55,7 +55,7 @@ conventions:
     stdevDdof: 由 ddof 参数决定，规范路径取 1
     returnAggregation: 由 returnConvention 参数决定，规范路径取 arithmetic
     canonicalPath: arithmetic 聚合 + annual 折算 + ddof=1（参数缺省值即规范路径）
-    narrativeTemplate: 使用输入的{returns}，无风险利率 {riskFreeRate}（{riskFreeRateConvention} 口径），按 {returnConvention} 平均的周期超额收益除以样本标准差（ddof={ddof}），再乘以每年 {periodsPerYear} 期的平方根换算为年化夏普比率
+    narrativeTemplate: 无风险利率 {riskFreeRate}（{riskFreeRateConvention} 口径），按 {returnConvention} 平均的周期超额收益除以样本标准差（ddof={ddof}），再乘以每年 {periodsPerYear} 期的平方根换算为年化夏普比率
 outputs:
   - {name: sharpe, unit: ratio_per_annum, description: 年化夏普比率, displayFormat: number}
 libraryBinding:

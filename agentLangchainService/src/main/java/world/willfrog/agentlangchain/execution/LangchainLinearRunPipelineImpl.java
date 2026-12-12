@@ -20,7 +20,6 @@ import world.willfrog.agent.platform.debug.DebugObservabilityRequest;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
-import world.willfrog.agent.platform.mapper.AgentRunDagNodeMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentCreditService;
 import world.willfrog.agent.platform.service.AgentRunEventService;
@@ -35,7 +34,6 @@ import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.PlanExecutionMode;
 import world.willfrog.agent.workflow.PlanDependencyCheckReport;
 import world.willfrog.agent.workflow.TodoItem;
-import world.willfrog.agentlangchain.execution.dag.LangchainDagWorkflowExecutor;
 import world.willfrog.agentlangchain.control.LangchainRunConcurrencyScheduler;
 import world.willfrog.agentlangchain.control.LangchainRunExecutionGuard;
 import world.willfrog.agentlangchain.control.scheduler.LangchainSchedulerMetrics;
@@ -47,9 +45,6 @@ import world.willfrog.agentlangchain.planning.PlanDependencyCheckService;
 import world.willfrog.agentlangchain.failure.LangchainFailureDecision;
 import world.willfrog.agentlangchain.failure.LangchainFailureMapper;
 import world.willfrog.agentlangchain.tools.LangchainToolInvocationKeys;
-import world.willfrog.agentlangchain.tooljob.ToolJobCheckpointWriter;
-import world.willfrog.agentlangchain.tooljob.ToolJobResumeContext;
-import world.willfrog.agentlangchain.tooljob.ToolJobCheckpointFailureRecoveryService;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
@@ -76,7 +71,7 @@ import java.time.OffsetDateTime;
  * 状态机、可观测性、取消/暂停控制”串成一个完整业务流程。具体规划逻辑在
  * {@link LangchainAiPlanner}，单个 todo 的工具循环在 {@link LangchainTodoNodeExecutor}。</p>
  *
- * <p>Agent V2 前端接入后，这个类还承担一个很关键的契约边界：plan 必须在
+ * <p>Agent V2 前端接入后，这个类还承担一个很关键的契约范围：plan 必须在
  * {@code PLAN_READY} 事件前后可恢复，事件 payload 中要带完整 plan，执行阶段的
  * {@code TODO_NODE_*}、{@code LLM_CALL_*}、{@code TOOL_CALL_*} 再用同一批 todo id
  * 做归属。也就是说，前端的 stepper / DAG 图并不是事后解析答案得到的，而是从这里发出的
@@ -84,11 +79,9 @@ import java.time.OffsetDateTime;
  */
 @Service
 @Slf4j
-public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipeline {
+public class LangchainLinearRunPipelineImpl {
 
     private final LangchainAiPlanner planner;
-    private final LangchainLinearWorkflowExecutor linearWorkflowExecutor;
-    private final LangchainDagWorkflowExecutor dagWorkflowExecutor;
     private final LangchainRunStageModelResolver stageModelResolver;
     private final AgentRunMapper runMapper;
     protected final AgentRunEventService eventService;
@@ -114,16 +107,7 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
     private final ObjectProvider<DebugObservabilityService> debugObservabilityServiceProvider;
 
     @Autowired(required = false)
-    private ToolJobCheckpointWriter toolJobCheckpointWriter;
-
-    @Autowired(required = false)
-    private ToolJobCheckpointFailureRecoveryService checkpointFailureRecoveryService;
-
-    @Autowired(required = false)
     protected WorkflowCheckpointService workflowCheckpointService;
-
-    @Autowired(required = false)
-    protected AgentRunDagNodeMapper dagNodeMapper;
 
     @Autowired(required = false)
     private LangchainSchedulerMetrics schedulerMetrics;
@@ -137,8 +121,6 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
     private final RunOwnershipGateway ownershipGateway;
 
     public LangchainLinearRunPipelineImpl(LangchainAiPlanner planner,
-                                          LangchainLinearWorkflowExecutor linearWorkflowExecutor,
-                                          LangchainDagWorkflowExecutor dagWorkflowExecutor,
                                           LangchainRunStageModelResolver stageModelResolver,
                                           AgentRunMapper runMapper,
                                           AgentRunEventService eventService,
@@ -159,8 +141,6 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                                           ObjectProvider<DebugObservabilityService> debugObservabilityServiceProvider,
                                           RunOwnershipGateway ownershipGateway) {
         this.planner = planner;
-        this.linearWorkflowExecutor = linearWorkflowExecutor;
-        this.dagWorkflowExecutor = dagWorkflowExecutor;
         this.stageModelResolver = stageModelResolver;
         this.runMapper = runMapper;
         this.eventService = eventService;
@@ -180,171 +160,6 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
         this.agentRunDatasetRegistryProvider = agentRunDatasetRegistryProvider;
         this.debugObservabilityServiceProvider = debugObservabilityServiceProvider;
         this.ownershipGateway = ownershipGateway;
-    }
-
-    @Override
-    public void launchAsync(AgentRun run) {
-        launchAsync(run, null);
-    }
-
-    @Override
-    public void launchAsync(AgentRun run, LangchainRunConcurrencyScheduler.Reservation reservation) {
-        if (!belongsToLocalDeployment(run)) {
-            log.warn("拒绝把非当前部署代际的 Run 提交到执行队列: runId={}",
-                    run == null ? null : run.getId());
-            return;
-        }
-        // 入口层只把 run 交给并发调度器，不直接开线程。
-        // hard/current 并发闸门、排队顺序和队列容量都集中在 scheduler，pipeline 只负责拿到执行权后的业务流程。
-        runConcurrencyScheduler.submit(reservation, run, () -> executeRun(run));
-    }
-
-    /**
-     * 把一次持久化恢复提交到普通 Run 共用的有界调度器。
-     *
-     * @param run 从数据库读取到的待恢复 Run，只使用稳定 id 定位最新状态
-     * @param context 由 anchor 解码出的 checkpoint、终态结果和恢复租约
-     * @param terminalConsumed 工作流接受终态结果后执行的持久化消费确认
-     * @param completion 恢复 Runnable 退出时回报“结果是否已经持久化”的回调
-     * @return 参数有效且成功进入调度器时返回 true；不会在这里调用 planner
-     */
-    @Override
-    public boolean launchResumedAsync(AgentRun run,
-                                      ToolJobResumeContext context,
-                                      BooleanSupplier terminalConsumed,
-                                      Consumer<Boolean> completion) {
-        // 缺少 Run 身份或恢复上下文时不允许创建一个无法 fencing 的排队任务。
-        if (run == null || context == null || isBlank(run.getId())) {
-            return false;
-        }
-        if (!belongsToLocalDeployment(run)) {
-            log.warn("拒绝把非当前部署代际的 Run 提交到恢复队列: runId={}", run.getId());
-            return false;
-        }
-        // reservation 传 null，让恢复任务重新经过普通 Run 的限流、排队和拒绝策略。
-        runConcurrencyScheduler.submit(null, run, () -> {
-            // durable 只表示恢复结果已经写入真相源，不等同于工作流一定成功。
-            boolean durable = false;
-            try {
-                // 新 worker 根据 checkpoint 重建线程上下文并继续原 plan。
-                durable = executeResumedRun(run, context, terminalConsumed);
-            } finally {
-                // launcher 用该回调决定是否可以把 LAUNCHING anchor 清理为 CONSUMED。
-                if (completion != null) {
-                    completion.accept(durable);
-                }
-            }
-        });
-        // 返回 true 仅说明调度器已接收；真正执行可能仍在有界队列中等待。
-        return true;
-    }
-
-    void executeRun(AgentRun initialRun) {
-        if (initialRun == null || isBlank(initialRun.getId())) {
-            return;
-        }
-        // 重新从数据库读取 run，而不是完全相信入口传入的对象。
-        // createRun 之后到异步线程真正执行之间，run 可能已经被取消、更新或存活时间（TTL）状态变化。
-        AgentRun run = findLocalRun(initialRun.getId());
-        if (run == null) {
-            log.warn("LangChain Run 不存在或不属于当前部署代际，停止执行: {}", initialRun.getId());
-            return;
-        }
-        if (run.getStatus() != AgentRunStatus.RECEIVED) {
-            log.warn("Run 当前状态不是可执行起点，停止迟到或重复执行: runId={} status={}",
-                    run.getId(), run.getStatus());
-            return;
-        }
-        String runId = run.getId();
-        String userId = run.getUserId();
-        String userGoal = "";
-        // 当前执行到的阶段名：意外异常被安全网接住时，把它带进失败事件，
-        // 让失败点不再被一个大 try 抹平。预期失败（额度不足、校验不过、执行结果失败）
-        // 不走异常通道，各自在阶段内用结果对象返回。
-        String stage = "prepare_run_context";
-        try {
-            if (!prepareRunContext(run)) {
-                return;
-            }
-            stage = "precheck_runnable";
-            if (!precheckRunnable(run)) {
-                return;
-            }
-            emitExecutionStarted(run);
-
-            stage = "resolve_stage_inputs";
-            StageInputs inputs = resolveStageInputs(run);
-            userGoal = inputs.userGoal();
-
-            stage = "resolve_plan";
-            PlanResolution resolution = resolvePlan(run, inputs);
-
-            if (resolution == null) {
-                return;
-            }
-
-            stage = "execute_workflow";
-            LangchainWorkflowResult result = executeWorkflow(inputs, resolution);
-            if (result == null) {
-                return;
-            }
-
-            // cancel/pause 可能发生在 todo 执行和最终落库之间。
-            // 这里再次检查，避免用户已经取消后 pipeline 又把 run 覆盖成 COMPLETED/FAILED。
-            if (result.isInterrupted()
-                    || abortIfStopped(runId, userId, "before_persist")) {
-                log.info("LangChain run {} stopped before persist (interrupted={}, reason={})",
-                        runId, result.isInterrupted(), result.getFailureReason());
-                return;
-            }
-
-            updatePlanForLocal(runId, userId, AgentRunStatus.EXECUTING, writeJson(result.getPlan()));
-            if (result.isSuccess()) {
-                persistCompletedOutcome(run, userGoal, inputs.stageModels(), result, null);
-            } else if (result.isPartial()) {
-                persistPartialOutcome(run, userGoal, inputs.stageModels(), result, null);
-            } else {
-                publishFailure(runId, userId, userGoal, result, null, "execute_workflow");
-                tryScheduleSettlement(runId, userId);
-            }
-        } catch (Exception e) {
-            log.error("LangChain run failed: runId={}", runId, e);
-            // 所有未被 workflow result（工作流结果）显式表达的异常都会收敛到统一失败出口，
-            // 由 LangchainFailureMapper 决定前端事件类型和 observability failure type（可观测失败类型）。
-            publishFailure(runId, userId, userGoal,
-                    LangchainWorkflowResult.builder()
-                            .success(false)
-                            .failureReason(e.getMessage())
-                            .toolCallsUsed(0)
-                            .build(),
-                    e, stage);
-            // 异常路径也触发结算
-            tryScheduleSettlement(runId, userId);
-        } finally {
-            try {
-                DebugObservabilityService debugObservabilityService = debugObservabilityServiceProvider.getIfAvailable();
-                if (debugObservabilityService != null) {
-                    debugObservabilityService.closeRunSession(runId);
-                }
-            } catch (Exception debugCloseEx) {
-                log.warn("Failed to close debug observability session for runId={}: {}",
-                        runId, debugCloseEx.getMessage());
-            }
-            // 清理当前 run 的 dataset/manifest 编号转译层状态。
-            // 长生命周期进程里若不清理，registry 会无限累积；run 终态后下一个 run 串到上一个 run 的编号 → 错位。
-            // ObjectProvider 在 bean 不存在时静默跳过（保持纯单元测试启动）。
-            try {
-                AgentRunDatasetRegistry registry = agentRunDatasetRegistryProvider.getIfAvailable();
-                if (registry != null) {
-                    registry.reset(runId);
-                }
-            } catch (Exception cleanupEx) {
-                log.warn("Failed to reset AgentRunDatasetRegistry for runId={}: {}",
-                        runId, cleanupEx.getMessage());
-            }
-            // 异步线程会被线程池复用，必须清理 ThreadLocal（线程本地变量），避免下一个 run 继承上一个 run 的 phase/todo/provider 信息。
-            AgentContext.clear();
-        }
     }
 
     /**
@@ -433,7 +248,7 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
      * 写终态失败时重建上下文：这条路不碰模型。
      *
      * <p>失败结果只用到 Run、计划与用户目标三样。阶段模型解析和 Prompt 身份核对都可能因为「这条 Run
-     * 自己的配置有问题」而拒绝——夹具在跑的中途被停用或过期、脚本位置重建不了、请求上下文里的夹具编号
+     * 自己的配置有问题」而拒绝——预置数据在跑的中途被停用或过期、脚本位置重建不了、请求上下文里的预置数据编号
      * 读不出来、Prompt 身份对不上，都是这一类。拿这些拒绝去挡「把失败写出去」这一步，Run 就会停在执行
      * 中：没有失败事件、没有失败原因，只能等过期或者人工收拾。</p>
      *
@@ -498,14 +313,14 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
         updatePlanForLocal(runId, userId, AgentRunStatus.EXECUTING, writeJson(result.getPlan()));
         if (result.isSuccess()) {
             return persistCompletedOutcome(
-                    run, context.userGoal(), context.stageModels(), result, null);
+                    run, context.userGoal(), context.stageModels(), result);
         }
         if (result.isPartial()) {
             return persistPartialOutcome(
-                    run, context.userGoal(), context.stageModels(), result, null);
+                    run, context.userGoal(), context.stageModels(), result);
         }
         boolean durable = publishFailureInternal(
-                runId, userId, context.userGoal(), result, null, null, "dual_pool_persist");
+                runId, userId, context.userGoal(), result, null, "dual_pool_persist");
         if (durable) {
             tryScheduleSettlement(runId, userId);
         }
@@ -560,7 +375,7 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                         .failureMetadata(failureMetadata)
                         .toolCallsUsed(Math.max(0, toolCallsUsed))
                         .build(),
-                null, null, "dual_pool_coordination");
+                null, "dual_pool_coordination");
         if (durable) {
             tryScheduleSettlement(run.getId(), run.getUserId());
         }
@@ -577,8 +392,72 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                                           Map<String, Object> failureMetadata,
                                           boolean recovered,
                                           String recoveryOutcome) {
-        linearWorkflowExecutor.emitDualPoolTodoNodeEvent(runId, userId, eventType, item, reason, durationMs,
+        emitTodoNodeEvent(runId, userId, eventType, item, reason, durationMs,
                 failureMetadata, recovered, recoveryOutcome);
+    }
+
+    /**
+     * 双池节点的事件字段沿用旧 LINEAR 的口径，避免再手抄一套观测合同。
+     * 本次改造删除第一版执行器时把这个方法原样搬进来，字段与取值都不变。
+     */
+    private void emitTodoNodeEvent(String runId, String userId, String eventType,
+                                   TodoItem item, String reason, long durationMs,
+                                   Map<String, Object> failureMetadata,
+                                   boolean recovered, String recoveryOutcome) {
+        if (isBlank(runId) || isBlank(userId)) {
+            return;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("todo_id", item.getId());
+        payload.put("todo_sequence", item.getSequence());
+        payload.put("workflow", firstNonBlank(AgentContext.getWorkflow(), "linear"));
+        payload.put("phase", "execution");
+        boolean isStarted = "TODO_NODE_STARTED".equals(eventType);
+        if (isStarted) {
+            payload.put("started_at", System.currentTimeMillis());
+        } else {
+            payload.put("duration_ms", durationMs);
+        }
+        if (!isBlank(reason)) {
+            if ("TODO_NODE_FAILED".equals(eventType)) {
+                payload.put("failure_reason", reason);
+                if (reason.startsWith("RUN_INTERRUPTED:CANCEL")) {
+                    payload.put("error_code", "RUN_CANCELED");
+                }
+            } else if ("TODO_NODE_RECOVERED".equals(eventType)) {
+                payload.put("recovery_reason", reason);
+            }
+        }
+        // failureMetadata 结构化观测：按语义路由到对应子字段（budget_failure / empty_output_observation /
+        // failure_metadata），让压测报告与看板能直接消费，不必回 trace 翻。额度失败的元数据不能写进
+        // empty_output_observation，否则会被误判成「待办输出为空」。
+        if (failureMetadata != null && !failureMetadata.isEmpty()) {
+            if (failureMetadata.containsKey("todo_retry_attempts")) {
+                payload.put("todo_retry_attempts", failureMetadata.get("todo_retry_attempts"));
+                if (failureMetadata.get("todo_retry_outcome") != null) {
+                    payload.put("todo_retry_outcome", failureMetadata.get("todo_retry_outcome"));
+                }
+            }
+            String field = LangchainTodoNodeResult.routeFailureMetadataField(failureMetadata);
+            // 失败事件与修复事件都要带上结构化元数据：修复回合的 python_repair_attempt、
+            // failed_request_count、exit_reason 只在 TODO_NODE_REPAIRING 上出现，漏掉就会把
+            // 修复轮次和失败统计静默丢掉。
+            if (field != null
+                    && ("TODO_NODE_FAILED".equals(eventType) || "TODO_NODE_REPAIRING".equals(eventType))) {
+                payload.put(field, failureMetadata);
+            }
+        }
+        if (recovered) {
+            payload.put("recovered", true);
+        }
+        if (!isBlank(recoveryOutcome)) {
+            payload.put("recovery_outcome", recoveryOutcome);
+        }
+        try {
+            eventService.append(runId, userId, eventType, payload);
+        } catch (Exception e) {
+            // 事件失败不影响节点执行
+        }
     }
 
     /** 当前执行形态的标识，进 EXECUTION_STARTED 事件的 workflow 字段；子类按形态覆盖。 */
@@ -773,26 +652,6 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
         return new PlanResolution(plan, useDag, effectiveExecutionMode, null);
     }
 
-    /**
-     * 阶段六：执行工作流。LINEAR 重启（解析结果带检查点边界）从 checkpoint 继续；
-     * 其余情况按计划形态走步骤协调器。返回 null 表示 worker 已被释放（挂起转后台），调用方静默结束。
-     */
-    private LangchainWorkflowResult executeWorkflow(StageInputs inputs, PlanResolution resolution) {
-        if (abortIfStopped(inputs.runId(), inputs.userId(), "before_execution")) {
-            return null;
-        }
-        if (resolution.restartCheckpoint() != null) {
-            return linearWorkflowExecutor.restartPlanned(
-                    inputs.workflowRequest(), resolution.plan(), resolution.restartCheckpoint());
-        }
-        LangchainWorkflowStepCoordinator.Outcome stepOutcome = stepCoordinator().execute(
-                inputs.runId(), inputs.userId(), inputs.workflowRequest(), resolution.plan(), resolution.useDag());
-        if (stepOutcome.workerReleased()) {
-            return null;
-        }
-        return stepOutcome.result();
-    }
-
     /** 执行阶段的共享输入：三种形态共用同一份环境解析结果。 */
     protected record StageInputs(String runId,
                                  String userId,
@@ -805,7 +664,7 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                                  PlanExecutionMode requestedExecutionMode) {
     }
 
-    /** 计划解析结果：计划本体、执行形态、生效模式，以及 LINEAR 重启的检查点边界（非重启形态为 null）。 */
+    /** 计划解析结果：计划本体、执行形态、生效模式，以及 LINEAR 重启的检查点范围（非重启形态为 null）。 */
     protected record PlanResolution(LangchainTodoPlan plan,
                                     boolean useDag,
                                     PlanExecutionMode effectiveExecutionMode,
@@ -825,169 +684,6 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                                       String userGoal,
                                       LangchainRunStageModelResolver.StageModels stageModels,
                                       LangchainWorkflowRequest workflowRequest) {
-    }
-
-    boolean executeResumedRun(AgentRun initialRun,
-                              ToolJobResumeContext resumeContext,
-                              BooleanSupplier terminalConsumed) {
-        // 排队期间 Run 可能被取消或 checkpoint 被更新，因此必须重新读取数据库真相源。
-        AgentRun run = findLocalRun(initialRun.getId());
-        if (run == null) {
-            return false;
-        }
-        // 后续事件、快照和 CAS 都使用数据库中的稳定身份。
-        String runId = run.getId();
-        String userId = run.getUserId();
-        // 先给失败路径一个安全默认值，解析 follow-up 上下文后再覆盖。
-        String userGoal = "";
-        try {
-            // 新线程不会继承旧 worker 的 ThreadLocal，必须从持久化身份重新建立。
-            AgentContext.setRunId(runId);
-            AgentContext.setUserId(userId);
-            // 已持久的发送阻止先于原根读取、历史压缩和模型构建，走原失败保存出口。
-            ModelSendBlocks.fromFailureMetadata(resumeContext.getTerminalModelSendBlock())
-                    .ifPresent(blocked -> { throw blocked; });
-            // 恢复时重新核对持久根记录的范围和选择。
-            AgentContext.setPromptRunSelection(eventService.prepareExperimentRunContext(runId));
-            // 恢复排队期间若用户已暂停/取消，不能继续执行原 Todo。
-            if (!eventService.isRunnable(runId, userId)) {
-                // 只有停止状态已经持久化，才算这次 launcher 可以安全完成交接。
-                return hasDurableStopState(runId);
-            }
-            // plan 是恢复必需上下文；缺失时严禁重新规划，因为新 plan 可能重复副作用。
-            if (isBlank(run.getPlanJson())) {
-                throw new IllegalStateException("resume_plan_missing");
-            }
-            // 从 DB 还原挂起前冻结的原计划。
-            LangchainTodoPlan plan = objectMapper.readValue(run.getPlanJson(), LangchainTodoPlan.class);
-            // 当前 durable resume 只实现 LINEAR 顺序语义；DAG 不能降级成 LINEAR 猜测恢复。
-            if (ExecutionModeResolver.inspectFrozen(plan).useDag()) {
-                throw new IllegalStateException("resume_dag_not_supported");
-            }
-
-            // 模型配置也按当前 Run 的冻结配置重建，不沿用旧线程对象。
-            LangchainRunStageModelResolver.StageModels stageModels = stageModelResolver.resolve(run);
-            // follow-up 对话上下文从 Run 数据重新计算，保持与首次执行一致。
-            LangchainFollowUpContextSupport.ExecutionContext executionContext = followUpContextSupport.resolve(run);
-            userGoal = executionContext.userGoal();
-            // 工具开关、检索配置和数据新鲜度都从持久化 ext 恢复。
-            AgentRunEventService.RunConfig runConfig = eventService.extractRunConfig(run.getExt());
-            AgentContext.setWebSearchEnabled(runConfig.webSearchEnabled());
-            AgentContext.setWebSearchConfig(runConfig.webSearchConfig());
-            AgentContext.setMarketQueryVisible(MarketDbRunAccess.isAdminSnapshot(run.getExt(), objectMapper));
-            setDataFreshnessFromExt(run.getExt());
-            // 用相同运行配置重建工具目录，但不会再次调用 planner。
-            List<ToolSpecification> toolSpecifications = resolveToolSpecifications(runConfig, userGoal);
-            // 构造新的请求对象，把持久化数据重新放入当前 worker 的调用链。
-            LangchainWorkflowRequest workflowRequest = buildWorkflowRequest(
-                    runId, userId, run.getPlanGeneration(), userGoal, executionContext.dialogueContext(),
-                    executionContext.dialogueContextPrompt(),
-                    stageModels, toolSpecifications, runConfig);
-            workflowRequest.setDependencyCheck(plan.getDependencyCheck());
-
-            // token + leaseVersion 使重复 launcher 只能写出一条 WORKFLOW_RESUMED 事件。
-            String resumedDedupeKey = runId + ":" + resumeContext.getResumeToken()
-                    + ":" + resumeContext.getResumeLeaseVersion() + ":workflow_resumed";
-            eventService.appendOnce(runId, userId, "WORKFLOW_RESUMED", resumedDedupeKey, Map.of(
-                    "run_id", runId,
-                    "todo_id", nvl(resumeContext.getTodoId()),
-                    "resume_token", nvl(resumeContext.getResumeToken()),
-                    "resume_lease_version", resumeContext.getResumeLeaseVersion(),
-                    "planner_skipped", true
-            ));
-            appendDependencyCheckEvent(runId, userId, run.getPlanGeneration(), plan, true,
-                    resumedDedupeKey + ":dependency_check");
-
-            // executor 按 checkpoint 跳过已完成 Todo，并把终态结果注入原挂起节点。
-            LangchainWorkflowResult result = linearWorkflowExecutor.resumePlanned(
-                    workflowRequest, plan, resumeContext, terminalConsumed);
-            // 只有结果成功写入 DB，launcher 才能完成消费确认并清理 anchor。
-            return persistResumedResult(run, userGoal, stageModels, result, resumeContext);
-        } catch (Exception e) {
-            // 恢复异常也要尝试持久化为可见失败，不能只依赖当前进程日志。
-            log.error("Resumed LangChain run failed: runId={}", runId, e);
-            try {
-                return publishResumedFailure(runId, userId, userGoal,
-                        LangchainWorkflowResult.builder()
-                                .success(false)
-                                .failureReason(e.getMessage())
-                                .failureMetadata(ModelSendBlocks.find(e).map(ModelSendBlocks::failureMetadata).orElse(null))
-                                .toolCallsUsed(resumeContext.getToolCallsUsed())
-                                .build(), e, resumeContext, "resume_execute");
-            } catch (Exception persistEx) {
-                // 失败本身未持久化时返回 false，保留 LAUNCHING claim 供 reconciler 重入。
-                log.error("Resumed failure could not be persisted runId={}", runId, persistEx);
-                return false;
-            }
-        } finally {
-            // dataset registry 是进程内缓存；本轮恢复结束后必须按 runId 清理。
-            try {
-                AgentRunDatasetRegistry registry = agentRunDatasetRegistryProvider.getIfAvailable();
-                if (registry != null) {
-                    registry.reset(runId);
-                }
-            } catch (Exception cleanupEx) {
-                log.warn("Failed to reset resumed dataset registry runId={}: {}",
-                        runId, cleanupEx.getMessage());
-            }
-            // worker 会被线程池复用，清除新建的所有 AgentContext ThreadLocal。
-            AgentContext.clear();
-        }
-    }
-
-    private boolean persistResumedResult(AgentRun run,
-                                         String userGoal,
-                                         LangchainRunStageModelResolver.StageModels stageModels,
-                                         LangchainWorkflowResult result,
-                                         ToolJobResumeContext resumeContext) {
-        String runId = run.getId();
-        String userId = run.getUserId();
-        // 恢复过程中还可能再次遇到另一个长工具，因此允许二次挂起。
-        if (result.isSuspended()) {
-            // 二次挂起必须覆盖为新的完整 checkpoint，再释放这次恢复 worker。
-            LangchainToolJobCheckpointCoordinator.Attempt checkpoint = checkpointCoordinator().persist(runId, result);
-            // 写失败时仍使用同一 durable failure ownership 协议。
-            if (!checkpoint.persisted()
-                    && checkpointCoordinator().recordFailure(runId, userId, result, checkpoint.request())
-                    != ToolJobCheckpointFailureRecoveryService.Outcome.HEALTHY_CHECKPOINT) {
-                return false;
-            }
-            // 事件写在 checkpoint 之后，避免观察者先看到不可恢复的挂起。
-            eventService.append(runId, userId, "TOOL_CALL_SUSPENDED", Map.of(
-                    "run_id", runId,
-                    "tool_call_id", nvl(result.getPendingToolCallId()),
-                    "attempt", result.getPendingAttempt(),
-                    "todo_id", nvl(result.getSuspendedTodoId()),
-                    "todo_sequence", result.getSuspendedTodoSequence() == null
-                            ? 0 : result.getSuspendedTodoSequence(),
-                    "workflow", "linear"
-            ));
-            // true 表示“新的挂起点已经持久化”，launcher 可以结束本轮旧 handoff。
-            return true;
-        }
-        // 恢复执行期间用户状态可能再次变化，终态覆盖前做最后一次停止检查。
-        if (result.isInterrupted()
-                || abortIfStopped(runId, userId, "resume_before_persist")) {
-            return hasDurableStopState(runId);
-        }
-        if (result.isSuccess()) {
-            return persistCompletedOutcome(run, userGoal, stageModels, result, resumeContext);
-        }
-        if (result.isPartial()) {
-            return persistPartialOutcome(run, userGoal, stageModels, result, resumeContext);
-        }
-        if ("resume_result_consume_failed".equals(result.getFailureReason())) {
-            // 终态结果已注入内存，但消费确认没有持久化。
-            // 保留 Run 与 LAUNCHING anchor，reconciler 会用同一 claim 重新进入，避免丢结果。
-            log.warn("Resume result consume failed for run={}, leaving claim for retry", runId);
-            return false;
-        }
-        boolean durable = publishResumedFailure(
-                runId, userId, userGoal, result, null, resumeContext, "resume_persist");
-        if (durable) {
-            tryScheduleSettlement(runId, userId);
-        }
-        return durable;
     }
 
     /**
@@ -1020,7 +716,7 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                 .finalAnswerEndpointName(stageModels.finalAnswerEndpointName())
                 .planningModelName(stageModels.planningModelName())
                 .planningProviderOrder(stageModels.planningProviderOrder())
-                .acceptanceReleasePolicy(stageModels.acceptanceReleasePolicy())
+                .releasePolicy(stageModels.releasePolicy())
                 .toolSpecifications(toolSpecifications)
                 .webSearchEnabled(runConfig.webSearchEnabled())
                 .codeInterpreterEnabled(runConfig.codeInterpreterEnabled())
@@ -1029,50 +725,24 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
     }
 
     /**
-     * COMPLETED 终态的持久化与收尾副作用，正常执行与恢复执行共用。
+     * COMPLETED 终态的持久化与收尾副作用。
      *
-     * <p>两条执行路径共用同一个提交点语义：终态快照成功写入数据库，本次 Run 就算已提交；
-     * 之后的收尾动作（Redis 控制状态、事件、assistant 消息、结算、终态广播）全部是尽力而为
-     * ——失败只记录告警、不再向外传播，避免外层失败出口把已提交的结果改写成失败。
-     * 调度完成计数在尽力而为段之前、提交之后立即记录（与恢复路径的位置一致）。</p>
+     * <p>提交点语义：终态快照成功写入数据库，本次 Run 就算已提交；之后的收尾动作
+     * （Redis 控制状态、事件、assistant 消息、结算、终态广播）全部是尽力而为——失败只记录
+     * 告警、不再向外传播，避免外层失败出口把已提交的结果改写成失败。调度完成计数在尽力而为段
+     * 之前、提交之后立即记录。</p>
      *
-     * <p>resumeContext 为空表示正常执行：直接附加可观测摘要并更新终态快照；写入走带终态栅栏的
-     * updateTerminalSnapshot，数据库没有接受写入（rows != 1）有两种成因：这行对 (id, userId)
-     * 已不可见，或数据库已是终态（并发取消先落库、先落者赢）——两种都说明本次写入已失去所有权，
-     * 记录告警并返回 false，不广播终态。resumeContext 非空表示恢复执行：先预生成可观测
-     * 候选项，再按恢复租约做条件更新（数据库未接受写入时返回 false，保留恢复锚点供重试），
-     * 写入成功后提交可观测。</p>
+     * <p>写入走带终态栅栏的 updateTerminalSnapshot，数据库没有接受写入（rows != 1）有两种
+     * 成因：这行对 (id, userId) 已不可见，或数据库已是终态（并发取消先落库、先落者赢）——
+     * 两种都说明本次写入已失去所有权，记录告警并返回 false，不广播终态。</p>
      */
     private boolean persistCompletedOutcome(AgentRun run,
                                             String userGoal,
                                             LangchainRunStageModelResolver.StageModels stageModels,
-                                            LangchainWorkflowResult result,
-                                            ToolJobResumeContext resumeContext) {
+                                            LangchainWorkflowResult result) {
         String runId = run.getId();
         String userId = run.getUserId();
-        if (resumeContext != null) {
-            // 按恢复租约条件更新前只生成观测候选项；失去租约的 worker 不能写 Redis 或清理终态锁。
-            PreparedResumedTerminal prepared = prepareResumedTerminalObservability(runId,
-                    buildSnapshot(userGoal, result, AgentRunStatus.COMPLETED),
-                    AgentRunStatus.COMPLETED, null, null);
-            if (persistResumedTerminal(runId, userId, AgentRunStatus.COMPLETED,
-                    result, prepared.snapshot(), null, resumeContext) != 1) {
-                // 数据库没有接受写入就返回 false，不能清理恢复锚点。
-                log.warn("Resumed COMPLETED snapshot was not persisted for run={}", runId);
-                return false;
-            }
-            commitResumedTerminalObservability(prepared);
-            recordSchedulerCompletion(AgentRunStatus.COMPLETED);
-            try {
-                appendCompletedSideEffects(runId, userId, stageModels, result, true);
-            } catch (Exception sideEffect) {
-                log.warn("Resumed COMPLETED side effect failed after durable snapshot run={}: {}",
-                        runId, sideEffect.getMessage());
-            }
-            // durable 主结果已存在，允许 handoff 完成。
-            return true;
-        }
-        // 正常执行的写入顺序：运行快照带可观测摘要 → 数据库终态 → Redis 控制状态 → 事件 → assistant 消息。
+        // 写入顺序：运行快照带可观测摘要 → 数据库终态 → Redis 控制状态 → 事件 → assistant 消息。
         // 这样前端先看到终态时，通常也能拿到完整答案和可观测摘要；assistant 消息最后写，
         // 是因为 follow-up 只应该引用已经确定落库的最终答案。
         String snapshot = attachObservability(
@@ -1086,7 +756,7 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
         }
         recordSchedulerCompletion(AgentRunStatus.COMPLETED);
         try {
-            appendCompletedSideEffects(runId, userId, stageModels, result, false);
+            appendCompletedSideEffects(runId, userId, stageModels, result);
         } catch (Exception sideEffect) {
             log.warn("Completed side effect failed after durable snapshot run={}: {}",
                     runId, sideEffect.getMessage());
@@ -1094,36 +764,13 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
         return true;
     }
 
-    /**
-     * PARTIAL（部分完成）终态的持久化与收尾副作用，正常执行与恢复执行共用，
-     * 持久化两条路径的划分与提交点语义同 {@link #persistCompletedOutcome}。
-     */
+    /** PARTIAL（部分完成）终态的持久化与收尾副作用，提交点语义同 {@link #persistCompletedOutcome}。 */
     private boolean persistPartialOutcome(AgentRun run,
                                           String userGoal,
                                           LangchainRunStageModelResolver.StageModels stageModels,
-                                          LangchainWorkflowResult result,
-                                          ToolJobResumeContext resumeContext) {
+                                          LangchainWorkflowResult result) {
         String runId = run.getId();
         String userId = run.getUserId();
-        if (resumeContext != null) {
-            PreparedResumedTerminal prepared = prepareResumedTerminalObservability(
-                    runId, buildPartialSnapshot(userGoal, result),
-                    AgentRunStatus.PARTIAL, null, result.getFailureReason());
-            if (persistResumedTerminal(runId, userId, AgentRunStatus.PARTIAL,
-                    result, prepared.snapshot(), result.getFailureReason(), resumeContext) != 1) {
-                log.warn("Resumed PARTIAL snapshot was not persisted for run={}", runId);
-                return false;
-            }
-            commitResumedTerminalObservability(prepared);
-            recordSchedulerCompletion(AgentRunStatus.PARTIAL);
-            try {
-                appendPartialSideEffects(runId, userId, stageModels, result, true);
-            } catch (Exception sideEffect) {
-                log.warn("Resumed PARTIAL side effect failed after durable snapshot run={}: {}",
-                        runId, sideEffect.getMessage());
-            }
-            return true;
-        }
         String snapshot = attachObservability(
                 runId, buildPartialSnapshot(userGoal, result), AgentRunStatus.PARTIAL, null,
                 result.getFailureReason());
@@ -1136,7 +783,7 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
         }
         recordSchedulerCompletion(AgentRunStatus.PARTIAL);
         try {
-            appendPartialSideEffects(runId, userId, stageModels, result, false);
+            appendPartialSideEffects(runId, userId, stageModels, result);
         } catch (Exception sideEffect) {
             log.warn("Partial side effect failed after durable snapshot run={}: {}",
                     runId, sideEffect.getMessage());
@@ -1148,16 +795,12 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
     private void appendCompletedSideEffects(String runId,
                                             String userId,
                                             LangchainRunStageModelResolver.StageModels stageModels,
-                                            LangchainWorkflowResult result,
-                                            boolean resumed) {
+                                            LangchainWorkflowResult result) {
         markRunStatus(runId, AgentRunStatus.COMPLETED);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("answer", result.getFinalAnswer());
         payload.put("toolCallsUsed", result.getToolCallsUsed());
         payload.put("engine", "agentLangchainService");
-        if (resumed) {
-            payload.put("resumed", true);
-        }
         eventService.append(runId, userId, "WORKFLOW_COMPLETED", payload);
         persistAssistantMessage(runId, userId, stageModels, result.getFinalAnswer());
         tryScheduleSettlement(runId, userId);
@@ -1167,29 +810,23 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
 
     /**
      * PARTIAL 的收尾副作用序列。PARTIAL 不是普通失败：部分 todo 被明确跳过、最终答案仍可供参考，
-     * 所以正常执行的事件要带 skippedTodoIds 与 recoveryRationale，方便前端解释为什么不是完整完成；
-     * 恢复执行的事件保持既有字段集（不带这两个字段）。
+     * 所以事件要带 skippedTodoIds 与 recoveryRationale，方便前端解释为什么不是完整完成。
      */
     private void appendPartialSideEffects(String runId,
                                           String userId,
                                           LangchainRunStageModelResolver.StageModels stageModels,
-                                          LangchainWorkflowResult result,
-                                          boolean resumed) {
+                                          LangchainWorkflowResult result) {
         markRunStatus(runId, AgentRunStatus.PARTIAL);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("answer", nvl(result.getFinalAnswer()));
         payload.put("toolCallsUsed", result.getToolCallsUsed());
         payload.put("engine", "agentLangchainService");
         payload.put("partial", true);
-        if (resumed) {
-            payload.put("resumed", true);
-        } else {
-            if (result.getSkippedTodoIds() != null) {
-                payload.put("skippedTodoIds", result.getSkippedTodoIds());
-            }
-            if (result.getRecoveryRationale() != null) {
-                payload.put("recoveryRationale", result.getRecoveryRationale());
-            }
+        if (result.getSkippedTodoIds() != null) {
+            payload.put("skippedTodoIds", result.getSkippedTodoIds());
+        }
+        if (result.getRecoveryRationale() != null) {
+            payload.put("recoveryRationale", result.getRecoveryRationale());
         }
         eventService.append(runId, userId, "WORKFLOW_PARTIAL_COMPLETED", payload);
         if (!isBlank(result.getFinalAnswer())) {
@@ -1259,39 +896,6 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                                        String lastError) {
         return runMapper.updateTerminalSnapshot(
                 runId, userId, expectedStatus, status, snapshotJson, completed, lastError);
-    }
-
-    private int updateResumedTerminalForLocal(String runId,
-                                              String userId,
-                                              AgentRunStatus status,
-                                              String planJson,
-                                              String snapshotJson,
-                                              boolean completed,
-                                              String lastError,
-                                              String expectedResumeToken,
-                                              long expectedLeaseVersion,
-                                              String expectedLauncherOwnerId) {
-        return runMapper.updateResumedTerminal(
-                runId, userId, status, planJson, snapshotJson, completed, lastError,
-                expectedResumeToken, expectedLeaseVersion, expectedLauncherOwnerId);
-    }
-
-    private LangchainToolJobCheckpointCoordinator checkpointCoordinator() {
-        return new LangchainToolJobCheckpointCoordinator(
-                runMapper,
-                eventService,
-                objectMapper,
-                agentRunDatasetRegistryProvider,
-                toolJobCheckpointWriter,
-                checkpointFailureRecoveryService);
-    }
-
-    private LangchainWorkflowStepCoordinator stepCoordinator() {
-        return new LangchainWorkflowStepCoordinator(
-                linearWorkflowExecutor,
-                dagWorkflowExecutor,
-                eventService,
-                checkpointCoordinator());
     }
 
     private boolean persistPlan(String runId, String userId, LangchainTodoPlan plan) {
@@ -1540,17 +1144,7 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                                 LangchainWorkflowResult result,
                                 Throwable throwable,
                                 String stage) {
-        publishFailureInternal(runId, userId, userGoal, result, throwable, null, stage);
-    }
-
-    private boolean publishResumedFailure(String runId,
-                                          String userId,
-                                          String userGoal,
-                                          LangchainWorkflowResult result,
-                                          Throwable throwable,
-                                          ToolJobResumeContext resumeContext,
-                                          String stage) {
-        return publishFailureInternal(runId, userId, userGoal, result, throwable, resumeContext, stage);
+        publishFailureInternal(runId, userId, userGoal, result, throwable, stage);
     }
 
     private boolean publishFailureInternal(String runId,
@@ -1558,11 +1152,9 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                                            String userGoal,
                                            LangchainWorkflowResult result,
                                            Throwable throwable,
-                                           ToolJobResumeContext resumeContext,
                                            String stage) {
-        boolean requireDurableWrite = resumeContext != null;
         if (abortIfStopped(runId, userId, "before_failure_persist")) {
-            return !requireDurableWrite || hasDurableStopState(runId);
+            return hasDurableStopState(runId);
         }
         String failureReason = nvl(result == null ? null : result.getFailureReason());
         // FailureMapper 把底层异常字符串翻译成业务事件。
@@ -1576,132 +1168,49 @@ public class LangchainLinearRunPipelineImpl implements LangchainLinearRunPipelin
                 null,
                 throwable,
                 result == null ? null : result.getToolCallsUsed());
-        PreparedResumedTerminal prepared = requireDurableWrite
-                ? prepareResumedTerminalObservability(
-                        runId,
-                        buildSnapshot(userGoal, result, AgentRunStatus.FAILED),
-                        AgentRunStatus.FAILED,
-                        decision.getObservabilityFailureType(),
-                        decision.getReason())
-                : null;
-        String snapshot = requireDurableWrite
-                ? prepared.snapshot()
-                : attachObservability(
-                        runId,
-                        buildSnapshot(userGoal, result, AgentRunStatus.FAILED),
-                        AgentRunStatus.FAILED,
-                        decision.getObservabilityFailureType(),
-                        decision.getReason());
-        int updated = requireDurableWrite
-                ? persistResumedTerminal(runId, userId, AgentRunStatus.FAILED,
-                result, snapshot, decision.getReason(), resumeContext)
-                : updateTerminalForLocal(runId, userId, AgentRunStatus.EXECUTING,
+        String snapshot = attachObservability(
+                runId,
+                buildSnapshot(userGoal, result, AgentRunStatus.FAILED),
+                AgentRunStatus.FAILED,
+                decision.getObservabilityFailureType(),
+                decision.getReason());
+        int updated = updateTerminalForLocal(runId, userId, AgentRunStatus.EXECUTING,
                 AgentRunStatus.FAILED, snapshot, true, decision.getReason());
         if (updated != 1) {
             log.warn("FAILED snapshot was not persisted for run={} failureReason={}",
                     runId, failureReason);
             return false;
         }
-        if (requireDurableWrite) {
-            commitResumedTerminalObservability(prepared);
-        }
         recordSchedulerCompletion(AgentRunStatus.FAILED);
-        try {
-            markRunStatus(runId, AgentRunStatus.FAILED);
-            finalizationService.publishFinalizedEvent(runId, userId, AgentRunStatus.FAILED.name());
-            Map<String, Object> payload = new LinkedHashMap<>(decision.getEventPayload());
-            // empty_todo_output 结构化观测透传到最终 WORKFLOW_FAILED event payload。
-            // 主路径：以 result.failureMetadata 非空为准（executor 在 try 块内构造，不依赖 failureReason 字符串协议）。
-            // failureMetadata 按语义路由到不同子字段（budget_failure / empty_output_observation / failure_metadata），
-            // 避免 budget failure 被误归类为 empty_todo_output。
-            // Fallback：failureReason 含 empty_todo_output 时也允许兼容（针对历史 / 未来 executor 还没填 metadata 的场景，但 fallback 不伪造 observation）。
-            Map<String, Object> failureMetadata = result == null ? null : result.getFailureMetadata();
-            if (failureMetadata != null && !failureMetadata.isEmpty()) {
-                String field = LangchainTodoNodeResult.routeFailureMetadataField(failureMetadata);
-                if (field != null) {
-                    payload.put(field, failureMetadata);
-                }
-            } else if (failureReason != null && failureReason.contains("empty_todo_output")) {
-                // legacy / 兼容路径：不写 observation 子 map，仅保留 failureReason 让 mapper 已经归类即可。
-                log.debug("empty_todo_output fallback path (no failureMetadata available), failureReason={}", failureReason);
+        markRunStatus(runId, AgentRunStatus.FAILED);
+        finalizationService.publishFinalizedEvent(runId, userId, AgentRunStatus.FAILED.name());
+        Map<String, Object> payload = new LinkedHashMap<>(decision.getEventPayload());
+        // empty_todo_output 结构化观测透传到最终 WORKFLOW_FAILED event payload。
+        // 主路径：以 result.failureMetadata 非空为准（executor 在 try 块内构造，不依赖 failureReason 字符串协议）。
+        // failureMetadata 按语义路由到不同子字段（budget_failure / empty_output_observation / failure_metadata），
+        // 避免 budget failure 被误归类为 empty_todo_output。
+        // Fallback：failureReason 含 empty_todo_output 时也允许兼容（针对历史 / 未来 executor 还没填 metadata 的场景，但 fallback 不伪造 observation）。
+        Map<String, Object> failureMetadata = result == null ? null : result.getFailureMetadata();
+        if (failureMetadata != null && !failureMetadata.isEmpty()) {
+            String field = LangchainTodoNodeResult.routeFailureMetadataField(failureMetadata);
+            if (field != null) {
+                payload.put(field, failureMetadata);
             }
-            payload.put("engine", "agentLangchainService");
-            // 失败事件的两个附加字段：阶段名（失败点不被大 try 抹平）与失败四分类
-            // （业务拒绝 / 资源信号 / 控制流 / 未知缺陷，按映射表从失败细分类归并）。
-            if (stage != null && !stage.isBlank()) {
-                payload.put("stage", stage);
-            }
-            payload.put("failure_class",
-                    world.willfrog.agentlangchain.failure.LangchainFailureClassMapping
-                            .from(decision.getCategory()).name());
-            eventService.append(runId, userId, decision.getEventType(), payload);
-        } catch (RuntimeException sideEffect) {
-            if (!requireDurableWrite) {
-                throw sideEffect;
-            }
-            log.warn("Resumed FAILED side effect failed after durable snapshot run={}: {}",
-                    runId, sideEffect.getMessage());
+        } else if (failureReason != null && failureReason.contains("empty_todo_output")) {
+            // legacy / 兼容路径：不写 observation 子 map，仅保留 failureReason 让 mapper 已经归类即可。
+            log.debug("empty_todo_output fallback path (no failureMetadata available), failureReason={}", failureReason);
         }
+        payload.put("engine", "agentLangchainService");
+        // 失败事件的两个附加字段：阶段名（失败点不被大 try 抹平）与失败四分类
+        // （业务拒绝 / 资源信号 / 控制流 / 未知缺陷，按映射表从失败细分类归并）。
+        if (stage != null && !stage.isBlank()) {
+            payload.put("stage", stage);
+        }
+        payload.put("failure_class",
+                world.willfrog.agentlangchain.failure.LangchainFailureClassMapping
+                        .from(decision.getCategory()).name());
+        eventService.append(runId, userId, decision.getEventType(), payload);
         return true;
-    }
-
-    private int persistResumedTerminal(String runId,
-                                       String userId,
-                                       AgentRunStatus status,
-                                       LangchainWorkflowResult result,
-                                       String snapshot,
-                                       String lastError,
-                                       ToolJobResumeContext resumeContext) {
-        if (resumeContext == null || resumeContext.getResumeToken() == null
-                || resumeContext.getResumeToken().isBlank()
-                || resumeContext.getResumeLeaseVersion() <= 0
-                || resumeContext.getResumeLauncherOwnerId() == null
-                || resumeContext.getResumeLauncherOwnerId().isBlank()) {
-            return 0;
-        }
-        String planJson = result == null || result.getPlan() == null
-                ? null : writeJson(result.getPlan());
-        return updateResumedTerminalForLocal(
-                runId, userId, status, planJson, snapshot, true, lastError,
-                resumeContext.getResumeToken(), resumeContext.getResumeLeaseVersion(),
-                resumeContext.getResumeLauncherOwnerId());
-    }
-
-    private PreparedResumedTerminal prepareResumedTerminalObservability(
-            String runId,
-            String snapshot,
-            AgentRunStatus status,
-            String failureType,
-            String failureReason) {
-        AgentRunObservabilityService observabilityService = observabilityServiceProvider.getIfAvailable();
-        if (observabilityService == null) {
-            return new PreparedResumedTerminal(snapshot, null, null);
-        }
-        AgentRunObservabilityService.TerminalSnapshotCandidate candidate =
-                observabilityService.prepareTerminalSnapshot(
-                        runId, snapshot, status,
-                        isBlank(failureType) ? "WorkflowFailed" : failureType,
-                        failureReason);
-        return new PreparedResumedTerminal(candidate.snapshotJson(), observabilityService, candidate);
-    }
-
-    private void commitResumedTerminalObservability(PreparedResumedTerminal prepared) {
-        if (prepared == null || prepared.service() == null || prepared.candidate() == null) {
-            return;
-        }
-        try {
-            prepared.service().commitTerminalSnapshot(prepared.candidate());
-        } catch (RuntimeException e) {
-            // 主数据库终态已确认成功写入；观测 Redis 失败不得把 winner 伪装成可重试旧 worker。
-            log.warn("Terminal observability commit failed after durable resumed snapshot run={}: {}",
-                    prepared.candidate().runId(), e.getMessage());
-        }
-    }
-
-    private record PreparedResumedTerminal(
-            String snapshot,
-            AgentRunObservabilityService service,
-            AgentRunObservabilityService.TerminalSnapshotCandidate candidate) {
     }
 
     /** 只有数据库已经接受终态写入后，才把本次 Run 计入调度完成结果。 */

@@ -168,8 +168,6 @@ public class AgentLlmProperties {
         private CallRawContent callRawContent = new CallRawContent();
         @JsonAlias({"python-workspace", "python_workspace"})
         private PythonWorkspace pythonWorkspace = new PythonWorkspace();
-        @JsonAlias({"python-risk-review", "python_risk_review"})
-        private PythonRiskReview pythonRiskReview = new PythonRiskReview();
         private Workspace workspace = new Workspace();
         private Dataset dataset = new Dataset();
 
@@ -187,14 +185,6 @@ public class AgentLlmProperties {
 
         public void setPythonWorkspace(PythonWorkspace pythonWorkspace) {
             this.pythonWorkspace = pythonWorkspace == null ? new PythonWorkspace() : pythonWorkspace;
-        }
-
-        public PythonRiskReview getPythonRiskReview() {
-            return pythonRiskReview;
-        }
-
-        public void setPythonRiskReview(PythonRiskReview pythonRiskReview) {
-            this.pythonRiskReview = pythonRiskReview == null ? new PythonRiskReview() : pythonRiskReview;
         }
 
         public Workspace getWorkspace() {
@@ -236,23 +226,6 @@ public class AgentLlmProperties {
         public void setRetentionHours(Integer retentionHours) {
             this.retentionHours = retentionHours;
         }
-    }
-
-    /** 每次 Python 调用读取一次；关闭时不调用模型，仍保存本次直通决定。 */
-    public static class PythonRiskReview {
-        private Boolean enabled = false;
-        private String endpointName;
-        private String modelName;
-        private Integer threshold;
-
-        public Boolean getEnabled() { return enabled; }
-        public void setEnabled(Boolean enabled) { this.enabled = enabled; }
-        public String getEndpointName() { return endpointName; }
-        public void setEndpointName(String endpointName) { this.endpointName = endpointName; }
-        public String getModelName() { return modelName; }
-        public void setModelName(String modelName) { this.modelName = modelName; }
-        public Integer getThreshold() { return threshold; }
-        public void setThreshold(Integer threshold) { this.threshold = threshold; }
     }
 
     public static class CallRawContent {
@@ -686,7 +659,6 @@ public class AgentLlmProperties {
         private Planning planning = new Planning();
         private Parallel parallel = new Parallel();
         private SubAgent subAgent = new SubAgent();
-        private Judge judge = new Judge();
         private MultiTurn multiTurn = new MultiTurn();
         private RunBudget runBudget = new RunBudget();
         private FinalAnswerStage finalAnswer = new FinalAnswerStage();
@@ -741,14 +713,6 @@ public class AgentLlmProperties {
 
         public void setSubAgent(SubAgent subAgent) {
             this.subAgent = subAgent == null ? new SubAgent() : subAgent;
-        }
-
-        public Judge getJudge() {
-            return judge;
-        }
-
-        public void setJudge(Judge judge) {
-            this.judge = judge == null ? new Judge() : judge;
         }
 
         public MultiTurn getMultiTurn() {
@@ -862,6 +826,8 @@ public class AgentLlmProperties {
         private Long memberReceiverBackoffMaxMs;
         @JsonAlias({"member-receiver-max-backoff-step", "member_receiver_max_backoff_step"})
         private Integer memberReceiverMaxBackoffStep;
+        @JsonAlias({"business-admission-limit", "business_admission_limit"})
+        private Integer businessAdmissionLimit;
 
         public String getNewRunSchedulerVersion() {
             return newRunSchedulerVersion;
@@ -989,6 +955,14 @@ public class AgentLlmProperties {
 
         public void setMemberReceiverMaxBackoffStep(Integer memberReceiverMaxBackoffStep) {
             this.memberReceiverMaxBackoffStep = memberReceiverMaxBackoffStep;
+        }
+
+        public Integer getBusinessAdmissionLimit() {
+            return businessAdmissionLimit;
+        }
+
+        public void setBusinessAdmissionLimit(Integer businessAdmissionLimit) {
+            this.businessAdmissionLimit = businessAdmissionLimit;
         }
     }
 
@@ -1205,7 +1179,6 @@ public class AgentLlmProperties {
         private Integer maxToolCalls;
         private Integer maxToolCallsPerSubAgent;
         private Integer maxRetriesPerTodo;
-        private Boolean staticPrecheckEnabled;
         private Integer maxStaticRecoveryRetries;
         private Integer maxRuntimeRecoveryRetries;
         private Integer maxSemanticRecoveryRetries;
@@ -1252,14 +1225,6 @@ public class AgentLlmProperties {
 
         public void setMaxRetriesPerTodo(Integer maxRetriesPerTodo) {
             this.maxRetriesPerTodo = maxRetriesPerTodo;
-        }
-
-        public Boolean getStaticPrecheckEnabled() {
-            return staticPrecheckEnabled;
-        }
-
-        public void setStaticPrecheckEnabled(Boolean staticPrecheckEnabled) {
-            this.staticPrecheckEnabled = staticPrecheckEnabled;
         }
 
         public Integer getMaxStaticRecoveryRetries() {
@@ -1560,6 +1525,11 @@ public class AgentLlmProperties {
         private Boolean enabled;
         private Integer maxWeight;
         private Integer defaultWeight;
+        /**
+         * 单次权重许可排队等待的秒数。配置为正数时使用该值；未配置或非正数时，
+         * 运行时按 {@code ToolWeightedLimitService.DEFAULT_ACQUIRE_WAIT_SECONDS}（3 秒）处理。
+         */
+        private Integer acquireWaitSeconds;
         private java.util.Map<String, ToolWeightEntry> tools = new java.util.HashMap<>();
 
         public Boolean getEnabled() {
@@ -1584,6 +1554,14 @@ public class AgentLlmProperties {
 
         public void setDefaultWeight(Integer defaultWeight) {
             this.defaultWeight = defaultWeight;
+        }
+
+        public Integer getAcquireWaitSeconds() {
+            return acquireWaitSeconds;
+        }
+
+        public void setAcquireWaitSeconds(Integer acquireWaitSeconds) {
+            this.acquireWaitSeconds = acquireWaitSeconds;
         }
 
         public java.util.Map<String, ToolWeightEntry> getTools() {
@@ -1894,98 +1872,6 @@ public class AgentLlmProperties {
                 case "xhigh", "high", "medium", "low", "minimal", "none" -> e;
                 default -> "medium";
             };
-        }
-    }
-
-    public static class Judge {
-        private Boolean enabled;
-        private Boolean semanticEnabled;
-        private Double temperature;
-        private Integer maxAttempts;
-        private Boolean failOpen;
-        private Boolean blockOnInsufficientEvidence;
-        /**
-         * @deprecated Prefer run {@code stage_config.search_judge} or inherit current phase model.
-         * Ordered route list kept for backward compatibility only.
-         */
-        @Deprecated
-        private List<JudgeRoute> routes = new ArrayList<>();
-
-        public Boolean getEnabled() {
-            return enabled;
-        }
-
-        public void setEnabled(Boolean enabled) {
-            this.enabled = enabled;
-        }
-
-        public Boolean getSemanticEnabled() {
-            return semanticEnabled;
-        }
-
-        public void setSemanticEnabled(Boolean semanticEnabled) {
-            this.semanticEnabled = semanticEnabled;
-        }
-
-        public Double getTemperature() {
-            return temperature;
-        }
-
-        public void setTemperature(Double temperature) {
-            this.temperature = temperature;
-        }
-
-        public Integer getMaxAttempts() {
-            return maxAttempts;
-        }
-
-        public void setMaxAttempts(Integer maxAttempts) {
-            this.maxAttempts = maxAttempts;
-        }
-
-        public Boolean getFailOpen() {
-            return failOpen;
-        }
-
-        public void setFailOpen(Boolean failOpen) {
-            this.failOpen = failOpen;
-        }
-
-        public Boolean getBlockOnInsufficientEvidence() {
-            return blockOnInsufficientEvidence;
-        }
-
-        public void setBlockOnInsufficientEvidence(Boolean blockOnInsufficientEvidence) {
-            this.blockOnInsufficientEvidence = blockOnInsufficientEvidence;
-        }
-
-        public List<JudgeRoute> getRoutes() {
-            return routes;
-        }
-
-        public void setRoutes(List<JudgeRoute> routes) {
-            this.routes = routes == null ? new ArrayList<>() : routes;
-        }
-    }
-
-    public static class JudgeRoute {
-        private String endpointName;
-        private List<String> models = new ArrayList<>();
-
-        public String getEndpointName() {
-            return endpointName;
-        }
-
-        public void setEndpointName(String endpointName) {
-            this.endpointName = endpointName;
-        }
-
-        public List<String> getModels() {
-            return models;
-        }
-
-        public void setModels(List<String> models) {
-            this.models = models == null ? new ArrayList<>() : models;
         }
     }
 

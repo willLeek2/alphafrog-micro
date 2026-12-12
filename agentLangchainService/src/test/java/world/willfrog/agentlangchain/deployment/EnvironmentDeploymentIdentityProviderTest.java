@@ -24,6 +24,18 @@ class EnvironmentDeploymentIdentityProviderTest {
     }
 
     @Test
+    void readsLaneTagFromTheSameEnvironment() {
+        MockEnvironment environment = new MockEnvironment()
+                .withProperty("AF_DEPLOYMENT_ID", "beta-test")
+                .withProperty("AF_DEPLOYMENT_GENERATION_ID", GENERATION)
+                .withProperty("AF_LANE_TRAFFIC_SCOPE_ID", "req01-step2");
+
+        DeploymentIdentity identity = new EnvironmentDeploymentIdentityProvider(environment).current();
+
+        assertEquals("req01-step2", identity.laneTag());
+    }
+
+    @Test
     void rejectsMissingOrLegacyGeneration() {
         MockEnvironment missing = new MockEnvironment().withProperty("AF_DEPLOYMENT_ID", "stable");
         assertThrows(IllegalArgumentException.class,

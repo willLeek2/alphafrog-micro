@@ -26,7 +26,7 @@ import java.util.Optional;
 @RequiredArgsConstructor
 public class ToolOutputRefServiceImpl implements ToolOutputRefService {
 
-    private static final int DEFAULT_MAX_LIMIT = 4000;
+    private static final int DEFAULT_MAX_LIMIT = 30000;
     private static final long DEFAULT_RAW_REF_TTL_HOURS = 12L;
     private static final int DEFAULT_KEYWORD_WINDOW_RADIUS = 200;
     private static final int DEFAULT_KEYWORD_WINDOW_MAX_HITS = 20;
@@ -51,15 +51,6 @@ public class ToolOutputRefServiceImpl implements ToolOutputRefService {
     }
 
     @Override
-    public PersistentArtifactRegistration registerRawPrompt(String runId, String userId, String logicalId,
-            String displayName, world.willfrog.alphafrogmicro.common.racing.prompt.PromptText content) {
-        String ref = localStore.registerPrompt(runId, userId, displayName, content,
-                resolveRawRefTtlHours() * 3600L, false);
-        return PersistentArtifactRegistration.builder().artifactId(ref)
-                .locator(RawPayloadLocator.builder().path(ref).build()).build();
-    }
-
-    @Override
     public PersistentArtifactRegistration rebindFromLocator(String logicalId, String displayName, RawPayloadLocator locator) {
         // 260814 scheduler-03 review fix：cache-hit rebind 必须保持 Run 隔离——
         // 只允许读当前 AgentContext 的 runId+userId 所拥有的 ref（同 Run 重启
@@ -67,9 +58,8 @@ public class ToolOutputRefServiceImpl implements ToolOutputRefService {
         // assertVisible 抛 IllegalArgumentException，由上层缓存服务视为缓存
         // 失效（删缓存回源），绝不跨 Run 复制 raw 内容。
         assertVisible(AgentContext.getRunId(), AgentContext.getUserId(), locator.getPath());
-        ToolOutputReadResult original = localStore.readWithSources(AgentContext.getRunId(), AgentContext.getUserId(), locator.getPath());
-        return original.getContentPrompt() == null ? registerRawOutput(logicalId, displayName, original.getContent())
-                : registerRawPrompt(logicalId, displayName, original.getContentPrompt());
+        String content = localStore.read(AgentContext.getRunId(), AgentContext.getUserId(), locator.getPath());
+        return registerRawOutput(logicalId, displayName, content);
     }
 
     @Override
@@ -97,10 +87,9 @@ public class ToolOutputRefServiceImpl implements ToolOutputRefService {
     private ToolOutputReadResult doRead(String runId, String userId, String rawRef,
                                         int offset, int limit, String keyword) {
         assertVisible(runId, userId, rawRef);
-        ToolOutputReadResult original = localStore.readWithSources(runId, userId, rawRef);
-        String content = original.getContent();
+        String content = localStore.read(runId, userId, rawRef);
         if (hasText(keyword)) {
-            return readKeywordWindows(original, content, keyword, offset, limit);
+            return readKeywordWindows(content, keyword, offset, limit);
         }
         int total = content.length();
         int safeOffset = Math.max(0, Math.min(offset, total));
@@ -108,9 +97,6 @@ public class ToolOutputRefServiceImpl implements ToolOutputRefService {
         int end = Math.min(total, safeOffset + cappedLimit);
         return ToolOutputReadResult.builder()
                 .content(content.substring(safeOffset, end))
-                .contentPrompt(original.getContentPrompt() == null ? null
-                        : new world.willfrog.alphafrogmicro.common.racing.prompt.PromptText(
-                                content.substring(safeOffset, end), original.getContentPrompt().sources()))
                 .hasMore(end < total)
                 .nextOffset(end)
                 .totalLength(total)
@@ -123,7 +109,7 @@ public class ToolOutputRefServiceImpl implements ToolOutputRefService {
      * 窗口选好后不再做第二次截取，limit 只是本次返回文本的字符上限，装不下
      * 的整段留给下一次调用；totalLength 与 hitCount 都相对全文而言。
      */
-    private ToolOutputReadResult readKeywordWindows(ToolOutputReadResult original, String content,
+    private ToolOutputReadResult readKeywordWindows(String content,
                                                     String keyword, int offset, int limit) {
         KeywordWindowExtractor.Result result = KeywordWindowExtractor.extract(
                 content, keyword, Math.max(0, offset),
@@ -145,9 +131,6 @@ public class ToolOutputRefServiceImpl implements ToolOutputRefService {
         }
         return ToolOutputReadResult.builder()
                 .content(text)
-                .contentPrompt(original.getContentPrompt() == null ? null
-                        : new world.willfrog.alphafrogmicro.common.racing.prompt.PromptText(
-                                text, original.getContentPrompt().sources()))
                 .hasMore(hasMore)
                 .nextOffset(nextOffset)
                 .totalLength(content.length())

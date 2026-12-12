@@ -1,0 +1,12 @@
+{
+  "fragment": "pythonNonRetryableFailureAction",
+  "purpose": "pythonNonRetryableFailureAction",
+  "bodyType": "FIXED",
+  "body": "检查输入和资源限制；如问题持续，请联系管理员",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/python/PythonSandboxJobResultAdapter.java",
+    "kind": "APPLICATION_ADVICE"
+  }
+}

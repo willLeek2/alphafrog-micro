@@ -12,6 +12,7 @@ import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentMessageService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
+import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolRunAdmissionRegistry;
 import world.willfrog.agentlangchain.control.dualpool.SchedulerVersionPolicy;
@@ -68,6 +69,13 @@ public class LangchainFollowUpService {
             return rejectedInactiveDeployment();
         }
         AgentRun run = runReadService.requireWritableRun(runId, userId);
+        if (SchedulerVersion.isRetiredRaw(run.getSchedulerVersion())) {
+            return SendAgentMessageResponse.newBuilder()
+                    .setStatus("rejected")
+                    .setRejectReason("历史版本运行不再支持该操作")
+                    .setRunStatus(run.getStatus().name())
+                    .build();
+        }
         if (run.getStatus() != AgentRunStatus.COMPLETED) {
             return SendAgentMessageResponse.newBuilder()
                     .setStatus("rejected")

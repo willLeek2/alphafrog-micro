@@ -1,9 +1,6 @@
 package world.willfrog.agentlangchain.execution;
 
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.util.Optional;
 
@@ -21,6 +18,36 @@ public interface NodeToolDispatcher {
 
     /** 执行一次工具调用。控制信号（额度、取消、挂起）必须原样抛出，不能转成普通失败文本。 */
     DispatchOutcome dispatch(DispatchRequest request);
+
+    /**
+     * 当场执行一次普通工具调用。
+     *
+     * <p>内联调用不写等待成员、不切换分段，所以没有组与成员行。按工具名拒绝的只有两个子智能体
+     * 工具；声明为会转后台却进入这条路径的沙箱工具不会被运行期守卫拦下，而是走无成员上下文分支，
+     * 所以「沙箱工具不进内联」靠的是注册表合同测试钉住的执行方式集合，不是运行期检查。调用身份由
+     * 分段身份、模型回合与调用序号（或模型给出的调用编号）共同确定，用于预算去重。</p>
+     */
+    DispatchOutcome dispatchInline(InlineDispatchRequest request);
+
+    /**
+     * 一次内联工具调用的输入。
+     *
+     * @param runId         这条 Run
+     * @param segment       当前执行分段的五字段身份
+     * @param modelTurn     当前模型回合
+     * @param callIndex     它在这次模型回复里的原始序号
+     * @param toolCallId    模型给出的工具调用身份，可能为空
+     * @param toolName      工具名
+     * @param argumentsJson 模型给出的参数 JSON
+     */
+    record InlineDispatchRequest(String runId,
+                                 NodeWorkItemIdentity segment,
+                                 int modelTurn,
+                                 int callIndex,
+                                 String toolCallId,
+                                 String toolName,
+                                 String argumentsJson) {
+    }
 
     /**
      * 会转后台的工具在派发之前的稳定外部作业身份；其他工具返回空。
@@ -66,14 +93,7 @@ public interface NodeToolDispatcher {
     sealed interface DispatchOutcome {
 
         /** 当场拿到结果：结果正文原样交给调用方写进成员行。 */
-        record Completed(String output, PromptText outputPrompt) implements DispatchOutcome {
-            public Completed(String output) { this(output, null); }
-            public Completed {
-                if (outputPrompt != null && !outputPrompt.text().equals(output)) {
-                    throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                            "工具结果正文与来源载体不一致");
-                }
-            }
+        record Completed(String output) implements DispatchOutcome {
         }
 
         /**
@@ -97,14 +117,7 @@ public interface NodeToolDispatcher {
         }
 
         /** 工具自己报了失败：失败文本交给调用方写进成员行，恢复后由模型决定下一步。 */
-        record Failed(String reason, PromptText reasonPrompt) implements DispatchOutcome {
-            public Failed(String reason) { this(reason, null); }
-            public Failed {
-                if (reasonPrompt != null && !reasonPrompt.text().equals(reason)) {
-                    throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                            "工具失败正文与来源载体不一致");
-                }
-            }
+        record Failed(String reason) implements DispatchOutcome {
         }
     }
 }

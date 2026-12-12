@@ -19,10 +19,13 @@ import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.search.SearchTools;
+import world.willfrog.agent.tools.support.ToolPromptTestFixture;
+import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
 
 import java.util.Map;
 import java.util.Optional;
@@ -41,7 +44,7 @@ import static org.mockito.Mockito.*;
  *   <li>不向 observability 写入 tool trace（不抬高 toolCalls / 不消耗预算）；</li>
  *   <li>只增加 {@code tool.call.throttle.rejected} counter，不记录 {@code tool.call} Timer；</li>
  *   <li>正常调用走成功路径；</li>
- *   <li>checkParallelLimits 元工具仍被 observability 豁免；</li>
+ *   <li>成功调用不产生限流拒绝计数；</li>
  *   <li>Router→cache scope 接线：user+run→{@code user:<id>}、仅 run→{@code run:<id>}、
  *       皆无→blank（由缓存层 fail-closed，Router 不得改写为 global）。</li>
  * </ul>
@@ -80,6 +83,8 @@ class ToolRouterThrottleRejectionContractTest {
         // 结果语义
         assertFalse(result.isSuccess());
         assertTrue(result.isThrottleRejected());
+        assertFalse(result.isExecuted());
+        assertTrue(result.getWeightLimitWaitMillis() >= 0L);
         JsonNode root = objectMapper.readTree(result.getOutput());
         assertEquals("TOOL_WEIGHT_LIMIT_EXCEEDED", root.path("error").path("code").asText());
         assertEquals(6, root.path("error").path("details").path("effectiveWeight").asInt());
@@ -106,6 +111,42 @@ class ToolRouterThrottleRejectionContractTest {
     }
 
     @Test
+    void weightRejection_usesPromptPolicyTextVerbatim() throws Exception {
+        ToolWeightedLimitService limitService = mock(ToolWeightedLimitService.class);
+        when(limitService.tryAcquire(eq("getStockInfo"), anyMap())).thenReturn(Optional.empty());
+        when(limitService.previewEffectiveWeight(eq("getStockInfo"), anyMap())).thenReturn(6);
+
+        // 生产路径：路由器注入了 ToolRouterPromptPreparation 时，拒绝正文必须从政策片段读取，
+        // 而不是走 ToolRouter 内置的英文兜底文案。
+        AgentPromptTextReader reader = ToolPromptTestFixture.reader();
+        ToolRouter router = createRouter(limitService);
+        org.springframework.test.util.ReflectionTestUtils.setField(router, "promptPreparation",
+                new ToolRouterPromptPreparation(reader, objectMapper));
+
+        ToolRouter.ToolInvocationResult result =
+                router.invokeWithMeta("getStockInfo", Map.of("tsCode", "000001.SZ"));
+
+        assertTrue(result.isThrottleRejected());
+        JsonNode root = objectMapper.readTree(result.getOutput());
+        assertEquals("TOOL_WEIGHT_LIMIT_EXCEEDED", root.path("error").path("code").asText());
+        // 逐字比较政策正文；正文来自测试资源 prompt-fixtures/router-results/toolWeightLimitAdvice.json 的 body。
+        assertEquals(routerResultBody("toolWeightLimitAdvice"), root.path("error").path("message").asText());
+        assertEquals(6, root.path("error").path("details").path("effectiveWeight").asInt());
+
+        // 证明生产路径确实按 fragment 名走了政策读取，而不是直接拼了内置兜底。
+        verify(reader).read(any(AgentPromptTextReader.RootPrompts.class),
+                eq(Map.of("toolWeightLimitAdvice", "toolWeightLimitAdvice")));
+    }
+
+    private String routerResultBody(String fragment) throws Exception {
+        try (var stream = getClass().getResourceAsStream(
+                "/prompt-fixtures/router-results/" + fragment + ".json")) {
+            assertNotNull(stream, "测试资源缺失：" + fragment);
+            return objectMapper.readTree(stream).path("body").asText();
+        }
+    }
+
+    @Test
     void normalSuccess_recordsObservabilityAndTimerAndNoThrottleCounter() throws Exception {
         ToolWeightedLimitService limitService = mock(ToolWeightedLimitService.class);
         when(limitService.tryAcquire(eq("getStockInfo"), anyMap()))
@@ -129,6 +170,7 @@ class ToolRouterThrottleRejectionContractTest {
 
         assertTrue(result.isSuccess());
         assertFalse(result.isThrottleRejected());
+        assertTrue(result.isExecuted());
         assertEquals(okJson, result.getOutput());
 
         // observability 被记录一次
@@ -155,35 +197,30 @@ class ToolRouterThrottleRejectionContractTest {
     }
 
     @Test
-    void metaTool_checkParallelLimits_stillSkippedFromObservability() throws Exception {
-        ToolWeightedLimitService limitService = mock(ToolWeightedLimitService.class);
-        when(limitService.tryAcquire(eq("checkParallelLimits"), anyMap()))
-                .thenReturn(Optional.of(ToolWeightedLimitService.WeightLease.noop()));
+    void capabilityDisabled_getEtfAdj_marksNotExecuted() throws Exception {
+        ToolRouter router = createRouter(passingLimitService("getEtfAdj"));
+        stubCachePassthrough("getEtfAdj");
 
-        String okJson = "{\"ok\":true,\"tool\":\"checkParallelLimits\",\"data\":{},\"error\":null}";
-        when(cacheService.executeWithCache(eq("checkParallelLimits"), anyMap(), anyString(), any(Supplier.class)))
-                .thenAnswer(inv -> {
-                    Supplier<ToolResultCacheService.ToolExecutionOutcome> supplier = inv.getArgument(3);
-                    ToolResultCacheService.ToolExecutionOutcome outcome = supplier.get();
-                    return ToolResultCacheService.CachedToolCallResult.builder()
-                            .result(outcome.getResult())
-                            .observabilityResult(outcome.getResult())
-                            .durationMs(outcome.getDurationMs())
-                            .success(outcome.isSuccess())
-                            .build();
-                });
+        ToolRouter.ToolInvocationResult result = router.invokeWithMeta("getEtfAdj",
+                Map.of("tsCode", "510300.SH", "startDate", "20240101", "endDate", "20240131"));
 
-        ToolRouter router = createRouter(limitService);
-        ToolRouter.ToolInvocationResult result = router.invokeWithMeta("checkParallelLimits", Map.of());
+        assertFalse(result.isSuccess());
+        assertFalse(result.isExecuted());
+        assertFalse(result.isThrottleRejected());
+        JsonNode root = objectMapper.readTree(result.getOutput());
+        assertEquals("CAPABILITY_DISABLED", root.path("error").path("code").asText());
+    }
 
-        assertTrue(result.isSuccess());
-        assertEquals(okJson, result.getOutput());
+    @Test
+    void capabilityDisabled_searchWeb_marksNotExecuted() throws Exception {
+        ToolRouter router = createRouter(passingLimitService("searchWeb"));
 
-        // checkParallelLimits 元工具不计入 observability
-        verify(observabilityService, never()).recordToolCall(
-                anyString(), anyString(), anyString(), anyMap(), anyString(), anyLong(), anyBoolean(),
-                anyBoolean(), anyBoolean(), anyString(), anyString(), anyLong(), anyLong(), anyString()
-        );
+        ToolRouter.ToolInvocationResult result = router.invokeWithMeta("searchWeb", Map.of("query", "foo"));
+
+        assertFalse(result.isSuccess());
+        assertFalse(result.isExecuted());
+        JsonNode root = objectMapper.readTree(result.getOutput());
+        assertEquals("CAPABILITY_DISABLED", root.path("error").path("code").asText());
     }
 
     // ── D07 Router→cache scope 接线反测：resolveScope 回归为 global 时此处应失败 ──
@@ -253,8 +290,6 @@ class ToolRouterThrottleRejectionContractTest {
 
     private ToolRouter createRouter(ToolWeightedLimitService limitService) {
         MarketDataTools marketDataTools = mock(MarketDataTools.class);
-        when(marketDataTools.checkParallelLimits()).thenReturn(
-                "{\"ok\":true,\"tool\":\"checkParallelLimits\",\"data\":{},\"error\":null}");
         when(marketDataTools.getStockInfo(anyString())).thenReturn(
                 "{\"ok\":true,\"tool\":\"getStockInfo\",\"data\":{},\"error\":null}");
 
@@ -263,11 +298,10 @@ class ToolRouterThrottleRejectionContractTest {
                 mock(RagTools.class),
                 mock(SearchTools.class),
                 mock(PythonSandboxTools.class),
-                mock(SqlQueryTools.class),
+                mock(DatasetQueryTools.class), mock(MarketDbQueryTools.class),
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
                 llmPropertiesWithAllEnabled(),
                 cacheService,
                 mock(RereadToolHandler.class),
@@ -287,7 +321,6 @@ class ToolRouterThrottleRejectionContractTest {
         AgentLlmProperties properties = new AgentLlmProperties();
         AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
         AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
-        execution.setStaticPrecheckEnabled(false);
         execution.setAdjFactorEnabled(false);
         runtime.setExecution(execution);
         properties.setRuntime(runtime);

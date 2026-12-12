@@ -1,11 +1,7 @@
 package world.willfrog.agentlangchain.execution;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.agent.platform.input.PromptMessage;
-import world.willfrog.agent.platform.input.PromptMessageCodec;
-import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.invocation.InvocationContext;
@@ -20,10 +16,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DurableSandboxTool;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
@@ -55,7 +51,10 @@ import java.util.UUID;
 @Slf4j
 public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
-    private static final List<String> SUB_AGENT_TOOL_NAMES = List.of("spawnSubAgent", "waitForSubAgent");
+    private static final String SPAWN_SUB_AGENT = "spawnSubAgent";
+    private static final String WAIT_SUB_AGENT = "waitForSubAgent";
+    /** 子代理工具名；创建走内联，等待仍写等待成员。 */
+    private static final List<String> SUB_AGENT_TOOL_NAMES = List.of(SPAWN_SUB_AGENT, WAIT_SUB_AGENT);
     /** 长工具后台任务的尝试轮次：与 {@code PythonSandboxTools} 建任务时用的值保持一致。 */
     private static final int DURABLE_ATTEMPT = 1;
 
@@ -110,25 +109,21 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
                 .map(WaitGroupMemberExecutionContext::install).orElse(null)) {
             if (executor instanceof ToolRouterToolExecutor routerExecutor) {
                 ToolRouterToolExecutor.InvocationResult result =
-                        routerExecutor.executeWithPromptResult(executionRequest, null);
+                        routerExecutor.executeWithResult(executionRequest, null);
                 String output = result.output() == null ? "" : result.output();
                 // 业务拒绝无需创建沙箱任务；原失败正文进入成员结果，不能因同步返回而改成成功。
-                return result.success() ? new DispatchOutcome.Completed(output, result.outputPrompt())
-                        : new DispatchOutcome.Failed(output, result.outputPrompt());
+                return result.success() ? new DispatchOutcome.Completed(output)
+                        : new DispatchOutcome.Failed(output);
             }
             var result = executor.executeWithContext(executionRequest, null);
             String output = result.resultText() == null ? "" : result.resultText();
-            var source = PromptMessageCodec.fromSourceAttributes(
-                    ToolExecutionResultMessage.from(executionRequest, output), result.attributes());
-            return new DispatchOutcome.Completed(output, source.origin() == PromptMessage.Origin.UNKNOWN
-                    ? null : new PromptText(output, source.sources()));
+            return new DispatchOutcome.Completed(output);
         } catch (WaitGroupMemberPendingException pending) {
             return toPending(request, pending);
         } catch (RuntimeException e) {
+            // 工具读取提示词失败或输入留存未确认时要停止本次模型发送。批量工具的异常可能被
+            // CompletableFuture.join() 包成 CompletionException，按原因链识别后再原样上抛。
             ModelSendBlocks.rethrowIfBlocked(e);
-            if (e instanceof PythonRiskReplayEvidenceMissingException) {
-                throw e;
-            }
             if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
                 // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
                 // 不能在这里变成一次普通的工具失败文本。
@@ -142,13 +137,79 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
         }
     }
 
+    @Override
+    public DispatchOutcome dispatchInline(InlineDispatchRequest request) {
+        if (SPAWN_SUB_AGENT.equals(request.toolName())) {
+            PersistentSubAgentToolBridge bridge = subAgentBridge == null ? null : subAgentBridge.getIfAvailable();
+            if (bridge == null || !bridge.availableForRun(request.runId())) {
+                return failureData("sub_agent_tool_not_available:" + request.toolName());
+            }
+            // 创建子运行也要计入根树工具调用预算：它同样是一次工具调用，
+            // 预算用尽时由执行器把 RunBudgetException 翻成预算拒绝信封交回模型。
+            if (rootTreeCallBudget != null) {
+                rootTreeCallBudget.beforeInlineToolCall(request.segment(), request.modelTurn(),
+                        request.callIndex(), request.toolCallId());
+            }
+            return bridge.dispatchInlineSpawn(request);
+        }
+        if (WAIT_SUB_AGENT.equals(request.toolName())) {
+            // 等待子运行要等外部结果，必须靠等待成员承载持久意图；走到内联路径说明执行方式分派有误。
+            return failureData("sub_agent_wait_requires_wait_member:" + request.toolName());
+        }
+        ToolExecutor executor = executorFor(request.toolName());
+        if (executor == null) {
+            return failureData("unknown_tool:" + request.toolName());
+        }
+        ToolExecutionRequest executionRequest = ToolExecutionRequest.builder()
+                .id(request.toolCallId() == null || request.toolCallId().isBlank()
+                        ? "inlinecall-" + request.callIndex()
+                        : request.toolCallId())
+                .name(request.toolName())
+                .arguments(request.argumentsJson() == null || request.argumentsJson().isBlank()
+                        ? "{}" : request.argumentsJson())
+                .build();
+        if (rootTreeCallBudget != null) {
+            rootTreeCallBudget.beforeInlineToolCall(request.segment(), request.modelTurn(),
+                    request.callIndex(), request.toolCallId());
+        }
+        try {
+            if (executor instanceof ToolRouterToolExecutor routerExecutor) {
+                ToolRouterToolExecutor.InvocationResult result =
+                        routerExecutor.executeWithResult(executionRequest, null);
+                String output = result.output() == null ? "" : result.output();
+                return result.success() ? new DispatchOutcome.Completed(output)
+                        : new DispatchOutcome.Failed(output);
+            }
+            var result = executor.executeWithContext(executionRequest, null);
+            String output = result.resultText() == null ? "" : result.resultText();
+            return new DispatchOutcome.Completed(output);
+        } catch (WaitGroupMemberPendingException pending) {
+            // 声明为当场返回的工具却想转后台，说明工具分类与实现不一致；不能静默改成背景作业。
+            throw new IllegalStateException("内联工具不能转后台作业：" + request.toolName(), pending);
+        } catch (RuntimeException e) {
+            // 批量工具的阻止发送异常可能被 CompletableFuture.join() 包成 CompletionException：
+            // 先按原因链识别并原样上抛，不能退化成普通工具失败。
+            ModelSendBlocks.rethrowIfBlocked(e);
+            if (LangchainTerminalToolErrorHandler.isTerminalSignal(e)) {
+                // 取消、暂停、额度不足都是控制信号：它们要求当前 Worker 松开调用栈，
+                // 不能在这里变成一次普通的工具失败文本。
+                throw e;
+            }
+            log.warn("内联工具执行失败：tool={} call={} segment={}",
+                    request.toolName(), request.callIndex(), request.segment().describe(), e);
+            String message = e.getMessage();
+            return failureData(message == null || message.isBlank()
+                    ? e.getClass().getSimpleName() : message);
+        }
+    }
+
     /** 记录本次拒绝或异常的状态事实。 */
     private static DispatchOutcome.Failed failureData(String reason) {
-        return new DispatchOutcome.Failed(reason, PromptText.runtimeData(reason));
+        return new DispatchOutcome.Failed(reason);
     }
 
     private void countToolCall(DispatchRequest request) {
-        if (rootTreeCallBudget != null && !"checkParallelLimits".equals(request.toolName())) {
+        if (rootTreeCallBudget != null) {
             rootTreeCallBudget.beforeToolCall(request.runId(), request.groupId(), request.memberIdentity());
         }
     }
@@ -174,11 +235,11 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
     /**
      * 会转后台、需要在派发前装上成员上下文的工具。
      *
-     * <p>以既有沙箱长工具描述符为准（executePython、executeQuery）。成员一律走
+     * <p>以既有沙箱长工具描述符为准（executePython）。成员一律走
      * {@code dispatchWaitGroupMember}，不在这里再按工具名单分叉。</p>
      */
     private boolean isAsyncTool(String toolName) {
-        return DurableSandboxTool.fromToolName(toolName).isPresent();
+        return AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL;
     }
 
     /** 这次派发对应的成员上下文；不是转后台的工具或算不出身份时返回空。 */
@@ -203,7 +264,7 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
             String scope = segment.describe() + "|" + toolName + "|" + rawToolCallId;
             return Optional.of("sub-agent-tool:" + UUID.nameUUIDFromBytes(scope.getBytes(StandardCharsets.UTF_8)));
         }
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty()
+        if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL
                 || rawToolCallId == null || rawToolCallId.isBlank()) {
             return Optional.empty();
         }
@@ -214,8 +275,10 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
 
     @Override
     public boolean requiresStableOperationId(String toolName) {
-        return DurableSandboxTool.fromToolName(toolName).isPresent()
-                || SUB_AGENT_TOOL_NAMES.contains(toolName);
+        // 创建子运行改走内联后不再要求稳定外部作业身份；等待工具仍要，
+        // 否则没有调用编号时会被执行器提前拦成失败文本。
+        return AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL
+                || WAIT_SUB_AGENT.equals(toolName);
     }
 
     private ToolExecutor executorFor(String toolName) {

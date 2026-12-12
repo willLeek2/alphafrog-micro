@@ -1,22 +1,26 @@
 package world.willfrog.agent.tools.python;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.protobuf.util.JsonFormat;
 import world.willfrog.agent.platform.dataanalysis.CanonicalSandboxCreateSpec;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisEstimate;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisReservation;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisResourceClass;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobRequestAdapter;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResponses;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
 
+import java.util.Set;
+
 
 /**
- * executePython 的请求适配器：ExecuteRequest 的规范化规格重建、指纹与恢复重放。
+ * executePython 的请求适配器：ExecuteRequest 的精简派发、指纹读取与恢复重放。
  *
- * <p>canonical 规格的字段在派发前已由容量准入写入请求本体（withCapacityRequest），
- * 因此从请求字段即可逐项重建同一规格；恢复重放按锚点里冻存的 createRequestJson
- * 反序列化。</p>
+ * <p>请求精简后，请求本体只带幂等键（操作号与请求指纹）和核心运行参数
+ * （资源档位与内存上限），不再把代码哈希、数据集摘要等规范字段写进请求：规范规格
+ * 只随派发证明持久化，崩溃恢复、按操作号取消与收结果都拿证明核对身份。恢复重放按
+ * 证明里冻存的 createRequestJson 反序列化。</p>
  */
 public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAdapter<ExecuteRequest> {
 
@@ -25,49 +29,33 @@ public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAd
         return ToolJobAnchor.EXECUTE_PYTHON_TOOL;
     }
 
+    /**
+     * 把幂等键与核心运行参数写进真正发送给 Sandbox 的请求。
+     *
+     * <p>请求精简后只写四项：操作号与请求指纹是幂等键（沙箱按操作号绑定并
+     * 比对指纹，不再重算），资源档位与内存上限是沙箱起容器的直接输入。规范规格（代码哈希、
+     * 数据集摘要、预估值等）不再进请求，只随派发证明持久化，用于崩溃恢复时核对身份与修复判重。</p>
+     */
     @Override
-    public CanonicalSandboxCreateSpec buildCanonicalSpec(ExecuteRequest request) {
-        return new CanonicalSandboxCreateSpec(
-                request.getCanonicalSpecSchemaVersion(),
-                request.getOperationId(),
-                request.getCodeHash(),
-                request.getImmutableDatasetSnapshotDigest(),
-                DataAnalysisResourceClass.valueOf(request.getResourceClass()),
-                request.getMemoryLimitBytes(),
-                request.getTimeoutMillis(),
-                request.getRuntimeEnvironmentVersion(),
-                request.getLibrariesDigest(),
-                request.getSandboxOptionsDigest());
-    }
-
-    /** 把准入结果与 canonical identity 写入真正发送给 Sandbox 的请求。 */
-    @Override
-    public ExecuteRequest enrichWithCapacity(ExecuteRequest baseRequest,
-                                             DataAnalysisReservation reservation,
-                                             DataAnalysisEstimate estimate,
-                                             CanonicalSandboxCreateSpec spec) {
+    public ExecuteRequest enrichForDispatch(ExecuteRequest baseRequest,
+                                            DataAnalysisEstimate estimate,
+                                            CanonicalSandboxCreateSpec spec) {
         return baseRequest.toBuilder()
-                .setResourceClass(reservation.resourceClass().name())
-                .setEstimatedRows(estimate.estimatedRows())
-                .setEstimatedBytes(estimate.estimatedBytes())
-                .setFileCount(estimate.fileCount())
-                .setCapacityUnits(estimate.capacityUnits())
                 .setOperationId(spec.operationId())
                 .setRequestFingerprint(spec.requestFingerprint())
+                .setResourceClass(estimate.resourceClass().name())
                 .setMemoryLimitBytes(spec.memoryLimitBytes())
-                .setTimeoutMillis(spec.timeoutMillis())
-                .setRuntimeEnvironmentVersion(spec.runtimeEnvironmentVersion())
-                .setCanonicalSpecSchemaVersion(spec.schemaVersion())
-                .setCodeHash(spec.codeHash())
-                .setImmutableDatasetSnapshotDigest(spec.immutableDatasetSnapshotDigest())
-                .setLibrariesDigest(spec.librariesDigest())
-                .setSandboxOptionsDigest(spec.sandboxOptionsDigest())
                 .build();
     }
 
     @Override
     public String requestFingerprint(ExecuteRequest request) {
         return request.getRequestFingerprint();
+    }
+
+    @Override
+    public String operationId(ExecuteRequest request) {
+        return request.getOperationId();
     }
 
     @Override
@@ -79,12 +67,46 @@ public final class PythonSandboxJobRequestAdapter implements SandboxJobRequestAd
         }
     }
 
+    /**
+     * 只在树层面删除、随后交给严格解析的历史键：协议精简时删除并保留（reserved）的 13 个
+     * 字段在 JSON 里的键名。部署本版本之前落库的派发证明里，createRequestJson 还是旧的
+     * 28 字段形态，带着这些键；它们在协议里已经没有定义，只能先删掉再解析。
+     */
+    static final Set<String> REMOVED_LEGACY_JSON_KEYS = Set.of(
+            "datasetId", "files", "estimatedRows", "estimatedBytes", "fileCount", "capacityUnits",
+            "timeoutMillis", "runtimeEnvironmentVersion", "canonicalSpecSchemaVersion", "codeHash",
+            "immutableDatasetSnapshotDigest", "librariesDigest", "sandboxOptionsDigest");
+
+    /** 只用于读取与修剪冻存 JSON 的树，不承担任何业务序列化。 */
+    private static final ObjectMapper STORED_JSON_TREE = new ObjectMapper();
+
+    /**
+     * 把锚点里冻存的 createRequestJson 解析回创建请求，供 PREPARING 恢复重放。
+     *
+     * <p>兼容范围刻意收窄到「明确列出的 13 个历史键」：先把它们从 JSON 树里删掉，再用
+     * 严格模式（不忽略未知字段）解析。这样部署前的 28 字段记录仍能重放，而任何别的未知
+     * 键——包括保留字段拼错、以后重构留下的错键——都会解析失败，恢复流程按「请求不可信」
+     * 处理，不会拿着一份丢了代码或运行参数的请求去创建任务。</p>
+     *
+     * <p>解析成功还不够：严格解析对「缺少 code 键」是宽容的（协议里字符串默认为空），
+     * 所以这里再校验代码非空，避免恢复流程创建出一个空脚本任务、最后向模型返回
+     * 「执行成功但没有输出」。</p>
+     */
     @Override
     public ExecuteRequest parseStoredCreateRequest(String createRequestJson) {
         try {
+            JsonNode tree = STORED_JSON_TREE.readTree(createRequestJson);
+            if (!(tree instanceof ObjectNode object)) {
+                throw new IllegalStateException("stored create request is not a JSON object");
+            }
+            object.remove(REMOVED_LEGACY_JSON_KEYS);
             ExecuteRequest.Builder builder = ExecuteRequest.newBuilder();
-            JsonFormat.parser().merge(createRequestJson, builder);
-            return builder.build();
+            JsonFormat.parser().merge(STORED_JSON_TREE.writeValueAsString(object), builder);
+            ExecuteRequest request = builder.build();
+            if (request.getCode().isBlank()) {
+                throw new IllegalStateException("stored create request carries no code");
+            }
+            return request;
         } catch (Exception parseFailure) {
             throw new IllegalStateException("stored create request could not be replayed", parseFailure);
         }

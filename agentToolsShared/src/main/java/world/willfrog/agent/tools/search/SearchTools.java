@@ -10,13 +10,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.prompt.AgentPromptTextReader;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResultOrigin;
 import world.willfrog.agent.platform.experiment.AgentExperimentClient;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
-import world.willfrog.agent.platform.service.SearchEvidenceJudgeService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResponse;
@@ -45,6 +43,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+/**
+ * 网页搜索工具。模型调用 {@code searchWeb} 后，经 Dubbo 向外部信息服务取回结果，
+ * 把 hit、citation 条数与正文组装进 payload 返回模型。
+ */
 @Component
 public class SearchTools {
 
@@ -56,21 +58,18 @@ public class SearchTools {
     private AgentPromptTextReader promptReader;
 
     private final ObjectMapper objectMapper;
-    private final SearchEvidenceJudgeService searchEvidenceJudgeService;
     private final ObjectProvider<AgentExperimentClient> experiments;
 
     @Value("${RACING_SEARCH_MAX_RESULTS_EXPERIMENT_ID:}")
     private String maxResultsExperimentId = "";
 
-    public SearchTools(ObjectMapper objectMapper, SearchEvidenceJudgeService searchEvidenceJudgeService) {
-        this(objectMapper, searchEvidenceJudgeService, null);
+    public SearchTools(ObjectMapper objectMapper) {
+        this(objectMapper, null);
     }
 
     @Autowired
-    public SearchTools(ObjectMapper objectMapper, SearchEvidenceJudgeService searchEvidenceJudgeService,
-                       ObjectProvider<AgentExperimentClient> experiments) {
+    public SearchTools(ObjectMapper objectMapper, ObjectProvider<AgentExperimentClient> experiments) {
         this.objectMapper = objectMapper;
-        this.searchEvidenceJudgeService = searchEvidenceJudgeService;
         this.experiments = experiments;
     }
 
@@ -161,17 +160,7 @@ public class SearchTools {
         return new PreparedSearchArguments(req, actual, discriminator, details);
     }
 
-    public PromptText searchWebPrompt(String query, String scene, String backend, String strength,
-            boolean skipHotCache, boolean skipRagPrefetch, String timeRangeStart, String timeRangeEnd, int maxResults) {
-        return searchWebPreparedPrompt(prepareArguments(query, scene, backend, strength, skipHotCache,
-                skipRagPrefetch, timeRangeStart, timeRangeEnd, maxResults));
-    }
-
     public String searchWebPrepared(PreparedSearchArguments prepared) {
-        return searchWebPreparedPrompt(prepared).text();
-    }
-
-    public PromptText searchWebPreparedPrompt(PreparedSearchArguments prepared) {
         WebSearchRequest req = prepared.request();
         {
             if (promptReader == null) throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
@@ -184,8 +173,6 @@ public class SearchTools {
             req = req.toBuilder().setRuntimeCallContext(root.context().toByteString())
                     .setPromptSelection(root.selection().racingSelection().toByteString()).build();
         }
-        String query = req.getQuery();
-        String scene = req.getScene();
         ExperimentUsageReport usage = freezeUsage(prepared);
         Map<String, Object> usageStatus = new LinkedHashMap<>();
         boolean searchInvoked = false;
@@ -196,7 +183,7 @@ public class SearchTools {
             if (resp.hasModelSendBlock()) {
                 var block = resp.getModelSendBlock();
                 if (!ModelSendBlocks.isBlockedCode(block.getCode())) {
-                    throw new ModelSendBlockedException(ModelSendBlocked.MODEL_INPUT_UNCONFIRMED,
+                    throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
                             "外部搜索返回的发送阻止原因无效");
                 }
                 throw new ModelSendBlockedException(block.getCode(), block.getReason(),
@@ -225,7 +212,7 @@ public class SearchTools {
                 payload.put("error", err);
                 payload.put("data", preparedDetails(prepared));
                 payload.putAll(usageStatus);
-                return PromptText.runtimeData(objectMapper.writeValueAsString(payload));
+                return objectMapper.writeValueAsString(payload);
             }
 
             // 组装 hits
@@ -252,11 +239,6 @@ public class SearchTools {
                 row.put("title", citation.getTitle());
                 citations.add(row);
             }
-
-            SearchEvidenceJudgeService.JudgeResult judgeResult = searchEvidenceJudgeService.judge(
-                    query, requestedEntities, hits, citations);
-            applyJudgeResult(hits, judgeResult.hits());
-            applyJudgeResult(citations, judgeResult.citations());
 
             // 组装 backend_meta
             Map<String, Object> backendMeta = new LinkedHashMap<>();
@@ -295,20 +277,22 @@ public class SearchTools {
             data.put("slot_signature", resp.getSlotSignature());
             data.put("result_hash", resp.getResultHash());
             data.put("requested_entities", requestedEntities);
-            data.put("relevanceJudged", judgeResult.relevanceJudged());
-            data.put("relevanceJudgeError", judgeResult.relevanceJudgeError());
 
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("ok", true);
             payload.put("tool", "searchWeb");
             payload.put("data", data);
             payload.putAll(usageStatus);
-            return PromptText.runtimeData(objectMapper.writeValueAsString(payload));
+            return objectMapper.writeValueAsString(payload);
+        } catch (ModelSendBlockedException blocked) {
+            throw blocked;
         } catch (Exception e) {
+            // 远程搜索调用与结果序列化在同一 try 内；直接抛出的阻止异常见上一个 catch，
+            // 这里保留识别是为了兼容远程调用层把阻止原因包在外层异常里的情况。
+            ModelSendBlocks.rethrowIfBlocked(e);
             if (searchInvoked && usage != null && !usageStatus.containsKey("usage_attempt_id")) {
                 usageStatus = reportUsage(usage, usageResult(e));
             }
-            ModelSendBlocks.rethrowIfBlocked(e);
             // RPC或序列化异常保留原失败；已发起的搜索按该结果返回。
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("ok", false);
@@ -320,7 +304,7 @@ public class SearchTools {
                     "category", ToolFailureCategory.UPSTREAM_OR_SYSTEM.name()
             ));
             payload.putAll(usageStatus);
-            return PromptText.runtimeData(writeJson(payload));
+            return writeJson(payload);
         }
     }
 
@@ -342,7 +326,7 @@ public class SearchTools {
         }
     }
 
-    /** 上游失败码携带的 HTTP 状态事实（HTTP_429 一族）→类别；其余按码兜底（未知默认上游/系统故障）。 */
+    /** 上游失败码携带的 HTTP 状态事实（HTTP_429 一族）→类别；其余按码默认归类（未知默认上游/系统故障）。 */
     private static ToolFailureCategory upstreamFailureCategory(String errorCode) {
         if (errorCode != null && errorCode.startsWith("HTTP_")) {
             try {
@@ -354,7 +338,7 @@ public class SearchTools {
                     return ToolFailureCategory.UPSTREAM_OR_SYSTEM;
                 }
             } catch (NumberFormatException ignored) {
-                // 后缀不是数字：按未知码走兜底
+                // 后缀不是数字：按未知码走默认归类
             }
         }
         return ToolFailureCategory.of(errorCode);
@@ -378,23 +362,6 @@ public class SearchTools {
         return toolMaxResults <= 0 ? 5 : toolMaxResults;
     }
 
-    private void applyJudgeResult(List<Map<String, Object>> rows,
-                                  List<SearchEvidenceJudgeService.ItemJudgement> judgements) {
-        for (int i = 0; i < rows.size(); i++) {
-            SearchEvidenceJudgeService.ItemJudgement judgement = judgements != null && i < judgements.size()
-                    ? judgements.get(i)
-                    : new SearchEvidenceJudgeService.ItemJudgement(
-                    true, List.of(), List.of(), "搜索证据相关性 judge 未返回该条结果", false, "JUDGE_RESULT_MISSING");
-            Map<String, Object> row = rows.get(i);
-            row.put("entityMatch", judgement.entityMatch());
-            row.put("matchedEntities", judgement.matchedEntities());
-            row.put("outOfScopeEntities", judgement.outOfScopeEntities());
-            row.put("relevanceWarning", judgement.relevanceWarning());
-            row.put("relevanceJudged", judgement.relevanceJudged());
-            row.put("relevanceJudgeError", judgement.relevanceJudgeError());
-        }
-    }
-
     /** 搜索前固定上报对象，重传时复用同一对象。 */
     private record ExperimentUsageReport(String attemptId, String experimentId, String assignmentId,
             String adoptedValueJson, String toolCallId, String occurredAt) {
@@ -408,6 +375,11 @@ public class SearchTools {
             return null;
         }
         Object assignment = prepared.experimentDetails().get("assignment_id");
+        Object sourceKind = prepared.experimentDetails().get("source_kind");
+        if ("ORDINARY_DEFAULT".equals(sourceKind)
+                && (!(assignment instanceof String assigned) || assigned.isBlank())) {
+            return null;
+        }
         String toolCallId = AgentContext.getToolCallId();
         return new ExperimentUsageReport(UUID.randomUUID().toString(), id,
                 assignment instanceof String text ? text : "", value,

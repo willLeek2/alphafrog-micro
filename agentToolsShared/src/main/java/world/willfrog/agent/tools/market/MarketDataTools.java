@@ -12,11 +12,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.dataset.DatasetManifest;
@@ -28,11 +25,16 @@ import world.willfrog.agent.tools.market.advanced.AdvancedSearchDatasetWriter;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchEngine;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchException;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
+import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
 import world.willfrog.alphafrogmicro.common.pojo.domestic.index.SwIndustryMember;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.*;
 
+import java.io.BufferedReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -66,8 +68,8 @@ import java.util.function.Supplier;
  * <ul>
  *   <li><b>批量查询</b>：支持 {@code |} 分隔或 JSON 数组形式的批量参数，通过
  *       {@link CompletableFuture} 并发执行多个单条查询，显著降低多资产场景的总耗时；</li>
- *   <li><b>并行限制</b>：所有批量操作必须先调用 {@link #checkParallelLimits} 查询当前限制，
- *       超过 {@code maxItems} 会返回 {@code BATCH_LIMIT_EXCEEDED} 错误，防止 LLM 无节制发请求；</li>
+ *   <li><b>并行限制</b>：批量查询由本类内部按现有拆批逻辑拆开，超过 {@code maxItems}
+ *       会返回 {@code BATCH_LIMIT_EXCEEDED}，防止一次请求过大；</li>
  *   <li><b>Dataset 产物</b>：日线/财务等大数据量查询结果通过 {@link DatasetWriter} 写入持久化存储，
  *       获得 {@code dataset_id}，后续 todo 通过 {@link DatasetRegistry} 复用，避免重复查询；</li>
  *   <li><b>统一响应格式</b>：所有工具返回 {@code {ok, tool, data, error}} 结构的 JSON，
@@ -80,6 +82,11 @@ import java.util.function.Supplier;
 @Slf4j
 @Component
 public class MarketDataTools {
+
+    /** 不超过该行数时，工具结果带上全部数据行，并写入工作区表格。 */
+    public static final int DAILY_FULL_BODY_ROW_LIMIT = 100;
+    /** 超过 {@link #DAILY_FULL_BODY_ROW_LIMIT} 行时，{@code preview_rows} 只保留这么多真实样本行。 */
+    public static final int DAILY_PREVIEW_ROW_LIMIT = 10;
 
     private static final DateTimeFormatter BASIC_DATE_FORMATTER = DateTimeFormatter.BASIC_ISO_DATE;
     private static final List<String> DAILY_DATASET_HEADERS = List.of(
@@ -147,6 +154,13 @@ public class MarketDataTools {
     @Autowired
     private MarketDataPromptPolicy promptPolicy;
 
+    /**
+     * 当前运行的数据集登记表。取数结果在同一层附带运行内编号 {@code agent_run_dataset_id}；
+     * 取不到编号时省略该字段，不让取数工具失败。
+     */
+    @Autowired(required = false)
+    private AgentRunDatasetRegistry agentRunDatasetRegistry;
+
     /** 申万行业成分 DAO，用于新工具 getStockSwIndustryInfo 及 advanced 行业成分日线拉取。 */
     private final SwIndustryMemberDao swIndustryMemberDao;
 
@@ -178,13 +192,9 @@ public class MarketDataTools {
 
     @Tool
     public String getStockInfo(String tsCode) {
-        return getStockInfoPrompt(tsCode).text();
-    }
-
-    public PromptText getStockInfoPrompt(String tsCode) {
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> tsCodes = parseBatchValues(tsCode);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("getStockInfo", "tsCode", tsCodes, maxItems);
+        String limitError = batchLimitFailureIfExceeded("getStockInfo", "tsCode", tsCodes, maxItems);
         if (limitError != null) {
             return limitError;
         }
@@ -195,40 +205,38 @@ public class MarketDataTools {
         return getStockInfoSingle(single);
     }
 
-    private PromptText getStockInfoSingle(String tsCode) {
+    private String getStockInfoSingle(String tsCode) {
         try {
             DomesticStockInfoByTsCodeRequest request = DomesticStockInfoByTsCodeRequest.newBuilder()
                     .setTsCode(nvl(tsCode))
                     .build();
             DomesticStockInfoByTsCodeResponse response = domesticStockService.getStockInfoByTsCode(request);
             if (!response.hasItem()) {
-                return failPrompt("getStockInfo", "ASSET_NOT_FOUND",
+                return fail("getStockInfo", "ASSET_NOT_FOUND",
                         policy("marketAssetNotFound", Map.of("tsCode", nvl(tsCode))),
                         Map.of("ts_code", nvl(tsCode)));
             }
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("ts_code", nvl(tsCode));
             putReadableProtoItem(data, response.getItem());
-            return okPrompt("getStockInfo", data);
+            return ok("getStockInfo", data);
+        } catch (ModelSendBlockedException blocked) {
+            // try 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("getStockInfo", "TOOL_ERROR", policy("marketQueryFailure"),
+            return fail("getStockInfo", "TOOL_ERROR", policy("marketQueryFailure"),
                     Map.of("message", nvl(e.getMessage())));
         }
     }
 
     @Tool
     public String getStockSwIndustryInfo(String tsCode) {
-        return getStockSwIndustryInfoPrompt(tsCode).text();
-    }
-
-    public PromptText getStockSwIndustryInfoPrompt(String tsCode) {
         if (swIndustryMemberDao == null) {
             return serviceUnavailable("getStockSwIndustryInfo", "SwIndustryMemberDao is not available");
         }
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> tsCodes = parseBatchValues(tsCode);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("getStockSwIndustryInfo", "tsCode", tsCodes, maxItems);
+        String limitError = batchLimitFailureIfExceeded("getStockSwIndustryInfo", "tsCode", tsCodes, maxItems);
         if (limitError != null) {
             return limitError;
         }
@@ -239,7 +247,7 @@ public class MarketDataTools {
         return getStockSwIndustryInfoSingle(single);
     }
 
-    private PromptText getStockSwIndustryInfoSingle(String tsCode) {
+    private String getStockSwIndustryInfoSingle(String tsCode) {
         String normalizedTsCode = nvl(tsCode).trim();
         try {
             List<SwIndustryMember> members = swIndustryMemberDao.getByTsCode(normalizedTsCode);
@@ -257,14 +265,13 @@ public class MarketDataTools {
                 row.put("is_new", member.getIsNew());
                 items.add(row);
             }
-            return okPrompt("getStockSwIndustryInfo", Map.of(
+            return ok("getStockSwIndustryInfo", Map.of(
                     "ts_code", normalizedTsCode,
                     "count", items.size(),
                     "items", items
             ));
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("getStockSwIndustryInfo", "TOOL_ERROR", policy("marketIndustryQueryFailure"),
+            return fail("getStockSwIndustryInfo", "TOOL_ERROR", policy("marketIndustryQueryFailure"),
                     Map.of("ts_code", normalizedTsCode, "message", nvl(e.getMessage())));
         }
     }
@@ -278,19 +285,15 @@ public class MarketDataTools {
      */
     @Tool
     public String getStockDaily(String tsCode, String startDateStr, String endDateStr, String includeColumns) {
-        return getStockDailyPrompt(tsCode, startDateStr, endDateStr, includeColumns).text();
-    }
-
-    public PromptText getStockDailyPrompt(String tsCode, String startDateStr, String endDateStr, String includeColumns) {
         int maxItems = resolveMaxParallelDailyQueries();
         List<String> tsCodes = parseBatchValues(tsCode);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("getStockDaily", "tsCode", tsCodes, maxItems);
+        String limitError = batchLimitFailureIfExceeded("getStockDaily", "tsCode", tsCodes, maxItems);
         if (limitError != null) {
             return limitError;
         }
         List<String> optionalColumns = parseOptionalColumns(includeColumns, STOCK_DAILY_OPTIONAL_COLUMNS);
         if (optionalColumns == null) {
-            return failPrompt("getStockDaily", "INVALID_ARGUMENT",
+            return fail("getStockDaily", "INVALID_ARGUMENT",
                     policy("marketStockOptionalColumnsAdvice"),
                     Map.of("includeColumns", nvl(includeColumns), "allowed", STOCK_DAILY_OPTIONAL_COLUMNS));
         }
@@ -318,14 +321,14 @@ public class MarketDataTools {
         return allowed.stream().filter(requested::contains).toList();
     }
 
-    private PromptText getStockDailySingle(String tsCode, String startDateStr, String endDateStr, List<String> optionalColumns) {
+    private String getStockDailySingle(String tsCode, String startDateStr, String endDateStr, List<String> optionalColumns) {
         String normalizedTsCode = nvl(tsCode).trim();
         String normalizedStart = compactDate(startDateStr);
         String normalizedEnd = compactDate(endDateStr);
         long startDate = convertToMsTimestamp(normalizedStart);
         long endDate = convertToMsTimestamp(normalizedEnd);
         if (startDate <= 0 || endDate <= 0) {
-            return failPrompt("getStockDaily", "INVALID_ARGUMENT", policy("marketDateFormatAdvice"), Map.of(
+            return fail("getStockDaily", "INVALID_ARGUMENT", policy("marketDateFormatAdvice"), Map.of(
                     "ts_code", normalizedTsCode,
                     "start_date", normalizedStart,
                     "end_date", normalizedEnd
@@ -337,27 +340,25 @@ public class MarketDataTools {
         try {
             if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
                 return datasetRegistry.findReusable("stock_daily", normalizedTsCode, normalizedStart, normalizedEnd, headers)
-                        .map(meta -> okPrompt("getStockDaily", datasetDataFromMeta(
+                        .map(meta -> ok("getStockDaily", datasetDataFromMeta(
                                 normalizedTsCode, normalizedStart, normalizedEnd, headers, meta)))
                         .orElseGet(() -> fetchStockDaily(normalizedTsCode, normalizedStart, normalizedEnd, headers, optionalColumns));
             }
             return fetchStockDaily(normalizedTsCode, normalizedStart, normalizedEnd, headers, optionalColumns);
+        } catch (ModelSendBlockedException blocked) {
+            // fetchStockDaily 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("getStockDaily", "TOOL_ERROR", policy("marketQueryFailure"),
+            return fail("getStockDaily", "TOOL_ERROR", policy("marketQueryFailure"),
                     Map.of("message", nvl(e.getMessage())));
         }
     }
 
     @Tool
     public String searchStock(String keyword) {
-        return searchStockPrompt(keyword).text();
-    }
-
-    public PromptText searchStockPrompt(String keyword) {
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> queries = parseBatchValues(keyword);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("searchStock", "keyword", queries, maxItems);
+        String limitError = batchLimitFailureIfExceeded("searchStock", "keyword", queries, maxItems);
         if (limitError != null) {
             return limitError;
         }
@@ -368,14 +369,14 @@ public class MarketDataTools {
         return searchStockSingle(single);
     }
 
-    private PromptText searchStockSingle(String keyword) {
+    private String searchStockSingle(String keyword) {
         try {
             DomesticStockSearchRequest request = DomesticStockSearchRequest.newBuilder()
                     .setQuery(nvl(keyword))
                     .build();
             DomesticStockSearchResponse response = domesticStockService.searchStock(request);
             if (response.getItemsCount() <= 0) {
-                return failPrompt("searchStock", "NO_DATA", "No stocks found for keyword", Map.of("keyword", nvl(keyword)));
+                return fail("searchStock", "NO_DATA", "No stocks found for keyword", Map.of("keyword", nvl(keyword)));
             }
             List<Map<String, Object>> items = new ArrayList<>();
             response.getItemsList().stream().limit(20).forEach(item -> {
@@ -385,26 +386,21 @@ public class MarketDataTools {
                 row.put("industry", item.getIndustry());
                 items.add(row);
             });
-            return okPrompt("searchStock", Map.of(
+            return ok("searchStock", Map.of(
                     "query", nvl(keyword),
                     "count", response.getItemsCount(),
                     "items", items
             ));
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("searchStock", "TOOL_ERROR", "Error searching stock", Map.of("message", nvl(e.getMessage())));
+            return fail("searchStock", "TOOL_ERROR", "Error searching stock", Map.of("message", nvl(e.getMessage())));
         }
     }
 
     @Tool
     public String searchFund(String keyword) {
-        return searchFundPrompt(keyword).text();
-    }
-
-    public PromptText searchFundPrompt(String keyword) {
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> queries = parseBatchValues(keyword);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("searchFund", "keyword", queries, maxItems);
+        String limitError = batchLimitFailureIfExceeded("searchFund", "keyword", queries, maxItems);
         if (limitError != null) {
             return limitError;
         }
@@ -415,14 +411,14 @@ public class MarketDataTools {
         return searchFundSingle(single);
     }
 
-    private PromptText searchFundSingle(String keyword) {
+    private String searchFundSingle(String keyword) {
         try {
             DomesticFundSearchRequest request = DomesticFundSearchRequest.newBuilder()
                     .setQuery(nvl(keyword))
                     .build();
             DomesticFundSearchResponse response = domesticFundService.searchDomesticFundInfo(request);
             if (response.getItemsCount() <= 0) {
-                return failPrompt("searchFund", "NO_DATA", "No funds found for keyword", Map.of("keyword", nvl(keyword)));
+                return fail("searchFund", "NO_DATA", "No funds found for keyword", Map.of("keyword", nvl(keyword)));
             }
             List<Map<String, Object>> items = new ArrayList<>();
             response.getItemsList().stream().limit(20).forEach(item -> {
@@ -431,26 +427,21 @@ public class MarketDataTools {
                 row.put("name", item.getName());
                 items.add(row);
             });
-            return okPrompt("searchFund", Map.of(
+            return ok("searchFund", Map.of(
                     "query", nvl(keyword),
                     "count", response.getItemsCount(),
                     "items", items
             ));
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("searchFund", "TOOL_ERROR", "Error searching fund", Map.of("message", nvl(e.getMessage())));
+            return fail("searchFund", "TOOL_ERROR", "Error searching fund", Map.of("message", nvl(e.getMessage())));
         }
     }
 
     @Tool
     public String getIndexInfo(String tsCode) {
-        return getIndexInfoPrompt(tsCode).text();
-    }
-
-    public PromptText getIndexInfoPrompt(String tsCode) {
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> tsCodes = parseBatchValues(tsCode);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("getIndexInfo", "tsCode", tsCodes, maxItems);
+        String limitError = batchLimitFailureIfExceeded("getIndexInfo", "tsCode", tsCodes, maxItems);
         if (limitError != null) {
             return limitError;
         }
@@ -461,24 +452,26 @@ public class MarketDataTools {
         return getIndexInfoSingle(single);
     }
 
-    private PromptText getIndexInfoSingle(String tsCode) {
+    private String getIndexInfoSingle(String tsCode) {
         try {
             DomesticIndexInfoByTsCodeRequest request = DomesticIndexInfoByTsCodeRequest.newBuilder()
                     .setTsCode(nvl(tsCode))
                     .build();
             DomesticIndexInfoByTsCodeResponse response = domesticIndexService.getDomesticIndexInfoByTsCode(request);
             if (!response.hasItem()) {
-                return failPrompt("getIndexInfo", "ASSET_NOT_FOUND",
+                return fail("getIndexInfo", "ASSET_NOT_FOUND",
                         policy("marketAssetNotFound", Map.of("tsCode", nvl(tsCode))),
                         Map.of("ts_code", nvl(tsCode)));
             }
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("ts_code", nvl(tsCode));
             putReadableProtoItem(data, response.getItem());
-            return okPrompt("getIndexInfo", data);
+            return ok("getIndexInfo", data);
+        } catch (ModelSendBlockedException blocked) {
+            // try 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("getIndexInfo", "TOOL_ERROR", policy("marketQueryFailure"),
+            return fail("getIndexInfo", "TOOL_ERROR", policy("marketQueryFailure"),
                     Map.of("message", nvl(e.getMessage())));
         }
     }
@@ -491,19 +484,15 @@ public class MarketDataTools {
      */
     @Tool
     public String getIndexDaily(String tsCode, String startDateStr, String endDateStr, String includeColumns) {
-        return getIndexDailyPrompt(tsCode, startDateStr, endDateStr, includeColumns).text();
-    }
-
-    public PromptText getIndexDailyPrompt(String tsCode, String startDateStr, String endDateStr, String includeColumns) {
         int maxItems = resolveMaxParallelDailyQueries();
         List<String> tsCodes = parseBatchValues(tsCode);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("getIndexDaily", "tsCode", tsCodes, maxItems);
+        String limitError = batchLimitFailureIfExceeded("getIndexDaily", "tsCode", tsCodes, maxItems);
         if (limitError != null) {
             return limitError;
         }
         List<String> optionalColumns = parseOptionalColumns(includeColumns, INDEX_DAILY_OPTIONAL_COLUMNS);
         if (optionalColumns == null) {
-            return failPrompt("getIndexDaily", "INVALID_ARGUMENT",
+            return fail("getIndexDaily", "INVALID_ARGUMENT",
                     policy("marketIndexOptionalColumnsAdvice"),
                     Map.of("includeColumns", nvl(includeColumns), "allowed", INDEX_DAILY_OPTIONAL_COLUMNS));
         }
@@ -514,14 +503,14 @@ public class MarketDataTools {
         return getIndexDailySingle(singleTsCode, startDateStr, endDateStr, optionalColumns);
     }
 
-    private PromptText getIndexDailySingle(String tsCode, String startDateStr, String endDateStr, List<String> optionalColumns) {
+    private String getIndexDailySingle(String tsCode, String startDateStr, String endDateStr, List<String> optionalColumns) {
         String normalizedTsCode = nvl(tsCode).trim();
         String normalizedStart = compactDate(startDateStr);
         String normalizedEnd = compactDate(endDateStr);
         long startDate = convertToMsTimestamp(normalizedStart);
         long endDate = convertToMsTimestamp(normalizedEnd);
         if (startDate <= 0 || endDate <= 0) {
-            return failPrompt("getIndexDaily", "INVALID_ARGUMENT", policy("marketDateFormatAdvice"), Map.of(
+            return fail("getIndexDaily", "INVALID_ARGUMENT", policy("marketDateFormatAdvice"), Map.of(
                     "ts_code", normalizedTsCode,
                     "start_date", normalizedStart,
                     "end_date", normalizedEnd
@@ -533,30 +522,28 @@ public class MarketDataTools {
         try {
             if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
                 return datasetRegistry.findReusable("index_daily", normalizedTsCode, normalizedStart, normalizedEnd, headers)
-                        .map(meta -> okPrompt("getIndexDaily", datasetDataFromMeta(
+                        .map(meta -> ok("getIndexDaily", datasetDataFromMeta(
                                 normalizedTsCode, normalizedStart, normalizedEnd, headers, meta)))
                         .orElseGet(() -> fetchIndexDaily(normalizedTsCode, normalizedStart, normalizedEnd, headers, optionalColumns));
             }
             return fetchIndexDaily(normalizedTsCode, normalizedStart, normalizedEnd, headers, optionalColumns);
+        } catch (ModelSendBlockedException blocked) {
+            // fetchIndexDaily 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("getIndexDaily", "TOOL_ERROR", "Error fetching index daily data", Map.of("message", nvl(e.getMessage())));
+            return fail("getIndexDaily", "TOOL_ERROR", "Error fetching index daily data", Map.of("message", nvl(e.getMessage())));
         }
     }
 
     @Tool
     public String searchIndex(String keyword, String mode, String advancedQuery) {
-        return searchIndexPrompt(keyword, mode, advancedQuery).text();
-    }
-
-    public PromptText searchIndexPrompt(String keyword, String mode, String advancedQuery) {
         if (isAdvancedMode(mode)) {
             Map<String, Object> params = buildAdvancedParams(mode, advancedQuery);
-            return searchIndexAdvancedPrompt(params);
+            return searchIndexAdvanced(params);
         }
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> queries = parseBatchValues(keyword);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("searchIndex", "keyword", queries, maxItems);
+        String limitError = batchLimitFailureIfExceeded("searchIndex", "keyword", queries, maxItems);
         if (limitError != null) {
             return limitError;
         }
@@ -567,14 +554,14 @@ public class MarketDataTools {
         return searchIndexSingle(single);
     }
 
-    private PromptText searchIndexSingle(String keyword) {
+    private String searchIndexSingle(String keyword) {
         try {
             DomesticIndexSearchRequest request = DomesticIndexSearchRequest.newBuilder()
                     .setQuery(nvl(keyword))
                     .build();
             DomesticIndexSearchResponse response = domesticIndexService.searchDomesticIndex(request);
             if (response.getItemsCount() <= 0) {
-                return failPrompt("searchIndex", "NO_DATA", "No index found for keyword", Map.of("keyword", nvl(keyword)));
+                return fail("searchIndex", "NO_DATA", "No index found for keyword", Map.of("keyword", nvl(keyword)));
             }
             List<Map<String, Object>> items = new ArrayList<>();
             response.getItemsList().stream().limit(20).forEach(item -> {
@@ -586,23 +573,18 @@ public class MarketDataTools {
                 row.put("has_daily", item.getHasDaily());
                 items.add(row);
             });
-            return okPrompt("searchIndex", Map.of(
+            return ok("searchIndex", Map.of(
                     "query", nvl(keyword),
                     "count", response.getItemsCount(),
                     "returned", items.size(),
                     "items", items
             ));
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("searchIndex", "TOOL_ERROR", "Error searching index", Map.of("message", nvl(e.getMessage())));
+            return fail("searchIndex", "TOOL_ERROR", "Error searching index", Map.of("message", nvl(e.getMessage())));
         }
     }
 
     public String searchIndexAdvanced(Map<String, Object> params) {
-        return searchIndexAdvancedPrompt(params).text();
-    }
-
-    public PromptText searchIndexAdvancedPrompt(Map<String, Object> params) {
         return executeAdvancedSearch("searchIndex", params);
     }
 
@@ -614,23 +596,19 @@ public class MarketDataTools {
      */
     @Tool
     public String searchAssetInfo(String query, String assetTypes, String marketScope, String mode, String advancedQuery) {
-        return searchAssetInfoPrompt(query, assetTypes, marketScope, mode, advancedQuery).text();
-    }
-
-    public PromptText searchAssetInfoPrompt(String query, String assetTypes, String marketScope, String mode, String advancedQuery) {
         if (isAdvancedMode(mode)) {
             Map<String, Object> params = buildAdvancedParams(mode, advancedQuery);
-            return searchAssetInfoAdvancedPrompt(params);
+            return searchAssetInfoAdvanced(params);
         }
         String scope = nvl(marketScope).trim();
         if (!scope.isBlank() && !"domestic".equalsIgnoreCase(scope)) {
-            return failPrompt("searchAssetInfo", "INVALID_ARGUMENT", "Only marketScope=domestic is supported in v1",
+            return fail("searchAssetInfo", "INVALID_ARGUMENT", "Only marketScope=domestic is supported in v1",
                     Map.of("marketScope", scope));
         }
         LinkedHashSet<String> types = parseAssetTypes(assetTypes);
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> queries = parseBatchValues(query);
-        PromptText limitError = batchLimitFailureIfExceededPrompt("searchAssetInfo", "query", queries, maxItems);
+        String limitError = batchLimitFailureIfExceeded("searchAssetInfo", "query", queries, maxItems);
         if (limitError != null) {
             return limitError;
         }
@@ -642,23 +620,18 @@ public class MarketDataTools {
     }
 
     public String searchAssetInfoAdvanced(Map<String, Object> params) {
-        return searchAssetInfoAdvancedPrompt(params).text();
-    }
-
-    public PromptText searchAssetInfoAdvancedPrompt(Map<String, Object> params) {
         return executeAdvancedSearch("searchAssetInfo", params);
     }
 
-    private PromptText searchAssetInfoSingle(String query, LinkedHashSet<String> types) {
+    private String searchAssetInfoSingle(String query, LinkedHashSet<String> types) {
         List<Map<String, Object>> items = new ArrayList<>();
         List<Map<String, Object>> partialErrors = new ArrayList<>();
-        List<PromptVersionSource> retainedSources = new ArrayList<>();
         for (String type : types) {
             switch (type) {
-                case "stock" -> mergeSearchItems(items, partialErrors, retainedSources, query, "stock", searchStockSingle(query));
-                case "index" -> mergeSearchItems(items, partialErrors, retainedSources, query, "index", searchIndexSingle(query));
-                case "off_exchange_fund" -> mergeSearchItems(items, partialErrors, retainedSources, query, "off_exchange_fund", searchFundSingle(query));
-                case "etf" -> mergeSearchItems(items, partialErrors, retainedSources, query, "etf", searchListedAssetEtfSingle(query));
+                case "stock" -> mergeSearchItems(items, partialErrors, query, "stock", searchStockSingle(query));
+                case "index" -> mergeSearchItems(items, partialErrors, query, "index", searchIndexSingle(query));
+                case "off_exchange_fund" -> mergeSearchItems(items, partialErrors, query, "off_exchange_fund", searchFundSingle(query));
+                case "etf" -> mergeSearchItems(items, partialErrors, query, "etf", searchListedAssetEtfSingle(query));
                 default -> partialErrors.add(Map.of(
                         "asset_type", type,
                         "code", "INVALID_ARGUMENT",
@@ -674,7 +647,7 @@ public class MarketDataTools {
             }
         }
         if (items.isEmpty()) {
-            return failPrompt("searchAssetInfo", "NO_DATA", "No assets found for query", Map.of(
+            return fail("searchAssetInfo", "NO_DATA", "No assets found for query", Map.of(
                     "query", nvl(query),
                     "asset_types", new ArrayList<>(types)
             ));
@@ -688,10 +661,7 @@ public class MarketDataTools {
         if (!partialErrors.isEmpty()) {
             data.put("partial_errors", partialErrors);
         }
-        PromptText result = okPrompt("searchAssetInfo", data);
-        List<PromptVersionSource> sources = new ArrayList<>(result.sources());
-        sources.addAll(retainedSources);
-        return new PromptText(result.text(), List.copyOf(new LinkedHashSet<>(sources)));
+        return ok("searchAssetInfo", data);
     }
 
     @Tool
@@ -706,28 +676,24 @@ public class MarketDataTools {
      * </ul>
      */
     public String getExchangeAssetDaily(String tsCode, String assetType, String startDate, String endDate, String priceMode, String mode, String advancedQuery) {
-        return getExchangeAssetDailyPrompt(tsCode, assetType, startDate, endDate, priceMode, mode, advancedQuery).text();
-    }
-
-    public PromptText getExchangeAssetDailyPrompt(String tsCode, String assetType, String startDate, String endDate, String priceMode, String mode, String advancedQuery) {
         if (isAdvancedMode(mode)) {
             Map<String, Object> params = buildAdvancedParams(mode, advancedQuery);
-            return getExchangeAssetDailyAdvancedPrompt(params, assetType, startDate, endDate, priceMode);
+            return getExchangeAssetDailyAdvanced(params, assetType, startDate, endDate, priceMode);
         }
         String type = normalizeAssetType(assetType);
         if (type.isBlank()) {
-            return failPrompt("getExchangeAssetDaily", "INVALID_ARGUMENT", "assetType is required: stock|etf|index",
+            return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", "assetType is required: stock|etf|index",
                     Map.of("assetType", nvl(assetType)));
         }
         String priceModeValue = nvl(priceMode).trim().toLowerCase();
         if (!priceModeValue.isBlank() && !"raw_ohlc".equals(priceModeValue)) {
-            return failPrompt("getExchangeAssetDaily", "INVALID_ARGUMENT", "Only priceMode=raw_ohlc is supported in v1",
+            return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", "Only priceMode=raw_ohlc is supported in v1",
                     Map.of("priceMode", nvl(priceMode)));
         }
         if ("etf".equals(type)) {
             int maxItems = resolveMaxParallelDailyQueries();
             List<String> tsCodes = parseBatchValues(tsCode);
-            PromptText limitError = batchLimitFailureIfExceededPrompt("getExchangeAssetDaily", "tsCode", tsCodes, maxItems);
+            String limitError = batchLimitFailureIfExceeded("getExchangeAssetDaily", "tsCode", tsCodes, maxItems);
             if (limitError != null) {
                 return limitError;
             }
@@ -738,12 +704,12 @@ public class MarketDataTools {
             return fetchListedAssetDailySingle(singleTsCode, startDate, endDate, "etf", "getExchangeAssetDaily");
         }
         if ("stock".equals(type)) {
-            return getStockDailyPrompt(tsCode, startDate, endDate, null);
+            return getStockDaily(tsCode, startDate, endDate, null);
         }
         if ("index".equals(type)) {
-            return getIndexDailyPrompt(tsCode, startDate, endDate, null);
+            return getIndexDaily(tsCode, startDate, endDate, null);
         }
-        return failPrompt("getExchangeAssetDaily", "INVALID_ARGUMENT", "Unsupported assetType: " + type,
+        return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", "Unsupported assetType: " + type,
                 Map.of("assetType", type));
     }
 
@@ -767,17 +733,9 @@ public class MarketDataTools {
                                                  String startDate,
                                                  String endDate,
                                                  String priceMode) {
-        return getExchangeAssetDailyAdvancedPrompt(advancedPayload, assetType, startDate, endDate, priceMode).text();
-    }
-
-    public PromptText getExchangeAssetDailyAdvancedPrompt(Map<String, Object> advancedPayload,
-                                                 String assetType,
-                                                 String startDate,
-                                                 String endDate,
-                                                 String priceMode) {
         String mode = nvl(priceMode).trim().toLowerCase();
         if (!mode.isBlank() && !"raw_ohlc".equals(mode)) {
-            return failPrompt("getExchangeAssetDaily", "INVALID_ARGUMENT", "Only priceMode=raw_ohlc is supported in v1",
+            return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", "Only priceMode=raw_ohlc is supported in v1",
                     Map.of("priceMode", nvl(priceMode)));
         }
         try {
@@ -810,15 +768,15 @@ public class MarketDataTools {
             List<String> stockCodes = engine.resolveStockCodes(request, maxCodes);
             List<String> upstreamErrors = engine.getUpstreamErrors();
             if (!upstreamErrors.isEmpty()) {
-                return failPrompt("getExchangeAssetDaily", "UPSTREAM_ERROR", String.join("; ", upstreamErrors), Map.of());
+                return fail("getExchangeAssetDaily", "UPSTREAM_ERROR", String.join("; ", upstreamErrors), Map.of());
             }
             if (stockCodes.isEmpty()) {
-                return failPrompt("getExchangeAssetDaily", "NO_DATA", "No constituent stocks matched the advanced conditions",
+                return fail("getExchangeAssetDaily", "NO_DATA", "No constituent stocks matched the advanced conditions",
                         Map.of("conditions", request.getCanonicalQuery().get("conditions")));
             }
             int maxConstituents = resolveMaxAdvancedDailyConstituentStocks();
             if (stockCodes.size() > maxConstituents) {
-                return failPrompt("getExchangeAssetDaily", "BATCH_LIMIT_EXCEEDED",
+                return fail("getExchangeAssetDaily", "BATCH_LIMIT_EXCEEDED",
                         "Matched constituent stock count exceeds advanced daily limit: " + maxConstituents,
                         Map.of("matched_stock_count", stockCodes.size(), "limit", maxConstituents));
             }
@@ -826,43 +784,60 @@ public class MarketDataTools {
             String normalizedStart = compactDate(startDate);
             String normalizedEnd = compactDate(endDate);
             if (convertToMsTimestamp(normalizedStart) <= 0 || convertToMsTimestamp(normalizedEnd) <= 0) {
-                return failPrompt("getExchangeAssetDaily", "INVALID_ARGUMENT",
+                return fail("getExchangeAssetDaily", "INVALID_ARGUMENT",
                         policy("marketAdvancedDateFormatAdvice"),
                         Map.of("start_date", normalizedStart, "end_date", normalizedEnd));
+            }
+
+            List<String> headers = new ArrayList<>(DAILY_DATASET_HEADERS);
+            String stableTsCode = buildAdvancedStableIdentity(request.getCanonicalQuery(), stockCodes);
+            if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
+                Optional<DatasetRegistry.DatasetMeta> reused = datasetRegistry.findReusable(
+                        "stock_daily_advanced", stableTsCode, normalizedStart, normalizedEnd, headers);
+                if (reused.isPresent()) {
+                    return ok("getExchangeAssetDaily", advancedDailyResponse(
+                            datasetDataFromMeta(stableTsCode, normalizedStart, normalizedEnd, headers, reused.get()),
+                            stockCodes,
+                            request,
+                            reused.get().getRowCount()));
+                }
             }
 
             AdvancedDailyFetchResult fetchResult = fetchStockDailyForCodes(
                     stockCodes, normalizedStart, normalizedEnd);
             if (!fetchResult.errors().isEmpty()) {
-                return failPrompt("getExchangeAssetDaily", "UPSTREAM_ERROR",
+                return fail("getExchangeAssetDaily", "UPSTREAM_ERROR",
                         String.join("; ", fetchResult.errors()), Map.of("matched_stocks", stockCodes));
             }
             if (fetchResult.items().isEmpty()) {
-                return failPrompt("getExchangeAssetDaily", "NO_DATA",
+                return fail("getExchangeAssetDaily", "NO_DATA",
                         "No daily data returned for matched constituent stocks",
                         Map.of("matched_stocks", stockCodes));
             }
 
-            List<String> headers = new ArrayList<>(DAILY_DATASET_HEADERS);
             String datasetId = writeAdvancedDailyDataset(
                     "stock_daily_advanced", request.getCanonicalQuery(), stockCodes, normalizedStart, normalizedEnd, headers, fetchResult.items());
-            Map<String, Object> data = new LinkedHashMap<>();
-            data.put("mode", "advanced");
-            data.put("asset_type", "stock");
-            data.put("row_count", fetchResult.items().size());
-            data.put("dataset_id", nvl(datasetId));
-            data.put("dataset_ids", datasetId == null || datasetId.isBlank() ? List.of() : List.of(datasetId));
-            data.put("matched_stocks", stockCodes);
-            data.put("matched_stock_count", stockCodes.size());
-            data.put("start_date", normalizedStart);
-            data.put("end_date", normalizedEnd);
-            data.put("conditions_meta", request.getCanonicalQuery().get("conditions"));
-            return okPrompt("getExchangeAssetDaily", data);
+            List<Map<String, Object>> previewRows = selectDailyResultRows(
+                    stockDailyPreviewRows(fetchResult.items(), List.of()));
+            Map<String, Object> data = datasetData(
+                    stableTsCode,
+                    normalizedStart,
+                    normalizedEnd,
+                    headers,
+                    datasetId,
+                    fetchResult.items().size(),
+                    datasetWriter.isEnabled() ? "created" : "inline",
+                    false,
+                    previewRows);
+            return ok("getExchangeAssetDaily", advancedDailyResponse(
+                    data, stockCodes, request, fetchResult.items().size()));
         } catch (AdvancedSearchException e) {
-            return failPrompt("getExchangeAssetDaily", e.getCode(), e.getMessage(), Map.of());
+            return fail("getExchangeAssetDaily", e.getCode(), e.getMessage(), Map.of());
+        } catch (ModelSendBlockedException blocked) {
+            // try 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("getExchangeAssetDaily", "TOOL_ERROR", "Error executing advanced daily fetch",
+            return fail("getExchangeAssetDaily", "TOOL_ERROR", "Error executing advanced daily fetch",
                     Map.of("message", nvl(e.getMessage())));
         }
     }
@@ -871,11 +846,6 @@ public class MarketDataTools {
     public String getOffExchangeAssetDaily(String tsCode, String startDate, String endDate, String includeDataset) {
         return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
                 .getOffExchangeAssetDaily(tsCode, startDate, endDate, includeDataset);
-    }
-
-    public PromptText getOffExchangeAssetDailyPrompt(String tsCode, String startDate, String endDate, String includeDataset) {
-        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
-                .getOffExchangeAssetDailyPrompt(tsCode, startDate, endDate, includeDataset);
     }
 
     /**
@@ -891,99 +861,16 @@ public class MarketDataTools {
                 .getSpecialAssetDaily(tsCode, assetType, startDate, endDate);
     }
 
-    public PromptText getSpecialAssetDailyPrompt(String tsCode, String assetType, String startDate, String endDate) {
-        return new MarketDataSpecialAssetTools(domesticStockService, datasetWriter, datasetRegistry, this)
-                .getSpecialAssetDailyPrompt(tsCode, assetType, startDate, endDate);
-    }
-
     @Tool
     public String getEtfAdj(String tsCode, String startDate, String endDate) {
         return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
                 .getEtfAdj(tsCode, startDate, endDate);
     }
 
-    public PromptText getEtfAdjPrompt(String tsCode, String startDate, String endDate) {
-        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
-                .getEtfAdjPrompt(tsCode, startDate, endDate);
-    }
-
     @Tool
     public String getListedAssetShareSize(String tsCode, String startDate, String endDate, String exchange) {
         return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
                 .getListedAssetShareSize(tsCode, startDate, endDate, exchange);
-    }
-
-    public PromptText getListedAssetShareSizePrompt(String tsCode, String startDate, String endDate, String exchange) {
-        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
-                .getListedAssetShareSizePrompt(tsCode, startDate, endDate, exchange);
-    }
-
-    @Tool
-    /**
-     * 查询当前批量/并行查询限制，所有支持批量的工具在执行前应当先调用本方法。
-     *
-     * <p>返回两类限制：</p>
-     * <ul>
-     *   <li><b>search 组</b>：搜索类工具（searchStock / searchFund / getStockInfo 等）的 maxItems，默认 3；</li>
-     *   <li><b>daily 组</b>：日线类工具（getStockDaily / getExchangeAssetDaily 等）的 maxItems，默认 2；</li>
-     *   <li><b>calendar 组</b>：交易日批量判断工具（isTradingDay）的 maxItems，默认 50。</li>
-     * </ul>
-     *
-     * <p>配置来源：Nacos 热加载配置优先，fallback 到 classpath 默认配置。
-     * 若本工具不可用，LLM 应当退化为单条查询（one item at a time）。</p>
-     */
-    public String checkParallelLimits() {
-        return checkParallelLimitsPrompt().text();
-    }
-
-    public PromptText checkParallelLimitsPrompt() {
-        Map<String, Object> search = new LinkedHashMap<>();
-        search.put("maxItems", resolveMaxParallelSearchQueries());
-        search.put("tools", List.of(
-                "searchAssetInfo",
-                "searchStock",
-                "searchIndex",
-                "searchFund",
-                "getStockInfo",
-                "getIndexInfo",
-                "getStockSwIndustryInfo"
-        ));
-        search.put("argumentFormat", policy("marketParallelSearchArgumentFormat"));
-
-        Map<String, Object> daily = new LinkedHashMap<>();
-        daily.put("maxItems", resolveMaxParallelDailyQueries());
-        daily.put("tools", List.of(
-                "getExchangeAssetDaily",
-                "getStockDaily",
-                "getIndexDaily"
-        ));
-        daily.put("argumentFormat", policy("marketParallelDailyArgumentFormat"));
-
-        Map<String, Object> calendar = new LinkedHashMap<>();
-        calendar.put("maxItems", resolveMaxParallelCalendarQueries());
-        calendar.put("tools", List.of(
-                "isTradingDay"
-        ));
-        calendar.put("argumentFormat", policy("marketParallelCalendarArgumentFormat"));
-
-        Map<String, Object> advanced = new LinkedHashMap<>();
-        advanced.put("maxItems", resolveMaxParallelQueriesInAdvancedMode());
-        advanced.put("previewRows", resolveAdvancedPreviewRows());
-        advanced.put("tools", List.of(
-                "searchIndex(mode=advanced)",
-                "searchAssetInfo(mode=advanced)",
-                "getExchangeAssetDaily(mode=advanced)"
-        ));
-        advanced.put("argumentFormat", policy("marketParallelAdvancedArgumentFormat"));
-
-        Map<String, Object> data = new LinkedHashMap<>();
-        data.put("search", search);
-        data.put("daily", daily);
-        data.put("calendar", calendar);
-        data.put("advanced", advanced);
-        data.put("fallbackRule", policy("marketParallelFallbackRule"));
-        data.put("source", "agent.llm.runtime.parallel from hot-loaded local config first, then application properties");
-        return okPrompt("checkParallelLimits", data);
     }
 
     /**
@@ -999,11 +886,6 @@ public class MarketDataTools {
                 .getTradingDaysSummary(startDate, endDate, exchange);
     }
 
-    public PromptText getTradingDaysSummaryPrompt(String startDate, String endDate, String exchange) {
-        return new MarketDataCalendarTools(domesticIndexService, this)
-                .getTradingDaysSummaryPrompt(startDate, endDate, exchange);
-    }
-
     /**
      * 判断单个或多个日期是否为A股交易日。
      *
@@ -1016,18 +898,13 @@ public class MarketDataTools {
         return new MarketDataCalendarTools(domesticIndexService, this).isTradingDay(date, exchange);
     }
 
-    public PromptText isTradingDayPrompt(String date, String exchange) {
-        return new MarketDataCalendarTools(domesticIndexService, this)
-                .isTradingDayPrompt(date, exchange);
-    }
-
     /**
      * 通过 domesticListedAssetService 搜索 ETF。
      *
      * <p>被 {@link #searchAssetInfoSingle} 在 assetTypes 包含 etf 时调用，
      * 与 searchStock / searchIndex 等单条搜索方法保持相同返回结构。</p>
      */
-    private PromptText searchListedAssetEtfSingle(String query) {
+    private String searchListedAssetEtfSingle(String query) {
         try {
             ListedAssetSearchRequest request = ListedAssetSearchRequest.newBuilder()
                     .setQuery(nvl(query))
@@ -1037,19 +914,18 @@ public class MarketDataTools {
                     .build();
             ListedAssetSearchResponse response = domesticListedAssetService.searchListedAssets(request);
             if (response.getItemsCount() <= 0) {
-                return failPrompt("searchAssetInfo", "NO_DATA", "No ETF found for keyword", Map.of("keyword", nvl(query)));
+                return fail("searchAssetInfo", "NO_DATA", "No ETF found for keyword", Map.of("keyword", nvl(query)));
             }
             List<Map<String, Object>> items = new ArrayList<>();
             response.getItemsList().stream().limit(20).forEach(item -> items.add(listedAssetInfoToRow(item)));
-            return okPrompt("searchAssetInfo", Map.of(
+            return ok("searchAssetInfo", Map.of(
                     "query", nvl(query),
                     "count", response.getItemsCount(),
                     "returned", items.size(),
                     "items", items
             ));
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("searchAssetInfo", "TOOL_ERROR", "Error searching ETF via DomesticListedAssetService",
+            return fail("searchAssetInfo", "TOOL_ERROR", "Error searching ETF via DomesticListedAssetService",
                     Map.of("message", nvl(e.getMessage())));
         }
     }
@@ -1064,20 +940,20 @@ public class MarketDataTools {
      * batchGetDaily 针对股票/指数，走 domesticStockService / domesticIndexService；
      * 而 ETF 属于「场内资产」，走 domesticListedAssetService，统一入口为 {@link #fetchListedAssetDailySingle}。</p>
      */
-    private PromptText batchGetListedAssetDaily(String toolName,
+    private String batchGetListedAssetDaily(String toolName,
                                             List<String> tsCodes,
                                             String startDateStr,
                                             String endDateStr) {
         List<CompletableFuture<ResultRow>> futures = tsCodes.stream()
                 .map(code -> supplyAsyncWithAgentContext(() -> {
-                    PromptText response = fetchListedAssetDailySingle(code, startDateStr, endDateStr, "etf", toolName);
+                    String response = fetchListedAssetDailySingle(code, startDateStr, endDateStr, "etf", toolName);
                     Map<String, Object> payload = readJsonMap(response);
                     Map<String, Object> row = new LinkedHashMap<>();
                     row.put("ts_code", code);
                     row.put("ok", Boolean.TRUE.equals(payload.get("ok")));
                     row.put("data", readNestedMap(payload.get("data")));
                     row.put("error", readNestedMap(payload.get("error")));
-                    return new ResultRow(row, response.sources());
+                    return new ResultRow(row);
                 }))
                 .toList();
 
@@ -1097,10 +973,10 @@ public class MarketDataTools {
         data.put("success_count", successCount);
         data.put("failure_count", Math.max(0, results.size() - successCount));
         attachManifestIfEnabled("etf_daily", normalizedStart, normalizedEnd, tsCodes, DAILY_DATASET_HEADERS, results, data);
-        return withRowSources(okPrompt(toolName, data), completed);
+        return ok(toolName, data);
     }
 
-    private PromptText fetchListedAssetDailySingle(String tsCode,
+    private String fetchListedAssetDailySingle(String tsCode,
                                                String startDateStr,
                                                String endDateStr,
                                                String assetType,
@@ -1111,7 +987,7 @@ public class MarketDataTools {
         long startDate = convertToMsTimestamp(normalizedStart);
         long endDate = convertToMsTimestamp(normalizedEnd);
         if (startDate <= 0 || endDate <= 0) {
-            return failPrompt(toolName, "INVALID_ARGUMENT", policy("marketDateFormatAdvice"), Map.of(
+            return fail(toolName, "INVALID_ARGUMENT", policy("marketDateFormatAdvice"), Map.of(
                     "ts_code", normalizedTsCode,
                     "start_date", normalizedStart,
                     "end_date", normalizedEnd
@@ -1123,20 +999,22 @@ public class MarketDataTools {
         try {
             if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
                 return datasetRegistry.findReusable(datasetKind, normalizedTsCode, normalizedStart, normalizedEnd, headers)
-                        .map(meta -> okPrompt(toolName, datasetDataFromMeta(
+                        .map(meta -> ok(toolName, datasetDataFromMeta(
                                 normalizedTsCode, normalizedStart, normalizedEnd, headers, meta)))
                         .orElseGet(() -> fetchListedAssetDailyFromService(
                                 normalizedTsCode, normalizedStart, normalizedEnd, assetType, toolName, headers, datasetKind));
             }
             return fetchListedAssetDailyFromService(
                     normalizedTsCode, normalizedStart, normalizedEnd, assetType, toolName, headers, datasetKind);
+        } catch (ModelSendBlockedException blocked) {
+            // 内层日线读取可能读到市场政策正文，发送阻止异常必须原样上抛，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt(toolName, "TOOL_ERROR", "Error fetching listed asset daily data", Map.of("message", nvl(e.getMessage())));
+            return fail(toolName, "TOOL_ERROR", "Error fetching listed asset daily data", Map.of("message", nvl(e.getMessage())));
         }
     }
 
-    private PromptText fetchListedAssetDailyFromService(String tsCode,
+    private String fetchListedAssetDailyFromService(String tsCode,
                                                     String startDateStr,
                                                     String endDateStr,
                                                     String assetType,
@@ -1153,7 +1031,7 @@ public class MarketDataTools {
                     .build();
             ListedAssetDailyResponse response = domesticListedAssetService.getListedAssetDaily(request);
             if (response.getItemsCount() <= 0) {
-                return failPrompt(toolName, "NO_DATA", "No daily listed asset data found", Map.of(
+                return fail(toolName, "NO_DATA", "No daily listed asset data found", Map.of(
                         "ts_code", tsCode,
                         "asset_type", assetType,
                         "start_date", startDateStr,
@@ -1173,7 +1051,6 @@ public class MarketDataTools {
                     ListedAssetAdjFactorResponse adjResponse = domesticListedAssetService.getListedAssetAdjFactors(adjRequest);
                     adjResponse.getItemsList().forEach(item -> adjFactorMap.put(item.getTradeDate(), item.getAdjFactor()));
                 } catch (Exception e) {
-                    ModelSendBlocks.rethrowIfBlocked(e);
                     log.warn("Adj factor fetch failed for {}, continuing without: {}", tsCode, e.getMessage());
                 }
             }
@@ -1204,7 +1081,7 @@ public class MarketDataTools {
                 if (datasetRegistry.isEnabled()) {
                     datasetRegistry.registerDataset(datasetKind, tsCode, startDateStr, endDateStr, effectiveHeaders, datasetId, response.getItemsCount());
                 }
-                return okPrompt(toolName, datasetData(
+                return ok(toolName, datasetData(
                         tsCode,
                         startDateStr,
                         endDateStr,
@@ -1213,20 +1090,13 @@ public class MarketDataTools {
                         response.getItemsCount(),
                         "created",
                         false,
-                        List.of()
+                        selectDailyResultRows(exchangeAssetDailyPreviewRows(
+                                response.getItemsList(), hasAdjFactor, adjFactorMap))
                 ));
             }
 
-            List<Map<String, Object>> previewRows = new ArrayList<>();
-            response.getItemsList().stream().limit(20).forEach(item -> {
-                Map<String, Object> row = new LinkedHashMap<>();
-                row.put("trade_date", item.getTradeDate());
-                row.put("close", item.getClose());
-                if (hasAdjFactor) {
-                    row.put("adj_factor", adjFactorMap.get(item.getTradeDate()));
-                }
-                previewRows.add(row);
-            });
+            List<Map<String, Object>> previewRows = selectDailyResultRows(
+                    exchangeAssetDailyPreviewRows(response.getItemsList(), hasAdjFactor, adjFactorMap));
             Map<String, Object> data = datasetData(
                     tsCode,
                     startDateStr,
@@ -1239,10 +1109,12 @@ public class MarketDataTools {
                     previewRows
             );
             data.put("asset_type", assetType);
-            return okPrompt(toolName, data);
+            return ok(toolName, data);
+        } catch (ModelSendBlockedException blocked) {
+            // 内层复权因子路径可能上抛发送阻止异常，这里必须原样转出，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt(toolName, "TOOL_ERROR", "Error fetching listed asset daily data", Map.of("message", nvl(e.getMessage())));
+            return fail(toolName, "TOOL_ERROR", "Error fetching listed asset daily data", Map.of("message", nvl(e.getMessage())));
         }
     }
 
@@ -1280,17 +1152,17 @@ public class MarketDataTools {
      * @param singleCall 单条查询的函数引用（如 {@code this::searchStockSingle}）
      * @return 批量结果的 JSON 字符串
      */
-    private PromptText batchSearch(String toolName, List<String> queries, Function<String, PromptText> singleCall) {
+    private String batchSearch(String toolName, List<String> queries, Function<String, String> singleCall) {
         List<CompletableFuture<ResultRow>> futures = queries.stream()
                 .map(query -> supplyAsyncWithAgentContext(() -> {
-                    PromptText response = singleCall.apply(query);
+                    String response = singleCall.apply(query);
                     Map<String, Object> payload = readJsonMap(response);
                     Map<String, Object> row = new LinkedHashMap<>();
                     row.put("query", query);
                     row.put("ok", Boolean.TRUE.equals(payload.get("ok")));
                     row.put("data", readNestedMap(payload.get("data")));
                     row.put("error", readNestedMap(payload.get("error")));
-                    return new ResultRow(row, response.sources());
+                    return new ResultRow(row);
                 }))
                 .toList();
 
@@ -1298,13 +1170,13 @@ public class MarketDataTools {
         List<Map<String, Object>> results = completed.stream().map(ResultRow::row).toList();
         long successCount = results.stream().filter(it -> Boolean.TRUE.equals(it.get("ok"))).count();
 
-        return withRowSources(okPrompt(toolName, Map.of(
+        return ok(toolName, Map.of(
                 "mode", "batch",
                 "queries", queries,
                 "results", results,
                 "success_count", successCount,
                 "failure_count", Math.max(0, results.size() - successCount)
-        )), completed);
+        ));
     }
 
     /**
@@ -1312,7 +1184,7 @@ public class MarketDataTools {
      *
      * <p>与 {@link #batchSearch} 的区别：日报查询需要额外的日期范围参数，且按 ts_code 聚合而非 query。</p>
      */
-    private PromptText batchGetDaily(String toolName,
+    private String batchGetDaily(String toolName,
                                  List<String> tsCodes,
                                  String startDateStr,
                                  String endDateStr,
@@ -1320,7 +1192,7 @@ public class MarketDataTools {
                                  List<String> optionalColumns) {
         List<CompletableFuture<ResultRow>> futures = tsCodes.stream()
                 .map(code -> supplyAsyncWithAgentContext(() -> {
-                    PromptText response = stock
+                    String response = stock
                             ? getStockDailySingle(code, startDateStr, endDateStr, optionalColumns)
                             : getIndexDailySingle(code, startDateStr, endDateStr, optionalColumns);
                     Map<String, Object> payload = readJsonMap(response);
@@ -1329,7 +1201,7 @@ public class MarketDataTools {
                     row.put("ok", Boolean.TRUE.equals(payload.get("ok")));
                     row.put("data", readNestedMap(payload.get("data")));
                     row.put("error", readNestedMap(payload.get("error")));
-                    return new ResultRow(row, response.sources());
+                    return new ResultRow(row);
                 }))
                 .toList();
 
@@ -1351,7 +1223,7 @@ public class MarketDataTools {
         data.put("success_count", successCount);
         data.put("failure_count", Math.max(0, results.size() - successCount));
         attachManifestIfEnabled(dataType, normalizedStart, normalizedEnd, tsCodes, columns, results, data);
-        return withRowSources(okPrompt(toolName, data), completed);
+        return ok(toolName, data);
     }
 
     /**
@@ -1568,11 +1440,6 @@ public class MarketDataTools {
      * @return 若未超限返回 null；若超限返回 JSON 格式的错误响应字符串
      */
     String batchLimitFailureIfExceeded(String toolName, String argumentName, List<String> values, int maxItems) {
-        PromptText result = batchLimitFailureIfExceededPrompt(toolName, argumentName, values, maxItems);
-        return result == null ? null : result.text();
-    }
-
-    PromptText batchLimitFailureIfExceededPrompt(String toolName, String argumentName, List<String> values, int maxItems) {
         if (values == null || values.size() <= Math.max(1, maxItems)) {
             return null;
         }
@@ -1582,7 +1449,7 @@ public class MarketDataTools {
         details.put("max_items", Math.max(1, maxItems));
         details.put("requested_values", values);
         details.put("hint", policy("marketBatchLimitAdvice"));
-        return failPrompt(toolName, "BATCH_LIMIT_EXCEEDED", "Batch size exceeds the current parallel limit.", details);
+        return fail(toolName, "BATCH_LIMIT_EXCEEDED", "Batch size exceeds the current parallel limit.", details);
     }
 
     /**
@@ -1752,7 +1619,7 @@ public class MarketDataTools {
         return Math.max(min, Math.min(max, value));
     }
 
-    private PromptText executeAdvancedSearch(String toolName, Map<String, Object> params) {
+    private String executeAdvancedSearch(String toolName, Map<String, Object> params) {
         try {
             AdvancedSearchRequest request = AdvancedSearchRequest.from(toolName, params, objectMapper);
             if ("searchIndex".equals(toolName) && request.getAssetType() != null && !request.getAssetType().isBlank()) {
@@ -1765,7 +1632,7 @@ public class MarketDataTools {
             if (upstreamError != null) {
                 Map<String, Object> details = new LinkedHashMap<>();
                 details.put("empty_reason", emptyReason == null ? "" : emptyReason);
-                return failPrompt(toolName, "UPSTREAM_ERROR", upstreamError, details);
+                return fail(toolName, "UPSTREAM_ERROR", upstreamError, details);
             }
             AdvancedSearchDatasetWriter writer = new AdvancedSearchDatasetWriter(datasetWriter, datasetRegistry, objectMapper);
             AdvancedSearchDatasetWriter.WriteResult writeResult = writer.writeOrReuse(
@@ -1791,12 +1658,11 @@ public class MarketDataTools {
             if (writeResult.getDatasetId() == null || writeResult.getDatasetId().isBlank()) {
                 data.put("dataset", dataset);
             }
-            return okPrompt(toolName, data);
+            return ok(toolName, data);
         } catch (AdvancedSearchException e) {
-            return failPrompt(toolName, e.getCode(), e.getMessage(), Map.of());
+            return fail(toolName, e.getCode(), e.getMessage(), Map.of());
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt(toolName, "TOOL_ERROR", "Error executing advanced search", Map.of("message", nvl(e.getMessage())));
+            return fail(toolName, "TOOL_ERROR", "Error executing advanced search", Map.of("message", nvl(e.getMessage())));
         }
     }
 
@@ -1814,7 +1680,6 @@ public class MarketDataTools {
                 Map<String, Object> queryMap = objectMapper.readValue(raw, new TypeReference<Map<String, Object>>() {});
                 params.put("advancedQuery", queryMap);
             } catch (Exception e) {
-                ModelSendBlocks.rethrowIfBlocked(e);
                 throw new AdvancedSearchException("INVALID_ARGUMENT", "advancedQuery JSON is invalid.");
             }
         } else if (!raw.isBlank()) {
@@ -1852,7 +1717,6 @@ public class MarketDataTools {
         try {
             return objectMapper.readValue(json, new TypeReference<Map<String, Object>>() {});
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             return Map.of();
         }
     }
@@ -1863,7 +1727,7 @@ public class MarketDataTools {
      * <p>先尝试 {@link DatasetRegistry} 复用已写入的 dataset，未命中再调用
      * domesticStockService。返回统一 {@code {ok,tool,data,error}} 结构。</p>
      */
-    private PromptText fetchStockDaily(String tsCode, String startDateStr, String endDateStr, List<String> headers, List<String> optionalColumns) {
+    private String fetchStockDaily(String tsCode, String startDateStr, String endDateStr, List<String> headers, List<String> optionalColumns) {
         try {
             long startDate = convertToMsTimestamp(startDateStr);
             long endDate = convertToMsTimestamp(endDateStr);
@@ -1876,11 +1740,11 @@ public class MarketDataTools {
             DomesticStockDailyByTsCodeAndDateRangeResponse response = domesticStockService.getStockDailyByTsCodeAndDateRange(request);
             if (response.getItemsCount() <= 0) {
                 if (!stockExists(tsCode)) {
-                    return failPrompt("getStockDaily", "ASSET_NOT_FOUND",
+                    return fail("getStockDaily", "ASSET_NOT_FOUND",
                             policy("marketAssetNotFound", Map.of("tsCode", nvl(tsCode))),
                             Map.of("ts_code", tsCode, "start_date", startDateStr, "end_date", endDateStr));
                 }
-                return failPrompt("getStockDaily", "TIME_SERIES_EMPTY",
+                return fail("getStockDaily", "TIME_SERIES_EMPTY",
                         policy("marketNoDailyData"),
                         Map.of("ts_code", tsCode, "start_date", startDateStr, "end_date", endDateStr));
             }
@@ -1899,7 +1763,7 @@ public class MarketDataTools {
                 if (datasetRegistry.isEnabled()) {
                     datasetRegistry.registerDataset("stock_daily", tsCode, startDateStr, endDateStr, headers, datasetId, response.getItemsCount());
                 }
-                return okPrompt("getStockDaily", datasetData(
+                return ok("getStockDaily", datasetData(
                         tsCode,
                         startDateStr,
                         endDateStr,
@@ -1908,26 +1772,13 @@ public class MarketDataTools {
                         response.getItemsCount(),
                         "created",
                         false,
-                        List.of()
+                        selectDailyResultRows(stockDailyPreviewRows(response.getItemsList(), optionalColumns))
                 ));
             }
 
-            List<Map<String, Object>> previewRows = new ArrayList<>();
-            response.getItemsList().stream().limit(20).forEach(item -> {
-                Map<String, Object> row = new LinkedHashMap<>();
-                row.put("trade_date", item.getTradeDate());
-                row.put("close", item.getClose());
-                for (String column : optionalColumns) {
-                    switch (column) {
-                        case "adj_factor" -> row.put("adj_factor", item.hasAdjFactor() ? item.getAdjFactor() : null);
-                        case "valuation" -> row.put("valuation", item.getValuation().isEmpty() ? null : item.getValuation());
-                        case "share_turnover" -> row.put("share_turnover", item.getShareTurnover().isEmpty() ? null : item.getShareTurnover());
-                        default -> log.warn("Unknown includeColumn in preview: {}", column);
-                    }
-                }
-                previewRows.add(row);
-            });
-            return okPrompt("getStockDaily", datasetData(
+            List<Map<String, Object>> previewRows = selectDailyResultRows(
+                    stockDailyPreviewRows(response.getItemsList(), optionalColumns));
+            return ok("getStockDaily", datasetData(
                     tsCode,
                     startDateStr,
                     endDateStr,
@@ -1938,11 +1789,43 @@ public class MarketDataTools {
                     false,
                     previewRows
             ));
+        } catch (ModelSendBlockedException blocked) {
+            // try 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("getStockDaily", "TOOL_ERROR", policy("marketQueryFailure"),
+            return fail("getStockDaily", "TOOL_ERROR", policy("marketQueryFailure"),
                     Map.of("message", nvl(e.getMessage())));
         }
+    }
+
+    private List<Map<String, Object>> stockDailyPreviewRows(
+            List<DomesticStockDailyItem> items, List<String> optionalColumns) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (DomesticStockDailyItem item : items) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ts_code", item.getTsCode());
+            row.put("trade_date", item.getTradeDate());
+            row.put("open", item.getOpen());
+            row.put("high", item.getHigh());
+            row.put("low", item.getLow());
+            row.put("close", item.getClose());
+            row.put("pre_close", item.getPreClose());
+            row.put("change", item.getChange());
+            row.put("pct_chg", item.getPctChg());
+            row.put("vol", item.getVol());
+            row.put("amount", item.getAmount());
+            for (String column : optionalColumns) {
+                switch (column) {
+                    case "adj_factor" -> row.put("adj_factor", item.hasAdjFactor() ? item.getAdjFactor() : null);
+                    case "valuation" -> row.put("valuation", item.getValuation().isEmpty() ? null : item.getValuation());
+                    case "share_turnover" -> row.put("share_turnover",
+                            item.getShareTurnover().isEmpty() ? null : item.getShareTurnover());
+                    default -> log.warn("Unknown includeColumn in preview: {}", column);
+                }
+            }
+            rows.add(row);
+        }
+        return rows;
     }
 
     /**
@@ -1968,7 +1851,7 @@ public class MarketDataTools {
      * <p>逻辑与 {@link #fetchStockDaily} 对称，只是底层 Dubbo 服务换为
      * domesticIndexService，dataset kind 为 {@code "index_daily"}。</p>
      */
-    private PromptText fetchIndexDaily(String tsCode, String startDateStr, String endDateStr, List<String> headers, List<String> optionalColumns) {
+    private String fetchIndexDaily(String tsCode, String startDateStr, String endDateStr, List<String> headers, List<String> optionalColumns) {
         try {
             long startDate = convertToMsTimestamp(startDateStr);
             long endDate = convertToMsTimestamp(endDateStr);
@@ -1981,11 +1864,11 @@ public class MarketDataTools {
             DomesticIndexDailyByTsCodeAndDateRangeResponse response = domesticIndexService.getDomesticIndexDailyByTsCodeAndDateRange(request);
             if (response.getItemsCount() <= 0) {
                 if (!indexExists(tsCode)) {
-                    return failPrompt("getIndexDaily", "ASSET_NOT_FOUND",
+                    return fail("getIndexDaily", "ASSET_NOT_FOUND",
                             policy("marketAssetNotFound", Map.of("tsCode", nvl(tsCode))),
                             Map.of("ts_code", tsCode, "start_date", startDateStr, "end_date", endDateStr));
                 }
-                return failPrompt("getIndexDaily", "TIME_SERIES_EMPTY",
+                return fail("getIndexDaily", "TIME_SERIES_EMPTY",
                         policy("marketNoDailyData"),
                         Map.of("ts_code", tsCode, "start_date", startDateStr, "end_date", endDateStr));
             }
@@ -2022,26 +1905,14 @@ public class MarketDataTools {
                         response.getItemsCount(),
                         "created",
                         false,
-                        List.of()
+                        selectDailyResultRows(indexDailyPreviewRows(response.getItemsList(), optionalColumns))
                 );
                 attachIndexDailyMissingSummary(data, response.getItemsList());
-                return okPrompt("getIndexDaily", data);
+                return ok("getIndexDaily", data);
             }
 
-            List<Map<String, Object>> previewRows = new ArrayList<>();
-            response.getItemsList().stream().limit(20).forEach(item -> {
-                Map<String, Object> row = new LinkedHashMap<>();
-                row.put("trade_date", item.getTradeDate());
-                row.put("close", indexDailyValue(item, "close", item.getClose()));
-                for (String column : optionalColumns) {
-                    switch (column) {
-                        case "pe_ttm" -> row.put("pe_ttm", item.hasPeTtm() ? item.getPeTtm() : null);
-                        case "pb" -> row.put("pb", item.hasPb() ? item.getPb() : null);
-                        default -> log.warn("Unknown index includeColumn in preview: {}", column);
-                    }
-                }
-                previewRows.add(row);
-            });
+            List<Map<String, Object>> previewRows = selectDailyResultRows(
+                    indexDailyPreviewRows(response.getItemsList(), optionalColumns));
             Map<String, Object> data = datasetData(
                     tsCode,
                     startDateStr,
@@ -2054,16 +1925,82 @@ public class MarketDataTools {
                     previewRows
             );
             attachIndexDailyMissingSummary(data, response.getItemsList());
-            return okPrompt("getIndexDaily", data);
+            return ok("getIndexDaily", data);
+        } catch (ModelSendBlockedException blocked) {
+            // try 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成普通工具失败。
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return failPrompt("getIndexDaily", "TOOL_ERROR", policy("marketQueryFailure"),
+            return fail("getIndexDaily", "TOOL_ERROR", policy("marketQueryFailure"),
                     Map.of("message", nvl(e.getMessage())));
         }
     }
 
     private Object indexDailyValue(DomesticIndexDailyItem item, String field, Object value) {
         return item.getMissingFieldsList().contains(field) ? null : value;
+    }
+
+    private List<Map<String, Object>> indexDailyPreviewRows(
+            List<DomesticIndexDailyItem> items, List<String> optionalColumns) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (DomesticIndexDailyItem item : items) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ts_code", item.getTsCode());
+            row.put("trade_date", item.getTradeDate());
+            row.put("open", indexDailyValue(item, "open", item.hasOpen() ? item.getOpen() : null));
+            row.put("high", indexDailyValue(item, "high", item.hasHigh() ? item.getHigh() : null));
+            row.put("low", indexDailyValue(item, "low", item.hasLow() ? item.getLow() : null));
+            row.put("close", indexDailyValue(item, "close", item.getClose()));
+            row.put("pre_close", indexDailyValue(item, "pre_close", item.getPreClose()));
+            row.put("change", indexDailyValue(item, "change", item.getChange()));
+            row.put("pct_chg", indexDailyValue(item, "pct_chg", item.getPctChg()));
+            row.put("vol", indexDailyValue(item, "vol", item.hasVol() ? item.getVol() : null));
+            row.put("amount", indexDailyValue(item, "amount", item.hasAmount() ? item.getAmount() : null));
+            for (String column : optionalColumns) {
+                switch (column) {
+                    case "pe_ttm" -> row.put("pe_ttm", item.hasPeTtm() ? item.getPeTtm() : null);
+                    case "pb" -> row.put("pb", item.hasPb() ? item.getPb() : null);
+                    default -> log.warn("Unknown index includeColumn in preview: {}", column);
+                }
+            }
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private List<Map<String, Object>> exchangeAssetDailyPreviewRows(
+            List<ListedAssetDailyItem> items,
+            boolean hasAdjFactor,
+            Map<Long, Double> adjFactorMap) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (ListedAssetDailyItem item : items) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ts_code", item.getTsCode());
+            row.put("trade_date", item.getTradeDate());
+            row.put("open", item.getOpen());
+            row.put("high", item.getHigh());
+            row.put("low", item.getLow());
+            row.put("close", item.getClose());
+            if (item.hasPreClose()) {
+                row.put("pre_close", item.getPreClose());
+            }
+            if (item.hasChange()) {
+                row.put("change", item.getChange());
+            }
+            if (item.hasPctChg()) {
+                row.put("pct_chg", item.getPctChg());
+            }
+            if (item.hasVol()) {
+                row.put("vol", item.getVol());
+            }
+            if (item.hasAmount()) {
+                row.put("amount", item.getAmount());
+            }
+            if (hasAdjFactor) {
+                row.put("adj_factor", adjFactorMap.get(item.getTradeDate()));
+            }
+            rows.add(row);
+        }
+        return rows;
     }
 
     /**
@@ -2106,7 +2043,6 @@ public class MarketDataTools {
                     .build();
             return domesticStockService.getStockInfoByTsCode(request).hasItem();
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             return false;
         }
     }
@@ -2118,7 +2054,6 @@ public class MarketDataTools {
                     .build();
             return domesticIndexService.getDomesticIndexInfoByTsCode(request).hasItem();
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             return false;
         }
     }
@@ -2137,7 +2072,17 @@ public class MarketDataTools {
      *   <li>{@code "inline"} — dataset 写入未启用，直接在响应中嵌入少量预览行（通常最多 20 行）。</li>
      * </ul></p>
      */
-    private Map<String, Object> datasetData(String tsCode,
+    static List<Map<String, Object>> selectDailyResultRows(List<Map<String, Object>> allRows) {
+        if (allRows == null || allRows.isEmpty()) {
+            return List.of();
+        }
+        if (allRows.size() <= DAILY_FULL_BODY_ROW_LIMIT) {
+            return List.copyOf(allRows);
+        }
+        return List.copyOf(allRows.subList(0, Math.min(DAILY_PREVIEW_ROW_LIMIT, allRows.size())));
+    }
+
+    Map<String, Object> datasetData(String tsCode,
                                             String startDate,
                                             String endDate,
                                             List<String> fields,
@@ -2156,13 +2101,36 @@ public class MarketDataTools {
         data.put("cache_hit", cacheHit);
         data.put("dataset_id", nvl(datasetId));
         data.put("dataset_ids", datasetId == null || datasetId.isBlank() ? List.of() : List.of(datasetId));
+        putRunLevelDatasetNumber(data, datasetId);
         if (previewRows != null && !previewRows.isEmpty()) {
             data.put("preview_rows", previewRows);
         }
         return data;
     }
 
-    private Map<String, Object> datasetDataFromMeta(String tsCode,
+    /**
+     * 在 {@code datasetData} 同一层写入本轮登记表里的运行内编号。
+     * 登记表未装配、当前没有运行、或该 {@code dataset_id} 尚未登记时省略字段。
+     */
+    private void putRunLevelDatasetNumber(Map<String, Object> data, String datasetId) {
+        if (data == null || datasetId == null || datasetId.isBlank() || agentRunDatasetRegistry == null) {
+            return;
+        }
+        String runId = AgentContext.getRunId();
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        try {
+            Optional<Integer> number = agentRunDatasetRegistry.resolveDatasetNumber(runId, datasetId);
+            if (number.isPresent()) {
+                data.put("agent_run_dataset_id", number.get());
+            }
+        } catch (RuntimeException ignored) {
+            // 编号查询失败时省略字段，取数结果本身仍返回。
+        }
+    }
+
+    Map<String, Object> datasetDataFromMeta(String tsCode,
                                                     String requestedStartDate,
                                                     String requestedEndDate,
                                                     List<String> fields,
@@ -2176,8 +2144,111 @@ public class MarketDataTools {
                 meta.getRowCount(),
                 "reused",
                 true,
-                List.of()
+                previewRowsFromPersistedDataset(meta)
         );
+    }
+
+    /**
+     * 复用已落盘表格时，按与新建路径相同的规则截取预览：不超过 100 行返回全量，不少于 101 行返回前 10 行。
+     * 只按行读取表头加最多 101 条数据行，不为预览把整张表复制到内存。
+     * 文件缺失或读失败时不写入预览，取数结果本身仍返回 {@code dataset_id} 与行数。
+     */
+    List<Map<String, Object>> previewRowsFromPersistedDataset(DatasetRegistry.DatasetMeta meta) {
+        Path csvPath = persistedDatasetCsv(meta);
+        if (csvPath == null || !Files.isRegularFile(csvPath)) {
+            return List.of();
+        }
+        try (BufferedReader reader = Files.newBufferedReader(csvPath, StandardCharsets.UTF_8)) {
+            String headerLine = reader.readLine();
+            if (headerLine == null || headerLine.isBlank()) {
+                return List.of();
+            }
+            List<String> headers = parseCsvLine(headerLine);
+            List<Map<String, Object>> rows = new ArrayList<>();
+            int readCap = DAILY_FULL_BODY_ROW_LIMIT + 1;
+            String line;
+            while (rows.size() < readCap && (line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                List<String> values = parseCsvLine(line);
+                Map<String, Object> row = new LinkedHashMap<>();
+                for (int column = 0; column < headers.size(); column++) {
+                    String header = headers.get(column);
+                    String raw = column < values.size() ? values.get(column) : "";
+                    row.put(header, coerceDailyCsvValue(header, raw));
+                }
+                rows.add(row);
+            }
+            return selectDailyResultRows(rows);
+        } catch (Exception failure) {
+            log.warn("Failed to read reused dataset preview from {}", csvPath, failure);
+            return List.of();
+        }
+    }
+
+    private static Path persistedDatasetCsv(DatasetRegistry.DatasetMeta meta) {
+        if (meta == null || meta.getPath() == null || meta.getPath().isBlank()) {
+            return null;
+        }
+        String fileName = meta.getDataFileName();
+        if (fileName == null || fileName.isBlank()) {
+            String datasetId = meta.getDatasetId();
+            fileName = (datasetId == null || datasetId.isBlank() ? "data" : datasetId) + ".csv";
+        }
+        return Path.of(meta.getPath()).resolve(fileName);
+    }
+
+    static List<String> parseCsvLine(String line) {
+        List<String> fields = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean quoted = false;
+        for (int index = 0; index < line.length(); index++) {
+            char ch = line.charAt(index);
+            if (quoted) {
+                if (ch == '"') {
+                    if (index + 1 < line.length() && line.charAt(index + 1) == '"') {
+                        current.append('"');
+                        index++;
+                    } else {
+                        quoted = false;
+                    }
+                } else {
+                    current.append(ch);
+                }
+            } else if (ch == '"') {
+                quoted = true;
+            } else if (ch == ',') {
+                fields.add(current.toString());
+                current.setLength(0);
+            } else {
+                current.append(ch);
+            }
+        }
+        fields.add(current.toString());
+        return fields;
+    }
+
+    private static Object coerceDailyCsvValue(String header, String raw) {
+        if (raw == null || raw.isBlank()) {
+            return raw;
+        }
+        if ("trade_date".equals(header) || "vol".equals(header)) {
+            try {
+                return Long.parseLong(raw);
+            } catch (NumberFormatException ignored) {
+                return raw;
+            }
+        }
+        if (List.of("open", "high", "low", "close", "pre_close", "change", "pct_chg", "amount")
+                .contains(header)) {
+            try {
+                return Double.parseDouble(raw);
+            } catch (NumberFormatException ignored) {
+                return raw;
+            }
+        }
+        return raw;
     }
 
     long convertToMsTimestamp(String dateStr) {
@@ -2249,80 +2320,9 @@ public class MarketDataTools {
     }
 
     /**
-     * 构造统一响应JSON，并保留实际政策的版本来源。
-     * <p>响应包含ok、tool、data和error字段，供节点执行器统一解析。</p>
+     * 构造统一响应 JSON。
+     * <p>响应包含 ok、tool、data 和 error 字段，供节点执行器统一解析。</p>
      */
-    PromptText okPrompt(String tool, Map<String, Object> data) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("ok", true);
-        payload.put("tool", tool);
-        payload.put("data", data == null ? Map.of() : data);
-        payload.put("error", null);
-        return writePromptJson(payload);
-    }
-
-    PromptText failPrompt(String tool, String code, String message, Map<String, Object> details) {
-        return failPromptValue(tool, code, nvl(message), details, null);
-    }
-
-    PromptText failPrompt(String tool, String code, PromptText message, Map<String, Object> details) {
-        return failPromptValue(tool, code, message, details, null);
-    }
-
-    PromptText failPrompt(String tool, String code, String message, Map<String, Object> details, ToolFailureCategory category) {
-        return failPromptValue(tool, code, nvl(message), details, category);
-    }
-
-    PromptText failPrompt(String tool, String code, PromptText message, Map<String, Object> details, ToolFailureCategory category) {
-        return failPromptValue(tool, code, message, details, category);
-    }
-
-    private PromptText failPromptValue(String tool, String code, Object message, Map<String, Object> details,
-                                      ToolFailureCategory category) {
-        Map<String, Object> error = new LinkedHashMap<>();
-        error.put("code", nvl(code));
-        error.put("message", message);
-        error.put("details", details == null ? Map.of() : details);
-        ToolFailureCategory.putCategoryIfResolved(error, code, category);
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("ok", false);
-        payload.put("tool", tool);
-        payload.put("data", Map.of());
-        payload.put("error", error);
-        return writePromptJson(payload);
-    }
-
-    private PromptText writePromptJson(Object payload) {
-        var actual = MarketDataPromptPolicy.materialize(payload);
-        try {
-            return new PromptText(objectMapper.writeValueAsString(actual.value()), actual.sources());
-        } catch (Exception failure) {
-            ModelSendBlocks.rethrowIfBlocked(failure);
-            return PromptText.runtimeData("{\"ok\":false,\"tool\":\"unknown\",\"error\":{\"code\":\"JSON_SERIALIZE_ERROR\",\"message\":\""
-                    + escapeJson(nvl(failure.getMessage())) + "\"}}");
-        }
-    }
-
-    PromptText policy(String fragment) { return policy(fragment, Map.of()); }
-
-    PromptText policy(String fragment, Map<String, String> facts) {
-        if (promptPolicy == null) {
-            throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                    "市场工具结果缺少原根政策读取组件");
-        }
-        return promptPolicy.read(fragment, facts);
-    }
-
-    private record ResultRow(Map<String, Object> row, List<PromptVersionSource> sources) { }
-
-    private PromptText withRowSources(PromptText result, List<ResultRow> rows) {
-        List<PromptVersionSource> sources = new ArrayList<>(result.sources());
-        rows.forEach(row -> sources.addAll(row.sources()));
-        return new PromptText(result.text(), List.copyOf(new LinkedHashSet<>(sources)));
-    }
-
-    private Map<String, Object> readJsonMap(PromptText result) { return readJsonMap(result.text()); }
-
     String ok(String tool, Map<String, Object> data) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("ok", true);
@@ -2342,39 +2342,58 @@ public class MarketDataTools {
      * 不写该字段。</p>
      */
     String fail(String tool, String code, String message, Map<String, Object> details) {
-        return fail(tool, code, message, details, null);
+        return failValue(tool, code, nvl(message), details, null);
     }
 
     /** 带失败类别的失败响应构造；{@code category} 传 null 时按 {@link ToolFailureCategory#of(String)} 兜底。 */
     String fail(String tool, String code, String message, Map<String, Object> details,
                 ToolFailureCategory category) {
+        return failValue(tool, code, nvl(message), details, category);
+    }
+
+    private String failValue(String tool, String code, Object message, Map<String, Object> details,
+                             ToolFailureCategory category) {
+        Map<String, Object> error = new LinkedHashMap<>();
+        error.put("code", nvl(code));
+        error.put("message", message);
+        error.put("details", details == null ? Map.of() : details);
+        ToolFailureCategory.putCategoryIfResolved(error, code, category);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("ok", false);
         payload.put("tool", tool);
         payload.put("data", Map.of());
-        Map<String, Object> err = new LinkedHashMap<>();
-        err.put("code", nvl(code));
-        err.put("message", nvl(message));
-        err.put("details", details == null ? Map.of() : details);
-        ToolFailureCategory.putCategoryIfResolved(err, code, category);
-        payload.put("error", err);
+        payload.put("error", error);
         return writeJson(payload);
     }
 
     /**
      * 将工具响应对象序列化为 JSON 字符串。
      *
-     * <p>序列化失败时返回一个兜底错误 JSON（JSON_SERIALIZE_ERROR），
-     * 确保即使序列化异常也不会抛出未处理异常导致工具调用链中断。</p>
+     * <p>市场政策正文在构造阶段已取成普通字符串，这里只做 JSON 编码。
+     * 序列化失败时返回兜底错误 JSON（JSON_SERIALIZE_ERROR），确保即使序列化异常
+     * 也不会抛出未处理异常导致工具调用链中断。</p>
      */
     private String writeJson(Object payload) {
+        var actual = MarketDataPromptPolicy.materialize(payload);
         try {
-            return objectMapper.writeValueAsString(payload);
-        } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return "{\"ok\":false,\"tool\":\"unknown\",\"error\":{\"code\":\"JSON_SERIALIZE_ERROR\",\"message\":\"" + escapeJson(nvl(e.getMessage())) + "\"}}";
+            return objectMapper.writeValueAsString(actual.value());
+        } catch (Exception failure) {
+            return "{\"ok\":false,\"tool\":\"unknown\",\"error\":{\"code\":\"JSON_SERIALIZE_ERROR\",\"message\":\""
+                    + escapeJson(nvl(failure.getMessage())) + "\"}}";
         }
     }
+
+    String policy(String fragment) { return policy(fragment, Map.of()); }
+
+    String policy(String fragment, Map<String, String> facts) {
+        if (promptPolicy == null) {
+            throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
+                    "市场工具结果缺少原根政策读取组件");
+        }
+        return promptPolicy.read(fragment, facts).text();
+    }
+
+    private record ResultRow(Map<String, Object> row) { }
 
     String nvl(String text) {
         return text == null ? "" : text;
@@ -2459,10 +2478,9 @@ public class MarketDataTools {
      */
     private void mergeSearchItems(List<Map<String, Object>> items,
                                   List<Map<String, Object>> partialErrors,
-                                  List<PromptVersionSource> retainedSources,
                                   String query,
                                   String assetType,
-                                  PromptText responseJson) {
+                                  String responseJson) {
         Map<String, Object> payload = readJsonMap(responseJson);
         if (Boolean.TRUE.equals(payload.get("ok"))) {
             Map<String, Object> data = readNestedMap(payload.get("data"));
@@ -2482,7 +2500,6 @@ public class MarketDataTools {
             return;
         }
         Map<String, Object> error = readNestedMap(payload.get("error"));
-        retainedSources.addAll(responseJson.sources());
         partialErrors.add(Map.of(
                 "asset_type", assetType,
                 "query", nvl(query),
@@ -2492,8 +2509,8 @@ public class MarketDataTools {
     }
 
     /** 构造服务不可用错误响应，当底层 Dubbo 服务未部署或不可用时使用。 */
-    private PromptText serviceUnavailable(String tool, String message) {
-        return failPrompt(tool, "SERVICE_UNAVAILABLE", message, Map.of());
+    private String serviceUnavailable(String tool, String message) {
+        return fail(tool, "SERVICE_UNAVAILABLE", message, Map.of());
     }
 
     /**
@@ -2533,11 +2550,6 @@ public class MarketDataTools {
                 .getFinancialReport(tsCode, reportType, startPeriod, endPeriod);
     }
 
-    public PromptText getFinancialReportPrompt(String tsCode, String reportType, String startPeriod, String endPeriod) {
-        return new MarketDataFinancialTools(domesticStockService, datasetWriter, datasetRegistry, this)
-                .getFinancialReportPrompt(tsCode, reportType, startPeriod, endPeriod);
-    }
-
     private void putReadableProtoItem(Map<String, Object> data, MessageOrBuilder item) {
         if (data == null || item == null) {
             return;
@@ -2554,7 +2566,6 @@ public class MarketDataTools {
             data.put("item", itemMap);
             data.put("item_text", objectMapper.writeValueAsString(itemMap));
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             data.put("item_text", decodeProtoText(item.toString()));
         }
     }
@@ -2655,7 +2666,6 @@ public class MarketDataTools {
                             errors.add(code + ": interrupted");
                             return new AdvancedDailyFetchResult(List.of(), errors);
                         } catch (Exception e) {
-                            ModelSendBlocks.rethrowIfBlocked(e);
                             errors.add(code + ": " + nvl(e.getMessage()));
                             return new AdvancedDailyFetchResult(List.of(), errors);
                         } finally {
@@ -2696,9 +2706,8 @@ public class MarketDataTools {
      * {@code dataset_id} 由 {@link DatasetWriter} 生成（格式含 runId 前缀和 UUID），
      * 与内部 group identity 是不同概念。</p>
      *
-     * <p><b>注意</b>：当前实现不隐式复用已有 dataset（每次调用都会生成新的 datasetId
-     * 并写入）。stable identity 的作用是避免相同条件+相同成员集合因调用时机不同而
-     * 产生不同的 registry meta 路径。</p>
+     * <p>调用方在写入前按同一 {@code stableTsCode} 查询登记表；命中则跳过本方法。
+     * stable identity 让写盘与登记指向同一路径。</p>
      */
     private String writeAdvancedDailyDataset(String datasetKind,
                                              Map<String, Object> canonicalQuery,
@@ -2725,6 +2734,19 @@ public class MarketDataTools {
             datasetRegistry.registerDataset(datasetKind, stableTsCode, startDateStr, endDateStr, headers, datasetId, items.size());
         }
         return datasetId;
+    }
+
+    private Map<String, Object> advancedDailyResponse(Map<String, Object> data,
+                                                      List<String> stockCodes,
+                                                      AdvancedSearchRequest request,
+                                                      int rowCount) {
+        data.put("mode", "advanced");
+        data.put("asset_type", "stock");
+        data.put("row_count", rowCount);
+        data.put("matched_stocks", stockCodes);
+        data.put("matched_stock_count", stockCodes.size());
+        data.put("conditions_meta", request.getCanonicalQuery().get("conditions"));
+        return data;
     }
 
     /**
@@ -2789,7 +2811,6 @@ public class MarketDataTools {
             }
             return "group_" + sb;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             // 摘要降级时也只使用写盘允许的字符，避免负号导致登记路径与产物不一致。
             String fallback = summarizeAdvancedQuery(canonicalQuery) + "-" + (stockCodes == null ? 0 : stockCodes.size());
             return "group_" + Integer.toUnsignedString(fallback.hashCode(), 16);

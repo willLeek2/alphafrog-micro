@@ -6,7 +6,6 @@ import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.mapper.RootTreeBudgetMapper;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 
-import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,11 +49,10 @@ class RootTreeActivityBudgetTest {
     }
 
     @Test
-    void startupRejectsUntrackedActivityAndInvalidLimits() {
-        when(mapper.listUntrackedActivity(20)).thenReturn(List.of("ACTIVE_NODE work_item=8 run=old epoch=1"));
-        assertThatThrownBy(activity::verifyExistingActivity)
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("work_item=8");
+    void invalidLimitsAreRejected() {
         assertThatThrownBy(() -> new RootTreeActivityBudget(mapper, childRuns, budget, 0, 64))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new RootTreeActivityBudget(mapper, childRuns, budget, 64, 0))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 }

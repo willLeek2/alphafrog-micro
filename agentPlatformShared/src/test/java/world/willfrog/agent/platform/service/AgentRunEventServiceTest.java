@@ -1,39 +1,21 @@
 package world.willfrog.agent.platform.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
-import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.data.redis.core.ZSetOperations;
+import world.willfrog.agent.platform.childrun.ChildRunControlBinding;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
-import world.willfrog.agent.platform.childrun.ChildRunAcceptanceControls;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
-import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
-import world.willfrog.agent.platform.lease.RunServiceLease;
-import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
-import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
-import world.willfrog.agent.platform.mapper.AgentRunMapper;
-import world.willfrog.agent.platform.model.AgentRunStatus;
-import world.willfrog.agent.platform.prompt.PromptRunSelection;
 import world.willfrog.agent.workflow.PlanExecutionMode;
 
-import java.time.Duration;
 import java.time.LocalDate;
-import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -50,173 +32,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
-class AgentRunEventServiceTest {
-
-    private static final String DEPLOYMENT_ID = "stable";
-    private static final String DEPLOYMENT_GENERATION_ID = "gen-" + "a".repeat(64);
-    private static final String INSTANCE_OWNER = "test-instance";
-
-    @Mock
-    private AgentRunMapper runMapper;
-    @Mock
-    private AgentRunEventMapper eventMapper;
-    @Mock
-    private StringRedisTemplate redisTemplate;
-    @Mock
-    private ValueOperations<String, String> valueOperations;
-    @Mock
-    private AgentLlmLocalConfigLoader llmLocalConfigLoader;
-    @Mock
-    private AgentMessageService messageService;
-    @Mock
-    private AgentRunEventRedisStore eventRedisStore;
-    @Mock
-    private AgentPromptService mockPromptService;
-    @Mock
-    private org.springframework.transaction.PlatformTransactionManager transactionManager;
-    @Mock
-    private RunServiceLeaseStore leaseStore;
-    @Mock
-    private ProcessInstanceIdentity instanceIdentity;
-
-    private world.willfrog.agent.platform.coordination.RunCoordinationStore coordinationStore;
-    private AgentRunEventService service;
-    private ObjectMapper objectMapper;
-
-    @BeforeEach
-    void setUp() {
-        objectMapper = new ObjectMapper();
-        org.mockito.Mockito.lenient().when(llmLocalConfigLoader.hotConfigIsAuthoritative()).thenReturn(true);
-        org.mockito.Mockito.lenient().when(llmLocalConfigLoader.current()).thenReturn(Optional.empty());
-        coordinationStore = org.mockito.Mockito.mock(world.willfrog.agent.platform.coordination.RunCoordinationStore.class);
-        org.mockito.Mockito.lenient().when(coordinationStore.ensure(anyString())).thenReturn(true);
-        org.mockito.Mockito.lenient().when(instanceIdentity.value()).thenReturn(INSTANCE_OWNER);
-        org.mockito.Mockito.lenient().when(leaseStore.acquire(anyString(), anyString(), any(Duration.class)))
-                .thenAnswer(invocation -> Optional.of(ownedLease(
-                        invocation.getArgument(0), invocation.getArgument(1))));
-        service = new AgentRunEventService(
-                runMapper,
-                eventMapper,
-                eventRedisStore,
-                objectMapper,
-                redisTemplate,
-                llmLocalConfigLoader,
-                messageService,
-                mockPromptService,
-                transactionManager,
-                coordinationStore,
-                leaseStore,
-                instanceIdentity
-        );
-        ReflectionTestUtils.setField(service, "serviceLeaseTtlSeconds", 120L);
-        var experimentPreparation = org.mockito.Mockito.mock(
-                world.willfrog.agent.platform.experiment.ExperimentRunPreparation.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(service,
-                "experimentRunPreparation", experimentPreparation);
-        org.mockito.Mockito.lenient().when(experimentPreparation.freezeContext(anyString()))
-                .thenAnswer(invocation -> objectMapper.valueToTree(java.util.Map.of(
-                        "root", java.util.Map.of("root_id", invocation.getArgument(0)),
-                        "target", java.util.Map.of("target_scope_instance_id", "racing-main"))));
-        stubCanonicalEventReadBack(eventMapper);
-    }
-
-    /**
-     * 让「写进去的那一条」和「读回来的那一条」是同一份内容。
-     *
-     * <p>投射按库里读回来的那一行做，所以这两条在测试里要指向同一份内容，断言看的才是投出去的东西。
-     * 真库上时间与负载文本由库决定（写入不写 created_at、负载存成 jsonb）——那部分行为由真库用例量。</p>
-     */
-    private static void mirrorPersistedEvent(java.util.Map<String, AgentRunEvent> persisted,
-                                             AgentRunEvent event) {
-        if (event != null && event.getRunId() != null && event.getSeq() != null) {
-            persisted.put(event.getRunId() + ":" + event.getSeq(), event);
-        }
-    }
-
-    private static void stubCanonicalEventReadBack(AgentRunEventMapper eventMapper) {
-        java.util.Map<String, AgentRunEvent> persisted = new java.util.concurrent.ConcurrentHashMap<>();
-        org.mockito.Mockito.lenient().doAnswer(invocation -> {
-            mirrorPersistedEvent(persisted, invocation.getArgument(0));
-            return 1;
-        }).when(eventMapper).insert(org.mockito.ArgumentMatchers.any());
-        org.mockito.Mockito.lenient().doAnswer(invocation -> {
-            mirrorPersistedEvent(persisted, invocation.getArgument(0));
-            return 1;
-        }).when(eventMapper).insertOnce(org.mockito.ArgumentMatchers.any());
-        org.mockito.Mockito.lenient()
-                .when(eventMapper.findByRunIdAndSeq(
-                        org.mockito.ArgumentMatchers.anyString(),
-                        org.mockito.ArgumentMatchers.anyInt()))
-                .thenAnswer(invocation -> persisted.get(
-                        invocation.getArgument(0) + ":" + invocation.getArgument(1)));
-    }
-
-    @Test
-    void childControlsFollowExactParentSpawnMembers() throws Exception {
-        AgentRun parent = parentWithContext("""
-                {"acceptanceFixtureId":"parent-fixture","acceptanceControlId":"parent-control",
-                 "childAcceptanceControls":[
-                   {"for":{"planGeneration":1,"nodeId":"branch-a","nodeAttempt":0,
-                           "segmentSequence":2,"modelTurn":3,"memberSeq":0,"toolCallId":"call-a"},
-                    "acceptanceControlId":"control-a"},
-                   {"for":{"planGeneration":1,"nodeId":"branch-a","nodeAttempt":0,
-                           "segmentSequence":2,"modelTurn":3,"memberSeq":1,"toolCallId":"call-b"},
-                    "acceptanceControlId":"control-b"}]}
-                """);
-
-        AgentRun first = createChild(parent, "child-a", member(1, "branch-a", 0, 2, 3, 0, "call-a"));
-        AgentRun second = createChild(parent, "child-b", member(1, "branch-a", 0, 2, 3, 1, "call-b"));
-        AgentRun anotherTurn = createChild(parent, "child-later",
-                member(1, "branch-a", 0, 2, 4, 0, "call-a"));
-
-        assertEquals("control-a", childContext(first).path("acceptanceControlId").asText());
-        assertEquals("control-b", childContext(second).path("acceptanceControlId").asText());
-        assertFalse(childContext(anotherTurn).has("acceptanceControlId"));
-        for (AgentRun child : List.of(first, second, anotherTurn)) {
-            var context = childContext(child);
-            assertFalse(context.has("acceptanceFixtureId"));
-            assertFalse(context.has("childAcceptanceControls"));
-            assertEquals("AUTO", objectMapper.readTree(child.getExt()).path("execution_mode").asText());
-        }
-    }
-
-    private AgentRun parentWithContext(String contextJson) {
-        AgentRun parent = new AgentRun();
-        parent.setId("parent-run");
-        parent.setUserId("user-1");
-        parent.setDeploymentId(DEPLOYMENT_ID);
-        parent.setDeploymentGenerationId(DEPLOYMENT_GENERATION_ID);
-        parent.setSchedulerVersion("DUAL_POOL_V2");
-        parent.setExt("{\"context_json\":" + objectMapper.valueToTree(contextJson) + "}");
-        return parent;
-    }
-
-    private AgentRun createChild(AgentRun parent, String childId,
-                                 ChildRunAcceptanceControls.MemberIdentity identity) {
-        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
-        when(valueOperations.increment("agent:run:event_seq:" + childId)).thenReturn(1L);
-        TransactionSynchronizationManager.setActualTransactionActive(true);
-        TransactionSynchronizationManager.initSynchronization();
-        try {
-            return service.createChildRun(parent, childId, parent.getId(), "calculate", "",
-                    null, null, 6, identity);
-        } finally {
-            TransactionSynchronizationManager.clearSynchronization();
-            TransactionSynchronizationManager.setActualTransactionActive(false);
-        }
-    }
-
-    private com.fasterxml.jackson.databind.JsonNode childContext(AgentRun run) throws Exception {
-        return objectMapper.readTree(objectMapper.readTree(run.getExt()).path("context_json").asText());
-    }
-
-    private static ChildRunAcceptanceControls.MemberIdentity member(int plan, String node, int attempt,
-                                                                     int segment, int turn, int sequence,
-                                                                     String call) {
-        return new ChildRunAcceptanceControls.MemberIdentity(plan, node, attempt, segment, turn,
-                sequence, call);
-    }
-
+class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
 
     @Test
     void diagnosticDatabaseReadsDoNotFlushPendingRedisEventsButOrdinaryReadStillDoes() {
@@ -228,6 +44,7 @@ class AgentRunEventServiceTest {
 
         AgentRunEventRedisStore realRedisStore = new AgentRunEventRedisStore(
                 redisTemplate, objectMapper, llmLocalConfigLoader, 7L);
+        // 这条用例不涉及子运行控制记录，子运行控制绑定用默认的空实现。
         AgentRunEventService realService = new AgentRunEventService(
                 runMapper,
                 eventMapper,
@@ -240,7 +57,8 @@ class AgentRunEventServiceTest {
                 transactionManager,
                 coordinationStore,
                 leaseStore,
-                instanceIdentity
+                instanceIdentity,
+                ChildRunControlBinding.NONE
         );
         AgentRunEvent pending = new AgentRunEvent();
         pending.setRunId("r1");
@@ -262,14 +80,12 @@ class AgentRunEventServiceTest {
         assertEquals(7, realService.findMaxSeqFromDatabase("r1"));
         verify(redisTemplate, never()).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
 
-        @SuppressWarnings("unchecked")
-        ZSetOperations<String, String> zSetOperations = org.mockito.Mockito.mock(ZSetOperations.class);
-        when(redisTemplate.opsForZSet()).thenReturn(zSetOperations);
-        when(zSetOperations.rangeByScoreWithScores(anyString(), any(Double.class), any(Double.class), eq(0L), eq(20L)))
-                .thenReturn(Set.of());
-
-        assertTrue(realService.listByRunIdAfterSeq("r1", 2, 20).isEmpty());
-        verify(redisTemplate).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
+        assertEquals(List.of(pending), realService.listByRunIdAfterSeq("r1", 2, 20));
+        assertEquals(List.of(pending), realService.listLatestByRunId("r1", 5));
+        assertEquals(List.of(pending), realService.listByRunId("r1"));
+        assertEquals(pending, realService.findLatestByRunId("r1"));
+        assertEquals(7, realService.findMaxSeq("r1"));
+        verify(redisTemplate, never()).executePipelined(any(org.springframework.data.redis.core.SessionCallback.class));
     }
 
     @Test
@@ -470,7 +286,8 @@ class AgentRunEventServiceTest {
         // 创建这条路不再回头读一次 Run：接收事实直接跟在刚插入的那一行后面写。
         AgentRun run = run("r-test", "u-test");
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString())).thenReturn(run);
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run);
 
         service.createRun("u-test", "hello", "{\"executionMode\":\" dag \"}",
                 "idem", "m", "e", false, "openrouter", 2, false, "{}",
@@ -479,7 +296,6 @@ class AgentRunEventServiceTest {
         ArgumentCaptor<AgentRun> runCaptor = ArgumentCaptor.forClass(AgentRun.class);
         verify(runMapper).insert(runCaptor.capture());
         AgentRun captured = runCaptor.getValue();
-        assertEquals("{}", captured.getToolJobAnchorJson());
         assertEquals("{}", captured.getExecutionCheckpointJson());
         assertEquals(0, captured.getRestartAttempt());
         Map<?, ?> ext = objectMapper.readValue(captured.getExt(), Map.class);
@@ -502,7 +318,7 @@ class AgentRunEventServiceTest {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.increment(anyString())).thenReturn(1L);
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString()))
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
                 .thenReturn(run("r-workspace", "u-workspace"));
 
         service.createRun("u-workspace", "hello", "{}", "workspace-idem", "m", "e",
@@ -514,7 +330,7 @@ class AgentRunEventServiceTest {
         AgentRun parent = runCaptor.getValue();
         assertTrue(objectMapper.readTree(parent.getExt()).path("python_workspace_enabled").asBoolean());
 
-        // 新建 Run 的配置随后变化，已创建的父 Run 和由它派生的子 Run 仍保留原值。
+        // 新建 Run 的配置随后变化，已创建的父 Run 和由它计算的子 Run 仍保留原值。
         ReflectionTestUtils.setField(service, "pythonWorkspaceEnabled", false);
         parent.setSchedulerVersion("DUAL_POOL_V2");
         AgentRun child = createChild(parent, "workspace-child",
@@ -538,7 +354,7 @@ class AgentRunEventServiceTest {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.increment(anyString())).thenReturn(1L);
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString()))
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
                 .thenReturn(run("r-workspace-hot", "u-workspace-hot"));
 
         createWorkspaceTestRun("disabled");
@@ -573,7 +389,8 @@ class AgentRunEventServiceTest {
         when(valueOperations.increment(anyString())).thenReturn(1L);
         AgentRun run = run("r-candidate", "u-candidate");
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString())).thenReturn(run);
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run);
 
         service.createRun("u-candidate", "hello", "{}",
                 "idem-candidate", "m", "e", false, "openrouter", 2, false, "{}",
@@ -592,7 +409,8 @@ class AgentRunEventServiceTest {
 
         AgentRun run = run("r-test2", "u-test2");
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString())).thenReturn(run);
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run);
 
         service.createRun("u-test2", "hello", "{}", "idem", "m", "e", false,
                 "openrouter", 2, false, "{}", DEPLOYMENT_ID,
@@ -610,7 +428,7 @@ class AgentRunEventServiceTest {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.increment(anyString())).thenReturn(1L);
         when(runMapper.findByIdAndUserForDeployment(
-                anyString(), anyString(), anyString(), anyString()))
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
                 .thenReturn(run("r-artifact", "u-artifact"));
 
         service.createRun("u-artifact", "hello", "{}", "idem", "m", "e",
@@ -621,18 +439,5 @@ class AgentRunEventServiceTest {
         verify(runMapper).insert(runCaptor.capture());
         Map<?, ?> ext = objectMapper.readValue(runCaptor.getValue().getExt(), Map.class);
         assertEquals(true, ext.get("generate_artifacts"));
-    }
-
-
-    private AgentRun run(String runId, String userId) {
-        AgentRun run = new AgentRun();
-        run.setId(runId);
-        run.setUserId(userId);
-        return run;
-    }
-
-    private static RunServiceLease ownedLease(String runId, String owner) {
-        OffsetDateTime now = OffsetDateTime.now();
-        return new RunServiceLease(runId, owner, 1L, now, now, now.plusMinutes(2));
     }
 }

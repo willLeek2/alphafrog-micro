@@ -38,7 +38,7 @@ import org.springframework.mock.env.MockEnvironment;
 
 /**
  * 恢复分发器每一轮做什么：数据库补扫每轮都有固定名额、内存提醒只在剩下的预算里跑；
- * 每轮条数有上限；取不走的推后下次可见时间；不会再被服务的由受理层收口。
+ * 每轮条数有上限；取不走的推后下次可见时间；不会再被服务的由受理层处理。
  *
  * <p>这里验的是分发器的控制流：一轮怎么分预算、拿到的结局怎么记数、放行的下一段怎么投。
  * 一条通知能不能取走由 {@link WaitGroupRecoveryIntake} 判定，它自己的行为在它自己的用例里量；
@@ -69,6 +69,7 @@ class DualPoolRecoveryDispatcherTest {
         store = new FakeWaitGroupStore();
         lenient().when(dispatcher.isReady()).thenReturn(true);
         lenient().when(ownership.requireIdentity()).thenReturn(new DeploymentIdentity(DEPLOYMENT_ID, GENERATION_ID));
+        lenient().when(ownership.currentDeploymentId()).thenReturn(DEPLOYMENT_ID);
         // 默认每轮给数据库补扫留 1 个名额，其余预算给内存提醒。
         recovery = new DualPoolRecoveryDispatcher(store, ownership, dispatcher, intake,
                 recoverySettings(BATCH, 500L, 5_000L, 4, 1, 1024), 1000L, new FrozenEffectiveSettings());
@@ -112,7 +113,7 @@ class DualPoolRecoveryDispatcherTest {
     @Test
     void foreignNotificationCannotUseScanBudgetOrWakeupToReachIntake() {
         store.addNotification(10L, "foreign-run", OffsetDateTime.now().minusSeconds(60),
-                "other-deployment", GENERATION_ID);
+                "other-deployment", "lane-other");
         store.addNotification(11L, RUN_ID, OffsetDateTime.now().minusSeconds(30));
         when(ownership.findOwnedRun(RUN_ID)).thenReturn(runningRun());
         when(ownership.findOwnedRun("foreign-run")).thenReturn(null);
@@ -165,7 +166,7 @@ class DualPoolRecoveryDispatcherTest {
         assertThat(recovery.snapshot()).containsEntry("recoveryDeferredTotal", 1L);
     }
 
-    /** 受理层收口了的通知：分发器不再推后、不再投递，只记一笔收口数。 */
+    /** 受理层处理了的通知：分发器不再推后、不再投递，只记一笔处理数。 */
     @Test
     void aNotificationThatWillNeverBeServedIsClosedAndNotDeferred() {
         store.addNotification(13L, "run-terminal", OffsetDateTime.now().minusSeconds(30));
@@ -404,7 +405,10 @@ class DualPoolRecoveryDispatcherTest {
         }
 
         private final Map<Long, RecoveryNotification> notifications = new LinkedHashMap<>();
-        private final Map<Long, DeploymentIdentity> notificationOwners = new LinkedHashMap<>();
+        private final Map<Long, OwnerIdentity> notificationOwners = new LinkedHashMap<>();
+
+        private record OwnerIdentity(String deploymentId, String laneTag) {
+        }
         private final List<Long> consumed = new ArrayList<>();
         private final List<Long> deferred = new ArrayList<>();
         private final List<Long> closed = new ArrayList<>();
@@ -423,11 +427,11 @@ class DualPoolRecoveryDispatcherTest {
         }
 
         void addNotification(long id, String runId, OffsetDateTime nextVisibleAt) {
-            addNotification(id, runId, nextVisibleAt, DEPLOYMENT_ID, GENERATION_ID);
+            addNotification(id, runId, nextVisibleAt, DEPLOYMENT_ID, null);
         }
 
         void addNotification(long id, String runId, OffsetDateTime nextVisibleAt,
-                             String deploymentId, String generationId) {
+                             String deploymentId, String laneTag) {
             RecoveryNotification notification = new RecoveryNotification();
             notification.setId(id);
             notification.setGroupId(77L);
@@ -437,12 +441,12 @@ class DualPoolRecoveryDispatcherTest {
             notification.setNextVisibleAt(nextVisibleAt);
             notification.setCreatedAt(OffsetDateTime.now().minusSeconds(30));
             notifications.put(id, notification);
-            notificationOwners.put(id, new DeploymentIdentity(deploymentId, generationId));
+            notificationOwners.put(id, new OwnerIdentity(deploymentId, laneTag));
         }
 
         @Override
         public List<WaitMember> scanDueMembers(OffsetDateTime now, int limit) {
-            // 成员结果接收不在这一组的用例范围里：给一个空扫描，够这个替身用。
+            // 成员结果接收不在这一组的用例里：给一个空扫描，够这个替身用。
             return List.of();
         }
 
@@ -478,14 +482,14 @@ class DualPoolRecoveryDispatcherTest {
 
         @Override
         public List<RecoveryNotification> scanDueRecoveryNotifications(String deploymentId,
-                                                                         String deploymentGenerationId, int limit) {
+                                                                         String laneTag, int limit) {
             lastScanLimit = limit;
             OffsetDateTime now = OffsetDateTime.now();
             return notifications.values().stream()
                     .filter(notification -> {
-                        DeploymentIdentity owner = notificationOwners.get(notification.getId());
+                        OwnerIdentity owner = notificationOwners.get(notification.getId());
                         return owner != null && deploymentId.equals(owner.deploymentId())
-                                && deploymentGenerationId.equals(owner.generationId());
+                                && java.util.Objects.equals(laneTag, owner.laneTag());
                     })
                     .filter(RecoveryNotification::consumable)
                     .filter(notification -> notification.getNextVisibleAt() == null

@@ -1,22 +1,6 @@
-[Unit]
-Description=AlphaFrog Beta deployment controller
-Wants=network-online.target
-Requires=docker.service
-After=network-online.target docker.service
-
-[Service]
-Type=simple
-User=alphafrog-beta
-Group=alphafrog-beta
-SupplementaryGroups=docker
-WorkingDirectory=/opt/alphafrog-beta/controller
-EnvironmentFile=/etc/alphafrog-beta/controller.env
-ExecStart=/usr/bin/java -jar /opt/alphafrog-beta/controller/betaDeploymentController.jar
-Restart=always
-RestartSec=5s
-StateDirectory=alphafrog-beta
-StateDirectoryMode=0700
-UMask=0077
-
-[Install]
-WantedBy=multi-user.target
+# 本文件曾安装为 /etc/systemd/system/alphafrog-beta-controller.service，
+# 用来启动仓库内 Java 模块 betaDeploymentController 生成的 jar。
+# 该模块已从仓库删除。测试机部署由宿主机编排器（接待命令 af-beta）执行，
+# 说明见 deploy/beta/controller-run.md、deploy/beta/af-beta-ssh-setup.md
+# 与 docker-compose.beta.yml。
+# 不要再安装本单元去启动 Java 控制器。

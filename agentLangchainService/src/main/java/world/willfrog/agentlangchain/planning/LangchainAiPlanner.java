@@ -18,15 +18,13 @@ import world.willfrog.agent.platform.service.AgentPromptService;
 import world.willfrog.agent.platform.service.ReactConversationContext;
 import world.willfrog.agent.workflow.PlanExecutionMode;
 import world.willfrog.agent.workflow.StructuredPlanningSupport;
-import world.willfrog.agentlangchain.acceptance.AcceptanceFixtureModelRegistry;
-import world.willfrog.agentlangchain.acceptance.FixtureCallIdentity;
+import world.willfrog.agentlangchain.extension.ModelCallIdentity;
+import world.willfrog.agentlangchain.extension.StageModelExtension;
 import world.willfrog.agentlangchain.prompt.ToolCapabilityPromptRenderer;
 import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 
@@ -64,6 +62,9 @@ public class LangchainAiPlanner {
     private RootTreeCallBudget rootTreeCallBudget;
     @Autowired
     private PlanningPromptPreparation promptPreparation;
+    /** 阶段模型扩展：普通构建里什么都不接管，带预置数据的 Run 按调用身份拿脚本模型。 */
+    @Autowired(required = false)
+    private StageModelExtension stageModelExtension = StageModelExtension.NONE;
 
     /**
      * 执行一次完整的 agent 规划，返回 Todo 计划。
@@ -256,7 +257,6 @@ public class LangchainAiPlanner {
                 );
                 return plan;
             } catch (StructuredPlanningSupport.StructuredPlanningException e) {
-                ModelSendBlocks.rethrowIfBlocked(e);
                 lastError = e;
                 log.warn(
                         "[LangchainAiPlanner] runId={} planning attempt {} failed: {} {}",
@@ -304,14 +304,14 @@ public class LangchainAiPlanner {
             List<PromptMessage> snapshot = List.of(PromptMessage.system(system), PromptMessage.user(userMessage));
             AgentContext.StructuredOutputSpec spec = AgentContext.getStructuredOutputSpec();
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-                // 每一次尝试单独建代理：模型要绑上这一轮的身份（夹具按调用身份发回合，身份里带尝试
+                // 每一次尝试单独建代理：模型要绑上这一轮的身份（预置数据按调用身份发回合，身份里带尝试
                 // 序号），第二次尝试才会拿到脚本里为它声明的那一份回复，而不是重放第一份。
                 LangchainPlannerAiService service =
                         ManagedPromptAiServices.withSystemMessage(
                                 dev.langchain4j.service.AiServices.builder(LangchainPlannerAiService.class)
                                 .chatModel(planningModel(request, attempt, "single"))
                                 .chatRequestTransformer(actual -> preparation().request(actual, snapshot, spec)), system).build();
-                try (ModelInputScope ignored = preparation().open(request.getPlanningEndpointName(), snapshot, spec)) {
+                try {
                     beforePlanningModelCall(request, attempt, "single");
                     LangchainTodoPlan plan = parseValidateTodoPlan(service.plan(userMessage.text()), mode, maxTodos,
                             descriptions.expectedToolsEnabled());
@@ -319,7 +319,6 @@ public class LangchainAiPlanner {
                             nvl(request.getRunId()), attempt, plan.getItems().size());
                     return plan;
                 } catch (StructuredPlanningSupport.StructuredPlanningException e) {
-                    ModelSendBlocks.rethrowIfBlocked(e);
                     lastError = e;
                     log.warn("[LangchainAiPlanner] runId={} legacy planning attempt {} failed: {} {}",
                             nvl(request.getRunId()), attempt, e.category(), e.getMessage());
@@ -332,7 +331,7 @@ public class LangchainAiPlanner {
     }
 
     /**
-     * 这次规划调用的模型：验收夹具的 Run 绑上这次调用的身份，普通 Run 原样返回。
+     * 这次规划调用的模型：验收预置数据的 Run 绑上这次调用的身份，普通 Run 原样返回。
      *
      * <p>身份里带计划代际、尝试序号与阶段（{@code strategy} / {@code todos} / {@code single}）：
      * 重试是新一代调用，拿脚本里为它声明的那一份回复；同一轮重做（进程重启）身份不变，拿回同一份。</p>
@@ -368,10 +367,8 @@ public class LangchainAiPlanner {
         AgentContext.StructuredOutputSpec spec = AgentContext.getStructuredOutputSpec();
         ChatRequest actual = preparation().request(ChatRequest.builder()
                 .messages(snapshot.stream().map(PromptMessage::message).toList()).build(), snapshot, spec);
-        try (ModelInputScope ignored = preparation().open(request.getPlanningEndpointName(), snapshot, spec)) {
-            beforePlanningModelCall(request, attempt, phase);
-            return planningModel(request, attempt, phase).chat(actual);
-        }
+        beforePlanningModelCall(request, attempt, phase);
+        return planningModel(request, attempt, phase).chat(actual);
     }
 
     private PlanningPromptPreparation preparation() {
@@ -380,9 +377,9 @@ public class LangchainAiPlanner {
         return promptPreparation;
     }
 
-    private static ChatModel planningModel(LangchainPlanningRequest request, int attempt, String phase) {
-        return AcceptanceFixtureModelRegistry.forCall(request.getModel(),
-                () -> FixtureCallIdentity.planning(request.getRunId(),
+    private ChatModel planningModel(LangchainPlanningRequest request, int attempt, String phase) {
+        return stageModelExtension.bindCall(request.getModel(),
+                () -> ModelCallIdentity.planning(request.getRunId(),
                         request.getPlanGeneration() == null ? 0 : Math.max(0, request.getPlanGeneration()),
                         attempt, phase));
     }

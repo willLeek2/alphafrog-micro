@@ -13,12 +13,9 @@ import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.docs.DocumentToolPromptPreparation;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
 
@@ -28,8 +25,7 @@ import java.util.Optional;
 @Component
 public class RereadToolHandler {
 
-    private static final int DEFAULT_RESULT_MAX_STRING_LENGTH = 2000;
-    private static final int DEFAULT_REREAD_MAX_LIMIT = 4000;
+    private static final int DEFAULT_REREAD_MAX_LIMIT = 30000;
 
     private final ToolOutputRefService toolOutputRefService;
     private final ObjectMapper objectMapper;
@@ -66,51 +62,36 @@ public class RereadToolHandler {
             @P(value = "可选偏移，默认 0；带 keyword 时表示从全文该字符下标起向后查找命中（续查传上次返回的 nextOffset），不带 keyword 时表示读取起始字符下标", required = false) Integer offset,
             @P(value = "可选读取长度，0 表示使用服务默认；带 keyword 时是本次返回文本的字符上限，容纳不下的命中窗口由下一次调用返回", required = false) Integer limit
     ) {
-        return rereadToolResultPrompt(rawRef, keyword, offset, limit).text();
+        return rereadInternal(rawRef, keyword, offset, limit);
     }
 
     public String reread(String rawRef, String keyword, Integer offset, Integer limit) {
-        return rereadToolResultPrompt(rawRef, keyword, offset, limit).text();
+        return rereadInternal(rawRef, keyword, offset, limit);
     }
 
-    public PromptText rereadToolResultPrompt(String rawRef, String keyword, Integer offset, Integer limit) {
+    private String rereadInternal(String rawRef, String keyword, Integer offset, Integer limit) {
         if (rawRef == null || rawRef.isBlank()) {
-            return fail("INVALID_ARGUMENT", "rawRef is required", Map.of(), List.of());
+            return fail("INVALID_ARGUMENT", "rawRef is required", Map.of());
         }
         int safeOffset = offset == null ? 0 : Math.max(0, offset);
         int safeLimit = limit == null ? 0 : Math.max(0, limit);
         if (keyword == null || keyword.isBlank()) {
-            int minUsefulLimit = effectiveRangeMinLimitWithoutKeyword();
             int maxRangeLimit = effectiveRangeMaxLimit();
             int effectiveLimit = safeLimit <= 0 ? effectiveRereadMaxLimit() : safeLimit;
-            if (effectiveLimit < minUsefulLimit) {
-                PromptText message = policy("rereadRangeTooSmallMessage", Map.of());
-                PromptText hint = policy("rereadRangeTooSmallHint", Map.of("minimumInclusive", String.valueOf(minUsefulLimit)));
-                return fail("LIMIT_TOO_SMALL_WITHOUT_KEYWORD", message.text(),
-                        Map.of("requestedLimit", safeLimit, "effectiveLimit", effectiveLimit,
-                                "minimumInclusive", minUsefulLimit, "hint", hint.text()),
-                        PromptText.concat(message, hint).sources());
-            }
             if (effectiveLimit > maxRangeLimit) {
-                PromptText message = policy("rereadRangeTooLargeMessage", Map.of());
-                return fail("LIMIT_TOO_LARGE_WITHOUT_KEYWORD", message.text(),
-                        Map.of("requestedLimit", effectiveLimit, "maximumInclusive", maxRangeLimit), message.sources());
+                return fail("LIMIT_TOO_LARGE_WITHOUT_KEYWORD", policy("rereadRangeTooLargeMessage", Map.of()),
+                        Map.of("requestedLimit", effectiveLimit, "maximumInclusive", maxRangeLimit));
             }
         } else {
             int kwMax = effectiveKeywordMaxLimit();
             int effectiveLimit = safeLimit <= 0 ? kwMax : safeLimit;
             if (effectiveLimit > kwMax) {
-                PromptText message = policy("rereadKeywordTooLargeMessage", Map.of());
-                return fail("LIMIT_TOO_LARGE_WITH_KEYWORD", message.text(),
-                        Map.of("requestedLimit", safeLimit, "maximumInclusive", kwMax), message.sources());
+                return fail("LIMIT_TOO_LARGE_WITH_KEYWORD", policy("rereadKeywordTooLargeMessage", Map.of()),
+                        Map.of("requestedLimit", safeLimit, "maximumInclusive", kwMax));
             }
             safeLimit = effectiveLimit;
         }
         ToolOutputReadResult read = readRawRef(rawRef, safeOffset, safeLimit, keyword);
-        if (read == null || read.getContentPrompt() == null
-                || !Objects.equals(read.getContent(), read.getContentPrompt().text())) {
-            throw DocumentToolPromptPreparation.missing("工具旧输出缺少与本次片段一致的原指令来源");
-        }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("rawRef", rawRef);
         data.put("content", read.getContent());
@@ -124,7 +105,7 @@ public class RereadToolHandler {
                 data.put("hitCount", read.getHitCount());
             }
         }
-        return ok(data, read.getContentPrompt().sources());
+        return ok(data);
     }
 
     private ToolOutputReadResult readRawRef(String rawRef, int offset, int limit, String keyword) {
@@ -142,22 +123,22 @@ public class RereadToolHandler {
         return rawRef != null && rawRef.matches("raw_ref_\\d{3}");
     }
 
-    private PromptText policy(String fragment, Map<String, String> values) {
+    private String policy(String fragment, Map<String, String> values) {
         if (promptPreparation == null) {
             throw DocumentToolPromptPreparation.missing("工具重读建议缺少原根正文读取组件");
         }
-        return promptPreparation.policy(fragment, values);
+        return promptPreparation.policy(fragment, values).text();
     }
 
-    private PromptText ok(Map<String, Object> data, List<PromptVersionSource> sources) {
+    private String ok(Map<String, Object> data) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("ok", true);
         payload.put("tool", "rereadToolResult");
         payload.put("data", data);
-        return DocumentToolPromptPreparation.envelope(objectMapper, payload, sources);
+        return DocumentToolPromptPreparation.envelope(objectMapper, payload, List.of()).text();
     }
 
-    private PromptText fail(String code, String message, Map<String, Object> details, List<PromptVersionSource> sources) {
+    private String fail(String code, String message, Map<String, Object> details) {
         Map<String, Object> err = new LinkedHashMap<>();
         err.put("code", code);
         err.put("message", message);
@@ -168,16 +149,7 @@ public class RereadToolHandler {
         payload.put("tool", "rereadToolResult");
         payload.put("data", Map.of());
         payload.put("error", err);
-        return DocumentToolPromptPreparation.envelope(objectMapper, payload, sources);
-    }
-
-    private int effectiveResultMaxStringLength() {
-        return localConfigLoader.flatMap(AgentLlmLocalConfigLoader::current)
-                .map(AgentLlmProperties::getTools)
-                .map(AgentLlmProperties.Tools::getResult)
-                .map(AgentLlmProperties.ToolResult::getMaxStringLength)
-                .filter(v -> v != null && v > 0)
-                .orElse(DEFAULT_RESULT_MAX_STRING_LENGTH);
+        return DocumentToolPromptPreparation.envelope(objectMapper, payload, List.of()).text();
     }
 
     private int effectiveRereadMaxLimit() {
@@ -207,12 +179,4 @@ public class RereadToolHandler {
                 .orElse(effectiveRereadMaxLimit());
     }
 
-    private int effectiveRangeMinLimitWithoutKeyword() {
-        return localConfigLoader.flatMap(AgentLlmLocalConfigLoader::current)
-                .map(AgentLlmProperties::getTools)
-                .map(AgentLlmProperties.Tools::getReread)
-                .map(AgentLlmProperties.ToolReread::getRangeMinLimitWithoutKeyword)
-                .filter(v -> v != null && v > 0)
-                .orElse(effectiveResultMaxStringLength() / 2 + 1);
-    }
 }

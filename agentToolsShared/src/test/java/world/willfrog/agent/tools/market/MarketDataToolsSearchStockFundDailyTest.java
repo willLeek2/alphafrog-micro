@@ -3,11 +3,15 @@ package world.willfrog.agent.tools.market;
 import static world.willfrog.agent.tools.support.ToolPromptTestFixture.configure;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
@@ -35,9 +39,12 @@ import world.willfrog.alphafrogmicro.domestic.idl.ListedAssetInfoItem;
 import world.willfrog.alphafrogmicro.domestic.idl.ListedAssetInfoResponse;
 import world.willfrog.alphafrogmicro.domestic.idl.ListedAssetSearchResponse;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.StringJoiner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -74,6 +81,9 @@ class MarketDataToolsSearchStockFundDailyTest {
     private DatasetRegistry datasetRegistry;
     private MarketDataTools tools;
 
+    @TempDir
+    Path tempDir;
+
     @BeforeEach
     void setUp() {
         stockService = mock(DomesticStockService.class);
@@ -93,6 +103,34 @@ class MarketDataToolsSearchStockFundDailyTest {
         ReflectionTestUtils.setField(tools, "domesticIndexService", indexService);
         ReflectionTestUtils.setField(tools, "domesticListedAssetService", listedAssetService);
         ReflectionTestUtils.setField(tools, "swIndustryMemberDao", mock(SwIndustryMemberDao.class));
+    }
+
+    @AfterEach
+    void clearAgentContext() {
+        AgentContext.clear();
+    }
+
+    private Path writeDailyCsv(String fileName, int totalRows) throws Exception {
+        Path csv = tempDir.resolve(fileName);
+        StringJoiner lines = new StringJoiner("\n");
+        lines.add(String.join(",", DAILY_HEADERS));
+        for (int i = 0; i < totalRows; i++) {
+            lines.add("000001.SZ," + (20240102L + i) + ",10,11,9,10.2,10,0.2,2.0,100,200");
+        }
+        Files.writeString(csv, lines + "\n");
+        return csv;
+    }
+
+    private DatasetRegistry.DatasetMeta reusedMeta(String datasetId, String fileName, int totalRows) {
+        return DatasetRegistry.DatasetMeta.builder()
+                .datasetId(datasetId)
+                .startDate("20240101")
+                .endDate("20240630")
+                .rowCount(totalRows)
+                .path(tempDir.toString())
+                .dataFileName(fileName)
+                .columns(DAILY_HEADERS)
+                .build();
     }
 
     private Map<String, Object> parse(String json) throws Exception {
@@ -228,7 +266,7 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(4, ((Number) details.get("actual_items")).intValue());
         assertEquals(3, ((Number) details.get("max_items")).intValue());
         assertEquals(List.of("平安银行", "贵州茅台", "万科A", "招商银行"), details.get("requested_values"));
-        assertEquals("Call checkParallelLimits before batching, then split the request into batches no larger than max_items.",
+        assertEquals("The market tools split oversized batches internally. Do not call a separate limits-query tool first; keep each request within the tool's own batch capacity.",
                 details.get("hint"));
         verify(stockService, never()).searchStock(any());
     }
@@ -417,6 +455,92 @@ class MarketDataToolsSearchStockFundDailyTest {
     }
 
     @Test
+    void stockDailyDatasetReuseReadsPreviewRowsFromPersistedCsv() throws Exception {
+        enableDataset();
+        int totalRows = MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1;
+        writeDailyCsv("000001.SZ.csv", totalRows);
+        when(datasetRegistry.findReusable(any(), any(), any(), any(), any()))
+                .thenReturn(Optional.of(reusedMeta("ds-reuse-preview", "000001.SZ.csv", totalRows)));
+
+        Map<String, Object> response = parse(tools.getStockDaily("000001.SZ", "20240101", "20240630", null));
+
+        assertEquals(Boolean.TRUE, response.get("ok"));
+        Map<String, Object> data = dataOf(response);
+        assertEquals("reused", data.get("source"));
+        assertEquals(Boolean.TRUE, data.get("cache_hit"));
+        assertEquals(totalRows, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = listOfMaps(data.get("preview_rows"));
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size());
+        assertEquals("000001.SZ", preview.get(0).get("ts_code"));
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        assertEquals(20240111L, ((Number) preview.get(9).get("trade_date")).longValue());
+        assertFalse(preview.stream().anyMatch(item ->
+                Long.valueOf(20240102L + MarketDataTools.DAILY_PREVIEW_ROW_LIMIT).equals(
+                        ((Number) item.get("trade_date")).longValue())));
+        verify(stockService, never()).getStockDailyByTsCodeAndDateRange(any());
+    }
+
+    @Test
+    void stockDailyDatasetReuseReadsAllPreviewRowsWhenAtMost100() throws Exception {
+        enableDataset();
+        int totalRows = MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT;
+        writeDailyCsv("000001.SZ.csv", totalRows);
+        when(datasetRegistry.findReusable(any(), any(), any(), any(), any()))
+                .thenReturn(Optional.of(reusedMeta("ds-reuse-full", "000001.SZ.csv", totalRows)));
+
+        Map<String, Object> response = parse(tools.getStockDaily("000001.SZ", "20240101", "20240630", null));
+
+        assertEquals(Boolean.TRUE, response.get("ok"));
+        Map<String, Object> data = dataOf(response);
+        assertEquals("reused", data.get("source"));
+        assertEquals(totalRows, ((Number) data.get("rows")).intValue());
+        List<Map<String, Object>> preview = listOfMaps(data.get("preview_rows"));
+        assertEquals(totalRows, preview.size());
+        assertEquals(20240102L, ((Number) preview.get(0).get("trade_date")).longValue());
+        assertEquals(20240102L + totalRows - 1, ((Number) preview.get(totalRows - 1).get("trade_date")).longValue());
+        verify(stockService, never()).getStockDailyByTsCodeAndDateRange(any());
+    }
+
+    @Test
+    void stockDailyReturnsAgentRunDatasetIdWhenRegistryHasNumber() throws Exception {
+        enableDataset();
+        AgentContext.setRunId("run-preview-number");
+        AgentRunDatasetRegistry runRegistry = mock(AgentRunDatasetRegistry.class);
+        when(runRegistry.resolveDatasetNumber("run-preview-number", "ds-reuse-preview"))
+                .thenReturn(Optional.of(1));
+        ReflectionTestUtils.setField(tools, "agentRunDatasetRegistry", runRegistry);
+        writeDailyCsv("000001.SZ.csv", MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1);
+        when(datasetRegistry.findReusable(any(), any(), any(), any(), any()))
+                .thenReturn(Optional.of(reusedMeta(
+                        "ds-reuse-preview", "000001.SZ.csv", MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1)));
+
+        Map<String, Object> data = dataOf(parse(tools.getStockDaily("000001.SZ", "20240101", "20240630", null)));
+
+        assertEquals("ds-reuse-preview", data.get("dataset_id"));
+        assertEquals(1, ((Number) data.get("agent_run_dataset_id")).intValue());
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, listOfMaps(data.get("preview_rows")).size());
+    }
+
+    @Test
+    void stockDailyOmitsAgentRunDatasetIdWhenNumberMissing() throws Exception {
+        enableDataset();
+        AgentContext.setRunId("run-preview-number");
+        AgentRunDatasetRegistry runRegistry = mock(AgentRunDatasetRegistry.class);
+        when(runRegistry.resolveDatasetNumber("run-preview-number", "ds-reuse-preview"))
+                .thenReturn(Optional.empty());
+        ReflectionTestUtils.setField(tools, "agentRunDatasetRegistry", runRegistry);
+        writeDailyCsv("000001.SZ.csv", MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1);
+        when(datasetRegistry.findReusable(any(), any(), any(), any(), any()))
+                .thenReturn(Optional.of(reusedMeta(
+                        "ds-reuse-preview", "000001.SZ.csv", MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1)));
+
+        Map<String, Object> data = dataOf(parse(tools.getStockDaily("000001.SZ", "20240101", "20240630", null)));
+
+        assertEquals("ds-reuse-preview", data.get("dataset_id"));
+        assertFalse(data.containsKey("agent_run_dataset_id"));
+    }
+
+    @Test
     void stockDailyMissFetchesWritesAndRegistersDataset() throws Exception {
         enableDataset();
         when(datasetRegistry.findReusable(any(), any(), any(), any(), any())).thenReturn(Optional.empty());
@@ -436,7 +560,9 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(List.of("ds-new-1"), data.get("dataset_ids"));
         assertEquals(1, ((Number) data.get("rows")).intValue());
         assertEquals(DAILY_HEADERS, data.get("fields"));
-        assertFalse(data.containsKey("preview_rows"), "created 路径不输出 preview_rows");
+        List<Map<String, Object>> preview = listOfMaps(data.get("preview_rows"));
+        assertEquals(1, preview.size(), "不超过 100 行时 created 路径带上全部数据行");
+        assertEquals("000001.SZ", preview.get(0).get("ts_code"));
         ArgumentCaptor<DomesticStockDailyByTsCodeAndDateRangeRequest> captor =
                 ArgumentCaptor.forClass(DomesticStockDailyByTsCodeAndDateRangeRequest.class);
         verify(stockService).getStockDailyByTsCodeAndDateRange(captor.capture());
@@ -455,8 +581,8 @@ class MarketDataToolsSearchStockFundDailyTest {
     void stockDailyInlinePreviewCapWhenWriterDisabled() throws Exception {
         DomesticStockDailyByTsCodeAndDateRangeResponse.Builder builder =
                 DomesticStockDailyByTsCodeAndDateRangeResponse.newBuilder();
-        for (int i = 0; i < 21; i++) {
-            builder.addItems(dailyItem("000001.SZ", 20240102L, 10.2));
+        for (int i = 0; i < MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1; i++) {
+            builder.addItems(dailyItem("000001.SZ", 20240102L + i, 10.2));
         }
         when(stockService.getStockDailyByTsCodeAndDateRange(any())).thenReturn(builder.build());
 
@@ -468,14 +594,17 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(Boolean.FALSE, data.get("cache_hit"));
         assertEquals("", data.get("dataset_id"), "writer 禁用时 dataset_id 为空串");
         assertEquals(List.of(), data.get("dataset_ids"), "空 dataset_id 时 dataset_ids 为空列表");
-        assertEquals(21, ((Number) data.get("rows")).intValue());
+        assertEquals(MarketDataTools.DAILY_FULL_BODY_ROW_LIMIT + 1, ((Number) data.get("rows")).intValue());
         assertEquals(DAILY_HEADERS, data.get("fields"));
         List<Map<String, Object>> preview = listOfMaps(data.get("preview_rows"));
-        assertEquals(20, preview.size(), "inline 预览上限 20 条");
+        assertEquals(MarketDataTools.DAILY_PREVIEW_ROW_LIMIT, preview.size(), "超过 100 行时 preview_rows 长度为 10");
         Map<String, Object> row = preview.get(0);
-        assertEquals(2, row.size(), "inline 预览行只含 trade_date 与 close 两个字段");
+        assertEquals("000001.SZ", row.get("ts_code"));
         assertEquals(20240102L, ((Number) row.get("trade_date")).longValue());
         assertEquals(10.2, ((Number) row.get("close")).doubleValue(), 1e-9);
+        assertFalse(preview.stream().anyMatch(item ->
+                Long.valueOf(20240102L + MarketDataTools.DAILY_PREVIEW_ROW_LIMIT).equals(
+                        ((Number) item.get("trade_date")).longValue())));
     }
 
     @Test
@@ -491,7 +620,7 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(3, ((Number) details.get("actual_items")).intValue());
         assertEquals(2, ((Number) details.get("max_items")).intValue());
         assertEquals(List.of("000001.SZ", "600519.SH", "000300.SH"), details.get("requested_values"));
-        assertEquals("Call checkParallelLimits before batching, then split the request into batches no larger than max_items.",
+        assertEquals("The market tools split oversized batches internally. Do not call a separate limits-query tool first; keep each request within the tool's own batch capacity.",
                 details.get("hint"));
         verify(stockService, never()).getStockDailyByTsCodeAndDateRange(any());
     }

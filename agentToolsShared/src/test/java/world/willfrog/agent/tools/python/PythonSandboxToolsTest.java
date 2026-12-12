@@ -6,10 +6,20 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import org.mockito.ArgumentCaptor;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
+import world.willfrog.agent.platform.dataanalysis.DataAnalysisTerminalRecorder;
+import world.willfrog.agent.platform.debug.DebugObservabilityService;
+import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
+import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
+import world.willfrog.agent.platform.wait.WaitGroupStore;
+import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
+import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.ExecuteResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.GetTaskResultRequest;
@@ -19,13 +29,18 @@ import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.TaskStatusResponse;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -45,21 +60,18 @@ import static org.mockito.Mockito.when;
  *   <li>CSV 占位符 /__AF_INPUT__/ 在 CSV 内容中</li>
  * </ul>
  */
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class PythonSandboxToolsTest {
 
     private PythonSandboxTools tools;
     private PythonSandboxService sandboxService;
     private AgentRunDatasetRegistry registry;
-    private final ObjectMapper mapper = new ObjectMapper();
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir;
+    private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
 
     @BeforeEach
     void setUp() {
         tools = configure(new PythonSandboxTools(mapper));
-        world.willfrog.agent.platform.service.PythonRiskReviewService review =
-                mock(world.willfrog.agent.platform.service.PythonRiskReviewService.class);
-        org.springframework.test.util.ReflectionTestUtils.setField(tools, "pythonRiskReviewService", review);
-        when(review.evaluate(any(), any(), any())).thenReturn(
-                new world.willfrog.agent.platform.service.PythonRiskReviewService.Evaluation(true, null, false));
         sandboxService = mock(PythonSandboxService.class);
         registry = mock(AgentRunDatasetRegistry.class);
         // executePython 是实例方法，registry 通过 setter 注入（业务路径是 Spring @Autowired(required=false)）
@@ -69,18 +81,58 @@ class PythonSandboxToolsTest {
             java.lang.reflect.Field f = PythonSandboxTools.class.getDeclaredField("pythonSandboxService");
             f.setAccessible(true);
             f.set(tools, sandboxService);
-            // 本测试类锁定的是旧的 run-level dataset/manifest 编号翻译，不验证 D13/D14 容量接线。
-            // 生产默认仍然 fail-closed；这里只在测试夹具中显式开启非生产兼容路径，
-            // 避免缺少容量组件时在调用 CSV/挂载断言之前被新门禁拒绝。
-            java.lang.reflect.Field legacy = PythonSandboxTools.class
-                    .getDeclaredField("allowLegacyWithoutCapacity");
-            legacy.setAccessible(true);
-            legacy.setBoolean(tools, true);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+        // 账本删除后框架自己生成 PREPARING 档位凭证；这里只挂成员存储、终态记录器与档位阈值配置。
+        WaitGroupStore members = mock(WaitGroupStore.class);
+        when(members.recordMemberPreparing(anyLong(), anyString(), anyString(), anyString()))
+                .thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "waitGroupStore", members);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "dataAnalysisTerminalRecorder", mock(DataAnalysisTerminalRecorder.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "dataAnalysisCapacityProperties", new DataAnalysisCapacityProperties());
         AgentContext.setRunId("run-test");
         AgentContext.setToolCallId("legacy-fixture-call");
+    }
+
+    /** 真数据集：容量规划需要行数/字节/列这些公开元数据，缺了会在建任务前被拒绝。 */
+    private AgentRunDatasetEntry datasetEntry(int number, String originalId, String fileName) throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createDirectories(tempDir.resolve(originalId));
+        java.nio.file.Path file = dir.resolve(fileName);
+        java.nio.file.Files.writeString(file, "id\n1\n");
+        String stem = fileName.substring(0, fileName.lastIndexOf('.'));
+        java.nio.file.Files.writeString(dir.resolve(stem + ".meta.json"),
+                "{\"rowCount\":1,\"bytes\":2,\"columns\":[\"id\"]}");
+        return AgentRunDatasetEntry.forDataset(number, originalId, file.toString(), "000300.SH", fileName);
+    }
+
+    private AgentRunDatasetEntry manifestEntry(int number, String originalId, String fileName,
+                                               java.util.List<String> related) throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createDirectories(tempDir.resolve("mf-" + originalId));
+        java.nio.file.Path file = dir.resolve(fileName);
+        java.nio.file.Files.writeString(file, "{}");
+        java.nio.file.Files.writeString(dir.resolve("meta.json"),
+                "{\"rowCount\":1,\"bytes\":2,\"columns\":[\"id\"]}");
+        return AgentRunDatasetEntry.forManifest(number, originalId, file.toString(), "UNCERTAIN", fileName, related);
+    }
+
+    /**
+     * 第二版只有成员派发这一条路：成功路径不再返回结果，而是把后台任务交出去并抛挂起信号。
+     * 这里装好成员上下文（身份与工具推导的一致），测试继续断言交给沙箱的请求内容。
+     */
+    private void executeAsMember(String code, String datasetIds, String manifestIds, Integer timeout) {
+        DataAnalysisOperationIdentity identity =
+                new DataAnalysisOperationIdentity("run-test", "legacy-fixture-call", 1);
+        WaitGroupMemberExecutionContext.Snapshot member = new WaitGroupMemberExecutionContext.Snapshot(
+                "run-test", 77L, "member-1", 0, "legacy-fixture-call", identity.operationId(), "segment");
+        try (WaitGroupMemberExecutionContext.Scope ignored =
+                     WaitGroupMemberExecutionContext.install(member)) {
+            assertThrows(WaitGroupMemberPendingException.class,
+                    () -> tools.executePython(code, datasetIds, manifestIds, null, timeout));
+        }
     }
 
     @AfterEach
@@ -133,24 +185,22 @@ class PythonSandboxToolsTest {
         assertEquals(3, details.path("illegal_dataset_refs").size());
         assertEquals(1, details.path("legal_dataset_numbers").get(0).asInt());
         assertEquals(1, details.path("legal_manifest_numbers").get(0).asInt());
-        // input "abc" → reason not_an_integer
-        boolean sawNotInt = false;
+        // input "abc" 不是整数也不是已登记 originalId → no_dataset_with_this_original_id
+        boolean sawOriginalMiss = false;
         for (JsonNode ref : details.path("illegal_dataset_refs")) {
             if ("abc".equals(ref.path("input").asText())) {
-                assertEquals("not_an_integer", ref.path("reason").asText());
-                sawNotInt = true;
+                assertEquals("no_dataset_with_this_original_id", ref.path("reason").asText());
+                sawOriginalMiss = true;
             }
         }
-        assertTrue(sawNotInt, "abc 应当标记为 not_an_integer");
+        assertTrue(sawOriginalMiss, "abc 应当标记为 no_dataset_with_this_original_id");
         verify(sandboxService, never()).createTask(any());
     }
 
     @Test
     void validRunLevelNumbersShouldInjectCsvAndCallSandbox() throws Exception {
-        AgentRunDatasetEntry ds = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry mf = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1"));
+        AgentRunDatasetEntry ds = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry mf = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -175,9 +225,8 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class))).thenReturn(doneStatus);
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
-        // caller 传 dataset 编号 1 + manifest 编号 1（Q4 拍板：两个独立空间都从 1 开始）
-        String result = tools.executePython("print('hi')", "1", "1", null, 5);
-        assertNotNull(result);
+        // caller 传 dataset 编号 1 + manifest 编号 1（Q4 结论：两个独立空间都从 1 开始）
+        executeAsMember("print('hi')", "1", "1", 5);
 
         // 抓 createTask 的入参验证 CSV 注入
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
@@ -204,11 +253,11 @@ class PythonSandboxToolsTest {
         assertTrue(hasRunLevelNumber,
                 "pathManifestCsv related_dataset_ids 应该是 run-level number; got: " + mfCsv);
 
-        // datasetId (旧字段) 取第一个 mount 的 originalId = ds-a
-        assertEquals("ds-a", sent.getDatasetId());
+        // 协议里不再有 datasetId（单数）字段：首个 mount 的 originalId
+        // 就是 datasetIds 列表首项。
         // datasetIds (list) 含 caller 显式选中的 ds-a + m-x (manifest 也会被 mount)
         // m-x 是 sandbox 内 cross-ref 用，走 pathManifestCsv
-        assertTrue(sent.getDatasetIdsList().contains("ds-a"));
+        assertEquals("ds-a", sent.getDatasetIdsList().get(0));
     }
 
     @Test
@@ -245,12 +294,10 @@ class PythonSandboxToolsTest {
 
     @Test
     void manifestIdsOnlyShouldResolveManifestAndItsRelatedDatasets() throws Exception {
-        // round 4 (Option A 拍板): dataset_ids=null + manifest_ids="1" → manifest 1
+        // Option A: dataset_ids=null + manifest_ids="1" → manifest 1
         // 隐式带其 member dataset 1 (run-level number space, spec §A.4) 一同 mount + 写入 paths_dataset.csv
-        AgentRunDatasetEntry ds1 = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry mf1 = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1"));
+        AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -270,8 +317,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
         // 只传 manifest_ids="1", 不传 dataset_ids
-        String result = tools.executePython("print('m')", null, "1", null, null);
-        assertNotNull(result);
+        executeAsMember("print('m')", null, "1", null);
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());
@@ -288,20 +334,18 @@ class PythonSandboxToolsTest {
         assertTrue(mfCsv.contains("m-x"),
                 "pathManifestCsv 应含 m-x; got: " + mfCsv);
 
-        // datasetId (旧字段) 取第一个 mount 的 originalId，仍是 manifest 的 m-x
-        assertEquals("m-x", sent.getDatasetId());
+        // 协议里不再有 datasetId（单数）字段：首个 mount 的 originalId
+        //（仍是 manifest 的 m-x）就是 datasetIds 列表首项。
         // datasetIds 包含 manifest + 其 member datasets
-        assertTrue(sent.getDatasetIdsList().contains("m-x"));
+        assertEquals("m-x", sent.getDatasetIdsList().get(0));
         assertTrue(sent.getDatasetIdsList().contains("ds-a"));
     }
 
     @Test
     void bothDatasetAndManifestIdsShouldBeIndependent() throws Exception {
         // MF1: dataset_ids="1" + manifest_ids="1" 都传 → 两个空间独立解析
-        AgentRunDatasetEntry ds1 = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry mf1 = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1"));
+        AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -321,8 +365,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
         // dataset_ids="1" 和 manifest_ids="1" 都传
-        String result = tools.executePython("print('b')", "1", "1", null, null);
-        assertNotNull(result);
+        executeAsMember("print('b')", "1", "1", null);
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());
@@ -362,18 +405,15 @@ class PythonSandboxToolsTest {
         verify(sandboxService, never()).createTask(any());
     }
 
-    // ====== 260623-harness-optimization-02 round 4 (Option A 拍板) ======
+    // ====== 260623-harness-optimization-02 Option A ======
 
     @Test
     void manifestOnlyWithMultipleMembersShouldMountAll() throws Exception {
         // manifest 1 包含 2 个 member datasets (run-level number 1 + 2)，
         // pathsDatasetCsv 应该有 2 个数据行，datasetIds 包含全部
-        AgentRunDatasetEntry ds1 = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry ds2 = AgentRunDatasetEntry.forDataset(
-                2, "ds-b", "/p/ds-b", "000300.SH", "b.csv");
-        AgentRunDatasetEntry mf1 = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1", "2"));
+        AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry ds2 = datasetEntry(2, "ds-b", "b.csv");
+        AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1", "2"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1, 2));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -393,8 +433,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class))).thenReturn(doneStatus);
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
-        String result = tools.executePython("print('m')", null, "1", null, null);
-        assertNotNull(result);
+        executeAsMember("print('m')", null, "1", null);
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());
@@ -406,18 +445,17 @@ class PythonSandboxToolsTest {
         assertTrue(sent.getDatasetIdsList().contains("m-x"));
         assertTrue(sent.getDatasetIdsList().contains("ds-a"));
         assertTrue(sent.getDatasetIdsList().contains("ds-b"));
-        // primaryOriginalId 仍是 manifest (first explicit)
-        assertEquals("m-x", sent.getDatasetId());
+        // 协议里不再有 datasetId（单数）字段：primary（首个显式选中项，
+        // 这里是 manifest 的 m-x）就是 datasetIds 列表首项。
+        assertEquals("m-x", sent.getDatasetIdsList().get(0));
     }
 
     @Test
     void datasetAndManifestIdsWithMemberOverlapShouldNotDoubleMount() throws Exception {
         // dataset_ids="1" 显式选 ds1; manifest_ids="1" 显式选 mf1, mf1.related_dataset_ids 含 "1"
         // → ds1 不能在 mount 列表出现两次
-        AgentRunDatasetEntry ds1 = AgentRunDatasetEntry.forDataset(
-                1, "ds-a", "/p/ds-a", "000300.SH", "a.csv");
-        AgentRunDatasetEntry mf1 = AgentRunDatasetEntry.forManifest(
-                1, "m-x", "/p/m-x", "UNCERTAIN", "manifest.json", List.of("1"));
+        AgentRunDatasetEntry ds1 = datasetEntry(1, "ds-a", "a.csv");
+        AgentRunDatasetEntry mf1 = manifestEntry(1, "m-x", "manifest.json", List.of("1"));
 
         when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
         when(registry.listManifestNumbers("run-test")).thenReturn(List.of(1));
@@ -436,8 +474,7 @@ class PythonSandboxToolsTest {
         when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class))).thenReturn(doneStatus);
         when(sandboxService.getTaskResult(any(GetTaskResultRequest.class))).thenReturn(resultResp);
 
-        String result = tools.executePython("print('d')", "1", "1", null, null);
-        assertNotNull(result);
+        executeAsMember("print('d')", "1", "1", null);
 
         ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
         verify(sandboxService, times(1)).createTask(captor.capture());
@@ -494,5 +531,104 @@ class PythonSandboxToolsTest {
         assertFalse(root.path("ok").asBoolean());
         assertEquals("MANIFEST_MEMBERS_UNAVAILABLE", root.path("error").path("code").asText());
         verify(sandboxService, never()).createTask(any());
+    }
+
+    @Test
+    void originalDatasetIdMountsWithoutLoadToolGuide() throws Exception {
+        String originalId = "stock_daily-000001.SZ-20240101-20240105-abcd1234";
+        AgentRunDatasetEntry ds = datasetEntry(1, originalId, "a.csv");
+        when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
+        when(registry.listManifestNumbers("run-test")).thenReturn(List.of());
+        when(registry.snapshot("run-test"))
+                .thenReturn(new world.willfrog.agent.workflow.AgentRunDatasetSnapshot(
+                        List.of(ds), List.of()));
+        ExecuteResponse createResp = ExecuteResponse.newBuilder().setTaskId("task-oid").build();
+        when(sandboxService.createTask(any())).thenReturn(createResp);
+        when(sandboxService.getTaskStatus(any(GetTaskStatusRequest.class)))
+                .thenReturn(TaskStatusResponse.newBuilder().setStatus("SUCCEEDED").build());
+        when(sandboxService.getTaskResult(any(GetTaskResultRequest.class)))
+                .thenReturn(TaskResultResponse.newBuilder()
+                        .setExitCode(0).setStdout("ok").setStderr("")
+                        .setDatasetDir("/sandbox/runs/task-oid/input").build());
+
+        world.willfrog.agent.tools.docs.LoadToolGuideTool loadToolGuide =
+                mock(world.willfrog.agent.tools.docs.LoadToolGuideTool.class);
+        executeAsMember("print('oid')", originalId, null, null);
+
+        ArgumentCaptor<ExecuteRequest> captor = ArgumentCaptor.forClass(ExecuteRequest.class);
+        verify(sandboxService, times(1)).createTask(captor.capture());
+        assertEquals(originalId, captor.getValue().getDatasetIdsList().get(0));
+        verify(loadToolGuide, never()).loadToolGuide(anyString());
+        verify(loadToolGuide, times(0)).loadToolGuide(anyString());
+    }
+
+    @Test
+    void firstMountFailureReportsToolTotalWithResolutionCode() throws Exception {
+        when(registry.listDatasetNumbers("run-test")).thenReturn(List.of());
+        when(registry.listManifestNumbers("run-test")).thenReturn(List.of());
+        when(registry.snapshot("run-test")).thenReturn(AgentRunDatasetSnapshot.empty());
+        DebugObservabilityService observability = enableObservability();
+
+        String result = tools.executePython("print(1)", "ds_unwired_channel", null, null, null);
+        JsonNode root = mapper.readTree(result);
+        assertFalse(root.path("ok").asBoolean(), root.toString());
+        assertEquals("PLATFORM_OBJECT_CHANNEL_UNAVAILABLE", root.path("error").path("code").asText());
+
+        Map<String, Object> total = toolTotalPayload(observability);
+        assertEquals("ERROR", total.get("status"));
+        assertEquals("PLATFORM_OBJECT_CHANNEL_UNAVAILABLE", total.get("errorCategory"),
+                "首次挂载失败应上报与错误信封一致的错误码");
+        verify(sandboxService, never()).createTask(any());
+    }
+
+    @Test
+    void uncachedPlatformObjectMissingFileReturnsRemountHintAtToolLayer() throws Exception {
+        java.nio.file.Path uncachedCsv = tempDir.resolve("platform_objects").resolve("ds_big")
+                .resolve("uncached-aaaa").resolve("data.csv");
+        java.nio.file.Files.createDirectories(uncachedCsv.getParent());
+        AgentRunDatasetEntry entry = AgentRunDatasetEntry.forPlatformObject(
+                1, "ds_big", uncachedCsv.toString(), "UNCERTAIN", "data.csv");
+        when(registry.listDatasetNumbers("run-test")).thenReturn(List.of(1));
+        when(registry.listManifestNumbers("run-test")).thenReturn(List.of());
+        when(registry.findDatasetByNumber("run-test", 1)).thenReturn(Optional.of(entry));
+        when(registry.snapshot("run-test"))
+                .thenReturn(new AgentRunDatasetSnapshot(List.of(entry), List.of()));
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "platformObjectContentCache", mock(PlatformObjectContentCache.class));
+        DebugObservabilityService observability = enableObservability();
+
+        String result = tools.executePython("print(1)", "1", null, null, null);
+        JsonNode root = mapper.readTree(result);
+        assertFalse(root.path("ok").asBoolean(), root.toString());
+        assertEquals("PLATFORM_OBJECT_UNAVAILABLE", root.path("error").path("code").asText());
+        assertEquals("超过上限的对象副本已被清理，需要重新挂载",
+                root.path("error").path("message").asText());
+        assertEquals("ds_big", root.path("error").path("details").path("object_id").asText());
+        assertFalse(root.path("error").path("details").has("registered_path"),
+                "错误详情不应再携带本地路径: " + root.path("error"));
+
+        Map<String, Object> total = toolTotalPayload(observability);
+        assertEquals("ERROR", total.get("status"));
+        assertEquals("PLATFORM_OBJECT_UNAVAILABLE", total.get("errorCategory"),
+                "恢复失败应上报 restoreFailure.errorCode()");
+        verify(sandboxService, never()).createTask(any());
+    }
+
+    private DebugObservabilityService enableObservability() {
+        DebugObservabilityService observability = mock(DebugObservabilityService.class);
+        when(observability.isEnabled()).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                tools, "debugObservabilityService", observability);
+        return observability;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> toolTotalPayload(DebugObservabilityService observability) {
+        ArgumentCaptor<Map<String, Object>> payloads = ArgumentCaptor.forClass(Map.class);
+        verify(observability, atLeastOnce()).emit(payloads.capture());
+        return payloads.getAllValues().stream()
+                .filter(payload -> "sandbox_tool_total".equals(payload.get("eventType")))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("没有上报 sandbox_tool_total 指标"));
     }
 }

@@ -13,16 +13,14 @@ import world.willfrog.agent.platform.workitem.SchedulerVersion;
  *
  * <p>「配置写的是什么、实际生效的是什么」由设置解析组件一起算出来（热配置 → 环境属性 → 代码默认，
  * 以及进程终止演练开关对默认值的覆盖），这里只负责认出这个版本名并把认不出的当场拒掉。演练开关
- * 只覆盖代码默认值：显式配置的版本（包括显式写的 LEGACY）是操作人的选择，不被别的开关改写。</p>
+ * 只覆盖代码默认值：显式配置的版本是操作人的选择，不被别的开关改写。</p>
  *
  * <p>泳道进程（容器里有 {@code AF_LANE_TRAFFIC_SCOPE_ID}）再加一条：新 Run 的版本必须来自
- * agent-llm 热配置。环境属性里的 LEGACY 默认值不能在覆盖尚未进入内存快照时冻进库。</p>
+ * agent-llm 热配置。环境属性里的历史版本默认值不能在覆盖尚未进入内存快照时冻进库。</p>
  */
 @Component
 public class SchedulerVersionPolicy {
 
-    public static final String LEGACY = SchedulerVersion.LEGACY.name();
-    public static final String DUAL_POOL_V1 = SchedulerVersion.DUAL_POOL_V1.name();
     public static final String DUAL_POOL_V2 = SchedulerVersion.DUAL_POOL_V2.name();
 
     private final DualPoolSchedulerSettings settings;
@@ -32,7 +30,7 @@ public class SchedulerVersionPolicy {
     }
 
     public String versionForNewRun() {
-        // Nacos 打开时，本地种子文件和环境属性里的 LEGACY 都不能抢在覆盖生效之前冻结版本。
+        // Nacos 打开时，本地种子文件和环境属性里的历史版本都不能抢在覆盖生效之前冻结版本。
         if (!settings.hotConfigIsAuthoritative()) {
             throw new AgentLlmHotConfigNotSyncedException(
                     "agent-llm Nacos 尚未写入本地缓存，拒绝用种子文件或环境默认值冻结新 Run 的调度器版本");
@@ -65,22 +63,12 @@ public class SchedulerVersionPolicy {
         return SchedulerVersion.fromWire(raw).name();
     }
 
-    public boolean isLegacy(AgentRun run) {
-        return LEGACY.equals(versionOf(run));
-    }
-
-    /**
-     * 这个 Run 是不是双池骨架（DUAL_POOL_V1）。
-     *
-     * <p>注意它不等于「属于双池家族」：完整 DAG 的 DUAL_POOL_V2 也走双池执行层，但它不用 Run 级单工具锚点。
-     * 判断「能不能按单工具锚点恢复」「要不要写 Run 级锚点」时用这个方法；判断「走不走双池入口」时用
-     * {@link #isDualPoolFamily(AgentRun)}。</p>
-     */
+    /** 这个 Run 是不是走双池执行层。 */
     public boolean isDualPool(AgentRun run) {
-        return DUAL_POOL_V1.equals(versionOf(run));
+        return isDualPoolFamily(run);
     }
 
-    /** 这个 Run 是不是走双池执行层（DUAL_POOL_V1 或 DUAL_POOL_V2）。 */
+    /** 这个 Run 是不是走双池执行层。 */
     public boolean isDualPoolFamily(AgentRun run) {
         return isDualPoolFamily(versionOf(run));
     }

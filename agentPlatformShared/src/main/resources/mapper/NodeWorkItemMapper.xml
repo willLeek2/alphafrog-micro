@@ -89,15 +89,33 @@
         AND segment_sequence = #{segmentSequence}
     </sql>
 
+    <!--
+      业务已交出节点、退出回执可能随进程崩溃丢失的领取代际，限本部署、本泳道。
+      「旧执行者已退出」只看租约列：按数据库服务端时钟已到期，或为空值（挂起链两条语句与
+      从等待中取消都会把租约写成空值，空租约表示这一段已不再由任何执行者持有）。
+      状态范围是四种终态加两种挂起状态，不能收窄成「仍非终态」，否则终态里泄漏的额度没有归还路径。
+    -->
     <select id="scanUnreleasedExitedCandidates" resultMap="NodeWorkItemResultMap">
         SELECT <include refid="workItemColumnsAliased"/>
           FROM alphafrog_agent_run_work_item wi
+          JOIN alphafrog_agent_run r ON r.id = wi.run_id
           JOIN alphafrog_agent_run_tree_budget_operation o
             ON o.operation_id = 'active-node:' || wi.id || ':' || wi.claim_epoch
            AND o.kind = 'ACTIVE_NODE' AND o.state = 'CONFIRMED'
          WHERE wi.state IN ('RESULT_COMMITTED', 'EXECUTION_FAILED', 'CANCELED', 'STALE',
                             'WAITING', 'RESUMABLE')
            AND wi.claimed_by IS NOT NULL
+           AND (wi.lease_expires_at IS NULL OR wi.lease_expires_at &lt;= CURRENT_TIMESTAMP)
+           AND r.deployment_id = #{deploymentId}
+           AND
+           <choose>
+             <when test="laneTag == null">
+               r.lane_tag IS NULL
+             </when>
+             <otherwise>
+               r.lane_tag = #{laneTag}
+             </otherwise>
+           </choose>
            AND wi.id &gt; #{afterId}
          ORDER BY wi.id
          LIMIT #{limit}
@@ -140,7 +158,7 @@
         SELECT
          #{item.runId}, #{item.planGeneration}, #{item.nodeId}, #{item.nodeAttempt}, #{item.segmentSequence},
          COALESCE(#{item.state}, 'RUNNABLE'), #{item.contextVersion}, #{item.runControlVersion},
-         COALESCE(#{item.claimEpoch}, 0), COALESCE(#{item.schedulerVersion}, 'DUAL_POOL_V1'),
+         COALESCE(#{item.claimEpoch}, 0), COALESCE(#{item.schedulerVersion}, 'DUAL_POOL_V2'),
          #{item.claimedBy}, #{item.leaseExpiresAt}, COALESCE(#{item.nextVisibleAt}, CURRENT_TIMESTAMP),
          COALESCE(#{item.runnableSince}, CURRENT_TIMESTAMP),
          COALESCE(CAST(#{item.payloadJson} AS jsonb), '{}'::jsonb)
@@ -156,7 +174,7 @@
               SELECT 1
               FROM alphafrog_agent_run owner_run
               WHERE owner_run.id = #{item.runId}
-                AND owner_run.scheduler_version = COALESCE(#{item.schedulerVersion}, 'DUAL_POOL_V1')
+                AND owner_run.scheduler_version = COALESCE(#{item.schedulerVersion}, 'DUAL_POOL_V2')
                 AND owner_run.plan_generation = #{item.planGeneration}
                 AND owner_run.run_control_version = #{item.runControlVersion}
                 AND owner_run.status IN (<include refid="liveRunStatuses"/>)
@@ -192,7 +210,7 @@
     <select id="scanClaimableAcrossDualPool" resultMap="NodeWorkItemResultMap">
         SELECT <include refid="workItemColumns"/>
         FROM alphafrog_agent_run_work_item
-        WHERE scheduler_version IN ('DUAL_POOL_V1', 'DUAL_POOL_V2')
+        WHERE scheduler_version = 'DUAL_POOL_V2'
           AND state IN ('RUNNABLE', 'RESUMABLE')
           AND next_visible_at &lt;= CURRENT_TIMESTAMP
         ORDER BY COALESCE((SELECT c.dispatch_served_round
@@ -213,7 +231,7 @@
     <!--
       每个逻辑节点的最新分段：一个节点一次等待会把自己的分段写成已提交并建出下一段，
       所以「这个节点做完了没有」只能看最新那一行。取最大尝试次数、再取最大分段序号，
-      最后用 id 兜底，保证同一身份下排序稳定。
+      最后用 id 作为最后排序键，保证同一身份下排序稳定。
     -->
     <select id="listLatestSegments" resultMap="NodeWorkItemResultMap">
         SELECT DISTINCT ON (node_id) <include refid="workItemColumns"/>
@@ -260,14 +278,13 @@
       未完成状态过滤与 listUnfinishedByRunSchedulerVersion 相同；泳道标记为空时
       只取主表上 lane_tag 为空的行。
     -->
-    <select id="listUnfinishedByRunSchedulerVersionForDeployment" resultMap="NodeWorkItemResultMap">
+    <select id="listUnfinishedByRunSchedulerVersionInScope" resultMap="NodeWorkItemResultMap">
         SELECT <include refid="workItemColumnsAliased"/>
         FROM alphafrog_agent_run_work_item wi
         JOIN alphafrog_agent_run r ON r.id = wi.run_id
         WHERE r.scheduler_version = #{schedulerVersion}
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
           AND
           <choose>
             <when test="laneTag == null">
@@ -281,14 +298,30 @@
         LIMIT #{limit}
     </select>
 
-    <select id="countUnfinishedByRunSchedulerVersionForDeployment" resultType="int">
+    <select id="countUnfinishedByRunSchedulerVersionInScope" resultType="int">
         SELECT COUNT(*)
         FROM alphafrog_agent_run_work_item wi
         JOIN alphafrog_agent_run r ON r.id = wi.run_id
         WHERE r.scheduler_version = #{schedulerVersion}
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
+          AND
+          <choose>
+            <when test="laneTag == null">
+              r.lane_tag IS NULL
+            </when>
+            <otherwise>
+              r.lane_tag = #{laneTag}
+            </otherwise>
+          </choose>
+    </select>
+
+    <select id="countUnfinishedByDeployment" resultType="int">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_work_item wi
+        JOIN alphafrog_agent_run r ON r.id = wi.run_id
+        WHERE wi.state NOT IN (<include refid="terminalStates"/>)
+          AND r.deployment_id = #{deploymentId}
           AND
           <choose>
             <when test="laneTag == null">
@@ -311,7 +344,6 @@
         WHERE r.status IN ('COMPLETED', 'PARTIAL', 'FAILED', 'CANCELED', 'EXPIRED')
           AND wi.state NOT IN (<include refid="terminalStates"/>)
           AND r.deployment_id = #{deploymentId}
-          AND r.deployment_generation_id = #{deploymentGenerationId}
           AND
           <choose>
             <when test="laneTag == null">
@@ -505,179 +537,6 @@
                 AND owner_run.run_control_version = #{runControlVersion}
                 AND owner_run.status = 'EXECUTING'
           )
-    </update>
-
-    <!--
-      长工具已经把 Run 原子切到 WAITING_TOOL_JOB 后，节点分段才可以交还执行许可。
-      锚点中的工作项身份与四类版本是外部调用前冻结的，防止迟到 worker 把新一轮工作项挂起。
-    -->
-    <update id="suspendForToolJob">
-        UPDATE alphafrog_agent_run_work_item wi SET
-            state = 'WAITING',
-            lease_expires_at = NULL,
-            payload_json = wi.payload_json || jsonb_build_object(
-                'toolJobWait', jsonb_build_object(
-                    'operationId', #{operationId}::text,
-                    'toolCallId', #{toolCallId}::text,
-                    'attempt', #{attempt}::int)),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE <include refid="identityFence"/>
-          AND wi.state = 'EXECUTING'
-          AND wi.context_version = #{contextVersion}
-          AND wi.run_control_version = #{runControlVersion}
-          AND wi.claim_epoch = #{claimEpoch}
-          AND wi.claimed_by = #{claimedBy}
-          AND EXISTS (
-              SELECT 1
-              FROM alphafrog_agent_run owner_run
-              WHERE owner_run.id = #{runId}
-                AND owner_run.status = 'WAITING_TOOL_JOB'
-                AND owner_run.plan_generation = #{planGeneration}
-                AND owner_run.run_control_version = #{runControlVersion}
-                AND owner_run.tool_job_anchor_json #>> '{operationId}' = #{operationId}
-                AND owner_run.tool_job_anchor_json #>> '{toolCallId}' = #{toolCallId}
-                AND owner_run.tool_job_anchor_json #>> '{attempt}' = #{attempt}::text
-                AND owner_run.tool_job_anchor_json #>> '{workItemPlanGeneration}' = #{planGeneration}::text
-                AND owner_run.tool_job_anchor_json #>> '{workItemNodeId}' = #{nodeId}
-                AND owner_run.tool_job_anchor_json #>> '{workItemNodeAttempt}' = #{nodeAttempt}::text
-                AND owner_run.tool_job_anchor_json #>> '{workItemSegmentSequence}' = #{segmentSequence}::text
-                AND owner_run.tool_job_anchor_json #>> '{workItemContextVersion}' = #{contextVersion}::text
-                AND owner_run.tool_job_anchor_json #>> '{workItemRunControlVersion}' = #{runControlVersion}::text
-                AND owner_run.tool_job_anchor_json #>> '{workItemClaimEpoch}' = #{claimEpoch}::text)
-    </update>
-
-    <!--
-      工具结果收尾与恢复事件写入同一条数据库语句：先锁 Run、再锁工作项，随后让 Run 回到
-      EXECUTING、工作项进入 RESUMABLE。与恢复提交保持相同锁序；任何身份或版本不一致都会
-      让两边都保持原状。
-    -->
-    <update id="promoteToolJobResumable">
-        WITH run_locked AS (
-            SELECT owner_run.id
-            FROM alphafrog_agent_run owner_run
-            WHERE owner_run.id = #{runId}
-              AND owner_run.status = 'WAITING_TOOL_JOB'
-              AND owner_run.plan_generation = #{planGeneration}
-              AND owner_run.run_control_version = #{runControlVersion}
-              AND owner_run.tool_job_anchor_json #>> '{operationId}' = #{operationId}
-              AND owner_run.tool_job_anchor_json #>> '{workItemPlanGeneration}' = #{planGeneration}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemNodeId}' = #{nodeId}
-              AND owner_run.tool_job_anchor_json #>> '{workItemNodeAttempt}' = #{nodeAttempt}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemSegmentSequence}' = #{segmentSequence}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemContextVersion}' = #{contextVersion}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemRunControlVersion}' = #{runControlVersion}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemClaimEpoch}' = #{claimEpoch}::text
-            FOR UPDATE
-        ), item_locked AS (
-            SELECT wi.id
-            FROM alphafrog_agent_run_work_item wi
-            WHERE <include refid="identityFence"/>
-              AND wi.state IN ('WAITING', 'EXECUTING')
-              AND wi.context_version = #{contextVersion}
-              AND wi.run_control_version = #{runControlVersion}
-              AND wi.claim_epoch = #{claimEpoch}
-              AND EXISTS (SELECT 1 FROM run_locked)
-            FOR UPDATE
-        ), run_advanced AS (
-            UPDATE alphafrog_agent_run owner_run SET
-                status = 'EXECUTING',
-                tool_job_anchor_json = CAST(#{anchorJson} AS jsonb),
-                updated_at = CURRENT_TIMESTAMP
-            WHERE owner_run.id = #{runId}
-              AND owner_run.status = 'WAITING_TOOL_JOB'
-              AND owner_run.plan_generation = #{planGeneration}
-              AND owner_run.run_control_version = #{runControlVersion}
-              AND owner_run.tool_job_anchor_json #>> '{operationId}' = #{operationId}
-              AND owner_run.tool_job_anchor_json #>> '{workItemPlanGeneration}' = #{planGeneration}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemNodeId}' = #{nodeId}
-              AND owner_run.tool_job_anchor_json #>> '{workItemNodeAttempt}' = #{nodeAttempt}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemSegmentSequence}' = #{segmentSequence}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemContextVersion}' = #{contextVersion}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemRunControlVersion}' = #{runControlVersion}::text
-              AND owner_run.tool_job_anchor_json #>> '{workItemClaimEpoch}' = #{claimEpoch}::text
-              AND EXISTS (SELECT 1 FROM item_locked)
-            RETURNING owner_run.id
-        )
-        UPDATE alphafrog_agent_run_work_item wi SET
-            state = 'RESUMABLE',
-            lease_expires_at = NULL,
-            next_visible_at = CURRENT_TIMESTAMP,
-            payload_json = wi.payload_json || jsonb_build_object(
-                'toolJobResume', CAST(#{resumePayloadJson} AS jsonb)),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE <include refid="identityFence"/>
-          AND wi.state IN ('WAITING', 'EXECUTING')
-          AND wi.context_version = #{contextVersion}
-          AND wi.run_control_version = #{runControlVersion}
-          AND wi.claim_epoch = #{claimEpoch}
-          AND EXISTS (SELECT 1 FROM run_advanced)
-    </update>
-
-    <!--
-      恢复分段提交与锚点清理不可拆开：若进程在两步之间退出，后续 executePython 会被旧锚点阻断。
-      CTE 与最终更新使用同一快照和同一组条件，只有精确的恢复领取者能同时完成两边。
-    -->
-    <update id="commitResumedToolJobResult">
-        WITH run_locked AS (
-            SELECT owner_run.id
-            FROM alphafrog_agent_run owner_run
-            WHERE owner_run.id = #{runId}
-              AND owner_run.status = 'EXECUTING'
-              AND owner_run.plan_generation = #{planGeneration}
-              AND owner_run.run_control_version = #{runControlVersion}
-              AND owner_run.tool_job_anchor_json #>> '{operationId}' = #{operationId}
-              AND owner_run.tool_job_anchor_json #>> '{resumeState}' = 'DUAL_POOL_READY'
-              AND (owner_run.tool_job_anchor_json #>> '{workItemClaimEpoch}')::int &lt; #{claimEpoch}
-            FOR UPDATE
-        ), item_committed AS (
-            UPDATE alphafrog_agent_run_work_item wi SET
-                state = 'RESULT_COMMITTED',
-                payload_json = wi.payload_json
-                    || COALESCE(CAST(#{payloadPatchJson} AS jsonb), '{}'::jsonb)
-                    || jsonb_build_object('toolJobConsumed', true),
-                updated_at = CURRENT_TIMESTAMP
-            WHERE <include refid="identityFence"/>
-              AND wi.state = 'EXECUTING'
-              AND wi.context_version = #{contextVersion}
-              AND wi.run_control_version = #{runControlVersion}
-              AND wi.claim_epoch = #{claimEpoch}
-              AND EXISTS (SELECT 1 FROM run_locked)
-            RETURNING wi.run_id
-        )
-        UPDATE alphafrog_agent_run owner_run SET
-            tool_job_anchor_json = '{}'::jsonb,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE owner_run.id = #{runId}
-          AND owner_run.tool_job_anchor_json #>> '{operationId}' = #{operationId}
-          AND owner_run.tool_job_anchor_json #>> '{resumeState}' = 'DUAL_POOL_READY'
-          AND EXISTS (SELECT 1 FROM item_committed)
-    </update>
-
-    <!--
-      进程可能在 RESUMABLE 被领取后、结果原子提交前多次退出。启动恢复只在 Run 仍由同一
-      锚点占有，且当前领取代际严格晚于锚点记录的原领取代际时，才把节点重新开放领取。
-    -->
-    <update id="requeueInterruptedToolJob">
-        UPDATE alphafrog_agent_run_work_item wi SET
-            state = 'RESUMABLE',
-            lease_expires_at = NULL,
-            next_visible_at = CURRENT_TIMESTAMP,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE <include refid="identityFence"/>
-          AND wi.state IN ('CLAIMED', 'EXECUTING')
-          AND wi.context_version = #{contextVersion}
-          AND wi.run_control_version = #{runControlVersion}
-          AND wi.claim_epoch = #{claimEpoch}
-          AND EXISTS (
-              SELECT 1
-              FROM alphafrog_agent_run owner_run
-              WHERE owner_run.id = #{runId}
-                AND owner_run.status = 'EXECUTING'
-                AND owner_run.plan_generation = #{planGeneration}
-                AND owner_run.run_control_version = #{runControlVersion}
-                AND owner_run.tool_job_anchor_json #>> '{operationId}' = #{operationId}
-                AND owner_run.tool_job_anchor_json #>> '{resumeState}' = 'DUAL_POOL_READY'
-                AND (owner_run.tool_job_anchor_json #>> '{workItemClaimEpoch}')::int &lt; #{claimEpoch})
     </update>
 
     <update id="reportExecutionFailure">

@@ -13,7 +13,7 @@ Authoritative texts:
 
 Covered behavior:
   - Application defaults equal the Spec §7.1 example shape values and the
-    static hard ceilings exist (currently pinned at the defaults).
+    static hard ceilings are 4x those defaults.
   - Whole-object validation: an invalid payload (bad JSON, non-object, wrong
     type, negative value) keeps the complete last-known-good snapshot; no
     partial application.
@@ -23,15 +23,9 @@ Covered behavior:
     isolated from later dynamic updates.
   - ``sourceRevision`` is ``static-default`` initially and changes with the
     applied payload (deterministically).
-  - ``containerMaxConcurrency`` hot-reload regression (direct update method
-    and whole-payload path, invalid values ignored) under the UNCONDITIONAL
-    cmc==1 safety invariant (codex c72db8f6 item 4 / 56d28076, refined by
-    D15 §4.2 on 2026-08-10): cmc>1 is fail-fast rejected at construction,
-    in single-field hot updates and in whole payloads, for EVERY
-    configuration. D15 §4.2 made the per-task AF_TASK_* bootstrap
-    task-local (it now travels in wrapper-input.json instead of the
-    shared global sitecustomize.py); the cmc==1 rule still holds, driven
-    by the dynamic-install venv mutation race (S3B-04 governs lifting).
+  - ``containerMaxConcurrency`` greater than 1 is allowed when dynamic
+    install is off (``skip_environment_setup=True``). Dynamic install still
+    rejects cmc>1 at construction, single-field hot update and whole payload.
   - Lane -> main Beta data-id fallback chain for the Nacos listener
     (2026-09-10 beta needs, 改动二): a non-blank AF_LANE_TRAFFIC_SCOPE_ID
     makes the candidate chain ["{lane}.{data_id}", data_id]; the first
@@ -99,12 +93,6 @@ class NacosConfigTest(unittest.TestCase):
             skip_environment_setup=True,
             preinstalled_libraries=frozenset(),
             container_max_concurrency=1,
-            pool_enabled=False,
-            pool_min_size=2,
-            pool_max_size=2,
-            pool_acquire_timeout_seconds=30.0,
-            pool_idle_timeout_seconds=None,
-            pool_max_container_uses=None,
             workspace_root="/sandbox/runs",
             compat_input_path_enabled=True,
         )
@@ -134,11 +122,15 @@ class DefaultsAndCeilingsTest(NacosConfigTest):
     def test_hard_ceiling_constants_exist_and_never_below_defaults(self) -> None:
         ceilings = self.config_module.HARD_OUTPUT_LIMIT_CEILINGS
         self.assertEqual(set(ceilings), set(SHAPE_OUTPUT_LIMITS))
+        expected_4x = {
+            "stdoutMaxBytes": 4194304,
+            "stderrMaxBytes": 1048576,
+            "recordChannelMaxBytes": 1048576,
+            "recordChannelMaxRecords": 512,
+        }
         for key, default in self.config_module.DEFAULT_OUTPUT_LIMITS.items():
-            # Until the four-stage tests land, ceilings are pinned AT the
-            # defaults; the invariant is ceiling >= default, and Nacos can
-            # never push a value above the ceiling.
             self.assertGreaterEqual(ceilings[key], default, key)
+            self.assertEqual(ceilings[key], expected_4x[key], key)
 
     def test_output_limit_keys_are_verbatim_contract_keys(self) -> None:
         self.assertEqual(
@@ -157,8 +149,7 @@ class SnapshotDefaultsTest(NacosConfigTest):
 class WholeObjectValidationTest(NacosConfigTest):
     def test_valid_whole_object_payload_replaces_all_four_limits(self) -> None:
         dyn = self._make_dynamic()
-        # cmc must stay 1 under the unconditional invariant; the four limits
-        # are the mutable part of the payload.
+        # This case keeps cmc=1 and only mutates the four output limits.
         payload = {
             "containerMaxConcurrency": 1,
             "stdoutMaxBytes": 1000,
@@ -208,9 +199,6 @@ class WholeObjectValidationTest(NacosConfigTest):
             {"stdoutMaxBytes": True},
             # containerMaxConcurrency below its minimum poisons the payload.
             {"containerMaxConcurrency": 0, "stdoutMaxBytes": 4096},
-            # containerMaxConcurrency above the unconditional cmc==1 ceiling
-            # poisons the payload for ALL configs (codex c72db8f6 item 4).
-            {"containerMaxConcurrency": 2, "stdoutMaxBytes": 4096},
         ]
         for payload in bad_payloads:
             with self.subTest(payload=payload):
@@ -333,85 +321,68 @@ class ContainerMaxConcurrencyRegressionTest(NacosConfigTest):
     def test_direct_update_method_semantics(self) -> None:
         dyn = self._make_dynamic()
         self.assertEqual(dyn.container_max_concurrency, 1)
-        # cmc>1 is rejected for ALL configs under the unconditional invariant
-        # (codex c72db8f6 item 4 / 56d28076); the current value is retained.
-        with self.assertLogs("app.nacos_config", level="WARNING") as captured:
-            dyn.update_container_max_concurrency(5)
-        self.assertEqual(dyn.container_max_concurrency, 1)
-        self.assertTrue(any("DYNAMIC_CONFIG_REJECTED" in m for m in captured.output))
+        # Default helper uses skip_environment_setup=True, so cmc>1 applies.
+        dyn.update_container_max_concurrency(5)
+        self.assertEqual(dyn.container_max_concurrency, 5)
         with self.assertLogs("app.nacos_config", level="WARNING") as captured:
             dyn.update_container_max_concurrency(0)
-        self.assertEqual(dyn.container_max_concurrency, 1)
+        self.assertEqual(dyn.container_max_concurrency, 5)
         self.assertTrue(any("Ignoring invalid container_max_concurrency" in m
                             for m in captured.output))
         dyn.update_container_max_concurrency(-3)
-        self.assertEqual(dyn.container_max_concurrency, 1)
-        # The only applicable value is 1 itself (idempotent apply).
+        self.assertEqual(dyn.container_max_concurrency, 5)
         dyn.update_container_max_concurrency(1)
         self.assertEqual(dyn.container_max_concurrency, 1)
 
     def test_hot_reload_via_payload_content(self) -> None:
         dyn = self._make_dynamic()
-        # cmc>1 now rejects the WHOLE payload for ALL configs; value retained.
-        with self.assertLogs("app.nacos_config", level="WARNING") as captured:
-            self.assertFalse(dyn.apply_dynamic_content('{"containerMaxConcurrency": 7}'))
-        self.assertTrue(any("DYNAMIC_CONFIG_REJECTED" in m for m in captured.output))
-        self.assertEqual(dyn.container_max_concurrency, 1)
-        # Invalid value rejects the whole payload; previous value retained.
+        self.assertTrue(dyn.apply_dynamic_content('{"containerMaxConcurrency": 7}'))
+        self.assertEqual(dyn.container_max_concurrency, 7)
         self.assertFalse(dyn.apply_dynamic_content('{"containerMaxConcurrency": 0}'))
-        self.assertEqual(dyn.container_max_concurrency, 1)
-        # cmc=1 is the only applicable value and applies cleanly.
+        self.assertEqual(dyn.container_max_concurrency, 7)
         self.assertTrue(dyn.apply_dynamic_content('{"containerMaxConcurrency": 1}'))
         self.assertEqual(dyn.container_max_concurrency, 1)
 
     def test_apply_to_mirrors_dynamic_values(self) -> None:
         dyn = self._make_dynamic()
-        # cmc=1 is the only dynamic concurrency that can ever be applied under
-        # the unconditional invariant; mirror it alongside a lowered limit.
         self.assertTrue(
             dyn.apply_dynamic_content(
-                json.dumps({"containerMaxConcurrency": 1, "stdoutMaxBytes": 4096})
+                json.dumps({"containerMaxConcurrency": 2, "stdoutMaxBytes": 4096})
             )
         )
         effective = dyn.apply_to(self._make_base_config())
-        self.assertEqual(effective.container_max_concurrency, 1)
+        self.assertEqual(effective.container_max_concurrency, 2)
         self.assertEqual(effective.stdout_max_bytes, 4096)
-        # cmc==1 keeps the global compat input symlink enabled.
-        self.assertTrue(effective.compat_input_path_enabled)
-        # No-change path returns the same object.
+        self.assertFalse(effective.compat_input_path_enabled)
         unchanged_dyn = self._make_dynamic()
         base = self._make_base_config()
         self.assertIs(unchanged_dyn.apply_to(base), base)
 
 
 class UnconditionalConcurrencyInvariantTest(NacosConfigTest):
-    """Unconditional cmc==1 safety invariant (codex c72db8f6 item 4 / 56d28076),
-    refined by D15 §4.2 (2026-08-10).
+    """cmc>1 is allowed only when dynamic install is off.
 
     D15 §4.2 made the per-task AF_TASK_* bootstrap task-local: it now travels
     inside the wrapper-input.json (taskWorkspace + taskEnvironment) and the
     wrapper injects it via Popen(env=...); the legacy per-task write of the
-    GLOBAL /sandbox/sitecustomize.py is gone. The cmc==1 rule STILL holds,
-    now driven solely by the dynamic-install venv mutation race
-    (PoolWorker.execution_environment captured once and never refreshed).
-    Lifting cmc>1 is gated by S3B-04 and remains out of scope.
-
-    The base config fails fast at construction; a violating single-field hot
-    update and a violating whole payload are both rejected, keeping the
-    last-known-good snapshot wholesale (an invalid hot update never changes
-    the current value or the source revision). All cases hold regardless of
-    ``skip_environment_setup``.
+    GLOBAL /sandbox/sitecustomize.py is gone. Dynamic install still mutates
+    the shared venv, so cmc>1 is rejected while skip_environment_setup=False.
+    When dynamic install is off, cmc>1 is accepted.
     """
 
-    def test_base_config_above_one_fails_fast_for_all_configs(self) -> None:
-        for skip in (True, False):
-            with self.subTest(skip_environment_setup=skip):
-                with self.assertRaisesRegex(
-                    ValueError, "container_max_concurrency must be 1"
-                ):
-                    self._make_dynamic(
-                        skip_environment_setup=skip, container_max_concurrency=2
-                    )
+    def test_base_config_above_one_fails_fast_when_dynamic_install_on(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError, "container_max_concurrency must be 1"
+        ):
+            self._make_dynamic(
+                skip_environment_setup=False, container_max_concurrency=2
+            )
+
+    def test_base_config_above_one_accepted_when_dynamic_install_off(self) -> None:
+        dyn = self._make_dynamic(
+            skip_environment_setup=True, container_max_concurrency=2
+        )
+        self.assertEqual(dyn.container_max_concurrency, 2)
 
     def test_base_config_one_is_accepted_for_all_configs(self) -> None:
         for skip in (True, False):
@@ -421,18 +392,20 @@ class UnconditionalConcurrencyInvariantTest(NacosConfigTest):
                 )
                 self.assertEqual(dyn.container_max_concurrency, 1)
 
-    def test_single_field_hot_update_above_one_rejected_for_all_configs(self) -> None:
-        for skip in (True, False):
-            with self.subTest(skip_environment_setup=skip):
-                dyn = self._make_dynamic(skip_environment_setup=skip)
-                self.assertEqual(dyn.container_max_concurrency, 1)
-                with self.assertLogs("app.nacos_config", level="WARNING") as captured:
-                    dyn.update_container_max_concurrency(2)
-                # The invalid hot update must not change the current value.
-                self.assertEqual(dyn.container_max_concurrency, 1)
-                self.assertTrue(
-                    any("DYNAMIC_CONFIG_REJECTED" in m for m in captured.output)
-                )
+    def test_single_field_hot_update_above_one_rejected_when_dynamic_install_on(self) -> None:
+        dyn = self._make_dynamic(skip_environment_setup=False)
+        self.assertEqual(dyn.container_max_concurrency, 1)
+        with self.assertLogs("app.nacos_config", level="WARNING") as captured:
+            dyn.update_container_max_concurrency(2)
+        self.assertEqual(dyn.container_max_concurrency, 1)
+        self.assertTrue(
+            any("DYNAMIC_CONFIG_REJECTED" in m for m in captured.output)
+        )
+
+    def test_single_field_hot_update_above_one_applies_when_dynamic_install_off(self) -> None:
+        dyn = self._make_dynamic(skip_environment_setup=True)
+        dyn.update_container_max_concurrency(2)
+        self.assertEqual(dyn.container_max_concurrency, 2)
 
     def test_single_field_hot_update_to_one_applies_for_all_configs(self) -> None:
         for skip in (True, False):
@@ -441,31 +414,24 @@ class UnconditionalConcurrencyInvariantTest(NacosConfigTest):
                 dyn.update_container_max_concurrency(1)
                 self.assertEqual(dyn.container_max_concurrency, 1)
 
-    def test_whole_payload_above_one_rejected_snapshot_unchanged(self) -> None:
-        for skip in (True, False):
-            with self.subTest(skip_environment_setup=skip):
-                dyn = self._make_dynamic(skip_environment_setup=skip)
-                # Establish a known-good snapshot (a lowered limit) so the
-                # rejection must preserve a non-default revision too.
-                self.assertTrue(
-                    dyn.apply_dynamic_content(json.dumps({"stdoutMaxBytes": 2048}))
+    def test_whole_payload_above_one_rejected_when_dynamic_install_on(self) -> None:
+        dyn = self._make_dynamic(skip_environment_setup=False)
+        self.assertTrue(
+            dyn.apply_dynamic_content(json.dumps({"stdoutMaxBytes": 2048}))
+        )
+        snapshot_before = dyn.output_limits_snapshot()
+        with self.assertLogs("app.nacos_config", level="WARNING") as captured:
+            self.assertFalse(
+                dyn.apply_dynamic_payload(
+                    {"containerMaxConcurrency": 2, "stdoutMaxBytes": 100}
                 )
-                snapshot_before = dyn.output_limits_snapshot()
-                # The violating cmc rejects the WHOLE payload, including the
-                # valid stdoutMaxBytes carried alongside it; the ENTIRE
-                # snapshot stays unchanged, including sourceRevision.
-                with self.assertLogs("app.nacos_config", level="WARNING") as captured:
-                    self.assertFalse(
-                        dyn.apply_dynamic_payload(
-                            {"containerMaxConcurrency": 2, "stdoutMaxBytes": 100}
-                        )
-                    )
-                self.assertTrue(
-                    any("DYNAMIC_CONFIG_REJECTED" in m for m in captured.output)
-                )
-                self.assertEqual(dyn.container_max_concurrency, 1)
-                self.assertEqual(dyn.output_limits_snapshot(), snapshot_before)
-                self.assertEqual(dyn.source_revision, snapshot_before["sourceRevision"])
+            )
+        self.assertTrue(
+            any("DYNAMIC_CONFIG_REJECTED" in m for m in captured.output)
+        )
+        self.assertEqual(dyn.container_max_concurrency, 1)
+        self.assertEqual(dyn.output_limits_snapshot(), snapshot_before)
+        self.assertEqual(dyn.source_revision, snapshot_before["sourceRevision"])
 
     def test_whole_payload_cmc_one_applies_and_updates_revision(self) -> None:
         for skip in (True, False):
@@ -567,6 +533,7 @@ class FakeNacosConfigClient:
     call so tests can assert the chain resolution order. ``add_config_watcher``
     records (data_id, group, callback) triples so tests can assert
     per-candidate watcher registration and fire pushes by hand via ``fire``.
+    ``remove_config_watcher`` and ``close`` record leak-prevention calls.
     No nacos SDK import, no network.
     """
 
@@ -574,6 +541,9 @@ class FakeNacosConfigClient:
         self.contents = dict(contents or {})
         self.get_config_calls = []
         self.watchers = []  # list of (data_id, group, callback)
+        self.add_count = 0
+        self.remove_count = 0
+        self.close_count = 0
 
     def get_config(self, data_id, group):
         self.get_config_calls.append((data_id, group))
@@ -581,6 +551,17 @@ class FakeNacosConfigClient:
 
     def add_config_watcher(self, data_id, group, callback) -> None:
         self.watchers.append((data_id, group, callback))
+        self.add_count += 1
+
+    def remove_config_watcher(self, data_id, group, callback) -> None:
+        self.remove_count += 1
+        self.watchers = [
+            item for item in self.watchers
+            if not (item[0] == data_id and item[1] == group and item[2] == callback)
+        ]
+
+    def close(self) -> None:
+        self.close_count += 1
 
     def delete(self, data_id) -> None:
         self.contents.pop(data_id, None)
@@ -829,6 +810,10 @@ class StartNacosListenerChainTest(NacosConfigTest):
     Event so the test synchronizes with the listener thread without sleeping.
     """
 
+    def tearDown(self) -> None:
+        self.nacos_module.stop_nacos_listener(timeout_seconds=1.0)
+        super().tearDown()
+
     GROUP = "alphafrog-beta-config"
     LANE_ID = "lane-demo.python-sandbox.json"
     MAIN_ID = "python-sandbox.json"
@@ -848,7 +833,6 @@ class StartNacosListenerChainTest(NacosConfigTest):
             created["client"] = client
 
             class _SignalingClient:
-                # The listener only uses get_config / add_config_watcher.
                 def get_config(self, data_id, group):
                     return client.get_config(data_id, group)
 
@@ -856,6 +840,12 @@ class StartNacosListenerChainTest(NacosConfigTest):
                     client.add_config_watcher(data_id, group, cb)
                     if len(client.watchers) >= expected_watchers:
                         registered.set()
+
+                def remove_config_watcher(self, data_id, group, cb):
+                    client.remove_config_watcher(data_id, group, cb)
+
+                def close(self):
+                    client.close()
 
             return _SignalingClient()
 
@@ -917,6 +907,140 @@ class StartNacosListenerChainTest(NacosConfigTest):
             [(self.MAIN_ID, self.GROUP)],
         )
         self.assertEqual(client.get_config_calls, [(self.MAIN_ID, self.GROUP)])
+
+    def test_delete_cwd_nacos_sdk_cache_removes_only_candidate_files(self) -> None:
+        import tempfile
+
+        data_id = "lane-demo.python-sandbox.json"
+        group = "alphafrog-beta-config"
+        namespace = "beta-ns"
+        candidate = self.nacos_module._nacos_sdk_cache_file_name(
+            data_id, group, namespace
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "nacos-data" / "snapshot"
+            data = Path(tmp) / "nacos-data" / "data"
+            snapshot.mkdir(parents=True)
+            data.mkdir(parents=True)
+            candidate_files = [snapshot / candidate, data / candidate]
+            other_files = [
+                snapshot / "python-sandbox.json+other-group+",
+                data / "python-sandbox.json+other-group+",
+                snapshot / "lane-demo.python-sandbox.json+alphafrog-beta-config+other-ns",
+                data / "nested" / "keep.txt",
+            ]
+            for path in [*candidate_files, *other_files]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("cached", encoding="utf-8")
+            with mock.patch.object(self.nacos_module.Path, "cwd", return_value=Path(tmp)):
+                self.nacos_module._delete_cwd_nacos_sdk_cache(
+                    data_id, group, namespace
+                )
+            for path in candidate_files:
+                self.assertFalse(path.exists(), path)
+            for path in other_files:
+                self.assertTrue(path.exists(), path)
+                self.assertEqual(path.read_text(encoding="utf-8"), "cached")
+            # 其它缓存文件还在，目录本身不能被整个删掉。
+            self.assertTrue(snapshot.is_dir())
+            self.assertTrue(data.is_dir())
+
+    def test_get_config_clearing_sdk_cache_deletes_candidate_before_fetch(self) -> None:
+        import tempfile
+
+        data_id = "python-sandbox.json"
+        group = "alphafrog-beta-config"
+        namespace = ""
+        candidate = self.nacos_module._nacos_sdk_cache_file_name(
+            data_id, group, namespace
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "nacos-data" / "snapshot"
+            data = Path(tmp) / "nacos-data" / "data"
+            snapshot.mkdir(parents=True)
+            data.mkdir(parents=True)
+            candidate_files = [snapshot / candidate, data / candidate]
+            other_file = snapshot / "other.json+other-group+"
+            for path in [*candidate_files, other_file]:
+                path.write_text("cached", encoding="utf-8")
+            seen_at_fetch = []
+
+            def fake_get_config(fetch_data_id, fetch_group):
+                self.assertEqual(fetch_data_id, data_id)
+                self.assertEqual(fetch_group, group)
+                seen_at_fetch.append([path.exists() for path in candidate_files])
+                return "content"
+
+            with mock.patch.object(self.nacos_module.Path, "cwd", return_value=Path(tmp)):
+                wrapped = self.nacos_module._get_config_clearing_sdk_cache(
+                    fake_get_config, namespace
+                )
+                self.assertEqual(wrapped(data_id, group), "content")
+            self.assertEqual(seen_at_fetch, [[False, False]])
+            for path in candidate_files:
+                self.assertFalse(path.exists(), path)
+            self.assertTrue(other_file.exists())
+
+    def test_three_disconnect_recoveries_keep_one_supervisor_and_stable_watchers(self) -> None:
+        contents = {self.MAIN_ID: json.dumps({"stdoutMaxBytes": 3333})}
+        env = {
+            "AF_CONFIG_NACOS_ENABLED": "true",
+            "AF_CONFIG_NACOS_GROUP": self.GROUP,
+            "AF_CONFIG_NACOS_DATA_ID": self.MAIN_ID,
+            "AF_LANE_TRAFFIC_SCOPE_ID": "",
+        }
+        dyn = self._make_dynamic()
+        clients: list[FakeNacosConfigClient] = []
+        recovered = threading.Event()
+        disconnects_remaining = {"n": 3}
+
+        class DisconnectingFake(FakeNacosConfigClient):
+            def __init__(self, payload=None) -> None:
+                super().__init__(payload)
+                self._applied_once = False
+
+            def get_config(self, data_id, group):
+                if self._applied_once and disconnects_remaining["n"] > 0:
+                    disconnects_remaining["n"] -= 1
+                    raise ConnectionError("simulated nacos disconnect")
+                self._applied_once = True
+                return super().get_config(data_id, group)
+
+            def add_config_watcher(self, data_id, group, callback) -> None:
+                super().add_config_watcher(data_id, group, callback)
+                if len(clients) >= 4 and len(self.watchers) >= 1:
+                    recovered.set()
+
+        def fake_client_factory(**kwargs):
+            client = DisconnectingFake(contents)
+            clients.append(client)
+            return client
+
+        def supervisor_count() -> int:
+            name = self.nacos_module._LISTENER_THREAD_NAME
+            return sum(
+                1 for t in threading.enumerate() if t.name == name and t.is_alive()
+            )
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            self.nacos_module, "_get_nacos_client", return_value=fake_client_factory
+        ), mock.patch.object(self.nacos_module, "_LISTENER_RETRY_SECONDS", 0.05):
+            self.nacos_module.start_nacos_listener(self._make_base_config(), dyn)
+            self.assertTrue(
+                recovered.wait(timeout=5),
+                "listener did not finish three disconnect recoveries in time",
+            )
+            # One more inner-loop period: a leaked reconnect would create a 5th client.
+            threading.Event().wait(timeout=0.25)
+            self.assertEqual(len(clients), 4)
+            self.assertEqual(supervisor_count(), 1)
+            self.assertEqual(sum(len(c.watchers) for c in clients), 1)
+            total_add = sum(c.add_count for c in clients)
+            total_remove = sum(c.remove_count for c in clients)
+            self.assertEqual(total_add - total_remove, 1)
+            self.assertLess(total_add, 4 * 3)
+            self.assertEqual(sum(c.close_count for c in clients[:-1]), 3)
+            self.assertEqual(clients[-1].close_count, 0)
 
 
 if __name__ == "__main__":

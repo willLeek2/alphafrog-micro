@@ -1,10 +1,13 @@
 package world.willfrog.agentlangchain.facade;
 
 import org.junit.jupiter.api.Test;
+import world.willfrog.agent.platform.artifact.AgentRunArtifact;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunArtifactMapper;
 import world.willfrog.agent.platform.service.AgentArtifactService;
 import world.willfrog.agent.platform.service.SnapshotPartService;
 import world.willfrog.agent.platform.service.SnapshotPartsMeta;
+import world.willfrog.agent.platform.storage.AgentStoragePaths;
 import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactMessage;
 import world.willfrog.alphafrogmicro.agent.idl.DownloadAgentArtifactRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentArtifactPartRequest;
@@ -12,10 +15,12 @@ import world.willfrog.alphafrogmicro.agent.idl.GetAgentArtifactPartsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentArtifactsRequest;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.OffsetDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
 /**
@@ -29,8 +34,11 @@ class LangchainArtifactFacadeServiceTest {
     private final LangchainRunReadService readService = mock(LangchainRunReadService.class);
     private final AgentArtifactService artifactService = mock(AgentArtifactService.class);
     private final SnapshotPartService snapshotPartService = mock(SnapshotPartService.class);
+    private final AgentRunArtifactMapper runArtifactMapper = mock(AgentRunArtifactMapper.class);
+    private final AgentStoragePaths storagePaths = mock(AgentStoragePaths.class);
     private final LangchainArtifactFacadeService service =
-            new LangchainArtifactFacadeService(readService, artifactService, snapshotPartService);
+            new LangchainArtifactFacadeService(
+                    readService, artifactService, snapshotPartService, runArtifactMapper, storagePaths);
 
     private static AgentRun runWithArtifactsEnabled() {
         AgentRun run = new AgentRun();
@@ -108,6 +116,8 @@ class LangchainArtifactFacadeServiceTest {
 
         assertEquals("artifact-1", response.getArtifactId());
         assertEquals("out.csv", response.getFilename());
+        assertEquals(true, response.getSuccess());
+        assertEquals("OK", response.getErrorCode());
     }
 
     @Test
@@ -205,6 +215,24 @@ class LangchainArtifactFacadeServiceTest {
     }
 
     @Test
+    void downloadTooLargeReturnsStructuredCode() {
+        AgentRun run = runWithArtifactsEnabled();
+        when(artifactService.extractRunId("artifact-1")).thenReturn("r1");
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
+        when(artifactService.loadArtifact(run, false, "artifact-1"))
+                .thenThrow(new IllegalStateException("artifact too large to download"));
+
+        var response = service.downloadArtifact(DownloadAgentArtifactRequest.newBuilder()
+                .setUserId("u1")
+                .setArtifactId("artifact-1")
+                .build());
+
+        assertEquals(false, response.getSuccess());
+        assertEquals("PAYLOAD_TOO_LARGE", response.getErrorCode());
+        assertEquals("内容过大，无法一次下载", response.getMessage());
+    }
+
+    @Test
     void downloadFailsClosedWithoutRequest() {
         AgentRun run = new AgentRun();
         run.setId("r1");
@@ -212,11 +240,12 @@ class LangchainArtifactFacadeServiceTest {
         when(artifactService.extractRunId("artifact-1")).thenReturn("r1");
         when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
 
-        assertThrows(IllegalArgumentException.class,
-                () -> service.downloadArtifact(DownloadAgentArtifactRequest.newBuilder()
-                        .setUserId("u1")
-                        .setArtifactId("artifact-1")
-                        .build()));
+        var response = service.downloadArtifact(DownloadAgentArtifactRequest.newBuilder()
+                .setUserId("u1")
+                .setArtifactId("artifact-1")
+                .build());
+        assertEquals(false, response.getSuccess());
+        assertEquals("ARTIFACT_NOT_FOUND", response.getErrorCode());
         verify(artifactService, never()).loadArtifact(any(), anyBoolean(), anyString());
     }
 
@@ -228,11 +257,87 @@ class LangchainArtifactFacadeServiceTest {
         when(artifactService.extractRunId("artifact-1")).thenReturn("r1");
         when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
 
-        assertThrows(IllegalArgumentException.class,
-                () -> service.getArtifactPartsMeta(GetAgentArtifactPartsRequest.newBuilder()
-                        .setUserId("u1")
-                        .setArtifactId("artifact-1")
-                        .build()));
+        var response = service.getArtifactPartsMeta(GetAgentArtifactPartsRequest.newBuilder()
+                .setUserId("u1")
+                .setArtifactId("artifact-1")
+                .build());
+        assertEquals(false, response.getSuccess());
+        assertEquals("ARTIFACT_NOT_FOUND", response.getErrorCode());
         verify(artifactService, never()).loadArtifactForParts(any(), anyBoolean(), anyString());
+    }
+
+    @Test
+    void listArtifactsReadsRunOutputFromTableAndKeepsEventDerivedFromService() throws Exception {
+        AgentRun run = runWithArtifactsEnabled();
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
+        AgentRunArtifact row = tableRow("chart.csv", "hello".getBytes(StandardCharsets.UTF_8));
+        when(runArtifactMapper.listByRunId("r1")).thenReturn(List.of(row));
+        when(artifactService.listArtifacts(run, false, true)).thenReturn(List.of(
+                AgentArtifactMessage.newBuilder()
+                        .setArtifactId("script-1")
+                        .setType("python_script")
+                        .build(),
+                AgentArtifactMessage.newBuilder()
+                        .setArtifactId("redis-output")
+                        .setType("run_output")
+                        .build()));
+
+        var response = service.listArtifacts(ListAgentArtifactsRequest.newBuilder()
+                .setId("r1")
+                .setUserId("u1")
+                .build());
+
+        assertEquals(2, response.getItemsCount());
+        assertEquals(row.getArtifactId(), response.getItems(0).getArtifactId());
+        assertEquals("run_output", response.getItems(0).getType());
+        assertEquals("chart.csv", response.getItems(0).getName());
+        assertEquals("script-1", response.getItems(1).getArtifactId());
+        assertEquals("python_script", response.getItems(1).getType());
+    }
+
+    @Test
+    void downloadRunOutputReadsTableAndDoesNotCallArtifactService() throws Exception {
+        AgentRun run = runWithArtifactsEnabled();
+        byte[] body = "chart-bytes".getBytes(StandardCharsets.UTF_8);
+        AgentRunArtifact row = tableRow("chart.csv", body);
+        Path root = Files.createTempDirectory("run-output-root");
+        Path file = root.resolve(row.getRelativePath());
+        Files.createDirectories(file.getParent());
+        Files.write(file, body);
+        when(runArtifactMapper.findByArtifactId(row.getArtifactId())).thenReturn(row);
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
+        when(storagePaths.artifactRoot()).thenReturn(root);
+
+        var response = service.downloadArtifact(DownloadAgentArtifactRequest.newBuilder()
+                .setUserId("u1")
+                .setArtifactId(row.getArtifactId())
+                .build());
+
+        assertEquals(row.getArtifactId(), response.getArtifactId());
+        assertEquals("chart.csv", response.getFilename());
+        assertEquals("text/csv", response.getContentType());
+        assertEquals("chart-bytes", response.getContent().toStringUtf8());
+        verify(readService).requireReadableRun("r1", "u1");
+        verify(artifactService, never()).extractRunId(anyString());
+        verify(artifactService, never()).loadArtifact(any(), anyBoolean(), anyString());
+        verify(artifactService, never()).loadArtifactForParts(any(), anyBoolean(), anyString());
+        verifyNoMoreInteractions(artifactService);
+    }
+
+    private static AgentRunArtifact tableRow(String filename, byte[] body) {
+        return AgentRunArtifact.builder()
+                .artifactId(AgentRunArtifact.stableArtifactId("r1", "task-1", filename))
+                .runId("r1")
+                .userId("u1")
+                .taskId("task-1")
+                .artifactType(AgentRunArtifact.TYPE_RUN_OUTPUT)
+                .filename(filename)
+                .relativePath("run_output/r1/task-1/" + filename)
+                .contentType(AgentRunArtifact.contentTypeForFilename(filename))
+                .sizeBytes((long) body.length)
+                .checksum("deadbeef")
+                .source(AgentRunArtifact.SOURCE_SANDBOX_HARVEST)
+                .producedAt(OffsetDateTime.parse("2026-12-09T12:00:00Z"))
+                .build();
     }
 }

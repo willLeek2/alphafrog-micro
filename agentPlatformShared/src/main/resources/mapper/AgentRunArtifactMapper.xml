@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.AgentRunArtifactMapper">
+    <resultMap id="ArtifactMap" type="world.willfrog.agent.platform.artifact.AgentRunArtifact">
+        <id property="id" column="id"/>
+        <result property="artifactId" column="artifact_id"/>
+        <result property="runId" column="run_id"/>
+        <result property="userId" column="user_id"/>
+        <result property="taskId" column="task_id"/>
+        <result property="toolCallId" column="tool_call_id"/>
+        <result property="artifactType" column="artifact_type"/>
+        <result property="filename" column="filename"/>
+        <result property="relativePath" column="relative_path"/>
+        <result property="contentType" column="content_type"/>
+        <result property="sizeBytes" column="size_bytes"/>
+        <result property="checksum" column="checksum"/>
+        <result property="source" column="source"/>
+        <result property="producedAt" column="produced_at"/>
+    </resultMap>
+
+    <sql id="Columns">
+        id, artifact_id, run_id, user_id, task_id, tool_call_id, artifact_type, filename,
+        relative_path, content_type, size_bytes, checksum, source, produced_at
+    </sql>
+
+    <insert id="insertIgnore" parameterType="world.willfrog.agent.platform.artifact.AgentRunArtifact">
+        INSERT INTO alphafrog_agent_run_artifact
+        (artifact_id, run_id, user_id, task_id, tool_call_id, artifact_type, filename,
+         relative_path, content_type, size_bytes, checksum, source, produced_at)
+        VALUES
+        (#{artifactId}, #{runId}, #{userId}, #{taskId}, #{toolCallId}, #{artifactType}, #{filename},
+         #{relativePath}, #{contentType}, #{sizeBytes}, #{checksum}, #{source},
+         COALESCE(#{producedAt}, CURRENT_TIMESTAMP))
+        ON CONFLICT (run_id, task_id, filename) DO NOTHING
+    </insert>
+
+    <select id="findByIdentity" resultMap="ArtifactMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_run_artifact
+        WHERE run_id = #{runId}
+          AND task_id = #{taskId}
+          AND filename = #{filename}
+        LIMIT 1
+    </select>
+
+    <select id="findByArtifactId" resultMap="ArtifactMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_run_artifact
+        WHERE artifact_id = #{artifactId}
+        LIMIT 1
+    </select>
+
+    <select id="listByRunId" resultMap="ArtifactMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_run_artifact
+        WHERE run_id = #{runId}
+        ORDER BY produced_at DESC, id DESC
+    </select>
+</mapper>

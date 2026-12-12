@@ -11,7 +11,7 @@
 | `world.willfrog.agent.tools.dataanalysis` | SqlQueryTools |
 | `world.willfrog.agent.tools.rag` | RagTools |
 | `world.willfrog.agent.tools.search` | SearchTools |
-| `world.willfrog.agent.tools.router` | ToolRouter, ToolResultCacheService, ToolWeightedLimitService, PythonStaticPrecheckService |
+| `world.willfrog.agent.tools.router` | ToolRouter, ToolResultCacheService, ToolWeightedLimitService |
 | `world.willfrog.agent.tools.subagent` | SubAgentControlHandler（共享路由与 LangChain 编排实现之间的无框架控制接口） |
 
 ## Dependencies

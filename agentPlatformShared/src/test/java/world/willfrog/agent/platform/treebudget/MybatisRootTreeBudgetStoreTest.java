@@ -40,6 +40,56 @@ class MybatisRootTreeBudgetStoreTest {
         assertThat(store.release("wait-a")).isEqualTo(RootTreeBudgetStore.State.RELEASED);
     }
 
+    @Test
+    void reserveConfirmedCountsOnceAndRejectsWithoutLeavingRecord() {
+        when(mapper.insertConfirmedOperation("llm-1", "root-a", "LLM_CALL")).thenReturn(1);
+        when(mapper.tryIncrement("root-a", "LLM_CALL", 1)).thenReturn(1);
+        assertThat(store.reserveConfirmed("root-a", "llm-1", RootTreeBudgetStore.Kind.LLM_CALL, 1))
+                .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
+        verify(mapper).ensureRoot("root-a");
+        verify(mapper, never()).deleteOperation(anyString());
+
+        when(mapper.insertConfirmedOperation("llm-2", "root-a", "LLM_CALL")).thenReturn(1);
+        when(mapper.tryIncrement("root-a", "LLM_CALL", 1)).thenReturn(0);
+        when(mapper.deleteOperation("llm-2")).thenReturn(1);
+        assertThat(store.reserveConfirmed("root-a", "llm-2", RootTreeBudgetStore.Kind.LLM_CALL, 1))
+                .isEqualTo(RootTreeBudgetStore.State.REJECTED);
+        verify(mapper).deleteOperation("llm-2");
+    }
+
+    @Test
+    void reserveConfirmedReplaysExistingRecordAndConfirmsLegacyReserved() {
+        when(mapper.insertConfirmedOperation("llm-1", "root-a", "LLM_CALL")).thenReturn(0);
+        when(mapper.operation("llm-1")).thenReturn(row("llm-1", "root-a", "LLM_CALL", "CONFIRMED"));
+        assertThat(store.reserveConfirmed("root-a", "llm-1", RootTreeBudgetStore.Kind.LLM_CALL, 5))
+                .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
+        verify(mapper, never()).tryIncrement(anyString(), anyString(), anyLong());
+
+        when(mapper.insertConfirmedOperation("llm-2", "root-a", "LLM_CALL")).thenReturn(0);
+        when(mapper.operation("llm-2")).thenReturn(row("llm-2", "root-a", "LLM_CALL", "RESERVED"));
+        when(mapper.updateState("llm-2", "RESERVED", "CONFIRMED")).thenReturn(1);
+        assertThat(store.reserveConfirmed("root-a", "llm-2", RootTreeBudgetStore.Kind.LLM_CALL, 5))
+                .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
+        verify(mapper).updateState("llm-2", "RESERVED", "CONFIRMED");
+
+        when(mapper.insertConfirmedOperation("llm-3", "root-a", "LLM_CALL")).thenReturn(0);
+        when(mapper.operation("llm-3")).thenReturn(row("llm-3", "root-b", "LLM_CALL", "CONFIRMED"));
+        assertThatThrownBy(() -> store.reserveConfirmed("root-a", "llm-3",
+                RootTreeBudgetStore.Kind.LLM_CALL, 5))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void reserveConfirmedSkipsBudgetWhenNoLimitAndRejectsOtherKinds() {
+        assertThat(store.reserveConfirmed("root-a", "llm-1", RootTreeBudgetStore.Kind.LLM_CALL, 0))
+                .isEqualTo(RootTreeBudgetStore.State.CONFIRMED);
+        verifyNoInteractions(mapper);
+
+        assertThatThrownBy(() -> store.reserveConfirmed("root-a", "node-1",
+                RootTreeBudgetStore.Kind.ACTIVE_NODE, 5))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static RootTreeBudgetOperationRow row(String id, String root, String kind, String state) {
         RootTreeBudgetOperationRow row = new RootTreeBudgetOperationRow();
         row.setOperationId(id);

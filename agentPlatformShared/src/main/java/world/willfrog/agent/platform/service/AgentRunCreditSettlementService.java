@@ -22,10 +22,14 @@ import world.willfrog.alphafrogmicro.common.pojo.user.User;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -50,7 +54,7 @@ import java.util.concurrent.TimeUnit;
  * <h2>幂等性</h2>
  * <ul>
  *   <li>per-call：{@code (runId, attempt, llmCallId)} 唯一键，由 {@code alphafrog_agent_run_llm_call_credit}
- *       的 unique(idempotency_key) 兜底；重跑只写一次。</li>
+ *       的 unique(idempotency_key) 保证；重跑只写一次。</li>
  *   <li>ledger：{@code {runId}:immediate} / {@code {runId}:delayed} 两条独立 idempotency_key，
  *       落在 unique(biz_type, source_id, idempotency_key) 索引上。</li>
  *   <li>summary：upsert by run_id，重复执行只覆盖 lastSettlementAt 等元数据。</li>
@@ -67,7 +71,9 @@ public class AgentRunCreditSettlementService {
 
     public static final String SETTLEMENT_STATUS_SETTLED = "SETTLED";
     public static final String SETTLEMENT_STATUS_PENDING_RETRY = "PENDING_RETRY";
+    public static final String SETTLEMENT_STATUS_PENDING_DEBIT = "PENDING_DEBIT";
     public static final String SETTLEMENT_STATUS_MISSING = "MISSING";
+    private static final String EXT_LEDGER_BATCH_KEY = "ledgerBatchKey";
 
     public static final String LEDGER_BIZ_IMMEDIATE = "RUN_SETTLEMENT_IMMEDIATE";
     public static final String LEDGER_BIZ_DELAYED = "RUN_SETTLEMENT_DELAYED";
@@ -113,6 +119,7 @@ public class AgentRunCreditSettlementService {
                 settleOnce(runId, userId, ATTEMPT_IMMEDIATE);
             } catch (Exception e) {
                 log.error("Immediate settlement failed: runId={} userId={}", runId, userId, e);
+                scheduleDelayedRetry(runId, userId);
             }
         });
     }
@@ -144,37 +151,39 @@ public class AgentRunCreditSettlementService {
         Map<String, AgentRunLlmCallCredit> effectiveByCallId = dedupByLatestAttempt(existingRecords);
 
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-        for (AgentRunObservabilityService.LlmTrace trace : traces) {
-            if (trace == null || trace.getTraceId() == null || trace.getTraceId().isBlank()) {
-                continue;
+        try {
+            for (AgentRunObservabilityService.LlmTrace trace : traces) {
+                if (trace == null || trace.getTraceId() == null || trace.getTraceId().isBlank()) {
+                    continue;
+                }
+                String endpoint = trace.getEndpoint();
+                if (!adapterRegistry.supportsCostFetch(endpoint)) {
+                    continue;
+                }
+                String llmCallId = resolveLlmCallId(trace);
+                if (hasActualCostSettled(effectiveByCallId.get(llmCallId))
+                        || isPendingDebit(effectiveByCallId.get(llmCallId))) {
+                    continue;
+                }
+                LlmCallBillingContext ctx = buildContext(runId, trace);
+                CostSettlementQuote quote = adapterRegistry.quote(endpoint, ctx, ATTEMPT_REFRESH);
+                String perCallStatus = resolvePerCallStatus(quote, ATTEMPT_REFRESH);
+                if (!SETTLEMENT_STATUS_SETTLED.equals(perCallStatus)) {
+                    continue;
+                }
+                AgentRunLlmCallCredit record = buildPerCallRecord(
+                        runId, userId, llmCallId, trace, quote, perCallStatus, ATTEMPT_REFRESH, now);
+                int inserted = llmCallCreditDao.insertIgnoreDuplicate(record);
+                if (inserted <= 0) {
+                    continue;
+                }
+                if (quote.getCreditDelta() != null && quote.getCreditDelta().signum() > 0) {
+                    writeRefreshLedger(runId, userId, llmCallId, quote.getCreditDelta(), now);
+                }
             }
-            String endpoint = trace.getEndpoint();
-            if (!adapterRegistry.supportsCostFetch(endpoint)) {
-                continue;
-            }
-            String llmCallId = resolveLlmCallId(trace);
-            if (hasActualCostSettled(effectiveByCallId.get(llmCallId))) {
-                continue;
-            }
-            LlmCallBillingContext ctx = buildContext(runId, trace);
-            CostSettlementQuote quote = adapterRegistry.quote(endpoint, ctx, ATTEMPT_REFRESH);
-            String perCallStatus = resolvePerCallStatus(quote, ATTEMPT_REFRESH);
-            if (!SETTLEMENT_STATUS_SETTLED.equals(perCallStatus)) {
-                // refresh 只补实际拉到的 cost；没拉到的保持已有记录，不生成 attempt=3 MISSING 占位，
-                // 避免后续 refresh 真正拿到 cost 时被 ON CONFLICT 挡住。
-                continue;
-            }
-            AgentRunLlmCallCredit record = buildPerCallRecord(
-                    runId, userId, llmCallId, trace, quote, perCallStatus, ATTEMPT_REFRESH, now);
-            int inserted = llmCallCreditDao.insertIgnoreDuplicate(record);
-            if (inserted <= 0) {
-                continue;
-            }
-            if (quote.getCreditDelta() != null && quote.getCreditDelta().signum() > 0) {
-                writeRefreshLedger(runId, userId, llmCallId, quote.getCreditDelta(), now);
-            }
+        } finally {
+            rebuildSummary(runId, userId, now);
         }
-        rebuildSummary(runId, userId, now);
     }
 
     private boolean hasActualCostSettled(AgentRunLlmCallCredit record) {
@@ -206,12 +215,7 @@ public class AgentRunCreditSettlementService {
         ledger.setIdempotencyKey(runId + ":refresh:" + llmCallId);
         ledger.setReason("agent_run_refresh_settlement");
         ledger.setExt("{\"llmCallId\":\"" + escape(llmCallId) + "\",\"isAdmin\":" + isAdmin + "}");
-        try {
-            debitOperator.debitAndWriteLedger(ledger, delta, isAdmin, userIdLong);
-        } catch (Exception e) {
-            log.warn("Refresh ledger debit failed (likely idempotency conflict): runId={} callId={} err={}",
-                    runId, llmCallId, e.getMessage());
-        }
+        debitOperator.debitAndWriteLedger(ledger, delta, isAdmin, userIdLong);
     }
 
     /**
@@ -230,7 +234,7 @@ public class AgentRunCreditSettlementService {
      *
      * <h3>实际扣减</h3>
      * 普通用户在 attempt=1 + 终态时事务化扣减余额（userDao.decreaseCreditByUserIdDecimal
-     * 带 GREATEST(0, ...) 兜底），写负数 delta 的 ledger（balanceBefore/After 来自
+     * 带 GREATEST(0, ...) 保证非负），写负数 delta 的 ledger（balanceBefore/After 来自
      * FOR UPDATE 锁后的真实值）；admin 用户只写审计 ledger，不扣减余额。
      */
     void settleOnce(String runId, String userId, int attempt) {
@@ -240,92 +244,33 @@ public class AgentRunCreditSettlementService {
         AgentRun run = runMapper.findById(runId);
         String observabilityJson = "";
         if (run != null) {
-            observabilityJson = observabilityService.loadObservabilityJson(runId, run.getSnapshotJson());
+            try {
+                observabilityJson = observabilityService.loadObservabilityJson(runId, run.getSnapshotJson());
+            } catch (RuntimeException loadFailed) {
+                log.error("Settlement observability load failed: runId={}", runId, loadFailed);
+                scheduleDelayedRetry(runId, userId);
+                return;
+            }
         }
 
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-        int newSettledCount = 0;
-        int newPendingCount = 0;
-        int newMissingCount = 0;
-        BigDecimal newImmediateDelta = BigDecimal.ZERO;
-        BigDecimal newDelayedDelta = BigDecimal.ZERO;
-        List<AgentRunLlmCallCredit> newSettledImmediate = new ArrayList<>();
-        List<AgentRunLlmCallCredit> newSettledDelayed = new ArrayList<>();
-
-        if (attempt == ATTEMPT_IMMEDIATE) {
-            // attempt=1：拉 observability 全量 traces，逐个 quote + 写 per-call
-            List<AgentRunObservabilityService.LlmTrace> traces = extractLlmTraces(observabilityJson);
-            for (AgentRunObservabilityService.LlmTrace trace : traces) {
-                if (trace == null || trace.getTraceId() == null || trace.getTraceId().isBlank()) {
-                    continue;
-                }
-                String llmCallId = resolveLlmCallId(trace);
-                LlmCallBillingContext ctx = buildContext(runId, trace);
-                CostSettlementQuote quote = adapterRegistry.quote(trace.getEndpoint(), ctx, ATTEMPT_IMMEDIATE);
-
-                String perCallStatus = resolvePerCallStatus(quote, ATTEMPT_IMMEDIATE);
-                AgentRunLlmCallCredit record = buildPerCallRecord(
-                        runId, userId, llmCallId, trace, quote, perCallStatus, ATTEMPT_IMMEDIATE, now);
-                int inserted = llmCallCreditDao.insertIgnoreDuplicate(record);
-                if (inserted <= 0) {
-                    // 重复 hook，per-call 已存在；不重复扣费也不计入本次 new
-                    continue;
-                }
-                if (SETTLEMENT_STATUS_SETTLED.equals(perCallStatus)) {
-                    newSettledCount++;
-                    if (quote.getCreditDelta() != null && quote.getCreditDelta().signum() > 0) {
-                        newImmediateDelta = newImmediateDelta.add(quote.getCreditDelta());
-                    }
-                    newSettledImmediate.add(record);
-                } else if (SETTLEMENT_STATUS_PENDING_RETRY.equals(perCallStatus)) {
-                    newPendingCount++;
-                } else {
-                    newMissingCount++;
-                }
+        try {
+            debitExistingPendingDebits(runId, userId, now);
+            if (attempt == ATTEMPT_IMMEDIATE) {
+                insertNewTraces(runId, userId, observabilityJson, now);
+            } else {
+                retryPendingRetryRecords(runId, userId, now);
             }
-        } else {
-            // attempt=2：只重试 attempt=1 写过的 PENDING_RETRY 记录
-            List<AgentRunLlmCallCredit> pending = listPendingRetryRecords(runId);
-            for (AgentRunLlmCallCredit prior : pending) {
-                LlmCallBillingContext ctx = buildContextFromPrior(runId, prior);
-                CostSettlementQuote quote = adapterRegistry.quote(prior.getEndpointName(), ctx, ATTEMPT_DELAYED);
-
-                String perCallStatus = resolvePerCallStatus(quote, ATTEMPT_DELAYED);
-                AgentRunLlmCallCredit retryRecord = buildRetryRecord(
-                        runId, userId, prior, quote, perCallStatus, now);
-                int inserted = llmCallCreditDao.insertIgnoreDuplicate(retryRecord);
-                if (inserted <= 0) {
-                    continue;
-                }
-                if (SETTLEMENT_STATUS_SETTLED.equals(perCallStatus)) {
-                    newSettledCount++;
-                    if (quote.getCreditDelta() != null && quote.getCreditDelta().signum() > 0) {
-                        newDelayedDelta = newDelayedDelta.add(quote.getCreditDelta());
-                    }
-                    newSettledDelayed.add(retryRecord);
-                } else {
-                    // attempt=2 不再 PENDING_RETRY，要么 SETTLED，要么 MISSING；
-                    // {@link #resolvePerCallStatus} 已经在 attempt=DELAYED 时把 pending 收敛成 MISSING，
-                    // 这里只需要计数即可，不会再有「先插 pending 再改 MISSING 后重复 insert」的二次写入。
-                    newMissingCount++;
-                }
+            debitExistingPendingDebits(runId, userId, now);
+            if (hasPendingDebit(runId)
+                    || (attempt == ATTEMPT_IMMEDIATE && !listPendingRetryRecords(runId).isEmpty())) {
+                scheduleDelayedRetry(runId, userId);
             }
-        }
-
-        // 写 ledger（只有真正发生 SETTLED 的新记录才写）
-        if (newImmediateDelta.signum() > 0) {
-            writeSettlementLedger(runId, userId, ATTEMPT_IMMEDIATE, newImmediateDelta, newSettledImmediate, now);
-        }
-        if (newDelayedDelta.signum() > 0) {
-            writeSettlementLedger(runId, userId, ATTEMPT_DELAYED, newDelayedDelta, newSettledDelayed, now);
-        }
-
-        // 重算 summary（从 per-call 表按 attempt 聚合，不依赖累加器）
-        rebuildSummary(runId, userId, now);
-
-        // attempt=1 时若有 PENDING_RETRY 则调度 attempt=2；否则不调度（避免无效延迟）
-        if (attempt == ATTEMPT_IMMEDIATE && newPendingCount > 0) {
+        } catch (RuntimeException debitError) {
             scheduleDelayedRetry(runId, userId);
+            throw debitError;
+        } finally {
+            rebuildSummary(runId, userId, now);
         }
     }
 
@@ -371,12 +316,12 @@ public class AgentRunCreditSettlementService {
      * 现在抽到独立 @Service（{@link AgentCreditDebitOperator}）通过依赖注入调用，事务才会真正生效。
      */
     void writeSettlementLedger(String runId, String userId, int attempt, BigDecimal delta,
-                               List<AgentRunLlmCallCredit> newSettledRecords, OffsetDateTime now) {
+                               List<AgentRunLlmCallCredit> newSettledRecords, OffsetDateTime now,
+                               String ledgerBatchKey) {
         if (delta == null || delta.signum() <= 0) {
             return;
         }
         String bizType = attempt == ATTEMPT_IMMEDIATE ? LEDGER_BIZ_IMMEDIATE : LEDGER_BIZ_DELAYED;
-        String idempotencyKey = runId + ":" + (attempt == ATTEMPT_IMMEDIATE ? "immediate" : "delayed");
         boolean isAdmin = isAdminUser(userId);
         Long userIdLong = parseUserId(userId);
 
@@ -387,18 +332,184 @@ public class AgentRunCreditSettlementService {
         ledger.setSourceType("AGENT_RUN");
         ledger.setSourceId(runId);
         ledger.setOperatorId("");
-        ledger.setIdempotencyKey(idempotencyKey);
+        ledger.setIdempotencyKey(ledgerBatchKey);
         ledger.setReason(attempt == ATTEMPT_IMMEDIATE
                 ? "agent_run_immediate_settlement"
                 : "agent_run_delayed_settlement");
         ledger.setExt("{\"llmCallCount\":" + newSettledRecords.size()
                 + ",\"settlementAttempt\":" + attempt
                 + ",\"isAdmin\":" + isAdmin + "}");
+        debitOperator.debitAndWriteLedger(ledger, delta, isAdmin, userIdLong);
+    }
+
+    private void insertNewTraces(String runId, String userId, String observabilityJson, OffsetDateTime now) {
+        List<AgentRunObservabilityService.LlmTrace> traces = extractLlmTraces(observabilityJson);
+        for (AgentRunObservabilityService.LlmTrace trace : traces) {
+            if (trace == null || trace.getTraceId() == null || trace.getTraceId().isBlank()) {
+                continue;
+            }
+            String llmCallId = resolveLlmCallId(trace);
+            LlmCallBillingContext ctx = buildContext(runId, trace);
+            CostSettlementQuote quote = adapterRegistry.quote(trace.getEndpoint(), ctx, ATTEMPT_IMMEDIATE);
+            String perCallStatus = statusForInsert(quote, ATTEMPT_IMMEDIATE);
+            AgentRunLlmCallCredit record = buildPerCallRecord(
+                    runId, userId, llmCallId, trace, quote, perCallStatus, ATTEMPT_IMMEDIATE, now);
+            int inserted = llmCallCreditDao.insertIgnoreDuplicate(record);
+            if (inserted <= 0) {
+                AgentRunLlmCallCredit existing = llmCallCreditDao.findByIdempotencyKey(record.getIdempotencyKey());
+                if (isPendingDebit(existing)) {
+                    continue;
+                }
+            }
+        }
+    }
+
+    private void retryPendingRetryRecords(String runId, String userId, OffsetDateTime now) {
+        List<AgentRunLlmCallCredit> pending = listPendingRetryRecords(runId);
+        for (AgentRunLlmCallCredit prior : pending) {
+            LlmCallBillingContext ctx = buildContextFromPrior(runId, prior);
+            CostSettlementQuote quote = adapterRegistry.quote(prior.getEndpointName(), ctx, ATTEMPT_DELAYED);
+            String perCallStatus = statusForInsert(quote, ATTEMPT_DELAYED);
+            AgentRunLlmCallCredit retryRecord = buildRetryRecord(
+                    runId, userId, prior, quote, perCallStatus, now);
+            llmCallCreditDao.insertIgnoreDuplicate(retryRecord);
+        }
+    }
+
+    private String statusForInsert(CostSettlementQuote quote, int attempt) {
+        String resolved = resolvePerCallStatus(quote, attempt);
+        if (SETTLEMENT_STATUS_SETTLED.equals(resolved)
+                && quote != null
+                && quote.getCreditDelta() != null
+                && quote.getCreditDelta().signum() > 0) {
+            return SETTLEMENT_STATUS_PENDING_DEBIT;
+        }
+        return resolved;
+    }
+
+    private void debitExistingPendingDebits(String runId, String userId, OffsetDateTime now) {
+        List<AgentRunLlmCallCredit> all = llmCallCreditDao.listByRunId(runId);
+        Map<String, List<AgentRunLlmCallCredit>> keyed = new LinkedHashMap<>();
+        Map<Integer, List<AgentRunLlmCallCredit>> unkeyedByAttempt = new LinkedHashMap<>();
+        for (AgentRunLlmCallCredit record : all) {
+            if (!isPendingDebit(record)) {
+                continue;
+            }
+            String batchKey = readLedgerBatchKey(record.getExt());
+            if (batchKey == null || batchKey.isBlank()) {
+                int attempt = record.getSettlementAttempt() == null ? ATTEMPT_IMMEDIATE : record.getSettlementAttempt();
+                unkeyedByAttempt.computeIfAbsent(attempt, ignored -> new ArrayList<>()).add(record);
+            } else {
+                keyed.computeIfAbsent(batchKey, ignored -> new ArrayList<>()).add(record);
+            }
+        }
+        for (Map.Entry<String, List<AgentRunLlmCallCredit>> entry : keyed.entrySet()) {
+            debitPendingBatch(runId, userId, entry.getValue(), entry.getKey(), now);
+        }
+        for (Map.Entry<Integer, List<AgentRunLlmCallCredit>> entry : unkeyedByAttempt.entrySet()) {
+            List<AgentRunLlmCallCredit> group = entry.getValue();
+            String batchKey = computeLedgerBatchKey(runId, entry.getKey(), group);
+            for (AgentRunLlmCallCredit record : group) {
+                String ext = putLedgerBatchKey(record.getExt(), batchKey);
+                record.setExt(ext);
+                llmCallCreditDao.updateStatusExtAndExpire(
+                        record.getIdempotencyKey(), SETTLEMENT_STATUS_PENDING_DEBIT, ext);
+            }
+            debitPendingBatch(runId, userId, group, batchKey, now);
+        }
+    }
+
+    private void debitPendingBatch(String runId, String userId, List<AgentRunLlmCallCredit> group,
+                                   String batchKey, OffsetDateTime now) {
+        if (group == null || group.isEmpty()) {
+            return;
+        }
+        int attempt = group.get(0).getSettlementAttempt() == null
+                ? ATTEMPT_IMMEDIATE : group.get(0).getSettlementAttempt();
+        BigDecimal delta = BigDecimal.ZERO;
+        for (AgentRunLlmCallCredit record : group) {
+            if (record.getCreditDelta() != null && record.getCreditDelta().signum() > 0) {
+                delta = delta.add(record.getCreditDelta());
+            }
+        }
+        if (delta.signum() > 0) {
+            writeSettlementLedger(runId, userId, attempt, delta, group, now, batchKey);
+        }
+        for (AgentRunLlmCallCredit record : group) {
+            llmCallCreditDao.updateStatusExtAndExpire(
+                    record.getIdempotencyKey(), SETTLEMENT_STATUS_SETTLED, record.getExt());
+            record.setSettlementStatus(SETTLEMENT_STATUS_SETTLED);
+        }
+    }
+
+    private boolean hasPendingDebit(String runId) {
+        List<AgentRunLlmCallCredit> all = llmCallCreditDao.listByRunId(runId);
+        for (AgentRunLlmCallCredit record : all) {
+            if (isPendingDebit(record)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isPendingDebit(AgentRunLlmCallCredit record) {
+        return record != null && SETTLEMENT_STATUS_PENDING_DEBIT.equalsIgnoreCase(record.getSettlementStatus());
+    }
+
+    private String computeLedgerBatchKey(String runId, int attempt, List<AgentRunLlmCallCredit> group) {
+        List<String> keys = new ArrayList<>();
+        for (AgentRunLlmCallCredit record : group) {
+            if (record.getIdempotencyKey() != null) {
+                keys.add(record.getIdempotencyKey());
+            }
+        }
+        Collections.sort(keys);
+        String joined = String.join("\n", keys);
+        return runId + ":attempt-" + attempt + ":" + sha256Hex(joined);
+    }
+
+    private String sha256Hex(String value) {
         try {
-            debitOperator.debitAndWriteLedger(ledger, delta, isAdmin, userIdLong);
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hashed = digest.digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(hashed.length * 2);
+            for (byte b : hashed) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
         } catch (Exception e) {
-            log.warn("Ledger debit failed (likely idempotency conflict): runId={} attempt={} err={}",
-                    runId, attempt, e.getMessage());
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private String readLedgerBatchKey(String ext) {
+        Map<String, Object> map = readExtMap(ext);
+        Object value = map.get(EXT_LEDGER_BATCH_KEY);
+        return value == null ? "" : String.valueOf(value);
+    }
+
+    private String putLedgerBatchKey(String ext, String batchKey) {
+        Map<String, Object> map = readExtMap(ext);
+        map.put(EXT_LEDGER_BATCH_KEY, batchKey);
+        try {
+            return objectMapper.writeValueAsString(map);
+        } catch (Exception e) {
+            return "{\"" + EXT_LEDGER_BATCH_KEY + "\":\"" + escape(batchKey) + "\"}";
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> readExtMap(String ext) {
+        if (ext == null || ext.isBlank()) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            Map<?, ?> raw = objectMapper.readValue(ext, Map.class);
+            Map<String, Object> map = new LinkedHashMap<>();
+            raw.forEach((key, value) -> map.put(String.valueOf(key), value));
+            return map;
+        } catch (Exception ignored) {
+            return new LinkedHashMap<>();
         }
     }
 
@@ -441,7 +552,8 @@ public class AgentRunCreditSettlementService {
                     delayed = delayed.add(delta);
                     delayedSettled++;
                 }
-            } else if (SETTLEMENT_STATUS_PENDING_RETRY.equalsIgnoreCase(status)) {
+            } else if (SETTLEMENT_STATUS_PENDING_RETRY.equalsIgnoreCase(status)
+                    || SETTLEMENT_STATUS_PENDING_DEBIT.equalsIgnoreCase(status)) {
                 pendingCount++;
             } else if (SETTLEMENT_STATUS_MISSING.equalsIgnoreCase(status)) {
                 missingCount++;
@@ -557,6 +669,9 @@ public class AgentRunCreditSettlementService {
     private String buildPerCallReason(CostSettlementQuote quote, String status, int attempt) {
         if (SETTLEMENT_STATUS_PENDING_RETRY.equals(status)) {
             return "awaiting_delayed_cost_enrichment";
+        }
+        if (SETTLEMENT_STATUS_PENDING_DEBIT.equals(status)) {
+            return "awaiting_debit";
         }
         if (SETTLEMENT_STATUS_MISSING.equals(status)) {
             return "cost_unavailable_after_delayed_retry";

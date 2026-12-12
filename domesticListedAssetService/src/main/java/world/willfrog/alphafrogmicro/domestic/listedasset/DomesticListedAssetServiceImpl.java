@@ -316,10 +316,13 @@ public class DomesticListedAssetServiceImpl extends DomesticListedAssetServiceIm
         LinkedHashSet<String> seenTsCodes = new LinkedHashSet<>();
         int normalizedLimit = normalizeLimit(limit);
         try {
+            // 引擎启用且调用成功（包括正常返回零条或少于上限）时，以引擎结果为准，
+            // 不再做关系库关键字模糊扫描；只有引擎禁用或调用异常才回退该扫描。
+            boolean meiliSucceeded = false;
             if (isMeiliEnabled()) {
-                searchEtfViaMeili(response, query, normalizedLimit, seenTsCodes);
+                meiliSucceeded = searchEtfViaMeili(response, query, normalizedLimit, seenTsCodes);
             }
-            if (response.getItemsCount() < normalizedLimit) {
+            if (!meiliSucceeded && response.getItemsCount() < normalizedLimit) {
                 int remaining = normalizedLimit - response.getItemsCount();
                 List<EtfInfo> rows = etfInfoDao.searchByKeyword(query, remaining);
                 if (rows != null) {
@@ -332,6 +335,7 @@ public class DomesticListedAssetServiceImpl extends DomesticListedAssetServiceIm
                     }
                 }
             }
+            // 疑似代码的精确等值补查保留：executeHasStockForEtfs 依赖它，不随模糊扫描的回退条件变化
             if (response.getItemsCount() < normalizedLimit && looksLikeTsCode(query)) {
                 int remaining = normalizedLimit - response.getItemsCount();
                 EtfInfo exact = etfInfoDao.getByTsCode(query);
@@ -354,10 +358,15 @@ public class DomesticListedAssetServiceImpl extends DomesticListedAssetServiceIm
         }
     }
 
-    private void searchEtfViaMeili(ListedAssetSearchResponse.Builder response,
-                                   String query,
-                                   int limit,
-                                   LinkedHashSet<String> seenTsCodes) {
+    /**
+     * 通过 MeiliSearch 检索 ETF。
+     * 返回引擎调用是否成功完成：正常返回（包括零条或少于上限）为 true，
+     * 调用异常为 false，由调用方据此决定是否回退关系库模糊扫描。
+     */
+    private boolean searchEtfViaMeili(ListedAssetSearchResponse.Builder response,
+                                      String query,
+                                      int limit,
+                                      LinkedHashSet<String> seenTsCodes) {
         try {
             Index index = getMeiliClient().index(MEILI_ETF_INDEX);
             SearchResult searchResult = (SearchResult) index.search(
@@ -375,8 +384,10 @@ public class DomesticListedAssetServiceImpl extends DomesticListedAssetServiceIm
                     break;
                 }
             }
+            return true;
         } catch (Exception e) {
-            log.warn("MeiliSearch query failed for ETF search query={}", query, e);
+            log.warn("MeiliSearch query failed for ETF search query={}, fall back to DB", query, e);
+            return false;
         }
     }
 

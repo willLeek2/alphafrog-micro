@@ -59,10 +59,19 @@ public final class ToolPromptCatalog {
                 expected.put(descriptionFragment, "TOOL_DESCRIPTION");
                 String parameterFragment = "tool.parameters." + specification.name();
                 if (!originalDescriptions.isEmpty()) expected.put(parameterFragment, "TOOL_PARAMETER_DESCRIPTIONS");
+                boolean hideStock = AgentContext.isMarketQueryHidden()
+                        && MarketQueryTexts.rewrites(specification.name());
+                if (hideStock) {
+                    expected.put("tool.marketQueryHidden.description.searchStock", "TOOL_DESCRIPTION");
+                }
                 var bodies = reader.read(root, expected);
+                PromptText hidden = hideStock
+                        ? reader.render(bodies.get("tool.marketQueryHidden.description.searchStock"), Map.of(), Map.of())
+                        : null;
                 PromptText description = modelDescription(
                         reader.render(bodies.get(descriptionFragment), Map.of(), Map.of()),
-                        specification.name());
+                        specification.name(),
+                        hidden);
                 List<PromptVersionSource> toolSources = new ArrayList<>(description.sources());
                 JsonObjectSchema schema = specification.parameters();
                 if (!originalDescriptions.isEmpty()) {
@@ -84,22 +93,26 @@ public final class ToolPromptCatalog {
             }
             return new Prepared(prepared, new ModelInputSources(sources));
         } catch (RuntimeException failure) {
+            // 工具说明读取会抛出不同码的发送阻止异常（来源缺失、正文不可读、变量非法）；
+            // catch 里先原样上抛，保留原码与原原因，不改写成统一的来源缺失。
             ModelSendBlocks.rethrowIfBlocked(failure);
             throw blocked();
         }
     }
 
     /**
-     * 非管理员运行发给模型的是隐藏说明。
-     * 工具这一格仍保留原来的版本来源。来源列表空了，执行请求会在发出前被拒绝。
-     * 模型读到的正文是隐藏说明。
+     * 非管理员运行发给模型的是隐藏说明，正文来自当前根运行的集合键。
+     * 工具这一格仍保留原来的版本来源。
      */
-    static PromptText modelDescription(PromptText authoritative, String toolName) {
+    static PromptText modelDescription(PromptText authoritative, String toolName, PromptText hidden) {
         if (authoritative == null) {
             throw blocked();
         }
         if (AgentContext.isMarketQueryHidden() && MarketQueryTexts.rewrites(toolName)) {
-            return new PromptText(MarketQueryTexts.hiddenDescription(toolName), authoritative.sources());
+            if (hidden == null || hidden.text() == null || hidden.text().isBlank()) {
+                throw blocked();
+            }
+            return new PromptText(hidden.text(), authoritative.sources());
         }
         return authoritative;
     }
@@ -122,7 +135,6 @@ public final class ToolPromptCatalog {
             }
             return result;
         } catch (Exception failure) {
-            ModelSendBlocks.rethrowIfBlocked(failure);
             throw blocked();
         }
     }

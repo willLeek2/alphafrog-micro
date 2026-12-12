@@ -1,26 +1,20 @@
 package world.willfrog.externalinfo.search;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Consumer;
 import org.mockito.Mockito;
 import world.willfrog.alphafrogmicro.common.racing.*;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.racing.idl.*;
 
-/** 既有搜索测试使用真实正文客户端及保存客户端，仅替换平台RPC。 */
+/** 既有搜索测试使用真实正文客户端，仅替换平台RPC。 */
 public final class WebSearchPromptTestFixture {
     public final PromptSelection selection;
     public final RuntimeCallContext context;
     public final SearchPromptPreparation preparation;
-    public final List<StoreModelInputRequest> saved = new ArrayList<>();
     public boolean denyRead;
-    public boolean denySave;
-    public Consumer<StoreModelInputRequest> onSave = request -> { };
 
     public WebSearchPromptTestFixture(ObjectMapper mapper) throws Exception {
         String generation = "gen-" + "1".repeat(64);
@@ -43,22 +37,28 @@ public final class WebSearchPromptTestFixture {
                         .setDefaultRevision(1).setValueSource(ValueSource.newBuilder().setKind(ValueSourceKind.ORDINARY_DEFAULT))).build();
         Map<String, PromptVersion> versions = new LinkedHashMap<>();
         PromptSetVersion.Builder set = PromptSetVersion.newBuilder().setReference(setRef);
+        Map<String, String> fixtureBodies = Map.of(
+                "webSearchProfileHeader", "用户画像：",
+                "webSearchProfileTimezone", "时区 {{value}}",
+                "webSearchProfileRegion", "地区 {{value}}",
+                "webSearchProfileLanguage", "使用{{value}}回答",
+                "webSearchProfileStyle", "回答风格 {{value}}",
+                "webSearchQueryRegion", "用户位于{{value}}",
+                "webSearchQueryLanguage", "使用{{value}}");
         for (String key : List.of("webSearchProfileHeader", "webSearchProfileTimezone", "webSearchProfileRegion",
                 "webSearchProfileLanguage", "webSearchProfileStyle", "webSearchQueryRegion", "webSearchQueryLanguage")) {
-            try (var stream = getClass().getResourceAsStream("/prompt-import/web-search/" + key + ".json")) {
-                JsonNode json = mapper.readTree(stream);
-                var version = PromptVersion.newBuilder().setReference(PromptVersionRef.newBuilder().setScope(scope)
-                        .setPromptId(key).setVersion(1)).setPurpose(key).setBody(json.path("body").asText())
-                        .setBodyType(json.path("bodyType").asText().equals("FIXED")
-                                ? PromptBodyType.PROMPT_BODY_FIXED : PromptBodyType.PROMPT_BODY_TEMPLATE);
-                for (JsonNode variable : json.path("variables")) {
-                    version.addVariables(PromptVariableDeclaration.newBuilder().setName(variable.path("name").asText())
-                            .setRequired(variable.path("required").asBoolean()).setAllowEmpty(variable.path("allowEmpty").asBoolean()));
-                }
-                versions.put(key, version.build());
-                set.addMembers(PromptSetMember.newBuilder().setFragmentName(key).setExpectedPurpose(key)
-                        .setVersion(version.getReference()));
+            String body = fixtureBodies.get(key);
+            boolean template = body.contains("{{");
+            var version = PromptVersion.newBuilder().setReference(PromptVersionRef.newBuilder().setScope(scope)
+                    .setPromptId(key).setVersion(1)).setPurpose(key).setBody(body)
+                    .setBodyType(template ? PromptBodyType.PROMPT_BODY_TEMPLATE : PromptBodyType.PROMPT_BODY_FIXED);
+            if (template) {
+                version.addVariables(PromptVariableDeclaration.newBuilder().setName("value")
+                        .setRequired(true).setAllowEmpty(false));
             }
+            versions.put(key, version.build());
+            set.addMembers(PromptSetMember.newBuilder().setFragmentName(key).setExpectedPurpose(key)
+                    .setVersion(version.getReference()));
         }
         RacingService service = Mockito.mock(RacingService.class);
         RacingError denied = RacingError.newBuilder().setCode("FORBIDDEN")
@@ -73,18 +73,9 @@ public final class WebSearchPromptTestFixture {
             return ReadPromptVersionsReply.newBuilder().setActualTarget(actual).setVersions(PromptVersionList.newBuilder()
                     .addAllVersions(request.getVersionsList().stream().map(v -> versions.get(v.getVersion().getPromptId())).toList())).build();
         });
-        Mockito.when(service.storeModelInput(Mockito.any())).thenAnswer(invocation -> {
-            StoreModelInputRequest request = invocation.getArgument(0);
-            saved.add(request);
-            onSave.accept(request);
-            if (denySave) return StoreModelInputReply.newBuilder().setError(denied).build();
-            return StoreModelInputReply.newBuilder().setActualTarget(actual).setStored(ModelInputReceipt.newBuilder()
-                    .setModelInputId("saved-" + saved.size()).setLogicalCallId(request.getLogicalCallId())
-                    .setAttemptUuid(request.getAttemptUuid()).setSha256(request.getSha256()).setUtf8Length(request.getUtf8Length())).build();
-        });
         RacingTransport transport = new RacingTransport(service, new RacingClientSettings(settings::get));
         RacingPromptClient prompts = new RacingPromptClient(transport);
-        preparation = new SearchPromptPreparation(prompts, new RacingPromptSetReader(prompts), new RacingInputClient(transport));
+        preparation = new SearchPromptPreparation(new RacingPromptSetReader(prompts));
     }
 
     public WebSearchRequest request(String query) {

@@ -83,14 +83,6 @@
         "value": 0.05329165037789691,
         "unit": "ratio_per_annum",
         "parameters": {
-          "returns": [
-            0.01,
-            -0.02,
-            0.015,
-            0.005,
-            -0.01,
-            0.02
-          ],
           "periodsPerYear": 12
         }
       }
@@ -115,14 +107,6 @@
         "value": 0.0458257569495584,
         "unit": "ratio_per_annum",
         "parameters": {
-          "returns": [
-            0.01,
-            -0.02,
-            0.015,
-            0.005,
-            -0.01,
-            0.02
-          ],
           "periodsPerYear": 12,
           "window": 4
         }
@@ -151,14 +135,6 @@
         "value": 0.7505866250408015,
         "unit": "ratio_per_annum",
         "parameters": {
-          "returns": [
-            0.01,
-            -0.02,
-            0.015,
-            0.005,
-            -0.01,
-            0.02
-          ],
           "riskFreeRate": 0.0,
           "riskFreeRateConvention": "annual",
           "ddof": 1,
@@ -190,14 +166,6 @@
         "value": -0.3752933125204009,
         "unit": "ratio_per_annum",
         "parameters": {
-          "returns": [
-            0.01,
-            -0.02,
-            0.015,
-            0.005,
-            -0.01,
-            0.02
-          ],
           "riskFreeRate": 0.06,
           "riskFreeRateConvention": "annual",
           "ddof": 1,
@@ -229,14 +197,6 @@
         "value": -0.3752933125204009,
         "unit": "ratio_per_annum",
         "parameters": {
-          "returns": [
-            0.01,
-            -0.02,
-            0.015,
-            0.005,
-            -0.01,
-            0.02
-          ],
           "riskFreeRate": 0.005,
           "riskFreeRateConvention": "period",
           "ddof": 1,
@@ -268,14 +228,6 @@
         "value": 0.822226451793038,
         "unit": "ratio_per_annum",
         "parameters": {
-          "returns": [
-            0.01,
-            -0.02,
-            0.015,
-            0.005,
-            -0.01,
-            0.02
-          ],
           "riskFreeRate": 0.0,
           "riskFreeRateConvention": "annual",
           "ddof": 0,
@@ -311,18 +263,6 @@
         "value": 2.0241214509306924,
         "unit": "ratio_per_annum",
         "parameters": {
-          "returns": [
-            0.0012,
-            -0.0008,
-            0.0005,
-            0.0019,
-            -0.002,
-            0.0009,
-            -0.0004,
-            0.0015,
-            -0.0011,
-            0.0007
-          ],
           "riskFreeRate": 0.02,
           "riskFreeRateConvention": "annual",
           "ddof": 1,

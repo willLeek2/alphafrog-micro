@@ -1,0 +1,12 @@
+{
+  "fragment": "backgroundNonRetryableFailureAction",
+  "purpose": "backgroundNonRetryableFailureAction",
+  "bodyType": "FIXED",
+  "body": "检查代码或联系管理员",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentLangchainService/src/main/java/world/willfrog/agentlangchain/tooljob/ToolJobFinalizer.java",
+    "kind": "APPLICATION_ADVICE"
+  }
+}

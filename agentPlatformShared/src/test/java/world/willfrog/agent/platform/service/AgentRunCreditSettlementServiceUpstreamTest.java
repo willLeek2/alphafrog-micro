@@ -97,6 +97,22 @@ class AgentRunCreditSettlementServiceUpstreamTest {
                 });
         lenient().when(llmCallCreditDao.listByRunId(anyString()))
                 .thenAnswer(invocation -> new ArrayList<>(persisted));
+        lenient().when(llmCallCreditDao.updateStatusExtAndExpire(anyString(), anyString(), anyString()))
+                .thenAnswer(invocation -> {
+                    String key = invocation.getArgument(0);
+                    String status = invocation.getArgument(1);
+                    String ext = invocation.getArgument(2);
+                    for (AgentRunLlmCallCredit record : persisted) {
+                        if (key.equals(record.getIdempotencyKey())) {
+                            record.setSettlementStatus(status);
+                            if (ext != null) {
+                                record.setExt(ext);
+                            }
+                            return 1;
+                        }
+                    }
+                    return 0;
+                });
 
         AgentRun run = new AgentRun();
         run.setId(RUN_ID);

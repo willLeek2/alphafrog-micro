@@ -13,7 +13,8 @@ import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.router.ToolRouter;
@@ -21,7 +22,7 @@ import world.willfrog.agent.tools.search.SearchTools;
 import world.willfrog.agentlangchain.tools.ToolRouterToolProvider;
 import world.willfrog.agentlangchain.tools.ToolExecutorPromptPreparation;
 import world.willfrog.agentlangchain.execution.PersistentSubAgentToolBridge;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 
 /**
  * 把基于 {@link ToolRouter} 的 {@link ToolProvider} 注册给 AiServices 使用。
@@ -29,7 +30,7 @@ import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
 @Configuration
 @ConditionalOnBean({ToolRouter.class, MarketDataTools.class, RagTools.class, SearchTools.class,
         PythonSandboxTools.class, ListMyDataTool.class, PromoteDatasetTool.class, LoadToolGuideTool.class,
-        RereadToolHandler.class, AgentRunEventService.class, PythonSandboxDispatchStore.class})
+        RereadToolHandler.class, AgentRunEventService.class, ToolJobDispatchStore.class})
 public class LangchainToolsConfiguration {
 
     @Bean
@@ -38,7 +39,8 @@ public class LangchainToolsConfiguration {
                                        RagTools ragTools,
                                        SearchTools searchTools,
                                        PythonSandboxTools pythonSandboxTools,
-                                       SqlQueryTools sqlQueryTools,
+                                       DatasetQueryTools datasetQueryTools,
+                                       MarketDbQueryTools marketDbQueryTools,
                                        ListMyDataTool listMyDataTool,
                                        PromoteDatasetTool promoteDatasetTool,
                                        LoadToolGuideTool loadToolGuideTool,
@@ -46,7 +48,7 @@ public class LangchainToolsConfiguration {
                                        ObjectMapper objectMapper,
                                        AgentRunEventService eventService,
                                        LangchainToolConcurrencyThrottle toolThrottle,
-                                       PythonSandboxDispatchStore pythonSandboxDispatchStore,
+                                       ToolJobDispatchStore toolJobDispatchStore,
                                        ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge,
                                        AgentPromptService promptService,
                                        ToolExecutorPromptPreparation promptPreparation) {
@@ -56,7 +58,8 @@ public class LangchainToolsConfiguration {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,
@@ -64,7 +67,7 @@ public class LangchainToolsConfiguration {
                 objectMapper,
                 eventService,
                 toolThrottle,
-                pythonSandboxDispatchStore,
+                toolJobDispatchStore,
                 subAgentBridge,
                 promptService,
                 promptPreparation

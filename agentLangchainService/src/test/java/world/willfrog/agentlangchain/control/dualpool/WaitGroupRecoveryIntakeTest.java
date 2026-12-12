@@ -33,7 +33,7 @@ import static org.mockito.Mockito.when;
  * 恢复受理的顺序：先服务所有权、再业务名额、最后才取走那条不可逆的恢复资格。
  *
  * <p>这里量四件事：不是所有者时不消费也不动通知；名额拿不到时通知留在等待态（而不是先消费掉再要名额）；
- * 消费没成按语句给的原因分「推后」与「收口」两种；刚取得、还没接手的服务所有权要按持有者与代际让出去，
+ * 消费没成按语句给的原因分「推后」与「处理」两种；刚取得、还没接手的服务所有权要按持有者与代际让出去，
  * 本来就是我持有的那条留着。</p>
  */
 class WaitGroupRecoveryIntakeTest {
@@ -151,7 +151,7 @@ class WaitGroupRecoveryIntakeTest {
         verify(admissionRegistry, never()).rollbackReservedAdmission(anyString(), any());
     }
 
-    /** 不会再被服务的原因：收口关闭并写明原因，同时把预留与服务所有权还回去。 */
+    /** 不会再被服务的原因：处理关闭并写明原因，同时把预留与服务所有权还回去。 */
     @Test
     void aPermanentRejectionClosesTheNotification() {
         givenFreshlyTakenLease();
@@ -185,7 +185,7 @@ class WaitGroupRecoveryIntakeTest {
         assertThat(intake.snapshot()).containsEntry("recoveryIntakeDeferredTotal", 1L);
     }
 
-    /** 别人先取走了：什么都不做，也绝不收口——那条通知已经有主。 */
+    /** 别人先取走了：什么都不做，也绝不处理——那条通知已经有主。 */
     @Test
     void aNotificationSomebodyElseTookIsNotClosed() {
         givenOwnedLease();
@@ -199,7 +199,7 @@ class WaitGroupRecoveryIntakeTest {
         assertThat(intake.snapshot()).containsEntry("recoveryIntakeLostRaceTotal", 1L);
     }
 
-    /** 语句没给原因：不敢收口也不能当成功，退避重试并记一笔。 */
+    /** 语句没给原因：不敢处理也不能当成功，退避重试并记一笔。 */
     @Test
     void aRejectionWithoutAReasonIsRetriedInsteadOfClosed() {
         givenOwnedLease();
@@ -211,7 +211,7 @@ class WaitGroupRecoveryIntakeTest {
         verify(waitGroupStore, never()).closeRecoveryNotification(anyLong(), anyString());
     }
 
-    /** Run 读不回来：这条链没有可归属的对象，收口。 */
+    /** Run 读不回来：这条链没有可归属的对象，处理。 */
     @Test
     void aNotificationWhoseRunIsUnreadableIsClosed() {
         when(waitGroupStore.closeRecoveryNotification(9L, "run_missing")).thenReturn(true);
@@ -223,10 +223,10 @@ class WaitGroupRecoveryIntakeTest {
         verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
     }
 
-    /** 版本不用等待组：通知不该由这一套来服务，收口。 */
+    /** 版本不用等待组：通知不该由这一套来服务，处理。 */
     @Test
-    void aVersionWithoutWaitGroupsIsClosed() {
-        when(waitGroupStore.closeRecoveryNotification(9L, "version_without_wait_groups")).thenReturn(true);
+    void aRetiredVersionNotificationIsClosedBecauseNoExecutionLayerTakesIt() {
+        when(waitGroupStore.closeRecoveryNotification(9L, "unknown_scheduler_version")).thenReturn(true);
         AgentRun run = runningRun();
         run.setSchedulerVersion("DUAL_POOL_V1");
 
@@ -236,7 +236,28 @@ class WaitGroupRecoveryIntakeTest {
         verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
     }
 
-    /** 收口时别人先动手了（语句影响 0 行）：当成抢不到，不重复记收口。 */
+    /**
+     * 版本读不出来但 Run 读得回来：先交给坏记录处理（标失败、移出可领取集合），再把通知处理。
+     *
+     * <p>处理没成也照样处理——这条链没有任何执行层能接手，通知留着也不会被服务；区分「处理了」与
+     * 「没处理」的差别只在处理说明里，不改变结局。</p>
+     */
+    @Test
+    void anUnknownSchedulerVersionRunIsSettledBeforeTheNotificationIsClosed() {
+        AgentRun run = runningRun();
+        run.setSchedulerVersion("");
+        when(admissionRegistry.settleUnreadableVersionRun(run)).thenReturn(true);
+        when(waitGroupStore.closeRecoveryNotification(9L, "unknown_scheduler_version")).thenReturn(true);
+
+        WaitGroupRecoveryIntake.IntakeResult result = intake.take(notification(), run, "test");
+
+        assertThat(result.outcome()).isEqualTo(WaitGroupRecoveryIntake.Outcome.CLOSED);
+        verify(admissionRegistry).settleUnreadableVersionRun(run);
+        verify(waitGroupStore).closeRecoveryNotification(9L, "unknown_scheduler_version");
+        verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
+    }
+
+    /** 处理时别人先动手了（语句影响 0 行）：当成抢不到，不重复记处理。 */
     @Test
     void closingSomethingAlreadyTakenIsALostRace() {
         when(waitGroupStore.closeRecoveryNotification(9L, "run_missing")).thenReturn(false);
@@ -247,6 +268,84 @@ class WaitGroupRecoveryIntakeTest {
         assertThat(intake.snapshot())
                 .containsEntry("recoveryIntakeClosedTotal", 0L)
                 .containsEntry("recoveryIntakeLostRaceTotal", 1L);
+    }
+
+    // ===== 归属判据：部署 + 泳道，不再看部署代际 =====
+
+    /** 同一部署、同一泳道（主 Beta）、部署代际不同：仍归本进程，照常取得所有权并消费。 */
+    @Test
+    void sameDeploymentAndLaneWithADifferentGenerationIsStillOwned() {
+        WaitGroupRecoveryIntake scoped = scopedIntake("beta-test", "gen-" + "b".repeat(64), null);
+        AgentRun run = runningRun();
+        run.setDeploymentId("beta-test");
+        run.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        run.setLaneTag(null);
+        givenFreshlyTakenLease();
+        givenConsume(new RecoveryConsumptionResult(true, true, 77L, NEXT_SEGMENT, null, null));
+
+        assertThat(scoped.take(notification(), run, "test").consumed()).isTrue();
+    }
+
+    /** 进程在泳道里，运行在同一条泳道、同一部署但代际不同：仍归本进程。 */
+    @Test
+    void sameDeploymentAndLaneInALaneWithADifferentGenerationIsStillOwned() {
+        WaitGroupRecoveryIntake scoped = scopedIntake("beta-test", "gen-" + "b".repeat(64), "lane-x");
+        AgentRun run = runningRun();
+        run.setDeploymentId("beta-test");
+        run.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        run.setLaneTag("lane-x");
+        givenFreshlyTakenLease();
+        givenConsume(new RecoveryConsumptionResult(true, true, 77L, NEXT_SEGMENT, null, null));
+
+        assertThat(scoped.take(notification(), run, "test").consumed()).isTrue();
+    }
+
+    /** 泳道不同：不归本进程，不取得服务所有权、不消费、不动通知。 */
+    @Test
+    void aRunInADifferentLaneIsNotOwned() {
+        WaitGroupRecoveryIntake scoped = scopedIntake("beta-test", "gen-" + "a".repeat(64), null);
+        AgentRun run = runningRun();
+        run.setDeploymentId("beta-test");
+        run.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        run.setLaneTag("other-lane");
+
+        WaitGroupRecoveryIntake.IntakeResult result = scoped.take(notification(), run, "test");
+
+        assertThat(result.outcome()).isEqualTo(WaitGroupRecoveryIntake.Outcome.DEFERRED);
+        assertThat(result.rejection()).isEqualTo(RecoveryRejection.LEASE_NOT_OWNED);
+        verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
+        verify(waitGroupStore, never()).consumeRecovery(anyLong(), anyString(), anyLong(), anyString(), anyLong());
+    }
+
+    /** 部署不同：不归本进程，即便泳道与代际都一致。 */
+    @Test
+    void aRunInADifferentDeploymentIsNotOwned() {
+        WaitGroupRecoveryIntake scoped = scopedIntake("beta-test", "gen-" + "a".repeat(64), null);
+        AgentRun run = runningRun();
+        run.setDeploymentId("other-deployment");
+        run.setDeploymentGenerationId("gen-" + "a".repeat(64));
+        run.setLaneTag(null);
+
+        WaitGroupRecoveryIntake.IntakeResult result = scoped.take(notification(), run, "test");
+
+        assertThat(result.outcome()).isEqualTo(WaitGroupRecoveryIntake.Outcome.DEFERRED);
+        assertThat(result.rejection()).isEqualTo(RecoveryRejection.LEASE_NOT_OWNED);
+        verify(leaseStore, never()).acquire(anyString(), anyString(), any(Duration.class));
+    }
+
+    /** 造一份注入部署归属与调度参数的受理层：进程部署、代际与泳道由这里给。 */
+    private WaitGroupRecoveryIntake scopedIntake(String deploymentId, String generation, String lane) {
+        RunOwnershipGateway ownership = Mockito.mock(RunOwnershipGateway.class);
+        Mockito.lenient().when(ownership.requireIdentity())
+                .thenReturn(new DeploymentIdentity(deploymentId, generation));
+        Mockito.lenient().when(ownership.currentDeploymentId()).thenReturn(deploymentId);
+        DualPoolSchedulerSettings settings = lane == null
+                ? TestSchedulerSettings.propertyOnly()
+                : TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", lane);
+        ProcessInstanceIdentity instanceIdentity = Mockito.mock(ProcessInstanceIdentity.class);
+        Mockito.lenient().when(instanceIdentity.value()).thenReturn(OWNER);
+        return new WaitGroupRecoveryIntake(waitGroupStore, leaseStore, instanceIdentity,
+                admissionRegistry, settings, ownership, 120L, new FrozenEffectiveSettings());
     }
 
     // ===== 造数据 =====

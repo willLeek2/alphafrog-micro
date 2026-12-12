@@ -1,6 +1,5 @@
 package world.willfrog.agent.platform.treebudget;
 
-import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -9,8 +8,6 @@ import world.willfrog.agent.platform.mapper.RootTreeBudgetMapper;
 import world.willfrog.agent.platform.workitem.NodeWorkItem;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.wait.WaitSuspensionRequest;
-
-import java.util.List;
 
 /** 在同一事务中保护节点领取和外部等待，统一按 Run、根额度、业务行的顺序加锁。 */
 @Component
@@ -33,18 +30,6 @@ public class RootTreeActivityBudget {
         }
         this.activeNodeLimit = activeNodeLimit;
         this.externalWaitLimit = externalWaitLimit;
-    }
-
-    /** 应用启动时拒绝没有预算记录的旧在途状态。迁移 021 也会先做一次排空检查。 */
-    @PostConstruct
-    public void verifyExistingActivity() {
-        List<String> missing = mapper.listUntrackedActivity(20);
-        if (missing == null) {
-            throw new IllegalStateException("根树在途额度核验没有返回结果");
-        }
-        if (!missing.isEmpty()) {
-            throw new IllegalStateException("根树在途额度缺少持久操作记录，拒绝启动：" + missing);
-        }
     }
 
     /** 子 Run 的业务行已终结时，仍须核对其节点线程对应的未释放领取代际。 */

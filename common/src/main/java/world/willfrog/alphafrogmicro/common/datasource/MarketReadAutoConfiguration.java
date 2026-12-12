@@ -14,15 +14,10 @@ import org.springframework.context.annotation.Bean;
 @EnableConfigurationProperties(MarketReadDataSourceProperties.class)
 public class MarketReadAutoConfiguration {
 
-    public static final String DATA_SOURCE_BEAN_NAME = "marketReadDataSource";
+    public static final String HOLDER_BEAN_NAME = "marketReadDataSourceHolder";
 
-    @Bean(name = DATA_SOURCE_BEAN_NAME, destroyMethod = "close")
-    public HikariDataSource marketReadDataSource(MarketReadDataSourceProperties properties) {
-        return MarketReadDataSourceFactory.create(properties);
-    }
-
-    @Bean
-    public MarketReadResultGuard marketReadResultGuard(MarketReadDataSourceProperties properties) {
-        return new MarketReadResultGuard(properties.getLimits());
+    @Bean(name = HOLDER_BEAN_NAME, destroyMethod = "close")
+    public MarketReadDataSourceHolder marketReadDataSourceHolder(MarketReadDataSourceProperties properties) {
+        return new MarketReadDataSourceHolder(MarketReadDataSourceFactory.create(properties));
     }
 }

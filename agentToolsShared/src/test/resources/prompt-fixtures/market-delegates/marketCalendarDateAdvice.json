@@ -1,0 +1,12 @@
+{
+  "fragment": "marketCalendarDateAdvice",
+  "purpose": "marketCalendarDateAdvice",
+  "bodyType": "FIXED",
+  "body": "Invalid date, please use YYYYMMDD.",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataCalendarTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

@@ -1,6 +1,8 @@
 package world.willfrog.agent.tools.python;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -9,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 260623-harness-optimization-03: 回归测试 —— executePython tool description 通过 classpath 加载后
  * 必须对齐 run-level 编号语义，且不暴露旧路径/originalId。
  */
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class PythonSandboxToolsDescriptionRegressionTest {
 
     @Test
@@ -31,8 +34,8 @@ class PythonSandboxToolsDescriptionRegressionTest {
                 "tool description 必须提示可把金融问题原始表达交给 resolveFinanceMethods");
         assertTrue(desc.contains("unresolved boundaries") || desc.contains("未解决边界") || desc.contains("do not invent"),
                 "tool description 必须提示候选有未解决边界时不能擅自补造");
-        assertTrue(desc.contains("source_resolver_tool_call_id") || desc.contains("resolverToolCallId"),
-                "tool description 必须提示显式传递 source_resolver_tool_call_id");
+        assertFalse(desc.contains("source_resolver_tool_call_id") || desc.contains("resolverToolCallId"),
+                "tool description 不得再要求回传 resolverToolCallId");
     }
 
     @Test

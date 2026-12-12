@@ -44,6 +44,9 @@ import world.willfrog.alphafrogmicro.agent.idl.ApplyAgentCreditsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ApplyAgentCreditsResponse;
 import world.willfrog.alphafrogmicro.agent.idl.ExportAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ExportAgentRunResponse;
+import world.willfrog.alphafrogmicro.agent.idl.AgentRunMetricsItem;
+import world.willfrog.alphafrogmicro.agent.idl.BatchGetRunMetricsRequest;
+import world.willfrog.alphafrogmicro.agent.idl.BatchGetRunMetricsResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentConfigRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentConfigResponse;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentCreditsRequest;
@@ -114,7 +117,7 @@ import java.util.Map;
  *
  * <h2>过期标记</h2>
  * 普通用户读取通过 {@link #markExpiredIfNeeded} 检查 run 是否已过期（超过 TTL），
- * 如果是则更新状态并写入 EXPIRED 事件，再调用与协调扫描相同的终态收口取消未完成分段。
+ * 如果是则更新状态并写入 EXPIRED 事件，再调用与协调扫描相同的终态处理取消未完成分段。
  * 管理员诊断读取明确绕过这一写回路径。
  *
  * @see LangchainRunControlService 写/控制路径（pause/cancel/resume）
@@ -303,7 +306,60 @@ public class LangchainRunReadService {
 
     public world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage getRunCost(GetAgentRunCostRequest request) {
         AgentRun run = requireReadableRun(request.getId(), request.getUserId());
-        String observabilityJson = nvl(agentObservabilityService.loadObservabilityJson(run.getId(), run.getSnapshotJson()));
+        return buildRunCost(run);
+    }
+
+    /**
+     * 按根运行编号批量返回状态、开始时间、完成时间和总费用。
+     * 权限与 {@link #getRun} 相同：普通用户只能读自己的运行，管理员可读他人运行。
+     * 编号不存在或当前用户不可读时该项标为未找到，整批其余项照常返回。
+     * 已找到项的字段取值与逐条 {@link #getRun}、{@link #getRunCost} 相同。
+     */
+    public BatchGetRunMetricsResponse batchGetRunMetrics(BatchGetRunMetricsRequest request) {
+        requireUserId(request.getUserId());
+        BatchGetRunMetricsResponse.Builder builder = BatchGetRunMetricsResponse.newBuilder();
+        for (String id : request.getIdsList()) {
+            builder.addItems(readOneRunMetrics(id, request.getUserId(), request.getIsAdmin()));
+        }
+        return builder.build();
+    }
+
+    private AgentRunMetricsItem readOneRunMetrics(String id, String userId, boolean isAdmin) {
+        AgentRun run;
+        try {
+            run = isAdmin ? requireReadableRunForAdmin(id) : requireReadableRun(id, userId);
+        } catch (IllegalArgumentException ignored) {
+            return notFoundRunMetrics(id);
+        }
+        world.willfrog.alphafrogmicro.agent.idl.AgentRunMessage runMessage =
+                AgentLangchainRunMessageMapper.toRunMessage(run);
+        AgentRunMetricsItem.Builder item = AgentRunMetricsItem.newBuilder()
+                .setId(nvl(run.getId()))
+                .setFound(true)
+                .setStatus(runMessage.getStatus())
+                .setStartedAt(runMessage.getStartedAt())
+                .setCompletedAt(runMessage.getCompletedAt());
+        try {
+            world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage cost = buildRunCost(run);
+            if (cost.getHasTotalCost()) {
+                item.setTotalCost(cost.getTotalCost()).setHasTotalCost(true);
+            }
+        } catch (RuntimeException ignored) {
+            // 费用读取失败时仍返回运行状态与时间，与网关单条 getRunCost 失败后费用留空一致。
+        }
+        return item.build();
+    }
+
+    private AgentRunMetricsItem notFoundRunMetrics(String id) {
+        return AgentRunMetricsItem.newBuilder()
+                .setId(nvl(id))
+                .setFound(false)
+                .build();
+    }
+
+    private world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage buildRunCost(AgentRun run) {
+        String observabilityJson = nvl(agentObservabilityService.loadObservabilityJson(
+                run.getId(), run.getSnapshotJson()));
         return runCostService.buildAndPersist(run, observabilityJson);
     }
 
@@ -343,7 +399,7 @@ public class LangchainRunReadService {
     public AgentRunStatusMessage getStatus(GetAgentRunStatusRequest request) {
         AgentRun run = request.getIsAdmin()
                 ? requireReadableRunForAdmin(request.getId())
-                : requireReadableRun(request.getId(), request.getUserId());
+                : requireOwnedRunForStatus(request.getId(), request.getUserId());
         return statusReadModel().build(run, request.getIsAdmin());
     }
 
@@ -471,48 +527,82 @@ public class LangchainRunReadService {
     }
 
     public AgentSnapshotPartsMetaMessage getSnapshotPartsMeta(GetAgentSnapshotPartsRequest request) {
-        AgentRun run = requireReadableRun(request.getId(), request.getUserId());
-        // 大 snapshot 不直接塞进单个响应。先生成 meta，让前端知道分片数量、压缩方式和校验信息。
-        SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
-                run.getId(),
-                run.getSnapshotJson(),
-                request.getMaxPartSize());
-        return AgentSnapshotPartsMetaMessage.newBuilder()
-                .setRunId(nvl(meta.getRunId()))
-                .setPartSize(meta.getPartSize())
-                .setTotalParts(meta.getTotalParts())
-                .setUncompressedSize(meta.getUncompressedSize())
-                .setCompressedSize(meta.getCompressedSize())
-                .setCompression(nvl(meta.getCompression()))
-                .setChecksum(nvl(meta.getChecksum()))
-                .build();
+        try {
+            AgentRun run = requireReadableRun(request.getId(), request.getUserId());
+            // 大 snapshot 不直接塞进单个响应。先生成 meta，让前端知道分片数量、压缩方式和校验信息。
+            SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
+                    run.getId(),
+                    run.getSnapshotJson(),
+                    request.getMaxPartSize());
+            return AgentSnapshotPartsMetaMessage.newBuilder()
+                    .setRunId(nvl(meta.getRunId()))
+                    .setPartSize(meta.getPartSize())
+                    .setTotalParts(meta.getTotalParts())
+                    .setUncompressedSize(meta.getUncompressedSize())
+                    .setCompressedSize(meta.getCompressedSize())
+                    .setCompression(nvl(meta.getCompression()))
+                    .setChecksum(nvl(meta.getChecksum()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return AgentSnapshotPartsMetaMessage.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     public AgentSnapshotPartMessage getSnapshotPart(GetAgentSnapshotPartRequest request) {
-        AgentRun run = requireReadableRun(request.getId(), request.getUserId());
-        // part 内容按 index 拉取，避免超大 run 详情超过网关/浏览器单次响应上限。
-        // meta 和 part 都通过同一个 SnapshotPartService 生成，保证分片参数一致。
-        SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
-                run.getId(),
-                run.getSnapshotJson(),
-                request.getMaxPartSize());
-        byte[] content = snapshotPartService.getPartBytes(
-                run.getId(),
-                run.getSnapshotJson(),
-                request.getPartIndex(),
-                request.getMaxPartSize());
-        return AgentSnapshotPartMessage.newBuilder()
-                .setRunId(nvl(meta.getRunId()))
-                .setPartIndex(request.getPartIndex())
-                .setPartSize(meta.getPartSize())
-                .setTotalParts(meta.getTotalParts())
-                .setContent(ByteString.copyFrom(content))
-                .setCompression(nvl(meta.getCompression()))
-                .build();
+        try {
+            AgentRun run = requireReadableRun(request.getId(), request.getUserId());
+            // part 内容按 index 拉取，避免超大 run 详情超过网关/浏览器单次响应上限。
+            // meta 和 part 都通过同一个 SnapshotPartService 生成，保证分片参数一致。
+            SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
+                    run.getId(),
+                    run.getSnapshotJson(),
+                    request.getMaxPartSize());
+            byte[] content = snapshotPartService.getPartBytes(
+                    run.getId(),
+                    run.getSnapshotJson(),
+                    request.getPartIndex(),
+                    request.getMaxPartSize());
+            return AgentSnapshotPartMessage.newBuilder()
+                    .setRunId(nvl(meta.getRunId()))
+                    .setPartIndex(request.getPartIndex())
+                    .setPartSize(meta.getPartSize())
+                    .setTotalParts(meta.getTotalParts())
+                    .setContent(ByteString.copyFrom(content))
+                    .setCompression(nvl(meta.getCompression()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return AgentSnapshotPartMessage.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     AgentRun requireReadableRun(String id, String userId) {
         return requireRun(id, userId);
+    }
+
+    private AgentRun requireOwnedRunForStatus(String id, String userId) {
+        String safeId = requireId(id, "id");
+        String safeUserId = requireUserId(userId);
+        AgentRun run = runMapper.findByIdAndUser(safeId, safeUserId);
+        if (run == null) {
+            throw new IllegalArgumentException("run not found");
+        }
+        return run;
     }
 
     AgentRun requireReadableRunForAdmin(String id) {
@@ -568,7 +658,7 @@ public class LangchainRunReadService {
         return refreshed == null ? run : refreshed;
     }
 
-    /** 过期状态已经写上之后，取消未完成分段。收口失败只记日志，下一轮协调扫描会再试。 */
+    /** 过期状态已经写上之后，取消未完成分段。处理失败只记日志，下一轮协调扫描会再试。 */
     private void closeTerminalResidue(String runId) {
         if (terminalResidueClosers == null) {
             return;
@@ -580,7 +670,7 @@ public class LangchainRunReadService {
         try {
             closer.closeIfTerminal(runId);
         } catch (RuntimeException failure) {
-            log.warn("读路径写成过期后，终态残留没有收口: runId={}", runId, failure);
+            log.warn("读路径写成过期后，终态残留没有处理: runId={}", runId, failure);
         }
     }
 

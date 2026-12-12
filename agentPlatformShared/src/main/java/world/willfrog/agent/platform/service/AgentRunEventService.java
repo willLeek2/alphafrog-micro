@@ -1,12 +1,12 @@
 package world.willfrog.agent.platform.service;
 
-import world.willfrog.agent.platform.childrun.ChildRunAcceptanceControls;
+import world.willfrog.agent.platform.childrun.ChildRunMemberIdentity;
+import world.willfrog.agent.platform.childrun.ChildRunControlBinding;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PostConstruct;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -52,7 +52,6 @@ import java.util.Objects;
 import java.util.Optional;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 /**
  * Agent 运行事件服务。
@@ -128,6 +127,64 @@ public class AgentRunEventService {
     private final RunServiceLeaseStore leaseStore;
     /** 本进程的持有者标识：领取与让出服务所有权都用它认人。 */
     private final ProcessInstanceIdentity instanceIdentity;
+    /** 子运行控制编号的解析入口；生产默认实现永远返回空。 */
+    private final ChildRunControlBinding childRunControlBinding;
+
+    /**
+     * 旧参数构造重载：直接构造本类的测试与调用方不提供子运行控制绑定，按「普通请求」处理。
+     */
+    public AgentRunEventService(AgentRunMapper runMapper,
+                                AgentRunEventMapper eventMapper,
+                                AgentRunEventRedisStore eventRedisStore,
+                                ObjectMapper objectMapper,
+                                StringRedisTemplate redisTemplate,
+                                AgentLlmLocalConfigLoader llmLocalConfigLoader,
+                                AgentMessageService messageService,
+                                AgentPromptService agentPromptService,
+                                PlatformTransactionManager transactionManager,
+                                RunCoordinationStore coordinationStore,
+                                RunServiceLeaseStore leaseStore,
+                                ProcessInstanceIdentity instanceIdentity) {
+        this(runMapper, eventMapper, eventRedisStore, objectMapper, redisTemplate,
+                llmLocalConfigLoader, messageService, agentPromptService, transactionManager,
+                coordinationStore, leaseStore, instanceIdentity, ChildRunControlBinding.NONE);
+    }
+
+    /**
+     * 生产注入用的构造函数。
+     *
+     * <p>本类有两个公开构造函数（另一个是省略子运行控制绑定的旧参数重载），Spring 在
+     * 「多个构造函数又没标 @Autowired」时不会自己挑一个，启动会直接报「找不到默认构造函数」。
+     * 标在参数最全的这个上，让容器走 13 参数版本。</p>
+     */
+    @Autowired
+    public AgentRunEventService(AgentRunMapper runMapper,
+                                AgentRunEventMapper eventMapper,
+                                AgentRunEventRedisStore eventRedisStore,
+                                ObjectMapper objectMapper,
+                                StringRedisTemplate redisTemplate,
+                                AgentLlmLocalConfigLoader llmLocalConfigLoader,
+                                AgentMessageService messageService,
+                                AgentPromptService agentPromptService,
+                                PlatformTransactionManager transactionManager,
+                                RunCoordinationStore coordinationStore,
+                                RunServiceLeaseStore leaseStore,
+                                ProcessInstanceIdentity instanceIdentity,
+                                ChildRunControlBinding childRunControlBinding) {
+        this.runMapper = runMapper;
+        this.eventMapper = eventMapper;
+        this.eventRedisStore = eventRedisStore;
+        this.objectMapper = objectMapper;
+        this.redisTemplate = redisTemplate;
+        this.llmLocalConfigLoader = llmLocalConfigLoader;
+        this.messageService = messageService;
+        this.agentPromptService = agentPromptService;
+        this.transactionManager = transactionManager;
+        this.coordinationStore = coordinationStore;
+        this.leaseStore = leaseStore;
+        this.instanceIdentity = instanceIdentity;
+        this.childRunControlBinding = childRunControlBinding;
+    }
 
     /** Run 正常生命周期 TTL(分钟),默认 60 分钟,过期后视为 EXPIRED */
     @Value("${agent.run.ttl-minutes:60}")
@@ -169,8 +226,8 @@ public class AgentRunEventService {
     /**
      * 创建并冻结部署身份。调用方只能传入当前服务实例已经验证过的可信值。
      *
-     * <p>这个旧重载不接收调度器版本，固定按 {@link SchedulerVersion#DEFAULT_FOR_EXISTING_ROWS}（LEGACY）创建，
-     * 与存量 Run 的取值一致。要用新路径的调用方走带版本的重载。</p>
+     * <p>这个重载不接收调度器版本，固定按 {@link SchedulerVersion#DEFAULT_FOR_EXISTING_ROWS}
+     * （{@code DUAL_POOL_V2}）创建。读取了调度器版本开关的调用方走带版本的重载。</p>
      */
     public RunCreation createRun(String userId,
                               String message,
@@ -220,7 +277,7 @@ public class AgentRunEventService {
      * <p>调用方在创建入口读「此后新 Run 用哪个版本」的开关，把这个值传进来。取值在这里用
      * {@link SchedulerVersion#fromWire(String)} 解析：认不出的取值直接抛
      * {@link world.willfrog.agent.platform.workitem.UnknownSchedulerVersionException}，失败关闭，
-     * 不落回 LEGACY。这个值只影响此后新建的 Run；存量 Run 与追问始终按库里已经冻结的取值路由。</p>
+     * 不落回历史版本。这个值只影响此后新建的 Run；存量 Run 与追问始终按库里已经冻结的取值路由。</p>
      *
      * <p>带幂等键时按用户范围内的键去重：同一个键配同一个请求摘要读回原来那条 Run，配不同摘要抛
      * {@link RunIdempotencyConflictException}，两种情况都不会新建第二条 Run。读回发生在写任何东西之前，
@@ -347,7 +404,6 @@ public class AgentRunEventService {
         run.setExt(writeJson(ext));
         run.setExecutionCheckpointJson("{}");
         run.setRestartAttempt(0);
-        run.setToolJobAnchorJson("{}");
 
         run.setIdempotencyKey(normalizedIdempotencyKey);
         run.setRequestDigest(requestDigest);
@@ -420,7 +476,7 @@ public class AgentRunEventService {
 
         // 重新查询返回,保证字段(自增 id、created_at 等)是 DB 最终视图
         AgentRun persisted = runMapper.findByIdAndUserForDeployment(
-                runId, userId, run.getDeploymentId(), run.getDeploymentGenerationId());
+                runId, userId, run.getDeploymentId(), run.getLaneTag());
         if (persisted == null) {
             throw new IllegalStateException("Run 刚刚写入却读不回来：runId=" + runId);
         }
@@ -481,10 +537,33 @@ public class AgentRunEventService {
                                    String modelName,
                                    String endpointName,
                                    int maxSteps,
-                                   ChildRunAcceptanceControls.MemberIdentity bindingIdentity) {
+                                   ChildRunMemberIdentity bindingIdentity) {
+        return createChildRun(parent, childRunId, rootRunId, goal, context, modelName, endpointName,
+                maxSteps, bindingIdentity, null, null, null);
+    }
+
+    /**
+     * 子运行内联改造：创建子 Run 的调用方必须已经开好事务。分段字段为空时保持旧调用口径；
+     * 非空时把父分段序号、模型回合与工具调用序号写进子 Run 的 ext。
+     *
+     * <p>内联创建时事务由桥在创建调用当场开一个短事务；它不是父分段的事务，因为执行模型的
+     * 那一段本来就不在数据库事务里。子运行、协调行与服务租约在这个短事务里一起提交。</p>
+     */
+    public AgentRun createChildRun(AgentRun parent,
+                                   String childRunId,
+                                   String rootRunId,
+                                   String goal,
+                                   String context,
+                                   String modelName,
+                                   String endpointName,
+                                   int maxSteps,
+                                   ChildRunMemberIdentity bindingIdentity,
+                                   Integer segmentSequence,
+                                   Integer modelTurn,
+                                   Integer memberSeq) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()
                 || !TransactionSynchronizationManager.isSynchronizationActive()) {
-            throw new IllegalStateException("Child Run creation requires the outbox acceptance transaction");
+            throw new IllegalStateException("Child Run creation requires an active transaction");
         }
         if (parent == null || parent.getId() == null || childRunId == null || childRunId.isBlank()
                 || rootRunId == null || rootRunId.isBlank() || goal == null || goal.isBlank()
@@ -517,9 +596,19 @@ public class AgentRunEventService {
         ext.put("parent_run_id", parent.getId());
         ext.put("root_run_id", rootRunId);
         ext.put("sub_agent_depth", 1);
+        if (segmentSequence != null) {
+            ext.put("segment_sequence", segmentSequence);
+        }
+        if (modelTurn != null) {
+            ext.put("model_turn", modelTurn);
+        }
+        if (memberSeq != null) {
+            ext.put("member_seq", memberSeq);
+            ext.put("tool_name", "spawnSubAgent");
+        }
         ext.remove("acceptanceFixtureId");
         ext.remove("acceptanceControlId");
-        ext.remove(ChildRunAcceptanceControls.CONTEXT_FIELD);
+        ext.remove(ChildRunControlBinding.CONTEXT_FIELD);
         ext.remove("acceptance_fixture_id");
         ext.remove("acceptance_control_id");
         ext.remove("debug_observability");
@@ -549,7 +638,6 @@ public class AgentRunEventService {
         child.setExt(ext.toString());
         child.setExecutionCheckpointJson("{}");
         child.setRestartAttempt(0);
-        child.setToolJobAnchorJson("{}");
         child.setIdempotencyKey(null);
         child.setRequestDigest(null);
 
@@ -585,7 +673,7 @@ public class AgentRunEventService {
     }
 
     private ObjectNode sanitizeChildContext(JsonNode raw,
-                                            ChildRunAcceptanceControls.MemberIdentity bindingIdentity) {
+                                            ChildRunMemberIdentity bindingIdentity) {
         ObjectNode context;
         if (raw.isTextual()) {
             String text = raw.asText();
@@ -606,10 +694,10 @@ public class AgentRunEventService {
         } else {
             throw new IllegalStateException("parent context must be a JSON object");
         }
-        String childControlId = ChildRunAcceptanceControls.controlFor(context, bindingIdentity).orElse(null);
+        String childControlId = childRunControlBinding.controlIdFor(context, bindingIdentity).orElse(null);
         context.remove("acceptanceFixtureId");
         context.remove("acceptanceControlId");
-        context.remove(ChildRunAcceptanceControls.CONTEXT_FIELD);
+        context.remove(ChildRunControlBinding.CONTEXT_FIELD);
         context.remove("acceptance_fixture_id");
         context.remove("acceptance_control_id");
         context.remove("executionMode");
@@ -684,17 +772,7 @@ public class AgentRunEventService {
     }
 
     private static String normalizeLaneTag(String laneTag) {
-        if (laneTag == null || laneTag.isBlank()) {
-            return null;
-        }
-        String normalized = laneTag.trim();
-        if ("main-beta".equals(normalized)) {
-            return null;
-        }
-        if (!normalized.matches("[a-z0-9](?:[a-z0-9._-]{0,94}[a-z0-9])?")) {
-            throw new IllegalArgumentException("invalid lane tag");
-        }
-        return normalized;
+        return DeploymentIdentity.normalizeLaneTag(laneTag);
     }
 
     /**
@@ -909,14 +987,10 @@ public class AgentRunEventService {
     }
 
     /**
-     * 按 seq 游标增量读取事件（默认 Redis；Redis 无该 run 数据时回退 DB）。
+     * 按 seq 游标增量读取事件。普通查询入口读取 PostgreSQL。
      */
     public List<AgentRunEvent> listByRunIdAfterSeq(String runId, int afterSeq, int limit) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.listByRunIdAfterSeq(runId, afterSeq, limit);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.listByRunIdAfterSeq(runId, afterSeq, limit);
+        return listByRunIdAfterSeqFromDatabase(runId, afterSeq, limit);
     }
 
     /**
@@ -943,14 +1017,10 @@ public class AgentRunEventService {
     }
 
     /**
-     * 读取 run 最近 N 条事件（默认 Redis；Redis 无该 run 数据时回退 DB）。
+     * 读取 run 最近 N 条事件。普通查询入口读取 PostgreSQL。
      */
     public List<AgentRunEvent> listLatestByRunId(String runId, int limit) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.listLatestByRunId(runId, limit);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.listLatestByRunId(runId, limit);
+        return listLatestByRunIdFromDatabase(runId, limit);
     }
 
     /** 管理员诊断读取专用：直接读取 PostgreSQL 最近事件，不冲刷 Redis pending。 */
@@ -959,14 +1029,10 @@ public class AgentRunEventService {
     }
 
     /**
-     * 读取 run 全部事件（默认 Redis；Redis 无该 run 数据时回退 DB）。
+     * 读取 run 全部事件。普通查询入口读取 PostgreSQL。
      */
     public List<AgentRunEvent> listByRunId(String runId) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.listByRunId(runId);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.listByRunId(runId);
+        return listByRunIdFromDatabase(runId);
     }
 
     /** 管理员诊断读取专用：直接读取 PostgreSQL 全量事件，不冲刷 Redis pending。 */
@@ -975,11 +1041,7 @@ public class AgentRunEventService {
     }
 
     public AgentRunEvent findLatestByRunId(String runId) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.findLatestByRunId(runId);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.findLatestByRunId(runId);
+        return findLatestByRunIdFromDatabase(runId);
     }
 
     /** 管理员诊断读取专用：直接读取 PostgreSQL 最后一条事件，不冲刷 Redis pending。 */
@@ -988,11 +1050,7 @@ public class AgentRunEventService {
     }
 
     public Integer findMaxSeq(String runId) {
-        if (eventRedisStore.hasEvents(runId)) {
-            return eventRedisStore.findMaxSeq(runId);
-        }
-        // TRANSITIONAL: remove this database fallback once historical runs age out.
-        return eventMapper.findMaxSeq(runId);
+        return findMaxSeqFromDatabase(runId);
     }
 
     /** 管理员诊断读取专用：直接读取 PostgreSQL 最大事件序号，不冲刷 Redis pending。 */
@@ -1185,7 +1243,7 @@ public class AgentRunEventService {
     }
 
     /**
-     * 从 ext JSON 中提取每次 run 的 maxTodos 上限（可选，未传则返回 null，由服务端配置兜底）。
+     * 从 ext JSON 中提取每次 run 的 maxTodos 上限（可选，未传则返回 null，由服务端配置提供默认值）。
      *
      * <p>兼容两种命名,容错解析:</p>
      * <ul>
@@ -1570,7 +1628,7 @@ public class AgentRunEventService {
      * 计算中断状态(WAITING/FAILED/CANCELED)的延长 TTL。
      *
      * <p>失败/暂停的 run 保留较长时间(默认 7 天),便于用户事后查询失败原因或恢复执行。
-     * 优先从本地热加载配置读取,允许动态调整;否则用 application.yml 配置或硬编码 7 天兜底。</p>
+     * 优先从本地热加载配置读取,允许动态调整;否则用 application.yml 配置或硬编码 7 天默认值。</p>
      */
     public OffsetDateTime nextInterruptedExpiresAt() {
         return OffsetDateTime.now().plusDays(resolveInterruptedTtlDays());
@@ -1705,7 +1763,7 @@ public class AgentRunEventService {
      * <ol>
      *   <li>正常预览(payloadPreviewChars 字符):若摘要对象总长仍在限制内,直接落库。</li>
      *   <li>缩减预览(maxChars/4 字符):适用于摘要对象元数据加预览仍超长的极端场景。</li>
-     *   <li>最简标记 {@code {"truncated":true}}:兜底,确保任何情况下都能落库。</li>
+     *   <li>最简标记 {@code {"truncated":true}}:作为保护，确保任何情况下都能落库。</li>
      * </ol>
      *
      * @param eventType   事件类型
@@ -1749,7 +1807,7 @@ public class AgentRunEventService {
             return compactJson;
         }
 
-        // 第三级:最简标记兜底
+        // 第三级:最简标记作为保护
         log.warn("Event payload replaced by minimal marker: eventType={}, originalSize={}, maxSize={}",
                 eventType, normalized.length(), payloadMaxChars);
         return "{\"truncated\":true}";
@@ -1806,7 +1864,7 @@ public class AgentRunEventService {
      * <ol>
      *   <li>本地热加载配置 {@code agent.llm.runtime.resume.interruptedTtlDays}(支持热更新)</li>
      *   <li>application.yml 中 {@code agent.run.interrupted-ttl-days}</li>
-     *   <li>硬编码兜底 7 天</li>
+     *   <li>硬编码 7 天默认值</li>
      * </ol>
      */
     private int resolveInterruptedTtlDays() {
@@ -1869,7 +1927,7 @@ public class AgentRunEventService {
     ) {
         /**
          * 默认配置:webSearch 关、codeInterpreter 开(兼容历史)、smartRetrieval 关。
-         * 用于 ext 解析失败时的安全兜底。
+         * 用于 ext 解析失败时的安全保护。
          */
         public static RunConfig defaults() {
             return new RunConfig(false, AgentContext.WebSearchConfig.empty(), true, 0, false);

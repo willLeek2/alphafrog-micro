@@ -8,8 +8,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 非管理员运行从模型工具清单里去掉 executeQuery。
- * searchStock 保留，说明改成关键词搜索，不再指向 executeQuery。
+ * 非管理员运行从模型工具清单里去掉 queryMarketDb。
+ * searchStock 保留；发给模型的隐藏说明由 {@code ToolPromptCatalog.prepare} 按当前根运行替换。
  * 管理员运行保持权威说明。
  */
 final class MarketQueryVisibility {
@@ -29,13 +29,7 @@ final class MarketQueryVisibility {
             if (MarketQueryTexts.omitted(specification.name())) {
                 continue;
             }
-            if (MarketQueryTexts.rewrites(specification.name())) {
-                result.add(specification.toBuilder()
-                        .description(MarketQueryTexts.hiddenDescription(specification.name()))
-                        .build());
-            } else {
-                result.add(specification);
-            }
+            result.add(specification);
         }
         return List.copyOf(result);
     }

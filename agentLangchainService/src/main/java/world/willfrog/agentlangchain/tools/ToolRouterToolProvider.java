@@ -12,13 +12,14 @@ import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentPromptService;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.router.ToolRouter;
@@ -59,7 +60,7 @@ import static world.willfrog.agent.platform.service.AgentRunObservabilityService
  *       {@link AgentContext}，供后续 {@link ToolRouter} 记 observability；</li>
  *   <li>{@link ToolCatalogBuilder} 从 {@link MarketDataTools} 等 Bean 反射生成 spec，并按
  *       webSearch / codeInterpreter 开关过滤，再 {@code mergeCanonical} 合入
- *       {@code checkParallelLimits}（避免 0 参数 {@code @Tool} 反射漏注册）；</li>
+ *       advanced 行情工具规格（避免反射漏注册）；</li>
  *   <li>返回的 {@link ToolProviderResult} 中，所有 spec 共享一个 {@link ToolRouterToolExecutor} 实例。</li>
  * </ol>
  *
@@ -76,7 +77,8 @@ public class ToolRouterToolProvider implements ToolProvider {
     private final RagTools ragTools;
     private final SearchTools searchTools;
     private final PythonSandboxTools pythonSandboxTools;
-    private final SqlQueryTools sqlQueryTools;
+    private final DatasetQueryTools datasetQueryTools;
+    private final MarketDbQueryTools marketDbQueryTools;
     private final ListMyDataTool listMyDataTool;
     private final PromoteDatasetTool promoteDatasetTool;
     private final LoadToolGuideTool loadToolGuideTool;
@@ -88,22 +90,22 @@ public class ToolRouterToolProvider implements ToolProvider {
      */
     private final AgentRunEventService agentEventService;
     private final LangchainToolConcurrencyThrottle toolThrottle;
-    private final PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private final ToolJobDispatchStore pythonSandboxDispatchStore;
     private final ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge;
     private final AgentPromptService promptService;
     private final ToolExecutorPromptPreparation promptPreparation;
 
     /** 兼容装配缺少正文准备组件，托管执行入口会停止发送。 */
     public ToolRouterToolProvider(ToolRouter toolRouter, MarketDataTools marketDataTools, RagTools ragTools,
-                                  SearchTools searchTools, PythonSandboxTools pythonSandboxTools, SqlQueryTools sqlQueryTools,
-                                  ListMyDataTool listMyDataTool, PromoteDatasetTool promoteDatasetTool,
+                                  SearchTools searchTools, PythonSandboxTools pythonSandboxTools, DatasetQueryTools datasetQueryTools,
+                                  MarketDbQueryTools marketDbQueryTools, ListMyDataTool listMyDataTool, PromoteDatasetTool promoteDatasetTool,
                                   LoadToolGuideTool loadToolGuideTool, RereadToolHandler rereadToolHandler,
                                   ObjectMapper objectMapper, AgentRunEventService agentEventService,
                                   LangchainToolConcurrencyThrottle toolThrottle,
-                                  PythonSandboxDispatchStore pythonSandboxDispatchStore,
+                                  ToolJobDispatchStore pythonSandboxDispatchStore,
                                   ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge,
                                   AgentPromptService promptService) {
-        this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools,
+        this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper,
                 agentEventService, toolThrottle, pythonSandboxDispatchStore, subAgentBridge, promptService, null);
     }
@@ -114,7 +116,8 @@ public class ToolRouterToolProvider implements ToolProvider {
                                   RagTools ragTools,
                                   SearchTools searchTools,
                                   PythonSandboxTools pythonSandboxTools,
-                                  SqlQueryTools sqlQueryTools,
+                                  DatasetQueryTools datasetQueryTools,
+                                  MarketDbQueryTools marketDbQueryTools,
                                   ListMyDataTool listMyDataTool,
                                   PromoteDatasetTool promoteDatasetTool,
                                   LoadToolGuideTool loadToolGuideTool,
@@ -122,8 +125,8 @@ public class ToolRouterToolProvider implements ToolProvider {
                                   ObjectMapper objectMapper,
                                   AgentRunEventService agentEventService,
                                   LangchainToolConcurrencyThrottle toolThrottle,
-                                  PythonSandboxDispatchStore pythonSandboxDispatchStore) {
-        this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools,
+                                  ToolJobDispatchStore pythonSandboxDispatchStore) {
+        this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper, agentEventService,
                 toolThrottle, pythonSandboxDispatchStore, null, null);
     }
@@ -157,7 +160,8 @@ public class ToolRouterToolProvider implements ToolProvider {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,

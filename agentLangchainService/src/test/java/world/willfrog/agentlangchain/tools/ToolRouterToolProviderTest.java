@@ -21,7 +21,6 @@ import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentPromptService;
-import world.willfrog.agent.platform.service.SearchEvidenceJudgeService;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
@@ -30,7 +29,8 @@ import world.willfrog.agent.tools.dataset.ManifestWriter;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.router.ToolRouter;
@@ -69,7 +69,8 @@ class ToolRouterToolProviderTest {
     private RagTools ragTools;
     private SearchTools searchTools;
     private PythonSandboxTools pythonSandboxTools;
-    private SqlQueryTools sqlQueryTools;
+    private DatasetQueryTools datasetQueryTools;
+    private MarketDbQueryTools marketDbQueryTools;
     private ListMyDataTool listMyDataTool;
     private PromoteDatasetTool promoteDatasetTool;
     private LoadToolGuideTool loadToolGuideTool;
@@ -87,9 +88,10 @@ class ToolRouterToolProviderTest {
                 objectMapper
         );
         ragTools = new RagTools(objectMapper);
-        searchTools = new SearchTools(objectMapper, mock(SearchEvidenceJudgeService.class));
+        searchTools = new SearchTools(objectMapper);
         pythonSandboxTools = new PythonSandboxTools(objectMapper);
-        sqlQueryTools = new SqlQueryTools(objectMapper);
+        datasetQueryTools = new DatasetQueryTools(objectMapper);
+        marketDbQueryTools = new MarketDbQueryTools(objectMapper);
         listMyDataTool = new ListMyDataTool(objectMapper);
         promoteDatasetTool = new PromoteDatasetTool(objectMapper);
         loadToolGuideTool = new LoadToolGuideTool(objectMapper);
@@ -101,7 +103,8 @@ class ToolRouterToolProviderTest {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,
@@ -109,7 +112,7 @@ class ToolRouterToolProviderTest {
                 objectMapper,
                 eventService,
                 new LangchainToolConcurrencyThrottle(false, 20, 60),
-                mock(world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore.class),
+                mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
                 null,
                 promptService
         );
@@ -190,10 +193,10 @@ class ToolRouterToolProviderTest {
         AgentContext.setRunId("child-run-1");
         when(bridge.isChildRun("child-run-1")).thenReturn(true);
         ToolRouterToolProvider childProvider = new ToolRouterToolProvider(
-                toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, sqlQueryTools,
+                toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper, eventService,
                 new LangchainToolConcurrencyThrottle(false, 20, 60),
-                mock(world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore.class),
+                mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
                 bridgeProvider, promptService);
 
         Set<String> names = childProvider.provideTools(request(Map.of())).tools().keySet().stream()
@@ -217,7 +220,7 @@ class ToolRouterToolProviderTest {
         assertFalse(toolNames.contains("searchWeb"));
         assertFalse(toolNames.contains("executePython"));
         assertTrue(toolNames.contains("getStockInfo"));
-        assertTrue(toolNames.contains("checkParallelLimits"));
+        assertFalse(toolNames.contains("checkParallelLimits"));
         assertTrue(toolNames.contains("ragSearch"));
         assertTrue(toolNames.contains("listMyData"));
         assertTrue(toolNames.contains("rereadToolResult"));
@@ -250,13 +253,11 @@ class ToolRouterToolProviderTest {
         Map<String, ToolSpecification> specsByName = result.tools().keySet().stream()
                 .collect(Collectors.toMap(ToolSpecification::name, specification -> specification));
 
-        assertTrue(specsByName.containsKey("checkParallelLimits"));
-        assertTrue(specsByName.get("checkParallelLimits").description().contains("maxItems"));
+        assertFalse(specsByName.containsKey("checkParallelLimits"));
         assertTrue(specsByName.containsKey("getTradingDaysSummary"));
         assertTrue(specsByName.containsKey("isTradingDay"));
         assertTrue(specsByName.get("getTradingDaysSummary").description().contains("YYYYMMDD"));
         assertTrue(specsByName.get("isTradingDay").description().contains("calendar_record_found"));
-        assertTrue(specsByName.get("isTradingDay").description().contains("calendar.maxItems"));
         assertTrue(specsByName.get("isTradingDay").description().contains("data.mode=batch"));
         assertTrue(specsByName.containsKey("rereadToolResult"));
         String rereadDescription = specsByName.get("rereadToolResult").description();
@@ -265,7 +266,7 @@ class ToolRouterToolProviderTest {
         assertTrue(rereadDescription.contains("offset"));
 
         String dailyDescription = specsByName.get("getExchangeAssetDaily").description();
-        assertTrue(dailyDescription.contains("checkParallelLimits"));
+        assertFalse(dailyDescription.contains("checkParallelLimits"));
         assertFalse(dailyDescription.contains("默认最多2个"));
         assertFalse(dailyDescription.contains("默认最多3个"));
     }

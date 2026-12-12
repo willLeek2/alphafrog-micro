@@ -7,9 +7,10 @@ Asserts, INSIDE the target interpreter:
 * ``import alphafrog_finance`` succeeds;
 * ``alphafrog_finance.__version__ == "1.0.0"``;
 * ``alphafrog_finance.__api_version__ == "1.0"``;
-* the three frozen method bindings exist VERBATIM (methodId ->
-  methodVersion + specDigest), loaded through the installed package's own
-  generated-bindings loader (never re-derived here).
+* the three frozen method specs exist VERBATIM (methodId ->
+  methodVersion + specDigest), loaded through
+  ``alphafrog_finance.reporting._method_specs`` (in-package static metadata);
+* the 18 public metric functions import as callables.
 
 docker_build.sh runs this script post-build via ``docker run`` against the
 built image, once under the image's SYSTEM python and once under the compat
@@ -27,6 +28,9 @@ method identities, not secrets; diagnostics stay within §18 discipline
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import os
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -34,9 +38,60 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 EXPECTED_VERSION = "1.0.0"
 EXPECTED_API_VERSION = "1.0"
 
+# === 镜像预装 ==========================================================
+# 预装平台脚本目录与清单在镜像内的固定路径（docker_build.sh COPY 进来）。
+# CLI 参数可以覆盖（宿主机单元测试用），默认值就是镜像内路径。
+PLATFORM_DIR = "/opt/alphafrog/sandbox-platform"
+PLATFORM_MANIFEST_PATH = "/opt/alphafrog/build/platform-scripts.json"
+
+# 七个预装平台脚本：装载器两个在顶层，包装器五个在 app/ 子目录。
+# 与 app/platform_manifest.py 的 PLATFORM_SCRIPT_NAMES 保持一致。
+PLATFORM_SCRIPT_NAMES: Tuple[str, ...] = (
+    "af_dataset_loader.py",
+    "dataset_manifest.py",
+    "__init__.py",
+    "output_capture.py",
+    "bounded_exec_wrapper.py",
+    "capture_reader.py",
+    "payload_contract.py",
+)
+
+# import 名与文件名的对应：装载器是顶层模块，包装器是 app 包成员。
+PLATFORM_IMPORT_NAMES: Tuple[str, ...] = (
+    "af_dataset_loader",
+    "dataset_manifest",
+    "app",
+    "app.output_capture",
+    "app.bounded_exec_wrapper",
+    "app.capture_reader",
+    "app.payload_contract",
+)
+# === 镜像预装结束 ======================================================
+
 # Frozen method identities: methodId -> {"methodVersion", "specDigest"}.
 # The specDigests are the work-package-A canonical digests of the three
 # method specs (cagr / annualized_volatility / sharpe_ratio).
+EXPECTED_METRIC_FUNCTIONS: Tuple[str, ...] = (
+    "ah_premium",
+    "annualized_volatility",
+    "cagr",
+    "cb_daily_return",
+    "cb_premium",
+    "dividend_yield",
+    "drawdown_sortino_calmar",
+    "dupont_roe",
+    "etf_adj_return",
+    "forward_pe_peg",
+    "free_float_turnover",
+    "fund_accum_nav_return",
+    "index_pe_pb",
+    "moving_average",
+    "price_momentum",
+    "price_to_book",
+    "rolling_pe",
+    "sharpe",
+)
+
 EXPECTED_BINDINGS: Dict[str, Dict[str, str]] = {
     "finance.growth.cagr": {
         "methodVersion": "1.0.0",
@@ -68,11 +123,10 @@ def verify_runtime_metadata(
 
     Returns the list of problem strings; an EMPTY list means the smoke gate
     passes. ``bindings`` is a mapping methodId -> {"methodVersion",
-    "specDigest"} (or ``None`` when the generated bindings could not be
-    loaded at all, which is itself a problem). Every frozen binding must
-    exist VERBATIM: a wrong methodVersion or specDigest is a problem, a
-    missing methodId is a problem. Extra bindings beyond the frozen three are
-    not a smoke concern.
+    "specDigest"} (or ``None`` when ``_method_specs`` could not be loaded,
+    which is itself a problem). Every frozen binding must exist VERBATIM:
+    a wrong methodVersion or specDigest is a problem, a missing methodId is
+    a problem. Extra bindings beyond the frozen three are not a smoke concern.
     """
     problems: List[str] = []
     if version != EXPECTED_VERSION:
@@ -87,8 +141,8 @@ def verify_runtime_metadata(
         )
     if bindings is None:
         problems.append(
-            "generated method bindings are unavailable (the installed "
-            "distribution must carry _generated/method_specs.json)"
+            "method specs are unavailable "
+            "(alphafrog_finance.reporting._method_specs failed)"
         )
     else:
         for method_id in sorted(EXPECTED_BINDINGS):
@@ -106,12 +160,135 @@ def verify_runtime_metadata(
     return problems
 
 
-def load_installed_metadata() -> Tuple[Any, Any, Optional[Dict[str, Any]]]:
+def _locate_platform_file(platform_dir: str, name: str) -> Optional[str]:
+    """在预装目录下定位一个平台脚本：先顶层、再 app/ 子目录（镜像布局）。"""
+    nested = name in {
+        "__init__.py",
+        "output_capture.py",
+        "bounded_exec_wrapper.py",
+        "capture_reader.py",
+        "payload_contract.py",
+    }
+    path = os.path.join(platform_dir, "app", name) if nested else os.path.join(
+        platform_dir, name
+    )
+    return path if os.path.isfile(path) else None
+
+
+def verify_platform_scripts(
+    platform_dir: str, manifest_path: str
+) -> List[str]:
+    """构建期冒烟：预装文件与清单逐个比对 sha256（fail-closed）。
+
+    清单（platform-scripts.json，docker_build.sh 用 app/platform_manifest.py
+    在宿主侧生成）是 ``[{"name", "sha256"}]`` 数组；任何缺文件、摘要不一致、
+    清单缺失或形状不对都作为 problem 返回，调用方据此让构建失败。
+    """
+    problems: List[str] = []
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as handle:
+            entries = json.load(handle)
+    except (OSError, ValueError) as exc:
+        return [
+            "platform manifest %s unreadable: %s: %s"
+            % (manifest_path, type(exc).__name__, exc)
+        ]
+    if not isinstance(entries, list) or len(entries) != len(PLATFORM_SCRIPT_NAMES):
+        return [
+            "platform manifest %s must be a JSON array of exactly %d entries"
+            % (manifest_path, len(PLATFORM_SCRIPT_NAMES))
+        ]
+    seen: Dict[str, str] = {}
+    for entry in entries:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"name", "sha256"}
+            or not isinstance(entry["name"], str)
+            or not isinstance(entry["sha256"], str)
+        ):
+            problems.append(
+                "platform manifest entry malformed: %r" % (entry,)
+            )
+            continue
+        seen[entry["name"]] = entry["sha256"]
+    if sorted(seen) != sorted(PLATFORM_SCRIPT_NAMES):
+        problems.append(
+            "platform manifest names %r != expected %r"
+            % (sorted(seen), sorted(PLATFORM_SCRIPT_NAMES))
+        )
+        return problems
+    for name in sorted(PLATFORM_SCRIPT_NAMES):
+        path = _locate_platform_file(platform_dir, name)
+        if path is None:
+            problems.append(
+                "missing preinstalled platform script %r under %s" % (name, platform_dir)
+            )
+            continue
+        with open(path, "rb") as handle:
+            actual = hashlib.sha256(handle.read()).hexdigest()
+        if actual != seen[name]:
+            problems.append(
+                "platform script %r digest mismatch: manifest %s, file %s"
+                % (name, seen[name], actual)
+            )
+    return problems
+
+
+def verify_platform_imports(platform_dir: str) -> List[str]:
+    """构建期冒烟：从预装目录把 7 个平台模块各 import 一次。
+
+    import 后核对 ``__file__`` 确实落在预装目录下——同进程里被其它路径
+    遮蔽（或解释器根本找不到预装目录）都会在这里失败关闭。
+    """
+    import importlib
+
+    problems: List[str] = []
+    platform_real = os.path.realpath(platform_dir)
+    sys.path.insert(0, platform_dir)
+    try:
+        for module_name in PLATFORM_IMPORT_NAMES:
+            try:
+                module = importlib.import_module(module_name)
+            except Exception as exc:
+                problems.append(
+                    "cannot import %r from the preinstalled platform dir %s: "
+                    "%s: %s" % (module_name, platform_dir, type(exc).__name__, exc)
+                )
+                continue
+            module_file = getattr(module, "__file__", None)
+            if not module_file:
+                problems.append(
+                    "module %r resolved without a source file (shadowed?)"
+                    % module_name
+                )
+            elif not os.path.realpath(module_file).startswith(platform_real):
+                problems.append(
+                    "module %r resolved OUTSIDE the preinstalled platform dir: "
+                    "%s" % (module_name, module_file)
+                )
+    finally:
+        sys.path.remove(platform_dir)
+    return problems
+
+
+def verify_metric_functions(module: Any) -> List[str]:
+    """Confirm the 18 public metric functions import as callables."""
+    problems: List[str] = []
+    for name in EXPECTED_METRIC_FUNCTIONS:
+        function = getattr(module, name, None)
+        if function is None or not callable(function):
+            problems.append(
+                "alphafrog_finance is missing callable %r" % name
+            )
+    return problems
+
+
+def load_installed_metadata() -> Tuple[Any, Any, Optional[Dict[str, Any]], Any]:
     """Import the installed distribution and collect the smoke inputs.
 
-    Returns ``(version, api_version, bindings)``. ``bindings`` is ``None``
-    when the generated bindings cannot be loaded (missing build product);
-    the import itself raising is handled by the caller.
+    Returns ``(version, api_version, bindings, module)``. ``bindings`` is
+    ``None`` when ``_method_specs`` cannot be loaded; the import itself
+    raising is handled by the caller.
     """
     import alphafrog_finance  # noqa: PLC0415 -- intentional in-image import
 
@@ -128,7 +305,7 @@ def load_installed_metadata() -> Tuple[Any, Any, Optional[Dict[str, Any]]]:
         }
     except Exception:
         bindings = None
-    return version, api_version, bindings
+    return version, api_version, bindings, alphafrog_finance
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -136,16 +313,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="smoke_runtime_image.py",
         description=(
             "Smoke gate for the AlphaFrog runtime image (Spec §12 R2-1): "
-            "verifies alphafrog_finance metadata and the three frozen method "
-            "bindings VERBATIM inside the target interpreter. Exits non-zero "
-            "on any problem (fail-closed)."
+            "verifies alphafrog_finance metadata, the three frozen method "
+            "specs VERBATIM, and that the 18 public metric functions import, "
+            "plus the preinstalled platform scripts: import each of the seven modules "
+            "from the preinstall dir and compare every file's sha256 against "
+            "platform-scripts.json. Exits non-zero on any problem "
+            "(fail-closed)."
         ),
     )
-    parser.parse_args(argv)
+    parser.add_argument(
+        "--platform-dir",
+        default=PLATFORM_DIR,
+        help="预装平台脚本目录（默认镜像内 %s；宿主机测试可覆盖）" % PLATFORM_DIR,
+    )
+    parser.add_argument(
+        "--platform-manifest",
+        default=PLATFORM_MANIFEST_PATH,
+        help="预装清单 JSON 路径（默认镜像内 %s）" % PLATFORM_MANIFEST_PATH,
+    )
+    args = parser.parse_args(argv)
 
     interpreter = "%s (%s)" % (sys.executable, sys.version.split()[0])
     try:
-        version, api_version, bindings = load_installed_metadata()
+        version, api_version, bindings, finance_module = load_installed_metadata()
     except Exception as exc:
         print(
             "smoke FAILED [%s]: cannot import alphafrog_finance: %s"
@@ -155,6 +345,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     problems = verify_runtime_metadata(version, api_version, bindings)
+    problems.extend(verify_metric_functions(finance_module))
+    # 预装平台脚本核对（逐文件 sha256 + 逐模块 import）。
+    problems.extend(verify_platform_scripts(args.platform_dir, args.platform_manifest))
+    problems.extend(verify_platform_imports(args.platform_dir))
     if problems:
         print(
             "smoke FAILED [%s]: %d problem(s):" % (interpreter, len(problems)),
@@ -166,13 +360,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(
         "smoke OK [%s]: alphafrog_finance %s (apiVersion %s), %d/%d frozen "
-        "method bindings verbatim"
+        "method specs verbatim, %d metric functions, %d preinstalled "
+        "platform scripts verified"
         % (
             interpreter,
             version,
             api_version,
             len(EXPECTED_BINDINGS),
             len(EXPECTED_BINDINGS),
+            len(EXPECTED_METRIC_FUNCTIONS),
+            len(PLATFORM_SCRIPT_NAMES),
         )
     )
     return 0

@@ -276,7 +276,8 @@ class AgentRunEventServiceIdempotencyTest {
         created.setUserId(USER);
         org.mockito.Mockito.lenient()
                 .when(runMapper.findByIdAndUserForDeployment(
-                        anyString(), anyString(), anyString(), anyString()))
+                        anyString(), anyString(), anyString(),
+                        org.mockito.ArgumentMatchers.nullable(String.class)))
                 .thenReturn(created);
     }
 

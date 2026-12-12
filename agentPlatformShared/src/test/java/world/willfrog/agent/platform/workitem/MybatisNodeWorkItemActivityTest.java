@@ -83,48 +83,67 @@ class MybatisNodeWorkItemActivityTest {
         verify(activity).releaseNode(canceled, 3);
     }
 
+    /**
+     * 退出证明退役后，放回被放弃的领取不再要求先证实旧执行者已退出：同一条语句把领取代际加一，
+     * 旧代际的额度在事务内归还，旧领取者之后的提交由代际条件拒绝。
+     *
+     * <p>领取者标签用旧版 v3 格式（宿主机器标识＋内核启动标识＋进程号），证明缺少退出证明的
+     * 历史记录也能被放回，不会永久卡在领取态。</p>
+     */
     @Test
-    void recoveryRefusesToReleaseWhileOldProcessCanStillRun() {
+    void abandonedClaimRequeueReleasesTheOldEpochWithoutAnExitProof() {
         NodeWorkItem before = item("EXECUTING", 3);
-        before.setClaimedBy("old-worker");
+        before.setClaimedBy("dual-pool-node:v3@" + "a".repeat(32) + "@" + "b".repeat(32)
+                + "@4321@1700000000000@abc");
         when(mapper.findByIdentity("run-a", 1, "node-a", 0, 0)).thenReturn(before);
-        MybatisNodeWorkItemStore observingStore = new MybatisNodeWorkItemStore(mapper, activity,
-                claimant -> false);
-        assertThatThrownBy(() -> observingStore.requeueAbandonedClaim(identity,
-                new NodeWorkItemVersions(2, 0, 3), fence, SchedulerVersion.DUAL_POOL_V2))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("尚未确认退出");
-        verify(mapper, never()).requeueAbandonedClaim(anyString(), anyInt(), anyString(), anyInt(), anyInt(),
-                anyLong(), anyLong(), anyInt(), anyString(), anyLong(), anyString());
-        verify(activity, never()).releaseNode(any(), anyInt());
+        when(mapper.requeueAbandonedClaim(anyString(), anyInt(), anyString(), anyInt(), anyInt(),
+                anyLong(), anyLong(), anyInt(), anyString(), anyLong(), anyString())).thenReturn(1);
+
+        assertThat(store.requeueAbandonedClaim(identity, new NodeWorkItemVersions(2, 0, 3),
+                fence, SchedulerVersion.DUAL_POOL_V2).applied()).isTrue();
+
+        verify(activity).releaseNode(before, 3);
     }
 
+    /** 终态行泄漏的额度：退出凭据由扫描给出，这里只按扫描选中的代际归还。 */
     @Test
-    void persistedTerminalEpochIsReleasedWhenOldLocalProcessIsAbsent() {
+    void persistedTerminalEpochIsReleasedForTheEpochTheScanSelected() {
         NodeWorkItem terminal = item("RESULT_COMMITTED", 3);
         terminal.setClaimedBy("exited-worker");
         when(mapper.findByIdentity("run-a", 1, "node-a", 0, 0)).thenReturn(terminal);
-        MybatisNodeWorkItemStore observingStore = new MybatisNodeWorkItemStore(mapper, activity,
-                claimant -> "exited-worker".equals(claimant));
-        assertThat(observingStore.reconcileExitedWorker(identity, 3)).isTrue();
+        assertThat(store.reconcileExitedWorker(identity, 3)).isTrue();
         verify(activity).releaseNode(terminal, 3);
     }
 
+    /** 挂起行丢失退出回执时同样补归还：租约为空本身就是扫描给出的凭据。 */
     @Test
-    void crashedWorkerRequeueReleasesOldEpochBeforeAnotherClaimCanAdvanceTheRow() {
-        NodeWorkItem old = item("EXECUTING", 3);
-        old.setClaimedBy("exited-worker");
-        when(mapper.findByIdentity("run-a", 1, "node-a", 0, 0)).thenReturn(old);
-        when(mapper.requeueInterruptedToolJob(anyString(), anyInt(), anyString(), anyInt(), anyInt(),
-                anyLong(), anyLong(), anyInt(), anyString())).thenReturn(1);
-        MybatisNodeWorkItemStore observingStore = new MybatisNodeWorkItemStore(mapper, activity,
-                claimant -> "exited-worker".equals(claimant));
+    void suspendedRowWhoseExitReceiptWasLostGetsItsQuotaBack() {
+        NodeWorkItem waiting = item("WAITING", 3);
+        waiting.setClaimedBy("exited-worker");
+        waiting.setLeaseExpiresAt(null);
+        when(mapper.findByIdentity("run-a", 1, "node-a", 0, 0)).thenReturn(waiting);
+        assertThat(store.reconcileExitedWorker(identity, 3)).isTrue();
+        verify(activity).releaseNode(waiting, 3);
+    }
 
-        assertThat(observingStore.requeueInterruptedToolJob(identity,
-                new NodeWorkItemVersions(2, 0, 3), "operation-a").applied()).isTrue();
-        var order = inOrder(mapper, activity);
-        order.verify(mapper).requeueInterruptedToolJob(anyString(), anyInt(), anyString(), anyInt(), anyInt(),
-                anyLong(), anyLong(), anyInt(), anyString());
-        order.verify(activity).releaseNode(old, 3);
+    /** 还在执行中的行不在候选范围里，即使被传进来也不归还它的额度。 */
+    @Test
+    void reconcileLeavesAStillExecutingRowAlone() {
+        NodeWorkItem executing = item("EXECUTING", 3);
+        when(mapper.findByIdentity("run-a", 1, "node-a", 0, 0)).thenReturn(executing);
+        assertThat(store.reconcileExitedWorker(identity, 3)).isFalse();
+        verify(activity, never()).releaseNode(any(), anyInt());
+    }
+
+    /** 扫描之后、归还之前该行被重新领取：代际已前进就跳过，新代际的额度操作不受影响。 */
+    @Test
+    void reconcileSkipsTheReleaseWhenTheRowWasClaimedAgainAfterTheScan() {
+        NodeWorkItem next = item("EXECUTING", 4);
+        when(mapper.findByIdentity("run-a", 1, "node-a", 0, 0)).thenReturn(next);
+
+        assertThat(store.reconcileExitedWorker(identity, 3)).isFalse();
+
+        verify(activity, never()).releaseNode(any(), anyInt());
     }
 
     @Test

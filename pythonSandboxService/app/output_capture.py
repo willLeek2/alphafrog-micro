@@ -1,16 +1,9 @@
-"""Shared output-capture primitives for the §7.1 bounded execution wrapper.
+"""Shared output-capture primitives for the bounded execution wrapper.
 
-Authoritative texts:
-  - 金融MethodSpec-V5-源码实施与Agent分工计划 §4.1 固定标记 / §4.2 字节和摘要 —
-    marker family prefix, first-version marker, rawPayload/rawDigest/batch
-    recordDigest rules, and the ordinary-vs-record byte rules for stdout.
-  - 金融MethodSpec-V5-源码实施与Agent分工计划 §7.1 新增执行包装器 — continuous
-    capture, including the Unicode-chunk risk (line 864): multi-byte UTF-8
-    codepoints split across read-chunk boundaries must reassemble byte-exact.
-  - Frozen contract ``agentLangchainService/docs/finance-methodspec-v5-contract.md``
-    §4.1/§4.2 (markers, byte and digest rules, lines 209-235), §5.1 (the
-    snake_case HTTP ExecuteResult fields the capture summary feeds, lines
-    287-313), §13 (limit key names, line 644).
+Finance results are ordinary stdout: ``report()`` prints compact JSON and
+the agent reads executePython stdout. This module does not classify or
+strip intercept prefixes. It keeps UTF-8 reassembly and a byte cap for
+ordinary stdout/stderr size limits.
 
 Everything here is a pure/stateful stdlib primitive with no I/O of its own;
 the subprocess machinery lives in ``app.bounded_exec_wrapper``.  Importing
@@ -24,10 +17,6 @@ import hashlib
 import struct
 
 __all__ = [
-    "MARKER_FAMILY_PREFIX",
-    "MARKER_V1_PREFIX",
-    "MARKER_FAMILY_PREFIX_BYTES",
-    "MARKER_V1_PREFIX_BYTES",
     "IncrementalUtf8Decoder",
     "split_lines_keepends",
     "raw_digest",
@@ -35,23 +24,15 @@ __all__ = [
     "bounded_ordinary_stdout",
 ]
 
-# §4.1 标记族前缀 / 首版标记 (contract lines 213-220).
-MARKER_FAMILY_PREFIX = "__AF_FINANCE_RESULT_"
-MARKER_V1_PREFIX = "__AF_FINANCE_RESULT_v1__"
-
-MARKER_FAMILY_PREFIX_BYTES = MARKER_FAMILY_PREFIX.encode("utf-8")
-MARKER_V1_PREFIX_BYTES = MARKER_V1_PREFIX.encode("utf-8")
-
 
 class IncrementalUtf8Decoder:
     """Incrementally decode UTF-8 chunks with byte-exact reassembly.
 
     Multi-byte codepoints split across ``feed()`` chunk boundaries are held in
-    an internal buffer until complete (§7.1 风险清单, Unicode 分块); a partial
-    tail is never replaced or corrupted between ``feed()`` calls.  Definitively
-    invalid bytes decode to U+FFFD so a malformed user byte stream can never
-    raise inside the capture path — well-formed streams (the contract case)
-    reassemble bit-for-bit.
+    an internal buffer until complete; a partial tail is never replaced or
+    corrupted between ``feed()`` calls.  Definitively invalid bytes decode to
+    U+FFFD so a malformed user byte stream can never raise inside the capture
+    path — well-formed streams reassemble bit-for-bit.
     """
 
     __slots__ = ("_decoder",)
@@ -77,9 +58,7 @@ def split_lines_keepends(raw: bytes) -> list[bytes]:
     """Split ``raw`` into lines, keeping each terminating ``b"\\n"``.
 
     Only ``b"\\n"`` terminates a line (never ``\\r``, ``\\x85`` etc.) so
-    arbitrary binary-ish user output stays byte-exact.  Because ``0x0A`` can
-    never occur inside a multi-byte UTF-8 sequence, byte-level line splitting
-    is UTF-8-safe and classification by byte prefix is sound.
+    arbitrary binary-ish user output stays byte-exact.
     """
     if not raw:
         return []
@@ -91,18 +70,17 @@ def split_lines_keepends(raw: bytes) -> list[bytes]:
 
 
 def raw_digest(payload: str | bytes) -> str:
-    """§4.2: ``rawDigest = SHA-256(rawPayload)`` over the UTF-8 bytes."""
+    """SHA-256 over the UTF-8 bytes of ``payload``."""
     raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
     return hashlib.sha256(raw).hexdigest()
 
 
 def record_batch_digest(payloads) -> str:
-    """§4.2 批次摘要规则 (contract lines 230-232).
+    """SHA-256 of length-prefixed payloads in emission order.
 
-    ``recordDigest = SHA-256(批次摘要输入)`` where the input is the
-    concatenation, in original emission order, of
-    ``uint32be(rawPayload.length) || rawPayload`` for every record.  The empty
-    batch digest is SHA-256 of the empty byte string.
+    Input is the concatenation of ``uint32be(rawPayload.length) || rawPayload``
+    for every record.  The empty batch digest is SHA-256 of the empty byte
+    string.
     """
     hasher = hashlib.sha256()
     for payload in payloads:
@@ -113,33 +91,14 @@ def record_batch_digest(payloads) -> str:
 
 
 def bounded_ordinary_stdout(raw: bytes, max_ordinary_bytes: int) -> tuple[bytes, bool]:
-    """§4.2 ordinary-stdout byte rule (contract line 235).
+    """Cap stdout at ``max_ordinary_bytes`` without reordering or stripping.
 
-    Returns ``(bounded_stream, truncated)``:
-
-    - Not truncated (``len(ordinary) <= max_ordinary_bytes``): the original
-      bytes in the original line order — record lines stay inline exactly
-      where the user code printed them.
-    - Truncated: the ordinary (non marker-family) bytes capped at
-      ``max_ordinary_bytes``, followed by the complete marker-family lines in
-      their original relative order.  This is the ONLY reordering §4.2 allows,
-      so a complete record batch stays discoverable.  Unknown-version marker
-      lines are appended too — never mixed back into the bounded ordinary
-      prefix (§4.1, contract line 223/234) — so the backend format audit can
-      still pick them up.
+    Returns ``(bounded_stream, truncated)``. All user/library print bytes
+    stay in original order; bytes past the cap are dropped.
     """
     if max_ordinary_bytes < 0:
         raise ValueError("max_ordinary_bytes must be >= 0")
-    ordinary_parts: list[bytes] = []
-    marker_lines: list[bytes] = []
-    ordinary_bytes = 0
-    for line in split_lines_keepends(raw):
-        if line.startswith(MARKER_FAMILY_PREFIX_BYTES):
-            marker_lines.append(line)
-        else:
-            ordinary_parts.append(line)
-            ordinary_bytes += len(line)
-    if ordinary_bytes <= max_ordinary_bytes:
+    raw = bytes(raw)
+    if len(raw) <= max_ordinary_bytes:
         return raw, False
-    bounded = b"".join(ordinary_parts)[:max_ordinary_bytes] + b"".join(marker_lines)
-    return bounded, True
+    return raw[:max_ordinary_bytes], True

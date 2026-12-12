@@ -149,8 +149,79 @@ message WebSearchResponse {
   WebSearchModelSendBlock model_send_block = 14;
 }
 
+message RagIngestChunk {
+  string text = 1;
+  repeated double embedding = 2;
+  string metadata_json = 3;
+}
+
+message RagIngestRpcRequest {
+  string doc_id = 1;
+  string doc_type = 2;
+  repeated RagIngestChunk chunks = 3;
+}
+
+message RagIngestRpcResponse {
+  int32 http_status = 1;
+  string error = 2;
+  string doc_id = 3;
+  int32 upserted = 4;
+}
+
+message RagUploadDocRpcRequest {
+  string doc_type = 1;
+  string ts_code = 2;
+  string date = 3;
+  string title = 4;
+  string content = 5;
+  string file_extension = 6;
+}
+
+message RagUploadDocRpcResponse {
+  int32 http_status = 1;
+  string error = 2;
+  string oss_key = 3;
+}
+
+message RagRecordListRpcRequest {
+  string doc_type = 1;
+  int32 limit = 2;
+  int32 offset = 3;
+  string date_from = 4;
+  string date_to = 5;
+  string ts_code_json = 6;
+  repeated string title_patterns = 7;
+  string title_match_json = 8;
+}
+
+message RagRecordListRpcResponse {
+  int32 http_status = 1;
+  string error = 2;
+  string doc_type = 3;
+  int32 count = 4;
+  string records_json = 5;
+}
+
+message RagRecordMarkRpcRequest {
+  string doc_type = 1;
+  int64 record_id = 2;
+  string oss_key = 3;
+}
+
+message RagRecordMarkRpcResponse {
+  int32 http_status = 1;
+  string error = 2;
+  int64 record_id = 3;
+  int32 affected = 4;
+}
+
 service ExternalInfoDubboService {
   rpc GetTodayMarketNews(GetTodayMarketNewsRequest) returns (GetTodayMarketNewsResponse);
   rpc RagSearch(RagSearchRequest) returns (RagSearchResponse);
   rpc WebSearch(WebSearchRequest) returns (WebSearchResponse);
+  rpc RagIngest(RagIngestRpcRequest) returns (RagIngestRpcResponse);
+  rpc RagListUnprocessed(RagRecordListRpcRequest) returns (RagRecordListRpcResponse);
+  rpc RagMarkOssUploaded(RagRecordMarkRpcRequest) returns (RagRecordMarkRpcResponse);
+  rpc RagMarkVectorized(RagRecordMarkRpcRequest) returns (RagRecordMarkRpcResponse);
+  rpc RagUploadDoc(RagUploadDocRpcRequest) returns (RagUploadDocRpcResponse);
 }

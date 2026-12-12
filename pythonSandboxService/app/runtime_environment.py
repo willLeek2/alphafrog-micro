@@ -4,13 +4,14 @@ import hashlib
 import json
 import logging
 import os
-import shlex
 import tempfile
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional
 
-from . import container_copy
 from .models import ExecutionEnvironment, SandboxPackageApi
+from .platform_manifest import normalize_package_name
+from .runtime_image_verify import get_runtime_image_platform_facts
+from .security import container_copy
 
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,15 @@ logger = logging.getLogger(__name__)
 # ExecutionEnvironment instance returned here. This module is the proto
 # authoritative source for environmentId / imageDigest / librarySetDigest /
 # packageApis; downstream consumers must NOT recompute these values.
+#
+# 镜像预装：librarySetDigest / packageApis /
+# inventoryComplete 不再进容器扫描（容器内包列表扫描与 import 探针已删），
+# 改从启动期核对并缓存的镜像标签取（app/runtime_image_verify，零容器交互）。
+# 镜像内容在
+# 服务生命周期内不变（AF_SANDBOX_IMAGE 是不可变 Image ID），任务期只核对容器
+# 实际镜像 ID 与启动期核对过的配置镜像一致；不一致按现有失败路径处理——环境
+# 事实按「未知」上报（inventory_complete=False + 空 package_apis），由 Java 侧
+# FinanceEnvironmentVerifier 判 ACTUAL_PACKAGE_INVENTORY_INCOMPLETE。
 
 def _canonical_bytes(data: Any) -> bytes:
     """Stable JSON encoding: sorted keys, no whitespace, UTF-8."""
@@ -36,22 +46,11 @@ def _sha256_hex_digest(data: bytes) -> str:
 
 SUPPORTED_PACKAGE_API_NAMES = frozenset({"alphafrog_finance"})
 
-
-def _resolve_target_interpreter(session: Any) -> str:
-    """Resolve the interpreter used by user code and dynamic installs."""
-    if session is None:
-        return "python"
-    config = getattr(session, "config", None)
-    skip_environment_setup = bool(getattr(config, "skip_environment_setup", False))
-    using_existing_container = bool(getattr(session, "using_existing_container", False))
-    python_executable = getattr(session, "python_executable_path", None)
-    if (
-        (not skip_environment_setup or using_existing_container)
-        and isinstance(python_executable, str)
-        and python_executable
-    ):
-        return python_executable
-    return "python"
+# 支持集的归一形态：与标签里的 wire 名比较时两侧都先过 PEP 503 归一
+# （与 config 预装清单解析、sandbox_runner 请求库名归一共用同一实现）。
+_NORMALIZED_SUPPORTED = frozenset(
+    normalize_package_name(name) for name in SUPPORTED_PACKAGE_API_NAMES
+)
 
 
 def _inspect_container_image_digest(container_id: str) -> str:
@@ -94,97 +93,6 @@ def _inspect_container_image_digest(container_id: str) -> str:
                 pass
 
 
-def _read_installed_packages(session: Any) -> Tuple[List[dict], bool]:
-    """Run `pip list --format=json` inside the sandbox and parse the output.
-
-    Returns (packages, inventory_complete). inventory_complete is True iff
-    pip list returned a non-empty list of {name, version} rows. Any failure
-    (no session, command non-zero, empty output, parse error) yields
-    inventory_complete=False so downstream can flag "unknown hidden packages".
-    """
-    if session is None:
-        return [], False
-    try:
-        interpreter = shlex.quote(_resolve_target_interpreter(session))
-        # 260818: no trailing `2>/dev/null` — the exec path has no shell
-        # (docker-py shlex.splits the string), so a redirect would be a
-        # literal argument.  pip list happens to tolerate it, but keep the
-        # command operator-free by construction.
-        command = (
-            f"{interpreter} -m pip list --format=json "
-            "--disable-pip-version-check"
-        )
-        output = session.execute_command(command)
-        if getattr(output, "exit_code", 0) != 0:
-            return [], False
-        text = (getattr(output, "stdout", "") or "").strip()
-        if not text:
-            return [], False
-        rows = json.loads(text)
-        if not isinstance(rows, list) or not rows:
-            return [], False
-        packages: List[dict] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            name = str(row.get("name") or "").strip().lower()
-            version = str(row.get("version") or "").strip()
-            if not name or not version:
-                continue
-            packages.append({"name": name, "version": version})
-        if not packages:
-            return [], False
-        return packages, True
-    except Exception as exc:
-        logger.warning(
-            "RUNTIME_ENVIRONMENT_PIP_LIST_FAILED error=%s", exc,
-        )
-        return [], False
-
-
-def _probe_package_api_versions(
-    session: Any, package_names: List[str]
-) -> Tuple[dict[str, str], bool]:
-    """Read package API versions inside the task runtime interpreter."""
-    if session is None or not package_names:
-        return {}, False
-    interpreter = shlex.quote(_resolve_target_interpreter(session))
-    names_json = json.dumps(sorted(set(package_names)), separators=(",", ":"))
-    script = (
-        "import importlib, json, sys\n"
-        f"names = {names_json}\n"
-        "result = {}\n"
-        "for name in names:\n"
-        "    try:\n"
-        "        module = importlib.import_module(name)\n"
-        "        value = getattr(module, '__api_version__', None)\n"
-        "        result[name] = value if isinstance(value, str) and value else None\n"
-        "    except Exception:\n"
-        "        result[name] = None\n"
-        "sys.stdout.write(json.dumps(result, sort_keys=True))\n"
-    )
-    command = f"{interpreter} -c {shlex.quote(script)}"
-    try:
-        output = session.execute_command(command)
-        if getattr(output, "exit_code", 0) != 0:
-            return {}, False
-        text = (getattr(output, "stdout", "") or "").strip()
-        payload = json.loads(text)
-        if not isinstance(payload, dict):
-            return {}, False
-        versions: dict[str, str] = {}
-        for name in package_names:
-            raw = payload.get(name)
-            if isinstance(raw, str) and raw:
-                versions[name] = raw
-        return versions, bool(versions) and len(versions) == len(set(package_names))
-    except Exception as exc:
-        logger.warning(
-            "RUNTIME_ENVIRONMENT_PACKAGE_API_PROBE_FAILED error=%s", exc
-        )
-        return {}, False
-
-
 def collect_runtime_environment(
     *,
     container_id: str,
@@ -195,63 +103,61 @@ def collect_runtime_environment(
     Both the workdir runtime-environment.json file and the HTTP
     execution_environment field MUST come from the same ExecutionEnvironment
     instance returned here. Callers should:
-      1. env = collect_runtime_environment(container_id=..., session=...)
+      1. env = collect_runtime_environment(container_id=...)
       2. write_runtime_environment_json(task_workspace, env)
       3. surface env on the HTTP ExecuteResult
     Three places, one ExecutionEnvironment instance — never recomputed.
 
-    Returns an ExecutionEnvironment with:
-      - environment_id: SHA-256 of canonical-encoded snapshot
-        (image_digest + library_set_digest + sorted package_apis)
-      - image_digest: Docker-inspected container image (sha256:...) or ""
-      - library_set_digest: SHA-256 of canonical-encoded sorted package list
-      - package_apis: SandboxPackageApi list sorted by package name
-      - inventory_complete: True iff package inventory and supported API probes succeed
+    镜像预装后的数据来源：
+      - ``image_digest``：仍是容器实际镜像的 Docker API 读取（不是容器内命令）；
+      - ``library_set_digest`` / ``package_apis``：启动期从镜像标签核对并缓存的
+        事实（``app/runtime_image_verify.get_runtime_image_platform_facts``）；
+      - ``inventory_complete``：标签可解析且包含 ``alphafrog_finance``（按
+        PEP 503 归一比较，wire 名不变）且 apiVersion 非空，并且容器实际镜像
+        与启动期核对过的配置镜像一致。
+
+    ``session`` 参数保留以兼容既有调用方（动态安装路径等），现在环境采集
+    不再与容器会话交互。镜像不一致（或无启动期缓存）时按现有失败路径处理：
+    环境事实按未知上报（空摘要 / 空 package_apis / inventory_complete=False），
+    image_digest 仍如实携带容器实际值。
     """
     image_digest = _inspect_container_image_digest(container_id)
-    packages, inventory_complete = _read_installed_packages(session)
-    packages_sorted = sorted(packages, key=lambda p: p["name"])
-    installed_names = {package["name"] for package in packages_sorted}
-    # 260808-finance-methodspec-v5 work package D (codex msg b92ef5bc):
-    # the wire apiVersion can only be trusted when the supported distribution
-    # is actually pip-installed in the same interpreter the probe runs in. A
-    # process-time PYTHONPATH injection that lets importlib find the module
-    # but leaves the pip metadata missing would otherwise fabricate a wire
-    # fingerprint against a distribution the user never installed. Cross-check
-    # required-supported-set against installed names; any missing required
-    # distribution forces inventory_complete=False.
-    required_supported = set(SUPPORTED_PACKAGE_API_NAMES)
-    missing_required = sorted(required_supported - installed_names)
-    if missing_required:
-        inventory_complete = False
-    # Probe only `supported ∩ installed`: required-but-not-installed names
-    # cannot be probed successfully anyway and were already flagged above.
-    # `package_apis` and the canonical packages below derive from the same
-    # installed row + probe value (one row, one source of truth).
-    probe_targets = sorted(required_supported & installed_names)
-    api_versions, api_probe_complete = _probe_package_api_versions(
-        session, probe_targets
+    facts = get_runtime_image_platform_facts()
+    image_id = image_digest.removeprefix("sha256:") if image_digest else ""
+    facts_usable = (
+        facts is not None
+        and bool(image_id)
+        and image_id == facts.image_id
     )
-    inventory_complete = inventory_complete and api_probe_complete
-
-    canonical_packages = []
-    for package in packages_sorted:
-        item = {"name": package["name"], "version": package["version"]}
-        api_version = api_versions.get(package["name"])
-        if api_version:
-            item["apiVersion"] = api_version
-        canonical_packages.append(item)
-    library_set_digest = _sha256_hex_digest(_canonical_bytes(canonical_packages))
-
-    package_apis = [
-        SandboxPackageApi(
-            name=package["name"],
-            version=package["version"],
-            api_version=api_versions[package["name"]],
+    if not facts_usable:
+        if facts is not None and image_id:
+            logger.warning(
+                "RUNTIME_ENVIRONMENT_IMAGE_MISMATCH container=%s "
+                "actual_image=%s startup_verified_image=%s — 环境事实按未知处理"
+                "（inventory_complete=False），请核对 AF_SANDBOX_IMAGE 配置",
+                container_id, image_digest, facts.image_id,
+            )
+        library_set_digest = ""
+        package_apis: List[SandboxPackageApi] = []
+        inventory_complete = False
+    else:
+        library_set_digest = facts.library_set_digest
+        package_apis = sorted(
+            (
+                SandboxPackageApi(
+                    name=item["name"],
+                    version=item["version"],
+                    api_version=item["apiVersion"],
+                )
+                for item in facts.package_apis
+            ),
+            key=lambda pkg: pkg.name,
         )
-        for package in packages_sorted
-        if package["name"] in api_versions
-    ]
+        inventory_complete = any(
+            normalize_package_name(pkg.name) in _NORMALIZED_SUPPORTED
+            and bool(pkg.api_version)
+            for pkg in package_apis
+        )
 
     snapshot = {
         "image_digest": image_digest,

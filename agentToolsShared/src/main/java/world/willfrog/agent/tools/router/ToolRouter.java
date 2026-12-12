@@ -30,17 +30,15 @@ import world.willfrog.agent.tools.compaction.ToolOutputCompactionService;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.search.SearchTools;
-import world.willfrog.agent.tools.subagent.SubAgentControlHandler;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import java.util.function.Supplier;
@@ -57,9 +55,9 @@ import java.util.concurrent.TimeUnit;
 /**
  * 工具调用统一路由器，是 LLM 决定调用工具后，所有业务工具的执行入口。
  *
- * <p>可路由工具名集合由 {@link AgentToolRegistry#declaredToolNames()} 派生，
- * 本路由器只负责分发已在注册表中声明的工具。spawnSubAgent / waitForSubAgent
- * 由 D06 的 {@link SubAgentControlHandler} 提供控制语义；声明、目录与路由同时生效。</p>
+ * <p>可路由工具名集合由 {@link AgentToolRegistry#declaredToolNames()} 计算，
+ * 本路由器只负责分发已在注册表中声明的工具。spawnSubAgent 与 waitForSubAgent 由执行层的
+ * 子运行桥在进入本类之前分流，不在这里保留分支。</p>
  *
  * <p>agentLangchainService 的 {@code ToolRouterToolExecutor} 只负责把 LC4j 的 tool call
  * 接入本类；真正的业务语义在本类：是否允许调用、是否超预算、是否命中缓存、
@@ -124,17 +122,17 @@ public class ToolRouter {
     private final SearchTools searchTools;
     /** Python 沙箱执行工具集（executePython） */
     private final PythonSandboxTools pythonSandboxTools;
-    /** SQL 取数工具集（executeQuery）：沙箱内固定 DuckDB 运行器 */
-    private final SqlQueryTools sqlQueryTools;
+    /** 数据集统计工具集（queryDataset）：进程内 DuckDB 执行 */
+    private final DatasetQueryTools datasetQueryTools;
+    /** 管理员行情库查询工具集（queryMarketDb）：只读 PostgreSQL 同步执行 */
+    private final MarketDbQueryTools marketDbQueryTools;
     /** 金融方法建议工具（resolveFinanceMethods），只读建议工具。 */
     private final FinanceMethodTools financeMethodTools;
     /** 平台工具指南加载工具（loadToolGuide） */
     private final LoadToolGuideTool loadToolGuideTool;
     /** 260623-harness-optimization-02: 列出当前 agent run 已落盘 dataset / manifest（listMyData） */
     private final ListMyDataTool listMyDataTool;
-    /** executePython 静态参数/代码预校验（B1） */
-    private final PythonStaticPrecheckService pythonStaticPrecheckService;
-    /** 运行时 LLM/执行配置（含 static-precheck-enabled） */
+    /** 运行时 LLM/执行配置（含 ETF 复权因子灰度开关） */
     private final AgentLlmProperties llmProperties;
     /** 工具结果缓存服务，按 toolName + params + scope 做去重缓存 */
     private final ToolResultCacheService toolResultCacheService;
@@ -179,13 +177,6 @@ public class ToolRouter {
     private ToolWeightedLimitService toolWeightedLimitService;
 
     /**
-     * D06 子代理控制实现。共享 Router 不依赖 LangChain4j；生产实现由
-     * agentLangchainService 注入。缺少实现时返回稳定的不可用错误，绝不落到
-     * UNSUPPORTED_TOOL，也不会启动临时线程或使用进程内假实现。
-     */
-    @Autowired(required = false)
-    private SubAgentControlHandler subAgentControlHandler;
-    /**
      * 014-data-04 promoteDatasetToPlatform 工具实现。可选注入（@Autowired(required = false)），
      * 与上面几个可选依赖同理：不改构造签名（既有 new ToolRouter 调用点不受影响）；Bean 不在
      * （如纯单元测试上下文）时分发返回结构化 TOOL_UNAVAILABLE，不空指针。
@@ -195,20 +186,6 @@ public class ToolRouter {
 
     @Autowired(required = false)
     private ToolRouterPromptPreparation promptPreparation;
-
-    /**
-     * 简化入口：仅返回工具输出文本，丢弃成功标志、耗时、缓存元数据等。
-     *
-     * <p>保留此入口主要用于向后兼容老的调用点，新调用方应优先使用
-     * {@link #invokeWithMeta(String, Map)} 以获取完整元数据。</p>
-     *
-     * @param toolName 工具名（如 "getStockInfo"、"searchWeb"）
-     * @param params   工具参数 Map，键名兼容多种命名风格
-     * @return 工具输出的标准 JSON 字符串
-     */
-    public String invoke(String toolName, Map<String, Object> params) {
-        return invokeWithMeta(toolName, params).getOutput();
-    }
 
     /**
      * 工具调用主入口：执行预算检查、故障注入、缓存路由、观测记录的完整流程。
@@ -229,17 +206,8 @@ public class ToolRouter {
      * @return 包含输出文本、成功标志、耗时、缓存元数据的封装对象
      */
     public ToolInvocationResult invokeWithMeta(String toolName, Map<String, Object> params) {
-        return invokeWithMeta(toolName, params, false);
-    }
-
-    private ToolInvocationResult invokeWithMeta(String toolName, Map<String, Object> params, boolean classified) {
-        /*
-         * checkParallelLimits 是让模型查询工具并行限制的元工具。它应该暴露给模型，
-         * 但不能消耗 run 的 toolCalls 预算，也不能写入业务 tool trace；否则模型每次
-         * 遵守 prompt 先查限制，都会无意义地污染预算和统计。
-         */
         // 预算检查：可能抛出 RunBudgetExceededException 中断本次工具调用
-        if (budgetService != null && !"checkParallelLimits".equals(toolName)) {
+        if (budgetService != null) {
             budgetService.checkBeforeToolCall();
         }
         debugLog("tool invoke request: runId={}, tool={}, params={}",
@@ -261,12 +229,13 @@ public class ToolRouter {
             String errorResult = invocationError(toolName, "Simulated failure for stress test");
             recordObservability(toolName, params, errorResult, 0, false, null);
             getOrCreateToolCallTimer(nvl(toolName)).record(0, TimeUnit.MILLISECONDS);
+            // 压测注入失败没有调用真实工具，防重计数不算这次。
             return ToolInvocationResult.builder()
                     .output(errorResult)
-                    .outputPrompt(classified ? PromptText.runtimeData(errorResult) : null)
                     .success(false)
                     .durationMs(0)
                     .cacheMeta(null)
+                    .executed(false)
                     .build();
         }
 
@@ -280,32 +249,41 @@ public class ToolRouter {
             // toolCalls 预算按“模型发起了一次工具调用”计数，但真实资源占用可能远大于 1：
             // 例如批量行情查询一次请求里带多个资产，executePython 会占用沙箱工作线程。
             // WeightLease 让这些工具按有效权重参与限流，同时保持对模型暴露的工具调用次数语义不变。
+            // tryAcquire 内部会排队；失败时拿不到 WeightLease，用本次调用耗时作为排队等待毫秒。
+            long acquireStartedNanos = System.nanoTime();
             Optional<ToolWeightedLimitService.WeightLease> acquired = toolWeightedLimitService.tryAcquire(toolName, params);
+            long acquireWaitMillis = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - acquireStartedNanos));
             if (acquired.isEmpty()) {
                 int effectiveWeight = toolWeightedLimitService.previewEffectiveWeight(toolName, params);
-                PromptText rejection = classified ? prompts().weightLimit(toolName, effectiveWeight)
-                        : PromptText.runtimeData(weightLimitExceeded(toolName, effectiveWeight));
-                String errorResult = rejection.text();
+                // 生产上下文用原根政策文案；没有提示词读取组件的纯单测退回内置文案。
+                String errorResult = promptPreparation != null
+                        ? prompts().weightLimit(toolName, effectiveWeight)
+                        : weightLimitExceeded(toolName, effectiveWeight);
                 /*
                  * D07 口径：限流拒绝 ≠ 已执行工具调用。不调用 recordObservability——
                  * 拒绝不得抬高 observability summary.toolCalls、不得消耗 maxToolCalls
                  * 判定额度；权重层拒绝用独立的低基数 Micrometer 计数观测
                  * （tool.call.throttle.rejected{toolName, layer=weight_limit}），
                  * 与成功调用累加器完全分离。throttleRejected 标记随结果传给 executor，
-                 * 由其在 TOOL_CALL_FINISHED payload 写 creditsConsumed=0。
+                 * 由其在 TOOL_CALL_FINISHED payload 写 creditsConsumed=0，
+                 * 并把排队等待毫秒写进 FINISHED 的 params。
                  */
                 getOrCreateThrottleRejectionCounter(nvl(toolName), "weight_limit").increment();
                 return ToolInvocationResult.builder()
                         .output(errorResult)
-                        .outputPrompt(classified ? rejection : null)
                         .success(false)
-                        .durationMs(0)
+                        .durationMs(acquireWaitMillis)
                         .cacheMeta(null)
                         .throttleRejected(true)
+                        .executed(false)
+                        .weightLimitWaitMillis(acquireWaitMillis)
                         .build();
             }
             weightLease = acquired;
         }
+        long weightLimitWaitMillis = weightLease
+                .map(ToolWeightedLimitService.WeightLease::waitMillis)
+                .orElse(0L);
 
         try {
         Map<String, Object> originalParams = params == null ? Map.of() : new LinkedHashMap<>(params);
@@ -317,7 +295,7 @@ public class ToolRouter {
         if ("searchWeb".equals(toolName)) {
             // 能力检查通过后再取实验参数及缓存结果。
             if (!AgentContext.isWebSearchEnabled()) {
-                cached = withoutCache(executeDirect(toolName, params, classified));
+                cached = withoutCache(executeDirect(toolName, params));
             } else {
                 long preparationStarted = System.currentTimeMillis();
                 try {
@@ -326,10 +304,9 @@ public class ToolRouter {
                     preparationDurationMs = Math.max(0L, System.currentTimeMillis() - preparationStarted);
                     actualParams = prepared.parameters();
                     // searchWeb 的共享缓存策略为 NONE；参数与实验来源仍完整参与观测。
-                    cached = executeCached(classified, toolName, actualParams,
-                            () -> executePreparedSearch(prepared, classified));
+                    cached = executeCached(toolName, actualParams,
+                            () -> executePreparedSearch(prepared));
                 } catch (RacingCallException failure) {
-                    ModelSendBlocks.rethrowIfBlocked(failure);
                     preparationFailure = failure;
                     preparationDurationMs = Math.max(0L, System.currentTimeMillis() - preparationStarted);
                     String failureBody = writeJson(Map.of("ok", false, "tool", "searchWeb", "data", Map.of(),
@@ -338,13 +315,13 @@ public class ToolRouter {
                                     "object_locator", failure.error().getObjectLocatorMap(),
                                     "details", failure.error().getDetailsMap())));
                     cached = withoutCache(ToolResultCacheService.ToolExecutionOutcome.builder()
-                            .result(failureBody).resultPrompt(classified ? PromptText.runtimeData(failureBody) : null)
+                            .result(failureBody)
                             .success(false).durationMs(0).build());
                 }
             }
         } else {
-            cached = executeCached(classified, toolName, params,
-                    () -> executeDirect(toolName, params, classified));
+            cached = executeCached(toolName, params,
+                    () -> executeDirect(toolName, params));
         }
         String result = nvl(cached.getResult());
         String observabilityResult = isBlank(cached.getObservabilityResult()) ? result : cached.getObservabilityResult();
@@ -353,24 +330,24 @@ public class ToolRouter {
         ToolResultCacheService.CacheMeta cacheMeta = cached.getCacheMeta();
         // 记录观测 trace（参数、结果摘要、耗时、缓存命中信息）。
         // AgentRunObservabilityService 会把大输出拆到 Redis detail blob，snapshot 中只保留安全索引。
-        // checkParallelLimits 是工具目录自检，不计入 run 级 tool_calls 预算/统计，也不提供展开详情。
-        if (!"checkParallelLimits".equals(toolName)) {
-            Map<String, Object> observed = actualParams;
-            if ("searchWeb".equals(toolName)) {
-                // 服务端单独组装观测对象，缓存及搜索请求使用各自参数。
-                observed = new LinkedHashMap<>(originalParams);
-                observed.put("requested_parameters", originalParams);
-                observed.put("actual_parameters", preparedSearch == null ? Map.of() : preparedSearch.parameters());
-                if (preparedSearch != null) observed.put("experiment", preparedSearch.experimentDetails());
-                if (preparationFailure != null) {
-                    Map<String, Object> source = new LinkedHashMap<>(preparationFailure.error().getObjectLocatorMap());
-                    source.putAll(preparationFailure.error().getDetailsMap());
-                    observed.put("experiment", source);
-                    observed.put("preparation_error_code", preparationFailure.error().getCode());
-                }
+        Map<String, Object> observed;
+        if ("searchWeb".equals(toolName)) {
+            // 服务端单独组装观测对象，缓存及搜索请求使用各自参数。
+            observed = new LinkedHashMap<>(originalParams);
+            observed.put("requested_parameters", originalParams);
+            observed.put("actual_parameters", preparedSearch == null ? Map.of() : preparedSearch.parameters());
+            if (preparedSearch != null) observed.put("experiment", preparedSearch.experimentDetails());
+            if (preparationFailure != null) {
+                Map<String, Object> source = new LinkedHashMap<>(preparationFailure.error().getObjectLocatorMap());
+                source.putAll(preparationFailure.error().getDetailsMap());
+                observed.put("experiment", source);
+                observed.put("preparation_error_code", preparationFailure.error().getCode());
             }
-            recordObservability(toolName, observed, observabilityResult, durationMs, success, cacheMeta);
+        } else {
+            observed = new LinkedHashMap<>(actualParams == null ? Map.of() : actualParams);
         }
+        observed.put("weightLimitWaitMillis", weightLimitWaitMillis);
+        recordObservability(toolName, observed, observabilityResult, durationMs, success, cacheMeta);
 
         // 按 toolName 分桶上报耗时指标
         getOrCreateToolCallTimer(nvl(toolName)).record(durationMs, TimeUnit.MILLISECONDS);
@@ -384,40 +361,19 @@ public class ToolRouter {
                 preview(result));
         return ToolInvocationResult.builder()
                 .output(result)
-                .outputPrompt(classified ? cached.getResultPrompt() : null)
                 .success(success)
                 .durationMs(durationMs)
                 .cacheMeta(cacheMeta)
+                .executed(!isUnexecutedResult(result))
                 .build();
         } finally {
             weightLease.ifPresent(ToolWeightedLimitService.WeightLease::release);
         }
     }
 
-    /** 托管模型只接受正文和来源已经共同确认的工具结果。 */
-    public ToolInvocationResult invokeWithPromptMeta(String toolName, Map<String, Object> params) {
-        ToolInvocationResult result = invokeWithMeta(toolName, params, true);
-        if (result == null || result.getOutputPrompt() == null
-                || !nvl(result.getOutput()).equals(result.getOutputPrompt().text())) {
-            throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
-                    world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                    "工具结果缺少与正文一致的来源记录");
-        }
-        return result;
-    }
-
-    private ToolResultCacheService.CachedToolCallResult executeCached(boolean classified, String toolName,
+    private ToolResultCacheService.CachedToolCallResult executeCached(String toolName,
             Map<String, Object> params, Supplier<ToolResultCacheService.ToolExecutionOutcome> loader) {
-        return classified ? toolResultCacheService.executeWithPromptCache(toolName, params, resolveScope(), loader)
-                : toolResultCacheService.executeWithCache(toolName, params, resolveScope(), loader);
-    }
-
-    private PromptText selectOutput(boolean classified, Supplier<String> legacy, Supplier<PromptText> typed) {
-        if (!classified) return PromptText.runtimeData(nvl(legacy.get()));
-        PromptText output = typed.get();
-        if (output == null) throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                "工具产生端未提供正文来源");
-        return output;
+        return toolResultCacheService.executeWithCache(toolName, params, resolveScope(), loader);
     }
 
     private ToolRouterPromptPreparation prompts() {
@@ -440,17 +396,15 @@ public class ToolRouter {
                 toIntWithDefault(5, params.get("maxResults"), params.get("max_results"), params.get("arg8")));
     }
 
-    private ToolResultCacheService.ToolExecutionOutcome executePreparedSearch(SearchTools.PreparedSearchArguments prepared, boolean classified) {
+    private ToolResultCacheService.ToolExecutionOutcome executePreparedSearch(SearchTools.PreparedSearchArguments prepared) {
         long started = System.currentTimeMillis();
-        PromptText output = selectOutput(classified, () -> searchTools.searchWebPrepared(prepared),
-                () -> searchTools.searchWebPreparedPrompt(prepared));
-        return ToolResultCacheService.ToolExecutionOutcome.builder().result(output.text())
-                .resultPrompt(classified ? output : null).success(isToolSuccess(output.text())).durationMs(Math.max(0L, System.currentTimeMillis() - started)).build();
+        String output = searchTools.searchWebPrepared(prepared);
+        return ToolResultCacheService.ToolExecutionOutcome.builder().result(output)
+                .success(isToolSuccess(output)).durationMs(Math.max(0L, System.currentTimeMillis() - started)).build();
     }
 
     private static ToolResultCacheService.CachedToolCallResult withoutCache(ToolResultCacheService.ToolExecutionOutcome outcome) {
         return ToolResultCacheService.CachedToolCallResult.builder().result(outcome.getResult())
-                .resultPrompt(outcome.getResultPrompt()).observabilityPrompt(outcome.getResultPrompt())
                 .observabilityResult(outcome.getResult()).success(outcome.isSuccess())
                 .durationMs(outcome.getDurationMs()).build();
     }
@@ -470,13 +424,12 @@ public class ToolRouter {
     /**
      * 返回路由器支持的全部工具名集合。
      *
-     * <p>集合内容由 {@link AgentToolRegistry#declaredToolNames()} 派生，代表平台的
+     * <p>集合内容由 {@link AgentToolRegistry#declaredToolNames()} 计算，代表平台的
      * 生产声明面，而不是当前 run 一定可用的工具列表。 capability gate 以注册表元数据
      * 为准；实际执行仍由 executeDirect 中的能力校验决定。</p>
      *
      * <p>语义注意：searchWeb 还要受 AgentContext.isWebSearchEnabled 控制；
-     * getEtfAdj 还要受 adjFactorEnabled 控制；checkParallelLimits 是元工具，
-     * 返回当前配置下的批量上限。</p>
+     * getEtfAdj 还要受 adjFactorEnabled 控制。</p>
      *
      * @return 不可变的工具名集合
      */
@@ -533,79 +486,46 @@ public class ToolRouter {
      * @param params   原始参数 Map
      * @return 工具执行结果（含结果文本、耗时、成功标志）
      */
-    private PromptText invokeExecutePython(Map<String, Object> params, boolean classified) {
+    private String invokeExecutePython(Map<String, Object> params) {
         /*
          * executePython 是最容易把上游数据、模型生成代码和沙箱执行耦合在一起的工具。
          * 260623-harness-optimization-02: dataset_ids / manifest_ids 是两个独立编号空间，
-         * 这里先分别收集，再做静态预校验，最后才交给 PythonSandboxTools
-         * 的 5 形参 overload。这样可以在真正执行前拦截明显危险或无效的代码，
-         * 失败结果也仍然走统一 JSON 格式。空编号能否执行取决于工具取得的工作区身份，
-         * 不能仅凭静态入参判断。
+         * 这里先分别收集，再交给 PythonSandboxTools 的 5 形参 overload。
+         * 源码正则预检已删除：脚本不再按文本规则拦截，直接进沙箱执行。
+         * 空编号能否执行取决于工具取得的工作区身份，由 PythonSandboxTools 自己判断。
          */
         String code = str(params.get("code"), params.get("arg0"));
         String datasetIds = collectExecutePythonDatasetIds(params);
         String manifestIds = collectExecutePythonManifestIds(params);
-        if (isStaticPrecheckEnabled()) {
-            PythonStaticPrecheckService.Result precheck =
-                    pythonStaticPrecheckService.check(code, datasetIds, manifestIds, params);
-            if (!precheck.isPassed()) {
-                return classified ? prompts().precheck("executePython", precheck)
-                        : PromptText.runtimeData(precheckFailure("executePython", precheck));
-            }
-        }
-        return selectOutput(classified, () -> pythonSandboxTools.executePython(
+        return pythonSandboxTools.executePython(
                 code,
                 datasetIds,
                 manifestIds,
                 str(params.get("libraries"), params.get("arg3")),
                 toNullableInt(params.get("timeout_seconds"), params.get("timeoutSeconds"), params.get("arg4"))
-        ),
-                () -> pythonSandboxTools.executePythonPrompt(
-                code,
-                datasetIds,
-                manifestIds,
-                str(params.get("libraries"), params.get("arg3")),
-                toNullableInt(params.get("timeout_seconds"), params.get("timeoutSeconds"), params.get("arg4"))
-        ));
+        );
     }
 
     /**
-     * executeQuery 的参数归集：sql / dataset_ids / product_tier 三个参数，
+     * queryDataset 的参数归集：sql / dataset_ids / product_tier 三个参数，
      * 别名兼容（argN 与驼峰）与 executePython 保持同一层处理。
      */
-    private PromptText invokeExecuteQuery(Map<String, Object> params, boolean classified) {
-        return selectOutput(classified, () -> sqlQueryTools.executeQuery(
+    private String invokeQueryDataset(Map<String, Object> params) {
+        return datasetQueryTools.queryDataset(
                 str(params.get("sql"), params.get("arg0")),
                 str(params.get("dataset_ids"), params.get("datasetIds"), params.get("arg1")),
-                str(params.get("product_tier"), params.get("productTier"), params.get("arg2")),
-                str(params.get("query_target"), params.get("queryTarget"), params.get("arg3"))
-        ),
-                () -> sqlQueryTools.executeQueryPrompt(
-                str(params.get("sql"), params.get("arg0")),
-                str(params.get("dataset_ids"), params.get("datasetIds"), params.get("arg1")),
-                str(params.get("product_tier"), params.get("productTier"), params.get("arg2")),
-                str(params.get("query_target"), params.get("queryTarget"), params.get("arg3"))
-        ));
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg2"))
+        );
     }
 
-    private boolean isStaticPrecheckEnabled() {
-        if (localConfigLoader != null) {
-            Boolean local = localConfigLoader.current()
-                    .map(AgentLlmProperties::getRuntime)
-                    .map(AgentLlmProperties.Runtime::getExecution)
-                    .map(AgentLlmProperties.Execution::getStaticPrecheckEnabled)
-                    .orElse(null);
-            if (local != null) {
-                return local;
-            }
-        }
-        if (llmProperties.getRuntime() != null && llmProperties.getRuntime().getExecution() != null) {
-            Boolean enabled = llmProperties.getRuntime().getExecution().getStaticPrecheckEnabled();
-            if (enabled != null) {
-                return enabled;
-            }
-        }
-        return true;
+    /**
+     * queryMarketDb 的参数归集：sql / product_tier 两个参数，别名兼容同上。
+     */
+    private String invokeQueryMarketDb(Map<String, Object> params) {
+        return marketDbQueryTools.queryMarketDb(
+                str(params.get("sql"), params.get("arg0")),
+                str(params.get("product_tier"), params.get("productTier"), params.get("arg1"))
+        );
     }
 
     private boolean isAdjFactorEnabled() {
@@ -628,30 +548,7 @@ public class ToolRouter {
         return false;
     }
 
-    private String precheckFailure(String toolName, PythonStaticPrecheckService.Result precheck) {
-        Map<String, Object> details = new LinkedHashMap<>();
-        details.put("pre_validation_failed", true);
-        if (precheck.getReport() != null) {
-            details.put("report", precheck.getReport());
-        }
-        return writeJson(Map.of(
-                "ok", false,
-                "tool", nvl(toolName),
-                "data", Map.of(),
-                "error", Map.of(
-                        "code", nvl(precheck.getErrorCode()),
-                        "message", nvl(precheck.getMessage()),
-                        "details", details,
-                        "category", ToolFailureCategory.INVALID_ARGUMENT.name()
-                )
-        ));
-    }
-
     private ToolResultCacheService.ToolExecutionOutcome executeDirect(String toolName, Map<String, Object> params) {
-        return executeDirect(toolName, params, false);
-    }
-
-    private ToolResultCacheService.ToolExecutionOutcome executeDirect(String toolName, Map<String, Object> params, boolean classified) {
         /*
          * executeDirect 是「去掉装饰层后的真实工具路由」：
          * invokeWithMeta 已经处理预算、压测、限流、缓存和观测；
@@ -661,13 +558,13 @@ public class ToolRouter {
          * 也方便后续新增别名时只改一个地方。
          */
         long startedAt = System.currentTimeMillis();
-        PromptText result;
+        String result;
         try {
             // 能力校验：searchWeb 必须显式开启 webSearch 能力，否则返回不可用响应
             if ("searchWeb".equals(toolName) && !AgentContext.isWebSearchEnabled()) {
                 // webSearch 是按 run 配置开放的能力，不是全局默认工具。
-                // 这里返回结构化不可用结果，让模型知道不能继续依赖搜索，而不是抛异常中断整个 run。
-                result = PromptText.runtimeData(writeJson(Map.of(
+                // 能力关闭时工具没有执行；invokeWithMeta 组装结果时会把 executed 标为 false。
+                result = writeJson(Map.of(
                         "ok", false,
                         "tool", "searchWeb",
                         "data", Map.of(),
@@ -677,139 +574,77 @@ public class ToolRouter {
                                 "details", Map.of(),
                                 "category", ToolFailureCategory.UNSUPPORTED.name()
                         )
-                )));
+                ));
                 return ToolResultCacheService.ToolExecutionOutcome.builder()
-                        .result(result.text()).resultPrompt(classified ? result : null)
+                        .result(result)
                         .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
                         .success(false)
                         .build();
             }
             // 统一入口负责兼容参数别名（ts_code/code 等），工具实现层只接收标准参数。
             result = switch (toolName) {
-                // checkParallelLimits 是“给模型看的工具目录说明”，只读配置，不访问业务数据。
-                // 它必须和其它工具走同一个路由入口，模型才能通过 tool-calling 正常调用。
-                case "checkParallelLimits" -> selectOutput(classified, () -> marketDataTools.checkParallelLimits(),
-                        () -> marketDataTools.checkParallelLimitsPrompt());
-                case "getStockInfo" -> selectOutput(classified, () -> marketDataTools.getStockInfo(
+                case "getStockInfo" -> marketDataTools.getStockInfo(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("stock_code"), params.get("arg0"))
-                ),
-                        () -> marketDataTools.getStockInfoPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("stock_code"), params.get("arg0"))
-                ));
-                case "getStockDaily" -> selectOutput(classified, () -> marketDataTools.getStockDaily(
+                );
+                case "getStockDaily" -> marketDataTools.getStockDaily(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("stock_code"), params.get("arg0")),
                         dateStr(params.get("startDateStr"), params.get("startDate"), params.get("start_date"), params.get("arg1")),
                         dateStr(params.get("endDateStr"), params.get("endDate"), params.get("end_date"), params.get("arg2")),
                         str(params.get("includeColumns"), params.get("include_columns"), params.get("arg3"))
-                ),
-                        () -> marketDataTools.getStockDailyPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("stock_code"), params.get("arg0")),
-                        dateStr(params.get("startDateStr"), params.get("startDate"), params.get("start_date"), params.get("arg1")),
-                        dateStr(params.get("endDateStr"), params.get("endDate"), params.get("end_date"), params.get("arg2")),
-                        str(params.get("includeColumns"), params.get("include_columns"), params.get("arg3"))
-                ));
-                case "getStockSwIndustryInfo" -> selectOutput(classified, () -> marketDataTools.getStockSwIndustryInfo(
+                );
+                case "getStockSwIndustryInfo" -> marketDataTools.getStockSwIndustryInfo(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("stock_code"), params.get("arg0"))
-                ),
-                        () -> marketDataTools.getStockSwIndustryInfoPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("stock_code"), params.get("arg0"))
-                ));
-                case "searchStock" -> selectOutput(classified, () -> marketDataTools.searchStock(
+                );
+                case "searchStock" -> marketDataTools.searchStock(
                         str(params.get("keyword"), params.get("query"), params.get("arg0"))
-                ),
-                        () -> marketDataTools.searchStockPrompt(
+                );
+                case "searchFund" -> marketDataTools.searchFund(
                         str(params.get("keyword"), params.get("query"), params.get("arg0"))
-                ));
-                case "searchFund" -> selectOutput(classified, () -> marketDataTools.searchFund(
-                        str(params.get("keyword"), params.get("query"), params.get("arg0"))
-                ),
-                        () -> marketDataTools.searchFundPrompt(
-                        str(params.get("keyword"), params.get("query"), params.get("arg0"))
-                ));
-                case "getIndexInfo" -> selectOutput(classified, () -> marketDataTools.getIndexInfo(
+                );
+                case "getIndexInfo" -> marketDataTools.getIndexInfo(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("index_code"), params.get("arg0"))
-                ),
-                        () -> marketDataTools.getIndexInfoPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("index_code"), params.get("arg0"))
-                ));
-                case "getIndexDaily" -> selectOutput(classified, () -> marketDataTools.getIndexDaily(
+                );
+                case "getIndexDaily" -> marketDataTools.getIndexDaily(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("index_code"), params.get("arg0")),
                         dateStr(params.get("startDateStr"), params.get("startDate"), params.get("start_date"), params.get("arg1")),
                         dateStr(params.get("endDateStr"), params.get("endDate"), params.get("end_date"), params.get("arg2")),
                         str(params.get("includeColumns"), params.get("include_columns"), params.get("arg3"))
-                ),
-                        () -> marketDataTools.getIndexDailyPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("index_code"), params.get("arg0")),
-                        dateStr(params.get("startDateStr"), params.get("startDate"), params.get("start_date"), params.get("arg1")),
-                        dateStr(params.get("endDateStr"), params.get("endDate"), params.get("end_date"), params.get("arg2")),
-                        str(params.get("includeColumns"), params.get("include_columns"), params.get("arg3"))
-                ));
+                );
                 case "searchIndex" -> AdvancedSearchRequest.isAdvancedMap(params)
-                        ? selectOutput(classified, () -> marketDataTools.searchIndexAdvanced(params),
-                        () -> marketDataTools.searchIndexAdvancedPrompt(params))
-                        : selectOutput(classified, () -> marketDataTools.searchIndex(
+                        ? marketDataTools.searchIndexAdvanced(params)
+                        : marketDataTools.searchIndex(
                         str(params.get("keyword"), params.get("query"), params.get("arg0")),
                         null,
                         null
-                ),
-                        () -> marketDataTools.searchIndexPrompt(
-                        str(params.get("keyword"), params.get("query"), params.get("arg0")),
-                        null,
-                        null
-                ));
+                );
                 case "searchAssetInfo" -> AdvancedSearchRequest.isAdvancedMap(params)
-                        ? selectOutput(classified, () -> marketDataTools.searchAssetInfoAdvanced(params),
-                        () -> marketDataTools.searchAssetInfoAdvancedPrompt(params))
-                        : selectOutput(classified, () -> marketDataTools.searchAssetInfo(
+                        ? marketDataTools.searchAssetInfoAdvanced(params)
+                        : marketDataTools.searchAssetInfo(
                         str(params.get("query"), params.get("keyword"), params.get("arg0")),
                         str(params.get("assetTypes"), params.get("asset_types"), params.get("arg1")),
                         str(params.get("marketScope"), params.get("market_scope"), params.get("arg2"), "domestic"),
                         null,
                         null
-                ),
-                        () -> marketDataTools.searchAssetInfoPrompt(
-                        str(params.get("query"), params.get("keyword"), params.get("arg0")),
-                        str(params.get("assetTypes"), params.get("asset_types"), params.get("arg1")),
-                        str(params.get("marketScope"), params.get("market_scope"), params.get("arg2"), "domestic"),
-                        null,
-                        null
-                ));
-                case "getTradingDaysSummary" -> selectOutput(classified, () -> marketDataTools.getTradingDaysSummary(
+                );
+                case "getTradingDaysSummary" -> marketDataTools.getTradingDaysSummary(
                         dateStr(params.get("startDate"), params.get("start_date"), params.get("startDateStr"), params.get("arg0")),
                         dateStr(params.get("endDate"), params.get("end_date"), params.get("endDateStr"), params.get("arg1")),
                         str(params.get("exchange"), params.get("arg2"), "SSE")
-                ),
-                        () -> marketDataTools.getTradingDaysSummaryPrompt(
-                        dateStr(params.get("startDate"), params.get("start_date"), params.get("startDateStr"), params.get("arg0")),
-                        dateStr(params.get("endDate"), params.get("end_date"), params.get("endDateStr"), params.get("arg1")),
-                        str(params.get("exchange"), params.get("arg2"), "SSE")
-                ));
-                case "isTradingDay" -> selectOutput(classified, () -> marketDataTools.isTradingDay(
+                );
+                case "isTradingDay" -> marketDataTools.isTradingDay(
                         dateStr(params.get("date"), params.get("dates"), params.get("tradeDate"), params.get("tradeDates"),
                                 params.get("trade_date"), params.get("trade_dates"), params.get("arg0")),
                         str(params.get("exchange"), params.get("arg1"), "SSE")
-                ),
-                        () -> marketDataTools.isTradingDayPrompt(
-                        dateStr(params.get("date"), params.get("dates"), params.get("tradeDate"), params.get("tradeDates"),
-                                params.get("trade_date"), params.get("trade_dates"), params.get("arg0")),
-                        str(params.get("exchange"), params.get("arg1"), "SSE")
-                ));
+                );
                 case "getExchangeAssetDaily" -> AdvancedSearchRequest.isAdvancedMap(params)
-                        ? selectOutput(classified, () -> marketDataTools.getExchangeAssetDailyAdvanced(
+                        ? marketDataTools.getExchangeAssetDailyAdvanced(
                         params,
                         str(params.get("assetType"), params.get("asset_type"), params.get("arg1")),
                         dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg2")),
                         dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg3")),
                         str(params.get("priceMode"), params.get("price_mode"), params.get("arg4"), "raw_ohlc")
-                        ),
-                        () -> marketDataTools.getExchangeAssetDailyAdvancedPrompt(
-                        params,
-                        str(params.get("assetType"), params.get("asset_type"), params.get("arg1")),
-                        dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg2")),
-                        dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg3")),
-                        str(params.get("priceMode"), params.get("price_mode"), params.get("arg4"), "raw_ohlc")
-                        ))
-                        : selectOutput(classified, () -> marketDataTools.getExchangeAssetDaily(
+                        )
+                        : marketDataTools.getExchangeAssetDaily(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
                         str(params.get("assetType"), params.get("asset_type"), params.get("arg1")),
                         dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg2")),
@@ -817,45 +652,24 @@ public class ToolRouter {
                         str(params.get("priceMode"), params.get("price_mode"), params.get("arg4"), "raw_ohlc"),
                         null,
                         null
-                ),
-                        () -> marketDataTools.getExchangeAssetDailyPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
-                        str(params.get("assetType"), params.get("asset_type"), params.get("arg1")),
-                        dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg2")),
-                        dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg3")),
-                        str(params.get("priceMode"), params.get("price_mode"), params.get("arg4"), "raw_ohlc"),
-                        null,
-                        null
-                ));
-                case "getOffExchangeAssetDaily" -> selectOutput(classified, () -> marketDataTools.getOffExchangeAssetDaily(
+                );
+                case "getOffExchangeAssetDaily" -> marketDataTools.getOffExchangeAssetDaily(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
                         dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg1")),
                         dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg2")),
                         str(params.get("includeDataset"), params.get("include_dataset"), params.get("arg3"))
-                ),
-                        () -> marketDataTools.getOffExchangeAssetDailyPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
-                        dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg1")),
-                        dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg2")),
-                        str(params.get("includeDataset"), params.get("include_dataset"), params.get("arg3"))
-                ));
-                case "getSpecialAssetDaily" -> selectOutput(classified, () -> marketDataTools.getSpecialAssetDaily(
+                );
+                case "getSpecialAssetDaily" -> marketDataTools.getSpecialAssetDaily(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
                         str(params.get("assetType"), params.get("asset_type"), params.get("arg1")),
                         dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg2")),
                         dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg3"))
-                ),
-                        () -> marketDataTools.getSpecialAssetDailyPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
-                        str(params.get("assetType"), params.get("asset_type"), params.get("arg1")),
-                        dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg2")),
-                        dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg3"))
-                ));
+                );
                 case "getEtfAdj" -> {
                     if (!isAdjFactorEnabled()) {
-                        // ETF 复权因子是可灰度关闭的功能。禁用时返回标准 JSON，
-                        // 保证前端和 LLM 都能读到明确的 CAPABILITY_DISABLED，而不是把它当作服务异常。
-                        yield PromptText.runtimeData(writeJson(Map.of(
+                        // ETF 复权因子关闭时返回 CAPABILITY_DISABLED；工具没有执行，
+                        // invokeWithMeta 组装结果时会把 executed 标为 false。
+                        yield writeJson(Map.of(
                                 "ok", false,
                                 "tool", "getEtfAdj",
                                 "data", Map.of(),
@@ -865,64 +679,37 @@ public class ToolRouter {
                                         "details", Map.of("adjFactorEnabled", false),
                                         "category", ToolFailureCategory.UNSUPPORTED.name()
                                 )
-                        )));
+                        ));
                     }
-                    yield selectOutput(classified, () -> marketDataTools.getEtfAdj(
+                    yield marketDataTools.getEtfAdj(
                             str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
                             dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg1")),
                             dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg2"))
-                    ),
-                        () -> marketDataTools.getEtfAdjPrompt(
-                            str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
-                            dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg1")),
-                            dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg2"))
-                    ));
+                    );
                 }
-                case "getListedAssetShareSize" -> selectOutput(classified, () -> marketDataTools.getListedAssetShareSize(
+                case "getListedAssetShareSize" -> marketDataTools.getListedAssetShareSize(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
                         dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg1")),
                         dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg2")),
                         str(params.get("exchange"), params.get("arg3"))
-                ),
-                        () -> marketDataTools.getListedAssetShareSizePrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("arg0")),
-                        dateStr(params.get("startDate"), params.get("startDateStr"), params.get("start_date"), params.get("arg1")),
-                        dateStr(params.get("endDate"), params.get("endDateStr"), params.get("end_date"), params.get("arg2")),
-                        str(params.get("exchange"), params.get("arg3"))
-                ));
-                case "getFinancialReport" -> selectOutput(classified, () -> marketDataTools.getFinancialReport(
+                );
+                case "getFinancialReport" -> marketDataTools.getFinancialReport(
                         str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("ts code"), params.get("arg0")),
                         str(params.get("reportType"), params.get("report_type"), params.get("type"), params.get("report type"), params.get("arg1")),
                         dateStr(params.get("startPeriod"), params.get("start_period"), params.get("start"), params.get("arg2")),
                         dateStr(params.get("endPeriod"), params.get("end_period"), params.get("end"), params.get("arg3"))
-                ),
-                        () -> marketDataTools.getFinancialReportPrompt(
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("code"), params.get("ts code"), params.get("arg0")),
-                        str(params.get("reportType"), params.get("report_type"), params.get("type"), params.get("report type"), params.get("arg1")),
-                        dateStr(params.get("startPeriod"), params.get("start_period"), params.get("start"), params.get("arg2")),
-                        dateStr(params.get("endPeriod"), params.get("end_period"), params.get("end"), params.get("arg3"))
-                ));
-                case "ragSearch" -> selectOutput(classified, () -> ragTools.ragSearch(
+                );
+                case "ragSearch" -> ragTools.ragSearch(
                         str(params.get("queryText"), params.get("query_text"), params.get("query"), params.get("arg0")),
                         str(params.get("docType"), params.get("doc_type"), params.get("arg1")),
                         str(params.get("tsCode"), params.get("ts_code"), params.get("arg2")),
                         str(params.get("indName"), params.get("ind_name"), params.get("arg3")),
                         toIntWithDefault(5, params.get("topK"), params.get("top_k"), params.get("arg4"))
-                ),
-                        () -> ragTools.ragSearchPrompt(
-                        str(params.get("queryText"), params.get("query_text"), params.get("query"), params.get("arg0")),
-                        str(params.get("docType"), params.get("doc_type"), params.get("arg1")),
-                        str(params.get("tsCode"), params.get("ts_code"), params.get("arg2")),
-                        str(params.get("indName"), params.get("ind_name"), params.get("arg3")),
-                        toIntWithDefault(5, params.get("topK"), params.get("top_k"), params.get("arg4"))
-                ));
-                case "loadDocument" -> selectOutput(classified, () -> ragTools.loadDocument(
+                );
+                case "loadDocument" -> ragTools.loadDocument(
                         str(params.get("ossUrl"), params.get("oss_url"), params.get("url"), params.get("arg0"))
-                ),
-                        () -> ragTools.loadDocumentPrompt(
-                        str(params.get("ossUrl"), params.get("oss_url"), params.get("url"), params.get("arg0"))
-                ));
-                case "searchWeb" -> selectOutput(classified, () -> searchTools.searchWeb(
+                );
+                case "searchWeb" -> searchTools.searchWeb(
                         str(params.get("query"), params.get("arg0")),
                         str(params.get("scene"), params.get("arg1")),
                         str(params.get("backend"), params.get("arg2")),
@@ -932,35 +719,18 @@ public class ToolRouter {
                         str(params.get("timeRangeStart"), params.get("time_range_start"), params.get("arg6")),
                         str(params.get("timeRangeEnd"), params.get("time_range_end"), params.get("arg7")),
                         toIntWithDefault(5, params.get("maxResults"), params.get("max_results"), params.get("arg8"))
-                ),
-                        () -> searchTools.searchWebPrompt(
-                        str(params.get("query"), params.get("arg0")),
-                        str(params.get("scene"), params.get("arg1")),
-                        str(params.get("backend"), params.get("arg2")),
-                        str(params.get("strength"), params.get("arg3")),
-                        toBool(params.get("skipHotCache"), params.get("skip_hot_cache"), params.get("arg4")),
-                        toBool(params.get("skipRagPrefetch"), params.get("skip_rag_prefetch"), params.get("arg5")),
-                        str(params.get("timeRangeStart"), params.get("time_range_start"), params.get("arg6")),
-                        str(params.get("timeRangeEnd"), params.get("time_range_end"), params.get("arg7")),
-                        toIntWithDefault(5, params.get("maxResults"), params.get("max_results"), params.get("arg8"))
-                ));
-                case "resolveFinanceMethods" -> selectOutput(classified, () -> financeMethodTools.resolveFinanceMethods(
+                );
+                case "resolveFinanceMethods" -> financeMethodTools.resolveFinanceMethods(
                         str(params.get("query"), params.get("arg0")),
                         str(params.get("context"), params.get("arg1"))
-                ),
-                        () -> financeMethodTools.resolveFinanceMethodsPrompt(
-                        str(params.get("query"), params.get("arg0")),
-                        str(params.get("context"), params.get("arg1"))
-                ));
-                case "executePython" -> invokeExecutePython(params, classified);
-                case "executeQuery" -> invokeExecuteQuery(params, classified);
-                case "loadToolGuide" -> selectOutput(classified, () -> loadToolGuideTool.loadToolGuide(
+                );
+                case "executePython" -> invokeExecutePython(params);
+                case "queryDataset" -> invokeQueryDataset(params);
+                case "queryMarketDb" -> invokeQueryMarketDb(params);
+                case "loadToolGuide" -> loadToolGuideTool.loadToolGuide(
                         str(params.get("topic"), params.get("arg0"))
-                ),
-                        () -> loadToolGuideTool.loadToolGuidePrompt(
-                        str(params.get("topic"), params.get("arg0"))
-                ));
-                case "listMyData" -> selectOutput(classified, () -> listMyDataTool.listMyData(
+                );
+                case "listMyData" -> listMyDataTool.listMyData(
                         str(params.get("query_type"), params.get("arg0")),
                         str(params.get("from_ts_code"), params.get("arg1")),
                         str(params.get("grep"), params.get("arg2")),
@@ -969,65 +739,24 @@ public class ToolRouter {
                         toIntOrNull(params.get("offset"), params.get("arg5")),
                         toIntOrNull(params.get("limit"), params.get("arg6")),
                         str(params.get("related_dataset_ids"), params.get("arg7"))
-                ),
-                        () -> listMyDataTool.listMyDataPrompt(
-                        str(params.get("query_type"), params.get("arg0")),
-                        str(params.get("from_ts_code"), params.get("arg1")),
-                        str(params.get("grep"), params.get("arg2")),
-                        toIntOrNull(params.get("file_offset"), params.get("arg3")),
-                        toIntOrNull(params.get("file_limit"), params.get("arg4")),
-                        toIntOrNull(params.get("offset"), params.get("arg5")),
-                        toIntOrNull(params.get("limit"), params.get("arg6")),
-                        str(params.get("related_dataset_ids"), params.get("arg7"))
-                ));
+                );
                 case "promoteDatasetToPlatform" -> promoteDatasetTool == null
-                        ? PromptText.runtimeData(promoteUnavailable(toolName))
-                        : selectOutput(classified, () -> promoteDatasetTool.promoteDatasetToPlatform(
-                                toIntOrNull(params.get("dataset_number"), params.get("datasetNumber"), params.get("arg0")),
+                        ? promoteUnavailable(toolName)
+                        : promoteDatasetTool.promoteDatasetToPlatform(
+                                str(params.get("dataset_id"), params.get("datasetId"),
+                                        params.get("dataset_number"), params.get("datasetNumber"),
+                                        params.get("arg0")),
                                 str(params.get("name"), params.get("arg1")),
-                                str(params.get("description"), params.get("arg2")),
-                                str(params.get("semantic_refs"), params.get("semanticRefs"), params.get("arg3")),
-                                str(params.get("primary_key"), params.get("primaryKey"), params.get("arg4")),
-                                str(params.get("coverage_scope"), params.get("coverageScope"), params.get("arg5")),
-                                str(params.get("coverage_start"), params.get("coverageStart"), params.get("arg6")),
-                                str(params.get("coverage_end"), params.get("coverageEnd"), params.get("arg7")),
-                                str(params.get("frequency"), params.get("arg8"))
-                ),
-                        () -> promoteDatasetTool.promoteDatasetToPlatformPrompt(
-                                toIntOrNull(params.get("dataset_number"), params.get("datasetNumber"), params.get("arg0")),
-                                str(params.get("name"), params.get("arg1")),
-                                str(params.get("description"), params.get("arg2")),
-                                str(params.get("semantic_refs"), params.get("semanticRefs"), params.get("arg3")),
-                                str(params.get("primary_key"), params.get("primaryKey"), params.get("arg4")),
-                                str(params.get("coverage_scope"), params.get("coverageScope"), params.get("arg5")),
-                                str(params.get("coverage_start"), params.get("coverageStart"), params.get("arg6")),
-                                str(params.get("coverage_end"), params.get("coverageEnd"), params.get("arg7")),
-                                str(params.get("frequency"), params.get("arg8"))
-                ));
-                case "rereadToolResult" -> selectOutput(classified, () -> rereadToolHandler.reread(
+                                str(params.get("description"), params.get("arg2"))
+                );
+                case "rereadToolResult" -> rereadToolHandler.reread(
                         str(params.get("rawRef"), params.get("raw_ref"), params.get("arg0")),
                         str(params.get("keyword"), params.get("arg1")),
                         toIntOrNull(params.get("offset"), params.get("arg2")),
                         toIntOrNull(params.get("limit"), params.get("arg3"))
-                ),
-                        () -> rereadToolHandler.rereadToolResultPrompt(
-                        str(params.get("rawRef"), params.get("raw_ref"), params.get("arg0")),
-                        str(params.get("keyword"), params.get("arg1")),
-                        toIntOrNull(params.get("offset"), params.get("arg2")),
-                        toIntOrNull(params.get("limit"), params.get("arg3"))
-                ));
-                case "spawnSubAgent" -> subAgentControlHandler == null
-                        ? PromptText.runtimeData(subAgentUnavailable(toolName))
-                        : selectOutput(classified, () -> subAgentControlHandler.spawn(params),
-                        () -> subAgentControlHandler.spawnPrompt(params));
-                case "waitForSubAgent" -> subAgentControlHandler == null
-                        ? PromptText.runtimeData(subAgentUnavailable(toolName))
-                        : selectOutput(classified, () -> subAgentControlHandler.waitFor(params),
-                        () -> subAgentControlHandler.waitForPrompt(params));
-                default -> PromptText.runtimeData(unsupported(toolName));
+                );
+                default -> unsupported(toolName);
             };
-        } catch (PythonRiskReplayEvidenceMissingException missing) {
-            throw missing;
         } catch (ToolJobInjectedInterruption interruption) {
             // 一次性故障演练要求当前 worker 直接退出，不能被统一异常协议改写成工具失败 JSON。
             throw interruption;
@@ -1063,24 +792,25 @@ public class ToolRouter {
             // 而库里已经有了一条「这个成员在执行中」的记录。
             throw pending;
         } catch (Exception e) {
+            // 批量行情工具在工作线程里读取政策片段，CompletableFuture.join() 会把阻止发送的异常
+            // 包成 CompletionException；必须先按原因链识别并原样上抛，不能改写成普通工具失败 JSON。
             ModelSendBlocks.rethrowIfBlocked(e);
             // 普通工具异常转换为标准失败 JSON，避免对 LLM 暴露 Java 异常信息
             // 具体堆栈仍在服务日志中，模型只拿到可解释的 error.message。
             debugLog("tool invoke exception: runId={}, tool={}, error={}",
                     AgentContext.getRunId(), nvl(toolName), nvl(e.getMessage()));
-            result = PromptText.runtimeData(invocationError(toolName, e.getMessage()));
+            result = invocationError(toolName, e.getMessage());
         }
         return ToolResultCacheService.ToolExecutionOutcome.builder()
-                .result(result.text()).resultPrompt(classified ? result : null)
+                .result(result)
                 .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
-                .success(isToolSuccess(result.text()))
+                .success(isToolSuccess(result))
                 .build();
     }
 
     /**
      * promoteDatasetToPlatform 的稳定不可用应答：PromoteDatasetTool Bean 不在时使用，
-     * 形态与 {@link #subAgentUnavailable(String)} 一致，错误码为 TOOL_UNAVAILABLE，
-     * 不空指针、不落 UNSUPPORTED_TOOL。
+     * 错误码为 TOOL_UNAVAILABLE，不空指针、不落 UNSUPPORTED_TOOL。
      */
     private String promoteUnavailable(String toolName) {
         return writeJson(Map.of(
@@ -1090,17 +820,6 @@ public class ToolRouter {
                 "error", Map.of(
                         "code", "TOOL_UNAVAILABLE",
                         "message", "promoteDatasetToPlatform is unavailable in this runtime",
-                        "details", Map.of())));
-    }
-
-    private String subAgentUnavailable(String toolName) {
-        return writeJson(Map.of(
-                "ok", false,
-                "tool", nvl(toolName),
-                "data", Map.of(),
-                "error", Map.of(
-                        "code", "SUB_AGENT_UNAVAILABLE",
-                        "message", "Sub-agent execution is unavailable in this runtime",
                         "details", Map.of())));
     }
 
@@ -1151,10 +870,9 @@ public class ToolRouter {
      *
      * <p>与 {@link #collectExecutePythonDatasetIds} 形态一致，但走 manifest 命名空间：
      * manifest_ids / manifestIds / manifests / manifest_refs / manifestRefs。
-     * 拼接为逗号分隔字符串供 {@code PythonStaticPrecheckService.check} 与
-     * {@code PythonSandboxTools.executePython} 5 形参 overload 使用。</p>
+     * 拼接为逗号分隔字符串供 {@code PythonSandboxTools.executePython} 5 形参 overload 使用。</p>
      *
-     * <p><b>非对称契约（Cindy round 2 review cleanup 拍板）</b>：legacy 位置参数
+     * <p><b>非对称契约（）</b>：legacy 位置参数
      * {@code arg1} <b>不</b>进 manifest 命名空间 — 历史上 dataset / manifest 共用
      * {@code arg1} 时存在「同一 {@code arg1=1} 同时进 dataset_ids 和 manifest_ids」的
      * 歧义。修正后：
@@ -1363,6 +1081,24 @@ public class ToolRouter {
     }
 
     /**
+     * 结果信封表示这次调用没有执行工具，防重计数不算。
+     * 当前包括能力关闭（{@code CAPABILITY_DISABLED}）和行情只读库不可用（{@code MARKET_DB_UNAVAILABLE}）。
+     * 这两个错误码只在工具没有执行时返回。
+     */
+    private boolean isUnexecutedResult(String result) {
+        if (result == null || result.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(result);
+            String code = node.path("error").path("code").asText();
+            return "CAPABILITY_DISABLED".equals(code) || "MARKET_DB_UNAVAILABLE".equals(code);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
      * 构建 "工具不支持" 的标准失败响应。
      */
     private String unsupported(String toolName) {
@@ -1417,7 +1153,7 @@ public class ToolRouter {
      * 序列化 payload 为 JSON 字符串。
      *
      * <p>若主序列化失败（极少见，例如循环引用），退化为返回包含
-     * JSON_SERIALIZE_ERROR 错误码的兜底 JSON；若兜底 JSON 也序列化失败，
+     * JSON_SERIALIZE_ERROR 错误码的默认 JSON；若默认 JSON 也序列化失败，
      * 最终返回硬编码字符串 {@code "{\"ok\":false}"}，确保始终返回合法 JSON。</p>
      */
     private String writeJson(Object payload) {
@@ -1447,7 +1183,7 @@ public class ToolRouter {
      * <p>优先按用户隔离（{@code user:<userId>}）；无用户上下文时按 run 隔离
      * （{@code run:<runId>}），不同匿名 run 互不命中；二者皆无则返回空串，
      * 由缓存层 fail-closed 跳过共享缓存读写，绝不退化为可跨租户串线的
-     * {@code global} 兜底。AgentContext 当前无 session 身份概念，run 即匿名隔离单元。</p>
+     * {@code global} 为默认范围。AgentContext 当前无 session 身份概念，run 即匿名隔离单元。</p>
      */
     private String resolveScope() {
         String userId = AgentContext.getUserId();
@@ -1509,8 +1245,6 @@ public class ToolRouter {
     public static class ToolInvocationResult {
         /** 工具输出的标准响应 JSON 字符串 */
         private String output;
-        @com.fasterxml.jackson.annotation.JsonIgnore
-        private world.willfrog.alphafrogmicro.common.racing.prompt.PromptText outputPrompt;
         /** 是否成功（根据响应顶层 ok 字段判定） */
         private boolean success;
         /** 本次调用耗时（含缓存判断和实际执行） */
@@ -1524,5 +1258,21 @@ public class ToolRouter {
          * throttle_layer=lc4j_semaphore。
          */
         private boolean throttleRejected;
+        /**
+         * 工具是否真正执行。限流拒绝、能力关闭、行情库不可用、压测注入失败为 false。
+         * 未设置时视为已执行，避免旧 builder 漏写后防重次数全不算。
+         */
+        @lombok.Getter(lombok.AccessLevel.NONE)
+        private Boolean executed;
+        /**
+         * 权重限流排队等待毫秒。限流拒绝时由 Router 填入，executor 写入
+         * TOOL_CALL_FINISHED 的 params；不经 recordObservability，避免抬高 toolCalls。
+         */
+        private long weightLimitWaitMillis;
+
+        /** 未设置视为已执行。 */
+        public boolean isExecuted() {
+            return executed == null || Boolean.TRUE.equals(executed);
+        }
     }
 }

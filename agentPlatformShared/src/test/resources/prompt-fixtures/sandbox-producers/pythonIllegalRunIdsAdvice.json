@@ -1,0 +1,12 @@
+{
+  "fragment": "pythonIllegalRunIdsAdvice",
+  "purpose": "pythonIllegalRunIdsAdvice",
+  "bodyType": "FIXED",
+  "body": "Some dataset_ids / manifest_ids are not valid run-level numbers; pass values from the legal lists below",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/python/PythonSandboxTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

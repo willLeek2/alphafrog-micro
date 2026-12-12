@@ -17,7 +17,7 @@ import world.willfrog.agentlangchain.control.LangchainRunConcurrencyScheduler;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** 停收新任务并等待自然完成；窗口结束后仅把不可续跑的旧版 Run 写成失败。 */
+/** 停收新任务并等待运行自然结束；窗口结束后中断执行线程，运行按数据库检查点后续跑。 */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @Slf4j
@@ -76,8 +76,7 @@ public class AgentServiceShutdownState implements ApplicationListener<ContextClo
         try {
             long naturalDeadlineNanos = System.nanoTime() + drainTimeout.toNanos();
             while (remainingNanos(naturalDeadlineNanos) > 0
-                    && runMapper.countNonTerminalRunsForDeploymentGeneration(
-                    identity.deploymentId(), identity.generationId()) > 0) {
+                    && runMapper.countNonTerminalRunsForDeployment(identity.deploymentId()) > 0) {
                 try {
                     Thread.sleep(Math.min(250L, Math.max(1L,
                             Duration.ofNanos(Math.max(1L, remainingNanos(naturalDeadlineNanos))).toMillis())));
@@ -85,21 +84,18 @@ public class AgentServiceShutdownState implements ApplicationListener<ContextClo
                     interrupted = true;
                 }
             }
-            // 自然窗口到达以后不再让执行线程继续占用最后的持久化与退出余量。
-            // ThreadPoolTaskExecutor 已配置为无额外等待，shutdown 会立即中断剩余任务。
-            runExecutor.shutdown();
-            // V2 Run 保留数据库检查点，不能因 SIGTERM 的短暂关闭窗口写成 FAILED。
-            runMapper.failNonTerminalRunsForDeploymentGeneration(
-                    identity.deploymentId(), identity.generationId(),
-                    "deployment_generation_shutdown_deadline_exceeded");
         } catch (RuntimeException databaseFailure) {
-            log.error("关闭期间无法收尾本代旧版 Run，后续由代际清扫器补写: deploymentId={} generationId={}",
-                    identity.deploymentId(), identity.generationId(), databaseFailure);
+            log.error("关闭期间无法统计本部署未结束 Run，继续执行线程池关闭: deploymentId={}",
+                    identity.deploymentId(), databaseFailure);
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
         }
+        // 自然窗口到达以后不再让执行线程继续占用最后的持久化与退出余量。
+        // ThreadPoolTaskExecutor 已配置为无额外等待，shutdown 会立即中断剩余任务。
+        // 所有 Run 都保留数据库检查点，关停不写失败终态，由启动恢复流程接着跑。
+        runExecutor.shutdown();
     }
 
     private static long remainingNanos(long deadlineNanos) {

@@ -19,23 +19,9 @@ agent:
     artifact-root: ${AF_AGENT_STORAGE_ARTIFACT_ROOT:}
     dataset-root: ${AF_AGENT_STORAGE_DATASET_ROOT:}
     observability-debug-file: ${AF_AGENT_STORAGE_OBSERVABILITY_DEBUG_FILE:}
-  finance-record-channel:
-    # 四段上限实测完成前保持关闭；动态配置只能在以下应用默认值和代码硬上限内缩小。
-    enabled: ${AF_FINANCE_RECORD_CHANNEL_ENABLED:false}
-    config-file: ${AF_FINANCE_RECORD_CHANNEL_CONFIG_FILE:}
-    config-refresh-interval-ms: ${AF_FINANCE_RECORD_CHANNEL_CONFIG_REFRESH_INTERVAL_MS:10000}
-    record-count-max: ${AF_FINANCE_RECORD_COUNT_MAX:128}
-    record-max-bytes: ${AF_FINANCE_RECORD_MAX_BYTES:16384}
-    record-channel-max-bytes: ${AF_FINANCE_RECORD_CHANNEL_MAX_BYTES:262144}
-    stdout-max-bytes: ${AF_FINANCE_STDOUT_MAX_BYTES:1048576}
-    stderr-max-bytes: ${AF_FINANCE_STDERR_MAX_BYTES:262144}
   tool-job:
-    # durable 工具的同步快路径；超过该阈值后 Run 先落 checkpoint，再转 WAITING_TOOL_JOB。
-    fast-path-ms: ${AF_AGENT_TOOL_JOB_FAST_PATH_MS:1500}
-    # 默认只允许当前进程的 continuation tracker 发现并续接长工具；旧的跨进程
-    # reconciler/startup/heartbeat 只有显式开启后才注册，避免两套恢复链同时接管。
+    # 关闭（默认）时阻断双池长工具；打开后放开，并要求发起线程带着完整的工作项身份。
     durable-recovery-enabled: ${AF_AGENT_TOOL_JOB_DURABLE_RECOVERY_ENABLED:false}
-    continuation-max-consecutive-poll-failures: ${AF_AGENT_TOOL_JOB_CONTINUATION_MAX_FAILURES:5}
     fault-injection:
       # 只供独占 Beta 验收泳道。普通部署保持关闭；进程终止还要单独打开第二道开关。
       enabled: ${AF_AGENT_TOOL_JOB_FAULT_INJECTION_ENABLED:false}
@@ -96,7 +82,8 @@ agent:
       # 版本只在创建 Run 时读一次并写进数据库；已经创建的 Run 永远按它自己的版本跑。
       # 认不出的值失败关闭（新 Run 会被拒绝），不会悄悄回落到旧版本。
       new-run-scheduler-version: ${AF_AGENT_NEW_RUN_SCHEDULER_VERSION:DUAL_POOL_V2}
-      # 下面几个只能在启动时生效（改了要重启），读数里会标明。
+      # 业务名额可以在运行期改：热配置 runtime.scheduler.businessAdmissionLimit 优先，
+      # 其次是这里的值。改完只影响之后新建的根运行；已领取名额的在途运行不被回收。
       business-admission-limit: ${AF_AGENT_DUAL_POOL_BUSINESS_ADMISSION_LIMIT:100}
       # 每个 Run 同时存在的未完成工作项上限；创建工作项前按数据库实时计数。改完只影响之后新建的工作项。
       per-run-unfinished-limit: ${AF_AGENT_DUAL_POOL_PER_RUN_UNFINISHED_LIMIT:256}
@@ -204,11 +191,12 @@ agent:
   llm:
     runtime:
       execution:
-        static-precheck-enabled: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_PRECHECK_ENABLED:true}
         max-static-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_STATIC_RECOVERY_RETRIES:2}
         max-runtime-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_RUNTIME_RECOVERY_RETRIES:2}
         max-semantic-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_SEMANTIC_RECOVERY_RETRIES:1}
         max-total-recovery-retries: ${AF_AGENT_RUNTIME_EXECUTION_MAX_TOTAL_RECOVERY_RETRIES:2}
+        # 源码正则预检已删除（原 static-precheck-enabled 开关随之删除）。
+        # 下面两个 static-fix-* 键名沿用历史，线上热配置里继续按原名配置即可。
         static-fix-endpoint: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_FIX_ENDPOINT:}
         static-fix-model: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_FIX_MODEL:}
         static-fix-temperature: ${AF_AGENT_RUNTIME_EXECUTION_STATIC_FIX_TEMPERATURE:0.0}
@@ -218,11 +206,6 @@ agent:
         max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:30}
         max-tokens: ${AF_AGENT_RUN_BUDGET_MAX_TOKENS:300000}
         max-http-attempts-per-logical-call: ${AF_AGENT_RUN_BUDGET_MAX_HTTP_ATTEMPTS_PER_LOGICAL_CALL:3}
-      judge:
-        semantic-enabled: ${AF_AGENT_RUNTIME_JUDGE_SEMANTIC_ENABLED:false}
-        max-attempts: ${AF_AGENT_RUNTIME_JUDGE_MAX_ATTEMPTS:2}
-        fail-open: ${AF_AGENT_RUNTIME_JUDGE_FAIL_OPEN:true}
-        block-on-insufficient-evidence: ${AF_AGENT_RUNTIME_JUDGE_BLOCK_ON_INSUFFICIENT_EVIDENCE:false}
   tools:
     market-data:
       dataset:
@@ -257,26 +240,11 @@ agent:
     cache-ttl-seconds: ${AF_AGENT_SNAPSHOT_CACHE_TTL_SECONDS:3600}
     gzip-enabled: ${AF_AGENT_SNAPSHOT_GZIP_ENABLED:true}
 
-# Java 侧在调用 Sandbox 之前先做容量准入。默认值与 docker-compose 中
-# AF_SANDBOX_MAX_CONCURRENCY=20 对齐，避免 Java maxUnits=4 把请求提前挡在伸缩器之外；
-# 生产环境仍可根据宿主机内存独立下调这三个显式变量。
+# 排队与并发上限由 Python 沙箱服务自己负责，Java 侧不再做容量准入；
+# 下面的 capacity 前缀只剩资源档位阈值（行数/字节硬上限、STANDARD/HEAVY 分界与内存上限），
+# 全部沿用代码默认值，不在这里显式配置。
 alphafrog:
   data-analysis:
     # executeQuery 会话在途计数：updated_at 早于该秒数的残锚点不算在途。
     # 缺省 600，大于后台档进程上限 135 秒；排队变长时用环境变量调。
     session-stale-seconds: ${AF_DATA_ANALYSIS_SESSION_STALE_SECONDS:600}
-    capacity:
-      max-units: ${AF_DATA_ANALYSIS_CAPACITY_MAX_UNITS:20}
-      max-active: ${AF_DATA_ANALYSIS_CAPACITY_MAX_ACTIVE:20}
-      max-heavy-active: ${AF_DATA_ANALYSIS_CAPACITY_MAX_HEAVY_ACTIVE:6}
-
-# Non-production legacy create without capacity wiring.
-# Default false = fail-closed. Set true ONLY together with Gateway
-# `sandbox.gateway.allow-create-without-operation-id` and Python
-# `AF_SANDBOX_ALLOW_CREATE_WITHOUT_OPERATION_ID` for annotated fixtures.
-# Enabling only this switch is not enough: the other layers still refuse.
-# NON-PRODUCTION ONLY — no global capacity admission, no idempotent recovery;
-# must not point at production Gateway/Python.
-sandbox:
-  create:
-    allow-legacy-without-capacity: ${AF_SANDBOX_ALLOW_LEGACY_WITHOUT_CAPACITY:false}

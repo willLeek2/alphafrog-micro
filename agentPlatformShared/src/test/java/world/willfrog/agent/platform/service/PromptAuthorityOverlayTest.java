@@ -2,6 +2,7 @@ package world.willfrog.agent.platform.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
@@ -10,6 +11,7 @@ import java.time.LocalDate;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,8 +21,14 @@ class PromptAuthorityOverlayTest {
 
     private final PromptAuthority authority = PromptAuthority.shared();
 
+    @BeforeEach
+    void installTestingAuthority() {
+        PromptAuthorityTestingExtension.install();
+    }
+
     @AfterEach
     void cleanUp() {
+        PromptAuthorityTestingExtension.install();
         authority.clearOverlay();
     }
 
@@ -52,15 +60,21 @@ class PromptAuthorityOverlayTest {
     }
 
     @Test
-    void overlayKeepsProjectionValidationAgainstDefaults() {
+    void clearOverlayDoesNotReadClasspathWhenBaseAbsent() {
+        PromptAuthority.installSharedTestingLoader(resource -> null);
+
+        authority.clearOverlay();
+
+        assertFalse(authority.hasLoadedBase());
+    }
+
+    @Test
+    void overlayAllowsLegitimateTextDifferences() {
         String baseText = authority.prompts().getAgentRunSystemPrompt();
         authority.applyOverlay(Map.of("agentRunSystemPrompt", baseText + " X"), Map.of());
 
-        // 投影校验对着默认版本：默认正文的投影依然合法，覆盖不影响该语义。
         authority.validateText("agentRunSystemPrompt", baseText, "test projection");
-        PromptConfigurationException e = assertThrows(PromptConfigurationException.class,
-                () -> authority.validateText("agentRunSystemPrompt", baseText + " X", "test projection"));
-        assertEquals("projection_mismatch", e.reason());
+        authority.validateText("agentRunSystemPrompt", baseText + " X", "test projection");
     }
 
     @Test

@@ -11,14 +11,16 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.ExternalToolJobPendingException;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.util.Map;
+import java.util.concurrent.CompletionException;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -37,7 +39,7 @@ class ToolRouterToolExecutorTest {
     private AgentRunEventService eventService;
 
     @Mock
-    private PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private ToolJobDispatchStore pythonSandboxDispatchStore;
 
     private ObjectMapper objectMapper;
     private ToolRouterToolExecutor executor;
@@ -51,11 +53,13 @@ class ToolRouterToolExecutorTest {
         // 设置 AgentContext
         AgentContext.setRunId("run-123");
         AgentContext.setUserId("user-456");
+        LangchainRepeatedToolCallContext.clear();
     }
 
     @AfterEach
     void tearDown() {
         AgentContext.clear();
+        LangchainRepeatedToolCallContext.clear();
     }
 
     @Test
@@ -129,21 +133,6 @@ class ToolRouterToolExecutorTest {
         assertTrue((Long) finishedPayload.get("duration_ms") >= 0);
         assertEquals("todo-1", finishedPayload.get("todo_id"));
         assertEquals("linear", finishedPayload.get("workflow"));
-    }
-
-    @Test
-    void missingOriginalPythonRequestIsNotConvertedToToolResult() {
-        ToolExecutionRequest request = ToolExecutionRequest.builder()
-                .id("python-call")
-                .name("executePython")
-                .arguments("{\"code\":\"print(1)\"}")
-                .build();
-        when(toolRouter.invokeWithMeta(eq("executePython"), anyMap()))
-                .thenThrow(new PythonRiskReplayEvidenceMissingException("run-123:python-call:1"));
-
-        assertThrows(PythonRiskReplayEvidenceMissingException.class,
-                () -> executor.execute(request, null));
-        verify(eventService, never()).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"), anyMap());
     }
 
     @Test
@@ -253,31 +242,6 @@ class ToolRouterToolExecutorTest {
     }
 
     @Test
-    void execute_synchronousPythonTerminalAppendsOnceBeforeClearingAnchor() {
-        ToolExecutionRequest request = ToolExecutionRequest.builder()
-                .id("call-python-1")
-                .name("executePython")
-                .arguments("{\"dataset_ids\":\"1\",\"code\":\"print(1)\"}")
-                .build();
-        when(toolRouter.invokeWithMeta(
-                "executePython", Map.of("dataset_ids", "1", "code", "print(1)")))
-                .thenReturn(ToolRouter.ToolInvocationResult.builder()
-                        .output("{\"ok\":true}").success(true).durationMs(1L).build());
-        when(pythonSandboxDispatchStore.clearSynchronouslyCompleted(
-                "run-123", "run-123:call-python-1:1")).thenReturn(true);
-
-        executor.execute(request, null);
-
-        var order = inOrder(eventService, pythonSandboxDispatchStore);
-        order.verify(eventService).appendOnce(
-                eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"),
-                eq("run-123:call-python-1:logical_terminal"), any());
-        order.verify(pythonSandboxDispatchStore).clearSynchronouslyCompleted(
-                "run-123", "run-123:call-python-1:1");
-        verify(pythonSandboxDispatchStore, never()).clearActive(anyString(), anyString());
-    }
-
-    @Test
     void execute_missingContext_skipsEventEmission() {
         // Given: clear context
         AgentContext.clear();
@@ -335,7 +299,7 @@ class ToolRouterToolExecutorTest {
         String preview = (String) finishedPayload.get("result_preview");
         assertTrue(preview.length() < largeOutput.length());
         assertTrue(preview.endsWith("... (truncated, length=2000)"));
-        // 核心边界：预览正文 + 截断后缀总长度不超过 OUTPUT_PREVIEW_MAX_CHARS + 后缀长度
+        // 核心范围：预览正文 + 截断后缀总长度不超过 OUTPUT_PREVIEW_MAX_CHARS + 后缀长度
         assertTrue(preview.length() <= 500 + "... (truncated, length=2000)".length(),
                 "Preview should not exceed OUTPUT_PREVIEW_MAX_CHARS + suffix");
     }
@@ -391,5 +355,58 @@ class ToolRouterToolExecutorTest {
         assertTrue(output.contains("manifest_ids"));
         assertTrue(output.contains("RUN_LEVEL_IDS_UNAVAILABLE"));
         assertTrue(output.contains("do not keep retrying the same raw ids"));
+    }
+
+    @Test
+    void execute_blockedModelSendPropagatesInsteadOfBecomingToolFailureEnvelope() {
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-blocked")
+                .name("getStockInfo")
+                .arguments("{}")
+                .build();
+        ModelSendBlockedException blocked = new ModelSendBlockedException(
+                ModelSendBlocked.PROMPT_SOURCE_MISSING, "提示词读取失败");
+        when(toolRouter.invokeWithMeta("getStockInfo", Map.of())).thenThrow(blocked);
+
+        ModelSendBlockedException thrown = assertThrows(ModelSendBlockedException.class,
+                () -> executor.executeWithResult(request, null));
+
+        assertSame(blocked, thrown, "阻止发送的异常必须原样向上抛出，不能被收成普通工具失败");
+    }
+
+    @Test
+    void wrappedBlockedFailureIsRethrownInsteadOfFailureEnvelope() {
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-blocked-wrapped")
+                .name("getStockInfo")
+                .arguments("{\"symbol\":\"000001.SZ\"}")
+                .build();
+        // 批量工具在工作线程里抛出的阻止异常经 CompletableFuture.join() 包装后到达执行器。
+        ModelSendBlockedException blocked = new ModelSendBlockedException(
+                ModelSendBlocked.PROMPT_SOURCE_MISSING, "批量行情读取政策失败");
+        when(toolRouter.invokeWithMeta("getStockInfo", Map.of("symbol", "000001.SZ")))
+                .thenThrow(new CompletionException(blocked));
+
+        ModelSendBlockedException thrown = assertThrows(ModelSendBlockedException.class,
+                () -> executor.executeWithResult(request, null));
+
+        assertEquals(ModelSendBlocked.PROMPT_SOURCE_MISSING, thrown.code(),
+                "按原因链识别出的发送阻止原因码必须保留");
+    }
+
+    @Test
+    void ordinaryFailureStillBecomesToolInvocationErrorEnvelope() {
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-ordinary-failure")
+                .name("getStockInfo")
+                .arguments("{\"symbol\":\"000001.SZ\"}")
+                .build();
+        when(toolRouter.invokeWithMeta("getStockInfo", Map.of("symbol", "000001.SZ")))
+                .thenThrow(new IllegalStateException("boom"));
+
+        ToolRouterToolExecutor.InvocationResult result = executor.executeWithResult(request, null);
+
+        assertFalse(result.success());
+        assertTrue(result.output().contains("TOOL_INVOCATION_ERROR"));
     }
 }

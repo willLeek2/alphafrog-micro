@@ -9,10 +9,12 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import world.willfrog.agent.platform.capacity.SchedulerBackpressureProbe;
 import world.willfrog.agent.platform.capacity.SchedulerCapacityMetrics;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
+import world.willfrog.agent.platform.capacity.SchedulerStateStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemStore;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolDispatcher;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolSchedulerSettings;
 import world.willfrog.agentlangchain.control.dualpool.FrozenEffectiveSettings;
+import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 
 import java.util.concurrent.ThreadPoolExecutor;
 
@@ -34,8 +36,9 @@ public class LangchainRunAsyncConfig {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setCorePoolSize(hard.getCorePoolSize());
         executor.setMaxPoolSize(hard.getMaxPoolSize());
-        // 业务调度器维护唯一队列，物理线程池的 queueCapacity 设为 0，
-        // 避免再出现一层无法热缩放、无法观测的积压。
+        // 业务调度器维护唯一队列，物理线程池的 queueCapacity 固定为 0。
+        // core / max 由 LangchainRunExecutorLimitsResolver 在运行期按
+        // 扩容先 max 再 core、缩容先 core 再 max 调整，这里不改队列。
         executor.setQueueCapacity(0);
         executor.setKeepAliveSeconds(keepAliveSeconds);
         executor.setThreadNamePrefix(hard.getThreadNamePrefix());
@@ -96,6 +99,23 @@ public class LangchainRunAsyncConfig {
     }
 
     /**
+     * 取消提交后唤醒停机工人。批次会同步等待沙箱远程调用，必须与协调池、节点池分开；
+     * 也不能用零队列，否则池忙时 {@code AbortPolicy} 会拒绝这次唤醒。
+     */
+    @Bean(name = "cancelPostCommitExecutor")
+    public ThreadPoolTaskExecutor cancelPostCommitExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(2);
+        executor.setQueueCapacity(100);
+        executor.setThreadNamePrefix("agent-cancel-stop-worker-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(false);
+        executor.setAwaitTerminationSeconds(0);
+        return executor;
+    }
+
+    /**
      * 把线程池构造完之后真正在用的值登记到读数里。
      *
      * <p>取的是线程池自己的字段，不是刚才传进来的那几个数：这里做过归一化（核心数不超过上限、名字
@@ -114,11 +134,25 @@ public class LangchainRunAsyncConfig {
     @Bean
     public SchedulerBackpressureProbe schedulerBackpressureProbe(
             NodeWorkItemStore store,
+            SchedulerStateStore stateStore,
             DualPoolDispatcher dispatcher,
-            DualPoolSchedulerSettings settings) {
+            DualPoolSchedulerSettings settings,
+            RunOwnershipGateway ownership) {
         // 上限按需取：这个值允许在运行期改，读数与协调回合看到的必须是同一个数。
-        return new SchedulerBackpressureProbe(store, dispatcher,
-                () -> settings.perRunUnfinishedLimit().intValue());
+        // 部署身份缺失时不拖垮指标抓取：本泳道两个字段显示为空（未知）。
+        return new SchedulerBackpressureProbe(store, stateStore,
+                () -> {
+                    try {
+                        return ownership.requireIdentity().deploymentId();
+                    } catch (RuntimeException missingIdentity) {
+                        return null;
+                    }
+                },
+                settings::processLaneTag,
+                dispatcher,
+                () -> settings.perRunUnfinishedLimit().intValue(),
+                // 不限模式下判定与容量行都跳过，读数里的本泳道暂停标记要报空，不能拿旧值冒充。
+                () -> settings.capacityUnlimited());
     }
 
     @Bean

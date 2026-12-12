@@ -12,8 +12,8 @@ resolverHints:
 parameters:
   rows:
     type: array
-    required: true
-    meaning: report_rc 行列表，每行为含 org_name、quarter、pe、eps 键的对象，无值字段传 null（不当 0）；同一机构同一预测期多行时方法取最后一行，调用前建议按 report_date 去重留最新
+    required: false
+    meaning: report_rc 行列表，每行为含 org_name、quarter、pe、eps 键的对象，无值字段传 null（不当 0）；同一机构同一预测期多行时方法取最后一行，调用前建议按 report_date 去重留最新。计算结果不回写整份行列表。
 conventions:
   org_pair_median:
     canonicalPath: 机构内相邻预测期配对 + 跨机构中位数

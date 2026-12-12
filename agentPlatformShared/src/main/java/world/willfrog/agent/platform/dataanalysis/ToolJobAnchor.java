@@ -15,15 +15,11 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 外部工具上下文切换的持久化锚点，存放在
- * {@code alphafrog_agent_run.tool_job_anchor_json}。
+ * 第一版调度的工具锚点数据形状。
  *
- * <p>数据库中的本对象是恢复真相源：Redis 只保存到期索引和热副本，丢失后可以
- * 从这里重建。对象同时冻结任务身份、挂起点、已完成 Todo、dataset 快照、
- * Sandbox 容量 reservation、终态结果、finalizer 进度和恢复租约。</p>
- *
- * <p>所有写入都必须带 operation/toolCall/attempt/checkpointVersion 等 CAS 条件，
- * 这样旧 worker、重复回调和进程重启后的扫描器不会覆盖新一轮恢复。</p>
+ * <p>运行表上的锚点列已随迁移 031 删除，第二版调度把可恢复事实放在等待组与异步任务行上。
+ * 本类不再作为任何持久化真相源；当前只剩两处用途：请求适配器引用的工具名常量，
+ * 以及历史测试对旧 JSON 形状的兼容读取。后续把工具名常量迁到工具声明后整体删除。</p>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class ToolJobAnchor {
@@ -81,7 +77,7 @@ public class ToolJobAnchor {
     private String cleanupSourceOwnerId;
     // cleanupSourceLeaseUntil 与 cleanupSourceOwnerId 组成不可变的旧 Redis 身份。
     private Instant cleanupSourceLeaseUntil;
-    // autoResume=false 时只做终态收尾和容量释放，不自动重新入队。
+    // autoResume=false 时只做终态收尾和用量记录，不自动重新入队。
     private boolean autoResume = true;
     // resumeState 表示 READY、LAUNCHING、ACCEPTED、CONSUMED 四阶段交接状态。
     private String resumeState;
@@ -104,9 +100,9 @@ public class ToolJobAnchor {
     // toolCallsUsed 保存挂起点的 run 级工具调用计数，恢复后继续累计。
     private int toolCallsUsed;
 
-    // reservationJson 是 Sandbox 容量账本快照，终态确认后据此精确释放容量。
+    // reservationJson 是资源档位凭证快照（档位、unit 数、任务绑定关系），终态确认时随终态信封写用量记录。
     private String reservationJson;
-    // estimateJson 保存准入估算，构造终态 envelope 时复用并校验资源类别。
+    // estimateJson 保存资源档位估算，构造终态 envelope 时复用并校验资源类别。
     private String estimateJson;
     // financeRecordLimitsJson 冻结本次 executePython 的 Java 通道开关、上限和目标环境身份。
     private String financeRecordLimitsJson;
@@ -229,9 +225,6 @@ public class ToolJobAnchor {
     }
 
     public static final String EXECUTE_PYTHON_TOOL = "executePython";
-
-    /** SQL 取数工具的稳定工具名：沙箱内固定 DuckDB 运行器执行模型给出的 SQL。 */
-    public static final String EXECUTE_QUERY_TOOL = "executeQuery";
 
     /**
      * 读历史 JSON 时：若新键没有 executePython，把旧三字段迁进 {@code repairAttempts}。

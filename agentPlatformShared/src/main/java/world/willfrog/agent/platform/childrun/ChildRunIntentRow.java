@@ -25,7 +25,7 @@ public class ChildRunIntentRow {
     private Integer childMaxSteps;
     private String parentSchedulerVersion;
     private String parentDeploymentId;
-    private String parentDeploymentGenerationId;
+    private String parentLaneTag;
     private String parentConfigSnapshotDigest;
     private Long parentControlVersion;
     private String state;

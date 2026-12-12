@@ -1,12 +1,6 @@
 package world.willfrog.agent.platform.service;
 
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputScope;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputInvocation;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSource;
-import world.willfrog.alphafrogmicro.common.racing.input.ModelInputSources;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,8 +22,6 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.input.ArchivingChatModel;
-
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -82,14 +74,6 @@ public class DashScopeChatModel implements ChatModel {
     @Setter
     private AgentRunBudgetService budgetService;
 
-    private volatile boolean inputArchivingEnabled;
-
-    /** 构建完成、交给调用方之前启用归档，并为每次模型调用建立独立逻辑编号。 */
-    public ChatModel withInputArchiving() {
-        inputArchivingEnabled = true;
-        return new ArchivingChatModel(this, endpointName);
-    }
-
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {
         List<ChatMessage> messages = chatRequest.messages();
@@ -107,6 +91,8 @@ public class DashScopeChatModel implements ChatModel {
         RawHttpLogger.HttpResponseRecord responseRecord = null;
         String curlCommand = null;
         List<Map<String, Object>> attempts = List.of();
+        TokenUsage billedTokenUsage = null;
+        Integer billedCachedTokens = null;
 
         try {
             if (budgetService != null) {
@@ -269,21 +255,31 @@ public class DashScopeChatModel implements ChatModel {
                 AgentContext.setStreamingProgress(progressSnapshot);
             }
 
-            TokenUsage tokenUsage = OpenAiUtils.tokenUsageFrom(completion.usage());
+            billedTokenUsage = OpenAiUtils.tokenUsageFrom(completion.usage());
+            billedCachedTokens = extractCachedTokensFromUsage(usageMap != null ? usageMap : completion.usage());
             FinishReason finishReason = OpenAiCompatibleChatModelSupport.extractFinishReason(completion);
             Double actualCost = extractActualCostFromUsage(usageMap);
 
-            String observabilityTraceId = null;
-            if (shouldCapture && observabilityService != null) {
-                observabilityTraceId = reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs, null,
-                        finalThinking, progressSnapshot, attempts);
-            }
-            emitLlmCallFinished(llmTraceId, tokenUsage, durationMs, actualCost, generationId, null, observabilityTraceId, attempts);
+            String observabilityTraceId = recordObservability(
+                    shouldCapture,
+                    llmTraceId,
+                    billedTokenUsage,
+                    billedCachedTokens,
+                    requestRecord,
+                    responseRecord,
+                    curlCommand,
+                    requestStartedAt,
+                    durationMs,
+                    null,
+                    finalThinking,
+                    progressSnapshot,
+                    attempts);
+            emitLlmCallFinished(llmTraceId, billedTokenUsage, durationMs, actualCost, generationId, null, observabilityTraceId, attempts);
 
             return ChatResponse.builder()
                     .aiMessage(aiMessage)
                     .metadata(ChatResponseMetadata.builder()
-                            .tokenUsage(tokenUsage)
+                            .tokenUsage(billedTokenUsage)
                             .finishReason(finishReason)
                             .build())
                     .build();
@@ -291,11 +287,20 @@ public class DashScopeChatModel implements ChatModel {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             long durationMs = System.currentTimeMillis() - requestStartedAt;
-            String observabilityTraceId = null;
-            if (shouldCapture && observabilityService != null) {
-                observabilityTraceId = reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs, "INTERRUPTED",
-                        null, null, attempts);
-            }
+            String observabilityTraceId = recordObservability(
+                    shouldCapture,
+                    llmTraceId,
+                    billedTokenUsage,
+                    billedCachedTokens,
+                    requestRecord,
+                    responseRecord,
+                    curlCommand,
+                    requestStartedAt,
+                    durationMs,
+                    "INTERRUPTED",
+                    null,
+                    null,
+                    attempts);
             if (liveEventStarted) {
                 emitLlmCallFinished(llmTraceId, null, durationMs, null, null, "INTERRUPTED", observabilityTraceId, attempts);
             }
@@ -306,14 +311,22 @@ public class DashScopeChatModel implements ChatModel {
         } catch (Exception e) {
             ModelSendBlocks.rethrowIfBlocked(e);
             long durationMs = System.currentTimeMillis() - requestStartedAt;
-            String observabilityTraceId = null;
-            if (shouldCapture && observabilityService != null) {
-                String errorType = e.getClass().getSimpleName();
-                observabilityTraceId = reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs,
-                        errorType + ": " + e.getMessage(), null, null, attempts);
-            }
+            String errorType = e.getClass().getSimpleName();
+            String observabilityTraceId = recordObservability(
+                    shouldCapture,
+                    llmTraceId,
+                    billedTokenUsage,
+                    billedCachedTokens,
+                    requestRecord,
+                    responseRecord,
+                    curlCommand,
+                    requestStartedAt,
+                    durationMs,
+                    errorType + ": " + e.getMessage(),
+                    null,
+                    null,
+                    attempts);
             if (liveEventStarted) {
-                String errorType = e.getClass().getSimpleName();
                 emitLlmCallFinished(llmTraceId, null, durationMs, null, null,
                         errorType + ": " + e.getMessage(), observabilityTraceId, attempts);
             }
@@ -375,9 +388,6 @@ public class DashScopeChatModel implements ChatModel {
             long attemptStarted = System.currentTimeMillis();
             try {
                 HttpRequest httpRequest = httpRequestBuilder.build();
-                if (inputArchivingEnabled) {
-                    inputForActualFormat(requestJson).beforeSend(requestJson);
-                }
                 HttpResponse<java.io.InputStream> httpResponse = HTTP_CLIENT.send(
                         httpRequest,
                         HttpResponse.BodyHandlers.ofInputStream()
@@ -470,6 +480,115 @@ public class DashScopeChatModel implements ChatModel {
                 .orElse(null);
     }
 
+    private String recordObservability(
+            boolean shouldCapture,
+            String llmCallId,
+            TokenUsage tokenUsage,
+            Integer cachedTokens,
+            RawHttpLogger.HttpRequestRecord request,
+            RawHttpLogger.HttpResponseRecord response,
+            String curlCommand,
+            long startedAtMillis,
+            long durationMs,
+            String errorMessage,
+            String thinkingContent,
+            StreamingProgressTracker.StreamingProgressSnapshot streamingProgress,
+            List<Map<String, Object>> attempts) {
+        try {
+            if (observabilityService == null) {
+                return null;
+            }
+            if (shouldCapture) {
+                return reportLlmCall(
+                        llmCallId,
+                        request,
+                        response,
+                        curlCommand,
+                        startedAtMillis,
+                        durationMs,
+                        errorMessage,
+                        thinkingContent,
+                        streamingProgress,
+                        attempts);
+            }
+            boolean hasTokens = tokenUsage != null;
+            boolean hasError = errorMessage != null && !errorMessage.isBlank();
+            if (!hasTokens && !hasError) {
+                return null;
+            }
+            return recordBillingWithoutRawHttp(
+                    llmCallId,
+                    tokenUsage,
+                    cachedTokens,
+                    startedAtMillis,
+                    durationMs,
+                    errorMessage,
+                    thinkingContent,
+                    streamingProgress,
+                    attempts);
+        } catch (Exception e) {
+            log.warn("DashScope observability record failed (ignored): {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private String recordBillingWithoutRawHttp(
+            String llmCallId,
+            TokenUsage tokenUsage,
+            Integer cachedTokens,
+            long startedAtMillis,
+            long durationMs,
+            String errorMessage,
+            String thinkingContent,
+            StreamingProgressTracker.StreamingProgressSnapshot streamingProgress,
+            List<Map<String, Object>> attempts) {
+        String runId = AgentContext.getRunId();
+        String phase = AgentContext.getPhase();
+        if (runId == null || runId.isBlank()) {
+            return null;
+        }
+        long completedAtMillis = startedAtMillis + durationMs;
+        return observabilityService.recordLlmCallWithRawHttp(
+                runId,
+                phase != null ? phase : "unknown",
+                tokenUsage,
+                cachedTokens,
+                durationMs,
+                startedAtMillis,
+                completedAtMillis,
+                endpointName,
+                modelName,
+                errorMessage,
+                thinkingContent,
+                streamingProgress,
+                null,
+                null,
+                null,
+                attempts,
+                llmCallId
+        );
+    }
+
+    private Integer extractCachedTokensFromUsage(Object usage) {
+        if (usage == null) {
+            return null;
+        }
+        try {
+            Map<String, Object> usageMap = objectMapper.convertValue(usage, new TypeReference<>() {
+            });
+            Object details = usageMap.get("prompt_tokens_details");
+            if (details instanceof Map<?, ?> detailsMap) {
+                Object cached = detailsMap.get("cached_tokens");
+                if (cached instanceof Number number) {
+                    return number.intValue();
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Failed to extract cached tokens from usage: {}", e.getMessage());
+        }
+        return null;
+    }
+
     private String reportLlmCall(
             String llmCallId,
             RawHttpLogger.HttpRequestRecord request,
@@ -557,28 +676,6 @@ public class DashScopeChatModel implements ChatModel {
                 curlCommand,
                 llmCallId
         );
-    }
-
-    /** json_object仅登记实际发送的协议字段。 */
-    private ModelInputInvocation inputForActualFormat(String requestJson) {
-        ModelInputInvocation input = ModelInputScope.currentRequired();
-        try {
-            var format = objectMapper.readTree(requestJson).path("response_format");
-            if (!format.isObject() || format.size() != 1
-                    || !"json_object".equals(format.path("type").asText())) return input;
-            List<ModelInputSource> sources = new ArrayList<>();
-            for (ModelInputSource source : input.sources().parts()) {
-                if (!source.jsonPointer().equals("/response_format")
-                        && !source.jsonPointer().startsWith("/response_format/")) sources.add(source);
-            }
-            sources.add(new ModelInputSource("/response_format", ModelInputSource.Origin.RUNTIME_DATA, List.of()));
-            return new ModelInputInvocation(input.logicalCallId(), input.endpointName(),
-                    new ModelInputSources(sources), input.store());
-        } catch (Exception failure) {
-            ModelSendBlocks.rethrowIfBlocked(failure);
-            throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                    "实际结构化输出字段无法确认");
-        }
     }
 
     /**

@@ -3,9 +3,6 @@ package world.willfrog.agentlangchain.execution;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import world.willfrog.agent.platform.input.PromptMessage;
-import world.willfrog.agent.platform.input.PromptMessageCodec;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -94,18 +91,6 @@ public final class WaitMemberResultPayload {
         }
     }
 
-    /** 来源随分类后的正文保存；兼容编码入口的来源保持未知。 */
-    public static String encodePrompt(ObjectMapper objectMapper, String toolName, String toolCallId,
-                                      boolean success, PromptText output, Map<String, Object> extra, int maxChars) {
-        Map<String, Object> attributes = new LinkedHashMap<>(extra == null ? Map.of() : extra);
-        boolean removed = tooLarge(stripJsonbUnsafe(output.text()), maxChars);
-        var sources = removed ? java.util.List.<world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource>of()
-                : output.sources();
-        attributes.putAll(PromptMessageCodec.sourceAttributes(sources.isEmpty()
-                ? PromptMessage.Origin.RUNTIME_DATA : PromptMessage.Origin.APPLICATION_INSTRUCTION, sources));
-        return encode(objectMapper, toolName, toolCallId, success, output.text(), attributes, maxChars);
-    }
-
     /**
      * 第一次写入失败后改用的短失败载荷：不含工具原文，避免同一条非法字符或超大 JSON 再次把语句打爆。
      */
@@ -132,18 +117,6 @@ public final class WaitMemberResultPayload {
         extra.put("errorDetail", detail);
         if (taskId != null && !taskId.isBlank()) extra.put("taskId", taskId);
         return encode(objectMapper, toolName, toolCallId, false, "", extra, Integer.MAX_VALUE);
-    }
-
-    /** 本次持久化失败记为框架事实；兼容压缩入口沿用原来源。 */
-    public static String compactPersistFailurePrompt(ObjectMapper objectMapper, String toolName,
-                                                     String toolCallId, String errorDetail, String taskId) {
-        String detail = errorDetail == null || errorDetail.isBlank() ? "成员结果无法写入等待组" : errorDetail;
-        if (detail.length() > 240) detail = detail.substring(0, 240);
-        Map<String, Object> extra = new LinkedHashMap<>();
-        extra.put("errorCode", PERSIST_FAILED); extra.put("errorDetail", detail);
-        if (taskId != null && !taskId.isBlank()) extra.put("taskId", taskId);
-        return encodePrompt(objectMapper, toolName, toolCallId, false, PromptText.runtimeData(""),
-                extra, Integer.MAX_VALUE);
     }
 
     /**
@@ -173,6 +146,41 @@ public final class WaitMemberResultPayload {
         JsonNode node = parse(resultRefJson, objectMapper);
         return node == null ? "" : node.path("errorCode").asText("");
     }
+
+    /** 沙箱终态的资源结束分类；普通失败行会固定写下它，没有则为空。 */
+    public static String exitReason(String resultRefJson, ObjectMapper objectMapper) {
+        JsonNode node = parse(resultRefJson, objectMapper);
+        return node == null ? "" : node.path(EXIT_REASON).asText("");
+    }
+
+    /** 这一行是否带沙箱真实终态的结束分类；执行器当场写下的框架失败没有这个字段。 */
+    public static boolean hasExitReason(String resultRefJson, ObjectMapper objectMapper) {
+        JsonNode node = parse(resultRefJson, objectMapper);
+        return node != null && node.has(EXIT_REASON);
+    }
+
+    /** 沙箱明示的「可重试」标记；只有显式写下 false 的失败行才参与修复判定。 */
+    public static boolean retryableForbidden(String resultRefJson, ObjectMapper objectMapper) {
+        JsonNode node = parse(resultRefJson, objectMapper);
+        return node != null && node.has(RETRYABLE) && !node.get(RETRYABLE).asBoolean(true);
+    }
+
+    /** 这一行是否仍在修复回合里（可修复失败会在失败行上固定写下 true）。 */
+    public static boolean repairPending(String resultRefJson, ObjectMapper objectMapper) {
+        JsonNode node = parse(resultRefJson, objectMapper);
+        return node != null && node.path(REPAIR_PENDING).asBoolean(false);
+    }
+
+    /** 结果载荷里表示「沙箱按用户代码非零退出收尾」的结束分类，也是修复回合唯一认可的原因。 */
+    public static final String NON_ZERO_EXIT = "NON_ZERO_EXIT";
+    /** 工作区拒绝的结束分类：不是沙箱对用户代码的结论，永远不进入修复回合。 */
+    public static final String WORKSPACE_REFUSAL = "WORKSPACE_REFUSAL";
+    /** 结果载荷顶层的结束分类字段名。 */
+    public static final String EXIT_REASON = "exit_reason";
+    /** 结果载荷顶层的可重试字段名。 */
+    public static final String RETRYABLE = "retryable";
+    /** 结果载荷顶层的修复回合标记字段名。 */
+    public static final String REPAIR_PENDING = "repair_pending";
 
     /**
      * 恢复时交给模型的工具结果正文。
@@ -217,21 +225,12 @@ public final class WaitMemberResultPayload {
      */
     public static String budgetRejectionText(String dimension, long used, long limit,
                                              ObjectMapper objectMapper) {
-        return budgetRejectionText(dimension, used, limit, budgetRejectionMessage(dimension), objectMapper, false);
+        return budgetRejectionText(dimension, used, limit, budgetRejectionMessage(dimension), objectMapper);
     }
 
-    public static PromptText budgetRejectionPrompt(String dimension, long used, long limit,
-                                                   PromptText message, ObjectMapper objectMapper) {
-        if (message == null || message.sources().isEmpty()) {
-            throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
-                    world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                    "预算拒绝建议缺少真实指令版本");
-        }
-        return new PromptText(budgetRejectionText(dimension, used, limit, message.text(), objectMapper, true), message.sources());
-    }
-
-    private static String budgetRejectionText(String dimension, long used, long limit, String message,
-                                              ObjectMapper objectMapper, boolean requireInstruction) {
+    /** 用已渲染的指令正文构造预算拒绝信封；正文由调用方从所选版本读取后只交文本。 */
+    public static String budgetRejectionText(String dimension, long used, long limit, String message,
+                                             ObjectMapper objectMapper) {
         Map<String, Object> error = new LinkedHashMap<>();
         error.put("code", "RUN_BUDGET_EXCEEDED");
         error.put("dimension", dimension == null ? "" : dimension);
@@ -246,12 +245,7 @@ public final class WaitMemberResultPayload {
         try {
             return objectMapper.writeValueAsString(payload);
         } catch (Exception e) {
-            if (requireInstruction) {
-                throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
-                        world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING,
-                        "预算拒绝的指令正文无法编码");
-            }
-            // 序列化兜底：退回与 RunBudgetException 异常消息同款的可识别文本。
+            // 序列化失败时退回与 RunBudgetException 异常消息同款的可识别文本。
             return "RUN_BUDGET_EXCEEDED:" + (dimension == null ? "" : dimension) + ":" + used + "/" + limit;
         }
     }

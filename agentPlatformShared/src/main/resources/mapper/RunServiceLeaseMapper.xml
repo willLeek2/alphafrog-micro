@@ -20,10 +20,9 @@
     -->
     <sql id="deadlineTakeoverStatuses">'RECEIVED', 'PLANNING', 'EXECUTING', 'SUMMARIZING'</sql>
 
-    <!-- 运行主表上的部署、代际、泳道与本进程一致。泳道为空时只匹配 lane_tag 为空的行。 -->
+    <!-- 运行主表上的部署与泳道与本进程一致。泳道为空时只匹配 lane_tag 为空的行。 -->
     <sql id="runMatchesScope">
         r.deployment_id = #{scope.deploymentId}
-        AND r.deployment_generation_id = #{scope.deploymentGenerationId}
         AND
         <choose>
             <when test="scope.laneTag == null">

@@ -48,12 +48,6 @@ def _test_config(tmp_path: Path) -> SandboxConfig:
         skip_environment_setup=True,
         preinstalled_libraries=frozenset(),
         container_max_concurrency=1,
-        pool_enabled=False,
-        pool_min_size=0,
-        pool_max_size=1,
-        pool_acquire_timeout_seconds=30.0,
-        pool_idle_timeout_seconds=None,
-        pool_max_container_uses=None,
         workspace_root="/sandbox/runs",
         compat_input_path_enabled=True,
     )
@@ -102,7 +96,7 @@ class _FakeSession:
         self.container = _SessionContainer(self)
         # 非 root 合同：生产在会话创建时预解析容器身份（uid 10000/gid 10001），
         # 这里同样预置缓存，避免 fake 的 id -u/id -g 查询。
-        from app.container_copy import CONTAINER_IDENTITY_ATTR
+        from app.security.container_copy import CONTAINER_IDENTITY_ATTR
 
         setattr(self, CONTAINER_IDENTITY_ATTR, (10000, 10001))
 
@@ -930,7 +924,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                     "task-mf5-fail-loud",
                     config,
                     [],
-                    None,
                     paths_dataset_csv=ds_csv,
                     path_manifest_csv="",
                 )
@@ -967,7 +960,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                     "task-mf5-mf-only",
                     config,
                     [],
-                    None,
                     paths_dataset_csv="",
                     path_manifest_csv=mf_csv,
                 )
@@ -1001,7 +993,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                 "task-mf5-ok",
                 config,
                 [],
-                None,
                 paths_dataset_csv=ds_csv,
                 path_manifest_csv="",
             )
@@ -1039,7 +1030,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                 "task-mf5-legacy",
                 config,
                 ["ds-x"],
-                None,
                 paths_dataset_csv="",
                 path_manifest_csv="",
             )
@@ -1077,7 +1067,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                     "task-mf5-partial",
                     config,
                     [],
-                    None,
                     paths_dataset_csv=ds_csv,
                     path_manifest_csv="",
                 )
@@ -1116,7 +1105,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                 "task-mfnew3-single",
                 config,
                 [],
-                None,
                 paths_dataset_csv=ds_csv,
                 path_manifest_csv="",
             )
@@ -1178,7 +1166,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                     "task-mfnew3-three",
                     config,
                     [],
-                    None,
                     paths_dataset_csv=ds_csv,
                     path_manifest_csv="",
                 )
@@ -1227,7 +1214,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                 "task-mfnew3-all-none",
                 config,
                 [],
-                None,
                 paths_dataset_csv=ds_csv,
                 path_manifest_csv=mf_csv,
             )
@@ -1267,7 +1253,6 @@ class SandboxRunnerPrepareWorkspaceFailLoudTest(unittest.TestCase):
                 "task-legacy-no-fail",
                 config,
                 ["ds-x"],
-                None,
                 paths_dataset_csv="",
                 path_manifest_csv="",
             )

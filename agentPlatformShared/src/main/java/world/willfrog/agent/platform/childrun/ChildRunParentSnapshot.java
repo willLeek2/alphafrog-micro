@@ -12,4 +12,5 @@ public class ChildRunParentSnapshot {
     private String schedulerVersion;
     private String deploymentId;
     private String deploymentGenerationId;
+    private String laneTag;
 }

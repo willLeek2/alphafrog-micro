@@ -14,7 +14,6 @@ import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -208,8 +207,7 @@ public class PythonWorkspaceRetentionCoordinator {
     }
 
     private static boolean sameLane(String left, String right) {
-        return Objects.equals(LaneContext.toOfficialDubboTag(left),
-                LaneContext.toOfficialDubboTag(right));
+        return LaneScopeGateway.sameLane(left, right);
     }
 
     private static boolean terminal(AgentRunStatus status) {

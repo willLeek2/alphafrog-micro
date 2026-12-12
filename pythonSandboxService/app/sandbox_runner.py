@@ -21,35 +21,37 @@ from llm_sandbox.exceptions import SandboxTimeoutError
 
 from .bounded_exec_wrapper import (
     CAPTURE_RESULT_FILE_NAME,
-    RECORDS_FILE_NAME,
-    STDERR_FILE_NAME,
-    STDOUT_FILE_NAME,
-    UNKNOWN_MARKER_AUDIT_FILE_NAME,
+    ENVELOPE_STDERR_NAME,
+    ENVELOPE_STDOUT_NAME,
 )
-from . import container_copy
 from .cancel_registry import registry as cancel_registry
-from .capture_reader import CAPTURE_FILE_NAMES
+from .capture_reader import (
+    ENVELOPE_FILE_NAMES,
+    decode_capture_envelope,
+    decode_capture_text,
+)
 from .config import SandboxConfig
 from .dataset_manifest import expand_dataset_ids
-from .finance_record_channel import decode_capture_text, read_capture_artifacts
+from .platform_manifest import normalize_package_name
 from .resource_usage import SandboxResourceUsageCollector
-from .runtime_image_verify import build_docker_client
 from .runtime_environment import (
     ExecutionEnvironment,
     collect_runtime_environment,
     write_runtime_environment_json,
     write_runtime_environment_to_container,
 )
+from .security import (
+    WorkspaceMount,
+    container_copy,
+    container_was_oom_killed,
+    get_session_container_id,
+    open_task_container,
+)
 
 logger = logging.getLogger(__name__)
 
 APP_DIR = Path(__file__).resolve().parent
-SANDBOX_LOADER_FILES = ("af_dataset_loader.py", "dataset_manifest.py")
 DATASET_ID_PATTERN = re.compile(r"^[a-zA-Z0-9._-]+$")
-SANDBOX_WORKER_LABELS = {
-    "com.alphafrog.role": "python-sandbox-worker",
-    "com.alphafrog.owner": "python-sandbox-service",
-}
 
 # 260623-harness-optimization-02: 与 Java 端 AgentRunDatasetCsvWriter.SANDBOX_INPUT_PLACEHOLDER 对齐。
 # sandbox 端在写入 CSV 前必须替换为实际 task_input 路径。
@@ -63,32 +65,24 @@ MANIFEST_NONE_MARKER = "NONE"
 TEMP_MANIFEST_DIR_PREFIX = "_agent_run_manifest_"
 
 # === work-package-C: §7.1 bounded wrapper production wiring ================
-# The wrapper runs from a TASK-LOCAL copy of the app package staged under the
-# task workspace (zero global-path writes, so it stays safe under future
-# per-container concurrency). D15 §4.2 (Scenario B) closed the last
-# global-path write — AF_TASK_* now travels via the task-local
-# wrapper-input.json and the wrapper injects it through Popen(env=...).
-# capture_reader.py is staged because the wrapper IMPORTS it pre-spawn
-# (PIN 1) for the in-memory wrapper-tail readback.  It is never executed as
-# a process in-container — after user code exits nothing in the task
-# workspace runs again.
-WRAPPER_MODULE_FILES = (
-    "__init__.py",
-    "output_capture.py",
-    "bounded_exec_wrapper.py",
-    "capture_reader.py",
-    "payload_contract.py",
-)
-WRAPPER_DIR_NAME = "bounded-wrapper"
+# 镜像预装：包装器模块不再逐任务拷贝。五个包装器
+# 模块与两个装载器脚本在构建期预装进运行镜像的固定目录（root 所有、文件
+# 0444，任务用户只读），任务期由包装器经 PYTHONPATH 从预装目录以
+# ``python -m app.bounded_exec_wrapper`` 运行。安全性从「任务本地副本、镜像
+# 内容不能遮蔽它」改为「摘要绑定 + 启动期核对」：服务启动时比对镜像的
+# com.alphafrog.runtime.platformScriptsDigest 标签与服务自身七个文件
+# （app/runtime_image_verify.verify_runtime_image_platform，不一致拒绝启动），
+# 任务期再核对容器实际镜像 ID 与配置一致。wrapper-tail 模型不变——用户代码
+# 退出后任务工作区不再执行任何东西；AF_TASK_* 仍走任务本地的
+# wrapper-input.json，由包装器 Popen(env=...) 注入。
+# 预装路径是构建产物，不提供环境变量覆盖。
+SANDBOX_PLATFORM_DIR = "/opt/alphafrog/sandbox-platform"
 
-# P0-5 (codex 5777cda8): one-task-per-container security floor.  Any task
-# that went through the bounded wrapper path is ALWAYS recycled, regardless
-# of success/failure/dynamic-install — user code leaves residual state
-# (installed packages, filesystem writes, kernel object caches) that no
-# cleanup step can fully undo, so the container is single-use by policy.
-# Supersedes work package D's conditional recycle.
-RECYCLE_REASON_SECURITY_FLOOR = "one_task_per_container_security_floor"
-WRAPPER_BOOTSTRAP_NAME = "run_wrapper.py"
+# P0-5 (codex 5777cda8): one-task-per-container security floor.  Every task
+# runs on a FRESH container that the caller destroys after the run — user
+# code leaves residual state (installed packages, filesystem writes, kernel
+# object caches) that no cleanup step can fully undo, so the container is
+# single-use by construction; nothing is ever reused across tasks.
 WRAPPER_INPUT_FILE_NAME = "wrapper-input.json"
 USER_SCRIPT_FILE_NAME = "user_script.py"
 RUNTIME_ENVIRONMENT_FILE_NAME = "runtime-environment.json"
@@ -108,17 +102,14 @@ RUNTIME_ENVIRONMENT_FILE_NAME = "runtime-environment.json"
 # shares the container uid, so a malicious child can delete its own marker
 # and thereby SUPPRESS an external cancel until the ordinary timeout —
 # accepting that residual risk is frog's documented decision for the
-# non-root simplification.  Containers are single-use on the
-# bounded-wrapper path (P0-5 recycle), so no OTHER task's child can
+# non-root simplification.  Containers are single-use (one fresh container
+# per task, destroyed after the run), so no OTHER task's child can
 # pre-plant or clean a marker in this tree.
 # AF_TASK_CONTROL_ROOT overrides the default for host-side tests (the
 # wrapper derives the SAME path from the SAME env var).
 TASK_CONTROL_ROOT_DEFAULT = "/sandbox/alphafrog-task-control"
 TASK_CONTROL_ROOT_ENV_NAME = "AF_TASK_CONTROL_ROOT"
 TASK_CONTROL_MARKER_NAME = "cancel"
-# A stale control dir after cleanup is a residue the single-use container
-# policy must not leave behind: cleanup failure recycles the container.
-RECYCLE_REASON_CONTROL_CLEANUP_FAILED = "control_cleanup_failed"
 # === end D11 cancel control root ============================================
 
 # Contract §13 line 644: the four frozen limit keys, verbatim.
@@ -129,33 +120,19 @@ WRAPPER_LIMIT_KEYS = (
     "recordChannelMaxRecords",
 )
 
-# Fail-fast whitelist drift guard: the container-side reader and the wrapper
-# must agree on the §7.1 fixed capture file layout.
-if set(CAPTURE_FILE_NAMES) != {
+# Fail-fast whitelist drift guard: the container-side envelope encoder and
+# the wrapper must agree on the fixed three-entry envelope layout.
+if set(ENVELOPE_FILE_NAMES) != {
     CAPTURE_RESULT_FILE_NAME,
-    STDOUT_FILE_NAME,
-    STDERR_FILE_NAME,
-    RECORDS_FILE_NAME,
-    UNKNOWN_MARKER_AUDIT_FILE_NAME,
+    ENVELOPE_STDOUT_NAME,
+    ENVELOPE_STDERR_NAME,
 }:
     raise RuntimeError(
-        "capture_reader.CAPTURE_FILE_NAMES drifted from bounded_exec_wrapper constants"
+        "capture_reader.ENVELOPE_FILE_NAMES drifted from bounded_exec_wrapper constants"
     )
 
-# Task-local bootstrap: put THIS wrapper package first on sys.path at run time
-# (after site init) so nothing baked into the image can shadow it, then hand
-# argv to the wrapper's main().
-WRAPPER_BOOTSTRAP_SOURCE = (
-    "import os\n"
-    "import sys\n"
-    "\n"
-    "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
-    "\n"
-    "from app.bounded_exec_wrapper import main\n"
-    "\n"
-    "if __name__ == '__main__':\n"
-    "    sys.exit(main(sys.argv[1:]))\n"
-)
+# 引导脚本 run_wrapper.py 随任务本地副本一起删除——包装器改由预装目录以
+# ``python -m app.bounded_exec_wrapper`` 直接运行（见 SANDBOX_PLATFORM_DIR）。
 # === end work-package-C =====================================================
 
 
@@ -252,7 +229,17 @@ def _build_agent_run_metadata_documents(
 
 
 def _normalize_library_name(library: str) -> str:
-    return re.split(r"[<>=!~\[]", library.strip(), maxsplit=1)[0].strip().lower()
+    """请求库名归一：先剥离版本约束（``pandas>=2`` → ``pandas``），再按 PEP 503
+    归一（与 config 预装清单解析共用同一实现，``-``/``_``/``.`` 等价）。
+
+    版本约束前没有库名（如 ``>=2``）或只剩分隔符的条目归一后得到空串：空串
+    不等于任何预装库，调用方据此把原条目交给后面的安装步骤、按无法安装处理
+    （与归一实现引入之前的行为一致），不在这里抛异常。"""
+    bare = re.split(r"[<>=!~\[]", library.strip(), maxsplit=1)[0].strip()
+    try:
+        return normalize_package_name(bare)
+    except ValueError:
+        return bare.lower()
 
 
 def _resolve_dataset_dir(config: SandboxConfig, dataset_id: str) -> Path:
@@ -267,23 +254,14 @@ def _resolve_dataset_dir(config: SandboxConfig, dataset_id: str) -> Path:
     return dataset_dir
 
 
-def _list_files(dataset_dir: Path, files: List[str] | None) -> List[Path]:
-    if files:
-        resolved = []
-        for name in files:
-            file_path = (dataset_dir / name).resolve()
-            if not str(file_path).startswith(str(dataset_dir)):
-                raise ValueError(f"invalid file path: {name}")
-            if not file_path.exists() or not file_path.is_file():
-                raise FileNotFoundError(f"file not found: {name}")
-            resolved.append(file_path)
-        return resolved
-    return [path for path in dataset_dir.iterdir() if path.is_file()]
+def _normalize_dataset_ids(dataset_ids: List[str] | None) -> List[str]:
+    """把请求里的数据集编号清单规整成「去两端空白、去重、保持顺序」的列表。
 
-
-def _normalize_dataset_ids(primary: str, extra: List[str] | None) -> List[str]:
+    请求里只有 dataset_ids 一个清单字段（首项是主数据集），
+    不再有单独的 dataset_id 字段与之合并；空白项与重复项直接丢弃。
+    """
     ids: List[str] = []
-    for ds_id in [primary, *(extra or [])]:
+    for ds_id in dataset_ids or []:
         if not ds_id:
             continue
         cleaned = ds_id.strip()
@@ -300,8 +278,8 @@ def _copy_dataset_file(
 ) -> None:
     """Stage one file as the container user (no root exec, no root chown).
 
-    Delegates to app.container_copy — llm-sandbox's copy_to_runtime ends
-    with a root ``chown -R``, which the non-root container contract
+    Delegates to app.security.container_copy — llm-sandbox's copy_to_runtime
+    ends with a root ``chown -R``, which the non-root container contract
     forbids; see container_copy's module docstring.
     """
     container_copy.copy_file_to_container(session, source, dest_path)
@@ -338,62 +316,9 @@ def _atomic_copy_text_to_runtime(
     )
 
 
-def _copy_runtime_loader_modules(
-    session: SandboxSession,
-    config: SandboxConfig,
-) -> None:
-    """Copy af_dataset_loader helpers into the sandbox execution container."""
-    sandbox_dir = config.workdir.rstrip("/")
-    _exec_checked_argv(
-        session, ["mkdir", "-p", sandbox_dir], "create_sandbox_module_dir"
-    )
-    for filename in SANDBOX_LOADER_FILES:
-        source = APP_DIR / filename
-        if not source.is_file():
-            raise FileNotFoundError(f"sandbox loader module not found: {source}")
-        _copy_dataset_file(session, source, f"{sandbox_dir}/{filename}")
-
-
-def prepare_container_loader_modules(
-    session: SandboxSession,
-    config: SandboxConfig,
-) -> None:
-    """Copy static loader modules once per warm container.
-
-    In the pooled path, concurrent tasks share the same container; copying the
-    same files for every task is redundant and races on /sandbox/*. Copy them
-    once at container warm-up time instead.
-    """
-    _copy_runtime_loader_modules(session, config)
-    logger.info("CONTAINER_LOADER_MODULES_READY container=%s", get_session_container_id(session))
-
-
-def _loader_smoke_check_command(config: SandboxConfig) -> str:
-    """Build a shell command that smoke-imports af_dataset_loader in the sandbox."""
-    workdir = config.workdir.rstrip("/")
-    import_check = (
-        "import sys; "
-        f"sys.path.insert(0, {workdir!r}); "
-        "from af_dataset_loader import load_manifest; "
-        "print('sandbox_loader_ok')"
-    )
-    return (
-        f"set -e\ncd {shlex.quote(workdir)}\n"
-        f"python -c {shlex.quote(import_check)}"
-    )
-
-
-def _smoke_check_loader_modules(
-    session: SandboxSession,
-    config: SandboxConfig,
-    task_id: str,
-) -> None:
-    """Verify copied loader modules are importable without rewriting user code."""
-    _exec_checked_script(
-        session,
-        _loader_smoke_check_command(config),
-        f"loader_smoke_import task={task_id}",
-    )
+# 镜像预装：装载器两个脚本（af_dataset_loader.py / dataset_manifest.py）与
+# 冒烟导入都在任务期删除——它们构建期已预装进运行镜像并经启动期摘要核对；
+# 用户代码经 loaderPythonPath（预装目录）导入，导入名不变。
 
 
 def _log_in_container(
@@ -530,23 +455,19 @@ def _prepare_task_workspace(
     task_id: str,
     config: SandboxConfig,
     dataset_id_list: List[str],
-    files: List[str] | None,
     paths_dataset_csv: str | None = None,
     path_manifest_csv: str | None = None,
-    *,
-    copy_loader_modules: bool = True,
 ) -> str:
-    """Create task-scoped workspace and copy datasets. Returns the task workspace path.
+    """创建任务专属工作区并复制数据集，返回任务工作区路径。
 
-    260808-finance-methodspec-v5 work package D (codex (A) plan 2026-08-08 23:06):
-    the container-global ``<workdir>/runtime-environment.json`` is written once
-    per container by ``initialize_runtime_environment()`` and shared by every
-    task in that container. Sitecustomize.py no longer overrides
-    ``AF_RUNTIME_ENVIRONMENT_FILE`` per task because concurrent tasks would
-    race on the same global sitecustomize.py (and the cleanup path deleted
-    it under their feet). Dynamic-install safety is enforced at config
-    validation time (container_max_concurrency == 1), so concurrent tasks
-    cannot mutate the shared venv out from under each other.
+    需求 02 合入后每个任务新建一次性容器，容器内只有当前任务在运行：
+    ``<workdir>/runtime-environment.json`` 由
+    ``initialize_runtime_environment()`` 在每个容器里写一次，天然只属于
+    当前任务；Sitecustomize.py 也不再按任务覆盖
+    ``AF_RUNTIME_ENVIRONMENT_FILE``。因此不存在多个任务并发读写同一份
+    容器全局运行环境的竞态。实际并发由启动环境变量
+    ``AF_SANDBOX_MAX_CONCURRENCY`` 决定；``container_max_concurrency``
+    不再参与运行时调度，只在创建容器时参与启动配置校验。
     """
     task_workspace = f"{config.workspace_root}/{task_id}"
     task_input = f"{task_workspace}/input"
@@ -636,9 +557,11 @@ def _prepare_task_workspace(
             )
 
         # Copy manifest directories and expanded atomic datasets into task workspace.
+        # files 白名单已删除（Java 侧从未赋值），无 CSV
+        # 时一律把数据集目录里的顶层常规文件整个拷进任务工作区。
         for ds_id in copy_ids:
             dataset_dir = _resolve_dataset_dir(config, ds_id)
-            files_to_copy = _list_files(dataset_dir, files)
+            files_to_copy = [path for path in dataset_dir.iterdir() if path.is_file()]
             dataset_mount = f"{task_input}/{ds_id}"
             _exec_checked_argv(
                 session, ["mkdir", "-p", dataset_mount], "create_dataset_mount"
@@ -653,10 +576,6 @@ def _prepare_task_workspace(
                 elif file_path.name == f"{ds_id}.meta.json":
                     _copy_dataset_file(session, file_path, f"{dataset_mount}/data.meta.json")
             _log_in_container(session, task_id, config, f"dataset_ready dataset={ds_id} files={len(files_to_copy)}")
-
-    if copy_loader_modules:
-        _copy_runtime_loader_modules(session, config)
-        _log_in_container(session, task_id, config, "sandbox_loader_modules_ready")
 
     # 260623-harness-optimization-02: 把 Java 端 AgentRunDatasetRegistry 生成的 run-level CSV 落到 workdir。
     # - paths_dataset.csv：caller 选中的 dataset 子集（sub-snapshot）
@@ -682,9 +601,10 @@ def _prepare_task_workspace(
     # spawning the user child. makedirs/chdir/sys.path for the user child are
     # likewise performed by the wrapper pre-spawn. Removing the per-task write
     # to the global sitecustomize.py eliminates the cross-task race that
-    # cleanup-failure / pool reuse previously exposed (D15 §6 red line 3).
+    # cleanup-failure / shared-container reuse previously exposed
+    # (D15 §6 red line 3).
     # AF_RUNTIME_ENVIRONMENT_FILE is unchanged: still set once per container by
-    # create_sandbox_session and read by every task in that container.
+    # open_task_container and read by every task in that container.
 
     return task_workspace
 
@@ -704,7 +624,7 @@ def _copy_via_csv_source_paths(
       path_manifest.csv: agent_run_manifest_id, manifest_file_path, related_dataset_ids, source_path
 
     行为：
-      - 第 4 列非空行 → 用 source_path 做 _copy_dataset_file（绕过 _resolve_dataset_dir + _list_files）
+      - 第 4 列非空行 → 用 source_path 做 _copy_dataset_file（绕过 _resolve_dataset_dir + 目录展开拷贝）
       - 目的路径 = 第 2 列 placeholder 替换为 task_input
       - sandbox path = `<task_input>/<originalId>/<sortKey>`，filename = sortKey
       - manifest 行统一由 _materialize_agent_run_csvs 物化为 run-level manifest，
@@ -1076,7 +996,7 @@ def _cleanup_task_workspace(
     task_id: str,
     config: SandboxConfig,
 ) -> bool:
-    """Clean up task workspace. Returns True on success, False on failure (container should be recycled)."""
+    """Clean up task workspace. Returns True on success, False on failure (a failed cleanup revokes ``workspace_script_completed_safely``)."""
     task_workspace = f"{config.workspace_root}/{task_id}"
     _log_in_container(session, task_id, config, "cleanup_start")
     try:
@@ -1118,111 +1038,6 @@ def _cleanup_task_workspace(
         return False
 
 
-def validate_dynamic_install_safety(config: SandboxConfig) -> None:
-    """Spec §8 L1019 + codex (A) plan 2026-08-08 23:06 safety invariant.
-
-    finance-methodspec-v5 enforces ``container_max_concurrency == 1`` for
-    every config (regardless of skip_environment_setup). D15 §4.2 (Scenario B)
-    removed the per-task write of AF_TASK_* into the SHARED global
-    ``/sandbox/sitecustomize.py``: those vars now travel inside the
-    task-local wrapper-input.json and the wrapper injects them per-child via
-    Popen(env=...). That eliminates the sitecustomize race as a concurrency
-    blocker. The cmc==1 invariant STILL holds, now driven solely by the
-    dynamic-install venv race described below — lifting cmc>1 is gated by
-    S3B-04 and out of scope for D15.
-
-    Dynamic install (skip_environment_setup=False) mutates the shared venv
-    via ``session.install()``: ``PoolWorker.execution_environment`` is
-    captured once at warm-up and never refreshed, so a second task in the
-    same worker would read the baked environmentId while the container's
-    actual venv had already been mutated by ``session.install()`` from the
-    previous task. To prevent that drift, exactly one task per worker
-    container at a time. Raise ``ConfigurationError`` (with a stable code)
-    if the invariant is violated. Callers that mutate config dynamically
-    (Nacos hot-reload, pool_min_size adjustment, etc.) MUST re-run this
-    check before accepting the new config; failing closed prevents silent
-    throughput drift that would corrupt environment identity under the
-    surface.
-
-    codex 2026-08-08 23:16 (bc11e841 item 2): the original plan only
-    enforced this for skip_environment_setup=False; the per-task bootstrap
-    race (now eliminated by D15 §4.2) required extending it to all configs.
-    The cmc==1 rule continues to apply to ALL SandboxConfig instances
-    because of the venv mutation race alone.
-    """
-    if config.container_max_concurrency != 1:
-        raise ConfigurationError(
-            "CONTAINER_MAX_CONCURRENCY_REQUIRES_ONE: "
-            f"container_max_concurrency={config.container_max_concurrency} "
-            "is not allowed. Dynamic install (skip_environment_setup=False) "
-            "mutates the shared venv via session.install(); "
-            "PoolWorker.execution_environment is captured once at warm-up "
-            "and never refreshed, so a second task in the same worker would "
-            "read a stale environmentId while the container's venv had "
-            "already been mutated. (D15 §4.2 removed the historical "
-            "sitecustomize.py race as a concurrency blocker; lifting cmc>1 "
-            "is gated by S3B-04 and remains out of scope.) Both invariants "
-            "collapse to: one task per worker container at a time."
-        )
-
-
-class ConfigurationError(RuntimeError):
-    """Raised when SandboxConfig violates a finance-methodspec-v5 invariant."""
-
-
-# Container-absolute mount point of a Run's persistent user directory.
-# Deliberately distinct from the per-task control workspace root
-# ({config.workspace_root}/{task_id}) so control artifacts and user data can
-# never share a tree (the payload contract rejects any nesting).
-CONTAINER_PERSISTENT_WORKSPACE_MOUNT = "/sandbox/workspace"
-
-# Fixed uid/gid of the unprivileged task user baked into the runtime image
-# (config.container_user "alphafrog-sandbox"); the persistent directory is
-# owned by it so task containers can write.
-PERSISTENT_WORKSPACE_UID = 10000
-PERSISTENT_WORKSPACE_GID = 10001
-
-
-class WorkspaceMount:
-    """One persistent workspace's container integration.
-
-    host_dir is the trusted-root-resolved directory the deployment mounts;
-    labels carry the full container identity tuple (state-store instance,
-    task, workspace + generation, deployment) persisted BEFORE the container
-    exists so a sweep can two-way-check records against live containers.
-    """
-
-    def __init__(self, host_dir: str, labels: Dict[str, str]) -> None:
-        self.host_dir = host_dir
-        self.labels = dict(labels)
-
-    @property
-    def container_path(self) -> str:
-        return CONTAINER_PERSISTENT_WORKSPACE_MOUNT
-
-
-def _prepare_persistent_workspace_dir(host_dir: str) -> None:
-    """Materialize the workspace directory BEFORE the container exists.
-
-    Docker auto-creates a missing bind source as root, which the uid-10000
-    task user could not write; the service creates it instead with the
-    fixed task-user ownership. The ownership change is best-effort (a
-    less-privileged service logs and continues) — the in-container write
-    probe is the authoritative gate either way: if the directory is not
-    writable by the task user, no child starts.
-    """
-    directory = Path(host_dir)
-    directory.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chown(directory, PERSISTENT_WORKSPACE_UID, PERSISTENT_WORKSPACE_GID)
-    except OSError as error:
-        logger.warning(
-            "WORKSPACE_CHOWN_SKIPPED dir=%s error=%s (write probe decides)",
-            host_dir, error,
-        )
-    os.chmod(directory, 0o755)
-
-
 def _verify_persistent_workspace_writable(
     session: SandboxSession, container_path: str
 ) -> None:
@@ -1236,264 +1051,6 @@ def _verify_persistent_workspace_writable(
     _exec_checked_argv(session, ["rm", "-f", probe], "workspace_write_probe_cleanup")
 
 
-def classify_workspace_container(labels: Dict[str, str], config, store) -> str:
-    """Full-tuple verdict of one live container's labels vs the records.
-
-    Returns "matched" only when EVERY identity element agrees with a
-    persisted record in this state document: the state-store instance
-    UUID and the deployment identity (anything else is "foreign" —
-    another deployment's or another store's container, never touched),
-    a known task id with a persisted container_identity tuple that
-    matches the live labels in BOTH directions, and (for workspace
-    tasks) the workspace id and generation recorded on the task's
-    request. Unknown tasks, missing identities, tampered or
-    wrong-generation labels all answer "mismatched".
-    """
-    task_id = labels.get("com.alphafrog.sandbox.task-id", "")
-    instance = labels.get("com.alphafrog.sandbox.store-instance", "")
-    deployment = labels.get("com.alphafrog.sandbox.deployment-id", "")
-    if instance != store.store_instance_id or deployment != config.deployment_id:
-        return "foreign"
-    if not task_id:
-        return "mismatched"
-    task = store.get(task_id)
-    identity = task.container_identity if task is not None else None
-    if (
-        task is None
-        or not identity
-        or any(identity.get(key) != value for key, value in labels.items()
-              if key.startswith("com.alphafrog.sandbox."))
-    ):
-        return "mismatched"
-    request = task.request
-    if request is not None and request.workspace_id:
-        if (
-            labels.get("com.alphafrog.sandbox.workspace-id")
-            != request.workspace_id
-            or labels.get("com.alphafrog.sandbox.workspace-generation")
-            != (request.workspace_generation or "")
-        ):
-            return "mismatched"
-    return "matched"
-
-
-def reconcile_workspace_containers(config: SandboxConfig, store) -> dict:
-    """Two-way, identity-checked sweep of leftover task containers.
-
-    Runs after the store-side restart recovery (which already terminalized
-    abandoned RUNNING tasks and marked their workspaces dirty). A container
-    is stopped ONLY when its FULL label tuple matches a persisted record in
-    THIS state document — same state-store instance UUID, same deployment
-    identity, same task id, and (workspace tasks) the same workspace id +
-    generation. Everything else is left untouched and reported: another
-    deployment's containers on a shared Docker host, containers carrying
-    only the generic worker labels, and containers whose labels were
-    tampered with. Docker being unreachable propagates to the caller (the
-    service logs an alarm and continues; no workspace is auto-released).
-
-    Returns counters: stopped / matched-left-running / foreign (other
-    deployment or store) / unlabeled-or-mismatched.
-    """
-    client = build_docker_client()
-    candidates = client.containers.list(
-        all=True,
-        filters={"label": "com.alphafrog.role=python-sandbox-worker"},
-    )
-    report = {"stopped": 0, "matched_left_running": 0, "foreign": 0, "mismatched": 0}
-    for container in candidates:
-        labels = container.labels or {}
-        verdict = classify_workspace_container(labels, config, store)
-        if verdict == "foreign":
-            # Never touch another deployment's or another state store's
-            # container, even when every other label looks familiar.
-            report["foreign"] += 1
-            continue
-        if verdict == "mismatched":
-            # Unknown task, identity never persisted, or tampered labels:
-            # report and leave the container alone.
-            report["mismatched"] += 1
-            continue
-        if container.status == "running":
-            try:
-                container.stop(timeout=10)
-            except Exception as error:  # noqa: BLE001 - report and continue
-                logger.error(
-                    "WORKSPACE_SWEEP_STOP_FAILED container=%s error=%s",
-                    container.id, error,
-                )
-                report["matched_left_running"] += 1
-                continue
-        try:
-            container.remove(force=True)
-        except Exception as error:  # noqa: BLE001 - report and continue
-            logger.error(
-                "WORKSPACE_SWEEP_REMOVE_FAILED container=%s error=%s",
-                container.id, error,
-            )
-        report["stopped"] += 1
-    return report
-
-
-def verify_workspace_containers_stopped(config, store, workspace_id: str) -> bool:
-    """Pre-removal container check for the delete flow.
-
-    The directory may only be removed once no LIVE container still binds
-    it. Candidates (containers carrying this workspace's id label) are
-    judged by the SAME full-tuple verdict as the restart sweep:
-    only a container whose labels match a persisted task record of this
-    state document two-for-two — instance, deployment, task id, the
-    task's persisted container identity, and the task's workspace id +
-    generation — is stopped and removed. Unknown task ids, missing or
-    tampered identities and wrong generations mean the live container
-    cannot be attributed to a record here, so the caller keeps the
-    retryable DELETING state instead of deleting the directory blind;
-    Docker being unreachable answers False for the same reason.
-    """
-    try:
-        client = build_docker_client()
-        candidates = client.containers.list(
-            all=False,
-            filters={
-                "label": [
-                    "com.alphafrog.role=python-sandbox-worker",
-                    f"com.alphafrog.sandbox.workspace-id={workspace_id}",
-                ]
-            },
-        )
-    except Exception as error:  # noqa: BLE001 - unreachable daemon = unchecked
-        logger.error(
-            "WORKSPACE_DELETE_CONTAINER_CHECK_UNREACHABLE id=%s error=%s",
-            workspace_id, error,
-        )
-        return False
-    for container in candidates:
-        labels = container.labels or {}
-        verdict = classify_workspace_container(labels, config, store)
-        if verdict != "matched":
-            logger.error(
-                "WORKSPACE_DELETE_CONTAINER_%s id=%s container=%s",
-                verdict.upper(), workspace_id, container.id,
-            )
-            return False
-        try:
-            container.stop(timeout=10)
-            container.remove(force=True)
-        except Exception as error:  # noqa: BLE001 - stop/remove failed = retry
-            logger.error(
-                "WORKSPACE_DELETE_CONTAINER_STOP_FAILED id=%s container=%s"
-                " error=%s",
-                workspace_id, container.id, error,
-            )
-            return False
-    return True
-
-
-def create_sandbox_session(
-    config: SandboxConfig,
-    *,
-    execution_timeout: float | None = None,
-    memory_limit_bytes: int | None = None,
-    container_labels: Dict[str, str] | None = None,
-    binds: Dict[str, str] | None = None,
-) -> SandboxSession:
-    """Create and open one llm-sandbox session.
-
-    The caller owns the returned session and must close it.
-    container_labels merge over the static worker labels (task/container
-    identity); binds maps host directories to container mount points (the
-    persistent workspace bind, rw).
-    """
-    validate_dynamic_install_safety(config)
-    if not config.skip_environment_setup:
-        # Non-root contract (grace review on 874b77ad): llm-sandbox 0.3.33's
-        # session.open() environment_setup() path calls _ensure_ownership,
-        # which execs `chown -R` AS ROOT — and the image's
-        # /sandbox/.sandbox-venv + .sandbox-pip-cache are build-time
-        # root-owned, so dynamic install cannot work as uid 10000 either.
-        # Dynamic install stays supported only with the historical root
-        # container, which this configuration no longer creates.
-        raise ValueError(
-            "AF_SANDBOX_SKIP_ENVIRONMENT_SETUP=false is incompatible with "
-            "the non-root sandbox container (llm-sandbox environment_setup "
-            "execs chown as root and the baked venv is root-owned); the "
-            "supported non-root mode is skip_environment_setup=true"
-        )
-    effective_memory_limit: int | str = memory_limit_bytes or config.memory_limit
-    session_labels = dict(SANDBOX_WORKER_LABELS)
-    if container_labels:
-        session_labels.update(container_labels)
-    runtime_configs = {
-        "mem_limit": effective_memory_limit,
-        "memswap_limit": effective_memory_limit if memory_limit_bytes else config.memswap_limit,
-        "labels": session_labels,
-        # 260817 non-root simplification (frog 9dab5e2d): the container is
-        # CREATED as the unprivileged user (docker --user semantics).  The
-        # user is resolved by the container runtime against the runtime
-        # image's passwd database (alphafrog-sandbox = uid 10000/gid 10001).
-        # Nothing inside the container ever runs as root, which replaced the
-        # old wrapper-side privilege-drop machinery wholesale.
-        "user": config.container_user,
-        # Container-boundary replacements for the two child-side protections
-        # the old drop chain enforced (grace review: non-root uid alone does
-        # not provide them — setuid/file-capability binaries in the image
-        # would remain an escalation path):
-        #   * no-new-privileges  == the old PR_SET_NO_NEW_PRIVS, now applied
-        #     to EVERY process in the container at the kernel level;
-        #   * cap_drop ALL       == the old explicit capset(empty), now the
-        #     container's bounding+effective sets start empty.
-        # Hardcoded on purpose: these are the contract, not deploy knobs —
-        # no environment variable may turn them off.
-        "security_opt": ["no-new-privileges:true"],
-        "cap_drop": ["ALL"],
-        # 260808-finance-methodspec-v5 work package D: contract with package
-        # B/C (ccqwen). The Python finance library reads environmentId from
-        # the read-only task environment file; the file path is communicated
-        # to user code via this env var, set at container creation so all
-        # child processes (including session.run()) inherit it. The file
-        # itself is written below in this function after session.open().
-        "environment": [
-            f"AF_RUNTIME_ENVIRONMENT_FILE={config.workdir.rstrip('/')}/runtime-environment.json",
-        ],
-    }
-    if binds:
-        runtime_configs["volumes"] = {
-            host_dir: {"bind": container_path, "mode": "rw"}
-            for host_dir, container_path in binds.items()
-        }
-    session = SandboxSession(
-        lang="python",
-        image=config.sandbox_image,
-        backend=config.docker_backend,
-        runtime_configs=runtime_configs,
-        workdir=config.workdir,
-        execution_timeout=execution_timeout or config.execution_timeout_seconds,
-        skip_environment_setup=config.skip_environment_setup,
-    )
-    session.open()
-    # Non-root contract, enforced at runtime (grace review): replace
-    # llm-sandbox's root-chown hook with a raiser and guard exec_run against
-    # root requests, so "no root process ever starts in this container" is a
-    # checked fact rather than a code-review promise.  Grace round-3
-    # MUST-FIX 1/3: the container's LIVE identity is verified against the
-    # configured user (uid/gid 0 rejected, numeric specs matched exactly),
-    # and ANY failure in these post-open steps closes the just-started
-    # container before re-raising — the caller cannot reach this local
-    # session, so leaking it here would leak a Docker container.
-    try:
-        container_copy.install_no_root_guards(session)
-        container_copy.verify_container_identity(session, config.container_user)
-    except BaseException:
-        try:
-            session.close()
-        except Exception as close_error:  # noqa: BLE001 - best-effort cleanup
-            logger.warning(
-                "SANDBOX_SESSION_CLOSE_FAILED after non-root contract "
-                "failure: %s", close_error,
-            )
-        raise
-    return session
-
-
 def initialize_runtime_environment(
     config: SandboxConfig,
     session: SandboxSession,
@@ -1502,7 +1059,7 @@ def initialize_runtime_environment(
 ) -> ExecutionEnvironment:
     """Collect runtime environment single-source and push the file INTO the container.
 
-    Called once per container after create_sandbox_session(). The
+    Called once per container after open_task_container(). The
     AF_RUNTIME_ENVIRONMENT_FILE env var was set at container creation to
     ``<workdir>/runtime-environment.json``; this function writes the file
     at that path via the non-root staging path (container_copy → docker
@@ -1516,16 +1073,15 @@ def initialize_runtime_environment(
     drives both the container file and the wire field (single-source
     invariant).
 
-    For non-pool mode, task_id is logged to aid ops correlation. For pool
-    mode, task_id may be None because the same container serves many tasks;
-    the environment is constant per container so the file is logically
-    valid for any task in that container.
+    task_id is logged to aid ops correlation. Every task runs on a fresh
+    container, so the constant-per-container environment is always valid
+    for exactly the one task that container serves.
 
     Spec §8 L1019 + codex 2026-08-08 23:06 (A plan): the file path is the
     container-global ``<workdir>/runtime-environment.json`` set by
-    ``create_sandbox_session``. Per-task sitecustomize overrides were
-    removed because they were racy under pool reuse (concurrent tasks
-    clobbered each other's bootstrap files).
+    ``open_task_container``. Per-task sitecustomize overrides were
+    removed because they were racy when a container served concurrent
+    tasks (they clobbered each other's bootstrap files).
     """
     container_id = get_session_container_id(session)
     env = collect_runtime_environment(container_id=container_id, session=session)
@@ -1556,41 +1112,6 @@ def initialize_runtime_environment(
             container_id, exc,
         )
     return env
-
-
-def get_session_container_id(session: SandboxSession) -> str:
-    """Best-effort container id extraction across llm-sandbox versions."""
-    for attr in ("container_id", "_container_id"):
-        value = getattr(session, attr, None)
-        if value:
-            return str(value)
-    container = getattr(session, "container", None) or getattr(session, "_container", None)
-    if container is not None:
-        value = getattr(container, "id", None) or getattr(container, "short_id", None)
-        if value:
-            return str(value)
-    return "unknown"
-
-
-def smoke_check_session(config: SandboxConfig, session: SandboxSession, container_id: str) -> None:
-    """Verify the warm container has a usable baked runtime.
-
-    With skip_environment_setup=True on a fresh SandboxSession, llm-sandbox
-    executes code with system `python`, not the venv path. Check that actual
-    runner path first, then verify the baked venv compatibility path if present.
-    """
-    import_check = "import numpy, pandas, matplotlib, scipy; print('sandbox runtime ready')"
-    script = f"""
-set -e
-python -c {shlex.quote(import_check)}
-if [ -x {shlex.quote(config.workdir)}/.sandbox-venv/bin/python ]; then
-  {shlex.quote(config.workdir)}/.sandbox-venv/bin/python -c {shlex.quote(import_check)}
-fi
-test -w {shlex.quote(config.workdir)}
-"""
-    _exec_checked_script(
-        session, script, f"ready_check container={container_id}"
-    )
 
 
 def _read_runtime_text(session: SandboxSession, command: str) -> str:
@@ -1767,92 +1288,6 @@ def _harvest_task_artifacts(
             }
         )
     return collected, skipped
-
-
-def _container_oom_killed(container_id: str) -> bool:
-    if not container_id or container_id == "unknown":
-        return False
-    client = None
-    try:
-        import docker
-
-        client = docker.from_env()
-        container = client.containers.get(container_id)
-        container.reload()
-        return bool((container.attrs.get("State") or {}).get("OOMKilled"))
-    except Exception:
-        return False
-    finally:
-        if client is not None:
-            try:
-                client.close()
-            except Exception:
-                pass
-
-
-def verify_completed_task_container(
-    container_id: str, expected_labels: Dict[str, str], *, after_close: bool = False
-) -> bool:
-    """只读核验精确旧容器，绝不停止、删除或按工作区搜索其他任务。
-
-    关闭前必须读到完整身份和明确非 OOM 状态；关闭后只接受停止状态
-    或 Docker 明确报告该完整 ID 不存在。调用方仅在关闭前核验成功时
-    才能把关闭后的不存在作为证据，SDK 吞掉清理异常不影响此检查。
-    """
-    required = {
-        "com.alphafrog.sandbox.store-instance",
-        "com.alphafrog.sandbox.task-id",
-        "com.alphafrog.sandbox.deployment-id",
-        "com.alphafrog.sandbox.workspace-id",
-        "com.alphafrog.sandbox.workspace-generation",
-    }
-    if (
-        not re.fullmatch(r"[0-9a-f]{64}", container_id or "")
-        or set(expected_labels) != required
-        or any(not isinstance(value, str) or not value for value in expected_labels.values())
-    ):
-        return False
-    client = None
-    try:
-        from docker.errors import NotFound
-
-        client = build_docker_client()
-        try:
-            container = client.containers.get(container_id)
-            container.reload()
-        except NotFound:
-            return after_close
-        attrs = container.attrs
-        labels = (attrs.get("Config") or {}).get("Labels") or {}
-        actual_identity = {
-            key: value for key, value in labels.items()
-            if key.startswith("com.alphafrog.sandbox.")
-        }
-        state = attrs.get("State") or {}
-        if (
-            attrs.get("Id") != container_id
-            or actual_identity != expected_labels
-            or labels.get("com.alphafrog.role") != "python-sandbox-worker"
-            or state.get("OOMKilled") is not False
-            or state.get("Restarting") is not False
-        ):
-            return False
-        if after_close:
-            return (
-                state.get("Running") is False
-                and state.get("Status") in {"exited", "dead"}
-                and state.get("Pid") == 0
-            )
-        return state.get("Running") is True and state.get("Status") == "running"
-    except Exception as error:
-        logger.warning("WORKSPACE_TASK_CONTAINER_UNVERIFIED container=%s error=%s", container_id, error)
-        return False
-    finally:
-        if client is not None:
-            try:
-                client.close()
-            except Exception:
-                pass
 
 
 # === work-package-C: §7.1 bounded wrapper production wiring ================
@@ -2071,11 +1506,14 @@ def _stage_bounded_wrapper(
     cancel_marker_path: str | None = None,
     persistent_workspace: str | None = None,
 ) -> str:
-    """Stage the task-local wrapper package, user script and wrapper-input.json.
+    """Stage the user script and wrapper-input.json (只剩这两个文件)。
 
-    Everything lands under ``{task_workspace}`` — no global paths are written,
-    so concurrent tasks in one container can never race on wrapper code.
-    Returns the wrapper-input.json path.
+    The wrapper modules themselves are PREINSTALLED in the runtime image at
+    ``SANDBOX_PLATFORM_DIR`` and are no longer copied per task — the run
+    command imports ``app.bounded_exec_wrapper`` from that directory via
+    PYTHONPATH. Everything staged here still lands under ``{task_workspace}``
+    (no global-path writes), so concurrent tasks in one container can never
+    race on task inputs.  Returns the wrapper-input.json path.
 
     D11 (task #108): ``cancel_marker_path`` is the control path (owned by
     the container's unprivileged user — a same-uid user child CAN delete
@@ -2085,22 +1523,6 @@ def _stage_bounded_wrapper(
     pre-D11 callers.
     """
     workdir = config.workdir.rstrip("/")
-    wrapper_dir = f"{task_workspace}/{WRAPPER_DIR_NAME}"
-    wrapper_pkg_dir = f"{wrapper_dir}/app"
-    _exec_checked_argv(
-        session,
-        ["mkdir", "-p", wrapper_pkg_dir],
-        f"create_wrapper_dir task={task_id}",
-    )
-    for filename in WRAPPER_MODULE_FILES:
-        source = APP_DIR / filename
-        if not source.is_file():
-            raise FileNotFoundError(f"bounded wrapper module not found: {source}")
-        _copy_dataset_file(session, source, f"{wrapper_pkg_dir}/{filename}")
-    _copy_text_to_runtime(
-        session, WRAPPER_BOOTSTRAP_SOURCE, f"{wrapper_dir}/{WRAPPER_BOOTSTRAP_NAME}"
-    )
-
     script_path = f"{task_workspace}/{USER_SCRIPT_FILE_NAME}"
     _copy_text_to_runtime(session, code, script_path)
 
@@ -2109,9 +1531,9 @@ def _stage_bounded_wrapper(
     # of being written into the shared global /sandbox/sitecustomize.py. The
     # wrapper resolves them pre-spawn and injects via Popen(env=...), so task
     # A's env cannot leak to task B even if cleanup of legacy files fails.
-    # loaderPythonPath is the workdir that the legacy sitecustomize used to
-    # prepend to sys.path so user code can import af_dataset_loader etc.;
-    # the wrapper prepends it to the child's PYTHONPATH at spawn.
+    # loaderPythonPath is the directory user code imports the dataset loader
+    # from — it is the PREINSTALLED platform directory in the image
+    # (root-owned, read-only for the task user), not the task workspace.
     metrics_path = f"{task_workspace}/metrics/loader_metrics.jsonl"
     artifact_dir = f"{task_workspace}/artifacts"
     temporary_dir = f"{task_workspace}/tmp"
@@ -2136,7 +1558,7 @@ def _stage_bounded_wrapper(
         "runtimeEnvironmentPath": f"{workdir}/{RUNTIME_ENVIRONMENT_FILE_NAME}",
         "taskWorkspace": task_workspace,
         "taskEnvironment": task_environment,
-        "loaderPythonPath": workdir,
+        "loaderPythonPath": SANDBOX_PLATFORM_DIR,
     }
     if persistent_workspace is not None:
         wrapper_input["persistentWorkspace"] = persistent_workspace
@@ -2160,40 +1582,39 @@ def _wrapper_run_command(
 ) -> str:
     """Build the in-container wrapper invocation.
 
-    D15 §4.2 (Scenario B): the wrapper now receives AF_TASK_* via the
+    镜像预装：包装器从预装目录运行——``PYTHONPATH=<预装目录> <解释器>
+    -m app.bounded_exec_wrapper <wrapper-input.json>``。任务工作区里不再有
+    任务本地的包装器包与引导脚本 run_wrapper.py；``-m`` 之外保持原有
+    ``sh -lc`` 包装与 ``shlex.quote`` 习惯。
+
+    D15 §4.2 (Scenario B): the wrapper receives AF_TASK_* via the
     taskEnvironment field of wrapper-input.json (task-local, never shared)
     and injects them into the user child via Popen(env=...). It also performs
-    makedirs/chdir/sys.path setup itself pre-spawn, so the global
-    /sandbox/sitecustomize.py is no longer written per task.
+    makedirs/chdir/sys.path setup itself pre-spawn.  D15 §4.2.3: the user
+    child's loader path is NOT on the child's PYTHONPATH — the wrapper stages
+    a per-task loader bootstrap under ``{task_workspace}/_bootstrap/`` that
+    inserts ``loaderPythonPath``（即镜像内预装的平台目录）into sys.path
+    AFTER site init, then runs the user script via runpy, so a stale module
+    in a writable directory cannot be auto-imported during site init.
 
-    D15 §4.2.3 (Scenario B) round-2 (codex fe54d9f0 core bug): the user
-    child's sys.path entry for ``{workdir}`` (where af_dataset_loader and
-    other loader modules live) is NO LONGER added by the wrapper via
-    PYTHONPATH env on the child Popen. Putting it on PYTHONPATH would let
-    a stale sitecustomize.py left over in ``{workdir}`` from a previous
-    task be auto-imported by Python's site init phase BEFORE the user
-    script runs, and that stale sitecustomize could overwrite AF_TASK_*
-    back to a previous task's values. Instead, the wrapper stages a
-    per-task loader bootstrap at ``{task_workspace}/_bootstrap/`` that
-    inserts the loader workdir into sys.path AFTER site init finishes,
-    then runs the user script via runpy. PYTHONPATH on this Popen only
-    needs the wrapper's own bootstrap dir (so run_wrapper.py can locate
-    ``app.bounded_exec_wrapper``).
+    ``cd`` 进的是预装目录（root 所有、任务用户只读），不是任务工作区：
+    ``python -m`` 会把当前目录放在 ``sys.path[0]``、优先于 PYTHONPATH，而
+    任务工作区对任务用户可写——当前目录若在那里，工作区里一个带
+    ``__init__.py`` 的 ``app/`` 包就能顶替真正的包装器。包装器自己的全部
+    路径都锚定在绝对路径上（``wrapper-input.json`` 的绝对路径、载荷里的
+    绝对路径；``taskWorkspace`` 必须等于输入文件所在目录，用户子进程的
+    工作目录由 ``Popen(cwd=...)`` 显式指定），不依赖当前目录。
 
     The container itself is created as the unprivileged user (see
-    ``create_sandbox_session``), so the wrapper and the user child simply
+    ``open_task_container``), so the wrapper and the user child simply
     inherit that identity — no identity environment is exported here.
     """
-    workdir = config.workdir.rstrip("/")
-    wrapper_dir = f"{task_workspace}/{WRAPPER_DIR_NAME}"
-    bootstrap = f"{wrapper_dir}/{WRAPPER_BOOTSTRAP_NAME}"
     wrapper_input_path = f"{task_workspace}/{WRAPPER_INPUT_FILE_NAME}"
-    pythonpath = wrapper_dir
     script = (
         "set -e\n"
-        f"cd {shlex.quote(task_workspace)}\n"
-        f"PYTHONPATH={shlex.quote(pythonpath)} {shlex.quote(interpreter)} "
-        f"{shlex.quote(bootstrap)} {shlex.quote(wrapper_input_path)}\n"
+        f"cd {shlex.quote(SANDBOX_PLATFORM_DIR)}\n"
+        f"PYTHONPATH={shlex.quote(SANDBOX_PLATFORM_DIR)} {shlex.quote(interpreter)} "
+        f"-m app.bounded_exec_wrapper {shlex.quote(wrapper_input_path)}\n"
     )
     return _sh_script(script)
 
@@ -2203,23 +1624,17 @@ def _read_capture_from_container(
     task_id: str,
     limits: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Read the wrapper's bounded artifacts back BEFORE cleanup (§7.1 step 7).
+    """把包装器信封解码并在内存里组装成结果字典。
 
-    Wrapper-tail model (P0 fix): the trusted wrapper imported
-    ``capture_reader`` BEFORE spawning the user child, performed the bounded
-    readback IN MEMORY with the four frozen §13 limits after the child
-    exited (codex f86c66f5 / e083e181: every artifact bounded against them
-    BEFORE readback, never trusting artifact self-reported summaries), and
-    emitted the envelope on the wrapper run's OWN stdout.  This function
-    parses the envelope out of that SAME wrapper-run output — there is NO
-    second in-container execution, so after user code exits NOTHING located
-    in the user-writable task workspace is ever executed again.
+    Wrapper-tail 模型：受信任的包装器在 spawn 用户子进程之前就导入了
+    ``capture_reader``（PIN 1），子进程退出、三类内存缓冲定稿后，先核对
+    自身不变量、在内存里按契约 §4.2 拼回报告流，再把三项结果 base64 编码
+    成单个 JSON 信封打到包装器运行自己的 stdout 上。本函数从同一份包装器
+    输出里解析信封——用户代码退出之后，任务工作区里不会再执行任何东西。
 
-    Decodes the envelope into a temporary directory, and hands the files to
-    the fail-closed host-side reader (``read_capture_artifacts``, codex
-    c72db8f6 item 3: presence/byte-length/record-channel consistency/cap
-    re-validation all performed).  ANY inconsistency raises -> the task
-    fails instead of reporting a half-formed finance_record_channel.
+    信封解码后不再落任何宿主机临时目录：``decode_capture_envelope``
+    直接在内存里组装并做失败关闭的校验（摘要形状、stdout/stderr 上限复核）。
+    任何不一致都抛异常——任务失败。
     """
     if wrapper_output.exit_code != 0:
         raise RuntimeError(
@@ -2239,31 +1654,18 @@ def _read_capture_from_container(
             f"capture readback JSON lacks a files object task={task_id}"
         )
 
-    with tempfile.TemporaryDirectory(prefix=f"af-capture-{task_id}-") as temp_dir:
-        for name, encoded in files.items():
-            if name not in CAPTURE_FILE_NAMES:
-                raise RuntimeError(
-                    f"capture readback returned unknown artifact {name!r} "
-                    f"task={task_id}"
-                )
-            if not isinstance(encoded, str):
-                raise RuntimeError(
-                    f"capture artifact {name!r} is not base64 text task={task_id}"
-                )
-            try:
-                payload = base64.b64decode(encoded.encode("ascii"), validate=True)
-            except (ValueError, UnicodeEncodeError) as exc:
-                raise RuntimeError(
-                    f"capture artifact {name!r} is not valid base64 task={task_id}: {exc}"
-                ) from exc
-            (Path(temp_dir) / name).write_bytes(payload)
-        return read_capture_artifacts(
-            temp_dir,
+    try:
+        return decode_capture_envelope(
+            files,
             stdout_max_bytes=limits["stdoutMaxBytes"],
             stderr_max_bytes=limits["stderrMaxBytes"],
             record_channel_max_bytes=limits["recordChannelMaxBytes"],
             record_channel_max_records=limits["recordChannelMaxRecords"],
         )
+    except ValueError as exc:
+        raise RuntimeError(
+            f"capture readback rejected the envelope task={task_id}: {exc}"
+        ) from exc
 
 
 def _run_bounded_wrapper_path(
@@ -2280,13 +1682,12 @@ def _run_bounded_wrapper_path(
     """§7.1 steps 1-2/7-8 production path: install -> stage -> wrapper -> readback.
 
     Returns ``(result, finance_record_channel, phase_timings, cancel_observed)``
-    where ``result`` carries the child's exit code and the reassembled §4.2
-    bounded stdout (ordinary bytes first, then the COMPLETE record
-    lines)/stderr, the channel is the §5.1 snake_case dict built from the
-    capture summary, and ``cancel_observed`` is True iff the wrapper OBSERVED
-    the D11 cancel marker and, because of it, killed its own child process
-    group (d6841a2e rule 2 — the only evidence that justifies CANCELED for a
-    task whose child was actually running).
+    where ``result`` carries the child's exit code and the bounded stdout/
+    stderr, ``finance_record_channel`` is always ``None`` (finance JSON stays
+    on stdout; the HTTP field is left unset), and ``cancel_observed`` is True
+    iff the wrapper OBSERVED the D11 cancel file and, because of it, killed
+    its own child process group (d6841a2e rule 2 — the only evidence that
+    justifies CANCELED for a task whose child was actually running).
     """
     # §13/codex f86c66f5: validate the frozen snapshot FIRST — before
     # interpreter resolution or any session interaction — so the runner never
@@ -2350,10 +1751,10 @@ def _run_bounded_wrapper_path(
         stderr=decode_capture_text(artifacts["stderr_bytes"]),
     )
     # D11 (task #108): the wrapper's own observation flag, re-validated like
-    # every other summary field by read_capture_artifacts (bool type, part of
-    # the frozen 14-key shape).  False when the marker was never observed —
-    # including the rule-3 case where the child finished before the stop
-    # took effect and kept its genuine result.
+    # every other summary field by decode_capture_envelope (bool type).
+    # False when the cancel file was never observed — including the rule-3
+    # case where the child finished before the stop took effect and kept
+    # its genuine result.
     cancel_observed = bool(artifacts["summary"].get("cancelObserved", False))
     completion = json.loads(output.stdout).get("completion")
     if completion is not None:
@@ -2372,7 +1773,7 @@ def _run_bounded_wrapper_path(
             and not cancel_observed
             and 0 <= result.exit_code < 124
         )
-    return result, artifacts["channel"], phase_timings, cancel_observed
+    return result, None, phase_timings, cancel_observed
 
 
 # === end work-package-C =====================================================
@@ -2382,10 +1783,8 @@ def run_in_open_session(
     config: SandboxConfig,
     session: SandboxSession,
     task_id: str,
-    dataset_id: str,
     dataset_ids: List[str] | None,
     code: str,
-    files: List[str] | None,
     libraries: List[str] | None,
     timeout_seconds: float | None,
     *,
@@ -2393,8 +1792,6 @@ def run_in_open_session(
     path_manifest_csv: str | None = None,
     queue_wait_ms: int | None = None,
     container_id: str | None = None,
-    pool_enabled: bool = True,
-    prepare_loader_modules: bool = True,
     resource_class: str = "STANDARD",
     usage_sampling_interval_millis: int | None = None,
     effective_output_limits: Dict[str, Any] | None = None,
@@ -2405,17 +1802,10 @@ def run_in_open_session(
 ) -> dict:
     """Run one task inside an already-open session.
 
-    The caller owns the container lifecycle. This function returns
-    container_recycled=True when the caller should destroy and replace it.
-
-    P0-5 (codex 5777cda8): whenever the task went through the bounded
-    wrapper path (``effective_output_limits`` frozen), the container is
-    ALWAYS recycled — ``container_recycled=True`` with
-    ``recycle_reason=RECYCLE_REASON_SECURITY_FLOOR`` — regardless of
-    success, failure or dynamic install (one-task-per-container security
-    floor; supersedes the earlier conditional recycle).
+    每任务一个全新容器（P0-5 一任务一容器安全底线）：调用方负责容器生命
+    周期——本函数返回后由调用方关闭并销毁容器，容器绝不在任务之间复用。
     """
-    dataset_id_list = _normalize_dataset_ids(dataset_id, dataset_ids)
+    dataset_id_list = _normalize_dataset_ids(dataset_ids)
     timeout = timeout_seconds or config.execution_timeout_seconds
     requested_libraries = [lib.strip() for lib in (libraries or []) if lib and lib.strip()]
     install_libraries = [
@@ -2429,8 +1819,6 @@ def run_in_open_session(
     timings: Dict[str, float] = {}
     timings["queue_wait_ms"] = queue_wait_ms if queue_wait_ms is not None else 0
     result = None
-    container_recycled = False
-    recycle_reason: str | None = None
     actual_container_id = container_id or get_session_container_id(session)
     collector = SandboxResourceUsageCollector(
         resource_class,
@@ -2452,12 +1840,13 @@ def run_in_open_session(
     # path — an exception is never cancellation evidence, d6841a2e rule 4).
     cancel_observed = False
     # Spec §8 L1019 + Kimi rework 2026-08-08: when this task actually installs
-    # non-preinstalled packages, re-collect the runtime environment after the
-    # install so the task's HTTP execution_environment field reflects the
-    # post-install state. Pool container reuse across tasks otherwise leaves
-    # residual installs polluting the next task's environment identity if we
-    # only sample at container warm-up time. Effective env falls back to the
-    # caller-supplied baked env if re-collection fails or no install happened.
+    # non-preinstalled packages, publish the runtime environment again after
+    # the install so the task's HTTP execution_environment field is produced
+    # by the same code path as the pre-install one. 环境事实来自启动期核对的
+    # 镜像标签（不扫描容器），所以动态装进容器的包不会出现在事实里：这条
+    # 路径上把 inventory_complete 置为 False，如实告诉下游「托管清单之外还有
+    # 包」。Effective env falls back to the caller-supplied baked env if
+    # collection fails or no install happened.
     post_install_environment: ExecutionEnvironment | None = None
 
     finance_record_channel: Dict[str, Any] | None = None
@@ -2467,9 +1856,7 @@ def run_in_open_session(
     collected_artifacts: List[Dict[str, Any]] | None = None
     skipped_artifacts: List[Dict[str, Any]] | None = None
     task_workspace = f"{config.workspace_root}/{task_id}"
-    # P0-5: the floor keys off the SELECTED path (frozen limits present), so
-    # a task that fails mid-preparation is recycled exactly like a task that
-    # ran to completion — the bounded path is single-use, period.
+    # 有界包装器路径（冻结 limits 在场）才会建控制目录、要求持久工作区。
     bounded_path_selected = effective_output_limits is not None
     if persistent_workspace is not None and not bounded_path_selected:
         # The persistent-workspace child cwd is a WRAPPER contract: without
@@ -2487,10 +1874,8 @@ def run_in_open_session(
             task_id,
             config,
             dataset_id_list,
-            files,
             paths_dataset_csv=paths_dataset_csv,
             path_manifest_csv=path_manifest_csv,
-            copy_loader_modules=prepare_loader_modules,
         )
         timings["workspace_prepare_ms"] = int((time.monotonic() - t_workspace_start) * 1000)
 
@@ -2498,7 +1883,8 @@ def run_in_open_session(
         # collected by initialize_runtime_environment() once per container and
         # pushed into the container-global <workdir>/runtime-environment.json.
         # All tasks in the same container read the same file (concurrent
-        # tasks are forbidden via validate_dynamic_install_safety), so we do
+        # tasks are forbidden via validate_dynamic_install_safety, enforced
+        # at container creation inside app.security), so we do
         # NOT re-collect or re-write the file per task.
         #
         # Spec §8 L1019 (Kimi rework + codex (A) plan 2026-08-08 23:06):
@@ -2516,11 +1902,12 @@ def run_in_open_session(
 
         _log_in_container(session, task_id, config, "script_start")
         t_run_start = time.monotonic()
-        _smoke_check_loader_modules(session, config, task_id)
+        # 镜像预装：装载器冒烟导入已删除——装载器构建期预装并经启动期
+        # 摘要核对（verify_runtime_image_platform），任务期不再重复验证。
         if install_libraries:
             # Phase 1: dynamic install via llm-sandbox's install(). Failure
-            # raises; pool worker must close session and not reuse the
-            # partially-mutated venv for the next task.
+            # raises; the container is destroyed after this run and never
+            # reused, so the next task always starts on a fresh one.
             try:
                 t_install_start = time.monotonic()
                 session.install(install_libraries)
@@ -2530,31 +1917,28 @@ def run_in_open_session(
             except Exception as install_exc:
                 # Spec §8 L1019 + codex 2026-08-08 23:06 (A plan): session.install
                 # already mutated the container's shared venv. If we silently
-                # fall back, the next task in this worker inherits a partial
-                # install set whose environmentId disagrees with what HTTP
-                # records. Mark the container for recycling so the pool
-                # scheduler retires this worker and the next task gets a
-                # fresh baked container.
-                container_recycled = True
-                recycle_reason = "post_install_install_failed"
+                # fall back, the recorded environmentId would disagree with
+                # the actual container state — fail the task instead.
                 logger.error(
                     "RUNTIME_ENVIRONMENT_POST_INSTALL_INSTALL_FAILED "
                     "task=%s libraries=%s error=%s",
                     task_id, install_libraries, install_exc,
                 )
                 raise
-            # Phase 2: re-collect the actual post-install package set inside
-            # the container and push it to the SAME container-global path
-            # initialize_runtime_environment wrote (so user code reads the new
-            # file via the AF_RUNTIME_ENVIRONMENT_FILE env var set at container
-            # creation). Any failure (collect OR copy) raises; the pool worker
-            # observes container_recycled=True and retires the worker so the
-            # next task gets a fresh baked container.
+            # Phase 2: collect the runtime environment again and push it to
+            # the SAME container-global path initialize_runtime_environment
+            # wrote (so user code reads the new file via the
+            # AF_RUNTIME_ENVIRONMENT_FILE env var set at container creation).
+            # collect_runtime_environment 不与容器交互、返回的是启动期核对的
+            # 镜像标签事实；这里把 inventory_complete 置为 False（动态安装
+            # 让托管清单之外多了包），environment_id 不含这个布尔值、不受影响。
+            # Any failure (collect OR copy) raises and fails the task; the
+            # container is never reused after the run.
             try:
                 t_post_install_start = time.monotonic()
                 recollected_environment = collect_runtime_environment(
                     container_id=actual_container_id, session=session,
-                )
+                ).model_copy(update={"inventory_complete": False})
                 container_env_path = os.path.join(
                     config.workdir.rstrip("/"), "runtime-environment.json",
                 )
@@ -2571,11 +1955,13 @@ def run_in_open_session(
                 logger.info(
                     "RUNTIME_ENVIRONMENT_POST_INSTALL_RECOLLECT task=%s "
                     "installed=%s environment_id=%s baked_environment_id=%s "
+                    "inventory_complete=%s source=image-labels "
                     "container_path=%s elapsed_ms=%s",
                     task_id, install_libraries,
                     recollected_environment.environment_id,
                     execution_environment.environment_id
                     if execution_environment is not None else "-",
+                    recollected_environment.inventory_complete,
                     container_env_path,
                     timings["post_install_recollect_ms"],
                 )
@@ -2583,9 +1969,7 @@ def run_in_open_session(
                 # Spec §8 L1019 + codex 2026-08-08 23:06 (A plan): the install
                 # above already changed the venv. If collect OR copy fails,
                 # the recorded environmentId would not match the actual
-                # container state; recycling is mandatory, not optional.
-                container_recycled = True
-                recycle_reason = "post_install_collect_or_write_failed"
+                # container state — fail the task instead of running it.
                 logger.error(
                     "RUNTIME_ENVIRONMENT_POST_INSTALL_COLLECT_OR_WRITE_FAILED "
                     "task=%s libraries=%s error=%s",
@@ -2600,20 +1984,15 @@ def run_in_open_session(
                 # above propagates and session.run() is NOT called.
                 result = session.run(code, libraries=None, timeout=timeout)
                 # Spec §8 L1019 + codex (A) plan 2026-08-08 23:06: session.install()
-                # mutated the shared venv in this container. Even on a successful
-                # run the worker must NOT serve another task because that next task
-                # would inherit the polluted venv while PoolWorker.execution_environment
-                # still holds the baked snapshot — the recorded environmentId
-                # would then disagree with the actual container state.
-                # Mark the container for recycling unconditionally; the pool worker's
-                # _on_job_done observes container_recycled=True and drains the worker
-                # so the next task gets a fresh baked container.
-                container_recycled = True
-                recycle_reason = "post_install_pollution"
+                # mutated the shared venv in this container, so the recorded
+                # post-install environmentId is the only honest one for this
+                # run. The container is destroyed after the run and never
+                # reused, so the mutated venv dies with it — 留下这条日志只为
+                # 让运维看到本任务做过动态安装。
                 logger.info(
                     "RUNTIME_ENVIRONMENT_POST_INSTALL_POLLUTION task=%s "
-                    "installed=%s recycle_reason=%s",
-                    task_id, install_libraries, recycle_reason,
+                    "installed=%s",
+                    task_id, install_libraries,
                 )
             else:
                 # No dynamic install: just run user code; libraries=[] is a no-op
@@ -2650,7 +2029,7 @@ def run_in_open_session(
             task_id,
             config,
             f"script_end exit_code={result.exit_code} stdout_len={len(result.stdout or '')} stderr_len={len(result.stderr or '')} "
-            f"wrapper={'on' if finance_record_channel is not None else 'off'}",
+            f"wrapper={'on' if bounded_path_selected else 'off'}",
         )
         # D11 (task #108): an observed cancel is its own exit reason; the
         # child's real exit code and captured bytes stay untouched in the
@@ -2675,7 +2054,7 @@ def run_in_open_session(
         timings.setdefault("script_run_ms", int((time.monotonic() - t_run_start) * 1000) if "t_run_start" in locals() else 0)
         logger.error("Task %s timed out: %s", task_id, e)
         _flush_container_log(session, task_id, config)
-        _log_in_container(session, task_id, config, "script_timeout recycle=timeout")
+        _log_in_container(session, task_id, config, "script_timeout")
     except Exception as e:
         execution_error = e
         exit_reason = "EXECUTION_ERROR"
@@ -2689,7 +2068,7 @@ def run_in_open_session(
         )
         artifact_bytes_written = _read_runtime_size(session, task_workspace + "/artifacts")
         temporary_bytes_written = _read_task_temporary_bytes(session, task_workspace)
-        oom_killed = _container_oom_killed(actual_container_id)
+        oom_killed = container_was_oom_killed(actual_container_id)
         # D11 (task #108): an OBSERVED cancel keeps the CANCELED exit reason
         # even if the container also shows an OOM mark — the cancellation is
         # the evidenced terminal cause (the OOM mark may be stale/container-
@@ -2737,29 +2116,12 @@ def run_in_open_session(
             cleanup_ok = _cleanup_task_workspace(session, task_id, config)
             # D11 (task #108): remove this task's control dir alongside its
             # workspace.  The root dir itself is reused across tasks; only
-            # the task subdir goes.  A failed cleanup recycles the container
-            # (single-use policy) but never changes the task outcome — the
-            # marker write window is over by now.
+            # the task subdir goes.  清理失败不改变任务结果（marker 写入窗口
+            # 到这里已经关闭），只撤销 workspace_script_completed_safely。
             if bounded_path_selected:
                 if not _cleanup_task_control_dir(session, task_id):
                     control_cleanup_ok = False
-                    container_recycled = True
-                    if recycle_reason is None:
-                        recycle_reason = RECYCLE_REASON_CONTROL_CLEANUP_FAILED
         timings["workspace_cleanup_ms"] = int((time.monotonic() - t_cleanup_start) * 1000)
-        if not cleanup_ok:
-            container_recycled = True
-            # Preserve a more specific reason (post-install install/collect/write
-            # failure) over the generic cleanup_failed; both still recycle, but
-            # the operator can act on the root cause.
-            if recycle_reason is None:
-                recycle_reason = "cleanup_failed"
-        if bounded_path_selected:
-            # P0-5 security floor (codex 5777cda8): ALWAYS recycle after a
-            # bounded-path task.  This reason supersedes cleanup_failed —
-            # both demand recycling; the floor names the policy.
-            container_recycled = True
-            recycle_reason = RECYCLE_REASON_SECURITY_FLOOR
         resource_usage = collector.finish(
             container_id=actual_container_id,
             queue_wait_millis=int(timings.get("queue_wait_ms", 0)),
@@ -2804,15 +2166,17 @@ def run_in_open_session(
         else execution_environment
     )
 
-    primary_mount = f"{config.workdir}/input/{dataset_id}"
+    # 主数据集的输出目录：有主数据集（dataset_ids 首项）才拼
+    # <workdir>/input/<主数据集>，没有就给空串——存储包的合成结果本来
+    # 就用空串，不再拼出 ".../input/None" 这种占位路径。
+    primary_mount = (
+        f"{config.workdir}/input/{dataset_id_list[0]}" if dataset_id_list else ""
+    )
     logger.info(
-        "Sandbox task=%s container=%s pool_enabled=%s %s recycled=%s recycle_reason=%s",
+        "Sandbox task=%s container=%s %s",
         task_id,
         actual_container_id,
-        pool_enabled,
         " ".join(f"{k}={v}" for k, v in timings.items()),
-        container_recycled,
-        recycle_reason or "none",
     )
 
     return {
@@ -2828,12 +2192,10 @@ def run_in_open_session(
         "stderr": result.stderr or "",
         "dataset_dir": primary_mount,
         "timings": timings,
-        "container_recycled": container_recycled,
-        "recycle_reason": recycle_reason,
         "container_id": actual_container_id,
         "resource_usage": resource_usage.model_dump(mode="json"),
-        # §5.1 write path: the snake_case channel built from the capture
-        # summary, or None when the run did not go through the wrapper.
+        # HTTP schema keeps this optional field; the wrapper no longer
+        # intercepts finance JSON, so the field stays unset (None).
         "finance_record_channel": finance_record_channel,
         # D11 (task #108): wrapper-observed cancellation evidence (d6841a2e
         # rule 2).  False on the legacy path and every error path; the store
@@ -2865,10 +2227,8 @@ def run_in_open_session(
 def run_in_sandbox(
     config: SandboxConfig,
     task_id: str,
-    dataset_id: str,
     dataset_ids: List[str] | None,
     code: str,
-    files: List[str] | None,
     libraries: List[str] | None,
     timeout_seconds: float | None,
     *,
@@ -2884,24 +2244,18 @@ def run_in_sandbox(
 ) -> dict:
     timeout = timeout_seconds or config.execution_timeout_seconds
     t0 = time.monotonic()
-    binds: Dict[str, str] | None = None
-    if workspace_mount is not None:
-        # BEFORE the container exists: the host directory must be there with
-        # task-user ownership (docker would auto-create it as root).
-        _prepare_persistent_workspace_dir(workspace_mount.host_dir)
-        binds = {workspace_mount.host_dir: workspace_mount.container_path}
     t_create_start = time.monotonic()
-    session = create_sandbox_session(
+    container = open_task_container(
         config,
+        task_id=task_id,
+        workspace_mount=workspace_mount,
         execution_timeout=timeout,
         memory_limit_bytes=memory_limit_bytes,
-        container_labels=workspace_mount.labels if workspace_mount else None,
-        binds=binds,
     )
     container_create_ms = int((time.monotonic() - t_create_start) * 1000)
-    container_id = get_session_container_id(session)
+    container_id = container.container_id
+    session = container.session
     result: dict | None = None
-    identity_verified = False
     # 260808-finance-methodspec-v5 work package D: single-source env collection.
     # The same ExecutionEnvironment instance drives the workdir file (written
     # here), the AF_RUNTIME_ENVIRONMENT_FILE env var (set at container
@@ -2910,8 +2264,9 @@ def run_in_sandbox(
     #
     # codex 2026-08-08 23:28 (msg 0d67cf11) init fail-closed lifecycle:
     # ``initialize_runtime_environment`` MUST run inside the same
-    # ``try/finally session.close()`` as run_in_open_session, otherwise an init
-    # collect/copy failure raises and the just-created session/container leaks.
+    # ``try/finally container.close(...)`` as run_in_open_session, otherwise
+    # an init collect/copy failure raises and the just-created session/
+    # container leaks.
     try:
         if workspace_mount is not None:
             # Write probe as the container's unprivileged user BEFORE any
@@ -2931,17 +2286,14 @@ def run_in_sandbox(
             config,
             session,
             task_id,
-            dataset_id,
             dataset_ids,
             code,
-            files,
             libraries,
             timeout_seconds,
             paths_dataset_csv=paths_dataset_csv,
             path_manifest_csv=path_manifest_csv,
             queue_wait_ms=queue_wait_ms,
             container_id=container_id,
-            pool_enabled=False,
             resource_class=resource_class,
             effective_output_limits=effective_output_limits,
             execution_environment=execution_environment,
@@ -2955,39 +2307,17 @@ def run_in_sandbox(
         timings["container_create_ms"] = container_create_ms
         timings["total_duration_ms"] = int((time.monotonic() - t0) * 1000)
         logger.info(
-            "Sandbox task=%s container=%s pool_enabled=False container_create_ms=%s total_duration_ms=%s",
+            "Sandbox task=%s container=%s container_create_ms=%s total_duration_ms=%s",
             task_id,
             container_id,
             container_create_ms,
             timings["total_duration_ms"],
         )
-        if workspace_mount is not None and result.get("workspace_script_completed_safely") is True:
-            identity_verified = verify_completed_task_container(
-                container_id, workspace_mount.labels,
-            )
         return result
     finally:
-        close_ok = True
-        try:
-            session.close()
-        except Exception as error:
-            # 脚本已完成时保留真实结果；关闭失败只取消工作区继续资格。
-            if result is None or workspace_mount is None:
-                raise
-            close_ok = False
-            logger.warning("WORKSPACE_TASK_CONTAINER_CLOSE_FAILED task=%s container=%s error=%s",
-                           task_id, container_id, error)
+        # 容器销毁、关闭前后核验与 WORKSPACE_TASK_SAFE_TO_CONTINUE /
+        # WORKSPACE_TASK_CONTAINER_CLOSE_FAILED 两条日志都在 TaskContainer.close
+        # 里（容器运行与安全包）；主干只取回「工作区可继续使用」标志挂到结果上。
+        workspace_safe_to_continue = container.close(task_result=result)
         if result is not None:
-            result["workspace_safe_to_continue"] = (
-                close_ok
-                and identity_verified
-                and workspace_mount is not None
-                and verify_completed_task_container(
-                    container_id, workspace_mount.labels, after_close=True,
-                )
-            )
-            if result["workspace_safe_to_continue"]:
-                logger.info(
-                    "WORKSPACE_TASK_SAFE_TO_CONTINUE task=%s container=%s",
-                    task_id, container_id,
-                )
+            result["workspace_safe_to_continue"] = workspace_safe_to_continue

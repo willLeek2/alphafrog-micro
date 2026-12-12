@@ -9,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 覆盖 {@link FinanceMethodKnowledgeCatalog} 对方法知识目录的解析。
+ * 覆盖 {@link FinanceMethodKnowledgeCatalog} 对方法知识正文的解析。
  */
 class FinanceMethodKnowledgeCatalogTest {
 
@@ -23,12 +23,12 @@ class FinanceMethodKnowledgeCatalogTest {
         Optional<FinanceMethodKnowledgeCatalog.KnowledgeEntry> entry =
                 catalog.resolve(cagr.getMethodId(), cagr.getVersion(), cagr.getSpecDigest());
         assertTrue(entry.isPresent());
-        assertEquals("agent_guides/finance_method_knowledge.md", entry.get().document());
+        assertEquals("finance/method-knowledge/v1/cagr.md", entry.get().document());
         assertEquals("#finance-growth-cagr", entry.get().section());
     }
 
     @Test
-    void shouldResolveAllThreeMethods() {
+    void shouldResolveAllEighteenMethods() {
         FinanceMethodSpecCatalog specCatalog = new FinanceMethodSpecCatalog(objectMapper);
         for (FinanceMethodSpec spec : specCatalog.listAll()) {
             Optional<FinanceMethodKnowledgeCatalog.KnowledgeEntry> entry =

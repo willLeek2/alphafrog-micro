@@ -4,10 +4,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
-import world.willfrog.agent.platform.service.SearchEvidenceJudgeService;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
@@ -16,7 +17,8 @@ import world.willfrog.agent.tools.dataset.ManifestWriter;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
@@ -28,12 +30,14 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
 /**
  * 对外 API 目录（LangchainToolCatalogService）与运行时共享构建路径的一致性契约测试。
  */
+@ExtendWith(PromptAuthorityTestingExtension.class)
 class LangchainToolCatalogServiceConsistencyTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -43,7 +47,8 @@ class LangchainToolCatalogServiceConsistencyTest {
     private RagTools ragTools;
     private SearchTools searchTools;
     private PythonSandboxTools pythonSandboxTools;
-    private SqlQueryTools sqlQueryTools;
+    private DatasetQueryTools datasetQueryTools;
+    private MarketDbQueryTools marketDbQueryTools;
     private ListMyDataTool listMyDataTool;
     private PromoteDatasetTool promoteDatasetTool;
     private LoadToolGuideTool loadToolGuideTool;
@@ -60,9 +65,10 @@ class LangchainToolCatalogServiceConsistencyTest {
                 objectMapper
         );
         ragTools = new RagTools(objectMapper);
-        searchTools = new SearchTools(objectMapper, mock(SearchEvidenceJudgeService.class));
+        searchTools = new SearchTools(objectMapper);
         pythonSandboxTools = new PythonSandboxTools(objectMapper);
-        sqlQueryTools = new SqlQueryTools(objectMapper);
+        datasetQueryTools = new DatasetQueryTools(objectMapper);
+        marketDbQueryTools = new MarketDbQueryTools(objectMapper);
         listMyDataTool = new ListMyDataTool(objectMapper);
         promoteDatasetTool = new PromoteDatasetTool(objectMapper);
         loadToolGuideTool = new LoadToolGuideTool(objectMapper);
@@ -73,7 +79,8 @@ class LangchainToolCatalogServiceConsistencyTest {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,
@@ -93,7 +100,8 @@ class LangchainToolCatalogServiceConsistencyTest {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,
@@ -107,7 +115,7 @@ class LangchainToolCatalogServiceConsistencyTest {
         assertEquals(runtimeNames, apiNames,
                 "API 目录应与运行时 builder 在能力门控全开时的结果一致");
         assertEquals(AgentToolRegistry.declaredToolNames(), apiNames,
-                "API 全量视图应包含注册表全部 30 个声明");
+                "API 全量视图应包含注册表全部 31 个声明");
     }
 
     @Test
@@ -165,7 +173,7 @@ class LangchainToolCatalogServiceConsistencyTest {
 
         assertTrue(apiNames.contains("resolveFinanceMethods"),
                 "API 目录应始终包含 resolveFinanceMethods");
-        assertTrue(apiNames.contains("checkParallelLimits"),
-                "API 目录应包含 canonical 覆盖后的 checkParallelLimits");
+        assertFalse(apiNames.contains("checkParallelLimits"),
+                "API 目录不应再包含已删除的 checkParallelLimits");
     }
 }

@@ -53,8 +53,7 @@ class NodeWorkItemMapperBindingTest {
             List.of("runId", "planGeneration", "nodeId", "nodeAttempt", "segmentSequence");
     private static final List<String> TRANSITION_STATEMENTS = List.of(
             "claim", "handOverClaim", "startExecution", "commitSegmentResult",
-            "suspendForToolJob", "promoteToolJobResumable", "commitResumedToolJobResult",
-            "requeueInterruptedToolJob", "requeueAbandonedClaim", "reportExecutionFailure",
+            "requeueAbandonedClaim", "reportExecutionFailure",
             "renewLease", "cancel", "markStale");
 
     private Configuration configuration;
@@ -210,20 +209,31 @@ class NodeWorkItemMapperBindingTest {
                 .containsExactlyElementsOf(NodeDispatchDeferReason.allWireValues());
     }
 
+    /**
+     * 库里的约束比代码枚举宽：代码只保留一个可执行版本，约束还要放得下历史行。
+     *
+     * <p>已下线版本的行仍然躺在库里，收窄约束会让这些行连读都读不出来。历史行由执行层识别后
+     * 安全跳过，不在数据库这一层删除。反过来，枚举里出现的每个版本都必须被约束放行，
+     * 否则新写的行会在入库时被挡住。</p>
+     */
     @Test
-    void migrationSchedulerVersionCheckMatchesEnum() {
-        List<String> expected = List.of(SchedulerVersion.values()).stream().map(Enum::name).toList();
+    void migrationSchedulerVersionCheckKeepsEveryLiveVersionAndStillAcceptsHistoricalRows() {
+        List<String> expected = java.util.Arrays.stream(SchedulerVersion.values()).map(Enum::name).toList();
         String workItemScript =
                 readLastMigrationContaining("alphafrog_agent_run_work_item_scheduler_version_check");
         assertThat(MigrationScripts.constraintValues(workItemScript,
                 "alphafrog_agent_run_work_item_scheduler_version_check"))
-                .as("工作项表的调度器版本约束应与枚举取值一致（含后续迁移的宽化）")
-                .containsExactlyElementsOf(expected);
+                .as("工作项表的约束必须放行代码里每个可执行版本")
+                .containsAll(expected)
+                .as("历史行的取值继续留在约束里，不能为了收窄枚举把它们变成读不出来的数据")
+                .contains("LEGACY", "DUAL_POOL_V1");
         String runScript = readLastMigrationContaining("alphafrog_agent_run_scheduler_version_check");
         assertThat(MigrationScripts.constraintValues(runScript,
                 "alphafrog_agent_run_scheduler_version_check"))
-                .as("Run 表的调度器版本约束应与枚举取值一致（含后续迁移的宽化）")
-                .containsExactlyElementsOf(expected);
+                .as("Run 表的约束必须放行代码里每个可执行版本")
+                .containsAll(expected)
+                .as("历史行的取值继续留在约束里")
+                .contains("LEGACY", "DUAL_POOL_V1");
     }
 
     @Test
@@ -373,44 +383,6 @@ class NodeWorkItemMapperBindingTest {
         assertThat(stale).as("标过期带上下文版本与控制版本").contains("contextVersion", "runControlVersion");
     }
 
-    @Test
-    void longToolTransitionsFenceRunAnchorAndClaimEpoch() {
-        String suspend = sql("suspendForToolJob");
-        assertThat(suspend)
-                .contains("owner_run.status = 'WAITING_TOOL_JOB'")
-                .contains("'{workItemClaimEpoch}'")
-                .contains("wi.claim_epoch = ?");
-
-        String promote = sql("promoteToolJobResumable");
-        assertThat(promote)
-                .contains("WITH run_locked AS")
-                .contains("item_locked AS")
-                .contains("FOR UPDATE")
-                .contains("run_advanced AS")
-                .contains("status = 'EXECUTING'")
-                .contains("state = 'RESUMABLE'")
-                .contains("EXISTS (SELECT 1 FROM run_advanced)");
-        assertThat(promote.indexOf("run_locked AS"))
-                .as("推进与提交必须统一为先锁 Run、再锁工作项")
-                .isLessThan(promote.indexOf("item_locked AS"));
-
-        String commit = sql("commitResumedToolJobResult");
-        assertThat(commit)
-                .contains("WITH run_locked AS")
-                .contains("FOR UPDATE")
-                .contains("item_committed AS")
-                .contains("state = 'RESULT_COMMITTED'")
-                .contains("tool_job_anchor_json = '{}'::jsonb")
-                .contains("'{resumeState}' = 'DUAL_POOL_READY'")
-                .contains("'{workItemClaimEpoch}')::int < ?");
-
-        String requeue = sql("requeueInterruptedToolJob");
-        assertThat(requeue)
-                .contains("state IN ('CLAIMED', 'EXECUTING')")
-                .contains("state = 'RESUMABLE'")
-                .contains("'{workItemClaimEpoch}')::int < ?");
-    }
-
     private String sql(String id) {
         return normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
                 .getSqlSource().getBoundSql(dummyParams(id)).getSql());
@@ -422,9 +394,10 @@ class NodeWorkItemMapperBindingTest {
                 NodeWorkItemState.terminalWireValues().stream().map(v -> "'" + v + "'").toList());
         for (String id : List.of("listUnfinishedByRun", "listUnfinishedBySchedulerVersion",
                 "countUnfinished", "countUnfinishedByRun", "countUnfinishedBySchedulerVersion",
+                "countUnfinishedByDeployment",
                 "listUnfinishedByRunSchedulerVersion", "countUnfinishedByRunSchedulerVersion",
-                "listUnfinishedByRunSchedulerVersionForDeployment",
-                "countUnfinishedByRunSchedulerVersionForDeployment")) {
+                "listUnfinishedByRunSchedulerVersionInScope",
+                "countUnfinishedByRunSchedulerVersionInScope")) {
             String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
                     .getSqlSource().getBoundSql(dummyParams(id)).getSql());
             assertThat(sql).as(id + " 未完成的范围就是「不在终态里」")
@@ -443,7 +416,8 @@ class NodeWorkItemMapperBindingTest {
     @Test
     void columnsAreAliasedWhenTheQueryJoinsTheRunTable() {
         for (String id : List.of("listUnfinishedByRunSchedulerVersion",
-                "listUnfinishedByRunSchedulerVersionForDeployment")) {
+                "listUnfinishedByRunSchedulerVersionInScope",
+                "scanUnreleasedExitedCandidates")) {
             String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
                     .getSqlSource().getBoundSql(dummyParams(id)).getSql());
             assertThat(sql).as(id + " 连了 Run 主表，才需要这条保护").contains("JOIN alphafrog_agent_run");
@@ -476,7 +450,7 @@ class NodeWorkItemMapperBindingTest {
                 .contains("expires_at > CURRENT_TIMESTAMP");
         assertThat(insert).as("父 Run 那一层：调度器版本、计划代际、控制版本逐项相等")
                 .contains("FROM alphafrog_agent_run owner_run")
-                .contains("owner_run.scheduler_version = COALESCE(?, 'DUAL_POOL_V1')")
+                .contains("owner_run.scheduler_version = COALESCE(?, 'DUAL_POOL_V2')")
                 .contains("owner_run.plan_generation = ?")
                 .contains("owner_run.run_control_version = ?");
         assertThat(insert).as("父 Run 还得停在能接着跑的状态上：与 requeueAbandonedClaim 用的是同一份清单")
@@ -492,8 +466,8 @@ class NodeWorkItemMapperBindingTest {
     void globalDispatchScanIsOneCandidateSetOrderedByDispatchRotation() {
         String sql = normalized(configuration.getMappedStatement(NAMESPACE + ".scanClaimableAcrossDualPool")
                 .getSqlSource().getBoundSql(dummyParams("scanClaimableAcrossDualPool")).getSql());
-        assertThat(sql).as("双池家族的版本列在同一份候选里，不是每种版本各扫一次")
-                .contains("scheduler_version IN ('DUAL_POOL_V1', 'DUAL_POOL_V2')")
+        assertThat(sql).as("派发扫描只取第二版的分段")
+                .contains("scheduler_version = 'DUAL_POOL_V2'")
                 .doesNotContain("scheduler_version = ?");
         assertThat(sql).as("只取到期可领取的分段")
                 .contains("state IN ('RUNNABLE', 'RESUMABLE')")
@@ -502,6 +476,67 @@ class NodeWorkItemMapperBindingTest {
                 .contains("ORDER BY COALESCE((SELECT c.dispatch_served_round");
         assertThat(sql).as("还没有协调资格记录的图按 0 处理，不因此被跳过")
                 .contains("), 0)");
+    }
+
+    /**
+     * 退出额度对账的候选扫描：退出依据只剩租约列，状态范围仍是四种终态加两种挂起状态，
+     * 并且限本部署、本泳道。
+     *
+     * <p>租约为空是合法凭据：挂起链两条语句与从等待中取消都会把租约写成空值，只等「租约已到期」
+     * 会让这些行永远扫不出来。状态范围收窄成「仍非终态」同样会让终态里泄漏的额度没有归还路径。
+     * 这两件事在只跑单测的机器上看不出来，所以按渲染出来的 SQL 逐项核。</p>
+     */
+    @Test
+    void exitedCandidateScanUsesTheLeaseColumnAndStaysInsideThisDeployment() {
+        String id = "scanUnreleasedExitedCandidates";
+        String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
+                .getSqlSource().getBoundSql(dummyParams(id)).getSql());
+        assertThat(sql).as("四种终态加两种挂起状态，一条都不能少")
+                .contains("wi.state IN ('RESULT_COMMITTED', 'EXECUTION_FAILED', 'CANCELED', 'STALE', "
+                        + "'WAITING', 'RESUMABLE')");
+        assertThat(sql).as("退出依据是租约列：按服务端时钟已到期，或为空")
+                .contains("(wi.lease_expires_at IS NULL OR wi.lease_expires_at <= CURRENT_TIMESTAMP)");
+        assertThat(sql).as("只归还 CONFIRMED 的 ACTIVE_NODE 额度，操作编号带旧领取代际")
+                .contains("o.operation_id = 'active-node:' || wi.id || ':' || wi.claim_epoch")
+                .contains("o.kind = 'ACTIVE_NODE' AND o.state = 'CONFIRMED'");
+        assertThat(sql).as("限本部署、本泳道，写法与 listTerminalRunIdsWithUnfinishedWork 一致")
+                .contains("JOIN alphafrog_agent_run r ON r.id = wi.run_id")
+                .contains("r.deployment_id = ?")
+                .contains("r.lane_tag IS NULL");
+
+        Map<String, Object> laneParams = dummyParams(id);
+        laneParams.put("laneTag", "lane-a");
+        String laneSql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
+                .getSqlSource().getBoundSql(laneParams).getSql());
+        assertThat(laneSql).as("泳道非空时按泳道相等过滤，不再取空泳道的行")
+                .contains("r.lane_tag = ?")
+                .doesNotContain("r.lane_tag IS NULL");
+    }
+
+    /**
+     * 按部署与泳道计的未完成数：连接运行表过滤部署，泳道为空时只取空泳道，非空时按相等过滤。
+     *
+     * <p>背压探针与容量判定都读这一条，泳道条件漏掉就会把别的泳道的未完成项算进来，
+     * 「一侧打满不影响另一侧」在读数上就看不出来。</p>
+     */
+    @Test
+    void unfinishedCountStaysInsideThisDeploymentAndLane() {
+        String id = "countUnfinishedByDeployment";
+        String sql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
+                .getSqlSource().getBoundSql(dummyParams(id)).getSql());
+        assertThat(sql).as("连接运行表并按部署过滤")
+                .contains("JOIN alphafrog_agent_run r ON r.id = wi.run_id")
+                .contains("r.deployment_id = ?");
+        assertThat(sql).as("泳道为空时只取空泳道的行")
+                .contains("r.lane_tag IS NULL");
+
+        Map<String, Object> laneParams = dummyParams(id);
+        laneParams.put("laneTag", "lane-a");
+        String laneSql = normalized(configuration.getMappedStatement(NAMESPACE + "." + id)
+                .getSqlSource().getBoundSql(laneParams).getSql());
+        assertThat(laneSql).as("泳道非空时按泳道相等过滤")
+                .contains("r.lane_tag = ?")
+                .doesNotContain("r.lane_tag IS NULL");
     }
 
     // ===== 参数绑定 =====
@@ -576,7 +611,7 @@ class NodeWorkItemMapperBindingTest {
             case "runId" -> "run-1";
             case "nodeId" -> "node-1";
             case "claimedBy", "newOwner" -> "worker-1";
-            case "schedulerVersion" -> SchedulerVersion.DUAL_POOL_V1.name();
+            case "schedulerVersion" -> SchedulerVersion.DUAL_POOL_V2.name();
             case "deploymentId" -> "stable";
             case "deploymentGenerationId" -> "gen-1";
             case "laneTag" -> null;

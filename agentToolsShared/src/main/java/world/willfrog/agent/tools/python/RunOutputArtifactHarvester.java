@@ -5,14 +5,16 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import world.willfrog.agent.platform.artifact.AgentRunArtifact;
+import world.willfrog.agent.platform.artifact.AgentRunArtifactPersister;
 import world.willfrog.agent.platform.artifact.PersistentArtifactRegistry;
+import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.storage.AgentStoragePaths;
 import world.willfrog.alphafrogmicro.sandbox.idl.CollectedArtifactFile;
 import world.willfrog.alphafrogmicro.sandbox.idl.SkippedArtifactFile;
 import world.willfrog.alphafrogmicro.sandbox.idl.TaskResultResponse;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -25,7 +27,7 @@ import java.util.zip.GZIPInputStream;
  * 014-new-03：把沙箱收割回传的交付文件落盘并幂等登记为 run_output 运行产物。
  *
  * <p>三个终态出口共用这一个实现：生产同步路径（terminalSideEffect 回调）、等待组
- * 接回路径（TerminalFormatContextFactory）、挂起恢复路径（ToolJobFinalizer，与
+ * 接回路径（TerminalFormatContextFactory）、挂起恢复路径（WaitMemberResultReceiver，与
  * finance 同位处理）。任何一步失败只 warn 跳过该文件，不影响任务结果——与惰性
  * 注册（AgentArtifactService）的降级语义一致。</p>
  */
@@ -48,6 +50,9 @@ public class RunOutputArtifactHarvester {
 
     @Autowired(required = false)
     private AgentRunMapper agentRunMapper;
+
+    @Autowired(required = false)
+    private AgentRunArtifactPersister agentRunArtifactPersister;
 
     /** 收割登记 TTL：normal/admin 两档 retention 取长档 ×24 小时（配置键与惰性注册先例一致）。 */
     @Value("${agent.artifact.retention-days.normal:7}")
@@ -105,16 +110,17 @@ public class RunOutputArtifactHarvester {
         long ttlHours = runOutputTtlHours();
         // 落盘根必须位于 artifactRoot 内（登记表 external 路径校验只认这个根），
         // 目录按任务身份分层：同 run 不同任务的同名文件互不覆盖。
-        Path taskDir = agentStoragePaths.artifactRoot().toAbsolutePath().normalize()
-                .resolve(RUN_OUTPUT_ARTIFACT_TYPE).resolve(runId).resolve(taskId);
+        Path artifactRoot = agentStoragePaths.artifactRoot().toAbsolutePath().normalize();
+        Path taskDir = artifactRoot.resolve(RUN_OUTPUT_ARTIFACT_TYPE).resolve(runId).resolve(taskId);
+        String toolCallId = firstNonBlank(AgentContext.getToolCallId(), null);
         for (CollectedArtifactFile collected : result.getCollectedArtifactsList()) {
-            harvestOneFile(runId, owner, taskId, collected, taskDir, ttlHours);
+            harvestOneFile(runId, owner, taskId, toolCallId, collected, artifactRoot, taskDir, ttlHours);
         }
     }
 
-    /** 单个收割文件：解压 → 校验大小与哈希 → 落盘 → 幂等登记；任一步失败只 warn 跳过该文件。 */
-    private void harvestOneFile(String runId, String userId, String taskId,
-                                CollectedArtifactFile collected, Path taskDir, long ttlHours) {
+    /** 单个收割文件：解压 → 校验大小与哈希 → 落盘 → 幂等登记 Redis → 写入主库；任一步失败只 warn 跳过该文件，写库失败不影响收割成功。 */
+    private void harvestOneFile(String runId, String userId, String taskId, String toolCallId,
+                                CollectedArtifactFile collected, Path artifactRoot, Path taskDir, long ttlHours) {
         String filename = collected.getFilename();
         if (!isSafeArtifactFileName(filename)) {
             log.warn("收割产物文件名不是纯文件名（拒绝路径分隔符），跳过: runId={} taskId={} filename={}",
@@ -164,10 +170,55 @@ public class RunOutputArtifactHarvester {
             log.info("收割产物已登记: runId={} taskId={} filename={} path={} ttlHours={}",
                     runId, taskId, filename, target, ttlHours);
         } catch (Exception registrationFailure) {
-            ModelSendBlocks.rethrowIfBlocked(registrationFailure);
             log.warn("收割产物登记失败（不影响任务结果）: runId={} taskId={} filename={} err={}",
                     runId, taskId, filename, registrationFailure.getMessage());
         }
+        persistHarvestedFile(runId, userId, taskId, toolCallId, filename, artifactRoot, target, raw, actualSha256);
+    }
+
+    /**
+     * 落盘成功后把元数据写入主库。相对路径只相对 artifactRoot。写库失败只记警告，
+     * 文件已经在磁盘上，Redis 登记路径也不回滚。
+     */
+    private void persistHarvestedFile(String runId, String userId, String taskId, String toolCallId,
+                                      String filename, Path artifactRoot, Path target,
+                                      byte[] raw, String checksum) {
+        if (agentRunArtifactPersister == null) {
+            log.warn("收割产物主库写入接线缺失，本次只保留落盘: runId={} taskId={} filename={}",
+                    runId, taskId, filename);
+            return;
+        }
+        try {
+            String relativePath = relativeToArtifactRoot(artifactRoot, target);
+            AgentRunArtifact row = AgentRunArtifact.builder()
+                    .artifactId(AgentRunArtifact.stableArtifactId(runId, taskId, filename))
+                    .runId(runId)
+                    .userId(userId)
+                    .taskId(taskId)
+                    .toolCallId(blankToNull(toolCallId))
+                    .artifactType(AgentRunArtifact.TYPE_RUN_OUTPUT)
+                    .filename(filename)
+                    .relativePath(relativePath)
+                    .contentType(AgentRunArtifact.contentTypeForFilename(filename))
+                    .sizeBytes((long) raw.length)
+                    .checksum(checksum)
+                    .source(AgentRunArtifact.SOURCE_SANDBOX_HARVEST)
+                    .build();
+            agentRunArtifactPersister.persist(row);
+        } catch (Exception persistFailure) {
+            log.warn("收割产物写入主库失败（不影响任务结果）: runId={} taskId={} filename={} err={}",
+                    runId, taskId, filename, persistFailure.getMessage());
+        }
+    }
+
+    /** 相对路径只用正斜杠，且必须落在 artifactRoot 之内。 */
+    static String relativeToArtifactRoot(Path artifactRoot, Path target) {
+        Path relative = artifactRoot.relativize(target.toAbsolutePath().normalize());
+        String path = relative.toString().replace('\\', '/');
+        if (path.isBlank() || path.startsWith("..") || path.startsWith("/")) {
+            throw new IllegalArgumentException("artifact path is not relative to artifactRoot");
+        }
+        return path;
     }
 
     /**
@@ -183,7 +234,6 @@ public class RunOutputArtifactHarvester {
             AgentRun run = agentRunMapper.findById(runId);
             return run == null ? null : run.getUserId();
         } catch (Exception lookupFailure) {
-            ModelSendBlocks.rethrowIfBlocked(lookupFailure);
             log.warn("查询 Run 归属用户失败: runId={} err={}", runId, lookupFailure.getMessage());
             return null;
         }
@@ -237,7 +287,6 @@ public class RunOutputArtifactHarvester {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes == null ? new byte[0] : bytes);
             return java.util.HexFormat.of().formatHex(digest);
         } catch (Exception impossible) {
-            ModelSendBlocks.rethrowIfBlocked(impossible);
             throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
     }
@@ -247,5 +296,9 @@ public class RunOutputArtifactHarvester {
             return a;
         }
         return b;
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value;
     }
 }

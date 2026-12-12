@@ -3,7 +3,6 @@ package world.willfrog.agent.tools.python;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.tools.prompt.ProducerPromptTexts;
 import world.willfrog.agent.platform.prompt.TerminalResultPromptTexts;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.langchain4j.agent.tool.Tool;
 import jakarta.annotation.PostConstruct;
@@ -15,7 +14,6 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.artifact.PersistentArtifactRegistry;
 import world.willfrog.agent.platform.dataanalysis.*;
-import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapterRegistry;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobAdapters;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobObservability;
@@ -26,40 +24,30 @@ import world.willfrog.agent.tools.sandboxjob.SandboxToolJobLifecycle;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
-import world.willfrog.agent.platform.finance.FinanceRecordChannelConfigLoader;
-import world.willfrog.agent.platform.finance.FinanceRecordChannelProcessor;
-import world.willfrog.agent.platform.finance.FinanceRecordDecoder;
-import world.willfrog.agent.platform.finance.FinanceRecordExtractionRequest;
-import world.willfrog.agent.platform.finance.FinanceRecordExtractionResult;
-import world.willfrog.agent.platform.finance.FinanceRecordProcessingException;
 import world.willfrog.agent.platform.finance.FinanceToolResultFormatter;
 import world.willfrog.agent.platform.debug.DebugObservabilityService;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
-import world.willfrog.agent.platform.service.PythonRiskReviewService;
 import world.willfrog.agent.platform.wait.WaitGroupMemberExecutionContext;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
-import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
-import world.willfrog.agent.tools.finance.FinanceResultModelAdapter;
 import world.willfrog.agent.workflow.AgentRunDatasetCsvWriter;
 import world.willfrog.agent.workflow.AgentRunDatasetEntry;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.AgentRunDatasetSnapshot;
 import world.willfrog.agent.workflow.DatasetPersistedEvent;
 import world.willfrog.agent.tools.datafrog.DataFrogObjectClient;
+import world.willfrog.agent.tools.datafrog.PlatformObjectContentCache;
+import world.willfrog.agent.tools.datafrog.PlatformObjectRestoreException;
+import world.willfrog.agent.tools.datafrog.PlatformObjectRunFiles;
 import world.willfrog.agent.tools.dataset.DatasetEntryMetadataReader;
 import world.willfrog.agent.tools.dataset.RunLevelIdResolver;
 import world.willfrog.alphafrogmicro.sandbox.idl.*;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 
 import com.google.protobuf.util.JsonFormat;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -96,20 +84,13 @@ public class PythonSandboxTools {
      */
     private static final int DATA_ANALYSIS_ATTEMPT = 1;
 
-    /**
-     * 平台数据对象标识前缀（014-data-04）：dataset_ids 里 ds_ 前缀 token 走平台对象分支，
-     * 纯数字 token 走原 run 级编号路径；两套标识互不混用。
-     */
-    private static final String PLATFORM_OBJECT_ID_PREFIX = "ds_";
     /** 平台对象 CSV 副本的持久化登记 TTL（小时）：与 DatasetRegistry 既有口径一致，12h。 */
     private static final long PLATFORM_OBJECT_ARTIFACT_TTL_HOURS = 12L;
-    /** 平台对象名做文件名的长度上限（防超长名打爆文件系统）。 */
-    private static final int PLATFORM_OBJECT_NAME_MAX_CHARS = 64;
 
     /**
-     * 写给模型的完整说明只维护在 classpath 权威文件里。
-     * {@code @Tool} 不再放正文：LangChain4j 反射只要方法签名，目录构建时再覆盖成权威正文。
-     * 文件缺失或为空时加载直接失败，不再在 Java 里放第二份说明。
+     * 写给模型的完整说明从进程默认集合读取。
+     * {@code @Tool} 不再放正文：LangChain4j 反射只要方法签名，目录构建时再覆盖成生效正文。
+     * 默认集合尚未读取或该工具缺少正文时加载直接失败，不再在 Java 里放第二份说明。
      */
     public static String loadToolDescription() {
         return ToolDescriptionTexts.require("executePython");
@@ -140,6 +121,10 @@ public class PythonSandboxTools {
     @Autowired(required = false)
     private DataFrogObjectClient dataFrogObjectClient;
 
+    /** 平台对象本地缓存：挂载时按 (objectId, version, contentChecksum) 复用已落盘 CSV。 */
+    @Autowired(required = false)
+    private PlatformObjectContentCache platformObjectContentCache;
+
     /** 014-data-04：平台对象 CSV 经 DatasetPersistedEvent 登记进当前 run（与取数工具同一入口）。 */
     @Autowired(required = false)
     private ApplicationEventPublisher eventPublisher;
@@ -151,18 +136,10 @@ public class PythonSandboxTools {
     /**
      * 014-new-03：收割产物落盘与幂等登记的公共实现。三个终态出口共用：
      * 本类的 terminalSideEffect 回调、TerminalFormatContextFactory、
-     * ToolJobFinalizer 挂起恢复路径；可选注入，纯单元测试未接 Spring 时为 null。
+     * WaitMemberResultReceiver 的挂起恢复路径；可选注入，纯单元测试未接 Spring 时为 null。
      */
     @Autowired(required = false)
     private RunOutputArtifactHarvester runOutputArtifactHarvester;
-
-    /**
-     * 014-data-04：平台对象 CSV 落盘根。与取数工具 dataset 共用同一存储根
-     * （agent.tools.market-data.dataset.database-fetched-path），沙箱 runner 能直接按
-     * source_path cp，沙箱服务与 Dubbo 契约零改动。
-     */
-    @Value("${agent.tools.market-data.dataset.database-fetched-path:/data/database_fetched}")
-    private String platformObjectStorageRoot;
 
     @Autowired
     private AgentRunMapper agentRunMapper;
@@ -174,34 +151,16 @@ public class PythonSandboxTools {
     private DebugObservabilityService debugObservabilityService;
 
     @Autowired(required = false)
-    private DataAnalysisCapacityService dataAnalysisCapacityService;
-
-    @Autowired(required = false)
     private WaitGroupStore waitGroupStore;
 
     @Autowired(required = false)
     private DataAnalysisCapacityProperties dataAnalysisCapacityProperties;
 
     @Autowired(required = false)
-    private PythonSandboxDispatchStore pythonSandboxDispatchStore;
-
-    @Autowired
-    private PythonRiskReviewService pythonRiskReviewService;
-
-    @Autowired(required = false)
     private ToolJobFaultInjector toolJobFaultInjector;
 
     @Autowired(required = false)
     private DataAnalysisTerminalRecorder dataAnalysisTerminalRecorder;
-
-    @Autowired(required = false)
-    private FinanceRecordChannelConfigLoader financeRecordChannelConfigLoader;
-
-    @Autowired(required = false)
-    private FinanceRecordChannelProcessor financeRecordChannelProcessor;
-
-    @Autowired(required = false)
-    private FinanceResultModelAdapter financeResultModelAdapter;
 
     private final FinanceToolResultFormatter financeToolResultFormatter;
 
@@ -210,15 +169,6 @@ public class PythonSandboxTools {
 
     @Value("${sandbox.runtime-environment-version:python-sandbox-v1}")
     private String runtimeEnvironmentVersion = "python-sandbox-v1";
-
-    /**
-     * 生产环境的安全开关，默认 false。容量组件接线不完整时直接拒绝创建，
-     * 不允许悄悄降级到不带容量管理的老创建路径（老路径没有名额预留、
-     * 没有 operationId，重复请求无法去重）。只允许在明确标注的非生产
-     * 测试夹具里打开，绝不能指向生产网关。
-     */
-    @Value("${sandbox.create.allow-legacy-without-capacity:false}")
-    private boolean allowLegacyWithoutCapacity = false;
 
     /**
      * 014-new-03：收割开关开启时的单文件收割上限（字节）。与下载侧上限同一配置键、
@@ -271,23 +221,26 @@ public class PythonSandboxTools {
             synchronized (this) {
                 current = sandboxJobAdapters;
                 if (current == null) {
+                    PythonSandboxJobRequestAdapter requestAdapter = new PythonSandboxJobRequestAdapter();
+                    SandboxJobObservability observability = observability();
+                    PythonSandboxJobRunnerAdapter runnerAdapter =
+                            new PythonSandboxJobRunnerAdapter(pythonSandboxService, observability);
                     current = new SandboxJobAdapters(
-                            new PythonSandboxJobRequestAdapter(),
-                            new PythonSandboxJobRunnerAdapter(pythonSandboxService, observability()),
-                            new PythonSandboxJobResultAdapter(financeToolResultFormatter, financeResultModelAdapter, terminalPromptTexts),
+                            requestAdapter,
+                            runnerAdapter,
+                            new PythonSandboxJobResultAdapter(financeToolResultFormatter, terminalPromptTexts),
                             new PythonSandboxJobMeteringAdapter(objectMapper),
                             (context, terminal) -> {
                                 // 014-new-03：等待组成员接回路径（WaitMemberResultReceiver 拉到
                                 // 终态结果之后）在这里收割产物；成员身份由持久上下文显式传入。
-                                // 收割先于 finance：finance 失败会抛出阻断格式化，产物落袋不受它影响。
                                 if (runOutputArtifactHarvester != null) {
                                     runOutputArtifactHarvester.harvest(context.runId(), context.userId(),
                                             (TaskResultResponse) terminal.nativePayload());
                                 }
-                                return extractFinanceIfPresent(
-                                        context.runId(), context.userId(), context.todoId(), context.toolCallId(),
-                                        terminal.statusName(), (TaskResultResponse) terminal.nativePayload());
-                            });
+                                return null;
+                            },
+                            new PythonSandboxJobPort(pythonSandboxService, requestAdapter, runnerAdapter,
+                                    observability));
                     sandboxJobAdapters = current;
                 }
             }
@@ -320,26 +273,9 @@ public class PythonSandboxTools {
     /** 生命周期框架的共享依赖束：每次调用现组，字段的可空语义与既有 null 检查一致。 */
     private SandboxToolJobLifecycle.LifecycleDeps lifecycleDeps() {
         return new SandboxToolJobLifecycle.LifecycleDeps(
-                pythonSandboxDispatchStore, dataAnalysisCapacityService, dataAnalysisTerminalRecorder,
+                dataAnalysisTerminalRecorder,
                 waitGroupStore, toolJobFaultInjector, observability(), objectMapper,
                 POLL_INTERVAL_MS, DAG_LEASE_RENEW_AHEAD_MILLIS, fastPathMs);
-    }
-
-    /**
-     * finance 记录通道是 executePython 的自有终态副作用；框架在结果格式化前回调这里。
-     * 014-new-03：同一回调里先做收割产物落袋（生产同步/DAG 阻塞路径的收割挂钩点），
-     * 再处理 finance——收割失败只记 warn 不抛出，finance 的失败语义保持原样；
-     * 反过来把收割放 finance 之后，会让 finance 异常连带丢掉本可落袋的产物。
-     */
-    private SandboxToolJobLifecycle.TerminalSideEffect terminalSideEffect() {
-        return (runId, identity, anchor, view) -> {
-            if (runOutputArtifactHarvester != null) {
-                runOutputArtifactHarvester.harvest(runId, AgentContext.getUserId(),
-                        (TaskResultResponse) view.nativePayload());
-            }
-            return processFinanceResult(
-                    runId, identity, anchor, view.statusName(), (TaskResultResponse) view.nativePayload());
-        };
     }
 
     /** 每次工具调用都按当前 Run 的持久快照读取，避免热配置改变旧 Run 的磁盘语义。 */
@@ -353,7 +289,7 @@ public class PythonSandboxTools {
         }
         DeploymentIdentity identity = deploymentIdentityProvider.current();
         AgentRun run = agentRunMapper.findByIdForDeployment(
-                runId, identity.deploymentId(), identity.generationId());
+                runId, identity.deploymentId(), identity.laneTag());
         if (run == null) {
             throw new IllegalStateException("当前部署找不到 Python 调用所属的 Run");
         }
@@ -393,7 +329,7 @@ public class PythonSandboxTools {
         try {
             DeploymentIdentity identity = deploymentIdentityProvider.current();
             AgentRun run = agentRunMapper.findByIdForDeployment(
-                    runId, identity.deploymentId(), identity.generationId());
+                    runId, identity.deploymentId(), identity.laneTag());
             if (run == null || run.getExt() == null || run.getExt().isBlank()) {
                 return false;
             }
@@ -403,7 +339,6 @@ public class PythonSandboxTools {
             }
             return ext.path("generate_artifacts").asBoolean(false);
         } catch (Exception readFailure) {
-            ModelSendBlocks.rethrowIfBlocked(readFailure);
             log.warn("读取 Run 的产物开关失败，按未开启处理: runId={} err={}", runId, readFailure.getMessage());
             return false;
         }
@@ -411,11 +346,11 @@ public class PythonSandboxTools {
 
     /**
      * LangChain4j 暴露给 LLM 的五参数入口；参数名与权威说明中的字段一一对应。
-     * 方法上的 {@code @Tool} 不再带正文，目录构建时会覆盖成权威文件。
+     * 方法上的 {@code @Tool} 不再带正文，目录构建时会覆盖成进程默认集合正文。
      */
     @Tool
     public String executePython(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
-        return executePythonPrompt(code, dataset_ids, manifest_ids, libraries, timeout_seconds).text();
+        return executePythonInternal(code, dataset_ids, manifest_ids, libraries, timeout_seconds);
     }
 
     /**
@@ -424,7 +359,7 @@ public class PythonSandboxTools {
      * 分别在各自编号空间中解析，不会再按旧逻辑串行混查。
      */
     public String executePython(String code, String dataset_ids, String libraries, Integer timeout_seconds) {
-        return executePythonPrompt(code, dataset_ids, null, libraries, timeout_seconds).text();
+        return executePythonInternal(code, dataset_ids, null, libraries, timeout_seconds);
     }
 
     /**
@@ -440,16 +375,9 @@ public class PythonSandboxTools {
      * 返回值始终是 JSON 字符串：{@code ok=true} 时 {@code data} 含 stdout/stderr 等字段；
      * {@code ok=false} 时 {@code error.code} 标识失败类型，{@code error.details} 附带结构化上下文。
      */
-    public PromptText executePythonPrompt(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
-        return executePythonInternal(code, dataset_ids, manifest_ids, libraries, timeout_seconds);
-    }
-
-    public PromptText executePythonPrompt(String code, String dataset_ids, String libraries, Integer timeout_seconds) {
-        return executePythonPrompt(code, dataset_ids, null, libraries, timeout_seconds);
-    }
-
-    private PromptText executePythonInternal(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
+    private String executePythonInternal(String code, String dataset_ids, String manifest_ids, String libraries, Integer timeout_seconds) {
         long toolStartMs = System.currentTimeMillis();
+        List<java.nio.file.Path> pinnedCachePaths = new ArrayList<>();
         try {
             long prepareStartMs = System.currentTimeMillis();
 
@@ -457,22 +385,6 @@ public class PythonSandboxTools {
             // LLM 可能传入逗号分隔数字，也可能传入 JSON 数组形态（如 "[1, 3]"），统一经 parseDatasetIds 规范化。
             String[] parsedDatasetNumbers = parseDatasetIds(dataset_ids);
             String[] parsedManifestNumbers = parseDatasetIds(manifest_ids);
-            // 014-data-04 两套标识分流：ds_ 前缀 token 是 DataFrog 平台数据对象，走平台对象分支；
-            // 其余 token 维持原 run 级编号语义不动。混传（数字 + ds_）支持，任一 ds_ 解析/校验
-            // 失败则整个调用结构化失败，不创建沙箱任务。
-            String[] runLevelDatasetTokens = new String[parsedDatasetNumbers.length];
-            int runLevelTokenCount = 0;
-            List<String> platformObjectIds = new ArrayList<>();
-            for (String token : parsedDatasetNumbers) {
-                if (token != null && token.startsWith(PLATFORM_OBJECT_ID_PREFIX)) {
-                    if (!platformObjectIds.contains(token)) {
-                        platformObjectIds.add(token);
-                    }
-                } else {
-                    runLevelDatasetTokens[runLevelTokenCount++] = token;
-                }
-            }
-            String[] numericDatasetTokens = java.util.Arrays.copyOf(runLevelDatasetTokens, runLevelTokenCount);
 
             // --- 第二阶段：读取当前 agent 运行的 registry 快照 ---
             // dataset_ids 与 manifest_ids 均为当前 agent 运行内的局部编号（由 listMyData 分配），
@@ -523,8 +435,11 @@ public class PythonSandboxTools {
             List<Map<String, Object>> illegalDatasetRefs = new ArrayList<>();
             List<Map<String, Object>> illegalManifestRefs = new ArrayList<>();
 
-            resolveRunLevelNumbers(numericDatasetTokens, registry, runId, "dataset",
-                    resolvedDatasets, illegalDatasetRefs, false);
+            RunLevelIdResolver.FlexibleIdResolution flexibleDatasets =
+                    RunLevelIdResolver.resolveFlexibleIds(
+                            parsedDatasetNumbers, registry, runId, "dataset", false);
+            resolvedDatasets.addAll(flexibleDatasets.resolved());
+            illegalDatasetRefs.addAll(flexibleDatasets.illegal());
             resolveRunLevelNumbers(parsedManifestNumbers, registry, runId, "manifest",
                     resolvedManifests, illegalManifestRefs, true);
 
@@ -539,16 +454,15 @@ public class PythonSandboxTools {
                         details);
             }
 
-            // --- 第二阶段附加：ds_ 平台数据对象解析（014-data-04）---
-            // 拉全量 part 过 content_checksum 校验（fail-closed）→ parquet 转 CSV（对象名.csv）→
-            // 经 DatasetPersistedEvent 登记为本 run 条目（来源 platform_object）。此后与 run 级
-            // 数据集同链路：originalId 汇总进 originalIdsToMount、路径映射 CSV 加一行
-            // （沙箱内文件名 = 对象名.csv）。挂载顺序：数字 token 条目在前，ds_ 条目按入参顺序随后。
-            if (!platformObjectIds.isEmpty()) {
+            // 尚未挂载的 ds_ 走平台对象本地缓存；已在本 run 登记过的 ds_ 由 resolveFlexibleIds 按 originalId 命中。
+            if (!flexibleDatasets.unmountedPlatformObjectIds().isEmpty()) {
                 List<AgentRunDatasetEntry> platformDatasets;
                 try {
-                    platformDatasets = resolvePlatformObjects(runId, platformObjectIds);
+                    platformDatasets = resolvePlatformObjects(
+                            runId, flexibleDatasets.unmountedPlatformObjectIds(), pinnedCachePaths);
                 } catch (PlatformObjectResolutionException resolutionFailure) {
+                    // 首次挂载失败与恢复失败共用同一指标：错误码取本次解析失败的 code。
+                    emitSandboxToolTotal(toolStartMs, "ERROR", resolutionFailure.code());
                     return fail("executePython", resolutionFailure.code(),
                             resolutionFailure.getMessage(), resolutionFailure.details());
                 }
@@ -633,6 +547,7 @@ public class PythonSandboxTools {
             // 方便沙箱内 Python 代码按 run 级编号交叉引用任意 manifest。
             List<AgentRunDatasetEntry> allDatasets = new ArrayList<>(resolvedDatasets);
             allDatasets.addAll(relatedDatasets);
+            PlatformObjectRunFiles.ensurePresent(platformObjectContentCache, allDatasets, pinnedCachePaths);
             AgentRunDatasetSnapshot subSnapshot = new AgentRunDatasetSnapshot(allDatasets, resolvedManifests);
             // 仅处理工作区已有文件时没有新的输入要挂载。头部-only CSV 也不能发送：
             // Sandbox 会把“给了 CSV 却没有任何数据行”判为配置错误，阻止用户代码运行。
@@ -652,21 +567,15 @@ public class PythonSandboxTools {
                     "manifestCsvBytes", pathManifestCsv.length()
             ));
 
-            // datasetId（单数）字段保留兼容旧接口，取挂载列表首项；完整列表通过 datasetIds（复数）重复字段传递。
+            // 挂载列表首项只用来打日志（primary=...）；协议里不再有
+            // datasetId（单数）字段，完整列表通过 datasetIds（复数）重复字段传递。
             String primaryOriginalId = originalIdsToMount.isEmpty() ? "" : originalIdsToMount.get(0);
             log.info("Executing python task for run-level ids: primary={}, total={}, datasetCount={}, manifestCount={}, relatedDatasetCount={}",
                     primaryOriginalId, originalIdsToMount.size(), resolvedDatasets.size(), resolvedManifests.size(), relatedDatasets.size());
 
-            // 持久操作号先于工作区取得确定；拒绝的脚本不能创建工作区或沙箱任务。
-            PromptText riskRefusal = reviewPythonBeforeWorkspace(runId, code);
-            if (riskRefusal != null) {
-                return riskRefusal;
-            }
-
             // --- 第五阶段：组装 ExecuteRequest 并创建沙箱任务 ---
             ExecuteRequest.Builder requestBuilder = ExecuteRequest.newBuilder()
-                    .setCode(nvl(code))
-                    .setDatasetId(primaryOriginalId);
+                    .setCode(nvl(code));
 
             if (workspaceEnabled) {
                 AcquireWorkspaceResponse acquired;
@@ -674,7 +583,6 @@ public class PythonSandboxTools {
                     acquired = pythonSandboxService.acquireWorkspace(
                             AcquireWorkspaceRequest.newBuilder().setRunId(runId).build());
                 } catch (Exception acquireFailure) {
-                    ModelSendBlocks.rethrowIfBlocked(acquireFailure);
                     log.warn("当前 Run 暂不能取得 Python 工作区: run={}", runId, acquireFailure);
                     return fail("executePython", "WORKSPACE_ACQUIRE_UNAVAILABLE",
                             "Python workspace acquisition is temporarily unavailable", Map.of());
@@ -762,90 +670,12 @@ public class PythonSandboxTools {
                 return submitForWaitGroup(waitGroupMember, subSnapshot, allDatasets,
                         resolvedManifests, legacyRequest, timeout, toolStartMs);
             }
-            if (dataIntenseWiringAvailable()) {
-                return executeDataIntense(
-                        runId, subSnapshot, allDatasets, resolvedManifests,
-                        legacyRequest, timeout, toolStartMs);
-            }
-
-            // 生产环境不允许悄悄降级到不带容量管理的老创建路径：
-            // 在调用网关之前就失败。对外的错误保持不变，接线细节只进运维日志。
-            if (!allowLegacyWithoutCapacity) {
-                log.error("sandbox.create.wiringIncomplete: production refuses "
-                        + "Legacy create; capacityWiringPresent={}; "
-                        + "nonProductionSwitch=sandbox.create.allow-legacy-without-capacity",
-                        dataIntenseWiringAvailable());
-                emitSandboxToolTotal(toolStartMs, "ERROR", "SANDBOX_CAPACITY_WIRING_INCOMPLETE");
-                return fail(
-                        "executePython",
-                        "SANDBOX_CAPACITY_WIRING_INCOMPLETE",
-                        policy("pythonLegacyWiringAdvice"),
-                        Map.of());
-            }
-            log.warn("sandbox.create.legacyWithoutCapacity: allow-legacy-without-capacity=true "
-                    + "(NON-PRODUCTION: no global capacity admission, no operationId recovery; "
-                    + "must also enable companion Gateway/Python switches as a group)");
-
-            long createStartMs = System.currentTimeMillis();
-            installDebugRpcAttachments();
-            ExecuteResponse createResp = pythonSandboxService.createTask(legacyRequest);
-            emitSandboxEvent("sandbox_create_task", Map.of(
-                    "durationMs", System.currentTimeMillis() - createStartMs,
-                    "status", createResp.getError() == null || createResp.getError().isEmpty() ? "OK" : "ERROR",
-                    "errorCategory", createResp.getError() == null || createResp.getError().isEmpty() ? "" : "CREATE_TASK_FAILED",
-                    "taskId", nvl(createResp.getTaskId()),
-                    "datasetMountCount", originalIdsToMount.size()
-            ));
-            if (createResp.getError() != null && !createResp.getError().isEmpty()) {
-                return fail("executePython", "CREATE_TASK_FAILED", "Failed to create python sandbox task", Map.of(
-                        "message", createResp.getError(),
-                        "dataset_id", primaryOriginalId
-                ));
-            }
-
-            String taskId = createResp.getTaskId();
-            log.info("Task created: {}", taskId);
-
-            // --- 第六阶段：轮询任务直至终态或超时 ---
-            // maxWaitMs 在声明的 timeout 基础上额外留 5 秒，覆盖沙箱侧排队与收尾延迟。
-            long maxWaitMs = timeout * 1000L + 5000;
-            long startTime = System.currentTimeMillis();
-            int pollIndex = 0;
-            String lastRemoteStatus = "";
-            while (System.currentTimeMillis() - startTime < maxWaitMs) {
-                long pollStartMs = System.currentTimeMillis();
-                TaskStatusResponse statusResp = getTaskStatus(taskId);
-                String remoteStatus = statusResp == null ? "" : nvl(statusResp.getStatus());
-                boolean statusChanged = !remoteStatus.equals(lastRemoteStatus);
-                // 调试事件采样：首次、状态变化、以及每 5 次轮询各打一条，避免日志过密。
-                if (pollIndex == 0 || statusChanged || pollIndex % 5 == 0) {
-                    emitSandboxEvent("sandbox_poll", Map.of(
-                            "durationMs", System.currentTimeMillis() - pollStartMs,
-                            "status", "OK",
-                            "pollIndex", pollIndex,
-                            "sinceCreateMs", System.currentTimeMillis() - startTime,
-                            "remoteStatus", remoteStatus,
-                            "taskId", taskId
-                    ));
-                }
-                lastRemoteStatus = remoteStatus;
-                pollIndex++;
-                // terminalOutput 对终态返回 JSON 字符串，对 RUNNING 等中间态返回 null，继续轮询。
-                PromptText terminal = terminalOutput(taskId, statusResp);
-                if (terminal != null) {
-                    emitSandboxToolTotal(toolStartMs, "OK", "");
-                    return terminal;
-                }
-                try {
-                    TimeUnit.MILLISECONDS.sleep(POLL_INTERVAL_MS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return fail("executePython", "INTERRUPTED", "Task polling interrupted", Map.of("task_id", taskId));
-                }
-            }
-
-            emitSandboxToolTotal(toolStartMs, "TIMEOUT", "TIMEOUT");
-            return fail("executePython", "TIMEOUT", "Sandbox task timed out after " + timeout + "s", Map.of("task_id", taskId));
+            // executePython 声明为异步工具，只能在等待成员派发上下文里执行。
+            // 没有成员上下文说明调用方走错了执行路径：不允许悄悄降级成同步轮询，
+            // 否则外部任务创建后没有成员行承载，进程退出即丢失。
+            emitSandboxToolTotal(toolStartMs, "ERROR", "WAIT_GROUP_MEMBER_REQUIRED");
+            return fail("executePython", "WAIT_GROUP_MEMBER_REQUIRED",
+                    "executePython must be dispatched as a wait-group member", Map.of());
         } catch (ToolJobInjectedInterruption interruption) {
             // 验收故障点表示当前 worker 必须立即退场。把它转换成普通工具失败会让模型
             // 继续生成并提交节点结果，反而覆盖数据库里等待恢复的 PREPARING/READY 锚点。
@@ -856,109 +686,23 @@ public class PythonSandboxTools {
             // 等待成员的后台作业已经交出去了。把它转成工具失败文本会让模型以为这次调用结束，
             // 而库里还没有记下这个成员已经派发，所以原样上抛，由派发器写进成员行。
             throw pending;
-        } catch (PythonRiskReplayEvidenceMissingException missing) {
-            throw missing;
+        } catch (PlatformObjectRestoreException restoreFailure) {
+            emitSandboxToolTotal(toolStartMs, "ERROR", restoreFailure.errorCode());
+            return fail("executePython", restoreFailure.errorCode(),
+                    restoreFailure.getMessage(), restoreFailure.details());
+        } catch (world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException blocked) {
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
             log.error("Execute python tool error", e);
             emitSandboxToolTotal(toolStartMs, "ERROR", "TOOL_ERROR");
             return fail("executePython", "TOOL_ERROR", "Python sandbox invocation error", Map.of("message", nvl(e.getMessage())));
-        }
-    }
-
-    private PromptText reviewPythonBeforeWorkspace(String runId, String code) {
-        if (pythonRiskReviewService == null) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review service is unavailable", Map.of());
-        }
-        WaitGroupMemberExecutionContext.Snapshot member = WaitGroupMemberExecutionContext.current();
-        String toolCallId = member == null
-                ? AgentContext.getToolCallId() : member.durableToolCallId();
-        if (toolCallId == null || toolCallId.isBlank()) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review requires a durable tool call identity", Map.of());
-        }
-        String operationId;
-        try {
-            operationId = new DataAnalysisOperationIdentity(runId, toolCallId,
-                    DATA_ANALYSIS_ATTEMPT).operationId();
-        } catch (RuntimeException invalidIdentity) {
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review could not determine the durable operation identity", Map.of());
-        }
-        if (member != null && !operationId.equals(member.expectedOperationId())) {
-            return fail("executePython", "WAIT_GROUP_OPERATION_IDENTITY_MISMATCH",
-                    "The member's persisted operation identity does not match this call", Map.of());
-        }
-        PythonRiskReviewService.Evaluation evaluation;
-        try {
-            evaluation = pythonRiskReviewService.evaluate(operationId, runId, code);
-        } catch (PythonRiskReviewService.Unavailable unavailable) {
-            log.warn("Python 调用前审查不可用：run={} operation={}", runId, operationId, unavailable);
-            return fail("executePython", "PYTHON_RISK_REVIEW_UNAVAILABLE",
-                    "Python review is temporarily unavailable", Map.of());
-        }
-        if (!evaluation.allowed()) {
-            return fail("executePython", "PYTHON_RISK_REJECTED",
-                    "Python script was rejected before Sandbox dispatch",
-                    Map.of("risk_score", evaluation.riskScore()));
-        }
-        if (evaluation.reused() && !hasTrustworthyReplayRequest(runId, operationId, code, member)) {
-            throw new PythonRiskReplayEvidenceMissingException(operationId);
-        }
-        return null;
-    }
-
-    private boolean hasTrustworthyReplayRequest(String runId, String operationId, String code,
-                                                WaitGroupMemberExecutionContext.Snapshot member) {
-        String requestJson;
-        try {
-            if (member != null) {
-                if (waitGroupStore == null) {
-                    return false;
+        } finally {
+            if (platformObjectContentCache != null) {
+                for (java.nio.file.Path pinned : pinnedCachePaths) {
+                    platformObjectContentCache.endSandboxCopy(pinned);
                 }
-                var stored = waitGroupStore.findMemberByOperation(runId, operationId).orElse(null);
-                if (stored == null) {
-                    return false;
-                }
-                WaitMemberDispatchProof proof = WaitMemberDispatchProof.fromJson(
-                        objectMapper, stored.getDispatchProofJson()).orElse(null);
-                if (proof == null || !proof.replayable() || !operationId.equals(proof.operationId())) {
-                    return false;
-                }
-                requestJson = proof.createRequestJson();
-            } else {
-                DeploymentIdentity deployment = deploymentIdentityProvider.current();
-                AgentRun run = agentRunMapper.findByIdForDeployment(
-                        runId, deployment.deploymentId(), deployment.generationId());
-                if (run == null || run.getToolJobAnchorJson() == null
-                        || run.getToolJobAnchorJson().isBlank()) {
-                    return false;
-                }
-                ToolJobAnchor anchor = ToolJobAnchor.fromJson(run.getToolJobAnchorJson());
-                if (!operationId.equals(anchor.getOperationId())) {
-                    return false;
-                }
-                requestJson = anchor.getCreateRequestJson();
             }
-            if (requestJson == null || requestJson.isBlank()) {
-                return false;
-            }
-            ExecuteRequest.Builder original = ExecuteRequest.newBuilder();
-            JsonFormat.parser().merge(requestJson, original);
-            return operationId.equals(original.getOperationId()) && code.equals(original.getCode());
-        } catch (Exception malformed) {
-            ModelSendBlocks.rethrowIfBlocked(malformed);
-            log.warn("原 Python 完整请求无法确认：run={} operation={}", runId, operationId, malformed);
-            return false;
         }
-    }
-
-    private boolean dataIntenseWiringAvailable() {
-        return dataAnalysisCapacityService != null
-                && dataAnalysisCapacityProperties != null
-                && pythonSandboxDispatchStore != null
-                && dataAnalysisTerminalRecorder != null;
     }
 
     // ==================== 两条路径共用的冻结事实 ====================
@@ -979,18 +723,18 @@ public class PythonSandboxTools {
     /**
      * 「这次调用在冻结事实这一步就被拒绝」时抛的内部异常。
      *
-     * <p>冻结这一步只有计算，不占名额、不碰沙箱，所以拒绝就是给模型一段可解释的失败文本。
+     * <p>冻结这一步只有计算，不碰沙箱、不落任何记录，所以拒绝就是给模型一段可解释的失败文本。
      * 用异常传出来，是为了让两条路径共用同一段计算，又不必把失败文本从计算里层层返回。</p>
      */
     private static final class DataIntenseRefusal extends RuntimeException {
 
         private final String code;
-        private final Object promptMessage;
+        private final String message;
         private final Map<String, Object> details;
 
-        DataIntenseRefusal(String code, Object message, Map<String, Object> details) {
-            super(message instanceof PromptText text ? text.text() : String.valueOf(message));
-            this.promptMessage = message;
+        DataIntenseRefusal(String code, String message, Map<String, Object> details) {
+            super(message);
+            this.message = message;
             this.code = code;
             this.details = details == null ? Map.of() : details;
         }
@@ -1040,16 +784,16 @@ public class PythonSandboxTools {
             /*
              * heavyOperationHints 只能描述“代码将执行高成本操作”这一事实，例如全量排序、
              * 大规模 join 或模型训练；它不是依赖库列表。旧实现把 numpy/pandas 等 libraries
-             * 直接塞进 hints，导致任何声明依赖库的小任务先被判为 HEAVY/3，随后容量服务又根据
-             * 被清空的 hints 判成 STANDARD/1。estimate 与 reservation 的 class/units 因而漂移，
-             * terminal envelope 无法通过一致性校验，容量也永远无法 RELEASE。
+             * 直接塞进 hints，导致任何声明依赖库的小任务先被判为 HEAVY/3，随后另一处又根据
+             * 被清空的 hints 判成 STANDARD/1。estimate 与派发证明里的 class/units 因而漂移，
+             * terminal envelope 无法通过一致性校验。
              *
              * 当前工具协议尚未提供可信的重操作提示，因此这里显式使用空列表。以后如果要增加
              * 静态代码分析或调用方声明，必须先得到同一个 immutable hints 列表，再同时用于
              * classify 和 DataAnalysisEstimate；严禁在两个阶段分别推断。
              */
             List<String> heavyOperationHints = List.of();
-            // 资源档位只在这里冻结一次；后续名额预留、沙箱请求和终态证明都复用它。
+            // 资源档位只在这里冻结一次；后续沙箱请求、派发证明和终态用量都复用它。
             decision = dataAnalysisCapacityProperties.classify(rows, bytes, heavyOperationHints);
             if (decision.outcome()
                     == DataAnalysisCapacityProperties.DataAnalysisResourceClassDecision.Outcome.REJECTED) {
@@ -1078,7 +822,7 @@ public class PythonSandboxTools {
                 runtimeEnvironmentVersion,
                 sha256(baseRequest.getLibrariesList().stream().sorted().collect(Collectors.joining("\n"))),
                 sha256(""));
-        // 修复判重必须在名额预留与 Sandbox create 之前完成，避免原样重放占用配额。
+        // 修复判重必须在 Sandbox create 之前完成，避免同一份失败代码被原样重放。
         String pythonRequestFingerprint = spec.repairRequestFingerprint();
         PythonRepairContext repairContext = AgentContext.getPythonRepairContext();
         if (repairContext != null && repairContext.hasFailed(pythonRequestFingerprint)) {
@@ -1095,25 +839,25 @@ public class PythonSandboxTools {
     /**
      * 新调度器版本上的一次 {@code executePython}：把这次调用建成沙箱后台任务，然后立刻交出去。
      *
-     * <p>名额预留之后的编排（创建证明落库、幂等创建、取消墓碑与派发证明移交）已下沉到
+     * <p>派发编排（创建证明落库、幂等创建、取消墓碑与派发证明移交）已下沉到
      * {@link SandboxToolJobLifecycle#dispatchWaitGroupMember}；这里只保留工具自有的
-     * 接线检查、成员身份比对与容量事实冻结（planCapacity）。</p>
+     * 接线检查、成员身份比对与资源档位冻结（planCapacity）。</p>
      */
-    private PromptText submitForWaitGroup(WaitGroupMemberExecutionContext.Snapshot member,
+    private String submitForWaitGroup(WaitGroupMemberExecutionContext.Snapshot member,
                                       AgentRunDatasetSnapshot datasetSnapshot,
                                       List<AgentRunDatasetEntry> datasets,
                                       List<AgentRunDatasetEntry> manifests,
                                       ExecuteRequest baseRequest,
                                       int timeoutSeconds,
                                       long toolStartMs) {
-        // 容量账本是写派发证明的前提：没有它就没有名额凭证可写，也没有人能把名额还回去。
-        if (!dataIntenseWiringAvailable()) {
-            log.error("waitGroup.withoutCapacity: 成员调用缺少容量接线，拒绝建任务 member={}",
+        // 终态记录器与成员存储是写派发证明的前提：没有它们就没有人负责收尾这次后台作业。
+        if (!lifecycleDeps().wiringAvailable()) {
+            log.error("waitGroup.wiringIncomplete: 成员调用缺少接线，拒绝建任务 member={}",
                     member.describe());
-            emitSandboxToolTotal(toolStartMs, "ERROR", "SANDBOX_CAPACITY_WIRING_INCOMPLETE");
-            return fail("executePython", "SANDBOX_CAPACITY_WIRING_INCOMPLETE",
+            emitSandboxToolTotal(toolStartMs, "ERROR", "SANDBOX_TOOL_WIRING_INCOMPLETE");
+            return fail("executePython", "SANDBOX_TOOL_WIRING_INCOMPLETE",
                     "Python sandbox production wiring incomplete; a wait-group member "
-                            + "requires capacity reservation and a durable dispatch proof",
+                            + "requires a resource class decision and a durable dispatch proof",
                     Map.of());
         }
         // 外部作业身份由调度侧算好、整组落库时已经写进成员行。这里按同一份输入拼出身份对象，
@@ -1132,186 +876,14 @@ public class PythonSandboxTools {
             plan = planCapacity(identity.operationId(), datasetSnapshot, datasets, manifests,
                     baseRequest, timeoutSeconds);
         } catch (DataIntenseRefusal refusal) {
-            return fail("executePython", refusal.code(), refusal.promptMessage, refusal.details());
+            return fail("executePython", refusal.code(), refusal.message, refusal.details());
         }
-        return SandboxToolJobLifecycle.dispatchWaitGroupMemberText(
+        return SandboxToolJobLifecycle.dispatchWaitGroupMember(
                 lifecycleDeps(),
                 new SandboxToolJobLifecycle.WaitGroupDispatchRequest<>(
                         member, identity, plan.spec(), plan.estimate(), baseRequest,
                         requestAdapter(), runnerAdapter(),
-                        ToolJobAnchor.EXECUTE_PYTHON_TOOL, toolStartMs, null));
-    }
-
-    private PromptText executeDataIntense(
-            String runId,
-            AgentRunDatasetSnapshot datasetSnapshot,
-            List<AgentRunDatasetEntry> datasets,
-            List<AgentRunDatasetEntry> manifests,
-            ExecuteRequest baseRequest,
-            int timeoutSeconds,
-            long toolStartMs) throws Exception {
-        // 等待策略必须来自 executor 已冻结的 effective workflow；未知值不能猜成 LINEAR。
-        Optional<SandboxJobWaitPolicy> resolvedWaitPolicy =
-                SandboxJobWaitPolicy.fromWorkflow(AgentContext.getWorkflow());
-        if (resolvedWaitPolicy.isEmpty()) {
-            return fail("executePython", "WORKFLOW_MODE_UNAVAILABLE",
-                    "executePython requires an effective workflow of linear or dag",
-                    Map.of("workflow", nvl(AgentContext.getWorkflow())));
-        }
-        SandboxJobWaitPolicy waitPolicy = resolvedWaitPolicy.get();
-
-        // toolCallId 来自当前 Todo 的 AgentContext，是跨 worker 恢复的稳定逻辑调用身份。
-        String toolCallId = AgentContext.getToolCallId();
-        if (toolCallId == null || toolCallId.isBlank()) {
-            return fail("executePython", "TOOL_JOB_IDENTITY_UNAVAILABLE",
-                    "executePython requires a stable tool call id", Map.of("run_id", runId));
-        }
-        // operationId 由 runId/toolCallId/attempt 确定性派生，Sandbox create 可据此幂等查找。
-        DataAnalysisOperationIdentity identity = new DataAnalysisOperationIdentity(
-                runId, toolCallId, DATA_ANALYSIS_ATTEMPT);
-
-        // 预估值、资源档位与 canonical 请求规格在分发之前一次冻结：准入、名额预留、
-        // 沙箱请求与终态释放证明都用这同一份结果。
-        CapacityPlan plan;
-        try {
-            plan = planCapacity(identity.operationId(), datasetSnapshot, datasets, manifests,
-                    baseRequest, timeoutSeconds);
-        } catch (DataIntenseRefusal refusal) {
-            return fail("executePython", refusal.code(), refusal.promptMessage, refusal.details());
-        }
-        DataAnalysisEstimate estimate = plan.estimate();
-        CanonicalSandboxCreateSpec spec = plan.spec();
-        String pythonRequestFingerprint = plan.pythonRequestFingerprint();
-
-        // reservation（资源名额凭证）拿到手之后，任何退出路径都必须把它释放掉，
-        // 或者过户给后台任务继续管理，否则名额会一直占着。
-        DataAnalysisReservation reservation;
-        try {
-            // reserve 在容量账本中创建 PREPARING 状态，可能因服务繁忙拒绝。
-            reservation = dataAnalysisCapacityService.reserve(identity, estimate);
-        } catch (CapacityAdmissionException admission) {
-            String code = admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
-                    ? "DATA_ANALYSIS_TASK_TOO_LARGE"
-                    : "DATA_ANALYSIS_SERVER_BUSY";
-            // 名额不足与请求规模超限是明确的容量约束语义；其余 BUSY 原因不猜类别，
-            // 走码默认兜底，原码与具体原因文案保留。
-            ToolFailureCategory capacityCategory =
-                    admission.reason() == CapacityAdmissionException.Reason.TASK_TOO_LARGE
-                            || admission.reason() == CapacityAdmissionException.Reason.SERVER_BUSY
-                            ? ToolFailureCategory.RATE_LIMITED_OR_CAPACITY
-                            : null;
-            return fail("executePython", code, admission.getMessage(), Map.of("retryable",
-                    admission.reason() != CapacityAdmissionException.Reason.TASK_TOO_LARGE), capacityCategory);
-        }
-
-        // 把准入结果与 canonical identity 写入真正发送给 Sandbox 的请求。
-        ExecuteRequest request = requestAdapter().enrichWithCapacity(baseRequest, reservation, estimate, spec);
-
-        // 锚点组装与 PREPARING 抢占（四段持久第一段）已下沉到通用生命周期框架；
-        // 这里只补 executePython 自有字段（修复计数、finance 通道冻结快照）。
-        String canonicalSpecJson = objectMapper.writeValueAsString(spec);
-        // createRequestJson 允许进程在 RPC 前后崩溃后重放同一 canonical 请求。
-        String createRequestJson = JsonFormat.printer()
-                .omittingInsignificantWhitespace().print(request);
-        SandboxToolJobLifecycle.PrepareDispatchResult dispatch = SandboxToolJobLifecycle.prepareDispatch(
-                pythonSandboxDispatchStore,
-                new SandboxToolJobLifecycle.PrepareDispatchRequest(
-                        runId,
-                        ToolJobAnchor.EXECUTE_PYTHON_TOOL,
-                        toolCallId,
-                        DATA_ANALYSIS_ATTEMPT,
-                        DATA_INTENSE_ANCHOR_SCHEMA_VERSION,
-                        identity.operationId(),
-                        spec.requestFingerprint(),
-                        canonicalSpecJson,
-                        createRequestJson,
-                        waitPolicy.runDisposition(),
-                        waitPolicy.autoResume(),
-                        waitPolicy.durableSuspend(),
-                        objectMapper.writeValueAsString(reservation),
-                        objectMapper.writeValueAsString(estimate),
-                        objectMapper.writeValueAsString(datasetSnapshot),
-                        datasetSnapshot.immutableDigest(),
-                        spec.timeoutMillis(),
-                        POLL_INTERVAL_MS),
-                extras -> {
-                    extras.setPythonRequestFingerprint(pythonRequestFingerprint);
-                    // 持久工作区任务可能在沙箱队列中等待，执行超时由沙箱实际开始时刻计。
-                    if (!request.getWorkspaceId().isBlank()) {
-                        extras.setTimeoutAt(null);
-                    }
-                    // 新请求已经写了自己的数据库进度记录，上一轮终态后等待启动的修复阶段到此结束。
-                    extras.setPythonRepairPending(false);
-                    extras.setPythonRepairExhausted(false);
-                    if (plan.repairContext() != null) {
-                        extras.setPythonRepairAttempt(plan.repairContext().repairAttempt());
-                        extras.setPythonFailedRequestFingerprints(plan.repairContext().failedRequestFingerprints());
-                    }
-                    if (financeRecordChannelConfigLoader != null) {
-                        extras.setFinanceRecordLimitsJson(financeRecordChannelConfigLoader.frozenSnapshotJson());
-                    }
-                });
-        if (!dispatch.persisted()) {
-            // 未取得 anchor owner 时释放尚未转交的容量。
-            SandboxToolJobLifecycle.releasePreDispatch(lifecycleDeps(), reservation);
-            // retryable=false：进度记录被别的流程占用时，同一 Run 内立刻重试必然再次失败
-            // （曾有模型无停止信号连试 7 次烧完 480 秒的先例），所以直接告诉模型不可重试。
-            return fail("executePython", "TOOL_JOB_ANCHOR_INVALID",
-                    "Failed to persist PREPARING tool-job anchor",
-                    Map.of("operation_id", identity.operationId(), "retryable", false));
-        }
-        ToolJobAnchor anchor = dispatch.anchor();
-        hitFaultPoint(runId, ToolJobFaultInjector.BEFORE_SANDBOX_SUBMIT);
-
-        /*
-         * 从数据库里的 PREPARING（准备中）抢占成功开始，DAG 线程的任何异常退场都必须先移交
-         * 负责者。局部路径负责更精确的 abort/poll 分类；这里的外层备用路径覆盖序列化、
-         * 名额恢复、persistAttached 以及 create 身份不确定等未被局部 catch 的异常。
-         *
-         * 创建裁决、墓碑、ATTACHED 持久化与两种等待策略的轮询都已下沉到通用生命周期框架，
-         * executePython 只提供四个适配器与 finance 终态副作用。
-         */
-        SandboxToolJobLifecycle.LifecycleDeps deps = lifecycleDeps();
-        try {
-            SandboxToolJobLifecycle.AttachOutcome attachOutcome = SandboxToolJobLifecycle.attachAfterCreate(
-                    deps,
-                    new SandboxToolJobLifecycle.AttachAfterCreateRequest<>(
-                            runId, identity, spec, request, runnerAdapter(),
-                            reservation, estimate, anchor,
-                            waitPolicy.durableSuspend(), toolStartMs));
-            if (attachOutcome instanceof SandboxToolJobLifecycle.AttachOutcome.FailureText failureText) {
-                if (failureText.prompt() == null) throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
-                        world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING, "sandbox-attach");
-                return failureText.prompt();
-            }
-            SandboxToolJobLifecycle.AttachOutcome.Attached attached =
-                    (SandboxToolJobLifecycle.AttachOutcome.Attached) attachOutcome;
-            String taskId = attached.taskId();
-            reservation = attached.reservation();
-
-            // 两种策略先共享极短 fast-path；到期后 LINEAR 才让出 worker，DAG 改为阻塞轮询。
-            return SandboxToolJobLifecycle.pollFastPathText(
-                    deps,
-                    new SandboxToolJobLifecycle.PollRequest(
-                            runId, identity, estimate, reservation, anchor, taskId,
-                            waitPolicy.durableSuspend(), toolStartMs,
-                            runnerAdapter(), resultAdapter(), meteringAdapter(), terminalSideEffect()));
-        } catch (Exception lifecycleFailure) {
-            ModelSendBlocks.rethrowIfBlocked(lifecycleFailure);
-            if (!waitPolicy.durableSuspend()) {
-                return SandboxToolJobLifecycle.promoteDagBlockingFailureText(
-                        deps,
-                        runId,
-                        anchor,
-                        "DAG_BLOCKING_LIFECYCLE_FAILED",
-                        "DAG Sandbox lifecycle failed after durable ownership claim",
-                        toolStartMs,
-                        Map.of("operation_id", identity.operationId(),
-                                "task_id", nvl(anchor.getTaskId()),
-                                "message", nvl(lifecycleFailure.getMessage())));
-            }
-            throw lifecycleFailure;
-        }
+                        "executePython", toolStartMs));
     }
 
     private void hitFaultPoint(String runId, String checkpoint) {
@@ -1326,7 +898,6 @@ public class PythonSandboxTools {
                     .digest((value == null ? "" : value).getBytes(StandardCharsets.UTF_8));
             return "sha256:" + java.util.HexFormat.of().formatHex(digest);
         } catch (Exception impossible) {
-            ModelSendBlocks.rethrowIfBlocked(impossible);
             throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
     }
@@ -1366,7 +937,7 @@ public class PythonSandboxTools {
             List<AgentRunDatasetEntry> resolved,
             List<Map<String, Object>> illegal,
             boolean allowEmptyTokens) {
-        // 解析归集语义与 executeQuery 共用 RunLevelIdResolver，这里只留委托。
+        // 解析归集语义与 queryDataset 共用 RunLevelIdResolver，这里只留委托。
         RunLevelIdResolver.resolveRunLevelNumbers(tokens, registry, runId, kind, resolved, illegal, allowEmptyTokens);
     }
 
@@ -1401,87 +972,57 @@ public class PythonSandboxTools {
      * <p>每个对象：GetDataObject 拿卡（version 固定取当前 ACTIVE）→ readAllObjectData 拉全量
      * part 并对拼接字节算 sha256 与版本行 content_checksum 比对（不一致即 fail-closed 拒绝，
      * 宁可报错不挂错文件）→ 校验通过后 parquetToCsv 转成 CSV（文件名 = 对象名.csv，校验和只对
-     * parquet part 字节算、不算 CSV）→ 写 rowCount 伴随元数据（容量预估的行数来源）→ 经
+     * parquet part 字节算、不算 CSV）→ 写 rowCount 伴随元数据（资源档位判定的行数来源）→ 经
      * DatasetPersistedEvent 登记为本 run 条目（来源 platform_object，originalId 即 ds_ 对象 id，
      * sortKey 即对象名.csv，沙箱内文件名由此而来）。part 临时文件转换后即删。</p>
      *
      * @return 每个对象对应的 run 级 dataset 条目（registry 已分配编号）
      */
-    private List<AgentRunDatasetEntry> resolvePlatformObjects(String runId, List<String> platformObjectIds) {
-        if (dataFrogObjectClient == null || eventPublisher == null) {
+    private List<AgentRunDatasetEntry> resolvePlatformObjects(
+            String runId, List<String> platformObjectIds, List<java.nio.file.Path> pinnedCachePaths) {
+        if (dataFrogObjectClient == null || eventPublisher == null || platformObjectContentCache == null) {
             throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CHANNEL_UNAVAILABLE",
                     "Platform object channel is not wired; ds_ ids cannot be mounted in this deployment",
                     Map.of("platform_object_ids", platformObjectIds));
         }
         List<AgentRunDatasetEntry> resolved = new ArrayList<>(platformObjectIds.size());
         for (String objectId : platformObjectIds) {
-            resolved.add(mountPlatformObject(runId, objectId));
+            resolved.add(mountPlatformObject(runId, objectId, pinnedCachePaths));
         }
         return resolved;
     }
 
-    /** 单个平台对象的「拉取 → 校验 → 转 CSV → 登记」全流程；任一步失败抛 PlatformObjectResolutionException。 */
-    private AgentRunDatasetEntry mountPlatformObject(String runId, String objectId) {
-        // part 临时目录按调用唯一：不同 run / 不同版本并发挂同一对象时互不踩踏。
-        Path partsDir = Paths.get(platformObjectStorageRoot, "platform_objects", objectId,
-                "parts-" + java.util.UUID.randomUUID());
-        DataFrogObjectClient.ObjectContent content;
+    /** 单个平台对象：缓存命中复用路径，未命中则下载转换后原子落盘，再登记为本 run 条目。 */
+    private AgentRunDatasetEntry mountPlatformObject(
+            String runId, String objectId, List<java.nio.file.Path> pinnedCachePaths) {
+        world.willfrog.datafrog.idl.DataObjectCard card;
         try {
-            content = dataFrogObjectClient.readAllObjectData(objectId, 0, partsDir);
-        } catch (DataFrogObjectClient.ChecksumMismatchException mismatch) {
-            // fail-closed：拼接字节与登记卡 content_checksum 不一致，宁可报错不挂错文件。
-            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CHECKSUM_MISMATCH",
-                    "Platform object content checksum mismatch; refuse to mount corrupted data",
-                    Map.of("object_id", objectId,
-                            "expected_checksum", mismatch.expected(),
-                            "actual_checksum", mismatch.actual()));
+            card = dataFrogObjectClient.getDataObject(objectId);
         } catch (RuntimeException readFailure) {
             throw new PlatformObjectResolutionException("PLATFORM_OBJECT_UNAVAILABLE",
                     "Platform object is unavailable: " + readFailure.getMessage(),
                     Map.of("object_id", objectId));
         }
-
-        String csvBaseName = platformObjectFileName(content.card().getName(), objectId);
-        Path objectDir = Paths.get(platformObjectStorageRoot, "platform_objects", objectId,
-                "v" + content.version());
-        Path csvPath = objectDir.resolve(csvBaseName + ".csv");
+        int version = card.getCurrentVersion();
+        String checksum = card.getContentChecksum();
+        Path csvPath;
         try {
-            dataFrogObjectClient.parquetToCsv(content.partFiles(), csvPath);
-        } catch (RuntimeException convertFailure) {
-            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CONVERT_FAILED",
-                    "Failed to convert platform object parquet to CSV: " + convertFailure.getMessage(),
-                    Map.of("object_id", objectId));
-        } finally {
-            // part 临时文件转换完即删（尽力清理，失败不阻断主流程）。
-            for (Path partFile : content.partFiles()) {
-                try {
-                    Files.deleteIfExists(partFile);
-                } catch (IOException cleanupFailure) {
-                    log.warn("平台对象 part 临时文件清理失败: {}", partFile, cleanupFailure);
-                }
-            }
-            try {
-                Files.deleteIfExists(partsDir);
-            } catch (IOException dirCleanupFailure) {
-                log.warn("平台对象 part 临时目录清理失败: {}", partsDir, dirCleanupFailure);
-            }
-        }
-
-        // rowCount 伴随元数据：容量准入的行数来源（DatasetEntryMetadataReader 侧读 <stem>.meta.json）。
-        try {
-            Files.createDirectories(objectDir);
-            Path metaPath = objectDir.resolve(csvBaseName + ".meta.json");
-            Files.writeString(metaPath, "{\"rowCount\":" + content.card().getRowCount()
-                    + ",\"format\":\"csv\"}", StandardCharsets.UTF_8);
-        } catch (IOException metaFailure) {
-            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CONVERT_FAILED",
-                    "Failed to write platform object CSV metadata: " + metaFailure.getMessage(),
+            csvPath = platformObjectContentCache.resolve(objectId, version, checksum);
+        } catch (DataFrogObjectClient.ChecksumMismatchException mismatch) {
+            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_CHECKSUM_MISMATCH",
+                    "Platform object content checksum mismatch; refuse to mount corrupted data",
+                    Map.of("object_id", objectId,
+                            "expected_checksum", mismatch.expected(),
+                            "actual_checksum", mismatch.actual()));
+        } catch (RuntimeException cacheFailure) {
+            throw new PlatformObjectResolutionException("PLATFORM_OBJECT_UNAVAILABLE",
+                    "Platform object is unavailable: " + cacheFailure.getMessage(),
                     Map.of("object_id", objectId));
         }
+        pinnedCachePaths.add(csvPath);
 
-        // 与取数工具产出 dataset 同一登记入口：发布 DatasetPersistedEvent，registry 分配 run 级编号。
-        // 来源标记 platform_object：listMyData 的 run 数据集区跳过这类条目（平台条目区只以 ds_ 标识展示）。
-        String sortKey = csvBaseName + ".csv";
+        Path objectDir = csvPath.getParent();
+        String sortKey = csvPath.getFileName().toString();
         eventPublisher.publishEvent(new DatasetPersistedEvent(
                 this, runId, objectId, csvPath.toString(), null, sortKey,
                 DatasetPersistedEvent.SOURCE_PLATFORM_OBJECT));
@@ -1510,25 +1051,10 @@ public class PythonSandboxTools {
             persistentArtifactRegistry.registerExternal("dataset", objectId, "platform_object",
                     objectDir.toAbsolutePath().normalize(), PLATFORM_OBJECT_ARTIFACT_TTL_HOURS, false);
         } catch (Exception registrationFailure) {
-            ModelSendBlocks.rethrowIfBlocked(registrationFailure);
             log.warn("平台对象 CSV 目录持久化登记失败（不影响本次挂载）: objectId={} err={}",
                     objectId, registrationFailure.getMessage());
         }
     }
-
-    /** 对象名做安全文件名：去路径分隔与非法字符、限长；空白名回退为对象 id。 */
-    private static String platformObjectFileName(String objectName, String objectId) {
-        String raw = objectName == null ? "" : objectName.trim();
-        if (raw.isEmpty()) {
-            raw = objectId;
-        }
-        String cleaned = raw.replaceAll("[/\\\\:*?\"<>|\\s]+", "_");
-        if (cleaned.length() > PLATFORM_OBJECT_NAME_MAX_CHARS) {
-            cleaned = cleaned.substring(0, PLATFORM_OBJECT_NAME_MAX_CHARS);
-        }
-        return cleaned;
-    }
-
 
     /** 查询沙箱任务当前状态；每次 Dubbo 调用前都会尝试安装调试 attachment。 */
     private TaskStatusResponse getTaskStatus(String taskId) {
@@ -1546,42 +1072,34 @@ public class PythonSandboxTools {
      *   <li>其余状态（如 RUNNING）：返回 {@code null}，由轮询循环继续等待</li>
      * </ul>
      */
-    private PromptText terminalOutput(String taskId, TaskStatusResponse statusResp) {
+    private String terminalOutput(String taskId, TaskStatusResponse statusResp) {
         String status = statusResp.getStatus();
         if ("SUCCEEDED".equals(status)) {
             TaskResultResponse result = fetchTerminalResult(taskId);
             if (result == null) {
                 return resultLostFailure();
             }
-            // 共用的金融载荷判断：检测到载荷说明金融接线未就位，拒绝把带标记的输出交给模型。
-            if (FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-                return unavailableFinanceWiringFailure();
-            }
             return formatResultText(status, result, null);
         }
         if ("FAILED".equals(status)) {
             TaskResultResponse result = fetchTerminalResult(taskId);
             if (result != null) {
-                if (FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-                    return unavailableFinanceWiringFailure();
-                }
                 return formatResultText(status, result, null);
             }
-            return formatter().formatFailureText(
+            return formatter().formatFailure(
                     "", nvl(statusResp.getError()),
-                    FinanceToolResultFormatter.FailureDetail.withPrompts("PYTHON_EXECUTION_FAILED", PromptText.runtimeData("Python 执行失败"), true, terminalPolicies().instruction("pythonStatusFailureAction")));
+                    new FinanceToolResultFormatter.FailureDetail("PYTHON_EXECUTION_FAILED", "Python 执行失败", true,
+                            terminalPolicies().instruction("pythonStatusFailureAction").text()));
         }
         if ("CANCELED".equals(status)) {
             TaskResultResponse result = fetchTerminalResult(taskId);
             if (result != null) {
-                if (FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-                    return unavailableFinanceWiringFailure();
-                }
                 return formatResultText(status, result, null);
             }
-            return formatter().formatFailureText(
+            return formatter().formatFailure(
                     "", "",
-                    FinanceToolResultFormatter.FailureDetail.withPrompts("PYTHON_EXECUTION_CANCELED", PromptText.runtimeData("Python 执行已取消"), false, terminalPolicies().instruction("pythonCanceledAction")));
+                    new FinanceToolResultFormatter.FailureDetail("PYTHON_EXECUTION_CANCELED", "Python 执行已取消", false,
+                            terminalPolicies().instruction("pythonCanceledAction").text()));
         }
         if ("NOT_FOUND".equals(status)) {
             return resultLostFailure();
@@ -1610,7 +1128,6 @@ public class PythonSandboxTools {
             }
             return result;
         } catch (Exception exception) {
-            ModelSendBlocks.rethrowIfBlocked(exception);
             fetchStatus = "ERROR";
             log.warn("Unable to fetch terminal sandbox result: taskId={}, error={}",
                     taskId, exception.getMessage());
@@ -1627,12 +1144,10 @@ public class PythonSandboxTools {
         }
     }
 
-    private PromptText unavailableFinanceWiringFailure() {
-        return formatter().formatFailureText("", "", FinanceToolResultFormatter.FailureDetail.withPrompts("FINANCE_RECORD_DURABLE_WIRING_UNAVAILABLE", PromptText.runtimeData("结构化金融结果暂时无法安全保存"), false, terminalPolicies().instruction("pythonFinanceWiringAction")));
-    }
-
-    private PromptText resultLostFailure() {
-        return formatter().formatFailureText("", "", FinanceToolResultFormatter.FailureDetail.withPrompts("PYTHON_RESULT_LOST", PromptText.runtimeData("Python 执行结果已丢失"), false, terminalPolicies().instruction("pythonResultLostAction")));
+    private String resultLostFailure() {
+        return formatter().formatFailure("", "",
+                new FinanceToolResultFormatter.FailureDetail("PYTHON_RESULT_LOST", "Python 执行结果已丢失", false,
+                        terminalPolicies().instruction("pythonResultLostAction").text()));
     }
 
     /**
@@ -1641,7 +1156,7 @@ public class PythonSandboxTools {
      * 会去重并保持首次出现顺序，避免重复挂载同一 dataset。
      */
     private String[] parseDatasetIds(String datasetIds) {
-        // 拆分语义与 executeQuery 共用 RunLevelIdResolver.parseIds，这里只留委托。
+        // 拆分语义与 queryDataset 共用 RunLevelIdResolver.parseIds，这里只留委托。
         return RunLevelIdResolver.parseIds(datasetIds);
     }
 
@@ -1649,15 +1164,14 @@ public class PythonSandboxTools {
      * 把一次已经确认终态的沙箱任务结果包成模型看到的那份 JSON。
      *
      * <p>同步执行与后台等待组成员接回共用 {@link PythonSandboxJobResultAdapter}。
-     * stdout 或通道元数据里带有金融记录时，先按冻结配置提取、落库，再把去掉标记后的正文交给格式化；
-     * 两参数入口给测试和旧调用方，身份字段为空时仍会按当前结果体判断要不要走通道。</p>
+     * 沙箱 stdout 按原文进入 JSON 信封；formatContext 只传 FailureDetail 或 null。</p>
      */
     public String formatTerminalResult(String status, TaskResultResponse result) {
         return formatTerminalResult(status, result, null, null, null, null);
     }
 
     /**
-     * 等待组成员接回：带上 Run、待办节点、工具调用身份，金融通道才能按同一套键落库。
+     * 等待组成员接回：带上 Run、待办节点、工具调用身份，保持与同步路径同一份 JSON。
      */
     public String formatTerminalResult(String status,
                                        TaskResultResponse result,
@@ -1665,9 +1179,7 @@ public class PythonSandboxTools {
                                        String userId,
                                        String todoId,
                                        String toolCallId) {
-        FinanceRecordExtractionResult finance = extractFinanceIfPresent(
-                runId, userId, todoId, toolCallId, status, result);
-        return formatResult(status, result, finance);
+        return formatResult(status, result, null);
     }
 
     /**
@@ -1676,128 +1188,15 @@ public class PythonSandboxTools {
     private String formatResult(
             String status,
             TaskResultResponse result,
-            FinanceRecordExtractionResult financeResult) {
+            Object formatContext) {
         return resultAdapter().formatTerminalResult(
-                runnerAdapter().toTerminalView(result, status), financeResult);
+                runnerAdapter().toTerminalView(result, status), formatContext);
     }
 
-    public PromptText formatTerminalResultText(String status, TaskResultResponse result,
-                                               String runId, String userId, String todoId, String toolCallId) {
-        FinanceRecordExtractionResult finance = extractFinanceIfPresent(runId, userId, todoId, toolCallId, status, result);
-        return formatResultText(status, result, finance);
-    }
-
-    private PromptText formatResultText(String status, TaskResultResponse result,
-                                       FinanceRecordExtractionResult financeResult) {
-        return resultAdapter().resolveTerminalText(runnerAdapter().toTerminalView(result, status), financeResult).output();
-    }
-
-    private FinanceRecordExtractionResult processFinanceResult(
-            String runId,
-            DataAnalysisOperationIdentity identity,
-            ToolJobAnchor anchor,
-            String status,
-            TaskResultResponse result) {
-        if (result == null
-                || !FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-            return null;
-        }
-        if (financeRecordChannelProcessor == null || financeRecordChannelConfigLoader == null) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_PROCESSOR_UNAVAILABLE",
-                    "Finance record processor/config loader is unavailable");
-        }
-        if (anchor.getFinanceRecordLimitsJson() == null
-                || anchor.getFinanceRecordLimitsJson().isBlank()) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_CONFIG_SNAPSHOT_MISSING",
-                    "Finance record payload is present but the frozen configuration snapshot is missing");
-        }
-        return processFinanceWithSnapshot(
-                runId,
-                AgentContext.getUserId(),
-                anchor.getTodoId(),
-                identity.toolCallId(),
-                anchor.getTaskId(),
-                "sync",
-                status,
-                result,
-                anchor.getFinanceRecordLimitsJson());
-    }
-
-    /**
-     * 等待组成员接回没有 Run 级锚点：stdout 或通道元数据带金融记录时，用当前冻结配置提取并落库。
-     * 没有金融载荷时返回空，格式化仍走普通 stdout。
-     */
-    private FinanceRecordExtractionResult extractFinanceIfPresent(
-            String runId,
-            String userId,
-            String todoId,
-            String toolCallId,
-            String status,
-            TaskResultResponse result) {
-        if (result == null
-                || !FinanceRecordDecoder.hasFinancePayload(result.getStdout(), result.hasFinanceRecordChannel())) {
-            return null;
-        }
-        if (financeRecordChannelProcessor == null || financeRecordChannelConfigLoader == null) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_PROCESSOR_UNAVAILABLE",
-                    "Finance record processor/config loader is unavailable");
-        }
-        String snapshotJson = financeRecordChannelConfigLoader.frozenSnapshotJson();
-        if (snapshotJson == null || snapshotJson.isBlank()) {
-            throw new FinanceRecordProcessingException(
-                    "FINANCE_RECORD_CONFIG_SNAPSHOT_MISSING",
-                    "Finance record payload is present but the frozen configuration snapshot is missing");
-        }
-        String taskId = result.getTaskId();
-        return processFinanceWithSnapshot(
-                firstNonBlank(runId, AgentContext.getRunId()),
-                firstNonBlank(userId, AgentContext.getUserId()),
-                firstNonBlank(todoId, AgentContext.getTodoId()),
-                firstNonBlank(toolCallId, AgentContext.getToolCallId()),
-                taskId,
-                "wait-member",
-                status,
-                result,
-                snapshotJson);
-    }
-
-    private FinanceRecordExtractionResult processFinanceWithSnapshot(
-            String runId,
-            String userId,
-            String todoId,
-            String toolCallId,
-            String taskId,
-            String entryPoint,
-            String status,
-            TaskResultResponse result,
-            String snapshotJson) {
-        FinanceRecordChannelConfigLoader.Snapshot frozen =
-                financeRecordChannelConfigLoader.parseFrozenSnapshot(snapshotJson);
-        return financeRecordChannelProcessor.process(new FinanceRecordExtractionRequest(
-                runId,
-                userId,
-                todoId,
-                toolCallId,
-                entryPoint,
-                taskId,
-                status,
-                result.getExitCode(),
-                result.getStdout(),
-                result.getStderr(),
-                FinanceRecordProtoAdapter.channelMetadata(result),
-                FinanceRecordProtoAdapter.executionEnvironment(result),
-                frozen.targetEnvironment(),
-                frozen.limits()));
-    }
-
-    private static String firstNonBlank(String preferred, String fallback) {
-        if (preferred != null && !preferred.isBlank()) {
-            return preferred;
-        }
-        return fallback;
+    private String formatResultText(String status, TaskResultResponse result,
+                                    Object formatContext) {
+        return resultAdapter().formatTerminalResult(
+                runnerAdapter().toTerminalView(result, status), formatContext);
     }
 
     private FinanceToolResultFormatter formatter() {
@@ -1810,26 +1209,20 @@ public class PythonSandboxTools {
     }
 
     /** 构造 {@code ok=false} 的标准 JSON 工具响应；{@code details} 供 LLM 或上层做结构化重试。 */
-    private PromptText fail(String tool, String code, Object message, Map<String, Object> details) {
-        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), null);
-    }
-
-    /** 带失败类别的重载：构造点掌握具体原因（如容量准入的具体拒绝原因）时显式覆盖兜底映射。 */
-    private PromptText fail(String tool, String code, Object message, Map<String, Object> details,
-                        ToolFailureCategory category) {
-        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), category);
+    private String fail(String tool, String code, Object message, Map<String, Object> details) {
+        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, Map.of(), null).text();
     }
 
     /**
      * 构造 {@code ok=false} 的 JSON 工具响应，可在失败时仍附带部分 {@code data}
      *（例如 exit code 非零但 stdout 有内容的场景）。
      */
-    private PromptText fail(String tool,
+    private String fail(String tool,
                         String code,
                         Object message,
                         Map<String, Object> details,
                         Map<String, Object> data) {
-        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, data, null);
+        return ProducerPromptTexts.failure(objectMapper, tool, code, message, details, data, null).text();
     }
 
     private String nvl(String text) {
@@ -1848,10 +1241,10 @@ public class PythonSandboxTools {
         return terminalPromptTexts;
     }
 
-    private PromptText policy(String fragment) {
+    private String policy(String fragment) {
         if (promptTexts == null) throw new world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException(
                 world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked.PROMPT_SOURCE_MISSING, "producer-policy");
-        return promptTexts.policy(fragment);
+        return promptTexts.policy(fragment).text();
     }
 
 }

@@ -42,7 +42,7 @@ class LangchainRunExecutorLimitsResolverTest {
     }
 
     @Test
-    void currentLimits_shouldClampToHardGate() {
+    void currentLimits_shouldAllowExceedingStartupHard() {
         AgentLlmProperties cfg = new AgentLlmProperties();
         AgentLlmProperties.ExecutorConfig executor = new AgentLlmProperties.ExecutorConfig();
         AgentLlmProperties.ExecutorParallelConfig parallel = new AgentLlmProperties.ExecutorParallelConfig();
@@ -67,9 +67,9 @@ class LangchainRunExecutorLimitsResolverTest {
         LangchainRunExecutorLimitsResolver resolver =
                 new LangchainRunExecutorLimitsResolver(1, 1, 1, "default-", loader);
 
-        assertThat(resolver.currentLimits().getCorePoolSize()).isEqualTo(10);
-        assertThat(resolver.currentLimits().getMaxPoolSize()).isEqualTo(20);
-        assertThat(resolver.currentLimits().getQueueCapacity()).isEqualTo(100);
+        assertThat(resolver.currentLimits().getCorePoolSize()).isEqualTo(30);
+        assertThat(resolver.currentLimits().getMaxPoolSize()).isEqualTo(40);
+        assertThat(resolver.currentLimits().getQueueCapacity()).isEqualTo(200);
     }
 
     // ===== D03: getHardVersusEffectiveGap =====
@@ -153,7 +153,7 @@ class LangchainRunExecutorLimitsResolverTest {
     }
 
     @Test
-    void gap_requestedExceedsHard_clampedAndRestartRequired() {
+    void gap_requestedExceedsHard_appliesWithoutRestart() {
         AgentLlmProperties cfg = configWithHardAndCurrent(
                 10, 20, 100, "agent-run-",
                 30, 40, 200, "agent-run-");
@@ -166,35 +166,31 @@ class LangchainRunExecutorLimitsResolverTest {
 
         Map<String, Object> gap = resolver.getHardVersusEffectiveGap();
 
-        // 至少一个维度超出 hard → restartRequired
-        assertThat(gap.get("restartRequired")).isEqualTo(true);
+        assertThat(gap.get("restartRequired")).isEqualTo(false);
 
         @SuppressWarnings("unchecked")
         Map<String, Object> dims = (Map<String, Object>) gap.get("dimensions");
 
-        // core: requested(30) > hard(10) → clamped=true, effective=hard
         @SuppressWarnings("unchecked")
         Map<String, Object> core = (Map<String, Object>) dims.get("corePoolSize");
         assertThat(core.get("hard")).isEqualTo(10);
         assertThat(core.get("requested")).isEqualTo(30);
-        assertThat(core.get("effective")).isEqualTo(10); // clamped to hard
-        assertThat(core.get("clamped")).isEqualTo(true);
+        assertThat(core.get("effective")).isEqualTo(30);
+        assertThat(core.get("clamped")).isEqualTo(false);
 
-        // max: requested(40) > hard(20) → clamped=true, effective=hard
         @SuppressWarnings("unchecked")
         Map<String, Object> max = (Map<String, Object>) dims.get("maxPoolSize");
         assertThat(max.get("hard")).isEqualTo(20);
         assertThat(max.get("requested")).isEqualTo(40);
-        assertThat(max.get("effective")).isEqualTo(20);
-        assertThat(max.get("clamped")).isEqualTo(true);
+        assertThat(max.get("effective")).isEqualTo(40);
+        assertThat(max.get("clamped")).isEqualTo(false);
 
-        // queue: requested(200) > hard(100) → clamped=true
         @SuppressWarnings("unchecked")
         Map<String, Object> queue = (Map<String, Object>) dims.get("queueCapacity");
         assertThat(queue.get("hard")).isEqualTo(100);
         assertThat(queue.get("requested")).isEqualTo(200);
-        assertThat(queue.get("effective")).isEqualTo(100);
-        assertThat(queue.get("clamped")).isEqualTo(true);
+        assertThat(queue.get("effective")).isEqualTo(200);
+        assertThat(queue.get("clamped")).isEqualTo(false);
     }
 
     @Test
@@ -230,7 +226,6 @@ class LangchainRunExecutorLimitsResolverTest {
         assertThat(core.get("requested")).isEqualTo(10);
         // effective 反映 adaptive 降低后的值
         assertThat(core.get("effective")).isEqualTo(3);
-        // clamped=false：static 夹断只比较 pre-adaptive 的 clampCurrent(10) vs requested(10)
         assertThat(core.get("clamped")).isEqualTo(false);
     }
 
@@ -265,8 +260,6 @@ class LangchainRunExecutorLimitsResolverTest {
 
     @Test
     void gap_crossDimensionCoreClampedByMaxDetected() {
-        // requested core=8 但 requested max=2：core 被跨维度夹到 max
-        // hard 够大不会触发硬门，但 core 仍被 clamp
         AgentLlmProperties cfg = configWithHardAndCurrent(
                 100, 100, 1000, "agent-run-",
                 8, 2, 100, "agent-run-");
@@ -279,7 +272,6 @@ class LangchainRunExecutorLimitsResolverTest {
 
         Map<String, Object> gap = resolver.getHardVersusEffectiveGap();
 
-        // requested 未超 hard，restartRequired=false
         assertThat(gap.get("restartRequired")).isEqualTo(false);
 
         @SuppressWarnings("unchecked")
@@ -324,6 +316,25 @@ class LangchainRunExecutorLimitsResolverTest {
         assertThat(props.get().getExecutor().getParallel().getHard().getCorePoolSize()).isEqualTo(100);
         assertThat(props.get().getExecutor().getParallel().getCurrent()).isNotNull();
         assertThat(props.get().getExecutor().getParallel().getCurrent().getCorePoolSize()).isEqualTo(10);
+    }
+
+    @Test
+    void applyPoolSizes_expandsMaxThenCore_andShrinksCoreThenMax() {
+        org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor executor =
+                new org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(2);
+        executor.setMaxPoolSize(2);
+        executor.setQueueCapacity(0);
+        executor.initialize();
+
+        LangchainRunExecutorLimitsResolver.applyPoolSizes(executor, 4, 8);
+        assertThat(executor.getMaxPoolSize()).isEqualTo(8);
+        assertThat(executor.getCorePoolSize()).isEqualTo(4);
+
+        LangchainRunExecutorLimitsResolver.applyPoolSizes(executor, 1, 2);
+        assertThat(executor.getCorePoolSize()).isEqualTo(1);
+        assertThat(executor.getMaxPoolSize()).isEqualTo(2);
+        assertThat(executor.getQueueCapacity()).isEqualTo(0);
     }
 
     private static AgentLlmProperties configWithHardAndCurrent(

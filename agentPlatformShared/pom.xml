@@ -25,6 +25,12 @@
             <version>1.0-SNAPSHOT</version>
         </dependency>
         <dependency>
+            <groupId>world.willfrog</groupId>
+            <artifactId>racing-client</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter</artifactId>
         </dependency>
@@ -64,6 +70,16 @@
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
             <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>jakarta.persistence</groupId>
+            <artifactId>jakarta.persistence-api</artifactId>
+            <version>3.1.0</version>
+        </dependency>
+        <dependency>
+            <groupId>com.alibaba.nacos</groupId>
+            <artifactId>nacos-client</artifactId>
+            <version>2.4.3</version>
         </dependency>
         <dependency>
             <groupId>dev.langchain4j</groupId>
@@ -113,10 +129,88 @@
                     </excludes>
                 </configuration>
             </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <!-- 测试源码构件：其它模块的测试要引用本模块测试源码里的共用类
+                             （DataAnalysisObservabilityContractFixtures）。显式绑定到 test-compile：
+                             同一轮跨模块构建走到下游模块的 test-compile 时就能取到它，不必等到 package。 -->
+                        <id>test-jar</id>
+                        <phase>test-compile</phase>
+                        <goals>
+                            <goal>test-jar</goal>
+                        </goals>
+                        <configuration>
+                            <!-- mock-maker-subclass 只服务本模块测试；打进 test-jar 会覆盖
+                                 agentToolsShared 的 MockMaker，导致 final 类无法 mock。 -->
+                            <excludes>
+                                <exclude>mockito-extensions/**</exclude>
+                            </excludes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
 
     <profiles>
+        <!-- beta-acceptance：本次改造起验收代码只放在 src/acceptance 下，不进默认源码根；
+             只有点名带开关的泳道构建才编译它（af-beta lane start 的 build-profile 参数取 beta-acceptance）。
+             默认构建不启用，生产 JAR 里不出现验收类。 -->
+        <profile>
+            <id>beta-acceptance</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>build-helper-maven-plugin</artifactId>
+                        <version>3.5.0</version>
+                        <executions>
+                            <execution>
+                                <id>add-beta-acceptance-sources</id>
+                                <phase>generate-sources</phase>
+                                <goals>
+                                    <goal>add-source</goal>
+                                </goals>
+                                <configuration>
+                                    <sources>
+                                        <source>src/acceptance/java</source>
+                                    </sources>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>add-beta-acceptance-resources</id>
+                                <phase>generate-resources</phase>
+                                <goals>
+                                    <goal>add-resource</goal>
+                                </goals>
+                                <configuration>
+                                    <resources>
+                                        <resource>
+                                            <directory>src/acceptance/resources</directory>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>add-beta-acceptance-test-sources</id>
+                                <phase>generate-test-sources</phase>
+                                <goals>
+                                    <goal>add-test-source</goal>
+                                </goals>
+                                <configuration>
+                                    <sources>
+                                        <source>src/acceptance/test-java</source>
+                                    </sources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
         <!-- redis-integration：仅在有 Docker + 真 Redis 的受批准环境（CI / 其他开发机）显式启用，
              用于解除上面对 PersistentArtifactRegistryRedisIntegrationTest 的默认排除 -->
         <profile>

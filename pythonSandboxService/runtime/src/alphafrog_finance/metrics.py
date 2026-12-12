@@ -3,19 +3,12 @@
 
 Spec basis: §6 (metrics.py 三个指标函数：纯函数、显式参数、不取数、不做金融正确性判断)
 and §5.2 YAML/canonical shapes. YAML camelCase parameter names map 1:1 to
-snake_case kwargs (word-wise lowercase); the ``parameters`` echo in each result
-uses the camelCase YAML names as open, method-specific keys, including each
-method's canonical required inputs (contract §3.5 parameter table: volatility
-and sharpe both require ``returns``), so a consumer can reproduce the exact
-computed value from ``parameters`` alone.
+snake_case kwargs (word-wise lowercase). ``parameters`` carries scalar
+execution settings actually used; it does not copy the full input series.
 
-Method identity flows from the A-canonical GENERATED bindings
-(``alphafrog_finance.bindings``); no public kwarg can override it (Spec §6,
-codex must-fix 0c147646 ITEM 4; registry swap, codex 0c147646/97ea103a). The
-former interim hard-coded registry was REMOVED — hand-maintained method
-identity is forbidden. Constraint violations raise ``ValueError`` naming the
-offending parameter; nothing is printed and no marker line is produced on
-failure.
+Method identity is the yaml ``libraryBinding.function`` → ``methodId`` map
+below. Constraint violations raise ``ValueError`` naming the offending
+parameter; nothing is printed on failure.
 """
 from __future__ import annotations
 
@@ -25,17 +18,37 @@ from typing import Any, Dict, List, Mapping, Sequence
 from .checks import check_cagr, check_sharpe, check_volatility
 from .models import FinanceMetricResult
 
+# yaml libraryBinding.function → methodId. Kept next to the public functions
+# so identity does not depend on a compile-time generated binding document.
+_FUNCTION_METHOD_IDS = {
+    "cagr": "finance.growth.cagr",
+    "annualized_volatility": "finance.risk.annualized_volatility",
+    "sharpe": "finance.risk.sharpe_ratio",
+    "rolling_pe": "finance.valuation.rolling_pe",
+    "price_to_book": "finance.valuation.price_to_book",
+    "index_pe_pb": "finance.valuation.index_pe_pb",
+    "dividend_yield": "finance.valuation.dividend_yield",
+    "free_float_turnover": "finance.valuation.free_float_turnover",
+    "dupont_roe": "finance.quality.dupont_roe",
+    "forward_pe_peg": "finance.forecast.forward_pe_peg",
+    "price_momentum": "finance.momentum.price_momentum",
+    "moving_average": "finance.trend.moving_average",
+    "etf_adj_return": "finance.return.etf_adj_return",
+    "fund_accum_nav_return": "finance.return.fund_accum_nav_return",
+    "cb_daily_return": "finance.return.cb_daily_return",
+    "drawdown_sortino_calmar": "finance.risk.drawdown_sortino_calmar",
+    "cb_premium": "finance.valuation.cb_premium",
+    "ah_premium": "finance.crossover.ah_premium",
+}
+
 
 def _method_id_for(metric_key: str) -> str:
     """Module-private identity lookup — the only path from a public metric
-    function to a method id. Identity comes from the A-canonical generated
-    bindings (``alphafrog_finance.bindings``); unknown keys are internal
-    programming errors and fail closed. The ``bindings`` import is lazy
-    (inside the function) to avoid any import cycle: ``bindings`` imports
-    ``metrics`` lazily inside its own assembly."""
-    from . import bindings
-
-    return bindings.method_id_for_function(metric_key)
+    function to a method id. Unknown keys are internal programming errors."""
+    method_id = _FUNCTION_METHOD_IDS.get(metric_key)
+    if method_id is None:
+        raise ValueError(f"unknown metric {metric_key!r}")
+    return method_id
 
 
 def _metric_result(
@@ -47,9 +60,8 @@ def _metric_result(
     warnings: tuple = (),
     checks: Dict[str, bool],
 ) -> FinanceMetricResult:
-    """Module-private result factory: resolves the method id via the
-    A-canonical generated bindings so the public metric functions never expose
-    an identity kwarg."""
+    """Module-private result factory: resolves the method id so the public
+    metric functions never expose an identity kwarg."""
     return FinanceMetricResult(
         method_id=_method_id_for(metric_key),
         value=value,
@@ -169,12 +181,6 @@ def annualized_volatility(
     the trailing ``window`` observations when ``window`` is given — multiplied
     by ``sqrt(periods_per_year)``.
 
-    The ``parameters`` echo follows the canonical ``returns + window`` shape
-    (contract §3.5 parameter table: ``returns/periodsPerYear`` required,
-    ``window`` optional): ``returns`` echoes the ORIGINAL full series as
-    passed, and when ``window`` is used it is echoed alongside, so a consumer
-    can reproduce the exact value via ``returns[-window:]``.
-
     Args:
         returns: at least 2 finite periodic returns.
         periods_per_year: integer >= 1.
@@ -199,7 +205,6 @@ def annualized_volatility(
         series = values
     value = _sample_std(series, 1) * math.sqrt(periods_per_year)
     parameters: Dict[str, Any] = {
-        "returns": list(values),
         "periodsPerYear": periods_per_year,
     }
     if window is not None:
@@ -287,16 +292,11 @@ def sharpe(
             "returns imply zero standard deviation of excess returns; sharpe is undefined"
         )
     value = (sum(excess) / len(excess)) / std * math.sqrt(periods_per_year)
-    # Canonical parameter order (contract §3.5 table: Sharpe requires
-    # ``returns``; the rest are optional execution parameters). The returns
-    # sequence actually used is echoed so a consumer can reproduce the exact
-    # computed value from parameters alone (codex must-fix 0c147646 ITEM 1).
     return _metric_result(
         "sharpe",
         value=value,
         unit=_UNIT_RATIO_PER_ANNUM,
         parameters={
-            "returns": list(values),
             "riskFreeRate": risk_free_rate,
             "riskFreeRateConvention": risk_free_rate_convention,
             "ddof": ddof,
@@ -334,10 +334,10 @@ def _metric_result_multi(
     checks: Dict[str, bool] | None = None,
 ) -> Dict[str, FinanceMetricResult]:
     """Multi-output result factory: one FinanceMetricResult per computable
-    output, all sharing the method identity resolved from the generated
-    bindings. Each result's parameters carry the shared echo plus
-    ``"output": <name>``（投影器按该键取 yaml 对应输出的 unit/displayName）。
-    Outputs whose value is missing this call are simply absent（禁止 NaN）。"""
+    output, all sharing the method identity. Each result's parameters carry
+    the shared scalars plus ``"output": <name>``（投影器按该键取 yaml 对应
+    输出的 unit/displayName）。Outputs whose value is missing this call are
+    simply absent（禁止 NaN）。"""
     results: Dict[str, FinanceMetricResult] = {}
     for name, spec in outputs.items():
         per_output_parameters = dict(parameters)
@@ -469,7 +469,7 @@ def rolling_pe(pe_ttm_series: Sequence[float | None], *, window: int | None = No
         window = _validate_window("window", window, 1)
     series = compact if window is None else compact[-window:]
     warnings = _warnings_for(missing)
-    parameters: Dict[str, Any] = {"peTtmSeries": list(series)}
+    parameters: Dict[str, Any] = {}
     if window is not None:
         parameters["window"] = window
     if not series:
@@ -654,9 +654,7 @@ def forward_pe_peg(rows: Sequence[Mapping[str, Any]]) -> Dict[str, FinanceMetric
         if math.isfinite(g) and g > 0 and current_pe is not None and current_pe > 0:
             peg_values.append(current_pe / (g * 100.0))
 
-    # rows 与 yaml 必填参数对齐（投影必检项）；rowCount/orgCount 为附加审计信息。
     parameters: Dict[str, Any] = {
-        "rows": [dict(row) for row in items],
         "rowCount": len(items),
         "orgCount": len(groups),
     }
@@ -692,7 +690,7 @@ def price_momentum(
     if len(series) < n + 1:
         return None
     value = series[-1] / series[-1 - n] - 1.0
-    parameters: Dict[str, Any] = {"closes": list(series), "window": n}
+    parameters: Dict[str, Any] = {"window": n}
     if adj_factors is not None:
         parameters["adjFactorsApplied"] = True
     return _metric_result(
@@ -727,7 +725,7 @@ def moving_average(
     alpha = 2.0 / (n + 1)
     for price in series[n:]:
         ema = alpha * price + (1.0 - alpha) * ema
-    parameters: Dict[str, Any] = {"closes": list(series), "window": n}
+    parameters: Dict[str, Any] = {"window": n}
     if adj_factors is not None:
         parameters["adjFactorsApplied"] = True
     warnings = _adj_warnings(null_close_days, missing_factor_days)
@@ -762,7 +760,7 @@ def etf_adj_return(
         if len(series) < n + 1:
             return None
         value = series[-1] / series[-1 - n] - 1.0
-    parameters: Dict[str, Any] = {"closes": list(series)}
+    parameters: Dict[str, Any] = {}
     if n is not None:
         parameters["window"] = n
     if adj_factors is not None:
@@ -795,7 +793,7 @@ def fund_accum_nav_return(accum_navs: Sequence[float | None], *, window: int | N
         if len(series) < n + 1:
             return None
         value = series[-1] / series[-1 - n] - 1.0
-    parameters: Dict[str, Any] = {"accumNavs": list(series)}
+    parameters: Dict[str, Any] = {}
     if n is not None:
         parameters["window"] = n
     return _metric_result(
@@ -823,7 +821,7 @@ def cb_daily_return(pct_chgs: Sequence[float | None], *, window: int | None = No
     if not series:
         return {}
     warnings = list(_warnings_for(missing))
-    parameters: Dict[str, Any] = {"pctChgs": list(series)}
+    parameters: Dict[str, Any] = {}
     if n is not None:
         parameters["window"] = n
     outputs = {"dailyReturn": {"value": series[-1] / 100.0, "unit": _UNIT_RATIO}}
@@ -877,7 +875,6 @@ def drawdown_sortino_calmar(
     else:
         rf_period = risk_free_rate
     parameters: Dict[str, Any] = {
-        "prices": list(series),
         "riskFreeRate": risk_free_rate,
         "riskFreeRateConvention": risk_free_rate_convention,
         "periodsPerYear": periods_per_year,

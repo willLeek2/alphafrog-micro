@@ -19,12 +19,12 @@ import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.finance.FinanceMethodTools;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.tools.search.SearchTools;
-import world.willfrog.agent.tools.subagent.SubAgentControlHandler;
 
 import java.util.Map;
 import java.util.Set;
@@ -65,13 +65,19 @@ class ToolRouterRegistryConsistencyTest {
         AgentContext.clear();
     }
 
+    // 执行层子运行桥负责的这两件工具不进入本 Router 分发，别的声明都必须有可执行路由。
+    private static final Set<String> EXECUTION_LAYER_TOOLS =
+            Set.of("spawnSubAgent", "waitForSubAgent");
+
     // 直接以注册表声明面为数据源：新增声明若没有可执行路由，本参数化测试会立即失败
-    static Set<String> declaredToolNames() {
-        return AgentToolRegistry.declaredToolNames();
+    static Set<String> routedDeclaredToolNames() {
+        Set<String> routed = new java.util.LinkedHashSet<>(AgentToolRegistry.declaredToolNames());
+        routed.removeAll(EXECUTION_LAYER_TOOLS);
+        return routed;
     }
 
     @ParameterizedTest
-    @MethodSource("declaredToolNames")
+    @MethodSource("routedDeclaredToolNames")
     void everyDeclaredTool_doesNotReturnUnsupported(String toolName) throws Exception {
         ToolRouter.ToolInvocationResult result = invokeTool(toolName);
         JsonNode root = objectMapper.readTree(result.getOutput());
@@ -87,11 +93,10 @@ class ToolRouterRegistryConsistencyTest {
                 mock(RagTools.class),
                 mock(SearchTools.class),
                 mock(PythonSandboxTools.class),
-                mock(SqlQueryTools.class),
+                mock(DatasetQueryTools.class), mock(MarketDbQueryTools.class),
                 mock(FinanceMethodTools.class),
                 mock(LoadToolGuideTool.class),
                 mock(ListMyDataTool.class),
-                new PythonStaticPrecheckService(),
                 llmPropertiesWithAllEnabled(),
                 mock(ToolResultCacheService.class),
                 mock(RereadToolHandler.class),
@@ -113,33 +118,17 @@ class ToolRouterRegistryConsistencyTest {
     }
 
     @Test
-    void subAgentControls_delegateToProductionHandler() throws Exception {
-        SubAgentControlHandler handler = new SubAgentControlHandler() {
-            @Override
-            public String spawn(Map<String, Object> params) {
-                return okJson("spawnSubAgent");
-            }
-
-            @Override
-            public String waitFor(Map<String, Object> params) {
-                return okJson("waitForSubAgent");
-            }
-        };
-
-        assertTrue(objectMapper.readTree(invokeTool("spawnSubAgent", handler).getOutput())
-                .path("ok").asBoolean());
-        assertTrue(objectMapper.readTree(invokeTool("waitForSubAgent", handler).getOutput())
-                .path("ok").asBoolean());
+    void subAgentControls_areNotRoutedByToolRouter() throws Exception {
+        // 这两件工具由执行层子运行桥在进入本 Router 之前分流；在这里再留一份分支，
+        // 等于把「同一件工具两处执行」重新引回来。
+        for (String tool : EXECUTION_LAYER_TOOLS) {
+            JsonNode root = objectMapper.readTree(invokeTool(tool).getOutput());
+            assertEquals("UNSUPPORTED_TOOL", root.path("error").path("code").asText(), tool);
+        }
     }
 
     private ToolRouter.ToolInvocationResult invokeTool(String toolName) throws Exception {
-        return invokeTool(toolName, null);
-    }
-
-    private ToolRouter.ToolInvocationResult invokeTool(String toolName,
-                                                       SubAgentControlHandler subAgentControlHandler) throws Exception {
         MarketDataTools marketDataTools = mock(MarketDataTools.class);
-        when(marketDataTools.checkParallelLimits()).thenReturn(okJson("checkParallelLimits"));
         when(marketDataTools.getStockInfo(anyString())).thenReturn(okJson("getStockInfo"));
         when(marketDataTools.getStockDaily(anyString(), anyString(), anyString(), anyString())).thenReturn(okJson("getStockDaily"));
         when(marketDataTools.getStockSwIndustryInfo(anyString())).thenReturn(okJson("getStockSwIndustryInfo"));
@@ -165,13 +154,15 @@ class ToolRouterRegistryConsistencyTest {
         when(ragTools.ragSearch(anyString(), anyString(), anyString(), anyString(), anyInt())).thenReturn(okJson("ragSearch"));
         when(ragTools.loadDocument(anyString())).thenReturn(okJson("loadDocument"));
 
-        SearchTools searchTools = spy(new SearchTools(new ObjectMapper(), null));
+        SearchTools searchTools = spy(new SearchTools(new ObjectMapper()));
         doReturn(okJson("searchWeb")).when(searchTools).searchWebPrepared(any());
 
         PythonSandboxTools pythonSandboxTools = mock(PythonSandboxTools.class);
         when(pythonSandboxTools.executePython(anyString(), anyString(), anyString(), anyString(), any())).thenReturn(okJson("executePython"));
-        SqlQueryTools sqlQueryTools = mock(SqlQueryTools.class);
-        when(sqlQueryTools.executeQuery(any(), any(), any())).thenReturn(okJson("executeQuery"));
+        DatasetQueryTools datasetQueryTools = mock(DatasetQueryTools.class);
+        when(datasetQueryTools.queryDataset(any(), any(), any())).thenReturn(okJson("queryDataset"));
+        MarketDbQueryTools marketDbQueryTools = mock(MarketDbQueryTools.class);
+        when(marketDbQueryTools.queryMarketDb(any(), any())).thenReturn(okJson("queryMarketDb"));
 
         FinanceMethodTools financeMethodTools = mock(FinanceMethodTools.class);
         when(financeMethodTools.resolveFinanceMethods(anyString(), anyString())).thenReturn(okJson("resolveFinanceMethods"));
@@ -202,11 +193,11 @@ class ToolRouterRegistryConsistencyTest {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 financeMethodTools,
                 loadToolGuideTool,
                 listMyDataTool,
-                new PythonStaticPrecheckService(),
                 llmPropertiesWithAllEnabled(),
                 cacheService,
                 rereadToolHandler,
@@ -215,7 +206,6 @@ class ToolRouterRegistryConsistencyTest {
                 new SimpleMeterRegistry(),
                 new StressTestProperties()
         );
-        ReflectionTestUtils.setField(router, "subAgentControlHandler", subAgentControlHandler);
         ReflectionTestUtils.setField(router, "promoteDatasetTool", new PromoteDatasetTool(new ObjectMapper()));
 
         Map<String, Object> params = toolSpecificParams(toolName);
@@ -225,6 +215,8 @@ class ToolRouterRegistryConsistencyTest {
     private Map<String, Object> toolSpecificParams(String toolName) {
         return switch (toolName) {
             case "executePython" -> Map.of("code", "print(1)");
+            case "queryDataset" -> Map.of("sql", "SELECT 1", "dataset_ids", "1", "product_tier", "INTERACTIVE");
+            case "queryMarketDb" -> Map.of("sql", "SELECT 1", "product_tier", "INTERACTIVE");
             case "searchWeb" -> Map.of("query", "q");
             case "getStockDaily", "getIndexDaily", "getOffExchangeAssetDaily",
                  "getEtfAdj", "getListedAssetShareSize" -> Map.of("tsCode", "000001.SZ", "startDateStr", "20240101", "endDateStr", "20240105");
@@ -243,16 +235,9 @@ class ToolRouterRegistryConsistencyTest {
             case "rereadToolResult" -> Map.of("rawRef", "ref");
             case "listMyData" -> Map.of("query_type", "dataset");
             case "promoteDatasetToPlatform" -> Map.of(
-                    "dataset_number", 1,
+                    "dataset_id", "1",
                     "name", "promote_demo",
-                    "description", "demo dataset promoted from run",
-                    "semantic_refs", "price_daily@1",
-                    "primary_key", "trade_date",
-                    "coverage_scope", "A股股票日线演示",
-                    "coverage_start", "2024-01-01",
-                    "coverage_end", "2024-01-31");
-            case "spawnSubAgent" -> Map.of("goal", "check one bounded fact");
-            case "waitForSubAgent" -> Map.of("subAgentIds", java.util.List.of("sa_1"));
+                    "description", "demo dataset promoted from run");
             default -> Map.of();
         };
     }
@@ -265,7 +250,6 @@ class ToolRouterRegistryConsistencyTest {
         AgentLlmProperties properties = new AgentLlmProperties();
         AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
         AgentLlmProperties.Execution execution = new AgentLlmProperties.Execution();
-        execution.setStaticPrecheckEnabled(false);
         execution.setAdjFactorEnabled(true);
         runtime.setExecution(execution);
         properties.setRuntime(runtime);

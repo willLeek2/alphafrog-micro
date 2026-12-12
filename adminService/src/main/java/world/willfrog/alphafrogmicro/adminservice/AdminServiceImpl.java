@@ -52,7 +52,11 @@ public class AdminServiceImpl extends AdminServiceImplBase {
 
     private static final int ADMIN_USER_TYPE = 1127;
 
-    @Value("${admin.magic-password:frog20191127StartFromBelieving}")
+    /**
+     * 创建、删除管理员时核对的口令，只从配置 {@code admin.magic-password} 读取。
+     * 未配置或空白时不匹配任何请求，包括请求里的口令同样为空。
+     */
+    @Value("${admin.magic-password:}")
     private String magicPassword;
 
     private static final String STATUS_ACTIVE = "ACTIVE";
@@ -179,7 +183,7 @@ public class AdminServiceImpl extends AdminServiceImplBase {
 
     @Override
     public AdminActionResponse createAdmin(AdminCreateRequest request) {
-        if (!magicPassword.equals(request.getMagicPassword())) {
+        if (!magicPasswordMatches(request.getMagicPassword())) {
             return AdminActionResponse.newBuilder()
                     .setSuccess(false)
                     .setMessage("Invalid magic password")
@@ -235,7 +239,7 @@ public class AdminServiceImpl extends AdminServiceImplBase {
 
     @Override
     public AdminActionResponse deleteAdmin(AdminDeleteRequest request) {
-        if (!magicPassword.equals(request.getMagicPassword())) {
+        if (!magicPasswordMatches(request.getMagicPassword())) {
             return AdminActionResponse.newBuilder()
                     .setSuccess(false)
                     .setMessage("Invalid magic password")
@@ -1120,6 +1124,17 @@ public class AdminServiceImpl extends AdminServiceImplBase {
 
     private boolean isBlank(String value) {
         return value == null || value.trim().isEmpty();
+    }
+
+    /**
+     * 配置缺失、空白，或与请求口令不一致时都不算通过。
+     * 配置和请求同时为空不能判成匹配。
+     */
+    private boolean magicPasswordMatches(String provided) {
+        if (isBlank(magicPassword)) {
+            return false;
+        }
+        return magicPassword.equals(provided);
     }
 
     private boolean isPasswordStrong(String password) {

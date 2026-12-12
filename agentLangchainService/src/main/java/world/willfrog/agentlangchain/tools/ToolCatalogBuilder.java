@@ -9,12 +9,12 @@ import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import world.willfrog.agent.platform.service.ToolDescriptionTexts;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.catalog.MarketDataAdvancedToolCatalog;
-import world.willfrog.agent.tools.catalog.ParallelLimitsToolCatalog;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
@@ -28,7 +28,7 @@ import java.util.stream.Collectors;
 /**
  * 构建 run 级工具目录。能力过滤统一取自 {@link AgentToolRegistry} 的门控元数据，
  * 保证运行时目录、对外 API 目录与注册表的单一真相源一致。
- * 写给模型的工具说明在拼装完成后覆盖成 classpath 权威文件，反射只提供参数结构。
+ * 写给模型的工具说明在拼装完成后覆盖成进程默认集合正文，反射只提供参数结构。
  */
 final class ToolCatalogBuilder {
 
@@ -39,7 +39,8 @@ final class ToolCatalogBuilder {
                                                        RagTools ragTools,
                                                        SearchTools searchTools,
                                                        PythonSandboxTools pythonSandboxTools,
-                                                       SqlQueryTools sqlQueryTools,
+                                                       DatasetQueryTools datasetQueryTools,
+                                                       MarketDbQueryTools marketDbQueryTools,
                                                        ListMyDataTool listMyDataTool,
                                                        PromoteDatasetTool promoteDatasetTool,
                                                        LoadToolGuideTool loadToolGuideTool,
@@ -51,7 +52,8 @@ final class ToolCatalogBuilder {
         addSpecsIfPresent(specifications, ragTools);
         addSpecsIfPresent(specifications, searchTools);
         addSpecsIfPresent(specifications, pythonSandboxTools);
-        addSpecsIfPresent(specifications, sqlQueryTools);
+        addSpecsIfPresent(specifications, datasetQueryTools);
+        addSpecsIfPresent(specifications, marketDbQueryTools);
         addSpecsIfPresent(specifications, listMyDataTool);
         addSpecsIfPresent(specifications, promoteDatasetTool);
         addSpecsIfPresent(specifications, loadToolGuideTool);
@@ -62,8 +64,7 @@ final class ToolCatalogBuilder {
                         webSearchEnabled, codeInterpreterEnabled))
                 .collect(Collectors.toCollection(ArrayList::new));
 
-        List<ToolSpecification> merged = MarketDataAdvancedToolCatalog.mergeCanonical(
-                ParallelLimitsToolCatalog.mergeCanonical(filtered));
+        List<ToolSpecification> merged = MarketDataAdvancedToolCatalog.mergeCanonical(filtered);
         List<ToolSpecification> result = addSubAgentControlToolsIfAbsent(
                 addResolveFinanceMethodsIfAbsent(merged));
         // 目录里的每个工具名都必须已在注册表登记，未登记就直接抛错，避免漏进未登记工具。
@@ -72,8 +73,8 @@ final class ToolCatalogBuilder {
     }
 
     /**
-     * 反射只负责参数结构；写给模型的说明一律覆盖成 classpath 权威文件正文。
-     * 权威文件缺失时直接失败，不再在 Java 里放备用副本。
+     * 反射只负责参数结构；写给模型的说明一律覆盖成进程默认集合正文。
+     * 默认集合尚未读取时失败，不再在 Java 里放备用副本。
      */
     private static List<ToolSpecification> applyAuthorityDescriptions(List<ToolSpecification> specifications) {
         List<ToolSpecification> result = new ArrayList<>(specifications.size());

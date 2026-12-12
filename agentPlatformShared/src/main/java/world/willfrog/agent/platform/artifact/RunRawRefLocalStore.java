@@ -4,8 +4,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
+import world.willfrog.agent.platform.storage.AgentStoragePaths;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -54,6 +57,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class RunRawRefLocalStore {
 
     static final String INDEX_FILE_NAME = "index.json";
+    static final String ROOT_DIR_KEY = "agent.run.raw-ref.root-dir";
+    static final String DEFAULT_ROOT_DIR = AgentStoragePaths.DEFAULT_ARTIFACT_ROOT + "/raw-ref";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -74,15 +79,41 @@ public class RunRawRefLocalStore {
     /** Loaded when the disk index has been read at least once (lazily, once). */
     private volatile boolean indexLoaded = false;
 
+    @Autowired
     public RunRawRefLocalStore(
-            @Value("${agent.run.raw-ref.root-dir:${java.io.tmpdir}/alphafrog-raw-ref}") String rootDir,
+            Environment environment,
+            AgentStoragePaths storagePaths,
             @Value("${agent.run.raw-ref.max-entry-bytes:8388608}") long maxEntryBytes,
             @Value("${agent.run.raw-ref.max-entries-per-run:512}") int maxEntriesPerRun,
             @Value("${agent.run.raw-ref.max-total-bytes-per-run:536870912}") long maxTotalBytesPerRun) {
+        this(resolveRootDir(environment, storagePaths), maxEntryBytes, maxEntriesPerRun, maxTotalBytesPerRun);
+    }
+
+    public RunRawRefLocalStore(
+            String rootDir,
+            long maxEntryBytes,
+            int maxEntriesPerRun,
+            long maxTotalBytesPerRun) {
         this.rootDir = Path.of(rootDir).toAbsolutePath().normalize();
         this.maxEntryBytes = maxEntryBytes;
         this.maxEntriesPerRun = maxEntriesPerRun;
         this.maxTotalBytesPerRun = maxTotalBytesPerRun;
+    }
+
+    /**
+     * 解析原文存储根：显式 {@code agent.run.raw-ref.root-dir} 非空白时使用该值；
+     * 否则落在 {@link AgentStoragePaths#artifactRoot()} 下的 {@code raw-ref} 子目录。
+     * 空白串视为未设置。默认不落在 {@code java.io.tmpdir}。
+     */
+    static String resolveRootDir(Environment environment, AgentStoragePaths storagePaths) {
+        String configured = environment == null ? null : environment.getProperty(ROOT_DIR_KEY);
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
+        }
+        if (storagePaths != null) {
+            return storagePaths.artifactRoot().resolve("raw-ref").toString();
+        }
+        return DEFAULT_ROOT_DIR;
     }
 
     @PostConstruct
@@ -132,21 +163,6 @@ public class RunRawRefLocalStore {
      */
     public String register(String runId, String userId, String displayName,
                            String content, long ttlSeconds, boolean shortIdStyle) {
-        return register(runId, userId, displayName, content, ttlSeconds, shortIdStyle, null);
-    }
-
-    public String registerPrompt(String runId, String userId, String displayName,
-                                 world.willfrog.alphafrogmicro.common.racing.prompt.PromptText content,
-                                 long ttlSeconds, boolean shortIdStyle) {
-        String source = (String) world.willfrog.agent.platform.input.PromptMessageCodec.sourceAttributes(
-                content.sources().isEmpty() ? world.willfrog.agent.platform.input.PromptMessage.Origin.RUNTIME_DATA
-                        : world.willfrog.agent.platform.input.PromptMessage.Origin.APPLICATION_INSTRUCTION,
-                content.sources()).get(world.willfrog.agent.platform.input.PromptMessageCodec.SOURCE_ATTRIBUTE_KEY);
-        return register(runId, userId, displayName, content.text(), ttlSeconds, shortIdStyle, source);
-    }
-
-    private String register(String runId, String userId, String displayName,
-                            String content, long ttlSeconds, boolean shortIdStyle, String sourceJson) {
         requireSafeSegment(runId, "runId");
         requireText(userId, "userId");
         if (content == null) {
@@ -179,7 +195,7 @@ public class RunRawRefLocalStore {
         Path filePath = runDir.resolve(ref + ".txt");
 
         Entry candidate = new Entry(ref, runId, userId, nvl(displayName),
-                filePath, bytes.length, System.currentTimeMillis(), ttlSeconds, runDir, sourceJson);
+                filePath, bytes.length, System.currentTimeMillis(), ttlSeconds, runDir);
         synchronized (this) {
             long runCount = entries.values().stream()
                     .filter(e -> runId.equals(e.runId())).count();
@@ -211,23 +227,6 @@ public class RunRawRefLocalStore {
     public String read(String runId, String userId, String ref) {
         Entry entry = requireOwnedEntry(runId, userId, ref);
         return readContentOf(entry);
-    }
-
-    /** 内容和来源由同一索引条目读取；旧条目明确保留未知来源。 */
-    public ToolOutputReadResult readWithSources(String runId, String userId, String ref) {
-        Entry entry = requireOwnedEntry(runId, userId, ref);
-        String content = readContentOf(entry);
-        world.willfrog.alphafrogmicro.common.racing.prompt.PromptText prompt = null;
-        if (entry.sourceJson() != null) {
-            var attributed = world.willfrog.agent.platform.input.PromptMessageCodec.fromSourceAttributes(
-                    dev.langchain4j.data.message.UserMessage.from(content), java.util.Map.of(
-                            world.willfrog.agent.platform.input.PromptMessageCodec.SOURCE_ATTRIBUTE_KEY, entry.sourceJson()));
-            if (attributed.origin() != world.willfrog.agent.platform.input.PromptMessage.Origin.UNKNOWN) {
-                prompt = new world.willfrog.alphafrogmicro.common.racing.prompt.PromptText(content, attributed.sources());
-            }
-        }
-        return ToolOutputReadResult.builder().content(content).contentPrompt(prompt)
-                .hasMore(false).nextOffset(content.length()).totalLength(content.length()).build();
     }
 
     /** Ownership-checked existence. */
@@ -420,7 +419,7 @@ public class RunRawRefLocalStore {
         Files.createDirectories(rootDir);
         List<IndexEntry> index = entries.values().stream()
                 .map(e -> new IndexEntry(e.ref(), e.runId(), e.userId(), e.displayName(),
-                        e.path().toString(), e.bytes(), e.createdAtMillis(), e.ttlSeconds(), e.sourceJson()))
+                        e.path().toString(), e.bytes(), e.createdAtMillis(), e.ttlSeconds(), null))
                 .toList();
         Path tmp = rootDir.resolve(INDEX_FILE_NAME + ".tmp-" + UUID.randomUUID());
         Files.write(tmp, MAPPER.writeValueAsBytes(index));
@@ -464,10 +463,12 @@ public class RunRawRefLocalStore {
                     // 重新推导，杜绝被篡改/损坏的索引把读取或清扫引到 root 之外。
                     Path derived = rootDir.resolve(indexEntry.runId())
                             .resolve(indexEntry.ref() + ".txt");
+                    // 旧 index.json 里的 sourceJson 仍可被 Jackson 反序列化，但清理后
+                    // 工具结果只保留正文，不再恢复或写回来源信息。
                     Entry entry = new Entry(indexEntry.ref(), indexEntry.runId(), indexEntry.userId(),
                             indexEntry.displayName(), derived, indexEntry.bytes(),
                             indexEntry.createdAtMillis(), indexEntry.ttlSeconds(),
-                            derived.getParent(), indexEntry.sourceJson());
+                            derived.getParent());
                     if (isExpired(entry, now)) {
                         deleteQuietly(entry.path());
                         continue;
@@ -526,11 +527,7 @@ public class RunRawRefLocalStore {
 
     record Entry(String ref, String runId, String userId, String displayName,
                  Path path, long bytes, long createdAtMillis, long ttlSeconds,
-                 Path runDir, String sourceJson) {
-        Entry(String ref, String runId, String userId, String displayName, Path path, long bytes,
-              long createdAtMillis, long ttlSeconds, Path runDir) {
-            this(ref, runId, userId, displayName, path, bytes, createdAtMillis, ttlSeconds, runDir, null);
-        }
+                 Path runDir) {
         int seq() {
             if (ref != null && ref.startsWith("raw_ref_")) {
                 try {

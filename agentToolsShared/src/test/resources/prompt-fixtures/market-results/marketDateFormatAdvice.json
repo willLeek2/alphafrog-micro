@@ -1,0 +1,12 @@
+{
+  "fragment": "marketDateFormatAdvice",
+  "purpose": "marketDateFormatAdvice",
+  "bodyType": "FIXED",
+  "body": "Invalid date range, please use YYYYMMDD format (Asia/Shanghai).",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/market/MarketDataTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

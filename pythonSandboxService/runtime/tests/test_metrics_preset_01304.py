@@ -12,8 +12,7 @@
 
 估值/财务/券商预测的生产数据尚未入库，⑥⑦ 的真实样本在 ``alphafrog_stock_report_rc``
 与 022 迁移新建的 ``alphafrog_stock_fina_indicator`` 灌数后补，当前用合成数据钉契约。
-方法Id↔函数 的绑定门槛由 ``test_generated_bindings.py`` / ``test_generate_method_bindings.py``
-的冻结面覆盖，本文件不重复。
+方法标识由 ``alphafrog_finance.metrics`` 包内静态规格给出；本文件不重复绑定生成器测试。
 """
 import math
 import unittest
@@ -195,8 +194,7 @@ class PresetFinanceMethodTests(unittest.TestCase):
             self.assertEqual(out["forwardPe"].value, 20.0)   # median(20, 15, 22)
             self.assertAlmostEqual(out["peg"].value, 1.15, places=12)  # median(0.8, 1.5)
             self.assertEqual(out["forwardPe"].parameters["output"], "forwardPe")
-            # rows 与 yaml 必填参数对齐（投影必检），rowCount/orgCount 为附加审计键
-            self.assertEqual(len(out["forwardPe"].parameters["rows"]), 5)
+            self.assertNotIn("rows", out["forwardPe"].parameters)
             self.assertEqual(out["forwardPe"].parameters["rowCount"], 5)
             self.assertEqual(out["forwardPe"].parameters["orgCount"], 3)
             single = metrics.forward_pe_peg([{"org_name": "甲", "quarter": "2026Q1", "pe": 12.0, "eps": 1.0}])

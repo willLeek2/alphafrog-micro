@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Callable, Mapping
 
 from .config import HARD_OUTPUT_LIMIT_CEILINGS, OUTPUT_LIMIT_KEYS, SandboxConfig
@@ -69,71 +70,49 @@ def _derive_source_revision(payload: Mapping[str, object]) -> str:
 
 
 class DynamicSandboxConfig:
-    """Mutable holder for config values that may be updated at runtime.
+    """运行时可变配置的持有者。
 
-    The base ``SandboxConfig`` dataclass is frozen and loaded once at startup.
-    Values that need Nacos hot-reload are mirrored here; new container workers
-    pick up the current value when they are created.
+    基础 ``SandboxConfig`` 数据类在启动时加载一次后冻结；需要从 Nacos
+    热加载的值镜像在这里。
 
-    Whole-object semantics (Spec §7.2, contract §13):
-      - A complete, immutable last-known-good snapshot is always retained.
-      - An incoming payload is applied only if the ENTIRE payload validates
-        (JSON object; every present known key has a valid type/range). Any
-        invalid payload keeps the last-known-good wholesale.
-      - Values above the static hard ceilings (``HARD_OUTPUT_LIMIT_CEILINGS``)
-        are clamped DOWN to the ceiling and an event is logged; dynamic config
-        can never raise a limit above its ceiling.
-      - Config load order: application defaults -> whole valid dynamic values
-        -> shrink to code hard ceilings.
-      - Tasks freeze ``output_limits_snapshot()`` at creation time and must
-        not re-read this hot config during execution.
-      - Concurrency safety invariant (UNCONDITIONAL, codex c72db8f6 item 4 /
-        56d28076, refined by D15 §4.2.3 round-2 / codex fe54d9f0):
-        ``containerMaxConcurrency`` must be 1 for EVERY configuration.
-        D15 §4.2 (Scenario B) round-2 closed the per-task
-        ``/sandbox/sitecustomize.py`` race: AF_TASK_* now travels inside the
-        per-task wrapper-input.json, and the wrapper stages a per-task loader
-        bootstrap so a stale sitecustomize.py in the loader workdir can no
-        longer be auto-imported at Python startup. The cmc==1 rule is NOT
-        lifted by that fix: concurrency still has to stay 1 because the
-        dynamic-install venv mutation race (PoolWorker.execution_environment
-        captured once at warm-up and never refreshed) and other remaining
-        shared-state seams (S3B-04 governs the full lift) keep a second
-        concurrent task unsafe in the same container. Lifting cmc>1 is
-        explicitly out of scope for this round. A violating base config
-        fails startup (constructor raises); a violating hot update is
-        rejected keeping the last-known-good value.
+    需求 02 合入后，每个任务都会新建一次性容器，代码里没有池化工作单元
+    （pool worker）；工作协程只在启动时创建一次，实际并发由启动环境变量
+    ``AF_SANDBOX_MAX_CONCURRENCY`` 决定。``containerMaxConcurrency``
+    动态配置项目前只参与整包配置校验（类型、范围，以及动态安装开启时
+    只接受 1），运行时没有代码读取它的生效值。
+
+    整份对象语义（Spec §7.2，冻结契约 §13）：
+      - 始终保留一份完整、不可变的 last-known-good 快照。
+      - 只有整份 payload 通过校验（JSON 对象；每个出现的已知键类型和范围
+        合法）才会应用；任何非法 payload 都整份保留 last-known-good。
+      - 高于静态硬上限（``HARD_OUTPUT_LIMIT_CEILINGS``）的值会被下调到
+        上限并记录日志；动态配置永远不能把上限抬高到硬上限之上。
+      - 配置加载顺序：应用默认值 -> 整份合法动态值 -> 按代码硬上限缩小。
+      - 任务在创建时冻结 ``output_limits_snapshot()``，执行期间不得重新
+        读取这份热配置。
     """
 
     def __init__(self, config: SandboxConfig) -> None:
         self._lock = threading.Lock()
-        # Unconditional concurrency invariant (codex c72db8f6 item 4 /
-        # 56d28076, refined by D15 §4.2.3 round-2 / codex fe54d9f0): cmc
-        # MUST stay 1 for every configuration. D15 §4.2 round-2 made the
-        # AF_TASK_* bootstrap fully task-local (per-task wrapper-input.json
-        # + per-task loader bootstrap, no shared sitecustomize auto-import),
-        # so the historical "task-specific global sitecustomize write is not
-        # yet task-local" reason is gone. cmc is STILL frozen at 1 because
-        # the dynamic-install venv mutation race (and other shared-state
-        # seams tracked under S3B-04) remain open. Lifting cmc>1 is out of
-        # scope for this round.
-        #
-        # If this layer accepted a hot update to >1, new worker creation
-        # would fail afterwards (the venv race would corrupt environment
-        # identity under the surface), breaking last-known-good semantics.
-        # The base config is fail-fast rejected here at construction; hot
-        # updates are rejected by update_container_max_concurrency /
-        # apply_dynamic_payload below, keeping the last-known-good value
-        # instead of breaking later at worker creation.
-        if config.container_max_concurrency > 1:
+        self._skip_environment_setup = config.skip_environment_setup
+        if config.container_max_concurrency < 1:
             raise ValueError(
-                "container_max_concurrency must be 1 for ALL configurations: "
-                "concurrency is still frozen by the dynamic-install venv "
-                "mutation race and other shared-state seams tracked under "
-                "S3B-04 (D15 §4.2.3 round-2 closed the sitecustomize race, "
-                "but lifting cmc>1 is out of scope for this round)"
+                f"container_max_concurrency must be >= 1, got {config.container_max_concurrency}"
+            )
+        if (
+            config.container_max_concurrency > 1
+            and not config.skip_environment_setup
+        ):
+            raise ValueError(
+                "container_max_concurrency must be 1 while dynamic install "
+                "is on (skip_environment_setup=False): the historical "
+                "contract range keeps this value at 1; actual concurrency "
+                "is set by AF_SANDBOX_MAX_CONCURRENCY"
             )
         self._snapshot = self._initial_snapshot(config)
+
+    def _allows_concurrency_above_one(self) -> bool:
+        return self._skip_environment_setup
 
     # ------------------------------------------------------------------
     # construction
@@ -209,23 +188,12 @@ class DynamicSandboxConfig:
             return
         with self._lock:
             old = self._snapshot.container_max_concurrency
-            if value > 1:
-                # Unconditional safety invariant (codex c72db8f6 item 4 /
-                # 56d28076, refined by D15 §4.2.3 round-2 / codex fe54d9f0):
-                # D15 round-2 closed the per-task sitecustomize race, but
-                # cmc>1 is STILL rejected for ALL configs because the
-                # dynamic-install venv mutation race and other shared-state
-                # seams (S3B-04) remain. Fail-fast reject the hot update and
-                # KEEP the safe value: a later worker creation error would
-                # break new workers, whereas rejecting here leaves the
-                # running config intact (last-known-good).
+            if value > 1 and not self._allows_concurrency_above_one():
                 logger.warning(
                     "DYNAMIC_CONFIG_REJECTED container_max_concurrency=%s: "
-                    "concurrency is still frozen by the dynamic-install venv "
-                    "mutation race and other shared-state seams tracked under "
-                    "S3B-04 (D15 §4.2.3 round-2 closed the sitecustomize race, "
-                    "but lifting cmc>1 is out of scope for this round); "
-                    "keeping %s",
+                    "dynamic install is on, the historical contract range "
+                    "only accepts 1; the dynamic value is not read at "
+                    "runtime; keeping %s",
                     value,
                     old,
                 )
@@ -282,28 +250,21 @@ class DynamicSandboxConfig:
 
         # Phase 1: validate every present known key. Any failure rejects the
         # WHOLE payload (last-known-good retained, nothing partially applied).
+        # 需求 02 合入后每个任务新建一次性容器，运行时没有代码读取
+        # containerMaxConcurrency 的生效值；下面保留的取值域校验只决定
+        # 发布值是否被接受，不影响实际并发（实际并发由启动环境变量
+        # AF_SANDBOX_MAX_CONCURRENCY 决定）。
         errors: list[str] = []
         if KEY_CONTAINER_MAX_CONCURRENCY in payload:
             raw = payload[KEY_CONTAINER_MAX_CONCURRENCY]
             if not _is_plain_int(raw) or raw < 1:
                 errors.append(f"containerMaxConcurrency={raw!r} must be an int >= 1")
-            elif raw > 1:
-                # Unconditional safety invariant (codex c72db8f6 item 4 /
-                # 56d28076, refined by D15 §4.2.3 round-2 / codex fe54d9f0):
-                # whole-object rejection keeps the last-known-good concurrency
-                # rather than letting a hot payload raise it above the only
-                # safe value (1) for ANY configuration. The historical
-                # sitecustomize race is closed; cmc>1 is still rejected
-                # because the dynamic-install venv mutation race and other
-                # shared-state seams (S3B-04) remain open. Lifting cmc>1 is
-                # out of scope for this round.
+            elif raw > 1 and not self._allows_concurrency_above_one():
                 errors.append(
-                    f"containerMaxConcurrency={raw!r} must be 1 for all "
-                    "configurations: concurrency is still frozen by the "
-                    "dynamic-install venv mutation race and other "
-                    "shared-state seams tracked under S3B-04 (D15 §4.2.3 "
-                    "round-2 closed the sitecustomize race, but lifting "
-                    "cmc>1 is out of scope for this round)"
+                    f"containerMaxConcurrency={raw!r} must be 1 while "
+                    "dynamic install is on (skip_environment_setup=False): "
+                    "the historical contract range keeps this value at 1 "
+                    "and the dynamic value is not read at runtime"
                 )
         for key in OUTPUT_LIMIT_KEYS:
             if key in payload:
@@ -522,6 +483,158 @@ def _make_chain_config_watcher(
     return _on_config_change
 
 
+_LISTENER_RETRY_SECONDS = 30.0
+_LISTENER_THREAD_NAME = "sandbox-nacos-config-listener"
+_listener_stop = threading.Event()
+_listener_thread: threading.Thread | None = None
+_listener_client_lock = threading.Lock()
+_listener_client: object | None = None
+_listener_watcher: Callable | None = None
+_listener_watch_data_ids: tuple[str, ...] = ()
+_listener_watch_group: str = ""
+
+
+def _nacos_sdk_cache_file_name(data_id: str, group: str, namespace: str = "") -> str:
+    """本次候选在 Python Nacos SDK 本地缓存里的文件名。
+
+    ``nacos-sdk-python`` 0.1.14 用 ``"+".join([data_id, group, namespace])``
+    生成缓存键，再把它直接当文件名使用。
+    """
+    return "+".join((data_id, group, namespace))
+
+
+def _delete_cwd_nacos_sdk_cache(
+    data_id: str,
+    group: str,
+    namespace: str = "",
+) -> None:
+    """只删除本次候选在 Python Nacos SDK 本地缓存里的文件。
+
+    ``nacos-sdk-python`` 0.1.14 的 ``get_config`` 会先读
+    ``nacos-data/data/<data_id>+<group>+<namespace>``（故障转移目录），
+    再读 ``nacos-data/snapshot`` 下的同名缓存；构造函数没有
+    ``no_snapshot=True`` 参数。因此每次 ``get_config`` 前删掉这个候选
+    自己的两份缓存文件，避免读到上次进程留下的旧内容。其它候选（不同
+    data id、group 或 namespace）的缓存文件保持不动，不再整目录删除。
+    """
+    cache_key = _nacos_sdk_cache_file_name(data_id, group, namespace)
+    cwd = Path.cwd()
+    for name in ("snapshot", "data"):
+        path = cwd / "nacos-data" / name / cache_key
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("NACOS_SDK_CACHE_DELETE_FAILED path=%s", path)
+
+
+def _get_config_clearing_sdk_cache(
+    get_config: Callable[[str, str], str | None],
+    namespace: str = "",
+) -> Callable[[str, str], str | None]:
+    def wrapped(data_id: str, group: str) -> str | None:
+        _delete_cwd_nacos_sdk_cache(data_id, group, namespace)
+        return get_config(data_id, group)
+
+    return wrapped
+
+
+def _close_nacos_client(
+    client: object | None,
+    data_ids: tuple[str, ...] | list[str],
+    group: str,
+    watcher: Callable | None,
+) -> None:
+    """Drop watchers and close one Nacos client before replacing it.
+
+    ``nacos-sdk-python`` 0.1.14 exposes ``remove_config_watcher`` and has
+    no ``stop``. ``close`` is also absent on that version; it is called
+    only when the object provides it (tests use a fake that records the
+    call). ``stop_subscribe`` belongs to naming and is not used here.
+    """
+    if client is None:
+        return
+    remover = getattr(client, "remove_config_watcher", None)
+    if callable(remover) and watcher is not None:
+        for candidate in data_ids:
+            try:
+                remover(candidate, group, watcher)
+            except Exception:
+                logger.exception(
+                    "Nacos listener failed to remove watcher data_id=%s group=%s",
+                    candidate,
+                    group,
+                )
+    for method_name in ("stop", "close"):
+        method = getattr(client, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            method()
+        except Exception:
+            logger.exception(
+                "Nacos listener failed to close client via %s", method_name
+            )
+        else:
+            break
+
+
+def _drop_listener_client() -> None:
+    global _listener_client, _listener_watcher
+    global _listener_watch_data_ids, _listener_watch_group
+    with _listener_client_lock:
+        client = _listener_client
+        watcher = _listener_watcher
+        data_ids = _listener_watch_data_ids
+        group = _listener_watch_group
+        _listener_client = None
+        _listener_watcher = None
+        _listener_watch_data_ids = ()
+        _listener_watch_group = ""
+    _close_nacos_client(client, data_ids, group, watcher)
+
+
+def _hold_listener_client(
+    client: object,
+    data_ids: list[str],
+    group: str,
+    watcher: Callable | None,
+) -> None:
+    global _listener_client, _listener_watcher
+    global _listener_watch_data_ids, _listener_watch_group
+    with _listener_client_lock:
+        _listener_client = client
+        _listener_watcher = watcher
+        _listener_watch_data_ids = tuple(data_ids)
+        _listener_watch_group = group
+
+
+def _join_listener_thread(*, timeout_seconds: float | None) -> None:
+    """Join the supervisor thread. Clear the handle only after it has exited."""
+    global _listener_thread
+    thread = _listener_thread
+    if (
+        thread is not None
+        and thread.is_alive()
+        and thread is not threading.current_thread()
+    ):
+        thread.join(timeout=timeout_seconds)
+    if thread is None or not thread.is_alive():
+        _listener_thread = None
+
+
+def stop_nacos_listener(*, timeout_seconds: float | None = 5.0) -> None:
+    """Signal the supervisor thread to exit and join it.
+
+    Process shutdown passes a finite timeout so a stuck SDK call cannot
+    hang forever. ``start_nacos_listener`` passes ``timeout_seconds=None``
+    so it waits until the previous supervisor has actually exited before
+    clearing the stop flag and starting a new thread.
+    """
+    _listener_stop.set()
+    _drop_listener_client()
+    _join_listener_thread(timeout_seconds=timeout_seconds)
+
+
 def start_nacos_listener(
     base_config: SandboxConfig,
     dynamic_config: DynamicSandboxConfig,
@@ -550,6 +663,7 @@ def start_nacos_listener(
      "recordChannelMaxRecords": 128}. The whole object must validate before
     any of it is applied (contract §13 whole-object semantics).
     """
+    global _listener_thread
     if os.getenv("AF_CONFIG_NACOS_ENABLED", "").lower() != "true":
         logger.info("Nacos config listener disabled (AF_CONFIG_NACOS_ENABLED != true)")
         return
@@ -558,6 +672,12 @@ def start_nacos_listener(
     if NacosClient is None:
         logger.warning("Nacos listener not started: nacos-sdk-python unavailable")
         return
+
+    # Join the previous supervisor until it exits. Do not clear the stop
+    # flag after a one-second wait: that lets a blocked old thread resume
+    # and leaves two threads named sandbox-nacos-config-listener.
+    stop_nacos_listener(timeout_seconds=None)
+    _listener_stop.clear()
 
     address = os.getenv("NACOS_ADDRESS", "nacos:8848")
     if ":" not in address:
@@ -572,40 +692,55 @@ def start_nacos_listener(
     lane = os.getenv("AF_LANE_TRAFFIC_SCOPE_ID", "")
     data_ids = _candidate_data_ids(data_id, lane)
 
-    def _listen() -> None:
+    def _supervise() -> None:
         try:
-            client = NacosClient(
-                server_addresses=server_addresses,
-                namespace=namespace,
-                username=user,
-                password=password,
-            )
-            # Initial load: resolve the lane -> main Beta data-id chain once
-            # and apply the winner (logs NACOS_CONFIG_RESOLVED, or
-            # NACOS_CONFIG_CHAIN_EMPTY + keeps defaults when all empty).
-            _apply_resolved_chain_content(
-                dynamic_config, client.get_config, data_ids, group
-            )
-            # Add listeners for subsequent changes: one watcher on EVERY
-            # data-id of the chain (not only the initial winner). Each push
-            # re-resolves the full chain (see _make_chain_config_watcher),
-            # so a lane item deleted or blanked in Nacos automatically
-            # falls back to the main Beta data-id.
-            on_config_change = _make_chain_config_watcher(
-                dynamic_config, client.get_config, data_ids, group
-            )
-            for candidate in data_ids:
-                client.add_config_watcher(candidate, group, on_config_change)
-            logger.info(
-                "NACOS_LISTENER_STARTED server=%s data_id=%s chain=%s group=%s namespace=%s",
-                server_addresses,
-                data_id,
-                data_ids,
-                group,
-                namespace,
-            )
-        except Exception:
-            logger.exception("Nacos listener failed to start")
+            while not _listener_stop.is_set():
+                _drop_listener_client()
+                try:
+                    client = NacosClient(
+                        server_addresses=server_addresses,
+                        namespace=namespace,
+                        username=user,
+                        password=password,
+                    )
+                    _hold_listener_client(client, data_ids, group, None)
+                    safe_get = _get_config_clearing_sdk_cache(client.get_config, namespace)
+                    _apply_resolved_chain_content(
+                        dynamic_config, safe_get, data_ids, group
+                    )
+                    on_config_change = _make_chain_config_watcher(
+                        dynamic_config, safe_get, data_ids, group
+                    )
+                    for candidate in data_ids:
+                        client.add_config_watcher(candidate, group, on_config_change)
+                    _hold_listener_client(client, data_ids, group, on_config_change)
+                    logger.info(
+                        "NACOS_LISTENER_STARTED server=%s data_id=%s chain=%s group=%s namespace=%s",
+                        server_addresses,
+                        data_id,
+                        data_ids,
+                        group,
+                        namespace,
+                    )
+                    while not _listener_stop.wait(timeout=_LISTENER_RETRY_SECONDS):
+                        try:
+                            _apply_resolved_chain_content(
+                                dynamic_config, safe_get, data_ids, group
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Nacos listener disconnected; retrying full chain pull"
+                            )
+                            break
+                except Exception:
+                    logger.exception("Nacos listener failed to start")
+                    if _listener_stop.wait(timeout=_LISTENER_RETRY_SECONDS):
+                        return
+        finally:
+            _drop_listener_client()
 
-    thread = threading.Thread(target=_listen, name="sandbox-nacos-config-listener", daemon=True)
+    thread = threading.Thread(
+        target=_supervise, name=_LISTENER_THREAD_NAME, daemon=True
+    )
+    _listener_thread = thread
     thread.start()

@@ -1,12 +1,18 @@
 package world.willfrog.agentlangchain.facade;
 
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.protobuf.ByteString;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import world.willfrog.agent.platform.artifact.AgentRunArtifact;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunArtifactMapper;
 import world.willfrog.agent.platform.service.AgentArtifactService;
 import world.willfrog.agent.platform.service.SnapshotPartService;
 import world.willfrog.agent.platform.service.SnapshotPartsMeta;
+import world.willfrog.agent.platform.storage.AgentStoragePaths;
+import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactPartMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactPartsMetaMessage;
 import world.willfrog.alphafrogmicro.agent.idl.DownloadAgentArtifactRequest;
@@ -16,13 +22,30 @@ import world.willfrog.alphafrogmicro.agent.idl.GetAgentArtifactPartsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentArtifactsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentArtifactsResponse;
 
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
 @Service
 @RequiredArgsConstructor
 public class LangchainArtifactFacadeService {
 
+    private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
+
     private final LangchainRunReadService runReadService;
     private final AgentArtifactService artifactService;
     private final SnapshotPartService snapshotPartService;
+    private final AgentRunArtifactMapper runArtifactMapper;
+    private final AgentStoragePaths storagePaths;
+
+    @Value("${agent.artifact.download.max-bytes:10485760}")
+    private long downloadMaxBytes = 10485760L;
 
     public ListAgentArtifactsResponse listArtifacts(ListAgentArtifactsRequest request) {
         AgentRun run = requireReadableRun(request.getId(), request.getUserId(), request.getIsAdmin());
@@ -31,82 +54,131 @@ public class LangchainArtifactFacadeService {
             // 且不触发 AgentArtifactService 的惰性注册。
             return ListAgentArtifactsResponse.newBuilder().build();
         }
-        return ListAgentArtifactsResponse.newBuilder()
-                .addAllItems(artifactService.listArtifacts(
-                        run,
-                        request.getIsAdmin(),
-                        !request.getSkipLazyRegistration()))
-                .build();
+        List<AgentArtifactMessage> items = new ArrayList<>();
+        for (AgentRunArtifact row : runArtifactMapper.listByRunId(run.getId())) {
+            items.add(toRunOutputMessage(row));
+        }
+        for (AgentArtifactMessage item : artifactService.listArtifacts(
+                run,
+                request.getIsAdmin(),
+                !request.getSkipLazyRegistration())) {
+            if (AgentRunArtifact.TYPE_RUN_OUTPUT.equals(item.getType())) {
+                continue;
+            }
+            items.add(item);
+        }
+        return ListAgentArtifactsResponse.newBuilder().addAllItems(items).build();
     }
 
     public DownloadAgentArtifactResponse downloadArtifact(DownloadAgentArtifactRequest request) {
-        String runId = artifactService.extractRunId(request.getArtifactId());
-        AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
-        requireArtifactsEnabled(run);
-        AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifact(
-                run,
-                request.getIsAdmin(),
-                request.getArtifactId());
-        return DownloadAgentArtifactResponse.newBuilder()
-                .setArtifactId(artifact.artifactId())
-                .setFilename(nvl(artifact.filename()))
-                .setContentType(nvl(artifact.contentType()))
-                .setContent(ByteString.copyFrom(artifact.content()))
-                .build();
+        try {
+            AgentRunArtifact row = runArtifactMapper.findByArtifactId(request.getArtifactId());
+            if (row != null) {
+                AgentRun run = requireReadableRun(row.getRunId(), request.getUserId(), request.getIsAdmin());
+                requireArtifactsEnabled(run);
+                byte[] content = readRunOutputBytes(row, true);
+                return DownloadAgentArtifactResponse.newBuilder()
+                        .setArtifactId(nvl(row.getArtifactId()))
+                        .setFilename(nvl(row.getFilename()))
+                        .setContentType(nvl(row.getContentType()))
+                        .setContent(ByteString.copyFrom(content))
+                        .setSuccess(true)
+                        .setErrorCode(AgentFacadeFailures.OK)
+                        .setMessage("")
+                        .build();
+            }
+            String runId = artifactService.extractRunId(request.getArtifactId());
+            AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
+            requireArtifactsEnabled(run);
+            AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifact(
+                    run,
+                    request.getIsAdmin(),
+                    request.getArtifactId());
+            return DownloadAgentArtifactResponse.newBuilder()
+                    .setArtifactId(artifact.artifactId())
+                    .setFilename(nvl(artifact.filename()))
+                    .setContentType(nvl(artifact.contentType()))
+                    .setContent(ByteString.copyFrom(artifact.content()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return DownloadAgentArtifactResponse.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     public AgentArtifactPartsMetaMessage getArtifactPartsMeta(GetAgentArtifactPartsRequest request) {
-        String runId = artifactService.extractRunId(request.getArtifactId());
-        AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
-        requireArtifactsEnabled(run);
-        AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifactForParts(
-                run,
-                request.getIsAdmin(),
-                request.getArtifactId());
-        SnapshotPartsMeta meta = snapshotPartService.getOrBuildBytesMeta(
-                artifactPartKey(request.getArtifactId()),
-                artifact.content(),
-                request.getMaxPartSize());
-        return AgentArtifactPartsMetaMessage.newBuilder()
-                .setArtifactId(artifact.artifactId())
-                .setFilename(nvl(artifact.filename()))
-                .setContentType(nvl(artifact.contentType()))
-                .setPartSize(meta.getPartSize())
-                .setTotalParts(meta.getTotalParts())
-                .setUncompressedSize(meta.getUncompressedSize())
-                .setCompressedSize(meta.getCompressedSize())
-                .setCompression(nvl(meta.getCompression()))
-                .setChecksum(nvl(meta.getChecksum()))
-                .build();
+        try {
+            AgentArtifactService.ArtifactContent artifact = loadContentForParts(
+                    request.getArtifactId(), request.getUserId(), request.getIsAdmin());
+            SnapshotPartsMeta meta = snapshotPartService.getOrBuildBytesMeta(
+                    artifactPartKey(request.getArtifactId()),
+                    artifact.content(),
+                    request.getMaxPartSize());
+            return AgentArtifactPartsMetaMessage.newBuilder()
+                    .setArtifactId(artifact.artifactId())
+                    .setFilename(nvl(artifact.filename()))
+                    .setContentType(nvl(artifact.contentType()))
+                    .setPartSize(meta.getPartSize())
+                    .setTotalParts(meta.getTotalParts())
+                    .setUncompressedSize(meta.getUncompressedSize())
+                    .setCompressedSize(meta.getCompressedSize())
+                    .setCompression(nvl(meta.getCompression()))
+                    .setChecksum(nvl(meta.getChecksum()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return AgentArtifactPartsMetaMessage.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     public AgentArtifactPartMessage getArtifactPart(GetAgentArtifactPartRequest request) {
-        String runId = artifactService.extractRunId(request.getArtifactId());
-        AgentRun run = requireReadableRun(runId, request.getUserId(), request.getIsAdmin());
-        requireArtifactsEnabled(run);
-        AgentArtifactService.ArtifactContent artifact = artifactService.loadArtifactForParts(
-                run,
-                request.getIsAdmin(),
-                request.getArtifactId());
-        SnapshotPartsMeta meta = snapshotPartService.getOrBuildBytesMeta(
-                artifactPartKey(request.getArtifactId()),
-                artifact.content(),
-                request.getMaxPartSize());
-        byte[] content = snapshotPartService.getBytesPart(
-                artifactPartKey(request.getArtifactId()),
-                artifact.content(),
-                request.getPartIndex(),
-                request.getMaxPartSize());
-        return AgentArtifactPartMessage.newBuilder()
-                .setArtifactId(artifact.artifactId())
-                .setFilename(nvl(artifact.filename()))
-                .setContentType(nvl(artifact.contentType()))
-                .setPartIndex(request.getPartIndex())
-                .setPartSize(meta.getPartSize())
-                .setTotalParts(meta.getTotalParts())
-                .setContent(ByteString.copyFrom(content))
-                .setCompression(nvl(meta.getCompression()))
-                .build();
+        try {
+            AgentArtifactService.ArtifactContent artifact = loadContentForParts(
+                    request.getArtifactId(), request.getUserId(), request.getIsAdmin());
+            SnapshotPartsMeta meta = snapshotPartService.getOrBuildBytesMeta(
+                    artifactPartKey(request.getArtifactId()),
+                    artifact.content(),
+                    request.getMaxPartSize());
+            byte[] content = snapshotPartService.getBytesPart(
+                    artifactPartKey(request.getArtifactId()),
+                    artifact.content(),
+                    request.getPartIndex(),
+                    request.getMaxPartSize());
+            return AgentArtifactPartMessage.newBuilder()
+                    .setArtifactId(artifact.artifactId())
+                    .setFilename(nvl(artifact.filename()))
+                    .setContentType(nvl(artifact.contentType()))
+                    .setPartIndex(request.getPartIndex())
+                    .setPartSize(meta.getPartSize())
+                    .setTotalParts(meta.getTotalParts())
+                    .setContent(ByteString.copyFrom(content))
+                    .setCompression(nvl(meta.getCompression()))
+                    .setSuccess(true)
+                    .setErrorCode(AgentFacadeFailures.OK)
+                    .setMessage("")
+                    .build();
+        } catch (RuntimeException error) {
+            AgentFacadeFailures.Failure failure = AgentFacadeFailures.classifyOrRethrow(error);
+            return AgentArtifactPartMessage.newBuilder()
+                    .setSuccess(false)
+                    .setErrorCode(failure.code())
+                    .setMessage(failure.message())
+                    .build();
+        }
     }
 
     /**
@@ -133,7 +205,7 @@ public class LangchainArtifactFacadeService {
             return false;
         }
         try {
-            return com.fasterxml.jackson.databind.json.JsonMapper.builder()
+            return JsonMapper.builder()
                     .build()
                     .readTree(ext)
                     .path("generate_artifacts")
@@ -152,6 +224,72 @@ public class LangchainArtifactFacadeService {
         return isAdmin
                 ? runReadService.requireReadableRunForAdmin(runId)
                 : runReadService.requireReadableRun(runId, userId);
+    }
+
+    private AgentArtifactService.ArtifactContent loadContentForParts(
+            String artifactId, String userId, boolean isAdmin) {
+        AgentRunArtifact row = runArtifactMapper.findByArtifactId(artifactId);
+        if (row != null) {
+            AgentRun run = requireReadableRun(row.getRunId(), userId, isAdmin);
+            requireArtifactsEnabled(run);
+            byte[] content = readRunOutputBytes(row, false);
+            return new AgentArtifactService.ArtifactContent(
+                    nvl(row.getArtifactId()),
+                    nvl(row.getFilename()),
+                    nvl(row.getContentType()),
+                    content);
+        }
+        String runId = artifactService.extractRunId(artifactId);
+        AgentRun run = requireReadableRun(runId, userId, isAdmin);
+        requireArtifactsEnabled(run);
+        return artifactService.loadArtifactForParts(run, isAdmin, artifactId);
+    }
+
+    private AgentArtifactMessage toRunOutputMessage(AgentRunArtifact row) {
+        OffsetDateTime producedAt = row.getProducedAt();
+        return AgentArtifactMessage.newBuilder()
+                .setArtifactId(nvl(row.getArtifactId()))
+                .setType(nvl(row.getArtifactType()))
+                .setName(nvl(row.getFilename()))
+                .setContentType(nvl(row.getContentType()))
+                .setUrl("/api/agent/runs/" + nvl(row.getRunId())
+                        + "/artifacts/" + nvl(row.getArtifactId()) + "/download")
+                .setMetaJson(writeMetaJson(row))
+                .setCreatedAt(producedAt == null ? "" : TIME_FORMATTER.format(producedAt))
+                .setExpiresAtMillis(0L)
+                .build();
+    }
+
+    private byte[] readRunOutputBytes(AgentRunArtifact row, boolean enforceDownloadMaxBytes) {
+        Path root = storagePaths.artifactRoot().toAbsolutePath().normalize();
+        Path file = root.resolve(row.getRelativePath()).normalize();
+        if (!file.startsWith(root) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("artifact not found");
+        }
+        try {
+            long size = Files.size(file);
+            if (enforceDownloadMaxBytes && downloadMaxBytes > 0 && size > downloadMaxBytes) {
+                throw new IllegalArgumentException("artifact too large");
+            }
+            return Files.readAllBytes(file);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("read artifact failed", e);
+        }
+    }
+
+    private static String writeMetaJson(AgentRunArtifact row) {
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("task_id", nvl(row.getTaskId()));
+        meta.put("checksum", nvl(row.getChecksum()));
+        meta.put("size_bytes", row.getSizeBytes() == null ? 0L : row.getSizeBytes());
+        meta.put("source", nvl(row.getSource()));
+        try {
+            return JsonMapper.builder().build().writeValueAsString(meta);
+        } catch (Exception e) {
+            return "{}";
+        }
     }
 
     private static String nvl(String value) {

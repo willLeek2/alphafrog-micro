@@ -4,6 +4,7 @@
 - 基线 SHA：`ab895e8c1f2cb938862447e06aca9d4d2765b8e9`；branch `kimi/260809-26q3-stage1-w5-d22`。
 - 代码入口：`world.willfrog.agent.platform.finance.boundary.FinanceSharedResidenceAllowlist`（封闭清单）+ `FinanceSharedResidenceArchTest`（fail-closed 架构测试，同包 test 侧）。
 - 关联：D22 计划文档 §4.1 / §6 红线 1；codex 裁定（48b1447e：清单=封闭集合非先例；a81f8a99：交付物=文档+静态精确 FQCN 清单+架构测试）；D04（存储门面，同属边界治理，无文件重叠）。
+- 后续变化：金融记录通道实现已从仓库删除。簇 C、簇 D 整簇已删除。簇 B 删除了 `FinanceRecordChannelProcessor`、`FinanceRecordDecoder`、`FinanceRecordExtractionRequest`、`FinanceRecordExtractionResult`；其余 9 个类仍在清单中。簇 A 的金融方法解析仍然保留。
 
 ---
 
@@ -19,7 +20,7 @@ D22 §4.1 给出两条可选路径：①外迁接缝（shared 只留 SPI/DTO，�
 
 ## 2. 允许驻留清单（FQCN 逐项）
 
-共 33 项（32 个既有金融类 + 1 个边界治理工件）。按职责分五簇；「外迁触发」列只写该簇特有的触发条件，通用触发条件（出现第三个消费模块且其不应重依赖 shared / 金融持久化拆独立模块立项）见簇头。
+共 21 项（簇 A 11 项，簇 B 留下的 9 个类，簇 E 1 项）。按职责分五簇；簇 C、簇 D 的类已从仓库删除，表内保留行并标明「已从仓库删除」。「外迁触发」列只写该簇特有的触发条件，通用触发条件（出现第三个消费模块且其不应重依赖 shared / 金融持久化拆独立模块立项）见簇头。
 
 ### 簇 A：金融方法解析（resolver）契约与持久化 — 归属：金融方法建议链路（resolveFinanceMethods）
 
@@ -43,43 +44,43 @@ D22 §4.1 给出两条可选路径：①外迁接缝（shared 只留 SPI/DTO，�
 
 | FQCN | 类型 | 职责 | 依赖方向 / 消费者 | 外迁触发 |
 |---|---|---|---|---|
-| `...platform.finance.FinanceRecordChannelProcessor` | 实现类 | 同步/异步解析金融标记、校验、关联解析建议并持久化 | agentToolsShared:PythonSandboxTools（同步链）与 agentLangchainService:ToolJobFinalizer（异步链）双链注入 | 通道改独立服务时随迁 |
-| `...platform.finance.FinanceRecordDecoder` | 实现类 | 从 stdout 提取 `__AF_FINANCE_RESULT_v1__` 标记行并算原始摘要 | agentLangchainService:ToolJobFinalizer 引用标记常量 | 随通道 |
-| `...platform.finance.FinanceRecordSchemaValidator` | 实现类 | 金融记录 JSON Schema 校验 + 有限数值检查 | 仅包内（被 Processor 使用） | 随通道 |
-| `...platform.finance.FinanceRecordPersister` | 实现类 | 事务 + 幂等写入一个批次及其记录 | 仅包内（被 Processor 委托） | 随持久化拆模块 |
+| `...platform.finance.FinanceRecordChannelProcessor` | 实现类 | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceRecordDecoder` | 实现类 | 已从仓库删除。历史职责是从 stdout 提取 `__AF_FINANCE_RESULT_v1__` 标记行并算原始摘要 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceRecordSchemaValidator` | 实现类 | 金融记录 JSON Schema 校验 + 有限数值检查 | 生产代码无使用方，仅清单引用 | 随通道 |
+| `...platform.finance.FinanceRecordPersister` | 实现类 | 事务 + 幂等写入一个批次及其记录 | 仅包内 | 随持久化拆模块 |
 | `...platform.finance.FinanceRecordQuery` | 实现类 | 按 runId/批次查询 renderable 记录 | agentLangchainService:FinanceResultComposer 消费 | 随查询面 |
-| `...platform.finance.FinanceRecordProcessingException` | 异常 | 通道处理失败的 fail-closed 错误（含业务错误码） | agentToolsShared:PythonSandboxTools 与 agentLangchainService:ToolJobFinalizer 捕获 | 随通道 |
-| `...platform.finance.FinanceRecordExtractionRequest` | DTO | 提取所需完整输入（身份/输出/环境/上限） | 双链（PythonSandboxTools、ToolJobFinalizer）组装 | 随通道 |
-| `...platform.finance.FinanceRecordExtractionResult` | DTO | 处理器输出（批次/记录/去标记 stdout/模型提示） | 双链 + agentToolsShared:FinanceResultModelAdapter 消费 | 随通道 |
-| `...platform.finance.FinanceToolResultFormatter` | 实现类 | 金融结果投影为有界、模型可见的 executePython JSON（成功/失败格式） | 双链 + FinanceResultModelAdapter 消费（双模块实证） | 随通道 |
-| `...platform.finance.FinanceMetricRecord` | DTO | 一条持久化金融指标审计记录 | FinanceResultModelAdapter 与 FinanceResultComposer 双模块消费 | 随记录契约 |
-| `...platform.finance.FinanceRecordBatch` | DTO | 一次 executePython 调用的金融记录批次审计行 | 仅包内（ExtractionResult/Persister/Mapper） | 随记录契约 |
+| `...platform.finance.FinanceRecordProcessingException` | 异常 | 处理失败的 fail-closed 错误（含业务错误码） | 仅包内：FinanceRecordPersister、FinanceMethodResolutionPersister | 随通道 |
+| `...platform.finance.FinanceRecordExtractionRequest` | DTO | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceRecordExtractionResult` | DTO | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceToolResultFormatter` | 实现类 | 把沙箱执行结果投影为有界、模型可见的 executePython JSON（成功/失败格式） | agentToolsShared:PythonSandboxTools、PythonSandboxJobResultAdapter | 随格式化面 |
+| `...platform.finance.FinanceMetricRecord` | DTO | 一条持久化金融指标审计记录 | agentLangchainService:FinanceResultComposer | 随记录契约 |
+| `...platform.finance.FinanceRecordBatch` | DTO | 一次 executePython 调用的金融记录批次审计行 | 仅包内（Persister/Mapper） | 随记录契约 |
 | `...platform.mapper.FinanceMetricRecordMapper` | Mapper | 映射表 `alphafrog_agent_finance_record` | 仅本模块：Persister/Query 注入 | 随持久化拆模块 |
 | `...platform.mapper.FinanceRecordBatchMapper` | Mapper | 映射表 `alphafrog_agent_finance_record_batch` | 仅本模块：Persister 注入 | 同上 |
 
-簇 B 驻留理由：处理器与格式化器被同步（agentToolsShared）与异步（agentLangchainService）两条执行链共同注入，这是它们留在共享层的直接原因；DTO 为双链交换格式；Mapper 理由同簇 A。
+簇 B 驻留理由：留下的查询、格式化和 Mapper 仍被编排服务与沙箱工具使用；已删除的通道处理器不再作为驻留理由。
 
-### 簇 C：记录通道配置与环境事实 — 归属：金融记录通道配置面
-
-| FQCN | 类型 | 职责 | 依赖方向 / 消费者 | 外迁触发 |
-|---|---|---|---|---|
-| `...platform.finance.FinanceRecordChannelProperties` | 配置属性类 | 通道 Spring 配置属性与代码硬上限 | 本模块 AiConfig 启用；agentToolsShared 测试引用 | 随通道配置面 |
-| `...platform.finance.FinanceRecordChannelConfigLoader` | 实现类 | Nacos JSON/默认值加载通道配置并按硬上限钳制 | agentToolsShared:PythonSandboxTools、FinanceRecordChannelTargetEnvironmentProvider 与 agentLangchainService:ToolJobFinalizer 消费 | 同上 |
-| `...platform.finance.FinanceRecordChannelLimits` | DTO | 冻结到 run/工具任务锚点的通道上限 | 主代码经 ConfigLoader.Snapshot 间接持有 | 同上 |
-| `...platform.finance.FinanceRecordChannelMetadata` | DTO | Proto 通道元数据（记录数/字节/摘要/截断标志） | agentToolsShared:FinanceRecordProtoAdapter 消费 | 同上 |
-| `...platform.finance.FinanceRecordChannelObservability` | 实现类 | 通道低基数指标（持久化结果/跨环境/处理失败） | 仅包内（被 Processor 使用） | 随通道 |
-| `...platform.finance.FinanceEnvironmentFact` | DTO | 沙箱执行环境与目标环境的镜像/库/包 API 清单 | FinanceRecordProtoAdapter、FinanceRecordChannelTargetEnvironmentProvider、ToolJobFinalizer 消费 | 随环境核验面 |
-
-簇 C 驻留理由：配置加载与环境事实 DTO 同样被双链共用；与簇 B 同生命周期。
-
-### 簇 D：环境证据核验 — 归属：金融记录证据分级
+### 簇 C：记录通道配置与环境事实 — 归属：金融记录通道配置面（整簇已从仓库删除）
 
 | FQCN | 类型 | 职责 | 依赖方向 / 消费者 | 外迁触发 |
 |---|---|---|---|---|
-| `...platform.finance.FinanceEnvironmentVerifier` | 实现类 | 对比声明证据等级、实际执行环境与目标环境，判定兼容性并给出有效证据等级 | 仅包内（被 Processor 使用） | 随通道 |
-| `...platform.finance.FinanceEvidenceLevel` | 枚举 | 证据等级：库调用声明/带校验自定义/未校验自定义 | 仅包内（Verifier/Processor） | 随通道 |
+| `...platform.finance.FinanceRecordChannelProperties` | 配置属性类 | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceRecordChannelConfigLoader` | 实现类 | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceRecordChannelLimits` | DTO | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceRecordChannelMetadata` | DTO | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceRecordChannelObservability` | 实现类 | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceEnvironmentFact` | DTO | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
 
-簇 D 驻留理由：核验逻辑仅包内消费，但与簇 B 处理管线强内聚，单独拆出只会制造跨模块包循环风险。
+簇 C 已从仓库删除，不再驻留。
+
+### 簇 D：环境证据核验 — 归属：金融记录证据分级（整簇已从仓库删除）
+
+| FQCN | 类型 | 职责 | 依赖方向 / 消费者 | 外迁触发 |
+|---|---|---|---|---|
+| `...platform.finance.FinanceEnvironmentVerifier` | 实现类 | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+| `...platform.finance.FinanceEvidenceLevel` | 枚举 | 已从仓库删除 | 不再驻留 | 通道实现已删除 |
+
+簇 D 已从仓库删除，不再驻留。
 
 ### 簇 E：边界治理工件 — 归属：D22 §4.1 自身
 

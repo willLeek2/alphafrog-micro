@@ -20,7 +20,8 @@ import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.market.MarketDataTools;
-import world.willfrog.agent.tools.dataanalysis.SqlQueryTools;
+import world.willfrog.agent.tools.dataanalysis.DatasetQueryTools;
+import world.willfrog.agent.tools.dataanalysis.MarketDbQueryTools;
 import world.willfrog.agent.tools.python.PythonSandboxTools;
 import world.willfrog.agent.tools.rag.RagTools;
 import world.willfrog.agent.tools.search.SearchTools;
@@ -40,7 +41,8 @@ public class LangchainToolCatalogService {
     private final RagTools ragTools;
     private final SearchTools searchTools;
     private final PythonSandboxTools pythonSandboxTools;
-    private final SqlQueryTools sqlQueryTools;
+    private final DatasetQueryTools datasetQueryTools;
+    private final MarketDbQueryTools marketDbQueryTools;
     private final ListMyDataTool listMyDataTool;
     private final PromoteDatasetTool promoteDatasetTool;
     private final LoadToolGuideTool loadToolGuideTool;
@@ -56,7 +58,9 @@ public class LangchainToolCatalogService {
      * {@link ToolCatalogBuilder} 的能力门控实时过滤，可能与全量视图不同。</p>
      *
      * <p>本方法复用 {@link ToolCatalogBuilder} 的共享构建路径，保证 API 目录与运行时目录的
-     * canonical 覆盖、resolveFinanceMethods 补充逻辑完全一致。</p>
+     * canonical 覆盖、resolveFinanceMethods 补充逻辑完全一致。工具说明来自进程默认集合；
+     * 若本进程已成功加载过泳道覆盖，则用覆盖后的生效正文。默认集合读不到时抛出
+     * {@code PROMPT_SOURCE_MISSING}，不返回空说明。</p>
      */
     public List<AgentToolMessage> listToolMessages() {
         List<ToolSpecification> specifications = ToolCatalogBuilder.buildSpecifications(
@@ -64,7 +68,8 @@ public class LangchainToolCatalogService {
                 ragTools,
                 searchTools,
                 pythonSandboxTools,
-                sqlQueryTools,
+                datasetQueryTools,
+                marketDbQueryTools,
                 listMyDataTool,
                 promoteDatasetTool,
                 loadToolGuideTool,

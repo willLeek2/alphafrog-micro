@@ -24,16 +24,9 @@ import java.util.List;
 @Mapper
 public interface WaitGroupMapper {
 
-    /** 锁定同一成员和原分段，返回分段当前状态；不能只用旧caller版本推断未提交。 */
-    String lockPreparingSqlMemberContext(@Param("runId") String runId, @Param("groupId") long groupId,
-                                         @Param("memberIdentity") String memberIdentity);
 
-    /** 原SQL调用线程尚持有同一工作项/控制版本与节点容量，才可裁决首次提交。 */
-    int countPreparingSqlMemberOwner(@Param("runId") String runId,
-                                     @Param("groupId") long groupId,
-                                     @Param("memberIdentity") String memberIdentity,
-                                     @Param("anchorJson") String anchorJson,
-                                     @Param("proofJson") String proofJson);
+
+
 
     // ===== 读 =====
 
@@ -50,14 +43,18 @@ public interface WaitGroupMapper {
                                         @Param("afterGroupId") long afterGroupId,
                                         @Param("limit") int limit);
 
-    List<WaitGroup> scanOpenGroupsWithStoppedRun(@Param("afterGroupId") long afterGroupId,
+    List<WaitGroup> scanOpenGroupsWithStoppedRun(@Param("deploymentId") String deploymentId,
+                                                  @Param("laneTag") String laneTag,
+                                                  @Param("afterGroupId") long afterGroupId,
                                                   @Param("limit") int limit);
 
-    List<WaitGroup> scanCanceledGroupsMissingStopTasks(@Param("afterGroupId") long afterGroupId,
+    List<WaitGroup> scanCanceledGroupsMissingStopTasks(@Param("deploymentId") String deploymentId,
+                                                       @Param("laneTag") String laneTag,
+                                                       @Param("afterGroupId") long afterGroupId,
                                                        @Param("limit") int limit);
 
     List<WaitMember> scanPendingPythonMembersWithProof(@Param("deploymentId") String deploymentId,
-                                                        @Param("deploymentGenerationId") String deploymentGenerationId,
+                                                        @Param("laneTag") String laneTag,
                                                         @Param("afterMemberId") long afterMemberId,
                                                         @Param("limit") int limit);
 
@@ -98,7 +95,7 @@ public interface WaitGroupMapper {
 
     List<RecoveryNotification> scanDueRecoveryNotificationsForDeployment(
             @Param("deploymentId") String deploymentId,
-            @Param("deploymentGenerationId") String deploymentGenerationId,
+            @Param("laneTag") String laneTag,
             @Param("limit") int limit);
 
     /**
@@ -168,7 +165,7 @@ public interface WaitGroupMapper {
      * Run 状态、计划代际、控制版本、通知的恢复代际、下一段自身的控制版本与等待态。租约行与 Run 行
      * 在同一句里一起锁住，所以判断和写入之间不会被人接手。</p>
      *
-     * <p>没消费成时返回明确原因，调用方按原因决定推后还是收口，不用拿自己手上的旧快照猜。</p>
+     * <p>没消费成时返回明确原因，调用方按原因决定推后还是处理，不用拿自己手上的旧快照猜。</p>
      */
     RecoveryConsumptionRow consumeRecovery(@Param("notificationId") long notificationId,
                                            @Param("dispatcherId") String dispatcherId,
@@ -177,9 +174,9 @@ public interface WaitGroupMapper {
                                            @Param("fencingToken") long fencingToken);
 
     /**
-     * 把一条不可能再被服务的通知收口：只对还在等待态、且给了原因的才写。
+     * 把一条不可能再被服务的通知处理：只对还在等待态、且给了原因的才写。
      *
-     * <p>已经取走、已经关闭或者随组取消的通知影响 0 行——收口不是覆盖，抢不到就是别人先处理了。</p>
+     * <p>已经取走、已经关闭或者随组取消的通知影响 0 行——处理不是覆盖，抢不到就是别人先处理了。</p>
      */
     int closeRecoveryNotification(@Param("notificationId") long notificationId,
                                   @Param("reason") String reason);
@@ -226,20 +223,15 @@ public interface WaitGroupMapper {
                                    @Param("limit") int limit);
 
     List<WaitMember> scanDueMembersForDeployment(@Param("deploymentId") String deploymentId,
-                                                  @Param("deploymentGenerationId") String deploymentGenerationId,
+                                                  @Param("laneTag") String laneTag,
                                                   @Param("now") OffsetDateTime now,
                                                   @Param("limit") int limit);
-
-    List<WaitMember> scanUnresolvedPythonMembersForCapacity(@Param("deploymentId") String deploymentId,
-                                                             @Param("deploymentGenerationId") String deploymentGenerationId,
-                                                             @Param("afterMemberId") long afterMemberId,
-                                                             @Param("limit") int limit);
 
     List<WaitMember> scanDueSubAgentMembers(@Param("now") OffsetDateTime now,
                                             @Param("limit") int limit);
 
     List<WaitMember> scanDueSubAgentMembersForDeployment(@Param("deploymentId") String deploymentId,
-                                                          @Param("deploymentGenerationId") String deploymentGenerationId,
+                                                          @Param("laneTag") String laneTag,
                                                           @Param("now") OffsetDateTime now,
                                                           @Param("limit") int limit);
 
@@ -255,7 +247,7 @@ public interface WaitGroupMapper {
                          @Param("nextPollAt") OffsetDateTime nextPollAt,
                          @Param("maxBackoffStep") int maxBackoffStep);
 
-    /** 按验收夹具的放行策略压住成员：只推下次查询时间，不动轮询次数与退避步数。 */
+    /** 按验收预置数据的放行策略压住成员：只推下次查询时间，不动轮询次数与退避步数。 */
     int holdMember(@Param("groupId") long groupId,
                    @Param("memberIdentity") String memberIdentity,
                    @Param("nextPollAt") OffsetDateTime nextPollAt);

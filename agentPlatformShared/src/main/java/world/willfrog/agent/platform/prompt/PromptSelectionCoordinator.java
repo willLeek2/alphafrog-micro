@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunBindingStore;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.service.PromptOverlayLoader;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClientConfiguration;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
@@ -16,7 +17,6 @@ import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
-import world.willfrog.racing.idl.GetPromptSelectionRequest;
 import world.willfrog.racing.idl.PromptScope;
 import world.willfrog.racing.idl.PromptSelection;
 import world.willfrog.racing.idl.PromptSetDefaultChoice;
@@ -38,13 +38,15 @@ public final class PromptSelectionCoordinator {
     private final ExperimentRunBindingStore bindings;
     private final AgentRunMapper runs;
     private final ObjectMapper json;
+    private final PromptOverlayLoader overlayLoader;
 
     public PromptSelectionCoordinator(RacingPromptClient prompts, ExperimentRunBindingStore bindings,
-                                       AgentRunMapper runs, ObjectMapper json) {
+                                       AgentRunMapper runs, ObjectMapper json, PromptOverlayLoader overlayLoader) {
         this.prompts = Objects.requireNonNull(prompts);
         this.bindings = Objects.requireNonNull(bindings);
         this.runs = Objects.requireNonNull(runs);
         this.json = Objects.requireNonNull(json);
+        this.overlayLoader = Objects.requireNonNull(overlayLoader);
     }
 
     public PromptRunSelection ensurePrepared(RuntimeCallContext confirmedContext) {
@@ -58,36 +60,28 @@ public final class PromptSelectionCoordinator {
             RootPromptSettings settings = rootSettings(rootId);
             LocalDate referenceDate = settings.referenceDate();
             JsonNode saved = bindings.savedPromptSelection(rootId);
-            PromptRunSelection result;
             if (saved != null) {
                 check(saved.isObject() && saved.path("schema_version").isIntegralNumber()
                                 && saved.path("schema_version").intValue() == PromptRunSelection.RACING_SCHEMA_VERSION,
                         "根运行保留旧摘要或未知选择结构，需要补录真实集合版本");
                 PromptRunSelection local = PromptRunSelection.fromExt(saved);
                 check(referenceDate.equals(local.referenceDate()), "根运行固定日期与已保存选择不一致");
-                PromptSelection original = local.racingSelection();
-                requireSelection(original, confirmedContext, settings.experimentId());
-                PromptSelection actual = prompts.getSelection(GetPromptSelectionRequest.newBuilder()
-                        .setContext(confirmedContext).setSelectionId(original.getSelectionId()).build());
-                requireSelection(actual, confirmedContext, settings.experimentId());
-                // 普通发布可刷新预期代际，原根选择及其来源、记录时间仍保持。
-                check(original.toBuilder().clearTarget().clearConfirmedAt().build()
-                                .equals(actual.toBuilder().clearTarget().clearConfirmedAt().build()),
-                        "平台返回的根选择与本地原记录不一致");
-                result = local;
-            } else {
-                TargetIdentity target = confirmedContext.getTarget();
-                PromptSelection actual = prompts.resolveSelection(ResolvePromptSelectionRequest.newBuilder()
-                        .setContext(confirmedContext).setSelectionKey(SELECTION_KEY)
-                        .setExperimentId(settings.experimentId())
-                        .setPromptSetDefault(PromptSetDefaultChoice.newBuilder().setBusinessName(BUSINESS_NAME)
-                                .setScope(PromptScope.newBuilder().setEnvironment(target.getEnvironment())
-                                        .setScopeInstanceId(target.getTargetScopeInstanceId())))
-                        .build());
-                requireSelection(actual, confirmedContext, settings.experimentId());
-                result = PromptRunSelection.fromRacing(actual, referenceDate);
+                requireSelection(local.racingSelection(), confirmedContext);
+                return local;
             }
-            // 公共存储提交并独立重读后返回选择。
+            TargetIdentity target = confirmedContext.getTarget();
+            PromptSelection actual = prompts.resolveSelection(ResolvePromptSelectionRequest.newBuilder()
+                    .setContext(confirmedContext).setSelectionKey(SELECTION_KEY)
+                    .setExperimentId(settings.experimentId())
+                    .setPromptSetDefault(PromptSetDefaultChoice.newBuilder().setBusinessName(BUSINESS_NAME)
+                            .setScope(PromptScope.newBuilder().setEnvironment(target.getEnvironment())
+                                    .setScopeInstanceId(target.getTargetScopeInstanceId())))
+                    .build());
+            requireSelection(actual, confirmedContext);
+            PromptRunSelection result = PromptRunSelection.fromRacing(actual, referenceDate);
+            FrozenPromptOverlay freeze = overlayLoader.snapshotForRun(
+                    target.getEnvironment(), target.getTargetScopeInstanceId());
+            bindings.confirmFrozenPromptOverlay(confirmedContext, freeze.toExtMap());
             bindings.confirmPromptSelection(confirmedContext, result.toExtMap());
             return result;
         } catch (RuntimeException failure) {
@@ -122,21 +116,21 @@ public final class PromptSelectionCoordinator {
         }
     }
 
-    private static void requireSelection(PromptSelection selection, RuntimeCallContext context, String experimentId) {
+    private static void requireSelection(PromptSelection selection, RuntimeCallContext context) {
         check(selection.hasRoot() && selection.getRoot().equals(context.getRoot()), "平台根选择归属不一致");
         check(selection.hasTarget() && sameLogicalTarget(selection.getTarget(), context.getTarget()),
                 "平台根选择逻辑目标不一致");
         check(SELECTION_KEY.equals(selection.getSelectionKey()), "平台根选择键不一致");
         check(selection.hasSelectedTarget() && selection.getSelectedTarget().hasPromptSetVersion(),
                 "根运行提示词准备只接受明确集合");
+        check(selection.getSelectedTarget().getPromptSetVersion().getVersion() > 0, "根运行提示词准备缺少集合版本");
         check(selection.hasOrigin() && BUSINESS_NAME.equals(selection.getOrigin().getBusinessName()),
                 "平台根选择的业务默认来源不一致");
-        if (experimentId.isEmpty()) {
-            check(selection.getOrigin().hasValueSource(), "普通根选择不能使用未配置的提示词实验");
-        } else {
-            check(selection.getOrigin().hasExperiment()
-                            && experimentId.equals(selection.getOrigin().getExperiment().getExperimentId()),
-                    "平台根选择与原根冻结的提示词实验不一致");
+        check(selection.getOrigin().hasValueSource() || selection.getOrigin().hasExperiment(),
+                "根选择缺少普通默认或实验来源");
+        if (selection.getOrigin().hasExperiment()) {
+            check(!selection.getOrigin().getExperiment().getExperimentId().isBlank(),
+                    "平台根选择缺少已锁定实验编号");
         }
     }
 
@@ -152,8 +146,7 @@ public final class PromptSelectionCoordinator {
     private static boolean sameLogicalTarget(TargetIdentity left, TargetIdentity right) {
         return left.getEnvironment().equals(right.getEnvironment())
                 && left.getTargetScopeInstanceId().equals(right.getTargetScopeInstanceId())
-                && left.getTargetRouteTag().equals(right.getTargetRouteTag())
-                && left.getTargetDeploymentId().equals(right.getTargetDeploymentId());
+                && left.getTargetRouteTag().equals(right.getTargetRouteTag());
     }
 
     private static void check(boolean condition, String reason) {

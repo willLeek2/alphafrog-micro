@@ -16,7 +16,6 @@ import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
 import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
-import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -55,7 +54,7 @@ public class WaitGroupRecoveryIntake {
         CONSUMED,
         /** 这一轮取不走：通知留在等待态，调用方按原因推后。 */
         DEFERRED,
-        /** 不会再被服务：通知已经收口成关闭态。 */
+        /** 不会再被服务：通知已经处理成关闭态。 */
         CLOSED,
         /** 这条通知已经被别人取走或关闭：什么都不用做。 */
         LOST_RACE
@@ -140,7 +139,7 @@ public class WaitGroupRecoveryIntake {
     }
 
     /**
-     * 合同里的恢复判定事件：只报三种已经定下来的结论（消费成功、收口、已被别人取走），
+     * 合同里的恢复判定事件：只报三种已经定下来的结论（消费成功、处理、已被别人取走），
      * 延期每一轮扫描都会出现，同一通知不重复报成新决定。上报放在消费语句执行完之后，
      * 不给那次条件更新添任何等待；关闭时是空操作。
      */
@@ -171,9 +170,12 @@ public class WaitGroupRecoveryIntake {
     private IntakeResult doTake(RecoveryNotification notification, AgentRun run, String caller) {
         SchedulerVersion version = versionOf(run);
         if (version == null) {
-            // 这条通知指向一个读不回来或者版本不认识的 Run：等待链永远不会再往前，收口。
+            // 这条通知指向一个读不回来或者版本读不出来的 Run：等待链永远不会再往前，处理。
+            // 版本空白且 Run 读得回来时，先把它标失败并移出可领取集合，再关通知；
+            // 版本非空但本构建不认识的保持旧行为，不写运行表。
+            boolean settled = run != null && admissionRegistry.settleUnreadableVersionRun(run);
             return close(notification, run == null ? "run_missing" : "unknown_scheduler_version",
-                    "run_unreadable", caller);
+                    settled ? "run_unreadable_settled" : "run_unreadable", caller);
         }
         if (!version.usesWaitGroups()) {
             return close(notification, "version_without_wait_groups", "version_without_wait_groups", caller);
@@ -218,7 +220,7 @@ public class WaitGroupRecoveryIntake {
 
         RecoveryRejection rejection = consumedResult.rejection();
         if (rejection == null) {
-            // 语句没能给出原因：既不敢收口（可能是暂时性的），也不能当成成功。退避重试。
+            // 语句没能给出原因：既不敢处理（可能是暂时性的），也不能当成成功。退避重试。
             deferred.incrementAndGet();
             log.warn("恢复消费没成但语句没有给出原因，先按退避重试：notification={} caller={}",
                     notification.getId(), caller);
@@ -249,17 +251,17 @@ public class WaitGroupRecoveryIntake {
         }
     }
 
-    /** 收口一条通知：只对还在等待态的通知生效，抢不到就说明别人先处理了。 */
+    /** 处理一条通知：只对还在等待态的通知生效，抢不到就说明别人先处理了。 */
     private IntakeResult close(RecoveryNotification notification, String closeReason, String label, String caller) {
         boolean closedNow = waitGroupStore.closeRecoveryNotification(notification.getId(), closeReason);
         if (closedNow) {
             closed.incrementAndGet();
-            log.info("这条恢复通知不会再被服务，已收口：notification={} runId={} reason={} caller={}",
+            log.info("这条恢复通知不会再被服务，已处理：notification={} runId={} reason={} caller={}",
                     notification.getId(), notification.getRunId(), closeReason, caller);
             return new IntakeResult(Outcome.CLOSED, null, null, closeReason);
         }
         lostRaces.incrementAndGet();
-        log.info("这条恢复通知已经不用收口（别人先取走或关掉了）：notification={} runId={} reason={}",
+        log.info("这条恢复通知已经不用处理（别人先取走或关掉了）：notification={} runId={} reason={}",
                 notification.getId(), notification.getRunId(), label);
         return new IntakeResult(Outcome.LOST_RACE, null, null, closeReason);
     }
@@ -311,9 +313,10 @@ public class WaitGroupRecoveryIntake {
     }
 
     /**
-     * 这条 Run 是不是本进程该服务的部署代际与泳道。
+     * 这条 Run 是不是本进程该服务的部署与泳道。
      *
-     * <p>部署归属还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。</p>
+     * <p>部署归属还没注入时（窄测试构造器）不做过滤。两边泳道都是空表示主 Beta，算匹配。
+     * 部署代际不再参与归属判断：同一部署、同一泳道里跨代际的运行也归本进程。</p>
      */
     private boolean matchesThisProcess(AgentRun run) {
         if (run == null) {
@@ -322,9 +325,7 @@ public class WaitGroupRecoveryIntake {
         if (ownership == null || settings == null) {
             return true;
         }
-        DeploymentIdentity identity = ownership.requireIdentity();
-        return Objects.equals(identity.deploymentId(), run.getDeploymentId())
-                && Objects.equals(identity.generationId(), run.getDeploymentGenerationId())
+        return Objects.equals(ownership.currentDeploymentId(), run.getDeploymentId())
                 && Objects.equals(settings.processLaneTag(), run.getLaneTag());
     }
 

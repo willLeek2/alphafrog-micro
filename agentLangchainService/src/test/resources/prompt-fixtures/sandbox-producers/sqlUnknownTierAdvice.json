@@ -1,0 +1,12 @@
+{
+  "fragment": "sqlUnknownTierAdvice",
+  "purpose": "sqlUnknownTierAdvice",
+  "bodyType": "FIXED",
+  "body": "Unknown product_tier; use INTERACTIVE or BACKGROUND",
+  "variables": [],
+  "source": {
+    "repository": "alphafrog-micro",
+    "file": "agentToolsShared/src/main/java/world/willfrog/agent/tools/dataanalysis/SqlQueryTools.java",
+    "kind": "JAVA_TOOL_RESULT_INSTRUCTION"
+  }
+}

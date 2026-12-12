@@ -44,6 +44,7 @@ class AgentLangchainDubboServiceMethodsTest {
                 "pauseRun",
                 "resumeRun",
                 "getResult",
+                "batchGetRunMetrics",
                 "getStatus",
                 "listTools",
                 "listArtifacts",
@@ -57,6 +58,9 @@ class AgentLangchainDubboServiceMethodsTest {
                 "sendMessage",
                 "listMessages",
                 "getSnapshotPartsMeta",
-                "getSnapshotPart");
+                "getSnapshotPart",
+                "debitCredits",
+                "settleCredits",
+                "getCallDetail");
     }
 }

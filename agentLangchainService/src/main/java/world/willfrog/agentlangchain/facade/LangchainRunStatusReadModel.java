@@ -12,6 +12,7 @@ import world.willfrog.alphafrogmicro.agent.idl.AgentRunStatusMessage;
 
 import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** 高频 status 查询的只读聚合器；不拥有 Run 权限校验或控制写路径。 */
@@ -39,9 +40,11 @@ final class LangchainRunStatusReadModel {
     }
 
     AgentRunStatusMessage build(AgentRun run, boolean diagnosticNoTouch) {
-        AgentRunEvent latestEvent = diagnosticNoTouch
-                ? agentEventService.findLatestByRunIdFromDatabase(run.getId())
-                : agentEventService.findLatestByRunId(run.getId());
+        List<AgentRunEvent> events = agentEventService.listByRunIdFromDatabase(run.getId());
+        if (events == null) {
+            events = List.of();
+        }
+        AgentRunEvent latestEvent = events.isEmpty() ? null : events.get(events.size() - 1);
         String planJson = nvl(run.getPlanJson());
         var cachedPlan = stateStore.loadPlan(run.getId());
         if (cachedPlan.isPresent()) {
@@ -53,14 +56,9 @@ final class LangchainRunStatusReadModel {
         observabilitySummaryJson = dataAnalysisOverlay.mergeStatus(
                 run, observabilitySummaryJson, diagnosticNoTouch);
         boolean fullAvailable = agentObservabilityService.isFullObservabilityAvailable(run.getId(), run.getSnapshotJson());
-        var events = diagnosticNoTouch
-                ? agentEventService.listByRunIdFromDatabase(run.getId())
-                : agentEventService.listByRunId(run.getId());
         int totalCredits = creditService.calculateRunTotalCredits(run, events, observabilitySummaryJson);
         planJson = PlanDependencyExecutionView.enrich(planJson, run, events, objectMapper);
-        Integer maxSeq = diagnosticNoTouch
-                ? agentEventService.findMaxSeqFromDatabase(run.getId())
-                : agentEventService.findMaxSeq(run.getId());
+        Integer maxSeq = latestEvent == null ? 0 : latestEvent.getSeq();
         return toMessage(run, latestEvent, planJson, progressJson, observabilitySummaryJson,
                 fullAvailable, totalCredits, maxSeq == null ? 0 : maxSeq);
     }

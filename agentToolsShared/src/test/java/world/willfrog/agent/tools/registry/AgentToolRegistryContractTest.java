@@ -71,7 +71,8 @@ class AgentToolRegistryContractTest {
     void excludedSet_matchesFrozenGroundTruth() {
         Set<String> expected = Set.of(
                 "executePython",
-                "executeQuery",
+                "queryDataset",
+                "queryMarketDb",
                 "searchWeb",
                 "spawnSubAgent",
                 "waitForSubAgent"
@@ -178,13 +179,6 @@ class AgentToolRegistryContractTest {
     }
 
     @Test
-    void canonicalParallelLimits_matchesFrozenGroundTruth() {
-        Set<String> expected = Set.of("checkParallelLimits");
-        Set<String> actual = AgentToolRegistry.namesWithCanonicalSpec(AgentToolRegistry.CanonicalSpec.PARALLEL_LIMITS);
-        assertEquals(expected, actual);
-    }
-
-    @Test
     void canonicalManualFinance_matchesFrozenGroundTruth() {
         Set<String> expected = Set.of("resolveFinanceMethods");
         Set<String> actual = AgentToolRegistry.namesWithCanonicalSpec(AgentToolRegistry.CanonicalSpec.MANUAL_FINANCE);
@@ -214,5 +208,129 @@ class AgentToolRegistryContractTest {
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
                 () -> AgentToolRegistry.require("nonExistentTool"));
         assertTrue(ex.getMessage().contains("nonExistentTool"));
+    }
+
+    @Test
+    void asyncJobTools_matchFrozenGroundTruth() {
+        // 子运行内联改造起 spawnSubAgent 在父节点的模型回合事务里直接创建子 Run，当场返回 ACCEPTED，
+        // 不再是异步作业；waitForSubAgent 仍要等子 Run 的外部结果，继续留在异步作业里。
+        // 本次改造 promoteDatasetToPlatform 改为内联，由工具侧先查再登记吸收重复调用。
+        // 需求 06 拆分后 queryDataset（进程内 DuckDB）与 queryMarketDb（只读行情库）都同步内联执行，
+        // 不再走沙箱异步作业。
+        Set<String> expected = Set.of("executePython", "waitForSubAgent");
+        Set<String> actual = AgentToolRegistry.namesWithExecutionMode(
+                AgentToolRegistry.ExecutionMode.ASYNC_JOB);
+        assertEquals(expected, actual, "本次改造起异步作业是两个：executePython 与等待子运行");
+    }
+
+    @Test
+    void promoteDatasetToPlatform_isInlineTool() {
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("promoteDatasetToPlatform"),
+                "本次改造登记数据对象改为工具侧先查再登记，在当前节点线程内联完成");
+    }
+
+    @Test
+    void spawnSubAgent_isInlineTool() {
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("spawnSubAgent"),
+                "创建子 Run 必须在父节点的模型回合事务里当场完成");
+    }
+
+    @Test
+    void queryDatasetAndQueryMarketDb_areInline() {
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("queryDataset"),
+                "queryDataset 在进程内 DuckDB 同步执行，不进等待组");
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("queryMarketDb"),
+                "queryMarketDb 在只读行情库同步执行，不进等待组");
+    }
+
+    @Test
+    void unknownToolIsTreatedAsInline() {
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE,
+                AgentToolRegistry.executionMode("nonExistentTool"),
+                "未登记工具不按异步作业处理，执行层会把它当一次失败结果");
+    }
+
+    @Test
+    void concurrencyThrottled_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("executePython"), AgentToolRegistry.namesConcurrencyThrottled());
+    }
+
+    @Test
+    void repeatGuarded_matchesFrozenGroundTruth() {
+        Set<String> expected = Set.of(
+                "getStockInfo",
+                "getStockDaily",
+                "searchStock",
+                "searchFund",
+                "getIndexInfo",
+                "getIndexDaily",
+                "searchIndex",
+                "searchAssetInfo",
+                "getTradingDaysSummary",
+                "isTradingDay",
+                "getExchangeAssetDaily",
+                "getOffExchangeAssetDaily",
+                "getEtfAdj",
+                "getListedAssetShareSize",
+                "getFinancialReport",
+                "queryDataset",
+                "queryMarketDb"
+        );
+        assertEquals(expected, AgentToolRegistry.namesRepeatGuarded());
+    }
+
+    @Test
+    void retrySafety_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("executePython", "queryDataset", "queryMarketDb"),
+                AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.IDEMPOTENT));
+        assertEquals(Set.of("spawnSubAgent", "promoteDatasetToPlatform"),
+                AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.UNSAFE));
+        assertEquals(25, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
+                "其余 25 个工具为 READ_ONLY");
+    }
+
+    @Test
+    void creditRule_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("executePython"),
+                AgentToolRegistry.namesWithCreditRule(AgentToolRegistry.CreditRule.EXECUTE_PYTHON));
+    }
+
+    @Test
+    void weightLimitExempt_matchesFrozenGroundTruth() {
+        assertEquals(Set.of("searchWeb"),
+                AgentToolRegistry.namesWeightLimitExempt());
+    }
+
+    @Test
+    void oldTenArgConstructor_defaultsGovernanceMembers() {
+        AgentToolRegistry.ToolDeclaration declaration = new AgentToolRegistry.ToolDeclaration(
+                "syntheticOldCtor",
+                AgentToolRegistry.Domain.META,
+                AgentToolRegistry.CapabilityGate.NONE,
+                AgentToolRegistry.Compression.ELIGIBLE,
+                null,
+                AgentToolRegistry.CacheFamily.NONE,
+                Set.of(),
+                AgentToolRegistry.BatchCountKeys.NONE,
+                AgentToolRegistry.CanonicalSpec.NONE,
+                "SyntheticTools");
+        assertEquals(false, declaration.concurrencyThrottled());
+        assertEquals(false, declaration.repeatGuarded());
+        assertEquals(AgentToolRegistry.RetrySafety.UNSAFE, declaration.retrySafety());
+        assertEquals(AgentToolRegistry.CreditRule.DEFAULT, declaration.creditRule());
+        assertEquals(false, declaration.weightLimitExempt());
+        assertEquals(false, declaration.creditExempt());
+        assertEquals(AgentToolRegistry.ExecutionMode.INLINE, declaration.executionMode());
+    }
+
+    @Test
+    void creditExempt_matchesFrozenGroundTruth() {
+        assertEquals(Set.of(), AgentToolRegistry.namesCreditExempt());
+        assertEquals(false, AgentToolRegistry.require("getStockDaily").creditExempt());
+        assertEquals(false, AgentToolRegistry.require("searchWeb").creditExempt());
     }
 }

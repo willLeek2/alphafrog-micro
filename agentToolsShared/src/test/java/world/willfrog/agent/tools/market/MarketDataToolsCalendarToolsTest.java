@@ -276,7 +276,7 @@ class MarketDataToolsCalendarToolsTest {
         assertEquals(51, ((Number) details.get("actual_items")).intValue());
         assertEquals(50, ((Number) details.get("max_items")).intValue());
         assertEquals(dates, details.get("requested_values"));
-        assertEquals("Call checkParallelLimits before batching, then split the request into batches no larger than max_items.",
+        assertEquals("The market tools split oversized batches internally. Do not call a separate limits-query tool first; keep each request within the tool's own batch capacity.",
                 details.get("hint"));
         verify(indexService, never()).isTradingDay(any());
     }

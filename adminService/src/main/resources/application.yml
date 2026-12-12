@@ -3,9 +3,9 @@ spring:
     name: admin-service
   datasource:
     driver-class-name: org.postgresql.Driver
-    url: jdbc:postgresql://${AF_DB_MAIN_HOST}:${AF_DB_MAIN_PORT}/${AF_DB_MAIN_DATABASE}
-    username: ${AF_DB_MAIN_USER}
-    password: ${AF_DB_MAIN_PASSWORD}
+    url: ${DB_RW_URL:jdbc:postgresql://${AF_DB_MAIN_HOST}:${AF_DB_MAIN_PORT}/${AF_DB_MAIN_DATABASE}}
+    username: ${DB_RW_USER:${AF_DB_MAIN_USER}}
+    password: ${DB_RW_PASSWORD:${AF_DB_MAIN_PASSWORD}}
 
 mybatis:
   configuration:
@@ -36,9 +36,9 @@ dubbo:
     register-mode: interface
   registry:
     address: nacos://${NACOS_ADDRESS:127.0.0.1}:8848
-    # 当前未使用 Nacos 作为 Dubbo 配置中心，显式关闭默认兜底，避免启动时额外做 config-center 健康检查
+    # 当前未使用 Nacos 作为 Dubbo 配置中心，显式关闭默认回退，避免启动时额外做 config-center 健康检查
     use-as-config-center: false
-    # 当前未使用 Nacos 作为 Dubbo 元数据中心，显式关闭默认兜底，避免启动时额外做 metadata-center 健康检查
+    # 当前未使用 Nacos 作为 Dubbo 元数据中心，显式关闭默认回退，避免启动时额外做 metadata-center 健康检查
     use-as-metadata-center: false
   protocol:
     port: 50057

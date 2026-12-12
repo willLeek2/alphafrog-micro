@@ -16,19 +16,19 @@ import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunContextFactory;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.alphafrogmicro.common.racing.RacingCallException;
-import world.willfrog.alphafrogmicro.common.racing.RacingPromptClient;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptClientConfiguration;
 import world.willfrog.alphafrogmicro.common.racing.RacingPromptSetReader;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
 import world.willfrog.alphafrogmicro.common.racing.error.RacingFailure;
+import world.willfrog.alphafrogmicro.common.racing.prompt.PromptBodyType;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptTemplateRenderer;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
+import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVariableDeclaration;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionBody;
 import world.willfrog.alphafrogmicro.common.racing.prompt.PromptVersionSource;
 import world.willfrog.racing.idl.PromptSetMember;
-import world.willfrog.racing.idl.ReadPromptSetVersionRequest;
 import world.willfrog.racing.idl.RuntimeCallContext;
 
 /** 正文只按持久根集合读取；日期和数据时效也来自同一个根记录。 */
@@ -39,15 +39,13 @@ public final class AgentPromptTextReader {
     private final ExperimentRunContextFactory contexts;
     private final AgentRunMapper runs;
     private final ObjectMapper json;
-    private final RacingPromptClient prompts;
     private final RacingPromptSetReader reader;
 
     public AgentPromptTextReader(ExperimentRunContextFactory contexts, AgentRunMapper runs, ObjectMapper json,
-                                 RacingPromptClient prompts, RacingPromptSetReader reader) {
+                                 RacingPromptSetReader reader) {
         this.contexts = contexts;
         this.runs = runs;
         this.json = json;
-        this.prompts = prompts;
         this.reader = reader;
     }
 
@@ -73,7 +71,9 @@ public final class AgentPromptTextReader {
             JsonNode date = ext.get(PromptSelectionCoordinator.REFERENCE_DATE_FIELD);
             require(date != null && date.isTextual()
                     && LocalDate.parse(date.textValue()).equals(selection.referenceDate()), "原根固定日期与选择不一致");
-            return new RootPrompts(context, selection, freshness(ext.get("data_freshness")));
+            FrozenPromptOverlay freeze = FrozenPromptOverlay.fromExt(ext.get(FrozenPromptOverlay.EXT_KEY));
+            AgentContext.setFrozenPromptOverlay(freeze);
+            return new RootPrompts(context, selection, freshness(ext.get("data_freshness")), freeze);
         } catch (RuntimeException failure) {
             throw blocked(failure);
         } catch (Exception failure) {
@@ -84,18 +84,84 @@ public final class AgentPromptTextReader {
     public Map<String, PromptVersionBody> read(RootPrompts root, Map<String, String> expectedPurposes) {
         try {
             require(root != null, "正文读取缺少原根上下文");
-            return reader.readFragments(root.context(), root.selection().racingSelection(), expectedPurposes);
+            Map<String, PromptVersionBody> bodies = reader.readFragments(
+                    root.context(), root.selection().racingSelection(), expectedPurposes);
+            FrozenPromptOverlay freeze = root.frozenOverlay();
+            if (freeze == null || freeze.isEmpty()) {
+                return bodies;
+            }
+            Map<String, PromptVersionBody> merged = new LinkedHashMap<>(bodies);
+            expectedPurposes.forEach((fragment, purpose) -> {
+                String overlay = freeze.text(fragment);
+                if (overlay == null) {
+                    return;
+                }
+                merged.put(fragment, overlayBody(freeze, fragment, purpose, overlay, bodies.get(fragment)));
+            });
+            return merged;
         } catch (RuntimeException failure) {
             throw blocked(failure);
         }
+    }
+
+    private static PromptVersionBody overlayBody(FrozenPromptOverlay freeze, String fragment, String purpose,
+                                                 String text, PromptVersionBody original) {
+        List<PromptVariableDeclaration> variables = variablesFor(text, original);
+        PromptBodyType type = variables.isEmpty() ? PromptBodyType.FIXED : PromptBodyType.TEMPLATE;
+        // 覆盖只替换发给模型的正文。发给 racing 的来源仍用集合里已确认的版本；
+        // 冻结副本留在根记录 ext.prompt_overlay_freeze。
+        PromptVersionSource source = original != null ? original.source() : freeze.source(fragment, purpose);
+        return new PromptVersionBody(source, type, text, variables);
+    }
+
+    private static List<PromptVariableDeclaration> variablesFor(String text, PromptVersionBody original) {
+        List<String> names = placeholderNames(text);
+        if (original != null && original.variables().size() == names.size()) {
+            boolean same = true;
+            for (int i = 0; i < names.size(); i++) {
+                if (!names.get(i).equals(original.variables().get(i).name())) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                return original.variables();
+            }
+        }
+        List<PromptVariableDeclaration> variables = new ArrayList<>();
+        for (String name : names) {
+            variables.add(new PromptVariableDeclaration(name, true, true, null));
+        }
+        return variables;
+    }
+
+    private static List<String> placeholderNames(String text) {
+        List<String> names = new ArrayList<>();
+        int cursor = 0;
+        while (text != null) {
+            int opening = text.indexOf("{{", cursor);
+            if (opening < 0) {
+                break;
+            }
+            int closing = text.indexOf("}}", opening + 2);
+            if (closing < 0) {
+                break;
+            }
+            String name = text.substring(opening + 2, closing);
+            if (!names.contains(name)) {
+                names.add(name);
+            }
+            cursor = closing + 2;
+        }
+        return names;
     }
 
     /** 按所选集合的成员名枚举结构要求，允许序号空缺。 */
     public List<PromptVersionBody> requirements(RootPrompts root) {
         try {
             require(root != null, "要求读取缺少原根上下文");
-            var set = prompts.readSet(ReadPromptSetVersionRequest.newBuilder().setContext(root.context())
-                    .setVersion(root.selection().racingSelection().getSelectedTarget().getPromptSetVersion()).build());
+            var set = reader.readSet(root.context(),
+                    root.selection().racingSelection().getSelectedTarget().getPromptSetVersion());
             List<PromptSetMember> members = new ArrayList<>();
             for (PromptSetMember member : set.getMembersList()) {
                 if (member.getFragmentName().startsWith(REQUIREMENTS_PREFIX)) {
@@ -163,8 +229,7 @@ public final class AgentPromptTextReader {
                                       world.willfrog.racing.idl.TargetIdentity right) {
         return left.getEnvironment().equals(right.getEnvironment())
                 && left.getTargetScopeInstanceId().equals(right.getTargetScopeInstanceId())
-                && left.getTargetRouteTag().equals(right.getTargetRouteTag())
-                && left.getTargetDeploymentId().equals(right.getTargetDeploymentId());
+                && left.getTargetRouteTag().equals(right.getTargetRouteTag());
     }
 
     private static RuntimeException blocked(RuntimeException failure) {
@@ -188,17 +253,21 @@ public final class AgentPromptTextReader {
         private final RuntimeCallContext context;
         private final PromptRunSelection selection;
         private final DataFreshnessFacts freshness;
+        private final FrozenPromptOverlay frozenOverlay;
 
-        private RootPrompts(RuntimeCallContext context, PromptRunSelection selection, DataFreshnessFacts freshness) {
+        private RootPrompts(RuntimeCallContext context, PromptRunSelection selection, DataFreshnessFacts freshness,
+                            FrozenPromptOverlay frozenOverlay) {
             this.context = context;
             this.selection = selection;
             this.freshness = freshness;
+            this.frozenOverlay = frozenOverlay;
         }
 
         public RuntimeCallContext context() { return context; }
         public PromptRunSelection selection() { return selection; }
         public LocalDate referenceDate() { return selection.referenceDate(); }
         public DataFreshnessFacts freshness() { return freshness; }
+        public FrozenPromptOverlay frozenOverlay() { return frozenOverlay; }
     }
 
     public record DataFreshnessFacts(String startDate, String endDate, String asOfDate, String description) { }

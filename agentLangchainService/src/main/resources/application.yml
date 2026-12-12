@@ -46,9 +46,10 @@ agent:
   workspace:
     export-enabled: ${AF_AGENT_WORKSPACE_EXPORT_ENABLED:false}
   run:
-    # 260814 scheduler-03: rawRef 本地临时存储（当前 Run 生命周期）。
+    # rawRef 原文存储。root-dir 空白时由 RunRawRefLocalStore 按 AgentStoragePaths
+    # 的 artifact 根解析到 /data/agent_artifacts/raw-ref，不落 java.io.tmpdir。
     raw-ref:
-      root-dir: ${AF_AGENT_RAW_REF_ROOT_DIR:${java.io.tmpdir}/alphafrog-raw-ref}
+      root-dir: ${AF_AGENT_RAW_REF_ROOT_DIR:}
       max-entry-bytes: ${AF_AGENT_RAW_REF_MAX_ENTRY_BYTES:8388608}
       max-entries-per-run: ${AF_AGENT_RAW_REF_MAX_ENTRIES_PER_RUN:512}
       max-total-bytes-per-run: ${AF_AGENT_RAW_REF_MAX_TOTAL_BYTES_PER_RUN:536870912}
@@ -85,9 +86,6 @@ alphafrog:
         - data-id: ${AF_CONFIG_NACOS_PROMPT_OVERLAY_DATA_ID:agent-prompt-overlay.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_AGENT_PROMPT_OVERLAY_FILE:}
-        - data-id: ${AF_CONFIG_NACOS_FINANCE_RECORD_DATA_ID:finance-record-channel.json}
-          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
-          target-file: ${AF_FINANCE_RECORD_CHANNEL_CONFIG_FILE:}
 
 stress:
   test:

@@ -12,6 +12,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import world.willfrog.agent.tools.AgentToolsAutoConfiguration;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoConfiguration;
 
 @Configuration
 @ConditionalOnProperty(prefix = "agent.langchain.provider", name = "enabled", havingValue = "true")
@@ -20,10 +21,18 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosConfigBridge;
 @EnableAsync
 @MapperScan({
         "world.willfrog.agent.platform.mapper",
-        "world.willfrog.alphafrogmicro.common.dao"
+        "world.willfrog.alphafrogmicro.common.dao.user",
+        "world.willfrog.alphafrogmicro.common.dao.agent",
+        // 工具共享行情工具注入申万行业成员表接口；该接口已迁到指数服务，编排服务通过工具共享依赖拿到类，这里登记成 MyBatis 映射。
+        "world.willfrog.alphafrogmicro.common.dao.domestic.index"
 })
 @ComponentScan(basePackages = "world.willfrog.agent.platform")
-@Import({AgentToolsAutoConfiguration.class, NacosConfigBridge.class})
+@Import({
+        AgentToolsAutoConfiguration.class,
+        NacosMemoryConfigsAutoConfiguration.class,
+        NacosConfigBridge.class,
+        AgentRemoteCreditMapperScan.class
+})
 public class LangchainProviderRuntimeConfiguration {
 
     /**

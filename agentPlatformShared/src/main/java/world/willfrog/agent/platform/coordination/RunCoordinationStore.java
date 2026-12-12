@@ -16,7 +16,7 @@ public interface RunCoordinationStore {
     /**
      * 确保这个 Run 有协调资格记录；已经有了就什么都不做。
      *
-     * <p>记录里的调度器版本与计划代际由存储层从 Run 主表派生，调用方不传：滚动部署期间同一条 Run
+     * <p>记录里的调度器版本与计划代际由存储层从 Run 主表计算，调用方不传：滚动部署期间同一条 Run
      * 的冻结版本只有一个出处，让调用方说话就会出现主记录与子记录各说一套。只有双池家族的 Run
      * 建得出来：这张表是双池执行层的入口，旧版本的 Run 走旧引擎，不该在这里排队。</p>
      */
@@ -58,18 +58,6 @@ public interface RunCoordinationStore {
                                ServiceOwnershipFence fence);
 
     /**
-     * 旧版本 Run 交给旧入口这一步的记账：与 {@link #markCoordinationServed} 同形，但不带服务所有权凭据。
-     *
-     * <p>它写的是「本进程刚把这条旧 Run 交给旧入口」这件事，双池这一层对旧版本 Run 从来没有所有权，
-     * 拿不出凭据也不该被要求拿出凭据；语句在映射文件里单独一条，事项清楚。</p>
-     */
-    boolean markHandoffServed(String runId, long roundNumber, int expectedPlanGeneration);
-
-    /** 旧版本候选按所有权原因推后的记账：同上，不带服务所有权凭据。 */
-    boolean deferHandoff(String runId, RunCoordinationDeferReason reason, OffsetDateTime nextVisibleAt,
-                         int expectedPlanGeneration, long expectedCoordinationRound);
-
-    /**
      * 把计划代际同步到资格记录上，让提醒去重键与 Run 主记录保持一致。
      *
      * <p>只在前移时生效：调用方声明的这一代必须是 Run 主表上的当前一代，且必须比记录里的新；
@@ -89,7 +77,7 @@ public interface RunCoordinationStore {
      *
      * <p>排序与存活状态与 {@link #scanDue} 相同。扫描条数必须为正数。</p>
      */
-    List<RunCoordination> scanDueForDeployment(String deploymentId, String deploymentGenerationId,
+    List<RunCoordination> scanDueInScope(String deploymentId,
                                                String laneTag, int limit);
 
     /**

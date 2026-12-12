@@ -14,6 +14,8 @@ what the committed scripts actually do; read them together with this doc:
 - `Dockerfile.runtime`, `docker_build.sh`, `requirements-image.lock` — build
   wiring described below.
 
+注（2026-12-11）：仓库根目录的一键发布脚本 `deploy_latest.sh` 已经删除。本文里凡是写「`deploy_latest.sh` 在发布前拒绝或核对什么」的句子，记录的是删除前的设计；现在仓库里没有脚本在发布时做这些核对，现行发布入口见下文「7. Deployment wiring」里的「发布入口」一条。镜像构建脚本、清理脚本和共享校验函数的描述不受影响。
+
 Golden rule (Spec §12 实施要求, line 1311): **agents never push to origin and
 never invent production values**. Base-image digests, SBOM digests and
 registry references are pinned by frog (the human release owner) at release
@@ -25,10 +27,9 @@ Hardening round: the release gates are **fail-closed**. A runtime build with
 missing or placeholder release inputs fails by default; the only escape hatch
 is the explicit, independent dev switch
 `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD=true/1` (never implicit), and even
-then the build is marked `releasable=false` and `deploy_latest.sh` refuses to
-deploy it unless the same explicit switch is set. Digest-reference validation
+then the build is marked `releasable=false`. Digest-reference validation
 is unified across all entry points (`app/config.py`,
-`scripts/build_runtime_manifest.py`, `deploy_latest.sh`,
+`scripts/build_runtime_manifest.py`,
 `docker_build.sh`): a pinned runtime image ref must be EXACTLY
 `<repo>@sha256:<64 lowercase hex>` — anchored full match, lowercase only —
 pinned by the shared vectors in `tests/digest_reference_vectors.py`.
@@ -125,10 +126,60 @@ OCI labels written by `Dockerfile.runtime`:
 | `com.alphafrog.librarySetDigest` | precomputed librarySetDigest |
 | `com.alphafrog.methodSpecIndexDigest` | MethodSpec index digest |
 | `com.alphafrog.baseImageDigest` | verified base-image digest |
+| `com.alphafrog.runtime.platformScriptsDigest` | 七个预装平台脚本的整体摘要（`app/platform_manifest.py` 计算，服务启动期核对） |
+| `com.alphafrog.runtime.packageApis` | 包 API 事实（wire 形态 JSON 数组 `[{"name","version","apiVersion"}]`，`name` 用模块名 `alphafrog_finance`） |
 
 `sbomDigest` is intentionally **not** a label: the SBOM is generated from the
 finished image, so its digest can only be recorded in the external mapping —
 writing it back into the image would require a rebuild (self-reference).
+
+## 3b. 预装平台脚本
+
+构建期把七个平台脚本预装进镜像 `/opt/alphafrog/sandbox-platform/`：装载器
+`af_dataset_loader.py`、`dataset_manifest.py` 在顶层，包装器五模块
+（`__init__.py`、`output_capture.py`、`bounded_exec_wrapper.py`、
+`capture_reader.py`、`payload_contract.py`）在 `app/` 子目录；预装目录随已通过
+冒烟与库清单核对的阶段 1 镜像进入阶段 2（阶段 2 不再重新复制），阶段 2 把
+文件统一收紧为 `chmod 0444`（root 所有，任务用户只读）。
+任务期不再逐任务拷贝这些文件，也不再执行 `pip list` 扫描与
+`import alphafrog_finance` 探针。
+
+构建期核对（fail-closed）：
+
+1. `docker_build.sh` 用 `app/platform_manifest.py`（bash 与服务端同一实现）
+   把清单写到 `.runtime-build/platform-scripts.json` 并算出整体摘要
+   （按文件名排序逐个 `名字:sha256\n` 拼接后再取 sha256，带 `sha256:` 前缀）；
+2. 阶段 1 `COPY` 平台脚本、清单与摘要器；构建期冒烟
+   `scripts/smoke_runtime_image.py` 增加「从预装目录 import 七个模块 +
+   逐文件 sha256 与清单比对」，不一致构建失败；
+3. 阶段 2 在镜像内用同一个 `platform_manifest.py` 对安装好的文件重算摘要，
+   与宿主写入的 `AF_PLATFORM_SCRIPTS_DIGEST` 核对（同 index.json 的
+   in-image re-hash 手法），并把摘要与 packageApis 写进 OCI 标签；
+   packageApis 文档由 `runtime_image_inventory.py --package-apis-out`
+   从已验证的 finance 版本/apiVersion 按 wire 形态写出（模块名
+   `alphafrog_finance`，Java 侧精确匹配）。
+
+服务启动期核对（`app/runtime_image_verify.verify_runtime_image_platform`）：
+inspect 配置的 `AF_SANDBOX_IMAGE`，比对 `platformScriptsDigest` 标签与服务
+自身七个文件，缺失/形态非法/不一致即拒绝启动（「运行镜像与服务版本不匹配，
+请用同一提交重建运行镜像」）；`packageApis` 与 `librarySetDigest` 标签解析
+后缓存到进程级 `RuntimeImagePlatformFacts`，任务期组装
+`execution_environment` 直接取用（`image_digest` 仍读容器实际镜像，不一致
+按环境事实未知处理）。
+
+**部署顺序**：先构建运行镜像并配置 `AF_SANDBOX_IMAGE`，再升级服务；老服务＋
+新镜像安全，新服务＋老镜像会被启动期核对拒绝。阶段 2 在 `:latest` 之外另打
+可读版本号标签 `alphafrog-sandbox-runtime:<git 短号 12 位>`（git 不可用时只打 `:latest`；部署仍绑定不可变 Image ID）。
+
+**更换运行镜像后的配置同步**：`execution_environment.environment_id` 由镜像 ID、
+库清单摘要与包 API 事实算出，镜像一换就变。智能体服务的 Nacos 配置
+`finance-record-channel` 里的 `targetEnvironment`（`environmentId`、`imageDigest`、
+`librarySetDigest`、`packageApis`）要按新镜像同步：`librarySetDigest` 取镜像标签
+`com.alphafrog.librarySetDigest`，`packageApis` 取标签
+`com.alphafrog.runtime.packageApis`，`environmentId` 取新镜像上任意一个任务的
+`execution_environment`。不同步的后果是新镜像上产生的金融记录被判为跨环境
+（证据级别 `CUSTOM_UNVERIFIED`，触发 `FINANCE_CROSS_ENVIRONMENT` 指标）；记录
+仍然落库，任务成败不受影响。
 
 ## 4. Immutable image ID and the external digest mapping
 
@@ -160,9 +211,9 @@ Release gate: every entry carries `releasable`. `docker_build.sh` passes
 `--incomplete-input NAME` for each release input that was missing or a
 `REPLACE_WITH_...` placeholder (`BASE_IMAGE_DIGEST`,
 `METHOD_SPEC_INDEX_DIGEST`, `SBOM_DIGEST`); any incomplete input forces
-`releasable=false`. `deploy_latest.sh` refuses to deploy when the mapping is
-absent-`releasable`, `releasable=false`, or unparseable (fail-closed),
-unless the explicit `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD` switch is set.
+`releasable=false`. 发布时的拒绝（映射缺少 `releasable`、`releasable=false`
+或无法解析时拒绝发布）原本由仓库根目录的 `deploy_latest.sh` 执行；该脚本已经删除，
+现在仓库里没有脚本在发布时做这项核对。
 
 `buildRevision` is `git:<commit>` of the checkout (empty outside git).
 
@@ -207,8 +258,8 @@ identical to `scripts/build_runtime_manifest.py::validate_af_sandbox_image`
   full match over the entire string, lowercase-only hex. Uppercase hex, 63/65
   hex chars, a missing `@sha256:`, trailing extra hex or `:latest`, leading/
   trailing whitespace, and empty values are all rejected. The identical
-  semantics are implemented in `scripts/build_runtime_manifest.py`,
-  `deploy_latest.sh` and `docker_build.sh` (shared shell validator
+  semantics are implemented in `scripts/build_runtime_manifest.py` and
+  `docker_build.sh` (shared shell validator
   `scripts/af_digest_reference.sh`) and pinned by the shared accept/reject
   vectors in `tests/digest_reference_vectors.py`.
 - A bare tag is rejected unless the independent, explicit switch
@@ -219,8 +270,9 @@ identical to `scripts/build_runtime_manifest.py::validate_af_sandbox_image`
 ## 6. Image retention: plan by default, `--apply` deletes
 
 Spec §12 lines 1309–1310: 保留脚本默认只显示计划，显式 `--apply` 才删除。只处理带
-`com.alphafrog.runtime=true` 标签的镜像，保护当前、上一代、`state.json` 中
-QUEUED/RUNNING 任务引用和 Docker 正在使用的镜像，不碰未知镜像。
+`com.alphafrog.runtime=true` 标签的镜像，保护当前、上一代、沙箱服务只读接口
+`/internal/inflight-image-refs` 返回的 QUEUED/RUNNING 任务镜像引用和 Docker
+正在使用的镜像，不碰未知镜像。
 
 `scripts/prune_runtime_images.sh`:
 
@@ -232,35 +284,43 @@ QUEUED/RUNNING 任务引用和 Docker 正在使用的镜像，不碰未知镜像
 - **Protection set** (never removed):
   - `$AF_CURRENT_RUNTIME_IMAGE` (current production image);
   - `$AF_PREVIOUS_RUNTIME_IMAGE` (previous generation);
-  - `runtime_image_ref` of every `QUEUED`/`RUNNING` task in `$AF_STATE_FILE`
-    (the task store JSON, `{"tasks": {...}}`). The durable schema
-    `sandbox_task_store_v2` freezes the per-task image reference as the
-    snake_case key `runtime_image_ref`; refs referenced ONLY by terminal
-    tasks (`SUCCEEDED`/`FAILED`/`CANCELED`) are NOT protected, and legacy
-    `sandbox_task_store_v1` records (no `runtime_image_ref`) are tolerated
-    without crashing and without gaining extra protection;
+  - the image refs of every `QUEUED`/`RUNNING` task, fetched from the
+    sandbox service read-only interface `GET /internal/inflight-image-refs`
+    (`{"refs": [...]}`, the DISTINCT `runtime_image_ref` of all inflight
+    tasks; the service keeps task state in PostgreSQL and there is no
+    `state.json` file store). Refs referenced ONLY by terminal
+    tasks (`SUCCEEDED`/`FAILED`/`CANCELED`) are filtered out service-side
+    and are NOT protected. The script derives the service base URL from
+    `$AF_SANDBOX_SERVICE_URL`, or — when that is unset — from the bridge IP
+    of the service container (`$AF_SANDBOX_CONTAINER_NAME`, default
+    `alphafrog-python-sandbox-service`) plus the fixed port 8095. ANY
+    failure (container not resolvable, unreachable, non-200 status,
+    timeout, malformed JSON, wrong response shape) is fail-closed in
+    `--apply` mode: abort with exit 3 BEFORE any deletion;
   - images in use by running containers (per `docker ps`).
-- Deletion set = runtime candidates minus protection set. JSON parsing uses
-  python3 stdlib only (no jq); the script is bash-3.2 compatible.
+- Deletion set = runtime candidates minus protection set. JSON parsing and
+  the HTTP fetch use python3 stdlib only (no jq); the script is bash-3.2
+  compatible.
 
 ## 7. Deployment wiring
 
 - `docker-compose.yml` (`python-sandbox-service`): `AF_SANDBOX_IMAGE` plus
   `AF_SANDBOX_IMAGE_ALLOW_DEV_TAG` (empty default) and the retention
-  protection-set vars `AF_CURRENT_RUNTIME_IMAGE`, `AF_PREVIOUS_RUNTIME_IMAGE`,
-  `AF_STATE_FILE` — see comments in the compose file.
+  protection-set vars `AF_CURRENT_RUNTIME_IMAGE`,
+  `AF_PREVIOUS_RUNTIME_IMAGE` — see comments in the compose file. The
+  QUEUED/RUNNING task-image protections are no longer wired through compose
+  environment: the host-side prune script reads them from the service's
+  read-only interface `GET /internal/inflight-image-refs`.
 - `docker.env.example`: same variables with safe defaults and comments, plus
-  the build/deploy-time release-gate escape hatch
+  the build-time release-gate escape hatch
   `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD` (empty default; never implicit).
-- `deploy_latest.sh`: before deploying the sandbox service/runtime image it
-  verifies that `AF_SANDBOX_IMAGE` is an anchored, lowercase-only digest
-  reference (bare tags only with the explicit dev switch) and that the build
-  artifact `.runtime-build/image-digest-mapping.json` is releasable
-  (fail-closed: a missing/unparseable `releasable` flag refuses the deploy;
-  the only escape hatch is the explicit
-  `AF_SANDBOX_ALLOW_INCOMPLETE_DEV_BUILD` switch). After deployment it runs
-  `prune_runtime_images.sh` in PLAN mode. Actual deletion is frog's explicit
-  act: `bash pythonSandboxService/scripts/prune_runtime_images.sh --apply`.
+- 发布入口：仓库根目录的一键发布脚本 `deploy_latest.sh` 已经删除。测试环境和
+  生产环境的发布都从开发机经 `deploy/beta/af-beta-remote.sh`、
+  `deploy/prod/af-prod-remote.sh` 调用目标机器上的接待程序完成。仓库里没有脚本
+  在发布时核对 `AF_SANDBOX_IMAGE` 的摘要写法，也没有脚本在发布时核对构建产物
+  `.runtime-build/image-digest-mapping.json` 是否可发布。发布结束后也不再自动
+  运行 `prune_runtime_images.sh` 的计划模式；实际删除旧镜像仍由发布负责人
+  显式执行：`bash pythonSandboxService/scripts/prune_runtime_images.sh --apply`。
 
 ## 8. Release responsibilities
 
@@ -292,14 +352,10 @@ TWO-PHASE build:
    must exist and contain `resolver-catalog.json` plus the three frozen
    method specs — a HARD build material; missing inputs fail closed with NO
    dev-switch escape;
-2. `runtime/scripts/generate_method_bindings.py` runs host-side BEFORE the
-   build and writes
-   `runtime/src/alphafrog_finance/_generated/method_specs.json` (gitignored
-   build product; hand-copied triples are forbidden, Spec §6). Generator
-   failure aborts the build;
-3. PHASE 1 (`--target runtime-install`, `--iidfile`): installs the lock set,
-   then pip-installs the REAL distribution from `runtime/`;
-4. SMOKE GATE: `scripts/smoke_runtime_image.py` runs via `docker run` against
+2. PHASE 1 (`--target runtime-install`, `--iidfile`): installs the lock set,
+   then pip-installs the REAL distribution from `runtime/`. Host-side
+   `generate_method_bindings.py` is no longer part of this build;
+3. SMOKE GATE: `scripts/smoke_runtime_image.py` runs via `docker run` against
    the phase-1 image under BOTH interpreters (system python and
    `/sandbox/.sandbox-venv/bin/python`): import `alphafrog_finance`,
    `__version__ == "1.0.0"`, `__api_version__ == "1.0"`, and the three
@@ -308,7 +364,7 @@ TWO-PHASE build:
    methodVersion `1.0.0`, specDigests
    `sha256:cff05d88…`, `sha256:2843745f…`, `sha256:fccc1f0f…`). Any failure
    aborts the build;
-5. PHASE 2 cannot put the bare local `sha256:<Image ID>` directly in
+4. PHASE 2 cannot put the bare local `sha256:<Image ID>` directly in
    Dockerfile `FROM`: BuildKit interprets it as a registry reference. The
    script therefore creates a process-unique local tag from the phase-1 ID,
    immediately verifies with `docker image inspect` that the tag resolves to
@@ -332,6 +388,8 @@ FROM the verified temporary local bridge to the phase-1 immutable ID) and the
 external mapping — all three carry the SAME verified set.
 
 ### R2-3 — deploy target binding
+
+注：本节记录的是当时的设计。`deploy_latest.sh` 已经删除，这里描述的发布前核对现在没有脚本执行；下文按历史记录保留。
 
 `deploy_latest.sh` refuses to deploy unless the deploy target is PROVABLY the
 built image: the mapping file must exist and parse; the chosen
@@ -380,18 +438,18 @@ other's escape hatches.
   the frozen ref comes from `AF_SANDBOX_IMAGE` only.
 - `docker_build.sh` in this mode runs the real gates (import checks, smoke
   gate, inventory gate) and prints the final immutable Image ID for deploy
-  config; the strict-release inputs (base digest, SBOM, external mapping,
-  Tier2a) are not build success conditions and the mapping is not written.
-- `deploy_latest.sh` in this mode validates the ID shape and requires
-  `docker inspect` to resolve to EXACTLY the configured ID (plus the optional
-  tag check). The D15 mapping/Tier2a chain is skipped; the script never
-  downgrades itself to tag mode.
+  config; the strict-release inputs (base digest, SBOM, external mapping)
+  are not build success conditions and the mapping is not written.
+- 删除前的 `deploy_latest.sh` 在这个模式下校验本机镜像编号的写法，并要求
+  `docker inspect` 解析出的编号与配置的编号完全一致（可选再做标签复核），
+  跳过 D15 映射和 Tier2a 检查，也不会自动退回按标签发布。该脚本已经删除，
+  这项发布前核对现在没有脚本执行。
 
 ### strict-release（未来仓库发布链，Spec §12）
 
 The pre-existing digest-reference policy (anchored lowercase
 `repo@sha256:<64hex>` + the explicit `AF_SANDBOX_IMAGE_ALLOW_DEV_TAG`
-switch) and the full D15 registry digest / SBOM / mapping / Tier2a chain
+switch) and the full D15 registry digest / SBOM / mapping chain
 remain unchanged, selected explicitly with
 `AF_SANDBOX_IMAGE_VERIFY_MODE=strict-release`. `AF_SANDBOX_IMAGE_TAG_CHECK`
 is rejected in this mode.

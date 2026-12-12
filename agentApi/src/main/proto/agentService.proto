@@ -140,6 +140,27 @@ message GetAgentRunCostRequest {
   string id = 2;
 }
 
+// 内部只读：一次查询一批根运行的状态、时间与总费用。单条 GetRun / GetRunCost 仍保留给旧网关。
+message BatchGetRunMetricsRequest {
+  string user_id = 1;
+  repeated string ids = 2;
+  bool is_admin = 3;
+}
+
+message AgentRunMetricsItem {
+  string id = 1;
+  bool found = 2;
+  string status = 3;
+  string started_at = 4;
+  string completed_at = 5;
+  double total_cost = 6;
+  bool has_total_cost = 7;
+}
+
+message BatchGetRunMetricsResponse {
+  repeated AgentRunMetricsItem items = 1;
+}
+
 message AgentLlmCallCostMessage {
   string trace_id = 1;
   string generation_id = 2;
@@ -279,6 +300,9 @@ message DownloadAgentArtifactResponse {
   string filename = 2;
   string content_type = 3;
   bytes content = 4;
+  bool success = 5;
+  string error_code = 6;
+  string message = 7;
 }
 
 message GetAgentArtifactPartsRequest {
@@ -298,6 +322,9 @@ message AgentArtifactPartsMetaMessage {
   int64 compressed_size = 7;
   string compression = 8;
   string checksum = 9;
+  bool success = 10;
+  string error_code = 11;
+  string message = 12;
 }
 
 message GetAgentArtifactPartRequest {
@@ -317,6 +344,9 @@ message AgentArtifactPartMessage {
   int32 total_parts = 6;
   bytes content = 7;
   string compression = 8;
+  bool success = 9;
+  string error_code = 10;
+  string message = 11;
 }
 
 message GetAgentConfigRequest {
@@ -520,6 +550,9 @@ message AgentSnapshotPartsMetaMessage {
   int64 compressed_size = 5;
   string compression = 6;
   string checksum = 7;
+  bool success = 8;
+  string error_code = 9;
+  string message = 10;
 }
 
 message GetAgentSnapshotPartRequest {
@@ -536,6 +569,9 @@ message AgentSnapshotPartMessage {
   int32 total_parts = 4;
   bytes content = 5;
   string compression = 6;
+  bool success = 7;
+  string error_code = 8;
+  string message = 9;
 }
 
 // 管理员诊断采集在触碰具体 Run 前先读取这组能力，避免新脚本连接到旧服务时
@@ -549,6 +585,49 @@ message GetAgentDiagnosticReadCapabilitiesResponse {
   bool admin_cross_user_read = 1;
   bool no_touch_run_lifecycle = 2;
   bool artifact_skip_lazy_registration = 3;
+}
+
+// 预扣：按整数金额减少余额。防重复编号只在同一种操作里生效。
+message DebitCreditsRequest {
+  string user_id = 1;
+  int32 amount = 2;
+  string idempotency_key = 3;
+}
+
+// 结算：按实际消耗减去已占用金额调整。差为负时退回，为正时补扣，为零时余额不变。
+message SettleCreditsRequest {
+  string user_id = 1;
+  int32 charged_amount = 2;
+  int32 settled_amount = 3;
+  string idempotency_key = 4;
+}
+
+message AgentCreditChangeResponse {
+  bool success = 1;
+  string error_code = 2;
+  string message = 3;
+  int32 remaining_credits = 4;
+}
+
+// 一次模型调用或工具调用的明细。网站不再按私人缓存键名读取。
+message GetAgentCallDetailRequest {
+  string user_id = 1;
+  string run_id = 2;
+  string call_id = 3;
+  string type = 4;
+  bool is_admin = 5;
+  bool include_raw = 6;
+}
+
+message GetAgentCallDetailResponse {
+  bool success = 1;
+  string error_code = 2;
+  string message = 3;
+  string type = 4;
+  string observability_trace_json = 5;
+  string detail_json = 6;
+  string raw_content_json = 7;
+  string raw_meta_json = 8;
 }
 
 service AgentDubboService {
@@ -565,6 +644,7 @@ service AgentDubboService {
   rpc ResumeRun(ResumeAgentRunRequest) returns (AgentRunMessage);
   rpc GetResult(GetAgentRunResultRequest) returns (AgentRunResultMessage);
   rpc GetRunCost(GetAgentRunCostRequest) returns (AgentRunCostMessage);
+  rpc BatchGetRunMetrics(BatchGetRunMetricsRequest) returns (BatchGetRunMetricsResponse);
   rpc GetStatus(GetAgentRunStatusRequest) returns (AgentRunStatusMessage);
   rpc ListTools(ListAgentToolsRequest) returns (ListAgentToolsResponse);
   rpc ListArtifacts(ListAgentArtifactsRequest) returns (ListAgentArtifactsResponse);
@@ -583,6 +663,9 @@ service AgentDubboService {
   rpc ListMessages(ListAgentMessagesRequest) returns (ListAgentMessagesResponse);
   rpc GetSnapshotPartsMeta(GetAgentSnapshotPartsRequest) returns (AgentSnapshotPartsMetaMessage);
   rpc GetSnapshotPart(GetAgentSnapshotPartRequest) returns (AgentSnapshotPartMessage);
+  rpc DebitCredits(DebitCreditsRequest) returns (AgentCreditChangeResponse);
+  rpc SettleCredits(SettleCreditsRequest) returns (AgentCreditChangeResponse);
+  rpc GetCallDetail(GetAgentCallDetailRequest) returns (GetAgentCallDetailResponse);
 }
 
 // 内部只读回查，不复用面向用户且可能推进过期状态的 GetRun/GetStatus。

@@ -43,9 +43,7 @@
   ],
   "pathFields": [],
   "toolNames": [
-    "checkParallelLimits",
     "executePython",
-    "executeQuery",
     "getEtfAdj",
     "getExchangeAssetDaily",
     "getFinancialReport",
@@ -63,6 +61,8 @@
     "loadDocument",
     "loadToolGuide",
     "promoteDatasetToPlatform",
+    "queryDataset",
+    "queryMarketDb",
     "ragSearch",
     "rereadToolResult",
     "resolveFinanceMethods",

@@ -12,8 +12,6 @@ public class RunStageConfig {
     private StageLlmConfig execution;
     @JsonAlias({"final_answer", "finalAnswer"})
     private StageLlmConfig finalAnswer;
-    @JsonAlias({"search_judge", "searchJudge"})
-    private StageLlmConfig searchJudge;
     @JsonAlias({"finance_method_resolver", "financeMethodResolver"})
     private StageLlmConfig financeMethodResolver;
     private SubAgentStageConfig subAgent;

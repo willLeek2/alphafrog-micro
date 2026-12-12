@@ -11,13 +11,22 @@ public record SandboxJobAdapters(
         SandboxJobRunnerAdapter<?, ?, ?> runner,
         SandboxJobResultAdapter result,
         SandboxJobMeteringAdapter metering,
-        TerminalFormatContextFactory terminalFormatContextFactory) {
+        TerminalFormatContextFactory terminalFormatContextFactory,
+        SandboxJobPort port) {
 
     public SandboxJobAdapters(SandboxJobRequestAdapter<?> request,
                               SandboxJobRunnerAdapter<?, ?, ?> runner,
                               SandboxJobResultAdapter result,
                               SandboxJobMeteringAdapter metering) {
-        this(request, runner, result, metering, null);
+        this(request, runner, result, metering, null, null);
+    }
+
+    public SandboxJobAdapters(SandboxJobRequestAdapter<?> request,
+                              SandboxJobRunnerAdapter<?, ?, ?> runner,
+                              SandboxJobResultAdapter result,
+                              SandboxJobMeteringAdapter metering,
+                              TerminalFormatContextFactory terminalFormatContextFactory) {
+        this(request, runner, result, metering, terminalFormatContextFactory, null);
     }
 
     /** 后台接收没有线程内工具上下文，身份必须由持久成员显式传入。 */
@@ -34,13 +43,6 @@ public record SandboxJobAdapters(
         Object formatContext = terminalFormatContextFactory == null ? null
                 : terminalFormatContextFactory.prepare(context, terminal);
         return result.resolveTerminal(terminal, formatContext);
-    }
-
-    public SandboxJobResultAdapter.ResolvedPromptResult resolveTerminalText(
-            TerminalContext context, SandboxTerminalResultView terminal) {
-        Object formatContext = terminalFormatContextFactory == null ? null
-                : terminalFormatContextFactory.prepare(context, terminal);
-        return result.resolveTerminalText(terminal, formatContext);
     }
 
     public String toolName() {

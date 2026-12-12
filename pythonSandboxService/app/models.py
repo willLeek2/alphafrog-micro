@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, List, Optional
@@ -16,6 +18,11 @@ from app.payload_contract import (
     validate_payload_contract,
 )
 
+# 请求指纹的定稿格式：sha256: 前缀 + 64 位小写十六进制。
+# 与存储包 contracts.normalize_identity 的 _SHA256_PATTERN 同一格式，那里是
+# 第二道防线，这里是创建入口的参数校验。
+_FINGERPRINT_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+
 
 class TaskStatus(str, Enum):
     QUEUED = "QUEUED"
@@ -25,46 +32,32 @@ class TaskStatus(str, Enum):
     CANCELED = "CANCELED"
 
 
-# 260809-26Q3-stage1-w2 D11 (task #108): how a CANCELED terminal state was
-# evidenced.  Frozen by codex d6841a2e's four rules: a cancellation is only
-# real when the execution layer OBSERVED it — a stop request or an issued
-# kill alone is never enough (rule 4), and a child that finished before the
-# stop took effect keeps its genuine SUCCEEDED/FAILED result (rule 3).
-class CancellationEvidence(str, Enum):
-    NONE = "none"
-    # by_operation cancel arrived BEFORE any create was persisted: tombstone
-    # task (schema v3), no request ever existed, nothing ever ran.
-    PRE_CREATE_CANCEL = "pre_create_cancel"
-    # cancel arrived while the task was QUEUED: terminalized inside the store
-    # lock before any worker started it — nothing ever ran.
-    QUEUED_CANCEL = "queued_cancel"
-    # cancel arrived after dispatch but execution never started (the pool
-    # Future was canceled before a container worker picked the job up).
-    CANCELED_BEFORE_START = "canceled_before_start"
-    # the bounded wrapper OBSERVED the cancel marker (owned by the
-    # container's unprivileged user — deletable by the same-uid user child,
-    # the cancel-resistance trade-off frog accepted 2026-08-18) and, because
-    # of it, killed its own child process group — the only evidence that
-    # justifies CANCELED for a task whose child was actually running.
-    MARKER_OBSERVED = "marker_observed"
+# 改造前这里定义的「取消是怎么确认的」分级枚举（cancellation_evidence）已随
+# 状态迁入 PostgreSQL 移除：执行器自己知道容器是被停掉的还是已经跑完，写终态
+# 时直接给出 CANCELED／SUCCEEDED／FAILED（设计 3.3 节），分级字段不进接口，
+# 存储包也不再保留这一列。
 
 
 class ExecuteRequest(BaseModel):
-    # A workspace-enabled request (three identity fields present) may carry NO
-    # new dataset — a later call in the same Run reads only files earlier
-    # calls left in the persistent workspace.  Legacy requests must declare
-    # a non-empty dataset (the documented at-least-one-dataset default,
-    # promoted to an explicit parameter error by the validator below).
-    dataset_id: Optional[str] = Field(
-        default=None, description="Primary dataset identifier (optional for workspace-enabled requests)"
-    )
+    # 创建请求＝幂等键 + 核心运行参数，共 15 个字段。
+    # 幂等键：operation_id（操作号）是任务表的唯一键，request_fingerprint 是它的
+    # 内容校验分量（调用方按自己侧的固定规则算出并随派发证明持久化），两者同有
+    # 同无。沙箱不再重算指纹、也不再核对任何「声明的摘要」——请求精简删掉了原来
+    # 的 13 个规范/摘要/容量字段（canonical_spec_schema_version、code_hash、
+    # immutable_dataset_snapshot_digest、runtime_environment_version、
+    # libraries_digest、sandbox_options_digest、dataset_id、files、estimated_rows、
+    # estimated_bytes、file_count、capacity_units、timeout_millis）。
+    # 多余的键一律忽略（pydantic 默认 extra='ignore'，model_config 保持空）：
+    # 老网关滚动发布期间还会发 28 字段的旧形态，旧形态是新形态的超集，
+    # 13 个被删掉的旧键在这里直接丢弃，15 个保留字段的值一一对应。
+    # 任何请求都可以不带数据集：带工作区身份的请求可能是同一 Run 里靠后的
+    # 一次调用，只读先前调用留在持久工作区里的文件；不带工作区身份的请求
+    # 也可能是纯计算任务（不再要求带数据集）。
     dataset_ids: Optional[List[str]] = Field(
-        default=None, description="Additional dataset identifiers to mount"
+        default=None,
+        description="Dataset ids to mount; the first entry is the primary dataset",
     )
     code: str = Field(..., description="Python code to execute")
-    files: Optional[List[str]] = Field(
-        default=None, description="Files under dataset_id to copy into sandbox"
-    )
     libraries: Optional[List[str]] = Field(
         default=None, description="Python libraries to install (e.g. numpy)"
     )
@@ -86,20 +79,16 @@ class ExecuteRequest(BaseModel):
         description="Agent run-level path_manifest.csv content (with /__AF_INPUT__/ or NONE marker)"
     )
     resource_class: str = Field(default="STANDARD", pattern="^(STANDARD|HEAVY)$")
-    estimated_rows: Optional[int] = Field(default=None, ge=0)
-    estimated_bytes: Optional[int] = Field(default=None, ge=0)
-    file_count: Optional[int] = Field(default=None, ge=0)
-    capacity_units: Optional[int] = Field(default=None, ge=1)
     operation_id: Optional[str] = None
     request_fingerprint: Optional[str] = None
-    memory_limit_bytes: Optional[int] = Field(default=None, gt=0)
-    timeout_millis: Optional[int] = Field(default=None, gt=0)
-    runtime_environment_version: Optional[str] = None
-    canonical_spec_schema_version: Optional[str] = None
-    code_hash: Optional[str] = None
-    immutable_dataset_snapshot_digest: Optional[str] = None
-    libraries_digest: Optional[str] = None
-    sandbox_options_digest: Optional[str] = None
+    memory_limit_bytes: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Container memory cap in bytes; default fills the per-class configured "
+            "limit and an explicit value must equal it (400 otherwise)"
+        ),
+    )
     # Persistent workspace identity.
     # All-or-nothing: the three fields must be absent together (legacy
     # request, pre-upgrade digest bytes preserved) or present together
@@ -124,27 +113,34 @@ class ExecuteRequest(BaseModel):
         description="Per-file raw byte cap for harvested artifacts (required when collect_artifacts is true)",
     )
 
+    @property
+    def primary_dataset_id(self) -> Optional[str]:
+        """主数据集编号＝dataset_ids 的首项；不带数据集时为 None。
+
+        旧请求体里的单独字段 dataset_id 恒等于列表首项（Java 侧一直这么设），
+        单独字段删除后由这里推出来，主输出目录、执行日志里的数据集
+        标识都从它取。
+        """
+        ids = self.dataset_ids or []
+        return ids[0] if ids else None
+
     @model_validator(mode="after")
     def validate_idempotency_identity(self) -> "ExecuteRequest":
+        # R1：幂等键成对出现——操作号与指纹同有同无。
         if bool(self.operation_id) != bool(self.request_fingerprint):
             raise ValueError("operation_id and request_fingerprint must be provided together")
-        if self.operation_id:
-            required = {
-                "canonical_spec_schema_version": self.canonical_spec_schema_version,
-                "code_hash": self.code_hash,
-                "immutable_dataset_snapshot_digest": self.immutable_dataset_snapshot_digest,
-                "runtime_environment_version": self.runtime_environment_version,
-                "libraries_digest": self.libraries_digest,
-                "sandbox_options_digest": self.sandbox_options_digest,
-            }
-            missing = [name for name, value in required.items() if not value or not value.strip()]
-            if missing:
-                raise ValueError("canonical create spec fields are required: " + ", ".join(missing))
-        # Workspace identity is all-or-nothing so the
-        # payload digest can use two stable projections (legacy bytes vs
-        # identity-bearing bytes). Partial presence is a parameter error.
-        # The three fields are stripped first so a whitespace-padded value
-        # can never reach the registry gate or the digest.
+        # 指纹是幂等键的内容校验分量，必须带 sha256: 前缀且是 64 位小写
+        # 十六进制。大写、少一位、没前缀都是参数错误（pydantic 把它变成 422）；
+        # 存储包 normalize_identity 用同一格式做第二道防线。
+        if self.request_fingerprint is not None and not _FINGERPRINT_PATTERN.fullmatch(
+            self.request_fingerprint
+        ):
+            raise ValueError(
+                "request_fingerprint must be lowercase sha256:<64 hex>"
+            )
+        # R3/R4/R5：工作区身份三字段先去两端空白，再要求全有或全无，最后要求
+        # 操作号以内嵌的 run id 开头。部分携带是参数错误——载荷摘要靠「旧式
+        # 字节 / 带身份字节」两种稳定投影区分新旧请求，半拉子身份没法投影。
         for identity_field in ("run_id", "workspace_id", "workspace_generation"):
             value = getattr(self, identity_field)
             if value is not None:
@@ -167,42 +163,20 @@ class ExecuteRequest(BaseModel):
             )
         if self.run_id and self.operation_id:
             # operationId embeds the Run identity (runId:toolCallId:attempt,
-            # task_store._validate_identity); a mismatched pair is rejected
-            # before any state mutation.
+            # 存储包 normalize_identity 校验同一格式); a mismatched pair is
+            # rejected before any state mutation.
             if not self.operation_id.startswith(self.run_id + ":"):
                 raise ValueError("operation_id Run prefix does not match run_id")
-        # Dataset rules keyed off the
-        # same identity projection.  Workspace-enabled: empty/whitespace
-        # dataset_id normalizes to None so both wire forms produce ONE
-        # payload-digest projection (null), keeping idempotent replay stable.
-        # Legacy: a non-empty dataset_id is required.  files is by definition
-        # a list under dataset_id, so it always requires one.
-        if self.run_id is not None:
-            if self.dataset_id is not None and not self.dataset_id.strip():
-                self.dataset_id = None
-        elif not (self.dataset_id or "").strip():
-            raise ValueError(
-                "dataset_id must be a non-empty dataset identifier when the"
-                " request carries no workspace identity"
-            )
-        if self.files and not (self.dataset_id or "").strip():
-            raise ValueError("files requires a non-empty dataset_id")
-        # A workspace call that carries NO dataset may still arrive with
-        # header-only (or blank) path-mapping CSVs. There is nothing to
-        # mount this call, so both wire forms — absent and header-only —
-        # normalize to ONE projection (None): the payload digest stays
-        # replay-stable and the runner's empty-CSV config error can never
-        # fire for a legitimate read-only-workspace call.
-        if (
-            self.run_id is not None
-            and self.dataset_id is None
-            and not (self.dataset_ids or [])
-        ):
+        # R8：完全不带数据集的请求若只附了表头（没有数据行）的路径 CSV，
+        # 归一化成缺席。这次调用没有任何东西可挂载，两种线上形态——缺席与
+        # 只有表头——归到同一个载荷摘要投影（None）：幂等重放保持稳定，
+        # 运行器也不会为合法的无数据集调用报「CSV 没拷到文件」。
+        if not (self.dataset_ids or []):
             for csv_field in ("paths_dataset_csv", "path_manifest_csv"):
                 value = getattr(self, csv_field)
                 if value is not None and "\n" not in value.strip():
                     setattr(self, csv_field, None)
-        # 014-new-03: 开启收割时必须显式携带单文件字节上限。fail-closed
+        # R9：014-new-03。开启收割时必须显式携带单文件字节上限。fail-closed
         # （出问题就拒绝继续）：无上限收割可能把超大文件塞进结果响应，
         # 撑爆 HTTP 响应体和网关→Java 的 Dubbo 报文，宁可在创建入口报
         # 参数错误也不让运行期爆。
@@ -234,11 +208,12 @@ class SandboxResourceUsage(BaseModel):
     missing_fields: List[str] = Field(default_factory=list)
 
 
-# 260808-finance-methodspec-v5 work package D-owned Pydantic classes.
-# 边界：ccmax D 拥有 class 定义；ccqwen C 只承载 ExecuteResult.finance_record_channel /
-# execution_environment 写入路径，不重定义（按 sub-task 01 thread f4341b21 + 3cbdbaac
-# 双向确认）。gateway presence-aware 映射负责 snake_case -> camelCase proto 转换，
-# runtime_environment.py 单源生成 environmentId / runtime-environment.json。
+# ExecutionEnvironment / FinanceRecordChannel live on the HTTP ExecuteResult
+# schema. gateway presence-aware mapping converts snake_case -> camelCase proto.
+# runtime_environment.py is the single source for environmentId /
+# runtime-environment.json. finance_record_channel is kept on ExecuteResult as
+# an optional default-None field so the pydantic/HTTP shape stays stable; the
+# sandbox never populates it (finance JSON stays on stdout).
 # model_config: 调用方传 snake_case 字段（与现有 ExecuteRequest/ExecuteResult 风格一致），
 # 不引入 alias，保持 Pydantic 内部表示 + JSON 序列化两端 snake_case 一致。
 class SandboxPackageApi(BaseModel):
@@ -335,9 +310,8 @@ class ExecuteResult(BaseModel):
     artifacts: Optional[dict] = None
     resource_usage: Optional[SandboxResourceUsage] = None
     retryable: Optional[bool] = None
-    # 260808-finance-methodspec-v5 work package D. Presence-aware:
-    # None = channel not active / pre-v5; non-None = v5 enabled (including empty
-    # but complete batch). Same convention applies to execution_environment.
+    # Optional default None so the HTTP/pydantic shape stays stable.
+    # The sandbox does not populate this field; finance results stay on stdout.
     finance_record_channel: Optional[FinanceRecordChannel] = None
     execution_environment: Optional[ExecutionEnvironment] = None
     # 014-new-03 产物收割回传。Presence-aware（同上）：None = 本次任务没有
@@ -465,9 +439,8 @@ class BoundedExecRequest(BaseModel):
 class BoundedExecResult(BaseModel):
     """§7.1 capture-result.json summary shape (wrapper layer, camelCase).
 
-    These are the wrapper's own reporting fields; the frozen consumer surface
-    is the §5.1 snake_case finance_record_channel built from them by
-    app.finance_record_channel.finance_channel_from_capture.
+    Wrapper-internal counters. Finance JSON is ordinary stdout; this summary
+    is not mapped onto ExecuteResult.finance_record_channel.
     """
 
     exitCode: int
@@ -492,16 +465,16 @@ class PurgedRequestBinding(BaseModel):
     """Compact replacement for the full ExecuteRequest after workspace deletion.
 
     Once the workspace disk is confirmed gone, the full request body (user
-    code, files, libraries, dataset CSVs) is no longer needed for any
+    code, libraries, dataset CSVs) is no longer needed for any
     replay or audit decision: late operationId replays resolve through the
     operations table plus the Task top-level fingerprint/digest, and late
     old-identity calls are refused by the workspace DELETED audit row. Two
     shapes exist because the create contract allows workspace tasks without
     an operationId (such tasks were admitted without an operations index
-    entry): shape A (operation_id present) carries the full six-field
-    binding and cross-validates against the operations entry; shape B
-    (no operation_id) carries only the values the original record actually
-    had — a fingerprint or an operations entry is NEVER fabricated.
+    entry): shape A (operation_id present) carries the operation-id /
+    fingerprint binding and cross-validates against the operations entry;
+    shape B (no operation_id) carries only the values the original record
+    actually had — a fingerprint or an operations entry is NEVER fabricated.
     """
 
     operation_id: Optional[str] = None
@@ -518,10 +491,9 @@ class Task(BaseModel):
     # 260809-26Q3-stage1-w2 D11 (task #108, schema v3): request is None ONLY
     # for a pre-create cancel tombstone — a by_operation cancel that arrived
     # before any create payload was persisted, so there was never a request
-    # to store.  The first matching create ADOPTS the tombstone and fills the
-    # request (plus payload digest / frozen limits / image ref).  Every
-    # non-tombstone task always carries its request; v1/v2 state files can
-    # never contain a request-less task (task_store._load enforces both).
+    # to store.  A later create with the same operation_id returns this
+    # canceled task as-is; the request body is never back-filled.  Every
+    # other task always carries its request.
     request: Optional[ExecuteRequest] = None
     result: Optional[ExecuteResult] = None
     error: Optional[str] = None
@@ -542,14 +514,13 @@ class Task(BaseModel):
     runtime_image_ref: Optional[str] = None
     # === end work-package-C (ccqwen) ===
     # === 260809-26Q3-stage1-w2 D11 (task #108): cancellation bookkeeping ===
-    # cancellation_evidence records HOW the CANCELED terminal state was
-    # evidenced (see CancellationEvidence); it stays NONE for every task that
-    # was never canceled.  cancel_requested is the durable audit flag that a
-    # cancel was asked for a RUNNING task (it does NOT by itself justify a
-    # forced CANCELED — d6841a2e rule 4).  cancel_reason carries the
-    # caller-supplied audit reason (USER_REQUEST / QUEUE_TIMEOUT /
-    # RUN_CANCELED / TOOLJOB_FINALIZER), never used for routing.
-    cancellation_evidence: CancellationEvidence = CancellationEvidence.NONE
+    # cancel_requested is the durable audit flag that a cancel was asked for
+    # a RUNNING task (the executor still decides the terminal state after it
+    # stops the container).  cancel_reason carries the caller-supplied audit
+    # reason (USER_REQUEST / QUEUE_TIMEOUT / RUN_CANCELED /
+    # TOOLJOB_FINALIZER), never used for routing.  改造前的
+    # cancellation_evidence 分级字段已删除：执行器写终态时直接定
+    # CANCELED／SUCCEEDED／FAILED。
     cancel_reason: Optional[str] = None
     cancel_requested: bool = False
     # === end D11 (task #108) ===
@@ -873,10 +844,26 @@ class QueryWorkspaceResponse(BaseModel):
 
 
 class ListWorkspaceExpiryCandidatesRequest(BaseModel):
-    """Bounded page over this instance's local non-DELETED workspaces."""
+    """Bounded page over this instance's local non-DELETED workspaces.
+
+    The token is the workspace_id of the previous page's last row (issued by
+    the store); the store compares it as a UUID in SQL, so a token that is
+    not a UUID is an input error rejected at the edge (400), never a
+    database cast failure.
+    """
 
     page_size: int = Field(..., gt=0)
     page_token: str = ""
+
+    @model_validator(mode="after")
+    def validate_page_token(self) -> "ListWorkspaceExpiryCandidatesRequest":
+        self.page_token = self.page_token.strip()
+        if self.page_token:
+            try:
+                uuid.UUID(self.page_token)
+            except (ValueError, AttributeError, TypeError):
+                raise ValueError("page_token must be a workspace_id issued by this endpoint") from None
+        return self
 
 
 class WorkspaceExpiryCandidate(BaseModel):
@@ -903,6 +890,12 @@ class OperationLookupResponse(BaseModel):
     status: Optional[TaskStatus] = None
     request_fingerprint: Optional[str] = None
     error: Optional[str] = None
+
+
+class InflightImageRefsResponse(BaseModel):
+    """镜像清理脚本的只读接口的回答：排队中与运行中的任务正在引用的镜像，去重。"""
+
+    refs: List[str] = Field(default_factory=list)
 
 
 # === 260809-26Q3-stage1-w2 D11 (task #108): POST /tasks/cancel API ===

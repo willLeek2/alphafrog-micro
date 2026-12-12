@@ -20,6 +20,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 调度参数的取值顺序、来源与读数。
@@ -107,9 +108,9 @@ class DualPoolSchedulerSettingsTest {
         assertThat(low.rejection()).contains("热配置").contains("不成立");
     }
 
-    /** 某一层只写了一个值：整对跳过这一层，不用「这一层一个、下一层另一个」拼出一对。 */
+    /** 环境属性只写低水位时，与代码默认高水位跨层配对后采用。 */
     @Test
-    void aLevelThatWritesOnlyOneOfThePairIsSkippedAsAWhole() {
+    void aLevelThatWritesOnlyOneWatermarkPairsWithTheNextLayer() {
         AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
         scheduler.setGlobalUnfinishedHighWatermark(40);
         scheduler.setGlobalUnfinishedLowWatermark(150);
@@ -118,14 +119,28 @@ class DualPoolSchedulerSettingsTest {
         DualPoolSchedulerSettings.Setting low = settings.globalUnfinishedLowWatermark();
         DualPoolSchedulerSettings.Setting high = settings.globalUnfinishedHighWatermark();
 
-        assertThat(high.intValue()).as("三层里只有代码默认那一对写全了").isEqualTo(128);
-        assertThat(low.intValue()).isEqualTo(96);
+        assertThat(high.intValue()).as("环境属性只写低水位 90 时，高水位与代码默认 128 配对").isEqualTo(128);
+        assertThat(low.intValue()).isEqualTo(90);
         assertThat(high.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_DEFAULT);
-        assertThat(low.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_DEFAULT);
+        assertThat(low.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_PROPERTY);
         assertThat(high.rejection()).as("为什么没用热配置写的高水位 40，读数里要说得出")
                 .contains("热配置").contains("不成立");
-        assertThat(low.rejection()).as("环境属性只写了低水位，也要说清是这一层没写全")
-                .contains("环境属性").contains("没写全");
+    }
+
+    /** 业务名额走热配置，读数标明可以在运行期改。 */
+    @Test
+    void businessAdmissionLimitIsHotChangeable() {
+        AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
+        scheduler.setBusinessAdmissionLimit(4);
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.hot(scheduler,
+                DualPoolSchedulerSettings.KEY_BUSINESS_ADMISSION_LIMIT, "100");
+
+        DualPoolSchedulerSettings.Setting setting = settings.snapshot()
+                .get(DualPoolSchedulerSettings.KEY_BUSINESS_ADMISSION_LIMIT);
+
+        assertThat(setting.intValue()).isEqualTo(4);
+        assertThat(setting.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_HOT_CONFIG);
+        assertThat(setting.hotChangeable()).isTrue();
     }
 
     /** 低水位与高水位相等是成立的组合：含义是「降到高水位才恢复」。 */
@@ -141,6 +156,55 @@ class DualPoolSchedulerSettingsTest {
         assertThat(low.intValue()).isEqualTo(100);
         assertThat(low.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_HOT_CONFIG);
         assertThat(low.rejection()).isNull();
+    }
+
+    /** 两个水位都写 −1：表示不限，整对采用，不翻成 0 的「一直暂停」。 */
+    @Test
+    void bothWatermarksMinusOneMeanUnlimited() {
+        AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
+        scheduler.setGlobalUnfinishedHighWatermark(-1);
+        scheduler.setGlobalUnfinishedLowWatermark(-1);
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.hot(scheduler, HIGH, "128", LOW, "96");
+
+        DualPoolSchedulerSettings.Setting high = settings.globalUnfinishedHighWatermark();
+        DualPoolSchedulerSettings.Setting low = settings.globalUnfinishedLowWatermark();
+
+        assertThat(high.intValue()).isEqualTo(-1);
+        assertThat(low.intValue()).isEqualTo(-1);
+        assertThat(high.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_HOT_CONFIG);
+        assertThat(low.rejection()).isNull();
+    }
+
+    /** 只写一个 −1：整对按配置错误处理，回落下一层并写清原因。 */
+    @Test
+    void aSingleMinusOneIsAConfigurationErrorNotUnlimited() {
+        AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
+        scheduler.setGlobalUnfinishedHighWatermark(-1);
+        scheduler.setGlobalUnfinishedLowWatermark(96);
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.hot(scheduler, HIGH, "128", LOW, "96");
+
+        DualPoolSchedulerSettings.Setting high = settings.globalUnfinishedHighWatermark();
+        DualPoolSchedulerSettings.Setting low = settings.globalUnfinishedLowWatermark();
+
+        assertThat(high.intValue()).as("只写一个 −1 不能触发不限").isEqualTo(128);
+        assertThat(low.intValue()).isEqualTo(96);
+        assertThat(high.source()).isEqualTo(DualPoolSchedulerSettings.SOURCE_PROPERTY);
+        assertThat(high.rejection()).contains("热配置").contains("不成立");
+    }
+
+    /** 写 −2：值本身不合法，整对跳过并回落下一层。 */
+    @Test
+    void aValueBelowMinusOneIsRejected() {
+        AgentLlmProperties.Scheduler scheduler = new AgentLlmProperties.Scheduler();
+        scheduler.setGlobalUnfinishedHighWatermark(-2);
+        scheduler.setGlobalUnfinishedLowWatermark(-2);
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.hot(scheduler, HIGH, "128", LOW, "96");
+
+        assertThat(settings.globalUnfinishedHighWatermark().intValue()).isEqualTo(128);
+        assertThat(settings.globalUnfinishedHighWatermark().source())
+                .isEqualTo(DualPoolSchedulerSettings.SOURCE_PROPERTY);
+        assertThat(settings.globalUnfinishedHighWatermark().rejection())
+                .contains("热配置").contains("不合法");
     }
 
     /** 热配置里的退避上限小于初值：整对跳过，用下一层那一对，并把原因写清楚。 */
@@ -331,6 +395,20 @@ class DualPoolSchedulerSettingsTest {
         assertThat(pages.hotChangeable()).as("只在启动补扫那一刻读一次").isFalse();
     }
 
+    /** 进程泳道与部署身份共用同一套归一化：空白与 main-beta 算主泳道，格式不合法直接拒绝。 */
+    @Test
+    void laneTagUsesTheSameNormalizationAsDeploymentIdentity() {
+        assertThat(TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", "main-beta")
+                .processLaneTag()).isNull();
+        assertThat(TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", " ")
+                .processLaneTag()).isNull();
+        assertThat(TestSchedulerSettings.propertyOnly("AF_LANE_TRAFFIC_SCOPE_ID", "req01-step2")
+                .processLaneTag()).isEqualTo("req01-step2");
+        assertThatThrownBy(() -> TestSchedulerSettings.propertyOnly(
+                "AF_LANE_TRAFFIC_SCOPE_ID", "Lane_A").processLaneTag())
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     /** 环境属性写了个不是数字的值：用默认值，并把原因写清楚。 */
     @Test
     void aNonNumericPropertyIsReportedAndFallsBackToTheDefault() {
@@ -369,6 +447,31 @@ class DualPoolSchedulerSettingsTest {
         assertThat(permits.hotChangeable()).as("许可上限只能在启动时生效").isFalse();
         assertThat(poolSize.intValue()).as("没配就用 yml 里的默认值").isEqualTo(4);
         assertThat(poolSize.hotChangeable()).isFalse();
+    }
+
+    /**
+     * 后台维护任务与对账组件读的启动参数也在读数里：值取配置，没有配置时取代码默认，
+     * 并标明只在启动时生效、没有组件登记在用的值。
+     */
+    @Test
+    void theSnapshotAlsoReportsThePropertiesReadByBackgroundMaintenanceComponents() {
+        DualPoolSchedulerSettings settings = TestSchedulerSettings.propertyOnly(
+                "agent.langchain.wait-member.stop.batch-size", "32",
+                "agent.langchain.dual-pool.root-tree.active-node-limit", "128");
+
+        Map<String, DualPoolSchedulerSettings.Setting> snapshot = settings.snapshot();
+
+        assertThat(snapshot.get("agent.langchain.wait-member.stop.batch-size").intValue())
+                .as("等待成员清理的批大小取环境属性的值").isEqualTo(32);
+        assertThat(snapshot.get("agent.langchain.dual-pool.root-tree.active-node-limit").longValue())
+                .as("根树活跃节点上限取环境属性的值").isEqualTo(128L);
+        DualPoolSchedulerSettings.Setting recoveryInterval =
+                snapshot.get("agent.langchain.wait-member.pending-recovery-interval-ms");
+        assertThat(recoveryInterval.longValue()).as("没配就用代码默认 30000").isEqualTo(30000L);
+        DualPoolSchedulerSettings.Setting stopInterval =
+                snapshot.get("agent.langchain.wait-member.stop.interval-ms");
+        assertThat(stopInterval.hotChangeable()).as("定时任务的间隔只在启动时读一次").isFalse();
+        assertThat(stopInterval.rejection()).contains("没有组件登记它在用的值");
     }
 
     /**

@@ -1,15 +1,20 @@
 package world.willfrog.agentlangchain.control.dualpool;
 
+import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.capacity.HintQueueDepthSource;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLayer;
 import world.willfrog.agent.platform.capacity.SchedulerPermitLedger;
+import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
+import world.willfrog.agent.platform.service.AgentLlmSnapshotAppliedEvent;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 
 import java.util.ArrayList;
@@ -21,6 +26,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -41,8 +47,13 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
     private final ObjectProvider<RunServiceLeaseKeeper> leaseKeeperProvider;
     private final DualPoolRunAdmissionRegistry admissionRegistry;
     private final SchedulerPermitLedger permitLedger;
+    private final AgentLlmLocalConfigLoader hotConfig;
+    private final int startupBusinessAdmissionLimit;
+    private final AtomicBoolean hotLimitSyncedAfterReady = new AtomicBoolean();
     private final TreeFairHintQueue<RunCoordinationHint> runHints;
     private final TreeFairHintQueue<NodeWorkItemIdentity> nodeHints;
+    /** 协调回合的进出计时：只服务 /scheduler 的观测读数，不参与调度判断。 */
+    private final CoordinationTurnProbe coordinationTurnProbe;
     /** 已经在队列里的提示身份：同一个 Run 的协调提示、同一条工作项的节点提示都只留一份。 */
     private final Set<String> pendingRunHints = ConcurrentHashMap.newKeySet();
     private final Set<NodeWorkItemIdentity> pendingNodeHints = ConcurrentHashMap.newKeySet();
@@ -78,20 +89,25 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
             @Value("${agent.langchain.dual-pool.node-worker.permit-limit:4}") int nodePermitLimit,
             @Value("${agent.langchain.dual-pool.scan.interval-ms:1000}") long scanIntervalMs,
             @Value("${agent.langchain.dual-pool.hint-drain-interval-ms:50}") long hintDrainIntervalMs,
-            FrozenEffectiveSettings frozenEffectiveSettings) {
+            FrozenEffectiveSettings frozenEffectiveSettings,
+            CoordinationTurnProbe coordinationTurnProbe,
+            AgentLlmLocalConfigLoader hotConfig) {
         this.runExecutor = runExecutor;
         this.nodeExecutor = nodeExecutor;
         this.handlerProvider = handlerProvider;
         this.leaseKeeperProvider = leaseKeeperProvider;
         this.admissionRegistry = admissionRegistry;
         this.permitLedger = permitLedger;
+        this.hotConfig = hotConfig;
+        this.startupBusinessAdmissionLimit = Math.max(1, businessAdmissionLimit);
         this.runHints = new TreeFairHintQueue<>(runHintCapacity);
         this.nodeHints = new TreeFairHintQueue<>(nodeHintCapacity);
+        this.coordinationTurnProbe = coordinationTurnProbe;
         this.scanBatchSize = Math.max(1, scanBatchSize);
         this.runSubmitBudget = Math.max(1, runSubmitBudget);
         this.nodeSubmitBudget = Math.max(1, nodeSubmitBudget);
         this.permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION,
-                Math.max(1, businessAdmissionLimit));
+                this.startupBusinessAdmissionLimit);
         this.permitLedger.setLimit(SchedulerPermitLayer.RUN_COORDINATION_TURN,
                 Math.max(1, runPermitLimit));
         this.permitLedger.setLimit(SchedulerPermitLayer.NODE_EXECUTION_SEGMENT,
@@ -109,8 +125,6 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
                 component, this.runSubmitBudget);
         frozenEffectiveSettings.register(DualPoolSchedulerSettings.KEY_NODE_WORKER_SUBMIT_BUDGET,
                 component, this.nodeSubmitBudget);
-        frozenEffectiveSettings.register(DualPoolSchedulerSettings.KEY_BUSINESS_ADMISSION_LIMIT,
-                component, this.permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).limit());
         frozenEffectiveSettings.register(DualPoolSchedulerSettings.KEY_RUN_WORKER_PERMIT_LIMIT,
                 component, this.permitLedger.usage(SchedulerPermitLayer.RUN_COORDINATION_TURN).limit());
         frozenEffectiveSettings.register(DualPoolSchedulerSettings.KEY_NODE_WORKER_PERMIT_LIMIT,
@@ -119,6 +133,54 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
                 component, Math.max(1L, scanIntervalMs));
         frozenEffectiveSettings.register(DualPoolSchedulerSettings.KEY_HINT_DRAIN_INTERVAL_MS,
                 component, Math.max(1L, hintDrainIntervalMs));
+    }
+
+    /**
+     * 构造完成后立刻再读一次加载器当前快照：加载器 {@code @PostConstruct} 发出的第一轮事件
+     * 可能发生在分发器还不是监听者的时候。
+     */
+    @PostConstruct
+    void applyHotBusinessAdmissionLimitOnReady() {
+        applyHotBusinessAdmissionLimit();
+    }
+
+    /**
+     * 热配置快照替换成功后，从加载器再读一次当前快照并写入许可台账。
+     * 不使用事件里那份对象作为权威值，避免与加载器内存快照分叉。
+     */
+    @EventListener
+    public void onAgentLlmSnapshotApplied(AgentLlmSnapshotAppliedEvent event) {
+        applyHotBusinessAdmissionLimit();
+    }
+
+    private void applyHotBusinessAdmissionLimit() {
+        Integer hotLimit = null;
+        if (hotConfig != null) {
+            hotLimit = hotConfig.current()
+                    .map(AgentLlmProperties::getRuntime)
+                    .map(AgentLlmProperties.Runtime::getScheduler)
+                    .map(AgentLlmProperties.Scheduler::getBusinessAdmissionLimit)
+                    .orElse(null);
+            if (hotLimit == null && hotConfig.currentSnapshot() != null
+                    && hotConfig.currentSnapshot().config() != null) {
+                AgentLlmProperties snapshot = hotConfig.currentSnapshot().config();
+                if (snapshot.getRuntime() != null && snapshot.getRuntime().getScheduler() != null) {
+                    hotLimit = snapshot.getRuntime().getScheduler().getBusinessAdmissionLimit();
+                }
+            }
+        }
+        if (hotLimit == null) {
+            // 快照里没有该字段：沿用启动值，与构造时的行为一致。
+            permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, startupBusinessAdmissionLimit);
+            return;
+        }
+        if (hotLimit < 1) {
+            // 小于 1 的热改值不生效：不更新准入上限记录，保留上一份有效值，并明确拒绝。
+            log.warn("拒绝应用小于 1 的业务准入上限，保留上一份有效值: rejectedLimit={} currentLimit={}",
+                    hotLimit, permitLedger.usage(SchedulerPermitLayer.BUSINESS_ADMISSION).limit());
+            return;
+        }
+        permitLedger.setLimit(SchedulerPermitLayer.BUSINESS_ADMISSION, hotLimit);
     }
 
     /**
@@ -193,6 +255,9 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
         if (handler == null) {
             return;
         }
+        if (hotLimitSyncedAfterReady.compareAndSet(false, true)) {
+            applyHotBusinessAdmissionLimit();
+        }
         deferUndeliveredNodeHints(handler);
         drainRunHints(handler);
         drainNodeHints(handler);
@@ -229,13 +294,16 @@ public class DualPoolDispatcher implements HintQueueDepthSource {
             runInFlight.incrementAndGet();
             try {
                 runExecutor.execute(() -> {
+                    long turnStartNanos = System.nanoTime();
                     try {
                         handler.coordinateRun(hint);
                     } catch (RuntimeException e) {
                         log.error("Run 协调回合失败: runId={} reason={}", hint.runId(), hint.reason(), e);
                     } finally {
+                        // 先归还运行计数与许可，再记观测：观测代码将来即使抛异常，也挡不住释放。
                         runInFlight.decrementAndGet();
                         permitLedger.release(SchedulerPermitLayer.RUN_COORDINATION_TURN);
+                        coordinationTurnProbe.record(System.nanoTime() - turnStartNanos);
                     }
                 });
             } catch (RejectedExecutionException e) {

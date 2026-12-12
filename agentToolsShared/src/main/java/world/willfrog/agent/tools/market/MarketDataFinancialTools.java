@@ -1,7 +1,6 @@
 package world.willfrog.agent.tools.market;
 
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
@@ -44,10 +43,6 @@ final class MarketDataFinancialTools {
     }
 
     String getFinancialReport(String tsCode, String reportType, String startPeriod, String endPeriod) {
-        return getFinancialReportPrompt(tsCode, reportType, startPeriod, endPeriod).text();
-    }
-
-    PromptText getFinancialReportPrompt(String tsCode, String reportType, String startPeriod, String endPeriod) {
         try {
             String tool = "getFinancialReport";
             String type = support.nvl(reportType).trim().toLowerCase();
@@ -59,12 +54,12 @@ final class MarketDataFinancialTools {
 
             List<Map<String, Object>> items = fetchItems(type, request);
             if (items == null) {
-                return support.failPrompt(tool, "INVALID_ARGUMENT",
+                return support.fail(tool, "INVALID_ARGUMENT",
                         support.policy("marketFinancialReportTypeAdvice", Map.of("reportType", type)),
                         Map.of("reportType", type));
             }
             if (items.isEmpty()) {
-                return support.failPrompt(tool, "NO_DATA", "No financial data found", Map.of(
+                return support.fail(tool, "NO_DATA", "No financial data found", Map.of(
                         "ts_code", support.nvl(tsCode),
                         "report_type", type,
                         "start_period", support.compactDate(startPeriod),
@@ -83,10 +78,12 @@ final class MarketDataFinancialTools {
                 data.put("dataset_id", datasetId);
                 data.put("dataset_ids", List.of(datasetId));
             }
-            return support.okPrompt(tool, data);
+            return support.ok(tool, data);
+        } catch (ModelSendBlockedException blocked) {
+            // try 内会读取市场政策正文，发送阻止异常必须原样上抛，不能退化成工具失败
+            throw blocked;
         } catch (Exception e) {
-            ModelSendBlocks.rethrowIfBlocked(e);
-            return support.failPrompt("getFinancialReport", "TOOL_ERROR", "Error fetching financial report",
+            return support.fail("getFinancialReport", "TOOL_ERROR", "Error fetching financial report",
                     Map.of("message", support.nvl(e.getMessage())));
         }
     }

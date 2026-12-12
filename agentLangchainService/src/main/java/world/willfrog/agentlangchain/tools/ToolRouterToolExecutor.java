@@ -9,11 +9,10 @@ import dev.langchain4j.service.tool.ToolExecutor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
-import world.willfrog.agent.platform.dataanalysis.DurableSandboxTool;
+import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.dataanalysis.ExternalToolJobPendingException;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
-import world.willfrog.agent.platform.dataanalysis.PythonRiskReplayEvidenceMissingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
@@ -28,9 +27,6 @@ import world.willfrog.agentlangchain.control.dualpool.DualPoolToolJobExecutionCo
 import world.willfrog.agentlangchain.execution.ToolThrottleResult;
 import world.willfrog.agentlangchain.execution.WaitMemberResultPayload;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
-import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
-import world.willfrog.agent.platform.input.PromptMessage;
-import world.willfrog.agent.platform.input.PromptMessageCodec;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -43,7 +39,7 @@ import java.util.UUID;
  * 将LangChain4j工具调用转给 {@link ToolRouter}。
  * <p>工具目录由 {@link ToolRouterToolProvider} 提供，执行时补齐调用编号、解析参数并检查重复调用。
  * 路由器统一处理预算、缓存和结果格式；本类发送开始与结束事件，并登记返回的数据集引用。</p>
- * <p>托管模型使用带正文来源的执行入口，兼容字符串入口沿用原路由。</p>
+ * <p>工具结果只保存正文；纠正建议与预算拒绝的措辞仍从所选指令版本读取，但只取正文。</p>
  */
 @RequiredArgsConstructor
 @Slf4j
@@ -59,14 +55,14 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
     private final ObjectMapper objectMapper;
     private final AgentRunEventService agentEventService;
     private final LangchainToolConcurrencyThrottle toolThrottle;
-    private final PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private final ToolJobDispatchStore pythonSandboxDispatchStore;
     private final ToolExecutorPromptPreparation promptPreparation;
 
-    /** 兼容构造仅支持来源未登记的字符串入口。 */
+    /** 兼容构造不带提示词正文准备组件：重复调用、数据集与预算建议退化为工具自身文本。 */
     public ToolRouterToolExecutor(ToolRouter toolRouter, ObjectMapper objectMapper,
                                   AgentRunEventService agentEventService,
                                   LangchainToolConcurrencyThrottle toolThrottle,
-                                  PythonSandboxDispatchStore pythonSandboxDispatchStore) {
+                                  ToolJobDispatchStore pythonSandboxDispatchStore) {
         this(toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore, null);
     }
 
@@ -93,64 +89,49 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
     }
 
     /** 同步工具的正文与已判定的业务状态，供等待成员持久化；挂起控制信号仍原样抛出。 */
-    public record InvocationResult(String output, boolean success, PromptText outputPrompt) {
-        public InvocationResult(String output, boolean success) { this(output, success, null); }
-        public InvocationResult {
-            if (outputPrompt != null && !outputPrompt.text().equals(output)) {
-                throw ToolExecutorPromptPreparation.missing("执行器工具正文与来源载体不一致");
-            }
-        }
+    public record InvocationResult(String output, boolean success) {
     }
 
     /** 保留路由器的业务状态，避免返回失败正文后被等待成员当作成功。 */
     public InvocationResult executeWithResult(ToolExecutionRequest request, Object memoryId) {
-        return executeResult(request, memoryId, false);
-    }
-
-    /** 托管模型读取带明确来源的结果；兼容字符串入口沿用原来源。 */
-    public InvocationResult executeWithPromptResult(ToolExecutionRequest request, Object memoryId) {
-        if (promptPreparation == null) {
-            throw ToolExecutorPromptPreparation.missing("工具执行器未配置正文来源准备组件");
-        }
-        return executeResult(request, memoryId, true);
-    }
-
-    private InvocationResult executeResult(ToolExecutionRequest request, Object memoryId, boolean withSources) {
         String toolCallId = durableToolCallId(request.name(), resolveToolCallId(request));
         AgentContext.setToolCallId(toolCallId);
         try {
             Map<String, Object> params = parseArguments(request.arguments());
-            LangchainRepeatedToolCallGuard.Decision repeatDecision =
-                    withSources ? LangchainRepeatedToolCallGuard.beforeInvokeFacts(request.name(), params, objectMapper)
-                            : LangchainRepeatedToolCallGuard.beforeInvoke(request.name(), params, objectMapper);
+            // 有正文准备组件时只需要计数与拦截事实，建议正文从所选版本读取；
+            // 兼容构造没有该组件，直接取守卫自带的完整提示，保持字符串入口的旧行为。
+            LangchainRepeatedToolCallGuard.Decision repeatDecision = promptPreparation != null
+                    ? LangchainRepeatedToolCallGuard.beforeInvokeFacts(request.name(), params, objectMapper)
+                    : LangchainRepeatedToolCallGuard.beforeInvoke(request.name(), params, objectMapper);
             if (repeatDecision.blocked()) {
                 // 重复调用被拦截时也发射 FINISHED 事件，避免前端 UI card 一直转圈
-                PromptText repeated = withSources ? promptPreparation.repeatedError(repeatDecision) : null;
-                String output = withSources ? repeated.text() : repeatDecision.outputOrHint();
+                String output = promptPreparation != null
+                        ? promptPreparation.repeatedError(repeatDecision)
+                        : repeatDecision.outputOrHint();
                 emitToolCallFinished(toolCallId, request.name(), params, false, output, 0L);
-                return new InvocationResult(output, false, repeated);
+                return new InvocationResult(output, false);
             }
 
             // emit STARTED
             emitToolCallStarted(toolCallId, request.name(), params);
 
-            if (DurableSandboxTool.fromToolName(request.name()).isPresent()
+            if (AgentToolRegistry.jobKind(request.name()) == AsyncToolTaskKind.SANDBOX_TOOL
                     && pythonSandboxDispatchStore != null
                     && pythonSandboxDispatchStore.isInvocationBlocked(AgentContext.getRunId())) {
                 String output = "DURABLE_TOOL_JOB_CONTEXT_UNAVAILABLE: " + request.name() + " requires a "
                         + "persisted node identity before creating a Sandbox task";
                 emitToolCallFinished(toolCallId, request.name(), params, false, output, 0L);
-                return new InvocationResult(output, false, withSources ? PromptText.runtimeData(output) : null);
+                return new InvocationResult(output, false);
             }
 
             Instant start = Instant.now();
             String output = null;
-            PromptText outputPrompt = null;
             boolean success = true;
             // 限流拒绝（本层 LC4j Semaphore 或下游权重限流）时工具没有真正执行，
             // FINISHED 事件只用于前端展示收尾，必须带 creditsConsumed=0 和可区分的拒绝标记
             boolean throttleRejected = false;
             String throttleLayer = null;
+            long weightLimitWaitMillis = 0L;
 
             ToolThrottleResult throttleResult = toolThrottle.tryAcquire(request.name());
             if (!throttleResult.acquired() && throttleResult.failureReason() != null) {
@@ -161,7 +142,6 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                 output = SandboxJobResponses.fail(objectMapper, request.name(),
                         "TOOL_WEIGHT_LIMIT_EXCEEDED", reason, Map.of(),
                         ToolFailureCategory.RATE_LIMITED_OR_CAPACITY);
-                outputPrompt = withSources ? PromptText.runtimeData(output) : null;
                 success = false;
                 throttleRejected = true;
                 throttleLayer = "lc4j_semaphore";
@@ -169,22 +149,18 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                 try {
                     // invokeWithMeta 可能直接返回结果；后台任务超时未完成时，会抛出专门的
                     // 挂起信号异常，通知上层任务已转后台、可以释放线程。
-                    ToolRouter.ToolInvocationResult result = withSources
-                            ? toolRouter.invokeWithPromptMeta(request.name(), params)
-                            : toolRouter.invokeWithMeta(request.name(), params);
-                    if (withSources && result == null) {
-                        throw ToolExecutorPromptPreparation.missing("工具路由没有返回带来源的结果");
-                    }
+                    ToolRouter.ToolInvocationResult result = toolRouter.invokeWithMeta(request.name(), params);
                     // 只有真正的终态结果才走普通的 output/success 收尾流程。
                     output = result.getOutput();
-                    outputPrompt = withSources ? promptPreparation.requireOutput(output, result.getOutputPrompt()) : null;
                     success = result.isSuccess();
                     if (result.isThrottleRejected()) {
                         throttleRejected = true;
                         throttleLayer = "weight_limit";
+                        weightLimitWaitMillis = result.getWeightLimitWaitMillis();
+                    } else if (result.isExecuted()) {
+                        // 工具已经跑完才累加防重计数；限流拒绝、能力关闭、压测注入失败未执行的路径不算次数。
+                        LangchainRepeatedToolCallGuard.afterSuccessfulInvoke(request.name(), params, objectMapper);
                     }
-                } catch (PythonRiskReplayEvidenceMissingException missing) {
-                    throw missing;
                 } catch (ToolJobInjectedInterruption interruption) {
                     // 不发普通 FINISHED：当前 worker 要模拟在精确进程窗口退出，恢复链会接管。
                     throw interruption;
@@ -204,26 +180,25 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     // Run 级预算在派发前拒绝：工具没有执行，这不是工具故障。
                     // 输出与 V2 成员渲染同款的结构化拒绝信封（dimension/used/limit 取自异常携带的
                     // 捕获时事实），模型能区分「工具坏了」和「额度用完」。
-                    if (withSources) {
-                        outputPrompt = promptPreparation.budgetRejection(budget);
-                        output = outputPrompt.text();
-                    } else {
-                        output = WaitMemberResultPayload.budgetRejectionText(budget.getDimension(),
-                                budget.getActual(), budget.getLimit(), objectMapper);
-                    }
+                    output = promptPreparation != null ? promptPreparation.budgetRejection(budget)
+                            : WaitMemberResultPayload.budgetRejectionText(budget.getDimension(),
+                            budget.getActual(), budget.getLimit(), objectMapper);
                     success = false;
                     log.warn("Tool invocation rejected by run budget: tool={} runId={} dimension={} {}/{}",
                             request.name(), AgentContext.getRunId(), budget.getDimension(),
                             budget.getActual(), budget.getLimit());
                 } catch (Exception e) {
+                    // 批量工具的阻止发送异常可能被 CompletableFuture.join() 包成 CompletionException：
+                    // 先按原因链识别并原样上抛，不能退化成普通工具失败信封。
                     ModelSendBlocks.rethrowIfBlocked(e);
                     // 其余异常收敛为带上游/系统故障类别的标准失败信封，不再退化为裸文本。
                     output = SandboxJobResponses.fail(objectMapper, request.name(),
                             "TOOL_INVOCATION_ERROR", e.getMessage(), Map.of(),
                             ToolFailureCategory.UPSTREAM_OR_SYSTEM);
-                    outputPrompt = withSources ? PromptText.runtimeData(output) : null;
                     success = false;
                     log.warn("Tool invocation failed: tool={}, runId={}", request.name(), AgentContext.getRunId(), e);
+                    // 异常也是执行结果，要计数
+                    LangchainRepeatedToolCallGuard.afterSuccessfulInvoke(request.name(), params, objectMapper);
                 } finally {
                     if (throttleResult.acquired()) {
                         toolThrottle.release(throttleResult);
@@ -237,41 +212,37 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                 toolThrottle.recordExecution(request.name(), durationMs);
             }
             emitToolCallFinished(toolCallId, request.name(), params, success, output, durationMs,
-                    throttleRejected, throttleLayer);
-            acknowledgeSynchronousDurableCompletion(toolCallId, request.name());
+                    throttleRejected, throttleLayer, weightLimitWaitMillis);
 
             Map<String, String> datasetRefs = LangchainDatasetRefContext.snapshot();
             DatasetRefRegistry.registerFromJson(output, datasetRefs);
             LangchainDatasetRefContext.set(datasetRefs);
             // 成功结果也可能包含 dataset_ids 和 error 字段；纠正提示只用于已判定失败的调用。
-            if (withSources) {
-                outputPrompt = promptPreparation.requireOutput(output, outputPrompt);
-                if (!success && needsDatasetRetryHint(output)) {
-                    outputPrompt = promptPreparation.appendDatasetAdvice(outputPrompt, request.name(),
-                            output.toLowerCase().contains("run_level_ids_unavailable"), datasetRefs);
-                }
-                outputPrompt = promptPreparation.appendRepeatedAdvice(outputPrompt, repeatDecision);
-                return new InvocationResult(outputPrompt.text(), success, outputPrompt);
+            if (!success && needsDatasetRetryHint(output)) {
+                output = promptPreparation != null
+                        ? promptPreparation.appendDatasetAdvice(output, request.name(),
+                        output.toLowerCase().contains("run_level_ids_unavailable"), datasetRefs)
+                        : appendDatasetRetryHintIfNeeded(request.name(), output, datasetRefs);
             }
-            if (!success) output = appendDatasetRetryHintIfNeeded(request.name(), output, datasetRefs);
-            return new InvocationResult(appendRepeatedToolCallHintIfNeeded(output, repeatDecision), success);
+            output = promptPreparation != null
+                    ? promptPreparation.appendRepeatedAdvice(output, repeatDecision)
+                    : appendRepeatedToolCallHintIfNeeded(output, repeatDecision);
+            return new InvocationResult(output, success);
         } finally {
             AgentContext.clearToolCallId();
         }
     }
 
-    /** 先通过 {@link LangchainRunContextBridge} 将调用参数放入线程上下文，再调用 {@link #executeWithPromptResult}。 */
+    /** 先通过 {@link LangchainRunContextBridge} 将调用参数放入线程上下文，再执行这次工具调用。 */
     @Override
     public ToolExecutionResult executeWithContext(ToolExecutionRequest request, InvocationContext context) {
         if (context != null) {
             LangchainRunContextBridge.apply(context.invocationParameters());
         }
-        InvocationResult result = executeWithPromptResult(request, context == null ? null : context.chatMemoryId());
-        PromptText output = result.outputPrompt();
+        InvocationResult result = executeWithResult(request, context == null ? null : context.chatMemoryId());
         return ToolExecutionResult.builder()
-                .resultText(output.text())
-                .attributes(PromptMessageCodec.sourceAttributes(output.sources().isEmpty()
-                        ? PromptMessage.Origin.RUNTIME_DATA : PromptMessage.Origin.APPLICATION_INSTRUCTION, output.sources()))
+                .resultText(result.output())
+                .attributes(Map.of())
                 .build();
     }
 
@@ -316,8 +287,8 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      * 其他工具没有跨进程持久作业，继续保留模型原始 id。</p>
      */
     private String durableToolCallId(String toolName, String rawToolCallId) {
-        // 是否「会转后台」以描述符注册表为准（executePython、executeQuery），不再按名单硬编码。
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty()) {
+        // 是否「会转后台」以描述符注册表为准（executePython），不再按名单硬编码。
+        if (AgentToolRegistry.jobKind(toolName) != AsyncToolTaskKind.SANDBOX_TOOL) {
             return rawToolCallId;
         }
         DualPoolToolJobExecutionContext.Snapshot snapshot = DualPoolToolJobExecutionContext.current();
@@ -335,9 +306,9 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         if (!needsDatasetRetryHint(output)) return output;
         String lower = output.toLowerCase();
         StringBuilder hint = new StringBuilder(output);
-        // 提示按实际工具名生成：executePython 与 executeQuery 共用这套 run 级编号约定。
+        // 提示按实际工具名生成：executePython 与 queryDataset 共用这套 run 级编号约定。
         hint.append("\n\n_retry_hint_: ").append(toolName).append(" failed because the run-level dataset_ids/manifest_ids are missing, invalid, or unavailable. ");
-        if ("executeQuery".equals(toolName)) {
+        if ("queryDataset".equals(toolName)) {
             hint.append(toolName).append(" expects current run-level integer dataset_ids, not raw dataset_id strings, paths, or scope hashes. ");
         } else {
             hint.append(toolName).append(" expects current run-level integer dataset_ids / manifest_ids, not raw dataset_id / manifest_id strings, paths, or scope hashes. ");
@@ -438,12 +409,13 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      */
     private void emitToolCallFinished(String toolCallId, String toolName, Map<String, Object> arguments,
                                       boolean success, String output, long durationMs) {
-        emitToolCallFinished(toolCallId, toolName, arguments, success, output, durationMs, false, null);
+        emitToolCallFinished(toolCallId, toolName, arguments, success, output, durationMs, false, null, 0L);
     }
 
     private void emitToolCallFinished(String toolCallId, String toolName, Map<String, Object> arguments,
                                       boolean success, String output, long durationMs,
-                                      boolean throttleRejected, String throttleLayer) {
+                                      boolean throttleRejected, String throttleLayer,
+                                      long weightLimitWaitMillis) {
         String runId = AgentContext.getRunId();
         String userId = AgentContext.getUserId();
         if (runId == null || userId == null) {
@@ -462,10 +434,16 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
              * 限流拒绝时工具没有真正执行，显式写 creditsConsumed=0，让
              * AgentCreditService 不按默认工具单价扣费；rejected_by_throttle /
              * throttle_layer 供前端与汇总侧区分「执行失败」与「限流拒绝」。
+             * weightLimitWaitMillis 写入 params，让排队等待时长能被观测到，
+             * 且不经 recordObservability，避免抬高 toolCalls。
              */
             payload.put("creditsConsumed", 0);
             payload.put("rejected_by_throttle", true);
             payload.put("throttle_layer", throttleLayer);
+            payload.put("weightLimitWaitMillis", weightLimitWaitMillis);
+            Map<String, Object> paramsWithWait = new HashMap<>(arguments == null ? Map.of() : arguments);
+            paramsWithWait.put("weightLimitWaitMillis", weightLimitWaitMillis);
+            payload.put("arguments", paramsWithWait);
         }
         String phase = AgentContext.getPhase();
         if (phase != null && !phase.isBlank()) {
@@ -474,7 +452,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         AgentSsePayloadSupport.putExecutionAttribution(payload);
         putSourceNodeIdentity(payload, runId);
         // 沙箱后台长工具的终态由 finalizer 按同一 dedupeKey 幂等写入，这里用 appendOnce 防重复。
-        if (DurableSandboxTool.fromToolName(toolName).isPresent()) {
+        if (AgentToolRegistry.jobKind(toolName) == AsyncToolTaskKind.SANDBOX_TOOL) {
             String dedupeKey = runId + ":" + toolCallId + ":logical_terminal";
             agentEventService.appendOnce(runId, userId, "TOOL_CALL_FINISHED", dedupeKey, payload);
         } else {
@@ -494,22 +472,6 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         payload.putIfAbsent("todo_id", identity.nodeId());
         payload.put("node_attempt", identity.nodeAttempt());
         payload.put("segment_sequence", identity.segmentSequence());
-    }
-
-    /** 同步完成的沙箱后台长工具要清掉派发凭证，防止恢复链把已完成调用当成待恢复任务。 */
-    private void acknowledgeSynchronousDurableCompletion(String toolCallId, String toolName) {
-        if (DurableSandboxTool.fromToolName(toolName).isEmpty() || pythonSandboxDispatchStore == null) {
-            return;
-        }
-        String runId = AgentContext.getRunId();
-        if (runId == null || runId.isBlank()) {
-            return;
-        }
-        String operationId = new DataAnalysisOperationIdentity(runId, toolCallId, 1).operationId();
-        if (!pythonSandboxDispatchStore.clearSynchronouslyCompleted(runId, operationId)) {
-            log.debug("No proof-complete synchronous Python anchor cleared for run={}, operationId={}",
-                    runId, operationId);
-        }
     }
 
     /**

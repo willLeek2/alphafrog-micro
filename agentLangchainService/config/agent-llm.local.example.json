@@ -175,7 +175,7 @@
   },
   "runtime": {
     "scheduler": {
-      "newRunSchedulerVersion": "LEGACY",
+      "newRunSchedulerVersion": "DUAL_POOL_V2",
       "perTurnNewNodeLimit": 8,
       "perRunUnfinishedLimit": 256,
       "globalUnfinishedHighWatermark": 128,
@@ -227,7 +227,6 @@
       "maxToolCalls": 20,
       "maxToolCallsPerSubAgent": 10,
       "maxRetriesPerTodo": 3,
-      "staticPrecheckEnabled": true,
       "maxStaticRecoveryRetries": 2,
       "maxRuntimeRecoveryRetries": 2,
       "maxSemanticRecoveryRetries": 1,
@@ -274,7 +273,8 @@
           "getListedAssetShareSize": { "weight": 2, "maxBatchItems": 8 },
           "ragSearch": { "weight": 2, "maxBatchItems": 1 },
           "executePython": { "weight": 4, "maxBatchItems": 1 },
-          "executeQuery": { "weight": 4, "maxBatchItems": 1 }
+          "queryDataset": { "weight": 4, "maxBatchItems": 1 },
+          "queryMarketDb": { "weight": 4, "maxBatchItems": 1 }
         }
       }
     },
@@ -299,30 +299,6 @@
         "resolveStepAlias": true,
         "resolveTodoAlias": true
       }
-    },
-    "judge": {
-      "enabled": false,
-      "semanticEnabled": false,
-      "temperature": 0.0,
-      "maxAttempts": 2,
-      "failOpen": true,
-      "blockOnInsufficientEvidence": false,
-      "routes": [
-        {
-          "endpointName": "openrouter",
-          "models": [
-            "openai/gpt-5.2",
-            "moonshotai/kimi-k2.5",
-            "qwen/qwen3-max-thinking"
-          ]
-        },
-        {
-          "endpointName": "fireworks",
-          "models": [
-            "accounts/fireworks/models/kimi-k2p5"
-          ]
-        }
-      ]
     },
     "multiTurn": {
       "compression": {
@@ -405,12 +381,6 @@
       "enabled": false,
       "retention-hours": 24
     },
-    "python-risk-review": {
-      "enabled": false,
-      "endpointName": "",
-      "modelName": "",
-      "threshold": 50
-    },
     "call-raw-content": {
       "ttl-seconds": 7200
     },
@@ -433,7 +403,7 @@
       }
     },
     "result": {
-      "max-string-length": 2000,
+      "max-string-length": 30000,
       "summary-model": "moonshotai/kimi-k2.5",
       "summary-endpoint": "openrouter"
     },
@@ -441,7 +411,7 @@
       "max-retries": 3
     },
     "reread": {
-      "max-limit": 2000
+      "max-limit": 30000
     },
     "raw-ref": {
       "ttl-hours": 12

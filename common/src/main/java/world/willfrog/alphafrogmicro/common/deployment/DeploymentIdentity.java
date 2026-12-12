@@ -7,10 +7,16 @@ import java.util.regex.Pattern;
  * 一次服务部署的可信身份。
  *
  * <p>{@code deploymentId} 区分稳定环境和不同测试部署，
- * {@code generationId} 区分同一部署的不同不可变构建。Run 创建后必须同时保存两项，
- * 后续执行不能只按可复用的部署名判断所有权。</p>
+ * {@code generationId} 区分同一部署的不同不可变构建，{@code laneTag} 表示这个实例服务的
+ * 泳道（空表示主泳道）。Run 创建后必须同时保存部署与泳道；后续执行按这两项判断所有权。
+ * 代际只随行保存与展示，不再参与归属判断。</p>
  */
-public record DeploymentIdentity(String deploymentId, String generationId) {
+public record DeploymentIdentity(String deploymentId, String generationId, String laneTag) {
+
+    /** 只给出部署与代际：泳道按主泳道处理。 */
+    public DeploymentIdentity(String deploymentId, String generationId) {
+        this(deploymentId, generationId, null);
+    }
 
     public static final String STABLE_DEPLOYMENT_ID = "stable";
     public static final String LEGACY_GENERATION_ID = "legacy-stable";
@@ -22,6 +28,22 @@ public record DeploymentIdentity(String deploymentId, String generationId) {
     public DeploymentIdentity {
         deploymentId = requireDeploymentId(deploymentId);
         generationId = requireActiveGenerationId(generationId);
+        laneTag = normalizeLaneTag(laneTag);
+    }
+
+    /** 泳道标签归一化：空白与 {@code main-beta} 都表示主泳道（空值），格式不合法直接拒绝。 */
+    public static String normalizeLaneTag(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String normalized = value.trim();
+        if ("main-beta".equals(normalized)) {
+            return null;
+        }
+        if (!normalized.matches("[a-z0-9](?:[a-z0-9._-]{0,94}[a-z0-9])?")) {
+            throw new IllegalArgumentException("lane_tag 格式不合法");
+        }
+        return normalized;
     }
 
     public static String requireDeploymentId(String value) {

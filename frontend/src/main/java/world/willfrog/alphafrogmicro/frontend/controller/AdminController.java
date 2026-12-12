@@ -81,7 +81,11 @@ public class AdminController {
     }
 
     @PostMapping("/create")
-    public ResponseEntity<String> create(@RequestBody Map<String, Object> createRequest) {
+    public ResponseEntity<String> create(Authentication authentication,
+                                         @RequestBody Map<String, Object> createRequest) {
+        if (!isAdmin(authentication)) {
+            return ResponseEntity.status(403).body("Forbidden");
+        }
         if (!rateLimitingService.tryAcquire("auth")) {
             return ResponseEntity.status(429).body("Too many attempts, please try again later");
         }

@@ -3,6 +3,8 @@ package world.willfrog.agentlangchain.execution;
 import dev.langchain4j.agent.tool.ToolSpecification;
 import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.service.AgentPromptService;
+import world.willfrog.agentlangchain.support.LangchainTestFixtures;
+import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -12,26 +14,27 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
-import static world.willfrog.agentlangchain.support.LangchainTestFixtures.promptService;
 
 class LangchainTodoUserMessageBuilderTest {
 
     @Test
-    void buildTodoUserMessage_withDatasetRefs_guidesModelToResolveRunLevelIds() {
+    void buildTodoUserPrompt_withDatasetRefs_guidesModelToResolveRunLevelIds() {
         AgentPromptService promptService = mock(AgentPromptService.class);
-        when(promptService.dynamicContextPrefix()).thenReturn("dynamic-context");
+        when(promptService.dynamicContextPrefixText()).thenReturn(PromptText.runtimeData("dynamic-context"));
+        when(promptService.dagReactStageInstructionText(any()))
+                .thenReturn(PromptText.runtimeData("[Stage: TODO_EXECUTION]"));
         Map<String, String> datasetRefs = new LinkedHashMap<>();
         datasetRefs.put("raw-dataset-abc", "previous tool output");
 
-        String message = LangchainTodoUserMessageBuilder.buildTodoUserMessage(
+        String message = LangchainTodoUserMessageBuilder.buildTodoUserPrompt(
                 promptService,
                 "analyze market data",
                 List.of(),
                 datasetRefs,
                 "run python analysis",
-                List.of());
+                List.of(),
+                PromptText.runtimeData("")).text();
 
         // D10: Site A 常驻 executePython 提示已删除，只保留 ID 列表。
         // 运行时 hint 由 ToolRouterToolExecutor.appendDatasetRetryHintIfNeeded 承担。
@@ -48,15 +51,15 @@ class LangchainTodoUserMessageBuilderTest {
     }
 
     @Test
-    void buildTodoUserMessage_shouldPlaceActualToolCapabilitiesInUserStageOnly() {
+    void buildTodoUserPrompt_shouldPlaceActualToolCapabilitiesInUserStageOnly() {
         AgentPromptService promptService = mock(AgentPromptService.class);
-        when(promptService.dynamicContextPrefix()).thenReturn("dynamic-context");
-        when(promptService.renderToolCapabilities(any()))
-                .thenReturn("- listMyData: list current run data");
-        when(promptService.dagReactStageInstruction(anyString()))
-                .thenAnswer(invocation -> "[Stage: TODO_EXECUTION]\n" + invocation.getArgument(0));
+        when(promptService.dynamicContextPrefixText()).thenReturn(PromptText.runtimeData("dynamic-context"));
+        when(promptService.dagReactStageInstructionText(any()))
+                .thenAnswer(invocation -> PromptText.concat(
+                        PromptText.runtimeData("[Stage: TODO_EXECUTION]\n"),
+                        invocation.getArgument(0)));
 
-        String message = LangchainTodoUserMessageBuilder.buildTodoUserMessage(
+        String message = LangchainTodoUserMessageBuilder.buildTodoUserPrompt(
                 promptService,
                 "analyze market data",
                 List.of(),
@@ -65,7 +68,8 @@ class LangchainTodoUserMessageBuilderTest {
                 List.of(ToolSpecification.builder()
                         .name("listMyData")
                         .description("list current run data")
-                        .build()));
+                        .build()),
+                PromptText.runtimeData("- listMyData: list current run data")).text();
 
         assertTrue(message.startsWith("[Stage: TODO_EXECUTION]"));
         assertTrue(message.contains("- listMyData: list current run data"));
@@ -74,17 +78,18 @@ class LangchainTodoUserMessageBuilderTest {
     }
 
     @Test
-    void buildTodoUserMessage_withClosedCapabilities_shouldNotLeakToolNamesAcrossSystemAndUser() {
-        AgentPromptService promptService = promptService();
+    void buildTodoUserPrompt_withClosedCapabilities_shouldNotLeakToolNamesAcrossSystemAndUser() {
+        AgentPromptService promptService = new LangchainTestFixtures.VersionedNodeInputs().prompts();
 
-        String fullPrompt = promptService.reactSystemPrompt() + "\n\n"
-                + LangchainTodoUserMessageBuilder.buildTodoUserMessage(
+        String fullPrompt = promptService.reactSystemPromptText().text() + "\n\n"
+                + LangchainTodoUserMessageBuilder.buildTodoUserPrompt(
                 promptService,
                 "summarize the supplied facts",
                 List.of(),
                 Map.of(),
                 "write the summary",
-                List.of());
+                List.of(),
+                PromptText.runtimeData("")).text();
 
         for (String closedTool : List.of(
                 "executePython", "listMyData", "searchWeb", "checkParallelLimits",

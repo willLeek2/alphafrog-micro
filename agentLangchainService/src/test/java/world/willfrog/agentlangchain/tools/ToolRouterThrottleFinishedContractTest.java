@@ -10,7 +10,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import world.willfrog.agent.platform.context.AgentContext;
-import world.willfrog.agent.platform.dataanalysis.PythonSandboxDispatchStore;
+import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
@@ -43,7 +43,7 @@ class ToolRouterThrottleFinishedContractTest {
     private AgentRunEventService eventService;
 
     @Mock
-    private PythonSandboxDispatchStore pythonSandboxDispatchStore;
+    private ToolJobDispatchStore pythonSandboxDispatchStore;
 
     @Mock
     private LangchainToolConcurrencyThrottle toolThrottle;
@@ -67,7 +67,7 @@ class ToolRouterThrottleFinishedContractTest {
     }
 
     @Test
-    void lc4jRejection_executePython_emitsFinishedWithThrottleLayerLc4jSemaphore() {
+    void lc4jRejection_executePython_emitsFinishedWithThrottleLayerLc4jSemaphore() throws Exception {
         String failureReason = "TOOL_THROTTLE_TIMEOUT: tool=executePython waitMs=10 permits=0";
         when(toolThrottle.tryAcquire("executePython"))
                 .thenReturn(ToolThrottleResult.timeout("executePython", 10, 0));
@@ -80,7 +80,12 @@ class ToolRouterThrottleFinishedContractTest {
 
         String output = executor.execute(request, null);
 
-        assertEquals(failureReason, output);
+        // 限流等待超时按标准失败信封返回，限流类别放在 category 里；不把整条运行判失败。
+        com.fasterxml.jackson.databind.JsonNode envelope = objectMapper.readTree(output);
+        assertEquals("TOOL_WEIGHT_LIMIT_EXCEEDED", envelope.path("error").path("code").asText());
+        assertEquals(failureReason, envelope.path("error").path("message").asText());
+        assertEquals("RATE_LIMITED_OR_CAPACITY", envelope.path("error").path("category").asText());
+        assertFalse(envelope.path("ok").asBoolean(true));
 
         ArgumentCaptor<Map<String, Object>> payloadCaptor = ArgumentCaptor.forClass(Map.class);
         verify(eventService).appendOnce(
@@ -107,6 +112,8 @@ class ToolRouterThrottleFinishedContractTest {
                         .output(errorJson)
                         .success(false)
                         .throttleRejected(true)
+                        .executed(false)
+                        .weightLimitWaitMillis(150L)
                         .build());
 
         ToolExecutionRequest request = ToolExecutionRequest.builder()
@@ -127,6 +134,10 @@ class ToolRouterThrottleFinishedContractTest {
         assertEquals(Boolean.TRUE, payload.get("rejected_by_throttle"));
         assertEquals("weight_limit", payload.get("throttle_layer"));
         assertEquals(false, payload.get("success"));
+        assertEquals(150L, payload.get("weightLimitWaitMillis"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> finishedArgs = (Map<String, Object>) payload.get("arguments");
+        assertEquals(150L, finishedArgs.get("weightLimitWaitMillis"));
 
         verify(toolThrottle, never()).recordExecution(anyString(), anyLong());
         verify(toolThrottle).release(any());
@@ -177,9 +188,6 @@ class ToolRouterThrottleFinishedContractTest {
                         .success(true)
                         .durationMs(80L)
                         .build());
-        when(pythonSandboxDispatchStore.clearSynchronouslyCompleted(anyString(), anyString()))
-                .thenReturn(false);
-
         ToolExecutionRequest request = ToolExecutionRequest.builder()
                 .id("tc-normal-py")
                 .name("executePython")
