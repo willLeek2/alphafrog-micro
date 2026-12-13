@@ -249,6 +249,42 @@ class AuthControllerAuthApiTest {
     }
 
     @Test
+    void registerDuplicateUserWithoutFieldUsesConflict() {
+        allowAuthRequests();
+        when(authService.register("alice", "Password123", "a@b.com", "AF-1"))
+                .thenReturn(AuthService.RESULT_DUPLICATED_USER);
+
+        ResponseEntity<AuthApiResponse> response = controller.register(Map.of(
+                "username", "alice",
+                "password", "Password123",
+                "email", "a@b.com",
+                "inviteCode", "AF-1"));
+
+        assertEquals(409, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.ACCOUNT_EXISTS, response.getBody().getErrorCode());
+        assertNull(response.getBody().getData());
+    }
+
+    @Test
+    void registerRejectsEmailLongerThan255() {
+        allowAuthRequests();
+        String local = "a".repeat(64);
+        String domain = "b".repeat(190);
+        String email = local + "@" + domain + ".com";
+
+        ResponseEntity<AuthApiResponse> response = controller.register(Map.of(
+                "username", "alice",
+                "password", "Password123",
+                "email", email,
+                "inviteCode", "AF-1"));
+
+        assertEquals(400, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.INVALID_PARAMS, response.getBody().getErrorCode());
+        assertEquals("email", response.getBody().getData().get("field"));
+        verify(authService, never()).register(any(), any(), any(), any());
+    }
+
+    @Test
     void cookieLogoutUsesOriginCheckAndClearsCookie() {
         MockHttpServletRequest request = new MockHttpServletRequest();
         when(jwtConfig.getHeader()).thenReturn("Authorization");
@@ -260,6 +296,7 @@ class AuthControllerAuthApiTest {
 
         assertEquals(200, response.getStatusCode().value());
         assertEquals(Boolean.TRUE, response.getBody().getData().get("loggedOut"));
+        verify(authService).revokeAccessToken("cookie-token", null);
         verify(authCookieHelper).validateOrigin(request);
         verify(authCookieHelper).clearCookie(any());
     }

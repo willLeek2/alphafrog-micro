@@ -102,26 +102,35 @@ public class AuthService {
 
     public String generateToken(String username) {
         String sid = UUID.randomUUID().toString();
-        String token = issueToken(username, currentTokenVersion(username), sid);
         if (!rememberActiveSession(username, sid, jwtConfig.getExpiration())) {
             throw new SessionStoreUnavailableException("failed to remember session for " + username);
         }
-        return token;
+        return issueToken(username, currentTokenVersion(username), sid);
     }
 
     public IssuedLogin issueLoginSession(String username) {
         String policy = normalizedPolicy();
+        String sid = UUID.randomUUID().toString();
+        long ttlMillis = jwtConfig.getExpiration();
+        if (!rememberActiveSession(username, sid, ttlMillis)) {
+            throw new SessionStoreUnavailableException("failed to remember session for " + username);
+        }
         if (AuthErrorCodes.POLICY_REPLACE.equals(policy)) {
             if (!bumpTokenVersion(username)) {
                 throw new SessionStoreUnavailableException("failed to bump token version for " + username);
             }
-            clearActiveSessions(username);
+            if (!clearActiveSessions(username)) {
+                throw new SessionStoreUnavailableException("failed to clear sessions for " + username);
+            }
+            if (!rememberActiveSession(username, sid, ttlMillis)) {
+                throw new SessionStoreUnavailableException("failed to restore session for " + username);
+            }
         }
-        String token = generateToken(username);
+        String token = issueToken(username, currentTokenVersion(username), sid);
         if (AuthErrorCodes.POLICY_ALLOW_MULTI.equals(policy) && !trimOldestSessions(username)) {
             throw new SessionStoreUnavailableException("failed to trim sessions for " + username);
         }
-        long expiresInSeconds = Math.max(1L, jwtConfig.getExpiration() / 1000L);
+        long expiresInSeconds = Math.max(1L, ttlMillis / 1000L);
         return new IssuedLogin(token, expiresInSeconds, policy);
     }
 
@@ -348,6 +357,18 @@ public class AuthService {
             log.warn("Failed to emit login status check observability", e);
         }
         return exists;
+    }
+
+    /**
+     * 只删除管理员登录写入的在线标记 {@code login_status:{username}}。
+     * 管理员登录在签发令牌失败时必须清掉这个标记，否则后续 24 小时都会被「已登录」拦住。
+     */
+    public void clearOnlineMark(String username) {
+        try {
+            redisTemplate.delete(LOGIN_STATUS_PREFIX + username);
+        } catch (Exception e) {
+            log.warn("Failed to clear online mark: {}", username, e);
+        }
     }
 
     public int markAsLoggedOut(String username) {

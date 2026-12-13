@@ -123,6 +123,9 @@ public class AuthController {
         if (username.length() < 3 || username.length() > 50) {
             return json(400, AuthErrorCodes.INVALID_PARAMS, "用户名长度需要在 3 到 50 个字符之间", null);
         }
+        if (email.length() > 255) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "邮箱长度不能超过 255 个字符", Map.of("field", "email"));
+        }
         if (!EMAIL_PATTERN.matcher(email).matches()) {
             return json(400, AuthErrorCodes.INVALID_PARAMS, "邮箱格式不正确", Map.of("field", "email"));
         }
@@ -155,6 +158,9 @@ public class AuthController {
         }
         if (result == AuthService.RESULT_INVALID_INVITE_CODE) {
             return json(400, AuthErrorCodes.INVITE_CODE_INVALID, "邀请码无效", null);
+        }
+        if (result == AuthService.RESULT_DUPLICATED_USER) {
+            return json(409, AuthErrorCodes.ACCOUNT_EXISTS, "该账号信息与已有记录冲突", null);
         }
         return json(500, AuthErrorCodes.REGISTER_FAILED, "注册暂时失败，请稍后重试", null);
     }

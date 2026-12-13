@@ -78,6 +78,7 @@ class AuthServiceSessionTest {
         org.mockito.Mockito.lenient().when(redisTemplate.opsForValue()).thenReturn(valueOps);
         org.mockito.Mockito.lenient().when(redisTemplate.opsForZSet()).thenReturn(zsetOps);
         org.mockito.Mockito.lenient().when(jwtConfig.getExpiration()).thenReturn(3600_000L);
+        org.mockito.Mockito.lenient().when(valueOps.increment(anyString())).thenReturn(1L);
     }
 
     @Test
@@ -109,6 +110,8 @@ class AuthServiceSessionTest {
         AuthService.LogoutOutcome outcome = authService.revokeAccessToken(issued.token(), null);
         assertEquals(AuthService.LogoutOutcome.OK, outcome);
         verify(valueOps).set(eq("auth:jti:bl:" + loginClaims.getId()), eq(true), anyLong(), eq(TimeUnit.MILLISECONDS));
+        verify(valueOps).set(eq("auth:sid:bl:" + loginClaims.get(AuthService.CLAIM_SESSION_ID)),
+                eq(true), anyLong(), eq(TimeUnit.MILLISECONDS));
     }
 
     @Test
@@ -219,6 +222,14 @@ class AuthServiceSessionTest {
     @Test
     void redisWriteFailureOnLoginThrowsSessionStoreUnavailable() {
         when(valueOps.increment("auth:tv:alice")).thenThrow(new RuntimeException("redis down"));
+        assertThrows(AuthService.SessionStoreUnavailableException.class,
+                () -> authService.issueLoginSession("alice"));
+    }
+
+    @Test
+    void redisClearFailureOnReplaceLoginThrowsSessionStoreUnavailable() {
+        when(valueOps.increment("auth:tv:alice")).thenReturn(1L);
+        when(redisTemplate.delete("auth:sids:alice")).thenThrow(new RuntimeException("redis down"));
         assertThrows(AuthService.SessionStoreUnavailableException.class,
                 () -> authService.issueLoginSession("alice"));
     }
