@@ -78,6 +78,21 @@ class ArtifactFilenameSanitizerTest {
         assertThat(ArtifactFilenameSanitizer.assignDisplayNames(
                 List.of("output.png", "分析图表_1.png", "deadbeefcafebabe.png")))
                 .containsExactly("分析图表_1.png", "分析图表_2.png", "分析图表_3.png");
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(
+                List.of("data_1735689600000.csv", "data_1735689600000.csv")))
+                .containsExactly("data_1735689600000.csv", "data_1735689600000_2.csv");
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(
+                List.of("chart_99999999999.png", "chart_99999999999.png")))
+                .containsExactly("chart_99999999999.png", "chart_99999999999_2.png");
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(
+                List.of("hs300_20240101.csv", "hs300_20240101.csv")))
+                .containsExactly("hs300_20240101.csv", "hs300_20240101_2.csv");
+    }
+
+    @Test
+    void yearInTheMiddleOfAHashLikeNameStillRewrites() {
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(List.of("ab2019cd34ef.png")))
+                .containsExactly("分析图表_1.png");
     }
 
     @Test

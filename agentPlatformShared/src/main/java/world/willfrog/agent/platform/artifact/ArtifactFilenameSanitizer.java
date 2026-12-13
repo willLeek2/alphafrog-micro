@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
  *
  * <p>先去掉 {@code .meta.json} 这类复合后缀，再判断去掉后缀后的主体。命中乱码规则时
  * 按扩展名类别加序号，例如 {@code 分析图表_1.png}；本身可读的名字保持不变。同一次
- * 运行出现相同展示名时，从 {@code _2} 起追加序号。</p>
+ * 运行出现相同展示名时，整理器自生名递增尾序号，其余可读名追加 {@code _2}。</p>
  */
 public final class ArtifactFilenameSanitizer {
 
@@ -32,8 +32,11 @@ public final class ArtifactFilenameSanitizer {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern HAS_CJK = Pattern.compile("[\\p{IsHan}]");
     private static final Pattern MIXED_RANDOM = Pattern.compile("^[A-Za-z0-9]{10,}$");
-    private static final Pattern CALENDAR_TOKEN = Pattern.compile("(?:19|20)\\d{2}");
-    private static final Pattern TRAILING_INDEX = Pattern.compile("^(.*)_(\\d+)$");
+    private static final Pattern CALENDAR_AT_START = Pattern.compile("^(?:19|20)\\d{2}");
+    private static final Pattern CALENDAR_AT_END = Pattern.compile(
+            "(?:19|20)\\d{2}(?:q[1-4]|\\d{2}(?:\\d{2})?)?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern GENERATED_STEM = Pattern.compile(
+            "^(分析图表|数据表格|分析报告|计算脚本|检索元数据|检索数据|补充文件)_(\\d{1,4})$");
 
     private ArtifactFilenameSanitizer() {
     }
@@ -93,7 +96,7 @@ public final class ArtifactFilenameSanitizer {
         if (stem.contains("_") || stem.contains("-")) {
             return looksLikeUuidFragment(stem);
         }
-        if (CALENDAR_TOKEN.matcher(stem).find()) {
+        if (hasCalendarToken(stem)) {
             return false;
         }
         return MIXED_RANDOM.matcher(stem).matches()
@@ -157,12 +160,12 @@ public final class ArtifactFilenameSanitizer {
         }
         String ext = extensionOf(name);
         String stem = stemOf(name);
-        Matcher trailing = TRAILING_INDEX.matcher(stem);
+        Matcher generated = GENERATED_STEM.matcher(stem);
         String base;
         int i;
-        if (trailing.matches()) {
-            base = trailing.group(1);
-            i = Integer.parseInt(trailing.group(2)) + 1;
+        if (generated.matches()) {
+            base = generated.group(1);
+            i = Integer.parseInt(generated.group(2)) + 1;
         } else {
             base = stem;
             i = 2;
@@ -181,6 +184,10 @@ public final class ArtifactFilenameSanitizer {
             return pythonScriptDisplayName(seq);
         }
         return rawFileName;
+    }
+
+    private static boolean hasCalendarToken(String stem) {
+        return CALENDAR_AT_START.matcher(stem).find() || CALENDAR_AT_END.matcher(stem).find();
     }
 
     private static boolean isHashLikeHex(String stem) {
