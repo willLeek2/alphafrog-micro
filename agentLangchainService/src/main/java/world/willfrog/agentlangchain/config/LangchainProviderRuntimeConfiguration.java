@@ -22,9 +22,9 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoC
 @MapperScan({
         "world.willfrog.agent.platform.mapper",
         "world.willfrog.alphafrogmicro.common.dao.user",
-        "world.willfrog.alphafrogmicro.common.dao.agent",
-        // 工具共享行情工具注入申万行业成员表接口；该接口已迁到指数服务，编排服务通过工具共享依赖拿到类，这里登记成 MyBatis 映射。
-        "world.willfrog.alphafrogmicro.common.dao.domestic.index"
+        "world.willfrog.alphafrogmicro.common.dao.agent"
+        // 需求 09 起申万行业查询改走场内资产服务的 Dubbo 接口（OnExchangeIndexCalendarService），
+        // 编排服务不再扫描旧指数服务的 DAO 包，也不再持有行情库直连映射。
 })
 @ComponentScan(basePackages = "world.willfrog.agent.platform")
 @Import({

@@ -7,10 +7,10 @@ import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.springframework.stereotype.Component;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.*;
-import world.willfrog.alphafrogmicro.common.pojo.domestic.index.*;
-import world.willfrog.alphafrogmicro.common.pojo.domestic.index.CiIndustryDaily;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.CiIndustryDailyDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.*;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.*;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.CiIndustryDaily;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.CiIndustryDailyDao;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 
 import java.math.BigDecimal;

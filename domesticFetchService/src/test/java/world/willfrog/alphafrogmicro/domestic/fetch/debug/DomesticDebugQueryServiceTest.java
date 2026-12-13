@@ -8,12 +8,12 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
-import world.willfrog.alphafrogmicro.common.dao.domestic.etf.EtfInfoDao;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.IndexQuoteDao;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.IndexWeightDao;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryClassifyDao;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
-import world.willfrog.alphafrogmicro.common.dao.domestic.stock.StockInfoDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.etf.EtfInfoDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.IndexQuoteDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.IndexWeightDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.SwIndustryClassifyDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.SwIndustryMemberDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.stock.StockInfoDao;
 import world.willfrog.alphafrogmicro.domestic.fetch.utils.TuShareRequestUtils;
 
 import java.util.Arrays;

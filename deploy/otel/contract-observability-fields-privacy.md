@@ -59,10 +59,8 @@ OTEL_RESOURCE_ATTRIBUTES: "deployment.id=stable,lane.tag=stable,service.version=
 
 | compose 服务名 | 环境变量 |
 |----------------|----------|
-| `domestic-stock-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_STOCK_SERVICE` |
-| `domestic-index-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_INDEX_SERVICE` |
-| `domestic-fund-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_FUND_SERVICE` |
-| `domestic-listed-asset-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_LISTED_ASSET_SERVICE` |
+| `on-exchange-asset-service` | `AF_BUILD_IMAGE_ID_ON_EXCHANGE_ASSET_SERVICE` |
+| `off-exchange-asset-service` | `AF_BUILD_IMAGE_ID_OFF_EXCHANGE_ASSET_SERVICE` |
 | `domestic-fetch-service` | `AF_BUILD_IMAGE_ID_DOMESTIC_FETCH_SERVICE` |
 | `admin-service` | `AF_BUILD_IMAGE_ID_ADMIN_SERVICE` |
 | `portfolio-service` | `AF_BUILD_IMAGE_ID_PORTFOLIO_SERVICE` |

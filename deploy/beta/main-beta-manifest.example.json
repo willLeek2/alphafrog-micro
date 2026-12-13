@@ -11,13 +11,13 @@
   "expiresAt": "2026-09-16T00:00:00Z",
   "services": [
     {
-      "serviceName": "domestic-stock-service",
-      "dubboServiceKey": "world.willfrog.alphafrogmicro.domestic.idl.DomesticStockService",
+      "serviceName": "on-exchange-asset-service",
+      "dubboServiceKey": "world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeAssetCoreService",
       "releaseId": "replace-with-build-version",
-      "serviceSpecSha256": "249aef8551aa9601483aff6f9821bb5a898caa0ce02b2952b883e39fcd48f68c",
+      "serviceSpecSha256": "dac998755954b78c47407311c3afa87798e11f6b1a0d78285e59227aae9b3cb8",
       "machineId": "beta-machine-1",
       "image": {
-        "repositoryDigest": "alphafrog-micro-domestic-stock-service:latest",
+        "repositoryDigest": "alphafrog-micro-on-exchange-asset-service:latest",
         "localImageId": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
       },
       "runtime": {
@@ -33,11 +33,11 @@
         "drainGraceSeconds": 60
       },
       "registration": {
-        "serviceName": "providers:world.willfrog.alphafrogmicro.domestic.idl.DomesticStockService::",
+        "serviceName": "providers:world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeAssetCoreService::",
         "groupName": "alphafrog-beta",
         "namespaceId": "public",
         "clusterName": "DEFAULT",
-        "applicationName": "domestic-stock-service"
+        "applicationName": "on-exchange-asset-service"
       },
       "runtimeConfigSha256": null
     },
@@ -245,44 +245,13 @@
       "runtimeConfigSha256": null
     },
     {
-      "serviceName": "domestic-index-service",
-      "dubboServiceKey": "world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexService",
+      "serviceName": "off-exchange-asset-service",
+      "dubboServiceKey": "world.willfrog.alphafrogmicro.asset.idl.offexchange.OffExchangeAssetService",
       "releaseId": "replace-with-build-version",
-      "serviceSpecSha256": "8f57e84b2a679114eeec222db8babbe2eacb555115106ec9219840fd64462d93",
+      "serviceSpecSha256": "933ad0e66dfd51abcd6bd9a1ddab5bb286c6193edf4107d19a73e5104c710405",
       "machineId": "beta-machine-1",
       "image": {
-        "repositoryDigest": "alphafrog-micro-domestic-index-service:latest",
-        "localImageId": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-      },
-      "runtime": {
-        "containerPort": 50053,
-        "hostPorts": [
-          51053,
-          52053
-        ],
-        "healthCheckProfile": "CONTROLLER_TCP_V1",
-        "readinessTimeoutSeconds": 120,
-        "shutdownProfile": "SPRING_BOOT_DUBBO_V1",
-        "applicationDrainSeconds": 60,
-        "drainGraceSeconds": 60
-      },
-      "registration": {
-        "serviceName": "providers:world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexService::",
-        "groupName": "alphafrog-beta",
-        "namespaceId": "public",
-        "clusterName": "DEFAULT",
-        "applicationName": "domestic-index-service"
-      },
-      "runtimeConfigSha256": null
-    },
-    {
-      "serviceName": "domestic-fund-service",
-      "dubboServiceKey": "world.willfrog.alphafrogmicro.domestic.idl.DomesticFundService",
-      "releaseId": "replace-with-build-version",
-      "serviceSpecSha256": "e5e6f1e320c1291f55e5cd610d4f60517d168064c7ef45a7fbe09eb6ed220ab0",
-      "machineId": "beta-machine-1",
-      "image": {
-        "repositoryDigest": "alphafrog-micro-domestic-fund-service:latest",
+        "repositoryDigest": "alphafrog-micro-off-exchange-asset-service:latest",
         "localImageId": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
       },
       "runtime": {
@@ -298,42 +267,11 @@
         "drainGraceSeconds": 60
       },
       "registration": {
-        "serviceName": "providers:world.willfrog.alphafrogmicro.domestic.idl.DomesticFundService::",
+        "serviceName": "providers:world.willfrog.alphafrogmicro.asset.idl.offexchange.OffExchangeAssetService::",
         "groupName": "alphafrog-beta",
         "namespaceId": "public",
         "clusterName": "DEFAULT",
-        "applicationName": "domestic-fund-service"
-      },
-      "runtimeConfigSha256": null
-    },
-    {
-      "serviceName": "domestic-listed-asset-service",
-      "dubboServiceKey": "world.willfrog.alphafrogmicro.domestic.idl.DomesticListedAssetService",
-      "releaseId": "replace-with-build-version",
-      "serviceSpecSha256": "bf684d3f1791fcd2afcb4cf8af9582851f1b57acf2ec69431df7963193c085d6",
-      "machineId": "beta-machine-1",
-      "image": {
-        "repositoryDigest": "alphafrog-micro-domestic-listed-asset-service:latest",
-        "localImageId": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-      },
-      "runtime": {
-        "containerPort": 50062,
-        "hostPorts": [
-          51062,
-          52062
-        ],
-        "healthCheckProfile": "CONTROLLER_TCP_V1",
-        "readinessTimeoutSeconds": 120,
-        "shutdownProfile": "SPRING_BOOT_DUBBO_V1",
-        "applicationDrainSeconds": 60,
-        "drainGraceSeconds": 60
-      },
-      "registration": {
-        "serviceName": "providers:world.willfrog.alphafrogmicro.domestic.idl.DomesticListedAssetService::",
-        "groupName": "alphafrog-beta",
-        "namespaceId": "public",
-        "clusterName": "DEFAULT",
-        "applicationName": "domestic-listed-asset-service"
+        "applicationName": "off-exchange-asset-service"
       },
       "runtimeConfigSha256": null
     },

@@ -12,6 +12,7 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigsAutoC
 import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -75,12 +76,12 @@ class LangchainProviderRuntimeConfigurationBeanTest {
     }
 
     @Test
-    void mapperScanIncludesSwIndustryMemberOwnerPackage() {
+    void mapperScanExcludesMigratedSwIndustryDao() {
         MapperScan scan = LangchainProviderRuntimeConfiguration.class.getAnnotation(MapperScan.class);
-        assertTrue(
+        assertFalse(
                 Arrays.asList(scan.value()).contains(
                         "world.willfrog.alphafrogmicro.common.dao.domestic.index"),
-                "编排服务必须扫描指数服务里的申万行业成员表接口，否则行情工具启动失败");
+                "需求 09 起申万行业查询改走场内资产服务的 Dubbo 接口，编排服务不应再扫描旧指数服务的 DAO 包");
     }
 
     @Test

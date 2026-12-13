@@ -7,11 +7,10 @@
 # 这台机器上跑的基础设施容器：
 #   - redis / rabbitmq：给部署单拉起的业务容器用（地址走各服务环境文件，
 #     指向本机可路由地址的 6379/5672）。
-#   - meilisearch（低配额）：beta 的 domestic-stock 连它（保持默认开启、
+#   - meilisearch（低配额）：beta 的 on-exchange / off-exchange 连它（保持默认开启、
 #     auto-sync 开，从 beta PG 同步，不碰生产索引）。
 #   - qdrant（低配额）：现阶段没有 beta 服务连它，先备着；将来把
-#     index/fund/listed-asset/external-info 四个回落服务拉到 beta 测新功能时
-#     直接连本地。
+#     off-exchange/external-info 两个回落服务拉到 beta 测新功能时直接连本地。
 #   - otel-collector：采 beta 本地日志文件转发生产 victorialogs（导出地址经
 #     AF_OTEL_VICTORIALOGS_ENDPOINT 指生产机，值在 .env，本文件不写 IP）。
 #
@@ -21,7 +20,7 @@
 #     本文件与 .env 均不写 IP）。生产 Nacos 需发布 8848+9848 并对 Beta 放行。
 #   - postgres：用宿主机已有的 PG，容器经 host.docker.internal 访问；
 #     宿主 PG 需要 listen_addresses 覆盖 docker 网段，pg_hba 放行 172.16.0.0/12。
-#   - 业务服务（frontend/agent/admin/portfolio/stock/fetch/沙箱两件套）：
+#   - 业务服务（frontend/agent/admin/portfolio/on-exchange/off-exchange/fetch/沙箱两件套）：
 #     由宿主机编排器（接待命令 af-beta）按当前 Beta 部署文档拉起，
 #     编排器本身也是宿主机进程（运行方式见 deploy/beta/），不进本文件。
 #     仓库内 Java 模块 betaDeploymentController 已删除。

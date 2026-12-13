@@ -26,8 +26,10 @@ import world.willfrog.agent.tools.market.advanced.AdvancedSearchEngine;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchException;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
-import world.willfrog.alphafrogmicro.common.pojo.domestic.index.SwIndustryMember;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMemberItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersResponse;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.*;
 
@@ -161,8 +163,8 @@ public class MarketDataTools {
     @Autowired(required = false)
     private AgentRunDatasetRegistry agentRunDatasetRegistry;
 
-    /** 申万行业成分 DAO，用于新工具 getStockSwIndustryInfo 及 advanced 行业成分日线拉取。 */
-    private final SwIndustryMemberDao swIndustryMemberDao;
+    /** 申万行业成分查询引用（场内指数日历服务），用于 getStockSwIndustryInfo 及 advanced 行业成分日线拉取。 */
+    private final OnExchangeIndexCalendarService indexCalendarService;
 
     public MarketDataTools(DatasetWriter datasetWriter,
                            DatasetRegistry datasetRegistry,
@@ -180,14 +182,14 @@ public class MarketDataTools {
                            AgentLlmLocalConfigLoader localConfigLoader,
                            AgentLlmProperties llmProperties,
                            ObjectMapper objectMapper,
-                           SwIndustryMemberDao swIndustryMemberDao) {
+                           OnExchangeIndexCalendarService indexCalendarService) {
         this.datasetWriter = datasetWriter;
         this.datasetRegistry = datasetRegistry;
         this.manifestWriter = manifestWriter;
         this.localConfigLoader = localConfigLoader;
         this.llmProperties = llmProperties;
         this.objectMapper = objectMapper;
-        this.swIndustryMemberDao = swIndustryMemberDao;
+        this.indexCalendarService = indexCalendarService;
     }
 
     @Tool
@@ -231,8 +233,8 @@ public class MarketDataTools {
 
     @Tool
     public String getStockSwIndustryInfo(String tsCode) {
-        if (swIndustryMemberDao == null) {
-            return serviceUnavailable("getStockSwIndustryInfo", "SwIndustryMemberDao is not available");
+        if (indexCalendarService == null) {
+            return serviceUnavailable("getStockSwIndustryInfo", "OnExchangeIndexCalendarService is not available");
         }
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> tsCodes = parseBatchValues(tsCode);
@@ -250,9 +252,10 @@ public class MarketDataTools {
     private String getStockSwIndustryInfoSingle(String tsCode) {
         String normalizedTsCode = nvl(tsCode).trim();
         try {
-            List<SwIndustryMember> members = swIndustryMemberDao.getByTsCode(normalizedTsCode);
+            SwIndustryMembersResponse response = indexCalendarService.getSwIndustryMembers(
+                    SwIndustryMembersRequest.newBuilder().setTsCode(normalizedTsCode).build());
             List<Map<String, Object>> items = new ArrayList<>();
-            for (SwIndustryMember member : members) {
+            for (SwIndustryMemberItem member : response.getItemsList()) {
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("l1_code", member.getL1Code());
                 row.put("l1_name", member.getL1Name());
@@ -260,8 +263,9 @@ public class MarketDataTools {
                 row.put("l2_name", member.getL2Name());
                 row.put("l3_code", member.getL3Code());
                 row.put("l3_name", member.getL3Name());
-                row.put("in_date", member.getInDate());
-                row.put("out_date", member.getOutDate());
+                // 纳入/剔除日期在数据库里可空，proto 用 optional 表达；没有值时保持 null，不写成 0
+                row.put("in_date", member.hasInDate() ? member.getInDate() : null);
+                row.put("out_date", member.hasOutDate() ? member.getOutDate() : null);
                 row.put("is_new", member.getIsNew());
                 items.add(row);
             }
@@ -757,13 +761,13 @@ public class MarketDataTools {
                 if ("index_component".equals(condition.getType()) && domesticIndexService == null) {
                     return serviceUnavailable("getExchangeAssetDaily", "Index weight service is not available");
                 }
-                if (!"index_component".equals(condition.getType()) && swIndustryMemberDao == null) {
-                    return serviceUnavailable("getExchangeAssetDaily", "SW industry member DAO is not available");
+                if (!"index_component".equals(condition.getType()) && indexCalendarService == null) {
+                    return serviceUnavailable("getExchangeAssetDaily", "OnExchangeIndexCalendarService is not available");
                 }
             }
 
             AdvancedSearchEngine engine = new AdvancedSearchEngine(
-                    domesticIndexService, domesticListedAssetService, swIndustryMemberDao);
+                    domesticIndexService, domesticListedAssetService, indexCalendarService);
             int maxCodes = resolveMaxParallelQueriesInAdvancedMode();
             List<String> stockCodes = engine.resolveStockCodes(request, maxCodes);
             List<String> upstreamErrors = engine.getUpstreamErrors();
@@ -1625,7 +1629,7 @@ public class MarketDataTools {
             if ("searchIndex".equals(toolName) && request.getAssetType() != null && !request.getAssetType().isBlank()) {
                 log.info("searchIndex advanced ignores unexpected asset_type={}", request.getAssetType());
             }
-            AdvancedSearchEngine engine = new AdvancedSearchEngine(domesticIndexService, domesticListedAssetService, swIndustryMemberDao);
+            AdvancedSearchEngine engine = new AdvancedSearchEngine(domesticIndexService, domesticListedAssetService, indexCalendarService);
             Map<String, Object> dataset = engine.execute(request, resolveMaxParallelQueriesInAdvancedMode());
             String upstreamError = dataset.get("upstream_error") instanceof String s ? s : null;
             String emptyReason = dataset.get("empty_reason") instanceof String s ? s : null;

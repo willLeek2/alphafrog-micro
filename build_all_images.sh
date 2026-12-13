@@ -1,4 +1,6 @@
 bash domesticFetchService/docker_build.sh
+bash onExchangeAssetService/docker_build.sh
+bash offExchangeAssetService/docker_build.sh
 bash domesticFundService/docker_build.sh
 bash domesticIndexService/docker_build.sh
 bash domesticStockService/docker_build.sh

@@ -14,8 +14,8 @@ alphafrog:
         network-subnet: 172.16.0.0/24
         network-gateway: 172.16.0.1
     services:
-      domestic-stock-service:
-        env-file: /etc/alphafrog-beta/services/domestic-stock-service.env
+      on-exchange-asset-service:
+        env-file: /etc/alphafrog-beta/services/on-exchange-asset-service.env
       domestic-fetch-service:
         env-file: /etc/alphafrog-beta/services/domestic-fetch-service.env
         volumes:
@@ -66,14 +66,12 @@ alphafrog:
         java-tool-options: -Xms384m -Xmx512m
         volumes:
           - /var/lib/alphafrog-beta/data/agent-debug-observability:/app/logs/agent-debug-observability
-      # 四个回落生产的服务；Beta 纳入可拉起名单后按需在部署单里出现，缺映射会在
-      # 提交对应服务时报 SERVICE_CONFIG_MISSING。真实 env 文件由 Beta 本机按文档 04 落盘。
-      domestic-index-service:
-        env-file: /etc/alphafrog-beta/services/domestic-index-service.env
-      domestic-fund-service:
-        env-file: /etc/alphafrog-beta/services/domestic-fund-service.env
-      domestic-listed-asset-service:
-        env-file: /etc/alphafrog-beta/services/domestic-listed-asset-service.env
+      # 需求 09 起，原指数/场内资产查询并入 on-exchange-asset-service，原基金查询并入
+      # off-exchange-asset-service；这两个服务与 external-info-service 一起作为回落生产的
+      # 只读服务，Beta 纳入可拉起名单后按需在部署单里出现，缺映射会在提交对应服务时报
+      # SERVICE_CONFIG_MISSING。真实 env 文件由 Beta 本机按文档 04 落盘。
+      off-exchange-asset-service:
+        env-file: /etc/alphafrog-beta/services/off-exchange-asset-service.env
       external-info-service:
         env-file: /etc/alphafrog-beta/services/external-info-service.env
         volumes:

@@ -16,7 +16,7 @@ import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.tools.dataset.DatasetRegistry;
 import world.willfrog.agent.tools.dataset.DatasetWriter;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchException;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundInfoSimpleItem;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundSearchRequest;
@@ -102,7 +102,7 @@ class MarketDataToolsSearchStockFundDailyTest {
         ReflectionTestUtils.setField(tools, "domesticFundService", fundService);
         ReflectionTestUtils.setField(tools, "domesticIndexService", indexService);
         ReflectionTestUtils.setField(tools, "domesticListedAssetService", listedAssetService);
-        ReflectionTestUtils.setField(tools, "swIndustryMemberDao", mock(SwIndustryMemberDao.class));
+        ReflectionTestUtils.setField(tools, "indexCalendarService", mock(OnExchangeIndexCalendarService.class));
     }
 
     @AfterEach
