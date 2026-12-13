@@ -291,6 +291,7 @@ class LangchainArtifactFacadeServiceTest {
         assertEquals(row.getArtifactId(), response.getItems(0).getArtifactId());
         assertEquals("run_output", response.getItems(0).getType());
         assertEquals("chart.csv", response.getItems(0).getName());
+        assertEquals(5L, response.getItems(0).getSizeBytes());
         assertEquals("script-1", response.getItems(1).getArtifactId());
         assertEquals("python_script", response.getItems(1).getType());
     }
@@ -322,6 +323,53 @@ class LangchainArtifactFacadeServiceTest {
         verify(artifactService, never()).loadArtifact(any(), anyBoolean(), anyString());
         verify(artifactService, never()).loadArtifactForParts(any(), anyBoolean(), anyString());
         verifyNoMoreInteractions(artifactService);
+    }
+
+    @Test
+    void listAndDownloadRewriteGarbledRunOutputNamesAndKeepIdentity() throws Exception {
+        AgentRun run = runWithArtifactsEnabled();
+        when(readService.requireReadableRun("r1", "u1")).thenReturn(run);
+        AgentRunArtifact first = tableRow("550e8400-e29b-41d4-a716-446655440000.png", new byte[] {1, 2, 3});
+        AgentRunArtifact second = tableRow("chart.png", new byte[] {4, 5}).toBuilder()
+                .artifactId(AgentRunArtifact.stableArtifactId("r1", "task-2", "chart.png"))
+                .taskId("task-2")
+                .relativePath("run_output/r1/task-2/chart.png")
+                .producedAt(OffsetDateTime.parse("2026-12-09T12:00:01Z"))
+                .id(2L)
+                .build();
+        AgentRunArtifact third = tableRow("chart.png", new byte[] {6}).toBuilder()
+                .artifactId(AgentRunArtifact.stableArtifactId("r1", "task-3", "chart.png"))
+                .taskId("task-3")
+                .relativePath("run_output/r1/task-3/chart.png")
+                .producedAt(OffsetDateTime.parse("2026-12-09T12:00:02Z"))
+                .id(3L)
+                .build();
+        when(runArtifactMapper.listByRunId("r1")).thenReturn(List.of(third, second, first));
+        when(artifactService.listArtifacts(run, false, true)).thenReturn(List.of());
+        Path root = Files.createTempDirectory("run-output-garbled");
+        when(storagePaths.artifactRoot()).thenReturn(root);
+        Path file = root.resolve(first.getRelativePath());
+        Files.createDirectories(file.getParent());
+        Files.write(file, new byte[] {1, 2, 3});
+        when(runArtifactMapper.findByArtifactId(first.getArtifactId())).thenReturn(first);
+
+        var listed = service.listArtifacts(ListAgentArtifactsRequest.newBuilder()
+                .setId("r1")
+                .setUserId("u1")
+                .build());
+        assertEquals(3, listed.getItemsCount());
+        assertEquals("分析图表_1.png", listed.getItems(2).getName());
+        assertEquals("chart.png", listed.getItems(1).getName());
+        assertEquals("chart_2.png", listed.getItems(0).getName());
+        assertEquals(3L, listed.getItems(2).getSizeBytes());
+        assertEquals("image/png", listed.getItems(2).getContentType());
+
+        var downloaded = service.downloadArtifact(DownloadAgentArtifactRequest.newBuilder()
+                .setUserId("u1")
+                .setArtifactId(first.getArtifactId())
+                .build());
+        assertEquals("分析图表_1.png", downloaded.getFilename());
+        assertEquals(first.getArtifactId(), downloaded.getArtifactId());
     }
 
     private static AgentRunArtifact tableRow(String filename, byte[] body) {

@@ -93,6 +93,61 @@ COPY runtime/ /opt/alphafrog/build/runtime/
 # Non-zero exit aborts the build.
 RUN python -m pip install --no-cache-dir /opt/alphafrog/build/runtime
 
+# CJK fonts + matplotlibrc overlay (sandbox chart rendering). Hex colors in
+# the overlay omit '#' because matplotlibrc treats an unquoted '#' as comment.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends fonts-noto-cjk fontconfig; \
+    fc-cache -f; \
+    rm -rf /var/lib/apt/lists/*
+COPY runtime-config/matplotlibrc /opt/alphafrog/build/matplotlibrc
+RUN set -eux; \
+    mplrc="$(python -c 'import matplotlib, os; print(os.path.join(matplotlib.get_data_path(), "matplotlibrc"))')"; \
+    printf '\n' >> "${mplrc}"; \
+    cat /opt/alphafrog/build/matplotlibrc >> "${mplrc}"
+
+# Dedicated UNPRIVILEGED sandbox identity, created in phase 1 so font-cache
+# warmup and the post-build smoke gate can run as uid 10000 / gid 10001.
+# Phase 2 repeats this step idempotently (getent group / id then create).
+RUN set -eux; \
+    getent group alphafrog-sandbox >/dev/null || groupadd --gid 10001 alphafrog-sandbox; \
+    id alphafrog-sandbox >/dev/null 2>&1 || useradd --uid 10000 --gid 10001 --home-dir /sandbox --no-create-home \
+        --shell /usr/sbin/nologin alphafrog-sandbox
+
+# Warm the matplotlib font cache as the sandbox user (HOME=/sandbox). Fail
+# the build if Noto Sans CJK SC cannot be resolved without falling back.
+USER alphafrog-sandbox
+RUN HOME=/sandbox python - <<'PY'
+import os
+import sys
+import matplotlib
+matplotlib.use("Agg")
+from matplotlib import font_manager
+
+font_manager._load_fontmanager(try_read_cache=False)
+names = {entry.name for entry in font_manager.fontManager.ttflist}
+path = font_manager.findfont(
+    font_manager.FontProperties(family="Noto Sans CJK SC"),
+    fallback_to_default=False,
+)
+basename = os.path.basename(path) if path else ""
+cjk_ok = "Noto Sans CJK SC" in names or "NotoSansCJK" in basename or "NotoSansCJKsc" in basename.lower()
+if not path or not cjk_ok:
+    noto = sorted(name for name in names if "Noto" in name or "CJK" in name)
+    print(
+        "ERROR: Noto Sans CJK SC not resolved; path=%r Noto/CJK names=%r"
+        % (path, noto),
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+print("matplotlib font warmup: %s" % path)
+PY
+USER root
+RUN set -eux; \
+    cache_dir="$(HOME=/sandbox python -c 'import matplotlib; print(matplotlib.get_cachedir())')"; \
+    mkdir -p "${cache_dir}"; \
+    chown -R 10000:10001 "${cache_dir}"
+
 # Post-build gate helpers. docker_build.sh invokes them via `docker run`
 # against this stage: smoke gate under BOTH interpreters (system python and
 # the compat venv), then the actual-inventory query (R2-1/R2-2).
@@ -207,12 +262,14 @@ LABEL com.alphafrog.runtime="true" \
 # numeric IDs, both NON-zero:
 #   user  alphafrog-sandbox  uid 10000
 #   group alphafrog-sandbox  gid 10001
-# The image itself keeps the default USER unset (build-time steps need root);
+# The image itself keeps the default USER as root (phase 1 switched to
+# alphafrog-sandbox only for font-cache warmup, then back to root);
 # the service passes --user at container creation, so nothing inside a
 # running sandbox container ever executes as root.
+# Idempotent: phase 1 already created this user; rebuilds must not fail.
 RUN set -eux; \
-    groupadd --gid 10001 alphafrog-sandbox; \
-    useradd --uid 10000 --gid 10001 --home-dir /sandbox --no-create-home \
+    getent group alphafrog-sandbox >/dev/null || groupadd --gid 10001 alphafrog-sandbox; \
+    id alphafrog-sandbox >/dev/null 2>&1 || useradd --uid 10000 --gid 10001 --home-dir /sandbox --no-create-home \
         --shell /usr/sbin/nologin alphafrog-sandbox
 
 # Bake the inventory-VERIFIED library-set.json (Spec §12 + R2-2): the SAME

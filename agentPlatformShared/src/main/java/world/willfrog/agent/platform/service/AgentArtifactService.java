@@ -6,6 +6,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import world.willfrog.agent.platform.artifact.AgentRunArtifact;
+import world.willfrog.agent.platform.artifact.ArtifactFilenameSanitizer;
 import world.willfrog.agent.platform.artifact.PersistentArtifactMeta;
 import world.willfrog.agent.platform.artifact.PersistentArtifactRegistry;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -23,6 +25,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -151,10 +154,40 @@ public class AgentArtifactService {
         if (runId.isBlank()) {
             return List.of();
         }
+        List<PendingListItem> pending = collectPending(
+                run, isAdmin, allowLazyRegistration, !allowLazyRegistration);
+        Map<String, String> names = displayNamesForPending(pending);
+        List<RankedArtifact> ranked = new ArrayList<>(pending.size());
+        for (PendingListItem item : pending) {
+            ranked.add(new RankedArtifact(toMessage(runId,
+                    item.meta().getArtifactId(), item.meta().getArtifactType(),
+                    names.get(item.meta().getArtifactId()),
+                    item.metaJson(), item.createdAtMillis(), item.expiresAtMillis(),
+                    item.sizeBytes()), item.createdAtMillis()));
+        }
+        ranked.sort((a, b) -> Long.compare(b.createdAtMillis(), a.createdAtMillis()));
+        List<AgentArtifactMessage> result = new ArrayList<>(ranked.size());
+        for (RankedArtifact item : ranked) {
+            result.add(item.message());
+        }
+        return result;
+    }
+
+    /**
+     * 收集当前可见制品。排序按创建时间升序，时间相同再按制品编号，保证列表和下载用同一套展示名。
+     */
+    private List<PendingListItem> collectPending(AgentRun run,
+                                                 boolean isAdmin,
+                                                 boolean allowLazyRegistration,
+                                                 boolean diagnosticNoTouch) {
+        String runId = run == null || run.getId() == null ? "" : run.getId();
+        if (runId.isBlank()) {
+            return List.of();
+        }
         String userId = run.getUserId();
 
         List<EventDerivedCandidate> candidates = buildEventCandidates(
-                run, isAdmin, !allowLazyRegistration);
+                run, isAdmin, diagnosticNoTouch);
         // 诊断读取关闭惰性注册时也必须关闭幽灵索引 ZREM，保证 Redis 严格只读。
         List<PersistentArtifactMeta> listed = artifactRegistry.listByRunId(
                 runId, allowLazyRegistration);
@@ -170,7 +203,7 @@ public class AgentArtifactService {
                     candidate);
         }
 
-        List<RankedArtifact> ranked = new ArrayList<>();
+        List<PendingListItem> pending = new ArrayList<>();
         for (PersistentArtifactMeta meta : listed) {
             if (!PersistentArtifactRegistry.matchesOwnerStrict(meta, runId, userId)) {
                 continue;
@@ -189,25 +222,35 @@ public class AgentArtifactService {
                 if (isExpired(expiresAtMillis)) {
                     continue;
                 }
-                ranked.add(new RankedArtifact(toMessage(runId,
-                        meta.getArtifactId(), meta.getArtifactType(), candidate.displayName(),
+                pending.add(new PendingListItem(meta, candidate, candidate.displayName(),
                         writeJson(buildEventDerivedMetaJson(candidate, isAdmin)),
-                        createdAtMillis, expiresAtMillis), createdAtMillis));
+                        createdAtMillis, expiresAtMillis,
+                        sizeBytesOf(meta, candidate)));
             } else {
                 long createdAtMillis = meta.getCreatedAtMillis() == null ? 0L : meta.getCreatedAtMillis();
                 long expiresAtMillis = meta.getExpiresAtMillis() == null ? 0L : meta.getExpiresAtMillis();
-                ranked.add(new RankedArtifact(toMessage(runId,
-                        meta.getArtifactId(), meta.getArtifactType(), displayNameOf(meta),
+                pending.add(new PendingListItem(meta, null, displayNameOf(meta),
                         writeJson(buildRegistryMetaJson(meta, isAdmin)),
-                        createdAtMillis, expiresAtMillis), createdAtMillis));
+                        createdAtMillis, expiresAtMillis,
+                        sizeBytesOf(meta, null)));
             }
         }
-        ranked.sort((a, b) -> Long.compare(b.createdAtMillis(), a.createdAtMillis()));
-        List<AgentArtifactMessage> result = new ArrayList<>(ranked.size());
-        for (RankedArtifact item : ranked) {
-            result.add(item.message());
+        pending.sort(Comparator.comparingLong(PendingListItem::createdAtMillis)
+                .thenComparing(item -> item.meta().getArtifactId(),
+                        Comparator.nullsLast(String::compareTo)));
+        return pending;
+    }
+
+    private static Map<String, String> displayNamesForPending(List<PendingListItem> pending) {
+        ArtifactFilenameSanitizer.Sequence sequence = new ArtifactFilenameSanitizer.Sequence();
+        Set<String> usedNames = new LinkedHashSet<>();
+        Map<String, String> names = new LinkedHashMap<>();
+        for (PendingListItem item : pending) {
+            String display = ArtifactFilenameSanitizer.uniquify(
+                    ArtifactFilenameSanitizer.toDisplayName(item.name(), sequence), usedNames);
+            names.put(item.meta().getArtifactId(), display);
         }
-        return result;
+        return names;
     }
 
     /**
@@ -272,20 +315,23 @@ public class AgentArtifactService {
             if (!PersistentArtifactRegistry.matchesOwnerStrict(meta, runId, userId)) {
                 throw new IllegalArgumentException("artifact not found");
             }
-            String filename;
+            boolean diagnosticRead = isAdmin || diagnosticNoTouch;
+            List<PendingListItem> pending = collectPending(run, isAdmin, false, diagnosticRead);
+            Map<String, String> names = displayNamesForPending(pending);
             if (EVENT_DERIVED_TYPES.contains(meta.getArtifactType())) {
-                EventDerivedCandidate candidate =
-                        findCandidate(run, isAdmin, meta.getArtifactType(), meta.getLogicalId(),
-                                isAdmin || diagnosticNoTouch);
-                if (candidate == null) {
+                boolean visible = pending.stream()
+                        .anyMatch(item -> artifactId.equals(item.meta().getArtifactId()));
+                if (!visible) {
                     throw new IllegalArgumentException("artifact not found");
                 }
-                filename = candidate.displayName();
             } else {
                 Long expiresAtMillis = meta.getExpiresAtMillis();
                 if (expiresAtMillis != null && System.currentTimeMillis() > expiresAtMillis) {
                     throw new IllegalArgumentException("artifact not found");
                 }
+            }
+            String filename = names.get(meta.getArtifactId());
+            if (filename == null || filename.isBlank()) {
                 filename = displayNameOf(meta);
             }
             byte[] bytes = readRegistryArtifact(meta, enforceDownloadMaxBytes, diagnosticNoTouch);
@@ -314,6 +360,9 @@ public class AgentArtifactService {
         List<AgentRunEvent> events = diagnosticNoTouch
                 ? eventService.listByRunIdFromDatabase(run.getId())
                 : eventService.listByRunId(run.getId());
+        if (events == null) {
+            events = List.of();
+        }
         ParsedEvents parsed = parseEvents(events);
 
         List<PythonInvocation> selectedInvocations = selectInvocations(parsed.invocations(), isAdmin);
@@ -336,10 +385,11 @@ public class AgentArtifactService {
             extras.put("source", invocation.source());
             extras.put("seq", invocation.seq());
             extras.put("success", invocation.success());
+            String rawScriptName = sanitizeFileName(invocation.ref()) + ".py";
             candidates.add(new EventDerivedCandidate(
                     TYPE_PYTHON_SCRIPT,
                     invocation.ref(),
-                    sanitizeFileName(invocation.ref()) + ".py",
+                    ArtifactFilenameSanitizer.displayNameForPythonScript(rawScriptName, invocation.seq()),
                     createdAtMillis,
                     invocation.code(),
                     null,
@@ -347,6 +397,7 @@ public class AgentArtifactService {
         }
 
         Path datasetRoot = storagePaths.datasetRoot();
+        ArtifactFilenameSanitizer.Sequence datasetNames = new ArtifactFilenameSanitizer.Sequence();
         for (String datasetId : selectedDatasetIds) {
             if (datasetId == null || datasetId.isBlank()) {
                 continue;
@@ -355,7 +406,7 @@ public class AgentArtifactService {
             if (!datasetDir.startsWith(datasetRoot)) {
                 continue;
             }
-            addDatasetFileCandidates(candidates, run.getId(), datasetId, datasetDir, isAdmin);
+            addDatasetFileCandidates(candidates, run.getId(), datasetId, datasetDir, isAdmin, datasetNames);
         }
         return candidates;
     }
@@ -364,7 +415,8 @@ public class AgentArtifactService {
                                           String runId,
                                           String datasetId,
                                           Path datasetDir,
-                                          boolean isAdmin) {
+                                          boolean isAdmin,
+                                          ArtifactFilenameSanitizer.Sequence datasetNames) {
         try {
             if (!Files.exists(datasetDir) || !Files.isDirectory(datasetDir)) {
                 return;
@@ -391,7 +443,7 @@ public class AgentArtifactService {
                                 candidates.add(new EventDerivedCandidate(
                                         kind.type(),
                                         canonicalDatasetArtifactRef(datasetId, fileName, kind.type()),
-                                        fileName,
+                                        ArtifactFilenameSanitizer.toDisplayName(fileName, datasetNames),
                                         createdAtMillis,
                                         null,
                                         file,
@@ -609,19 +661,22 @@ public class AgentArtifactService {
                                            String name,
                                            String metaJson,
                                            long createdAtMillis,
-                                           long expiresAtMillis) {
-        return AgentArtifactMessage.newBuilder()
+                                           long expiresAtMillis,
+                                           Long sizeBytes) {
+        AgentArtifactMessage.Builder builder = AgentArtifactMessage.newBuilder()
                 .setArtifactId(artifactId)
                 .setType(type)
                 .setName(name)
-                // 014-new-03：run_output 按文件名后缀推断 contentType，name 即登记条目的
-                // 展示名（收割注册时固定填原文件名），其余类型忽略文件名。
+                // run_output 按文件名后缀推断 contentType；name 是对外展示名。
                 .setContentType(contentTypeFor(type, name))
                 .setUrl("/api/agent/runs/" + runId + "/artifacts/" + artifactId + "/download")
                 .setMetaJson(metaJson)
                 .setCreatedAt(formatTime(toOffsetDateTime(createdAtMillis)))
-                .setExpiresAtMillis(expiresAtMillis)
-                .build();
+                .setExpiresAtMillis(expiresAtMillis);
+        if (sizeBytes != null && sizeBytes >= 0) {
+            builder.setSizeBytes(sizeBytes);
+        }
+        return builder.build();
     }
 
     private static String contentTypeFor(String artifactType) {
@@ -651,19 +706,32 @@ public class AgentArtifactService {
         }
     }
 
-    /** run_output 的文件名后缀 → contentType；未知后缀按通用二进制流兜底。 */
+    /** run_output 的文件名后缀 → contentType；与入库时 {@link AgentRunArtifact#contentTypeForFilename} 同一套映射。 */
     private static String runOutputContentType(String fileName) {
-        String name = fileName == null ? "" : fileName.toLowerCase(java.util.Locale.ROOT);
-        if (name.endsWith(".csv")) {
-            return "text/csv";
+        return AgentRunArtifact.contentTypeForFilename(fileName);
+    }
+
+    private Long sizeBytesOf(PersistentArtifactMeta meta, EventDerivedCandidate candidate) {
+        if (candidate != null && TYPE_PYTHON_SCRIPT.equals(candidate.type())
+                && candidate.scriptContent() != null) {
+            return (long) candidate.scriptContent().getBytes(StandardCharsets.UTF_8).length;
         }
-        if (name.endsWith(".json")) {
-            return "application/json";
+        if (meta != null && meta.getSizeBytes() != null && meta.getSizeBytes() >= 0) {
+            return meta.getSizeBytes();
         }
-        if (name.endsWith(".xlsx")) {
-            return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        if (meta == null || meta.getPath() == null || meta.getPath().isBlank()) {
+            return null;
         }
-        return "application/octet-stream";
+        try {
+            Path path = Path.of(meta.getPath());
+            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                return Files.size(path);
+            }
+        } catch (Exception e) {
+            log.warn("read artifact size failed: artifactId={}, err={}",
+                    meta.getArtifactId(), e.getMessage());
+        }
+        return null;
     }
 
     private static String displayNameOf(PersistentArtifactMeta meta) {
@@ -1385,6 +1453,15 @@ public class AgentArtifactService {
 
     /** list 排序辅助：createdAt 降序（与降级前一致）。 */
     private record RankedArtifact(AgentArtifactMessage message, long createdAtMillis) {
+    }
+
+    private record PendingListItem(PersistentArtifactMeta meta,
+                                   EventDerivedCandidate candidate,
+                                   String name,
+                                   String metaJson,
+                                   long createdAtMillis,
+                                   long expiresAtMillis,
+                                   Long sizeBytes) {
     }
 
     private static class MutableInvocation {

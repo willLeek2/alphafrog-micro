@@ -28,10 +28,14 @@ method identities, not secrets; diagnostics stay within §18 discipline
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
+import re
 import sys
+import warnings
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 # Frozen distribution metadata (Spec §6 / Spec §12 R2-1).
@@ -283,6 +287,76 @@ def verify_metric_functions(module: Any) -> List[str]:
     return problems
 
 
+MPL_SMOKE_DIR = "/tmp/alphafrog-mpl-smoke"
+MPL_SMOKE_MIN_BYTES = 256
+_GLYPH_MISSING_RE = re.compile(
+    r"glyph.*missing|missing from font|does not have a glyph",
+    re.IGNORECASE,
+)
+
+
+def verify_matplotlib_chart_smoke() -> List[str]:
+    """Write a Chinese-title chart as png/jpg; called only from ``main()``.
+
+    Host unit tests drive ``verify_runtime_metadata`` without fonts; this
+    helper is intentionally not used there. ``docker_build.sh`` runs the
+    smoke script as uid 10000 / gid 10001.
+    """
+    problems: List[str] = []
+    import matplotlib  # noqa: PLC0415 -- image-only chart smoke
+
+    matplotlib.use("Agg")
+
+    def _dpi_value(raw: Any) -> Any:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return raw
+
+    if _dpi_value(matplotlib.rcParams["figure.dpi"]) != 240:
+        problems.append(
+            "figure.dpi is %r, expected 240" % matplotlib.rcParams["figure.dpi"]
+        )
+    if _dpi_value(matplotlib.rcParams["savefig.dpi"]) != 240:
+        problems.append(
+            "savefig.dpi is %r, expected 240" % matplotlib.rcParams["savefig.dpi"]
+        )
+    if matplotlib.rcParams["axes.unicode_minus"] is True:
+        problems.append("axes.unicode_minus is True, expected False")
+    if problems:
+        return problems
+
+    import matplotlib.pyplot as plt  # noqa: PLC0415 -- after Agg + rc checks
+
+    os.makedirs(MPL_SMOKE_DIR, exist_ok=True)
+    png_path = os.path.join(MPL_SMOKE_DIR, "smoke.png")
+    jpg_path = os.path.join(MPL_SMOKE_DIR, "smoke.jpg")
+    stderr_buf = io.StringIO()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with contextlib.redirect_stderr(stderr_buf):
+            fig, ax = plt.subplots()
+            ax.plot([0, 1, 2], [1.0, -1.5, 0.25], label="累计收益")
+            ax.set_title("中文标题测试")
+            ax.legend()
+            fig.savefig(png_path)
+            fig.savefig(jpg_path)
+            plt.close(fig)
+    combined = stderr_buf.getvalue() + "\n" + "\n".join(
+        str(item.message) for item in caught
+    )
+    if _GLYPH_MISSING_RE.search(combined):
+        problems.append("glyph missing warning: %s" % combined.strip())
+    for path in (png_path, jpg_path):
+        if not os.path.isfile(path):
+            problems.append("chart file missing: %s" % path)
+            continue
+        size = os.path.getsize(path)
+        if size < MPL_SMOKE_MIN_BYTES:
+            problems.append("chart file tiny (%d bytes): %s" % (size, path))
+    return problems
+
+
 def load_installed_metadata() -> Tuple[Any, Any, Optional[Dict[str, Any]], Any]:
     """Import the installed distribution and collect the smoke inputs.
 
@@ -358,10 +432,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("smoke FAILED:   - %s" % problem, file=sys.stderr)
         return 1
 
+    # Chart smoke runs only here (not in verify_runtime_metadata) so host
+    # unit tests stay font-free. docker_build.sh invokes this script as
+    # uid 10000.
+    chart_problems = verify_matplotlib_chart_smoke()
+    if chart_problems:
+        print(
+            "smoke FAILED [%s]: %d matplotlib problem(s):"
+            % (interpreter, len(chart_problems)),
+            file=sys.stderr,
+        )
+        for problem in chart_problems:
+            print("smoke FAILED:   - %s" % problem, file=sys.stderr)
+        return 1
+
     print(
         "smoke OK [%s]: alphafrog_finance %s (apiVersion %s), %d/%d frozen "
         "method specs verbatim, %d metric functions, %d preinstalled "
-        "platform scripts verified"
+        "platform scripts verified, matplotlib chart smoke wrote png/jpg"
         % (
             interpreter,
             version,

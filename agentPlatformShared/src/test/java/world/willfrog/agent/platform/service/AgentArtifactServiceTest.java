@@ -173,6 +173,26 @@ class AgentArtifactServiceTest {
                 dataset.getUrl());
     }
 
+    @Test
+    void loadArtifact_shouldUseSameUniquifiedNameAsList() throws Exception {
+        PersistentArtifactRegistration first = registry.registerExplicit(
+                "run-1", "u1", "report", "rep-a", "data.json", "{\"a\":1}", 6);
+        PersistentArtifactRegistration second = registry.registerExplicit(
+                "run-1", "u1", "report", "rep-b", "data.json", "{\"b\":2}", 6);
+        when(eventService.listByRunId("run-1")).thenReturn(List.of());
+
+        AgentRun run = run("run-1", "u1");
+        List<AgentArtifactMessage> listed = service.listArtifacts(run, false);
+        String firstListName = findById(listed, first.getArtifactId()).getName();
+        String secondListName = findById(listed, second.getArtifactId()).getName();
+
+        assertEquals(Set.of("data.json", "data_2.json"), Set.of(firstListName, secondListName));
+        assertEquals(firstListName, service.loadArtifact(run, false, first.getArtifactId()).filename());
+        assertEquals(secondListName, service.loadArtifact(run, false, second.getArtifactId()).filename());
+        assertEquals(secondListName,
+                service.loadArtifactForParts(run, false, second.getArtifactId()).filename());
+    }
+
     // ===== ② 惰性幂等注册（含原 TODO 事件流 DTO 契约） =====
 
     @Test
@@ -217,6 +237,7 @@ class AgentArtifactServiceTest {
         PersistentArtifactMeta scriptMeta = registry.find(script.getArtifactId()).orElseThrow();
         assertFalse(Boolean.TRUE.equals(scriptMeta.getExternal()));
         assertEquals("print(1)", registry.readContent(script.getArtifactId()));
+        assertTrue(script.getSizeBytes() > 0, "python_script 列表必须返回字节大小");
         PersistentArtifactMeta csvMeta = registry.find(findId(first, "dataset_csv")).orElseThrow();
         assertTrue(Boolean.TRUE.equals(csvMeta.getExternal()));
         assertFalse(Boolean.TRUE.equals(csvMeta.getCleanupPath()), "引用制品：清理不动底层文件");

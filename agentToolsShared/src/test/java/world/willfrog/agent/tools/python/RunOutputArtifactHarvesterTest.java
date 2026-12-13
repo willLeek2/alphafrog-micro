@@ -147,6 +147,35 @@ class RunOutputArtifactHarvesterTest {
     }
 
     @Test
+    void harvestRegistersReadableDisplayNameAndKeepsOriginalFilenameIdentity() throws Exception {
+        Path root = Files.createTempDirectory("harvest-garbled");
+        PersistentArtifactRegistry registry = mock(PersistentArtifactRegistry.class);
+        AgentStoragePaths paths = mock(AgentStoragePaths.class);
+        AgentRunArtifactPersister persister = mock(AgentRunArtifactPersister.class);
+        when(paths.artifactRoot()).thenReturn(root);
+        when(registry.registerExternalIdempotent(
+                anyString(), anyString(), anyString(), anyString(), anyString(), any(Path.class), anyLong()))
+                .thenReturn(PersistentArtifactRegistration.builder().artifactId("run_output:redis").build());
+        when(persister.persist(any())).thenAnswer(invocation -> invocation.getArgument(0));
+        wireHarvester(registry, paths, persister);
+
+        byte[] raw = "png".getBytes(StandardCharsets.UTF_8);
+        String original = "550e8400-e29b-41d4-a716-446655440000.png";
+        harvester.harvest("run-g", "u1", collectedResult("task-g", original, raw));
+
+        org.mockito.ArgumentCaptor<AgentRunArtifact> captor =
+                org.mockito.ArgumentCaptor.forClass(AgentRunArtifact.class);
+        verify(persister).persist(captor.capture());
+        assertEquals(original, captor.getValue().getFilename());
+        assertEquals(AgentRunArtifact.stableArtifactId("run-g", "task-g", original),
+                captor.getValue().getArtifactId());
+        assertEquals("image/png", captor.getValue().getContentType());
+        verify(registry).registerExternalIdempotent(
+                eq("run-g"), eq("u1"), eq("run_output"), eq("task-g/" + original),
+                eq("分析图表_1.png"), any(Path.class), anyLong());
+    }
+
+    @Test
     void harvestSucceedsWhenTableWriteFails() throws Exception {
         Path root = Files.createTempDirectory("harvest-fail-root");
         PersistentArtifactRegistry registry = mock(PersistentArtifactRegistry.class);
@@ -165,7 +194,7 @@ class RunOutputArtifactHarvesterTest {
         assertTrue(Files.isRegularFile(root.resolve("run_output/run-2/task-2/plot.csv")));
         verify(registry).registerExternalIdempotent(
                 eq("run-2"), eq("u1"), eq("run_output"), eq("task-2/plot.csv"),
-                eq("plot.csv"), any(Path.class), anyLong());
+                eq("数据表格_1.csv"), any(Path.class), anyLong());
         verify(persister).persist(any());
         String warn = appender.list.stream()
                 .map(ILoggingEvent::getFormattedMessage)

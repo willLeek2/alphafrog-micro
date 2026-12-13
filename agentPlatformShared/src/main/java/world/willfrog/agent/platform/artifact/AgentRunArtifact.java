@@ -46,7 +46,7 @@ public class AgentRunArtifact {
         return TYPE_RUN_OUTPUT + ":" + sha256Hex(identity.getBytes(StandardCharsets.UTF_8));
     }
 
-    /** 按文件名后缀推断内容类型；未知后缀按通用二进制流。 */
+    /** 按小写后缀推断媒体类型；未知后缀按通用二进制流。 */
     public static String contentTypeForFilename(String fileName) {
         String name = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
         if (name.endsWith(".csv")) {
@@ -57,6 +57,27 @@ public class AgentRunArtifact {
         }
         if (name.endsWith(".xlsx")) {
             return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        }
+        if (name.endsWith(".png")) {
+            return "image/png";
+        }
+        if (name.endsWith(".jpg") || name.endsWith(".jpeg")) {
+            return "image/jpeg";
+        }
+        if (name.endsWith(".svg")) {
+            return "image/svg+xml";
+        }
+        if (name.endsWith(".py")) {
+            return "text/x-python";
+        }
+        if (name.endsWith(".md")) {
+            return "text/markdown";
+        }
+        if (name.endsWith(".txt")) {
+            return "text/plain";
+        }
+        if (name.endsWith(".pdf")) {
+            return "application/pdf";
         }
         return "application/octet-stream";
     }

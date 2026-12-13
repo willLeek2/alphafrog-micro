@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.artifact.AgentRunArtifact;
 import world.willfrog.agent.platform.artifact.AgentRunArtifactPersister;
+import world.willfrog.agent.platform.artifact.ArtifactFilenameSanitizer;
 import world.willfrog.agent.platform.artifact.PersistentArtifactRegistry;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -113,14 +114,16 @@ public class RunOutputArtifactHarvester {
         Path artifactRoot = agentStoragePaths.artifactRoot().toAbsolutePath().normalize();
         Path taskDir = artifactRoot.resolve(RUN_OUTPUT_ARTIFACT_TYPE).resolve(runId).resolve(taskId);
         String toolCallId = firstNonBlank(AgentContext.getToolCallId(), null);
+        ArtifactFilenameSanitizer.Sequence sequence = new ArtifactFilenameSanitizer.Sequence();
         for (CollectedArtifactFile collected : result.getCollectedArtifactsList()) {
-            harvestOneFile(runId, owner, taskId, toolCallId, collected, artifactRoot, taskDir, ttlHours);
+            harvestOneFile(runId, owner, taskId, toolCallId, collected, artifactRoot, taskDir, ttlHours, sequence);
         }
     }
 
     /** 单个收割文件：解压 → 校验大小与哈希 → 落盘 → 幂等登记 Redis → 写入主库；任一步失败只 warn 跳过该文件，写库失败不影响收割成功。 */
     private void harvestOneFile(String runId, String userId, String taskId, String toolCallId,
-                                CollectedArtifactFile collected, Path artifactRoot, Path taskDir, long ttlHours) {
+                                CollectedArtifactFile collected, Path artifactRoot, Path taskDir, long ttlHours,
+                                ArtifactFilenameSanitizer.Sequence sequence) {
         String filename = collected.getFilename();
         if (!isSafeArtifactFileName(filename)) {
             log.warn("收割产物文件名不是纯文件名（拒绝路径分隔符），跳过: runId={} taskId={} filename={}",
@@ -164,9 +167,10 @@ public class RunOutputArtifactHarvester {
         }
         try {
             // 幂等键 = (runId, type, logicalId, path)：任务重试/重复收割返回同一 artifactId，零重写。
+            String displayName = ArtifactFilenameSanitizer.toDisplayName(filename, sequence);
             persistentArtifactRegistry.registerExternalIdempotent(
                     runId, userId, RUN_OUTPUT_ARTIFACT_TYPE,
-                    taskId + "/" + filename, filename, target, ttlHours);
+                    taskId + "/" + filename, displayName, target, ttlHours);
             log.info("收割产物已登记: runId={} taskId={} filename={} path={} ttlHours={}",
                     runId, taskId, filename, target, ttlHours);
         } catch (Exception registrationFailure) {

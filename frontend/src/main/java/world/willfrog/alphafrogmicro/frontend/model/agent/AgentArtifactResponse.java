@@ -8,6 +8,7 @@ public record AgentArtifactResponse(
         String url,
         String metaJson,
         String createdAt,
-        Long expiresAtMillis
+        Long expiresAtMillis,
+        Long sizeBytes
 ) {
 }

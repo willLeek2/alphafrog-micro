@@ -138,8 +138,7 @@ public class AgentToolsController {
             }
             headers.setContentType(mediaType);
             headers.setContentLength(resp.getContent().size());
-            String filename = resp.getFilename() == null || resp.getFilename().isBlank() ? "artifact.bin" : resp.getFilename();
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
+            ArtifactDownloadHeaders.setAttachment(headers, resp.getFilename());
             return ResponseEntity.ok().headers(headers).body(resp.getContent().toByteArray());
         } catch (RpcException e) {
             log.error("下载 artifact 失败: {}", e.getMessage());

@@ -276,6 +276,7 @@ message AgentArtifactMessage {
   string meta_json = 6;
   string created_at = 7;
   int64 expires_at_millis = 8;
+  int64 size_bytes = 9;
 }
 
 message ListAgentArtifactsRequest {

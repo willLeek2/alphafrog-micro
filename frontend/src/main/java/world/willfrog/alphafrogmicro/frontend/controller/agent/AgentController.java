@@ -1461,7 +1461,7 @@ public class AgentController {
             headers.setContentLength(content.length);
             headers.set(HttpHeaders.CACHE_CONTROL, "no-store");
             headers.set("X-Artifact-Id", nvl(part.getArtifactId()));
-            headers.set("X-Artifact-Filename", nvl(part.getFilename()));
+            ArtifactDownloadHeaders.setFilenameHeader(headers, part.getFilename());
             headers.set("X-Artifact-Content-Type", nvl(part.getContentType()));
             headers.set("X-Artifact-Compression", nvl(part.getCompression()));
             headers.set("X-Artifact-Part-Index", String.valueOf(part.getPartIndex()));
@@ -1510,8 +1510,7 @@ public class AgentController {
             }
             headers.setContentType(mediaType);
             headers.setContentLength(resp.getContent().size());
-            String filename = resp.getFilename() == null || resp.getFilename().isBlank() ? "artifact.bin" : resp.getFilename();
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"");
+            ArtifactDownloadHeaders.setAttachment(headers, resp.getFilename());
             return ResponseEntity.ok().headers(headers).body(resp.getContent().toByteArray());
         } catch (RpcException e) {
             log.error("下载 artifact 失败: runId={}, artifactId={}, err={}", runId, artifactId, e.getMessage());
@@ -1805,7 +1804,8 @@ public class AgentController {
                     a.getUrl(),
                     emptyToNull(metaJson),
                     emptyToNull(a.getCreatedAt()),
-                    a.getExpiresAtMillis() <= 0 ? null : a.getExpiresAtMillis()
+                    a.getExpiresAtMillis() <= 0 ? null : a.getExpiresAtMillis(),
+                    a.getSizeBytes() < 0 ? null : a.getSizeBytes()
             ));
         }
         return items;
@@ -1846,6 +1846,7 @@ public class AgentController {
         item.put("parts_url", AGENT_RUNS + "/" + runId + "/artifacts/" + artifact.artifactId() + "/parts");
         item.put("created_at", artifact.createdAt());
         item.put("expires_at_millis", artifact.expiresAtMillis());
+        item.put("size_bytes", artifact.sizeBytes());
         Object meta = parseOutboundJson(artifact.metaJson(), AgentExternalObservabilityMapper.View.ADMIN);
         item.put("meta", meta == null ? Map.of() : meta);
         return item;

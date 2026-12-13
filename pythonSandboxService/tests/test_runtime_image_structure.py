@@ -197,12 +197,16 @@ class TestChildIndexUserContract(unittest.TestCase):
         self.assertNotEqual(uid, 0, "contract user must NOT be root")
         self.assertNotEqual(gid, 0, "contract group must NOT be root")
         self.assertEqual((uid, gid), (10000, 10001))
-        # The image must NOT switch its default USER: build-time steps
-        # need root; the service passes the unprivileged user at
-        # container creation (docker --user) instead.
-        self.assertIsNone(
-            re.search(r"^USER\s", text, re.MULTILINE),
-            "image default USER must stay root",
+        # Font-cache warmup switches USER to alphafrog-sandbox then back to
+        # root so the image default USER stays root; the service still
+        # passes the unprivileged user at container creation (docker --user).
+        user_lines = [
+            line for line in text.splitlines() if re.match(r"^USER\s", line)
+        ]
+        self.assertEqual(
+            user_lines,
+            ["USER alphafrog-sandbox", "USER root"],
+            "warmup may switch USER to alphafrog-sandbox, then must return to root",
         )
 
     def test_compose_python_sandbox_service_carries_child_user_env(self):
