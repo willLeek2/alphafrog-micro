@@ -41,6 +41,30 @@ public interface StockInfoDao {
     @Cacheable(value = "stockInfoCache", key = "'stock:info:' + #tsCode + ':' + #limit + ':' + #offset", cacheManager = "stockInfoCacheManager")
     List<StockInfo> getStockInfoByTsCode(@Param("tsCode") String tsCode, @Param("limit") int limit, @Param("offset") int offset);
 
+    @Select("SELECT * FROM alphafrog_stock_info WHERE ts_code like CONCAT('%', #{tsCode}, '%') LIMIT #{limit} OFFSET #{offset}")
+    @Results({
+            @Result(column = "id", property = "stockInfoId"),
+            @Result(column = "ts_code", property = "tsCode"),
+            @Result(column = "symbol", property = "symbol"),
+            @Result(column = "name", property = "name"),
+            @Result(column = "area", property = "area"),
+            @Result(column = "industry", property = "industry"),
+            @Result(column = "fullname", property = "fullName"),
+            @Result(column = "enname", property = "enName"),
+            @Result(column = "cnspell", property = "cnspell"),
+            @Result(column = "market", property = "market"),
+            @Result(column = "exchange", property = "exchange"),
+            @Result(column = "curr_type", property = "currType"),
+            @Result(column = "list_status", property = "listStatus"),
+            @Result(column = "list_date", property = "listDate"),
+            @Result(column = "delist_date", property = "delistDate"),
+            @Result(column = "is_hs", property = "isHs"),
+            @Result(column = "act_name", property = "actName"),
+            @Result(column = "act_ent_type", property = "actEntType")
+    })
+    @Cacheable(value = "stockInfoCache", key = "'stock:info:like:' + #tsCode + ':' + #limit + ':' + #offset", cacheManager = "stockInfoCacheManager")
+    List<StockInfo> searchStockInfoByTsCodeLike(@Param("tsCode") String tsCode, @Param("limit") int limit, @Param("offset") int offset);
+
     @Select("SELECT * FROM alphafrog_stock_info WHERE fullname like CONCAT('%', #{fullName}, '%') LIMIT #{limit} OFFSET #{offset}")
     List<StockInfo> getStockInfoByFullName(@Param("fullName") String fullName, @Param("limit") int limit, @Param("offset") int offset);
 

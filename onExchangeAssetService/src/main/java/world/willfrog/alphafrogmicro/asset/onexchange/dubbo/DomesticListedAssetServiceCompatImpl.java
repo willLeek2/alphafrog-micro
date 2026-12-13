@@ -193,7 +193,8 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
     }
 
     /**
-     * 旧语义的股票检索分支：数据库按名称模糊查询；疑似代码时再按代码精确补查。
+     * 旧语义的股票检索分支：数据库按名称模糊查询；疑似代码时再按代码片段模糊补查（旧 SQL 是 LIKE），
+     * 精确方法只用于详情/标识。
      */
     private void addStockSearchResults(ListedAssetSearchResponse.Builder response, String query, int limit) {
         try {
@@ -202,7 +203,7 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
                 rows.forEach(row -> response.addItems(toStockInfoItem(row)));
             }
             if (looksLikeTsCode(query)) {
-                List<StockInfo> codeRows = stockQueryService.findStockInfoByTsCode(query);
+                List<StockInfo> codeRows = stockQueryService.searchStockInfoByTsCodeLike(query, limit);
                 if (codeRows != null) {
                     codeRows.forEach(row -> response.addItems(toStockInfoItem(row)));
                 }
@@ -215,7 +216,8 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
     /**
      * 旧语义的 ETF 检索分支：
      * 1. EtfQueryService.searchEtfs 内部已经实现「Meili 优先、异常回退数据库关键字扫描」；
-     * 2. 疑似代码时保留精确等值补查与按指数代码补查。
+     * 2. 疑似代码时保留精确等值补查与按指数代码补查；
+     * 3. 结果总数（含前面股票分支已追加的条目）不超过 limit，旧实现用响应总数与 limit 比较。
      */
     private void addEtfSearchResults(ListedAssetSearchResponse.Builder response, String query, int limit) {
         LinkedHashSet<String> seenTsCodes = new LinkedHashSet<>();
@@ -224,10 +226,10 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
             List<EtfInfo> rows = etfQueryService.searchEtfs(query, normalizedLimit);
             if (rows != null) {
                 for (EtfInfo row : rows) {
-                    if (appendEtfItemIfNew(response, seenTsCodes, row)
-                            && response.getItemsCount() >= normalizedLimit) {
+                    if (response.getItemsCount() >= normalizedLimit) {
                         break;
                     }
+                    appendEtfItemIfNew(response, seenTsCodes, row);
                 }
             }
             // 疑似代码的精确等值补查保留：executeHasStockForEtfs 依赖它
@@ -240,10 +242,10 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
                 List<EtfInfo> indexRows = etfQueryService.searchEtfsByIndexCode(query, remaining);
                 if (indexRows != null) {
                     for (EtfInfo row : indexRows) {
-                        if (appendEtfItemIfNew(response, seenTsCodes, row)
-                                && response.getItemsCount() >= normalizedLimit) {
+                        if (response.getItemsCount() >= normalizedLimit) {
                             break;
                         }
+                        appendEtfItemIfNew(response, seenTsCodes, row);
                     }
                 }
             }

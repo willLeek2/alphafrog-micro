@@ -41,8 +41,12 @@ import static org.mockito.Mockito.when;
 public class StockQueryServiceImplSearchTest {
 
     private StockQueryServiceImpl newService(StockInfoDao stockInfoDao, Client meiliClient) {
+        return newService(stockInfoDao, meiliClient, true);
+    }
+
+    private StockQueryServiceImpl newService(StockInfoDao stockInfoDao, Client meiliClient, boolean meiliEnabled) {
         MeiliClientProvider meiliClientProvider = mock(MeiliClientProvider.class);
-        when(meiliClientProvider.enabled()).thenReturn(true);
+        when(meiliClientProvider.enabled()).thenReturn(meiliEnabled);
         when(meiliClientProvider.getClient()).thenReturn(meiliClient);
         return new StockQueryServiceImpl(
                 stockInfoDao,
@@ -145,6 +149,32 @@ public class StockQueryServiceImplSearchTest {
         assertTrue(service.searchStocks("   ", 10).isEmpty());
         verify(meiliClient, never()).index(anyString());
         verify(stockInfoDao, never()).getStockInfoByName(anyString(), anyInt(), anyInt());
+    }
+
+    @Test
+    public void searchStocks_meiliDisabledAndDbThrows_returnsEmptyWithoutPropagating() {
+        StockInfoDao stockInfoDao = mock(StockInfoDao.class);
+        when(stockInfoDao.getStockInfoByName("平安", 10, 0))
+                .thenThrow(new RuntimeException("db down"));
+        StockQueryServiceImpl service = newService(stockInfoDao, mock(Client.class), false);
+
+        List<StockInfo> rows = service.searchStocks("平安", 20, 10);
+
+        // 旧实现吞掉数据库兜底异常：Meili 关闭且数据库异常时返回空结果，不向调用方抛 RPC 错误
+        assertTrue(rows.isEmpty());
+    }
+
+    @Test
+    public void searchStocks_meiliDisabledAndDbThrowsWithEngineAndDbLimitTwenty_returnsEmptyWithoutPropagating() {
+        StockInfoDao stockInfoDao = mock(StockInfoDao.class);
+        when(stockInfoDao.getStockInfoByName("平安", 20, 0))
+                .thenThrow(new RuntimeException("db down"));
+        StockQueryServiceImpl service = newService(stockInfoDao, mock(Client.class), false);
+
+        List<StockInfo> rows = service.searchStocks("平安", 20, 20);
+
+        // searchStockES 兼容路径（引擎与数据库兜底都是 20 条）同样返回空结果且不抛异常
+        assertTrue(rows.isEmpty());
     }
 
     @Test

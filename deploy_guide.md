@@ -5,9 +5,8 @@
 #### 第一部分：构建境内数据服务
 
 本部分将指导您完成 **AlphaFrog-Micro** 项目中境内数据服务的构建流程。境内数据服务包括以下模块：
-- 境内股票服务 (`domesticStockService`)
-- 境内基金服务 (`domesticFundService`)
-- 境内指数服务 (`domesticIndexService`)
+- 场内资产服务 (`onExchangeAssetService`，Dubbo 端口 50055)
+- 场外资产服务 (`offExchangeAssetService`，Dubbo 端口 50052)
 - 境内数据爬取服务 (`domesticFetchService`)
 - 接受请求的服务端 (`frontend`)
 
@@ -37,29 +36,24 @@ mvn clean
 ##### **2.2 编译模块**
 接下来，针对每个境内数据服务模块，分别执行编译操作。以下是各模块的编译命令：
 
-###### **2.2.1 境内股票服务 (domesticStockService)**
+###### **2.2.1 场内资产服务 (onExchangeAssetService)**
 ```bash
-mvn compile -pl domesticStockService,common,interface
+mvn compile -pl onExchangeAssetService,common,interface
 ```
-- `-pl` 参数指定了需要编译的模块，这里包括 `domesticStockService`、`common` 和 `interface`。
+- `-pl` 参数指定了需要编译的模块，这里包括 `onExchangeAssetService`、`common` 和 `interface`。
 - `common` 和 `interface` 是所有服务的公共依赖模块，必须包含在编译命令中。
 
-###### **2.2.2 境内基金服务 (domesticFundService)**
+###### **2.2.2 场外资产服务 (offExchangeAssetService)**
 ```bash
-mvn compile -pl domesticFundService,common,interface
+mvn compile -pl offExchangeAssetService,common,interface
 ```
 
-###### **2.2.3 境内指数服务 (domesticIndexService)**
-```bash
-mvn compile -pl domesticIndexService,common,interface
-```
-
-###### **2.2.4 境内数据爬取服务 (domesticFetchService)**
+###### **2.2.3 境内数据爬取服务 (domesticFetchService)**
 ```bash
 mvn compile -pl domesticFetchService,common,interface
 ```
 
-###### **2.2.5 接受请求的服务端 (frontend)**
+###### **2.2.4 接受请求的服务端 (frontend)**
 ```bash
 mvn compile -pl frontend,common,interface
 ```
@@ -69,27 +63,22 @@ mvn compile -pl frontend,common,interface
 ##### **2.3 安装模块**
 编译完成后，需要将模块安装到本地 Maven 仓库，以便后续使用。以下是各模块的安装命令：
 
-###### **2.3.1 境内股票服务 (domesticStockService)**
+###### **2.3.1 场内资产服务 (onExchangeAssetService)**
 ```bash
-mvn install -pl domesticStockService,common,interface
+mvn install -pl onExchangeAssetService,common,interface
 ```
 
-###### **2.3.2 境内基金服务 (domesticFundService)**
+###### **2.3.2 场外资产服务 (offExchangeAssetService)**
 ```bash
-mvn install -pl domesticFundService,common,interface
+mvn install -pl offExchangeAssetService,common,interface
 ```
 
-###### **2.3.3 境内指数服务 (domesticIndexService)**
-```bash
-mvn install -pl domesticIndexService,common,interface
-```
-
-###### **2.3.4 境内数据爬取服务 (domesticFetchService)**
+###### **2.3.3 境内数据爬取服务 (domesticFetchService)**
 ```bash
 mvn install -pl domesticFetchService,common,interface
 ```
 
-###### **2.3.5 接受请求的服务端 (frontend)**
+###### **2.3.4 接受请求的服务端 (frontend)**
 ```bash
 mvn install -pl frontend,common,interface
 ```
@@ -145,9 +134,14 @@ bash build_all_images.sh
 该脚本会依次调用每个模块的 `docker_build.sh` 脚本，完成镜像的构建。以下是 `build_all_images.sh` 的具体内容：
 ```bash
 bash domesticFetchService/docker_build.sh
-bash domesticFundService/docker_build.sh
-bash domesticIndexService/docker_build.sh
-bash domesticStockService/docker_build.sh
+bash onExchangeAssetService/docker_build.sh
+bash offExchangeAssetService/docker_build.sh
+bash adminService/docker_build.sh
+bash portfolioService/docker_build.sh
+bash agentLangchainService/docker_build.sh
+bash externalInfoService/docker_build.sh
+bash pythonSandboxService/docker_build.sh
+bash pythonSandboxGatewayService/docker_build.sh
 bash frontend/docker_build.sh
 ```
 
@@ -170,7 +164,7 @@ docker build \
 - `-t`：指定生成的镜像名称和标签。例如，`alphafrog-micro-frontend:latest` 表示镜像名为 `alphafrog-micro-frontend`，标签为 `latest`。
 - `./frontend`：指定 Dockerfile 所在的路径。
 
-其他模块（如 `domesticFetchService`、`domesticFundService` 等）的打包流程与此类似，只是镜像名称和路径不同。
+其他模块（如 `domesticFetchService`、`onExchangeAssetService` 等）的打包流程与此类似，只是镜像名称和路径不同。
 
 ---
 
@@ -287,7 +281,7 @@ ${app_name}
     - `TUSHARE_TOKEN`：Tushare API 的 Token（如果使用该功能）。
 
 ##### **3.2 配置其他服务**
-重复上述步骤，依次修改 `sh_example` 文件夹中其他服务的上线脚本（如 `domesticStockService`、`domesticFundService` 等）。注意每个服务的 `app_name` 和端口可能不同，请根据实际情况调整。
+重复上述步骤，依次修改 `sh_example` 文件夹中其他服务的上线脚本（如 `onExchangeAssetService`、`offExchangeAssetService` 等）。注意每个服务的 `app_name` 和端口可能不同，请根据实际情况调整。
 
 ##### **3.3 批量上线脚本说明**
 - `start_all.sh`：用于批量启动所有服务。无需修改，默认会调用 `sh_example` 文件夹中的所有单个服务脚本。
@@ -341,7 +335,8 @@ bash start_all.sh
    ```
    CONTAINER ID   IMAGE                                    COMMAND                  CREATED          STATUS          PORTS                    NAMES
    abcdef123456   alphafrog-micro-domestic-fetch-service   "java -jar app.jar"     1 minute ago     Up 1 minute     0.0.0.0:20082->20082/tcp alphafrog-micro-domestic-fetch-service
-   ghijkl789012   alphafrog-micro-domestic-stock-service   "java -jar app.jar"     1 minute ago     Up 1 minute     0.0.0.0:20083->20083/tcp alphafrog-micro-domestic-stock-service
+   ghijkl789012   alphafrog-micro-on-exchange-asset-service  "java -jar app.jar"    1 minute ago     Up 1 minute     0.0.0.0:50055->50055/tcp alphafrog-micro-on-exchange-asset-service
+   mnopq3456789   alphafrog-micro-off-exchange-asset-service "java -jar app.jar"    1 minute ago     Up 1 minute     0.0.0.0:50052->50052/tcp alphafrog-micro-off-exchange-asset-service
    ...
    ```
 

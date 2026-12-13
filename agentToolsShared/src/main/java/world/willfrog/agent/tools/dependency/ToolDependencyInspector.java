@@ -33,7 +33,7 @@ public class ToolDependencyInspector {
             return switch (dependency) {
                 case ADJ_FACTOR_CONFIG -> inspectAdjFactorConfig();
                 case MARKET_TARGET -> unchecked("需要执行时的资产类型或查询条件才能确定完整目标；当前未检查。");
-                case INDUSTRY_DATABASE -> unchecked("当前没有复用的行业数据库只读检查入口；数据库查询未检查。");
+                case INDUSTRY_DATABASE -> unchecked("行业数据查询通过场内资产服务接口执行；当前没有可复用的只读检查入口。");
                 case SEARCH_BACKEND -> unchecked("后端配置位于外部信息服务；搜索或检索业务未检查。");
                 case SANDBOX_EXECUTOR -> unchecked("当前没有实际沙箱执行器的只读检查入口；真实执行能力未检查。");
                 case DOCUMENT_TARGET -> unchecked("文档地址需要执行参数才能确定；当前未检查。");

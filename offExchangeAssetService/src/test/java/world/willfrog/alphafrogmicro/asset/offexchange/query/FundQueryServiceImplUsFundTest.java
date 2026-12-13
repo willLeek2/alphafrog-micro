@@ -17,6 +17,7 @@ import java.sql.SQLException;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -115,5 +116,17 @@ public class FundQueryServiceImplUsFundTest {
 
         assertThrows(DataAccessException.class,
                 () -> service.getUsFundNavs("VFIAX.US", 20240101L, 20240131L));
+    }
+
+    @Test
+    public void isMissingTable_columnDoesNotExistIsNotTreatedAsMissingTable() {
+        assertFalse(FundQueryServiceImpl.isMissingTable(new DataAccessResourceFailureException(
+                "ERROR: column \"adj_nav\" of relation \"alphafrog_us_fund_nav\" does not exist")));
+    }
+
+    @Test
+    public void isMissingTable_operatorDoesNotExistIsNotTreatedAsMissingTable() {
+        assertFalse(FundQueryServiceImpl.isMissingTable(new DataAccessResourceFailureException(
+                "ERROR: operator does not exist: text = integer")));
     }
 }

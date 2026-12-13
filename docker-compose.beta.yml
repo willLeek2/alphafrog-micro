@@ -9,8 +9,8 @@
 #     指向本机可路由地址的 6379/5672）。
 #   - meilisearch（低配额）：beta 的 on-exchange / off-exchange 连它（保持默认开启、
 #     auto-sync 开，从 beta PG 同步，不碰生产索引）。
-#   - qdrant（低配额）：现阶段没有 beta 服务连它，先备着；将来把
-#     off-exchange/external-info 两个回落服务拉到 beta 测新功能时直接连本地。
+#   - qdrant（低配额）：现阶段没有 beta 服务连它，先备着；将来把使用 qdrant 的
+#     external-info-service（RAG 检索与灌数）拉到 beta 测新功能时直接连本地。
 #   - otel-collector：采 beta 本地日志文件转发生产 victorialogs（导出地址经
 #     AF_OTEL_VICTORIALOGS_ENDPOINT 指生产机，值在 .env，本文件不写 IP）。
 #

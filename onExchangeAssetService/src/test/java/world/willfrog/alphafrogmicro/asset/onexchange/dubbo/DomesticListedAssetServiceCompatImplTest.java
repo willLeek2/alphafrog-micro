@@ -114,11 +114,11 @@ public class DomesticListedAssetServiceCompatImplTest {
     }
 
     @Test
-    public void searchListedAssets_stockBranch_codeLikeQueryKeepsExactLookup() {
+    public void searchListedAssets_stockBranch_codeLikeQueryUsesTsCodeLikeLookup() {
         service = newService();
         when(stockQueryService.searchStockInfoByName("000001", 20))
                 .thenReturn(new ArrayList<>(List.of(stockInfo())));
-        when(stockQueryService.findStockInfoByTsCode("000001"))
+        when(stockQueryService.searchStockInfoByTsCodeLike("000001", 20))
                 .thenReturn(new ArrayList<>(List.of(stockInfo())));
 
         ListedAssetSearchResponse response = service.searchListedAssets(ListedAssetSearchRequest.newBuilder()
@@ -128,7 +128,31 @@ public class DomesticListedAssetServiceCompatImplTest {
 
         assertEquals(2, response.getItemsCount());
         verify(stockQueryService).searchStockInfoByName("000001", 20);
-        verify(stockQueryService).findStockInfoByTsCode("000001");
+        verify(stockQueryService).searchStockInfoByTsCodeLike("000001", 20);
+        verify(stockQueryService, never()).findStockInfoByTsCode("000001");
+    }
+
+    @Test
+    public void searchListedAssets_stockFillsLimit_etfBranchDoesNotAppend() {
+        service = newService();
+        List<StockInfo> stocks = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            stocks.add(stockInfo());
+        }
+        when(stockQueryService.searchStockInfoByName("510300", 20)).thenReturn(stocks);
+        when(etfQueryService.searchEtfs("510300", 20))
+                .thenReturn(new ArrayList<>(List.of(etfInfo("510300.SH", "沪深300ETF"))));
+
+        ListedAssetSearchResponse response = service.searchListedAssets(ListedAssetSearchRequest.newBuilder()
+                .setQuery("510300")
+                .addAssetTypes("stock")
+                .addAssetTypes("etf")
+                .build());
+
+        // 旧实现按响应总数与 limit 比较：股票已填满 20 条时 ETF 一条都不追加
+        assertEquals(20, response.getItemsCount());
+        assertFalse(response.getItemsList().stream()
+                .anyMatch(item -> "510300.SH".equals(item.getTsCode())));
     }
 
     @Test

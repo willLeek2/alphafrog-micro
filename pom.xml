@@ -147,10 +147,6 @@
         <module>portfolioApi</module>
         <module>portfolioSummaryApi</module>
         <module>market-persistence</module>
-        <module>domesticIndexService</module>
-        <module>domesticFundService</module>
-        <module>domesticStockService</module>
-        <module>domesticListedAssetService</module>
         <module>onExchangeAssetService</module>
         <module>offExchangeAssetService</module>
         <module>domesticFetchService</module>

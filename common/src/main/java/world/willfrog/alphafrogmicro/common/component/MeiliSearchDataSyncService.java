@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.meilisearch.sdk.Client;
 import com.meilisearch.sdk.model.DocumentsQuery;
+import com.meilisearch.sdk.model.TaskInfo;
+import com.meilisearch.sdk.model.TaskStatus;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
@@ -173,10 +175,13 @@ public class MeiliSearchDataSyncService {
      * 执行全量同步（内部方法）。
      *
      * 固定顺序：
-     * 1. 先拉取全部数据；任何一批抛异常或最终结果为空 -> 直接返回失败/跳过，不删除、不重建、不写入；
+     * 1. 先拉取全部数据；任何一批抛异常、有文档转换失败、实际条数与预估不一致或最终结果为空
+     *    -> 直接返回失败/跳过，不删除、不重建、不写入；
      * 2. 数据校验非空后，确保索引主键为 id（旧主键 ts_code 时删除重建）；
-     * 3. 批量写入/覆盖新文档；
-     * 4. 清理陈旧文档：删除 ts_code 不在本次数据集合里的现有文档。
+     * 3. 批量写入/覆盖新文档，每批提交后等待 MeiliSearch 任务结束并检查任务状态，只有任务成功才计入成功；
+     * 4. 只有全部写入任务都成功时才清理陈旧文档：删除 ts_code 不在本次数据集合里的现有文档。
+     *    任一批写入任务失败时跳过本步并返回失败；存在旧格式文档（缺少 id）时也跳过本步，
+     *    避免把仍可能被使用的文档删掉。
      */
     private <T> SyncResult doFullSync(
             FetchFunction<T> dataFetcher,
@@ -189,6 +194,7 @@ public class MeiliSearchDataSyncService {
             Set<String> incomingTsCodes = new HashSet<>();
             int offset = 0;
             int fetchedBatches = 0;
+            int conversionFailures = 0;
 
             while (true) {
                 List<T> batch = dataFetcher.fetch(offset, batchSize);
@@ -208,6 +214,7 @@ public class MeiliSearchDataSyncService {
                             }
                         }
                     } catch (Exception e) {
+                        conversionFailures++;
                         log.warn("[{}] 文档转换失败: {}", indexName, e.getMessage());
                     }
                 }
@@ -216,6 +223,24 @@ public class MeiliSearchDataSyncService {
                     break; // 最后一批
                 }
                 offset += batchSize;
+            }
+
+            // 拉取阶段有任何一条转换失败时，本次数据集合不完整；继续同步会在第 4 步
+            // 把这条记录对应的旧文档当成“陈旧文档”删掉，因此直接失败，索引保持原样。
+            if (conversionFailures > 0) {
+                log.error("[{}] 有 {} 条文档转换失败，跳过同步，索引保持不变", indexName, conversionFailures);
+                return SyncResult.failed(String.format(
+                        "文档转换失败 %d 条，已跳过同步，写入/重建/清理均未执行，索引保持不变", conversionFailures));
+            }
+
+            // 短页提前结束可能漏拉数据；预估总数已知时，用实际拉取条数交叉校验。
+            // 数量对不上说明本次数据集合不完整，同样不能写入或清理，否则会误删已有文档。
+            if (totalCount > 0 && allDocuments.size() != totalCount) {
+                log.error("[{}] 拉取条数与预估不一致（实际 {} 条，预估 {} 条），跳过同步，索引保持不变",
+                        indexName, allDocuments.size(), totalCount);
+                return SyncResult.failed(String.format(
+                        "拉取条数与预估不一致（实际 %d 条，预估 %d 条），已跳过同步，写入/重建/清理均未执行，索引保持不变",
+                        allDocuments.size(), totalCount));
             }
 
             if (allDocuments.isEmpty()) {
@@ -250,6 +275,8 @@ public class MeiliSearchDataSyncService {
             }
 
             // 第 3 步：批量写入/覆盖新文档。
+            // 提交只是把任务放进 MeiliSearch 队列，必须等任务结束并检查状态：
+            // 只有任务 SUCCEEDED 才把该批文档计入成功条数，否则累计 failedBatches。
             int syncedCount = 0;
             int batchNum = 0;
             int failedBatches = 0;
@@ -259,7 +286,15 @@ public class MeiliSearchDataSyncService {
                 List<Map<String, Object>> chunk = allDocuments.subList(from, to);
                 try {
                     String documentsJson = convertToJson(chunk);
-                    indexOperations.addDocumentsJson(documentsJson);
+                    int taskUid = indexOperations.addDocumentsJson(documentsJson);
+                    boolean taskSucceeded = indexOperations.waitForTask(taskUid);
+                    if (!taskSucceeded) {
+                        failedBatches++;
+                        log.error("[{}] 第 {} 批写入任务 {} 未成功（状态不是 SUCCEEDED），该批 {} 条文档不计入成功",
+                                indexName, batchNum + failedBatches, taskUid, chunk.size());
+                        continue;
+                    }
+
                     syncedCount += chunk.size();
                     batchNum++;
 
@@ -267,7 +302,7 @@ public class MeiliSearchDataSyncService {
                         log.info("[{}] 已同步 {} 批，共 {} 条文档", indexName, batchNum, syncedCount);
                     }
 
-                    // 控制提交速度
+                    // 控制提交速度，只对成功批次限速
                     Thread.sleep(BATCH_SUBMIT_INTERVAL_MS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -279,6 +314,22 @@ public class MeiliSearchDataSyncService {
             }
 
             // 第 4 步：清理陈旧文档。
+            // 只有全部写入任务都成功才允许清理；任一批失败时，索引里的内容可能不完整，
+            // 此时删除“看起来陈旧”的文档会误删仍在索引中、只是本批没写成功的文档。
+            if (failedBatches > 0) {
+                return SyncResult.failed(String.format(
+                        "有 %d 批写入任务失败（成功 %d 条），已跳过陈旧文档清理，避免误删索引中仍有数据的文档，等待下次同步重试",
+                        failedBatches, syncedCount), syncedCount, batchNum);
+            }
+
+            // 旧格式文档没有 id，ts_code 是旧编码值（例如 000001_SZ），按 ts_code 差集清理会误删
+            // 旧服务仍在使用的文档。只要不是所有文档都有 id，本轮就跳过清理，和“跳过主键迁移”保持同一安全边界。
+            if (!allDocumentsHaveId) {
+                log.warn("[{}] 存在旧格式文档（缺少 id 字段），跳过陈旧文档清理，避免误删旧服务仍在使用的文档",
+                        indexName);
+                return SyncResult.successWithSkippedCleanup(syncedCount, batchNum);
+            }
+
             // 读取现有文档的 ts_code，删除不在本次数据集合里的文档。
             // 旧格式文档的 ts_code 是编码后的旧 ID（例如 000001_SZ），不会命中新集合（000001.SZ），会被这一步删掉。
             List<MeiliIndexOperations.DocumentRef> existingDocuments = indexOperations.listDocuments();
@@ -293,11 +344,6 @@ public class MeiliSearchDataSyncService {
             if (!staleIds.isEmpty()) {
                 indexOperations.deleteDocumentsByIds(staleIds);
                 log.info("[{}] 已清理陈旧文档 {} 条", indexName, staleIds.size());
-            }
-
-            if (failedBatches > 0) {
-                return SyncResult.failed(String.format(
-                        "有 %d 批文档写入失败（成功写入 %d 条）", failedBatches, syncedCount));
             }
 
             return SyncResult.success(syncedCount, batchNum);
@@ -399,8 +445,11 @@ public class MeiliSearchDataSyncService {
      */
     interface MeiliIndexOperations {
 
-        /** 以 JSON 数组方式批量写入/覆盖文档 */
-        void addDocumentsJson(String json) throws Exception;
+        /** 以 JSON 数组方式批量写入/覆盖文档，返回 MeiliSearch 任务编号 */
+        int addDocumentsJson(String json) throws Exception;
+
+        /** 等待指定任务结束；任务成功返回 true，任务失败或等待超时返回 false */
+        boolean waitForTask(int taskUid) throws Exception;
 
         /** 分页读取索引中的全部文档（只关心主键 id 与 ts_code） */
         List<DocumentRef> listDocuments() throws Exception;
@@ -425,6 +474,10 @@ public class MeiliSearchDataSyncService {
     static final class SdkMeiliIndexOperations implements MeiliIndexOperations {
 
         private static final int DOCUMENT_PAGE_SIZE = 1000;
+        // 单批写入任务最长等待 60 秒：大批量导入时 MeiliSearch 需要时间建索引，超过则按该批失败处理
+        private static final int TASK_WAIT_TIMEOUT_MS = 60_000;
+        // 等待任务时的状态轮询间隔 200 毫秒
+        private static final int TASK_WAIT_POLL_INTERVAL_MS = 200;
 
         private final Client meiliClient;
         private final String indexName;
@@ -437,8 +490,17 @@ public class MeiliSearchDataSyncService {
         }
 
         @Override
-        public void addDocumentsJson(String json) throws Exception {
-            meiliClient.index(indexName).addDocuments(json);
+        public int addDocumentsJson(String json) throws Exception {
+            TaskInfo task = meiliClient.index(indexName).addDocuments(json);
+            return task.getTaskUid();
+        }
+
+        @Override
+        public boolean waitForTask(int taskUid) throws Exception {
+            // 超时或查询异常直接抛出，由同步循环捕获并按该批失败处理
+            meiliClient.index(indexName).waitForTask(
+                    taskUid, TASK_WAIT_TIMEOUT_MS, TASK_WAIT_POLL_INTERVAL_MS);
+            return meiliClient.getTask(taskUid).getStatus() == TaskStatus.SUCCEEDED;
         }
 
         @Override
@@ -530,8 +592,20 @@ public class MeiliSearchDataSyncService {
                 String.format("成功同步 %d 条文档（%d 批）", syncedCount, batchCount), null);
         }
 
+        /** 写入成功但按安全规则跳过陈旧文档清理时使用，消息里明确说明跳过原因 */
+        public static SyncResult successWithSkippedCleanup(int syncedCount, int batchCount) {
+            return new SyncResult(true, syncedCount, batchCount,
+                String.format("成功同步 %d 条文档（%d 批），已跳过陈旧文档清理（存在旧格式文档）",
+                    syncedCount, batchCount), null);
+        }
+
         public static SyncResult failed(String errorMessage) {
             return new SyncResult(false, 0, 0, "同步失败", errorMessage);
+        }
+
+        /** 部分批次已成功写入时使用：保留成功批次的真实计数，便于状态接口展示进度 */
+        public static SyncResult failed(String errorMessage, int syncedCount, int batchCount) {
+            return new SyncResult(false, syncedCount, batchCount, "同步失败", errorMessage);
         }
 
         public static SyncResult skipped(String reason) {

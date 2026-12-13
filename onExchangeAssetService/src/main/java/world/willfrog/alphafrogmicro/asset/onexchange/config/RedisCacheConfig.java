@@ -1,8 +1,11 @@
-package world.willfrog.alphafrogmicro.domestic.stock.config;
+package world.willfrog.alphafrogmicro.asset.onexchange.config;
 
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.jsontype.impl.LaissezFaireSubTypeValidator;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.context.annotation.Bean;
@@ -17,16 +20,33 @@ import org.springframework.data.redis.serializer.StringRedisSerializer;
 
 import java.time.Duration;
 
+/**
+ * 场内资产服务的 Redis 缓存配置。
+ *
+ * market-persistence 里的 StockInfoDao / StockQuoteDao 查询方法上标了 @Cacheable
+ * （使用的 cacheManager 分别是 stockInfoCacheManager 和 stockDailyCacheManager）。
+ * 这些注解只有在运行 DAO 的服务里存在同名 CacheManager Bean 时才会生效；缺 Bean 时
+ * Spring 不会报错，查询会静默绕过缓存。场内资产服务直接查股票信息表和股票日线表，
+ * 所以把原 domesticStockService 的这份配置搬到本服务，Bean 名和过期时间保持原样。
+ */
 @Configuration
 @EnableCaching
 public class RedisCacheConfig {
 
     private final ObjectMapper objectMapper;
 
-    public RedisCacheConfig(ObjectMapper objectMapper) {
-        // Spring Boot 会自动配置一个 ObjectMapper，我们可以注入它
-        // 如果需要更细致的 ObjectMapper 配置，可以在这里定制
-        this.objectMapper = objectMapper.copy(); // 创建副本以进行本地修改，避免影响全局ObjectMapper
+    public RedisCacheConfig(ObjectProvider<ObjectMapper> objectMapperProvider) {
+        // 本服务没有引入 spring-web，Spring Boot 的 ObjectMapper 自动配置不会生效。
+        // 旧 domesticStockService 的 RedisConfig 自带一个注册了 JavaTimeModule 的
+        // ObjectMapper，这里按同样配置兜底；容器里已有 ObjectMapper 时优先用它。
+        ObjectMapper baseMapper = objectMapperProvider.getIfAvailable(() -> {
+            ObjectMapper mapper = new ObjectMapper();
+            mapper.registerModule(new JavaTimeModule());
+            mapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+            return mapper;
+        });
+        // 复制一份再改，避免影响容器里的全局 ObjectMapper。
+        this.objectMapper = baseMapper.copy();
         this.objectMapper.activateDefaultTyping(
                 LaissezFaireSubTypeValidator.instance,
                 ObjectMapper.DefaultTyping.NON_FINAL,
@@ -38,7 +58,7 @@ public class RedisCacheConfig {
                 .entryTtl(ttl)
                 .serializeKeysWith(RedisSerializationContext.SerializationPair.fromSerializer(new StringRedisSerializer()))
                 .serializeValuesWith(RedisSerializationContext.SerializationPair.fromSerializer(new GenericJackson2JsonRedisSerializer(objectMapper)))
-                .disableCachingNullValues(); // 根据需要决定是否缓存null值
+                .disableCachingNullValues();
     }
 
     @Primary
@@ -47,16 +67,17 @@ public class RedisCacheConfig {
         RedisCacheConfiguration cacheConfiguration = createCacheConfiguration(Duration.ofHours(24));
         return RedisCacheManager.builder(redisConnectionFactory)
                 .cacheDefaults(cacheConfiguration)
-                .transactionAware() // 如果你的操作在事务中，这会很有用
+                .transactionAware()
                 .build();
     }
 
     @Bean
     public CacheManager stockDailyCacheManager(RedisConnectionFactory redisConnectionFactory) {
+        // 旧实现写的是 Duration.ofMinutes(24 * 60)，等价于 24 小时，这里保持原写法。
         RedisCacheConfiguration cacheConfiguration = createCacheConfiguration(Duration.ofMinutes(24 * 60));
         return RedisCacheManager.builder(redisConnectionFactory)
                 .cacheDefaults(cacheConfiguration)
                 .transactionAware()
                 .build();
     }
-} 
+}

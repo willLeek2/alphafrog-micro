@@ -463,4 +463,16 @@ public class OnExchangeAssetCoreServiceImplTest {
 
         assertEquals(0, response.getItemsCount());
     }
+
+    @Test
+    public void isMissingTable_columnDoesNotExistIsNotTreatedAsMissingTable() {
+        assertFalse(OnExchangeAssetCoreServiceImpl.isMissingTable(new DataAccessResourceFailureException(
+                "ERROR: column \"close\" of relation \"alphafrog_us_stock_daily\" does not exist")));
+    }
+
+    @Test
+    public void isMissingTable_operatorDoesNotExistIsNotTreatedAsMissingTable() {
+        assertFalse(OnExchangeAssetCoreServiceImpl.isMissingTable(new DataAccessResourceFailureException(
+                "ERROR: operator does not exist: text = integer")));
+    }
 }

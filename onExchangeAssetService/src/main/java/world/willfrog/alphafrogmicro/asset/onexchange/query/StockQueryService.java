@@ -31,6 +31,12 @@ public interface StockQueryService {
     List<StockInfo> searchStockInfoByName(String keyword, int limit);
 
     /**
+     * 只用于用户检索的按代码片段模糊命中（数据库 LIKE），例如裸数字代码 000001 命中 000001.SZ。
+     * 详情/标识查询仍走 {@link #findStockInfoByTsCode(String)}，不要用本方法做精确等值判断。
+     */
+    List<StockInfo> searchStockInfoByTsCodeLike(String keyword, int limit);
+
+    /**
      * 旧 searchStock 的完整语义：MeiliSearch 优先，引擎调用异常时回退数据库按名称模糊查询。
      * 引擎正常返回零条时也以引擎结果为准，不再查库。
      *

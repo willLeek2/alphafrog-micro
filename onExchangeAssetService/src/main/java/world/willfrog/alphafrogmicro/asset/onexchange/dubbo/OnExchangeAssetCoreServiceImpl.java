@@ -54,6 +54,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.DoubleConsumer;
 import java.util.function.LongConsumer;
+import java.util.regex.Pattern;
 
 /**
  * 场内资产核心查询服务（新契约 OnExchangeAssetCoreService）。
@@ -586,8 +587,18 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
     // ========== 缺表保护 ==========
 
     /**
+     * PostgreSQL「关系（表）不存在」的原始错误消息，例如：
+     * ERROR: relation "alphafrog_us_stock_info" does not exist
+     *
+     * 不能只判断消息里有没有 does not exist：列不存在（42703）和操作符不存在（42883）
+     * 也会带这句话，按缺表吞掉会掩盖真正的 SQL 错误。
+     */
+    private static final Pattern MISSING_RELATION_MESSAGE =
+            Pattern.compile("(?i)^(error:\\s*)?relation\\s+\"[^\"]+\"\\s+does not exist$");
+
+    /**
      * 判断数据库异常是否由「表不存在」引起。
-     * 依据 PostgreSQL SQLState 42P01，或异常链某层消息包含 does not exist。
+     * 依据 PostgreSQL SQLState 42P01，或异常链某层消息严格匹配「relation "..." does not exist」。
      * 只用于 Tiingo 六张新表；境内表的数据库异常照常向上抛。
      */
     static boolean isMissingTable(Throwable throwable) {
@@ -598,7 +609,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
                 return true;
             }
             String message = current.getMessage();
-            if (message != null && message.toLowerCase(Locale.ROOT).contains("does not exist")) {
+            if (message != null && MISSING_RELATION_MESSAGE.matcher(message.trim()).matches()) {
                 return true;
             }
             current = current.getCause();

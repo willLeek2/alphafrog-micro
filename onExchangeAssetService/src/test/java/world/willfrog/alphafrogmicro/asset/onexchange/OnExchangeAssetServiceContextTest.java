@@ -4,7 +4,12 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
+import org.springframework.cache.transaction.TransactionAwareCacheDecorator;
 import org.springframework.context.ApplicationContext;
+import org.springframework.data.redis.cache.RedisCache;
+import org.springframework.data.redis.cache.RedisCacheManager;
 import org.springframework.test.context.junit4.SpringRunner;
 import world.willfrog.alphafrogmicro.asset.onexchange.dubbo.DomesticIndexServiceCompatImpl;
 import world.willfrog.alphafrogmicro.asset.onexchange.dubbo.DomesticListedAssetServiceCompatImpl;
@@ -14,6 +19,9 @@ import world.willfrog.alphafrogmicro.asset.onexchange.dubbo.OnExchangeIndexCalen
 import world.willfrog.alphafrogmicro.asset.onexchange.dubbo.OnExchangeStockExtraServiceImpl;
 import world.willfrog.alphafrogmicro.asset.onexchange.meili.OnExchangeMeiliSyncCoordinator;
 
+import java.time.Duration;
+
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -75,5 +83,35 @@ public class OnExchangeAssetServiceContextTest {
                         applicationContext.getEnvironment().getProperty("dubbo.application.register-mode")));
         assertTrue("协议必须是 Triple",
                 "tri".equals(applicationContext.getEnvironment().getProperty("dubbo.protocol.name")));
+    }
+
+    @Test
+    public void redisCacheManagersArePresentWithExpectedTtl() {
+        // market-persistence 的 StockInfoDao / StockQuoteDao 上的 @Cacheable 指定了这两个
+        // cacheManager；Bean 缺失时 Spring 不报错但缓存静默失效，所以启动时就要断言存在。
+        CacheManager stockInfoCacheManager = applicationContext.getBean("stockInfoCacheManager", CacheManager.class);
+        CacheManager stockDailyCacheManager = applicationContext.getBean("stockDailyCacheManager", CacheManager.class);
+        assertNotNull(stockInfoCacheManager);
+        assertNotNull(stockDailyCacheManager);
+
+        // 两个缓存的过期时间都是 24 小时（旧配置 stockDailyCacheManager 写的是 Duration.ofMinutes(24 * 60)）。
+        // 当前依赖的 spring-data-redis 3.2.3 里 RedisCacheManager 的默认配置是 protected，
+        // 所以从它建出的 RedisCache 上读公开的 getCacheConfiguration()，不接触真实 Redis。
+        // 配置里开了 transactionAware()，RedisCacheManager 返回的是事务装饰器，先取回目标缓存。
+        RedisCache stockInfoCache = unwrapRedisCache(((RedisCacheManager) stockInfoCacheManager)
+                .getCache("stockInfoCache"));
+        RedisCache stockDailyCache = unwrapRedisCache(((RedisCacheManager) stockDailyCacheManager)
+                .getCache("stockDailyCache"));
+        assertNotNull(stockInfoCache);
+        assertNotNull(stockDailyCache);
+        assertEquals(Duration.ofHours(24), stockInfoCache.getCacheConfiguration().getTtl());
+        assertEquals(Duration.ofHours(24), stockDailyCache.getCacheConfiguration().getTtl());
+    }
+
+    private static RedisCache unwrapRedisCache(Cache cache) {
+        Cache target = cache instanceof TransactionAwareCacheDecorator decorator
+                ? decorator.getTargetCache()
+                : cache;
+        return (RedisCache) target;
     }
 }

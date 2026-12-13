@@ -92,6 +92,11 @@ public class StockQueryServiceImpl implements StockQueryService {
     }
 
     @Override
+    public List<StockInfo> searchStockInfoByTsCodeLike(String keyword, int limit) {
+        return emptyIfNull(stockInfoDao.searchStockInfoByTsCodeLike(keyword, limit, 0));
+    }
+
+    @Override
     public List<StockInfo> searchStocks(String keyword, int limit) {
         return searchStocks(keyword, limit, limit);
     }
@@ -119,7 +124,13 @@ public class StockQueryServiceImpl implements StockQueryService {
                 log.warn("MeiliSearch 股票检索失败，回退数据库按名称查询: query={}", normalizedKeyword, e);
             }
         }
-        return searchStockInfoByName(normalizedKeyword, dbLimit);
+        try {
+            return searchStockInfoByName(normalizedKeyword, dbLimit);
+        } catch (Exception e) {
+            // 旧实现同样吞掉数据库兜底异常：Meili 与数据库都不可用时返回空结果，不把错误抛给调用方
+            log.error("DB fallback failed for stock search query={}", normalizedKeyword, e);
+            return List.of();
+        }
     }
 
     @Override

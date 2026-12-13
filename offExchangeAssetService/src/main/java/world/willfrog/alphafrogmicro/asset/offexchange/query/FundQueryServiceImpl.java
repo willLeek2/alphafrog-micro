@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * 场外资产查询领域服务实现。
@@ -268,8 +269,18 @@ public class FundQueryServiceImpl implements FundQueryService {
     // ========== 缺表保护 ==========
 
     /**
+     * PostgreSQL「关系（表）不存在」的原始错误消息，例如：
+     * ERROR: relation "alphafrog_us_fund_info" does not exist
+     *
+     * 不能只判断消息里有没有 does not exist：列不存在（42703）和操作符不存在（42883）
+     * 也会带这句话，按缺表吞掉会掩盖真正的 SQL 错误。
+     */
+    private static final Pattern MISSING_RELATION_MESSAGE =
+            Pattern.compile("(?i)^(error:\\s*)?relation\\s+\"[^\"]+\"\\s+does not exist$");
+
+    /**
      * 判断数据库异常是否由「表不存在」引起。
-     * 依据 PostgreSQL SQLState 42P01，或异常链某层消息包含 does not exist。
+     * 依据 PostgreSQL SQLState 42P01，或异常链某层消息严格匹配「relation "..." does not exist」。
      * 只用于 Tiingo 新增的美国共同基金两张表；境内存量表的数据库异常照常向上抛。
      */
     static boolean isMissingTable(Throwable throwable) {
@@ -280,7 +291,7 @@ public class FundQueryServiceImpl implements FundQueryService {
                 return true;
             }
             String message = current.getMessage();
-            if (message != null && message.toLowerCase(Locale.ROOT).contains("does not exist")) {
+            if (message != null && MISSING_RELATION_MESSAGE.matcher(message.trim()).matches()) {
                 return true;
             }
             current = current.getCause();

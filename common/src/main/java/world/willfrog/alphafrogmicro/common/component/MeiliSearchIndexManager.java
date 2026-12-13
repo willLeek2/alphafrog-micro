@@ -189,6 +189,7 @@ public class MeiliSearchIndexManager {
                     throw new IllegalStateException("索引 " + indexName + " 创建失败");
                 }
                 configureIndex();
+                verifyPrimaryKey(expectedPrimaryKey);
                 return true;
             }
 
@@ -229,6 +230,10 @@ public class MeiliSearchIndexManager {
                 }
             }
 
+            // MeiliSearch 的 waitForTask 只保证任务结束，任务本身 FAILED 也不会抛异常；
+            // 必须回读主键确认变更真的生效，否则后续写入会全部失败。
+            verifyPrimaryKey(expectedPrimaryKey);
+
             log.info("MeiliSearch 索引 {} 已按主键 {} 重建完成", indexName, expectedPrimaryKey);
             return true;
         } catch (IllegalArgumentException e) {
@@ -237,6 +242,22 @@ public class MeiliSearchIndexManager {
             throw new IllegalStateException(
                     "确保 MeiliSearch 索引 " + indexName + " 主键为 " + expectedPrimaryKey
                             + " 失败: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 创建/重建后重新读取索引主键，确认 MeiliSearch 真的执行了预期变更。
+     *
+     * MeiliSearch 的 waitForTask 只保证任务结束，任务状态为 FAILED 时也不会抛异常，
+     * 因此只有回读主键与期望值一致，才能认为索引已经可以接受新格式文档的写入。
+     *
+     * @throws IllegalStateException 回读结果与期望值不一致
+     */
+    private void verifyPrimaryKey(String expectedPrimaryKey) {
+        String actualPrimaryKey = meiliClient.getIndex(indexName).getPrimaryKey();
+        if (!expectedPrimaryKey.equals(actualPrimaryKey)) {
+            throw new IllegalStateException("索引 " + indexName + " 当前主键为 " + actualPrimaryKey
+                    + "，与期望值 " + expectedPrimaryKey + " 不一致");
         }
     }
 

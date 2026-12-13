@@ -185,7 +185,6 @@ services:
       AF_MEILI_HOST: http://meilisearch:7700
       AF_MEILI_API_KEY: ${AF_MEILI_API_KEY:-alphafrog_search_key}
       NACOS_ADDRESS: nacos
-      TUSHARE_TOKEN: ${TUSHARE_TOKEN}
       # 合并股票、指数、场内资产三个只读服务；Metaspace 192m 是需求 09 切换方案指定值
       JAVA_OPTS: >-
         -XX:+UseSerialGC
