@@ -58,7 +58,7 @@ public interface StockQuoteDao {
             @Result(property = "vol", column = "vol"),
             @Result(property = "amount", column = "amount")
     })
-    @Cacheable(value = "stockDailyCache", key = "'domestic:stock_daily:' + #tsCode + ':' + #startDate + ':' + #endDate", cacheManager = "stockDailyCacheManager")
+    @Cacheable(value = "stockDailyCacheV2", key = "'domestic:stock_daily:' + #tsCode + ':' + #startDate + ':' + #endDate", cacheManager = "stockDailyCacheManager")
     List<StockDaily> getStockDailyByTsCodeAndDateRange(@Param("tsCode") String tsCode,
                                                        @Param("startDate") long startDate, @Param("endDate") long endDate);
 

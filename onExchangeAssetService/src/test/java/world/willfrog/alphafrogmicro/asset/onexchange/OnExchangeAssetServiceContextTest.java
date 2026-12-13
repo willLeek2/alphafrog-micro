@@ -99,9 +99,9 @@ public class OnExchangeAssetServiceContextTest {
         // 所以从它建出的 RedisCache 上读公开的 getCacheConfiguration()，不接触真实 Redis。
         // 配置里开了 transactionAware()，RedisCacheManager 返回的是事务装饰器，先取回目标缓存。
         RedisCache stockInfoCache = unwrapRedisCache(((RedisCacheManager) stockInfoCacheManager)
-                .getCache("stockInfoCache"));
+                .getCache("stockInfoCacheV2"));
         RedisCache stockDailyCache = unwrapRedisCache(((RedisCacheManager) stockDailyCacheManager)
-                .getCache("stockDailyCache"));
+                .getCache("stockDailyCacheV2"));
         assertNotNull(stockInfoCache);
         assertNotNull(stockDailyCache);
         assertEquals(Duration.ofHours(24), stockInfoCache.getCacheConfiguration().getTtl());

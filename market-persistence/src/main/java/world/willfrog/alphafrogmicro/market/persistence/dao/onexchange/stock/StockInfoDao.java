@@ -38,7 +38,7 @@ public interface StockInfoDao {
             @Result(column = "act_name", property = "actName"),
             @Result(column = "act_ent_type", property = "actEntType")
     })
-    @Cacheable(value = "stockInfoCache", key = "'stock:info:' + #tsCode + ':' + #limit + ':' + #offset", cacheManager = "stockInfoCacheManager")
+    @Cacheable(value = "stockInfoCacheV2", key = "'stock:info:' + #tsCode + ':' + #limit + ':' + #offset", cacheManager = "stockInfoCacheManager")
     List<StockInfo> getStockInfoByTsCode(@Param("tsCode") String tsCode, @Param("limit") int limit, @Param("offset") int offset);
 
     @Select("SELECT * FROM alphafrog_stock_info WHERE ts_code like CONCAT('%', #{tsCode}, '%') LIMIT #{limit} OFFSET #{offset}")
@@ -62,7 +62,7 @@ public interface StockInfoDao {
             @Result(column = "act_name", property = "actName"),
             @Result(column = "act_ent_type", property = "actEntType")
     })
-    @Cacheable(value = "stockInfoCache", key = "'stock:info:like:' + #tsCode + ':' + #limit + ':' + #offset", cacheManager = "stockInfoCacheManager")
+    @Cacheable(value = "stockInfoCacheV2", key = "'stock:info:like:' + #tsCode + ':' + #limit + ':' + #offset", cacheManager = "stockInfoCacheManager")
     List<StockInfo> searchStockInfoByTsCodeLike(@Param("tsCode") String tsCode, @Param("limit") int limit, @Param("offset") int offset);
 
     @Select("SELECT * FROM alphafrog_stock_info WHERE fullname like CONCAT('%', #{fullName}, '%') LIMIT #{limit} OFFSET #{offset}")

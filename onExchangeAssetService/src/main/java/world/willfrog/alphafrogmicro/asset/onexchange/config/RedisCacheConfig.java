@@ -28,6 +28,13 @@ import java.time.Duration;
  * 这些注解只有在运行 DAO 的服务里存在同名 CacheManager Bean 时才会生效；缺 Bean 时
  * Spring 不会报错，查询会静默绕过缓存。场内资产服务直接查股票信息表和股票日线表，
  * 所以把原 domesticStockService 的这份配置搬到本服务，Bean 名和过期时间保持原样。
+ *
+ * 缓存名说明：旧 domesticStockService 与新服务共用同一个 Redis 库，但缓存值里的
+ * Java 类名不同（旧服务是 common.pojo.domestic.*，新服务是 market.persistence.pojo.onexchange.*）。
+ * 两边若继续用同一个缓存名（stockInfoCache / stockDailyCache），会读到对方写入的键，
+ * JSON 反序列化时因找不到类名抛异常，接口表现为 500。新服务统一用
+ * stockInfoCacheV2 / stockDailyCacheV2，Redis 键前缀随之隔离；旧键最多 24 小时
+ * 自然过期，切换和回滚都不需要手工删除。CacheManager Bean 名与 TTL 保持旧值不变。
  */
 @Configuration
 @EnableCaching
