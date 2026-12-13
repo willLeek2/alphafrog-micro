@@ -106,6 +106,29 @@ RUN set -eux; \
     printf '\n' >> "${mplrc}"; \
     cat /opt/alphafrog/build/matplotlibrc >> "${mplrc}"
 
+# fonts-noto-cjk ships a TTC. matplotlib only loads face index 0 (usually JP),
+# so "Noto Sans CJK SC" never appears in ttflist. Export every face as its
+# own OpenType file before warming the cache.
+RUN python - <<'PY'
+from pathlib import Path
+from fontTools.ttLib import TTCollection
+
+out_dir = Path("/usr/share/fonts/truetype/noto-cjk-faces")
+out_dir.mkdir(parents=True, exist_ok=True)
+count = 0
+for ttc in Path("/usr/share/fonts").rglob("*.ttc"):
+    collection = TTCollection(str(ttc))
+    for index, font in enumerate(collection.fonts):
+        dest = out_dir / f"{ttc.stem}-{index}.otf"
+        font.save(str(dest))
+        dest.chmod(0o644)
+        count += 1
+print("exported %s CJK faces to %s" % (count, out_dir))
+if count == 0:
+    raise SystemExit("no .ttc fonts found under /usr/share/fonts")
+PY
+RUN fc-cache -f
+
 # Dedicated UNPRIVILEGED sandbox identity, created in phase 1 so font-cache
 # warmup and the post-build smoke gate can run as uid 10000 / gid 10001.
 # Phase 2 repeats this step idempotently (getent group / id then create).
@@ -126,10 +149,14 @@ from matplotlib import font_manager
 
 font_manager._load_fontmanager(try_read_cache=False)
 names = {entry.name for entry in font_manager.fontManager.ttflist}
-path = font_manager.findfont(
-    font_manager.FontProperties(family="Noto Sans CJK SC"),
-    fallback_to_default=False,
-)
+try:
+    path = font_manager.findfont(
+        font_manager.FontProperties(family="Noto Sans CJK SC"),
+        fallback_to_default=False,
+    )
+except ValueError as exc:
+    path = ""
+    print("findfont raised: %s" % exc, file=sys.stderr)
 basename = os.path.basename(path) if path else ""
 cjk_ok = "Noto Sans CJK SC" in names or "NotoSansCJK" in basename or "NotoSansCJKsc" in basename.lower()
 if not path or not cjk_ok:
