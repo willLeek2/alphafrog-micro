@@ -8,8 +8,8 @@ DEPLOYMENT_UID="$(id -u)"
 
 is_jvm_service() {
   case "$1" in
-    domestic-stock-service | domestic-index-service | domestic-fund-service | \
-      domestic-listed-asset-service | domestic-fetch-service | admin-service | \
+    on-exchange-asset-service | off-exchange-asset-service | \
+      domestic-fetch-service | admin-service | \
       portfolio-service | agent-langchain-service | external-info-service | \
       python-sandbox-gateway-service | frontend)
       return 0

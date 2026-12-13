@@ -20,19 +20,22 @@ class ProductionDataRpcConfigurationTest {
 
     private static final List<String> DUAL_SUBSCRIBE = List.of(
             "marketNewsExternalInfoService",
+            "domesticPageStockService",
             "domesticPageIndexService",
             "domesticPageFundService",
             "listedAssetService",
             "listedAssetFundService");
 
     @Test
-    void liveForm_fiveBeansDualSubscribeBetaAndProduction() {
+    void liveForm_sixBeansDualSubscribeBetaAndProduction() {
         try (AnnotationConfigApplicationContext context = context(liveFormProperties())) {
             for (String name : DUAL_SUBSCRIBE) {
                 ReferenceBean<?> bean = reference(context, name);
                 assertEquals(List.of("beta", "production"), registryIds(bean), name);
                 assertNull(bean.getReferenceConfig().getCluster(), name);
             }
+            // 股票引用从控制器上的 @DubboReference(timeout = 35000) 迁到配置类，超时必须保持不变
+            assertEquals(35000, reference(context, "domesticPageStockService").getReferenceConfig().getTimeout());
             assertEquals(35000, reference(context, "listedAssetService").getReferenceConfig().getTimeout());
             assertEquals(35000, reference(context, "listedAssetFundService").getReferenceConfig().getTimeout());
         }

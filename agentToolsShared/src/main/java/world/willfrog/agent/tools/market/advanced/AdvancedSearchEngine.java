@@ -2,8 +2,10 @@ package world.willfrog.agent.tools.market.advanced;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
-import world.willfrog.alphafrogmicro.common.pojo.domestic.index.SwIndustryMember;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMemberItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersResponse;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexInfoByTsCodeRequest;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexInfoByTsCodeResponse;
@@ -46,7 +48,7 @@ public class AdvancedSearchEngine {
 
     private final DomesticIndexService domesticIndexService;
     private final DomesticListedAssetService domesticListedAssetService;
-    private final SwIndustryMemberDao swIndustryMemberDao;
+    private final OnExchangeIndexCalendarService indexCalendarService;
 
     private List<String> upstreamErrors;
 
@@ -191,16 +193,19 @@ public class AdvancedSearchEngine {
         List<String> industryCodes = splitCodes(condition.getIndustryCode(), fieldName, maxCodes);
         Map<String, AdvancedSearchResult> out = new LinkedHashMap<>();
         for (String industryCode : industryCodes) {
-            List<SwIndustryMember> members;
+            SwIndustryMembersResponse response;
             try {
-                members = level == 2
-                        ? swIndustryMemberDao.getByL2Code(industryCode)
-                        : swIndustryMemberDao.getByL3Code(industryCode);
+                // level 用 proto 约定的 L1/L2/L3 字符串；isNew 交给服务端过滤，本地再校验一次保持旧行为
+                response = indexCalendarService.getSwIndustryMembers(SwIndustryMembersRequest.newBuilder()
+                        .setIndustryCode(industryCode)
+                        .setLevel(level == 2 ? "L2" : "L3")
+                        .setIsNew("Y")
+                        .build());
             } catch (Exception e) {
                 recordUpstreamError("sw_industry_l" + level + "_component query failed for " + industryCode, e);
                 continue;
             }
-            for (SwIndustryMember member : members) {
+            for (SwIndustryMemberItem member : response.getItemsList()) {
                 if (!"Y".equals(member.getIsNew())) {
                     continue;
                 }
@@ -425,7 +430,7 @@ public class AdvancedSearchEngine {
         result.getMatchConditions().set(conditionIndex, new ArrayList<>(List.of(item.getTradeDate(), item.getWeight())));
     }
 
-    private void putSwIndustryReason(AdvancedSearchResult result, int conditionIndex, SwIndustryMember member, int level) {
+    private void putSwIndustryReason(AdvancedSearchResult result, int conditionIndex, SwIndustryMemberItem member, int level) {
         String code = level == 2 ? member.getL2Code() : member.getL3Code();
         String name = level == 2 ? member.getL2Name() : member.getL3Name();
         String l1Info = member.getL1Code() + "|" + member.getL1Name();

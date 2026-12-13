@@ -2,7 +2,7 @@
 
 本清单用于 `agent-langchain-service` 的获准环境试点。本机静态检查、Maven 构建和配置摘要校验不能代替这些步骤。
 
-1. 构建或拉取服务镜像后，运行部署预检；完整部署一次选择全部 11 个 JVM 服务，确认任意两个服务的本地 Image ID 都不同。单独部署一个服务时只检查被选择的服务，不能证明它与未选择服务的镜像互不重复。启动容器后，确认 `image.digest` 等于该容器 `docker inspect` 返回的 `.Image`，并且五个资源属性齐全。
+1. 构建或拉取服务镜像后，运行部署预检；完整部署一次选择全部 9 个纳入观测的服务（8 个 JVM 服务加前端），确认任意两个服务的本地 Image ID 都不同。单独部署一个服务时只检查被选择的服务，不能证明它与未选择服务的镜像互不重复。启动容器后，确认 `image.digest` 等于该容器 `docker inspect` 返回的 `.Image`，并且五个资源属性齐全。
 2. 部署前确认宿主机 `data/logs` 和试点服务子目录都由部署账号持有且权限为 `0700`；脚本遇到旧的 `0755` 或其他属主必须拒绝，不得自动放宽或改权。启动后确认服务容器可以写入 `app.log`，部署账号可以读取该文件，Collector 的实际用户是 Compose 指定的 `0:0` 且可以通过只读挂载读取，另一个普通宿主机账号不能进入日志目录。
 3. 启动服务后检查 Java Agent 加载日志。发起一条同时经过 HTTP、Dubbo、JDBC 的测试请求，在 Jaeger 中确认各段调用属于同一条 trace。
 4. 在 Jaeger 中检查 `deployment.id`、`lane.tag`、`service.version`、`git.commit`、`image.digest` 五个资源属性；生产或 Beta 环境不得出现 `local`、`unknown`。

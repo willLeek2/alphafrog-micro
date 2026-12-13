@@ -17,10 +17,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
 SERVICES = {
-    "domestic-stock-service": ("domesticStockService", "domestic-stock-service", "AF_BUILD_IMAGE_ID_DOMESTIC_STOCK_SERVICE"),
-    "domestic-index-service": ("domesticIndexService", "domestic-index-service", "AF_BUILD_IMAGE_ID_DOMESTIC_INDEX_SERVICE"),
-    "domestic-fund-service": ("domesticFundService", "domestic-fund-service", "AF_BUILD_IMAGE_ID_DOMESTIC_FUND_SERVICE"),
-    "domestic-listed-asset-service": ("domesticListedAssetService", "domestic-listed-asset-service", "AF_BUILD_IMAGE_ID_DOMESTIC_LISTED_ASSET_SERVICE"),
+    "on-exchange-asset-service": ("onExchangeAssetService", "on-exchange-asset-service", "AF_BUILD_IMAGE_ID_ON_EXCHANGE_ASSET_SERVICE"),
+    "off-exchange-asset-service": ("offExchangeAssetService", "off-exchange-asset-service", "AF_BUILD_IMAGE_ID_OFF_EXCHANGE_ASSET_SERVICE"),
     "domestic-fetch-service": ("domesticFetchService", "domestic-fetch-service", "AF_BUILD_IMAGE_ID_DOMESTIC_FETCH_SERVICE"),
     "admin-service": ("adminService", "admin-service", "AF_BUILD_IMAGE_ID_ADMIN_SERVICE"),
     "portfolio-service": ("portfolioService", "portfolio-service", "AF_BUILD_IMAGE_ID_PORTFOLIO_SERVICE"),

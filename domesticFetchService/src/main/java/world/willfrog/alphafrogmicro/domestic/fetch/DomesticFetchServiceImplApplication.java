@@ -17,7 +17,7 @@ import world.willfrog.alphafrogmicro.common.fetchcatalog.FetchCatalogConfigLoade
 @EnableDubbo
 @EnableScheduling
 @Import({NacosMemoryConfigsAutoConfiguration.class, NacosConfigBridge.class, FetchCatalogConfigLoader.class})
-@MapperScan("world.willfrog.alphafrogmicro.common.dao")
+@MapperScan("world.willfrog.alphafrogmicro.market.persistence.dao")
 public class DomesticFetchServiceImplApplication {
     public static void main(String[] args) {
         SpringApplication.run(DomesticFetchServiceImplApplication.class, args);

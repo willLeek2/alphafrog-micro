@@ -1,0 +1,318 @@
+syntax = "proto3";
+
+option java_multiple_files = true;
+
+package world.willfrog.alphafrogmicro.asset.idl.onexchange;
+
+option java_package = "world.willfrog.alphafrogmicro.asset.idl.onexchange";
+
+/**
+  场内指数、交易日历与申万行业查询。
+
+  说明：
+  - 指数信息、日线、成分股权重与交易日历消息的字段名和字段号沿用旧 domesticIndex.proto，
+    只按新服务命名调整消息名，保证旧调用方迁移时字段语义不变。
+  - 数据库可空的数值/时间戳字段使用 optional，调用方据此区分「没有值」与「值等于 0」：
+    alphafrog_index_daily 除 ts_code / trade_date 外的行情列可空；
+    alphafrog_index_weight 的全部列可空；
+    alphafrog_index_sw_member 的 in_date / out_date 可空。
+  - 本服务只读，不包含任何 Fetch（数据抓取）方法。
+ */
+
+/**
+  指数基本信息
+ */
+
+message IndexInfoItem {
+  string tsCode = 1;
+  string name = 2;
+  string fullname = 3;
+  string market = 4;
+  optional string publisher = 5;
+  optional string indexType = 6;
+  optional string category = 7;
+  optional int64 baseDate = 8;
+  optional double basePoint = 9;
+  optional double listDate = 10;
+  optional string weightRule = 11;
+  optional string desc = 12;
+  optional int64 expDate = 13;
+}
+
+// 根据指数代码，查询指定指数的完整信息
+message IndexInfoRequest {
+  string tsCode = 1;
+}
+
+message IndexInfoResponse {
+  IndexInfoItem item = 1;
+}
+
+// 指数搜索场景下，只需要返回简单信息
+message IndexSearchItem {
+  string tsCode = 1;
+  string name = 2;
+  string fullname = 3;
+  string market = 4;
+  int32 hasDaily = 5;
+}
+
+// 按关键词搜索指数
+message IndexSearchRequest {
+  string query = 1;
+}
+
+message IndexSearchResponse {
+  repeated IndexSearchItem items = 1;
+}
+
+/**
+  指数行情
+ */
+
+message IndexDailyItem {
+  string tsCode = 1;
+  // alphafrog_index_daily.trade_date 非空
+  int64 tradeDate = 2;
+  // 行情列在数据库中可空（存在只写估值/复权列的骨架行）
+  optional double close = 3;
+  optional double open = 4;
+  optional double high = 5;
+  optional double low = 6;
+  optional double preClose = 7;
+  optional double change = 8;
+  optional double pctChg = 9;
+  optional double vol = 10;
+  optional double amount = 11;
+  repeated string missingFields = 12;
+  // 指标库扩充新增：请求带对应列名时才返回（值来自 alphafrog_index_daily_basic）
+  optional double peTtm = 13;
+  optional double pb = 14;
+}
+
+// 根据时间范围获取单一指数行情
+message IndexDailyByTsCodeAndDateRangeRequest {
+  string tsCode = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+  // 可选列：pe_ttm / pb；为空时只返回基础行情列
+  repeated string includeColumns = 4;
+}
+
+message IndexDailyByTsCodeAndDateRangeResponse {
+  repeated IndexDailyItem items = 1;
+  bool complete = 2;
+  int32 expectedTradingDays = 3;
+  int32 actualTradingDays = 4;
+  int32 missingCount = 5;
+  repeated int64 missingDates = 6;
+  bool upstreamGap = 7;
+}
+
+// 按单一交易日获取全部指数行情；旧契约复用按代码查询的请求，新契约拆成独立消息
+message IndexDailyByTradeDateRequest {
+  int64 tradeDate = 1;
+  int32 offset = 2;
+  int32 limit = 3;
+}
+
+message IndexDailyByTradeDateResponse {
+  repeated IndexDailyItem items = 1;
+}
+
+/**
+  指数成分股（权重）
+ */
+
+message IndexWeightItem {
+  string indexCode = 1;
+  string conCode = 2;
+  // alphafrog_index_weight 的 trade_date / weight 列可空
+  optional int64 tradeDate = 3;
+  optional double weight = 4;
+}
+
+// 获取某个指数在某段时间内的成分股
+message IndexWeightByTsCodeAndDateRangeRequest {
+  string tsCode = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+}
+
+message IndexWeightByTsCodeAndDateRangeResponse {
+  repeated IndexWeightItem items = 1;
+}
+
+// 获取某只股票在某段时间内是哪些指数的成分股
+message IndexWeightByConCodeAndDateRangeRequest {
+  string conCode = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+}
+
+message IndexWeightByConCodeAndDateRangeResponse {
+  repeated IndexWeightItem items = 1;
+}
+
+/**
+  交易日历
+ */
+
+// 单日是否交易日查询
+message CalendarTradingDayStatusRequest {
+  string exchange = 1;
+  int64 date = 2;
+}
+
+message CalendarTradingDayStatusResponse {
+  string exchange = 1;
+  int64 date = 2;
+  bool tradingDay = 3;
+  bool calendarRecordFound = 4;
+}
+
+// 交易日数量查询
+message CalendarTradingDaysCountRequest {
+  string exchange = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+}
+
+message CalendarTradingDaysCountResponse {
+  string exchange = 1;
+  int64 startDate = 2;
+  int64 endDate = 3;
+  int32 tradingDaysCount = 4;
+  int64 firstTradingDate = 5;
+  int64 lastTradingDate = 6;
+}
+
+/**
+  申万行业
+ */
+
+/**
+  申万行业成分股（alphafrog_index_sw_member）。
+
+  一行记录是一只股票与一条申万三级行业的归属关系，同时带有 L1/L2/L3 三级的代码与名称。
+ */
+message SwIndustryMemberItem {
+  // 成员（股票）代码
+  string tsCode = 1;
+  // 成员（股票）名称
+  string name = 2;
+  // 一级行业代码与名称
+  string l1Code = 3;
+  string l1Name = 4;
+  // 二级行业代码与名称
+  string l2Code = 5;
+  string l2Name = 6;
+  // 三级行业代码与名称
+  string l3Code = 7;
+  string l3Name = 8;
+  // 行业层级（L1 / L2 / L3）：请求按 level 过滤时回填该层级；
+  // 未指定层级时取该行最细一级的非空行业（通常为 L3）
+  string level = 9;
+  // 纳入日期与剔除日期（毫秒时间戳），数据库列可空
+  optional int64 inDate = 10;
+  optional int64 outDate = 11;
+  // 是否最新成分（'Y' / 'N'），数据库列可空
+  string isNew = 12;
+  // 扩展 JSON 原样返回
+  string extended = 13;
+}
+
+/**
+  查询申万行业成分股。
+
+  - tsCode 非空：按成员股票代码过滤；
+  - industryCode 非空：按行业代码过滤，配合 level 选择匹配 l1_code / l2_code / l3_code，
+    level 为空时依次匹配三级；
+  - isNew 非空：按是否最新成分过滤（'Y' / 'N'）；
+  - 各条件同时存在时取交集；offset / limit 控制分页。
+ */
+message SwIndustryMembersRequest {
+  string tsCode = 1;
+  string industryCode = 2;
+  string level = 3;
+  string isNew = 4;
+  int32 offset = 5;
+  int32 limit = 6;
+}
+
+message SwIndustryMembersResponse {
+  repeated SwIndustryMemberItem items = 1;
+}
+
+/**
+  股票的申万行业归属信息（alphafrog_index_sw_classify）。
+
+  tsCode 来自 alphafrog_index_sw_member，其余字段来自 alphafrog_index_sw_classify；
+  一条 item 对应股票在某一行业层级（level）上的分类记录。
+ */
+message StockSwIndustryInfoItem {
+  // 股票代码
+  string tsCode = 1;
+  // 申万行业指数代码（index_classify.index_code，对应成员表的 l1_code / l2_code / l3_code）
+  string indexCode = 2;
+  // 行业代码（index_classify.industry_code）
+  string industryCode = 3;
+  // 行业名称（index_classify.industry_name）
+  string industryName = 4;
+  // 行业层级 L1 / L2 / L3（index_classify.level）
+  string level = 5;
+  // 上级行业代码（index_classify.parent_code），数据库列可空
+  string parentCode = 6;
+  // 是否发布（index_classify.is_pub），数据库列可空
+  string isPub = 7;
+  // 数据来源（index_classify.src），数据库列可空
+  string src = 8;
+  // 扩展 JSON 原样返回
+  string extended = 9;
+}
+
+/**
+  按股票代码反查申万行业信息。
+
+  - tsCode 非空：按股票代码过滤（主要用法）；
+  - industryCode / level 非空：按行业代码与层级过滤；
+  - offset / limit 控制分页。
+ */
+message StockSwIndustryInfoRequest {
+  string tsCode = 1;
+  string industryCode = 2;
+  string level = 3;
+  int32 offset = 4;
+  int32 limit = 5;
+}
+
+message StockSwIndustryInfoResponse {
+  repeated StockSwIndustryInfoItem items = 1;
+}
+
+/**
+  服务定义
+ */
+
+service OnExchangeIndexCalendarService {
+  // 根据指数代码查询指数基本信息
+  rpc getIndexInfo(IndexInfoRequest) returns (IndexInfoResponse);
+  // 根据关键词搜索指数
+  rpc searchIndices(IndexSearchRequest) returns (IndexSearchResponse);
+  // 根据代码和时间范围查询指数日线行情
+  rpc getIndexDailyByTsCodeAndDateRange(IndexDailyByTsCodeAndDateRangeRequest) returns (IndexDailyByTsCodeAndDateRangeResponse);
+  // 根据交易日查询所有指数日线行情
+  rpc getIndexDailyByTradeDate(IndexDailyByTradeDateRequest) returns (IndexDailyByTradeDateResponse);
+  // 根据指数代码和时间范围查询成分股
+  rpc getIndexWeightByTsCodeAndDateRange(IndexWeightByTsCodeAndDateRangeRequest) returns (IndexWeightByTsCodeAndDateRangeResponse);
+  // 根据股票代码和时间范围查询其作为成分股所属的指数
+  rpc getIndexWeightByConCodeAndDateRange(IndexWeightByConCodeAndDateRangeRequest) returns (IndexWeightByConCodeAndDateRangeResponse);
+  // 查询指定日期是否为交易日
+  rpc isTradingDay(CalendarTradingDayStatusRequest) returns (CalendarTradingDayStatusResponse);
+  // 根据日期范围查询交易日数量
+  rpc getTradingDaysCountByDateRange(CalendarTradingDaysCountRequest) returns (CalendarTradingDaysCountResponse);
+  // 按行业代码 / 层级 / 股票代码查询申万行业成分股
+  rpc getSwIndustryMembers(SwIndustryMembersRequest) returns (SwIndustryMembersResponse);
+  // 按股票代码反查申万行业信息
+  rpc getStockSwIndustryInfo(StockSwIndustryInfoRequest) returns (StockSwIndustryInfoResponse);
+}

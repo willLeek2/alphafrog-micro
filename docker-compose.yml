@@ -152,10 +152,10 @@ services:
     networks:
       - alphafrog-network
 
-  domestic-stock-service:
-    image: alphafrog-micro-domestic-stock-service:latest
-    build: ./domesticStockService
-    container_name: alphafrog-domestic-stock-service
+  on-exchange-asset-service:
+    image: alphafrog-micro-on-exchange-asset-service:latest
+    build: ./onExchangeAssetService
+    container_name: alphafrog-on-exchange-asset-service
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -168,10 +168,10 @@ services:
     environment:
       <<: *otel-env
       TZ: Asia/Shanghai
-      OTEL_SERVICE_NAME: domestic-stock-service
+      OTEL_SERVICE_NAME: on-exchange-asset-service
       DUBBO_IP_TO_REGISTRY: ${AF_DUBBO_REGISTRY_HOST_IP:?set AF_DUBBO_REGISTRY_HOST_IP in .env (host private IP)}
       DUBBO_PORT_TO_REGISTRY: "50055"
-      OTEL_RESOURCE_ATTRIBUTES: "deployment.id=${AF_DEPLOYMENT_ID:-stable},lane.tag=${AF_LANE_TAG:-stable},service.version=${AF_BUILD_VERSION:-local},git.commit=${AF_BUILD_COMMIT:-unknown},image.digest=${AF_BUILD_IMAGE_ID_DOMESTIC_STOCK_SERVICE:-unknown}"
+      OTEL_RESOURCE_ATTRIBUTES: "deployment.id=${AF_DEPLOYMENT_ID:-stable},lane.tag=${AF_LANE_TAG:-stable},service.version=${AF_BUILD_VERSION:-local},git.commit=${AF_BUILD_COMMIT:-unknown},image.digest=${AF_BUILD_IMAGE_ID_ON_EXCHANGE_ASSET_SERVICE:-unknown}"
       AF_DB_MAIN_HOST: ${AF_DB_MAIN_HOST:-host.docker.internal}
       AF_DB_MAIN_PORT: 5432
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
@@ -185,40 +185,36 @@ services:
       AF_MEILI_HOST: http://meilisearch:7700
       AF_MEILI_API_KEY: ${AF_MEILI_API_KEY:-alphafrog_search_key}
       NACOS_ADDRESS: nacos
-      TUSHARE_TOKEN: ${TUSHARE_TOKEN}
-      # Memory Optimization (Compressed)
-      # domestic-stock-service 集成较重（Dubbo+MeiliSearch+Redis），Metaspace 需要更多空间
+      # 合并股票、指数、场内资产三个只读服务；Metaspace 192m 是需求 09 切换方案指定值
       JAVA_OPTS: >-
         -XX:+UseSerialGC
         -Xss512k
         -Xms64m
-        -Xmx200m
-        -XX:MaxRAM=420m
-        -XX:MaxMetaspaceSize=128m
+        -Xmx256m
+        -XX:MaxRAM=512m
+        -XX:MaxMetaspaceSize=192m
       JAVA_TOOL_OPTIONS: "-javaagent:/otel/javaagent.jar"
     volumes:
       - ./deploy/otel/opentelemetry-javaagent.jar:/otel/javaagent.jar:ro
-      - ./data/logs/domestic-stock-service:/app/logs
+      - ./data/logs/on-exchange-asset-service:/app/logs
     ports:
       - "50055:50055"
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 640M
         reservations:
-          memory: 200M
+          memory: 240M
     networks:
       - alphafrog-network
 
-  domestic-index-service:
-    image: alphafrog-micro-domestic-index-service:latest
-    build: ./domesticIndexService
-    container_name: alphafrog-domestic-index-service
+  off-exchange-asset-service:
+    image: alphafrog-micro-off-exchange-asset-service:latest
+    build: ./offExchangeAssetService
+    container_name: alphafrog-off-exchange-asset-service
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      redis:
-        condition: service_healthy
       nacos:
         condition: service_healthy
       meilisearch:
@@ -226,67 +222,10 @@ services:
     environment:
       <<: *otel-env
       TZ: Asia/Shanghai
-      OTEL_SERVICE_NAME: domestic-index-service
-      DUBBO_IP_TO_REGISTRY: ${AF_DUBBO_REGISTRY_HOST_IP:?set AF_DUBBO_REGISTRY_HOST_IP in .env (host private IP)}
-      DUBBO_PORT_TO_REGISTRY: "50053"
-      OTEL_RESOURCE_ATTRIBUTES: "deployment.id=${AF_DEPLOYMENT_ID:-stable},lane.tag=${AF_LANE_TAG:-stable},service.version=${AF_BUILD_VERSION:-local},git.commit=${AF_BUILD_COMMIT:-unknown},image.digest=${AF_BUILD_IMAGE_ID_DOMESTIC_INDEX_SERVICE:-unknown}"
-      AF_DB_MAIN_HOST: ${AF_DB_MAIN_HOST:-host.docker.internal}
-      AF_DB_MAIN_PORT: 5432
-      AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
-      AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
-      AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
-      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
-      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
-      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
-      AF_REDIS_HOST: redis
-      AF_REDIS_PASSWORD: ${AF_REDIS_PASSWORD:-Excited1s}
-      AF_MEILI_HOST: http://meilisearch:7700
-      AF_MEILI_API_KEY: ${AF_MEILI_API_KEY:-alphafrog_search_key}
-      NACOS_ADDRESS: nacos
-      TUSHARE_TOKEN: ${TUSHARE_TOKEN}
-      # Memory Optimization (Compressed)
-      JAVA_OPTS: >-
-        -XX:+UseSerialGC
-        -Xss512k
-        -Xms64m
-        -Xmx200m
-        -XX:MaxRAM=420m
-        -XX:MaxMetaspaceSize=128m
-      JAVA_TOOL_OPTIONS: "-javaagent:/otel/javaagent.jar"
-    volumes:
-      - ./deploy/otel/opentelemetry-javaagent.jar:/otel/javaagent.jar:ro
-      - ./data/logs/domestic-index-service:/app/logs
-    ports:
-      - "50053:50053"
-    deploy:
-      resources:
-        limits:
-          memory: 512M
-        reservations:
-          memory: 200M
-    networks:
-      - alphafrog-network
-
-  domestic-fund-service:
-    image: alphafrog-micro-domestic-fund-service:latest
-    build: ./domesticFundService
-    container_name: alphafrog-domestic-fund-service
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    depends_on:
-      redis:
-        condition: service_healthy
-      nacos:
-        condition: service_healthy
-      meilisearch:
-        condition: service_healthy
-    environment:
-      <<: *otel-env
-      TZ: Asia/Shanghai
-      OTEL_SERVICE_NAME: domestic-fund-service
+      OTEL_SERVICE_NAME: off-exchange-asset-service
       DUBBO_IP_TO_REGISTRY: ${AF_DUBBO_REGISTRY_HOST_IP:?set AF_DUBBO_REGISTRY_HOST_IP in .env (host private IP)}
       DUBBO_PORT_TO_REGISTRY: "50052"
-      OTEL_RESOURCE_ATTRIBUTES: "deployment.id=${AF_DEPLOYMENT_ID:-stable},lane.tag=${AF_LANE_TAG:-stable},service.version=${AF_BUILD_VERSION:-local},git.commit=${AF_BUILD_COMMIT:-unknown},image.digest=${AF_BUILD_IMAGE_ID_DOMESTIC_FUND_SERVICE:-unknown}"
+      OTEL_RESOURCE_ATTRIBUTES: "deployment.id=${AF_DEPLOYMENT_ID:-stable},lane.tag=${AF_LANE_TAG:-stable},service.version=${AF_BUILD_VERSION:-local},git.commit=${AF_BUILD_COMMIT:-unknown},image.digest=${AF_BUILD_IMAGE_ID_OFF_EXCHANGE_ASSET_SERVICE:-unknown}"
       AF_DB_MAIN_HOST: ${AF_DB_MAIN_HOST:-host.docker.internal}
       AF_DB_MAIN_PORT: 5432
       AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
@@ -295,13 +234,10 @@ services:
       DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
       DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
       DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
-      AF_REDIS_HOST: redis
-      AF_REDIS_PASSWORD: ${AF_REDIS_PASSWORD:-Excited1s}
       AF_MEILI_HOST: http://meilisearch:7700
       AF_MEILI_API_KEY: ${AF_MEILI_API_KEY:-alphafrog_search_key}
       NACOS_ADDRESS: nacos
-      TUSHARE_TOKEN: ${TUSHARE_TOKEN}
-      # Memory Optimization (Compressed)
+      # 承接原基金查询服务；Metaspace 128m 是需求 09 切换方案指定值
       JAVA_OPTS: >-
         -XX:+UseSerialGC
         -Xss512k
@@ -312,61 +248,9 @@ services:
       JAVA_TOOL_OPTIONS: "-javaagent:/otel/javaagent.jar"
     volumes:
       - ./deploy/otel/opentelemetry-javaagent.jar:/otel/javaagent.jar:ro
-      - ./data/logs/domestic-fund-service:/app/logs
+      - ./data/logs/off-exchange-asset-service:/app/logs
     ports:
       - "50052:50052"
-    deploy:
-      resources:
-        limits:
-          memory: 512M
-        reservations:
-          memory: 200M
-    networks:
-      - alphafrog-network
-
-  domestic-listed-asset-service:
-    image: alphafrog-micro-domestic-listed-asset-service:latest
-    build: ./domesticListedAssetService
-    container_name: alphafrog-domestic-listed-asset-service
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    depends_on:
-      nacos:
-        condition: service_healthy
-      meilisearch:
-        condition: service_healthy
-    environment:
-      <<: *otel-env
-      TZ: Asia/Shanghai
-      OTEL_SERVICE_NAME: domestic-listed-asset-service
-      DUBBO_IP_TO_REGISTRY: ${AF_DUBBO_REGISTRY_HOST_IP:?set AF_DUBBO_REGISTRY_HOST_IP in .env (host private IP)}
-      DUBBO_PORT_TO_REGISTRY: "50062"
-      OTEL_RESOURCE_ATTRIBUTES: "deployment.id=${AF_DEPLOYMENT_ID:-stable},lane.tag=${AF_LANE_TAG:-stable},service.version=${AF_BUILD_VERSION:-local},git.commit=${AF_BUILD_COMMIT:-unknown},image.digest=${AF_BUILD_IMAGE_ID_DOMESTIC_LISTED_ASSET_SERVICE:-unknown}"
-      AF_DB_MAIN_HOST: ${AF_DB_MAIN_HOST:-host.docker.internal}
-      AF_DB_MAIN_PORT: 5432
-      AF_DB_MAIN_DATABASE: ${AF_DB_MAIN_DATABASE:-alphafrog}
-      AF_DB_MAIN_USER: ${AF_DB_MAIN_USER:-alphafrog}
-      AF_DB_MAIN_PASSWORD: ${AF_DB_MAIN_PASSWORD:-alphafrog_pass}
-      DB_RO_URL: ${DB_RO_URL:-jdbc:postgresql://${AF_DB_MAIN_HOST:-host.docker.internal}:5432/${AF_DB_MAIN_DATABASE:-alphafrog}}
-      DB_RO_USER: ${DB_RO_USER:-${AF_DB_MAIN_USER:-alphafrog}}
-      DB_RO_PASSWORD: ${DB_RO_PASSWORD:-${AF_DB_MAIN_PASSWORD:-alphafrog_pass}}
-      AF_MEILI_HOST: http://meilisearch:7700
-      AF_MEILI_API_KEY: ${AF_MEILI_API_KEY:-alphafrog_search_key}
-      NACOS_ADDRESS: nacos
-      # Memory Optimization (Compressed)
-      JAVA_OPTS: >-
-        -XX:+UseSerialGC
-        -Xss512k
-        -Xms64m
-        -Xmx200m
-        -XX:MaxRAM=420m
-        -XX:MaxMetaspaceSize=128m
-      JAVA_TOOL_OPTIONS: "-javaagent:/otel/javaagent.jar"
-    volumes:
-      - ./deploy/otel/opentelemetry-javaagent.jar:/otel/javaagent.jar:ro
-      - ./data/logs/domestic-listed-asset-service:/app/logs
-    ports:
-      - "50062:50062"
     deploy:
       resources:
         limits:
@@ -908,13 +792,9 @@ services:
         condition: service_healthy
       nacos:
         condition: service_healthy
-      domestic-stock-service:
+      on-exchange-asset-service:
         condition: service_started
-      domestic-index-service:
-        condition: service_started
-      domestic-fund-service:
-        condition: service_started
-      domestic-listed-asset-service:
+      off-exchange-asset-service:
         condition: service_started
       admin-service:
         condition: service_started

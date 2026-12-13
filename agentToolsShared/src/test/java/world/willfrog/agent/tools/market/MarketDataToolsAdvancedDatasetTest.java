@@ -20,7 +20,7 @@ import world.willfrog.agent.tools.dataset.DatasetWriter;
 import world.willfrog.agent.tools.dataset.ManifestWriter;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
 import world.willfrog.agent.workflow.DatasetPersistedEvent;
-import world.willfrog.alphafrogmicro.common.dao.domestic.index.SwIndustryMemberDao;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticStockDailyItem;
 
 import java.lang.reflect.Method;
@@ -93,7 +93,7 @@ class MarketDataToolsAdvancedDatasetTest {
                     new JsonProcessingException("条件摘要序列化不可用") {});
         }
         MarketDataTools tools = new MarketDataTools(writer, registry, mock(ManifestWriter.class),
-                null, new AgentLlmProperties(), identityMapper, mock(SwIndustryMemberDao.class));
+                null, new AgentLlmProperties(), identityMapper, mock(OnExchangeIndexCalendarService.class));
         // 该条件摘要的哈希为负数，验证降级标识也不会再产生连字符。
         Map<String, Object> query = Map.of("asset_type", "stock", "conditions", List.of(
                 Map.of("type", "index_component", "index_code", "000905.SH")));
@@ -157,7 +157,7 @@ class MarketDataToolsAdvancedDatasetTest {
         MarketDataTools tools = new MarketDataTools(
                 datasetWriter, registry, manifestWriter,
                 null, new AgentLlmProperties(), new ObjectMapper(),
-                mock(SwIndustryMemberDao.class));
+                mock(OnExchangeIndexCalendarService.class));
         ReflectionTestUtils.setField(tools, "emitManifest", true);
         List<Map<String, Object>> results = List.of(
                 Map.of("ts_code", "000001.SZ", "ok", true,
@@ -206,7 +206,7 @@ class MarketDataToolsAdvancedDatasetTest {
         MarketDataTools tools = new MarketDataTools(
                 writer, registry, mock(ManifestWriter.class),
                 null, new AgentLlmProperties(), new ObjectMapper(),
-                mock(SwIndustryMemberDao.class)
+                mock(OnExchangeIndexCalendarService.class)
         );
 
         Map<String, Object> canonicalQuery = new LinkedHashMap<>();
@@ -372,7 +372,7 @@ class MarketDataToolsAdvancedDatasetTest {
         MarketDataTools tools = new MarketDataTools(
                 writer, registry, mock(ManifestWriter.class),
                 null, new AgentLlmProperties(), new ObjectMapper(),
-                mock(SwIndustryMemberDao.class)
+                mock(OnExchangeIndexCalendarService.class)
         );
 
         Map<String, Object> canonicalQuery = Map.of("asset_type", "stock");
@@ -410,7 +410,7 @@ class MarketDataToolsAdvancedDatasetTest {
         MarketDataTools tools = new MarketDataTools(
                 writer, registry, mock(ManifestWriter.class),
                 null, new AgentLlmProperties(), new ObjectMapper(),
-                mock(SwIndustryMemberDao.class)
+                mock(OnExchangeIndexCalendarService.class)
         );
 
         Method method = MarketDataTools.class.getDeclaredMethod(

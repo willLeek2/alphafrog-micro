@@ -10,7 +10,7 @@ Beta 控制器负责把部署单变成服务实例。候选容器健康后，控
 
 每个部署目录保存一份通过 `manifest.schema.json` 校验的部署单。控制器状态根目录保存一份通过 `controller-state.schema.json` 校验的 `controller-state.json`。
 
-仓库中的 `main-beta-manifest.example.json` 展示八个主 Beta 服务的完整结构和当前接口注册形态。它包含明确的演示值，不能原样提交；实际使用前必须替换 Git 提交、构建版本、本机 Image ID 和时间，并按替换后的服务内容重新计算 `serviceSpecSha256`。需要把服务环境文件绑定进部署单时，再把 `runtimeConfigSha256` 从 `null` 改为该文件的 SHA-256；保留 `null` 表示控制器不校验这个摘要。
+仓库中的 `main-beta-manifest.example.json` 展示主 Beta 环境十个可部署服务的完整结构和当前接口注册形态，其中 off-exchange-asset-service 是需求 09 合并后的常驻合并服务，external-info-service 按需在部署单里出现。它包含明确的演示值，不能原样提交；实际使用前必须替换 Git 提交、构建版本、本机 Image ID 和时间，并按替换后的服务内容重新计算 `serviceSpecSha256`。需要把服务环境文件绑定进部署单时，再把 `runtimeConfigSha256` 从 `null` 改为该文件的 SHA-256；保留 `null` 表示控制器不校验这个摘要。
 
 部署单由调用方提交并在接受后保持不可变。全局状态只有控制器可以写，读取者不得把它当作路由表。写入使用同目录临时文件、文件落盘、原子替换和目录落盘；读取到损坏或无法解释的状态时停止自动操作并报告错误。
 
