@@ -238,6 +238,18 @@ class AgentArtifactServiceTest {
         assertFalse(Boolean.TRUE.equals(scriptMeta.getExternal()));
         assertEquals("print(1)", registry.readContent(script.getArtifactId()));
         assertTrue(script.getSizeBytes() > 0, "python_script 列表必须返回字节大小");
+        AgentArtifactMessage csvListed = first.stream()
+                .filter(a -> "dataset_csv".equals(a.getType())).findFirst().orElseThrow();
+        AgentArtifactMessage jsonListed = first.stream()
+                .filter(a -> "dataset_json".equals(a.getType())).findFirst().orElseThrow();
+        AgentArtifactMessage metaListed = first.stream()
+                .filter(a -> "dataset_meta".equals(a.getType())).findFirst().orElseThrow();
+        assertEquals(Files.size(datasetDir.resolve("ds1.csv")), csvListed.getSizeBytes());
+        assertEquals(Files.size(datasetDir.resolve("ds1.json")), jsonListed.getSizeBytes());
+        assertEquals(Files.size(datasetDir.resolve("ds1.meta.json")), metaListed.getSizeBytes());
+        assertTrue(csvListed.hasSizeBytes());
+        assertTrue(jsonListed.hasSizeBytes());
+        assertTrue(metaListed.hasSizeBytes());
         PersistentArtifactMeta csvMeta = registry.find(findId(first, "dataset_csv")).orElseThrow();
         assertTrue(Boolean.TRUE.equals(csvMeta.getExternal()));
         assertFalse(Boolean.TRUE.equals(csvMeta.getCleanupPath()), "引用制品：清理不动底层文件");

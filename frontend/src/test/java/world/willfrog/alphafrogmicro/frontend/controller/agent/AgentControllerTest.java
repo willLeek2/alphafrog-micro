@@ -32,6 +32,7 @@ import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageRequest;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageResponse;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.frontend.model.agent.AgentArtifactResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentMessageSendRequest;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunCreateRequest;
@@ -52,12 +53,14 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.zip.GZIPInputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -436,6 +439,35 @@ class AgentControllerTest {
         assertTrue(artifactsRequest.getValue().getSkipLazyRegistration());
         assertEquals("1127", artifactsRequest.getValue().getUserId());
         assertEquals("run-1", artifactsRequest.getValue().getId());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void artifacts_shouldMapPresentSizeBytesAndLeaveUnknownNull() {
+        when(agentDubboService.listArtifacts(any())).thenReturn(
+                ListAgentArtifactsResponse.newBuilder()
+                        .addItems(AgentArtifactMessage.newBuilder()
+                                .setArtifactId("a-1")
+                                .setType("run_output")
+                                .setName("chart.png")
+                                .setContentType("image/png")
+                                .setSizeBytes(12)
+                                .build())
+                        .addItems(AgentArtifactMessage.newBuilder()
+                                .setArtifactId("a-2")
+                                .setType("dataset_csv")
+                                .setName("ds1.csv")
+                                .setContentType("text/csv")
+                                .build())
+                        .build());
+
+        var response = new AgentArtifactController(controller)
+                .artifacts(authentication, "run-1", false);
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        List<AgentArtifactResponse> items = (List<AgentArtifactResponse>) response.getData();
+        assertEquals(12L, items.get(0).sizeBytes());
+        assertNull(items.get(1).sizeBytes());
     }
 
     @Test

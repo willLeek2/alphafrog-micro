@@ -1805,7 +1805,7 @@ public class AgentController {
                     emptyToNull(metaJson),
                     emptyToNull(a.getCreatedAt()),
                     a.getExpiresAtMillis() <= 0 ? null : a.getExpiresAtMillis(),
-                    a.getSizeBytes() < 0 ? null : a.getSizeBytes()
+                    a.hasSizeBytes() ? a.getSizeBytes() : null
             ));
         }
         return items;
@@ -1846,7 +1846,9 @@ public class AgentController {
         item.put("parts_url", AGENT_RUNS + "/" + runId + "/artifacts/" + artifact.artifactId() + "/parts");
         item.put("created_at", artifact.createdAt());
         item.put("expires_at_millis", artifact.expiresAtMillis());
-        item.put("size_bytes", artifact.sizeBytes());
+        if (artifact.sizeBytes() != null) {
+            item.put("size_bytes", artifact.sizeBytes());
+        }
         Object meta = parseOutboundJson(artifact.metaJson(), AgentExternalObservabilityMapper.View.ADMIN);
         item.put("meta", meta == null ? Map.of() : meta);
         return item;

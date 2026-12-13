@@ -172,7 +172,7 @@ class RunOutputArtifactHarvesterTest {
         assertEquals("image/png", captor.getValue().getContentType());
         verify(registry).registerExternalIdempotent(
                 eq("run-g"), eq("u1"), eq("run_output"), eq("task-g/" + original),
-                eq("分析图表_1.png"), any(Path.class), anyLong());
+                eq(original), any(Path.class), anyLong());
     }
 
     @Test
@@ -194,7 +194,7 @@ class RunOutputArtifactHarvesterTest {
         assertTrue(Files.isRegularFile(root.resolve("run_output/run-2/task-2/plot.csv")));
         verify(registry).registerExternalIdempotent(
                 eq("run-2"), eq("u1"), eq("run_output"), eq("task-2/plot.csv"),
-                eq("数据表格_1.csv"), any(Path.class), anyLong());
+                eq("plot.csv"), any(Path.class), anyLong());
         verify(persister).persist(any());
         String warn = appender.list.stream()
                 .map(ILoggingEvent::getFormattedMessage)

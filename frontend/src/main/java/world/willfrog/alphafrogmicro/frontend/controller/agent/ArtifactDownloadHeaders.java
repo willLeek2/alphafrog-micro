@@ -1,6 +1,5 @@
 package world.willfrog.alphafrogmicro.frontend.controller.agent;
 
-import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 
 import java.net.URLEncoder;
@@ -18,10 +17,11 @@ final class ArtifactDownloadHeaders {
         return filename == null || filename.isBlank() ? "artifact.bin" : filename;
     }
 
-    static ContentDisposition attachment(String filename) {
-        return ContentDisposition.attachment()
-                .filename(safeFilename(filename), StandardCharsets.UTF_8)
-                .build();
+    static String attachmentHeader(String filename) {
+        String name = safeFilename(filename);
+        String encoded = URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
+        String ascii = isUsAsciiPrintable(name) ? name.replace("\"", "") : "artifact.bin";
+        return "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded;
     }
 
     static String latin1SafeFilename(String filename) {
@@ -33,7 +33,7 @@ final class ArtifactDownloadHeaders {
     }
 
     static void setAttachment(HttpHeaders headers, String filename) {
-        headers.setContentDisposition(attachment(filename));
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, attachmentHeader(filename));
     }
 
     static void setFilenameHeader(HttpHeaders headers, String filename) {

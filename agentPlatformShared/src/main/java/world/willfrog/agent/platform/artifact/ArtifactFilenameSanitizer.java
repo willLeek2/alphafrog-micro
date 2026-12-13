@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -21,7 +22,8 @@ public final class ArtifactFilenameSanitizer {
     private static final Pattern UUID = Pattern.compile(
             "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
                     + "|[0-9a-fA-F]{32})$");
-    private static final Pattern HEX = Pattern.compile("^[0-9a-fA-F]{8,}$");
+    private static final Pattern HEX = Pattern.compile("^[0-9a-fA-F]{16,}$");
+    private static final Pattern HEX_LETTER = Pattern.compile("[a-fA-F]");
     private static final Pattern RUN_OUTPUT_HEX = Pattern.compile("^run_output_[0-9a-fA-F]{8,}$");
     private static final Pattern ADV_HEX = Pattern.compile("^adv-[0-9a-fA-F]{8,}$");
     private static final Pattern PYTHON_SCRIPT_HEX = Pattern.compile("^python_script_[0-9a-fA-F]{32}$");
@@ -30,6 +32,8 @@ public final class ArtifactFilenameSanitizer {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern HAS_CJK = Pattern.compile("[\\p{IsHan}]");
     private static final Pattern MIXED_RANDOM = Pattern.compile("^[A-Za-z0-9]{10,}$");
+    private static final Pattern CALENDAR_TOKEN = Pattern.compile("(?:19|20)\\d{2}");
+    private static final Pattern TRAILING_INDEX = Pattern.compile("^(.*)_(\\d+)$");
 
     private ArtifactFilenameSanitizer() {
     }
@@ -76,7 +80,7 @@ public final class ArtifactFilenameSanitizer {
             return true;
         }
         if (UUID.matcher(stem).matches()
-                || HEX.matcher(stem).matches()
+                || isHashLikeHex(stem)
                 || RUN_OUTPUT_HEX.matcher(stem).matches()
                 || ADV_HEX.matcher(stem).matches()
                 || PYTHON_SCRIPT_HEX.matcher(stem).matches()
@@ -88,6 +92,9 @@ public final class ArtifactFilenameSanitizer {
         }
         if (stem.contains("_") || stem.contains("-")) {
             return looksLikeUuidFragment(stem);
+        }
+        if (CALENDAR_TOKEN.matcher(stem).find()) {
+            return false;
         }
         return MIXED_RANDOM.matcher(stem).matches()
                 && containsDigit(stem)
@@ -150,9 +157,18 @@ public final class ArtifactFilenameSanitizer {
         }
         String ext = extensionOf(name);
         String stem = stemOf(name);
-        int i = 2;
+        Matcher trailing = TRAILING_INDEX.matcher(stem);
+        String base;
+        int i;
+        if (trailing.matches()) {
+            base = trailing.group(1);
+            i = Integer.parseInt(trailing.group(2)) + 1;
+        } else {
+            base = stem;
+            i = 2;
+        }
         while (true) {
-            String candidate = stem + "_" + i + ext;
+            String candidate = base + "_" + i + ext;
             if (used.add(candidate)) {
                 return candidate;
             }
@@ -165,6 +181,10 @@ public final class ArtifactFilenameSanitizer {
             return pythonScriptDisplayName(seq);
         }
         return rawFileName;
+    }
+
+    private static boolean isHashLikeHex(String stem) {
+        return HEX.matcher(stem).matches() && HEX_LETTER.matcher(stem).find();
     }
 
     private static boolean looksLikeUuidFragment(String stem) {

@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -114,6 +115,10 @@ public class AgentArtifactService {
 
     @Value("${agent.artifact.download.max-bytes:10485760}")
     private long downloadMaxBytes;
+
+    private static final long LOAD_DISPLAY_NAME_CACHE_MS = 3000L;
+    private final ConcurrentHashMap<String, CachedLoadDisplayNames> loadDisplayNameCache =
+            new ConcurrentHashMap<>();
 
     public String extractRunId(String artifactId) {
         if (artifactId == null || artifactId.isBlank()) {
@@ -241,6 +246,24 @@ public class AgentArtifactService {
         return pending;
     }
 
+    private List<PendingListItem> collectPendingForLoad(AgentRun run,
+                                                        boolean isAdmin,
+                                                        boolean diagnosticRead) {
+        String runId = run == null || run.getId() == null ? "" : run.getId();
+        String key = runId + "|" + isAdmin + "|" + diagnosticRead;
+        long now = System.currentTimeMillis();
+        CachedLoadDisplayNames cached = loadDisplayNameCache.get(key);
+        if (cached != null && cached.expiresAtMillis() > now) {
+            return cached.pending();
+        }
+        List<PendingListItem> pending = collectPending(run, isAdmin, false, diagnosticRead);
+        loadDisplayNameCache.put(key, new CachedLoadDisplayNames(now + LOAD_DISPLAY_NAME_CACHE_MS, pending));
+        if (loadDisplayNameCache.size() > 32) {
+            loadDisplayNameCache.entrySet().removeIf(entry -> entry.getValue().expiresAtMillis() <= now);
+        }
+        return pending;
+    }
+
     private static Map<String, String> displayNamesForPending(List<PendingListItem> pending) {
         ArtifactFilenameSanitizer.Sequence sequence = new ArtifactFilenameSanitizer.Sequence();
         Set<String> usedNames = new LinkedHashSet<>();
@@ -316,7 +339,7 @@ public class AgentArtifactService {
                 throw new IllegalArgumentException("artifact not found");
             }
             boolean diagnosticRead = isAdmin || diagnosticNoTouch;
-            List<PendingListItem> pending = collectPending(run, isAdmin, false, diagnosticRead);
+            List<PendingListItem> pending = collectPendingForLoad(run, isAdmin, diagnosticRead);
             Map<String, String> names = displayNamesForPending(pending);
             if (EVENT_DERIVED_TYPES.contains(meta.getArtifactType())) {
                 boolean visible = pending.stream()
@@ -1462,6 +1485,9 @@ public class AgentArtifactService {
                                    long createdAtMillis,
                                    long expiresAtMillis,
                                    Long sizeBytes) {
+    }
+
+    private record CachedLoadDisplayNames(long expiresAtMillis, List<PendingListItem> pending) {
     }
 
     private static class MutableInvocation {

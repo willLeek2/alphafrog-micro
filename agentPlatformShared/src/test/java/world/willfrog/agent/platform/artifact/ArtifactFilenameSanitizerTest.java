@@ -17,6 +17,22 @@ class ArtifactFilenameSanitizerTest {
         assertThat(ArtifactFilenameSanitizer.needsSanitize("chart.png")).isFalse();
         assertThat(ArtifactFilenameSanitizer.assignDisplayNames(List.of("chart.png")))
                 .containsExactly("chart.png");
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(List.of(
+                "20240101.csv",
+                "nav20240101.csv",
+                "revenue2024.png",
+                "hs300pe2024.csv",
+                "summaryfinal2024.pdf")))
+                .containsExactly(
+                        "20240101.csv",
+                        "nav20240101.csv",
+                        "revenue2024.png",
+                        "hs300pe2024.csv",
+                        "summaryfinal2024.pdf");
+        assertThat(ArtifactFilenameSanitizer.needsSanitize("hs300.png")).isFalse();
+        assertThat(ArtifactFilenameSanitizer.needsSanitize("pe.csv")).isFalse();
+        assertThat(ArtifactFilenameSanitizer.needsSanitize("2025q1.csv")).isFalse();
+        assertThat(ArtifactFilenameSanitizer.needsSanitize("hs300_20240101.csv")).isFalse();
     }
 
     @Test
@@ -59,6 +75,9 @@ class ArtifactFilenameSanitizerTest {
     void uniquifiesSameReadableNameInOneRun() {
         assertThat(ArtifactFilenameSanitizer.assignDisplayNames(List.of("chart.png", "chart.png")))
                 .containsExactly("chart.png", "chart_2.png");
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(
+                List.of("output.png", "分析图表_1.png", "deadbeefcafebabe.png")))
+                .containsExactly("分析图表_1.png", "分析图表_2.png", "分析图表_3.png");
     }
 
     @Test

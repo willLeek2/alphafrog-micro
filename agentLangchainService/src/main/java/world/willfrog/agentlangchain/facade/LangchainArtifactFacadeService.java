@@ -34,12 +34,15 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 @RequiredArgsConstructor
 public class LangchainArtifactFacadeService {
 
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
+    private static final long RUN_OUTPUT_NAME_CACHE_MS = 3000L;
+    private final ConcurrentHashMap<String, CachedRunOutputNames> runOutputNameCache = new ConcurrentHashMap<>();
 
     private final LangchainRunReadService runReadService;
     private final AgentArtifactService artifactService;
@@ -60,6 +63,8 @@ public class LangchainArtifactFacadeService {
         List<AgentArtifactMessage> items = new ArrayList<>();
         List<AgentRunArtifact> rows = runArtifactMapper.listByRunId(run.getId());
         Map<String, String> displayNames = displayNamesForRunOutput(rows);
+        runOutputNameCache.put(run.getId(), new CachedRunOutputNames(
+                System.currentTimeMillis() + RUN_OUTPUT_NAME_CACHE_MS, displayNames));
         for (AgentRunArtifact row : rows) {
             items.add(toRunOutputMessage(row, displayNames.get(row.getArtifactId())));
         }
@@ -272,9 +277,23 @@ public class LangchainArtifactFacadeService {
         if (row == null || row.getRunId() == null) {
             return nvl(row == null ? null : row.getFilename());
         }
-        Map<String, String> names = displayNamesForRunOutput(runArtifactMapper.listByRunId(row.getRunId()));
+        Map<String, String> names = cachedDisplayNamesForRunOutput(row.getRunId());
         String mapped = names.get(row.getArtifactId());
         return mapped == null ? nvl(row.getFilename()) : mapped;
+    }
+
+    private Map<String, String> cachedDisplayNamesForRunOutput(String runId) {
+        long now = System.currentTimeMillis();
+        CachedRunOutputNames cached = runOutputNameCache.get(runId);
+        if (cached != null && cached.expiresAtMillis() > now) {
+            return cached.names();
+        }
+        Map<String, String> names = displayNamesForRunOutput(runArtifactMapper.listByRunId(runId));
+        runOutputNameCache.put(runId, new CachedRunOutputNames(now + RUN_OUTPUT_NAME_CACHE_MS, names));
+        if (runOutputNameCache.size() > 32) {
+            runOutputNameCache.entrySet().removeIf(entry -> entry.getValue().expiresAtMillis() <= now);
+        }
+        return names;
     }
 
     /**
@@ -338,5 +357,8 @@ public class LangchainArtifactFacadeService {
 
     private static String artifactPartKey(String artifactId) {
         return "artifact:" + nvl(artifactId);
+    }
+
+    private record CachedRunOutputNames(long expiresAtMillis, Map<String, String> names) {
     }
 }
