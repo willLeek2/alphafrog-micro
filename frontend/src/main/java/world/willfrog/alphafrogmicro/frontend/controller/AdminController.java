@@ -76,8 +76,15 @@ public class AdminController {
         }
 
         authService.markAsLoggedIn(username);
-        String token = authService.generateToken(username);
-        return ResponseEntity.ok(token);
+        try {
+            String token = authService.generateToken(username);
+            return ResponseEntity.ok(token);
+        } catch (AuthService.SessionStoreUnavailableException e) {
+            log.error("Admin login session store unavailable: {}", username, e);
+            authService.clearOnlineMark(username);
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body("登录状态服务暂时不可用，请稍后重试");
+        }
     }
 
     @PostMapping("/create")

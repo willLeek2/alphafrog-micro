@@ -32,6 +32,11 @@ jwt:
   header: Authorization
   token-prefix: Bearer
 
+auth:
+  session:
+    multi-session-policy: ${AF_AUTH_SESSION_POLICY:REPLACE}
+    max-sessions: ${AF_AUTH_SESSION_MAX:3}
+
 cors:
   allowed-origins: ${AF_CORS_ALLOWED_ORIGINS:http://localhost:31127}
 

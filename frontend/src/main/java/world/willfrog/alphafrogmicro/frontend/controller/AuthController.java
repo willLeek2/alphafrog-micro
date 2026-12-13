@@ -1,24 +1,32 @@
 package world.willfrog.alphafrogmicro.frontend.controller;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
-import world.willfrog.alphafrogmicro.frontend.service.AuthService;
-import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
-import world.willfrog.alphafrogmicro.frontend.service.LoginAttemptService;
+import world.willfrog.alphafrogmicro.frontend.config.JwtConfig;
+import world.willfrog.alphafrogmicro.frontend.config.SecurityProperties;
+import world.willfrog.alphafrogmicro.frontend.model.AuthApiResponse;
+import world.willfrog.alphafrogmicro.frontend.model.AuthErrorCodes;
 import world.willfrog.alphafrogmicro.frontend.model.AuthProfileResponse;
+import world.willfrog.alphafrogmicro.frontend.service.AuthService;
+import world.willfrog.alphafrogmicro.frontend.service.LoginAttemptService;
+import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.util.AuthCookieHelper;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 @Controller
 @RequestMapping({"/auth", "/api/auth"})
@@ -26,77 +34,74 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class AuthController {
 
+    private static final Pattern EMAIL_PATTERN =
+            Pattern.compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
+
     private final AuthService authService;
     private final RateLimitingService rateLimitingService;
     private final LoginAttemptService loginAttemptService;
     private final AuthCookieHelper authCookieHelper;
-
+    private final JwtConfig jwtConfig;
+    private final SecurityProperties securityProperties;
 
     @PostMapping("/login")
-    public ResponseEntity<String> login(@RequestBody Map<String, Object> loginRequest,
-                                        HttpServletResponse response) {
-        // 速率限制检查
+    public ResponseEntity<AuthApiResponse> login(@RequestBody(required = false) Map<String, Object> loginRequest,
+                                                 HttpServletResponse response) {
         if (!rateLimitingService.tryAcquire("auth")) {
-            return ResponseEntity.status(429).body("Too many login attempts, please try again later");
+            return json(429, AuthErrorCodes.RATE_LIMITED, "请求过于频繁，请稍后再试",
+                    Map.of("retryAfterSeconds", retryAfterSeconds()));
         }
 
         String username;
         String password;
-
-        // 在获取参数的同时检查传入参数格式
         try {
-            username = (String)loginRequest.get("username");
-            password = (String)loginRequest.get("password");
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body("Invalid request body format");
+            username = readString(loginRequest, "username");
+            password = readString(loginRequest, "password");
+        } catch (ClassCastException e) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "请求参数格式不正确", null);
         }
-
-        // 参数验证
-        if (username == null || username.trim().isEmpty() || password == null || password.trim().isEmpty()) {
-            return ResponseEntity.badRequest().body("Username and password are required");
+        if (!StringUtils.hasText(username) || !StringUtils.hasText(password)) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "用户名和密码不能为空", null);
         }
 
         if (!authService.isUserActive(username)) {
-            return ResponseEntity.status(403).body("Account is disabled");
+            return json(403, AuthErrorCodes.ACCOUNT_DISABLED, "账号已停用", null);
         }
-
-        // 检查是否被锁定
         if (loginAttemptService.isBlocked(username)) {
-            return ResponseEntity.status(429).body("Account temporarily locked due to too many failed login attempts");
+            return locked(username);
         }
 
-        // 防止重复登录导致token混乱
-        if (authService.checkIfLoggedIn(username)) {
-            return ResponseEntity.badRequest().body("User already logged in");
-        }
-
-        // 登录流程
         if (authService.validateCredentials(username, password)) {
             loginAttemptService.loginSucceeded(username);
-            authService.markAsLoggedIn(username);
-            String authToken = authService.generateToken(username);
-            // 双轨鉴权：body 返回 raw token（兼容旧前端），同时 Set-Cookie（支持 SSE 等场景）
-            authCookieHelper.setCookie(response, authToken);
-            log.info("User {} logged in successfully", username);
-            return ResponseEntity.ok(authToken);
-        } else {
-            loginAttemptService.loginFailed(username);
-            int remainingAttempts = loginAttemptService.getRemainingAttempts(username);
-            String message = "Invalid credentials";
-            if (remainingAttempts == 0) {
-                message += ". Account locked for 10 minutes due to too many failed attempts";
-            } else if (remainingAttempts < 5) {
-                message += ". " + remainingAttempts + " attempts remaining";
+            AuthService.IssuedLogin issued;
+            try {
+                issued = authService.issueLoginSession(username);
+            } catch (AuthService.SessionStoreUnavailableException e) {
+                log.error("Login session store unavailable for {}", username, e);
+                return json(503, AuthErrorCodes.SERVICE_UNAVAILABLE, "登录状态服务暂时不可用，请稍后重试", null);
             }
-            return ResponseEntity.badRequest().body(message);
+            authCookieHelper.setCookie(response, issued.token());
+            log.info("User {} logged in successfully", username);
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("token", issued.token());
+            data.put("expiresInSeconds", issued.expiresInSeconds());
+            data.put("sessionPolicy", issued.sessionPolicy());
+            return ResponseEntity.ok(AuthApiResponse.loginOk("登录成功", data, issued.token()));
         }
+
+        loginAttemptService.loginFailed(username);
+        if (loginAttemptService.isBlocked(username)) {
+            return locked(username);
+        }
+        return json(400, AuthErrorCodes.INVALID_CREDENTIALS, "用户名或密码不正确",
+                Map.of("remainingAttempts", loginAttemptService.getRemainingAttempts(username)));
     }
 
     @PostMapping("/register")
-    public ResponseEntity<String> register(@RequestBody Map<String, Object> registerRequest) {
-        // 速率限制检查
+    public ResponseEntity<AuthApiResponse> register(@RequestBody(required = false) Map<String, Object> registerRequest) {
         if (!rateLimitingService.tryAcquire("auth")) {
-            return ResponseEntity.status(429).body("Too many registration attempts, please try again later");
+            return json(429, AuthErrorCodes.RATE_LIMITED, "请求过于频繁，请稍后再试",
+                    Map.of("retryAfterSeconds", retryAfterSeconds()));
         }
 
         String username;
@@ -104,68 +109,90 @@ public class AuthController {
         String email;
         String inviteCode;
         try {
-            username = (String)registerRequest.get("username");
-            password = (String)registerRequest.get("password");
-            email = (String)registerRequest.get("email");
-            inviteCode = (String)registerRequest.get("inviteCode");
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body("Invalid request body format");
+            username = readString(registerRequest, "username");
+            password = readString(registerRequest, "password");
+            email = readString(registerRequest, "email");
+            inviteCode = readString(registerRequest, "inviteCode");
+        } catch (ClassCastException e) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "请求参数格式不正确", null);
         }
-
-        // 参数验证
-        if (username == null || username.trim().isEmpty() || 
-            password == null || password.trim().isEmpty() || 
-            email == null || email.trim().isEmpty()) {
-            return ResponseEntity.badRequest().body("Username, password, and email are required");
+        if (!StringUtils.hasText(username) || !StringUtils.hasText(password)
+                || !StringUtils.hasText(email) || !StringUtils.hasText(inviteCode)) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "用户名、密码、邮箱和邀请码都不能为空", null);
         }
-        if (inviteCode == null || inviteCode.trim().isEmpty()) {
-            return ResponseEntity.badRequest().body("Invite code is required");
-        }
-
-        // 用户名长度验证
         if (username.length() < 3 || username.length() > 50) {
-            return ResponseEntity.badRequest().body("Username must be between 3 and 50 characters");
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "用户名长度需要在 3 到 50 个字符之间", null);
         }
-
-        // 密码强度验证
-        if (password.length() < 8) {
-            return ResponseEntity.badRequest().body("Password must be at least 8 characters long");
+        if (email.length() > 255) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "邮箱长度不能超过 255 个字符", Map.of("field", "email"));
+        }
+        if (!EMAIL_PATTERN.matcher(email).matches()) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "邮箱格式不正确", Map.of("field", "email"));
         }
 
         int result = authService.register(username, password, email, inviteCode);
-
         if (result == AuthService.RESULT_SUCCESS) {
-            return ResponseEntity.ok("User registered successfully");
-        } else if (result == AuthService.RESULT_WEAK_PASSWORD) {
-            return ResponseEntity.badRequest().body("Password must contain at least one uppercase letter, one lowercase letter, one digit, and be at least 8 characters long");
-        } else if (result == AuthService.RESULT_INVALID_INVITE_CODE) {
-            return ResponseEntity.badRequest().body("Invite code is invalid, expired, or already used");
-        } else if (result == AuthService.RESULT_DUPLICATED_USER) {
-            return ResponseEntity.badRequest().body("Username or email already exists");
-        } else {
-            return ResponseEntity.badRequest().body("Failed to register user");
+            User saved = authService.getUserByUsername(username);
+            Map<String, Object> data = new LinkedHashMap<>();
+            if (saved != null) {
+                data.put("userId", saved.getUserId());
+                data.put("username", saved.getUsername());
+                data.put("email", saved.getEmail());
+            }
+            return ResponseEntity.ok(AuthApiResponse.ok("注册成功", data));
         }
+        if (result == AuthService.RESULT_WEAK_PASSWORD) {
+            return json(400, AuthErrorCodes.WEAK_PASSWORD, "密码至少 8 位，且同时包含大写字母、小写字母和数字", null);
+        }
+        if (result == AuthService.RESULT_USERNAME_EXISTS) {
+            return json(409, AuthErrorCodes.USERNAME_EXISTS, "该用户名已被注册", Map.of("field", "username"));
+        }
+        if (result == AuthService.RESULT_EMAIL_EXISTS) {
+            return json(409, AuthErrorCodes.EMAIL_EXISTS, "该邮箱已被注册", Map.of("field", "email"));
+        }
+        if (result == AuthService.RESULT_INVITE_USED) {
+            return json(400, AuthErrorCodes.INVITE_CODE_USED, "邀请码已被使用", null);
+        }
+        if (result == AuthService.RESULT_INVITE_EXPIRED) {
+            return json(400, AuthErrorCodes.INVITE_CODE_EXPIRED, "邀请码已过期", null);
+        }
+        if (result == AuthService.RESULT_INVALID_INVITE_CODE) {
+            return json(400, AuthErrorCodes.INVITE_CODE_INVALID, "邀请码无效", null);
+        }
+        if (result == AuthService.RESULT_DUPLICATED_USER) {
+            return json(409, AuthErrorCodes.ACCOUNT_EXISTS, "该账号信息与已有记录冲突", null);
+        }
+        return json(500, AuthErrorCodes.REGISTER_FAILED, "注册暂时失败，请稍后重试", null);
     }
 
     @PostMapping("/logout")
-    public ResponseEntity<String> logout(@RequestBody Map<String, Object> logoutRequest,
-                                         HttpServletResponse response) {
-        String username;
-
+    public ResponseEntity<AuthApiResponse> logout(@RequestBody(required = false) Map<String, Object> logoutRequest,
+                                                  HttpServletRequest request,
+                                                  HttpServletResponse response) {
+        String requestedUsername = null;
         try {
-            username = (String)logoutRequest.get("username");
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body("Invalid request body format");
+            requestedUsername = readString(logoutRequest, "username");
+        } catch (ClassCastException e) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "请求参数格式不正确", null);
         }
 
-        if (authService.checkIfLoggedIn(username)) {
-            authService.markAsLoggedOut(username);
-            // 清除 Cookie（双轨鉴权：同时清除 body token 状态和 cookie）
-            authCookieHelper.clearCookie(response);
-            return ResponseEntity.ok("User logged out successfully");
-        } else {
-            return ResponseEntity.badRequest().body("User not logged in");
+        TokenFromRequest tokenFromRequest = readAccessToken(request);
+        if (tokenFromRequest.originCheckFailed()) {
+            return json(401, AuthErrorCodes.UNAUTHORIZED, "缺少有效的登录凭证", null);
         }
+        AuthService.LogoutOutcome outcome = authService.revokeAccessToken(tokenFromRequest.token(), requestedUsername);
+        if (outcome == AuthService.LogoutOutcome.FORBIDDEN) {
+            return json(403, AuthErrorCodes.FORBIDDEN, "不能注销其他账号的登录状态", null);
+        }
+        authCookieHelper.clearCookie(response);
+        if (outcome == AuthService.LogoutOutcome.UNAUTHORIZED) {
+            return json(401, AuthErrorCodes.UNAUTHORIZED, "缺少有效的登录凭证", null);
+        }
+        if (outcome == AuthService.LogoutOutcome.SERVICE_UNAVAILABLE) {
+            return json(503, AuthErrorCodes.SERVICE_UNAVAILABLE, "登录状态服务暂时不可用，请稍后重试",
+                    Map.of("loggedOut", false));
+        }
+        return ResponseEntity.ok(AuthApiResponse.ok("退出登录成功", Map.of("loggedOut", true)));
     }
 
     @PostMapping("/forgot-password")
@@ -278,6 +305,75 @@ public class AuthController {
         );
 
         return ResponseEntity.ok(profile);
+    }
+
+    private ResponseEntity<AuthApiResponse> json(int status, String errorCode, String message, Map<String, Object> data) {
+        return ResponseEntity.status(status).body(AuthApiResponse.error(status, errorCode, message, data));
+    }
+
+    private int retryAfterSeconds() {
+        int minutes = securityProperties.getRateLimit().getLoginWindowMinutes();
+        return Math.max(1, minutes) * 60;
+    }
+
+    private ResponseEntity<AuthApiResponse> locked(String username) {
+        return json(429, AuthErrorCodes.ACCOUNT_LOCKED, "连续输错次数过多，账号已临时锁定",
+                Map.of("remainingAttempts", 0,
+                        "lockRemainingSeconds", loginAttemptService.getLockRemainingSeconds(username)));
+    }
+
+    private TokenFromRequest readAccessToken(HttpServletRequest request) {
+        String bearerToken = request.getHeader(jwtConfig.getHeader());
+        if (StringUtils.hasText(bearerToken)) {
+            String prefix = jwtConfig.getTokenPrefix();
+            if (bearerToken.startsWith(prefix + " ")) {
+                return new TokenFromRequest(bearerToken.substring(prefix.length() + 1).trim(), false);
+            }
+            if (bearerToken.startsWith(prefix)) {
+                return new TokenFromRequest(bearerToken.substring(prefix.length()).trim(), false);
+            }
+        }
+        String cookieToken = authCookieHelper.readCookie(request);
+        if (!StringUtils.hasText(cookieToken)) {
+            return new TokenFromRequest(null, false);
+        }
+        if (!authCookieHelper.validateOrigin(request)) {
+            return new TokenFromRequest(null, true);
+        }
+        return new TokenFromRequest(cookieToken, false);
+    }
+
+    private static final class TokenFromRequest {
+        private final String token;
+        private final boolean originCheckFailed;
+
+        private TokenFromRequest(String token, boolean originCheckFailed) {
+            this.token = token;
+            this.originCheckFailed = originCheckFailed;
+        }
+
+        private String token() {
+            return token;
+        }
+
+        private boolean originCheckFailed() {
+            return originCheckFailed;
+        }
+    }
+
+    private static String readString(Map<String, Object> body, String key) {
+        if (body == null) {
+            return null;
+        }
+        Object value = body.get(key);
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof String text)) {
+            throw new ClassCastException(key);
+        }
+        String trimmed = text.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
 }

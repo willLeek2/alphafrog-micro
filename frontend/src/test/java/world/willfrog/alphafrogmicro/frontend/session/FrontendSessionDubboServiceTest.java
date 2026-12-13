@@ -59,7 +59,7 @@ class FrontendSessionDubboServiceTest {
         authService = spy(new AuthService(
                 jwtConfig, secretKey, userDao, userInviteCodeDao, redisTemplate,
                 passwordEncoder, authObservabilityManager));
-        service = new FrontendSessionDubboService(authService, secretKey);
+        service = new FrontendSessionDubboService(authService);
     }
 
     @Test
@@ -75,7 +75,7 @@ class FrontendSessionDubboServiceTest {
         ValidateUserSessionResponse response = service.validateUserSession(request(""));
 
         assertRejected(response, "登录凭证为空");
-        verify(authService, never()).checkIfLoggedIn(org.mockito.ArgumentMatchers.any());
+        verify(authService, never()).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
     }
 
     @Test
@@ -86,7 +86,7 @@ class FrontendSessionDubboServiceTest {
         ValidateUserSessionResponse response = service.validateUserSession(request(token));
 
         assertRejected(response, "登录凭证无效或已过期");
-        verify(authService, never()).checkIfLoggedIn(org.mockito.ArgumentMatchers.any());
+        verify(authService, never()).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
     }
 
     @Test
@@ -100,12 +100,12 @@ class FrontendSessionDubboServiceTest {
         ValidateUserSessionResponse response = service.validateUserSession(request(token));
 
         assertRejected(response, "登录凭证无效或已过期");
-        verify(authService, never()).checkIfLoggedIn(org.mockito.ArgumentMatchers.any());
+        verify(authService, never()).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
     }
 
     @Test
     void signedOutUserIsRejectedBeforeAccountStatus() {
-        doReturn(false).when(authService).checkIfLoggedIn("alice");
+        doReturn(false).when(authService).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
 
         ValidateUserSessionResponse response = service.validateUserSession(request(sign("alice")));
 
@@ -116,7 +116,7 @@ class FrontendSessionDubboServiceTest {
 
     @Test
     void disabledAccountIsRejected() {
-        doReturn(true).when(authService).checkIfLoggedIn("alice");
+        doReturn(true).when(authService).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
         doReturn(user(42L, "DISABLED")).when(authService).getUserByUsername("alice");
 
         ValidateUserSessionResponse response = service.validateUserSession(request(sign("alice")));
@@ -126,7 +126,7 @@ class FrontendSessionDubboServiceTest {
 
     @Test
     void missingUserAfterAValidLoginIsRejectedAsDisabled() {
-        doReturn(true).when(authService).checkIfLoggedIn("alice");
+        doReturn(true).when(authService).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
         doReturn(null).when(authService).getUserByUsername("alice");
 
         ValidateUserSessionResponse response = service.validateUserSession(request(sign("alice")));
@@ -136,7 +136,7 @@ class FrontendSessionDubboServiceTest {
 
     @Test
     void blankStatusIsStillActive() {
-        doReturn(true).when(authService).checkIfLoggedIn("alice");
+        doReturn(true).when(authService).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
         doReturn(user(42L, "   ")).when(authService).getUserByUsername("alice");
 
         ValidateUserSessionResponse response = service.validateUserSession(request(sign("alice")));
@@ -146,7 +146,7 @@ class FrontendSessionDubboServiceTest {
 
     @Test
     void nullStatusIsStillActive() {
-        doReturn(true).when(authService).checkIfLoggedIn("alice");
+        doReturn(true).when(authService).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
         doReturn(user(7L, null)).when(authService).getUserByUsername("alice");
 
         ValidateUserSessionResponse response = service.validateUserSession(request(sign("alice")));
@@ -156,7 +156,7 @@ class FrontendSessionDubboServiceTest {
 
     @Test
     void activeAccountReturnsTheDecimalUserId() {
-        doReturn(true).when(authService).checkIfLoggedIn("alice");
+        doReturn(true).when(authService).isAccessTokenAccepted(org.mockito.ArgumentMatchers.any(AuthService.ParsedAccess.class));
         doReturn(user(42L, "active")).when(authService).getUserByUsername("alice");
 
         ValidateUserSessionResponse response = service.validateUserSession(request(sign("alice")));
