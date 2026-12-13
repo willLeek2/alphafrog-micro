@@ -18,7 +18,7 @@
 在开始打包之前，请确保以下条件已满足：
 - 您已经克隆了项目代码到本地，并切换到 `<项目根目录>`。
 - 您的 Maven 环境已正确配置，且能够正常执行 `mvn` 命令。
-- 您具备对 `<common>` 和 `<interface>` 模块的访问权限，因为这些模块是所有服务的公共依赖。
+- 您具备对 `common` 等公共依赖模块的访问权限，因为这些模块是所有服务的公共依赖；下面的构建命令会用 `-am` 自动带上它们。
 
 ---
 
@@ -33,54 +33,54 @@ mvn clean
 
 ---
 
-##### **2.2 编译模块**
-接下来，针对每个境内数据服务模块，分别执行编译操作。以下是各模块的编译命令：
+##### **2.2 编译打包模块**
+接下来，针对每个境内数据服务模块，分别执行编译打包操作。以下是各模块的编译打包命令：
 
 ###### **2.2.1 场内资产服务 (onExchangeAssetService)**
 ```bash
-mvn compile -pl onExchangeAssetService,common,interface
+mvn -pl onExchangeAssetService -am package
 ```
-- `-pl` 参数指定了需要编译的模块，这里包括 `onExchangeAssetService`、`common` 和 `interface`。
-- `common` 和 `interface` 是所有服务的公共依赖模块，必须包含在编译命令中。
+- `-pl` 参数指定了需要编译打包的模块，这里只写 `onExchangeAssetService`。
+- `-am` 参数会把它依赖的 `common`、`onExchangeAssetApi`、`market-persistence` 等模块一起构建，不需要再手写依赖模块。
 
 ###### **2.2.2 场外资产服务 (offExchangeAssetService)**
 ```bash
-mvn compile -pl offExchangeAssetService,common,interface
+mvn -pl offExchangeAssetService -am package
 ```
 
 ###### **2.2.3 境内数据爬取服务 (domesticFetchService)**
 ```bash
-mvn compile -pl domesticFetchService,common,interface
+mvn -pl domesticFetchService -am package
 ```
 
 ###### **2.2.4 接受请求的服务端 (frontend)**
 ```bash
-mvn compile -pl frontend,common,interface
+mvn -pl frontend -am package
 ```
 
 ---
 
 ##### **2.3 安装模块**
-编译完成后，需要将模块安装到本地 Maven 仓库，以便后续使用。以下是各模块的安装命令：
+打包完成后，需要将模块安装到本地 Maven 仓库，以便后续使用。以下是各模块的安装命令：
 
 ###### **2.3.1 场内资产服务 (onExchangeAssetService)**
 ```bash
-mvn install -pl onExchangeAssetService,common,interface
+mvn -pl onExchangeAssetService -am install
 ```
 
 ###### **2.3.2 场外资产服务 (offExchangeAssetService)**
 ```bash
-mvn install -pl offExchangeAssetService,common,interface
+mvn -pl offExchangeAssetService -am install
 ```
 
 ###### **2.3.3 境内数据爬取服务 (domesticFetchService)**
 ```bash
-mvn install -pl domesticFetchService,common,interface
+mvn -pl domesticFetchService -am install
 ```
 
 ###### **2.3.4 接受请求的服务端 (frontend)**
 ```bash
-mvn install -pl frontend,common,interface
+mvn -pl frontend -am install
 ```
 
 ---
@@ -93,7 +93,7 @@ mvn install -pl frontend,common,interface
 ---
 
 #### **4. 注意事项**
-- 在执行 `mvn compile` 或 `mvn install` 时，如果遇到依赖问题，请检查 `<common>` 和 `<interface>` 模块是否正确安装。
+- 在执行 `mvn package` 或 `mvn install` 时，如果遇到依赖问题，请确认命令带了 `-am`，让 Maven 一并构建 `common` 等公共依赖模块。
 - 如果某些模块的代码未公开或需要额外授权，请确保您已获取相关权限。
 - 若项目中存在敏感信息（如 `<数据库连接字符串>` 或 `<API密钥>`），请确保这些信息已正确配置在环境变量或配置文件中。
 
@@ -178,9 +178,10 @@ docker build \
    ```
    您应该能够看到类似以下输出：
    ```
-   REPOSITORY                     TAG       IMAGE ID       CREATED          SIZE
-   alphafrog-micro-frontend       latest    abcdef123456   10 minutes ago   500MB
-   alphafrog-micro-domesticStock  latest    ghijkl789012   10 minutes ago   500MB
+   REPOSITORY                                  TAG       IMAGE ID       CREATED          SIZE
+   alphafrog-micro-frontend                    latest    abcdef123456   10 minutes ago   500MB
+   alphafrog-micro-on-exchange-asset-service   latest    ghijkl789012   10 minutes ago   500MB
+   alphafrog-micro-off-exchange-asset-service  latest    mnopq3456789   10 minutes ago   500MB
    ...
    ```
 

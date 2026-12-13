@@ -34,11 +34,11 @@ bash deploy/beta/af-beta-remote.sh <af-beta 子命令> [参数]
 
 ## 服务短名对照
 
-调用 `af-beta` 时用短名指定服务。短名在 Beta 机接待命令侧登记，未知短名会被拒收；对照表如下（12 个）：
+调用 `af-beta` 时用短名指定服务。短名在 Beta 机接待命令侧登记，未知短名会被拒收；对照表如下（10 个）：
 
 | 短名 | 部署单里的服务名 | 说明 |
 | --- | --- | --- |
-| stock | domestic-stock-service | 行情（Beta 本地） |
+| on-exchange | on-exchange-asset-service | 场内资产合并服务（原行情、指数、场内上市资产查询；Beta 本地常驻） |
 | fetch | domestic-fetch-service | 抓取（Beta 本地） |
 | admin | admin-service | 管理 |
 | portfolio | portfolio-service | 组合 |
@@ -46,9 +46,7 @@ bash deploy/beta/af-beta-remote.sh <af-beta 子命令> [参数]
 | sandbox | python-sandbox-service | Python 沙箱执行 |
 | sandbox-gw | python-sandbox-gateway-service | 沙箱网关 |
 | frontend | frontend | 前端入口 |
-| index | domestic-index-service | 国内指数（默认回落生产，可拉起） |
-| fund | domestic-fund-service | 国内基金（默认回落生产，可拉起） |
-| listed | domestic-listed-asset-service | 国内上市资产（默认回落生产，可拉起） |
+| off-exchange | off-exchange-asset-service | 场外资产合并服务（原基金查询；Beta 本地常驻） |
 | ext-info | external-info-service | 外部信息（默认回落生产，可拉起） |
 
 ## 常用子命令
