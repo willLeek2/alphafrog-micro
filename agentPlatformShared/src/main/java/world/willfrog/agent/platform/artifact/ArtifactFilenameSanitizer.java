@@ -220,7 +220,9 @@ public final class ArtifactFilenameSanitizer {
     }
 
     private static boolean isHashLikeHex(String stem) {
-        return HEX.matcher(stem).matches() && HEX_LETTER.matcher(stem).find();
+        return HEX.matcher(stem).matches()
+                && HEX_LETTER.matcher(stem).find()
+                && !hasCalendarToken(stem);
     }
 
     private static boolean looksLikeUuidFragment(String stem) {

@@ -33,6 +33,11 @@ class ArtifactFilenameSanitizerTest {
         assertThat(ArtifactFilenameSanitizer.needsSanitize("pe.csv")).isFalse();
         assertThat(ArtifactFilenameSanitizer.needsSanitize("2025q1.csv")).isFalse();
         assertThat(ArtifactFilenameSanitizer.needsSanitize("hs300_20240101.csv")).isFalse();
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(List.of(
+                "ADBE2024.csv",
+                "BABA2024.csv",
+                "BAC20240101.csv")))
+                .containsExactly("ADBE2024.csv", "BABA2024.csv", "BAC20240101.csv");
     }
 
     @Test
