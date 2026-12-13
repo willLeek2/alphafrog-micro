@@ -46,6 +46,7 @@ public class AuthService {
     private static final String LOGIN_STATUS_PREFIX = "login_status:";
     private static final String TOKEN_VERSION_PREFIX = "auth:tv:";
     private static final String TOKEN_BLACKLIST_PREFIX = "auth:jti:bl:";
+    private static final String SID_BLACKLIST_PREFIX = "auth:sid:bl:";
     private static final String ACTIVE_SIDS_PREFIX = "auth:sids:";
     private static final String PASSWORD_RESET_PREFIX = "password_reset:";
     private static final long PASSWORD_RESET_TTL_MINUTES = 30L;
@@ -86,60 +87,80 @@ public class AuthService {
     }
 
     public enum LogoutOutcome {
-        OK, UNAUTHORIZED, FORBIDDEN
+        OK, UNAUTHORIZED, FORBIDDEN, SERVICE_UNAVAILABLE
+    }
+
+    public static class SessionStoreUnavailableException extends RuntimeException {
+        public SessionStoreUnavailableException(String message) {
+            super(message);
+        }
+
+        public SessionStoreUnavailableException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     public String generateToken(String username) {
         String sid = UUID.randomUUID().toString();
         String token = issueToken(username, currentTokenVersion(username), sid);
-        rememberActiveSession(username, sid, jwtConfig.getExpiration());
+        if (!rememberActiveSession(username, sid, jwtConfig.getExpiration())) {
+            throw new SessionStoreUnavailableException("failed to remember session for " + username);
+        }
         return token;
     }
 
     public IssuedLogin issueLoginSession(String username) {
         String policy = normalizedPolicy();
         if (AuthErrorCodes.POLICY_REPLACE.equals(policy)) {
-            bumpTokenVersion(username);
+            if (!bumpTokenVersion(username)) {
+                throw new SessionStoreUnavailableException("failed to bump token version for " + username);
+            }
             clearActiveSessions(username);
         }
         String token = generateToken(username);
-        if (AuthErrorCodes.POLICY_ALLOW_MULTI.equals(policy)) {
-            trimOldestSessions(username);
+        if (AuthErrorCodes.POLICY_ALLOW_MULTI.equals(policy) && !trimOldestSessions(username)) {
+            throw new SessionStoreUnavailableException("failed to trim sessions for " + username);
         }
         long expiresInSeconds = Math.max(1L, jwtConfig.getExpiration() / 1000L);
         return new IssuedLogin(token, expiresInSeconds, policy);
     }
 
     public boolean isAccessTokenAccepted(String token) {
-        try {
-            Claims claims = Jwts.parser()
-                    .verifyWith(secretKey)
-                    .build()
-                    .parseSignedClaims(token)
-                    .getPayload();
-            return isAccessTokenAccepted(claims);
-        } catch (RuntimeException ex) {
-            return false;
-        }
+        return isAccessTokenAccepted(parseAccessToken(token, false));
     }
 
     public boolean isAccessTokenAccepted(Claims claims) {
         if (claims == null) {
             return false;
         }
-        String username = claims.getSubject();
+        return isSessionLive(
+                claims.getSubject(),
+                claims.getId(),
+                readSessionIdClaim(claims),
+                readTokenVersionClaim(claims));
+    }
+
+    public boolean isAccessTokenAccepted(ParsedAccess parsed) {
+        if (parsed == null || !parsed.signatureValid() || parsed.expired()) {
+            return false;
+        }
+        return isSessionLive(parsed.username(), parsed.jti(), parsed.sid(), parsed.tokenVersion());
+    }
+
+    private boolean isSessionLive(String username, String jti, String sid, long tokenVersion) {
         if (username == null || username.isBlank()) {
             return false;
         }
-        String jti = claims.getId();
         if (jti != null && !jti.isBlank() && isBlacklisted(jti)) {
             return false;
         }
-        if (readTokenVersionClaim(claims) != currentTokenVersion(username)) {
+        if (sid != null && !sid.isBlank() && isSidBlacklisted(sid)) {
+            return false;
+        }
+        if (tokenVersion != currentTokenVersion(username)) {
             return false;
         }
         if (AuthErrorCodes.POLICY_ALLOW_MULTI.equals(normalizedPolicy())) {
-            String sid = readSessionIdClaim(claims);
             if (sid != null && !sid.isBlank() && !isActiveSession(username, sid)) {
                 return false;
             }
@@ -177,11 +198,22 @@ public class AuthService {
                 && !requestedUsername.equals(parsed.username())) {
             return LogoutOutcome.FORBIDDEN;
         }
-        if (!parsed.expired()) {
-            blacklist(parsed.jti(), parsed.expiresAt());
-            forgetSession(parsed.username(), parsed.sid());
+        if (parsed.expired()) {
+            return LogoutOutcome.OK;
         }
-        return LogoutOutcome.OK;
+        boolean revoked;
+        if (parsed.jti() == null || parsed.jti().isBlank()) {
+            // 升级前签发的令牌没有令牌编号。退出时递增账号版本号，让这类旧令牌全部失效。
+            // 多设备策略下，同账号其他设备会一起下线；这种情况只出现在升级后令牌过期之前。
+            revoked = invalidateLegacyAccess(parsed.username());
+        } else {
+            revoked = blacklist(parsed.jti(), parsed.expiresAt());
+            if (revoked) {
+                forgetSession(parsed.username(), parsed.sid());
+                blacklistSid(parsed.sid(), parsed.expiresAt());
+            }
+        }
+        return revoked ? LogoutOutcome.OK : LogoutOutcome.SERVICE_UNAVAILABLE;
     }
 
     public String normalizedPolicy() {
@@ -319,8 +351,9 @@ public class AuthService {
     }
 
     public int markAsLoggedOut(String username) {
-        bumpTokenVersion(username);
-        clearActiveSessions(username);
+        if (!invalidateLegacyAccess(username)) {
+            return -1;
+        }
         String key = LOGIN_STATUS_PREFIX + username;
         try {
             if(Boolean.TRUE.equals(redisTemplate.hasKey(key))){
@@ -556,33 +589,45 @@ public class AuthService {
         }
     }
 
-    private void bumpTokenVersion(String username) {
+    private boolean bumpTokenVersion(String username) {
         try {
-            redisTemplate.opsForValue().increment(TOKEN_VERSION_PREFIX + username);
+            Long next = redisTemplate.opsForValue().increment(TOKEN_VERSION_PREFIX + username);
+            return next != null;
         } catch (Exception e) {
             log.error("Failed to bump token version: {}", username, e);
+            return false;
         }
     }
 
-    private void rememberActiveSession(String username, String sid, long ttlMillis) {
+    private boolean rememberActiveSession(String username, String sid, long ttlMillis) {
         if (sid == null || sid.isBlank()) {
-            return;
+            return false;
         }
         try {
             String key = ACTIVE_SIDS_PREFIX + username;
             redisTemplate.opsForZSet().add(key, sid, System.currentTimeMillis());
             redisTemplate.expire(key, Math.max(1L, ttlMillis), TimeUnit.MILLISECONDS);
+            return true;
         } catch (Exception e) {
             log.warn("Failed to remember session: {}", username, e);
+            return false;
         }
     }
 
-    private void clearActiveSessions(String username) {
+    private boolean clearActiveSessions(String username) {
         try {
             redisTemplate.delete(ACTIVE_SIDS_PREFIX + username);
+            return true;
         } catch (Exception e) {
             log.warn("Failed to clear sessions: {}", username, e);
+            return false;
         }
+    }
+
+    private boolean invalidateLegacyAccess(String username) {
+        boolean bumped = bumpTokenVersion(username);
+        boolean cleared = clearActiveSessions(username);
+        return bumped && cleared;
     }
 
     private void forgetSession(String username, String sid) {
@@ -606,24 +651,34 @@ public class AuthService {
         }
     }
 
-    private void trimOldestSessions(String username) {
+    private boolean trimOldestSessions(String username) {
         int limit = Math.max(1, maxSessions);
         try {
             String key = ACTIVE_SIDS_PREFIX + username;
             Long size = redisTemplate.opsForZSet().zCard(key);
             if (size == null || size <= limit) {
-                return;
+                return true;
             }
             long extra = size - limit;
             Set<ZSetOperations.TypedTuple<Object>> oldest =
                     redisTemplate.opsForZSet().rangeWithScores(key, 0, extra - 1);
-            if (oldest == null || oldest.isEmpty()) {
-                redisTemplate.opsForZSet().removeRange(key, 0, extra - 1);
-                return;
+            if (oldest != null) {
+                long ttlMs = Math.max(1L, jwtConfig.getExpiration());
+                for (ZSetOperations.TypedTuple<Object> tuple : oldest) {
+                    Object value = tuple == null ? null : tuple.getValue();
+                    if (value == null) {
+                        continue;
+                    }
+                    if (!blacklistSid(value.toString(), new Date(System.currentTimeMillis() + ttlMs))) {
+                        return false;
+                    }
+                }
             }
             redisTemplate.opsForZSet().removeRange(key, 0, extra - 1);
+            return true;
         } catch (Exception e) {
             log.warn("Failed to trim sessions: {}", username, e);
+            return false;
         }
     }
 
@@ -636,15 +691,40 @@ public class AuthService {
         }
     }
 
-    private void blacklist(String jti, Date expiresAt) {
+    private boolean blacklist(String jti, Date expiresAt) {
         if (jti == null || jti.isBlank()) {
-            return;
+            return false;
         }
         long ttlMs = expiresAt == null ? jwtConfig.getExpiration() : Math.max(1L, expiresAt.getTime() - System.currentTimeMillis());
         try {
             redisTemplate.opsForValue().set(TOKEN_BLACKLIST_PREFIX + jti, true, ttlMs, TimeUnit.MILLISECONDS);
+            return true;
         } catch (Exception e) {
             log.warn("Failed to blacklist token: {}", jti, e);
+            return false;
+        }
+    }
+
+    private boolean isSidBlacklisted(String sid) {
+        try {
+            return Boolean.TRUE.equals(redisTemplate.hasKey(SID_BLACKLIST_PREFIX + sid));
+        } catch (Exception e) {
+            log.warn("Failed to read session blacklist: {}", sid, e);
+            return false;
+        }
+    }
+
+    private boolean blacklistSid(String sid, Date expiresAt) {
+        if (sid == null || sid.isBlank()) {
+            return true;
+        }
+        long ttlMs = expiresAt == null ? jwtConfig.getExpiration() : Math.max(1L, expiresAt.getTime() - System.currentTimeMillis());
+        try {
+            redisTemplate.opsForValue().set(SID_BLACKLIST_PREFIX + sid, true, ttlMs, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (Exception e) {
+            log.warn("Failed to blacklist session: {}", sid, e);
+            return false;
         }
     }
 
@@ -667,10 +747,10 @@ public class AuthService {
                 ? String.valueOf(exception.getMessage())
                 : String.valueOf(exception.getMostSpecificCause().getMessage());
         String lower = text == null ? "" : text.toLowerCase(Locale.ROOT);
-        if (lower.contains("email")) {
+        if (lower.contains("alphafrog_user_email_key") || lower.contains("key (email)=")) {
             return RESULT_EMAIL_EXISTS;
         }
-        if (lower.contains("username")) {
+        if (lower.contains("alphafrog_user_username_key") || lower.contains("key (username)=")) {
             return RESULT_USERNAME_EXISTS;
         }
         return RESULT_DUPLICATED_USER;

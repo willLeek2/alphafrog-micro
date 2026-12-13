@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -139,6 +140,176 @@ class AuthControllerAuthApiTest {
 
         assertEquals(403, response.getStatusCode().value());
         assertEquals(AuthErrorCodes.FORBIDDEN, response.getBody().getErrorCode());
+        verify(authService, never()).markAsLoggedOut(any());
+        verify(authCookieHelper, never()).clearCookie(any());
+    }
+
+    @Test
+    void wrongPasswordReturnsRemainingAttempts() {
+        allowAuthRequests();
+        when(authService.isUserActive("alice")).thenReturn(true);
+        when(loginAttemptService.isBlocked("alice")).thenReturn(false);
+        when(authService.validateCredentials("alice", "bad")).thenReturn(false);
+        when(loginAttemptService.getRemainingAttempts("alice")).thenReturn(3);
+
+        ResponseEntity<AuthApiResponse> response = controller.login(
+                Map.of("username", "alice", "password", "bad"),
+                new MockHttpServletResponse());
+
+        assertEquals(400, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.INVALID_CREDENTIALS, response.getBody().getErrorCode());
+        assertEquals(3, response.getBody().getData().get("remainingAttempts"));
+        verify(loginAttemptService).loginFailed("alice");
+    }
+
+    @Test
+    void fifthWrongPasswordLocksAccount() {
+        allowAuthRequests();
+        when(authService.isUserActive("alice")).thenReturn(true);
+        when(loginAttemptService.isBlocked("alice")).thenReturn(false, true);
+        when(authService.validateCredentials("alice", "bad")).thenReturn(false);
+        when(loginAttemptService.getLockRemainingSeconds("alice")).thenReturn(600L);
+
+        ResponseEntity<AuthApiResponse> response = controller.login(
+                Map.of("username", "alice", "password", "bad"),
+                new MockHttpServletResponse());
+
+        assertEquals(429, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.ACCOUNT_LOCKED, response.getBody().getErrorCode());
+        assertEquals(0, response.getBody().getData().get("remainingAttempts"));
+        assertEquals(600L, response.getBody().getData().get("lockRemainingSeconds"));
+        verify(loginAttemptService).loginFailed("alice");
+    }
+
+    @Test
+    void registerEmailConflictUsesIndependentErrorCode() {
+        allowAuthRequests();
+        when(authService.register("alice", "Password123", "a@b.com", "AF-1"))
+                .thenReturn(AuthService.RESULT_EMAIL_EXISTS);
+
+        ResponseEntity<AuthApiResponse> response = controller.register(Map.of(
+                "username", "alice",
+                "password", "Password123",
+                "email", "a@b.com",
+                "inviteCode", "AF-1"));
+
+        assertEquals(409, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.EMAIL_EXISTS, response.getBody().getErrorCode());
+        assertEquals("email", response.getBody().getData().get("field"));
+    }
+
+    @Test
+    void registerInviteErrorsUseIndependentCodes() {
+        allowAuthRequests();
+        when(authService.register("alice", "Password123", "a@b.com", "AF-1"))
+                .thenReturn(AuthService.RESULT_INVALID_INVITE_CODE)
+                .thenReturn(AuthService.RESULT_INVITE_USED)
+                .thenReturn(AuthService.RESULT_INVITE_EXPIRED);
+
+        Map<String, Object> body = Map.of(
+                "username", "alice",
+                "password", "Password123",
+                "email", "a@b.com",
+                "inviteCode", "AF-1");
+        assertEquals(AuthErrorCodes.INVITE_CODE_INVALID, controller.register(body).getBody().getErrorCode());
+        assertEquals(AuthErrorCodes.INVITE_CODE_USED, controller.register(body).getBody().getErrorCode());
+        assertEquals(AuthErrorCodes.INVITE_CODE_EXPIRED, controller.register(body).getBody().getErrorCode());
+    }
+
+    @Test
+    void registerWeakPasswordUsesDedicatedErrorCode() {
+        allowAuthRequests();
+        when(authService.register("alice", "weak", "a@b.com", "AF-1"))
+                .thenReturn(AuthService.RESULT_WEAK_PASSWORD);
+
+        ResponseEntity<AuthApiResponse> response = controller.register(Map.of(
+                "username", "alice",
+                "password", "weak",
+                "email", "a@b.com",
+                "inviteCode", "AF-1"));
+
+        assertEquals(400, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.WEAK_PASSWORD, response.getBody().getErrorCode());
+    }
+
+    @Test
+    void registerUnknownFailureUsesRegisterFailedCode() {
+        allowAuthRequests();
+        when(authService.register("alice", "Password123", "a@b.com", "AF-1"))
+                .thenReturn(AuthService.RESULT_ERROR);
+
+        ResponseEntity<AuthApiResponse> response = controller.register(Map.of(
+                "username", "alice",
+                "password", "Password123",
+                "email", "a@b.com",
+                "inviteCode", "AF-1"));
+
+        assertEquals(500, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.REGISTER_FAILED, response.getBody().getErrorCode());
+    }
+
+    @Test
+    void cookieLogoutUsesOriginCheckAndClearsCookie() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        when(jwtConfig.getHeader()).thenReturn("Authorization");
+        when(authCookieHelper.readCookie(request)).thenReturn("cookie-token");
+        when(authCookieHelper.validateOrigin(request)).thenReturn(true);
+        when(authService.revokeAccessToken("cookie-token", null)).thenReturn(AuthService.LogoutOutcome.OK);
+
+        ResponseEntity<AuthApiResponse> response = controller.logout(null, request, new MockHttpServletResponse());
+
+        assertEquals(200, response.getStatusCode().value());
+        assertEquals(Boolean.TRUE, response.getBody().getData().get("loggedOut"));
+        verify(authCookieHelper).validateOrigin(request);
+        verify(authCookieHelper).clearCookie(any());
+    }
+
+    @Test
+    void cookieLogoutRejectedByOriginDoesNotClearCookie() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        when(jwtConfig.getHeader()).thenReturn("Authorization");
+        when(authCookieHelper.readCookie(request)).thenReturn("cookie-token");
+        when(authCookieHelper.validateOrigin(request)).thenReturn(false);
+
+        ResponseEntity<AuthApiResponse> response = controller.logout(null, request, new MockHttpServletResponse());
+
+        assertEquals(401, response.getStatusCode().value());
+        verify(authService, never()).revokeAccessToken(any(), any());
+        verify(authCookieHelper, never()).clearCookie(any());
+    }
+
+    @Test
+    void loginSessionStoreFailureReturnsServiceUnavailable() {
+        allowAuthRequests();
+        when(authService.isUserActive("alice")).thenReturn(true);
+        when(loginAttemptService.isBlocked("alice")).thenReturn(false);
+        when(authService.validateCredentials("alice", "Password123")).thenReturn(true);
+        when(authService.issueLoginSession("alice"))
+                .thenThrow(new AuthService.SessionStoreUnavailableException("redis down"));
+
+        ResponseEntity<AuthApiResponse> response = controller.login(
+                Map.of("username", "alice", "password", "Password123"),
+                new MockHttpServletResponse());
+
+        assertEquals(503, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.SERVICE_UNAVAILABLE, response.getBody().getErrorCode());
+    }
+
+    @Test
+    void logoutStoreFailureClearsCookieAndReportsNotLoggedOut() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        when(jwtConfig.getHeader()).thenReturn("Authorization");
+        when(jwtConfig.getTokenPrefix()).thenReturn("Bearer");
+        request.addHeader("Authorization", "Bearer jwt-token");
+        when(authService.revokeAccessToken("jwt-token", null))
+                .thenReturn(AuthService.LogoutOutcome.SERVICE_UNAVAILABLE);
+
+        ResponseEntity<AuthApiResponse> response = controller.logout(null, request, new MockHttpServletResponse());
+
+        assertEquals(503, response.getStatusCode().value());
+        assertEquals(AuthErrorCodes.SERVICE_UNAVAILABLE, response.getBody().getErrorCode());
+        assertEquals(Boolean.FALSE, response.getBody().getData().get("loggedOut"));
+        verify(authCookieHelper).clearCookie(any());
     }
 
     @Test

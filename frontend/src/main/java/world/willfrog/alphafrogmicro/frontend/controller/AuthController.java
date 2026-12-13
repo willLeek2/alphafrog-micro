@@ -68,14 +68,18 @@ public class AuthController {
             return json(403, AuthErrorCodes.ACCOUNT_DISABLED, "账号已停用", null);
         }
         if (loginAttemptService.isBlocked(username)) {
-            return json(429, AuthErrorCodes.ACCOUNT_LOCKED, "连续输错次数过多，账号已临时锁定",
-                    Map.of("remainingAttempts", 0,
-                            "lockRemainingSeconds", loginAttemptService.getLockRemainingSeconds(username)));
+            return locked(username);
         }
 
         if (authService.validateCredentials(username, password)) {
             loginAttemptService.loginSucceeded(username);
-            AuthService.IssuedLogin issued = authService.issueLoginSession(username);
+            AuthService.IssuedLogin issued;
+            try {
+                issued = authService.issueLoginSession(username);
+            } catch (AuthService.SessionStoreUnavailableException e) {
+                log.error("Login session store unavailable for {}", username, e);
+                return json(503, AuthErrorCodes.SERVICE_UNAVAILABLE, "登录状态服务暂时不可用，请稍后重试", null);
+            }
             authCookieHelper.setCookie(response, issued.token());
             log.info("User {} logged in successfully", username);
             Map<String, Object> data = new LinkedHashMap<>();
@@ -87,9 +91,7 @@ public class AuthController {
 
         loginAttemptService.loginFailed(username);
         if (loginAttemptService.isBlocked(username)) {
-            return json(429, AuthErrorCodes.ACCOUNT_LOCKED, "连续输错次数过多，账号已临时锁定",
-                    Map.of("remainingAttempts", 0,
-                            "lockRemainingSeconds", loginAttemptService.getLockRemainingSeconds(username)));
+            return locked(username);
         }
         return json(400, AuthErrorCodes.INVALID_CREDENTIALS, "用户名或密码不正确",
                 Map.of("remainingAttempts", loginAttemptService.getRemainingAttempts(username)));
@@ -154,7 +156,7 @@ public class AuthController {
         if (result == AuthService.RESULT_INVALID_INVITE_CODE) {
             return json(400, AuthErrorCodes.INVITE_CODE_INVALID, "邀请码无效", null);
         }
-        return json(400, AuthErrorCodes.INVALID_PARAMS, "注册失败", null);
+        return json(500, AuthErrorCodes.REGISTER_FAILED, "注册暂时失败，请稍后重试", null);
     }
 
     @PostMapping("/logout")
@@ -168,14 +170,21 @@ public class AuthController {
             return json(400, AuthErrorCodes.INVALID_PARAMS, "请求参数格式不正确", null);
         }
 
-        String token = readAccessToken(request);
-        AuthService.LogoutOutcome outcome = authService.revokeAccessToken(token, requestedUsername);
+        TokenFromRequest tokenFromRequest = readAccessToken(request);
+        if (tokenFromRequest.originCheckFailed()) {
+            return json(401, AuthErrorCodes.UNAUTHORIZED, "缺少有效的登录凭证", null);
+        }
+        AuthService.LogoutOutcome outcome = authService.revokeAccessToken(tokenFromRequest.token(), requestedUsername);
+        if (outcome == AuthService.LogoutOutcome.FORBIDDEN) {
+            return json(403, AuthErrorCodes.FORBIDDEN, "不能注销其他账号的登录状态", null);
+        }
         authCookieHelper.clearCookie(response);
         if (outcome == AuthService.LogoutOutcome.UNAUTHORIZED) {
             return json(401, AuthErrorCodes.UNAUTHORIZED, "缺少有效的登录凭证", null);
         }
-        if (outcome == AuthService.LogoutOutcome.FORBIDDEN) {
-            return json(403, AuthErrorCodes.FORBIDDEN, "不能注销其他账号的登录状态", null);
+        if (outcome == AuthService.LogoutOutcome.SERVICE_UNAVAILABLE) {
+            return json(503, AuthErrorCodes.SERVICE_UNAVAILABLE, "登录状态服务暂时不可用，请稍后重试",
+                    Map.of("loggedOut", false));
         }
         return ResponseEntity.ok(AuthApiResponse.ok("退出登录成功", Map.of("loggedOut", true)));
     }
@@ -301,18 +310,49 @@ public class AuthController {
         return Math.max(1, minutes) * 60;
     }
 
-    private String readAccessToken(HttpServletRequest request) {
+    private ResponseEntity<AuthApiResponse> locked(String username) {
+        return json(429, AuthErrorCodes.ACCOUNT_LOCKED, "连续输错次数过多，账号已临时锁定",
+                Map.of("remainingAttempts", 0,
+                        "lockRemainingSeconds", loginAttemptService.getLockRemainingSeconds(username)));
+    }
+
+    private TokenFromRequest readAccessToken(HttpServletRequest request) {
         String bearerToken = request.getHeader(jwtConfig.getHeader());
         if (StringUtils.hasText(bearerToken)) {
             String prefix = jwtConfig.getTokenPrefix();
             if (bearerToken.startsWith(prefix + " ")) {
-                return bearerToken.substring(prefix.length() + 1).trim();
+                return new TokenFromRequest(bearerToken.substring(prefix.length() + 1).trim(), false);
             }
             if (bearerToken.startsWith(prefix)) {
-                return bearerToken.substring(prefix.length()).trim();
+                return new TokenFromRequest(bearerToken.substring(prefix.length()).trim(), false);
             }
         }
-        return authCookieHelper.readCookie(request);
+        String cookieToken = authCookieHelper.readCookie(request);
+        if (!StringUtils.hasText(cookieToken)) {
+            return new TokenFromRequest(null, false);
+        }
+        if (!authCookieHelper.validateOrigin(request)) {
+            return new TokenFromRequest(null, true);
+        }
+        return new TokenFromRequest(cookieToken, false);
+    }
+
+    private static final class TokenFromRequest {
+        private final String token;
+        private final boolean originCheckFailed;
+
+        private TokenFromRequest(String token, boolean originCheckFailed) {
+            this.token = token;
+            this.originCheckFailed = originCheckFailed;
+        }
+
+        private String token() {
+            return token;
+        }
+
+        private boolean originCheckFailed() {
+            return originCheckFailed;
+        }
     }
 
     private static String readString(Map<String, Object> body, String key) {

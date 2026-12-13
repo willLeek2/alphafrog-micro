@@ -8,6 +8,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.redis.core.DefaultTypedTuple;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.ZSetOperations;
@@ -24,8 +26,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.concurrent.TimeUnit;
 
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -111,8 +116,13 @@ class AuthServiceSessionTest {
         when(valueOps.get("auth:tv:alice")).thenReturn(0L);
         AuthService.IssuedLogin issued = authService.issueLoginSession("alice");
 
+        org.mockito.Mockito.clearInvocations(valueOps, redisTemplate);
         AuthService.LogoutOutcome outcome = authService.revokeAccessToken(issued.token(), "bob");
         assertEquals(AuthService.LogoutOutcome.FORBIDDEN, outcome);
+        org.mockito.Mockito.verify(valueOps, org.mockito.Mockito.never())
+                .set(org.mockito.ArgumentMatchers.startsWith("auth:jti:bl:"), eq(true), anyLong(), eq(TimeUnit.MILLISECONDS));
+        org.mockito.Mockito.verify(valueOps, org.mockito.Mockito.never()).increment(anyString());
+        org.mockito.Mockito.verify(redisTemplate, org.mockito.Mockito.never()).delete("auth:sids:alice");
     }
 
     @Test
@@ -148,6 +158,94 @@ class AuthServiceSessionTest {
         Claims loginClaims = claims(issued.token());
         when(zsetOps.score(eq("auth:sids:alice"), any())).thenReturn(null);
         assertFalse(authService.isAccessTokenAccepted(loginClaims));
+    }
+
+    @Test
+    void allowMultiTrimsOldestSessionAndBlacklistsIt() {
+        ReflectionTestUtils.setField(authService, "multiSessionPolicy", AuthErrorCodes.POLICY_ALLOW_MULTI);
+        ReflectionTestUtils.setField(authService, "maxSessions", 1);
+        when(valueOps.get("auth:tv:alice")).thenReturn(0L);
+        when(zsetOps.zCard("auth:sids:alice")).thenReturn(2L);
+        when(zsetOps.rangeWithScores(eq("auth:sids:alice"), eq(0L), eq(0L)))
+                .thenReturn(Set.of(new DefaultTypedTuple<>("old-sid", 1.0)));
+
+        AuthService.IssuedLogin issued = authService.issueLoginSession("alice");
+
+        assertEquals(AuthErrorCodes.POLICY_ALLOW_MULTI, issued.sessionPolicy());
+        verify(valueOps).set(eq("auth:sid:bl:old-sid"), eq(true), anyLong(), eq(TimeUnit.MILLISECONDS));
+        verify(zsetOps).removeRange("auth:sids:alice", 0, 0);
+    }
+
+    @Test
+    void allowMultiKeepsEarlierSessionUntilLimitExceeded() {
+        ReflectionTestUtils.setField(authService, "multiSessionPolicy", AuthErrorCodes.POLICY_ALLOW_MULTI);
+        ReflectionTestUtils.setField(authService, "maxSessions", 3);
+        when(valueOps.get("auth:tv:alice")).thenReturn(0L);
+        AuthService.IssuedLogin first = authService.issueLoginSession("alice");
+        Claims firstClaims = claims(first.token());
+        org.mockito.Mockito.doReturn(Double.valueOf(1.0)).when(zsetOps)
+                .score("auth:sids:alice", firstClaims.get(AuthService.CLAIM_SESSION_ID));
+        assertTrue(authService.isAccessTokenAccepted(firstClaims));
+        when(zsetOps.zCard("auth:sids:alice")).thenReturn(2L);
+        AuthService.IssuedLogin second = authService.issueLoginSession("alice");
+        Claims secondClaims = claims(second.token());
+        org.mockito.Mockito.doReturn(Double.valueOf(1.0)).when(zsetOps)
+                .score("auth:sids:alice", secondClaims.get(AuthService.CLAIM_SESSION_ID));
+        assertTrue(authService.isAccessTokenAccepted(secondClaims));
+        verify(zsetOps, org.mockito.Mockito.never()).removeRange(anyString(), anyLong(), anyLong());
+    }
+
+    @Test
+    void logoutWithoutJtiBumpsVersionSoLegacyTokenStopsWorking() {
+        String token = Jwts.builder()
+                .subject("alice")
+                .issuedAt(new Date())
+                .expiration(new Date(System.currentTimeMillis() + 3600_000L))
+                .signWith(secretKey)
+                .compact();
+        when(valueOps.get("auth:tv:alice")).thenReturn(null);
+        assertTrue(authService.isAccessTokenAccepted(claims(token)));
+        when(valueOps.increment("auth:tv:alice")).thenReturn(1L);
+
+        AuthService.LogoutOutcome outcome = authService.revokeAccessToken(token, null);
+
+        assertEquals(AuthService.LogoutOutcome.OK, outcome);
+        verify(valueOps).increment("auth:tv:alice");
+        verify(redisTemplate).delete("auth:sids:alice");
+        when(valueOps.get("auth:tv:alice")).thenReturn(1L);
+        assertFalse(authService.isAccessTokenAccepted(claims(token)));
+    }
+
+    @Test
+    void redisWriteFailureOnLoginThrowsSessionStoreUnavailable() {
+        when(valueOps.increment("auth:tv:alice")).thenThrow(new RuntimeException("redis down"));
+        assertThrows(AuthService.SessionStoreUnavailableException.class,
+                () -> authService.issueLoginSession("alice"));
+    }
+
+    @Test
+    void redisWriteFailureOnLogoutReturnsServiceUnavailable() {
+        when(valueOps.get("auth:tv:alice")).thenReturn(0L);
+        AuthService.IssuedLogin issued = authService.issueLoginSession("alice");
+        org.mockito.Mockito.doThrow(new RuntimeException("redis down")).when(valueOps)
+                .set(org.mockito.ArgumentMatchers.startsWith("auth:jti:bl:"), eq(true), anyLong(), eq(TimeUnit.MILLISECONDS));
+
+        AuthService.LogoutOutcome outcome = authService.revokeAccessToken(issued.token(), null);
+        assertEquals(AuthService.LogoutOutcome.SERVICE_UNAVAILABLE, outcome);
+    }
+
+    @Test
+    void duplicateConstraintPrefersColumnKeyOverValueText() {
+        DataIntegrityViolationException emailmaster = new DataIntegrityViolationException(
+                "duplicate",
+                new RuntimeException("Key (username)=(emailmaster) already exists."));
+        DataIntegrityViolationException emailKey = new DataIntegrityViolationException(
+                "duplicate",
+                new RuntimeException("duplicate key value violates unique constraint \"alphafrog_user_email_key\""));
+        assertEquals(Integer.valueOf(AuthService.RESULT_USERNAME_EXISTS),
+                ReflectionTestUtils.invokeMethod(authService, "mapDuplicateConstraint", emailmaster));
+        assertEquals(Integer.valueOf(AuthService.RESULT_EMAIL_EXISTS),
+                ReflectionTestUtils.invokeMethod(authService, "mapDuplicateConstraint", emailKey));
     }
 
     private Claims claims(String token) {

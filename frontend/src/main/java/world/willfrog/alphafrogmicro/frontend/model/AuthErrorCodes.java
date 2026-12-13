@@ -18,6 +18,8 @@ public final class AuthErrorCodes {
     public static final String INVITE_CODE_EXPIRED = "AUTH_INVITE_CODE_EXPIRED";
     public static final String UNAUTHORIZED = "AUTH_UNAUTHORIZED";
     public static final String FORBIDDEN = "AUTH_FORBIDDEN";
+    public static final String SERVICE_UNAVAILABLE = "AUTH_SERVICE_UNAVAILABLE";
+    public static final String REGISTER_FAILED = "AUTH_REGISTER_FAILED";
 
     public static final String POLICY_REPLACE = "REPLACE";
     public static final String POLICY_ALLOW_MULTI = "ALLOW_MULTI";

@@ -41,7 +41,7 @@ public class FrontendSessionDubboService extends DubboFrontendSessionServiceTrip
         if (parsed == null || !parsed.signatureValid() || parsed.expired() || parsed.username() == null) {
             return rejected("登录凭证无效或已过期");
         }
-        if (!authService.isAccessTokenAccepted(token)) {
+        if (!authService.isAccessTokenAccepted(parsed)) {
             return rejected("登录已结束");
         }
         User user = authService.getUserByUsername(parsed.username());
