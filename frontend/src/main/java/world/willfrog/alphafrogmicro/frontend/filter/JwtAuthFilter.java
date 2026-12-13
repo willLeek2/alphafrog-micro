@@ -77,11 +77,12 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                     return;
                 }
 
-                if (!authService.checkIfLoggedIn(username)) {
-                    log.warn("JWT rejected because login status is missing: uri={}, username={}", requestUri, username);
+                Claims claims = readClaims(token);
+                if (!authService.isAccessTokenAccepted(claims)) {
+                    log.warn("JWT rejected because the session is no longer accepted: uri={}, username={}", requestUri, username);
                     emitRejected(requestUri, method, username, true,
                             sourceName(sourceHolder[0]), token, true, null,
-                            "LOGIN_STATUS_MISSING", false, null, null);
+                            "SESSION_REVOKED", false, null, null);
                     chain.doFilter(request, response);
                     return;
                 }
@@ -216,12 +217,16 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         }
     }
 
-    private Authentication getAuthentication(String token) {
-        Claims claims = Jwts.parser()
+    private Claims readClaims(String token) {
+        return Jwts.parser()
                 .verifyWith(secretKey)
                 .build()
                 .parseSignedClaims(token)
                 .getPayload();
+    }
+
+    private Authentication getAuthentication(String token) {
+        Claims claims = readClaims(token);
         String principal = claims.getSubject();
         // 使用三个参数的构造函数，明确标记为已认证
         List<SimpleGrantedAuthority> authorities = Collections.emptyList();

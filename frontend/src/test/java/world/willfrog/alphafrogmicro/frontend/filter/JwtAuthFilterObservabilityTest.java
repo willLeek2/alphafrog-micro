@@ -95,7 +95,7 @@ class JwtAuthFilterObservabilityTest {
     @Test
     void shouldEmitLoginStatusMissingEvent() throws Exception {
         String token = signToken("offline_user");
-        when(authService.checkIfLoggedIn("offline_user")).thenReturn(false);
+        when(authService.isAccessTokenAccepted(any(io.jsonwebtoken.Claims.class))).thenReturn(false);
 
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setMethod("GET");
@@ -109,14 +109,14 @@ class JwtAuthFilterObservabilityTest {
         verify(authObservabilityManager).emitAuthContextRejected(
                 anyString(), eq("/api/foo"), eq("GET"), eq("offline_user"),
                 eq(true), eq("HEADER"), anyString(), eq(true), isNull(),
-                eq("LOGIN_STATUS_MISSING"), eq(false), isNull(), isNull());
+                eq("SESSION_REVOKED"), eq(false), isNull(), isNull());
         assertNull(SecurityContextHolder.getContext().getAuthentication());
     }
 
     @Test
     void shouldEmitAccountDisabledEvent() throws Exception {
         String token = signToken("disabled_user");
-        when(authService.checkIfLoggedIn("disabled_user")).thenReturn(true);
+        when(authService.isAccessTokenAccepted(any(io.jsonwebtoken.Claims.class))).thenReturn(true);
         when(authService.isUserActive("disabled_user")).thenReturn(false);
 
         MockHttpServletRequest request = new MockHttpServletRequest();
@@ -137,7 +137,7 @@ class JwtAuthFilterObservabilityTest {
     @Test
     void shouldNotEmitEventWhenAuthenticationSucceeds() throws Exception {
         String token = signToken("active_user");
-        when(authService.checkIfLoggedIn("active_user")).thenReturn(true);
+        when(authService.isAccessTokenAccepted(any(io.jsonwebtoken.Claims.class))).thenReturn(true);
         when(authService.isUserActive("active_user")).thenReturn(true);
 
         MockHttpServletRequest request = new MockHttpServletRequest();

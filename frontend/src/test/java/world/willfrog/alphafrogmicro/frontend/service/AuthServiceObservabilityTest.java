@@ -9,6 +9,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.dao.user.UserInviteCodeDao;
@@ -139,6 +140,13 @@ class AuthServiceObservabilityTest {
     @Test
     void generateToken_shouldCreateSignedJwt() {
         when(jwtConfig.getExpiration()).thenReturn(3600_000L);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, Object> ops = mock(ValueOperations.class);
+        @SuppressWarnings("unchecked")
+        ZSetOperations<String, Object> zset = mock(ZSetOperations.class);
+        when(redisTemplate.opsForValue()).thenReturn(ops);
+        when(redisTemplate.opsForZSet()).thenReturn(zset);
+        when(ops.get(anyString())).thenReturn(null);
 
         String token = authService.generateToken("alice");
 

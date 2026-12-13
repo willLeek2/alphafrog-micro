@@ -1,9 +1,14 @@
 package world.willfrog.alphafrogmicro.frontend.service;
 
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.Jwts;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -13,6 +18,7 @@ import world.willfrog.alphafrogmicro.common.dao.user.UserInviteCodeDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.pojo.user.UserInviteCode;
 import world.willfrog.alphafrogmicro.frontend.config.JwtConfig;
+import world.willfrog.alphafrogmicro.frontend.model.AuthErrorCodes;
 import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityManager;
 
 import javax.crypto.SecretKey;
@@ -20,6 +26,7 @@ import java.time.OffsetDateTime;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -37,9 +44,20 @@ public class AuthService {
     private final AuthObservabilityManager authObservabilityManager;
 
     private static final String LOGIN_STATUS_PREFIX = "login_status:";
+    private static final String TOKEN_VERSION_PREFIX = "auth:tv:";
+    private static final String TOKEN_BLACKLIST_PREFIX = "auth:jti:bl:";
+    private static final String ACTIVE_SIDS_PREFIX = "auth:sids:";
     private static final String PASSWORD_RESET_PREFIX = "password_reset:";
     private static final long PASSWORD_RESET_TTL_MINUTES = 30L;
     private static final String STATUS_ACTIVE = "ACTIVE";
+    public static final String CLAIM_TOKEN_VERSION = "tv";
+    public static final String CLAIM_SESSION_ID = "sid";
+
+    @Value("${auth.session.multi-session-policy:REPLACE}")
+    private String multiSessionPolicy = AuthErrorCodes.POLICY_REPLACE;
+
+    @Value("${auth.session.max-sessions:3}")
+    private int maxSessions = 3;
 
     public static final int RESULT_SUCCESS = 1;
     public static final int RESULT_ERROR = -1;
@@ -48,15 +66,130 @@ public class AuthService {
     public static final int RESULT_DUPLICATED_USER = -4;
     public static final int RESULT_INVALID_TOKEN = -5;
     public static final int RESULT_INVALID_OLD_PASSWORD = -6;
+    public static final int RESULT_USERNAME_EXISTS = -7;
+    public static final int RESULT_EMAIL_EXISTS = -8;
+    public static final int RESULT_INVITE_USED = -9;
+    public static final int RESULT_INVITE_EXPIRED = -10;
 
-    // 为登录成功的用户生成token
+    public record IssuedLogin(String token, long expiresInSeconds, String sessionPolicy) {
+    }
+
+    public record ParsedAccess(
+            String username,
+            String jti,
+            String sid,
+            long tokenVersion,
+            Date expiresAt,
+            boolean signatureValid,
+            boolean expired
+    ) {
+    }
+
+    public enum LogoutOutcome {
+        OK, UNAUTHORIZED, FORBIDDEN
+    }
+
     public String generateToken(String username) {
-        return Jwts.builder()
-                .subject(username)
-                .issuedAt(new Date())
-                .expiration(new Date(System.currentTimeMillis() + jwtConfig.getExpiration()))
-                .signWith(secretKey)
-                .compact();
+        String sid = UUID.randomUUID().toString();
+        String token = issueToken(username, currentTokenVersion(username), sid);
+        rememberActiveSession(username, sid, jwtConfig.getExpiration());
+        return token;
+    }
+
+    public IssuedLogin issueLoginSession(String username) {
+        String policy = normalizedPolicy();
+        if (AuthErrorCodes.POLICY_REPLACE.equals(policy)) {
+            bumpTokenVersion(username);
+            clearActiveSessions(username);
+        }
+        String token = generateToken(username);
+        if (AuthErrorCodes.POLICY_ALLOW_MULTI.equals(policy)) {
+            trimOldestSessions(username);
+        }
+        long expiresInSeconds = Math.max(1L, jwtConfig.getExpiration() / 1000L);
+        return new IssuedLogin(token, expiresInSeconds, policy);
+    }
+
+    public boolean isAccessTokenAccepted(String token) {
+        try {
+            Claims claims = Jwts.parser()
+                    .verifyWith(secretKey)
+                    .build()
+                    .parseSignedClaims(token)
+                    .getPayload();
+            return isAccessTokenAccepted(claims);
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
+    public boolean isAccessTokenAccepted(Claims claims) {
+        if (claims == null) {
+            return false;
+        }
+        String username = claims.getSubject();
+        if (username == null || username.isBlank()) {
+            return false;
+        }
+        String jti = claims.getId();
+        if (jti != null && !jti.isBlank() && isBlacklisted(jti)) {
+            return false;
+        }
+        if (readTokenVersionClaim(claims) != currentTokenVersion(username)) {
+            return false;
+        }
+        if (AuthErrorCodes.POLICY_ALLOW_MULTI.equals(normalizedPolicy())) {
+            String sid = readSessionIdClaim(claims);
+            if (sid != null && !sid.isBlank() && !isActiveSession(username, sid)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public ParsedAccess parseAccessToken(String token, boolean allowExpired) {
+        if (token == null || token.isBlank()) {
+            return null;
+        }
+        try {
+            Claims claims = Jwts.parser()
+                    .verifyWith(secretKey)
+                    .build()
+                    .parseSignedClaims(token)
+                    .getPayload();
+            return toParsedAccess(claims, true, false);
+        } catch (ExpiredJwtException ex) {
+            if (!allowExpired || ex.getClaims() == null) {
+                return new ParsedAccess(null, null, null, 0L, null, true, true);
+            }
+            return toParsedAccess(ex.getClaims(), true, true);
+        } catch (RuntimeException ex) {
+            return new ParsedAccess(null, null, null, 0L, null, false, false);
+        }
+    }
+
+    public LogoutOutcome revokeAccessToken(String token, String requestedUsername) {
+        ParsedAccess parsed = parseAccessToken(token, true);
+        if (parsed == null || !parsed.signatureValid() || parsed.username() == null) {
+            return LogoutOutcome.UNAUTHORIZED;
+        }
+        if (requestedUsername != null && !requestedUsername.isBlank()
+                && !requestedUsername.equals(parsed.username())) {
+            return LogoutOutcome.FORBIDDEN;
+        }
+        if (!parsed.expired()) {
+            blacklist(parsed.jti(), parsed.expiresAt());
+            forgetSession(parsed.username(), parsed.sid());
+        }
+        return LogoutOutcome.OK;
+    }
+
+    public String normalizedPolicy() {
+        if (multiSessionPolicy != null
+                && AuthErrorCodes.POLICY_ALLOW_MULTI.equalsIgnoreCase(multiSessionPolicy.trim())) {
+            return AuthErrorCodes.POLICY_ALLOW_MULTI;
+        }
+        return AuthErrorCodes.POLICY_REPLACE;
     }
 
     // 验证用户的用户名和密码
@@ -186,6 +319,8 @@ public class AuthService {
     }
 
     public int markAsLoggedOut(String username) {
+        bumpTokenVersion(username);
+        clearActiveSessions(username);
         String key = LOGIN_STATUS_PREFIX + username;
         try {
             if(Boolean.TRUE.equals(redisTemplate.hasKey(key))){
@@ -213,8 +348,11 @@ public class AuthService {
             return RESULT_INVALID_INVITE_CODE;
         }
 
-        if (getUserByUsername(username) != null || getUserByEmail(email) != null) {
-            return RESULT_DUPLICATED_USER;
+        if (getUserByUsername(username) != null) {
+            return RESULT_USERNAME_EXISTS;
+        }
+        if (getUserByEmail(email) != null) {
+            return RESULT_EMAIL_EXISTS;
         }
 
         long currentTimeMillis = System.currentTimeMillis();
@@ -241,10 +379,14 @@ public class AuthService {
             int consumeResult = userInviteCodeDao.consumeInviteCode(inviteCode.trim(), savedUser.getUserId());
             if (consumeResult <= 0) {
                 TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
-                return RESULT_INVALID_INVITE_CODE;
+                return classifyInviteFailure(inviteCode.trim());
             }
             return RESULT_SUCCESS;
+        } catch (DataIntegrityViolationException e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            return mapDuplicateConstraint(e);
         } catch (Exception e) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             log.error("Failed to register user: {}", username, e);
             return RESULT_ERROR;
         }
@@ -349,6 +491,193 @@ public class AuthService {
 
         int updated = userDao.updateProfileByUserId(currentUser.getUserId(), newUsername, newEmail);
         return updated > 0 ? RESULT_SUCCESS : RESULT_ERROR;
+    }
+
+    private String issueToken(String username, long tokenVersion, String sid) {
+        String jti = UUID.randomUUID().toString();
+        Date now = new Date();
+        Date expiration = new Date(now.getTime() + jwtConfig.getExpiration());
+        return Jwts.builder()
+                .id(jti)
+                .subject(username)
+                .claim(CLAIM_SESSION_ID, sid)
+                .claim(CLAIM_TOKEN_VERSION, tokenVersion)
+                .issuedAt(now)
+                .expiration(expiration)
+                .signWith(secretKey)
+                .compact();
+    }
+
+    private ParsedAccess toParsedAccess(Claims claims, boolean signatureValid, boolean expired) {
+        return new ParsedAccess(
+                claims.getSubject(),
+                claims.getId(),
+                readSessionIdClaim(claims),
+                readTokenVersionClaim(claims),
+                claims.getExpiration(),
+                signatureValid,
+                expired
+        );
+    }
+
+    private long readTokenVersionClaim(Claims claims) {
+        Object raw = claims.get(CLAIM_TOKEN_VERSION);
+        if (raw == null) {
+            return 0L;
+        }
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        try {
+            return Long.parseLong(raw.toString());
+        } catch (NumberFormatException ex) {
+            return 0L;
+        }
+    }
+
+    private String readSessionIdClaim(Claims claims) {
+        Object raw = claims.get(CLAIM_SESSION_ID);
+        return raw == null ? null : raw.toString();
+    }
+
+    private long currentTokenVersion(String username) {
+        try {
+            Object raw = redisTemplate.opsForValue().get(TOKEN_VERSION_PREFIX + username);
+            if (raw == null) {
+                return 0L;
+            }
+            if (raw instanceof Number number) {
+                return number.longValue();
+            }
+            return Long.parseLong(raw.toString());
+        } catch (Exception e) {
+            log.warn("Failed to read token version: {}", username, e);
+            return 0L;
+        }
+    }
+
+    private void bumpTokenVersion(String username) {
+        try {
+            redisTemplate.opsForValue().increment(TOKEN_VERSION_PREFIX + username);
+        } catch (Exception e) {
+            log.error("Failed to bump token version: {}", username, e);
+        }
+    }
+
+    private void rememberActiveSession(String username, String sid, long ttlMillis) {
+        if (sid == null || sid.isBlank()) {
+            return;
+        }
+        try {
+            String key = ACTIVE_SIDS_PREFIX + username;
+            redisTemplate.opsForZSet().add(key, sid, System.currentTimeMillis());
+            redisTemplate.expire(key, Math.max(1L, ttlMillis), TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            log.warn("Failed to remember session: {}", username, e);
+        }
+    }
+
+    private void clearActiveSessions(String username) {
+        try {
+            redisTemplate.delete(ACTIVE_SIDS_PREFIX + username);
+        } catch (Exception e) {
+            log.warn("Failed to clear sessions: {}", username, e);
+        }
+    }
+
+    private void forgetSession(String username, String sid) {
+        if (username == null || sid == null || sid.isBlank()) {
+            return;
+        }
+        try {
+            redisTemplate.opsForZSet().remove(ACTIVE_SIDS_PREFIX + username, sid);
+        } catch (Exception e) {
+            log.warn("Failed to forget session: {}", username, e);
+        }
+    }
+
+    private boolean isActiveSession(String username, String sid) {
+        try {
+            Double score = redisTemplate.opsForZSet().score(ACTIVE_SIDS_PREFIX + username, sid);
+            return score != null;
+        } catch (Exception e) {
+            log.warn("Failed to check session: {}", username, e);
+            return false;
+        }
+    }
+
+    private void trimOldestSessions(String username) {
+        int limit = Math.max(1, maxSessions);
+        try {
+            String key = ACTIVE_SIDS_PREFIX + username;
+            Long size = redisTemplate.opsForZSet().zCard(key);
+            if (size == null || size <= limit) {
+                return;
+            }
+            long extra = size - limit;
+            Set<ZSetOperations.TypedTuple<Object>> oldest =
+                    redisTemplate.opsForZSet().rangeWithScores(key, 0, extra - 1);
+            if (oldest == null || oldest.isEmpty()) {
+                redisTemplate.opsForZSet().removeRange(key, 0, extra - 1);
+                return;
+            }
+            redisTemplate.opsForZSet().removeRange(key, 0, extra - 1);
+        } catch (Exception e) {
+            log.warn("Failed to trim sessions: {}", username, e);
+        }
+    }
+
+    private boolean isBlacklisted(String jti) {
+        try {
+            return Boolean.TRUE.equals(redisTemplate.hasKey(TOKEN_BLACKLIST_PREFIX + jti));
+        } catch (Exception e) {
+            log.warn("Failed to read token blacklist: {}", jti, e);
+            return false;
+        }
+    }
+
+    private void blacklist(String jti, Date expiresAt) {
+        if (jti == null || jti.isBlank()) {
+            return;
+        }
+        long ttlMs = expiresAt == null ? jwtConfig.getExpiration() : Math.max(1L, expiresAt.getTime() - System.currentTimeMillis());
+        try {
+            redisTemplate.opsForValue().set(TOKEN_BLACKLIST_PREFIX + jti, true, ttlMs, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            log.warn("Failed to blacklist token: {}", jti, e);
+        }
+    }
+
+    private int classifyInviteFailure(String inviteCode) {
+        UserInviteCode record = userInviteCodeDao.getByInviteCode(inviteCode);
+        if (record == null) {
+            return RESULT_INVALID_INVITE_CODE;
+        }
+        if (record.getUsedBy() != null || "USED".equalsIgnoreCase(blankToEmpty(record.getStatus()))) {
+            return RESULT_INVITE_USED;
+        }
+        if (record.getExpiresAt() != null && record.getExpiresAt().isBefore(OffsetDateTime.now())) {
+            return RESULT_INVITE_EXPIRED;
+        }
+        return RESULT_INVALID_INVITE_CODE;
+    }
+
+    private int mapDuplicateConstraint(DataIntegrityViolationException exception) {
+        String text = exception.getMostSpecificCause() == null
+                ? String.valueOf(exception.getMessage())
+                : String.valueOf(exception.getMostSpecificCause().getMessage());
+        String lower = text == null ? "" : text.toLowerCase(Locale.ROOT);
+        if (lower.contains("email")) {
+            return RESULT_EMAIL_EXISTS;
+        }
+        if (lower.contains("username")) {
+            return RESULT_USERNAME_EXISTS;
+        }
+        return RESULT_DUPLICATED_USER;
+    }
+
+    private static String blankToEmpty(String value) {
+        return value == null ? "" : value.trim();
     }
 
     private User resolveUser(String usernameOrEmail) {
