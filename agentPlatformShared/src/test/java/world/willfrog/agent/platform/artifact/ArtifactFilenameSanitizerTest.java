@@ -87,6 +87,26 @@ class ArtifactFilenameSanitizerTest {
         assertThat(ArtifactFilenameSanitizer.assignDisplayNames(
                 List.of("hs300_20240101.csv", "hs300_20240101.csv")))
                 .containsExactly("hs300_20240101.csv", "hs300_20240101_2.csv");
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(
+                List.of("分析报告_2024.pdf", "分析报告_2024.pdf")))
+                .containsExactly("分析报告_2024.pdf", "分析报告_2024_2.pdf");
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(
+                List.of("数据表格_2025.csv", "数据表格_2025.csv")))
+                .containsExactly("数据表格_2025.csv", "数据表格_2025_2.csv");
+    }
+
+    @Test
+    void rewritesEightToFifteenCharHexNames() {
+        assertThat(ArtifactFilenameSanitizer.assignDisplayNames(List.of(
+                "deadbeef.png",
+                "a1b2c3d4.png",
+                "cafebabe.png",
+                "abcdefabcdef.png")))
+                .containsExactly(
+                        "分析图表_1.png",
+                        "分析图表_2.png",
+                        "分析图表_3.png",
+                        "分析图表_4.png");
     }
 
     @Test

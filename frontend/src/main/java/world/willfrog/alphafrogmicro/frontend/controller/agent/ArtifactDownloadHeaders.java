@@ -43,7 +43,7 @@ final class ArtifactDownloadHeaders {
 
     private static String asciiFallbackName(String name) {
         if (isUsAsciiPrintable(name)) {
-            return name.replace("\"", "");
+            return name.replace("\"", "").replace("\\", "");
         }
         String ext = asciiExtension(name);
         return ext.isEmpty() ? "artifact.bin" : "artifact" + ext;

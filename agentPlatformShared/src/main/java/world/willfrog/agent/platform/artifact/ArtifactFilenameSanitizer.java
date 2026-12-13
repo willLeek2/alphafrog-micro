@@ -2,6 +2,7 @@ package world.willfrog.agent.platform.artifact;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -15,14 +16,14 @@ import java.util.regex.Pattern;
  *
  * <p>先去掉 {@code .meta.json} 这类复合后缀，再判断去掉后缀后的主体。命中乱码规则时
  * 按扩展名类别加序号，例如 {@code 分析图表_1.png}；本身可读的名字保持不变。同一次
- * 运行出现相同展示名时，整理器自生名递增尾序号，其余可读名追加 {@code _2}。</p>
+ * 运行出现相同展示名时，只对 {@link Sequence} 登记过的自生名递增尾序号，其余可读名追加 {@code _2}。</p>
  */
 public final class ArtifactFilenameSanitizer {
 
     private static final Pattern UUID = Pattern.compile(
             "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
                     + "|[0-9a-fA-F]{32})$");
-    private static final Pattern HEX = Pattern.compile("^[0-9a-fA-F]{16,}$");
+    private static final Pattern HEX = Pattern.compile("^[0-9a-fA-F]{8,}$");
     private static final Pattern HEX_LETTER = Pattern.compile("[a-fA-F]");
     private static final Pattern RUN_OUTPUT_HEX = Pattern.compile("^run_output_[0-9a-fA-F]{8,}$");
     private static final Pattern ADV_HEX = Pattern.compile("^adv-[0-9a-fA-F]{8,}$");
@@ -35,8 +36,7 @@ public final class ArtifactFilenameSanitizer {
     private static final Pattern CALENDAR_AT_START = Pattern.compile("^(?:19|20)\\d{2}");
     private static final Pattern CALENDAR_AT_END = Pattern.compile(
             "(?:19|20)\\d{2}(?:q[1-4]|\\d{2}(?:\\d{2})?)?$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern GENERATED_STEM = Pattern.compile(
-            "^(分析图表|数据表格|分析报告|计算脚本|检索元数据|检索数据|补充文件)_(\\d{1,4})$");
+    private static final Pattern TRAILING_INDEX = Pattern.compile("^(.*)_(\\d+)$");
 
     private ArtifactFilenameSanitizer() {
     }
@@ -44,10 +44,21 @@ public final class ArtifactFilenameSanitizer {
     /** 按类别累计序号，一次运行或一次收割共用一个实例。 */
     public static final class Sequence {
         private final Map<String, Integer> counters = new HashMap<>();
+        private final Set<String> generatedNames = new HashSet<>();
 
         public String next(String prefix, String extension) {
             int n = counters.merge(prefix, 1, Integer::sum);
-            return prefix + "_" + n + extension;
+            String name = prefix + "_" + n + extension;
+            generatedNames.add(name);
+            return name;
+        }
+
+        private boolean generated(String name) {
+            return generatedNames.contains(name);
+        }
+
+        private void rememberGenerated(String name) {
+            generatedNames.add(name);
         }
     }
 
@@ -139,7 +150,7 @@ public final class ArtifactFilenameSanitizer {
             return result;
         }
         for (String original : originals) {
-            result.add(uniquify(toDisplayName(original, sequence), used));
+            result.add(uniquify(toDisplayName(original, sequence), used, sequence));
         }
         return result;
     }
@@ -154,18 +165,33 @@ public final class ArtifactFilenameSanitizer {
     }
 
     public static String uniquify(String displayName, Set<String> used) {
+        return uniquify(displayName, used, null);
+    }
+
+    public static String uniquify(String displayName, Set<String> used, Sequence sequence) {
         String name = displayName == null || displayName.isBlank() ? "补充文件_1" : displayName;
         if (used.add(name)) {
             return name;
         }
         String ext = extensionOf(name);
         String stem = stemOf(name);
-        Matcher generated = GENERATED_STEM.matcher(stem);
+        boolean bumpGenerated = sequence != null && sequence.generated(name);
         String base;
         int i;
-        if (generated.matches()) {
-            base = generated.group(1);
-            i = Integer.parseInt(generated.group(2)) + 1;
+        if (bumpGenerated) {
+            Matcher trailing = TRAILING_INDEX.matcher(stem);
+            if (trailing.matches()) {
+                try {
+                    base = trailing.group(1);
+                    i = Integer.parseInt(trailing.group(2)) + 1;
+                } catch (NumberFormatException ignored) {
+                    base = stem;
+                    i = 2;
+                }
+            } else {
+                base = stem;
+                i = 2;
+            }
         } else {
             base = stem;
             i = 2;
@@ -173,6 +199,9 @@ public final class ArtifactFilenameSanitizer {
         while (true) {
             String candidate = base + "_" + i + ext;
             if (used.add(candidate)) {
+                if (bumpGenerated) {
+                    sequence.rememberGenerated(candidate);
+                }
                 return candidate;
             }
             i++;

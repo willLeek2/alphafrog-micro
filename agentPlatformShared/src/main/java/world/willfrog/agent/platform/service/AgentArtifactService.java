@@ -270,7 +270,7 @@ public class AgentArtifactService {
         Map<String, String> names = new LinkedHashMap<>();
         for (PendingListItem item : pending) {
             String display = ArtifactFilenameSanitizer.uniquify(
-                    ArtifactFilenameSanitizer.toDisplayName(item.name(), sequence), usedNames);
+                    ArtifactFilenameSanitizer.toDisplayName(item.name(), sequence), usedNames, sequence);
             names.put(item.meta().getArtifactId(), display);
         }
         return names;

@@ -35,6 +35,13 @@ class ArtifactDownloadHeadersTest {
     }
 
     @Test
+    void attachmentStripsBackslashFromAsciiFilename() {
+        String header = ArtifactDownloadHeaders.attachmentHeader("weird\\");
+        assertTrue(header.contains("filename=\"weird\""), header);
+        assertTrue(header.contains("filename*=UTF-8''weird%5C"), header);
+    }
+
+    @Test
     void attachmentEncodesAsteriskInRfc5987Value() {
         String header = ArtifactDownloadHeaders.attachmentHeader("a*b.png");
         assertTrue(header.contains("filename*=UTF-8''a%2Ab.png"), header);
