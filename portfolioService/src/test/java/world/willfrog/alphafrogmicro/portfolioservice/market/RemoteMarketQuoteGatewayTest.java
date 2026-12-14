@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.portfolioservice.market;
 
+import org.apache.dubbo.rpc.RpcException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -223,6 +224,31 @@ class RemoteMarketQuoteGatewayTest {
         BizException early = assertThrows(BizException.class, () -> gateway.requireTradable(
                 "600000.SH", "stock", LocalDate.of(2024, 1, 1), new BigDecimal("11")));
         assertEquals("该标的在所选日期尚未上市/已退市", early.getMessage());
+    }
+
+    @Test
+    void valuationUsesCostWhenTheSymbolIsMissingOrTheQuoteCallFails() {
+        when(core.getAssetInfo(any())).thenReturn(GetAssetInfoResponse.getDefaultInstance());
+
+        MarketQuotePort.PriceMark missing = gateway.mark(
+                "600000.SH", "stock", LocalDate.of(2024, 6, 1), new BigDecimal("10"));
+
+        assertEquals("COST_FALLBACK", missing.priceStatus());
+        assertEquals(new BigDecimal("10"), missing.price());
+
+        when(core.getAssetInfo(any())).thenReturn(GetAssetInfoResponse.newBuilder()
+                .setItem(AssetInfoItem.newBuilder().setTsCode("600000.SH").setName("浦发银行").build())
+                .build());
+        when(core.getAssetDaily(any())).thenThrow(new RpcException("timeout"));
+
+        MarketQuotePort.PriceMark failed = gateway.mark(
+                "600000.SH", "stock", LocalDate.of(2024, 6, 1), new BigDecimal("10"));
+
+        assertEquals("COST_FALLBACK", failed.priceStatus());
+
+        when(core.getAssetInfo(any())).thenThrow(new IllegalStateException("boom"));
+        assertThrows(IllegalStateException.class, () -> gateway.mark(
+                "600000.SH", "stock", LocalDate.of(2024, 6, 1), new BigDecimal("10")));
     }
 
     private static long marketMillis(String symbolType, String date) {

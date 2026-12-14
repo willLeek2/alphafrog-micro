@@ -5,6 +5,7 @@ import org.springframework.web.bind.annotation.*;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
+import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.market.MarketQuotePort;
 import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
@@ -12,6 +13,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 
 import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 import java.util.Arrays;
 import java.util.List;
 
@@ -106,7 +108,13 @@ public class PortfolioController {
             @RequestParam("symbol") String symbol,
             @RequestParam("symbolType") String symbolType,
             @RequestParam("tradeDate") String tradeDate) {
-        return ResponseWrapper.success(marketQuotePort.dayQuote(symbol, symbolType, LocalDate.parse(tradeDate)));
+        LocalDate parsed;
+        try {
+            parsed = LocalDate.parse(tradeDate);
+        } catch (DateTimeParseException ex) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "日期格式应为 yyyy-MM-dd");
+        }
+        return ResponseWrapper.success(marketQuotePort.dayQuote(symbol, symbolType, parsed));
     }
 
     @PostMapping("/{id}/trades")

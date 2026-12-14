@@ -38,13 +38,13 @@ public final class HoldingReplay {
                 continue;
             }
             BigDecimal remaining = pool.quantity.subtract(leg.quantity());
-            if (remaining.abs().compareTo(DUST) < 0) {
+            if (remaining.signum() < 0) {
+                throw new NegativeHoldingException(leg.tradeDate(), leg.symbol());
+            }
+            if (remaining.compareTo(DUST) < 0) {
                 pool.quantity = BigDecimal.ZERO;
                 pool.cost = BigDecimal.ZERO;
                 continue;
-            }
-            if (remaining.signum() < 0) {
-                throw new NegativeHoldingException(leg.tradeDate(), leg.symbol());
             }
             BigDecimal soldCost = pool.cost.multiply(leg.quantity())
                     .divide(pool.quantity, SCALE, RoundingMode.HALF_UP);

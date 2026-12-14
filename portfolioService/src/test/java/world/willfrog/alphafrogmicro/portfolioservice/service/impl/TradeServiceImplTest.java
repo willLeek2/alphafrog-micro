@@ -87,6 +87,24 @@ class TradeServiceImplTest {
         verify(tradeMapper, never()).insert(any());
     }
 
+    @Test
+    void rejectsANegativeFeeAndASlippageWithMoreThanSixDecimals() {
+        TradeCreateRequest negativeFee = new TradeCreateRequest();
+        TradeCreateItem feeItem = item("000001.OF", "fund", "1", "2.4277");
+        feeItem.setFee(new BigDecimal("-0.01"));
+        negativeFee.setItems(List.of(feeItem));
+        BizException feeError = assertThrows(BizException.class, () -> service.createTrades(1L, "7", negativeFee));
+        assertEquals("费用不能小于 0", feeError.getMessage());
+
+        TradeCreateRequest fineSlippage = new TradeCreateRequest();
+        TradeCreateItem slippageItem = item("000001.OF", "fund", "1", "2.4277");
+        slippageItem.setSlippage(new BigDecimal("0.0000001"));
+        fineSlippage.setItems(List.of(slippageItem));
+        BizException slippageError = assertThrows(BizException.class, () -> service.createTrades(1L, "7", fineSlippage));
+        assertEquals("费用和滑点最多保留 6 位小数", slippageError.getMessage());
+        verify(tradeMapper, never()).insert(any());
+    }
+
     private static TradeCreateItem item(String symbol, String type, String quantity, String price) {
         TradeCreateItem item = new TradeCreateItem();
         item.setSymbol(symbol);

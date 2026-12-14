@@ -164,9 +164,14 @@ public class TradeServiceImpl implements TradeService {
                 || item.getQuantity().signum() <= 0 || item.getPrice().signum() <= 0) {
             throw new BizException(ResponseCode.PARAM_ERROR, "数量和价格必须大于 0");
         }
-        if (QuoteRules.decimalScale(item.getQuantity()) > 6 || QuoteRules.decimalScale(item.getPrice()) > 6
-                || QuoteRules.decimalScale(item.getFee()) > 6) {
+        if (QuoteRules.decimalScale(item.getQuantity()) > 6 || QuoteRules.decimalScale(item.getPrice()) > 6) {
             throw new BizException(ResponseCode.PARAM_ERROR, "数量和价格最多保留 6 位小数");
+        }
+        if (QuoteRules.decimalScale(item.getFee()) > 6 || QuoteRules.decimalScale(item.getSlippage()) > 6) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "费用和滑点最多保留 6 位小数");
+        }
+        if (item.getFee() != null && item.getFee().signum() < 0) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "费用不能小于 0");
         }
         LocalDate tradeDate = parseDate(item.getTradeDate());
         MarketQuotePort.TradableAsset asset = marketQuotePort.requireTradable(

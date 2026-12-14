@@ -37,6 +37,9 @@ public class PortfolioServiceImpl implements PortfolioService {
     @Override
     @Transactional
     public PortfolioResponse create(String userId, PortfolioCreateRequest request) {
+        if (request == null || StringUtils.isBlank(request.getName())) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "组合名称不能为空");
+        }
         String visibility = defaultVisibility(request.getVisibility());
         String timezone = defaultTimezone(request.getTimezone());
         String portfolioType = defaultPortfolioType(request.getPortfolioType());

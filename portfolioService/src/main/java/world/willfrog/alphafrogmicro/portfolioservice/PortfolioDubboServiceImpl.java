@@ -46,58 +46,66 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
 
     @Override
     public PortfolioMessage createPortfolio(CreatePortfolioRequest request) {
-        PortfolioCreateRequest dto = new PortfolioCreateRequest();
-        dto.setName(request.getName());
-        dto.setVisibility(request.getVisibility());
-        dto.setTags(request.getTagsList());
-        dto.setTimezone(request.getTimezone());
-        dto.setPortfolioType(request.getPortfolioType());
-        dto.setBaseCurrency(request.getBaseCurrency());
-        dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
-        return toProto(portfolioService.create(request.getUserId(), dto));
+        return call(() -> {
+            PortfolioCreateRequest dto = new PortfolioCreateRequest();
+            dto.setName(request.getName());
+            dto.setVisibility(request.getVisibility());
+            dto.setTags(request.getTagsList());
+            dto.setTimezone(request.getTimezone());
+            dto.setPortfolioType(request.getPortfolioType());
+            dto.setBaseCurrency(request.getBaseCurrency());
+            dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
+            return toProto(portfolioService.create(request.getUserId(), dto));
+        });
     }
 
     @Override
     public PortfolioMessage updatePortfolio(UpdatePortfolioRequest request) {
-        PortfolioUpdateRequest dto = new PortfolioUpdateRequest();
-        dto.setName(request.getName());
-        dto.setVisibility(request.getVisibility());
-        if (request.getTagsPresent()) {
-            dto.setTags(request.getTagsList());
-        }
-        dto.setStatus(request.getStatus());
-        dto.setPortfolioType(request.getPortfolioType());
-        dto.setBaseCurrency(request.getBaseCurrency());
-        dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
-        return toProto(portfolioService.update(request.getId(), request.getUserId(), dto));
+        return call(() -> {
+            PortfolioUpdateRequest dto = new PortfolioUpdateRequest();
+            dto.setName(request.getName());
+            dto.setVisibility(request.getVisibility());
+            if (request.getTagsPresent()) {
+                dto.setTags(request.getTagsList());
+            }
+            dto.setStatus(request.getStatus());
+            dto.setPortfolioType(request.getPortfolioType());
+            dto.setBaseCurrency(request.getBaseCurrency());
+            dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
+            return toProto(portfolioService.update(request.getId(), request.getUserId(), dto));
+        });
     }
 
     @Override
     public PortfolioEmpty archivePortfolio(ArchivePortfolioRequest request) {
-        portfolioService.archive(request.getId(), request.getUserId());
-        return PortfolioEmpty.newBuilder().build();
+        return call(() -> {
+            portfolioService.archive(request.getId(), request.getUserId());
+            return PortfolioEmpty.newBuilder().build();
+        });
     }
 
     @Override
     public PortfolioMessage getPortfolio(GetPortfolioRequest request) {
-        return toProto(portfolioService.getById(request.getId(), request.getUserId()));
+        return call(() -> toProto(portfolioService.getById(request.getId(), request.getUserId())));
     }
 
     @Override
     public ListPortfolioResponse listPortfolio(ListPortfolioRequest request) {
-        PageResult<PortfolioResponse> page = portfolioService.list(
-                request.getUserId(),
-                request.getStatus(),
-                request.getKeyword(),
-                request.getPage(),
-                request.getSize()
-        );
-        ListPortfolioResponse.Builder b = ListPortfolioResponse.newBuilder()
-                .setTotal(page.getTotal())
-                .setPage(page.getPage())
-                .setSize(page.getSize());
-        page.getItems().forEach(item -> b.addItems(toProto(item)));
-        return b.build();
+        return call(() -> {
+            PageResult<PortfolioResponse> page = portfolioService.list(
+                    request.getUserId(),
+                    request.getStatus(),
+                    request.getKeyword(),
+                    request.getPage(),
+                    request.getSize()
+            );
+            ListPortfolioResponse.Builder b = ListPortfolioResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            page.getItems().forEach(item -> b.addItems(toProto(item)));
+            return b.build();
+        });
     }
 
     @Override
@@ -112,7 +120,7 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
 
     @Override
     public HoldingsListResponse holdingsList(HoldingsListRequest request) {
-        return toHoldingsProto(holdingService.listHoldings(request.getPortfolioId(), request.getUserId()));
+        return call(() -> toHoldingsProto(holdingService.listHoldings(request.getPortfolioId(), request.getUserId())));
     }
 
     @Override
@@ -129,22 +137,24 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
 
     @Override
     public TradesListResponse tradesList(TradesListRequest request) {
-        PageResult<TradeResponse> page = tradeService.listTrades(
-                request.getPortfolioId(),
-                request.getUserId(),
-                request.getFrom(),
-                request.getTo(),
-                request.getEventType(),
-                request.getSymbol(),
-                request.getPage(),
-                request.getSize()
-        );
-        TradesListResponse.Builder b = TradesListResponse.newBuilder()
-                .setTotal(page.getTotal())
-                .setPage(page.getPage())
-                .setSize(page.getSize());
-        page.getItems().forEach(item -> b.addItems(toTradeMessage(item)));
-        return b.build();
+        return call(() -> {
+            PageResult<TradeResponse> page = tradeService.listTrades(
+                    request.getPortfolioId(),
+                    request.getUserId(),
+                    request.getFrom(),
+                    request.getTo(),
+                    request.getEventType(),
+                    request.getSymbol(),
+                    request.getPage(),
+                    request.getSize()
+            );
+            TradesListResponse.Builder b = TradesListResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            page.getItems().forEach(item -> b.addItems(toTradeMessage(item)));
+            return b.build();
+        });
     }
 
     @Override

@@ -77,6 +77,15 @@ class HoldingReplayTest {
         assertEquals(new BigDecimal("0.000001"), kept.get(0).quantity());
     }
 
+    @Test
+    void rejectsANegativeRemainderSmallerThanDust() {
+        NegativeHoldingException error = assertThrows(NegativeHoldingException.class, () -> HoldingReplay.replay(List.of(
+                leg(1, "2024-01-03", "BUY", "1", "10"),
+                leg(2, "2024-01-04", "SELL", "1.0000004", "10")
+        )));
+        assertEquals(LocalDate.parse("2024-01-04"), error.getTradeDate());
+    }
+
     private static ReplayLeg leg(long id, String date, String side, String quantity, String price) {
         return new ReplayLeg(id, "000001.OF", "fund", "CNY", "",
                 LocalDate.parse(date), side, new BigDecimal(quantity), new BigDecimal(price));

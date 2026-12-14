@@ -2,6 +2,8 @@ package world.willfrog.alphafrogmicro.portfolioservice.market;
 
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.apache.dubbo.rpc.RpcException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundInfoItem;
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundInfoRequest;
@@ -59,6 +61,7 @@ import java.util.Set;
  */
 @Component
 public class RemoteMarketQuoteGateway implements MarketQuotePort {
+    private static final Logger log = LoggerFactory.getLogger(RemoteMarketQuoteGateway.class);
     static final String US_NOT_READY = "美股或美股基金行情尚未就绪（尚未上线或数据未就绪），暂不支持登记该标的";
     private static final Set<String> TYPES = Set.of("stock", "etf", "index", "fund", "us_stock", "us_fund");
     private static final String COST_FALLBACK = "COST_FALLBACK";
@@ -140,7 +143,7 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
             if (isUs(type) && !calendar.recordFound) {
                 throw new BizException(ResponseCode.PARAM_ERROR, US_NOT_READY);
             }
-            Bar bar = calendar.tradingDay ? barOn(code, type, tradeDate) : null;
+            Bar bar = calendar.tradingDay ? barOn(identity.symbol(), type, tradeDate) : null;
             boolean valid = bar != null && bar.validForTrade;
             return new DayQuoteView(
                     calendar.tradingDay,
@@ -182,7 +185,7 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
             if (!calendar.tradingDay) {
                 throw new BizException(ResponseCode.PARAM_ERROR, holidayMessage(tradeDate, calendar.nearest));
             }
-            Bar bar = barOn(code, type, tradeDate);
+            Bar bar = barOn(identity.symbol(), type, tradeDate);
             if (bar == null || !bar.pricesPresent) {
                 throw new BizException(ResponseCode.PARAM_ERROR, "该标的在所选日期暂无行情或净值数据（可能尚未发布），请更换日期后重试");
             }
@@ -215,17 +218,28 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
         if (!TYPES.contains(type)) {
             return fallback(symbol, currency, cost);
         }
-        if (isUs(type) && !ready(type)) {
+        try {
+            if (isUs(type) && !ready(type)) {
+                return fallback(symbol, currency, cost);
+            }
+            Identity identity = resolve(symbol, type);
+            Bar chosen = latestValid(symbol, type, asOf);
+            if (chosen == null) {
+                return new PriceMark(cost, null, COST_FALLBACK, identity.name, identity.currency);
+            }
+            String status = chosen.tradeDate.equals(asOf) ? EXACT_DATE : CARRY_FORWARD;
+            BigDecimal price = isFund(type) ? chosen.unitNav : chosen.close;
+            return new PriceMark(price, chosen.tradeDate.toString(), status, identity.name, identity.currency);
+        } catch (RpcException ex) {
+            log.warn("估值取价失败，改按成本价估算。证券代码 {}，类别 {}，原因 {}", symbol, type, ex.getMessage());
+            return fallback(symbol, currency, cost);
+        } catch (BizException ex) {
+            if (ex.getMessage() == null || !ex.getMessage().startsWith("未在【")) {
+                throw ex;
+            }
+            log.warn("估值未找到标的，改按成本价估算。证券代码 {}，类别 {}，原因 {}", symbol, type, ex.getMessage());
             return fallback(symbol, currency, cost);
         }
-        Identity identity = resolve(symbol, type);
-        Bar chosen = latestValid(symbol, type, asOf);
-        if (chosen == null) {
-            return new PriceMark(cost, null, COST_FALLBACK, identity.name, identity.currency);
-        }
-        String status = chosen.tradeDate.equals(asOf) ? EXACT_DATE : CARRY_FORWARD;
-        BigDecimal price = isFund(type) ? chosen.unitNav : chosen.close;
-        return new PriceMark(price, chosen.tradeDate.toString(), status, identity.name, identity.currency);
     }
 
     private void addCoreSearch(Map<String, AssetHit> hits, String query, String scope, Set<String> types, int size) {
@@ -325,8 +339,10 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
             throw missing(type, symbol);
         }
         AssetInfoItem item = response.getItem();
-        Long listDate = item.hasListDate() ? item.getListDate() : (item.hasSetupDate() ? item.getSetupDate() : null);
-        Long delistDate = item.hasDelistDate() ? item.getDelistDate() : null;
+        Long listDate = item.hasListDate()
+                ? Long.valueOf(item.getListDate())
+                : (item.hasSetupDate() ? Long.valueOf(item.getSetupDate()) : null);
+        Long delistDate = item.hasDelistDate() ? Long.valueOf(item.getDelistDate()) : null;
         String currency = "etf".equals(type) ? "CNY" : currencyOr(item.getCurrType(), "CNY");
         return new Identity(item.getTsCode(), blankTo(item.getName(), symbol), item.getExchange(), currency, listDate, delistDate);
     }
@@ -337,8 +353,8 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
             throw missing("index", symbol);
         }
         IndexInfoItem item = response.getItem();
-        Long listDate = item.hasListDate() && item.getListDate() > 0 ? (long) item.getListDate() : null;
-        Long expDate = item.hasExpDate() && item.getExpDate() > 0 ? item.getExpDate() : null;
+        Long listDate = item.hasListDate() && item.getListDate() > 0 ? Long.valueOf((long) item.getListDate()) : null;
+        Long expDate = item.hasExpDate() && item.getExpDate() > 0 ? Long.valueOf(item.getExpDate()) : null;
         return new Identity(item.getTsCode(), blankTo(item.getName(), symbol), item.getMarket(), "CNY", listDate, expDate);
     }
 
@@ -358,8 +374,10 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
         }
         String currency = matched.hasCurrency() && !matched.getCurrency().isBlank()
                 ? matched.getCurrency() : defaultCurrency;
-        Long listDate = matched.hasListDate() ? matched.getListDate() : (matched.hasFoundDate() ? matched.getFoundDate() : null);
-        Long delistDate = matched.hasDelistDate() ? matched.getDelistDate() : null;
+        Long listDate = matched.hasListDate()
+                ? Long.valueOf(matched.getListDate())
+                : (matched.hasFoundDate() ? Long.valueOf(matched.getFoundDate()) : null);
+        Long delistDate = matched.hasDelistDate() ? Long.valueOf(matched.getDelistDate()) : null;
         return new Identity(matched.getTsCode(), blankTo(matched.getName(), symbol),
                 matched.hasExchange() ? matched.getExchange() : "", currency, listDate, delistDate);
     }
@@ -379,8 +397,8 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
                 if (symbol.equalsIgnoreCase(item.getTsCode())) {
                     return new Identity(item.getTsCode(), blankTo(item.getName(), symbol), item.getExchange(),
                             currencyOr(item.getCurrType(), "USD"),
-                            item.hasListDate() ? item.getListDate() : null,
-                            item.hasDelistDate() ? item.getDelistDate() : null);
+                            item.hasListDate() ? Long.valueOf(item.getListDate()) : null,
+                            item.hasDelistDate() ? Long.valueOf(item.getDelistDate()) : null);
                 }
             }
             if (response.getItemsCount() < pageSize) {
@@ -512,7 +530,7 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
     private Bar fromDaily(AssetDailyItem item, String type) {
         boolean pricesPresent = item.hasLow() && item.hasHigh() && item.hasClose()
                 && item.getLow() > 0 && item.getHigh() >= item.getLow() && item.getClose() > 0;
-        boolean suspended = needsVolume(type) && (!item.hasVol() || item.getVol() <= 0);
+        boolean suspended = needsVolume(type) && item.hasVol() && item.getVol() <= 0;
         return new Bar(
                 epochDay(item.getTradeDate(), type),
                 item.hasOpen() ? QuoteRules.fromDouble(item.getOpen()) : null,
@@ -655,7 +673,7 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
     }
 
     private static BizException unavailable() {
-        return new BizException(ResponseCode.PARAM_ERROR, "行情服务暂时无法查询，请稍后重试");
+        return new BizException(ResponseCode.EXTERNAL_SERVICE_ERROR, "行情服务暂时无法查询，请稍后重试");
     }
 
     private static String label(String type) {
