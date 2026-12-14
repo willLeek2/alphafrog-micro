@@ -151,6 +151,8 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
 
             Instant start = Instant.now();
             String output = null;
+            // 展示摘要优先用未压缩原文：工具输出被截断成引用信封时，output 里已没有代码与条数。
+            String summaryOutput = null;
             boolean success = true;
             // 限流拒绝（本层 LC4j Semaphore 或下游权重限流）时工具没有真正执行，
             // FINISHED 事件只用于前端展示收尾，必须带 creditsConsumed=0 和可区分的拒绝标记
@@ -190,6 +192,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     ToolRouter.ToolInvocationResult result = toolRouter.invokeWithMeta(request.name(), params);
                     // 只有真正的终态结果才走普通的 output/success 收尾流程。
                     output = result.getOutput();
+                    summaryOutput = result.summaryOutput();
                     success = result.isSuccess();
                     if (result.isThrottleRejected()) {
                         throttleRejected = true;
@@ -231,6 +234,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     output = promptPreparation != null ? promptPreparation.budgetRejection(budget)
                             : WaitMemberResultPayload.budgetRejectionText(budget.getDimension(),
                             budget.getActual(), budget.getLimit(), objectMapper);
+                    summaryOutput = null;
                     success = false;
                     log.warn("Tool invocation rejected by run budget: tool={} runId={} dimension={} {}/{}",
                             request.name(), AgentContext.getRunId(), budget.getDimension(),
@@ -243,6 +247,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     output = SandboxJobResponses.fail(objectMapper, request.name(),
                             "TOOL_INVOCATION_ERROR", e.getMessage(), Map.of(),
                             ToolFailureCategory.UPSTREAM_OR_SYSTEM);
+                    summaryOutput = null;
                     success = false;
                     log.warn("Tool invocation failed: tool={}, runId={}", request.name(), AgentContext.getRunId(), e);
                     // 异常也是执行结果，要计数
@@ -260,7 +265,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                 toolThrottle.recordExecution(request.name(), durationMs);
             }
             emitToolCallFinished(toolCallId, request.name(), params, success, output, durationMs,
-                    throttleRejected, throttleLayer, weightLimitWaitMillis);
+                    throttleRejected, throttleLayer, weightLimitWaitMillis, summaryOutput);
 
             Map<String, String> datasetRefs = LangchainDatasetRefContext.snapshot();
             DatasetRefRegistry.registerFromJson(output, datasetRefs);
@@ -487,6 +492,14 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                                       boolean success, String output, long durationMs,
                                       boolean throttleRejected, String throttleLayer,
                                       long weightLimitWaitMillis) {
+        emitToolCallFinished(toolCallId, toolName, arguments, success, output, durationMs,
+                throttleRejected, throttleLayer, weightLimitWaitMillis, output);
+    }
+
+    private void emitToolCallFinished(String toolCallId, String toolName, Map<String, Object> arguments,
+                                      boolean success, String output, long durationMs,
+                                      boolean throttleRejected, String throttleLayer,
+                                      long weightLimitWaitMillis, String summaryOutput) {
         String runId = AgentContext.getRunId();
         String userId = AgentContext.getUserId();
         if (runId == null || userId == null) {
@@ -498,9 +511,10 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         payload.put("tool_name", toolName);
         payload.put("arguments", arguments);
         boolean budgetExceeded = isToolCallBudgetExceeded(output);
+        String summaryText = summaryOutput == null || summaryOutput.isBlank() ? output : summaryOutput;
         ToolDisplaySummaryResult display = generateDisplay(
                 ToolDisplaySummaryContext.forFinish(
-                        toolName, AgentToolRegistry.displayName(toolName), arguments, output,
+                        toolName, AgentToolRegistry.displayName(toolName), arguments, summaryText,
                         success, throttleRejected, budgetExceeded, null,
                         null, durationMs));
         if (display.displayName() != null) {

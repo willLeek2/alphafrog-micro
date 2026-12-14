@@ -485,4 +485,34 @@ class ToolRouterToolExecutorTest {
         assertEquals("单个工具的调用次数上限已用满，已跳过", payload.get("display_summary"));
         assertEquals(0, payload.get("creditsConsumed"));
     }
+
+    @Test
+    void compactedFinishedEvent_summaryUsesUncompressedOutputWhilePreviewStaysModelOutput() {
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-compacted-daily")
+                .name("getStockDaily")
+                .arguments("{\"tsCode\":\"600519.SH\",\"startDateStr\":\"20260105\",\"endDateStr\":\"20260630\"}")
+                .build();
+        String raw = "{\"ok\":true,\"tool\":\"getStockDaily\",\"data\":{"
+                + "\"ts_code\":\"600519.SH\",\"start_date\":\"20260105\",\"end_date\":\"20260630\","
+                + "\"rows\":116}}";
+        String compacted = "{\"ok\":true,\"tool\":\"getStockDaily\",\"data\":{"
+                + "\"format\":\"tool_result truncated\",\"rawRef\":\"raw-ref:demo\","
+                + "\"summary\":\"{\\\"ok\\\":true\",\"truncated\":true}}";
+        when(toolRouter.invokeWithMeta(eq("getStockDaily"), anyMap())).thenReturn(
+                ToolRouter.ToolInvocationResult.builder()
+                        .output(compacted)
+                        .observabilityOutput(raw)
+                        .success(true).durationMs(50L).executed(true).build());
+
+        ToolRouterToolExecutor.InvocationResult result = executor.executeWithResult(request, null);
+
+        assertEquals(compacted, result.output());
+        ArgumentCaptor<Map<String, Object>> finished = ArgumentCaptor.forClass(Map.class);
+        verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"), finished.capture());
+        Map<String, Object> payload = finished.getValue();
+        assertEquals("股票历史日线", payload.get("tool_display_name"));
+        assertEquals("获取 600519.SH 日线 116 条（20260105–20260630）", payload.get("display_summary"));
+        assertEquals(compacted, payload.get("result_preview"));
+    }
 }

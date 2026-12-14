@@ -211,6 +211,23 @@ class RuleBasedToolDisplaySummaryGeneratorTest {
     }
 
     @Test
+    void finishIndexDailyBatch_sumsRowsAcrossResults() {
+        ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forFinish(
+                "getIndexDaily", "指数历史日线",
+                Map.of("tsCode", "000300.SH,000001.SH", "startDateStr", "20260101", "endDateStr", "20261214"),
+                "{\"ok\":true,\"tool\":\"getIndexDaily\",\"data\":{\"mode\":\"batch\","
+                        + "\"ts_codes\":[\"000300.SH\",\"000001.SH\"],"
+                        + "\"start_date\":\"20260101\",\"end_date\":\"20261214\","
+                        + "\"results\":["
+                        + "{\"ts_code\":\"000300.SH\",\"ok\":true,\"data\":{\"ts_code\":\"000300.SH\",\"rows\":120}},"
+                        + "{\"ts_code\":\"000001.SH\",\"ok\":true,\"data\":{\"ts_code\":\"000001.SH\",\"rows\":113}}],"
+                        + "\"success_count\":2,\"failure_count\":0}}",
+                true, false, false, null, null, 80L);
+        assertEquals("获取 000300.SH,000001.SH 日线 233 条（20260101–20261214）",
+                generator.generate(context).displaySummary());
+    }
+
+    @Test
     void failureTemplates_coverThrottleBudgetTimeoutAndGeneric() {
         ToolDisplaySummaryContext throttle = ToolDisplaySummaryContext.forFinish(
                 "searchWeb", "网页搜索", Map.of("query", "q"), "{}",

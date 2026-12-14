@@ -206,6 +206,9 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
             count = firstArraySize(data, "items", "rows", "list", "daily", "records", "data");
         }
         if (count < 0) {
+            count = batchDailyRowCount(data);
+        }
+        if (count < 0) {
             return label + "完成";
         }
         JsonNode rows = firstArray(data, "items", "rows", "list", "daily", "records", "data");
@@ -223,6 +226,38 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
             builder.append("（").append(range).append("）");
         }
         return builder.toString();
+    }
+
+    /**
+     * 批量日线查询把每只资产的结果放在 data.results[] 里，每项再带自己的 data.rows。
+     * 这里把所有成功项的行数相加，避免把资产个数误当成日线条数，也避免退化成「XX完成」。
+     */
+    private static int batchDailyRowCount(JsonNode data) {
+        if (data == null || !data.isObject()) {
+            return -1;
+        }
+        JsonNode results = data.get("results");
+        if (results == null || !results.isArray() || results.isEmpty()) {
+            return -1;
+        }
+        int total = 0;
+        boolean found = false;
+        for (JsonNode item : results) {
+            JsonNode itemData = item != null && item.isObject() && item.has("data")
+                    ? item.get("data") : item;
+            if (itemData == null || itemData.isNull() || itemData.isMissingNode()) {
+                continue;
+            }
+            int itemCount = integerField(itemData, "rows");
+            if (itemCount < 0) {
+                itemCount = firstArraySize(itemData, "items", "rows", "list", "daily", "records", "data");
+            }
+            if (itemCount >= 0) {
+                total += itemCount;
+                found = true;
+            }
+        }
+        return found ? total : -1;
     }
 
     private String genericSuccessSummary(ToolDisplaySummaryContext context, JsonNode data, String label) {

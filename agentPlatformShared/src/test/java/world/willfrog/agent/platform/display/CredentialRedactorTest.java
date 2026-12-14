@@ -128,4 +128,51 @@ class CredentialRedactorTest {
         assertFalse(shaped.contains("sk-abc"));
         assertTrue(shaped.contains("***REDACTED***"));
     }
+
+    @Test
+    void safePrefix_completeCredentialFollowedByWhitespaceNeverSplitsCredential() {
+        String base = "github_pat_11ABCDEFG0ABCDEFGHIJ_abcdefghijklmnopqrstuvw";
+        for (String ending : List.of("x", "s", "token", "cookie", "secret", "password", "key", "abcd")) {
+            String token = base + ending;
+            for (String suffix : List.of("\n\n", " ")) {
+                String pending = token + suffix;
+                int cut = CredentialRedactor.safePrefixLength(pending);
+                assertTrue(cut == 0 || cut >= token.length(),
+                        "切点落在完整凭证内部：ending=" + ending + " cut=" + cut);
+                String flushed = CredentialRedactor.scrub(pending.substring(0, cut));
+                assertFalse(flushed.contains(ending) && !flushed.contains("REDACTED"),
+                        "已发送前缀泄漏凭证尾段：ending=" + ending + " flushed=" + flushed);
+                assertEquals("***REDACTED***" + suffix, streamWithRedaction(pending),
+                        "拼接后的正文应整体脱敏：ending=" + ending);
+            }
+        }
+    }
+
+    @Test
+    void safePrefix_completeCredentialFollowedByWhitespaceAndTextStreamsRedacted() {
+        String base = "github_pat_11ABCDEFG0ABCDEFGHIJ_abcdefghijklmnopqrstuvw";
+        for (String ending : List.of("x", "token", "secret", "password", "key")) {
+            String text = "开头 " + base + ending + "\n\n后面的中文";
+            assertEquals("开头 ***REDACTED***\n\n后面的中文", streamWithRedaction(text),
+                    "ending=" + ending);
+        }
+    }
+
+    /** 模拟 AnswerDeltaStream 的分帧冲刷：每次冲刷发送 scrub 后的安全前缀，结束时 scrubFinal 收尾。 */
+    private static String streamWithRedaction(String text) {
+        StringBuilder buffer = new StringBuilder();
+        StringBuilder out = new StringBuilder();
+        int chunkSize = 7;
+        for (int i = 0; i < text.length(); i += chunkSize) {
+            buffer.append(text, i, Math.min(text.length(), i + chunkSize));
+            int cut = CredentialRedactor.safePrefixLength(buffer.toString());
+            assertTrue(cut >= 0 && cut <= buffer.length());
+            if (cut > 0) {
+                out.append(CredentialRedactor.scrub(buffer.substring(0, cut)));
+                buffer.delete(0, cut);
+            }
+        }
+        out.append(CredentialRedactor.scrubFinal(buffer.toString()));
+        return out.toString();
+    }
 }

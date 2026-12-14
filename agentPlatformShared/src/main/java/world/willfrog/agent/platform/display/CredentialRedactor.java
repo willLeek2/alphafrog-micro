@@ -9,8 +9,12 @@ import java.util.regex.Pattern;
 /**
  * 面向用户文本的凭证脱敏规则。
  *
- * <p>本类与网关出站脱敏保持同一组正则和替换顺序，两边都不得裁剪首尾空白。
- * 除整段文本脱敏 {@link #scrub(String)} 外，还提供面向流式分帧的
+ * <p>在既有网站网关脱敏规则基础上扩展覆盖 github_pat_（个人访问令牌前缀）等密钥形态：
+ * 前七条规则沿用网关既有的写法与替换顺序，最后一条 {@code CREDENTIAL_SHAPED} 额外识别常见
+ * 密钥形状字符串（如 github_pat_、sk-、ghp_、AKIA、AIza 等）；两边都不得裁剪首尾空白。
+ * 网关与落库旧规则补齐这类密钥形态属于 V1.6 非阻断待办，不在本类修改范围内。</p>
+ *
+ * <p>除整段文本脱敏 {@link #scrub(String)} 外，还提供面向流式分帧的
  * {@link #safePrefixLength(String)}：只把末尾可能与后续字符拼成凭证的部分留在缓冲，
  * 其余确定安全的文本可以先发送。</p>
  */
@@ -57,6 +61,12 @@ public final class CredentialRedactor {
     private static final Pattern SHAPED_PARTIAL = Pattern.compile(
             "(?i)(?<![A-Za-z0-9_])(?:sk-|sk_|ak_|pk_|rk_|ghp_|xox[baprs]_|ya29_|github_pat_)[A-Za-z0-9._\\-]*$"
                     + "|(?<![A-Za-z0-9_])(?:akia|aiza)[A-Za-z0-9_\\-]*$");
+
+    /** 与 {@link #scrub(String)} 相同的整段匹配规则，用来判断切点是否落进一条已完整匹配的凭证。 */
+    private static final List<Pattern> COMPLETE_MATCH_PATTERNS = List.of(
+            BEARER_VALUE, BASIC_VALUE, SENSITIVE_HEADER_VALUE,
+            DOUBLE_QUOTED_SECRET_ASSIGNMENT, SINGLE_QUOTED_SECRET_ASSIGNMENT,
+            UNQUOTED_SECRET_ASSIGNMENT, URL_SECRET_PARAM, CREDENTIAL_SHAPED);
 
     private static final List<String> KEY_LITERALS = buildSecretKeyLiterals();
     private static final List<String> SHAPED_PREFIXES = List.of(
@@ -129,7 +139,41 @@ public final class CredentialRedactor {
         holdFrom = Math.min(holdFrom, keyLiteralPartialStart(pending));
         holdFrom = Math.min(holdFrom, shapedPartialStart(pending));
         holdFrom = Math.min(holdFrom, urlPartialStart(pending));
-        return Math.max(0, Math.min(length, holdFrom));
+        int cut = Math.max(0, Math.min(length, holdFrom));
+        return moveCutOutsideCompleteMatches(pending, cut);
+    }
+
+    /**
+     * 把切点移出任何一条已经完整匹配的凭证。
+     *
+     * <p>前面几条「可能还没写完」的规则给出的切点，有时会落在一条完整凭证内部（例如凭证后面紧跟
+     * 空白时，某个结尾字母恰好是密钥字段名的开头）。直接按这个切点发送会把凭证拆成两半，
+     * 前半段被整段替换成占位符，后半段则因为凑不成完整匹配而原样泄漏。这里把切点退到包含它的
+     * 匹配起点，让整串凭证留在缓冲里，下一次冲刷时整段脱敏。</p>
+     */
+    private static int moveCutOutsideCompleteMatches(String text, int cut) {
+        int adjusted = cut;
+        boolean moved = true;
+        while (moved && adjusted > 0) {
+            moved = false;
+            for (Pattern pattern : COMPLETE_MATCH_PATTERNS) {
+                Matcher matcher = pattern.matcher(text);
+                while (matcher.find()) {
+                    if (matcher.start() >= adjusted) {
+                        break;
+                    }
+                    if (adjusted < matcher.end()) {
+                        adjusted = matcher.start();
+                        moved = true;
+                        break;
+                    }
+                }
+                if (moved) {
+                    break;
+                }
+            }
+        }
+        return adjusted;
     }
 
     private static int matchEndingAtTail(Pattern pattern, String text) {

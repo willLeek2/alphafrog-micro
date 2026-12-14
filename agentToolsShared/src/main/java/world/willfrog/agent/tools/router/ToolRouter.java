@@ -407,6 +407,7 @@ public class ToolRouter {
         }
         return ToolInvocationResult.builder()
                 .output(result)
+                .observabilityOutput(observabilityResult)
                 .success(success)
                 .durationMs(durationMs)
                 .cacheMeta(cacheMeta)
@@ -1403,6 +1404,11 @@ public class ToolRouter {
     public static class ToolInvocationResult {
         /** 工具输出的标准响应 JSON 字符串 */
         private String output;
+        /**
+         * 观测与展示摘要使用的未压缩原文。输出超过截断阈值时 output 是交给模型的压缩信封，
+         * 这里保留压缩前的原始结果，让事件摘要与轨迹摘要使用同一份输入；未设置时退回 output。
+         */
+        private String observabilityOutput;
         /** 是否成功（根据响应顶层 ok 字段判定） */
         private boolean success;
         /** 本次调用耗时（含缓存判断和实际执行） */
@@ -1431,6 +1437,11 @@ public class ToolRouter {
         /** 未设置视为已执行。 */
         public boolean isExecuted() {
             return executed == null || Boolean.TRUE.equals(executed);
+        }
+
+        /** 展示摘要使用的输出文本：优先未压缩原文，缺失时才退回 output。 */
+        public String summaryOutput() {
+            return observabilityOutput == null || observabilityOutput.isBlank() ? output : observabilityOutput;
         }
     }
 }
