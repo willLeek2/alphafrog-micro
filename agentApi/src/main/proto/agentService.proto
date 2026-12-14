@@ -510,6 +510,7 @@ message SendAgentMessageRequest {
   bool stream = 5;              // 是否流式响应（预留）
   string deployment_id = 6 [deprecated = true]; // 服务端忽略，使用 Run 已保存身份与本机身份核对
   string deployment_generation_id = 7 [deprecated = true];
+  bool debug_mode = 8;
 }
 
 // 发送消息响应
@@ -563,6 +564,7 @@ message GetAgentSnapshotPartRequest {
   string id = 2;
   int32 part_index = 3;
   int32 max_part_size = 4;
+  bool is_admin = 5;
 }
 
 message AgentSnapshotPartMessage {

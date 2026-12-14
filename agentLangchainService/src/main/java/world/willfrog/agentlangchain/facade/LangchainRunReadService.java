@@ -577,7 +577,9 @@ public class LangchainRunReadService {
 
     public AgentSnapshotPartMessage getSnapshotPart(GetAgentSnapshotPartRequest request) {
         try {
-            AgentRun run = requireReadableRun(request.getId(), request.getUserId());
+            AgentRun run = request.getIsAdmin()
+                    ? requireReadableRunForAdmin(request.getId())
+                    : requireReadableRun(request.getId(), request.getUserId());
             // part 内容按 index 拉取，避免超大 run 详情超过网关/浏览器单次响应上限。
             // meta 和 part 都通过同一个 SnapshotPartService 生成，保证分片参数一致。
             SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(

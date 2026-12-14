@@ -271,7 +271,7 @@ public class AgentController {
                             .setStageConfigJson(stageConfigJson)
                             .setGenerateArtifacts(Boolean.TRUE.equals(request.generateArtifacts()))
                             .build());
-            return ResponseWrapper.success(toRunResponse(run, admin));
+            return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (AgentPermissionDeniedException e) {
             throw e;
         } catch (RpcException e) {
@@ -403,6 +403,7 @@ public class AgentController {
                             .setId(runId)
                             .setPartIndex(partIndex)
                             .setMaxPartSize(maxPartSize)
+                            .setIsAdmin(true)
                             .build()
             );
             if (AgentStructuredRpc.failed(part.getSuccess(), part.getErrorCode())) {
@@ -1949,6 +1950,13 @@ public class AgentController {
         }
         if (msg.contains("invalid status filter")) {
             return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "status 参数非法");
+        }
+        if (msg.contains("agent_permission_denied") || msg.contains("无权使用调试")) {
+            return ResponseWrapper.permissionDenied(
+                    e.getMessage() == null || e.getMessage().isBlank()
+                            ? "当前业务角色无权使用调试与阶段模型覆盖参数"
+                            : e.getMessage(),
+                    null);
         }
         return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
     }
