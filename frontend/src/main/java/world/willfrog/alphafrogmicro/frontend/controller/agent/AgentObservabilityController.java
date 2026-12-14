@@ -1,12 +1,15 @@
 package world.willfrog.alphafrogmicro.frontend.controller.agent;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunEventsPageResponse;
@@ -50,9 +53,9 @@ public class AgentObservabilityController {
     }
 
     @GetMapping(AGENT_RUNS + "/{runId}/observability/full")
-    public ResponseWrapper<Object> observabilityFull(Authentication authentication,
+    public ResponseEntity<ResponseWrapper<Object>> observabilityFull(Authentication authentication,
                                                       @PathVariable("runId") String runId) {
-        return safeHandlers.observabilityFull(authentication, runId);
+        return withPermissionStatus(safeHandlers.observabilityFull(authentication, runId));
     }
 
     @GetMapping(AGENT_RUNS + "/{runId}/traces")
@@ -67,22 +70,22 @@ public class AgentObservabilityController {
     }
 
     @GetMapping(AGENT_RUNS + "/{runId}/traces/{traceId}")
-    public ResponseWrapper<TraceDetailResponse> traceDetail(
+    public ResponseEntity<ResponseWrapper<TraceDetailResponse>> traceDetail(
             Authentication authentication,
             @PathVariable("runId") String runId,
             @PathVariable("traceId") String traceId,
             @RequestParam(value = "full", required = false, defaultValue = "false") boolean full,
             @RequestParam(value = "maxPartSize", required = false, defaultValue = "0") int maxPartSize) {
-        return safeHandlers.traceDetail(authentication, runId, traceId, full, maxPartSize);
+        return withPermissionStatus(safeHandlers.traceDetail(authentication, runId, traceId, full, maxPartSize));
     }
 
     @GetMapping(AGENT_RUNS + "/{runId}/llm-calls/{llmCallId}/detail")
-    public ResponseWrapper<AgentCallDetailResponse> llmCallDetail(
+    public ResponseEntity<ResponseWrapper<AgentCallDetailResponse>> llmCallDetail(
             Authentication authentication,
             @PathVariable("runId") String runId,
             @PathVariable("llmCallId") String llmCallId,
             @RequestParam(value = "includeThinking", defaultValue = "false") boolean includeThinking) {
-        return safeHandlers.llmCallDetail(authentication, runId, llmCallId, includeThinking);
+        return withPermissionStatus(safeHandlers.llmCallDetail(authentication, runId, llmCallId, includeThinking));
     }
 
     @GetMapping(AGENT_RUNS + "/{runId}/tool-calls/{toolCallId}/detail")
@@ -94,12 +97,12 @@ public class AgentObservabilityController {
     }
 
     @GetMapping(AGENT_RUNS + "/{runId}/traces/{traceId}/full/parts")
-    public ResponseWrapper<TraceDetailResponse.FullDetailParts> traceFullParts(
+    public ResponseEntity<ResponseWrapper<TraceDetailResponse.FullDetailParts>> traceFullParts(
             Authentication authentication,
             @PathVariable("runId") String runId,
             @PathVariable("traceId") String traceId,
             @RequestParam(value = "maxPartSize", required = false, defaultValue = "0") int maxPartSize) {
-        return safeHandlers.traceFullParts(authentication, runId, traceId, maxPartSize);
+        return withPermissionStatus(safeHandlers.traceFullParts(authentication, runId, traceId, maxPartSize));
     }
 
     @GetMapping(AGENT_RUNS + "/{runId}/traces/{traceId}/full/parts/{partIndex}")
@@ -110,5 +113,13 @@ public class AgentObservabilityController {
             @PathVariable("partIndex") int partIndex,
             @RequestParam(value = "maxPartSize", required = false, defaultValue = "0") int maxPartSize) {
         return safeHandlers.traceFullPart(authentication, runId, traceId, partIndex, maxPartSize);
+    }
+
+    private static <T> ResponseEntity<ResponseWrapper<T>> withPermissionStatus(ResponseWrapper<T> body) {
+        if (body != null && (AgentPermissionDeniedException.ERROR_CODE.equals(body.getErrorCode())
+                || ResponseCode.FORBIDDEN.getCode().equals(body.getCode()))) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(body);
+        }
+        return ResponseEntity.ok(body);
     }
 }

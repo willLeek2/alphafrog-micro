@@ -32,7 +32,12 @@ import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageRequest;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageResponse;
 import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditRecordMessage;
+import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditSettlementSummaryMessage;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsRequest;
+import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsResponse;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.service.config.ConfigProfileService;
@@ -421,6 +426,7 @@ class AgentControllerTest {
         verify(agentDubboService).sendMessage(captor.capture());
         assertEquals("{\"x\":1}", captor.getValue().getContextOverride());
         assertEquals(false, captor.getValue().getStream());
+        assertTrue(captor.getValue().getDebugMode());
     }
 
     @Test
@@ -641,9 +647,11 @@ class AgentControllerTest {
                 .findFirst()
                 .orElseThrow();
         Map<String, Object> detail = (Map<String, Object>) trace.detail();
-        assertEquals("https://example.test/?api_key=" + AgentExternalObservabilityMapper.REDACTION_TEXT,
-                detail.get("endpoint"));
-        assertTrue(timeline.toString().contains(AgentExternalObservabilityMapper.REDACTION_TEXT));
+        assertFalse(detail.containsKey("endpoint"));
+        assertFalse(detail.containsKey("model"));
+        assertFalse(detail.containsKey("duration_ms"));
+        assertTrue(String.valueOf(detail.get("phase")).contains(AgentExternalObservabilityMapper.REDACTION_TEXT));
+        assertTrue(String.valueOf(detail.get("todo_id")).contains(AgentExternalObservabilityMapper.REDACTION_TEXT));
         assertFalse(timeline.toString().contains("timeline-secret"));
         assertFalse(timeline.toString().contains("phase secret"));
         assertFalse(timeline.toString().contains("todo-secret"));
@@ -962,32 +970,15 @@ class AgentControllerTest {
     }
 
     @Test
-    void llmCallDetail_nonAdminWithThinking_doesNotReturnReasoningContent() {
-        // 非 admin 用户即使传 includeThinking=true 也应被服务端降级为 false（不抛错）
-        User nonAdmin = new User();
-        nonAdmin.setUserId(99L);
-        nonAdmin.setUserType(1); // 1 = 普通用户
-        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
-
-        String trace = """
-                {"traceId":"llm-1","time":"2026-05-07T10:00:00Z","phase":"execution","stage":"execute",
-                 "durationMs":42,"model":"qwen-plus","hasError":false,"inputTokens":10,"outputTokens":5,
-                 "detailBlobStored":true}
-                """;
-        when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class))).thenReturn(
-                okCallDetail("llm", trace,
-                        "{\"type\":\"llm\",\"traceId\":\"llm-1\",\"reasoningText\":\"leak-should-not-appear\"}",
-                        "", ""));
-
-        var response = controller.llmCallDetail(authentication, "run-1", "llm-1", true);
-
-        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
-        AgentCallDetailResponse detail = response.getData();
-        // 非 admin 强制走 includeThinking=false 分支：blob 仍存在所以 source 是 redis，但 thinking 字段一律不出
-        assertEquals(AgentCallDetailResponse.SOURCE_CALL_DETAIL_REDIS, detail.getSource());
-        assertNotNull(detail.getLlm());
-        assertEquals(null, detail.getLlm().getReasoningContent());
-        assertEquals(null, detail.getReasoningUnavailable());
+    void llmCallDetail_nonAdminWithThinking_returnsPermissionDenied() {
+        for (ObservabilityTier tier : List.of(
+                ObservabilityTier.BASIC, ObservabilityTier.STANDARD, ObservabilityTier.EXTENDED)) {
+            setViewerTier(tier);
+            var response = controller.llmCallDetail(authentication, "run-1", "llm-1", true);
+            assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
+            assertEquals("AGENT_PERMISSION_DENIED", response.getErrorCode());
+        }
+        verify(agentDubboService, never()).getCallDetail(any(GetAgentCallDetailRequest.class));
     }
 
     @Test
@@ -1023,9 +1014,12 @@ class AgentControllerTest {
         var tracePart = controller.traceFullPart(authentication, "run-1", "llm-1", 0, 0);
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), observability.getCode());
+        assertEquals("AGENT_PERMISSION_DENIED", observability.getErrorCode());
         assertEquals(ResponseCode.FORBIDDEN.getCode(), snapshotParts.getCode());
+        assertEquals("AGENT_PERMISSION_DENIED", snapshotParts.getErrorCode());
         assertEquals(403, snapshotPart.getStatusCode().value());
         assertEquals(ResponseCode.FORBIDDEN.getCode(), traceParts.getCode());
+        assertEquals("AGENT_PERMISSION_DENIED", traceParts.getErrorCode());
         assertEquals(403, tracePart.getStatusCode().value());
         verify(agentDubboService, never()).getResult(any(GetAgentRunResultRequest.class));
         verify(agentDubboService, never()).getSnapshotPartsMeta(any());
@@ -1059,6 +1053,7 @@ class AgentControllerTest {
         assertFalse(json.contains("httpRequest"));
         assertFalse(json.contains("curlCommand"));
         assertEquals(ResponseCode.FORBIDDEN.getCode(), forbidden.getCode());
+        assertEquals("AGENT_PERMISSION_DENIED", forbidden.getErrorCode());
         verify(agentDubboService, never()).getCallDetail(any(GetAgentCallDetailRequest.class));
     }
 
@@ -1234,6 +1229,115 @@ class AgentControllerTest {
     }
 
     @Test
+    void statusHidesFullObservabilityFlagForNonAdmin() {
+        setNonAdmin();
+        when(agentDubboService.getStatus(any())).thenReturn(
+                AgentRunStatusMessage.newBuilder()
+                        .setId("run-1")
+                        .setStatus("EXECUTING")
+                        .setObservabilitySummaryJson("{\"diagnostics\":{\"lastModel\":\"qwen-plus\",\"lastTool\":\"searchWeb\"}}")
+                        .setObservabilityFullAvailable(true)
+                        .build());
+
+        var response = controller.status(authentication, "run-1");
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        assertEquals(false, response.getData().observabilityFullAvailable());
+        assertFalse(String.valueOf(response.getData().observabilitySummary()).contains("qwen-plus"));
+    }
+
+    @Test
+    void resultHidesRecoveryJudgeDecisionIdUnlessAdminDiagnostics() {
+        setNonAdmin();
+        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
+                AgentRunResultMessage.newBuilder()
+                        .setId("run-1")
+                        .setStatus("COMPLETED")
+                        .setPayloadJson("{\"status\":\"PARTIAL\",\"recovery_rationale\":\"need retry\",\"recovery_judge_decision_id\":\"decision-9\"}")
+                        .build());
+
+        var response = controller.result(authentication, "run-1");
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getBody().getCode());
+        String payload = String.valueOf(response.getBody().getData().payload());
+        assertFalse(payload.contains("decision-9"));
+        assertFalse(payload.contains("recovery_judge_decision_id"));
+        assertFalse(payload.contains("need retry"));
+    }
+
+    @Test
+    void resultExtendedKeepsRecoveryRationaleButHidesDecisionId() {
+        setViewerTier(ObservabilityTier.EXTENDED);
+        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
+                AgentRunResultMessage.newBuilder()
+                        .setId("run-1")
+                        .setStatus("COMPLETED")
+                        .setPayloadJson("{\"status\":\"PARTIAL\",\"recovery_rationale\":\"need retry\",\"recovery_judge_decision_id\":\"decision-9\"}")
+                        .build());
+
+        var response = controller.result(authentication, "run-1");
+
+        String payload = String.valueOf(response.getBody().getData().payload());
+        assertTrue(payload.contains("need retry"));
+        assertFalse(payload.contains("decision-9"));
+    }
+
+    @Test
+    void resultAdminKeepsRecoveryJudgeDecisionId() {
+        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
+                AgentRunResultMessage.newBuilder()
+                        .setId("run-1")
+                        .setStatus("COMPLETED")
+                        .setPayloadJson("{\"status\":\"PARTIAL\",\"recovery_rationale\":\"need retry\",\"recovery_judge_decision_id\":\"decision-9\"}")
+                        .build());
+
+        var response = controller.result(authentication, "run-1");
+
+        String payload = String.valueOf(response.getBody().getData().payload());
+        assertTrue(payload.contains("decision-9"));
+        assertTrue(payload.contains("need retry"));
+    }
+
+    @Test
+    void creditsBasicReturnsTotalsWithoutRecords() {
+        setViewerTier(ObservabilityTier.BASIC);
+        when(agentDubboService.getRunCredits(any(GetAgentRunCreditsRequest.class))).thenReturn(creditsMessage());
+
+        var response = controller.runCredits(authentication, "run-1");
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        assertEquals("12.5", response.getData().totalCredits());
+        assertTrue(response.getData().records().isEmpty());
+        assertEquals(2, response.getData().summary().pendingCount());
+        assertNull(response.getData().summary().immediateCount());
+    }
+
+    @Test
+    void creditsStandardReturnsRecordsWithoutCostAmount() {
+        setViewerTier(ObservabilityTier.STANDARD);
+        when(agentDubboService.getRunCredits(any(GetAgentRunCreditsRequest.class))).thenReturn(creditsMessage());
+
+        var response = controller.runCredits(authentication, "run-1");
+
+        assertEquals(1, response.getData().records().size());
+        assertEquals("qwen-plus", response.getData().records().get(0).model());
+        assertNull(response.getData().records().get(0).costAmount());
+        assertNull(response.getData().records().get(0).reason());
+        assertEquals(1, response.getData().summary().immediateCount());
+    }
+
+    @Test
+    void creditsExtendedReturnsCostAmount() {
+        setViewerTier(ObservabilityTier.EXTENDED);
+        when(agentDubboService.getRunCredits(any(GetAgentRunCreditsRequest.class))).thenReturn(creditsMessage());
+
+        var response = controller.runCredits(authentication, "run-1");
+
+        assertEquals("0.012", response.getData().records().get(0).costAmount());
+        assertEquals("provider-cost", response.getData().records().get(0).reason());
+    }
+
+    @Test
     void securitySensitiveRoutesRemainRegisteredAtCompatiblePaths() {
         assertGetRoute(AgentObservabilityController.class, "diagnosticReadCapabilities",
                 "/api/agent/diagnostics/read-capabilities");
@@ -1250,10 +1354,38 @@ class AgentControllerTest {
     }
 
     private void setNonAdmin() {
+        setViewerTier(ObservabilityTier.BASIC);
+    }
+
+    private void setViewerTier(ObservabilityTier tier) {
         User nonAdmin = new User();
         nonAdmin.setUserId(99L);
         nonAdmin.setUserType(1);
+        nonAdmin.setPermissionOverridesJson("{\"observabilityTier\":\"" + tier.wireName() + "\"}");
         when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+    }
+
+    private GetAgentRunCreditsResponse creditsMessage() {
+        return GetAgentRunCreditsResponse.newBuilder()
+                .setRunId("run-1")
+                .setOwnerUserId("99")
+                .setTotalCredits("12.5")
+                .setCurrency("USD")
+                .addRecords(AgentRunCreditRecordMessage.newBuilder()
+                        .setCallId("llm-1")
+                        .setModel("qwen-plus")
+                        .setCostAmount("0.012")
+                        .setCreditDelta("1")
+                        .setReason("provider-cost")
+                        .setSettlementStatus("SETTLED")
+                        .build())
+                .setSummary(AgentRunCreditSettlementSummaryMessage.newBuilder()
+                        .setImmediateCount(1)
+                        .setPendingCount(2)
+                        .setTotalCredits("12.5")
+                        .setCurrency("USD")
+                        .build())
+                .build();
     }
 
     private String unsafePlanJson() {
@@ -1322,18 +1454,18 @@ class AgentControllerTest {
                 .build();
     }
 
+    @SuppressWarnings("unchecked")
+    private static UserCapabilityResolver liveResolver() {
+        ObjectProvider<ConfigProfileService> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(null);
+        return new UserCapabilityResolver(new ObjectMapper(), provider, true, "");
+    }
+
     private static byte[] gunzip(byte[] compressed) throws Exception {
         try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(compressed));
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             gzip.transferTo(out);
             return out.toByteArray();
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static UserCapabilityResolver liveResolver() {
-        ObjectProvider<ConfigProfileService> provider = mock(ObjectProvider.class);
-        when(provider.getIfAvailable()).thenReturn(null);
-        return new UserCapabilityResolver(new ObjectMapper(), provider, true, "");
     }
 }

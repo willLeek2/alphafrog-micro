@@ -22,6 +22,7 @@ import world.willfrog.alphafrogmicro.agent.idl.ListAgentRunEventsResponse;
 import world.willfrog.alphafrogmicro.common.agent.AgentRunTerminalStatus;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunEventResponse;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentEventEnvelopeMapper;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentExternalObservabilityMapper;
 
@@ -97,19 +98,25 @@ public class AgentSseService {
 
     /** 兼容旧调用面；普通用户 snapshot 使用严格 {@code View.PLAN}。 */
     public void connect(String runId, String userId, Integer resumeAfterSeq, SseEmitter emitter) {
-        connect(runId, userId, false, resumeAfterSeq, emitter);
+        connect(runId, userId, ObservabilityTier.BASIC, resumeAfterSeq, emitter);
     }
 
     /** 建立 snapshot-first SSE 连接。 */
     public void connect(String runId, String userId, boolean admin,
                         Integer resumeAfterSeq, SseEmitter emitter) {
+        connect(runId, userId, admin ? ObservabilityTier.ADMIN : ObservabilityTier.BASIC, resumeAfterSeq, emitter);
+    }
+
+    public void connect(String runId, String userId, ObservabilityTier tier,
+                        Integer resumeAfterSeq, SseEmitter emitter) {
         int safeResumeAfterSeq = resumeAfterSeq == null ? 0 : Math.max(0, resumeAfterSeq);
-        SseSession session = new SseSession(runId, userId, emitter);
+        ObservabilityTier viewerTier = AgentExternalObservabilityMapper.tierOrDefault(tier);
+        SseSession session = new SseSession(runId, userId, emitter, viewerTier);
         registerSession(session);
         registerEmitterCallbacks(session);
 
         try {
-            SnapshotData snapshotData = buildSnapshot(runId, userId, admin, safeResumeAfterSeq);
+            SnapshotData snapshotData = buildSnapshot(runId, userId, viewerTier, safeResumeAfterSeq);
             session.lastDurableSeq.set(snapshotData.lastSeq());
             sendJsonEvent(emitter, SseEmitter.event().name("snapshot"), snapshotData.snapshot());
             emitRunStatus(session, snapshotData.status());
@@ -186,7 +193,7 @@ public class AgentSseService {
             if (previous == null || previous.isBlank()) {
                 LaneContext.restore(session.trafficScopeId);
             }
-            return loadStatus(session.runId, session.userId);
+            return loadStatus(session.runId, session.userId, session.adminRead());
         } finally {
             LaneContext.restore(previous);
         }
@@ -211,19 +218,20 @@ public class AgentSseService {
         if (sessions == null || sessions.isEmpty()) {
             return;
         }
-        AgentRunEventResponse normalized;
-        try {
-            normalized = AgentEventEnvelopeMapper.fromRedisEnvelope(
-                    objectMapper, new String(message.getBody(), StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            log.debug("Ignore invalid Redis envelope for runId={}: {}", runId, e.getMessage());
-            return;
-        }
-        if (!runId.equals(normalized.runId())) {
-            log.warn("Ignore Redis envelope with mismatched runId: channel={}, envelope={}", runId, normalized.runId());
-            return;
-        }
+        String body = new String(message.getBody(), StandardCharsets.UTF_8);
         for (SseSession session : sessions) {
+            AgentRunEventResponse normalized;
+            try {
+                normalized = AgentEventEnvelopeMapper.fromRedisEnvelope(objectMapper, body, session.tier);
+            } catch (Exception e) {
+                log.debug("Ignore invalid Redis envelope for runId={}: {}", runId, e.getMessage());
+                continue;
+            }
+            if (!runId.equals(normalized.runId())) {
+                log.warn("Ignore Redis envelope with mismatched runId: channel={}, envelope={}",
+                        runId, normalized.runId());
+                continue;
+            }
             session.dispatchRedisMessage(normalized);
         }
     }
@@ -261,6 +269,7 @@ public class AgentSseService {
     final class SseSession {
         private final String runId;
         private final String userId;
+        private final ObservabilityTier tier;
         private final String trafficScopeId;
         private final SseEmitter emitter;
         private final Object bufferLock = new Object();
@@ -273,10 +282,19 @@ public class AgentSseService {
         private boolean overflowClosed;
 
         private SseSession(String runId, String userId, SseEmitter emitter) {
+            this(runId, userId, emitter, ObservabilityTier.BASIC);
+        }
+
+        private SseSession(String runId, String userId, SseEmitter emitter, ObservabilityTier tier) {
             this.runId = runId;
             this.userId = userId;
+            this.tier = AgentExternalObservabilityMapper.tierOrDefault(tier);
             this.trafficScopeId = LaneContext.trafficScopeId();
             this.emitter = emitter;
+        }
+
+        boolean adminRead() {
+            return tier.atLeast(ObservabilityTier.ADMIN);
         }
 
         void dispatchRedisMessage(AgentRunEventResponse event) {
@@ -370,9 +388,11 @@ public class AgentSseService {
                             .setId(session.runId)
                             .setAfterSeq(cursor)
                             .setLimit(REPLAY_PAGE_SIZE)
+                            .setIsAdmin(session.adminRead())
                             .build());
             List<AgentRunEventResponse> events = page.getItemsList().stream()
-                    .map(event -> AgentEventEnvelopeMapper.fromEventMessage(objectMapper, event))
+                    .map(event -> AgentEventEnvelopeMapper.fromEventMessage(
+                            objectMapper, event, session.tier))
                     .sorted(Comparator.comparingInt(AgentRunEventResponse::seq))
                     .toList();
             int confirmedCursor = cursor;
@@ -395,14 +415,15 @@ public class AgentSseService {
         }
     }
 
-    private SnapshotData buildSnapshot(String runId, String userId, boolean admin, int resumeAfterSeq) {
+    private SnapshotData buildSnapshot(String runId, String userId, ObservabilityTier tier, int resumeAfterSeq) {
         Map<String, Object> snapshot = new LinkedHashMap<>();
         snapshot.put("type", "snapshot");
         snapshot.put("schemaVersion", AgentEventEnvelopeMapper.SCHEMA_VERSION);
         snapshot.put("runId", runId);
         snapshot.put("ts", System.currentTimeMillis());
 
-        AgentRunStatusMessage status = loadStatus(runId, userId);
+        boolean adminRead = tier.atLeast(ObservabilityTier.ADMIN);
+        AgentRunStatusMessage status = loadStatus(runId, userId, adminRead);
         snapshot.put("status", AgentRunTerminalStatus.normalize(status.getStatus()));
         snapshot.put("phase", emptyToNull(status.getPhase()));
         snapshot.put("startedAtMs", status.getStartedAtMs() > 0 ? status.getStartedAtMs() : null);
@@ -410,10 +431,9 @@ public class AgentSseService {
 
         String planJson = status.getPlanJson();
         if (planJson != null && !planJson.isBlank()) {
-            AgentExternalObservabilityMapper.View view = admin
-                    ? AgentExternalObservabilityMapper.View.ADMIN
-                    : AgentExternalObservabilityMapper.View.PLAN;
-            snapshot.put("plan", AgentExternalObservabilityMapper.parse(objectMapper, planJson, view));
+            AgentExternalObservabilityMapper.View view = AgentExternalObservabilityMapper.viewFor(
+                    tier, AgentExternalObservabilityMapper.View.PLAN);
+            snapshot.put("plan", AgentExternalObservabilityMapper.parse(objectMapper, planJson, view, tier));
         }
 
         ListAgentRunEventsResponse response = agentDubboService.listEvents(
@@ -422,6 +442,7 @@ public class AgentSseService {
                         .setId(runId)
                         .setLimit(Math.max(1, SNAPSHOT_EVENT_COUNT))
                         .setLatest(true)
+                        .setIsAdmin(adminRead)
                         .build());
         int serverLastSeq = 0;
         for (AgentRunEventMessage event : response.getItemsList()) {
@@ -433,7 +454,7 @@ public class AgentSseService {
             if (confirmedResumeAfterSeq > 0 && event.getSeq() > confirmedResumeAfterSeq) {
                 continue;
             }
-            recentEvents.add(AgentEventEnvelopeMapper.fromEventMessage(objectMapper, event));
+            recentEvents.add(AgentEventEnvelopeMapper.fromEventMessage(objectMapper, event, tier));
         }
         recentEvents.sort(Comparator.comparingInt(AgentRunEventResponse::seq));
         snapshot.put("events", recentEvents);
@@ -447,9 +468,13 @@ public class AgentSseService {
         return new SnapshotData(snapshot, status, lastSeq);
     }
 
-    private AgentRunStatusMessage loadStatus(String runId, String userId) {
+    private AgentRunStatusMessage loadStatus(String runId, String userId, boolean adminRead) {
         return agentDubboService.getStatus(
-                GetAgentRunStatusRequest.newBuilder().setUserId(userId).setId(runId).build());
+                GetAgentRunStatusRequest.newBuilder()
+                        .setUserId(userId)
+                        .setId(runId)
+                        .setIsAdmin(adminRead)
+                        .build());
     }
 
     Map<String, Object> normalizeEnvelopeJson(String envelopeJson) {

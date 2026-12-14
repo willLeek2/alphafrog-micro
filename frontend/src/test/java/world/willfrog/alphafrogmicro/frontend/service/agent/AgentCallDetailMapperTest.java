@@ -2,6 +2,7 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse;
 
 import java.util.LinkedHashMap;
@@ -200,7 +201,7 @@ class AgentCallDetailMapperTest {
     ));
 
     AgentCallDetailResponse detail = AgentCallDetailMapper.resolveLlmDetail(
-            trace, "llm-think", "run-1", Optional.of(blobJson), true);
+            trace, "llm-think", "run-1", Optional.of(blobJson), true, ObservabilityTier.ADMIN);
 
     assertEquals(AgentCallDetailResponse.KIND_AVAILABLE, detail.getDetailKind());
     assertEquals(AgentCallDetailResponse.SOURCE_CALL_DETAIL_REDIS, detail.getSource());
@@ -222,7 +223,7 @@ class AgentCallDetailMapperTest {
     ));
 
     AgentCallDetailResponse detail = AgentCallDetailMapper.resolveLlmDetail(
-            trace, "llm-think-secret", "run-1", Optional.of(blobJson), true);
+            trace, "llm-think-secret", "run-1", Optional.of(blobJson), true, ObservabilityTier.ADMIN);
 
     assertFalse(detail.getLlm().getReasoningContent().contains("reasoning-secret-value"));
     assertTrue(detail.getLlm().getReasoningContent().contains(
@@ -239,7 +240,7 @@ class AgentCallDetailMapperTest {
     trace.put("detailBlobStored", true);
 
     AgentCallDetailResponse detail = AgentCallDetailMapper.resolveLlmDetail(
-            trace, "llm-expired", "run-1", Optional.empty(), true);
+            trace, "llm-expired", "run-1", Optional.empty(), true, ObservabilityTier.ADMIN);
 
     assertEquals(AgentCallDetailResponse.KIND_AVAILABLE, detail.getDetailKind());
     assertEquals(AgentCallDetailResponse.SOURCE_OBSERVABILITY, detail.getSource());
@@ -265,7 +266,7 @@ class AgentCallDetailMapperTest {
     ));
 
     AgentCallDetailResponse detail = AgentCallDetailMapper.resolveLlmDetail(
-            trace, "llm-noreason", "run-1", Optional.of(blobJson), true);
+            trace, "llm-noreason", "run-1", Optional.of(blobJson), true, ObservabilityTier.ADMIN);
 
     assertEquals(AgentCallDetailResponse.KIND_AVAILABLE, detail.getDetailKind());
     assertEquals(AgentCallDetailResponse.SOURCE_CALL_DETAIL_REDIS, detail.getSource());
@@ -297,5 +298,63 @@ class AgentCallDetailMapperTest {
     assertFalse(json.contains("reasoningContent"));
     assertFalse(json.contains("reasoningUnavailable"));
     assertFalse(json.contains("this should not appear"));
+  }
+
+  @Test
+  void fromLlmTrace_basicHidesModelDurationAndTokens() {
+    Map<String, Object> trace = new LinkedHashMap<>();
+    trace.put("model", "qwen-plus");
+    trace.put("durationMs", 42L);
+    trace.put("inputTokens", 10L);
+    trace.put("outputTokens", 5L);
+    trace.put("actualCost", 0.01);
+    trace.put("hasError", false);
+
+    AgentCallDetailResponse basic = AgentCallDetailMapper.fromLlmTrace(
+            trace, "llm-1", "run-1", AgentCallDetailResponse.SOURCE_OBSERVABILITY,
+            null, null, ObservabilityTier.BASIC);
+    assertNull(basic.getDurationMs());
+    assertNull(basic.getMetrics());
+    assertNull(basic.getLlm().getModel());
+
+    AgentCallDetailResponse standard = AgentCallDetailMapper.fromLlmTrace(
+            trace, "llm-1", "run-1", AgentCallDetailResponse.SOURCE_OBSERVABILITY,
+            null, null, ObservabilityTier.STANDARD);
+    assertEquals(42L, standard.getDurationMs());
+    assertEquals("qwen-plus", standard.getLlm().getModel());
+    assertEquals(10L, standard.getMetrics().getInputTokens());
+    assertNull(standard.getMetrics().getActualCost());
+
+    AgentCallDetailResponse extended = AgentCallDetailMapper.fromLlmTrace(
+            trace, "llm-1", "run-1", AgentCallDetailResponse.SOURCE_OBSERVABILITY,
+            null, null, ObservabilityTier.EXTENDED);
+    assertEquals(0.01, extended.getMetrics().getActualCost());
+  }
+
+  @Test
+  void fromToolTrace_fourTiersHideIoUntilStandardAndKeepFullLengthAtExtended() {
+    Map<String, Object> trace = new LinkedHashMap<>();
+    trace.put("toolName", "searchWeb");
+    trace.put("durationMs", 33L);
+    trace.put("success", true);
+    trace.put("params", Map.of("query", "hello"));
+    trace.put("output", "short tool result");
+
+    AgentCallDetailResponse basic = AgentCallDetailMapper.fromToolTrace(
+            trace, "tool-1", "run-1", ObservabilityTier.BASIC);
+    assertEquals("searchWeb", basic.getTool().getName());
+    assertNull(basic.getDurationMs());
+    assertNull(basic.getTool().getParamsSummary());
+    assertNull(basic.getTool().getOutputPreview());
+
+    AgentCallDetailResponse standard = AgentCallDetailMapper.fromToolTrace(
+            trace, "tool-1", "run-1", ObservabilityTier.STANDARD);
+    assertEquals(33L, standard.getDurationMs());
+    assertEquals("query=hello", standard.getTool().getParamsSummary());
+    assertEquals("short tool result", standard.getTool().getOutputPreview());
+
+    AgentCallDetailResponse extended = AgentCallDetailMapper.fromToolTrace(
+            trace, "tool-1", "run-1", ObservabilityTier.EXTENDED);
+    assertEquals("short tool result", extended.getTool().getOutputPreview());
   }
 }

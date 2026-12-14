@@ -3,6 +3,7 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.alphafrogmicro.frontend.model.agent.TimelineResponse;
 
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,17 @@ public class AgentTimelineMergeService {
                                 String minEventTime,
                                 String maxEventTime,
                                 int maxAdditionalItems) {
+        mergeTraceItems(observabilityJson, items, minEventTime, maxEventTime, maxAdditionalItems,
+                ObservabilityTier.BASIC);
+    }
+
+    @SuppressWarnings("unchecked")
+    public void mergeTraceItems(String observabilityJson,
+                                List<TimelineResponse.TimelineItem> items,
+                                String minEventTime,
+                                String maxEventTime,
+                                int maxAdditionalItems,
+                                ObservabilityTier tier) {
         if (maxAdditionalItems <= 0 || observabilityJson == null || observabilityJson.isBlank()
                 || observabilityJson.getBytes(StandardCharsets.UTF_8).length > MAX_OBSERVABILITY_BYTES) {
             return;
@@ -36,9 +48,9 @@ public class AgentTimelineMergeService {
                     ? (Map<String, Object>) observability.get("diagnostics") : Map.of();
             AtomicInteger traceSeq = new AtomicInteger(1);
             append(items, diagnostics.get("llmTraces"), "llm", minEventTime, maxEventTime,
-                    traceSeq, maxAdditionalItems);
+                    traceSeq, maxAdditionalItems, tier);
             append(items, diagnostics.get("toolTraces"), "tool", minEventTime, maxEventTime,
-                    traceSeq, maxAdditionalItems);
+                    traceSeq, maxAdditionalItems, tier);
         } catch (Exception ignored) {
             // timeline 的 trace 补充信息是可选项，解析失败时不得暴露原始数据作为降级结果。
         }
@@ -50,7 +62,8 @@ public class AgentTimelineMergeService {
                         String minEventTime,
                         String maxEventTime,
                         AtomicInteger traceSeq,
-                        int maxAdditionalItems) {
+                        int maxAdditionalItems,
+                        ObservabilityTier tier) {
         if (!(tracesObject instanceof List<?> traces)) {
             return;
         }
@@ -62,7 +75,7 @@ public class AgentTimelineMergeService {
                 continue;
             }
             Object mappedTrace = AgentExternalObservabilityMapper.sanitize(
-                    trace, AgentExternalObservabilityMapper.View.EVENT);
+                    trace, AgentExternalObservabilityMapper.View.EVENT, tier);
             if (!(mappedTrace instanceof Map<?, ?> safeTrace)) {
                 continue;
             }
@@ -74,13 +87,23 @@ public class AgentTimelineMergeService {
             detail.put("trace_id", safeString(safeTrace.get("traceId"), 512));
             detail.put("phase", safeString(safeTrace.get("phase"), 512));
             detail.put("todo_id", emptyToNull(safeString(safeTrace.get("todoId"), 512)));
-            detail.put("duration_ms", longValue(safeTrace.get("durationMs")));
+            if (safeTrace.containsKey("durationMs")) {
+                detail.put("duration_ms", longValue(safeTrace.get("durationMs")));
+            }
             if ("llm".equals(traceType)) {
-                detail.put("model", safeString(safeTrace.get("model"), 512));
-                detail.put("endpoint", safeString(safeTrace.get("endpoint"), 2000));
+                if (safeTrace.containsKey("model")) {
+                    detail.put("model", safeString(safeTrace.get("model"), 512));
+                }
+                if (safeTrace.containsKey("endpoint")) {
+                    detail.put("endpoint", safeString(safeTrace.get("endpoint"), 2000));
+                }
                 detail.put("has_error", boolValue(safeTrace.get("hasError")));
-                detail.put("input_tokens", nullableLong(safeTrace.get("inputTokens")));
-                detail.put("output_tokens", nullableLong(safeTrace.get("outputTokens")));
+                if (safeTrace.containsKey("inputTokens")) {
+                    detail.put("input_tokens", nullableLong(safeTrace.get("inputTokens")));
+                }
+                if (safeTrace.containsKey("outputTokens")) {
+                    detail.put("output_tokens", nullableLong(safeTrace.get("outputTokens")));
+                }
             } else {
                 detail.put("tool_name", safeString(safeTrace.get("toolName"), 512));
                 detail.put("success", boolValue(safeTrace.get("success")));

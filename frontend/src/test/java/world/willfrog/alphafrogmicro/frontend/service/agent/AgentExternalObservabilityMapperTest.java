@@ -2,6 +2,7 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 
 import java.util.List;
 import java.util.Map;
@@ -57,9 +58,7 @@ class AgentExternalObservabilityMapperTest {
     @Test
     @SuppressWarnings("unchecked")
     void runSnapshotAllowsOnlyNamedRecoveryFields() {
-        Map<String, Object> mapped = (Map<String, Object>) AgentExternalObservabilityMapper.parse(
-                objectMapper,
-                """
+        String snapshot = """
                 {
                   "status":"PARTIAL",
                   "recovery_rationale":"safe rationale",
@@ -67,15 +66,30 @@ class AgentExternalObservabilityMapperTest {
                   "recovery_raw_http":{"body":"ordinary private payload"},
                   "recovery_output":"full tool output"
                 }
-                """,
-                AgentExternalObservabilityMapper.View.RUN_SNAPSHOT);
+                """;
 
-        assertEquals("safe rationale", mapped.get("recovery_rationale"));
-        assertEquals("decision-1", mapped.get("recovery_judge_decision_id"));
-        assertFalse(mapped.containsKey("recovery_raw_http"));
-        assertFalse(mapped.containsKey("recovery_output"));
-        assertFalse(mapped.toString().contains("ordinary private payload"));
-        assertFalse(mapped.toString().contains("full tool output"));
+        Map<String, Object> basic = (Map<String, Object>) AgentExternalObservabilityMapper.parse(
+                objectMapper, snapshot, AgentExternalObservabilityMapper.View.RUN_SNAPSHOT,
+                ObservabilityTier.BASIC);
+        assertEquals("PARTIAL", basic.get("status"));
+        assertFalse(basic.containsKey("recovery_rationale"));
+        assertFalse(basic.containsKey("recovery_judge_decision_id"));
+        assertFalse(basic.containsKey("recovery_raw_http"));
+        assertFalse(basic.containsKey("recovery_output"));
+        assertFalse(basic.toString().contains("ordinary private payload"));
+        assertFalse(basic.toString().contains("full tool output"));
+
+        Map<String, Object> extended = (Map<String, Object>) AgentExternalObservabilityMapper.parse(
+                objectMapper, snapshot, AgentExternalObservabilityMapper.View.RUN_SNAPSHOT,
+                ObservabilityTier.EXTENDED);
+        assertEquals("safe rationale", extended.get("recovery_rationale"));
+        assertFalse(extended.containsKey("recovery_judge_decision_id"));
+
+        Map<String, Object> admin = (Map<String, Object>) AgentExternalObservabilityMapper.parse(
+                objectMapper, snapshot, AgentExternalObservabilityMapper.View.RUN_SNAPSHOT,
+                ObservabilityTier.ADMIN);
+        assertEquals("safe rationale", admin.get("recovery_rationale"));
+        assertEquals("decision-1", admin.get("recovery_judge_decision_id"));
     }
 
     @Test
@@ -196,6 +210,79 @@ class AgentExternalObservabilityMapperTest {
         assertFalse(mapped.toString().contains("list-secret-one"));
         assertFalse(mapped.toString().contains("list-secret-two"));
         assertTrue(mapped.toString().contains(AgentExternalObservabilityMapper.REDACTION_TEXT));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void fourTiersDropFieldsAccordingToObservabilityTier() {
+        String payload = """
+                {
+                  "tool_display_name":"searchWeb",
+                  "display_summary":"ok",
+                  "model":"qwen-plus",
+                  "endpoint":"openrouter",
+                  "duration_ms":42,
+                  "input_tokens":10,
+                  "estimated_output_tokens":8,
+                  "params":{"query":"hello"},
+                  "output":"long tool body",
+                  "actualCost":0.012,
+                  "costAmount":"0.012",
+                  "recovery_rationale":"retry later",
+                  "recovery_judge_decision_id":"decision-9",
+                  "thinking":"secret thoughts",
+                  "httpRequest":{"Authorization":"Bearer secret"}
+                }
+                """;
+
+        Map<String, Object> basic = (Map<String, Object>) AgentExternalObservabilityMapper.parse(
+                objectMapper, payload, AgentExternalObservabilityMapper.View.EVENT, ObservabilityTier.BASIC,
+                "LLM_CALL_DELTA");
+        assertEquals("searchWeb", basic.get("tool_display_name"));
+        assertEquals("ok", basic.get("display_summary"));
+        assertFalse(basic.containsKey("model"));
+        assertFalse(basic.containsKey("endpoint"));
+        assertFalse(basic.containsKey("duration_ms"));
+        assertFalse(basic.containsKey("estimated_output_tokens"));
+        assertFalse(basic.containsKey("params"));
+        assertFalse(basic.containsKey("actualCost"));
+        assertFalse(basic.containsKey("recovery_judge_decision_id"));
+        assertFalse(basic.containsKey("thinking"));
+
+        Map<String, Object> standard = (Map<String, Object>) AgentExternalObservabilityMapper.parse(
+                objectMapper, payload, AgentExternalObservabilityMapper.View.EVENT, ObservabilityTier.STANDARD);
+        assertEquals("qwen-plus", standard.get("model"));
+        assertEquals(42, standard.get("duration_ms"));
+        assertFalse(standard.containsKey("params"));
+        assertFalse(standard.containsKey("actualCost"));
+        assertFalse(standard.containsKey("thinking"));
+
+        Map<String, Object> extended = (Map<String, Object>) AgentExternalObservabilityMapper.parse(
+                objectMapper, payload, AgentExternalObservabilityMapper.View.EVENT, ObservabilityTier.EXTENDED);
+        assertEquals(Map.of("query", "hello"), extended.get("params"));
+        assertEquals("long tool body", extended.get("output"));
+        assertEquals(0.012, extended.get("actualCost"));
+        assertEquals("retry later", extended.get("recovery_rationale"));
+        assertFalse(extended.containsKey("thinking"));
+        assertFalse(extended.containsKey("httpRequest"));
+        assertFalse(extended.containsKey("recovery_judge_decision_id"));
+
+        Map<String, Object> admin = (Map<String, Object>) AgentExternalObservabilityMapper.parse(
+                objectMapper, payload, AgentExternalObservabilityMapper.View.EVENT, ObservabilityTier.ADMIN);
+        assertEquals("decision-9", admin.get("recovery_judge_decision_id"));
+        assertEquals("secret thoughts", admin.get("thinking"));
+        Map<String, Object> request = (Map<String, Object>) admin.get("httpRequest");
+        assertEquals(AgentExternalObservabilityMapper.REDACTION_TEXT, request.get("Authorization"));
+    }
+
+    @Test
+    void viewForMapsAdminTierToAdminView() {
+        assertEquals(AgentExternalObservabilityMapper.View.ADMIN,
+                AgentExternalObservabilityMapper.viewFor(ObservabilityTier.ADMIN,
+                        AgentExternalObservabilityMapper.View.PLAN));
+        assertEquals(AgentExternalObservabilityMapper.View.PLAN,
+                AgentExternalObservabilityMapper.viewFor(ObservabilityTier.BASIC,
+                        AgentExternalObservabilityMapper.View.PLAN));
     }
 
     @Test

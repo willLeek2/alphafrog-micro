@@ -2,6 +2,7 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse.DetailLimits;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse.DetailLlm;
@@ -20,6 +21,8 @@ import java.util.Optional;
 public final class AgentCallDetailMapper {
 
     public static final int PREVIEW_MAX_CHARS = 2000;
+    public static final int STANDARD_TOOL_SUMMARY_CHARS = 200;
+    public static final int EXTENDED_TOOL_IO_MAX_CHARS = 8000;
 
     /** Safe param keys per tool for user-facing detail (unknown tools expose count only). */
     private static final Map<String, List<String>> PARAM_FIELD_WHITELIST = Map.of(
@@ -88,7 +91,7 @@ public final class AgentCallDetailMapper {
             String llmCallId,
             String runId,
             Optional<String> detailBlobJson) {
-        return resolveLlmDetail(trace, llmCallId, runId, detailBlobJson, false);
+        return resolveLlmDetail(trace, llmCallId, runId, detailBlobJson, false, ObservabilityTier.STANDARD);
     }
 
     /**
@@ -103,10 +106,22 @@ public final class AgentCallDetailMapper {
             String runId,
             Optional<String> detailBlobJson,
             boolean includeThinking) {
+        return resolveLlmDetail(trace, llmCallId, runId, detailBlobJson, includeThinking, ObservabilityTier.STANDARD);
+    }
+
+    public static AgentCallDetailResponse resolveLlmDetail(
+            Map<String, Object> trace,
+            String llmCallId,
+            String runId,
+            Optional<String> detailBlobJson,
+            boolean includeThinking,
+            ObservabilityTier tier) {
+        ObservabilityTier effectiveTier = AgentExternalObservabilityMapper.tierOrDefault(tier);
+        boolean thinking = includeThinking && effectiveTier.atLeast(ObservabilityTier.ADMIN);
         if (detailBlobJson.isPresent()) {
             String reasoningContent = null;
             Boolean reasoningUnavailable = null;
-            if (includeThinking) {
+            if (thinking) {
                 Map<String, Object> blob = parseDetailBlob(detailBlobJson.get());
                 reasoningContent = extractReasoningContent(blob);
                 reasoningContent = AgentExternalObservabilityMapper.safePreview(
@@ -120,25 +135,25 @@ public final class AgentCallDetailMapper {
             return fromLlmTrace(
                     trace, llmCallId, runId,
                     AgentCallDetailResponse.SOURCE_CALL_DETAIL_REDIS,
-                    reasoningContent, reasoningUnavailable);
+                    reasoningContent, reasoningUnavailable, effectiveTier);
         }
         if (isDetailBlobStored(trace)) {
             // 整份 blob 过期：thinking 不可用，但 detailKind 不应被标 EXPIRED（thinking 是可选增强）。
-            if (includeThinking) {
+            if (thinking) {
                 return fromLlmTrace(
                         trace, llmCallId, runId,
                         AgentCallDetailResponse.SOURCE_OBSERVABILITY,
-                        null, Boolean.TRUE);
+                        null, Boolean.TRUE, effectiveTier);
             }
             return expired("llm", llmCallId, runId, trace);
         }
-        if (includeThinking) {
+        if (thinking) {
             return fromLlmTrace(
                     trace, llmCallId, runId,
                     AgentCallDetailResponse.SOURCE_OBSERVABILITY,
-                    null, Boolean.TRUE);
+                    null, Boolean.TRUE, effectiveTier);
         }
-        return fromLlmTrace(trace, llmCallId, runId, AgentCallDetailResponse.SOURCE_OBSERVABILITY);
+        return fromLlmTrace(trace, llmCallId, runId, AgentCallDetailResponse.SOURCE_OBSERVABILITY, effectiveTier);
     }
 
     /**
@@ -163,23 +178,40 @@ public final class AgentCallDetailMapper {
             String toolCallId,
             String runId,
             Optional<String> detailBlobJson) {
+        return resolveToolDetail(trace, toolCallId, runId, detailBlobJson, ObservabilityTier.STANDARD);
+    }
+
+    public static AgentCallDetailResponse resolveToolDetail(
+            Map<String, Object> trace,
+            String toolCallId,
+            String runId,
+            Optional<String> detailBlobJson,
+            ObservabilityTier tier) {
+        ObservabilityTier effectiveTier = AgentExternalObservabilityMapper.tierOrDefault(tier);
         if (detailBlobJson.isPresent()) {
             Map<String, Object> blob = parseDetailBlob(detailBlobJson.get());
-            return fromToolTraceWithBlob(trace, blob, toolCallId, runId);
+            return fromToolTraceWithBlob(trace, blob, toolCallId, runId,
+                    AgentCallDetailResponse.SOURCE_CALL_DETAIL_REDIS, effectiveTier);
         }
         if (isDetailBlobStored(trace)) {
             return expired("tool", toolCallId, runId, trace);
         }
-        return fromToolTrace(trace, toolCallId, runId);
+        return fromToolTrace(trace, toolCallId, runId, effectiveTier);
     }
 
     public static AgentCallDetailResponse fromLlmTrace(Map<String, Object> trace, String llmCallId, String runId) {
-        return fromLlmTrace(trace, llmCallId, runId, AgentCallDetailResponse.SOURCE_OBSERVABILITY, null, null);
+        return fromLlmTrace(trace, llmCallId, runId, AgentCallDetailResponse.SOURCE_OBSERVABILITY,
+                null, null, ObservabilityTier.STANDARD);
     }
 
     public static AgentCallDetailResponse fromLlmTrace(
             Map<String, Object> trace, String llmCallId, String runId, String source) {
-        return fromLlmTrace(trace, llmCallId, runId, source, null, null);
+        return fromLlmTrace(trace, llmCallId, runId, source, null, null, ObservabilityTier.STANDARD);
+    }
+
+    public static AgentCallDetailResponse fromLlmTrace(
+            Map<String, Object> trace, String llmCallId, String runId, String source, ObservabilityTier tier) {
+        return fromLlmTrace(trace, llmCallId, runId, source, null, null, tier);
     }
 
     /**
@@ -193,18 +225,32 @@ public final class AgentCallDetailMapper {
     public static AgentCallDetailResponse fromLlmTrace(
             Map<String, Object> trace, String llmCallId, String runId, String source,
             String reasoningContent, Boolean reasoningUnavailable) {
-        String model = str(trace.get("model"));
+        return fromLlmTrace(trace, llmCallId, runId, source, reasoningContent, reasoningUnavailable,
+                ObservabilityTier.STANDARD);
+    }
+
+    public static AgentCallDetailResponse fromLlmTrace(
+            Map<String, Object> trace, String llmCallId, String runId, String source,
+            String reasoningContent, Boolean reasoningUnavailable, ObservabilityTier tier) {
+        ObservabilityTier effectiveTier = AgentExternalObservabilityMapper.tierOrDefault(tier);
+        boolean includeModel = effectiveTier.atLeast(ObservabilityTier.STANDARD);
+        boolean includeDuration = effectiveTier.atLeast(ObservabilityTier.STANDARD);
+        boolean includeTokens = effectiveTier.atLeast(ObservabilityTier.STANDARD);
+        boolean includeCost = effectiveTier.atLeast(ObservabilityTier.EXTENDED);
+        String model = includeModel ? str(trace.get("model")) : "";
         boolean hasError = bool(trace.get("hasError"));
         String error = emptyToNull(str(trace.get("error")));
-        Long inputTokens = nullableLong(trace.get("inputTokens"));
-        Long outputTokens = nullableLong(trace.get("outputTokens"));
+        Long inputTokens = includeTokens ? nullableLong(trace.get("inputTokens")) : null;
+        Long outputTokens = includeTokens ? nullableLong(trace.get("outputTokens")) : null;
         String summary = buildLlmSummary(model, hasError, error);
 
         PreviewResult summaryPreview = limitText(summary, PREVIEW_MAX_CHARS);
 
         DetailLlm.DetailLlmBuilder llmBuilder = DetailLlm.builder()
-                .model(emptyToNull(AgentExternalObservabilityMapper.safePreview(model, PREVIEW_MAX_CHARS)));
-        if (reasoningContent != null) {
+                .model(includeModel
+                        ? emptyToNull(AgentExternalObservabilityMapper.safePreview(model, PREVIEW_MAX_CHARS))
+                        : null);
+        if (reasoningContent != null && effectiveTier.atLeast(ObservabilityTier.ADMIN)) {
             llmBuilder.reasoningContent(reasoningContent);
         }
 
@@ -219,18 +265,24 @@ public final class AgentCallDetailMapper {
                 .phase(emptyToNull(str(trace.get("phase"))))
                 .stage(emptyToNull(str(trace.get("stage"))))
                 .time(emptyToNull(str(trace.get("time"))))
-                .durationMs(longOrNull(trace.get("durationMs")))
+                .durationMs(includeDuration ? longOrNull(trace.get("durationMs")) : null)
                 .status(hasError ? "failed" : "success")
                 .summary(summaryPreview.text())
-                .metrics(buildMetrics(inputTokens, outputTokens, trace.get("actualCost")))
+                .metrics(buildMetrics(inputTokens, outputTokens, includeCost ? trace.get("actualCost") : null))
                 .llm(llmBuilder.build())
                 .limits(mergeLimits(summaryPreview.truncated()))
-                .reasoningUnavailable(reasoningUnavailable)
+                .reasoningUnavailable(effectiveTier.atLeast(ObservabilityTier.ADMIN) ? reasoningUnavailable : null)
                 .build();
     }
 
     public static AgentCallDetailResponse fromToolTrace(Map<String, Object> trace, String toolCallId, String runId) {
-        return fromToolTraceWithBlob(trace, Map.of(), toolCallId, runId, AgentCallDetailResponse.SOURCE_OBSERVABILITY);
+        return fromToolTrace(trace, toolCallId, runId, ObservabilityTier.STANDARD);
+    }
+
+    public static AgentCallDetailResponse fromToolTrace(
+            Map<String, Object> trace, String toolCallId, String runId, ObservabilityTier tier) {
+        return fromToolTraceWithBlob(trace, Map.of(), toolCallId, runId,
+                AgentCallDetailResponse.SOURCE_OBSERVABILITY, tier);
     }
 
     public static AgentCallDetailResponse fromToolTraceWithBlob(
@@ -238,7 +290,8 @@ public final class AgentCallDetailMapper {
             Map<String, Object> blob,
             String toolCallId,
             String runId) {
-        return fromToolTraceWithBlob(trace, blob, toolCallId, runId, AgentCallDetailResponse.SOURCE_CALL_DETAIL_REDIS);
+        return fromToolTraceWithBlob(trace, blob, toolCallId, runId,
+                AgentCallDetailResponse.SOURCE_CALL_DETAIL_REDIS, ObservabilityTier.STANDARD);
     }
 
     private static AgentCallDetailResponse fromToolTraceWithBlob(
@@ -246,20 +299,25 @@ public final class AgentCallDetailMapper {
             Map<String, Object> blob,
             String toolCallId,
             String runId,
-            String source) {
+            String source,
+            ObservabilityTier tier) {
+        ObservabilityTier effectiveTier = AgentExternalObservabilityMapper.tierOrDefault(tier);
         String toolName = str(trace.get("toolName"));
         boolean success = bool(trace.get("success"));
         String error = emptyToNull(str(trace.get("error")));
 
+        int ioLimit = toolIoLimit(effectiveTier);
         Object paramsSource = blob.containsKey("params") ? blob.get("params") : trace.get("params");
-        String paramsSummary = summarizeParams(toolName, paramsSource);
-        PreviewResult paramsPreview = limitText(paramsSummary, PREVIEW_MAX_CHARS);
+        String paramsSummary = effectiveTier.atLeast(ObservabilityTier.STANDARD)
+                ? summarizeParams(toolName, paramsSource) : "";
+        PreviewResult paramsPreview = limitText(paramsSummary, ioLimit);
 
         String outputRaw = blob.containsKey("output")
                 ? str(blob.get("output"))
                 : firstNonEmpty(str(trace.get("output")), str(trace.get("outputPreview")));
-        String outputPreview = summarizeToolOutput(toolName, outputRaw);
-        PreviewResult outputResult = limitText(outputPreview, PREVIEW_MAX_CHARS);
+        String outputPreview = effectiveTier.atLeast(ObservabilityTier.STANDARD)
+                ? summarizeToolOutput(toolName, outputRaw) : "";
+        PreviewResult outputResult = limitText(outputPreview, ioLimit);
 
         String summary = buildToolSummary(toolName, success, error);
         PreviewResult summaryPreview = limitText(summary, PREVIEW_MAX_CHARS);
@@ -280,16 +338,29 @@ public final class AgentCallDetailMapper {
                 .phase(emptyToNull(str(trace.get("phase"))))
                 .stage(emptyToNull(str(trace.get("stage"))))
                 .time(emptyToNull(str(trace.get("time"))))
-                .durationMs(longOrNull(trace.get("durationMs")))
+                .durationMs(effectiveTier.atLeast(ObservabilityTier.STANDARD) ? longOrNull(trace.get("durationMs")) : null)
                 .status(success ? "success" : "failed")
                 .summary(summaryPreview.text())
                 .tool(DetailTool.builder()
                         .name(emptyToNull(AgentExternalObservabilityMapper.safePreview(toolName, PREVIEW_MAX_CHARS)))
-                        .paramsSummary(paramsPreview.text())
-                        .outputPreview(outputResult.text())
+                        .paramsSummary(emptyToNull(paramsPreview.text()))
+                        .outputPreview(emptyToNull(outputResult.text()))
                         .build())
                 .limits(mergeLimits(truncated))
                 .build();
+    }
+
+    private static int toolIoLimit(ObservabilityTier tier) {
+        if (tier.atLeast(ObservabilityTier.ADMIN)) {
+            return Integer.MAX_VALUE;
+        }
+        if (tier.atLeast(ObservabilityTier.EXTENDED)) {
+            return EXTENDED_TOOL_IO_MAX_CHARS;
+        }
+        if (tier.atLeast(ObservabilityTier.STANDARD)) {
+            return STANDARD_TOOL_SUMMARY_CHARS;
+        }
+        return 0;
     }
 
     @SuppressWarnings("unchecked")

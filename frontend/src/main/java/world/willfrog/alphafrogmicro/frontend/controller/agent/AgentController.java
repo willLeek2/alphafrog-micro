@@ -61,9 +61,9 @@ import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.agent.AgentRunTerminalStatus;
-import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunCreateRequest;
 import world.willfrog.alphafrogmicro.frontend.model.agent.ExperimentResultMetricsRequest;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentArtifactResponse;
@@ -579,7 +579,7 @@ public class AgentController {
                 ));
             }
             appendTraceTimelineItems(userId, runId, caller.admin(), items, minEventTime, maxEventTime,
-                    Math.max(0, safeLimit - items.size()));
+                    Math.max(0, safeLimit - items.size()), tier);
             items.sort(Comparator
                     .comparing(TimelineResponse.TimelineItem::time, Comparator.nullsLast(String::compareTo))
                     .thenComparing(TimelineResponse.TimelineItem::source, Comparator.nullsLast(String::compareTo))
@@ -661,19 +661,21 @@ public class AgentController {
             return ResponseEntity.status(401).body(ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在"));
         }
         try {
-            boolean admin = caller.admin();
-            AgentRunResultMessage result = loadRunResult(userId, runId, admin);
+            ObservabilityTier tier = caller.observabilityTier();
+            AgentRunResultMessage result = loadRunResult(userId, runId, caller.admin());
             AgentRunResultResponse body = new AgentRunResultResponse(
                     result.getId(),
                     result.getStatus(),
                     emptyToNull(result.getAnswer()),
                     emptyToNull(result.getAnswerMarkdown()),
-                    parseOutboundJson(result.getStructuredAnswerJson(), admin
-                            ? AgentExternalObservabilityMapper.View.ADMIN
-                            : AgentExternalObservabilityMapper.View.STRUCTURED),
-                    parseOutboundJson(result.getPayloadJson(), admin
-                            ? AgentExternalObservabilityMapper.View.ADMIN
-                            : AgentExternalObservabilityMapper.View.RUN_SNAPSHOT),
+                    parseOutboundJson(result.getStructuredAnswerJson(),
+                            AgentExternalObservabilityMapper.viewFor(
+                                    tier, AgentExternalObservabilityMapper.View.STRUCTURED),
+                            tier),
+                    parseOutboundJson(result.getPayloadJson(),
+                            AgentExternalObservabilityMapper.viewFor(
+                                    tier, AgentExternalObservabilityMapper.View.RUN_SNAPSHOT),
+                            tier),
                     null,
                     Math.max(0, result.getTotalCreditsConsumed())
             );
@@ -701,6 +703,7 @@ public class AgentController {
                     GetAgentRunCostRequest.newBuilder()
                             .setUserId(userId)
                             .setId(runId)
+                            .setIsAdmin(caller.allowAdminDiagnostics())
                             .build()
             );
             return ResponseWrapper.success(toCostResponse(cost));
@@ -743,7 +746,7 @@ public class AgentController {
                             .setIsAdmin(caller.admin())
                             .build()
             );
-            return ResponseWrapper.success(toRunCreditsResponse(resp));
+            return ResponseWrapper.success(toRunCreditsResponse(resp, caller.observabilityTier()));
         } catch (RpcException e) {
             return handleRpcError(e, "查询 agent run credits");
         } catch (Exception e) {
@@ -767,7 +770,7 @@ public class AgentController {
                             .setIsAdmin(caller.admin())
                             .build()
             );
-            return ResponseWrapper.success(toRunCreditsResponse(resp));
+            return ResponseWrapper.success(toRunCreditsResponse(resp, caller.observabilityTier()));
         } catch (RpcException e) {
             return handleRpcError(e, "刷新 agent run credits");
         } catch (Exception e) {
@@ -793,6 +796,8 @@ public class AgentController {
                             .build()
             );
             boolean admin = caller.admin();
+            ObservabilityTier tier = caller.observabilityTier();
+            boolean adminView = tier.atLeast(ObservabilityTier.ADMIN);
             return ResponseWrapper.success(new AgentRunStatusResponse(
                     status.getId(),
                     AgentRunTerminalStatus.normalize(status.getStatus()),
@@ -801,18 +806,19 @@ public class AgentController {
                     emptyToNull(status.getLastEventType()),
                     emptyToNull(status.getLastEventAt()),
                     AgentExternalObservabilityMapper.parseEvent(
-                            objectMapper, status.getLastEventPayloadJson(), status.getLastEventType()),
-                    parseOutboundJson(status.getPlanJson(), admin
-                            ? AgentExternalObservabilityMapper.View.ADMIN
-                            : AgentExternalObservabilityMapper.View.PLAN),
-                    parseOutboundJson(status.getProgressJson(), admin
-                            ? AgentExternalObservabilityMapper.View.ADMIN
-                            : AgentExternalObservabilityMapper.View.STATUS),
-                    admin ? parseOutboundJson(status.getObservabilityJson(), AgentExternalObservabilityMapper.View.ADMIN) : null,
-                    parseOutboundJson(status.getObservabilitySummaryJson(), admin
-                            ? AgentExternalObservabilityMapper.View.ADMIN
-                            : AgentExternalObservabilityMapper.View.STATUS),
-                    status.getObservabilityFullAvailable(),
+                            objectMapper, status.getLastEventPayloadJson(), status.getLastEventType(), tier),
+                    parseOutboundJson(status.getPlanJson(),
+                            AgentExternalObservabilityMapper.viewFor(tier, AgentExternalObservabilityMapper.View.PLAN),
+                            tier),
+                    parseOutboundJson(status.getProgressJson(),
+                            AgentExternalObservabilityMapper.viewFor(tier, AgentExternalObservabilityMapper.View.STATUS),
+                            tier),
+                    adminView ? parseOutboundJson(status.getObservabilityJson(),
+                            AgentExternalObservabilityMapper.View.ADMIN, tier) : null,
+                    parseOutboundJson(status.getObservabilitySummaryJson(),
+                            AgentExternalObservabilityMapper.viewFor(tier, AgentExternalObservabilityMapper.View.STATUS),
+                            tier),
+                    adminView && status.getObservabilityFullAvailable(),
                     Math.max(0, status.getTotalCreditsConsumed()),
                     status.getEventCount() > 0 ? status.getEventCount() : null,
                     latestEventSeq(service, userId, runId, admin),
@@ -859,9 +865,9 @@ public class AgentController {
         if (userId == null) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
-        if (!caller.admin()) {
-            return ResponseWrapper.error(ResponseCode.FORBIDDEN,
-                    "完整 observability 仅管理员可访问，请使用 traces、timeline 或 call detail");
+        if (!caller.observabilityTier().atLeast(ObservabilityTier.ADMIN)) {
+            return ResponseWrapper.permissionDenied(
+                    "完整 observability 仅管理员可访问，请使用 traces、timeline 或 call detail", null);
         }
         try {
             AgentRunResultMessage result = loadRunResult(userId, runId, true);
@@ -900,6 +906,7 @@ public class AgentController {
         }
         try {
             boolean admin = caller.admin();
+            ObservabilityTier tier = caller.observabilityTier();
             AgentRunResultMessage result = loadRunResult(userId, runId, admin);
             String obsJson = result.getObservabilityJson();
             if (obsJson == null || obsJson.isBlank()) {
@@ -982,11 +989,13 @@ public class AgentController {
                     .limit(safeLimit)
                     .toList();
 
+            spans.forEach(span -> applyTraceSpanTier(span, tier));
+            boolean runStats = tier.atLeast(ObservabilityTier.EXTENDED);
             TraceListResponse.TraceSummary traceSummary = new TraceListResponse.TraceSummary(
-                    longVal(summary.get("llmCalls")),
-                    longVal(summary.get("toolCalls")),
-                    longVal(summary.get("totalDurationMs")),
-                    longVal(summary.get("totalTokens"))
+                    runStats ? longVal(summary.get("llmCalls")) : 0,
+                    runStats ? longVal(summary.get("toolCalls")) : 0,
+                    runStats ? longVal(summary.get("totalDurationMs")) : 0,
+                    runStats ? longVal(summary.get("totalTokens")) : 0
             );
 
             return ResponseWrapper.success(new TraceListResponse(spans, traceSummary));
@@ -1008,8 +1017,9 @@ public class AgentController {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
         boolean admin = caller.admin();
-        if (full && !admin) {
-            return ResponseWrapper.error(ResponseCode.FORBIDDEN, "完整 trace 仅管理员可访问");
+        ObservabilityTier tier = caller.observabilityTier();
+        if (full && !tier.atLeast(ObservabilityTier.ADMIN)) {
+            return ResponseWrapper.permissionDenied("完整 trace 仅管理员可访问", null);
         }
         try {
             AgentRunResultMessage result = loadRunResult(userId, runId, admin);
@@ -1034,13 +1044,16 @@ public class AgentController {
                                 .todoId(emptyToNull(strVal(m.get("todoId"))))
                                 .todoSequence(m.get("todoSequence") instanceof Number n ? n.intValue() : null)
                                 .time(strVal(m.get("time")))
-                                .durationMs(longVal(m.get("durationMs")))
-                                .model(strVal(m.get("model")))
-                                .endpoint(AgentExternalObservabilityMapper.safePreview(m.get("endpoint"), 2000))
-                                .inputTokens(nullableLong(m.get("inputTokens")))
-                                .outputTokens(nullableLong(m.get("outputTokens")))
-                                .cachedTokens(m.get("cachedTokens") instanceof Number n ? n.intValue() : null)
-                                .actualCost(m.get("actualCost") instanceof Number n ? n.doubleValue() : null)
+                                .durationMs(tier.atLeast(ObservabilityTier.STANDARD) ? longVal(m.get("durationMs")) : null)
+                                .model(tier.atLeast(ObservabilityTier.STANDARD) ? strVal(m.get("model")) : null)
+                                .endpoint(tier.atLeast(ObservabilityTier.STANDARD)
+                                        ? AgentExternalObservabilityMapper.safePreview(m.get("endpoint"), 2000) : null)
+                                .inputTokens(tier.atLeast(ObservabilityTier.STANDARD) ? nullableLong(m.get("inputTokens")) : null)
+                                .outputTokens(tier.atLeast(ObservabilityTier.STANDARD) ? nullableLong(m.get("outputTokens")) : null)
+                                .cachedTokens(tier.atLeast(ObservabilityTier.STANDARD)
+                                        && m.get("cachedTokens") instanceof Number n ? n.intValue() : null)
+                                .actualCost(tier.atLeast(ObservabilityTier.EXTENDED)
+                                        && m.get("actualCost") instanceof Number n ? n.doubleValue() : null)
                                 .inputMessages(null)
                                 .outputText(null)
                                 .reasoningText(null)
@@ -1069,7 +1082,7 @@ public class AgentController {
                                 .todoId(emptyToNull(strVal(m.get("todoId"))))
                                 .todoSequence(m.get("todoSequence") instanceof Number n ? n.intValue() : null)
                                 .time(strVal(m.get("time")))
-                                .durationMs(longVal(m.get("durationMs")))
+                                .durationMs(tier.atLeast(ObservabilityTier.STANDARD) ? longVal(m.get("durationMs")) : null)
                                 .error(emptyToNull(AgentExternalObservabilityMapper.safePreview(m.get("error"), 2000)))
                                 .toolName(strVal(m.get("toolName")))
                                 .params(null)
@@ -1098,9 +1111,12 @@ public class AgentController {
                                                                 @PathVariable("runId") String runId,
                                                                 @PathVariable("llmCallId") String llmCallId,
                                                                 @RequestParam(value = "includeThinking", defaultValue = "false") boolean includeThinking) {
-        // 强校验：thinking 字段只对 admin 开放；非 admin 即使传 true 也按 false 处理（不抛错，避免破坏普通用户调用）
         AgentAuthSupport.AgentAuthContext caller = authSupport.resolve(authentication);
-        boolean effectiveIncludeThinking = includeThinking && caller.admin();
+        if (includeThinking && !caller.observabilityTier().atLeast(ObservabilityTier.ADMIN)) {
+            return ResponseWrapper.permissionDenied("includeThinking 仅管理员可使用", null);
+        }
+        boolean effectiveIncludeThinking = includeThinking
+                && caller.observabilityTier().atLeast(ObservabilityTier.ADMIN);
         return safeCallDetail(caller, runId, "llm", llmCallId, effectiveIncludeThinking);
     }
 
@@ -1131,12 +1147,13 @@ public class AgentController {
                 return ResponseWrapper.success(AgentCallDetailMapper.unavailable(type, callId, runId));
             }
             Optional<String> blob = blankToEmpty(resp.getDetailJson());
+            ObservabilityTier tier = caller.observabilityTier();
             if ("llm".equals(type)) {
                 return ResponseWrapper.success(AgentCallDetailMapper.resolveLlmDetail(
-                        trace.get(), callId, runId, blob, includeThinking));
+                        trace.get(), callId, runId, blob, includeThinking, tier));
             }
             return ResponseWrapper.success(AgentCallDetailMapper.resolveToolDetail(
-                    trace.get(), callId, runId, blob));
+                    trace.get(), callId, runId, blob, tier));
         } catch (RpcException e) {
             return handleRpcError(e, "查询 call 详情");
         } catch (Exception e) {
@@ -1153,8 +1170,8 @@ public class AgentController {
         if (userId == null) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
-        if (!caller.admin()) {
-            return ResponseWrapper.error(ResponseCode.FORBIDDEN, "完整 trace parts 仅管理员可访问");
+        if (!caller.observabilityTier().atLeast(ObservabilityTier.ADMIN)) {
+            return ResponseWrapper.permissionDenied("完整 trace parts 仅管理员可访问", null);
         }
         try {
             AgentRunResultMessage result = loadRunResult(userId, runId, true);
@@ -1186,8 +1203,8 @@ public class AgentController {
         if (userId == null) {
             return traceFullPartError(401, "UNAUTHORIZED");
         }
-        if (!caller.admin()) {
-            return traceFullPartError(403, "FORBIDDEN");
+        if (!caller.observabilityTier().atLeast(ObservabilityTier.ADMIN)) {
+            return traceFullPartError(403, "AGENT_PERMISSION_DENIED");
         }
         try {
             AgentRunResultMessage result = loadRunResult(userId, runId, true);
@@ -1742,17 +1759,21 @@ public class AgentController {
     }
 
     private AgentRunResponse toRunResponse(AgentRunMessage run, boolean isAdmin) {
+        return toRunResponse(run, isAdmin ? ObservabilityTier.ADMIN : ObservabilityTier.BASIC);
+    }
+
+    private AgentRunResponse toRunResponse(AgentRunMessage run, ObservabilityTier tier) {
         return new AgentRunResponse(
                 run.getId(),
                 run.getStatus(),
                 run.getCurrentStep(),
                 run.getMaxSteps(),
-                parseOutboundJson(run.getPlanJson(), isAdmin
-                        ? AgentExternalObservabilityMapper.View.ADMIN
-                        : AgentExternalObservabilityMapper.View.PLAN),
-                parseOutboundJson(run.getSnapshotJson(), isAdmin
-                        ? AgentExternalObservabilityMapper.View.ADMIN
-                        : AgentExternalObservabilityMapper.View.RUN_SNAPSHOT),
+                parseOutboundJson(run.getPlanJson(),
+                        AgentExternalObservabilityMapper.viewFor(tier, AgentExternalObservabilityMapper.View.PLAN),
+                        tier),
+                parseOutboundJson(run.getSnapshotJson(),
+                        AgentExternalObservabilityMapper.viewFor(tier, AgentExternalObservabilityMapper.View.RUN_SNAPSHOT),
+                        tier),
                 emptyToNull(AgentExternalObservabilityMapper.safePreview(run.getLastError(), 10_000)),
                 emptyToNull(run.getTtlExpiresAt()),
                 emptyToNull(run.getStartedAt()),
@@ -1761,9 +1782,8 @@ public class AgentController {
                 emptyToNull(AgentExternalObservabilityMapper.parseToJson(
                         objectMapper,
                         run.getExt(),
-                        isAdmin
-                                ? AgentExternalObservabilityMapper.View.ADMIN
-                                : AgentExternalObservabilityMapper.View.STATUS)),
+                        AgentExternalObservabilityMapper.viewFor(tier, AgentExternalObservabilityMapper.View.STATUS),
+                        tier)),
                 streamUrl(run.getId())
         );
     }
@@ -2012,42 +2032,62 @@ public class AgentController {
         );
     }
 
-    private AgentRunCreditsResponse toRunCreditsResponse(GetAgentRunCreditsResponse resp) {
+    private AgentRunCreditsResponse toRunCreditsResponse(GetAgentRunCreditsResponse resp, ObservabilityTier tier) {
+        ObservabilityTier effectiveTier = AgentExternalObservabilityMapper.tierOrDefault(tier);
         AgentRunCreditsResponse.SettlementSummary summary = null;
         if (resp.hasSummary()) {
             var s = resp.getSummary();
-            summary = new AgentRunCreditsResponse.SettlementSummary(
-                    s.getImmediateCount(),
-                    s.getDelayedCount(),
-                    s.getPendingCount(),
-                    s.getMissingCount(),
-                    s.getTotalCallCount(),
-                    emptyToNull(s.getCurrency()),
-                    emptyToNull(s.getTotalCredits()),
-                    emptyToNull(s.getLastSettlementAt())
-            );
+            if (effectiveTier.atLeast(ObservabilityTier.STANDARD)) {
+                summary = new AgentRunCreditsResponse.SettlementSummary(
+                        s.getImmediateCount(),
+                        s.getDelayedCount(),
+                        s.getPendingCount(),
+                        s.getMissingCount(),
+                        s.getTotalCallCount(),
+                        emptyToNull(s.getCurrency()),
+                        emptyToNull(s.getTotalCredits()),
+                        emptyToNull(s.getLastSettlementAt())
+                );
+            } else {
+                summary = new AgentRunCreditsResponse.SettlementSummary(
+                        null,
+                        null,
+                        s.getPendingCount(),
+                        null,
+                        null,
+                        null,
+                        emptyToNull(s.getTotalCredits()),
+                        null
+                );
+            }
+        }
+        List<AgentRunCreditsResponse.CallRecord> records = List.of();
+        if (effectiveTier.atLeast(ObservabilityTier.STANDARD)) {
+            boolean includeCost = effectiveTier.atLeast(ObservabilityTier.EXTENDED);
+            boolean includeReason = effectiveTier.atLeast(ObservabilityTier.EXTENDED);
+            records = resp.getRecordsList().stream()
+                    .map(rec -> new AgentRunCreditsResponse.CallRecord(
+                            emptyToNull(rec.getCallId()),
+                            emptyToNull(rec.getPhase()),
+                            emptyToNull(rec.getTodoId()),
+                            emptyToNull(rec.getEndpoint()),
+                            emptyToNull(rec.getModel()),
+                            emptyToNull(rec.getCostSource()),
+                            emptyToNull(rec.getCurrency()),
+                            includeCost ? emptyToNull(rec.getCostAmount()) : null,
+                            emptyToNull(rec.getCreditDelta()),
+                            rec.getSettlementAttempt() > 0 ? rec.getSettlementAttempt() : null,
+                            emptyToNull(rec.getSettlementStatus()),
+                            includeReason ? emptyToNull(rec.getReason()) : null,
+                            emptyToNull(rec.getCreatedAt())))
+                    .toList();
         }
         return new AgentRunCreditsResponse(
                 emptyToNull(resp.getRunId()),
                 emptyToNull(resp.getOwnerUserId()),
                 emptyToNull(resp.getTotalCredits()),
                 emptyToNull(resp.getCurrency()),
-                resp.getRecordsList().stream()
-                        .map(rec -> new AgentRunCreditsResponse.CallRecord(
-                                emptyToNull(rec.getCallId()),
-                                emptyToNull(rec.getPhase()),
-                                emptyToNull(rec.getTodoId()),
-                                emptyToNull(rec.getEndpoint()),
-                                emptyToNull(rec.getModel()),
-                                emptyToNull(rec.getCostSource()),
-                                emptyToNull(rec.getCurrency()),
-                                emptyToNull(rec.getCostAmount()),
-                                emptyToNull(rec.getCreditDelta()),
-                                rec.getSettlementAttempt() > 0 ? rec.getSettlementAttempt() : null,
-                                emptyToNull(rec.getSettlementStatus()),
-                                emptyToNull(rec.getReason()),
-                                emptyToNull(rec.getCreatedAt())))
-                        .toList(),
+                records,
                 summary,
                 emptyToNull(resp.getUpdatedAt())
         );
@@ -2061,19 +2101,38 @@ public class AgentController {
         return AgentExternalObservabilityMapper.parse(objectMapper, json, view);
     }
 
+    private Object parseOutboundJson(String json, AgentExternalObservabilityMapper.View view, ObservabilityTier tier) {
+        return AgentExternalObservabilityMapper.parse(objectMapper, json, view, tier);
+    }
+
     private void appendTraceTimelineItems(String userId,
                                           String runId,
                                           boolean isAdmin,
                                           List<TimelineResponse.TimelineItem> items,
                                           String minEventTime,
                                           String maxEventTime,
-                                          int maxAdditionalItems) {
+                                          int maxAdditionalItems,
+                                          ObservabilityTier tier) {
         try {
             AgentRunResultMessage result = loadRunResult(userId, runId, isAdmin);
             timelineMergeService.mergeTraceItems(result.getObservabilityJson(), items,
-                    minEventTime, maxEventTime, maxAdditionalItems);
+                    minEventTime, maxEventTime, maxAdditionalItems, tier);
         } catch (Exception e) {
             log.debug("合并 timeline trace 失败: runId={}, error={}", runId, e.getMessage());
+        }
+    }
+
+    private void applyTraceSpanTier(TraceSpanItem span, ObservabilityTier tier) {
+        ObservabilityTier effectiveTier = AgentExternalObservabilityMapper.tierOrDefault(tier);
+        if (!effectiveTier.atLeast(ObservabilityTier.STANDARD)) {
+            span.setDurationMs(null);
+            span.setModel(null);
+            span.setInputTokens(null);
+            span.setOutputTokens(null);
+        }
+        if (!effectiveTier.atLeast(ObservabilityTier.ADMIN)) {
+            span.setHasInputMessages(null);
+            span.setHasReasoning(null);
         }
     }
 

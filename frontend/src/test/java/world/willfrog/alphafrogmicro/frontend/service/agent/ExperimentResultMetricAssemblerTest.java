@@ -98,7 +98,7 @@ class ExperimentResultMetricAssemblerTest {
     @Test
     void loadByRootsReturnsUnsignedWithoutCallingAgentWhenCallerHasNoUserId() {
         Map<String, ExperimentResultMetricAssembler.RootRunMetrics> metrics =
-                assembler.loadByRoots(new AgentAuthSupport.AgentAuthContext(null, null, false, false),
+                assembler.loadByRoots(new AgentAuthSupport.AgentAuthContext(null, null, false, false, null),
                         List.of("r1"));
 
         assertEquals(1, metrics.size());
@@ -109,7 +109,7 @@ class ExperimentResultMetricAssemblerTest {
     private static AgentAuthSupport.AgentAuthContext caller(String userId, boolean admin) {
         User user = new User();
         user.setUserId(Long.parseLong(userId.replaceAll("[^0-9]", "1")));
-        return new AgentAuthSupport.AgentAuthContext(user, userId, admin, true);
+        return new AgentAuthSupport.AgentAuthContext(user, userId, admin, true, null);
     }
 
     private static AgentRunMetricsItem foundItem(

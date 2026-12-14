@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.service.AgentSseService;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
@@ -33,7 +34,7 @@ class AgentSseControllerTest {
         controller.stream(authentication, "run-1", 7, "42");
 
         ArgumentCaptor<SseEmitter> emitterCaptor = ArgumentCaptor.forClass(SseEmitter.class);
-        verify(sseService).connect(eq("run-1"), eq("1127"), eq(false), eq(7), emitterCaptor.capture());
+        verify(sseService).connect(eq("run-1"), eq("1127"), eq(ObservabilityTier.BASIC), eq(7), emitterCaptor.capture());
     }
 
     @Test
@@ -50,7 +51,7 @@ class AgentSseControllerTest {
 
         controller.stream(authentication, "run-1", null, "42");
 
-        verify(sseService).connect(eq("run-1"), eq("1127"), eq(false), eq(42), any(SseEmitter.class));
+        verify(sseService).connect(eq("run-1"), eq("1127"), eq(ObservabilityTier.BASIC), eq(42), any(SseEmitter.class));
     }
 
     @Test
@@ -68,7 +69,7 @@ class AgentSseControllerTest {
 
         controller.stream(authentication, "run-1", 0, null);
 
-        verify(sseService).connect(eq("run-1"), eq("1"), eq(true), eq(0), any(SseEmitter.class));
+        verify(sseService).connect(eq("run-1"), eq("1"), eq(ObservabilityTier.ADMIN), eq(0), any(SseEmitter.class));
     }
 
     @Test

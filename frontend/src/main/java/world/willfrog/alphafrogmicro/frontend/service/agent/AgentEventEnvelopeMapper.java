@@ -2,6 +2,7 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunEventMessage;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunEventResponse;
 
@@ -30,6 +31,12 @@ public final class AgentEventEnvelopeMapper {
 
     public static AgentRunEventResponse fromEventMessage(ObjectMapper objectMapper,
                                                           AgentRunEventMessage event) {
+        return fromEventMessage(objectMapper, event, ObservabilityTier.BASIC);
+    }
+
+    public static AgentRunEventResponse fromEventMessage(ObjectMapper objectMapper,
+                                                          AgentRunEventMessage event,
+                                                          ObservabilityTier tier) {
         Long id = event.getId() > 0 ? event.getId() : null;
         String createdAt = emptyToNull(event.getCreatedAt());
         return new AgentRunEventResponse(
@@ -39,7 +46,7 @@ public final class AgentEventEnvelopeMapper {
                 event.getRunId(),
                 event.getSeq(),
                 event.getEventType(),
-                payloadFromJson(objectMapper, event.getPayloadJson(), event.getEventType()),
+                payloadFromJson(objectMapper, event.getPayloadJson(), event.getEventType(), tier),
                 createdAt,
                 createdAtEpochMs(createdAt),
                 true
@@ -48,6 +55,12 @@ public final class AgentEventEnvelopeMapper {
 
     public static AgentRunEventResponse fromRedisEnvelope(ObjectMapper objectMapper,
                                                            String envelopeJson) {
+        return fromRedisEnvelope(objectMapper, envelopeJson, ObservabilityTier.BASIC);
+    }
+
+    public static AgentRunEventResponse fromRedisEnvelope(ObjectMapper objectMapper,
+                                                           String envelopeJson,
+                                                           ObservabilityTier tier) {
         Map<String, Object> envelope;
         try {
             envelope = objectMapper.readValue(envelopeJson, MAP_TYPE);
@@ -62,8 +75,8 @@ public final class AgentEventEnvelopeMapper {
         String createdAt = emptyToNull(stringValue(envelope.get("createdAt")));
         String eventType = stringValue(envelope.get("eventType"));
         Map<String, Object> payload = envelope.containsKey("payload")
-                ? payloadFromValue(envelope.get("payload"), eventType)
-                : payloadFromJson(objectMapper, stringValue(envelope.get("payloadJson")), eventType);
+                ? payloadFromValue(envelope.get("payload"), eventType, tier)
+                : payloadFromJson(objectMapper, stringValue(envelope.get("payloadJson")), eventType, tier);
         return new AgentRunEventResponse(
                 SCHEMA_VERSION,
                 EVENT_TYPE,
@@ -79,15 +92,20 @@ public final class AgentEventEnvelopeMapper {
     }
 
     public static Map<String, Object> payloadFromJson(ObjectMapper objectMapper, String json) {
-        return payloadFromJson(objectMapper, json, null);
+        return payloadFromJson(objectMapper, json, null, ObservabilityTier.BASIC);
     }
 
     private static Map<String, Object> payloadFromJson(ObjectMapper objectMapper, String json, String eventType) {
+        return payloadFromJson(objectMapper, json, eventType, ObservabilityTier.BASIC);
+    }
+
+    private static Map<String, Object> payloadFromJson(ObjectMapper objectMapper, String json, String eventType,
+                                                       ObservabilityTier tier) {
         if (json == null || json.isBlank()) {
             return new LinkedHashMap<>();
         }
         try {
-            return payloadFromValue(objectMapper.readValue(json, Object.class), eventType);
+            return payloadFromValue(objectMapper.readValue(json, Object.class), eventType, tier);
         } catch (Exception ignored) {
             Map<String, Object> invalid = new LinkedHashMap<>();
             invalid.put("value", INVALID_JSON_VALUE);
@@ -96,14 +114,18 @@ public final class AgentEventEnvelopeMapper {
     }
 
     public static Map<String, Object> payloadFromValue(Object value) {
-        return payloadFromValue(value, null);
+        return payloadFromValue(value, null, ObservabilityTier.BASIC);
     }
 
     private static Map<String, Object> payloadFromValue(Object value, String eventType) {
+        return payloadFromValue(value, eventType, ObservabilityTier.BASIC);
+    }
+
+    private static Map<String, Object> payloadFromValue(Object value, String eventType, ObservabilityTier tier) {
         if (value == null) {
             return new LinkedHashMap<>();
         }
-        Object safe = AgentExternalObservabilityMapper.sanitizeDependencyEvent(value, eventType);
+        Object safe = AgentExternalObservabilityMapper.sanitizeDependencyEvent(value, eventType, tier);
         if (safe instanceof Map<?, ?> map) {
             Map<String, Object> result = new LinkedHashMap<>();
             map.forEach((key, item) -> result.put(String.valueOf(key), item));
