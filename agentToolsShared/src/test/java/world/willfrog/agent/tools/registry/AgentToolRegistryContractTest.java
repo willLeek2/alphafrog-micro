@@ -2,9 +2,12 @@ package world.willfrog.agent.tools.registry;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -332,5 +335,141 @@ class AgentToolRegistryContractTest {
         assertEquals(Set.of(), AgentToolRegistry.namesCreditExempt());
         assertEquals(false, AgentToolRegistry.require("getStockDaily").creditExempt());
         assertEquals(false, AgentToolRegistry.require("searchWeb").creditExempt());
+    }
+
+    @Test
+    void everyDeclaration_hasNonBlankDisplayNameAndMatchesFrozenTable() {
+        Map<String, String> expected = Map.ofEntries(
+                Map.entry("getStockInfo", "股票基本信息"),
+                Map.entry("getStockDaily", "股票历史日线"),
+                Map.entry("getStockSwIndustryInfo", "申万行业归属"),
+                Map.entry("searchStock", "股票代码检索"),
+                Map.entry("searchFund", "基金代码检索"),
+                Map.entry("getIndexInfo", "指数基本信息"),
+                Map.entry("getIndexDaily", "指数历史日线"),
+                Map.entry("searchIndex", "指数代码检索"),
+                Map.entry("searchAssetInfo", "资产代码检索"),
+                Map.entry("getTradingDaysSummary", "交易日概览"),
+                Map.entry("isTradingDay", "交易日判断"),
+                Map.entry("getExchangeAssetDaily", "场内资产日线"),
+                Map.entry("getOffExchangeAssetDaily", "场外基金净值"),
+                Map.entry("getEtfAdj", "ETF 复权因子"),
+                Map.entry("getListedAssetShareSize", "上市资产份额"),
+                Map.entry("getFinancialReport", "查询财务报表"),
+                Map.entry("getSpecialAssetDaily", "特殊资产日线"),
+                Map.entry("ragSearch", "知识库检索"),
+                Map.entry("loadDocument", "读取文档原文"),
+                Map.entry("searchWeb", "网页搜索"),
+                Map.entry("executePython", "Python 计算与绘图"),
+                Map.entry("queryDataset", "数据集 SQL 统计"),
+                Map.entry("queryMarketDb", "行情库只读查表"),
+                Map.entry("resolveFinanceMethods", "金融方法匹配"),
+                Map.entry("loadToolGuide", "加载工具指南"),
+                Map.entry("rereadToolResult", "重读工具结果"),
+                Map.entry("listMyData", "查看我的数据"),
+                Map.entry("promoteDatasetToPlatform", "数据集转存平台"),
+                Map.entry("spawnSubAgent", "派发子任务"),
+                Map.entry("waitForSubAgent", "等待子任务")
+        );
+        assertEquals(30, expected.size(), "冻结表应覆盖 30 个内置工具");
+        assertEquals(AgentToolRegistry.declaredToolNames(), expected.keySet(), "冻结表工具名应与声明面一致");
+
+        Set<String> seenDisplayNames = new java.util.HashSet<>();
+        for (AgentToolRegistry.ToolDeclaration declaration : AgentToolRegistry.all()) {
+            String displayName = declaration.displayName();
+            assertTrue(displayName != null && !displayName.isBlank(),
+                    declaration.name() + " 的中文短名不可为空");
+            assertEquals(expected.get(declaration.name()), displayName,
+                    declaration.name() + " 的中文短名必须与冻结表逐字一致");
+            assertTrue(seenDisplayNames.add(displayName),
+                    "中文短名不可重复: " + declaration.name() + " -> " + displayName);
+            assertEquals(displayName, AgentToolRegistry.displayName(declaration.name()));
+            assertEquals(displayName, AgentToolRegistry.findDisplayName(declaration.name()).orElse(null));
+        }
+        assertEquals(30, seenDisplayNames.size(), "30 个内置工具应各有不同的中文短名");
+    }
+
+    @Test
+    void displayName_lookupReturnsFrozenNames() {
+        assertEquals("网页搜索", AgentToolRegistry.displayName("searchWeb"));
+        assertEquals("股票历史日线", AgentToolRegistry.displayName("getStockDaily"));
+        assertNull(AgentToolRegistry.displayName("nonExistentTool"), "未登记工具返回 null");
+        assertNull(AgentToolRegistry.displayName(null), "空参数返回 null");
+        assertNull(AgentToolRegistry.displayName("   "), "空白参数返回 null");
+        assertTrue(AgentToolRegistry.findDisplayName("nonExistentTool").isEmpty());
+        assertTrue(AgentToolRegistry.findDisplayName(null).isEmpty());
+    }
+
+    @Test
+    void oldConstructors_defaultDisplayNameIsNull() {
+        AgentToolRegistry.ToolDeclaration declaration = new AgentToolRegistry.ToolDeclaration(
+                "syntheticOldCtorDisplay",
+                AgentToolRegistry.Domain.META,
+                AgentToolRegistry.CapabilityGate.NONE,
+                AgentToolRegistry.Compression.ELIGIBLE,
+                null,
+                AgentToolRegistry.CacheFamily.NONE,
+                Set.of(),
+                AgentToolRegistry.BatchCountKeys.NONE,
+                AgentToolRegistry.CanonicalSpec.NONE,
+                "SyntheticTools");
+        assertNull(declaration.displayName(), "旧构造器未配置中文短名时应为 null");
+    }
+
+    @Test
+    void withDisplayName_setsNameAndPreservesOtherFields() {
+        AgentToolRegistry.ToolDeclaration base = new AgentToolRegistry.ToolDeclaration(
+                "syntheticWithDisplay",
+                AgentToolRegistry.Domain.META,
+                AgentToolRegistry.CapabilityGate.NONE,
+                AgentToolRegistry.Compression.ELIGIBLE,
+                null,
+                AgentToolRegistry.CacheFamily.INFO,
+                Set.of(AgentToolRegistry.ParallelGroup.SEARCH),
+                AgentToolRegistry.BatchCountKeys.QUERY,
+                AgentToolRegistry.CanonicalSpec.NONE,
+                "SyntheticTools",
+                Set.of(AgentToolRegistry.Dependency.MARKET_STOCK))
+                .withRepeatGuarded(true)
+                .withRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY);
+        AgentToolRegistry.ToolDeclaration renamed = base.withDisplayName("  合成工具  ");
+        assertEquals("合成工具", renamed.displayName(), "中文短名应去掉首尾空白");
+        assertEquals(base.name(), renamed.name());
+        assertEquals(base.domain(), renamed.domain());
+        assertEquals(base.capabilityGate(), renamed.capabilityGate());
+        assertEquals(base.compression(), renamed.compression());
+        assertEquals(base.compressionExemptionReason(), renamed.compressionExemptionReason());
+        assertEquals(base.cacheFamily(), renamed.cacheFamily());
+        assertEquals(base.parallelGroups(), renamed.parallelGroups());
+        assertEquals(base.batchCountKeys(), renamed.batchCountKeys());
+        assertEquals(base.canonicalSpec(), renamed.canonicalSpec());
+        assertEquals(base.beanClassName(), renamed.beanClassName());
+        assertEquals(base.dependencies(), renamed.dependencies());
+        assertEquals(base.executionMode(), renamed.executionMode());
+        assertEquals(base.jobKind(), renamed.jobKind());
+        assertEquals(base.concurrencyThrottled(), renamed.concurrencyThrottled());
+        assertEquals(base.repeatGuarded(), renamed.repeatGuarded());
+        assertEquals(base.retrySafety(), renamed.retrySafety());
+        assertEquals(base.creditRule(), renamed.creditRule());
+        assertEquals(base.weightLimitExempt(), renamed.weightLimitExempt());
+        assertEquals(base.creditExempt(), renamed.creditExempt());
+        assertFalse(renamed.displayName().isBlank());
+        assertNull(base.withDisplayName("   ").displayName(), "纯空白中文短名按 null 处理");
+        assertNull(base.withDisplayName(null).displayName());
+
+        AgentToolRegistry.ToolDeclaration direct = new AgentToolRegistry.ToolDeclaration(
+                "syntheticDirectDisplay",
+                AgentToolRegistry.Domain.META,
+                AgentToolRegistry.CapabilityGate.NONE,
+                AgentToolRegistry.Compression.ELIGIBLE,
+                null,
+                AgentToolRegistry.CacheFamily.NONE,
+                Set.of(),
+                AgentToolRegistry.BatchCountKeys.NONE,
+                AgentToolRegistry.CanonicalSpec.NONE,
+                "SyntheticTools",
+                Set.of(),
+                "直接中文名");
+        assertEquals("直接中文名", direct.displayName(), "带中文短名的兼容构造器应生效");
     }
 }

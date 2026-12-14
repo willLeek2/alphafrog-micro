@@ -437,4 +437,52 @@ class ToolRouterToolExecutorTest {
         verify(toolRouter).invokeWithMeta(eq("getStockInfo"), anyMap());
         verify(treeBudget, never()).releasePerTool(eq("run-123"), eq("searchWeb"), anyString());
     }
+
+    @Test
+    void searchWebEventsCarryChineseDisplayNameAndSummary() {
+        AgentContext.setPhase("dual_pool_node_execution");
+        AgentContext.setStage("todo_execution");
+        ToolExecutionRequest request = ToolExecutionRequest.builder()
+                .id("tool-call-search")
+                .name("searchWeb")
+                .arguments("{\"query\":\"新能源汽车产业链\"}")
+                .build();
+        when(toolRouter.invokeWithMeta(eq("searchWeb"), anyMap())).thenReturn(
+                ToolRouter.ToolInvocationResult.builder()
+                        .output("{\"ok\":true,\"data\":{\"hits\":[{},{},{}]}}")
+                        .success(true).durationMs(50L).executed(true).build());
+
+        executor.executeWithResult(request, null);
+
+        ArgumentCaptor<Map<String, Object>> started = ArgumentCaptor.forClass(Map.class);
+        verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_STARTED"), started.capture());
+        assertEquals("网页搜索", started.getValue().get("tool_display_name"));
+        assertEquals("正在搜索「新能源汽车产业链」", started.getValue().get("display_summary"));
+
+        ArgumentCaptor<Map<String, Object>> finished = ArgumentCaptor.forClass(Map.class);
+        verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"), finished.capture());
+        assertEquals("网页搜索", finished.getValue().get("tool_display_name"));
+        assertEquals("网页搜索「新能源汽车产业链」，命中 3 条外部资讯",
+                finished.getValue().get("display_summary"));
+    }
+
+    @Test
+    void budgetExceededFinishedEventCarriesZeroCreditsAndBudgetSummary() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        when(treeBudget.tryConsumePerTool(eq("run-123"), eq("searchWeb"), anyString()))
+                .thenReturn(PerToolCallBudgetStore.Decision.EXCEEDED);
+        ToolRouterToolExecutor budgeted = new ToolRouterToolExecutor(toolRouter, objectMapper, eventService,
+                new LangchainToolConcurrencyThrottle(false, 20, 60), pythonSandboxDispatchStore, null, treeBudget);
+
+        budgeted.executeWithResult(
+                ToolExecutionRequest.builder().id("c-budget").name("searchWeb").arguments("{\"query\":\"q\"}").build(),
+                null);
+
+        ArgumentCaptor<Map<String, Object>> finished = ArgumentCaptor.forClass(Map.class);
+        verify(eventService).append(eq("run-123"), eq("user-456"), eq("TOOL_CALL_FINISHED"), finished.capture());
+        Map<String, Object> payload = finished.getValue();
+        assertEquals("网页搜索", payload.get("tool_display_name"));
+        assertEquals("单个工具的调用次数上限已用满，已跳过", payload.get("display_summary"));
+        assertEquals(0, payload.get("creditsConsumed"));
+    }
 }

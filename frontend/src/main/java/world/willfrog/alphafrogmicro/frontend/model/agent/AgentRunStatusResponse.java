@@ -18,6 +18,7 @@ public record AgentRunStatusResponse(
         Integer lastSeq,
         Long startedAtMs,
         Long completedAtMs,
-        Long elapsedMs
+        Long elapsedMs,
+        String planningMode
 ) {
 }

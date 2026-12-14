@@ -8,7 +8,12 @@ import dev.langchain4j.service.tool.ToolExecutionResult;
 import dev.langchain4j.service.tool.ToolExecutor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.display.RuleBasedToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryContext;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryResult;
 import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
@@ -54,6 +59,9 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
     };
 
+    private static final RuleBasedToolDisplaySummaryGenerator DISPLAY_SUMMARY_GENERATOR =
+            new RuleBasedToolDisplaySummaryGenerator();
+
     private final ToolRouter toolRouter;
     private final ObjectMapper objectMapper;
     private final AgentRunEventService agentEventService;
@@ -61,6 +69,10 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
     private final ToolJobDispatchStore pythonSandboxDispatchStore;
     private final ToolExecutorPromptPreparation promptPreparation;
     private final RootTreeCallBudget rootTreeCallBudget;
+
+    /** 可替换的工具展示摘要生成器；未注入时退回纯规则实现。 */
+    @Autowired(required = false)
+    private ToolDisplaySummaryGenerator toolDisplaySummaryGenerator;
 
     /** 兼容构造不带提示词正文准备组件：重复调用、数据集与预算建议退化为工具自身文本。 */
     public ToolRouterToolExecutor(ToolRouter toolRouter, ObjectMapper objectMapper,
@@ -408,6 +420,21 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      * @param toolName   工具名
      * @param arguments  解析后的参数映射
      */
+    private ToolDisplaySummaryResult generateDisplay(ToolDisplaySummaryContext context) {
+        ToolDisplaySummaryGenerator generator = toolDisplaySummaryGenerator != null
+                ? toolDisplaySummaryGenerator : DISPLAY_SUMMARY_GENERATOR;
+        ToolDisplaySummaryResult display = null;
+        try {
+            display = generator.generate(context);
+        } catch (RuntimeException e) {
+            log.warn("工具展示摘要生成失败，已回退规则摘要: tool={}, error={}", context.toolName(), e.getMessage());
+        }
+        if (display == null) {
+            display = DISPLAY_SUMMARY_GENERATOR.generate(context);
+        }
+        return display == null ? new ToolDisplaySummaryResult(null, null) : display;
+    }
+
     private void emitToolCallStarted(String toolCallId, String toolName, Map<String, Object> arguments) {
         String runId = AgentContext.getRunId();
         String userId = AgentContext.getUserId();
@@ -419,6 +446,14 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         payload.put("tool_call_id", toolCallId);
         payload.put("tool_name", toolName);
         payload.put("arguments", arguments);
+        ToolDisplaySummaryResult display = generateDisplay(
+                ToolDisplaySummaryContext.forStart(toolName, AgentToolRegistry.displayName(toolName), arguments));
+        if (display.displayName() != null) {
+            payload.put("tool_display_name", display.displayName());
+        }
+        if (display.displaySummary() != null) {
+            payload.put("display_summary", display.displaySummary());
+        }
         String phase = AgentContext.getPhase();
         if (phase != null && !phase.isBlank()) {
             payload.put("phase", phase);
@@ -462,6 +497,18 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         payload.put("tool_call_id", toolCallId);
         payload.put("tool_name", toolName);
         payload.put("arguments", arguments);
+        boolean budgetExceeded = isToolCallBudgetExceeded(output);
+        ToolDisplaySummaryResult display = generateDisplay(
+                ToolDisplaySummaryContext.forFinish(
+                        toolName, AgentToolRegistry.displayName(toolName), arguments, output,
+                        success, throttleRejected, budgetExceeded, null,
+                        success ? null : output, durationMs));
+        if (display.displayName() != null) {
+            payload.put("tool_display_name", display.displayName());
+        }
+        if (display.displaySummary() != null) {
+            payload.put("display_summary", display.displaySummary());
+        }
         payload.put("success", success);
         payload.put("result_preview", preview(output));
         payload.put("duration_ms", durationMs);

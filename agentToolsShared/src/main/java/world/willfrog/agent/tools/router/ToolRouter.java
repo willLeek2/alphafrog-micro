@@ -14,6 +14,11 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StressTestProperties;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.display.RuleBasedToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryContext;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryResult;
+import world.willfrog.agent.platform.display.ToolSummaryRefinerCoordinator;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.agent.platform.dataanalysis.ExternalToolJobPendingException;
 import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
@@ -197,6 +202,17 @@ public class ToolRouter {
 
     @Autowired(required = false)
     private ToolRouterPromptPreparation promptPreparation;
+
+    /** 工具中文短名与单行摘要生成器；未注入时退回纯规则实现。 */
+    @Autowired(required = false)
+    private ToolDisplaySummaryGenerator toolDisplaySummaryGenerator;
+
+    /** 异步摘要润色协调器；默认开关关闭时不产生任何后台调用。 */
+    @Autowired(required = false)
+    private ToolSummaryRefinerCoordinator toolSummaryRefinerCoordinator;
+
+    private static final ToolDisplaySummaryGenerator FALLBACK_SUMMARY_GENERATOR =
+            new RuleBasedToolDisplaySummaryGenerator();
 
     /**
      * 工具调用主入口：执行预算检查、故障注入、缓存路由、观测记录的完整流程。
@@ -1083,6 +1099,19 @@ public class ToolRouter {
      * {@link AgentContext}。这样同一次工具调用的 SSE event 与 observability trace 可以对齐；
      * 后续前端调用 {@code /tool-calls/{toolCallId}/detail} 时才能命中同一条安全详情。</p>
      */
+    private static ToolDisplaySummaryResult generateSummarySafely(ToolDisplaySummaryGenerator generator,
+                                                                  ToolDisplaySummaryContext context) {
+        if (generator == null) {
+            return null;
+        }
+        try {
+            return generator.generate(context);
+        } catch (RuntimeException e) {
+            log.warn("工具展示摘要生成失败，已回退规则摘要: tool={}, error={}", context.toolName(), e.getMessage());
+            return null;
+        }
+    }
+
     private void recordObservability(String toolName,
                                      Map<String, Object> params,
                                      String result,
@@ -1094,7 +1123,22 @@ public class ToolRouter {
             return;
         }
         String phase = AgentContext.getPhase();
-        observabilityService.recordToolCall(
+        String displayName = AgentToolRegistry.displayName(toolName);
+        ToolDisplaySummaryGenerator generator = toolDisplaySummaryGenerator != null
+                ? toolDisplaySummaryGenerator : FALLBACK_SUMMARY_GENERATOR;
+        ToolDisplaySummaryContext summaryContext = ToolDisplaySummaryContext.forFinish(
+                toolName, displayName, params, result, success, false, false,
+                null, success ? null : result, durationMs);
+        ToolDisplaySummaryResult summary = generateSummarySafely(generator, summaryContext);
+        if (summary == null) {
+            summary = generateSummarySafely(FALLBACK_SUMMARY_GENERATOR, summaryContext);
+        }
+        if (summary == null) {
+            summary = new ToolDisplaySummaryResult(displayName, null);
+        }
+        String effectiveDisplayName = summary.displayName() != null
+                ? summary.displayName() : displayName;
+        String traceId = observabilityService.recordToolCall(
                 runId,
                 phase,
                 toolName,
@@ -1108,8 +1152,13 @@ public class ToolRouter {
                 cacheMeta == null ? "" : cacheMeta.getSource(),
                 cacheMeta == null ? -1L : cacheMeta.getTtlRemainingMs(),
                 cacheMeta == null ? 0L : cacheMeta.getEstimatedSavedDurationMs(),
-                success ? null : result
+                success ? null : result,
+                effectiveDisplayName,
+                summary.displaySummary()
         );
+        if (traceId != null && toolSummaryRefinerCoordinator != null) {
+            toolSummaryRefinerCoordinator.refineAsync(runId, traceId, summaryContext, summary);
+        }
     }
 
     /**

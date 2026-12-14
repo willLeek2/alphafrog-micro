@@ -1119,6 +1119,24 @@ public class AgentRunEventService {
         };
     }
 
+    /**
+     * 只经 Redis 内存实时通道广播一条事件，不写 PostgreSQL、不占用持久化事件序号。
+     *
+     * <p>事件序号固定为 0，经网关映射后自动带 {@code durable=false} 与 {@code id=null}，
+     * 不会出现在 {@code /events} 回放中，也不会推进 {@code lastSeq}。</p>
+     *
+     * @param runId     任务 ID
+     * @param eventType 事件类型，例如 {@code ANSWER_DELTA}
+     * @param payload   事件载荷（Map 或已序列化的 JSON 字符串）
+     */
+    public void publishLiveOnly(String runId, String eventType, Object payload) {
+        if (runId == null || runId.isBlank() || eventType == null || eventType.isBlank()) {
+            return;
+        }
+        String payloadJson = payload instanceof String ? (String) payload : writeJson(payload);
+        publishLiveEvent(runId, 0, eventType, payloadJson, OffsetDateTime.now());
+    }
+
     private void publishLiveEvent(String runId,
                                   int seq,
                                   String eventType,

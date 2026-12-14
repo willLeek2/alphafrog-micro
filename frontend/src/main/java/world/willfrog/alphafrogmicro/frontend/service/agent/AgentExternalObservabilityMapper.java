@@ -2,6 +2,7 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.platform.capability.ObservabilityTier;
+import world.willfrog.agent.platform.display.CredentialRedactor;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -9,7 +10,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 /**
  * D19 frontend 出站安全边界。
@@ -104,7 +104,8 @@ public final class AgentExternalObservabilityMapper {
             "todoid", "toolname", "dependencyid", "dependencylabel", "status", "basis", "reason");
     private static final Set<String> DEPENDENCY_RESULT_TEXT_KEYS = Set.of(
             "source", "todoid", "nodeid", "groupid", "memberid", "memberidentity", "toolname", "toolcallid",
-            "operationid", "memberstate", "taskstatus", "errorcode", "taskid");
+            "operationid", "memberstate", "taskstatus", "errorcode", "taskid",
+            "tooldisplayname", "displaysummary");
     private static final Set<String> DEPENDENCY_RESULT_NUMBER_KEYS = Set.of(
             "plangeneration", "nodeattempt", "segmentsequence", "modelturn", "attempt", "eventseq",
             "contextversion", "runcontrolversion");
@@ -120,34 +121,6 @@ public final class AgentExternalObservabilityMapper {
             "token", "accesstoken", "refreshtoken", "authtoken", "bearertoken", "idtoken", "sessiontoken",
             "privatekey"
     );
-    private static final Pattern BEARER_VALUE = Pattern.compile("(?i)(bearer\\s+)[A-Za-z0-9._\\-+/=]+");
-    private static final Pattern BASIC_VALUE = Pattern.compile("(?i)(basic\\s+)[A-Za-z0-9._\\-+/=]+");
-    private static final String SECRET_KEY_PATTERN =
-            "(?:api[_-]?key|x[_-]?api[_-]?key|openai[_-]?api[_-]?key|access[_-]?key"
-                    + "|secret|client[_-]?secret|password|passwd|credential|credentials|authorization"
-                    + "|proxy[_-]?authorization|token|access[_-]?token|refresh[_-]?token|auth[_-]?token"
-                    + "|x[_-]?auth[_-]?token|bearer[_-]?token|id[_-]?token|session[_-]?token"
-                    + "|private[_-]?key|csrf[_-]?token)";
-    /** Header values are line scoped: never leave a second cookie/header token visible. */
-    private static final Pattern SENSITIVE_HEADER_VALUE = Pattern.compile(
-            "(?i)(\\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token)"
-                    + "\\s*:\\s*)[^\\r\\n]*");
-    /** Quoted assignments accept whitespace and punctuation inside the secret value. */
-    private static final Pattern DOUBLE_QUOTED_SECRET_ASSIGNMENT = Pattern.compile(
-            "(?i)([\"']?" + SECRET_KEY_PATTERN + "[\"']?\\s*[:=]\\s*\")((?:\\\\.|[^\"])*)\"");
-    private static final Pattern SINGLE_QUOTED_SECRET_ASSIGNMENT = Pattern.compile(
-            "(?i)([\"']?" + SECRET_KEY_PATTERN + "[\"']?\\s*[:=]\\s*')((?:\\\\.|[^'])*)'");
-    /** Unquoted form/query assignments consume the whole value up to a real field delimiter. */
-    private static final Pattern UNQUOTED_SECRET_ASSIGNMENT = Pattern.compile(
-            "(?i)([\"']?" + SECRET_KEY_PATTERN + "[\"']?\\s*[:=]\\s*)(?![\"'])[^&;,\\r\\n]*");
-    private static final Pattern URL_SECRET_PARAM = Pattern.compile(
-            "(?i)([?&][^=&\\s]*(?:api_?key|secret|password|access_?token|token|key)[^=]*=)[^&#\\s]+");
-    private static final Pattern CREDENTIAL_SHAPED = Pattern.compile(
-            "(?i)\\b(sk|ak|pk|rk|ghp|xox[baprs]|ya29)_[A-Za-z0-9._\\-]{12,}\\b"
-                    + "|\\bsk-[A-Za-z0-9._\\-]{12,}\\b"
-                    + "|\\bAKIA[0-9A-Z]{16}\\b"
-                    + "|\\bAIza[0-9A-Za-z_\\-]{20,}\\b"
-                    + "|\\bgithub_pat_[A-Za-z0-9_]{20,}\\b");
 
     private AgentExternalObservabilityMapper() {
     }
@@ -613,16 +586,7 @@ public final class AgentExternalObservabilityMapper {
     }
 
     private static String scrubString(String text) {
-        if (text == null || text.isBlank()) {
-            return text;
-        }
-        String out = BEARER_VALUE.matcher(text).replaceAll("$1" + REDACTION_TEXT);
-        out = BASIC_VALUE.matcher(out).replaceAll("$1" + REDACTION_TEXT);
-        out = SENSITIVE_HEADER_VALUE.matcher(out).replaceAll("$1" + REDACTION_TEXT);
-        out = DOUBLE_QUOTED_SECRET_ASSIGNMENT.matcher(out).replaceAll("$1" + REDACTION_TEXT + "\"");
-        out = SINGLE_QUOTED_SECRET_ASSIGNMENT.matcher(out).replaceAll("$1" + REDACTION_TEXT + "'");
-        out = UNQUOTED_SECRET_ASSIGNMENT.matcher(out).replaceAll("$1" + REDACTION_TEXT);
-        out = URL_SECRET_PARAM.matcher(out).replaceAll("$1" + REDACTION_TEXT);
-        return CREDENTIAL_SHAPED.matcher(out).replaceAll(REDACTION_TEXT);
+        // 与核心层工具摘要/正文流共用同一组脱敏正则；保留首尾空白，不做 trim。
+        return CredentialRedactor.scrub(text);
     }
 }

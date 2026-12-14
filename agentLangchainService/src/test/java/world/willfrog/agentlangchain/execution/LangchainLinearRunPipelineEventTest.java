@@ -72,6 +72,26 @@ class LangchainLinearRunPipelineEventTest {
                 .containsEntry("failure_metadata", metadata);
     }
 
+    @Test
+    void executionStartedCarriesPlanningModeAndWorkflow() {
+        AgentRunEventService eventService = mock(AgentRunEventService.class);
+        LangchainLinearRunPipelineImpl pipeline = pipeline(eventService);
+        world.willfrog.agent.platform.entity.AgentRun run = new world.willfrog.agent.platform.entity.AgentRun();
+        run.setId("run-1");
+        run.setUserId("user-1");
+        run.setRestartAttempt(0);
+
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                pipeline, "emitExecutionStarted", run);
+
+        ArgumentCaptor<Object> payload = ArgumentCaptor.forClass(Object.class);
+        verify(eventService).append(eq("run-1"), eq("user-1"), eq("EXECUTION_STARTED"), payload.capture());
+        assertThat(asPayload(payload.getValue()))
+                .containsEntry("planning_mode", "planned")
+                .containsEntry("workflow", "pending_plan")
+                .containsEntry("run_id", "run-1");
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> asPayload(Object payload) {
         return (Map<String, Object>) payload;

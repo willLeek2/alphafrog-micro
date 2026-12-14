@@ -1079,6 +1079,26 @@ class AgentControllerTest {
     }
 
     @Test
+    void traceListExposesScrubbedToolDisplayFields() {
+        setNonAdmin();
+        String observability = """
+                {"summary":{"llmCalls":0,"toolCalls":1},"diagnostics":{"llmTraces":[],
+                  "toolTraces":[{"traceId":"tool-1","toolName":"searchWeb","success":true,
+                    "toolDisplayName":"网页搜索","displaySummary":"网页搜索「新能源」，命中 2 条外部资讯"}]}}
+                """;
+        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
+                AgentRunResultMessage.newBuilder().setObservabilityJson(observability).build());
+
+        var response = controller.traces(authentication, "run-1", "", "", 0, 100);
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        var toolSpan = response.getData().spans().stream()
+                .filter(span -> "tool".equals(span.getType())).findFirst().orElseThrow();
+        assertEquals("网页搜索", toolSpan.getDisplayName());
+        assertEquals("网页搜索「新能源」，命中 2 条外部资讯", toolSpan.getDisplaySummary());
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void nonAdminResultAndRunSnapshotStripNestedObservabilityAndRawCompletedOutputs() {
         setNonAdmin();
@@ -1188,6 +1208,20 @@ class AgentControllerTest {
         assertEquals("EXPIRED", response.getData().status());
         assertEquals(2, response.getData().eventCount());
         assertEquals(7, response.getData().lastSeq());
+    }
+
+    @Test
+    void statusExposesPlanningModeFromProto() {
+        when(agentDubboService.getStatus(any())).thenReturn(
+                AgentRunStatusMessage.newBuilder().setId("run-1").setStatus("EXECUTING")
+                        .setPlanningMode("planned").build());
+        when(agentDubboService.listEvents(any(ListAgentRunEventsRequest.class))).thenReturn(
+                ListAgentRunEventsResponse.newBuilder().build());
+
+        var response = controller.status(authentication, "run-1");
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        assertEquals("planned", response.getData().planningMode());
     }
 
     @Test

@@ -235,6 +235,7 @@ message AgentRunStatusMessage {
   int64 elapsed_ms = 15;
   string observability_summary_json = 16;
   bool observability_full_available = 17;
+  string planning_mode = 18;
 }
 
 // 仅供沙箱网关在取得 Run 关联的持久资源前回查。请求不接受用户或模型提供的

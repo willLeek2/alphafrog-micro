@@ -110,6 +110,24 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
 
 
     @Test
+    void publishLiveOnly_usesSeqZeroAndRedisOnlyWithoutDatabaseWrite() throws Exception {
+        service.publishLiveOnly("r1", "ANSWER_DELTA", Map.of("delta", "你好"));
+
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(redisTemplate).convertAndSend(eq("agent:events:r1"), payloadCaptor.capture());
+        Map<?, ?> envelope = objectMapper.readValue(payloadCaptor.getValue(), Map.class);
+        assertEquals("r1", envelope.get("runId"));
+        assertEquals(0, ((Number) envelope.get("seq")).intValue());
+        assertEquals("ANSWER_DELTA", envelope.get("eventType"));
+        assertTrue(String.valueOf(envelope.get("payloadJson")).contains("你好"));
+
+        verify(redisTemplate, never()).opsForValue();
+        verify(eventRedisStore, never()).append(any());
+        verify(eventMapper, never()).insert(any());
+        verify(runMapper, never()).findByIdAndUser(anyString(), anyString());
+    }
+
+    @Test
     void append_shouldNotFailWhenLivePublishFails() {
         AgentRun run = run("r1", "u1");
         when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(run);
