@@ -301,6 +301,23 @@ class AgentLangchainRunServiceTest {
     }
 
     @Test
+    void endpointNameWithoutPermissionThrowsAgentPermissionDenied() {
+        when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                runService.createRun(CreateAgentRunRequest.newBuilder()
+                        .setUserId("u1")
+                        .setMessage("custom")
+                        .setEndpointName("openrouter")
+                        .setModelName("deepseek/deepseek-v4.1-flash-1017")
+                        .build()));
+        assertTrue(thrown.deniedFields().contains("endpointName"));
+        assertTrue(thrown.deniedFields().contains("modelName"));
+        verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
+                anyString(), anyBoolean(), anyBoolean(), any());
+    }
+
+    @Test
     void debugModeWithoutPermissionThrowsAgentPermissionDenied() {
         when(eventServiceProvider.getIfAvailable()).thenReturn(eventService);
         AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->

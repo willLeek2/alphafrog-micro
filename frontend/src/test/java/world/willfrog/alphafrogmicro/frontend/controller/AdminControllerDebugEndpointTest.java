@@ -9,6 +9,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.bind.annotation.GetMapping;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.AdminAgentRun;
 import world.willfrog.alphafrogmicro.admin.idl.AdminService;
 import world.willfrog.alphafrogmicro.admin.idl.GetAdminAgentRunRequest;
@@ -42,12 +43,14 @@ class AdminControllerDebugEndpointTest {
     private AuthObservabilityManager authObservabilityManager;
     @Mock
     private AdminService adminService;
+    @Mock
+    private UserCapabilityResolver userCapabilityResolver;
 
     private AdminController controller;
 
     @BeforeEach
     void setUp() {
-        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager);
+        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager, userCapabilityResolver);
         ReflectionTestUtils.setField(controller, "adminService", adminService);
     }
 

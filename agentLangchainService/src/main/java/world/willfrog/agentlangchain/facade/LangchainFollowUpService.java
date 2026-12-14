@@ -235,11 +235,14 @@ public class LangchainFollowUpService {
 
     private void interceptFollowUpDebugParams(SendAgentMessageRequest request, UserCapabilities capabilities) {
         Map<String, Object> topLevel = new LinkedHashMap<>();
+        if (request.getDebugMode()) {
+            topLevel.put("debugMode", true);
+            topLevel.put("debug_mode", true);
+        }
         String contextOverride = request.getContextOverride();
         if (contextOverride != null && !contextOverride.isBlank()) {
+            topLevel.put("contextOverride", contextOverride);
             topLevel.put("context_override", contextOverride);
-            topLevel.put("debug_mode", true);
-            topLevel.put("debugMode", true);
         }
         List<String> denied = DebugParamInspector.deniedFields(capabilities, topLevel, Map.of());
         if (!denied.isEmpty()) {

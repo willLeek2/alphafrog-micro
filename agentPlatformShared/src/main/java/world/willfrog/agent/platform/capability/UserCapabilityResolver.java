@@ -63,15 +63,26 @@ public class UserCapabilityResolver {
                 : (template == null ? ObservabilityTier.BASIC : template.observabilityTier());
 
         boolean debug = template != null && template.allowDebug();
-        boolean allowStage = firstNonNull(overrides.allowStageConfigOverride(), debug);
-        boolean allowDebugMode = firstNonNull(overrides.allowDebugMode(), debug);
-        boolean allowCapture = firstNonNull(overrides.allowCaptureLlmRequests(), debug);
-        boolean allowPlanner = firstNonNull(overrides.allowPlannerCandidateCount(), debug);
-        boolean allowContext = firstNonNull(overrides.allowContextOverride(), debug);
-        boolean allowProvider = firstNonNull(overrides.allowCustomProvider(), debug);
-        boolean allowAdmin = firstNonNull(overrides.allowAdminDiagnostics(), debug);
+        boolean allowStage = firstNonNull(overrides.allowStageConfigOverride(),
+                firstNonNull(template == null ? null : template.allowStageConfigOverride(), debug));
+        boolean allowDebugMode = firstNonNull(overrides.allowDebugMode(),
+                firstNonNull(template == null ? null : template.allowDebugMode(), debug));
+        boolean allowCapture = firstNonNull(overrides.allowCaptureLlmRequests(),
+                firstNonNull(template == null ? null : template.allowCaptureLlmRequests(), debug));
+        boolean allowPlanner = firstNonNull(overrides.allowPlannerCandidateCount(),
+                firstNonNull(template == null ? null : template.allowPlannerCandidateCount(), debug));
+        boolean allowContext = firstNonNull(overrides.allowContextOverride(),
+                firstNonNull(template == null ? null : template.allowContextOverride(), debug));
+        boolean allowProvider = firstNonNull(overrides.allowCustomProvider(),
+                firstNonNull(template == null ? null : template.allowCustomProvider(), debug));
+        boolean allowAdmin = firstNonNull(overrides.allowAdminDiagnostics(),
+                firstNonNull(template == null ? null : template.allowAdminDiagnostics(), debug));
 
-        Set<String> denied = new LinkedHashSet<>(overrides.deniedTools());
+        Set<String> denied = new LinkedHashSet<>();
+        if (template != null && template.deniedTools() != null) {
+            denied.addAll(template.deniedTools());
+        }
+        denied.addAll(overrides.deniedTools());
         List<String> allowedTools = new ArrayList<>();
         List<String> deniedTools = new ArrayList<>();
         for (String tool : RoleCapabilityDefaults.PLATFORM_TOOLS) {
@@ -125,6 +136,17 @@ public class UserCapabilityResolver {
                 .allowCustomProvider(allowProvider)
                 .allowAdminDiagnostics(allowAdmin)
                 .build();
+    }
+
+    /**
+     * 当前生效目录里的业务角色编码，含配置中心新增的角色。管理员分配角色时对照这份名单。
+     */
+    public Set<String> knownRoleKeys() {
+        return Set.copyOf(loadCatalog().roles.keySet());
+    }
+
+    public boolean isKnownRoleKey(String roleKey) {
+        return roleKey != null && loadCatalog().roles.containsKey(roleKey);
     }
 
     public boolean isTestCaptureUser(String userId, String laneId) {
@@ -269,11 +291,48 @@ public class UserCapabilityResolver {
                 }
                 modelTiers = parsed;
             }
-            boolean allowDebug = existing != null && existing.allowDebug();
-            if (node.has("allowDebugMode")) {
-                allowDebug = node.get("allowDebugMode").asBoolean();
+            List<String> deniedTools = existing == null || existing.deniedTools() == null
+                    ? new ArrayList<>()
+                    : new ArrayList<>(existing.deniedTools());
+            JsonNode deniedNode = node.get("deniedTools");
+            if (deniedNode != null && deniedNode.isArray()) {
+                deniedTools = new ArrayList<>();
+                for (JsonNode item : deniedNode) {
+                    if (item.isTextual() && !item.asText().isBlank()) {
+                        deniedTools.add(item.asText());
+                    }
+                }
             }
-            return new RoleCapabilityDefaults.RoleTemplate(displayName, tier, overlays, modelTiers, allowDebug);
+            boolean fallbackDebug = existing != null && existing.allowDebug();
+            Boolean allowDebugMode = readBooleanOrDefault(node, "allowDebugMode",
+                    existing == null ? fallbackDebug : existing.allowDebugMode());
+            return new RoleCapabilityDefaults.RoleTemplate(
+                    displayName,
+                    tier,
+                    overlays,
+                    modelTiers,
+                    deniedTools,
+                    readBooleanOrDefault(node, "allowStageConfigOverride",
+                            existing == null ? fallbackDebug : existing.allowStageConfigOverride()),
+                    allowDebugMode,
+                    readBooleanOrDefault(node, "allowCaptureLlmRequests",
+                            existing == null ? fallbackDebug : existing.allowCaptureLlmRequests()),
+                    readBooleanOrDefault(node, "allowPlannerCandidateCount",
+                            existing == null ? fallbackDebug : existing.allowPlannerCandidateCount()),
+                    readBooleanOrDefault(node, "allowContextOverride",
+                            existing == null ? fallbackDebug : existing.allowContextOverride()),
+                    readBooleanOrDefault(node, "allowCustomProvider",
+                            existing == null ? fallbackDebug : existing.allowCustomProvider()),
+                    readBooleanOrDefault(node, "allowAdminDiagnostics",
+                            existing == null ? fallbackDebug : existing.allowAdminDiagnostics())
+            );
+        }
+
+        private static Boolean readBooleanOrDefault(JsonNode node, String field, Boolean fallback) {
+            if (node != null && node.has(field) && !node.get(field).isNull()) {
+                return node.get(field).asBoolean();
+            }
+            return fallback;
         }
 
         private static Set<String> readStringSet(JsonNode node) {

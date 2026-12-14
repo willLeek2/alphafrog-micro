@@ -28,6 +28,14 @@ class UserCapabilityResolverTest {
     }
 
     @Test
+    void knownRoleKeysIncludePresetRoles() {
+        assertTrue(resolver.isKnownRoleKey("general_research"));
+        assertTrue(resolver.isKnownRoleKey("strategy_backtest"));
+        assertFalse(resolver.isKnownRoleKey("not_a_role"));
+        assertTrue(resolver.knownRoleKeys().contains("periodic_indicator"));
+    }
+
+    @Test
     void defaultUserIsGeneralResearchAndHidesMarketDb() {
         User user = new User();
         user.setUserId(1L);

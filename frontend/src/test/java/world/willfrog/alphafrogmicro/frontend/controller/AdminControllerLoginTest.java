@@ -13,6 +13,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.util.ReflectionTestUtils;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.AdminLoginResponse;
 import world.willfrog.alphafrogmicro.admin.idl.AdminService;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
@@ -33,12 +34,14 @@ class AdminControllerLoginTest {
     private AuthObservabilityManager authObservabilityManager;
     @Mock
     private AdminService adminService;
+    @Mock
+    private UserCapabilityResolver userCapabilityResolver;
 
     private AdminController controller;
 
     @BeforeEach
     void setUp() {
-        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager);
+        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager, userCapabilityResolver);
         ReflectionTestUtils.setField(controller, "adminService", adminService);
     }
 

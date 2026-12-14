@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS alphafrog_agent_run_tool_call_budget (
 
 CREATE TABLE IF NOT EXISTS alphafrog_agent_run_tool_call_budget_operation (
     operation_id VARCHAR(512) PRIMARY KEY,
-    root_run_id VARCHAR(64) NOT NULL,
+    root_run_id VARCHAR(64) NOT NULL REFERENCES alphafrog_agent_run(id) ON DELETE CASCADE,
     turn_generation INTEGER NOT NULL,
     tool_name VARCHAR(128) NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP

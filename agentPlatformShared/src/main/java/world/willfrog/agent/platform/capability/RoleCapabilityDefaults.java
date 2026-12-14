@@ -138,7 +138,30 @@ public final class RoleCapabilityDefaults {
             ObservabilityTier observabilityTier,
             Map<String, Integer> toolCallBudgetOverlays,
             List<String> allowedModelTiers,
-            boolean allowDebug
+            List<String> deniedTools,
+            Boolean allowStageConfigOverride,
+            Boolean allowDebugMode,
+            Boolean allowCaptureLlmRequests,
+            Boolean allowPlannerCandidateCount,
+            Boolean allowContextOverride,
+            Boolean allowCustomProvider,
+            Boolean allowAdminDiagnostics
     ) {
+        public RoleTemplate(
+                String displayName,
+                ObservabilityTier observabilityTier,
+                Map<String, Integer> toolCallBudgetOverlays,
+                List<String> allowedModelTiers,
+                boolean allowDebug
+        ) {
+            this(displayName, observabilityTier, toolCallBudgetOverlays, allowedModelTiers, List.of(),
+                    allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug);
+        }
+
+        public boolean allowDebug() {
+            return Boolean.TRUE.equals(allowDebugMode)
+                    || Boolean.TRUE.equals(allowStageConfigOverride)
+                    || Boolean.TRUE.equals(allowCustomProvider);
+        }
     }
 }

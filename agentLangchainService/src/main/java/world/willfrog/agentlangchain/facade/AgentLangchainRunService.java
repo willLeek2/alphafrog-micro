@@ -203,6 +203,14 @@ public class AgentLangchainRunService {
         if (request.getProvider() != null && !request.getProvider().isBlank()) {
             topLevel.put("provider", request.getProvider());
         }
+        if (request.getEndpointName() != null && !request.getEndpointName().isBlank()) {
+            topLevel.put("endpointName", request.getEndpointName());
+            topLevel.put("endpoint_name", request.getEndpointName());
+        }
+        if (request.getModelName() != null && !request.getModelName().isBlank()) {
+            topLevel.put("modelName", request.getModelName());
+            topLevel.put("model_name", request.getModelName());
+        }
         Map<String, Object> context = readJsonMap(request.getContextJson());
         if (testCaptureUser) {
             context.remove("captureLlmRequests");

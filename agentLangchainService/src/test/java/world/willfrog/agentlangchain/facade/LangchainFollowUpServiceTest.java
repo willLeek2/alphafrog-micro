@@ -131,6 +131,27 @@ class LangchainFollowUpServiceTest {
     }
 
     @Test
+    void followUpDebugModeWithoutPermissionIsDenied() {
+        AgentRun completed = run(AgentRunStatus.COMPLETED);
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
+                .thenReturn(completed);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(completed);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                service.sendMessage(SendAgentMessageRequest.newBuilder()
+                        .setUserId("u1")
+                        .setRunId("r1")
+                        .setContent("follow up")
+                        .setDebugMode(true)
+                        .setDeploymentId("stable")
+                        .setDeploymentGenerationId(GENERATION)
+                        .build()));
+        assertTrue(thrown.getMessage().contains(AgentPermissionDeniedException.ERROR_CODE));
+        assertTrue(thrown.deniedFields().contains("debugMode") || thrown.deniedFields().contains("debug_mode"));
+        verify(eventService, never()).refreshCapabilitySnapshot(anyString(), anyString(), any());
+    }
+
+    @Test
     void followUpDebugOverrideWithoutPermissionIsDenied() {
         AgentRun completed = run(AgentRunStatus.COMPLETED);
         when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))

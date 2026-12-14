@@ -9,8 +9,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
-import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
 import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.*;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
@@ -41,6 +41,7 @@ public class AdminController {
     private final RateLimitingService rateLimitingService;
     private final UserDao userDao;
     private final AuthObservabilityManager authObservabilityManager;
+    private final UserCapabilityResolver userCapabilityResolver;
 
     @DubboReference
     private AdminService adminService;
@@ -390,7 +391,7 @@ public class AdminController {
         if (roleKey.isBlank()) {
             roleKey = UserCapabilities.DEFAULT_ROLE_KEY;
         }
-        if (!RoleCapabilityDefaults.roles().containsKey(roleKey)) {
+        if (!userCapabilityResolver.isKnownRoleKey(roleKey)) {
             return ResponseEntity.badRequest().body(Map.of("error", "roleKey is invalid"));
         }
         String overrides = requestBody == null ? "" : nvl(requestBody.get("permissionOverridesJson"));

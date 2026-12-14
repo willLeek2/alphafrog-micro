@@ -8,8 +8,12 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.test.util.ReflectionTestUtils;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.ObjectProvider;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.AdminService;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
+import world.willfrog.alphafrogmicro.common.service.config.ConfigProfileService;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
@@ -43,7 +47,11 @@ class AdminControllerUpdateUserRoleTest {
 
     @BeforeEach
     void setUp() {
-        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ConfigProfileService> configProvider = mock(ObjectProvider.class);
+        org.mockito.Mockito.lenient().when(configProvider.getIfAvailable()).thenReturn(null);
+        UserCapabilityResolver resolver = new UserCapabilityResolver(new ObjectMapper(), configProvider, true, "");
+        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager, resolver);
         ReflectionTestUtils.setField(controller, "adminService", adminService);
     }
 
@@ -68,6 +76,25 @@ class AdminControllerUpdateUserRoleTest {
         assertEquals("strategy_backtest", body.get("roleKey"));
         verify(userDao).updateRoleAndOverridesByUserId(9L, "strategy_backtest",
                 "{\"observabilityTier\":\"extended\"}");
+    }
+
+    @Test
+    void updateUserRoleAcceptsConfiguredRoleKey() {
+        Authentication authentication = adminAuthentication();
+        User target = new User();
+        target.setUserId(9L);
+        UserCapabilityResolver resolver = mock(UserCapabilityResolver.class);
+        when(resolver.isKnownRoleKey("desk_research")).thenReturn(true);
+        controller = new AdminController(authService, rateLimitingService, userDao, authObservabilityManager, resolver);
+        ReflectionTestUtils.setField(controller, "adminService", adminService);
+        when(userDao.getUserById(9L)).thenReturn(target);
+        when(userDao.updateRoleAndOverridesByUserId(9L, "desk_research", null)).thenReturn(1);
+
+        ResponseEntity<?> response = controller.updateUserRole(authentication, "9",
+                Map.of("roleKey", "desk_research"));
+
+        assertEquals(200, response.getStatusCode().value());
+        verify(userDao).updateRoleAndOverridesByUserId(9L, "desk_research", null);
     }
 
     @Test
