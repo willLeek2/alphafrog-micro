@@ -9,6 +9,18 @@ spring:
     url: ${DB_RW_URL:jdbc:postgresql://${AF_DB_MAIN_HOST}:${AF_DB_MAIN_PORT}/${AF_DB_MAIN_DATABASE}}
     username: ${DB_RW_USER:${AF_DB_MAIN_USER}}
     password: ${DB_RW_PASSWORD:${AF_DB_MAIN_PASSWORD}}
+  mail:
+    host: ${AF_MAIL_HOST:}
+    port: ${AF_MAIL_PORT:25}
+    username: ${AF_MAIL_USERNAME:}
+    password: ${AF_MAIL_PASSWORD:}
+    default-encoding: UTF-8
+    properties:
+      mail.smtp.auth: ${AF_MAIL_SMTP_AUTH:false}
+      mail.smtp.starttls.enable: ${AF_MAIL_STARTTLS:false}
+      mail.smtp.connectiontimeout: 5000
+      mail.smtp.timeout: 5000
+      mail.smtp.writetimeout: 5000
   rabbitmq:
     host: ${AF_RABBITMQ_HOST:localhost}
     port: ${AF_RABBITMQ_PORT:5672}
@@ -48,6 +60,19 @@ security:
     task-creation-window-minutes: 60
 
 alphafrog:
+  auth:
+    password-reset:
+      enabled: ${AF_AUTH_PASSWORD_RESET_ENABLED:false}
+      reset-base-url: ${AF_AUTH_PASSWORD_RESET_RESET_BASE_URL:}
+      mail-from: ${AF_MAIL_FROM:no-reply@alphafrog.local}
+      token-ttl-minutes: 30
+      cooldown-seconds: 60
+      daily-limit: 5
+      ip-window-minutes: 10
+      forgot-ip-limit: 10
+      verify-ip-limit: 60
+      trusted-proxies: ${AF_AUTH_PASSWORD_RESET_TRUSTED_PROXIES:}
+      trusted-proxy-header: X-Forwarded-For
   lane:
     entry:
       enabled: ${AF_LANE_ENTRY_ENABLED:false}

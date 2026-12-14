@@ -20,6 +20,7 @@ import world.willfrog.alphafrogmicro.common.pojo.user.UserInviteCode;
 import world.willfrog.alphafrogmicro.frontend.config.JwtConfig;
 import world.willfrog.alphafrogmicro.frontend.model.AuthErrorCodes;
 import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityManager;
+import world.willfrog.alphafrogmicro.frontend.util.PasswordResetTokens;
 
 import javax.crypto.SecretKey;
 import java.time.OffsetDateTime;
@@ -48,8 +49,6 @@ public class AuthService {
     private static final String TOKEN_BLACKLIST_PREFIX = "auth:jti:bl:";
     private static final String SID_BLACKLIST_PREFIX = "auth:sid:bl:";
     private static final String ACTIVE_SIDS_PREFIX = "auth:sids:";
-    private static final String PASSWORD_RESET_PREFIX = "password_reset:";
-    private static final long PASSWORD_RESET_TTL_MINUTES = 30L;
     private static final String STATUS_ACTIVE = "ACTIVE";
     public static final String CLAIM_TOKEN_VERSION = "tv";
     public static final String CLAIM_SESSION_ID = "sid";
@@ -71,6 +70,7 @@ public class AuthService {
     public static final int RESULT_EMAIL_EXISTS = -8;
     public static final int RESULT_INVITE_USED = -9;
     public static final int RESULT_INVITE_EXPIRED = -10;
+    public static final int RESULT_SESSION_INVALIDATION_FAILED = -11;
 
     public record IssuedLogin(String token, long expiresInSeconds, String sessionPolicy) {
     }
@@ -384,7 +384,8 @@ public class AuthService {
                 return 0;
             }
         } catch (Exception e) {
-            log.error("Failed to mark user as logged out", e);
+            log.error("Failed to mark user as logged out: account={}, exception={}",
+                    PasswordResetTokens.maskUsername(username), e.getClass().getName());
             return -1;
         }
     }
@@ -468,64 +469,70 @@ public class AuthService {
         throw new IllegalStateException("failed to create invite code");
     }
 
-    public String createPasswordResetToken(String usernameOrEmail) {
-        User user = resolveUser(usernameOrEmail);
-        if (user == null || user.getUsername() == null || user.getUsername().isBlank()) {
-            return null;
-        }
-        String token = UUID.randomUUID().toString().replace("-", "");
-        redisTemplate.opsForValue().set(
-                PASSWORD_RESET_PREFIX + token,
-                user.getUsername(),
-                PASSWORD_RESET_TTL_MINUTES,
-                TimeUnit.MINUTES
-        );
-        return token;
-    }
-
-    public boolean verifyResetToken(String token) {
-        if (token == null || token.isBlank()) {
-            return false;
-        }
-        return Boolean.TRUE.equals(redisTemplate.hasKey(PASSWORD_RESET_PREFIX + token));
-    }
-
-    public int resetPassword(String token, String newPassword) {
-        if (!isPasswordStrong(newPassword)) {
-            return RESULT_WEAK_PASSWORD;
-        }
-        if (!verifyResetToken(token)) {
-            return RESULT_INVALID_TOKEN;
-        }
-        Object value = redisTemplate.opsForValue().get(PASSWORD_RESET_PREFIX + token);
-        if (!(value instanceof String username) || username.isBlank()) {
-            return RESULT_INVALID_TOKEN;
-        }
-        User user = getUserByUsername(username);
-        if (user == null || user.getUserId() == null) {
-            return RESULT_ERROR;
-        }
-        int updated = userDao.updatePasswordByUserId(user.getUserId(), passwordEncoder.encode(newPassword));
-        if (updated > 0) {
-            redisTemplate.delete(PASSWORD_RESET_PREFIX + token);
-            return RESULT_SUCCESS;
-        }
-        return RESULT_ERROR;
-    }
-
     public int changePassword(String username, String oldPassword, String newPassword) {
         User user = getUserByUsername(username);
         if (user == null || user.getUserId() == null) {
             return RESULT_ERROR;
         }
-        if (!passwordEncoder.matches(oldPassword, user.getPassword())) {
+        String oldEncodedPassword = user.getPassword();
+        if (!passwordEncoder.matches(oldPassword, oldEncodedPassword)) {
             return RESULT_INVALID_OLD_PASSWORD;
         }
         if (!isPasswordStrong(newPassword)) {
             return RESULT_WEAK_PASSWORD;
         }
         int updated = userDao.updatePasswordByUserId(user.getUserId(), passwordEncoder.encode(newPassword));
-        return updated > 0 ? RESULT_SUCCESS : RESULT_ERROR;
+        if (updated <= 0) {
+            return RESULT_ERROR;
+        }
+        if (!markAsLoggedOutWithRetry(username)) {
+            boolean rollbackSucceeded = rollbackPasswordWithRetry(user.getUserId(), oldEncodedPassword);
+            if (rollbackSucceeded) {
+                log.error("Session invalidation failed after password change; password rolled back for account={}, "
+                        + "status=FAILED", PasswordResetTokens.maskUsername(username));
+            } else {
+                log.error("Session invalidation failed after password change and password rollback failed for "
+                        + "account={}, status=FAILED, rollbackFailed=true",
+                        PasswordResetTokens.maskUsername(username));
+            }
+            return RESULT_SESSION_INVALIDATION_FAILED;
+        }
+        return RESULT_SUCCESS;
+    }
+
+    private boolean markAsLoggedOutWithRetry(String username) {
+        if (markAsLoggedOutOnce(username)) {
+            return true;
+        }
+        return markAsLoggedOutOnce(username);
+    }
+
+    private boolean markAsLoggedOutOnce(String username) {
+        try {
+            int result = markAsLoggedOut(username);
+            return result >= 0;
+        } catch (Exception e) {
+            log.warn("Session invalidation attempt failed for account={}, exception={}",
+                    PasswordResetTokens.maskUsername(username), e.getClass().getName());
+            return false;
+        }
+    }
+
+    private boolean rollbackPasswordWithRetry(Long userId, String oldEncodedPassword) {
+        if (rollbackPasswordOnce(userId, oldEncodedPassword)) {
+            return true;
+        }
+        return rollbackPasswordOnce(userId, oldEncodedPassword);
+    }
+
+    private boolean rollbackPasswordOnce(Long userId, String oldEncodedPassword) {
+        try {
+            return userDao.updatePasswordByUserId(userId, oldEncodedPassword) > 0;
+        } catch (Exception e) {
+            log.warn("Password rollback attempt failed for userId={}, exception={}",
+                    userId, e.getClass().getName());
+            return false;
+        }
     }
 
     public int updateProfile(String currentUsername, String newUsername, String newEmail) {
@@ -605,7 +612,8 @@ public class AuthService {
             }
             return Long.parseLong(raw.toString());
         } catch (Exception e) {
-            log.warn("Failed to read token version: {}", username, e);
+            log.warn("Failed to read token version: account={}, exception={}",
+                    PasswordResetTokens.maskUsername(username), e.getClass().getName());
             return 0L;
         }
     }
@@ -615,7 +623,8 @@ public class AuthService {
             Long next = redisTemplate.opsForValue().increment(TOKEN_VERSION_PREFIX + username);
             return next != null;
         } catch (Exception e) {
-            log.error("Failed to bump token version: {}", username, e);
+            log.error("Failed to bump token version: account={}, exception={}",
+                    PasswordResetTokens.maskUsername(username), e.getClass().getName());
             return false;
         }
     }
@@ -640,7 +649,8 @@ public class AuthService {
             redisTemplate.delete(ACTIVE_SIDS_PREFIX + username);
             return true;
         } catch (Exception e) {
-            log.warn("Failed to clear sessions: {}", username, e);
+            log.warn("Failed to clear sessions: account={}, exception={}",
+                    PasswordResetTokens.maskUsername(username), e.getClass().getName());
             return false;
         }
     }
@@ -781,22 +791,11 @@ public class AuthService {
         return value == null ? "" : value.trim();
     }
 
-    private User resolveUser(String usernameOrEmail) {
-        if (usernameOrEmail == null || usernameOrEmail.isBlank()) {
-            return null;
-        }
-        String trimmed = usernameOrEmail.trim();
-        if (trimmed.contains("@")) {
-            return getUserByEmail(trimmed);
-        }
-        return getUserByUsername(trimmed);
-    }
-
     private String generateInviteCode() {
         return "AF-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase(Locale.ROOT);
     }
 
-    private boolean isPasswordStrong(String password) {
+    public boolean isPasswordStrong(String password) {
         if (password == null || password.length() < 8) {
             return false;
         }

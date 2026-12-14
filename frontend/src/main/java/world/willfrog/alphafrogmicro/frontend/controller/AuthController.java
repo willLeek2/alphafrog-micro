@@ -5,9 +5,11 @@ import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.util.StringUtils;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -21,7 +23,9 @@ import world.willfrog.alphafrogmicro.frontend.model.AuthApiResponse;
 import world.willfrog.alphafrogmicro.frontend.model.AuthErrorCodes;
 import world.willfrog.alphafrogmicro.frontend.model.AuthProfileResponse;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
+import world.willfrog.alphafrogmicro.frontend.service.ClientIpResolver;
 import world.willfrog.alphafrogmicro.frontend.service.LoginAttemptService;
+import world.willfrog.alphafrogmicro.frontend.service.PasswordResetService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.util.AuthCookieHelper;
 
@@ -45,6 +49,13 @@ public class AuthController {
     private final JwtConfig jwtConfig;
     private final SecurityProperties securityProperties;
     private final UserCapabilityResolver userCapabilityResolver;
+    private final PasswordResetService passwordResetService;
+    private final ClientIpResolver clientIpResolver;
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<AuthApiResponse> handleUnreadableRequestBody(HttpMessageNotReadableException exception) {
+        return json(400, AuthErrorCodes.INVALID_PARAMS, "请求参数格式不正确", null);
+    }
 
     @PostMapping("/login")
     public ResponseEntity<AuthApiResponse> login(@RequestBody(required = false) Map<String, Object> loginRequest,
@@ -198,59 +209,94 @@ public class AuthController {
     }
 
     @PostMapping("/forgot-password")
-    public ResponseEntity<String> forgotPassword(@RequestBody Map<String, Object> forgotRequest) {
+    public ResponseEntity<AuthApiResponse> forgotPassword(@RequestBody(required = false) Map<String, Object> forgotRequest,
+                                                          HttpServletRequest request) {
         String usernameOrEmail;
         try {
-            usernameOrEmail = (String) forgotRequest.get("usernameOrEmail");
-            if (usernameOrEmail == null || usernameOrEmail.isBlank()) {
-                usernameOrEmail = (String) forgotRequest.get("username");
+            usernameOrEmail = readString(forgotRequest, "usernameOrEmail");
+            if (usernameOrEmail == null) {
+                usernameOrEmail = readString(forgotRequest, "username");
             }
-            if (usernameOrEmail == null || usernameOrEmail.isBlank()) {
-                usernameOrEmail = (String) forgotRequest.get("email");
+            if (usernameOrEmail == null) {
+                usernameOrEmail = readString(forgotRequest, "email");
             }
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body("Invalid request body format");
+        } catch (ClassCastException e) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "请求参数格式不正确", null);
         }
-        if (usernameOrEmail == null || usernameOrEmail.isBlank()) {
-            return ResponseEntity.badRequest().body("usernameOrEmail is required");
+        if (!StringUtils.hasText(usernameOrEmail)) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "用户名或邮箱不能为空", null);
         }
-        String token = authService.createPasswordResetToken(usernameOrEmail);
-        if (token != null) {
-            log.info("Password reset token created for {}. token={}", usernameOrEmail, token);
-        }
-        return ResponseEntity.ok("If account exists, password reset instructions have been sent");
+        String clientIp = clientIpResolver.resolveClientIp(request);
+        PasswordResetService.ForgotResult result = passwordResetService.forgotPassword(usernameOrEmail, clientIp);
+        return switch (result.status()) {
+            case OK -> ResponseEntity.ok(AuthApiResponse.ok(
+                    "如果该账号或邮箱已注册，密码重置说明已发送至注册邮箱",
+                    Map.of("cooldownSeconds", result.cooldownSeconds())));
+            case RATE_LIMITED -> json(429, AuthErrorCodes.RATE_LIMITED, "请求过于频繁，请稍后再试",
+                    Map.of("retryAfterSeconds", result.retryAfterSeconds()));
+            case SERVICE_UNAVAILABLE -> json(503, AuthErrorCodes.SERVICE_UNAVAILABLE,
+                    "服务暂时不可用，请稍后重试", null);
+        };
     }
 
     @GetMapping("/verify-reset-token")
-    public ResponseEntity<Map<String, Object>> verifyResetToken(@RequestParam("token") String token) {
-        boolean valid = authService.verifyResetToken(token);
-        return ResponseEntity.ok(Map.of("valid", valid));
+    public ResponseEntity<AuthApiResponse> verifyResetToken(
+            @RequestParam(value = "token", required = false) String token,
+            HttpServletRequest request) {
+        if (!StringUtils.hasText(token)) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "重置令牌不能为空", null);
+        }
+        String clientIp = clientIpResolver.resolveClientIp(request);
+        PasswordResetService.VerifyResult result = passwordResetService.verifyResetToken(token.trim(), clientIp);
+        return switch (result.status()) {
+            case OK -> ResponseEntity.ok(AuthApiResponse.ok("校验完成", Map.of("valid", result.valid())));
+            case RATE_LIMITED -> json(429, AuthErrorCodes.RATE_LIMITED, "请求过于频繁，请稍后再试",
+                    Map.of("retryAfterSeconds", result.retryAfterSeconds()));
+            case SERVICE_UNAVAILABLE -> json(503, AuthErrorCodes.SERVICE_UNAVAILABLE,
+                    "服务暂时不可用，请稍后重试", null);
+        };
     }
 
     @PostMapping("/reset-password")
-    public ResponseEntity<String> resetPassword(@RequestBody Map<String, Object> resetRequest) {
+    public ResponseEntity<AuthApiResponse> resetPassword(@RequestBody(required = false) Map<String, Object> resetRequest,
+                                                         HttpServletRequest request,
+                                                         HttpServletResponse response) {
         String token;
         String newPassword;
         try {
-            token = (String) resetRequest.get("token");
-            newPassword = (String) resetRequest.get("newPassword");
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body("Invalid request body format");
+            token = readString(resetRequest, "token");
+            newPassword = readString(resetRequest, "newPassword");
+        } catch (ClassCastException e) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "请求参数格式不正确", null);
         }
-        if (token == null || token.isBlank() || newPassword == null || newPassword.isBlank()) {
-            return ResponseEntity.badRequest().body("token and newPassword are required");
+        if (!StringUtils.hasText(token) || !StringUtils.hasText(newPassword)) {
+            return json(400, AuthErrorCodes.INVALID_PARAMS, "重置令牌和新密码不能为空", null);
         }
-        int result = authService.resetPassword(token, newPassword);
-        if (result == AuthService.RESULT_SUCCESS) {
-            return ResponseEntity.ok("Password reset successfully");
-        }
-        if (result == AuthService.RESULT_WEAK_PASSWORD) {
-            return ResponseEntity.badRequest().body("Password must contain at least one uppercase letter, one lowercase letter, one digit, and be at least 8 characters long");
-        }
-        if (result == AuthService.RESULT_INVALID_TOKEN) {
-            return ResponseEntity.badRequest().body("Invalid or expired reset token");
-        }
-        return ResponseEntity.badRequest().body("Failed to reset password");
+        PasswordResetService.ResetResult result = passwordResetService.resetPassword(token, newPassword);
+        return switch (result.status()) {
+            case SUCCESS -> {
+                boolean hasAccessTokenCookie;
+                try {
+                    hasAccessTokenCookie = StringUtils.hasText(authCookieHelper.readCookie(request));
+                } catch (RuntimeException e) {
+                    // 无法解码时按“请求带 Cookie”处理，仍尽力清除客户端 Cookie，避免重置成功后返回 500。
+                    hasAccessTokenCookie = true;
+                }
+                if (hasAccessTokenCookie) {
+                    authCookieHelper.clearCookie(response);
+                }
+                yield ResponseEntity.ok(AuthApiResponse.ok("密码重置成功", null));
+            }
+            case WEAK_PASSWORD -> json(400, AuthErrorCodes.WEAK_PASSWORD,
+                    "密码至少 8 位，且同时包含大写字母、小写字母和数字", null);
+            case INVALID_TOKEN -> json(400, AuthErrorCodes.RESET_TOKEN_INVALID,
+                    "重置链接无效、已过期或已被使用", null);
+            case SERVICE_UNAVAILABLE -> json(503, AuthErrorCodes.SERVICE_UNAVAILABLE,
+                    "服务暂时不可用，请稍后重试", null);
+            case SESSION_UNAVAILABLE -> json(503, AuthErrorCodes.SERVICE_UNAVAILABLE,
+                    "登录状态服务暂时不可用，请稍后重试", null);
+            case FAILED -> json(500, AuthErrorCodes.RESET_FAILED, "密码重置失败，请稍后重试", null);
+        };
     }
 
     @PostMapping("/change-password")
@@ -272,8 +318,10 @@ public class AuthController {
         }
         int result = authService.changePassword(authentication.getName(), oldPassword, newPassword);
         if (result == AuthService.RESULT_SUCCESS) {
-            authService.markAsLoggedOut(authentication.getName());
             return ResponseEntity.ok("Password changed successfully");
+        }
+        if (result == AuthService.RESULT_SESSION_INVALIDATION_FAILED) {
+            return ResponseEntity.status(503).body("登录状态服务暂时不可用，请稍后重试");
         }
         if (result == AuthService.RESULT_INVALID_OLD_PASSWORD) {
             return ResponseEntity.badRequest().body("Old password is incorrect");
