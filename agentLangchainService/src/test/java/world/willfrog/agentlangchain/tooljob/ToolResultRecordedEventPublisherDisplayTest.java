@@ -149,10 +149,19 @@ class ToolResultRecordedEventPublisherDisplayTest {
 
         ArgumentCaptor<String> traceIdCaptor = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> summaryCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<AgentRunObservabilityService.AsyncToolTraceAttribution> attributionCaptor =
+                ArgumentCaptor.forClass(AgentRunObservabilityService.AsyncToolTraceAttribution.class);
         verify(observability).upsertAsyncToolSummary(eq("run-async-display"), traceIdCaptor.capture(),
-                eq("executePython"), eq(true), eq(1800L), eq("Python 计算与绘图"), summaryCaptor.capture());
+                eq("executePython"), eq(true), eq(1800L), eq("Python 计算与绘图"), summaryCaptor.capture(),
+                attributionCaptor.capture());
         assertEquals(payload.get("tool_call_id"), traceIdCaptor.getValue());
         assertEquals(payload.get("display_summary"), summaryCaptor.getValue());
+        AgentRunObservabilityService.AsyncToolTraceAttribution attribution = attributionCaptor.getValue();
+        assertEquals("todo_1", attribution.todoId());
+        assertEquals(1, attribution.planGeneration());
+        assertEquals(1, attribution.nodeAttempt());
+        assertEquals(1, attribution.segmentSequence());
+        assertEquals(1, attribution.modelTurn());
     }
 
     @Test
@@ -181,6 +190,6 @@ class ToolResultRecordedEventPublisherDisplayTest {
                 any(), payloadCaptor.capture());
         assertEquals("外部接口超时，未获取到有效结果", payloadCaptor.getValue().get("display_summary"));
         verify(observability).upsertAsyncToolSummary(eq("run-async-display"), any(), eq("executePython"),
-                eq(false), eq(30000L), eq("Python 计算与绘图"), eq("外部接口超时，未获取到有效结果"));
+                eq(false), eq(30000L), eq("Python 计算与绘图"), eq("外部接口超时，未获取到有效结果"), any());
     }
 }

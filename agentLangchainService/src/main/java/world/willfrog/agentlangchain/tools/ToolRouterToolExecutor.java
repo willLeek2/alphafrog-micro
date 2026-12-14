@@ -502,7 +502,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                 ToolDisplaySummaryContext.forFinish(
                         toolName, AgentToolRegistry.displayName(toolName), arguments, output,
                         success, throttleRejected, budgetExceeded, null,
-                        success ? null : output, durationMs));
+                        null, durationMs));
         if (display.displayName() != null) {
             payload.put("tool_display_name", display.displayName());
         }

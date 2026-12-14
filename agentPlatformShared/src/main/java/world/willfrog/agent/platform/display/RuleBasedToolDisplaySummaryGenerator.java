@@ -29,6 +29,7 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
     private static final int MAX_DETAIL_LABEL_CODE_POINTS = 24;
     private static final Pattern FILE_LIKE = Pattern.compile(
             "(?i)[\\w.-]+\\.(?:png|jpg|jpeg|svg|pdf|csv|xlsx|xls|json|html|md)");
+    private static final String REDACTION = CredentialRedactor.REDACTION_TEXT;
 
     @Override
     public ToolDisplaySummaryResult generate(ToolDisplaySummaryContext context) {
@@ -56,7 +57,8 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
         String scrubbed = CredentialRedactor.scrubFinal(singleLine);
         String bounded = DisplayTextTruncator.boundUtf16(scrubbed,
                 DisplayTextTruncator.SUMMARY_MAX_UTF16_UNITS);
-        return bounded == null || bounded.isBlank() ? null : bounded;
+        String cleaned = trimPartialRedactionMarker(scrubbed, bounded);
+        return cleaned == null || cleaned.isBlank() ? null : cleaned;
     }
 
     private String buildStartSummary(ToolDisplaySummaryContext context, String label) {
@@ -200,7 +202,7 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
     }
 
     private boolean looksLikeTimeout(ToolDisplaySummaryContext context) {
-        String text = joinNonBlank(context.errorCode(), context.errorMessage(), context.output());
+        String text = joinDistinctNonBlank(context.errorCode(), context.errorMessage(), context.output());
         if (text.isBlank()) {
             return false;
         }
@@ -229,9 +231,11 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
         if (value == null) {
             return "";
         }
-        // 检索词单独按 28 个码点的核心窗口截断；safeArg 的 24 码点标签上限只用于来源与代码等短标签。
-        return DisplayTextTruncator.truncateQuery(String.valueOf(value),
+        // 检索词先对完整原文脱敏，再按 28 个码点的核心窗口截断；否则长形状化密钥会在截断到阈值以下后逃过脱敏。
+        String scrubbed = CredentialRedactor.scrubFinal(String.valueOf(value));
+        String truncated = DisplayTextTruncator.truncateQuery(scrubbed,
                 DisplayTextTruncator.QUERY_MAX_CODE_POINTS);
+        return trimPartialRedactionMarker(scrubbed, truncated);
     }
 
     private static String safeArg(Map<String, Object> arguments, String key) {
@@ -242,12 +246,37 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
         if (value == null) {
             return "";
         }
-        String text = String.valueOf(value);
-        String cleaned = DisplayTextTruncator.singleLine(text);
+        String scrubbed = CredentialRedactor.scrubFinal(String.valueOf(value));
+        String cleaned = DisplayTextTruncator.singleLine(scrubbed);
         if (cleaned == null || cleaned.isBlank()) {
             return "";
         }
-        return DisplayTextTruncator.truncateCodePoints(cleaned, MAX_DETAIL_LABEL_CODE_POINTS);
+        String truncated = DisplayTextTruncator.truncateCodePoints(cleaned, MAX_DETAIL_LABEL_CODE_POINTS);
+        return trimPartialRedactionMarker(scrubbed, truncated);
+    }
+
+    /**
+     * 脱敏占位符落在截断边界时去掉半截占位符，只保留省略号，避免显示残缺的星号文本。
+     * 只对原文里确实出现过完整占位符的文本生效，普通文本以星号结尾时保持原样。
+     */
+    private static String trimPartialRedactionMarker(String scrubbedSource, String truncated) {
+        if (scrubbedSource == null || truncated == null
+                || !scrubbedSource.contains(REDACTION)
+                || !truncated.endsWith(DisplayTextTruncator.ELLIPSIS)) {
+            return truncated;
+        }
+        String body = truncated.substring(0,
+                truncated.length() - DisplayTextTruncator.ELLIPSIS.length());
+        if (body.endsWith(REDACTION)) {
+            return truncated;
+        }
+        int maxPrefix = Math.min(body.length(), REDACTION.length() - 1);
+        for (int length = maxPrefix; length >= 3; length--) {
+            if (REDACTION.startsWith(body.substring(body.length() - length))) {
+                return body.substring(0, body.length() - length) + DisplayTextTruncator.ELLIPSIS;
+            }
+        }
+        return truncated;
     }
 
     private static JsonNode parseJson(String output) {
@@ -314,7 +343,9 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
         for (String key : List.of("trade_date", "tradeDate", "nav_date", "date", "end_date")) {
             JsonNode value = row.get(key);
             if (value != null && !value.isNull() && !value.asText("").isBlank()) {
-                return DisplayTextTruncator.truncateCodePoints(value.asText().trim(), 16);
+                String scrubbed = CredentialRedactor.scrubFinal(value.asText().trim());
+                String truncated = DisplayTextTruncator.truncateCodePoints(scrubbed, 16);
+                return trimPartialRedactionMarker(scrubbed, truncated);
             }
         }
         return "";
@@ -325,17 +356,14 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
         return String.format(Locale.ROOT, "%.1fs", seconds);
     }
 
-    private static String joinNonBlank(String... values) {
-        StringBuilder builder = new StringBuilder();
+    private static String joinDistinctNonBlank(String... values) {
+        List<String> parts = new ArrayList<>();
         for (String value : values) {
-            if (value != null && !value.isBlank()) {
-                if (builder.length() > 0) {
-                    builder.append(' ');
-                }
-                builder.append(value);
+            if (value != null && !value.isBlank() && !parts.contains(value)) {
+                parts.add(value);
             }
         }
-        return builder.toString();
+        return String.join(" ", parts);
     }
 
     private static String firstNonBlank(String... values) {

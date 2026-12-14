@@ -12,14 +12,27 @@ import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.AgentRunEvent;
 import world.willfrog.agent.workflow.PlanExecutionMode;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -125,6 +138,180 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         verify(eventRedisStore, never()).append(any());
         verify(eventMapper, never()).insert(any());
         verify(runMapper, never()).findByIdAndUser(anyString(), anyString());
+    }
+
+    private Map<String, String> stubInMemoryClaimStore() {
+        Map<String, String> store = new ConcurrentHashMap<>();
+        org.mockito.Mockito.lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        org.mockito.Mockito.lenient().when(valueOperations.setIfAbsent(anyString(), anyString(), any(Duration.class)))
+                .thenAnswer(invocation -> store.putIfAbsent(
+                        invocation.getArgument(0), invocation.getArgument(1)) == null);
+        org.mockito.Mockito.lenient().when(redisTemplate.execute(
+                org.mockito.ArgumentMatchers.<org.springframework.data.redis.core.script.RedisScript>any(),
+                org.mockito.ArgumentMatchers.<List<String>>any(),
+                org.mockito.ArgumentMatchers.<Object>any())).thenAnswer(invocation -> {
+                    List<?> keys = invocation.getArgument(1);
+                    Object args = invocation.getArguments().length > 2 ? invocation.getArguments()[2] : null;
+                    Object rawToken = args instanceof Object[] array && array.length > 0 ? array[0] : args;
+                    String token = String.valueOf(rawToken);
+                    String key = String.valueOf(keys.get(0));
+                    return store.remove(key, token) ? 1L : 0L;
+                });
+        return store;
+    }
+
+    @Test
+    void answerStreamClaim_onlyOneConcurrentFinalAnswerWinsAndFollowUpCanClaimAfterRelease() throws Exception {
+        Map<String, String> store = stubInMemoryClaimStore();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        Callable<String> claim = () -> {
+            start.await();
+            return service.tryClaimAnswerStream("r1");
+        };
+        try {
+            Future<String> first = pool.submit(claim);
+            Future<String> second = pool.submit(claim);
+            start.countDown();
+            String tokenA = first.get(2, TimeUnit.SECONDS);
+            String tokenB = second.get(2, TimeUnit.SECONDS);
+            assertTrue((tokenA != null) ^ (tokenB != null), "exactly one concurrent final answer may stream");
+            String holder = tokenA != null ? tokenA : tokenB;
+
+            service.releaseAnswerStreamClaim("r1", "wrong-token");
+            assertNotNull(store.get("agent:answer_stream:claim:r1"), "wrong token must not delete claim");
+            service.releaseAnswerStreamClaim("r1", holder);
+            assertNull(store.get("agent:answer_stream:claim:r1"));
+
+            String followUp = service.tryClaimAnswerStream("r1");
+            assertNotNull(followUp, "follow-up final answer may stream after previous round released");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void answerStreamClaim_afterHolderCrashAndClaimKeyExpiresNextRoundCanClaim() {
+        Map<String, String> store = stubInMemoryClaimStore();
+        String holder = service.tryClaimAnswerStream("r2");
+        assertNotNull(holder);
+        assertNull(service.tryClaimAnswerStream("r2"), "still held by crashed worker before ttl expiry");
+
+        // 持有者异常退出没有释放；模拟有效期到期后键自动消失。
+        store.remove("agent:answer_stream:claim:r2");
+        assertNotNull(service.tryClaimAnswerStream("r2"), "next round can claim after expiry");
+    }
+
+    @Test
+    void tryClaimAnswerStream_usesSetIfAbsentWithTtlAndReturnsToken() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("agent:answer_stream:claim:r1"), anyString(),
+                eq(Duration.ofSeconds(300)))).thenReturn(true);
+
+        String token = service.tryClaimAnswerStream("r1");
+
+        assertNotNull(token);
+        verify(valueOperations).setIfAbsent(eq("agent:answer_stream:claim:r1"), eq(token),
+                eq(Duration.ofSeconds(300)));
+    }
+
+    @Test
+    void tryClaimAnswerStream_returnsNullWhenAlreadyClaimedOrRedisFails() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("agent:answer_stream:claim:r1"), anyString(),
+                eq(Duration.ofSeconds(300)))).thenReturn(false);
+        assertNull(service.tryClaimAnswerStream("r1"));
+
+        when(valueOperations.setIfAbsent(eq("agent:answer_stream:claim:r2"), anyString(),
+                eq(Duration.ofSeconds(300)))).thenThrow(new RuntimeException("redis down"));
+        assertNull(service.tryClaimAnswerStream("r2"));
+        assertNull(service.tryClaimAnswerStream(" "));
+    }
+
+    @Test
+    void releaseAnswerStreamClaim_deletesOnlyWhenTokenStillMatches() {
+        service.releaseAnswerStreamClaim("r1", "token-1");
+
+        ArgumentCaptor<RedisScript> scriptCaptor = ArgumentCaptor.forClass(RedisScript.class);
+        verify(redisTemplate).execute(scriptCaptor.capture(),
+                eq(List.of("agent:answer_stream:claim:r1")), eq("token-1"));
+        String script = String.valueOf(scriptCaptor.getValue().getScriptAsString());
+        assertTrue(script.contains("redis.call('get', KEYS[1]) == ARGV[1]"), "release must compare holder token");
+        assertTrue(script.contains("redis.call('del', KEYS[1])"), "release must delete atomically in the same script");
+    }
+
+    @Test
+    void renewAnswerStreamClaim_comparesHolderAndExtendsTtlWithAtomicLua() {
+        when(redisTemplate.execute(any(RedisScript.class),
+                eq(List.of("agent:answer_stream:claim:r1")), eq("token-1"), eq("300000"))).thenReturn(1L);
+
+        assertTrue(service.renewAnswerStreamClaim("r1", "token-1"));
+
+        ArgumentCaptor<RedisScript> scriptCaptor = ArgumentCaptor.forClass(RedisScript.class);
+        verify(redisTemplate).execute(scriptCaptor.capture(),
+                eq(List.of("agent:answer_stream:claim:r1")), eq("token-1"), eq("300000"));
+        String script = String.valueOf(scriptCaptor.getValue().getScriptAsString());
+        assertTrue(script.contains("redis.call('get', KEYS[1]) == ARGV[1]"), "renewal must compare holder token");
+        assertTrue(script.contains("redis.call('pexpire', KEYS[1], ARGV[2])"), "renewal must extend ttl");
+    }
+
+    @Test
+    void renewAnswerStreamClaim_returnsFalseWhenKeyMissingOrTokenReplaced() {
+        when(redisTemplate.execute(any(RedisScript.class),
+                eq(List.of("agent:answer_stream:claim:r1")), eq("old-token"), eq("300000"))).thenReturn(0L);
+
+        assertFalse(service.renewAnswerStreamClaim("r1", "old-token"));
+        assertFalse(service.renewAnswerStreamClaim("r1", " "));
+        assertFalse(service.renewAnswerStreamClaim(null, "token-1"));
+    }
+
+    @Test
+    void answerStreamClaimRenewal_stopsAfterClaimLostOrClosed() throws Exception {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            AtomicInteger calls = new AtomicInteger();
+            CountDownLatch firstRenewed = new CountDownLatch(1);
+            when(redisTemplate.execute(any(RedisScript.class),
+                    eq(List.of("agent:answer_stream:claim:r1")), eq("token-1"), eq("300000")))
+                    .thenAnswer(invocation -> {
+                        int call = calls.incrementAndGet();
+                        if (call == 1) {
+                            firstRenewed.countDown();
+                            return 1L;
+                        }
+                        return 0L;
+                    });
+            AutoCloseable renewal = service.startAnswerStreamClaimRenewal("r1", "token-1", scheduler, 15);
+            assertTrue(firstRenewed.await(2, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (calls.get() < 2 && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertTrue(calls.get() >= 2, "renewal must run periodically");
+            int callsAfterLoss = calls.get();
+            Thread.sleep(90);
+            assertEquals(callsAfterLoss, calls.get(), "renewal must stop after key lost or token replaced");
+            renewal.close();
+
+            CountDownLatch activeRenewal = new CountDownLatch(1);
+            AtomicInteger activeCalls = new AtomicInteger();
+            when(redisTemplate.execute(any(RedisScript.class),
+                    eq(List.of("agent:answer_stream:claim:r2")), eq("token-2"), eq("300000")))
+                    .thenAnswer(invocation -> {
+                        activeCalls.incrementAndGet();
+                        activeRenewal.countDown();
+                        return 1L;
+                    });
+            AutoCloseable active = service.startAnswerStreamClaimRenewal("r2", "token-2", scheduler, 15);
+            assertTrue(activeRenewal.await(2, TimeUnit.SECONDS));
+            active.close();
+            Thread.sleep(60);
+            int callsAfterClose = activeCalls.get();
+            Thread.sleep(90);
+            assertEquals(callsAfterClose, activeCalls.get(), "renewal must stop after close");
+        } finally {
+            scheduler.shutdownNow();
+        }
     }
 
     @Test

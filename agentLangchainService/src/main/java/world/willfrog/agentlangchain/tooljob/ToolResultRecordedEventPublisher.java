@@ -176,7 +176,10 @@ public class ToolResultRecordedEventPublisher {
                     durationMs >= 0 ? durationMs : null,
                     displaySuccess);
             persistAsyncTraceSummary(runId, toolCallId, member.getToolName(),
-                    displaySuccess, durationMs, display);
+                    displaySuccess, durationMs, display,
+                    new AgentRunObservabilityService.AsyncToolTraceAttribution(
+                            group.getNodeId(), null, group.getPlanGeneration(),
+                            group.getNodeAttempt(), group.getSegmentSequence(), group.getModelTurn()));
             eventService.appendOnce(runId, userId, EVENT_TYPE,
                     "tool_result_recorded:member:" + member.getId(), safeResult(payload));
         } catch (Exception e) {
@@ -216,7 +219,10 @@ public class ToolResultRecordedEventPublisher {
                     anchor.getTerminalResultPreview(), anchor.getTerminalErrorCode(), null, null,
                     anchorSuccess);
             persistAsyncTraceSummary(runId, anchor.getToolCallId(), anchor.getToolName(),
-                    anchorSuccess, -1L, display);
+                    anchorSuccess, -1L, display,
+                    new AgentRunObservabilityService.AsyncToolTraceAttribution(
+                            anchor.getTodoId(), anchor.getSequence(), anchor.getWorkItemPlanGeneration(),
+                            anchor.getWorkItemNodeAttempt(), anchor.getWorkItemSegmentSequence(), null));
             String dedupeKey = "tool_result_recorded:anchor:" + anchor.getOperationId() + ":" + anchor.getAttempt();
             Map<String, Object> savedResult = safeResult(payload);
             afterCommit(runId, () -> publishAnchorResult(runId, userId, dedupeKey, savedResult));
@@ -290,7 +296,7 @@ public class ToolResultRecordedEventPublisher {
                                                          Long durationMillis,
                                                          boolean success) {
         String displayName = AgentToolRegistry.displayName(toolName);
-        String errorMessage = success ? null : firstNonBlank(errorDetail, output);
+        String errorMessage = success ? null : errorDetail;
         ToolDisplaySummaryContext summaryContext = ToolDisplaySummaryContext.forAsync(
                 toolName, displayName, output, success, errorCode, errorMessage, durationMillis);
         ToolDisplaySummaryGenerator generator = toolDisplaySummaryGenerator != null
@@ -321,13 +327,14 @@ public class ToolResultRecordedEventPublisher {
                                           String toolName,
                                           boolean success,
                                           long durationMs,
-                                          ToolDisplaySummaryResult display) {
+                                          ToolDisplaySummaryResult display,
+                                          AgentRunObservabilityService.AsyncToolTraceAttribution attribution) {
         if (observabilityService == null || display == null) {
             return;
         }
         try {
             observabilityService.upsertAsyncToolSummary(runId, toolCallId, toolName, success,
-                    durationMs, display.displayName(), display.displaySummary());
+                    durationMs, display.displayName(), display.displaySummary(), attribution);
         } catch (Exception failure) {
             log.warn("异步工具轨迹摘要写入失败，保留原有事件: runId={} toolCallId={} exception={}",
                     runId, toolCallId, failure.getClass().getSimpleName());

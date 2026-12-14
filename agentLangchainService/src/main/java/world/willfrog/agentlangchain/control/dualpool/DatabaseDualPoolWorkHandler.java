@@ -1272,7 +1272,14 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         AgentContext.setStage("final_answer");
         AgentContext.setWorkflow(payload.path("workflow").asText("linear").toLowerCase());
         boolean openAnswerStream = isRootRun(context.run(), objectMapper);
+        String answerStreamClaim = null;
+        AutoCloseable answerStreamClaimRenewal = null;
         if (openAnswerStream) {
+            answerStreamClaim = eventService.tryClaimAnswerStream(runId);
+            openAnswerStream = answerStreamClaim != null;
+        }
+        if (openAnswerStream) {
+            answerStreamClaimRenewal = eventService.startAnswerStreamClaimRenewal(runId, answerStreamClaim);
             AgentContext.openAnswerStreamScope();
         }
         String finalAnswer;
@@ -1281,6 +1288,16 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         } finally {
             if (openAnswerStream) {
                 AgentContext.closeAnswerStreamScope();
+            }
+            if (answerStreamClaimRenewal != null) {
+                try {
+                    answerStreamClaimRenewal.close();
+                } catch (Exception e) {
+                    log.warn("关闭最终回答推流续期任务失败: runId={}, error={}", runId, e.getMessage());
+                }
+            }
+            if (answerStreamClaim != null) {
+                eventService.releaseAnswerStreamClaim(runId, answerStreamClaim);
             }
         }
         Map<String, Object> result = new LinkedHashMap<>();
@@ -1312,7 +1329,7 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         try {
             JsonNode node = objectMapper.readTree(ext);
             if (node == null || !node.isObject()) {
-                return true;
+                return false;
             }
             if (node.path("child_run").asBoolean(false)) {
                 return false;

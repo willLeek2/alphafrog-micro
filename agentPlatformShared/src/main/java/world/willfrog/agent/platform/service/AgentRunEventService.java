@@ -12,6 +12,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -50,6 +52,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 @Service
 @Slf4j
@@ -90,6 +98,24 @@ public class AgentRunEventService {
 
     /** Redis 事件序号 key 前缀,完整 key 为 {@code agent:run:event_seq:<runId>} */
     private static final String EVENT_SEQ_KEY_PREFIX = "agent:run:event_seq:";
+    /** 最终回答实时推流抢占键前缀：同一运行同一时间只允许一个 worker 推流。 */
+    private static final String ANSWER_STREAM_CLAIM_KEY_PREFIX = "agent:answer_stream:claim:";
+    private static final Duration ANSWER_STREAM_CLAIM_TTL = Duration.ofSeconds(300);
+    private static final Duration ANSWER_STREAM_CLAIM_RENEW_INTERVAL = Duration.ofSeconds(60);
+    private static final RedisScript<Long> RELEASE_ANSWER_STREAM_CLAIM_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            Long.class);
+    private static final RedisScript<Long> RENEW_ANSWER_STREAM_CLAIM_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                    + "return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
+            Long.class);
+    /** 周期续期的单线程守护池：只有持有推流键的最终回答才会使用。 */
+    private static final ScheduledExecutorService ANSWER_STREAM_CLAIM_RENEWER =
+            Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "answer-stream-claim-renewer");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     /** Redis live 事件频道前缀,完整 channel 为 {@code agent:events:<runId>} */
     public static final String EVENT_CHANNEL_PREFIX = "agent:events:";
@@ -1096,6 +1122,101 @@ public class AgentRunEventService {
      */
     public static String eventChannel(String runId) {
         return EVENT_CHANNEL_PREFIX + (runId == null ? "" : runId);
+    }
+
+    /** 最终回答实时推流抢占键：按运行编号命名，值为持有者令牌，带短有效期。 */
+    public static String answerStreamClaimKey(String runId) {
+        return ANSWER_STREAM_CLAIM_KEY_PREFIX + (runId == null ? "" : runId);
+    }
+
+    /**
+     * 在打开最终回答实时推流开关之前抢占一次推流资格。
+     *
+     * <p>使用 Redis 的“不存在才写入”原子操作。抢占成功返回本次持有令牌；已经有另一个
+     * worker 在推流、或 Redis 调用失败时返回 null，本次运行只生成最终回答并通过结果接口返回，
+     * 不推送实时正文，避免租约丢失重跑时两条流交错。</p>
+     */
+    public String tryClaimAnswerStream(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return null;
+        }
+        try {
+            String token = UUID.randomUUID().toString();
+            Boolean claimed = redisTemplate.opsForValue().setIfAbsent(
+                    answerStreamClaimKey(runId), token, ANSWER_STREAM_CLAIM_TTL);
+            return Boolean.TRUE.equals(claimed) ? token : null;
+        } catch (RuntimeException e) {
+            log.warn("[AgentRunEventService] answer stream claim failed, skip live stream: runId={}, error={}",
+                    runId, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 最终回答结束时释放本次持有的推流抢占键；只删除值仍等于自己令牌的键。 */
+    public void releaseAnswerStreamClaim(String runId, String token) {
+        if (runId == null || runId.isBlank() || token == null || token.isBlank()) {
+            return;
+        }
+        try {
+            redisTemplate.execute(RELEASE_ANSWER_STREAM_CLAIM_SCRIPT,
+                    List.of(answerStreamClaimKey(runId)), token);
+        } catch (RuntimeException e) {
+            log.warn("[AgentRunEventService] answer stream claim release failed: runId={}, error={}",
+                    runId, e.getMessage());
+        }
+    }
+
+    /**
+     * 续期当前持有的推流抢占键。用 Lua 比对持有值后再延长有效期；
+     * 键已消失或值已被其他 worker 替换时返回 false，表示续期应停止。
+     */
+    public boolean renewAnswerStreamClaim(String runId, String token) {
+        if (runId == null || runId.isBlank() || token == null || token.isBlank()) {
+            return false;
+        }
+        Long renewed = redisTemplate.execute(RENEW_ANSWER_STREAM_CLAIM_SCRIPT,
+                List.of(answerStreamClaimKey(runId)), token,
+                String.valueOf(ANSWER_STREAM_CLAIM_TTL.toMillis()));
+        return renewed != null && renewed > 0;
+    }
+
+    /**
+     * 在最终回答持有推流键期间定期续期，避免长回答或慢模型超过初始有效期后键先过期。
+     * 续期只在持有期间每 60 秒调用一次 Redis，不随每帧正文触发；返回的句柄用于在结束时停止续期。
+     */
+    public AutoCloseable startAnswerStreamClaimRenewal(String runId, String token) {
+        return startAnswerStreamClaimRenewal(runId, token, ANSWER_STREAM_CLAIM_RENEWER,
+                ANSWER_STREAM_CLAIM_RENEW_INTERVAL.toMillis());
+    }
+
+    AutoCloseable startAnswerStreamClaimRenewal(String runId,
+                                                String token,
+                                                ScheduledExecutorService scheduler,
+                                                long intervalMillis) {
+        if (runId == null || runId.isBlank() || token == null || token.isBlank()) {
+            return () -> { };
+        }
+        try {
+            ScheduledFuture<?> future = scheduler.scheduleAtFixedRate(() -> {
+                try {
+                    if (!renewAnswerStreamClaim(runId, token)) {
+                        log.info("[AgentRunEventService] answer stream claim lost or expired, stop renewal: runId={}",
+                                runId);
+                        throw new CancellationException("answer stream claim lost");
+                    }
+                } catch (CancellationException e) {
+                    throw e;
+                } catch (RuntimeException e) {
+                    log.warn("[AgentRunEventService] answer stream claim renew failed, will retry: runId={}, error={}",
+                            runId, e.getMessage());
+                }
+            }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+            return () -> future.cancel(false);
+        } catch (RuntimeException e) {
+            log.warn("[AgentRunEventService] answer stream claim renewal schedule failed: runId={}, error={}",
+                    runId, e.getMessage());
+            return () -> { };
+        }
     }
 
     /**

@@ -30,7 +30,8 @@ public final class AnswerDeltaStream {
     public static final String EVENT_TYPE = "ANSWER_DELTA";
 
     private static final Logger DEFAULT_LOG = LoggerFactory.getLogger(AnswerDeltaStream.class);
-    private static final ScheduledExecutorService SHARED_TIMER = Executors.newSingleThreadScheduledExecutor(
+    /** 固定四线程的定时冲刷池：单个流发布变慢时不会挡住其他运行的定时冲刷。 */
+    private static final ScheduledExecutorService SHARED_TIMER = Executors.newScheduledThreadPool(4,
             new ThreadFactory() {
                 private final AtomicInteger sequence = new AtomicInteger();
 
@@ -226,8 +227,8 @@ public final class AnswerDeltaStream {
     }
 
     /**
-     * 在状态锁之外按入队顺序发送已生成的帧。发布锁保证 chunk_index 与发送顺序一致，
-     * 又不会让慢速的 Redis 发布阻塞模型读流线程或定时线程更新缓冲。
+     * 在状态锁之外按入队顺序发送已生成的帧。发布锁保证 chunk_index 与发送顺序一致；
+     * 慢速的 Redis 发布不会占用状态锁，缓冲仍可由其他线程更新，但等待发布的调用线程会在发布锁上排队。
      */
     private void drainOutbox() {
         while (true) {

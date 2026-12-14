@@ -693,6 +693,7 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                     // ChatCompletionResponse，后续 LangChain4j 才能像非流式响应一样读取
                     // AiMessage 和 TokenUsage。
                     AnswerDeltaStream answerDeltaStream = createAnswerDeltaStream(llmTraceId, attempt);
+                    boolean answerStreamFinished = false;
                     try {
                         StreamingProgressTracker tracker = createStreamingProgressTracker(llmTraceId, answerDeltaStream);
                         OpenAiCompatibleChatModelSupport.SseAggregateResult aggregateResult =
@@ -706,12 +707,10 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                         if (answerDeltaStream != null) {
                             answerDeltaStream.finish();
                         }
+                        answerStreamFinished = true;
                         return new AttemptResult(httpResponse, null, status, null, attempts,
                                 aggregateResult, progressSnapshot, null);
                     } catch (RuntimeException e) {
-                        if (answerDeltaStream != null) {
-                            answerDeltaStream.abort();
-                        }
                         ModelSendBlocks.rethrowIfBlocked(e);
                         long streamDuration = System.currentTimeMillis() - attemptStarted;
                         lastException = e;
@@ -724,6 +723,10 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                         if (!shouldRetryStreamingException(e, effectivePolicy, attempt)) {
                             return new AttemptResult(httpResponse, lastResponseRecord, status, lastErrorBody,
                                     attempts, null, null, e);
+                        }
+                    } finally {
+                        if (answerDeltaStream != null && !answerStreamFinished) {
+                            answerDeltaStream.abort();
                         }
                     }
                 } else {

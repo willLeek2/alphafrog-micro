@@ -55,6 +55,52 @@ class RuleBasedToolDisplaySummaryGeneratorTest {
     }
 
     @Test
+    void longShapedSecretsInQueryAreScrubbedBeforeTruncation() {
+        String github = "github_pat_11ABCDEFG0ABCDEFGHIJ_abcdefghijklmnopqrstuvwx";
+        String aiZa = "AIzaSyD-ABCDEFGHIJ-0123456789abcdefghij";
+        String sk = "sk-abcdefgh-ijklmnopqrstuvwxyz0123456789";
+        for (String secret : new String[]{github, aiZa, sk}) {
+            ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forStart(
+                    "searchWeb", "网页搜索", Map.of("query", secret, "backend", "external_info"));
+            String summary = generator.generate(context).displaySummary();
+            assertNotNull(summary);
+            assertTrue(summary.contains("***REDACTED***"), "secret must be redacted: " + summary);
+            assertFalse(summary.contains("github_pat"), summary);
+            assertFalse(summary.contains("AIzaSyD"), summary);
+            assertFalse(summary.contains("sk-abcdefgh"), summary);
+        }
+    }
+
+    @Test
+    void secretInShortArgumentIsScrubbedBeforeLabelTruncation() {
+        // github_pat_ 形状密钥长于 24 码点截断窗口；先截断会把密钥截短到脱敏规则最小长度以下而漏掉。
+        String secret = "github_pat_11ABCDEFG0ABCDEFGHIJ_abcdefghijklmnopqrstuvwx";
+        ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forStart(
+                "searchWeb", "网页搜索",
+                Map.of("query", "新能源汽车", "backend", secret));
+        String summary = generator.generate(context).displaySummary();
+        assertNotNull(summary);
+        assertFalse(summary.contains("github_pat"), summary);
+        assertTrue(summary.contains("***REDACTED***"), summary);
+    }
+
+    @Test
+    void longShapedSecretInDailyDateIsScrubbedBeforeTruncation() {
+        String secret = "github_pat_11ABCDEFG0ABCDEFGHIJ_abcdefghijklmnopqrstuvwx";
+        ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forFinish(
+                "getExchangeAssetDaily", "场内资产日线",
+                Map.of("ts_code", "510300.SH"),
+                "{\"ok\":true,\"data\":{\"items\":["
+                        + "{\"trade_date\":\"" + secret + "\"},"
+                        + "{\"trade_date\":\"20241231\"}]}}",
+                true, false, false, null, null, 50L);
+        String summary = generator.generate(context).displaySummary();
+        assertNotNull(summary);
+        assertFalse(summary.contains("github_pat"), summary);
+        assertTrue(summary.contains("***REDACTED***"), summary);
+    }
+
+    @Test
     void finishSearchWeb_reportsHitCount() {
         ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forFinish(
                 "searchWeb", "网页搜索", Map.of("query", "新能源汽车产业链"),

@@ -333,9 +333,8 @@ public final class AgentCallDetailMapper {
 
         String displayName = firstSafeDisplayField(trace.get("toolDisplayName"), blob.get("toolDisplayName"));
         String displaySummary = firstSafeDisplayField(trace.get("displaySummary"), blob.get("displaySummary"));
-        String summary = displaySummary != null
-                ? displaySummary
-                : buildToolSummary(toolName, success, error);
+        // 顶层 summary 保持基线语义（失败时包含具体错误原因）；中文一行摘要通过 displaySummary 单独返回。
+        String summary = buildToolSummary(toolName, success, error);
         PreviewResult summaryPreview = limitText(summary, PREVIEW_MAX_CHARS);
 
         boolean truncated = paramsPreview.truncated() || outputResult.truncated() || summaryPreview.truncated();

@@ -116,25 +116,49 @@ class ToolDisplayTraceTest {
     }
 
     @Test
-    void upsertAsyncToolSummary_createsOnceThenUpdatesSameTrace() throws Exception {
+    void upsertAsyncToolSummary_createsOnceThenUpdatesSameTraceWithoutRepeatedCounts() throws Exception {
         String runId = "run-async-1";
         setupStateStore(runId);
-        AgentContext.setToolCallId("async-call-1");
-        AgentContext.setPhase("execution");
+        AgentRunObservabilityService.AsyncToolTraceAttribution attribution =
+                new AgentRunObservabilityService.AsyncToolTraceAttribution(
+                        "todo_7", 2, 1, 1, 4, 3);
         service.upsertAsyncToolSummary(runId, "async-call-1", "executePython", false, -1L,
-                "Python 计算与绘图", "Python 计算与绘图调用失败");
+                "Python 计算与绘图", "Python 计算与绘图调用失败", attribution);
         service.upsertAsyncToolSummary(runId, "async-call-1", "executePython", true, 1800L,
-                "Python 计算与绘图", "执行 Python 计算完成（生成 2 份图表/数据文件，耗时 1.8s）");
+                "Python 计算与绘图", "执行 Python 计算完成（生成 2 份图表/数据文件，耗时 1.8s）",
+                attribution);
+        service.upsertAsyncToolSummary(runId, "async-call-1", "executePython", true, 1800L,
+                "Python 计算与绘图", "执行 Python 计算完成（生成 2 份图表/数据文件，耗时 1.8s）",
+                attribution);
 
         AgentRunObservabilityService.ObservabilityState state = load();
         List<AgentRunObservabilityService.ToolTrace> traces = state.getDiagnostics().getToolTraces();
         assertEquals(1, traces.size(), "upsert by tool_call_id must not append duplicates");
         AgentRunObservabilityService.ToolTrace trace = traces.get(0);
         assertEquals("async-call-1", trace.getTraceId());
+        assertEquals("todo_7", trace.getTodoId());
+        assertEquals(2, trace.getTodoSequence());
+        assertEquals("tool_execution", trace.getPhase());
+        assertEquals("todo_execution", trace.getStage());
         assertEquals("Python 计算与绘图", trace.getToolDisplayName());
         assertEquals("执行 Python 计算完成（生成 2 份图表/数据文件，耗时 1.8s）", trace.getDisplaySummary());
         assertTrue(trace.isSuccess());
         assertEquals(1800L, trace.getDurationMs());
+        assertEquals(1, state.getSummary().getToolCalls(), "minimal trace must count once");
+        AgentRunObservabilityService.PhaseMetrics phaseMetrics =
+                state.getPhases().get("tool_execution");
+        assertNotNull(phaseMetrics);
+        assertEquals(1, phaseMetrics.getToolCalls());
+        assertEquals(1, phaseMetrics.getCount());
+        assertEquals(1800L, phaseMetrics.getDurationMs());
+        assertEquals(0, phaseMetrics.getErrorCount(), "failure refreshed to success clears phase error count");
+
+        service.upsertAsyncToolSummary(runId, "async-call-1", "executePython", false, 1800L,
+                "Python 计算与绘图", "Python 计算与绘图调用失败", attribution);
+        AgentRunObservabilityService.PhaseMetrics failedAgain =
+                load().getPhases().get("tool_execution");
+        assertEquals(1, failedAgain.getErrorCount(), "success refreshed to failure increments phase error count");
+        assertEquals(1, failedAgain.getToolCalls(), "status refresh must not recount tool call");
     }
 
     @Test
@@ -142,18 +166,31 @@ class ToolDisplayTraceTest {
         String runId = "run-dispatch-async";
         setupStateStore(runId);
         AgentContext.setToolCallId("async-call-2");
-        service.recordToolCall(runId, "execution", "executePython", Map.of("code", "print(1)"),
+        AgentContext.setPhase("dual_pool_node_execution");
+        AgentContext.setStage("todo_execution");
+        AgentContext.setTodoContext("todo_9", 3);
+        service.recordToolCall(runId, "dual_pool_node_execution", "executePython", Map.of("code", "print(1)"),
                 "{\"status\":\"PENDING\"}", 5L, true, false, false, "", "", -1L, 0L, null,
                 "Python 计算与绘图", "正在执行 Python 计算");
+        AgentRunObservabilityService.AsyncToolTraceAttribution attribution =
+                new AgentRunObservabilityService.AsyncToolTraceAttribution(
+                        "todo_9", 3, 1, 1, 1, 1);
         service.upsertAsyncToolSummary(runId, "async-call-2", "executePython", true, 1800L,
-                "Python 计算与绘图", "执行 Python 计算完成（生成 2 份图表/数据文件，耗时 1.8s）");
+                "Python 计算与绘图", "执行 Python 计算完成（生成 2 份图表/数据文件，耗时 1.8s）",
+                attribution);
+        service.upsertAsyncToolSummary(runId, "async-call-2", "executePython", true, 1800L,
+                "Python 计算与绘图", "执行 Python 计算完成（生成 2 份图表/数据文件，耗时 1.8s）",
+                attribution);
 
-        List<AgentRunObservabilityService.ToolTrace> traces =
-                load().getDiagnostics().getToolTraces();
+        AgentRunObservabilityService.ObservabilityState state = load();
+        List<AgentRunObservabilityService.ToolTrace> traces = state.getDiagnostics().getToolTraces();
         assertEquals(1, traces.size());
         assertEquals("async-call-2", traces.get(0).getTraceId());
+        assertEquals("todo_9", traces.get(0).getTodoId());
         assertEquals("执行 Python 计算完成（生成 2 份图表/数据文件，耗时 1.8s）",
                 traces.get(0).getDisplaySummary());
+        assertEquals(1, state.getSummary().getToolCalls(), "existing trace refresh must not count again");
+        assertEquals(1, state.getPhases().get("tool_execution").getToolCalls());
     }
 
     @Test
@@ -164,10 +201,39 @@ class ToolDisplayTraceTest {
         service.recordToolCall(runId, "execution", "searchWeb", Map.of("query", "新能源"),
                 "{\"ok\":true,\"data\":{\"hits\":[{}]}}", 10L, true, false, false, "", "", -1L, 0L, null,
                 "网页搜索", "网页搜索「新能源」，命中 1 条外部资讯");
-        service.upsertAsyncToolSummary(runId, "async-call-blank", "searchWeb", true, -1L, "  ", null);
+        service.upsertAsyncToolSummary(runId, "async-call-blank", "searchWeb", true, -1L, "  ", null,
+                new AgentRunObservabilityService.AsyncToolTraceAttribution("todo_1", 1, 1, 1, 1, 1));
         AgentRunObservabilityService.ToolTrace trace = load().getDiagnostics().getToolTraces().get(0);
         assertEquals("网页搜索", trace.getToolDisplayName());
         assertEquals("网页搜索「新能源」，命中 1 条外部资讯", trace.getDisplaySummary());
+    }
+
+    @Test
+    void upsertAsyncToolSummary_longEmojiDisplayFieldsDoNotSplitSurrogates() throws Exception {
+        String runId = "run-async-emoji";
+        setupStateStore(runId);
+        // 前置一个 ASCII 字符，让 64/512 的旧截断边界正好落在代理对中间。
+        String emoji = "a" + "😀".repeat(300);
+        service.upsertAsyncToolSummary(runId, "async-emoji", "executePython", true, 1000L,
+                emoji, emoji,
+                new AgentRunObservabilityService.AsyncToolTraceAttribution("todo_1", 1, 1, 1, 1, 1));
+        AgentRunObservabilityService.ToolTrace trace = load().getDiagnostics().getToolTraces().get(0);
+        assertTrue(trace.getToolDisplayName().length() <= 64);
+        assertTrue(trace.getDisplaySummary().length() <= 512);
+        assertNoLoneSurrogate(trace.getToolDisplayName());
+        assertNoLoneSurrogate(trace.getDisplaySummary());
+    }
+
+    private static void assertNoLoneSurrogate(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue(i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1)));
+                i++;
+            } else {
+                assertFalse(Character.isLowSurrogate(ch));
+            }
+        }
     }
 
     @Test

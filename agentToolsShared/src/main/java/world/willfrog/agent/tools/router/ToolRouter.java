@@ -1128,7 +1128,7 @@ public class ToolRouter {
                 ? toolDisplaySummaryGenerator : FALLBACK_SUMMARY_GENERATOR;
         ToolDisplaySummaryContext summaryContext = ToolDisplaySummaryContext.forFinish(
                 toolName, displayName, params, result, success, false, false,
-                null, success ? null : result, durationMs);
+                null, null, durationMs);
         ToolDisplaySummaryResult summary = generateSummarySafely(generator, summaryContext);
         if (summary == null) {
             summary = generateSummarySafely(FALLBACK_SUMMARY_GENERATOR, summaryContext);

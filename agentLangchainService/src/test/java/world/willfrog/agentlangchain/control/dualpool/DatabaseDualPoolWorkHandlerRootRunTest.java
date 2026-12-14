@@ -36,7 +36,8 @@ class DatabaseDualPoolWorkHandlerRootRunTest {
     }
 
     @Test
-    void malformedExt_isTreatedConservativelyAsNonRoot() {
+    void malformedOrNonObjectExt_isTreatedConservativelyAsNonRoot() {
         assertFalse(DatabaseDualPoolWorkHandler.isRootRun(runWithExt("{not-json"), objectMapper));
+        assertFalse(DatabaseDualPoolWorkHandler.isRootRun(runWithExt("[1,2]"), objectMapper));
     }
 }

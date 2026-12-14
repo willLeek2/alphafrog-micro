@@ -12,6 +12,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.display.CredentialRedactor;
+import world.willfrog.agent.platform.display.DisplayTextTruncator;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.rag.RagObservabilityBuilder;
 
@@ -1019,11 +1020,24 @@ public class AgentRunObservabilityService {
     }
 
     /**
+     * 异步工具轨迹的归属信息。由终态事件发布方从等待成员组或工具锚点显式传入，
+     * 不在后台终态接收线程读取 {@link AgentContext} 的线程本地值。
+     */
+    public record AsyncToolTraceAttribution(String todoId,
+                                            Integer todoSequence,
+                                            Integer planGeneration,
+                                            Integer nodeAttempt,
+                                            Integer segmentSequence,
+                                            Integer modelTurn) {
+    }
+
+    /**
      * 异步工具终态到达时按 tool_call_id 写入或更新展示字段。
      *
      * <p>同步工具在 {@link #recordToolCall} 追加轨迹；异步工具（例如 executePython 转后台）在
      * 等待成员终态到达前没有同步结果，因此这里按同一 traceId 做幂等更新：已有轨迹只刷新短名、
-     * 摘要和状态；没有轨迹时补一条最小轨迹，保证 {@code /detail} 与 {@code /traces} 能找到。</p>
+     * 摘要和状态；没有轨迹时补一条最小轨迹，并把这次调用计入工具调用计数与所属 phase 的指标，
+     * 保证轨迹条数与运行摘要里的工具调用次数一致；重复终态命中已有轨迹时不再重复累加。</p>
      *
      * @return 写入的轨迹 ID；输入不完整时返回 null
      */
@@ -1033,10 +1047,16 @@ public class AgentRunObservabilityService {
                                          boolean success,
                                          long durationMs,
                                          String toolDisplayName,
-                                         String displaySummary) {
+                                         String displaySummary,
+                                         AsyncToolTraceAttribution attribution) {
         if (runId == null || runId.isBlank() || toolCallId == null || toolCallId.isBlank()) {
             return null;
         }
+        // 与同步工具轨迹保持一致：phase 经过固定枚举归一后落到 tool_execution，stage 为节点执行阶段。
+        String phase = PHASE_TOOL_EXECUTION;
+        String stage = "todo_execution";
+        String todoId = attribution == null ? "" : nvl(attribution.todoId());
+        Integer todoSequence = attribution == null ? null : attribution.todoSequence();
         mutate(runId, state -> {
             Diagnostics diagnostics = state.getDiagnostics();
             if (diagnostics == null) {
@@ -1055,9 +1075,22 @@ public class AgentRunObservabilityService {
                     if (safeSummary != null) {
                         trace.setDisplaySummary(safeSummary);
                     }
+                    boolean previousSuccess = trace.isSuccess();
                     trace.setSuccess(success);
+                    if (previousSuccess != success) {
+                        PhaseMetrics metrics = phaseMetrics(state, trace.getPhase());
+                        metrics.setErrorCount(Math.max(0,
+                                metrics.getErrorCount() + (success ? -1 : 1)));
+                    }
                     if (durationMs >= 0) {
-                        trace.setDurationMs(clampDuration(durationMs));
+                        long previousDuration = trace.getDurationMs();
+                        long nextDuration = clampDuration(durationMs);
+                        if (nextDuration != previousDuration) {
+                            PhaseMetrics metrics = phaseMetrics(state, trace.getPhase());
+                            metrics.setDurationMs(Math.max(0L,
+                                    metrics.getDurationMs() - previousDuration + nextDuration));
+                            trace.setDurationMs(nextDuration);
+                        }
                     }
                     return;
                 }
@@ -1066,12 +1099,10 @@ public class AgentRunObservabilityService {
             trace.setTraceId(toolCallId);
             trace.setTime(OffsetDateTime.now().toString());
             trace.setRunId(runId);
-            trace.setPhase(normalizePhase(AgentContext.getPhase()));
-            trace.setStage(nvl(AgentContext.getStage()));
-            trace.setTodoId(nvl(AgentContext.getTodoId()));
-            trace.setTodoSequence(AgentContext.getTodoSequence());
-            trace.setSubAgentStepIndex(AgentContext.getSubAgentStepIndex());
-            trace.setPythonRefineAttempt(AgentContext.getPythonRefineAttempt());
+            trace.setPhase(phase);
+            trace.setStage(stage);
+            trace.setTodoId(todoId);
+            trace.setTodoSequence(todoSequence);
             trace.setToolName(nvl(toolName));
             trace.setToolDisplayName(safeDisplayName);
             trace.setDisplaySummary(safeSummary);
@@ -1079,6 +1110,17 @@ public class AgentRunObservabilityService {
             trace.setDurationMs(clampDuration(durationMs));
             trace.setDetailBlobStored(false);
             diagnostics.getToolTraces().add(trace);
+
+            // 只有补最小轨迹时累加一次计数；已有轨迹的刷新与重复终态都不再累加。
+            state.getSummary().setToolCalls(state.getSummary().getToolCalls() + 1);
+            PhaseMetrics phaseMetrics = phaseMetrics(state, phase);
+            phaseMetrics.setCount(phaseMetrics.getCount() + 1);
+            phaseMetrics.setToolCalls(phaseMetrics.getToolCalls() + 1);
+            phaseMetrics.setDurationMs(phaseMetrics.getDurationMs() + clampDuration(durationMs));
+            if (!success) {
+                phaseMetrics.setErrorCount(phaseMetrics.getErrorCount() + 1);
+            }
+            diagnostics.setLastTool(nvl(toolName));
         });
         return toolCallId;
     }
@@ -1897,7 +1939,7 @@ public class AgentRunObservabilityService {
         if (text.isEmpty()) {
             return null;
         }
-        return text.length() <= maxChars ? text : text.substring(0, maxChars);
+        return text.length() <= maxChars ? text : DisplayTextTruncator.boundUtf16(text, maxChars);
     }
 
     /** null -> 空字符串。 */

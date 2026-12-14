@@ -29,7 +29,7 @@ class AgentCallDetailMapperDisplayTest {
         assertNotNull(response.getTool());
         assertEquals("网页搜索", response.getTool().getDisplayName());
         assertEquals("网页搜索「新能源」，命中 2 条外部资讯", response.getTool().getDisplaySummary());
-        assertEquals("网页搜索「新能源」，命中 2 条外部资讯", response.getSummary());
+        assertEquals("Tool searchWeb completed", response.getSummary());
         assertEquals("query=新能源", response.getTool().getParamsSummary());
     }
 
@@ -50,7 +50,7 @@ class AgentCallDetailMapperDisplayTest {
 
         assertEquals("Python 计算与绘图", response.getTool().getDisplayName());
         assertEquals("执行 Python 计算完成（耗时 1.2s）", response.getTool().getDisplaySummary());
-        assertEquals("执行 Python 计算完成（耗时 1.2s）", response.getSummary());
+        assertEquals("Tool executePython completed", response.getSummary());
     }
 
     @Test
@@ -93,6 +93,27 @@ class AgentCallDetailMapperDisplayTest {
         assertNotNull(summary);
         assertFalse(summary.contains("test-secret-token"));
         assertEquals("Bearer ***REDACTED***", summary);
+    }
+
+    @Test
+    void basicTierFailure_keepsFailureReasonInTopLevelSummary() {
+        Map<String, Object> trace = new LinkedHashMap<>();
+        trace.put("traceId", "call-fail");
+        trace.put("toolName", "searchWeb");
+        trace.put("success", false);
+        trace.put("error", "upstream timeout after 10s");
+        trace.put("toolDisplayName", "网页搜索");
+        trace.put("displaySummary", "外部接口超时，未获取到有效结果");
+        trace.put("detailBlobStored", false);
+
+        AgentCallDetailResponse response = AgentCallDetailMapper.fromToolTrace(
+                trace, "call-fail", "run-1", ObservabilityTier.BASIC);
+
+        assertEquals("Tool searchWeb failed: upstream timeout after 10s", response.getSummary());
+        assertEquals("网页搜索", response.getTool().getDisplayName());
+        assertEquals("外部接口超时，未获取到有效结果", response.getTool().getDisplaySummary());
+        assertNull(response.getTool().getParamsSummary());
+        assertNull(response.getTool().getOutputPreview());
     }
 
     @Test
