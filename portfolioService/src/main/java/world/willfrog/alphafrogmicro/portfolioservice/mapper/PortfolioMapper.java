@@ -28,4 +28,6 @@ public interface PortfolioMapper {
     int update(PortfolioPo po);
 
     int archive(@Param("id") Long id, @Param("userId") String userId);
+
+    Long lockActive(@Param("id") Long id, @Param("userId") String userId);
 }

@@ -9,6 +9,7 @@
         <result property="userId" column="user_id"/>
         <result property="symbol" column="symbol"/>
         <result property="symbolType" column="symbol_type"/>
+        <result property="currency" column="currency"/>
         <result property="exchange" column="exchange"/>
         <result property="positionSide" column="position_side"/>
         <result property="quantity" column="quantity"/>
@@ -26,10 +27,10 @@
 
     <insert id="insertBatch" parameterType="java.util.List">
         INSERT INTO alphafrog_portfolio_holding
-        (portfolio_id, user_id, symbol, symbol_type, exchange, position_side, quantity, avg_cost, ext)
+        (portfolio_id, user_id, symbol, symbol_type, currency, exchange, position_side, quantity, avg_cost, ext)
         VALUES
         <foreach collection="list" item="item" separator=",">
-            (#{item.portfolioId}, #{item.userId}, #{item.symbol}, #{item.symbolType}, #{item.exchange},
+            (#{item.portfolioId}, #{item.userId}, #{item.symbol}, #{item.symbolType}, #{item.currency}, #{item.exchange},
              #{item.positionSide}, #{item.quantity}, #{item.avgCost}, CAST(#{item.extJson} AS jsonb))
         </foreach>
     </insert>
@@ -40,6 +41,7 @@
                user_id,
                symbol,
                symbol_type,
+               currency,
                exchange,
                position_side,
                quantity,

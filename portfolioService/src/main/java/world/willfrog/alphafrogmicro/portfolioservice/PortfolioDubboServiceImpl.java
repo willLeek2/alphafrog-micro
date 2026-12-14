@@ -1,15 +1,22 @@
 package world.willfrog.alphafrogmicro.portfolioservice;
 
 import org.apache.dubbo.config.annotation.DubboService;
+import org.apache.dubbo.rpc.RpcException;
 import world.willfrog.alphafrogmicro.portfolio.idl.*;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
+import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
+import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
+import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
+import world.willfrog.alphafrogmicro.portfolioservice.market.MarketQuotePort;
 import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
-import world.willfrog.alphafrogmicro.portfolioservice.util.ValuationMapper;
+import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -22,130 +29,207 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     private final PortfolioService portfolioService;
     private final HoldingService holdingService;
     private final TradeService tradeService;
+    private final ValuationService valuationService;
+    private final MarketQuotePort marketQuotePort;
 
     public PortfolioDubboServiceImpl(PortfolioService portfolioService,
                                      HoldingService holdingService,
-                                     TradeService tradeService) {
+                                     TradeService tradeService,
+                                     ValuationService valuationService,
+                                     MarketQuotePort marketQuotePort) {
         this.portfolioService = portfolioService;
         this.holdingService = holdingService;
         this.tradeService = tradeService;
+        this.valuationService = valuationService;
+        this.marketQuotePort = marketQuotePort;
     }
 
     @Override
     public PortfolioMessage createPortfolio(CreatePortfolioRequest request) {
-        PortfolioCreateRequest dto = new PortfolioCreateRequest();
-        dto.setName(request.getName());
-        dto.setVisibility(request.getVisibility());
-        dto.setTags(request.getTagsList());
-        dto.setTimezone(request.getTimezone());
-        dto.setPortfolioType(request.getPortfolioType());
-        dto.setBaseCurrency(request.getBaseCurrency());
-        dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
-        return toProto(portfolioService.create(request.getUserId(), dto));
+        return call(() -> {
+            PortfolioCreateRequest dto = new PortfolioCreateRequest();
+            dto.setName(request.getName());
+            dto.setVisibility(request.getVisibility());
+            dto.setTags(request.getTagsList());
+            dto.setTimezone(request.getTimezone());
+            dto.setPortfolioType(request.getPortfolioType());
+            dto.setBaseCurrency(request.getBaseCurrency());
+            dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
+            return toProto(portfolioService.create(request.getUserId(), dto));
+        });
     }
 
     @Override
     public PortfolioMessage updatePortfolio(UpdatePortfolioRequest request) {
-        PortfolioUpdateRequest dto = new PortfolioUpdateRequest();
-        dto.setName(request.getName());
-        dto.setVisibility(request.getVisibility());
-        if (request.getTagsPresent()) {
-            dto.setTags(request.getTagsList());
-        }
-        dto.setStatus(request.getStatus());
-        dto.setPortfolioType(request.getPortfolioType());
-        dto.setBaseCurrency(request.getBaseCurrency());
-        dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
-        return toProto(portfolioService.update(request.getId(), request.getUserId(), dto));
+        return call(() -> {
+            PortfolioUpdateRequest dto = new PortfolioUpdateRequest();
+            dto.setName(request.getName());
+            dto.setVisibility(request.getVisibility());
+            if (request.getTagsPresent()) {
+                dto.setTags(request.getTagsList());
+            }
+            dto.setStatus(request.getStatus());
+            dto.setPortfolioType(request.getPortfolioType());
+            dto.setBaseCurrency(request.getBaseCurrency());
+            dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
+            return toProto(portfolioService.update(request.getId(), request.getUserId(), dto));
+        });
     }
 
     @Override
     public PortfolioEmpty archivePortfolio(ArchivePortfolioRequest request) {
-        portfolioService.archive(request.getId(), request.getUserId());
-        return PortfolioEmpty.newBuilder().build();
+        return call(() -> {
+            portfolioService.archive(request.getId(), request.getUserId());
+            return PortfolioEmpty.newBuilder().build();
+        });
     }
 
     @Override
     public PortfolioMessage getPortfolio(GetPortfolioRequest request) {
-        return toProto(portfolioService.getById(request.getId(), request.getUserId()));
+        return call(() -> toProto(portfolioService.getById(request.getId(), request.getUserId())));
     }
 
     @Override
     public ListPortfolioResponse listPortfolio(ListPortfolioRequest request) {
-        PageResult<PortfolioResponse> page = portfolioService.list(
-                request.getUserId(),
-                request.getStatus(),
-                request.getKeyword(),
-                request.getPage(),
-                request.getSize()
-        );
-        ListPortfolioResponse.Builder b = ListPortfolioResponse.newBuilder()
-                .setTotal(page.getTotal())
-                .setPage(page.getPage())
-                .setSize(page.getSize());
-        page.getItems().forEach(item -> b.addItems(toProto(item)));
-        return b.build();
+        return call(() -> {
+            PageResult<PortfolioResponse> page = portfolioService.list(
+                    request.getUserId(),
+                    request.getStatus(),
+                    request.getKeyword(),
+                    request.getPage(),
+                    request.getSize()
+            );
+            ListPortfolioResponse.Builder b = ListPortfolioResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            page.getItems().forEach(item -> b.addItems(toProto(item)));
+            return b.build();
+        });
     }
 
     @Override
     public HoldingsListResponse holdingsBulkUpsert(HoldingsBulkUpsertRequest request) {
-        HoldingUpsertRequest dto = new HoldingUpsertRequest();
-        dto.setItems(request.getItemsList().stream().map(this::toHoldingItem).collect(Collectors.toList()));
-        List<HoldingResponse> list = holdingService.upsertHoldings(request.getPortfolioId(), request.getUserId(), dto);
-        return toHoldingsProto(list);
+        return call(() -> {
+            HoldingUpsertRequest dto = new HoldingUpsertRequest();
+            dto.setItems(request.getItemsList().stream().map(this::toHoldingItem).collect(Collectors.toList()));
+            List<HoldingResponse> list = holdingService.upsertHoldings(request.getPortfolioId(), request.getUserId(), dto);
+            return toHoldingsProto(list);
+        });
     }
 
     @Override
     public HoldingsListResponse holdingsList(HoldingsListRequest request) {
-        return toHoldingsProto(holdingService.listHoldings(request.getPortfolioId(), request.getUserId()));
+        return call(() -> toHoldingsProto(holdingService.listHoldings(request.getPortfolioId(), request.getUserId())));
     }
 
     @Override
-    public PortfolioEmpty tradesCreate(TradesCreateRequest request) {
-        TradeCreateRequest dto = new TradeCreateRequest();
-        dto.setItems(request.getItemsList().stream().map(this::toTradeItem).collect(Collectors.toList()));
-        tradeService.createTrades(request.getPortfolioId(), request.getUserId(), dto);
-        return PortfolioEmpty.newBuilder().build();
+    public TradesCreateResponse tradesCreate(TradesCreateRequest request) {
+        return call(() -> {
+            TradeCreateRequest dto = new TradeCreateRequest();
+            dto.setItems(request.getItemsList().stream().map(this::toTradeItem).collect(Collectors.toList()));
+            TradesCreateResponse.Builder builder = TradesCreateResponse.newBuilder();
+            tradeService.createTrades(request.getPortfolioId(), request.getUserId(), dto)
+                    .forEach(item -> builder.addItems(toTradeMessage(item)));
+            return builder.build();
+        });
     }
 
     @Override
     public TradesListResponse tradesList(TradesListRequest request) {
-        PageResult<TradeResponse> page = tradeService.listTrades(
-                request.getPortfolioId(),
-                request.getUserId(),
-                parseTime(request.getFrom()),
-                parseTime(request.getTo()),
-                request.getEventType(),
-                request.getPage(),
-                request.getSize()
-        );
-        TradesListResponse.Builder b = TradesListResponse.newBuilder()
-                .setTotal(page.getTotal())
-                .setPage(page.getPage())
-                .setSize(page.getSize());
-        page.getItems().forEach(item -> b.addItems(toTradeMessage(item)));
-        return b.build();
+        return call(() -> {
+            PageResult<TradeResponse> page = tradeService.listTrades(
+                    request.getPortfolioId(),
+                    request.getUserId(),
+                    request.getFrom(),
+                    request.getTo(),
+                    request.getEventType(),
+                    request.getSymbol(),
+                    request.getPage(),
+                    request.getSize()
+            );
+            TradesListResponse.Builder b = TradesListResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            page.getItems().forEach(item -> b.addItems(toTradeMessage(item)));
+            return b.build();
+        });
+    }
+
+    @Override
+    public TradeMessage getTrade(GetTradeRequest request) {
+        return call(() -> toTradeMessage(tradeService.getTrade(
+                request.getPortfolioId(), request.getUserId(), request.getTradeId())));
+    }
+
+    @Override
+    public TradeMessage updateTrade(UpdateTradeRequest request) {
+        return call(() -> toTradeMessage(tradeService.updateTrade(
+                request.getPortfolioId(), request.getUserId(), request.getTradeId(), toTradeItem(request.getItem()))));
+    }
+
+    @Override
+    public PortfolioEmpty deleteTrade(DeleteTradeRequest request) {
+        return call(() -> {
+            tradeService.deleteTrade(request.getPortfolioId(), request.getUserId(), request.getTradeId());
+            return PortfolioEmpty.newBuilder().build();
+        });
+    }
+
+    @Override
+    public SearchPortfolioAssetsResponse searchPortfolioAssets(SearchPortfolioAssetsRequest request) {
+        return call(() -> {
+            List<String> types = request.getAssetTypes().isBlank()
+                    ? List.of()
+                    : Arrays.asList(request.getAssetTypes().split(","));
+            SearchPortfolioAssetsResponse.Builder builder = SearchPortfolioAssetsResponse.newBuilder();
+            marketQuotePort.search(request.getKeyword(), types, request.getMarketScope(), request.getLimit())
+                    .forEach(hit -> builder.addItems(PortfolioAssetItem.newBuilder()
+                            .setTsCode(nvl(hit.tsCode()))
+                            .setName(nvl(hit.name()))
+                            .setSymbolType(nvl(hit.symbolType()))
+                            .setExchange(nvl(hit.exchange()))
+                            .setCurrency(nvl(hit.currency()))
+                            .setListStatus(nvl(hit.listStatus()))
+                            .setAvailable(hit.available())
+                            .build()));
+            return builder.build();
+        });
+    }
+
+    @Override
+    public world.willfrog.alphafrogmicro.portfolio.idl.AssetDayQuoteResponse getAssetDayQuote(AssetDayQuoteRequest request) {
+        return call(() -> {
+            LocalDate tradeDate;
+            try {
+                tradeDate = LocalDate.parse(request.getTradeDate());
+            } catch (java.time.format.DateTimeParseException ex) {
+                throw new BizException(ResponseCode.PARAM_ERROR, "日期格式应为 yyyy-MM-dd");
+            }
+            MarketQuotePort.DayQuoteView quote = marketQuotePort.dayQuote(
+                    request.getSymbol(), request.getSymbolType(), tradeDate);
+            return world.willfrog.alphafrogmicro.portfolio.idl.AssetDayQuoteResponse.newBuilder()
+                    .setIsTradingDay(quote.tradingDay())
+                    .setCalendarRecordFound(quote.calendarRecordFound())
+                    .setNearestTradingDate(nvl(quote.nearestTradingDate()))
+                    .setHasValidQuote(quote.hasValidQuote())
+                    .setOpen(toStr(quote.open()))
+                    .setHigh(toStr(quote.high()))
+                    .setLow(toStr(quote.low()))
+                    .setClose(toStr(quote.close()))
+                    .setUnitNav(toStr(quote.unitNav()))
+                    .setCurrency(nvl(quote.currency()))
+                    .setReasonCode(nvl(quote.reasonCode()))
+                    .setMessage(nvl(quote.message()))
+                    .build();
+        });
     }
 
     @Override
     public world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse valuation(ValuationRequest request) {
-        List<HoldingResponse> holdings = holdingService.listHoldings(request.getPortfolioId(), request.getUserId());
-        world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse dto = ValuationMapper.mockValuation(holdings);
-        world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse.Builder b =
-                world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse.newBuilder()
-                .setTotalValue(toStr(dto.getTotalValue()))
-                .setPnlAbs(toStr(dto.getPnlAbs()))
-                .setPnlPct(toStr(dto.getPnlPct()));
-        dto.getPositions().forEach(p -> b.addPositions(
-                ValuationPositionMessage.newBuilder()
-                        .setSymbol(nvl(p.getSymbol()))
-                        .setSymbolType(nvl(p.getSymbolType()))
-                        .setQuantity(toStr(p.getQuantity()))
-                        .setLastPrice(toStr(p.getLastPrice()))
-                        .setMarketValue(toStr(p.getMarketValue()))
-                        .build()
-        ));
-        return b.build();
+        return call(() -> toValuationProto(valuationService.valuate(
+                request.getPortfolioId(), request.getUserId(), request.getDate())));
     }
 
     @Override
@@ -192,6 +276,7 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                         .setPositionSide(nvl(h.getPositionSide()))
                         .setQuantity(toStr(h.getQuantity()))
                         .setAvgCost(toStr(h.getAvgCost()))
+                        .setCurrency(nvl(h.getCurrency()))
                         .setUpdatedAt(h.getUpdatedAt() != null ? h.getUpdatedAt().toString() : "")
                         .build()
         ));
@@ -212,11 +297,13 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     private TradeCreateItem toTradeItem(TradeMessage msg) {
         TradeCreateItem item = new TradeCreateItem();
         item.setSymbol(msg.getSymbol());
+        item.setSymbolType(msg.getSymbolType());
         item.setEventType(msg.getEventType());
         item.setQuantity(toDecimal(msg.getQuantity()));
         item.setPrice(toDecimal(msg.getPrice()));
         item.setFee(toDecimal(msg.getFee()));
         item.setSlippage(toDecimal(msg.getSlippage()));
+        item.setTradeDate(msg.getTradeDate());
         item.setTradeTime(parseTime(msg.getTradeTime()));
         item.setSettleDate(parseTime(msg.getSettleDate()));
         item.setNote(msg.getNote());
@@ -229,11 +316,14 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
                 .setId(nvl(resp.getId()))
                 .setPortfolioId(nvl(resp.getPortfolioId()))
                 .setSymbol(nvl(resp.getSymbol()))
+                .setSymbolType(nvl(resp.getSymbolType()))
+                .setCurrency(nvl(resp.getCurrency()))
                 .setEventType(nvl(resp.getEventType()))
                 .setQuantity(toStr(resp.getQuantity()))
                 .setPrice(toStr(resp.getPrice()))
                 .setFee(toStr(resp.getFee()))
                 .setSlippage(toStr(resp.getSlippage()))
+                .setTradeDate(nvl(resp.getTradeDate()))
                 .setTradeTime(resp.getTradeTime() != null ? resp.getTradeTime().toString() : "")
                 .setSettleDate(resp.getSettleDate() != null ? resp.getSettleDate().toString() : "")
                 .setNote(nvl(resp.getNote()))
@@ -264,5 +354,56 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
 
     private long nvl(Long v) {
         return v == null ? 0L : v;
+    }
+
+    private <T> T call(java.util.function.Supplier<T> action) {
+        try {
+            return action.get();
+        } catch (BizException ex) {
+            // 前缀定义在 PortfolioRpcMarkers.BIZ_PREFIX，网关 handleRpcError 按同一常量解析。
+            throw new RpcException(RpcException.BIZ_EXCEPTION,
+                    PortfolioRpcMarkers.formatBizPayload(ex.getCode().getCode(), ex.getMessage()));
+        }
+    }
+
+    private world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse toValuationProto(
+            world.willfrog.alphafrogmicro.portfolioservice.dto.ValuationResponse dto) {
+        boolean mixed = Boolean.TRUE.equals(dto.getMultiCurrencyMixed());
+        world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse.Builder builder =
+                world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse.newBuilder()
+                        .setValuationDate(nvl(dto.getValuationDate()))
+                        .setMultiCurrencyMixed(mixed)
+                        .setCurrency(nvl(dto.getCurrency()))
+                        .setTotalValue(mixed ? "" : toStr(dto.getTotalValue()))
+                        .setPnlAbs(mixed ? "" : toStr(dto.getPnlAbs()))
+                        .setPnlPct(mixed ? "" : toStr(dto.getPnlPct()));
+        if (dto.getCurrencyTotals() != null) {
+            dto.getCurrencyTotals().forEach(total -> builder.addCurrencyTotals(
+                    CurrencyValuationTotal.newBuilder()
+                            .setCurrency(nvl(total.getCurrency()))
+                            .setTotalMarketValue(toStr(total.getTotalMarketValue()))
+                            .setTotalCost(toStr(total.getTotalCost()))
+                            .setUnrealizedPnl(toStr(total.getUnrealizedPnl()))
+                            .setUnrealizedPnlPct(toStr(total.getUnrealizedPnlPct()))
+                            .build()));
+        }
+        if (dto.getPositions() != null) {
+            dto.getPositions().forEach(position -> builder.addPositions(
+                    ValuationPositionMessage.newBuilder()
+                            .setSymbol(nvl(position.getSymbol()))
+                            .setSymbolName(nvl(position.getSymbolName()))
+                            .setSymbolType(nvl(position.getSymbolType()))
+                            .setCurrency(nvl(position.getCurrency()))
+                            .setQuantity(toStr(position.getQuantity()))
+                            .setAvgCost(toStr(position.getAvgCost()))
+                            .setLastPrice(toStr(position.getLastPrice()))
+                            .setPriceDate(nvl(position.getPriceDate()))
+                            .setPriceStatus(nvl(position.getPriceStatus()))
+                            .setMarketValue(toStr(position.getMarketValue()))
+                            .setUnrealizedPnl(toStr(position.getUnrealizedPnl()))
+                            .setUnrealizedPnlPct(toStr(position.getUnrealizedPnlPct()))
+                            .build()));
+        }
+        return builder.build();
     }
 }

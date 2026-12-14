@@ -13,8 +13,11 @@ import world.willfrog.alphafrogmicro.common.dto.compact.CompactMeta;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.utils.compact.CompactJsonConverter;
 import world.willfrog.alphafrogmicro.portfolio.idl.ArchivePortfolioRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.AssetDayQuoteRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.CreatePortfolioRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.DeleteTradeRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.GetPortfolioRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.GetTradeRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.HoldingMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.HoldingsBulkUpsertRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.HoldingsListRequest;
@@ -22,15 +25,23 @@ import world.willfrog.alphafrogmicro.portfolio.idl.HoldingsListResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.ListPortfolioResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.MetricsRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioAssetItem;
 import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioDubboService;
 import world.willfrog.alphafrogmicro.portfolio.idl.PortfolioMessage;
+import world.willfrog.alphafrogmicro.portfolio.idl.SearchPortfolioAssetsRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.SearchPortfolioAssetsResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradeMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesCreateRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.TradesCreateResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesListRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.TradesListResponse;
 import world.willfrog.alphafrogmicro.portfolio.idl.UpdatePortfolioRequest;
+import world.willfrog.alphafrogmicro.portfolio.idl.UpdateTradeRequest;
 import world.willfrog.alphafrogmicro.portfolio.idl.ValuationPositionMessage;
 import world.willfrog.alphafrogmicro.portfolio.idl.ValuationRequest;
+import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.AssetDayQuoteResponse;
+import world.willfrog.alphafrogmicro.portfolioservice.dto.AssetSearchHit;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.HoldingResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.HoldingUpsertItem;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.HoldingUpsertRequest;
@@ -56,7 +67,7 @@ import java.util.List;
 @Slf4j
 public class PortfolioController {
 
-    @DubboReference
+    @DubboReference(timeout = 30000)
     private PortfolioDubboService portfolioDubboService;
 
     private final AuthService authService;
@@ -180,9 +191,6 @@ public class PortfolioController {
         if (userId == null) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
-        if (request.getItems() == null || request.getItems().isEmpty()) {
-            return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "items 不能为空");
-        }
         try {
             HoldingsBulkUpsertRequest req = toHoldingsUpsertRequest(userId, portfolioId, request);
             HoldingsListResponse response = portfolioDubboService.holdingsBulkUpsert(req);
@@ -220,8 +228,81 @@ public class PortfolioController {
         }
     }
 
+    @GetMapping("/assets/search")
+    public ResponseWrapper<List<AssetSearchHit>> searchAssets(Authentication authentication,
+                                                              @RequestParam("keyword") String keyword,
+                                                              @RequestParam(value = "assetTypes", required = false) String assetTypes,
+                                                              @RequestParam(value = "marketScope", required = false, defaultValue = "all") String marketScope,
+                                                              @RequestParam(value = "limit", defaultValue = "20") int limit) {
+        if (resolveUserId(authentication) == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            SearchPortfolioAssetsResponse response = portfolioDubboService.searchPortfolioAssets(
+                    SearchPortfolioAssetsRequest.newBuilder()
+                            .setKeyword(nvl(keyword))
+                            .setAssetTypes(nvl(assetTypes))
+                            .setMarketScope(nvl(marketScope))
+                            .setLimit(limit)
+                            .build());
+            List<AssetSearchHit> hits = new ArrayList<>();
+            for (PortfolioAssetItem item : response.getItemsList()) {
+                hits.add(AssetSearchHit.builder()
+                        .tsCode(emptyToNull(item.getTsCode()))
+                        .name(emptyToNull(item.getName()))
+                        .symbolType(emptyToNull(item.getSymbolType()))
+                        .exchange(emptyToNull(item.getExchange()))
+                        .currency(emptyToNull(item.getCurrency()))
+                        .listStatus(emptyToNull(item.getListStatus()))
+                        .available(item.getAvailable())
+                        .build());
+            }
+            return ResponseWrapper.success(hits);
+        } catch (RpcException e) {
+            return handleRpcError(e, "搜索可记账资产");
+        } catch (Exception e) {
+            return handleError(e, "搜索可记账资产");
+        }
+    }
+
+    @GetMapping("/assets/day-quote")
+    public ResponseWrapper<AssetDayQuoteResponse> dayQuote(Authentication authentication,
+                                                           @RequestParam("symbol") String symbol,
+                                                           @RequestParam("symbolType") String symbolType,
+                                                           @RequestParam("tradeDate") String tradeDate) {
+        if (resolveUserId(authentication) == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            world.willfrog.alphafrogmicro.portfolio.idl.AssetDayQuoteResponse response =
+                    portfolioDubboService.getAssetDayQuote(AssetDayQuoteRequest.newBuilder()
+                            .setSymbol(nvl(symbol))
+                            .setSymbolType(nvl(symbolType))
+                            .setTradeDate(nvl(tradeDate))
+                            .build());
+            return ResponseWrapper.success(AssetDayQuoteResponse.builder()
+                    .tradingDay(response.getIsTradingDay())
+                    .calendarRecordFound(response.getCalendarRecordFound())
+                    .nearestTradingDate(emptyToNull(response.getNearestTradingDate()))
+                    .hasValidQuote(response.getHasValidQuote())
+                    .open(toDecimal(response.getOpen()))
+                    .high(toDecimal(response.getHigh()))
+                    .low(toDecimal(response.getLow()))
+                    .close(toDecimal(response.getClose()))
+                    .unitNav(toDecimal(response.getUnitNav()))
+                    .currency(emptyToNull(response.getCurrency()))
+                    .reasonCode(emptyToNull(response.getReasonCode()))
+                    .message(emptyToNull(response.getMessage()))
+                    .build());
+        } catch (RpcException e) {
+            return handleRpcError(e, "查询参考行情");
+        } catch (Exception e) {
+            return handleError(e, "查询参考行情");
+        }
+    }
+
     @PostMapping("/{id}/trades")
-    public ResponseWrapper<Void> createTrades(Authentication authentication,
+    public ResponseWrapper<List<TradeResponse>> createTrades(Authentication authentication,
                                               @PathVariable("id") Long portfolioId,
                                               @RequestBody TradeCreateRequest request) {
         String userId = resolveUserId(authentication);
@@ -233,8 +314,12 @@ public class PortfolioController {
         }
         try {
             TradesCreateRequest req = toTradesCreateRequest(userId, portfolioId, request);
-            portfolioDubboService.tradesCreate(req);
-            return ResponseWrapper.success(null);
+            TradesCreateResponse response = portfolioDubboService.tradesCreate(req);
+            List<TradeResponse> created = new ArrayList<>();
+            for (TradeMessage message : response.getItemsList()) {
+                created.add(toTradeResponse(message));
+            }
+            return ResponseWrapper.success(created);
         } catch (RpcException e) {
             return handleRpcError(e, "新增交易流水");
         } catch (Exception e) {
@@ -248,6 +333,7 @@ public class PortfolioController {
                                          @RequestParam(value = "from", required = false) String from,
                                          @RequestParam(value = "to", required = false) String to,
                                          @RequestParam(value = "event_type", required = false) String eventType,
+                                         @RequestParam(value = "symbol", required = false) String symbol,
                                          @RequestParam(value = "page", defaultValue = "1") int page,
                                          @RequestParam(value = "size", defaultValue = "20") int size,
                                          @RequestParam(value = "format", required = false, defaultValue = "compact") String format) {
@@ -262,6 +348,7 @@ public class PortfolioController {
                     .setFrom(nvl(from))
                     .setTo(nvl(to))
                     .setEventType(nvl(eventType))
+                    .setSymbol(nvl(symbol))
                     .setPage(page)
                     .setSize(size)
                     .build();
@@ -279,9 +366,78 @@ public class PortfolioController {
         }
     }
 
+    @GetMapping("/{id}/trades/{tradeId}")
+    public ResponseWrapper<TradeResponse> getTrade(Authentication authentication,
+                                                   @PathVariable("id") Long portfolioId,
+                                                   @PathVariable("tradeId") Long tradeId) {
+        String userId = resolveUserId(authentication);
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            TradeMessage response = portfolioDubboService.getTrade(GetTradeRequest.newBuilder()
+                    .setUserId(userId)
+                    .setPortfolioId(portfolioId)
+                    .setTradeId(tradeId)
+                    .build());
+            return ResponseWrapper.success(toTradeResponse(response));
+        } catch (RpcException e) {
+            return handleRpcError(e, "查询交易明细");
+        } catch (Exception e) {
+            return handleError(e, "查询交易明细");
+        }
+    }
+
+    @PatchMapping("/{id}/trades/{tradeId}")
+    public ResponseWrapper<TradeResponse> updateTrade(Authentication authentication,
+                                                      @PathVariable("id") Long portfolioId,
+                                                      @PathVariable("tradeId") Long tradeId,
+                                                      @RequestBody TradeCreateItem item) {
+        String userId = resolveUserId(authentication);
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            TradeMessage response = portfolioDubboService.updateTrade(UpdateTradeRequest.newBuilder()
+                    .setUserId(userId)
+                    .setPortfolioId(portfolioId)
+                    .setTradeId(tradeId)
+                    .setItem(toTradeMessage(item))
+                    .build());
+            return ResponseWrapper.success(toTradeResponse(response));
+        } catch (RpcException e) {
+            return handleRpcError(e, "修改交易");
+        } catch (Exception e) {
+            return handleError(e, "修改交易");
+        }
+    }
+
+    @DeleteMapping("/{id}/trades/{tradeId}")
+    public ResponseWrapper<Void> deleteTrade(Authentication authentication,
+                                             @PathVariable("id") Long portfolioId,
+                                             @PathVariable("tradeId") Long tradeId) {
+        String userId = resolveUserId(authentication);
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        try {
+            portfolioDubboService.deleteTrade(DeleteTradeRequest.newBuilder()
+                    .setUserId(userId)
+                    .setPortfolioId(portfolioId)
+                    .setTradeId(tradeId)
+                    .build());
+            return ResponseWrapper.success(null);
+        } catch (RpcException e) {
+            return handleRpcError(e, "删除交易");
+        } catch (Exception e) {
+            return handleError(e, "删除交易");
+        }
+    }
+
     @GetMapping("/{id}/valuation")
     public ResponseWrapper<ValuationResponse> valuation(Authentication authentication,
-                                                        @PathVariable("id") Long portfolioId) {
+                                                        @PathVariable("id") Long portfolioId,
+                                                        @RequestParam(value = "date", required = false) String date) {
         String userId = resolveUserId(authentication);
         if (userId == null) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
@@ -290,6 +446,7 @@ public class PortfolioController {
             ValuationRequest req = ValuationRequest.newBuilder()
                     .setUserId(userId)
                     .setPortfolioId(portfolioId)
+                    .setDate(nvl(date))
                     .build();
             world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse response = portfolioDubboService.valuation(req);
             return ResponseWrapper.success(toValuationResponse(response));
@@ -376,24 +533,30 @@ public class PortfolioController {
         return builder.build();
     }
 
+    private TradeMessage toTradeMessage(TradeCreateItem item) {
+        return TradeMessage.newBuilder()
+                .setSymbol(nvl(item.getSymbol()))
+                .setSymbolType(nvl(item.getSymbolType()))
+                .setEventType(nvl(item.getEventType()))
+                .setQuantity(toStr(item.getQuantity()))
+                .setPrice(toStr(item.getPrice()))
+                .setFee(toStr(item.getFee()))
+                .setSlippage(toStr(item.getSlippage()))
+                .setTradeDate(nvl(item.getTradeDate()))
+                .setTradeTime(item.getTradeTime() != null ? item.getTradeTime().toString() : "")
+                .setSettleDate(item.getSettleDate() != null ? item.getSettleDate().toString() : "")
+                .setNote(nvl(item.getNote()))
+                .setPayloadJson(nvl(item.getPayloadJson()))
+                .build();
+    }
+
     private TradesCreateRequest toTradesCreateRequest(String userId, Long portfolioId, TradeCreateRequest request) {
         TradesCreateRequest.Builder builder = TradesCreateRequest.newBuilder()
                 .setUserId(userId)
                 .setPortfolioId(portfolioId);
         if (request.getItems() != null) {
             for (TradeCreateItem item : request.getItems()) {
-                builder.addItems(TradeMessage.newBuilder()
-                        .setSymbol(nvl(item.getSymbol()))
-                        .setEventType(nvl(item.getEventType()))
-                        .setQuantity(toStr(item.getQuantity()))
-                        .setPrice(toStr(item.getPrice()))
-                        .setFee(toStr(item.getFee()))
-                        .setSlippage(toStr(item.getSlippage()))
-                        .setTradeTime(item.getTradeTime() != null ? item.getTradeTime().toString() : "")
-                        .setSettleDate(item.getSettleDate() != null ? item.getSettleDate().toString() : "")
-                        .setNote(nvl(item.getNote()))
-                        .setPayloadJson(nvl(item.getPayloadJson()))
-                        .build());
+                builder.addItems(toTradeMessage(item));
             }
         }
         return builder.build();
@@ -435,9 +598,10 @@ public class PortfolioController {
             list.add(HoldingResponse.builder()
                     .id(msg.getId())
                     .portfolioId(msg.getPortfolioId())
-                    .symbol(emptyToNull(msg.getSymbol()))
-                    .symbolType(emptyToNull(msg.getSymbolType()))
-                    .exchange(emptyToNull(msg.getExchange()))
+                .symbol(emptyToNull(msg.getSymbol()))
+                .symbolType(emptyToNull(msg.getSymbolType()))
+                .currency(emptyToNull(msg.getCurrency()))
+                .exchange(emptyToNull(msg.getExchange()))
                     .positionSide(emptyToNull(msg.getPositionSide()))
                     .quantity(toDecimal(msg.getQuantity()))
                     .avgCost(toDecimal(msg.getAvgCost()))
@@ -465,11 +629,14 @@ public class PortfolioController {
                 .id(msg.getId())
                 .portfolioId(msg.getPortfolioId())
                 .symbol(emptyToNull(msg.getSymbol()))
+                .symbolType(emptyToNull(msg.getSymbolType()))
+                .currency(emptyToNull(msg.getCurrency()))
                 .eventType(emptyToNull(msg.getEventType()))
                 .quantity(toDecimal(msg.getQuantity()))
                 .price(toDecimal(msg.getPrice()))
                 .fee(toDecimal(msg.getFee()))
                 .slippage(toDecimal(msg.getSlippage()))
+                .tradeDate(emptyToNull(msg.getTradeDate()))
                 .tradeTime(parseTime(msg.getTradeTime()))
                 .settleDate(parseTime(msg.getSettleDate()))
                 .note(emptyToNull(msg.getNote()))
@@ -477,20 +644,42 @@ public class PortfolioController {
     }
 
     private ValuationResponse toValuationResponse(world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse response) {
+        boolean mixed = response.getMultiCurrencyMixed();
+        List<ValuationResponse.CurrencyTotal> totals = new ArrayList<>();
+        for (world.willfrog.alphafrogmicro.portfolio.idl.CurrencyValuationTotal total : response.getCurrencyTotalsList()) {
+            totals.add(ValuationResponse.CurrencyTotal.builder()
+                    .currency(emptyToNull(total.getCurrency()))
+                    .totalMarketValue(toDecimal(total.getTotalMarketValue()))
+                    .totalCost(toDecimal(total.getTotalCost()))
+                    .unrealizedPnl(toDecimal(total.getUnrealizedPnl()))
+                    .unrealizedPnlPct(toDecimal(total.getUnrealizedPnlPct()))
+                    .build());
+        }
         List<ValuationResponse.ValuationPosition> positions = new ArrayList<>();
         for (ValuationPositionMessage position : response.getPositionsList()) {
             positions.add(ValuationResponse.ValuationPosition.builder()
                     .symbol(emptyToNull(position.getSymbol()))
+                    .symbolName(emptyToNull(position.getSymbolName()))
                     .symbolType(emptyToNull(position.getSymbolType()))
+                    .currency(emptyToNull(position.getCurrency()))
                     .quantity(toDecimal(position.getQuantity()))
+                    .avgCost(toDecimal(position.getAvgCost()))
                     .lastPrice(toDecimal(position.getLastPrice()))
+                    .priceDate(emptyToNull(position.getPriceDate()))
+                    .priceStatus(emptyToNull(position.getPriceStatus()))
                     .marketValue(toDecimal(position.getMarketValue()))
+                    .unrealizedPnl(toDecimal(position.getUnrealizedPnl()))
+                    .unrealizedPnlPct(toDecimal(position.getUnrealizedPnlPct()))
                     .build());
         }
         return ValuationResponse.builder()
-                .totalValue(toDecimal(response.getTotalValue()))
-                .pnlAbs(toDecimal(response.getPnlAbs()))
-                .pnlPct(toDecimal(response.getPnlPct()))
+                .valuationDate(emptyToNull(response.getValuationDate()))
+                .multiCurrencyMixed(mixed)
+                .currency(mixed ? null : emptyToNull(response.getCurrency()))
+                .totalValue(mixed ? null : toDecimal(response.getTotalValue()))
+                .pnlAbs(mixed ? null : toDecimal(response.getPnlAbs()))
+                .pnlPct(mixed ? null : toDecimal(response.getPnlPct()))
+                .currencyTotals(totals)
                 .positions(positions)
                 .build();
     }
@@ -519,6 +708,17 @@ public class PortfolioController {
     }
 
     private <T> ResponseWrapper<T> handleRpcError(RpcException e, String action) {
+        String message = e.getMessage() == null ? "" : e.getMessage();
+        String[] payload = PortfolioRpcMarkers.parseBizPayload(message);
+        if (payload != null) {
+            try {
+                int code = Integer.parseInt(payload[0]);
+                return ResponseWrapper.error(ResponseCode.getByCode(code), payload[1]);
+            } catch (NumberFormatException ignored) {
+                log.error("{}失败: {}", action, e.getMessage());
+                return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
+            }
+        }
         log.error("{}失败: {}", action, e.getMessage());
         return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
     }

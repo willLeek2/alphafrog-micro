@@ -12,11 +12,14 @@ public class TradeResponse {
     private Long id;
     private Long portfolioId;
     private String symbol;
+    private String symbolType;
+    private String currency;
     private String eventType;
     private BigDecimal quantity;
     private BigDecimal price;
     private BigDecimal fee;
     private BigDecimal slippage;
+    private String tradeDate;
     private OffsetDateTime tradeTime;
     private OffsetDateTime settleDate;
     private String note;
