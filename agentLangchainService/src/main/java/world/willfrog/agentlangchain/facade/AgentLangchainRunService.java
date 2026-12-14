@@ -13,6 +13,7 @@ import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentCreditService;
+import world.willfrog.agent.platform.service.AgentModelCatalogService;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agentlangchain.extension.RunAdmissionExtension;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
@@ -47,6 +48,7 @@ public class AgentLangchainRunService {
     private final DualPoolRunAdmissionRegistry dualPoolRunAdmissionRegistry;
     private final RunAdmissionExtension runAdmissionExtension;
     private final UserCapabilityResolver userCapabilityResolver;
+    private final AgentModelCatalogService modelCatalogService;
     private final ObjectMapper objectMapper;
 
     public AgentRunMessage createRun(CreateAgentRunRequest request) {
@@ -83,7 +85,7 @@ public class AgentLangchainRunService {
         }
         boolean testCaptureUser = userCapabilityResolver.isTestCaptureUser(
                 userId, LaneScopeGateway.currentLaneTag());
-        interceptDeniedDebugParams(request, capabilities, testCaptureUser);
+        ConfirmedModelTarget modelTarget = interceptDeniedDebugParams(request, capabilities, testCaptureUser);
         boolean captureLlmRequests = request.getCaptureLlmRequests();
         Map<String, Object> capabilitySnapshot = new LinkedHashMap<>(capabilities.toRunExtSnapshot());
         if (testCaptureUser) {
@@ -109,8 +111,8 @@ public class AgentLangchainRunService {
                     message,
                     request.getContextJson(),
                     request.getIdempotencyKey(),
-                    request.getModelName(),
-                    request.getEndpointName(),
+                    modelTarget.modelName(),
+                    modelTarget.endpointName(),
                     captureLlmRequests,
                     request.getProvider(),
                     request.getPlannerCandidateCount(),
@@ -184,9 +186,9 @@ public class AgentLangchainRunService {
         }
     }
 
-    private void interceptDeniedDebugParams(CreateAgentRunRequest request,
-                                            UserCapabilities capabilities,
-                                            boolean testCaptureUser) {
+    private ConfirmedModelTarget interceptDeniedDebugParams(CreateAgentRunRequest request,
+                                                           UserCapabilities capabilities,
+                                                           boolean testCaptureUser) {
         Map<String, Object> topLevel = new LinkedHashMap<>();
         if (request.getDebugMode()) {
             topLevel.put("debugMode", true);
@@ -200,21 +202,34 @@ public class AgentLangchainRunService {
         if (request.getPlannerCandidateCount() > 0) {
             topLevel.put("plannerCandidateCount", request.getPlannerCandidateCount());
         }
-        if (request.getProvider() != null && !request.getProvider().isBlank()) {
-            topLevel.put("provider", request.getProvider());
-        }
-        if (request.getEndpointName() != null && !request.getEndpointName().isBlank()) {
-            topLevel.put("endpointName", request.getEndpointName());
-            topLevel.put("endpoint_name", request.getEndpointName());
-        }
-        if (request.getModelName() != null && !request.getModelName().isBlank()) {
-            topLevel.put("modelName", request.getModelName());
-            topLevel.put("model_name", request.getModelName());
-        }
         Map<String, Object> context = readJsonMap(request.getContextJson());
         if (testCaptureUser) {
             context.remove("captureLlmRequests");
             context.remove("capture_llm_requests");
+        }
+        String confirmedModelName = request.getModelName();
+        String confirmedEndpointName = request.getEndpointName();
+        String catalogModel = null;
+        if (capabilities == null || !capabilities.allowCustomProvider()) {
+            catalogModel = extractCatalogModel(context);
+        }
+        if (catalogModel != null) {
+            AgentModelCatalogService.ModelCatalogItem selected = resolveAuthorizedCatalogModel(
+                    request, context, capabilities, catalogModel);
+            confirmedModelName = selected.id();
+            confirmedEndpointName = selected.endpoint();
+        } else {
+            if (request.getProvider() != null && !request.getProvider().isBlank()) {
+                topLevel.put("provider", request.getProvider());
+            }
+            if (request.getEndpointName() != null && !request.getEndpointName().isBlank()) {
+                topLevel.put("endpointName", request.getEndpointName());
+                topLevel.put("endpoint_name", request.getEndpointName());
+            }
+            if (request.getModelName() != null && !request.getModelName().isBlank()) {
+                topLevel.put("modelName", request.getModelName());
+                topLevel.put("model_name", request.getModelName());
+            }
         }
         List<String> denied = DebugParamInspector.deniedFields(capabilities, topLevel, context);
         if (!denied.isEmpty()) {
@@ -223,6 +238,75 @@ public class AgentLangchainRunService {
                     denied,
                     capabilities == null ? "" : capabilities.roleKey());
         }
+        return new ConfirmedModelTarget(confirmedModelName, confirmedEndpointName);
+    }
+
+    private String extractCatalogModel(Map<String, Object> context) {
+        Object configRaw = context == null ? null : context.get("config");
+        if (!(configRaw instanceof Map<?, ?> configMap)) {
+            return null;
+        }
+        Object modelRaw = configMap.get("model");
+        if (modelRaw == null) {
+            return null;
+        }
+        String model = String.valueOf(modelRaw).trim();
+        return model.isEmpty() ? null : model;
+    }
+
+    private AgentModelCatalogService.ModelCatalogItem resolveAuthorizedCatalogModel(
+            CreateAgentRunRequest request,
+            Map<String, Object> context,
+            UserCapabilities capabilities,
+            String configModel) {
+        if (hasText(request.getProvider()) || (context != null && hasText(context.get("provider")))) {
+            throw catalogModelDenied(capabilities);
+        }
+        String requestedModel = trimToEmpty(request.getModelName());
+        String requestedEndpoint = trimToEmpty(request.getEndpointName());
+        boolean composite = configModel.contains("@");
+        for (AgentModelCatalogService.ModelCatalogItem item : modelCatalogService.listModels()) {
+            boolean matched = composite
+                    ? configModel.equals(nvl(item.compositeId()))
+                    : configModel.equals(nvl(item.id()));
+            if (!matched) {
+                continue;
+            }
+            if (!capabilities.allowsModelFeatures(item.features())) {
+                continue;
+            }
+            if (!requestedModel.isEmpty() && !requestedModel.equals(nvl(item.id()))) {
+                continue;
+            }
+            if (!requestedEndpoint.isEmpty() && !requestedEndpoint.equals(nvl(item.endpoint()))) {
+                continue;
+            }
+            return item;
+        }
+        throw catalogModelDenied(capabilities);
+    }
+
+    private AgentPermissionDeniedException catalogModelDenied(UserCapabilities capabilities) {
+        List<String> denied = List.of("config.model");
+        return new AgentPermissionDeniedException(
+                AgentPermissionDeniedException.ERROR_CODE + ": 当前角色无权使用 " + denied,
+                denied,
+                capabilities == null ? "" : capabilities.roleKey());
+    }
+
+    private static String trimToEmpty(String value) {
+        return value == null ? "" : value.trim();
+    }
+
+    private static boolean hasText(Object value) {
+        return value != null && !String.valueOf(value).isBlank();
+    }
+
+    private static String nvl(String value) {
+        return value == null ? "" : value;
+    }
+
+    private record ConfirmedModelTarget(String modelName, String endpointName) {
     }
 
     @SuppressWarnings("unchecked")
