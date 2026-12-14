@@ -20,7 +20,12 @@ import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
+import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
+import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
 import world.willfrog.agent.platform.artifact.RawPayloadLocator;
 import world.willfrog.agent.tools.docs.LoadToolGuideTool;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
@@ -176,6 +181,12 @@ public class ToolRouter {
     @Autowired(required = false)
     private ToolWeightedLimitService toolWeightedLimitService;
 
+    @Autowired(required = false)
+    private PerToolCallBudgetStore perToolCallBudgetStore;
+
+    @Autowired(required = false)
+    private AgentRunMapper agentRunMapper;
+
     /**
      * 014-data-04 promoteDatasetToPlatform 工具实现。可选注入（@Autowired(required = false)），
      * 与上面几个可选依赖同理：不改构造签名（既有 new ToolRouter 调用点不受影响）；Bean 不在
@@ -285,6 +296,21 @@ public class ToolRouter {
                 .map(ToolWeightedLimitService.WeightLease::waitMillis)
                 .orElse(0L);
 
+        PerToolCallBudgetStore.Decision perToolDecision = consumePerTool(toolName);
+        if (perToolDecision == PerToolCallBudgetStore.Decision.EXCEEDED) {
+            weightLease.ifPresent(ToolWeightedLimitService.WeightLease::release);
+            String errorResult = toolCallBudgetExceeded(toolName);
+            return ToolInvocationResult.builder()
+                    .output(errorResult)
+                    .success(false)
+                    .durationMs(weightLimitWaitMillis)
+                    .cacheMeta(null)
+                    .executed(false)
+                    .weightLimitWaitMillis(weightLimitWaitMillis)
+                    .build();
+        }
+        boolean consumedPerTool = perToolDecision == PerToolCallBudgetStore.Decision.CONFIRMED;
+
         try {
         Map<String, Object> originalParams = params == null ? Map.of() : new LinkedHashMap<>(params);
         Map<String, Object> actualParams = params;
@@ -359,12 +385,16 @@ public class ToolRouter {
                 durationMs,
                 toolResultCacheService.toPayload(cacheMeta),
                 preview(result));
+        boolean executed = !isUnexecutedResult(result);
+        if (consumedPerTool && !executed) {
+            releasePerTool(toolName);
+        }
         return ToolInvocationResult.builder()
                 .output(result)
                 .success(success)
                 .durationMs(durationMs)
                 .cacheMeta(cacheMeta)
-                .executed(!isUnexecutedResult(result))
+                .executed(executed)
                 .build();
         } finally {
             weightLease.ifPresent(ToolWeightedLimitService.WeightLease::release);
@@ -558,6 +588,15 @@ public class ToolRouter {
          * 也方便后续新增别名时只改一个地方。
          */
         long startedAt = System.currentTimeMillis();
+        PerToolCallBudgetStore.Decision perToolDecision = consumePerTool(toolName);
+        if (perToolDecision == PerToolCallBudgetStore.Decision.EXCEEDED) {
+            return ToolResultCacheService.ToolExecutionOutcome.builder()
+                    .result(toolCallBudgetExceeded(toolName))
+                    .durationMs(0)
+                    .success(false)
+                    .build();
+        }
+        boolean consumedPerTool = perToolDecision == PerToolCallBudgetStore.Decision.CONFIRMED;
         String result;
         try {
             // 能力校验：searchWeb 必须显式开启 webSearch 能力，否则返回不可用响应
@@ -575,11 +614,7 @@ public class ToolRouter {
                                 "category", ToolFailureCategory.UNSUPPORTED.name()
                         )
                 ));
-                return ToolResultCacheService.ToolExecutionOutcome.builder()
-                        .result(result)
-                        .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
-                        .success(false)
-                        .build();
+                return unexecutedDirectOutcome(toolName, result, startedAt, consumedPerTool);
             }
             // 统一入口负责兼容参数别名（ts_code/code 等），工具实现层只接收标准参数。
             result = switch (toolName) {
@@ -801,10 +836,25 @@ public class ToolRouter {
                     AgentContext.getRunId(), nvl(toolName), nvl(e.getMessage()));
             result = invocationError(toolName, e.getMessage());
         }
+        if (consumedPerTool && isUnexecutedResult(result)) {
+            releasePerTool(toolName);
+        }
         return ToolResultCacheService.ToolExecutionOutcome.builder()
                 .result(result)
                 .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
                 .success(isToolSuccess(result))
+                .build();
+    }
+
+    private ToolResultCacheService.ToolExecutionOutcome unexecutedDirectOutcome(
+            String toolName, String result, long startedAt, boolean consumedPerTool) {
+        if (consumedPerTool) {
+            releasePerTool(toolName);
+        }
+        return ToolResultCacheService.ToolExecutionOutcome.builder()
+                .result(result)
+                .durationMs(Math.max(0L, System.currentTimeMillis() - startedAt))
+                .success(false)
                 .build();
     }
 
@@ -1080,10 +1130,66 @@ public class ToolRouter {
         }
     }
 
+    private PerToolCallBudgetStore.Decision consumePerTool(String toolName) {
+        if (perToolCallBudgetStore == null || agentRunMapper == null || toolName == null) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        String runId = AgentContext.getRunId();
+        if (runId == null || runId.isBlank()) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        AgentRun run = agentRunMapper.findById(runId);
+        if (run == null) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        Map<String, Object> ext = RunCapabilitySnapshot.parseExt(run.getExt(), objectMapper);
+        if (!RunCapabilitySnapshot.appliesPerToolBudget(ext)) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        String rootRunId = RunCapabilitySnapshot.rootRunId(ext, runId);
+        int turnGeneration = RunCapabilitySnapshot.turnGeneration(ext);
+        int limit = RunCapabilitySnapshot.budgetFor(ext, toolName);
+        String operation = RunCapabilitySnapshot.operationId(
+                rootRunId, turnGeneration, toolName, AgentContext.getToolCallId());
+        return perToolCallBudgetStore.tryConsume(rootRunId, turnGeneration, toolName, operation, limit);
+    }
+
+    private void releasePerTool(String toolName) {
+        if (perToolCallBudgetStore == null || agentRunMapper == null || toolName == null) {
+            return;
+        }
+        String runId = AgentContext.getRunId();
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        AgentRun run = agentRunMapper.findById(runId);
+        if (run == null) {
+            return;
+        }
+        Map<String, Object> ext = RunCapabilitySnapshot.parseExt(run.getExt(), objectMapper);
+        String rootRunId = RunCapabilitySnapshot.rootRunId(ext, runId);
+        int turnGeneration = RunCapabilitySnapshot.turnGeneration(ext);
+        String operation = RunCapabilitySnapshot.operationId(
+                rootRunId, turnGeneration, toolName, AgentContext.getToolCallId());
+        perToolCallBudgetStore.release(rootRunId, turnGeneration, toolName, operation);
+    }
+
+    private String toolCallBudgetExceeded(String toolName) {
+        return writeJson(Map.of(
+                "ok", false,
+                "tool", nvl(toolName),
+                "data", Map.of(),
+                "error", Map.of(
+                        "code", UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED,
+                        "message", "本轮该工具的调用次数已经用完",
+                        "details", Map.of("tool", nvl(toolName)),
+                        "category", ToolFailureCategory.RATE_LIMITED_OR_CAPACITY.name()
+                )
+        ));
+    }
+
     /**
      * 结果信封表示这次调用没有执行工具，防重计数不算。
-     * 当前包括能力关闭（{@code CAPABILITY_DISABLED}）和行情只读库不可用（{@code MARKET_DB_UNAVAILABLE}）。
-     * 这两个错误码只在工具没有执行时返回。
      */
     private boolean isUnexecutedResult(String result) {
         if (result == null || result.isBlank()) {
@@ -1092,7 +1198,10 @@ public class ToolRouter {
         try {
             JsonNode node = objectMapper.readTree(result);
             String code = node.path("error").path("code").asText();
-            return "CAPABILITY_DISABLED".equals(code) || "MARKET_DB_UNAVAILABLE".equals(code);
+            return "CAPABILITY_DISABLED".equals(code)
+                    || "MARKET_DB_UNAVAILABLE".equals(code)
+                    || UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED.equals(code)
+                    || UserCapabilities.TOOL_PERMISSION_DENIED.equals(code);
         } catch (Exception e) {
             return false;
         }

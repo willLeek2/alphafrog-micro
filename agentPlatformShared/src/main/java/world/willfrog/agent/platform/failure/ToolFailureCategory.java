@@ -56,11 +56,11 @@ public enum ToolFailureCategory {
 
     /** 容量类：请求规模超出资源硬上限（明确的容量约束语义，非故障猜测）。 */
     private static final Set<String> CAPACITY_CODES = Set.of(
-            "DATA_ANALYSIS_TASK_TOO_LARGE");
+            "DATA_ANALYSIS_TASK_TOO_LARGE", "TOOL_CALL_BUDGET_EXCEEDED");
 
     /** 不支持类：工具未声明或按 run/灰度配置关闭的能力。 */
     private static final Set<String> UNSUPPORTED_CODES = Set.of(
-            "UNSUPPORTED_TOOL", "CAPABILITY_DISABLED");
+            "UNSUPPORTED_TOOL", "CAPABILITY_DISABLED", "TOOL_PERMISSION_DENIED");
 
     /** 上游或系统故障类（显式列出便于核对；表外未知码同样兜底到这一类）。 */
     private static final Set<String> UPSTREAM_CODES = Set.of(

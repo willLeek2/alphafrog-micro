@@ -24,6 +24,7 @@ import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberState;
 import world.willfrog.agent.platform.workitem.SchedulerVersion;
+import world.willfrog.agentlangchain.tools.AllowedToolsVisibility;
 
 import java.security.MessageDigest;
 import java.nio.charset.StandardCharsets;
@@ -99,7 +100,8 @@ public class DatabasePersistentSubAgentToolBridge implements PersistentSubAgentT
         }
         AgentRun run = runMapper.findById(runId);
         return run != null && SchedulerVersion.DUAL_POOL_V2.name().equals(run.getSchedulerVersion())
-                && !childFlag(run);
+                && !childFlag(run)
+                && AllowedToolsVisibility.allowsAny(run.getExt(), objectMapper, SPAWN, WAIT);
     }
 
     @Override

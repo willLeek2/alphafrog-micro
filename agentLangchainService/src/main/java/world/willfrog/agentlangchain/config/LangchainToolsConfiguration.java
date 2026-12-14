@@ -6,8 +6,10 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentPromptService;
+import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
@@ -51,7 +53,9 @@ public class LangchainToolsConfiguration {
                                        ToolJobDispatchStore toolJobDispatchStore,
                                        ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge,
                                        AgentPromptService promptService,
-                                       ToolExecutorPromptPreparation promptPreparation) {
+                                       ToolExecutorPromptPreparation promptPreparation,
+                                       AgentRunMapper agentRunMapper,
+                                       RootTreeCallBudget rootTreeCallBudget) {
         return new ToolRouterToolProvider(
                 toolRouter,
                 marketDataTools,
@@ -70,7 +74,9 @@ public class LangchainToolsConfiguration {
                 toolJobDispatchStore,
                 subAgentBridge,
                 promptService,
-                promptPreparation
+                promptPreparation,
+                agentRunMapper,
+                rootTreeCallBudget
         );
     }
 }

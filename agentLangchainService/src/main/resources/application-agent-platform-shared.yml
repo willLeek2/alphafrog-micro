@@ -48,7 +48,7 @@ agent:
     budget:
       max-wall-clock-ms: ${AF_AGENT_RUN_BUDGET_MAX_WALL_CLOCK_MS:600000}
       max-llm-calls: ${AF_AGENT_RUN_BUDGET_MAX_LLM_CALLS:50}
-      max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:30}
+      max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:150}
       max-tokens: ${AF_AGENT_RUN_BUDGET_MAX_TOKENS:300000}
       max-http-attempts-per-logical-call: ${AF_AGENT_RUN_BUDGET_MAX_HTTP_ATTEMPTS_PER_LOGICAL_CALL:3}
   workflow-restart:
@@ -203,7 +203,7 @@ agent:
       run-budget:
         max-wall-clock-ms: ${AF_AGENT_RUN_BUDGET_MAX_WALL_CLOCK_MS:600000}
         max-llm-calls: ${AF_AGENT_RUN_BUDGET_MAX_LLM_CALLS:50}
-        max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:30}
+        max-tool-calls: ${AF_AGENT_RUN_BUDGET_MAX_TOOL_CALLS:150}
         max-tokens: ${AF_AGENT_RUN_BUDGET_MAX_TOKENS:300000}
         max-http-attempts-per-logical-call: ${AF_AGENT_RUN_BUDGET_MAX_HTTP_ATTEMPTS_PER_LOGICAL_CALL:3}
   tools:

@@ -11,8 +11,14 @@ import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentMessageService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
+import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageRequest;
+import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentityProvider;
 
@@ -20,6 +26,8 @@ import java.time.OffsetDateTime;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -35,10 +43,17 @@ class LangchainFollowUpServiceTest {
     private final LangchainLinearRunPipeline pipeline = mock(LangchainLinearRunPipeline.class);
     private final DeploymentIdentityProvider identityProvider =
             () -> new DeploymentIdentity("stable", GENERATION);
+    private final UserCapabilityResolver userCapabilityResolver = mock(UserCapabilityResolver.class);
     private final LangchainFollowUpService service = new LangchainFollowUpService(
             readService, runMapper, eventService, messageService, stateStore, pipeline,
             world.willfrog.agentlangchain.gateway.GatewayTestFixtures.
-                    withIdentity(runMapper, "stable", GENERATION));
+                    withIdentity(runMapper, "stable", GENERATION),
+            userCapabilityResolver,
+            mock(UserDao.class));
+
+    {
+        lenient().when(userCapabilityResolver.resolve(nullable(User.class))).thenReturn(defaultCapabilities());
+    }
 
     @Test
     void sendMessageRejectsNonCompletedRun() {
@@ -111,7 +126,28 @@ class LangchainFollowUpServiceTest {
         assertEquals("accepted", response.getStatus());
         verify(runMapper).admitFollowUpForDeployment(
                 eq("r1"), eq("u1"), eq("stable"), isNull(), any());
+        verify(eventService).refreshCapabilitySnapshot(eq("r1"), eq("u1"), anyMap());
         verify(pipeline).launchAsync(received);
+    }
+
+    @Test
+    void followUpDebugOverrideWithoutPermissionIsDenied() {
+        AgentRun completed = run(AgentRunStatus.COMPLETED);
+        when(runMapper.findByIdAndUserForDeployment("r1", "u1", "stable", null))
+                .thenReturn(completed);
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(completed);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class, () ->
+                service.sendMessage(SendAgentMessageRequest.newBuilder()
+                        .setUserId("u1")
+                        .setRunId("r1")
+                        .setContent("follow up")
+                        .setContextOverride("{\"debugMode\":true}")
+                        .setDeploymentId("stable")
+                        .setDeploymentGenerationId(GENERATION)
+                        .build()));
+        assertTrue(thrown.getMessage().contains(AgentPermissionDeniedException.ERROR_CODE));
+        verify(eventService, never()).refreshCapabilitySnapshot(anyString(), anyString(), any());
     }
 
     @Test
@@ -213,5 +249,10 @@ class LangchainFollowUpServiceTest {
         run.setStatus(status);
         run.setExt("{}");
         return run;
+    }
+
+    private static UserCapabilities defaultCapabilities() {
+        return new UserCapabilityResolver(new ObjectMapper(), null, true, "")
+                .resolve(new User());
     }
 }

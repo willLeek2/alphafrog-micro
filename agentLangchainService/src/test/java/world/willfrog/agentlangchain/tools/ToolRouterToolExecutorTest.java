@@ -16,6 +16,9 @@ import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
+import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
@@ -408,5 +411,30 @@ class ToolRouterToolExecutorTest {
 
         assertFalse(result.success());
         assertTrue(result.output().contains("TOOL_INVOCATION_ERROR"));
+    }
+
+    @Test
+    void perToolBudgetExceededDoesNotAbortSiblingTool() {
+        RootTreeCallBudget treeBudget = mock(RootTreeCallBudget.class);
+        when(treeBudget.tryConsumePerTool(eq("run-123"), eq("searchWeb"), anyString()))
+                .thenReturn(PerToolCallBudgetStore.Decision.EXCEEDED);
+        when(treeBudget.tryConsumePerTool(eq("run-123"), eq("getStockInfo"), anyString()))
+                .thenReturn(PerToolCallBudgetStore.Decision.CONFIRMED);
+        when(toolRouter.invokeWithMeta(eq("getStockInfo"), anyMap())).thenReturn(
+                ToolRouter.ToolInvocationResult.builder().output("{\"ok\":true}").success(true).executed(true).build());
+        ToolRouterToolExecutor budgeted = new ToolRouterToolExecutor(toolRouter, objectMapper, eventService,
+                new LangchainToolConcurrencyThrottle(false, 20, 60), pythonSandboxDispatchStore, null, treeBudget);
+
+        ToolRouterToolExecutor.InvocationResult exceeded = budgeted.executeWithResult(
+                ToolExecutionRequest.builder().id("c1").name("searchWeb").arguments("{}").build(), null);
+        ToolRouterToolExecutor.InvocationResult sibling = budgeted.executeWithResult(
+                ToolExecutionRequest.builder().id("c2").name("getStockInfo").arguments("{}").build(), null);
+
+        assertFalse(exceeded.success());
+        assertTrue(exceeded.output().contains(UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED));
+        assertTrue(sibling.success());
+        verify(toolRouter, never()).invokeWithMeta(eq("searchWeb"), anyMap());
+        verify(toolRouter).invokeWithMeta(eq("getStockInfo"), anyMap());
+        verify(treeBudget, never()).releasePerTool(eq("run-123"), eq("searchWeb"), anyString());
     }
 }

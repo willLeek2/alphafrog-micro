@@ -109,6 +109,8 @@ public class DualPoolWaitGroupNodeExecutor {
     private ToolPromptCatalog toolPrompts;
     @Autowired
     private RootTreeCallBudget rootTreeCallBudget;
+    @Autowired(required = false)
+    private world.willfrog.agent.platform.mapper.AgentRunMapper agentRunMapper;
     @Autowired
     private ToolResultRecordedEventPublisher resultEvents;
     private final LangchainRunExecutionGuard executionGuard;
@@ -771,12 +773,18 @@ public class DualPoolWaitGroupNodeExecutor {
             return List.of();
         }
         PersistentSubAgentToolBridge bridge = subAgentBridge == null ? null : subAgentBridge.getIfAvailable();
-        if (bridge != null && bridge.availableForRun(runId)) {
-            return List.copyOf(specifications);
+        List<ToolSpecification> visible = specifications;
+        if (bridge == null || !bridge.availableForRun(runId)) {
+            visible = specifications.stream()
+                    .filter(specification -> !SUB_AGENT_TOOL_NAMES.contains(specification.name()))
+                    .toList();
         }
-        return specifications.stream()
-                .filter(specification -> !SUB_AGENT_TOOL_NAMES.contains(specification.name()))
-                .toList();
+        String extJson = null;
+        if (agentRunMapper != null && runId != null && !runId.isBlank()) {
+            world.willfrog.agent.platform.entity.AgentRun run = agentRunMapper.findById(runId);
+            extJson = run == null ? null : run.getExt();
+        }
+        return world.willfrog.agentlangchain.tools.AllowedToolsVisibility.apply(visible, extJson, objectMapper);
     }
 
     private static List<ToolExecutionRequest> toolRequests(AiMessage reply) {

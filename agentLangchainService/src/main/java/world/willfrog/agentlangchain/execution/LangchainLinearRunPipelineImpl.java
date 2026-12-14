@@ -566,7 +566,7 @@ public class LangchainLinearRunPipelineImpl {
         AgentRunEventService.RunConfig runConfig = eventService.extractRunConfig(run.getExt());
         AgentContext.setWebSearchEnabled(runConfig.webSearchEnabled());
         AgentContext.setWebSearchConfig(runConfig.webSearchConfig());
-        AgentContext.setMarketQueryVisible(MarketDbRunAccess.isAdminSnapshot(run.getExt(), objectMapper));
+        AgentContext.setMarketQueryVisible(MarketDbRunAccess.allowedBySnapshot(run.getExt(), objectMapper));
         // 从 ext 反序列化 run 启动时冻结的 dataFreshness 快照
         setDataFreshnessFromExt(run.getExt());
         // 这里先解析”当前 run 允许暴露给模型的工具列表”，planning（规划）阶段会把这些工具能力写进 prompt，

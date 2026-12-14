@@ -24,6 +24,9 @@ import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agent.tools.sandboxjob.SandboxJobResponses;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
 import world.willfrog.agentlangchain.control.dualpool.DualPoolToolJobExecutionContext;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
+import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.agentlangchain.execution.ToolThrottleResult;
 import world.willfrog.agentlangchain.execution.WaitMemberResultPayload;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocks;
@@ -57,13 +60,23 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
     private final LangchainToolConcurrencyThrottle toolThrottle;
     private final ToolJobDispatchStore pythonSandboxDispatchStore;
     private final ToolExecutorPromptPreparation promptPreparation;
+    private final RootTreeCallBudget rootTreeCallBudget;
 
     /** 兼容构造不带提示词正文准备组件：重复调用、数据集与预算建议退化为工具自身文本。 */
     public ToolRouterToolExecutor(ToolRouter toolRouter, ObjectMapper objectMapper,
                                   AgentRunEventService agentEventService,
                                   LangchainToolConcurrencyThrottle toolThrottle,
                                   ToolJobDispatchStore pythonSandboxDispatchStore) {
-        this(toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore, null);
+        this(toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore, null, null);
+    }
+
+    public ToolRouterToolExecutor(ToolRouter toolRouter, ObjectMapper objectMapper,
+                                  AgentRunEventService agentEventService,
+                                  LangchainToolConcurrencyThrottle toolThrottle,
+                                  ToolJobDispatchStore pythonSandboxDispatchStore,
+                                  ToolExecutorPromptPreparation promptPreparation) {
+        this(toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore,
+                promptPreparation, null);
     }
 
     /**
@@ -146,6 +159,19 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                 throttleRejected = true;
                 throttleLayer = "lc4j_semaphore";
             } else {
+                PerToolCallBudgetStore.Decision perToolDecision = consumePerToolBudget(request.name(), toolCallId);
+                if (perToolDecision == PerToolCallBudgetStore.Decision.EXCEEDED) {
+                    if (throttleResult.acquired()) {
+                        toolThrottle.release(throttleResult);
+                    }
+                    output = SandboxJobResponses.fail(objectMapper, request.name(),
+                            UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED,
+                            "本轮该工具的调用次数已经用完", Map.of("tool", request.name()),
+                            ToolFailureCategory.RATE_LIMITED_OR_CAPACITY);
+                    emitToolCallFinished(toolCallId, request.name(), params, false, output, 0L);
+                    return new InvocationResult(output, false);
+                }
+                boolean consumedPerTool = perToolDecision == PerToolCallBudgetStore.Decision.CONFIRMED;
                 try {
                     // invokeWithMeta 可能直接返回结果；后台任务超时未完成时，会抛出专门的
                     // 挂起信号异常，通知上层任务已转后台、可以释放线程。
@@ -157,6 +183,13 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                         throttleRejected = true;
                         throttleLayer = "weight_limit";
                         weightLimitWaitMillis = result.getWeightLimitWaitMillis();
+                        if (consumedPerTool) {
+                            releasePerToolBudget(request.name(), toolCallId);
+                        }
+                    } else if (!result.isExecuted()) {
+                        if (consumedPerTool) {
+                            releasePerToolBudget(request.name(), toolCallId);
+                        }
                     } else if (result.isExecuted()) {
                         // 工具已经跑完才累加防重计数；限流拒绝、能力关闭、压测注入失败未执行的路径不算次数。
                         LangchainRepeatedToolCallGuard.afterSuccessfulInvoke(request.name(), params, objectMapper);
@@ -180,6 +213,9 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     // Run 级预算在派发前拒绝：工具没有执行，这不是工具故障。
                     // 输出与 V2 成员渲染同款的结构化拒绝信封（dimension/used/limit 取自异常携带的
                     // 捕获时事实），模型能区分「工具坏了」和「额度用完」。
+                    if (consumedPerTool) {
+                        releasePerToolBudget(request.name(), toolCallId);
+                    }
                     output = promptPreparation != null ? promptPreparation.budgetRejection(budget)
                             : WaitMemberResultPayload.budgetRejectionText(budget.getDimension(),
                             budget.getActual(), budget.getLimit(), objectMapper);
@@ -429,21 +465,19 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         payload.put("success", success);
         payload.put("result_preview", preview(output));
         payload.put("duration_ms", durationMs);
-        if (throttleRejected) {
+        if (throttleRejected || isToolCallBudgetExceeded(output)) {
             /*
-             * 限流拒绝时工具没有真正执行，显式写 creditsConsumed=0，让
-             * AgentCreditService 不按默认工具单价扣费；rejected_by_throttle /
-             * throttle_layer 供前端与汇总侧区分「执行失败」与「限流拒绝」。
-             * weightLimitWaitMillis 写入 params，让排队等待时长能被观测到，
-             * 且不经 recordObservability，避免抬高 toolCalls。
+             * 限流拒绝或单工具次数用尽时工具没有真正执行，显式写 creditsConsumed=0。
              */
             payload.put("creditsConsumed", 0);
-            payload.put("rejected_by_throttle", true);
-            payload.put("throttle_layer", throttleLayer);
-            payload.put("weightLimitWaitMillis", weightLimitWaitMillis);
-            Map<String, Object> paramsWithWait = new HashMap<>(arguments == null ? Map.of() : arguments);
-            paramsWithWait.put("weightLimitWaitMillis", weightLimitWaitMillis);
-            payload.put("arguments", paramsWithWait);
+            if (throttleRejected) {
+                payload.put("rejected_by_throttle", true);
+                payload.put("throttle_layer", throttleLayer);
+                payload.put("weightLimitWaitMillis", weightLimitWaitMillis);
+                Map<String, Object> paramsWithWait = new HashMap<>(arguments == null ? Map.of() : arguments);
+                paramsWithWait.put("weightLimitWaitMillis", weightLimitWaitMillis);
+                payload.put("arguments", paramsWithWait);
+            }
         }
         String phase = AgentContext.getPhase();
         if (phase != null && !phase.isBlank()) {
@@ -485,6 +519,23 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      * @param text 原始工具输出
      * @return 截断后的预览文本，若未超限则原样返回
      */
+    private PerToolCallBudgetStore.Decision consumePerToolBudget(String toolName, String toolCallId) {
+        if (rootTreeCallBudget == null) {
+            return PerToolCallBudgetStore.Decision.ALREADY_COUNTED;
+        }
+        return rootTreeCallBudget.tryConsumePerTool(AgentContext.getRunId(), toolName, toolCallId);
+    }
+
+    private void releasePerToolBudget(String toolName, String toolCallId) {
+        if (rootTreeCallBudget != null) {
+            rootTreeCallBudget.releasePerTool(AgentContext.getRunId(), toolName, toolCallId);
+        }
+    }
+
+    private static boolean isToolCallBudgetExceeded(String output) {
+        return output != null && output.contains(UserCapabilities.TOOL_CALL_BUDGET_EXCEEDED);
+    }
+
     private String preview(String text) {
         if (text == null) {
             return "";

@@ -11,6 +11,7 @@ final class AgentFacadeFailures {
     static final String PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE";
     static final String INVALID_ARGUMENT = "INVALID_ARGUMENT";
     static final String PART_INDEX_OUT_OF_RANGE = "PART_INDEX_OUT_OF_RANGE";
+    static final String AGENT_PERMISSION_DENIED = "AGENT_PERMISSION_DENIED";
 
     record Failure(String code, String message) {
     }
@@ -19,7 +20,16 @@ final class AgentFacadeFailures {
     }
 
     static Failure classifyOrRethrow(RuntimeException error) {
+        if (error instanceof world.willfrog.agent.platform.capability.AgentPermissionDeniedException denied) {
+            return new Failure(AGENT_PERMISSION_DENIED, denied.getMessage() == null || denied.getMessage().isBlank()
+                    ? "当前角色无权使用这些参数" : denied.getMessage());
+        }
         String msg = error == null || error.getMessage() == null ? "" : error.getMessage().toLowerCase();
+        if (msg.contains("agent_permission_denied")) {
+            return new Failure(AGENT_PERMISSION_DENIED,
+                    error.getMessage() == null || error.getMessage().isBlank()
+                            ? "当前角色无权使用这些参数" : error.getMessage());
+        }
         if (msg.contains("run not found")) {
             return new Failure(RUN_NOT_FOUND, "运行不存在");
         }

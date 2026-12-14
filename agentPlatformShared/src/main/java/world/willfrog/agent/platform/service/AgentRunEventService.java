@@ -268,7 +268,7 @@ public class AgentRunEventService {
         return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
                 captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
                 deploymentId, deploymentGenerationId, laneTag,
-                SchedulerVersion.DEFAULT_FOR_EXISTING_ROWS.name(), generateArtifacts, isAdmin);
+                SchedulerVersion.DEFAULT_FOR_EXISTING_ROWS.name(), generateArtifacts, isAdmin, null);
     }
 
     /**
@@ -300,6 +300,34 @@ public class AgentRunEventService {
                               String schedulerVersion,
                               boolean generateArtifacts,
                               boolean isAdmin) {
+        return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
+                captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
+                deploymentId, deploymentGenerationId, laneTag, schedulerVersion, generateArtifacts,
+                isAdmin, null);
+    }
+
+    /**
+     * 创建 Run 并写入角色权限快照。{@code capabilitySnapshot} 来自创建入口当时解析的账号权限；
+     * 追问会按最新角色刷新同一组键，子运行直接继承父运行扩展字段里的这份清单。
+     */
+    public RunCreation createRun(String userId,
+                              String message,
+                              String contextJson,
+                              String idempotencyKey,
+                              String modelName,
+                              String endpointName,
+                              boolean captureLlmRequests,
+                              String provider,
+                              int plannerCandidateCount,
+                              boolean debugMode,
+                              String stageConfigJson,
+                              String deploymentId,
+                              String deploymentGenerationId,
+                              String laneTag,
+                              String schedulerVersion,
+                              boolean generateArtifacts,
+                              boolean isAdmin,
+                              Map<String, Object> capabilitySnapshot) {
         SchedulerVersion frozenSchedulerVersion = SchedulerVersion.fromWire(schedulerVersion);
         String normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
         String requestDigest = normalizedIdempotencyKey == null ? null : RunRequestDigest.digest(
@@ -340,8 +368,10 @@ public class AgentRunEventService {
         ext.put(PromptSelectionCoordinator.REFERENCE_DATE_FIELD, LocalDate.now().toString());
         ext.put(PromptSelectionCoordinator.EXPERIMENT_ID_FIELD, resolvePromptSetExperimentId());
         ext.put(ExperimentRunBindingStore.CONTEXT_FIELD, experimentRunPreparation.freezeContext(runId));
-        // 落 admin 旁路信号，供 executor / pipeline 防御层使用
+        // 落 admin 旁路信号，供历史运行和 credit 旁路继续读取；行情库查询优先看 allowed_tools。
         ext.put("is_admin", isAdmin);
+        world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(ext, capabilitySnapshot);
+        ext.put("turn_generation", 1);
         ext.put("generate_artifacts", generateArtifacts);
         if (stageConfigJson != null && !stageConfigJson.isBlank()) {
             try {
@@ -1177,7 +1207,33 @@ public class AgentRunEventService {
      * 支持 ext 明文字段与 context_json 回退读取。
      */
     public boolean extractCaptureLlmRequests(String extJson) {
-        return extractBooleanFromExt(extJson, "capture_llm_requests", "captureLlmRequests", "capture_llm_requests");
+        return extractBooleanFromExt(extJson, "capture_llm_requests", "captureLlmRequests", "capture_llm_requests")
+                || extractBooleanFromExt(extJson,
+                world.willfrog.agent.platform.capability.RunCapabilitySnapshot.INTERNAL_CAPTURE_LLM_REQUESTS,
+                "internalCaptureLlmRequests",
+                world.willfrog.agent.platform.capability.RunCapabilitySnapshot.INTERNAL_CAPTURE_LLM_REQUESTS);
+    }
+
+    /**
+     * 追问时按最新角色刷新权限快照，并把提问轮次加一。新一轮单工具次数从零开始。
+     */
+    public void refreshCapabilitySnapshot(String runId, String userId, Map<String, Object> capabilitySnapshot) {
+        if (runId == null || runId.isBlank() || userId == null || userId.isBlank()) {
+            throw new IllegalArgumentException("refreshCapabilitySnapshot requires runId and userId");
+        }
+        AgentRun run = runMapper.findByIdAndUser(runId, userId);
+        if (run == null) {
+            throw new IllegalArgumentException("run not found: " + runId);
+        }
+        Map<String, Object> ext = world.willfrog.agent.platform.capability.RunCapabilitySnapshot
+                .parseExt(run.getExt(), objectMapper);
+        Map<String, Object> writable = new HashMap<>(ext);
+        int nextTurn = world.willfrog.agent.platform.capability.RunCapabilitySnapshot.turnGeneration(writable) + 1;
+        world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(writable, capabilitySnapshot);
+        writable.put("turn_generation", nextTurn);
+        if (runMapper.updateExt(runId, userId, writeJson(writable)) <= 0) {
+            throw new IllegalStateException("未能刷新运行权限快照: " + runId);
+        }
     }
 
     /**

@@ -91,8 +91,8 @@ public class AgentRunBudgetService {
     @Value("${agent.run.budget.max-llm-calls:50}")
     private long defaultMaxLlmCalls;
 
-    /** 工具调用次数硬上限，默认 30 */
-    @Value("${agent.run.budget.max-tool-calls:30}")
+    /** 工具调用次数硬上限，默认 150，避免常规只读工具 50 次上限被整次任务总次数提前打断 */
+    @Value("${agent.run.budget.max-tool-calls:150}")
     private long defaultMaxToolCalls;
 
     /** Token 消耗硬上限，默认 300000 */

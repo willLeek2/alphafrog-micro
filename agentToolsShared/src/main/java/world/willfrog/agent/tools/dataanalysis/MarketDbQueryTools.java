@@ -123,7 +123,7 @@ public class MarketDbQueryTools {
         }
     }
 
-    /** 没有管理员标记时返回拒绝；可以继续时返回 null。这里不打开行情库连接。 */
+    /** 当前运行快照不允许查询行情库时返回拒绝；可以继续时返回 null。这里不打开行情库连接。 */
     private String rejectUnlessAdmin() {
         String runId = AgentContext.getRunId();
         if (runId == null || runId.isBlank() || agentRunMapper == null) {
@@ -132,9 +132,9 @@ public class MarketDbQueryTools {
                     Map.of("retryable", false));
         }
         AgentRun run = agentRunMapper.findById(runId);
-        if (run == null || !MarketDbRunAccess.isAdminSnapshot(run.getExt(), objectMapper)) {
-            return fail("NOT_ADMIN",
-                    "这次运行创建时没有管理员标记，不能查询行情库",
+        if (run == null || !MarketDbRunAccess.allowedBySnapshot(run.getExt(), objectMapper)) {
+            return fail("TOOL_PERMISSION_DENIED",
+                    "这次运行的角色快照不允许查询行情库",
                     Map.of("retryable", false));
         }
         return null;

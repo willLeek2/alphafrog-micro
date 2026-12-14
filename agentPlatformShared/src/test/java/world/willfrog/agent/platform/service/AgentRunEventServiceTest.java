@@ -440,4 +440,46 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         Map<?, ?> ext = objectMapper.readValue(runCaptor.getValue().getExt(), Map.class);
         assertEquals(true, ext.get("generate_artifacts"));
     }
+
+    @Test
+    void createRunMergesCapabilitySnapshotAndSetsFirstTurn() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        when(runMapper.findByIdAndUserForDeployment(
+                anyString(), anyString(), anyString(), org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(run("r-cap", "u-cap"));
+
+        service.createRun("u-cap", "hello", "{}", "idem-cap", "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID,
+                DEPLOYMENT_GENERATION_ID, "lane-a", "DUAL_POOL_V2", false, false,
+                Map.of("role_key", "strategy_backtest",
+                        "allowed_tools", List.of("queryMarketDb", "searchWeb"),
+                        "default_tool_call_budget", 50));
+
+        ArgumentCaptor<AgentRun> runCaptor = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).insert(runCaptor.capture());
+        Map<?, ?> ext = objectMapper.readValue(runCaptor.getValue().getExt(), Map.class);
+        assertEquals(1, ext.get("turn_generation"));
+        assertEquals("strategy_backtest", ext.get("role_key"));
+        assertEquals(false, ext.get("is_admin"));
+        Assertions.assertTrue(((List<?>) ext.get("allowed_tools")).contains("queryMarketDb"));
+    }
+
+    @Test
+    void refreshCapabilitySnapshotIncrementsTurnGeneration() throws Exception {
+        AgentRun existing = run("r1", "u1");
+        existing.setExt("{\"allowed_tools\":[\"searchWeb\"],\"turn_generation\":1,\"role_key\":\"general_research\"}");
+        when(runMapper.findByIdAndUser("r1", "u1")).thenReturn(existing);
+        when(runMapper.updateExt(eq("r1"), eq("u1"), anyString())).thenReturn(1);
+
+        service.refreshCapabilitySnapshot("r1", "u1", Map.of(
+                "role_key", "info_collection",
+                "allowed_tools", List.of("searchWeb")));
+
+        ArgumentCaptor<String> extCaptor = ArgumentCaptor.forClass(String.class);
+        verify(runMapper).updateExt(eq("r1"), eq("u1"), extCaptor.capture());
+        Map<?, ?> ext = objectMapper.readValue(extCaptor.getValue(), Map.class);
+        assertEquals(2, ext.get("turn_generation"));
+        assertEquals("info_collection", ext.get("role_key"));
+    }
 }

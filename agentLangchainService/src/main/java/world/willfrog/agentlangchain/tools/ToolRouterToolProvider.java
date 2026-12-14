@@ -10,8 +10,11 @@ import dev.langchain4j.service.tool.ToolProviderResult;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentRunEventService;
 import world.willfrog.agent.platform.service.AgentPromptService;
+import world.willfrog.agentlangchain.execution.RootTreeCallBudget;
 import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
@@ -94,6 +97,8 @@ public class ToolRouterToolProvider implements ToolProvider {
     private final ObjectProvider<PersistentSubAgentToolBridge> subAgentBridge;
     private final AgentPromptService promptService;
     private final ToolExecutorPromptPreparation promptPreparation;
+    private final AgentRunMapper agentRunMapper;
+    private final RootTreeCallBudget rootTreeCallBudget;
 
     /** 兼容装配缺少正文准备组件，托管执行入口会停止发送。 */
     public ToolRouterToolProvider(ToolRouter toolRouter, MarketDataTools marketDataTools, RagTools ragTools,
@@ -107,7 +112,8 @@ public class ToolRouterToolProvider implements ToolProvider {
                                   AgentPromptService promptService) {
         this(toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools, marketDbQueryTools,
                 listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler, objectMapper,
-                agentEventService, toolThrottle, pythonSandboxDispatchStore, subAgentBridge, promptService, null);
+                agentEventService, toolThrottle, pythonSandboxDispatchStore, subAgentBridge, promptService, null,
+                null, null);
     }
 
     /** 保留旧调度器现有的独立构造调用点；生产构造由配置类传入持久子代理桥接。 */
@@ -183,9 +189,12 @@ public class ToolRouterToolProvider implements ToolProvider {
                     .collect(Collectors.toCollection(java.util.ArrayList::new));
         }
         specifications = new java.util.ArrayList<>(MarketQueryVisibility.apply(specifications));
+        String extJson = currentRunExt(runId);
+        specifications = new java.util.ArrayList<>(AllowedToolsVisibility.apply(specifications, extJson, objectMapper));
 
         ToolExecutor executor = new ToolRouterToolExecutor(
-                toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore, promptPreparation);
+                toolRouter, objectMapper, agentEventService, toolThrottle, pythonSandboxDispatchStore,
+                promptPreparation, rootTreeCallBudget);
         Map<ToolSpecification, ToolExecutor> tools = new LinkedHashMap<>();
         for (ToolSpecification specification : specifications) {
             tools.put(specification, executor);
@@ -214,6 +223,14 @@ public class ToolRouterToolProvider implements ToolProvider {
      * 生产环境有 runId 时回退到 AgentContext 的开关值，参数未透传时也能跟随运行
      * 上下文获取当前值。</p>
      */
+    private String currentRunExt(String runId) {
+        if (agentRunMapper == null || runId == null || runId.isBlank()) {
+            return null;
+        }
+        AgentRun run = agentRunMapper.findById(runId);
+        return run == null ? null : run.getExt();
+    }
+
     private static boolean resolveBoolean(InvocationParameters parameters,
                                             String key,
                                             boolean contextFallback,

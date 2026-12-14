@@ -1,9 +1,15 @@
 package world.willfrog.agentlangchain.facade;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
+import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.DebugParamInspector;
+import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentCreditService;
@@ -19,6 +25,10 @@ import world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -36,6 +46,8 @@ public class AgentLangchainRunService {
     private final SchedulerVersionPolicy schedulerVersionPolicy;
     private final DualPoolRunAdmissionRegistry dualPoolRunAdmissionRegistry;
     private final RunAdmissionExtension runAdmissionExtension;
+    private final UserCapabilityResolver userCapabilityResolver;
+    private final ObjectMapper objectMapper;
 
     public AgentRunMessage createRun(CreateAgentRunRequest request) {
         String userId = request.getUserId();
@@ -64,6 +76,22 @@ public class AgentLangchainRunService {
         runAdmissionExtension.admitRequestContext(
                 request.getContextJson(), deploymentIdentity.deploymentId(), deploymentIdentity.generationId());
 
+        User user = loadUser(userId);
+        UserCapabilities capabilities = userCapabilityResolver.resolve(user);
+        if (capabilities == null) {
+            capabilities = UserCapabilities.builder().build();
+        }
+        boolean testCaptureUser = userCapabilityResolver.isTestCaptureUser(
+                userId, LaneScopeGateway.currentLaneTag());
+        interceptDeniedDebugParams(request, capabilities, testCaptureUser);
+        boolean captureLlmRequests = request.getCaptureLlmRequests();
+        Map<String, Object> capabilitySnapshot = new LinkedHashMap<>(capabilities.toRunExtSnapshot());
+        if (testCaptureUser) {
+            // 测试抓包名单只在运行内部打开抓包，不写进对外权限快照，也不写 capture_llm_requests。
+            capabilitySnapshot.put(RunCapabilitySnapshot.INTERNAL_CAPTURE_LLM_REQUESTS, true);
+            captureLlmRequests = false;
+        }
+
         LangchainLinearRunPipeline pipeline = linearRunPipelineProvider.getIfAvailable();
         AgentRun run = null;
         boolean createdNow = false;
@@ -83,7 +111,7 @@ public class AgentLangchainRunService {
                     request.getIdempotencyKey(),
                     request.getModelName(),
                     request.getEndpointName(),
-                    request.getCaptureLlmRequests(),
+                    captureLlmRequests,
                     request.getProvider(),
                     request.getPlannerCandidateCount(),
                     request.getDebugMode(),
@@ -93,7 +121,8 @@ public class AgentLangchainRunService {
                     LaneScopeGateway.currentLaneTag(),
                     schedulerVersion,
                     request.getGenerateArtifacts(),
-                    isAdminUser(userId)
+                    isAdminUser(userId),
+                    capabilitySnapshot
             );
             run = creation.run();
             createdNow = creation.created();
@@ -140,14 +169,65 @@ public class AgentLangchainRunService {
     }
 
     private boolean isAdminUser(String userId) {
-        Long userIdLong;
-        try {
-            userIdLong = Long.parseLong(userId.trim());
-        } catch (Exception e) {
-            return false;
-        }
-        User user = userDao.getUserById(userIdLong);
+        User user = loadUser(userId);
         return user != null && user.getUserType() != null && user.getUserType() == ADMIN_USER_TYPE;
+    }
+
+    private User loadUser(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return null;
+        }
+        try {
+            return userDao.getUserById(Long.parseLong(userId.trim()));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void interceptDeniedDebugParams(CreateAgentRunRequest request,
+                                            UserCapabilities capabilities,
+                                            boolean testCaptureUser) {
+        Map<String, Object> topLevel = new LinkedHashMap<>();
+        if (request.getDebugMode()) {
+            topLevel.put("debugMode", true);
+        }
+        if (request.getCaptureLlmRequests() && !testCaptureUser) {
+            topLevel.put("captureLlmRequests", true);
+        }
+        if (request.getStageConfigJson() != null && !request.getStageConfigJson().isBlank()) {
+            topLevel.put("stageConfigJson", request.getStageConfigJson());
+        }
+        if (request.getPlannerCandidateCount() > 0) {
+            topLevel.put("plannerCandidateCount", request.getPlannerCandidateCount());
+        }
+        if (request.getProvider() != null && !request.getProvider().isBlank()) {
+            topLevel.put("provider", request.getProvider());
+        }
+        Map<String, Object> context = readJsonMap(request.getContextJson());
+        if (testCaptureUser) {
+            context.remove("captureLlmRequests");
+            context.remove("capture_llm_requests");
+        }
+        List<String> denied = DebugParamInspector.deniedFields(capabilities, topLevel, context);
+        if (!denied.isEmpty()) {
+            throw new AgentPermissionDeniedException(
+                    AgentPermissionDeniedException.ERROR_CODE + ": 当前角色无权使用 " + denied,
+                    denied,
+                    capabilities == null ? "" : capabilities.roleKey());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> readJsonMap(String json) {
+        if (json == null || json.isBlank() || objectMapper == null) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            Map<String, Object> parsed = objectMapper.readValue(json, Map.class);
+            return parsed == null ? new LinkedHashMap<>() : new LinkedHashMap<>(parsed);
+        } catch (Exception ignored) {
+            return new LinkedHashMap<>();
+        }
     }
 
     private void markEnqueueFailed(AgentRunEventService agentEventService, AgentRun run, RuntimeException error) {

@@ -37,6 +37,11 @@ import world.willfrog.agent.tools.router.ToolRouter;
 import world.willfrog.agent.tools.search.SearchTools;
 import world.willfrog.agentlangchain.config.LangchainToolConcurrencyThrottle;
 import world.willfrog.agentlangchain.execution.PersistentSubAgentToolBridge;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
 
 import java.util.Map;
 import java.util.Set;
@@ -412,6 +417,35 @@ class ToolRouterToolProviderTest {
                 "startDateStr", "20250101",
                 "endDateStr", "20250630"
         )));
+    }
+
+    @Test
+    void infoCollectionSnapshotHidesExecutePython() throws Exception {
+        User user = new User();
+        user.setRoleKey("info_collection");
+        UserCapabilities caps = new UserCapabilityResolver(objectMapper, null, true, "")
+                .resolve(user);
+        AgentRun run = new AgentRun();
+        run.setId("run-info");
+        run.setExt(objectMapper.writeValueAsString(caps.toRunExtSnapshot()));
+        AgentRunMapper mapper = mock(AgentRunMapper.class);
+        when(mapper.findById("run-info")).thenReturn(run);
+        AgentContext.setRunId("run-info");
+        ToolRouterToolProvider filtered = new ToolRouterToolProvider(
+                toolRouter, marketDataTools, ragTools, searchTools, pythonSandboxTools, datasetQueryTools,
+                marketDbQueryTools, listMyDataTool, promoteDatasetTool, loadToolGuideTool, rereadToolHandler,
+                objectMapper, eventService, new LangchainToolConcurrencyThrottle(false, 20, 60),
+                mock(world.willfrog.agent.platform.tooljob.ToolJobDispatchStore.class),
+                null, promptService, null, mapper, null);
+
+        Set<String> names = filtered.provideTools(request(Map.of(
+                LangchainToolInvocationKeys.WEB_SEARCH_ENABLED, true,
+                LangchainToolInvocationKeys.CODE_INTERPRETER_ENABLED, true
+        ))).tools().keySet().stream().map(ToolSpecification::name).collect(Collectors.toSet());
+
+        assertFalse(names.contains("executePython"));
+        assertFalse(names.contains("queryMarketDb"));
+        assertTrue(names.contains("searchWeb"));
     }
 
     @Test
