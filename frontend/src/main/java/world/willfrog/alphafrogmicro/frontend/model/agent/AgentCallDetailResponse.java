@@ -72,6 +72,8 @@ public class AgentCallDetailResponse {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class DetailTool {
         private String name;
+        private String displayName;
+        private String displaySummary;
         private String paramsSummary;
         private String outputPreview;
     }

@@ -172,6 +172,15 @@ public class AgentContext {
     private static final ThreadLocal<world.willfrog.agent.platform.service.StreamingProgressTracker.StreamingProgressSnapshot> STREAMING_PROGRESS_HOLDER = new ThreadLocal<>();
 
     /**
+     * 最终回答实时正文流作用域开关。
+     *
+     * <p>只在根运行进入最终回答代码段（{@code final_answer}）时临时打开，退出即关闭；
+     * 该状态不进入 {@link ContextSnapshot}，也不跟随线程上下文复制到子线程/子运行，
+     * 避免规划、证据判定、工具调用或子智能体阶段误把内部文本推送给前端。</p>
+     */
+    private static final ThreadLocal<Boolean> ANSWER_STREAM_SCOPE_HOLDER = new ThreadLocal<>();
+
+    /**
      * 90% last-mile hint：当本 run 的任意预算维度首次跨过 90% 时，
      * {@code AgentRunBudgetService} 写入一段中文提示文本到本 ThreadLocal；
      * 下一次 {@code LangchainTodoNodeExecutor} 的 {@code chatRequestTransformer} 读取并追加为 UserMessage，
@@ -220,6 +229,21 @@ public class AgentContext {
     /** 获取当前细分子阶段。 */
     public static String getStage() {
         return STAGE_HOLDER.get();
+    }
+
+    /** 打开最终回答正文实时流作用域（仅 final_answer 阶段使用）。 */
+    public static void openAnswerStreamScope() {
+        ANSWER_STREAM_SCOPE_HOLDER.set(Boolean.TRUE);
+    }
+
+    /** 关闭最终回答正文实时流作用域。 */
+    public static void closeAnswerStreamScope() {
+        ANSWER_STREAM_SCOPE_HOLDER.remove();
+    }
+
+    /** 当前线程是否处于最终回答正文实时流作用域。 */
+    public static boolean isAnswerStreamScopeOpen() {
+        return Boolean.TRUE.equals(ANSWER_STREAM_SCOPE_HOLDER.get());
     }
 
     /**
@@ -1008,6 +1032,7 @@ public class AgentContext {
         clearFrozenPromptOverlay();
         clearThinkingContent();
         clearStreamingProgress();
+        closeAnswerStreamScope();
         clearLastMileHint();
         clearDebugObservabilitySessionId();
     }

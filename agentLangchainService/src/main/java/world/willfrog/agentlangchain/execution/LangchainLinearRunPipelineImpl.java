@@ -529,13 +529,15 @@ public class LangchainLinearRunPipelineImpl {
     private void emitExecutionStarted(AgentRun run) {
         // 此时还没完成 planning，所以 workflow 先标当前形态（pending_plan / frozen_plan_restart），PLAN_READY 再给出 linear/dag。
         boolean frozenRestart = "frozen_plan_restart".equals(formKind());
-        eventService.append(run.getId(), run.getUserId(), "EXECUTION_STARTED", Map.of(
-                "run_id", run.getId(),
-                "engine", "agentLangchainService",
-                "workflow", formKind(),
-                "service_restart", frozenRestart,
-                "restart_attempt", run.getRestartAttempt() == null ? 0 : run.getRestartAttempt()
-        ));
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("run_id", run.getId());
+        payload.put("engine", "agentLangchainService");
+        payload.put("workflow", formKind());
+        // 当前真实执行形态一律先拆解计划（冻结计划恢复同样属于有计划）；direct 执行路径待 frog 裁定后再启用。
+        payload.put("planning_mode", PlanningMode.PLANNED.wireValue());
+        payload.put("service_restart", frozenRestart);
+        payload.put("restart_attempt", run.getRestartAttempt() == null ? 0 : run.getRestartAttempt());
+        eventService.append(run.getId(), run.getUserId(), "EXECUTION_STARTED", payload);
     }
 
     /**

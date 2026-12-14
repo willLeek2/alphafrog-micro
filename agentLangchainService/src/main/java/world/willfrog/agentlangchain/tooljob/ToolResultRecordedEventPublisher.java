@@ -11,13 +11,20 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
+import world.willfrog.agent.platform.display.RuleBasedToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryContext;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryResult;
+import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.service.AgentRunEventService;
+import world.willfrog.agent.platform.service.AgentRunObservabilityService;
 import world.willfrog.agent.platform.wait.WaitGroup;
 import world.willfrog.agent.platform.wait.WaitGroupStore;
 import world.willfrog.agent.platform.wait.WaitMember;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
 
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -31,7 +38,12 @@ public class ToolResultRecordedEventPublisher {
     public static final String EVENT_TYPE = "TOOL_RESULT_RECORDED";
     private static final Set<String> TEXT_KEYS = Set.of(
             "todo_id", "group_id", "member_id", "member_identity", "tool_name", "tool_call_id",
-            "operation_id", "member_state", "task_status", "task_id");
+            "operation_id", "member_state", "task_status", "task_id",
+            "tool_display_name", "display_summary");
+    /** 中文短名与单行摘要使用面向用户文本的安全规则，不复用标识符正则。 */
+    private static final Set<String> DISPLAY_TEXT_KEYS = Set.of("tool_display_name", "display_summary");
+    private static final RuleBasedToolDisplaySummaryGenerator DISPLAY_SUMMARY_GENERATOR =
+            new RuleBasedToolDisplaySummaryGenerator();
     private static final Set<String> NUMBER_KEYS = Set.of(
             "plan_generation", "node_attempt", "segment_sequence", "model_turn", "attempt");
     private static final Set<String> SOURCES = Set.of("wait_member", "tool_job_anchor", "synchronous");
@@ -44,6 +56,14 @@ public class ToolResultRecordedEventPublisher {
     private final AgentRunEventService eventService;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate notificationTransaction;
+
+    /** 异步终态到达时把短名与摘要同步写入存储轨迹；纯单元测试环境可为空。 */
+    @Autowired(required = false)
+    private AgentRunObservabilityService observabilityService;
+
+    /** 可替换的工具展示摘要生成器；未注入时退回纯规则实现。 */
+    @Autowired(required = false)
+    private ToolDisplaySummaryGenerator toolDisplaySummaryGenerator;
 
     public ToolResultRecordedEventPublisher(WaitGroupStore waitGroupStore,
                                             AgentRunEventService eventService,
@@ -119,7 +139,8 @@ public class ToolResultRecordedEventPublisher {
             payload.put("member_id", member.getId().toString());
             payload.put("member_identity", member.getMemberIdentity());
             payload.put("tool_name", member.getToolName());
-            payload.put("tool_call_id", persistentCallId(group, member));
+            String toolCallId = persistentCallId(group, member);
+            payload.put("tool_call_id", toolCallId);
             payload.put("operation_id", member.getExternalOperationId());
             payload.put("member_state", member.getState());
             JsonNode result = readObject(member.getResultRefJson());
@@ -141,6 +162,24 @@ public class ToolResultRecordedEventPublisher {
             } else if (proof != null && proof.taskConfirmed()) {
                 payload.put("task_id", proof.taskId());
             }
+            String errorCode = result == null ? null : text(result, "errorCode");
+            boolean stateSucceeded = "SUCCEEDED".equals(member.getState());
+            boolean businessSuccess = Boolean.TRUE.equals(payload.get("business_success"));
+            boolean displaySuccess = isDisplaySuccess(businessSuccess, stateSucceeded, errorCode);
+            String errorDetail = result == null ? null : joinNonBlank(
+                    text(result, "errorDetail"), text(result, "exit_reason"), text(result, "exitReason"));
+            long durationMs = asyncDurationMillis(member, result);
+            ToolDisplaySummaryResult display = attachDisplayFields(payload, member.getToolName(),
+                    result == null ? null : text(result, "output"),
+                    errorCode,
+                    errorDetail,
+                    durationMs >= 0 ? durationMs : null,
+                    displaySuccess);
+            persistAsyncTraceSummary(runId, toolCallId, member.getToolName(),
+                    displaySuccess, durationMs, display,
+                    new AgentRunObservabilityService.AsyncToolTraceAttribution(
+                            group.getNodeId(), null, group.getPlanGeneration(),
+                            group.getNodeAttempt(), group.getSegmentSequence(), group.getModelTurn()));
             eventService.appendOnce(runId, userId, EVENT_TYPE,
                     "tool_result_recorded:member:" + member.getId(), safeResult(payload));
         } catch (Exception e) {
@@ -173,6 +212,17 @@ public class ToolResultRecordedEventPublisher {
             } else {
                 payload.put("task_id", anchor.getTaskId());
             }
+            boolean anchorSuccess = anchor.getTerminalBusinessSuccess() != null
+                    ? anchor.getTerminalBusinessSuccess()
+                    : "SUCCEEDED".equals(anchor.getTerminalStatus());
+            ToolDisplaySummaryResult display = attachDisplayFields(payload, anchor.getToolName(),
+                    anchor.getTerminalResultPreview(), anchor.getTerminalErrorCode(), null, null,
+                    anchorSuccess);
+            persistAsyncTraceSummary(runId, anchor.getToolCallId(), anchor.getToolName(),
+                    anchorSuccess, -1L, display,
+                    new AgentRunObservabilityService.AsyncToolTraceAttribution(
+                            anchor.getTodoId(), anchor.getSequence(), anchor.getWorkItemPlanGeneration(),
+                            anchor.getWorkItemNodeAttempt(), anchor.getWorkItemSegmentSequence(), null));
             String dedupeKey = "tool_result_recorded:anchor:" + anchor.getOperationId() + ":" + anchor.getAttempt();
             Map<String, Object> savedResult = safeResult(payload);
             afterCommit(runId, () -> publishAnchorResult(runId, userId, dedupeKey, savedResult));
@@ -202,7 +252,15 @@ public class ToolResultRecordedEventPublisher {
             result.put("source", source);
         }
         for (String key : TEXT_KEYS) {
-            if (input.get(key) instanceof String value && safeIdentifier(value)) {
+            if (!(input.get(key) instanceof String value)) {
+                continue;
+            }
+            if (DISPLAY_TEXT_KEYS.contains(key)) {
+                String safe = RuleBasedToolDisplaySummaryGenerator.finishText(value);
+                if (safe != null) {
+                    result.put(key, safe);
+                }
+            } else if (safeIdentifier(value)) {
                 result.put(key, value);
             }
         }
@@ -224,6 +282,113 @@ public class ToolResultRecordedEventPublisher {
             result.put("error_code", code);
         }
         return result;
+    }
+
+    private static boolean isDisplaySuccess(boolean businessSuccess, boolean stateSucceeded, String errorCode) {
+        return businessSuccess || (stateSucceeded && (errorCode == null || errorCode.isBlank()));
+    }
+
+    private ToolDisplaySummaryResult attachDisplayFields(Map<String, Object> payload,
+                                                         String toolName,
+                                                         String output,
+                                                         String errorCode,
+                                                         String errorDetail,
+                                                         Long durationMillis,
+                                                         boolean success) {
+        String displayName = AgentToolRegistry.displayName(toolName);
+        String errorMessage = success ? null : errorDetail;
+        ToolDisplaySummaryContext summaryContext = ToolDisplaySummaryContext.forAsync(
+                toolName, displayName, output, success, errorCode, errorMessage, durationMillis);
+        ToolDisplaySummaryGenerator generator = toolDisplaySummaryGenerator != null
+                ? toolDisplaySummaryGenerator : DISPLAY_SUMMARY_GENERATOR;
+        ToolDisplaySummaryResult display = null;
+        try {
+            display = generator.generate(summaryContext);
+        } catch (RuntimeException e) {
+            log.warn("工具展示摘要生成失败，已回退规则摘要: tool={}, error={}", toolName, e.getMessage());
+        }
+        if (display == null) {
+            display = DISPLAY_SUMMARY_GENERATOR.generate(summaryContext);
+        }
+        if (display == null) {
+            display = new ToolDisplaySummaryResult(displayName, null);
+        }
+        if (display.displayName() != null) {
+            payload.put("tool_display_name", display.displayName());
+        }
+        if (display.displaySummary() != null) {
+            payload.put("display_summary", display.displaySummary());
+        }
+        return display;
+    }
+
+    private void persistAsyncTraceSummary(String runId,
+                                          String toolCallId,
+                                          String toolName,
+                                          boolean success,
+                                          long durationMs,
+                                          ToolDisplaySummaryResult display,
+                                          AgentRunObservabilityService.AsyncToolTraceAttribution attribution) {
+        if (observabilityService == null || display == null) {
+            return;
+        }
+        try {
+            observabilityService.upsertAsyncToolSummary(runId, toolCallId, toolName, success,
+                    durationMs, display.displayName(), display.displaySummary(), attribution);
+        } catch (Exception failure) {
+            log.warn("异步工具轨迹摘要写入失败，保留原有事件: runId={} toolCallId={} exception={}",
+                    runId, toolCallId, failure.getClass().getSimpleName());
+        }
+    }
+
+    private static Long durationMillis(JsonNode result) {
+        if (result == null) {
+            return null;
+        }
+        for (String key : new String[]{"durationMs", "duration_ms", "elapsedMs"}) {
+            JsonNode value = result.get(key);
+            if (value != null && value.isNumber()) {
+                return value.asLong();
+            }
+        }
+        return null;
+    }
+
+    /** 异步成员的真实耗时：优先结果载荷自带字段，否则用成员行从创建到终态的时间差。 */
+    private static long asyncDurationMillis(WaitMember member, JsonNode result) {
+        Long fromResult = durationMillis(result);
+        if (fromResult != null) {
+            return fromResult;
+        }
+        if (member != null && member.getCreatedAt() != null && member.getFinishedAt() != null) {
+            long millis = Duration.between(member.getCreatedAt(), member.getFinishedAt()).toMillis();
+            if (millis >= 0) {
+                return millis;
+            }
+        }
+        return -1L;
+    }
+
+    private static String joinNonBlank(String... values) {
+        StringBuilder builder = new StringBuilder();
+        for (String value : values) {
+            if (value != null && !value.isBlank()) {
+                if (builder.length() > 0) {
+                    builder.append(' ');
+                }
+                builder.append(value);
+            }
+        }
+        return builder.length() == 0 ? null : builder.toString();
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String value : values) {
+            if (value != null && !value.isBlank()) {
+                return value;
+            }
+        }
+        return null;
     }
 
     private String persistentCallId(WaitGroup group, WaitMember member) {

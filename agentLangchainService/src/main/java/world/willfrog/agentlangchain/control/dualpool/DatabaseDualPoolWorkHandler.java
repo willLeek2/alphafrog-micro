@@ -1271,7 +1271,37 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         AgentContext.setPhase("summarizing");
         AgentContext.setStage("final_answer");
         AgentContext.setWorkflow(payload.path("workflow").asText("linear").toLowerCase());
-        String finalAnswer = todoNodeExecutor.writeFinalAnswer(context.workflowRequest(), completed);
+        boolean openAnswerStream = isRootRun(context.run(), objectMapper);
+        String answerStreamClaim = null;
+        AutoCloseable answerStreamClaimRenewal = null;
+        boolean answerStreamScopeOpen = false;
+        String finalAnswer;
+        try {
+            if (openAnswerStream) {
+                answerStreamClaim = eventService.tryClaimAnswerStream(runId);
+                openAnswerStream = answerStreamClaim != null;
+            }
+            if (openAnswerStream) {
+                answerStreamClaimRenewal = eventService.startAnswerStreamClaimRenewal(runId, answerStreamClaim);
+                AgentContext.openAnswerStreamScope();
+                answerStreamScopeOpen = true;
+            }
+            finalAnswer = todoNodeExecutor.writeFinalAnswer(context.workflowRequest(), completed);
+        } finally {
+            if (answerStreamScopeOpen) {
+                AgentContext.closeAnswerStreamScope();
+            }
+            if (answerStreamClaimRenewal != null) {
+                try {
+                    answerStreamClaimRenewal.close();
+                } catch (Exception e) {
+                    log.warn("关闭最终回答推流续期任务失败: runId={}, error={}", runId, e.getMessage());
+                }
+            }
+            if (answerStreamClaim != null) {
+                eventService.releaseAnswerStreamClaim(runId, answerStreamClaim);
+            }
+        }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("kind", KIND_FINAL_ANSWER);
         result.put("success", finalAnswer != null && !finalAnswer.isBlank());
@@ -1281,6 +1311,45 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
             result.put("failureReason", "empty_final_answer");
         }
         return result;
+    }
+
+    /**
+     * 判断本次最终回答是否属于根运行。
+     *
+     * <p>子智能体运行也会走同一个最终回答节点，必须排除：ext 里 {@code child_run=true}、
+     * {@code parent_run_id} 非空或 {@code sub_agent_depth > 0} 任一命中即视为子运行，
+     * 子运行的最终回答不推送 {@code ANSWER_DELTA}，避免把内部子任务回答直接发给页面。</p>
+     */
+    static boolean isRootRun(AgentRun run, ObjectMapper objectMapper) {
+        if (run == null) {
+            return false;
+        }
+        String ext = run.getExt();
+        if (ext == null || ext.isBlank()) {
+            return true;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(ext);
+            if (node == null || !node.isObject()) {
+                return false;
+            }
+            if (node.path("child_run").asBoolean(false)) {
+                return false;
+            }
+            JsonNode parentRunId = node.get("parent_run_id");
+            if (parentRunId != null && !parentRunId.isNull()
+                    && !parentRunId.asText("").isBlank()) {
+                return false;
+            }
+            JsonNode depth = node.get("sub_agent_depth");
+            if (depth != null && depth.isNumber() && depth.asInt() > 0) {
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            // ext 损坏时无法确认是否子运行，按保守策略不开启实时正文推送。
+            return false;
+        }
     }
 
     /**

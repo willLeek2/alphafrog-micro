@@ -8,7 +8,12 @@ import dev.langchain4j.service.tool.ToolExecutionResult;
 import dev.langchain4j.service.tool.ToolExecutor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.display.RuleBasedToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryContext;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryGenerator;
+import world.willfrog.agent.platform.display.ToolDisplaySummaryResult;
 import world.willfrog.agent.platform.asynctask.AsyncToolTaskKind;
 import world.willfrog.agent.tools.registry.AgentToolRegistry;
 import world.willfrog.agent.platform.tooljob.ToolJobDispatchStore;
@@ -54,6 +59,9 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
     };
 
+    private static final RuleBasedToolDisplaySummaryGenerator DISPLAY_SUMMARY_GENERATOR =
+            new RuleBasedToolDisplaySummaryGenerator();
+
     private final ToolRouter toolRouter;
     private final ObjectMapper objectMapper;
     private final AgentRunEventService agentEventService;
@@ -61,6 +69,10 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
     private final ToolJobDispatchStore pythonSandboxDispatchStore;
     private final ToolExecutorPromptPreparation promptPreparation;
     private final RootTreeCallBudget rootTreeCallBudget;
+
+    /** 可替换的工具展示摘要生成器；未注入时退回纯规则实现。 */
+    @Autowired(required = false)
+    private ToolDisplaySummaryGenerator toolDisplaySummaryGenerator;
 
     /** 兼容构造不带提示词正文准备组件：重复调用、数据集与预算建议退化为工具自身文本。 */
     public ToolRouterToolExecutor(ToolRouter toolRouter, ObjectMapper objectMapper,
@@ -139,6 +151,8 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
 
             Instant start = Instant.now();
             String output = null;
+            // 展示摘要优先用未压缩原文：工具输出被截断成引用信封时，output 里已没有代码与条数。
+            String summaryOutput = null;
             boolean success = true;
             // 限流拒绝（本层 LC4j Semaphore 或下游权重限流）时工具没有真正执行，
             // FINISHED 事件只用于前端展示收尾，必须带 creditsConsumed=0 和可区分的拒绝标记
@@ -178,6 +192,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     ToolRouter.ToolInvocationResult result = toolRouter.invokeWithMeta(request.name(), params);
                     // 只有真正的终态结果才走普通的 output/success 收尾流程。
                     output = result.getOutput();
+                    summaryOutput = result.summaryOutput();
                     success = result.isSuccess();
                     if (result.isThrottleRejected()) {
                         throttleRejected = true;
@@ -219,6 +234,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     output = promptPreparation != null ? promptPreparation.budgetRejection(budget)
                             : WaitMemberResultPayload.budgetRejectionText(budget.getDimension(),
                             budget.getActual(), budget.getLimit(), objectMapper);
+                    summaryOutput = null;
                     success = false;
                     log.warn("Tool invocation rejected by run budget: tool={} runId={} dimension={} {}/{}",
                             request.name(), AgentContext.getRunId(), budget.getDimension(),
@@ -231,6 +247,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                     output = SandboxJobResponses.fail(objectMapper, request.name(),
                             "TOOL_INVOCATION_ERROR", e.getMessage(), Map.of(),
                             ToolFailureCategory.UPSTREAM_OR_SYSTEM);
+                    summaryOutput = null;
                     success = false;
                     log.warn("Tool invocation failed: tool={}, runId={}", request.name(), AgentContext.getRunId(), e);
                     // 异常也是执行结果，要计数
@@ -248,7 +265,7 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                 toolThrottle.recordExecution(request.name(), durationMs);
             }
             emitToolCallFinished(toolCallId, request.name(), params, success, output, durationMs,
-                    throttleRejected, throttleLayer, weightLimitWaitMillis);
+                    throttleRejected, throttleLayer, weightLimitWaitMillis, summaryOutput);
 
             Map<String, String> datasetRefs = LangchainDatasetRefContext.snapshot();
             DatasetRefRegistry.registerFromJson(output, datasetRefs);
@@ -408,6 +425,21 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
      * @param toolName   工具名
      * @param arguments  解析后的参数映射
      */
+    private ToolDisplaySummaryResult generateDisplay(ToolDisplaySummaryContext context) {
+        ToolDisplaySummaryGenerator generator = toolDisplaySummaryGenerator != null
+                ? toolDisplaySummaryGenerator : DISPLAY_SUMMARY_GENERATOR;
+        ToolDisplaySummaryResult display = null;
+        try {
+            display = generator.generate(context);
+        } catch (RuntimeException e) {
+            log.warn("工具展示摘要生成失败，已回退规则摘要: tool={}, error={}", context.toolName(), e.getMessage());
+        }
+        if (display == null) {
+            display = DISPLAY_SUMMARY_GENERATOR.generate(context);
+        }
+        return display == null ? new ToolDisplaySummaryResult(null, null) : display;
+    }
+
     private void emitToolCallStarted(String toolCallId, String toolName, Map<String, Object> arguments) {
         String runId = AgentContext.getRunId();
         String userId = AgentContext.getUserId();
@@ -419,6 +451,14 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         payload.put("tool_call_id", toolCallId);
         payload.put("tool_name", toolName);
         payload.put("arguments", arguments);
+        ToolDisplaySummaryResult display = generateDisplay(
+                ToolDisplaySummaryContext.forStart(toolName, AgentToolRegistry.displayName(toolName), arguments));
+        if (display.displayName() != null) {
+            payload.put("tool_display_name", display.displayName());
+        }
+        if (display.displaySummary() != null) {
+            payload.put("display_summary", display.displaySummary());
+        }
         String phase = AgentContext.getPhase();
         if (phase != null && !phase.isBlank()) {
             payload.put("phase", phase);
@@ -452,6 +492,14 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
                                       boolean success, String output, long durationMs,
                                       boolean throttleRejected, String throttleLayer,
                                       long weightLimitWaitMillis) {
+        emitToolCallFinished(toolCallId, toolName, arguments, success, output, durationMs,
+                throttleRejected, throttleLayer, weightLimitWaitMillis, output);
+    }
+
+    private void emitToolCallFinished(String toolCallId, String toolName, Map<String, Object> arguments,
+                                      boolean success, String output, long durationMs,
+                                      boolean throttleRejected, String throttleLayer,
+                                      long weightLimitWaitMillis, String summaryOutput) {
         String runId = AgentContext.getRunId();
         String userId = AgentContext.getUserId();
         if (runId == null || userId == null) {
@@ -462,6 +510,19 @@ public final class ToolRouterToolExecutor implements ToolExecutor {
         payload.put("tool_call_id", toolCallId);
         payload.put("tool_name", toolName);
         payload.put("arguments", arguments);
+        boolean budgetExceeded = isToolCallBudgetExceeded(output);
+        String summaryText = summaryOutput == null || summaryOutput.isBlank() ? output : summaryOutput;
+        ToolDisplaySummaryResult display = generateDisplay(
+                ToolDisplaySummaryContext.forFinish(
+                        toolName, AgentToolRegistry.displayName(toolName), arguments, summaryText,
+                        success, throttleRejected, budgetExceeded, null,
+                        null, durationMs));
+        if (display.displayName() != null) {
+            payload.put("tool_display_name", display.displayName());
+        }
+        if (display.displaySummary() != null) {
+            payload.put("display_summary", display.displaySummary());
+        }
         payload.put("success", success);
         payload.put("result_preview", preview(output));
         payload.put("duration_ms", durationMs);

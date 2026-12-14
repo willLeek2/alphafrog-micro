@@ -97,6 +97,7 @@ import world.willfrog.alphafrogmicro.frontend.service.agent.ExperimentResultMetr
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCallDetailMapper;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentStructuredRpc;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentEventEnvelopeMapper;
+import world.willfrog.agent.platform.display.CredentialRedactor;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentExternalObservabilityMapper;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentRawTraceDetailMapper;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentRunResultCacheService;
@@ -825,7 +826,8 @@ public class AgentController {
                     latestEventSeq(service, userId, runId, admin),
                     status.getStartedAtMs() > 0 ? status.getStartedAtMs() : null,
                     status.getCompletedAtMs() > 0 ? status.getCompletedAtMs() : null,
-                    status.getElapsedMs() > 0 ? status.getElapsedMs() : null
+                    status.getElapsedMs() > 0 ? status.getElapsedMs() : null,
+                    emptyToNull(status.getPlanningMode())
             ));
         } catch (RpcException e) {
             return handleRpcError(e, "查询 agent status");
@@ -961,6 +963,8 @@ public class AgentController {
                                 .todoId(emptyToNull(strVal(m.get("todoId"))))
                                 .durationMs(longVal(m.get("durationMs")))
                                 .toolName(strVal(m.get("toolName")))
+                                .displayName(safeDisplayField(m.get("toolDisplayName")))
+                                .displaySummary(safeDisplayField(m.get("displaySummary")))
                                 .success(boolVal(m.get("success")))
                                 .cacheHit(boolVal(m.get("cacheHit")))
                                 .decisionLlmTraceId(emptyToNull(strVal(m.get("decisionLlmTraceId"))))
@@ -2128,6 +2132,24 @@ public class AgentController {
         } catch (Exception e) {
             log.debug("合并 timeline trace 失败: runId={}, error={}", runId, e.getMessage());
         }
+    }
+
+    /** 工具中文短名与单行摘要脱敏后限制在 256 个 UTF-16 编码单元内，不作为原始正文对外。 */
+    private String safeDisplayField(Object value) {
+        if (value == null) {
+            return null;
+        }
+        String text = String.valueOf(value);
+        if (text.isBlank()) {
+            return null;
+        }
+        String scrubbed = CredentialRedactor.scrub(text);
+        if (scrubbed == null || scrubbed.isBlank()) {
+            return null;
+        }
+        String bounded = world.willfrog.agent.platform.display.DisplayTextTruncator.boundUtf16(
+                scrubbed, world.willfrog.agent.platform.display.DisplayTextTruncator.SUMMARY_MAX_UTF16_UNITS);
+        return emptyToNull(bounded);
     }
 
     private void applyTraceSpanTier(TraceSpanItem span, ObservabilityTier tier) {

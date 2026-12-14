@@ -297,11 +297,25 @@ public class AgentSseService {
             return tier.atLeast(ObservabilityTier.ADMIN);
         }
 
+        /** 仅通过内存推送、可安全丢弃的实时帧（seq=0, durable=false）。 */
+        private static boolean isEphemeralLiveFrame(AgentRunEventResponse event) {
+            if (event == null || event.durable()) {
+                return false;
+            }
+            return "ANSWER_DELTA".equals(event.eventType())
+                    || "TOOL_CALL_SUMMARY_UPDATED".equals(event.eventType());
+        }
+
         void dispatchRedisMessage(AgentRunEventResponse event) {
             boolean closeForOverflow = false;
             boolean sendDirect = false;
             synchronized (bufferLock) {
                 if (initializing) {
+                    if (isEphemeralLiveFrame(event)) {
+                        // 连接初始化期间不缓存可随时丢弃的正文/摘要实时帧：既不会挤占 durable
+                        // 事件的 500 条缓冲上限，也不会因为回答很长而触发溢出关连接。
+                        return;
+                    }
                     if (liveBuffer.size() >= LIVE_REPLAY_BUFFER_LIMIT) {
                         if (!overflow) {
                             overflow = true;
@@ -426,6 +440,7 @@ public class AgentSseService {
         AgentRunStatusMessage status = loadStatus(runId, userId, adminRead);
         snapshot.put("status", AgentRunTerminalStatus.normalize(status.getStatus()));
         snapshot.put("phase", emptyToNull(status.getPhase()));
+        snapshot.put("planningMode", emptyToNull(status.getPlanningMode()));
         snapshot.put("startedAtMs", status.getStartedAtMs() > 0 ? status.getStartedAtMs() : null);
         snapshot.put("completedAtMs", status.getCompletedAtMs() > 0 ? status.getCompletedAtMs() : null);
 
@@ -546,6 +561,7 @@ public class AgentSseService {
         payload.put("runId", session.runId);
         payload.put("status", AgentRunTerminalStatus.normalize(status.getStatus()));
         payload.put("phase", emptyToNull(status.getPhase()));
+        payload.put("planningMode", emptyToNull(status.getPlanningMode()));
         payload.put("lastSeq", Math.max(0, session.lastDurableSeq.get()));
         payload.put("startedAtMs", status.getStartedAtMs() > 0 ? status.getStartedAtMs() : null);
         payload.put("completedAtMs", status.getCompletedAtMs() > 0 ? status.getCompletedAtMs() : null);

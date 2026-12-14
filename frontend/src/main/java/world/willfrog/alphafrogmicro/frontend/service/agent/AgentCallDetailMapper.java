@@ -3,6 +3,8 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import world.willfrog.agent.platform.capability.ObservabilityTier;
+import world.willfrog.agent.platform.display.CredentialRedactor;
+import world.willfrog.agent.platform.display.DisplayTextTruncator;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse.DetailLimits;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse.DetailLlm;
@@ -68,7 +70,7 @@ public final class AgentCallDetailMapper {
     }
 
     public static AgentCallDetailResponse expired(String type, String id, String runId, Map<String, Object> trace) {
-        return AgentCallDetailResponse.builder()
+        AgentCallDetailResponse.AgentCallDetailResponseBuilder builder = AgentCallDetailResponse.builder()
                 .type(type)
                 .detailKind(AgentCallDetailResponse.KIND_EXPIRED)
                 .source(AgentCallDetailResponse.SOURCE_OBSERVABILITY)
@@ -82,8 +84,18 @@ public final class AgentCallDetailMapper {
                 .durationMs(longOrNull(trace.get("durationMs")))
                 .status("unknown")
                 .summary("Detail expired or no longer available")
-                .limits(limits(false))
-                .build();
+                .limits(limits(false));
+        if ("tool".equals(type)) {
+            String displayName = safeDisplayField(trace.get("toolDisplayName"));
+            String displaySummary = safeDisplayField(trace.get("displaySummary"));
+            builder.tool(DetailTool.builder()
+                    .name(emptyToNull(AgentExternalObservabilityMapper.safePreview(
+                            str(trace.get("toolName")), PREVIEW_MAX_CHARS)))
+                    .displayName(displayName)
+                    .displaySummary(displaySummary)
+                    .build());
+        }
+        return builder.build();
     }
 
     public static AgentCallDetailResponse resolveLlmDetail(
@@ -319,6 +331,9 @@ public final class AgentCallDetailMapper {
                 ? summarizeToolOutput(toolName, outputRaw) : "";
         PreviewResult outputResult = limitText(outputPreview, ioLimit);
 
+        String displayName = firstSafeDisplayField(trace.get("toolDisplayName"), blob.get("toolDisplayName"));
+        String displaySummary = firstSafeDisplayField(trace.get("displaySummary"), blob.get("displaySummary"));
+        // 顶层 summary 保持基线语义（失败时包含具体错误原因）；中文一行摘要通过 displaySummary 单独返回。
         String summary = buildToolSummary(toolName, success, error);
         PreviewResult summaryPreview = limitText(summary, PREVIEW_MAX_CHARS);
 
@@ -343,11 +358,36 @@ public final class AgentCallDetailMapper {
                 .summary(summaryPreview.text())
                 .tool(DetailTool.builder()
                         .name(emptyToNull(AgentExternalObservabilityMapper.safePreview(toolName, PREVIEW_MAX_CHARS)))
+                        .displayName(displayName)
+                        .displaySummary(displaySummary)
                         .paramsSummary(emptyToNull(paramsPreview.text()))
                         .outputPreview(emptyToNull(outputResult.text()))
                         .build())
                 .limits(mergeLimits(truncated))
                 .build();
+    }
+
+    private static String firstSafeDisplayField(Object primary, Object fallback) {
+        String value = safeDisplayField(primary);
+        return value != null ? value : safeDisplayField(fallback);
+    }
+
+    /** 展示短名与摘要同样经过凭证脱敏，并限制在 256 个 UTF-16 编码单元内。 */
+    private static String safeDisplayField(Object value) {
+        if (value == null) {
+            return null;
+        }
+        String text = String.valueOf(value);
+        if (text.isBlank()) {
+            return null;
+        }
+        String scrubbed = CredentialRedactor.scrub(text);
+        if (scrubbed == null || scrubbed.isBlank()) {
+            return null;
+        }
+        String bounded = DisplayTextTruncator.boundUtf16(
+                scrubbed, DisplayTextTruncator.SUMMARY_MAX_UTF16_UNITS);
+        return emptyToNull(bounded);
     }
 
     private static int toolIoLimit(ObservabilityTier tier) {

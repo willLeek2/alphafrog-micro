@@ -529,7 +529,8 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
         );
     }
 
-    private StreamingProgressTracker createStreamingProgressTracker(String llmTraceId) {
+    private StreamingProgressTracker createStreamingProgressTracker(String llmTraceId,
+                                                                  AnswerDeltaStream answerDeltaStream) {
         /*
          * StreamingProgressTracker 解决的是长输出阶段「服务端还在流式返回，但前端看起来没动」
          * 的问题。它会按配置间隔写入 chunk 数、字符数、phase 等轻量进度，使 matrix poll
@@ -569,7 +570,31 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                     }
                     // emit SSE live event（独立于 observability 开关）
                     emitLlmCallDelta(llmTraceId, snapshot);
-                }
+                },
+                answerDeltaStream == null ? null : answerDeltaStream::accept
+        );
+    }
+
+    /**
+     * 仅为最终回答阶段创建正文实时流。每次上游 HTTP 尝试使用独立 llm_call_id：
+     * 首次尝试沿用 llmTraceId，重试尝试追加 {@code -aN} 后缀并从 chunk_index=0 重新推送。
+     */
+    private AnswerDeltaStream createAnswerDeltaStream(String llmTraceId, int attempt) {
+        if (eventService == null) {
+            return null;
+        }
+        String runId = AgentContext.getRunId();
+        if (runId == null || runId.isBlank() || !AgentContext.isAnswerStreamScopeOpen()) {
+            return null;
+        }
+        String llmCallId = attempt <= 1 ? llmTraceId : llmTraceId + "-a" + attempt;
+        return new AnswerDeltaStream(
+                runId,
+                llmCallId,
+                AgentContext.getPhase(),
+                AgentContext.getStage(),
+                (targetRunId, eventType, payload) ->
+                        eventService.publishLiveOnly(targetRunId, eventType, payload)
         );
     }
 
@@ -667,8 +692,10 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                     // usage 等信息拆在多个 chunk 中返回。这里用聚合器还原成一个
                     // ChatCompletionResponse，后续 LangChain4j 才能像非流式响应一样读取
                     // AiMessage 和 TokenUsage。
-                    StreamingProgressTracker tracker = createStreamingProgressTracker(llmTraceId);
+                    AnswerDeltaStream answerDeltaStream = createAnswerDeltaStream(llmTraceId, attempt);
+                    boolean answerStreamFinished = false;
                     try {
+                        StreamingProgressTracker tracker = createStreamingProgressTracker(llmTraceId, answerDeltaStream);
                         OpenAiCompatibleChatModelSupport.SseAggregateResult aggregateResult =
                                 OpenAiCompatibleChatModelSupport.aggregateSseStream(
                                         httpResponse.body(), objectMapper, log, tracker, STREAM_IDLE_TIMEOUT
@@ -677,6 +704,10 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                         attemptMeta.put("streamDurationMs", streamDuration);
                         StreamingProgressTracker.StreamingProgressSnapshot progressSnapshot =
                                 tracker.onStreamComplete(System.currentTimeMillis() - logicalStartedAt);
+                        if (answerDeltaStream != null) {
+                            answerDeltaStream.finish();
+                        }
+                        answerStreamFinished = true;
                         return new AttemptResult(httpResponse, null, status, null, attempts,
                                 aggregateResult, progressSnapshot, null);
                     } catch (RuntimeException e) {
@@ -692,6 +723,10 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                         if (!shouldRetryStreamingException(e, effectivePolicy, attempt)) {
                             return new AttemptResult(httpResponse, lastResponseRecord, status, lastErrorBody,
                                     attempts, null, null, e);
+                        }
+                    } finally {
+                        if (answerDeltaStream != null && !answerStreamFinished) {
+                            answerDeltaStream.abort();
                         }
                     }
                 } else {

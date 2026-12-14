@@ -59,8 +59,9 @@ final class LangchainRunStatusReadModel {
         int totalCredits = creditService.calculateRunTotalCredits(run, events, observabilitySummaryJson);
         planJson = PlanDependencyExecutionView.enrich(planJson, run, events, objectMapper);
         Integer maxSeq = latestEvent == null ? 0 : latestEvent.getSeq();
+        String planningMode = resolvePlanningMode(events);
         return toMessage(run, latestEvent, planJson, progressJson, observabilitySummaryJson,
-                fullAvailable, totalCredits, maxSeq == null ? 0 : maxSeq);
+                fullAvailable, totalCredits, maxSeq == null ? 0 : maxSeq, planningMode);
     }
 
     private AgentRunStatusMessage toMessage(AgentRun run,
@@ -70,7 +71,8 @@ final class LangchainRunStatusReadModel {
                                             String observabilitySummaryJson,
                                             boolean observabilityFullAvailable,
                                             int totalCreditsConsumed,
-                                            int eventCount) {
+                                            int eventCount,
+                                            String planningMode) {
         String lastEventType = lastEvent == null ? "" : nvl(lastEvent.getEventType());
         return AgentRunStatusMessage.newBuilder()
                 .setId(nvl(run.getId()))
@@ -92,7 +94,30 @@ final class LangchainRunStatusReadModel {
                 .setStartedAtMs(toEpochMillis(run.getStartedAt()))
                 .setCompletedAtMs(toEpochMillis(run.getCompletedAt()))
                 .setElapsedMs(computeElapsedMs(run, System.currentTimeMillis()))
+                .setPlanningMode(nvl(planningMode))
                 .build();
+    }
+
+    /**
+     * 从持久化事件中读取最近一条 EXECUTION_STARTED 的 planning_mode。
+     * 历史运行没有该字段时返回空串，由前端按是否存在 plan.items 自行推断布局。
+     */
+    private String resolvePlanningMode(List<AgentRunEvent> events) {
+        for (int index = events.size() - 1; index >= 0; index--) {
+            AgentRunEvent event = events.get(index);
+            if (event == null || !"EXECUTION_STARTED".equals(event.getEventType())) {
+                continue;
+            }
+            Map<String, Object> payload = readJsonMap(event.getPayloadJson());
+            Object value = payload.get("planning_mode");
+            if (value != null) {
+                String text = String.valueOf(value).trim();
+                if (!text.isBlank()) {
+                    return text;
+                }
+            }
+        }
+        return "";
     }
 
     private String resolvePhase(AgentRunStatus status, String lastEventType) {
