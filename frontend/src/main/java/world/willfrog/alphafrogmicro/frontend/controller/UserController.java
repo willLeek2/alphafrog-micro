@@ -7,6 +7,7 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.model.AuthProfileResponse;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
@@ -19,6 +20,7 @@ import java.util.Map;
 public class UserController {
 
     private final AuthService authService;
+    private final UserCapabilityResolver userCapabilityResolver;
 
     @PutMapping("/profile")
     public ResponseEntity<?> updateProfile(Authentication authentication,
@@ -59,7 +61,8 @@ public class UserController {
                 updated.getUserType(),
                 updated.getUserLevel(),
                 updated.getCredit() == null ? 0 : updated.getCredit().intValue(),
-                updated.getRegisterTime()
+                updated.getRegisterTime(),
+                userCapabilityResolver.resolve(updated).toPublicMap()
         );
         return ResponseEntity.ok(Map.of(
                 "profile", profile,

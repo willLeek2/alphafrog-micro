@@ -38,6 +38,10 @@ public class User {
 
     private Integer userLevel;
 
+    private String roleKey;
+
+    private String permissionOverridesJson;
+
     private BigDecimal credit;
 
     private String status;

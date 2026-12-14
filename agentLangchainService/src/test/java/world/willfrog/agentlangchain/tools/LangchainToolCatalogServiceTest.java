@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.service.PromptAuthorityTestingExtension;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
@@ -16,6 +17,7 @@ import world.willfrog.alphafrogmicro.agent.idl.AgentToolMessage;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -124,5 +126,31 @@ class LangchainToolCatalogServiceTest {
         assertTrue(props.has("query"));
         assertTrue(props.has("context"));
         assertTrue(resolve.getDescription().contains("raw natural-language"));
+    }
+
+    @Test
+    void listAllowedFiltersToBudgetPositiveTools() {
+        LangchainToolCatalogService service = new LangchainToolCatalogService(
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                new ListMyDataTool(objectMapper),
+                null,
+                null,
+                null,
+                objectMapper
+        );
+        UserCapabilities caps = UserCapabilities.builder()
+                .roleKey("info_collection")
+                .allowedTools(List.of("listMyData"))
+                .toolCallBudgets(java.util.Map.of("listMyData", 10, "executePython", 0))
+                .build();
+
+        List<String> names = service.listAllowed(caps).stream().map(AgentToolMessage::getName).toList();
+        assertEquals(List.of("listMyData"), names);
+        assertTrue(service.listAll().size() >= names.size());
     }
 }

@@ -30,8 +30,12 @@ import world.willfrog.alphafrogmicro.agent.idl.ListAgentRunEventsResponse;
 import world.willfrog.alphafrogmicro.agent.idl.ResumeAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageRequest;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageResponse;
+import org.springframework.beans.factory.ObjectProvider;
+import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.common.service.config.ConfigProfileService;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentArtifactResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentMessageSendRequest;
@@ -61,6 +65,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -88,9 +93,11 @@ class AgentControllerTest {
         when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
                 .thenReturn(okCallDetail("", "", "", "", ""));
         ObjectMapper objectMapper = new ObjectMapper();
-        controller = new AgentController(new AgentAuthSupport(authService), creditGateway,
+        UserCapabilityResolver resolver = liveResolver();
+        controller = new AgentController(new AgentAuthSupport(authService, resolver), creditGateway,
                 objectMapper, runResultCacheService, new AgentTracePartsService(),
-                new AgentTimelineMergeService(objectMapper), mock(ExperimentResultMetricAssembler.class));
+                new AgentTimelineMergeService(objectMapper), mock(ExperimentResultMetricAssembler.class),
+                resolver);
         ReflectionTestUtils.setField(controller, "agentDubboServiceLangchain", agentDubboService);
 
         authentication = mock(Authentication.class);
@@ -180,6 +187,81 @@ class AgentControllerTest {
 
         assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
         verify(agentDubboService).createRun(any());
+    }
+
+    @Test
+    void create_nonAdminDebugModeIsRejectedBeforeRunIsCreated() {
+        User nonAdmin = new User();
+        nonAdmin.setUserId(99L);
+        nonAdmin.setUserType(1);
+        nonAdmin.setRoleKey("general_research");
+        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+        when(authService.isUserActive(nonAdmin)).thenReturn(true);
+        when(creditGateway.hasPositiveRemainingCredit("99")).thenReturn(true);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> controller.create(authentication,
+                        new AgentRunCreateRequest("hello", null, null, null,
+                                null, null, null, null, null, true, null, null)));
+
+        assertEquals("当前业务角色无权使用调试与阶段模型覆盖参数", thrown.getMessage());
+        assertTrue(thrown.deniedFields().contains("debugMode"));
+        assertEquals("general_research", thrown.roleKey());
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_nonAdminPlannerCandidateCountIsRejectedInsteadOfIgnored() {
+        User nonAdmin = new User();
+        nonAdmin.setUserId(99L);
+        nonAdmin.setUserType(1);
+        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+        when(authService.isUserActive(nonAdmin)).thenReturn(true);
+        when(creditGateway.hasPositiveRemainingCredit("99")).thenReturn(true);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> controller.create(authentication,
+                        new AgentRunCreateRequest("hello", null, null, null,
+                                null, null, null, null, 3, null, null, null)));
+
+        assertTrue(thrown.deniedFields().contains("plannerCandidateCount"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void sendMessage_nonAdminDebugModeIsRejected() {
+        User nonAdmin = new User();
+        nonAdmin.setUserId(99L);
+        nonAdmin.setUserType(1);
+        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> controller.sendMessage(authentication, "run-1",
+                        new AgentMessageSendRequest("hello", null, true, false)));
+
+        assertTrue(thrown.deniedFields().contains("debugMode"));
+        verify(agentDubboService, never()).sendMessage(any());
+    }
+
+    @Test
+    void create_raisedObservabilityTierDoesNotSkipCreditCheck() {
+        User nonAdmin = new User();
+        nonAdmin.setUserId(99L);
+        nonAdmin.setUserType(1);
+        nonAdmin.setRoleKey("general_research");
+        nonAdmin.setPermissionOverridesJson("{\"observabilityTier\":\"admin\"}");
+        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+        when(authService.isUserActive(nonAdmin)).thenReturn(true);
+        when(creditGateway.hasPositiveRemainingCredit("99")).thenReturn(false);
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
+        assertEquals("credit 余额不足，无法创建新任务", response.getMessage());
+        verify(creditGateway).hasPositiveRemainingCredit("99");
+        verify(agentDubboService, never()).createRun(any());
     }
 
     @Test
@@ -1246,5 +1328,12 @@ class AgentControllerTest {
             gzip.transferTo(out);
             return out.toByteArray();
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static UserCapabilityResolver liveResolver() {
+        ObjectProvider<ConfigProfileService> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(null);
+        return new UserCapabilityResolver(new ObjectMapper(), provider, true, "");
     }
 }

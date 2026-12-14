@@ -55,7 +55,13 @@ import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageRequest;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageResponse;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentMessagesRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentMessagesResponse;
+import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.DebugParamInspector;
+import world.willfrog.agent.platform.capability.ObservabilityTier;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.agent.AgentRunTerminalStatus;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunCreateRequest;
@@ -133,6 +139,7 @@ public class AgentController {
     private final AgentTracePartsService tracePartsService;
     private final AgentTimelineMergeService timelineMergeService;
     private final ExperimentResultMetricAssembler experimentResultMetricAssembler;
+    private final UserCapabilityResolver userCapabilityResolver;
 
     private AgentDubboService resolveService() {
         return agentDubboServiceLangchain;
@@ -206,6 +213,15 @@ public class AgentController {
             Map<String, Object> contextMap = request.context() == null
                     ? new HashMap<>()
                     : new HashMap<>(request.context());
+            Map<String, Object> topLevel = new LinkedHashMap<>();
+            putIfPresent(topLevel, "stage_config_json", request.stageConfigJson());
+            putIfPresent(topLevel, "debugMode", request.debugMode());
+            putIfPresent(topLevel, "captureLlmRequests", request.captureLlmRequests());
+            putIfPresent(topLevel, "plannerCandidateCount", request.plannerCandidateCount());
+            putIfPresent(topLevel, "provider", request.provider());
+            putIfPresent(topLevel, "endpointName", request.endpointName());
+            putIfPresent(topLevel, "modelName", request.modelName());
+            assertDebugParamsAllowed(caller.user(), topLevel, contextMap);
             boolean captureLlmRequests = Boolean.TRUE.equals(request.captureLlmRequests());
             boolean debugMode = Boolean.TRUE.equals(request.debugMode())
                     || toBoolean(contextMap.get("debugMode"))
@@ -235,11 +251,7 @@ public class AgentController {
             }
             int plannerCandidateCountForRpc = 0;
             if (plannerCandidateCount != null && plannerCandidateCount > 0) {
-                if (admin) {
-                    plannerCandidateCountForRpc = plannerCandidateCount;
-                } else {
-                    log.info("Ignore plannerCandidateCount for non-admin user: userId={}, value={}", userId, plannerCandidateCount);
-                }
+                plannerCandidateCountForRpc = plannerCandidateCount;
             }
             String contextJson = contextMap.isEmpty() ? "" : objectMapper.writeValueAsString(contextMap);
             String stageConfigJson = nvl(request.stageConfigJson());
@@ -260,6 +272,8 @@ public class AgentController {
                             .setGenerateArtifacts(Boolean.TRUE.equals(request.generateArtifacts()))
                             .build());
             return ResponseWrapper.success(toRunResponse(run, admin));
+        } catch (AgentPermissionDeniedException e) {
+            throw e;
         } catch (RpcException e) {
             return handleRpcError(e, "创建 agent run");
         } catch (Exception e) {
@@ -329,7 +343,7 @@ public class AgentController {
                     .setId(runId)
                     .setIsAdmin(caller.admin())
                     .build());
-            return ResponseWrapper.success(toRunResponse(run, caller.admin()));
+            return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (RpcException e) {
             return handleRpcError(e, "查询 agent run");
         } catch (Exception e) {
@@ -345,8 +359,8 @@ public class AgentController {
         if (userId == null) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
-        if (!caller.admin()) {
-            return ResponseWrapper.error(ResponseCode.FORBIDDEN, "完整 snapshot 仅管理员可访问");
+        if (!caller.observabilityTier().atLeast(ObservabilityTier.ADMIN)) {
+            return ResponseWrapper.permissionDenied("完整 snapshot 仅管理员可访问", null);
         }
         try {
             AgentSnapshotPartsMetaMessage meta = resolveService().getSnapshotPartsMeta(
@@ -354,6 +368,7 @@ public class AgentController {
                             .setUserId(userId)
                             .setId(runId)
                             .setMaxPartSize(maxPartSize)
+                            .setIsAdmin(true)
                             .build()
             );
             if (AgentStructuredRpc.failed(meta.getSuccess(), meta.getErrorCode())) {
@@ -378,8 +393,8 @@ public class AgentController {
         if (userId == null) {
             return snapshotPartError(401, "UNAUTHORIZED");
         }
-        if (!caller.admin()) {
-            return snapshotPartError(403, "FORBIDDEN");
+        if (!caller.observabilityTier().atLeast(ObservabilityTier.ADMIN)) {
+            return snapshotPartError(403, "AGENT_PERMISSION_DENIED");
         }
         try {
             AgentSnapshotPartMessage part = resolveService().getSnapshotPart(
@@ -438,7 +453,7 @@ public class AgentController {
                             .setTitle(title)
                             .build()
             );
-            return ResponseWrapper.success(toRunResponse(run, caller.admin()));
+            return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (RpcException e) {
             return handleRpcError(e, "更新 agent run");
         } catch (Exception e) {
@@ -505,8 +520,9 @@ public class AgentController {
                             .build()
             );
             List<AgentRunEventResponse> items = new ArrayList<>();
+            ObservabilityTier tier = caller.observabilityTier();
             for (var e : resp.getItemsList()) {
-                items.add(AgentEventEnvelopeMapper.fromEventMessage(objectMapper, e));
+                items.add(AgentEventEnvelopeMapper.fromEventMessage(objectMapper, e, tier));
             }
             return ResponseWrapper.success(new AgentRunEventsPageResponse(items, resp.getNextAfterSeq(), resp.getHasMore()));
         } catch (RpcException e) {
@@ -539,9 +555,10 @@ public class AgentController {
             List<TimelineResponse.TimelineItem> items = new ArrayList<>();
             String minEventTime = null;
             String maxEventTime = null;
+            ObservabilityTier tier = caller.observabilityTier();
             for (var e : resp.getItemsList()) {
                 Object payload = AgentExternalObservabilityMapper.parseEvent(
-                        objectMapper, e.getPayloadJson(), e.getEventType());
+                        objectMapper, e.getPayloadJson(), e.getEventType(), tier);
                 String eventTime = safeTimelineString(e.getCreatedAt(), 128);
                 String eventType = safeTimelineString(e.getEventType(), 200);
                 if (minEventTime == null || eventTime.compareTo(minEventTime) < 0) {
@@ -585,7 +602,7 @@ public class AgentController {
         }
         try {
             AgentRunMessage run = resolveService().cancelRun(CancelAgentRunRequest.newBuilder().setUserId(userId).setId(runId).build());
-            return ResponseWrapper.success(toRunResponse(run, caller.admin()));
+            return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (RpcException e) {
             return handleRpcError(e, "取消 agent run");
         } catch (Exception e) {
@@ -603,7 +620,7 @@ public class AgentController {
         }
         try {
             AgentRunMessage run = resolveService().pauseRun(PauseAgentRunRequest.newBuilder().setUserId(userId).setId(runId).build());
-            return ResponseWrapper.success(toRunResponse(run, caller.admin()));
+            return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (RpcException e) {
             return handleRpcError(e, "暂停 agent run");
         } catch (Exception e) {
@@ -627,7 +644,7 @@ public class AgentController {
                     .setId(runId)
                     .setPlanOverrideJson(planOverrideJson)
                     .build());
-            return ResponseWrapper.success(toRunResponse(run, caller.admin()));
+            return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (RpcException e) {
             return handleRpcError(e, "续做 agent run");
         } catch (Exception e) {
@@ -1601,6 +1618,11 @@ public class AgentController {
             return ResponseWrapper.paramError("content 不能为空");
         }
 
+        Map<String, Object> topLevel = new LinkedHashMap<>();
+        putIfPresent(topLevel, "debugMode", request.debugMode());
+        putIfPresent(topLevel, "contextOverride", request.contextOverride());
+        assertDebugParamsAllowed(caller.user(), topLevel, Map.of());
+
         // 处理 contextOverride：仅 admin + debugMode 可用
         String contextOverride = null;
         if (request.contextOverride() != null && !request.contextOverride().isBlank()) {
@@ -1621,6 +1643,7 @@ public class AgentController {
                             .setContent(request.content())
                             .setContextOverride(nvl(contextOverride))
                             .setStream(Boolean.TRUE.equals(request.stream()))
+                            .setDebugMode(Boolean.TRUE.equals(request.debugMode()))
                             .build()
             );
             return ResponseWrapper.success(new AgentMessageSendResponse(
@@ -1630,6 +1653,8 @@ public class AgentController {
                     emptyToNull(resp.getRunStatus()),
                     emptyToNull(resp.getRejectReason())
             ));
+        } catch (AgentPermissionDeniedException e) {
+            throw e;
         } catch (RpcException e) {
             return handleRpcError(e, "发送消息");
         } catch (Exception e) {
@@ -1909,6 +1934,9 @@ public class AgentController {
     }
 
     private <T> ResponseWrapper<T> handleError(Exception e, String action) {
+        if (e instanceof AgentPermissionDeniedException denied) {
+            throw denied;
+        }
         log.error("{}失败", action, e);
         String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
         if (msg.contains("run not found")) {
@@ -2095,6 +2123,23 @@ public class AgentController {
     private String truncate(String value, int maxLen) {
         if (value == null || value.length() <= maxLen) return value;
         return value.substring(0, maxLen) + "...";
+    }
+
+    private void assertDebugParamsAllowed(User user, Map<String, Object> topLevel, Map<String, Object> context) {
+        UserCapabilities capabilities = userCapabilityResolver.resolve(user);
+        List<String> denied = DebugParamInspector.deniedFields(capabilities, topLevel, context);
+        if (!denied.isEmpty()) {
+            throw new AgentPermissionDeniedException(
+                    "当前业务角色无权使用调试与阶段模型覆盖参数",
+                    denied,
+                    capabilities.roleKey());
+        }
+    }
+
+    private static void putIfPresent(Map<String, Object> target, String key, Object value) {
+        if (value != null) {
+            target.put(key, value);
+        }
     }
 
     private boolean toBoolean(Object value) {

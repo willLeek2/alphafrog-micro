@@ -51,7 +51,8 @@ class FrontendApplicationTest {
     @EnableAutoConfiguration
     @ComponentScan(basePackages = {
             "world.willfrog.alphafrogmicro.frontend",
-            "world.willfrog.alphafrogmicro.common"
+            "world.willfrog.alphafrogmicro.common",
+            "world.willfrog.agent.platform.capability"
     }, excludeFilters = @ComponentScan.Filter(type = FilterType.ASSIGNABLE_TYPE, classes = FrontendApplication.class))
     @EnableConfigurationProperties(AuthObservabilityProperties.class)
     @MapperScan({

@@ -15,6 +15,7 @@ import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.dataset.ListMyDataTool;
 import world.willfrog.agent.tools.dataset.PromoteDatasetTool;
@@ -62,6 +63,27 @@ public class LangchainToolCatalogService {
      * 若本进程已成功加载过泳道覆盖，则用覆盖后的生效正文。默认集合读不到时抛出
      * {@code PROMPT_SOURCE_MISSING}，不返回空说明。</p>
      */
+    /**
+     * 文档全量视图，供测试与运行时对照。HTTP/Dubbo 目录走 {@link #listAllowed(UserCapabilities)}。
+     */
+    public List<AgentToolMessage> listAll() {
+        return listToolMessages();
+    }
+
+    public List<AgentToolMessage> listAllowed(UserCapabilities capabilities) {
+        List<AgentToolMessage> all = listAll();
+        if (capabilities == null) {
+            return all;
+        }
+        List<AgentToolMessage> filtered = new ArrayList<>();
+        for (AgentToolMessage item : all) {
+            if (capabilities.allowsTool(item.getName())) {
+                filtered.add(item);
+            }
+        }
+        return filtered;
+    }
+
     public List<AgentToolMessage> listToolMessages() {
         List<ToolSpecification> specifications = ToolCatalogBuilder.buildSpecifications(
                 marketDataTools,

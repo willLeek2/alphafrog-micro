@@ -27,6 +27,8 @@ public interface UserDao {
             @Result(column = "register_time", property = "registerTime"),
             @Result(column = "user_type", property = "userType"),
             @Result(column = "user_level", property = "userLevel"),
+            @Result(column = "role_key", property = "roleKey"),
+            @Result(column = "permission_overrides_json", property = "permissionOverridesJson"),
             @Result(column = "credit", property = "credit"),
             @Result(column = "status", property = "status"),
             @Result(column = "disabled_at", property = "disabledAt"),
@@ -87,6 +89,14 @@ public interface UserDao {
     int updateProfileByUserId(@Param("userId") Long userId,
                               @Param("username") String username,
                               @Param("email") String email);
+
+    @Update("UPDATE alphafrog_user " +
+            "SET role_key = #{roleKey}, " +
+            "    permission_overrides_json = CAST(#{permissionOverridesJson} AS jsonb) " +
+            "WHERE user_id = #{userId}")
+    int updateRoleAndOverridesByUserId(@Param("userId") Long userId,
+                                       @Param("roleKey") String roleKey,
+                                       @Param("permissionOverridesJson") String permissionOverridesJson);
 
     @Delete("DELETE FROM alphafrog_user WHERE username = #{username} AND user_type = #{userType}")
     int deleteUserByUsernameAndType(@Param("username") String username, @Param("userType") int userType);

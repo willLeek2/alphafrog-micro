@@ -1,0 +1,144 @@
+package world.willfrog.agent.platform.capability;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 六类预置业务角色的默认权限。配置中心有覆盖时只填写与这里不同的条目。
+ */
+public final class RoleCapabilityDefaults {
+
+    public static final int DEFAULT_TOOL_CALL_BUDGET = 50;
+
+    public static final List<String> PLATFORM_TOOLS = List.of(
+            "getStockInfo",
+            "getStockDaily",
+            "getStockSwIndustryInfo",
+            "searchStock",
+            "searchFund",
+            "getIndexInfo",
+            "getIndexDaily",
+            "searchIndex",
+            "searchAssetInfo",
+            "getTradingDaysSummary",
+            "isTradingDay",
+            "getExchangeAssetDaily",
+            "getOffExchangeAssetDaily",
+            "getEtfAdj",
+            "getListedAssetShareSize",
+            "getFinancialReport",
+            "getSpecialAssetDaily",
+            "ragSearch",
+            "loadDocument",
+            "searchWeb",
+            "executePython",
+            "queryDataset",
+            "queryMarketDb",
+            "resolveFinanceMethods",
+            "loadToolGuide",
+            "rereadToolResult",
+            "listMyData",
+            "promoteDatasetToPlatform",
+            "spawnSubAgent",
+            "waitForSubAgent"
+    );
+
+    public static final List<String> DAILY_MARKET_TOOLS = List.of(
+            "getStockDaily",
+            "getIndexDaily",
+            "getExchangeAssetDaily",
+            "getOffExchangeAssetDaily",
+            "getSpecialAssetDaily"
+    );
+
+    private RoleCapabilityDefaults() {
+    }
+
+    public static Map<String, Integer> globalToolCallBudgets() {
+        Map<String, Integer> budgets = new LinkedHashMap<>();
+        for (String tool : PLATFORM_TOOLS) {
+            budgets.put(tool, DEFAULT_TOOL_CALL_BUDGET);
+        }
+        budgets.put("queryMarketDb", 0);
+        budgets.put("searchWeb", 10);
+        budgets.put("executePython", 10);
+        budgets.put("spawnSubAgent", 3);
+        budgets.put("waitForSubAgent", 10);
+        return budgets;
+    }
+
+    public static Map<String, RoleTemplate> roles() {
+        Map<String, RoleTemplate> roles = new LinkedHashMap<>();
+        roles.put("general_research", new RoleTemplate(
+                "综合投研",
+                ObservabilityTier.BASIC,
+                Map.of(),
+                List.of("standard"),
+                false));
+        roles.put("info_collection", new RoleTemplate(
+                "互联网信息收集",
+                ObservabilityTier.BASIC,
+                Map.of(
+                        "searchWeb", 30,
+                        "loadDocument", 80,
+                        "queryMarketDb", 0,
+                        "executePython", 0,
+                        "queryDataset", 0,
+                        "listMyData", 0,
+                        "promoteDatasetToPlatform", 0,
+                        "spawnSubAgent", 0,
+                        "waitForSubAgent", 0
+                ),
+                List.of("standard"),
+                false));
+        Map<String, Integer> backtestBudgets = new LinkedHashMap<>();
+        backtestBudgets.put("queryMarketDb", 50);
+        backtestBudgets.put("queryDataset", 80);
+        backtestBudgets.put("executePython", 20);
+        for (String daily : DAILY_MARKET_TOOLS) {
+            backtestBudgets.put(daily, 100);
+        }
+        roles.put("strategy_backtest", new RoleTemplate(
+                "策略回测研究",
+                ObservabilityTier.STANDARD,
+                backtestBudgets,
+                List.of("standard", "advanced"),
+                false));
+        roles.put("periodic_indicator", new RoleTemplate(
+                "定期指标计算",
+                ObservabilityTier.BASIC,
+                Map.of(
+                        "queryMarketDb", 50,
+                        "searchWeb", 0
+                ),
+                List.of("standard"),
+                false));
+        roles.put("chart_visualization", new RoleTemplate(
+                "图表与可视化",
+                ObservabilityTier.BASIC,
+                Map.of(
+                        "queryMarketDb", 0,
+                        "executePython", 15,
+                        "spawnSubAgent", 1
+                ),
+                List.of("standard"),
+                false));
+        roles.put("internal_admin", new RoleTemplate(
+                "内部管理与研发",
+                ObservabilityTier.ADMIN,
+                Map.of("queryMarketDb", 100),
+                List.of("standard", "advanced"),
+                true));
+        return roles;
+    }
+
+    public record RoleTemplate(
+            String displayName,
+            ObservabilityTier observabilityTier,
+            Map<String, Integer> toolCallBudgetOverlays,
+            List<String> allowedModelTiers,
+            boolean allowDebug
+    ) {
+    }
+}

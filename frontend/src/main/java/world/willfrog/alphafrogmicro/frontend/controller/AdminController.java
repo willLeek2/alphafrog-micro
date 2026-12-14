@@ -9,6 +9,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
+import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
+import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.alphafrogmicro.admin.idl.*;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
@@ -361,6 +363,57 @@ public class AdminController {
         payload.put("total", response.getTotal());
         payload.put("page", response.getPage());
         payload.put("pageSize", response.getPageSize());
+        return ResponseEntity.ok(payload);
+    }
+
+    @PutMapping("/users/{userId}/role")
+    public ResponseEntity<?> updateUserRole(Authentication authentication,
+                                            @PathVariable String userId,
+                                            @RequestBody Map<String, Object> requestBody) {
+        if (!isAdmin(authentication)) {
+            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        }
+        Long userIdLong;
+        try {
+            userIdLong = Long.parseLong(userId);
+        } catch (NumberFormatException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", "userId is invalid"));
+        }
+        User target = userDao.getUserById(userIdLong);
+        if (target == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "user not found"));
+        }
+        String roleKey = requestBody == null ? "" : nvl(requestBody.get("roleKey"));
+        if (roleKey.isBlank() && requestBody != null) {
+            roleKey = nvl(requestBody.get("role_key"));
+        }
+        if (roleKey.isBlank()) {
+            roleKey = UserCapabilities.DEFAULT_ROLE_KEY;
+        }
+        if (!RoleCapabilityDefaults.roles().containsKey(roleKey)) {
+            return ResponseEntity.badRequest().body(Map.of("error", "roleKey is invalid"));
+        }
+        String overrides = requestBody == null ? "" : nvl(requestBody.get("permissionOverridesJson"));
+        if (overrides.isBlank() && requestBody != null) {
+            overrides = nvl(requestBody.get("permission_overrides_json"));
+        }
+        if (overrides.isBlank()) {
+            overrides = null;
+        } else {
+            try {
+                var node = OUTBOUND_JSON.readTree(overrides);
+                if (node == null || !node.isObject()) {
+                    return ResponseEntity.badRequest().body(Map.of("error", "permissionOverridesJson is invalid"));
+                }
+            } catch (Exception e) {
+                return ResponseEntity.badRequest().body(Map.of("error", "permissionOverridesJson is invalid"));
+            }
+        }
+        userDao.updateRoleAndOverridesByUserId(userIdLong, roleKey, overrides);
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("userId", userId);
+        payload.put("roleKey", roleKey);
+        payload.put("permissionOverridesJson", overrides);
         return ResponseEntity.ok(payload);
     }
 

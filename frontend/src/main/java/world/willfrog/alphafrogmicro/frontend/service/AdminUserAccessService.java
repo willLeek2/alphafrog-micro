@@ -18,6 +18,10 @@ public class AdminUserAccessService {
 
     private final UserDao userDao;
 
+    public int updateRoleAndOverrides(Long userId, String roleKey, String permissionOverridesJson) {
+        return userDao.updateRoleAndOverridesByUserId(userId, roleKey, permissionOverridesJson);
+    }
+
     public boolean isActiveAdmin(Authentication authentication) {
         if (authentication == null || !authentication.isAuthenticated()) {
             return false;

@@ -7,6 +7,7 @@ import world.willfrog.alphafrogmicro.common.pojo.user.User;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -23,6 +24,12 @@ class AdminUserAccessServiceTest {
         when(userDao.getUserByUsername("admin")).thenReturn(List.of(user(1127, "ACTIVE")));
 
         assertTrue(service.isActiveAdmin(authentication));
+    }
+
+    @Test
+    void updateRoleAndOverridesDelegatesToUserDao() {
+        when(userDao.updateRoleAndOverridesByUserId(8L, "info_collection", "{}")).thenReturn(1);
+        assertEquals(1, service.updateRoleAndOverrides(8L, "info_collection", "{}"));
     }
 
     @Test

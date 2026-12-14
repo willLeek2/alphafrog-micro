@@ -6,6 +6,8 @@ import org.apache.dubbo.rpc.RpcException;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.agent.idl.AgentDubboService;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentModelsRequest;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
@@ -25,9 +27,11 @@ public class AgentConfigController {
     private AgentDubboService agentDubboServiceLangchain;
 
     private final AgentAuthSupport authSupport;
+    private final UserCapabilityResolver userCapabilityResolver;
 
-    public AgentConfigController(AgentAuthSupport authSupport) {
+    public AgentConfigController(AgentAuthSupport authSupport, UserCapabilityResolver userCapabilityResolver) {
         this.authSupport = authSupport;
+        this.userCapabilityResolver = userCapabilityResolver;
     }
 
     private AgentDubboService resolveService() {
@@ -58,8 +62,15 @@ public class AgentConfigController {
             var resp = resolveService().listModels(
                     ListAgentModelsRequest.newBuilder().setUserId(caller.userId()).build()
             );
+            UserCapabilities capabilities = userCapabilityResolver.resolve(caller.user());
             List<AgentModelResponse> models = new ArrayList<>();
             for (var model : resp.getModelsList()) {
+                if (!capabilities.allowsModelFeatures(model.getFeaturesList())) {
+                    continue;
+                }
+                List<String> validProviders = capabilities.allowCustomProvider()
+                        ? model.getValidProvidersList()
+                        : List.of();
                 models.add(new AgentModelResponse(
                         model.getId(),
                         model.getDisplayName(),
@@ -67,7 +78,7 @@ public class AgentConfigController {
                         model.getCompositeId(),
                         model.getBaseRate(),
                         model.getFeaturesList(),
-                        model.getValidProvidersList()
+                        validProviders
                 ));
             }
             return ResponseWrapper.success(new AgentModelListResponse(models));
@@ -85,13 +96,19 @@ public class AgentConfigController {
         if (!caller.authenticated()) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
-        List<SearchSourceResponse> items = List.of(
+        UserCapabilities capabilities = userCapabilityResolver.resolve(caller.user());
+        List<SearchSourceResponse> items = new ArrayList<>();
+        for (SearchSourceResponse item : List.of(
                 new SearchSourceResponse("ah_market", "AH市场", "A股及港股相关资讯"),
                 new SearchSourceResponse("us_market", "美国市场", "美股及美股中概相关资讯"),
                 new SearchSourceResponse("apac_market", "亚太市场", "日韩东南亚等市场资讯"),
                 new SearchSourceResponse("eu_market", "欧洲市场", "欧洲主要市场资讯"),
                 new SearchSourceResponse("emerging_market", "其他新兴市场", "拉美、中东、非洲等市场")
-        );
+        )) {
+            if (searchSourceAllowed(capabilities, item.id())) {
+                items.add(item);
+            }
+        }
         return ResponseWrapper.success(items);
     }
 
@@ -100,12 +117,37 @@ public class AgentConfigController {
         if (!caller.authenticated()) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
         }
-        List<RetrievalSourceResponse> items = List.of(
+        UserCapabilities capabilities = userCapabilityResolver.resolve(caller.user());
+        List<RetrievalSourceResponse> items = new ArrayList<>();
+        for (RetrievalSourceResponse item : List.of(
                 new RetrievalSourceResponse("news", "新闻资讯", 2),
                 new RetrievalSourceResponse("announcement", "公告信息", 5),
                 new RetrievalSourceResponse("report", "券商研报", 10)
-        );
+        )) {
+            if (retrievalSourceAllowed(capabilities, item.id())) {
+                items.add(item);
+            }
+        }
         return ResponseWrapper.success(items);
+    }
+
+    private static boolean searchSourceAllowed(UserCapabilities capabilities, String id) {
+        List<String> allowed = capabilities.allowedSearchSources();
+        if (allowed == null || allowed.isEmpty()) {
+            return false;
+        }
+        return allowed.contains(id) || allowed.contains("external_info");
+    }
+
+    private static boolean retrievalSourceAllowed(UserCapabilities capabilities, String id) {
+        List<String> allowed = capabilities.allowedRetrievalSources();
+        if (allowed == null || allowed.isEmpty()) {
+            return false;
+        }
+        if (allowed.contains(id)) {
+            return true;
+        }
+        return "report".equals(id) && allowed.contains("research_report");
     }
 
     private record SearchSourceResponse(String id, String name, String desc) {

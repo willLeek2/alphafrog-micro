@@ -1,0 +1,292 @@
+package world.willfrog.agent.platform.capability;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import world.willfrog.alphafrogmicro.common.pojo.config.ConfigSnapshot;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.common.service.config.ConfigProfileService;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 按数据库最新账号字段和配置中心覆盖规则计算权限。不信任登录令牌里缓存的旧角色。
+ */
+@Slf4j
+@Service
+public class UserCapabilityResolver {
+
+    public static final String CONFIG_TYPE = "agent-role-capabilities";
+    public static final List<String> DEFAULT_RETRIEVAL_SOURCES = List.of("announcement", "research_report");
+
+    private final ObjectMapper objectMapper;
+    private final ObjectProvider<ConfigProfileService> configProfileService;
+    private final boolean ragFeatureEnabled;
+    private final Set<String> ragWhitelistUserIds;
+
+    public UserCapabilityResolver(
+            ObjectMapper objectMapper,
+            ObjectProvider<ConfigProfileService> configProfileService,
+            @Value("${alphafrog.rag.feature-enabled:true}") boolean ragFeatureEnabled,
+            @Value("${alphafrog.rag.whitelist-user-ids:}") String ragWhitelistUserIds
+    ) {
+        this.objectMapper = objectMapper;
+        this.configProfileService = configProfileService;
+        this.ragFeatureEnabled = ragFeatureEnabled;
+        this.ragWhitelistUserIds = parseCsv(ragWhitelistUserIds);
+    }
+
+    public UserCapabilities resolve(User user) {
+        Catalog catalog = loadCatalog();
+        String roleKey = resolveRoleKey(user, catalog);
+        RoleCapabilityDefaults.RoleTemplate template = catalog.roles.getOrDefault(
+                roleKey, RoleCapabilityDefaults.roles().get(UserCapabilities.DEFAULT_ROLE_KEY));
+        PermissionOverrides overrides = PermissionOverrides.parse(
+                user == null ? null : user.getPermissionOverridesJson(), objectMapper);
+
+        Map<String, Integer> budgets = new LinkedHashMap<>(catalog.globalToolCallBudgets);
+        if (template != null) {
+            budgets.putAll(template.toolCallBudgetOverlays());
+        }
+        budgets.putAll(overrides.toolCallBudgets());
+
+        ObservabilityTier tier = overrides.observabilityTier() != null
+                ? overrides.observabilityTier()
+                : (template == null ? ObservabilityTier.BASIC : template.observabilityTier());
+
+        boolean debug = template != null && template.allowDebug();
+        boolean allowStage = firstNonNull(overrides.allowStageConfigOverride(), debug);
+        boolean allowDebugMode = firstNonNull(overrides.allowDebugMode(), debug);
+        boolean allowCapture = firstNonNull(overrides.allowCaptureLlmRequests(), debug);
+        boolean allowPlanner = firstNonNull(overrides.allowPlannerCandidateCount(), debug);
+        boolean allowContext = firstNonNull(overrides.allowContextOverride(), debug);
+        boolean allowProvider = firstNonNull(overrides.allowCustomProvider(), debug);
+        boolean allowAdmin = firstNonNull(overrides.allowAdminDiagnostics(), debug);
+
+        Set<String> denied = new LinkedHashSet<>(overrides.deniedTools());
+        List<String> allowedTools = new ArrayList<>();
+        List<String> deniedTools = new ArrayList<>();
+        for (String tool : RoleCapabilityDefaults.PLATFORM_TOOLS) {
+            int budget = budgets.getOrDefault(tool, catalog.defaultToolCallBudget);
+            boolean hidden = denied.contains(tool) || budget <= 0;
+            if (hidden) {
+                deniedTools.add(tool);
+            } else {
+                allowedTools.add(tool);
+            }
+        }
+
+        boolean ragOpen = ragFeatureEnabled || isRagWhitelisted(user);
+        List<String> retrievalSources = ragOpen
+                ? new ArrayList<>(DEFAULT_RETRIEVAL_SOURCES)
+                : new ArrayList<>();
+        if (!ragOpen) {
+            allowedTools.remove("ragSearch");
+            allowedTools.remove("loadDocument");
+            if (!deniedTools.contains("ragSearch")) {
+                deniedTools.add("ragSearch");
+            }
+            if (!deniedTools.contains("loadDocument")) {
+                deniedTools.add("loadDocument");
+            }
+            budgets.put("ragSearch", 0);
+            budgets.put("loadDocument", 0);
+        }
+
+        List<String> modelTiers = overrides.allowedModelTiers().isEmpty()
+                ? List.copyOf(template == null ? List.of("standard") : template.allowedModelTiers())
+                : List.copyOf(overrides.allowedModelTiers());
+
+        String displayName = template == null ? roleKey : template.displayName();
+        return UserCapabilities.builder()
+                .roleKey(roleKey)
+                .roleDisplayName(displayName)
+                .observabilityTier(tier)
+                .defaultToolCallBudget(catalog.defaultToolCallBudget)
+                .toolCallBudgets(budgets)
+                .allowedModelTiers(modelTiers)
+                .allowedTools(allowedTools)
+                .deniedTools(deniedTools)
+                .allowedSearchSources(List.of("external_info"))
+                .allowedRetrievalSources(retrievalSources)
+                .allowStageConfigOverride(allowStage)
+                .allowDebugMode(allowDebugMode)
+                .allowCaptureLlmRequests(allowCapture)
+                .allowPlannerCandidateCount(allowPlanner)
+                .allowContextOverride(allowContext)
+                .allowCustomProvider(allowProvider)
+                .allowAdminDiagnostics(allowAdmin)
+                .build();
+    }
+
+    public boolean isTestCaptureUser(String userId, String laneId) {
+        Catalog catalog = loadCatalog();
+        if (userId != null && catalog.testCaptureLlmUserIds.contains(userId)) {
+            return true;
+        }
+        return laneId != null && catalog.testCaptureLlmLaneIds.contains(laneId);
+    }
+
+    private String resolveRoleKey(User user, Catalog catalog) {
+        if (user != null && user.getUserType() != null && user.getUserType() == UserCapabilities.ADMIN_USER_TYPE) {
+            return UserCapabilities.INTERNAL_ADMIN_ROLE_KEY;
+        }
+        String roleKey = user == null ? null : user.getRoleKey();
+        if (roleKey == null || roleKey.isBlank()) {
+            return UserCapabilities.DEFAULT_ROLE_KEY;
+        }
+        if (!catalog.roles.containsKey(roleKey)) {
+            return UserCapabilities.DEFAULT_ROLE_KEY;
+        }
+        return roleKey;
+    }
+
+    private boolean isRagWhitelisted(User user) {
+        if (user == null || user.getUserId() == null) {
+            return false;
+        }
+        return ragWhitelistUserIds.contains(String.valueOf(user.getUserId()));
+    }
+
+    private Catalog loadCatalog() {
+        Catalog defaults = Catalog.defaults();
+        ConfigProfileService service = configProfileService == null ? null : configProfileService.getIfAvailable();
+        if (service == null) {
+            return defaults;
+        }
+        try {
+            Map<String, Object> active = service.getActiveWithReplicas(CONFIG_TYPE);
+            Object snapshotObj = active.get("activeSnapshot");
+            if (!(snapshotObj instanceof ConfigSnapshot snapshot) || snapshot.getContentJson() == null) {
+                return defaults;
+            }
+            return Catalog.merge(defaults, objectMapper.readTree(snapshot.getContentJson()));
+        } catch (Exception e) {
+            log.debug("业务角色配置未激活，使用内置默认值: {}", e.getMessage());
+            return defaults;
+        }
+    }
+
+    private static boolean firstNonNull(Boolean override, boolean fallback) {
+        return override == null ? fallback : override;
+    }
+
+    private static Set<String> parseCsv(String raw) {
+        Set<String> values = new LinkedHashSet<>();
+        if (raw == null || raw.isBlank()) {
+            return values;
+        }
+        for (String part : raw.split(",")) {
+            String trimmed = part.strip();
+            if (!trimmed.isEmpty()) {
+                values.add(trimmed);
+            }
+        }
+        return values;
+    }
+
+    private record Catalog(
+            int defaultToolCallBudget,
+            Map<String, Integer> globalToolCallBudgets,
+            Map<String, RoleCapabilityDefaults.RoleTemplate> roles,
+            Set<String> testCaptureLlmUserIds,
+            Set<String> testCaptureLlmLaneIds
+    ) {
+        static Catalog defaults() {
+            return new Catalog(
+                    RoleCapabilityDefaults.DEFAULT_TOOL_CALL_BUDGET,
+                    RoleCapabilityDefaults.globalToolCallBudgets(),
+                    RoleCapabilityDefaults.roles(),
+                    Set.of(),
+                    Set.of()
+            );
+        }
+
+        static Catalog merge(Catalog defaults, JsonNode root) {
+            if (root == null || !root.isObject()) {
+                return defaults;
+            }
+            int defaultBudget = root.has("defaultToolCallBudget")
+                    ? Math.max(0, root.get("defaultToolCallBudget").asInt())
+                    : defaults.defaultToolCallBudget;
+            Map<String, Integer> budgets = new LinkedHashMap<>(defaults.globalToolCallBudgets);
+            JsonNode globalNode = root.get("globalToolCallBudgets");
+            if (globalNode != null && globalNode.isObject()) {
+                globalNode.fields().forEachRemaining(entry -> {
+                    if (entry.getValue().isNumber()) {
+                        budgets.put(entry.getKey(), Math.max(0, entry.getValue().asInt()));
+                    }
+                });
+            }
+            Map<String, RoleCapabilityDefaults.RoleTemplate> roles = new LinkedHashMap<>(defaults.roles);
+            JsonNode rolesNode = root.get("roles");
+            if (rolesNode != null && rolesNode.isObject()) {
+                rolesNode.fields().forEachRemaining(entry -> {
+                    RoleCapabilityDefaults.RoleTemplate existing = roles.get(entry.getKey());
+                    roles.put(entry.getKey(), mergeRole(entry.getKey(), existing, entry.getValue()));
+                });
+            }
+            Set<String> userIds = readStringSet(root.get("testCaptureLlmUserIds"));
+            Set<String> laneIds = readStringSet(root.get("testCaptureLlmLaneIds"));
+            return new Catalog(defaultBudget, budgets, roles, userIds, laneIds);
+        }
+
+        private static RoleCapabilityDefaults.RoleTemplate mergeRole(
+                String roleKey,
+                RoleCapabilityDefaults.RoleTemplate existing,
+                JsonNode node
+        ) {
+            String displayName = node.path("displayName").asText(
+                    existing == null ? roleKey : existing.displayName());
+            ObservabilityTier tier = node.has("observabilityTier")
+                    ? ObservabilityTier.fromWire(node.get("observabilityTier").asText())
+                    : (existing == null ? ObservabilityTier.BASIC : existing.observabilityTier());
+            Map<String, Integer> overlays = existing == null
+                    ? new LinkedHashMap<>()
+                    : new LinkedHashMap<>(existing.toolCallBudgetOverlays());
+            JsonNode budgetNode = node.get("toolCallBudgets");
+            if (budgetNode != null && budgetNode.isObject()) {
+                budgetNode.fields().forEachRemaining(entry -> {
+                    if (entry.getValue().isNumber()) {
+                        overlays.put(entry.getKey(), Math.max(0, entry.getValue().asInt()));
+                    }
+                });
+            }
+            List<String> modelTiers = existing == null ? List.of("standard") : existing.allowedModelTiers();
+            JsonNode tiersNode = node.get("allowedModelTiers");
+            if (tiersNode != null && tiersNode.isArray() && !tiersNode.isEmpty()) {
+                List<String> parsed = new ArrayList<>();
+                for (JsonNode item : tiersNode) {
+                    parsed.add(item.asText());
+                }
+                modelTiers = parsed;
+            }
+            boolean allowDebug = existing != null && existing.allowDebug();
+            if (node.has("allowDebugMode")) {
+                allowDebug = node.get("allowDebugMode").asBoolean();
+            }
+            return new RoleCapabilityDefaults.RoleTemplate(displayName, tier, overlays, modelTiers, allowDebug);
+        }
+
+        private static Set<String> readStringSet(JsonNode node) {
+            Set<String> values = new LinkedHashSet<>();
+            if (node == null || !node.isArray()) {
+                return values;
+            }
+            for (JsonNode item : node) {
+                if (item.isTextual() && !item.asText().isBlank()) {
+                    values.add(item.asText());
+                }
+            }
+            return values;
+        }
+    }
+}

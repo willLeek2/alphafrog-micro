@@ -138,6 +138,7 @@ message GetAgentRunResultRequest {
 message GetAgentRunCostRequest {
   string user_id = 1;
   string id = 2;
+  bool is_admin = 3;
 }
 
 // 内部只读：一次查询一批根运行的状态、时间与总费用。单条 GetRun / GetRunCost 仍保留给旧网关。
@@ -541,6 +542,7 @@ message GetAgentSnapshotPartsRequest {
   string user_id = 1;
   string id = 2;
   int32 max_part_size = 3;
+  bool is_admin = 4;
 }
 
 message AgentSnapshotPartsMetaMessage {

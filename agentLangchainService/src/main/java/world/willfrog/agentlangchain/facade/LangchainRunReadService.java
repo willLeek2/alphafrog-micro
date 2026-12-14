@@ -27,8 +27,12 @@ import world.willfrog.agent.platform.service.AgentRunCreditSettlementService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agent.platform.service.SnapshotPartService;
 import world.willfrog.agent.platform.service.SnapshotPartsMeta;
+import world.willfrog.agent.platform.capability.UserCapabilities;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.agentlangchain.control.dualpool.TerminalResidueCloser;
 import world.willfrog.agentlangchain.tools.LangchainToolCatalogService;
+import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.agent.idl.AgentEmpty;
 import world.willfrog.alphafrogmicro.agent.idl.AgentFeatureConfigMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentModelMessage;
@@ -146,6 +150,8 @@ public class LangchainRunReadService {
     private final DataAnalysisObservabilityQuery dataAnalysisObservabilityQuery;
     private final DataAnalysisReadResponseSerializer dataAnalysisSerializer;
     private final AgentRunFinalizationService finalizationService;
+    private final UserDao userDao;
+    private final UserCapabilityResolver userCapabilityResolver;
 
     private ObjectProvider<TerminalResidueCloser> terminalResidueClosers;
 
@@ -305,8 +311,10 @@ public class LangchainRunReadService {
     }
 
     public world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage getRunCost(GetAgentRunCostRequest request) {
-        AgentRun run = requireReadableRun(request.getId(), request.getUserId());
-        return buildRunCost(run);
+        AgentRun run = request.getIsAdmin()
+                ? requireReadableRunForAdmin(request.getId())
+                : requireReadableRun(request.getId(), request.getUserId());
+        return buildRunCost(run, request.getIsAdmin());
     }
 
     /**
@@ -340,7 +348,7 @@ public class LangchainRunReadService {
                 .setStartedAt(runMessage.getStartedAt())
                 .setCompletedAt(runMessage.getCompletedAt());
         try {
-            world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage cost = buildRunCost(run);
+            world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage cost = buildRunCost(run, isAdmin);
             if (cost.getHasTotalCost()) {
                 item.setTotalCost(cost.getTotalCost()).setHasTotalCost(true);
             }
@@ -357,10 +365,11 @@ public class LangchainRunReadService {
                 .build();
     }
 
-    private world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage buildRunCost(AgentRun run) {
+    private world.willfrog.alphafrogmicro.agent.idl.AgentRunCostMessage buildRunCost(
+            AgentRun run, boolean diagnosticNoTouch) {
         String observabilityJson = nvl(agentObservabilityService.loadObservabilityJson(
                 run.getId(), run.getSnapshotJson()));
-        return runCostService.buildAndPersist(run, observabilityJson);
+        return runCostService.buildAndPersist(run, observabilityJson, diagnosticNoTouch);
     }
 
     public GetAgentRunCreditsResponse getRunCredits(GetAgentRunCreditsRequest request) {
@@ -405,8 +414,9 @@ public class LangchainRunReadService {
 
     public ListAgentToolsResponse listTools(ListAgentToolsRequest request) {
         requireUserId(request.getUserId());
+        UserCapabilities capabilities = resolveCapabilities(request.getUserId());
         return ListAgentToolsResponse.newBuilder()
-                .addAllItems(toolCatalogService.listToolMessages())
+                .addAllItems(toolCatalogService.listAllowed(capabilities))
                 .build();
     }
 
@@ -427,8 +437,15 @@ public class LangchainRunReadService {
 
     public ListAgentModelsResponse listModels(ListAgentModelsRequest request) {
         requireUserId(request.getUserId());
+        UserCapabilities capabilities = resolveCapabilities(request.getUserId());
         ListAgentModelsResponse.Builder builder = ListAgentModelsResponse.newBuilder();
         for (AgentModelCatalogService.ModelCatalogItem item : modelCatalogService.listModels()) {
+            if (capabilities != null && !capabilities.allowsModelFeatures(item.features())) {
+                continue;
+            }
+            List<String> validProviders = (capabilities == null || capabilities.allowCustomProvider())
+                    ? (item.validProviders() == null ? List.of() : item.validProviders())
+                    : List.of();
             builder.addModels(AgentModelMessage.newBuilder()
                     .setId(nvl(item.id()))
                     .setDisplayName(nvl(item.displayName()))
@@ -436,7 +453,7 @@ public class LangchainRunReadService {
                     .setCompositeId(nvl(item.compositeId()))
                     .setBaseRate(item.baseRate())
                     .addAllFeatures(item.features() == null ? List.of() : item.features())
-                    .addAllValidProviders(item.validProviders() == null ? List.of() : item.validProviders())
+                    .addAllValidProviders(validProviders)
                     .build());
         }
         return builder.build();
@@ -528,7 +545,9 @@ public class LangchainRunReadService {
 
     public AgentSnapshotPartsMetaMessage getSnapshotPartsMeta(GetAgentSnapshotPartsRequest request) {
         try {
-            AgentRun run = requireReadableRun(request.getId(), request.getUserId());
+            AgentRun run = request.getIsAdmin()
+                    ? requireReadableRunForAdmin(request.getId())
+                    : requireReadableRun(request.getId(), request.getUserId());
             // 大 snapshot 不直接塞进单个响应。先生成 meta，让前端知道分片数量、压缩方式和校验信息。
             SnapshotPartsMeta meta = snapshotPartService.getOrBuildMeta(
                     run.getId(),
@@ -682,6 +701,21 @@ public class LangchainRunReadService {
             log.warn("Workspace finalization publish failed after terminal commit: "
                     + "runId={} status={} err={}", runId, status, e.getMessage(), e);
         }
+    }
+
+    private UserCapabilities resolveCapabilities(String userId) {
+        if (userCapabilityResolver == null) {
+            return null;
+        }
+        User user = null;
+        if (userDao != null && userId != null && !userId.isBlank()) {
+            try {
+                user = userDao.getUserById(Long.parseLong(userId));
+            } catch (NumberFormatException ignored) {
+                user = null;
+            }
+        }
+        return userCapabilityResolver.resolve(user);
     }
 
     private String requireUserId(String userId) {

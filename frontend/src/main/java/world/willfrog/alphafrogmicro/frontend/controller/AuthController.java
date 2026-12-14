@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.config.JwtConfig;
 import world.willfrog.alphafrogmicro.frontend.config.SecurityProperties;
@@ -43,6 +44,7 @@ public class AuthController {
     private final AuthCookieHelper authCookieHelper;
     private final JwtConfig jwtConfig;
     private final SecurityProperties securityProperties;
+    private final UserCapabilityResolver userCapabilityResolver;
 
     @PostMapping("/login")
     public ResponseEntity<AuthApiResponse> login(@RequestBody(required = false) Map<String, Object> loginRequest,
@@ -301,7 +303,8 @@ public class AuthController {
                 user.getUserType(),
                 user.getUserLevel(),
                 user.getCredit() == null ? 0 : user.getCredit().intValue(),
-                user.getRegisterTime()
+                user.getRegisterTime(),
+                userCapabilityResolver.resolve(user).toPublicMap()
         );
 
         return ResponseEntity.ok(profile);

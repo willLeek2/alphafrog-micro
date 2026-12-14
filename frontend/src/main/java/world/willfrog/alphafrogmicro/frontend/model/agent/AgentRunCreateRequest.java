@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.frontend.model.agent;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.Map;
 
@@ -13,7 +14,7 @@ public record AgentRunCreateRequest(
         Boolean captureLlmRequests,
         String provider,
         Integer plannerCandidateCount,
-        Boolean debugMode,
+        @JsonAlias("debug_mode") Boolean debugMode,
         Boolean generateArtifacts,
         @JsonProperty("stage_config_json") String stageConfigJson
 ) {
