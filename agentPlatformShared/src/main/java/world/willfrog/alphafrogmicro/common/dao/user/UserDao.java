@@ -90,10 +90,17 @@ public interface UserDao {
                               @Param("username") String username,
                               @Param("email") String email);
 
-    @Update("UPDATE alphafrog_user " +
-            "SET role_key = #{roleKey}, " +
-            "    permission_overrides_json = CAST(#{permissionOverridesJson} AS jsonb) " +
-            "WHERE user_id = #{userId}")
+    /**
+     * 更新业务角色。{@code permissionOverridesJson} 为 null 时保留原覆盖；
+     * 传入 JSON 对象字符串（含 {@code {}}）时覆盖该列。
+     */
+    @Update("<script>" +
+            "UPDATE alphafrog_user SET role_key = #{roleKey} " +
+            "<if test='permissionOverridesJson != null'>" +
+            ", permission_overrides_json = CAST(#{permissionOverridesJson} AS jsonb) " +
+            "</if>" +
+            "WHERE user_id = #{userId}" +
+            "</script>")
     int updateRoleAndOverridesByUserId(@Param("userId") Long userId,
                                        @Param("roleKey") String roleKey,
                                        @Param("permissionOverridesJson") String permissionOverridesJson);

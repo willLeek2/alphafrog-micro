@@ -23,7 +23,6 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -115,10 +114,11 @@ class AdminControllerUpdateUserRoleTest {
     }
 
     @Test
-    void updateUserRoleClearsBlankOverrides() {
+    void updateUserRoleOmitsOverridesKeepsExistingColumn() {
         Authentication authentication = adminAuthentication();
         User target = new User();
         target.setUserId(9L);
+        target.setPermissionOverridesJson("{\"observabilityTier\":\"basic\"}");
         when(userDao.getUserById(9L)).thenReturn(target);
         when(userDao.updateRoleAndOverridesByUserId(9L, "general_research", null)).thenReturn(1);
 
@@ -127,8 +127,29 @@ class AdminControllerUpdateUserRoleTest {
         assertEquals(200, response.getStatusCode().value());
         @SuppressWarnings("unchecked")
         Map<String, Object> body = (Map<String, Object>) response.getBody();
-        assertNull(body.get("permissionOverridesJson"));
+        assertEquals("{\"observabilityTier\":\"basic\"}", body.get("permissionOverridesJson"));
         verify(userDao).updateRoleAndOverridesByUserId(9L, "general_research", null);
+    }
+
+    @Test
+    void updateUserRoleWritesEmptyObjectWhenOverridesExplicit() {
+        Authentication authentication = adminAuthentication();
+        User target = new User();
+        target.setUserId(9L);
+        target.setPermissionOverridesJson("{\"observabilityTier\":\"basic\"}");
+        when(userDao.getUserById(9L)).thenReturn(target);
+        when(userDao.updateRoleAndOverridesByUserId(9L, "strategy_backtest", "{}")).thenReturn(1);
+
+        ResponseEntity<?> response = controller.updateUserRole(authentication, "9", Map.of(
+                "roleKey", "strategy_backtest",
+                "permissionOverridesJson", "{}"
+        ));
+
+        assertEquals(200, response.getStatusCode().value());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) response.getBody();
+        assertEquals("{}", body.get("permissionOverridesJson"));
+        verify(userDao).updateRoleAndOverridesByUserId(9L, "strategy_backtest", "{}");
     }
 
     private Authentication adminAuthentication() {

@@ -414,7 +414,8 @@ public class AdminController {
         Map<String, Object> payload = new HashMap<>();
         payload.put("userId", userId);
         payload.put("roleKey", roleKey);
-        payload.put("permissionOverridesJson", overrides);
+        payload.put("permissionOverridesJson",
+                overrides != null ? overrides : target.getPermissionOverridesJson());
         return ResponseEntity.ok(payload);
     }
 
