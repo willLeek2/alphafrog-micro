@@ -362,7 +362,7 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
         } catch (BizException ex) {
             // 前缀定义在 PortfolioRpcMarkers.BIZ_PREFIX，网关 handleRpcError 按同一常量解析。
             throw new RpcException(RpcException.BIZ_EXCEPTION,
-                    PortfolioRpcMarkers.BIZ_PREFIX + ex.getCode().getCode() + " " + ex.getMessage());
+                    PortfolioRpcMarkers.formatBizPayload(ex.getCode().getCode(), ex.getMessage()));
         }
     }
 
