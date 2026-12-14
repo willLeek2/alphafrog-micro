@@ -6,6 +6,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
@@ -14,7 +15,9 @@ import world.willfrog.alphafrogmicro.frontend.config.SecurityProperties;
 import world.willfrog.alphafrogmicro.frontend.model.AuthApiResponse;
 import world.willfrog.alphafrogmicro.frontend.model.AuthErrorCodes;
 import world.willfrog.alphafrogmicro.frontend.service.AuthService;
+import world.willfrog.alphafrogmicro.frontend.service.ClientIpResolver;
 import world.willfrog.alphafrogmicro.frontend.service.LoginAttemptService;
+import world.willfrog.alphafrogmicro.frontend.service.PasswordResetService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.util.AuthCookieHelper;
 
@@ -43,6 +46,10 @@ class AuthControllerAuthApiTest {
     private AuthCookieHelper authCookieHelper;
     @Mock
     private JwtConfig jwtConfig;
+    @Mock
+    private PasswordResetService passwordResetService;
+    @Mock
+    private ClientIpResolver clientIpResolver;
 
     private AuthController controller;
 
@@ -50,7 +57,9 @@ class AuthControllerAuthApiTest {
     void setUp() {
         SecurityProperties securityProperties = new SecurityProperties();
         controller = new AuthController(authService, rateLimitingService, loginAttemptService,
-                authCookieHelper, jwtConfig, securityProperties, mock(world.willfrog.agent.platform.capability.UserCapabilityResolver.class));
+                authCookieHelper, jwtConfig, securityProperties,
+                mock(world.willfrog.agent.platform.capability.UserCapabilityResolver.class),
+                passwordResetService, clientIpResolver);
     }
 
     private void allowAuthRequests() {
@@ -366,5 +375,21 @@ class AuthControllerAuthApiTest {
         assertEquals(542L, response.getBody().getData().get("lockRemainingSeconds"));
         assertNull(response.getBody().getToken());
         assertNotNull(response.getBody().getMessage());
+    }
+
+    @Test
+    void unreadableRequestBodyReturnsInvalidParamsJson() {
+        // This @ExceptionHandler is controller-local, so it also turns malformed JSON for the
+        // login/register/logout endpoints into this 400 AUTH_INVALID_PARAMS response without
+        // changing their other behavior.
+        ResponseEntity<AuthApiResponse> response =
+                controller.handleUnreadableRequestBody(new HttpMessageNotReadableException("bad"));
+
+        assertEquals(400, response.getStatusCode().value());
+        assertEquals(400, response.getBody().getCode());
+        assertEquals(AuthErrorCodes.INVALID_PARAMS, response.getBody().getErrorCode());
+        assertEquals("请求参数格式不正确", response.getBody().getMessage());
+        assertNull(response.getBody().getData());
+        assertNull(response.getBody().getToken());
     }
 }

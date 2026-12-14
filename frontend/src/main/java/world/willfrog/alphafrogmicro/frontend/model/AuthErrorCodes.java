@@ -11,6 +11,8 @@ public final class AuthErrorCodes {
     public static final String ACCOUNT_LOCKED = "AUTH_ACCOUNT_LOCKED";
     public static final String RATE_LIMITED = "AUTH_RATE_LIMITED";
     public static final String WEAK_PASSWORD = "AUTH_WEAK_PASSWORD";
+    public static final String RESET_TOKEN_INVALID = "AUTH_RESET_TOKEN_INVALID";
+    public static final String RESET_FAILED = "AUTH_RESET_FAILED";
     public static final String USERNAME_EXISTS = "AUTH_USERNAME_EXISTS";
     public static final String EMAIL_EXISTS = "AUTH_EMAIL_EXISTS";
     public static final String INVITE_CODE_INVALID = "AUTH_INVITE_CODE_INVALID";
