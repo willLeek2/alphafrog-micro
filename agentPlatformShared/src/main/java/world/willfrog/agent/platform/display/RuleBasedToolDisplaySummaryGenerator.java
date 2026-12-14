@@ -115,11 +115,42 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
                                  String label, String unit) {
         String query = queryExcerpt(context.arguments());
         String prefix = label + (query.isEmpty() ? "" : "「" + query + "」");
-        int count = firstArraySize(data, "hits", "results", "items", "documents", "matches");
+        int count = summaryHitCount(data);
+        if (count < 0) {
+            count = firstArraySize(data, "hits", "results", "items", "documents", "matches");
+        }
         if (count >= 0) {
             return prefix + "，命中 " + count + " " + unit;
         }
         return prefix + "完成";
+    }
+
+    private static int summaryHitCount(JsonNode data) {
+        if (data == null || !data.isObject()) {
+            return -1;
+        }
+        return integerField(data.get("summary"), "hit_count");
+    }
+
+    private static int integerField(JsonNode node, String key) {
+        if (node == null || !node.isObject()) {
+            return -1;
+        }
+        JsonNode value = node.get(key);
+        if (value == null || value.isNull()) {
+            return -1;
+        }
+        if (value.isIntegralNumber()) {
+            return Math.max(0, value.asInt());
+        }
+        if (value.isTextual()) {
+            try {
+                return Math.max(0, Integer.parseInt(value.asText().trim()));
+            } catch (NumberFormatException ignored) {
+                return -1;
+            }
+        }
+        return -1;
     }
 
     private String pythonSummary(ToolDisplaySummaryContext context, JsonNode root, JsonNode data) {
@@ -162,22 +193,26 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
 
     private String dailySummary(ToolDisplaySummaryContext context, JsonNode data, String label) {
         String code = firstNonBlank(
+                safeArg(context.arguments(), "tsCode"),
                 safeArg(context.arguments(), "ts_code"),
                 safeArg(context.arguments(), "asset_code"),
                 safeArg(context.arguments(), "index_code"),
                 safeArg(context.arguments(), "code"));
-        int count = firstArraySize(data, "items", "rows", "list", "daily", "records", "data");
+        int count = integerField(data, "rows");
         if (count < 0) {
-            JsonNode total = data == null ? null : data.get("total");
-            if (total != null && total.isNumber()) {
-                count = total.asInt();
-            }
+            count = integerField(data, "total");
+        }
+        if (count < 0) {
+            count = firstArraySize(data, "items", "rows", "list", "daily", "records", "data");
         }
         if (count < 0) {
             return label + "完成";
         }
         JsonNode rows = firstArray(data, "items", "rows", "list", "daily", "records", "data");
-        String range = dateRange(rows);
+        String range = explicitDateRange(data);
+        if (range.isEmpty()) {
+            range = dateRange(rows);
+        }
         StringBuilder builder = new StringBuilder();
         builder.append("获取 ");
         if (!code.isEmpty()) {
@@ -227,7 +262,10 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
         if (arguments == null) {
             return "";
         }
-        Object value = arguments.get("query");
+        Object value = arguments.get("queryText");
+        if (value == null || String.valueOf(value).isBlank()) {
+            value = arguments.get("query");
+        }
         if (value == null) {
             return "";
         }
@@ -318,12 +356,20 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
         return null;
     }
 
+    private static String explicitDateRange(JsonNode data) {
+        String first = dateField(data, "start_date");
+        String last = dateField(data, "end_date");
+        return joinDateRange(first, last);
+    }
+
     private static String dateRange(JsonNode rows) {
         if (rows == null || !rows.isArray() || rows.isEmpty()) {
             return "";
         }
-        String first = rowDate(rows.get(0));
-        String last = rowDate(rows.get(rows.size() - 1));
+        return joinDateRange(rowDate(rows.get(0)), rowDate(rows.get(rows.size() - 1)));
+    }
+
+    private static String joinDateRange(String first, String last) {
         if (first.isEmpty() && last.isEmpty()) {
             return "";
         }
@@ -341,12 +387,23 @@ public class RuleBasedToolDisplaySummaryGenerator implements ToolDisplaySummaryG
             return "";
         }
         for (String key : List.of("trade_date", "tradeDate", "nav_date", "date", "end_date")) {
-            JsonNode value = row.get(key);
-            if (value != null && !value.isNull() && !value.asText("").isBlank()) {
-                String scrubbed = CredentialRedactor.scrubFinal(value.asText().trim());
-                String truncated = DisplayTextTruncator.truncateCodePoints(scrubbed, 16);
-                return trimPartialRedactionMarker(scrubbed, truncated);
+            String value = dateField(row, key);
+            if (!value.isEmpty()) {
+                return value;
             }
+        }
+        return "";
+    }
+
+    private static String dateField(JsonNode node, String key) {
+        if (node == null || !node.isObject()) {
+            return "";
+        }
+        JsonNode value = node.get(key);
+        if (value != null && !value.isNull() && !value.asText("").isBlank()) {
+            String scrubbed = CredentialRedactor.scrubFinal(value.asText().trim());
+            String truncated = DisplayTextTruncator.truncateCodePoints(scrubbed, 16);
+            return trimPartialRedactionMarker(scrubbed, truncated);
         }
         return "";
     }

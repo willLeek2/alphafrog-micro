@@ -111,14 +111,41 @@ class RuleBasedToolDisplaySummaryGeneratorTest {
     }
 
     @Test
-    void finishRagSearch_reportsDocumentCount() {
+    void startRagSearch_usesRealQueryTextAndTruncatesLongQuery() {
+        String query = "新能源汽车动力电池回收行业2026年市场规模与政策分析报告节选";
+        ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forStart(
+                "ragSearch", "知识库检索", Map.of("queryText", query));
+        String summary = generator.generate(context).displaySummary();
+        assertNotNull(summary);
+        String expected = query.substring(0, 28) + "…";
+        assertEquals("正在检索「" + expected + "」", summary);
+        assertEquals(29, expected.codePointCount(0, expected.length()));
+    }
+
+    @Test
+    void finishRagSearch_usesSummaryHitCountAndRealOutputShape() {
+        String output = "{\"ok\":true,\"tool\":\"ragSearch\",\"data\":{"
+                + "\"query\":\"新能源汽车动力电池回收行业2026年市场规模\","
+                + "\"summary\":{\"hit_count\":10,\"visible_count\":2,\"omitted_count\":8},"
+                + "\"top_refs\":[{\"ref_id\":\"rag_ref_001\"},{\"ref_id\":\"rag_ref_002\"}]}}";
         ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forFinish(
-                "ragSearch", "知识库检索", Map.of("query", "研报摘要"),
+                "ragSearch", "知识库检索",
+                Map.of("queryText", "新能源汽车动力电池回收行业2026年市场规模"),
+                output, true, false, false, null, null, 200L);
+        assertEquals("知识库检索「新能源汽车动力电池回收行业2026年市场规模」，命中 10 条资料",
+                generator.generate(context).displaySummary());
+    }
+
+    @Test
+    void finishRagSearch_fallsBackToResultArrayWhenSummaryMissing() {
+        ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forFinish(
+                "ragSearch", "知识库检索", Map.of("queryText", "研报摘要"),
                 "{\"ok\":true,\"data\":{\"results\":[{},{}]}}",
                 true, false, false, null, null, 200L);
         assertEquals("知识库检索「研报摘要」，命中 2 条资料",
                 generator.generate(context).displaySummary());
     }
+
 
     @Test
     void finishExecutePython_reportsFilesAndDuration() {
@@ -141,7 +168,36 @@ class RuleBasedToolDisplaySummaryGeneratorTest {
     }
 
     @Test
-    void finishDailyTool_reportsCodeCountAndDateRange() {
+    void finishStockDaily_usesRealTsCodeRowsAndExplicitDates() {
+        ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forFinish(
+                "getStockDaily", "股票历史日线",
+                Map.of("tsCode", "600519.SH", "startDateStr", "20260105", "endDateStr", "20260630"),
+                "{\"ok\":true,\"tool\":\"getStockDaily\",\"data\":{"
+                        + "\"ts_code\":\"600519.SH\",\"start_date\":\"20260105\",\"end_date\":\"20260630\","
+                        + "\"rows\":116,\"fields\":[\"ts_code\",\"trade_date\",\"close\"],"
+                        + "\"preview_rows\":[{\"trade_date\":\"20260105\"},{\"trade_date\":\"20260630\"}]}}",
+                true, false, false, null, null, 50L);
+        assertEquals("获取 600519.SH 日线 116 条（20260105–20260630）",
+                generator.generate(context).displaySummary());
+    }
+
+    @Test
+    void finishExchangeAssetDaily_usesRealTsCodeAndExplicitDates() {
+        ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forFinish(
+                "getExchangeAssetDaily", "场内资产日线",
+                Map.of("tsCode", "510300.SH", "assetType", "etf",
+                        "startDate", "20240101", "endDate", "20241231"),
+                "{\"ok\":true,\"tool\":\"getExchangeAssetDaily\",\"data\":{"
+                        + "\"ts_code\":\"510300.SH\",\"start_date\":\"20240101\",\"end_date\":\"20241231\","
+                        + "\"rows\":242,\"asset_type\":\"etf\","
+                        + "\"preview_rows\":[{\"trade_date\":\"20240101\"},{\"trade_date\":\"20241231\"}]}}",
+                true, false, false, null, null, 50L);
+        assertEquals("获取 510300.SH 日线 242 条（20240101–20241231）",
+                generator.generate(context).displaySummary());
+    }
+
+    @Test
+    void finishDailyTool_fallsBackToLegacyKeysAndRowsArrayDates() {
         ToolDisplaySummaryContext context = ToolDisplaySummaryContext.forFinish(
                 "getExchangeAssetDaily", "场内资产日线",
                 Map.of("ts_code", "510300.SH", "startDate", "20240101", "endDate", "20241231"),
