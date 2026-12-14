@@ -5,12 +5,14 @@ import org.springframework.web.bind.annotation.*;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
+import world.willfrog.alphafrogmicro.portfolioservice.market.MarketQuotePort;
 import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
-import world.willfrog.alphafrogmicro.portfolioservice.util.ValuationMapper;
+import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
 
-import java.time.OffsetDateTime;
+import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.List;
 
 @RestController
@@ -20,13 +22,19 @@ public class PortfolioController {
     private final PortfolioService portfolioService;
     private final HoldingService holdingService;
     private final TradeService tradeService;
+    private final ValuationService valuationService;
+    private final MarketQuotePort marketQuotePort;
 
     public PortfolioController(PortfolioService portfolioService,
                                HoldingService holdingService,
-                               TradeService tradeService) {
+                               TradeService tradeService,
+                               ValuationService valuationService,
+                               MarketQuotePort marketQuotePort) {
         this.portfolioService = portfolioService;
         this.holdingService = holdingService;
         this.tradeService = tradeService;
+        this.valuationService = valuationService;
+        this.marketQuotePort = marketQuotePort;
     }
     @PostMapping
     public ResponseWrapper<PortfolioResponse> create(
@@ -83,34 +91,77 @@ public class PortfolioController {
         return ResponseWrapper.success(holdingService.listHoldings(portfolioId, userId));
     }
 
+    @GetMapping("/assets/search")
+    public ResponseWrapper<List<MarketQuotePort.AssetHit>> searchAssets(
+            @RequestParam("keyword") String keyword,
+            @RequestParam(value = "assetTypes", required = false) String assetTypes,
+            @RequestParam(value = "marketScope", required = false, defaultValue = "all") String marketScope,
+            @RequestParam(value = "limit", defaultValue = "20") int limit) {
+        List<String> types = assetTypes == null || assetTypes.isBlank() ? List.of() : Arrays.asList(assetTypes.split(","));
+        return ResponseWrapper.success(marketQuotePort.search(keyword, types, marketScope, limit));
+    }
+
+    @GetMapping("/assets/day-quote")
+    public ResponseWrapper<MarketQuotePort.DayQuoteView> dayQuote(
+            @RequestParam("symbol") String symbol,
+            @RequestParam("symbolType") String symbolType,
+            @RequestParam("tradeDate") String tradeDate) {
+        return ResponseWrapper.success(marketQuotePort.dayQuote(symbol, symbolType, LocalDate.parse(tradeDate)));
+    }
+
     @PostMapping("/{id}/trades")
-    public ResponseWrapper<Void> createTrades(
+    public ResponseWrapper<List<TradeResponse>> createTrades(
             @RequestHeader("X-User-Id") String userId,
             @PathVariable("id") Long portfolioId,
             @Valid @RequestBody TradeCreateRequest request) {
-        tradeService.createTrades(portfolioId, userId, request);
-        return ResponseWrapper.success(null);
+        return ResponseWrapper.success(tradeService.createTrades(portfolioId, userId, request));
     }
 
     @GetMapping("/{id}/trades")
     public ResponseWrapper<PageResult<TradeResponse>> listTrades(
             @RequestHeader("X-User-Id") String userId,
             @PathVariable("id") Long portfolioId,
-            @RequestParam(value = "from", required = false) OffsetDateTime from,
-            @RequestParam(value = "to", required = false) OffsetDateTime to,
+            @RequestParam(value = "from", required = false) String from,
+            @RequestParam(value = "to", required = false) String to,
             @RequestParam(value = "event_type", required = false) String eventType,
+            @RequestParam(value = "symbol", required = false) String symbol,
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "20") int size) {
-        return ResponseWrapper.success(tradeService.listTrades(portfolioId, userId, from, to, eventType, page, size));
+        return ResponseWrapper.success(tradeService.listTrades(portfolioId, userId, from, to, eventType, symbol, page, size));
+    }
+
+    @GetMapping("/{id}/trades/{tradeId}")
+    public ResponseWrapper<TradeResponse> getTrade(
+            @RequestHeader("X-User-Id") String userId,
+            @PathVariable("id") Long portfolioId,
+            @PathVariable("tradeId") Long tradeId) {
+        return ResponseWrapper.success(tradeService.getTrade(portfolioId, userId, tradeId));
+    }
+
+    @PatchMapping("/{id}/trades/{tradeId}")
+    public ResponseWrapper<TradeResponse> updateTrade(
+            @RequestHeader("X-User-Id") String userId,
+            @PathVariable("id") Long portfolioId,
+            @PathVariable("tradeId") Long tradeId,
+            @Valid @RequestBody TradeCreateItem item) {
+        return ResponseWrapper.success(tradeService.updateTrade(portfolioId, userId, tradeId, item));
+    }
+
+    @DeleteMapping("/{id}/trades/{tradeId}")
+    public ResponseWrapper<Void> deleteTrade(
+            @RequestHeader("X-User-Id") String userId,
+            @PathVariable("id") Long portfolioId,
+            @PathVariable("tradeId") Long tradeId) {
+        tradeService.deleteTrade(portfolioId, userId, tradeId);
+        return ResponseWrapper.success(null);
     }
 
     @GetMapping("/{id}/valuation")
     public ResponseWrapper<ValuationResponse> valuation(
             @RequestHeader("X-User-Id") String userId,
-            @PathVariable("id") Long portfolioId) {
-        List<HoldingResponse> holdings = holdingService.listHoldings(portfolioId, userId);
-        ValuationResponse response = ValuationMapper.mockValuation(holdings);
-        return ResponseWrapper.success(response);
+            @PathVariable("id") Long portfolioId,
+            @RequestParam(value = "date", required = false) String date) {
+        return ResponseWrapper.success(valuationService.valuate(portfolioId, userId, date));
     }
 
     @GetMapping("/{id}/metrics")

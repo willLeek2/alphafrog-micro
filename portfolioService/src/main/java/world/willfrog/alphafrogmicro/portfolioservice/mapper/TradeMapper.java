@@ -4,20 +4,32 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioTradePo;
 
-import java.time.OffsetDateTime;
 import java.util.List;
 
 @Mapper
 public interface TradeMapper {
 
-    int insertBatch(@Param("list") List<PortfolioTradePo> list);
+    int insert(PortfolioTradePo trade);
+
+    int update(PortfolioTradePo trade);
+
+    int deleteById(@Param("portfolioId") Long portfolioId,
+                   @Param("userId") String userId,
+                   @Param("id") Long id);
+
+    PortfolioTradePo findById(@Param("portfolioId") Long portfolioId,
+                              @Param("userId") String userId,
+                              @Param("id") Long id);
+
+    List<PortfolioTradePo> listAll(@Param("portfolioId") Long portfolioId, @Param("userId") String userId);
 
     List<PortfolioTradePo> list(
             @Param("portfolioId") Long portfolioId,
             @Param("userId") String userId,
-            @Param("from") OffsetDateTime from,
-            @Param("to") OffsetDateTime to,
+            @Param("fromDate") String fromDate,
+            @Param("toDate") String toDate,
             @Param("eventType") String eventType,
+            @Param("symbol") String symbol,
             @Param("offset") int offset,
             @Param("limit") int limit
     );
@@ -25,8 +37,9 @@ public interface TradeMapper {
     long count(
             @Param("portfolioId") Long portfolioId,
             @Param("userId") String userId,
-            @Param("from") OffsetDateTime from,
-            @Param("to") OffsetDateTime to,
-            @Param("eventType") String eventType
+            @Param("fromDate") String fromDate,
+            @Param("toDate") String toDate,
+            @Param("eventType") String eventType,
+            @Param("symbol") String symbol
     );
 }

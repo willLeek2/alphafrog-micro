@@ -82,6 +82,7 @@ message HoldingMessage {
   string quantity = 7; // decimal as string
   string avg_cost = 8; // decimal as string
   string updated_at = 9;
+  string currency = 10;
 }
 
 message HoldingsBulkUpsertRequest {
@@ -112,6 +113,9 @@ message TradeMessage {
   string settle_date = 10; // ISO-8601 string
   string note = 11;
   string payload_json = 12;
+  string symbol_type = 13;
+  string currency = 14;
+  string trade_date = 15;
 }
 
 message TradesCreateRequest {
@@ -128,6 +132,7 @@ message TradesListRequest {
   string event_type = 5;
   int32 page = 6;
   int32 size = 7;
+  string symbol = 8;
 }
 
 message TradesListResponse {
@@ -143,6 +148,21 @@ message ValuationPositionMessage {
   string quantity = 3;
   string last_price = 4;
   string market_value = 5;
+  string currency = 6;
+  string avg_cost = 7;
+  string price_date = 8;
+  string price_status = 9;
+  string unrealized_pnl = 10;
+  string unrealized_pnl_pct = 11;
+  string symbol_name = 12;
+}
+
+message CurrencyValuationTotal {
+  string currency = 1;
+  string total_market_value = 2;
+  string total_cost = 3;
+  string unrealized_pnl = 4;
+  string unrealized_pnl_pct = 5;
 }
 
 message ValuationResponse {
@@ -150,11 +170,16 @@ message ValuationResponse {
   string pnl_abs = 2;
   string pnl_pct = 3;
   repeated ValuationPositionMessage positions = 4;
+  string valuation_date = 5;
+  bool multi_currency_mixed = 6;
+  string currency = 7;
+  repeated CurrencyValuationTotal currency_totals = 8;
 }
 
 message ValuationRequest {
   string user_id = 1;
   int64 portfolio_id = 2;
+  string date = 4;
 }
 
 message MetricsRequest {
@@ -328,6 +353,71 @@ message StrategyNavListResponse {
   int32 size = 4;
 }
 
+message TradesCreateResponse {
+  repeated TradeMessage items = 1;
+}
+
+message GetTradeRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 trade_id = 3;
+}
+
+message UpdateTradeRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 trade_id = 3;
+  TradeMessage item = 4;
+}
+
+message DeleteTradeRequest {
+  string user_id = 1;
+  int64 portfolio_id = 2;
+  int64 trade_id = 3;
+}
+
+message SearchPortfolioAssetsRequest {
+  string keyword = 1;
+  string asset_types = 2;
+  string market_scope = 3;
+  int32 limit = 4;
+}
+
+message PortfolioAssetItem {
+  string ts_code = 1;
+  string name = 2;
+  string symbol_type = 3;
+  string exchange = 4;
+  string currency = 5;
+  string list_status = 6;
+  bool available = 7;
+}
+
+message SearchPortfolioAssetsResponse {
+  repeated PortfolioAssetItem items = 1;
+}
+
+message AssetDayQuoteRequest {
+  string symbol = 1;
+  string symbol_type = 2;
+  string trade_date = 3;
+}
+
+message AssetDayQuoteResponse {
+  bool is_trading_day = 1;
+  bool calendar_record_found = 2;
+  string nearest_trading_date = 3;
+  bool has_valid_quote = 4;
+  string open = 5;
+  string high = 6;
+  string low = 7;
+  string close = 8;
+  string unit_nav = 9;
+  string currency = 10;
+  string reason_code = 11;
+  string message = 12;
+}
+
 service PortfolioDubboService {
   rpc CreatePortfolio(CreatePortfolioRequest) returns (PortfolioMessage);
   rpc UpdatePortfolio(UpdatePortfolioRequest) returns (PortfolioMessage);
@@ -336,8 +426,13 @@ service PortfolioDubboService {
   rpc ListPortfolio(ListPortfolioRequest) returns (ListPortfolioResponse);
   rpc HoldingsBulkUpsert(HoldingsBulkUpsertRequest) returns (HoldingsListResponse);
   rpc HoldingsList(HoldingsListRequest) returns (HoldingsListResponse);
-  rpc TradesCreate(TradesCreateRequest) returns (PortfolioEmpty);
+  rpc TradesCreate(TradesCreateRequest) returns (TradesCreateResponse);
   rpc TradesList(TradesListRequest) returns (TradesListResponse);
+  rpc GetTrade(GetTradeRequest) returns (TradeMessage);
+  rpc UpdateTrade(UpdateTradeRequest) returns (TradeMessage);
+  rpc DeleteTrade(DeleteTradeRequest) returns (PortfolioEmpty);
+  rpc SearchPortfolioAssets(SearchPortfolioAssetsRequest) returns (SearchPortfolioAssetsResponse);
+  rpc GetAssetDayQuote(AssetDayQuoteRequest) returns (AssetDayQuoteResponse);
   rpc Valuation(ValuationRequest) returns (ValuationResponse);
   rpc Metrics(MetricsRequest) returns (MetricsResponse);
 }

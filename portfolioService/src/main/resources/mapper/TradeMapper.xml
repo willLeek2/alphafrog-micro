@@ -8,11 +8,14 @@
         <result property="portfolioId" column="portfolio_id"/>
         <result property="userId" column="user_id"/>
         <result property="symbol" column="symbol"/>
+        <result property="symbolType" column="symbol_type"/>
+        <result property="currency" column="currency"/>
         <result property="eventType" column="event_type"/>
         <result property="quantity" column="quantity"/>
         <result property="price" column="price"/>
         <result property="fee" column="fee"/>
         <result property="slippage" column="slippage"/>
+        <result property="tradeDate" column="trade_date"/>
         <result property="tradeTime" column="trade_time"/>
         <result property="settleDate" column="settle_date"/>
         <result property="note" column="note"/>
@@ -20,45 +23,82 @@
         <result property="createdAt" column="created_at"/>
     </resultMap>
 
-    <insert id="insertBatch" parameterType="java.util.List">
+    <sql id="tradeColumns">
+        id, portfolio_id, user_id, symbol, symbol_type, currency, event_type,
+        quantity, price, fee, slippage, trade_date, trade_time, settle_date, note,
+        payload::text AS payload_json, created_at
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
         INSERT INTO alphafrog_portfolio_trade
-        (portfolio_id, user_id, symbol, event_type, quantity, price, fee, slippage, trade_time, settle_date, note, payload)
+        (portfolio_id, user_id, symbol, symbol_type, currency, event_type, quantity, price, fee, slippage,
+         trade_date, trade_time, settle_date, note, payload)
         VALUES
-        <foreach collection="list" item="item" separator=",">
-            (#{item.portfolioId}, #{item.userId}, #{item.symbol}, #{item.eventType},
-             #{item.quantity}, #{item.price}, #{item.fee}, #{item.slippage},
-             #{item.tradeTime}, #{item.settleDate}, #{item.note}, CAST(#{item.payloadJson} AS jsonb))
-        </foreach>
+        (#{portfolioId}, #{userId}, #{symbol}, #{symbolType}, #{currency}, #{eventType}, #{quantity}, #{price},
+         #{fee}, #{slippage}, #{tradeDate}, #{tradeTime}, #{settleDate}, #{note}, CAST(#{payloadJson} AS jsonb))
     </insert>
 
-    <select id="list" resultMap="TradeResultMap">
-        SELECT id,
-               portfolio_id,
-               user_id,
-               symbol,
-               event_type,
-               quantity,
-               price,
-               fee,
-               slippage,
-               trade_time,
-               settle_date,
-               note,
-               payload::text AS payload_json,
-               created_at
+    <update id="update">
+        UPDATE alphafrog_portfolio_trade
+        SET symbol = #{symbol},
+            symbol_type = #{symbolType},
+            currency = #{currency},
+            event_type = #{eventType},
+            quantity = #{quantity},
+            price = #{price},
+            fee = #{fee},
+            slippage = #{slippage},
+            trade_date = #{tradeDate},
+            trade_time = #{tradeTime},
+            settle_date = #{settleDate},
+            note = #{note},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+          AND portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+    </update>
+
+    <delete id="deleteById">
+        DELETE FROM alphafrog_portfolio_trade
+        WHERE id = #{id}
+          AND portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+    </delete>
+
+    <select id="findById" resultMap="TradeResultMap">
+        SELECT <include refid="tradeColumns"/>
+        FROM alphafrog_portfolio_trade
+        WHERE id = #{id}
+          AND portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+    </select>
+
+    <select id="listAll" resultMap="TradeResultMap">
+        SELECT <include refid="tradeColumns"/>
         FROM alphafrog_portfolio_trade
         WHERE portfolio_id = #{portfolioId}
           AND user_id = #{userId}
-        <if test="from != null">
-            AND trade_time &gt;= #{from}
+        ORDER BY trade_date ASC, id ASC
+    </select>
+
+    <select id="list" resultMap="TradeResultMap">
+        SELECT <include refid="tradeColumns"/>
+        FROM alphafrog_portfolio_trade
+        WHERE portfolio_id = #{portfolioId}
+          AND user_id = #{userId}
+        <if test="fromDate != null and fromDate != ''">
+            AND trade_date &gt;= #{fromDate}
         </if>
-        <if test="to != null">
-            AND trade_time &lt;= #{to}
+        <if test="toDate != null and toDate != ''">
+            AND trade_date &lt;= #{toDate}
         </if>
         <if test="eventType != null and eventType != ''">
             AND event_type = #{eventType}
         </if>
-        ORDER BY trade_time DESC, id DESC
+        <if test="symbol != null and symbol != ''">
+            AND symbol = #{symbol}
+        </if>
+        ORDER BY trade_date DESC, id DESC
         OFFSET #{offset}
         LIMIT #{limit}
     </select>
@@ -68,14 +108,17 @@
         FROM alphafrog_portfolio_trade
         WHERE portfolio_id = #{portfolioId}
           AND user_id = #{userId}
-        <if test="from != null">
-            AND trade_time &gt;= #{from}
+        <if test="fromDate != null and fromDate != ''">
+            AND trade_date &gt;= #{fromDate}
         </if>
-        <if test="to != null">
-            AND trade_time &lt;= #{to}
+        <if test="toDate != null and toDate != ''">
+            AND trade_date &lt;= #{toDate}
         </if>
         <if test="eventType != null and eventType != ''">
             AND event_type = #{eventType}
+        </if>
+        <if test="symbol != null and symbol != ''">
+            AND symbol = #{symbol}
         </if>
     </select>
 </mapper>

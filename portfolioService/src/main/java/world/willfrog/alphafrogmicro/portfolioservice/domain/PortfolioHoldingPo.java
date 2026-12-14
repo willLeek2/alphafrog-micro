@@ -12,6 +12,7 @@ public class PortfolioHoldingPo {
     private String userId;
     private String symbol;
     private String symbolType;
+    private String currency;
     private String exchange;
     private String positionSide;
     private BigDecimal quantity;

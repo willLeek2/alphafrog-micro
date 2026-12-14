@@ -17,6 +17,10 @@ public class TradeCreateItem {
 
     @NotBlank
     @Size(max = 32)
+    private String symbolType;
+
+    @NotBlank
+    @Size(max = 32)
     private String eventType;
 
     @NotNull
@@ -31,7 +35,13 @@ public class TradeCreateItem {
 
     private BigDecimal slippage;
 
-    @NotNull
+    /**
+     * 业务日期，格式 yyyy-MM-dd。登记和修改以这个字段为准。
+     */
+    @NotBlank
+    @Size(max = 10)
+    private String tradeDate;
+
     private OffsetDateTime tradeTime;
 
     private OffsetDateTime settleDate;
