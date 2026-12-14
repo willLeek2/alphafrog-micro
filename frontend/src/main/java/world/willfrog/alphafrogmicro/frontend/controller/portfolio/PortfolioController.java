@@ -60,8 +60,6 @@ import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/api/portfolios")
@@ -709,19 +707,13 @@ public class PortfolioController {
         return String.valueOf(user.getUserId());
     }
 
-    // Triple 协议把业务异常编成 UNKNOWN，客户端 isBiz() 为 false，消息形如 "UNKNOWN : PF400 ..."。
-    // 只接受行首，或状态名加冒号之后，紧跟 PortfolioRpcMarkers.BIZ_PREFIX 与数字的报文。
-    private static final Pattern BIZ_PAYLOAD = Pattern.compile(
-            "(?:^|[A-Z_]+\\s*:\\s*)" + Pattern.quote(PortfolioRpcMarkers.BIZ_PREFIX) + "(\\d+)\\s+(.*)$",
-            Pattern.DOTALL);
-
     private <T> ResponseWrapper<T> handleRpcError(RpcException e, String action) {
         String message = e.getMessage() == null ? "" : e.getMessage();
-        Matcher matcher = BIZ_PAYLOAD.matcher(message);
-        if (matcher.matches()) {
+        String[] payload = PortfolioRpcMarkers.parseBizPayload(message);
+        if (payload != null) {
             try {
-                int code = Integer.parseInt(matcher.group(1));
-                return ResponseWrapper.error(ResponseCode.getByCode(code), matcher.group(2).trim());
+                int code = Integer.parseInt(payload[0]);
+                return ResponseWrapper.error(ResponseCode.getByCode(code), payload[1]);
             } catch (NumberFormatException ignored) {
                 log.error("{}失败: {}", action, e.getMessage());
                 return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
