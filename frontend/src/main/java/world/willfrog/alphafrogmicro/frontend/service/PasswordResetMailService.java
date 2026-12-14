@@ -197,7 +197,7 @@ public class PasswordResetMailService {
         if (mailSender == null) {
             return null;
         }
-        if (mailSender.getClass() == JavaMailSenderImpl.class
+        if (mailSender instanceof JavaMailSenderImpl
                 && !StringUtils.hasText(((JavaMailSenderImpl) mailSender).getHost())) {
             return null;
         }

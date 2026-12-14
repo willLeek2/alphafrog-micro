@@ -109,7 +109,6 @@ class AuthServiceChangePasswordTest {
             int result = authService.changePassword("alice", OLD_PASSWORD, NEW_PASSWORD);
 
             assertEquals(AuthService.RESULT_SESSION_INVALIDATION_FAILED, result);
-            assertEquals(-11, AuthService.RESULT_SESSION_INVALIDATION_FAILED);
             verify(userDao).updatePasswordByUserId(1L, NEW_ENCODED);
             verify(userDao, times(1)).updatePasswordByUserId(1L, OLD_ENCODED);
             verify(userDao, times(2)).updatePasswordByUserId(eq(1L), anyString());

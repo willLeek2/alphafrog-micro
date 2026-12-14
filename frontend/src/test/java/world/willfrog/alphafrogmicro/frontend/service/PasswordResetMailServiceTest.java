@@ -162,14 +162,18 @@ class PasswordResetMailServiceTest {
         blankHost.setHost("");
         JavaMailSenderImpl defaultHost = new JavaMailSenderImpl();
         defaultHost.setHost(null);
-        when(mailSenderProvider.getIfAvailable()).thenReturn(blankHost, defaultHost);
+        JavaMailSenderImpl blankHostSubclass = new JavaMailSenderImpl() {
+        };
+        blankHostSubclass.setHost("   ");
+        when(mailSenderProvider.getIfAvailable()).thenReturn(blankHost, defaultHost, blankHostSubclass);
 
         List<String> messages = captureLogs(() -> {
             assertDoesNotThrow(() -> service.sendPasswordReset(validTask()));
             assertDoesNotThrow(() -> service.sendPasswordReset(validTask()));
+            assertDoesNotThrow(() -> service.sendPasswordReset(validTask()));
         });
 
-        assertEquals(2, messages.stream().filter(message ->
+        assertEquals(3, messages.stream().filter(message ->
                 message.contains("mail sender is unavailable") && message.contains("status=SKIPPED")).count());
     }
 

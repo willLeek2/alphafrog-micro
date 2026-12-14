@@ -1,14 +1,20 @@
 package world.willfrog.alphafrogmicro.frontend.controller;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.config.JwtConfig;
 import world.willfrog.alphafrogmicro.frontend.config.SecurityProperties;
@@ -21,9 +27,11 @@ import world.willfrog.alphafrogmicro.frontend.service.PasswordResetService;
 import world.willfrog.alphafrogmicro.frontend.service.RateLimitingService;
 import world.willfrog.alphafrogmicro.frontend.util.AuthCookieHelper;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
@@ -32,9 +40,13 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @ExtendWith(MockitoExtension.class)
 class AuthControllerAuthApiTest {
+
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     @Mock
     private AuthService authService;
@@ -379,9 +391,6 @@ class AuthControllerAuthApiTest {
 
     @Test
     void unreadableRequestBodyReturnsInvalidParamsJson() {
-        // This @ExceptionHandler is controller-local, so it also turns malformed JSON for the
-        // login/register/logout endpoints into this 400 AUTH_INVALID_PARAMS response without
-        // changing their other behavior.
         ResponseEntity<AuthApiResponse> response =
                 controller.handleUnreadableRequestBody(new HttpMessageNotReadableException("bad"));
 
@@ -391,5 +400,25 @@ class AuthControllerAuthApiTest {
         assertEquals("请求参数格式不正确", response.getBody().getMessage());
         assertNull(response.getBody().getData());
         assertNull(response.getBody().getToken());
+    }
+
+    @Test
+    void malformedLoginJsonIsHandledThroughMvcAsInvalidParamsJson() throws Exception {
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        MvcResult result = mockMvc.perform(post("/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{not-json"))
+                .andExpect(status().isBadRequest())
+                .andReturn();
+
+        JsonNode body = OBJECT_MAPPER.readTree(
+                result.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertEquals(400, body.path("code").asInt());
+        assertEquals(AuthErrorCodes.INVALID_PARAMS, body.path("errorCode").asText());
+        assertEquals("请求参数格式不正确", body.path("message").asText());
+        assertFalse(body.has("data"));
+        assertFalse(body.has("token"));
+        verify(rateLimitingService, never()).tryAcquire(any());
     }
 }
