@@ -26,6 +26,7 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetInfoResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexDailyByTsCodeAndDateRangeRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexDailyByTsCodeAndDateRangeResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexDailyItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexInfoItem;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexInfoRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexInfoResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.IndexSearchItem;
@@ -335,8 +336,10 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
         if (!response.hasItem() || !symbol.equals(response.getItem().getTsCode())) {
             throw missing("index", symbol);
         }
-        return new Identity(response.getItem().getTsCode(), blankTo(response.getItem().getName(), symbol),
-                response.getItem().getMarket(), "CNY", null, null);
+        IndexInfoItem item = response.getItem();
+        Long listDate = item.hasListDate() && item.getListDate() > 0 ? (long) item.getListDate() : null;
+        Long expDate = item.hasExpDate() && item.getExpDate() > 0 ? item.getExpDate() : null;
+        return new Identity(item.getTsCode(), blankTo(item.getName(), symbol), item.getMarket(), "CNY", listDate, expDate);
     }
 
     private Identity resolveFund(String symbol, String scope, String type, String defaultCurrency) {
@@ -438,8 +441,15 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
     }
 
     private Bar latestValid(String symbol, String type, LocalDate asOf) {
+        Bar recent = newestValid(loadBars(symbol, type, asOf.minusDays(30), asOf), asOf);
+        if (recent != null) {
+            return recent;
+        }
         LocalDate start = QUOTE_HISTORY_START.isAfter(asOf) ? asOf : QUOTE_HISTORY_START;
-        List<Bar> bars = loadBars(symbol, type, start, asOf);
+        return newestValid(loadBars(symbol, type, start, asOf), asOf);
+    }
+
+    private static Bar newestValid(List<Bar> bars, LocalDate asOf) {
         Bar chosen = null;
         for (Bar bar : bars) {
             if (bar.tradeDate.isAfter(asOf) || !bar.validForValue) {
@@ -571,13 +581,21 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
     }
 
     private static void ensureListed(Identity identity, LocalDate tradeDate, String type) {
-        long day = epochDay(tradeDate, type);
-        if (identity.listDate != null && identity.listDate > 0 && day < identity.listDate) {
+        LocalDate listed = marketDate(identity.listDate, type);
+        LocalDate delisted = marketDate(identity.delistDate, type);
+        if (listed != null && tradeDate.isBefore(listed)) {
             throw new BizException(ResponseCode.PARAM_ERROR, "该标的在所选日期尚未上市/已退市");
         }
-        if (identity.delistDate != null && identity.delistDate > 0 && day > identity.delistDate) {
+        if (delisted != null && tradeDate.isAfter(delisted)) {
             throw new BizException(ResponseCode.PARAM_ERROR, "该标的在所选日期尚未上市/已退市");
         }
+    }
+
+    private static LocalDate marketDate(Long millis, String type) {
+        if (millis == null || millis <= 0) {
+            return null;
+        }
+        return Instant.ofEpochMilli(millis).atZone(MarketCalendarPolicy.zoneOf(type)).toLocalDate();
     }
 
     private static void rejectResearchOnly(String symbol) {

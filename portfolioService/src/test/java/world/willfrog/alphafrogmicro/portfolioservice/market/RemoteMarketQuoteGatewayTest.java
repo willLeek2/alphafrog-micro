@@ -16,6 +16,7 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.CalendarTradingDayStat
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.CalendarTradingDayStatusResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetDailyRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetDailyResponse;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetInfoResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeAssetCoreService;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsRequest;
@@ -33,6 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -155,28 +157,72 @@ class RemoteMarketQuoteGatewayTest {
             }
             return response.build();
         });
-        when(core.getAssetDaily(any())).thenReturn(GetAssetDailyResponse.newBuilder()
-                .addItems(AssetDailyItem.newBuilder()
-                        .setTsCode("AAPL.US")
-                        .setTradeDate(marketMillis("us_stock", "2014-05-31"))
-                        .setOpen(20)
-                        .setHigh(21)
-                        .setLow(19)
-                        .setClose(20)
-                        .setVol(100)
-                        .build())
-                .build());
+        long oldBar = marketMillis("us_stock", "2014-05-31");
+        when(core.getAssetDaily(any())).thenAnswer(invocation -> {
+            GetAssetDailyRequest request = invocation.getArgument(0);
+            if (oldBar < request.getStartDate() || oldBar > request.getEndDate()) {
+                return GetAssetDailyResponse.getDefaultInstance();
+            }
+            return GetAssetDailyResponse.newBuilder()
+                    .addItems(AssetDailyItem.newBuilder()
+                            .setTsCode("AAPL.US")
+                            .setTradeDate(oldBar)
+                            .setOpen(20)
+                            .setHigh(21)
+                            .setLow(19)
+                            .setClose(20)
+                            .setVol(100)
+                            .build())
+                    .build();
+        });
 
         MarketQuotePort.PriceMark mark = gateway.mark(
                 "AAPL.US", "us_stock", LocalDate.of(2024, 6, 1), new BigDecimal("1"));
 
         assertEquals("CARRY_FORWARD", mark.priceStatus());
         ArgumentCaptor<GetAssetDailyRequest> captor = ArgumentCaptor.forClass(GetAssetDailyRequest.class);
-        verify(core).getAssetDaily(captor.capture());
+        verify(core, times(2)).getAssetDaily(captor.capture());
+        assertEquals(marketMillis("us_stock", "2024-05-02"), captor.getAllValues().get(0).getStartDate());
         long historyStart = marketMillis("us_stock", "1990-01-01");
-        assertEquals(historyStart, captor.getValue().getStartDate());
+        assertEquals(historyStart, captor.getAllValues().get(1).getStartDate());
         assertTrue(historyStart > 0);
         assertTrue(String.valueOf(historyStart).length() >= 12);
+    }
+
+    @Test
+    void listingUsesTheCalendarDayWhenTheTimestampIsNotMidnight() {
+        long afternoon = LocalDate.of(2024, 1, 2).atTime(15, 0)
+                .atZone(ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli();
+        when(core.getAssetInfo(any())).thenReturn(GetAssetInfoResponse.newBuilder()
+                .setItem(AssetInfoItem.newBuilder()
+                        .setTsCode("600000.SH")
+                        .setName("浦发银行")
+                        .setListDate(afternoon)
+                        .build())
+                .build());
+        when(calendars.isTradingDay(any())).thenReturn(CalendarTradingDayStatusResponse.newBuilder()
+                .setCalendarRecordFound(true)
+                .setTradingDay(true)
+                .build());
+        when(core.getAssetDaily(any())).thenReturn(GetAssetDailyResponse.newBuilder()
+                .addItems(AssetDailyItem.newBuilder()
+                        .setTsCode("600000.SH")
+                        .setTradeDate(marketMillis("stock", "2024-01-02"))
+                        .setOpen(10)
+                        .setHigh(12)
+                        .setLow(9)
+                        .setClose(11)
+                        .setVol(100)
+                        .build())
+                .build());
+
+        MarketQuotePort.TradableAsset listed = gateway.requireTradable(
+                "600000.SH", "stock", LocalDate.of(2024, 1, 2), new BigDecimal("11"));
+        assertEquals("600000.SH", listed.symbol());
+
+        BizException early = assertThrows(BizException.class, () -> gateway.requireTradable(
+                "600000.SH", "stock", LocalDate.of(2024, 1, 1), new BigDecimal("11")));
+        assertEquals("该标的在所选日期尚未上市/已退市", early.getMessage());
     }
 
     private static long marketMillis(String symbolType, String date) {
