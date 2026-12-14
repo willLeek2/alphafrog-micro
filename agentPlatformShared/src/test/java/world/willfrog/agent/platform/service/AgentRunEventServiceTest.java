@@ -133,6 +133,8 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         assertEquals(0, ((Number) envelope.get("seq")).intValue());
         assertEquals("ANSWER_DELTA", envelope.get("eventType"));
         assertTrue(String.valueOf(envelope.get("payloadJson")).contains("你好"));
+        String createdAt = String.valueOf(envelope.get("createdAt"));
+        assertTrue(createdAt.endsWith("Z"), "live event timestamps must use UTC Z: " + createdAt);
 
         verify(redisTemplate, never()).opsForValue();
         verify(eventRedisStore, never()).append(any());

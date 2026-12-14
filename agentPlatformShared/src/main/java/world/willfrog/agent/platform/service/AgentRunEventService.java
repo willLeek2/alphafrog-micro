@@ -1269,7 +1269,7 @@ public class AgentRunEventService {
                     seq,
                     eventType,
                     payloadJson == null || payloadJson.isBlank() ? "{}" : payloadJson,
-                    createdAt == null ? OffsetDateTime.now().toString() : createdAt.toString()
+                    (createdAt == null ? OffsetDateTime.now() : createdAt).toInstant().toString()
             );
             redisTemplate.convertAndSend(eventChannel(runId), writeJson(envelope));
         } catch (Exception e) {
