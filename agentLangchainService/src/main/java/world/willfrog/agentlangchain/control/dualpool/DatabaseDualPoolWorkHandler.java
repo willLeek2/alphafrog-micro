@@ -1274,19 +1274,21 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         boolean openAnswerStream = isRootRun(context.run(), objectMapper);
         String answerStreamClaim = null;
         AutoCloseable answerStreamClaimRenewal = null;
-        if (openAnswerStream) {
-            answerStreamClaim = eventService.tryClaimAnswerStream(runId);
-            openAnswerStream = answerStreamClaim != null;
-        }
-        if (openAnswerStream) {
-            answerStreamClaimRenewal = eventService.startAnswerStreamClaimRenewal(runId, answerStreamClaim);
-            AgentContext.openAnswerStreamScope();
-        }
+        boolean answerStreamScopeOpen = false;
         String finalAnswer;
         try {
+            if (openAnswerStream) {
+                answerStreamClaim = eventService.tryClaimAnswerStream(runId);
+                openAnswerStream = answerStreamClaim != null;
+            }
+            if (openAnswerStream) {
+                answerStreamClaimRenewal = eventService.startAnswerStreamClaimRenewal(runId, answerStreamClaim);
+                AgentContext.openAnswerStreamScope();
+                answerStreamScopeOpen = true;
+            }
             finalAnswer = todoNodeExecutor.writeFinalAnswer(context.workflowRequest(), completed);
         } finally {
-            if (openAnswerStream) {
+            if (answerStreamScopeOpen) {
                 AgentContext.closeAnswerStreamScope();
             }
             if (answerStreamClaimRenewal != null) {

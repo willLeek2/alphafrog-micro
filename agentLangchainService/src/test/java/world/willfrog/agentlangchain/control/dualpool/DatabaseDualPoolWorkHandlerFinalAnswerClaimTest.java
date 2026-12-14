@@ -63,7 +63,11 @@ class DatabaseDualPoolWorkHandlerFinalAnswerClaimTest {
         LangchainWorkflowRequest request = mock(LangchainWorkflowRequest.class);
         when(runContext.rebuildDualPoolNodeContext(runId)).thenReturn(rootContext(runId, request));
         when(eventService.tryClaimAnswerStream(runId)).thenReturn(null);
-        when(todoNodeExecutor.writeFinalAnswer(eq(request), anyList())).thenReturn("完整回答");
+        when(todoNodeExecutor.writeFinalAnswer(eq(request), anyList())).thenAnswer(invocation -> {
+            assertFalse(AgentContext.isAnswerStreamScopeOpen(),
+                    "claim rejected must not open answer stream scope while writing final answer");
+            return "完整回答";
+        });
 
         Map<String, Object> result = ReflectionTestUtils.invokeMethod(
                 handler(runContext, todoNodeExecutor, eventService),
