@@ -1,6 +1,7 @@
 package world.willfrog.alphafrogmicro.domestic.fetch.tiingo;
 
 import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.TiingoTsCodeNormalizer;
 
 import java.time.LocalDate;
 import java.util.Map;
@@ -28,9 +29,42 @@ public record TiingoFetchParams(LocalDate startDate, LocalDate endDate, String t
         if (candidateTsCode == null) {
             return false;
         }
-        return tsCode.equalsIgnoreCase(candidateTsCode)
-                || tsCode.equalsIgnoreCase(candidateTsCode.replace(".US", ""))
-                || candidateTsCode.equalsIgnoreCase(tsCode + ".US");
+        String wanted = canonicalize(tsCode);
+        String candidate = canonicalize(candidateTsCode);
+        if (wanted.equalsIgnoreCase(candidate)) {
+            return true;
+        }
+        String wantedTicker = stripKnownSuffix(wanted);
+        String candidateTicker = stripKnownSuffix(candidate);
+        return wanted.equalsIgnoreCase(candidateTicker)
+                || candidate.equalsIgnoreCase(wantedTicker)
+                || wantedTicker.equalsIgnoreCase(candidateTicker);
+    }
+
+    private static String canonicalize(String raw) {
+        String trimmed = raw.trim();
+        String upper = trimmed.toUpperCase();
+        if (upper.endsWith(".FX")) {
+            return TiingoTsCodeNormalizer.normalizeFx(trimmed);
+        }
+        if (upper.endsWith(".CRYPTO")) {
+            return TiingoTsCodeNormalizer.normalizeCrypto(trimmed);
+        }
+        return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
+    }
+
+    private static String stripKnownSuffix(String value) {
+        String upper = value.toUpperCase();
+        if (upper.endsWith(".US")) {
+            return value.substring(0, value.length() - 3);
+        }
+        if (upper.endsWith(".FX")) {
+            return value.substring(0, value.length() - 3);
+        }
+        if (upper.endsWith(".CRYPTO")) {
+            return value.substring(0, value.length() - 7);
+        }
+        return value;
     }
 
     private static LocalDate parseDate(Object value) {

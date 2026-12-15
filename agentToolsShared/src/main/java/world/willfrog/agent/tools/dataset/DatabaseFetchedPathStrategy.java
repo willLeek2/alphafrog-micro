@@ -33,7 +33,8 @@ public final class DatabaseFetchedPathStrategy {
      */
     public static String resolveTopic(String toolType) {
         Objects.requireNonNull(toolType, "toolType 不能为 null");
-        if (toolType.startsWith("us_stock_") || "fx_daily".equals(toolType) || "crypto_daily".equals(toolType)
+        if (toolType.startsWith("us_stock_") || toolType.startsWith("us_fund_")
+                || "fx_daily".equals(toolType) || "crypto_daily".equals(toolType)
                 || toolType.startsWith("fx_") || toolType.startsWith("crypto_")) {
             return "us_listed_asset";
         }

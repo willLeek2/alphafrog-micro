@@ -158,7 +158,7 @@ class AgentPromptServiceCacheTest {
                 promptService.renderToolCapabilitiesText(java.util.List.of("searchAssetInfo"))).text();
         assertFalse(prompt.contains("checkParallelLimits"),
                 "ReAct User 阶段指令不应再要求先调用限额查询工具");
-        assertTrue(prompt.contains("搜索股票、ETF、指数和场外基金"),
+        assertTrue(prompt.contains("搜索股票、ETF、指数、场外基金、美股和美国基金"),
                 "ReAct User 阶段指令应包含已开放发现能力的权威说明");
         assertTrue(prompt.contains("searchAssetInfo"),
                 "ReAct User 阶段指令应只列举本次实际开放的工具名");

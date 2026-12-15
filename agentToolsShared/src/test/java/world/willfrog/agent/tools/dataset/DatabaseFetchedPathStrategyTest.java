@@ -124,6 +124,10 @@ class DatabaseFetchedPathStrategyTest {
         assertEquals("us_listed_asset",
                 DatabaseFetchedPathStrategy.resolveTopic("us_stock_daily"));
         assertEquals("us_listed_asset",
+                DatabaseFetchedPathStrategy.resolveTopic("us_stock_daily_raw_ohlc"));
+        assertEquals("us_listed_asset",
+                DatabaseFetchedPathStrategy.resolveTopic("us_fund_nav"));
+        assertEquals("us_listed_asset",
                 DatabaseFetchedPathStrategy.resolveTopic("fx_daily"));
         assertEquals("us_listed_asset",
                 DatabaseFetchedPathStrategy.resolveTopic("crypto_daily"));

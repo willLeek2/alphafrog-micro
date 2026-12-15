@@ -103,14 +103,22 @@ public class TiingoRateLimiter {
         }
     }
 
+    /**
+     * 本轮循环是否还能继续。小时额度用尽时仍返回 true，由 {@link #acquire} 睡到下一小时。
+     * 只在窗口硬停、每日请求额度或每日/每月字节额度用尽时返回 false。
+     */
     public boolean hasBudget(Instant deadline) {
         return !pastDeadline(deadline)
-                && hasRequestBudget()
+                && hasDayRequestBudget()
                 && hasByteBudget();
     }
 
     public boolean hasRequestBudget() {
-        return peek(hourKey()) < hourLimit && peek(dayKey()) < dayLimit;
+        return hasDayRequestBudget();
+    }
+
+    public boolean hasDayRequestBudget() {
+        return peek(dayKey()) < dayLimit;
     }
 
     public boolean hasByteBudget() {

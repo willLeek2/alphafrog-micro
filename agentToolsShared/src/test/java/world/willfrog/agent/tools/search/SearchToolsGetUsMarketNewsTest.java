@@ -56,5 +56,28 @@ class SearchToolsGetUsMarketNewsTest {
         assertEquals(List.of("earnings"), captor.getValue().getTagsList());
         assertEquals(8, captor.getValue().getLimit());
         assertTrue(captor.getValue().getStartPublishedDate().startsWith("2024-06-01"));
+        assertTrue(captor.getValue().getEndPublishedDate().startsWith("2024-06-02T23:59:59"));
+    }
+
+    @Test
+    void getUsMarketNews_isoDateEndCoversWholeUtcDay() throws Exception {
+        ExternalInfoDubboService dubbo = mock(ExternalInfoDubboService.class);
+        when(dubbo.getTodayMarketNews(any())).thenReturn(GetTodayMarketNewsResponse.newBuilder().build());
+        SearchTools tools = new SearchTools(objectMapper);
+        ReflectionTestUtils.setField(tools, "externalInfoDubboService", dubbo);
+
+        tools.getUsMarketNews("AAPL.US", null, "2024-06-02", "2024-06-02", 5);
+        ArgumentCaptor<GetTodayMarketNewsRequest> captor = ArgumentCaptor.forClass(GetTodayMarketNewsRequest.class);
+        verify(dubbo).getTodayMarketNews(captor.capture());
+        assertEquals("2024-06-02T00:00:00Z", captor.getValue().getStartPublishedDate());
+        assertTrue(captor.getValue().getEndPublishedDate().startsWith("2024-06-02T23:59:59"));
+    }
+
+    @Test
+    void getUsMarketNews_invalidDateReturnsParameterError() throws Exception {
+        SearchTools tools = new SearchTools(objectMapper);
+        JsonNode root = objectMapper.readTree(tools.getUsMarketNews("AAPL.US", null, "not-a-date", null, 5));
+        assertEquals(false, root.path("ok").asBoolean());
+        assertEquals("INVALID_ARGUMENT", root.path("error").path("code").asText());
     }
 }

@@ -28,6 +28,7 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.Fu
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundNav;
 import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.TiingoTsCodeNormalizer;
 
 import java.time.LocalDate;
 import java.util.List;
@@ -77,6 +78,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
             return FundInfoResponse.newBuilder().build();
         }
         String marketScope = normalizeMarketScope(request.getMarketScope());
+        String usTsCode = normalizeUsFundTsCode(tsCode, marketScope);
         try {
             FundInfoResponse.Builder response = FundInfoResponse.newBuilder();
             if (!MARKET_SCOPE_US.equals(marketScope)) {
@@ -90,7 +92,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
                 }
             }
             if (!MARKET_SCOPE_CN.equals(marketScope)) {
-                List<UsFundInfo> usFunds = fundQueryService.findUsFundInfoByTsCode(tsCode);
+                List<UsFundInfo> usFunds = fundQueryService.findUsFundInfoByTsCode(usTsCode);
                 if (usFunds != null) {
                     for (UsFundInfo fund : usFunds) {
                         if (fund != null) {
@@ -127,7 +129,8 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
                 }
             }
             if (!MARKET_SCOPE_CN.equals(marketScope)) {
-                List<UsFundInfo> usFunds = fundQueryService.searchUsFunds(query, SEARCH_LIMIT);
+                List<UsFundInfo> usFunds = fundQueryService.searchUsFunds(
+                        normalizeUsFundSearchQuery(query), SEARCH_LIMIT);
                 if (usFunds != null) {
                     for (UsFundInfo fund : usFunds) {
                         if (fund != null) {
@@ -153,6 +156,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         long startDate = request.getStartDateTimestamp();
         long endDate = request.getEndDateTimestamp();
         String marketScope = normalizeMarketScope(request.getMarketScope());
+        String usTsCode = normalizeUsFundTsCode(tsCode, marketScope);
         try {
             FundNavsResponse.Builder response = FundNavsResponse.newBuilder();
             if (!MARKET_SCOPE_US.equals(marketScope)) {
@@ -166,7 +170,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
                 }
             }
             if (!MARKET_SCOPE_CN.equals(marketScope)) {
-                List<UsFundNav> usNavs = fundQueryService.getUsFundNavs(tsCode, startDate, endDate);
+                List<UsFundNav> usNavs = fundQueryService.getUsFundNavs(usTsCode, startDate, endDate);
                 if (usNavs != null) {
                     for (UsFundNav nav : usNavs) {
                         if (nav != null) {
@@ -371,6 +375,30 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
     }
 
     // ========== 归一化与空值工具 ==========
+
+    private String normalizeUsFundTsCode(String tsCode, String marketScope) {
+        String trimmed = trimToEmpty(tsCode);
+        if (trimmed.isEmpty()) {
+            return trimmed;
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (MARKET_SCOPE_US.equals(marketScope) || upper.endsWith(".US")) {
+            return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
+        }
+        return trimmed;
+    }
+
+    private String normalizeUsFundSearchQuery(String query) {
+        String trimmed = trimToEmpty(query);
+        if (trimmed.isEmpty() || trimmed.contains(" ")) {
+            return trimmed;
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (upper.endsWith(".US") || upper.contains(".") || upper.contains("-")) {
+            return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
+        }
+        return trimmed;
+    }
 
     private String normalizeMarketScope(String marketScope) {
         String normalized = trimToEmpty(marketScope).toLowerCase(Locale.ROOT);

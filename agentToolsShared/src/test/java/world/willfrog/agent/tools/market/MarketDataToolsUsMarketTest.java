@@ -45,8 +45,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -137,9 +139,10 @@ class MarketDataToolsUsMarketTest {
         assertEquals(Boolean.TRUE, response.get("ok"));
         Map<String, Object> data = dataOf(response);
         Map<String, Object> preview = listOfMaps(data.get("preview_rows")).get(0);
-        assertEquals(1.4, ((Number) preview.get("adjClose")).doubleValue());
-        assertEquals(0.2, ((Number) preview.get("divCash")).doubleValue());
-        assertEquals(1.0, ((Number) preview.get("splitFactor")).doubleValue());
+        assertEquals(1.4, ((Number) preview.get("adj_close")).doubleValue());
+        assertEquals(0.2, ((Number) preview.get("div_cash")).doubleValue());
+        assertEquals(1.0, ((Number) preview.get("split_factor")).doubleValue());
+        assertEquals("raw_ohlc", data.get("price_mode"));
         assertFalse(preview.containsKey("pre_close"));
         assertFalse(preview.containsKey("change"));
         assertFalse(preview.containsKey("pct_chg"));
@@ -187,6 +190,54 @@ class MarketDataToolsUsMarketTest {
         assertEquals("us", captor.getValue().getMarketScope());
         long expected = LocalDate.of(2024, 1, 2).atStartOfDay(ZoneId.of("America/New_York")).toInstant().toEpochMilli();
         assertEquals(expected, captor.getValue().getStartDateTimestamp());
+    }
+
+    @Test
+    void getExchangeAssetDaily_normalizesShareClassAndLowercaseCodes() throws Exception {
+        when(coreService.getAssetDaily(any())).thenReturn(GetAssetDailyResponse.newBuilder()
+                .addItems(AssetDailyItem.newBuilder().setTsCode("BRK-A.US").setTradeDate(1L).build())
+                .build());
+        tools.getExchangeAssetDaily("BRK.A.US", "us_stock", "20240102", "20240103", "", null, null);
+        tools.getExchangeAssetDaily("aapl.us", "us_stock", "20240102", "20240103", "", null, null);
+        ArgumentCaptor<GetAssetDailyRequest> captor = ArgumentCaptor.forClass(GetAssetDailyRequest.class);
+        verify(coreService, times(2)).getAssetDaily(captor.capture());
+        assertEquals("BRK-A.US", captor.getAllValues().get(0).getTsCode());
+        assertEquals("AAPL.US", captor.getAllValues().get(1).getTsCode());
+
+        tools.getExchangeAssetDaily("usdcny.fx", "fx", "20240102", "20240103", "", null, null);
+        ArgumentCaptor<GetFxDailyRequest> fxCaptor = ArgumentCaptor.forClass(GetFxDailyRequest.class);
+        verify(coreService).getFxDaily(fxCaptor.capture());
+        assertEquals("USDCNY.FX", fxCaptor.getValue().getTsCode());
+    }
+
+    @Test
+    void getExchangeAssetDaily_rawAndAdjustedDoNotShareDataset() throws Exception {
+        DatasetWriter datasetWriter = mock(DatasetWriter.class);
+        DatasetRegistry datasetRegistry = mock(DatasetRegistry.class);
+        when(datasetWriter.isEnabled()).thenReturn(true);
+        when(datasetRegistry.isEnabled()).thenReturn(true);
+        when(datasetRegistry.findReusable(eq("us_stock_daily_raw_ohlc"), any(), any(), any(), any()))
+                .thenReturn(Optional.empty());
+        when(datasetRegistry.findReusable(eq("us_stock_daily_adjusted"), any(), any(), any(), any()))
+                .thenReturn(Optional.empty());
+        AgentLlmLocalConfigLoader localConfigLoader = mock(AgentLlmLocalConfigLoader.class);
+        when(localConfigLoader.current()).thenReturn(Optional.empty());
+        MarketDataTools isolated = configure(new MarketDataTools(datasetWriter, datasetRegistry, null,
+                localConfigLoader, new AgentLlmProperties(), objectMapper));
+        ReflectionTestUtils.setField(isolated, "onExchangeAssetCoreService", coreService);
+        when(coreService.getAssetDaily(any())).thenReturn(GetAssetDailyResponse.newBuilder()
+                .addItems(AssetDailyItem.newBuilder().setTsCode("AAPL.US").setTradeDate(1L).setClose(1).build())
+                .build());
+
+        isolated.getExchangeAssetDaily("AAPL.US", "us_stock", "20240102", "20240103", "raw_ohlc", null, null);
+        isolated.getExchangeAssetDaily("AAPL.US", "us_stock", "20240102", "20240103", "adjusted", null, null);
+
+        ArgumentCaptor<GetAssetDailyRequest> captor = ArgumentCaptor.forClass(GetAssetDailyRequest.class);
+        verify(coreService, times(2)).getAssetDaily(captor.capture());
+        assertEquals("raw_ohlc", captor.getAllValues().get(0).getPriceMode());
+        assertEquals("adjusted", captor.getAllValues().get(1).getPriceMode());
+        verify(datasetRegistry).findReusable(eq("us_stock_daily_raw_ohlc"), eq("AAPL.US"), any(), any(), any());
+        verify(datasetRegistry).findReusable(eq("us_stock_daily_adjusted"), eq("AAPL.US"), any(), any(), any());
     }
 
     @Test

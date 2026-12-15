@@ -25,6 +25,7 @@ public final class RoleCapabilityDefaults {
             "getIndexDaily",
             "searchIndex",
             "searchAssetInfo",
+            "getUsMarketNews",
             "getTradingDaysSummary",
             "isTradingDay",
             "getExchangeAssetDaily",
@@ -85,6 +86,7 @@ public final class RoleCapabilityDefaults {
                 ObservabilityTier.BASIC,
                 Map.of(
                         "searchWeb", 30,
+                        "getUsMarketNews", 30,
                         "loadDocument", 80,
                         "queryMarketDb", 0,
                         "executePython", 0,

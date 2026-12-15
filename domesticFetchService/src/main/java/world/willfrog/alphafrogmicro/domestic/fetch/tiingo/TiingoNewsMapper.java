@@ -7,6 +7,8 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.rag.UsMarketNews;
 import world.willfrog.alphafrogmicro.market.persistence.tiingo.TiingoTsCodeNormalizer;
 
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -29,22 +31,29 @@ public final class TiingoNewsMapper {
             return rows;
         }
         for (int i = 0; i < array.size(); i++) {
-            JSONObject obj = array.getJSONObject(i);
-            Long id = obj.getLong("id");
-            if (id == null) {
-                continue;
+            try {
+                JSONObject obj = array.getJSONObject(i);
+                if (obj == null) {
+                    continue;
+                }
+                Long id = obj.getLong("id");
+                if (id == null) {
+                    continue;
+                }
+                UsMarketNews news = new UsMarketNews();
+                news.setTiingoId(id);
+                news.setTitle(obj.getString("title"));
+                news.setUrl(obj.getString("url"));
+                news.setDescription(obj.getString("description"));
+                news.setSource(obj.getString("source"));
+                news.setTickersJson(JSON.toJSONString(uppercaseTickers(obj.getJSONArray("tickers"))));
+                news.setTagsJson(JSON.toJSONString(uppercaseTags(obj.getJSONArray("tags"))));
+                news.setPublishedDate(parseInstant(obj.getString("publishedDate")));
+                news.setCrawlDate(parseInstant(obj.getString("crawlDate")));
+                rows.add(news);
+            } catch (RuntimeException ignored) {
+                // 单条坏数据不影响整页其余新闻入库。
             }
-            UsMarketNews news = new UsMarketNews();
-            news.setTiingoId(id);
-            news.setTitle(obj.getString("title"));
-            news.setUrl(obj.getString("url"));
-            news.setDescription(obj.getString("description"));
-            news.setSource(obj.getString("source"));
-            news.setTickersJson(JSON.toJSONString(uppercaseTickers(obj.getJSONArray("tickers"))));
-            news.setTagsJson(JSON.toJSONString(uppercaseTags(obj.getJSONArray("tags"))));
-            news.setPublishedDate(parseInstant(obj.getString("publishedDate")));
-            news.setCrawlDate(parseInstant(obj.getString("crawlDate")));
-            rows.add(news);
         }
         return rows;
     }
@@ -84,12 +93,23 @@ public final class TiingoNewsMapper {
             return null;
         }
         String value = raw.trim();
-        if (value.endsWith("Z") || value.contains("+")) {
+        try {
+            return OffsetDateTime.parse(value).toInstant();
+        } catch (DateTimeParseException ignored) {
+            // 无偏移或纯日期走下面分支。
+        }
+        try {
             return Instant.parse(value);
+        } catch (DateTimeParseException ignored) {
+            // 无时区的本地时间或纯日期。
         }
-        if (value.contains("T")) {
-            return Instant.parse(value + "Z");
+        try {
+            if (value.contains("T")) {
+                return Instant.parse(value + "Z");
+            }
+            return Instant.parse(value + "T00:00:00Z");
+        } catch (DateTimeParseException ignored) {
+            return null;
         }
-        return Instant.parse(value + "T00:00:00Z");
     }
 }

@@ -17,6 +17,7 @@ import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundService;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticListedAssetService;
 import world.willfrog.alphafrogmicro.domestic.idl.ListedAssetAdjFactorRequest;
 import world.willfrog.alphafrogmicro.domestic.idl.ListedAssetAdjFactorResponse;
+import world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer;
 
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -69,10 +70,13 @@ final class MarketDataFundEtfTools {
     }
 
     String getOffExchangeAssetDaily(String tsCode, String startDate, String endDate, String includeDataset) {
-        String normalizedTsCode = support.nvl(tsCode).trim();
+        String trimmedTsCode = support.nvl(tsCode).trim();
+        boolean usFund = trimmedTsCode.toUpperCase(Locale.ROOT).endsWith(".US");
+        String normalizedTsCode = usFund
+                ? TiingoTsCodeNormalizer.normalizeUsEquity(trimmedTsCode)
+                : trimmedTsCode;
         String normalizedStart = support.compactDate(startDate);
         String normalizedEnd = support.compactDate(endDate);
-        boolean usFund = normalizedTsCode.toUpperCase(Locale.ROOT).endsWith(".US");
         long startMs = usFund
                 ? support.convertToMsTimestamp(normalizedStart, ZONE_NEW_YORK)
                 : support.convertToMsTimestamp(normalizedStart);
@@ -98,13 +102,15 @@ final class MarketDataFundEtfTools {
         }
         try {
             if (datasetMode && datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
+                String datasetKind = usFund ? "us_fund_nav" : "fund_nav";
                 var reused = datasetRegistry.findReusable(
-                        "fund_nav", normalizedTsCode, normalizedStart, normalizedEnd, FUND_NAV_DATASET_HEADERS);
+                        datasetKind, normalizedTsCode, normalizedStart, normalizedEnd, FUND_NAV_DATASET_HEADERS);
                 if (reused.isPresent()) {
-                    return support.ok("getOffExchangeAssetDaily", withOffExchangeAsset(
-                            support.datasetDataFromMeta(
-                                    normalizedTsCode, normalizedStart, normalizedEnd,
-                                    FUND_NAV_DATASET_HEADERS, reused.get())));
+                    Map<String, Object> reusedData = support.datasetDataFromMeta(
+                            normalizedTsCode, normalizedStart, normalizedEnd,
+                            FUND_NAV_DATASET_HEADERS, reused.get());
+                    reusedData.put("asset_type", usFund ? "us_fund" : "off_exchange_fund");
+                    return support.ok("getOffExchangeAssetDaily", reusedData);
                 }
             }
             if (usFund) {
@@ -175,7 +181,7 @@ final class MarketDataFundEtfTools {
         if (datasetMode && datasetWriter.isEnabled()) {
             String runId = AgentContext.getRunId();
             String prefix = (runId != null ? runId : "shared") + "-fundnav";
-            String datasetId = datasetWriter.writeDataset("fund_nav", prefix, tsCode, start, end,
+            String datasetId = datasetWriter.writeDataset("us_fund_nav", prefix, tsCode, start, end,
                     response.getItemsList(), FUND_NAV_DATASET_HEADERS, item -> Arrays.asList(
                             item.getTsCode(),
                             item.getNavDate(),
@@ -183,7 +189,7 @@ final class MarketDataFundEtfTools {
                             item.hasAccumNav() ? item.getAccumNav() : null,
                             usFundAdjNav(item)));
             if (datasetRegistry.isEnabled()) {
-                datasetRegistry.registerDataset("fund_nav", tsCode, start, end,
+                datasetRegistry.registerDataset("us_fund_nav", tsCode, start, end,
                         FUND_NAV_DATASET_HEADERS, datasetId, response.getItemsCount());
             }
             Map<String, Object> data = support.datasetData(
@@ -214,6 +220,7 @@ final class MarketDataFundEtfTools {
         List<Map<String, Object>> rows = new ArrayList<>();
         for (FundNavItem item : items) {
             Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ts_code", item.getTsCode());
             row.put("nav_date", item.getNavDate());
             row.put("unit_nav", item.hasUnitNav() ? item.getUnitNav() : null);
             row.put("accum_nav", item.hasAccumNav() ? item.getAccumNav() : null);
@@ -224,10 +231,7 @@ final class MarketDataFundEtfTools {
     }
 
     private static Double usFundAdjNav(FundNavItem item) {
-        if (item.hasAdjNav()) {
-            return item.getAdjNav();
-        }
-        return item.hasUnitNav() ? item.getUnitNav() : null;
+        return item.hasAdjNav() ? item.getAdjNav() : null;
     }
 
     /**

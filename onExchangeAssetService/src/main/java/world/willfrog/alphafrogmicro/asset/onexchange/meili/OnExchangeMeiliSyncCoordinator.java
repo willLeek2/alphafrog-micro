@@ -284,16 +284,26 @@ public class OnExchangeMeiliSyncCoordinator {
      * 触发 {@code us_stocks} 全量同步。正在同步、Meili 未启用或索引不可用时返回 false。
      * 采集写库后的 RPC 与启动、定时任务共用本方法，内部用 {@code isSyncing()} 避免重叠。
      */
+    public record SyncTriggerResult(boolean accepted, String reason) {
+    }
+
     public boolean triggerUsStocksFullSync() {
+        return triggerUsStocksFullSyncDetailed().accepted();
+    }
+
+    public SyncTriggerResult triggerUsStocksFullSyncDetailed() {
         if (!meiliClientProvider.enabled()) {
-            return false;
+            return new SyncTriggerResult(false, "meili is not enabled");
         }
         if (usStockSyncService == null) {
             initializeUsStocksIndex();
         }
         MeiliSearchDataSyncService syncService = usStockSyncService;
-        if (syncService == null || syncService.isSyncing()) {
-            return false;
+        if (syncService == null) {
+            return new SyncTriggerResult(false, "us_stocks index is unavailable");
+        }
+        if (syncService.isSyncing()) {
+            return new SyncTriggerResult(false, "us_stocks sync is already running");
         }
         try {
             int totalCount = usStockInfoDao.getCount();
@@ -302,10 +312,11 @@ public class OnExchangeMeiliSyncCoordinator {
             syncService.asyncFullSync(fetchFunction,
                             OnExchangeMeiliSyncCoordinator::convertUsStockToMeiliDocument, totalCount)
                     .thenAccept(result -> logSyncResult(US_STOCK_INDEX, result));
-            return true;
+            return new SyncTriggerResult(true, "");
         } catch (Exception e) {
             log.error("[{}] 触发全量同步失败: {}", US_STOCK_INDEX, e.getMessage(), e);
-            return false;
+            String message = e.getMessage() == null ? "us_stocks sync failed" : e.getMessage();
+            return new SyncTriggerResult(false, message);
         }
     }
 

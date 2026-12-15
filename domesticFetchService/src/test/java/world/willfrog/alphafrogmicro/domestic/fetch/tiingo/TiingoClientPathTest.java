@@ -29,6 +29,41 @@ class TiingoClientPathTest {
             assertEquals("/tiingo/daily/BRK-A/prices", request.getRequestUrl().encodedPath());
             assertEquals("Token secret-token", request.getHeader("Authorization"));
             assertTrue(request.getRequestUrl().queryParameter("startDate").equals("2024-07-03"));
+            assertEquals("daily", request.getRequestUrl().queryParameter("resampleFreq"));
+        }
+    }
+
+    @Test
+    void corporateActionsUseOfficialBatchAndTickerPaths() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(200).setBody("[]"));
+            server.enqueue(new MockResponse().setResponseCode(200).setBody("[]"));
+            server.enqueue(new MockResponse().setResponseCode(200).setBody("[]"));
+            server.enqueue(new MockResponse().setResponseCode(200).setBody("[]"));
+            server.start();
+            TiingoSettings settings = TiingoTestSupport.settings("secret-token", server);
+            TiingoClient client = new TiingoClient(
+                    TiingoTestSupport.restClient(server),
+                    settings,
+                    TiingoTestSupport.limiter(TiingoTestSupport.clock("2024-07-03T20:15:00Z")));
+            LocalDate day = LocalDate.of(2024, 7, 3);
+            client.getSplitsByExDate(day, null);
+            client.getDistributionsByExDate(day, null);
+            client.getTickerSplits("AAPL", day, day, null);
+            client.getTickerDistributions("AAPL", day, day, null);
+            RecordedRequest splits = server.takeRequest();
+            RecordedRequest distributions = server.takeRequest();
+            RecordedRequest tickerSplits = server.takeRequest();
+            RecordedRequest tickerDist = server.takeRequest();
+            assertEquals("/tiingo/corporate-actions/splits", splits.getRequestUrl().encodedPath());
+            assertEquals("2024-07-03", splits.getRequestUrl().queryParameter("exDate"));
+            assertEquals("/tiingo/corporate-actions/distributions", distributions.getRequestUrl().encodedPath());
+            assertEquals("2024-07-03", distributions.getRequestUrl().queryParameter("exDate"));
+            assertEquals("/tiingo/corporate-actions/AAPL/splits", tickerSplits.getRequestUrl().encodedPath());
+            assertEquals("2024-07-03", tickerSplits.getRequestUrl().queryParameter("startExDate"));
+            assertEquals("2024-07-03", tickerSplits.getRequestUrl().queryParameter("endExDate"));
+            assertEquals("/tiingo/corporate-actions/AAPL/distributions", tickerDist.getRequestUrl().encodedPath());
+            assertEquals("2024-07-03", tickerDist.getRequestUrl().queryParameter("startExDate"));
         }
     }
 }

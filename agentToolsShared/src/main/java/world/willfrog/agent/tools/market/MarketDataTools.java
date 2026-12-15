@@ -48,6 +48,7 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMemberItem;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersResponse;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
+import world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer;
 import world.willfrog.alphafrogmicro.domestic.idl.*;
 
 import java.io.BufferedReader;
@@ -679,7 +680,7 @@ public class MarketDataTools {
                     }
                 }
                 case "us_stock" -> {
-                    if (!searchedUsStockViaStockType) {
+                    if (includesUsMarket(scope) && !searchedUsStockViaStockType) {
                         mergeSearchItems(items, partialErrors, query, "us_stock", searchUsStockSingle(query));
                     }
                 }
@@ -1056,7 +1057,7 @@ public class MarketDataTools {
         try {
             SearchAssetsResponse response = onExchangeAssetCoreService.searchAssets(
                     SearchAssetsRequest.newBuilder()
-                            .setQuery(nvl(query))
+                            .setQuery(normalizeUsSearchQuery(query))
                             .setMarketScope("us")
                             .addAssetTypes("stock")
                             .setLimit(20)
@@ -1086,7 +1087,7 @@ public class MarketDataTools {
         try {
             FundSearchResponse response = offExchangeAssetService.searchFunds(
                     FundSearchRequest.newBuilder()
-                            .setQuery(nvl(query))
+                            .setQuery(normalizeUsSearchQuery(query))
                             .setMarketScope("us")
                             .build());
             if (response.getItemsCount() <= 0) {
@@ -1147,12 +1148,13 @@ public class MarketDataTools {
         long successCount = results.stream().filter(it -> Boolean.TRUE.equals(it.get("ok"))).count();
         String normalizedStart = compactDate(startDateStr);
         String normalizedEnd = compactDate(endDateStr);
-        String datasetKind = coreDailyDatasetKind(assetType);
+        String datasetKind = coreDailyDatasetKind(assetType, priceMode);
         List<String> headers = coreDailyHeaders(assetType);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("mode", "batch");
         data.put("ts_codes", tsCodes);
         data.put("asset_type", assetType);
+        putUsPriceMode(data, assetType, priceMode);
         data.put("start_date", normalizedStart);
         data.put("end_date", normalizedEnd);
         data.put("results", results);
@@ -1170,7 +1172,7 @@ public class MarketDataTools {
         if (onExchangeAssetCoreService == null) {
             return serviceUnavailable("getExchangeAssetDaily", "OnExchangeAssetCoreService is not available yet");
         }
-        String normalizedTsCode = nvl(tsCode).trim();
+        String normalizedTsCode = normalizeTsCodeForType(nvl(tsCode).trim(), assetType);
         String normalizedStart = compactDate(startDateStr);
         String normalizedEnd = compactDate(endDateStr);
         ZoneId zone = coreDailyZone(assetType);
@@ -1185,12 +1187,13 @@ public class MarketDataTools {
             ));
         }
         List<String> headers = coreDailyHeaders(assetType);
-        String datasetKind = coreDailyDatasetKind(assetType);
+        String datasetKind = coreDailyDatasetKind(assetType, priceMode);
         try {
             if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
                 return datasetRegistry.findReusable(datasetKind, normalizedTsCode, normalizedStart, normalizedEnd, headers)
-                        .map(meta -> ok("getExchangeAssetDaily", datasetDataFromMeta(
-                                normalizedTsCode, normalizedStart, normalizedEnd, headers, meta)))
+                        .map(meta -> ok("getExchangeAssetDaily", withUsPriceMode(
+                                datasetDataFromMeta(normalizedTsCode, normalizedStart, normalizedEnd, headers, meta),
+                                assetType, priceMode)))
                         .orElseGet(() -> fetchCoreAssetDailyFromService(
                                 normalizedTsCode, assetType, normalizedStart, normalizedEnd,
                                 startDate, endDate, priceMode, headers, datasetKind));
@@ -1284,8 +1287,7 @@ public class MarketDataTools {
             String source = datasetId == null || datasetId.isBlank() ? "inline" : "created";
             Map<String, Object> data = datasetData(
                     tsCode, startDateStr, endDateStr, headers, nvl(datasetId), rowCount, source, false, previewRows);
-            data.put("asset_type", assetType);
-            return ok("getExchangeAssetDaily", data);
+            return ok("getExchangeAssetDaily", withUsPriceMode(data, assetType, priceMode));
         } catch (ModelSendBlockedException blocked) {
             throw blocked;
         } catch (Exception e) {
@@ -1338,9 +1340,9 @@ public class MarketDataTools {
             row.put("low", item.hasLow() ? item.getLow() : null);
             row.put("close", item.hasClose() ? item.getClose() : null);
             row.put("vol", item.hasVol() ? item.getVol() : null);
-            row.put("adjClose", item.hasAdjClose() ? item.getAdjClose() : null);
-            row.put("divCash", item.hasDivCash() ? item.getDivCash() : null);
-            row.put("splitFactor", item.hasSplitFactor() ? item.getSplitFactor() : null);
+            row.put("adj_close", item.hasAdjClose() ? item.getAdjClose() : null);
+            row.put("div_cash", item.hasDivCash() ? item.getDivCash() : null);
+            row.put("split_factor", item.hasSplitFactor() ? item.getSplitFactor() : null);
             rows.add(row);
         }
         return rows;
@@ -1401,12 +1403,71 @@ public class MarketDataTools {
     }
 
     private static String coreDailyDatasetKind(String assetType) {
+        return coreDailyDatasetKind(assetType, null);
+    }
+
+    private static String coreDailyDatasetKind(String assetType, String priceMode) {
+        if ("us_stock".equals(assetType)) {
+            return "us_stock_daily_" + effectiveUsPriceMode(priceMode);
+        }
         return switch (assetType) {
-            case "us_stock" -> "us_stock_daily";
             case "fx" -> "fx_daily";
             case "crypto" -> "crypto_daily";
             default -> assetType + "_daily";
         };
+    }
+
+    private static String effectiveUsPriceMode(String priceMode) {
+        return priceMode == null || priceMode.isBlank() ? "raw_ohlc" : priceMode;
+    }
+
+    private static String usPriceModeLabel(String priceMode) {
+        return "adjusted".equals(priceMode) ? "CRSP 复权开高低收" : "未复权开高低收";
+    }
+
+    private static Map<String, Object> withUsPriceMode(Map<String, Object> data, String assetType, String priceMode) {
+        data.put("asset_type", assetType);
+        putUsPriceMode(data, assetType, priceMode);
+        return data;
+    }
+
+    private static void putUsPriceMode(Map<String, Object> data, String assetType, String priceMode) {
+        if (!"us_stock".equals(assetType) || data == null) {
+            return;
+        }
+        String mode = effectiveUsPriceMode(priceMode);
+        data.put("price_mode", mode);
+        data.put("price_mode_label", usPriceModeLabel(mode));
+    }
+
+    private String normalizeTsCodeForType(String raw, String assetType) {
+        if (raw == null || raw.isBlank()) {
+            return raw == null ? "" : raw;
+        }
+        return switch (nvl(assetType)) {
+            case "fx" -> TiingoTsCodeNormalizer.normalizeFx(raw);
+            case "crypto" -> TiingoTsCodeNormalizer.normalizeCrypto(raw);
+            case "us_stock", "us_fund" -> TiingoTsCodeNormalizer.normalizeUsEquity(raw);
+            default -> raw;
+        };
+    }
+
+    private String normalizeUsSearchQuery(String query) {
+        String trimmed = nvl(query).trim();
+        if (trimmed.isEmpty() || trimmed.contains(" ")) {
+            return trimmed;
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (upper.endsWith(".FX")) {
+            return TiingoTsCodeNormalizer.normalizeFx(trimmed);
+        }
+        if (upper.endsWith(".CRYPTO")) {
+            return TiingoTsCodeNormalizer.normalizeCrypto(trimmed);
+        }
+        if (upper.endsWith(".US") || upper.contains(".") || upper.contains("-")) {
+            return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
+        }
+        return trimmed;
     }
 
     private static List<String> coreDailyHeaders(String assetType) {

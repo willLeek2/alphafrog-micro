@@ -21,6 +21,7 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundNav;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfShareSize;
 import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.TiingoTsCodeNormalizer;
 
 import java.sql.SQLException;
 import java.time.LocalDate;
@@ -160,7 +161,7 @@ public class FundQueryServiceImpl implements FundQueryService {
     @Override
     public List<UsFundInfo> findUsFundInfoByTsCode(String tsCode) {
         try {
-            UsFundInfo row = usFundInfoDao.getByTsCode(tsCode);
+            UsFundInfo row = lookupUsFund(tsCode);
             return row == null ? List.of() : List.of(row);
         } catch (DataAccessException e) {
             if (isMissingTable(e)) {
@@ -184,7 +185,10 @@ public class FundQueryServiceImpl implements FundQueryService {
                 Index index = meiliClientProvider.getClient().index(US_FUND_INDEX);
                 SearchResult searchResult = (SearchResult) index.search(
                         SearchRequest.builder().q(normalizedQuery).limit(MEILI_SEARCH_LIMIT).build());
-                return toUsFundInfosFromMeiliHits(searchResult.getHits(), pageLimit);
+                List<UsFundInfo> meiliHits = toUsFundInfosFromMeiliHits(searchResult.getHits(), pageLimit);
+                if (meiliHits != null && !meiliHits.isEmpty()) {
+                    return meiliHits;
+                }
             } catch (Exception e) {
                 log.warn("MeiliSearch query failed for us fund search query={}, fall back to exact DB match",
                         normalizedQuery, e);
@@ -192,7 +196,7 @@ public class FundQueryServiceImpl implements FundQueryService {
         }
 
         try {
-            UsFundInfo row = usFundInfoDao.getByTsCode(normalizedQuery);
+            UsFundInfo row = lookupUsFund(normalizedQuery);
             return row == null ? List.of() : List.of(row);
         } catch (DataAccessException e) {
             if (isMissingTable(e)) {
@@ -205,10 +209,11 @@ public class FundQueryServiceImpl implements FundQueryService {
 
     @Override
     public List<UsFundNav> getUsFundNavs(String tsCode, long startDate, long endDate) {
+        String normalized = normalizeUsFundTsCode(tsCode);
         LocalDate start = MarketDateMillis.toNewYorkLocalDate(startDate);
         LocalDate end = MarketDateMillis.toNewYorkLocalDate(endDate);
         try {
-            List<UsFundNav> rows = usFundNavDao.getByTsCodeAndDateRange(tsCode, start, end);
+            List<UsFundNav> rows = usFundNavDao.getByTsCodeAndDateRange(normalized, start, end);
             return rows == null ? List.of() : rows;
         } catch (DataAccessException e) {
             if (isMissingTable(e)) {
@@ -217,6 +222,36 @@ public class FundQueryServiceImpl implements FundQueryService {
             }
             throw e;
         }
+    }
+
+    private UsFundInfo lookupUsFund(String raw) {
+        String normalized = normalizeUsFundTsCode(raw);
+        UsFundInfo row = usFundInfoDao.getByTsCode(normalized);
+        if (row != null) {
+            return row;
+        }
+        if (!normalized.equals(raw) && raw != null && !raw.isBlank()) {
+            row = usFundInfoDao.getByTsCode(raw.trim());
+            if (row != null) {
+                return row;
+            }
+        }
+        String ticker = TiingoTsCodeNormalizer.toTiingoUsTicker(normalized);
+        row = usFundInfoDao.getByTicker(ticker);
+        if (row != null) {
+            return row;
+        }
+        if (raw != null && !raw.isBlank() && !raw.equals(ticker)) {
+            return usFundInfoDao.getByTicker(raw.trim());
+        }
+        return null;
+    }
+
+    private static String normalizeUsFundTsCode(String tsCode) {
+        if (tsCode == null || tsCode.isBlank()) {
+            return tsCode == null ? "" : tsCode.trim();
+        }
+        return TiingoTsCodeNormalizer.normalizeUsEquity(tsCode);
     }
 
     // ========== MeiliSearch / 数据库兜底 ==========

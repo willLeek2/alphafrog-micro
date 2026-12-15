@@ -38,6 +38,10 @@ public class TiingoCursorStore {
         return "news:crawlDate";
     }
 
+    public static String spyCalendarKey() {
+        return "calendar:SPY.US";
+    }
+
     public Optional<LocalDate> getDailyDate(String tsCode) {
         return getDate(dailyKey(tsCode));
     }
@@ -60,6 +64,14 @@ public class TiingoCursorStore {
 
     public void saveMeta(String tsCode, LocalDate completedOn) {
         saveDate(metaKey(tsCode), completedOn);
+    }
+
+    public Optional<LocalDate> getSpyCalendarDate() {
+        return getDate(spyCalendarKey());
+    }
+
+    public void saveSpyCalendar(LocalDate segmentEnd) {
+        saveDate(spyCalendarKey(), segmentEnd);
     }
 
     public Optional<Instant> getNewsCrawlDate() {

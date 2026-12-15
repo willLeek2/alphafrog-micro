@@ -20,11 +20,13 @@ import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStoc
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStockInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.rag.UsMarketNewsDao;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundInfo;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.calendar.TradeCalendar;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.rag.UsMarketNews;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
@@ -74,11 +76,16 @@ class TiingoUsMarketFetchJobTest {
             assertTrue(fx.stockDailies.stream().anyMatch(d ->
                     "ZERO.US".equals(d.getTsCode()) && d.getVolume() != null && d.getVolume() == 0L));
 
-            List<String> paths = takePaths(server);
-            assertTrue(paths.stream().anyMatch(p -> p.contains("/tiingo/daily/BRK-A/prices")));
-            assertFalse(paths.stream().anyMatch(p -> p.equals("/tiingo/daily/AAPL")
-                    || p.equals("/tiingo/daily/ZERO")
-                    || p.equals("/tiingo/daily/BRK-A")));
+            List<String> urls = takeUrls(server);
+            assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/daily/BRK-A/prices")));
+            assertFalse(urls.stream().anyMatch(u -> u.contains("/tiingo/daily/AAPL?") && !u.contains("/prices")));
+            assertFalse(urls.stream().anyMatch(u -> u.contains("/tiingo/daily/OLD/prices")));
+            long aaplToday = urls.stream()
+                    .filter(u -> u.contains("/tiingo/daily/AAPL/prices")
+                            && u.contains("startDate=2024-07-03")
+                            && u.contains("endDate=2024-07-03"))
+                    .count();
+            assertEquals(1, aaplToday);
             verify(fx.fxDailyDao, never()).upsert(any());
             verify(fx.corpDao, never()).upsert(any());
         }
@@ -121,6 +128,97 @@ class TiingoUsMarketFetchJobTest {
                     && u.contains("startDate=2010-01-01")
                     && u.contains("endDate=2014-12-31")));
             assertEquals("2019-12-31", fx.cursorDao.snapshot().get("daily:AAPL.US"));
+            long aaplPriceCalls = urls.stream().filter(u -> u.contains("/tiingo/daily/AAPL/prices")).count();
+            assertEquals(1, aaplPriceCalls);
+        }
+    }
+
+    @Test
+    void inactiveZipRowIsWrittenToInfoButNotFetched() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(dispatcher(403, 404));
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.job.runWindow1(new TiingoFetchParams(LocalDate.of(2024, 7, 3), LocalDate.of(2024, 7, 3), null));
+            assertTrue(fx.stockInfos.stream().anyMatch(s -> "OLD.US".equals(s.getTsCode())));
+            List<String> urls = takeUrls(server);
+            assertFalse(urls.stream().anyMatch(u -> u.contains("/tiingo/daily/OLD/prices")));
+        }
+    }
+
+    @Test
+    void spyCalendarDoesNotWriteFailedSegmentAsClosed() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getRequestUrl().encodedPath();
+                    String full = request.getRequestUrl().toString();
+                    if (path.contains("supported_tickers")) {
+                        okio.Buffer body = new okio.Buffer();
+                        body.write(TiingoTestSupport.zipCsv(TiingoTestSupport.sampleUniverseCsv()));
+                        return new MockResponse().setResponseCode(200).setBody(body);
+                    }
+                    if (path.contains("/tiingo/daily/SPY/prices") && full.contains("startDate=2010-01-01")) {
+                        return json(TiingoTestSupport.spyBarsCoveringHolidays());
+                    }
+                    if (path.contains("/tiingo/daily/SPY/prices")) {
+                        return new MockResponse().setResponseCode(429).setBody("[]");
+                    }
+                    if (path.contains("/tiingo/daily/") && path.endsWith("/prices")) {
+                        return json(TiingoTestSupport.dailyBar("2024-07-03", 100));
+                    }
+                    return new MockResponse().setResponseCode(404).setBody("missing");
+                }
+            });
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.job.runWindow1(new TiingoFetchParams(
+                    LocalDate.of(2010, 1, 1), LocalDate.of(2019, 12, 31), "SPY.US"));
+            assertFalse(fx.calendars.isEmpty());
+            assertTrue(fx.calendars.stream().allMatch(row -> {
+                java.time.Instant instant = java.time.Instant.ofEpochMilli(row.getCalDateTimestamp());
+                java.time.LocalDate date = instant.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate();
+                return !date.isAfter(LocalDate.of(2014, 12, 31));
+            }));
+            assertEquals("2014-12-31", fx.cursorDao.snapshot().get("calendar:SPY.US"));
+        }
+    }
+
+    @Test
+    void newsFullFifteenPagesDoesNotAdvanceCursor() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getRequestUrl().encodedPath();
+                    if (path.contains("supported_tickers")) {
+                        okio.Buffer body = new okio.Buffer();
+                        body.write(TiingoTestSupport.zipCsv(TiingoTestSupport.sampleUniverseCsv()));
+                        return new MockResponse().setResponseCode(200).setBody(body);
+                    }
+                    if (path.equals("/tiingo/news")) {
+                        return json(newsPage(TiingoUsMarketFetchJob.NEWS_PAGE_LIMIT, "2024-02-01T00:00:00.000Z"));
+                    }
+                    if (path.contains("/tiingo/fx/") || path.contains("/tiingo/corporate-actions/")
+                            || path.contains("/tiingo/crypto/prices") || path.contains("/tiingo/daily/")) {
+                        return json("[]");
+                    }
+                    return new MockResponse().setResponseCode(404).setBody("missing");
+                }
+            });
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+            fx.cursorDao.upsert("news:crawlDate", "2024-01-01T00:00:00Z");
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+            assertEquals("2024-01-01T00:00:00Z", fx.cursorDao.snapshot().get("news:crawlDate"));
+            List<String> urls = takeUrls(server);
+            assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/news") && u.contains("startDate=")));
         }
     }
 
@@ -137,9 +235,171 @@ class TiingoUsMarketFetchJobTest {
             assertTrue(fx.news.get(0).getTickersJson().contains("BRK-A"));
             assertTrue(fx.news.get(0).getTickersJson().contains("AAPL"));
             assertEquals("2024-01-01T12:05:00Z", fx.cursorDao.snapshot().get("news:crawlDate"));
+            List<String> newsUrls = takeUrls(server);
+            assertTrue(newsUrls.stream().anyMatch(u -> u.contains("/tiingo/news")));
             verify(fx.fxDailyDao, never()).upsert(any());
             verify(fx.corpDao, never()).upsert(any());
         }
+    }
+
+    @Test
+    void hourBudgetSleepsThenContinuesRemainingTickers() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(dispatcher(403, 404));
+            server.start();
+            java.util.concurrent.atomic.AtomicReference<java.time.Instant> now =
+                    new java.util.concurrent.atomic.AtomicReference<>(
+                            java.time.Instant.parse("2024-07-03T20:20:00-04:00"));
+            Clock clock = new Clock() {
+                @Override
+                public java.time.ZoneId getZone() {
+                    return TiingoTestSupport.NY;
+                }
+
+                @Override
+                public Clock withZone(java.time.ZoneId zone) {
+                    return this;
+                }
+
+                @Override
+                public java.time.Instant instant() {
+                    return now.get();
+                }
+            };
+            java.util.concurrent.atomic.AtomicInteger sleeps = new java.util.concurrent.atomic.AtomicInteger();
+            TiingoRateLimiter limiter = new TiingoRateLimiter(null, clock, duration -> {
+                sleeps.incrementAndGet();
+                now.set(now.get().plus(duration));
+            }, 3, 85000, TiingoRateLimiter.DAILY_BYTE_CAP, TiingoRateLimiter.MONTHLY_BYTE_CAP);
+            Fixture fx = fixture(server, "token", clock, limiter);
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.job.runWindow1(new TiingoFetchParams(LocalDate.of(2024, 7, 3), LocalDate.of(2024, 7, 3), null));
+            assertTrue(sleeps.get() >= 1);
+            List<String> codes = fx.stockDailies.stream().map(UsStockDaily::getTsCode).toList();
+            assertTrue(codes.contains("AAPL.US"));
+            assertTrue(codes.contains("SPY.US"));
+            assertTrue(codes.contains("BRK-A.US"));
+            assertTrue(codes.contains("ZERO.US"));
+        }
+    }
+
+    @Test
+    void emptyFundNavDoesNotAdvanceCursorSoNextWindowRetriesSameDay() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(emptyPriceDispatcher());
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            UsFundInfo fund = new UsFundInfo();
+            fund.setTsCode("VFINX.US");
+            fund.setTicker("VFINX");
+            fund.setIsActive(true);
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenAnswer(inv ->
+                    ((Integer) inv.getArgument(0)) == 0 ? List.of(fund) : List.of());
+            fx.job.runWindow2(new TiingoFetchParams(LocalDate.of(2024, 7, 4), LocalDate.of(2024, 7, 4), "VFINX.US"));
+            assertFalse(fx.cursorDao.snapshot().containsKey("nav:VFINX.US"));
+            fx.job.runWindow2(new TiingoFetchParams(LocalDate.of(2024, 7, 4), LocalDate.of(2024, 7, 4), "VFINX.US"));
+            List<String> urls = takeUrls(server);
+            long fundCalls = urls.stream().filter(u -> u.contains("/tiingo/daily/VFINX/prices")).count();
+            assertEquals(2, fundCalls);
+        }
+    }
+
+    @Test
+    void emptyStockFxCryptoDoNotAdvanceCursors() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(emptyPriceDispatcher());
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.job.runWindow1(new TiingoFetchParams(LocalDate.of(2024, 7, 3), LocalDate.of(2024, 7, 3), "AAPL.US"));
+            assertFalse(fx.cursorDao.snapshot().containsKey("daily:AAPL.US"));
+
+            Fixture fx2 = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            when(fx2.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+            fx2.probe.refresh();
+            fx2.job.runWindow2(new TiingoFetchParams(LocalDate.of(2024, 7, 4), LocalDate.of(2024, 7, 4), null));
+            assertFalse(fx2.cursorDao.snapshot().containsKey("daily:USDCNY.FX"));
+            assertFalse(fx2.cursorDao.snapshot().containsKey("daily:BTCUSD.CRYPTO"));
+        }
+    }
+
+    @Test
+    void deferredTickerIsRetriedAfterNextWindowClearsMark() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            java.util.concurrent.atomic.AtomicInteger aaplPrices = new java.util.concurrent.atomic.AtomicInteger();
+            server.setDispatcher(new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getRequestUrl().encodedPath();
+                    if (path.contains("supported_tickers")) {
+                        Buffer body = new Buffer();
+                        body.write(TiingoTestSupport.zipCsv(TiingoTestSupport.sampleUniverseCsv()));
+                        return new MockResponse().setResponseCode(200).setBody(body);
+                    }
+                    if (path.contains("/tiingo/daily/AAPL/prices")) {
+                        aaplPrices.incrementAndGet();
+                        return new MockResponse().setResponseCode(429).setBody("slow");
+                    }
+                    if (path.contains("/tiingo/daily/SPY/prices")) {
+                        return json(TiingoTestSupport.spyBarsCoveringHolidays());
+                    }
+                    if (path.contains("/tiingo/daily/") && path.endsWith("/prices")) {
+                        return json(TiingoTestSupport.dailyBar("2024-07-03", 100));
+                    }
+                    return new MockResponse().setResponseCode(404).setBody("missing");
+                }
+            });
+            server.start();
+            Clock clock = TiingoTestSupport.clock("2024-07-03T20:20:00-04:00");
+            Fixture fx = fixture(server, "token", clock);
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            Instant hardStop = TiingoWindowDeadlines.hardStop(clock, TiingoWindow.WINDOW1);
+            fx.retryPolicy.markDeferred("AAPL");
+            fx.job.runWindow1(new TiingoFetchParams(LocalDate.of(2024, 7, 3), LocalDate.of(2024, 7, 3), "AAPL.US"));
+            assertTrue(aaplPrices.get() >= 1);
+            assertTrue(hardStop.isAfter(clock.instant()));
+        }
+    }
+
+    private static Dispatcher emptyPriceDispatcher() {
+        return new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+                String path = request.getRequestUrl().encodedPath();
+                String full = request.getRequestUrl().toString();
+                if (path.contains("supported_tickers")) {
+                    Buffer body = new Buffer();
+                    body.write(TiingoTestSupport.zipCsv(TiingoTestSupport.sampleUniverseCsv()));
+                    return new MockResponse().setResponseCode(200).setBody(body);
+                }
+                if (path.contains("/tiingo/fx/usdcny/prices") && full.contains("2020-01-02")) {
+                    return new MockResponse().setResponseCode(200).setBody("[]");
+                }
+                if (path.contains("/tiingo/corporate-actions/splits") && full.contains("2020-08-31")) {
+                    return new MockResponse().setResponseCode(404).setBody("[]");
+                }
+                if (path.contains("/tiingo/daily/SPY/prices") && full.contains("startDate=2010-01-01")) {
+                    return json(TiingoTestSupport.spyBarsCoveringHolidays());
+                }
+                if (path.contains("/tiingo/daily/") && path.endsWith("/prices")) {
+                    return json("[]");
+                }
+                if (path.equals("/tiingo/news")) {
+                    return json("""
+                            [{"id":11,"title":"t","url":"u","description":"d","source":"reuters.com",
+                              "tickers":["aapl"],"tags":[],
+                              "publishedDate":"2024-01-01T12:00:00.000Z","crawlDate":"2024-01-01T12:05:00.000Z"}]
+                            """);
+                }
+                if (path.contains("/tiingo/fx/") || path.contains("/tiingo/crypto/prices")) {
+                    return json("[]");
+                }
+                return new MockResponse().setResponseCode(404).setBody("missing " + path);
+            }
+        };
     }
 
     private static Dispatcher dispatcher(int fxStatus, int splitsStatus) {
@@ -210,8 +470,11 @@ class TiingoUsMarketFetchJobTest {
     }
 
     private static Fixture fixture(MockWebServer server, String token, Clock clock) {
+        return fixture(server, token, clock, TiingoTestSupport.limiter(clock));
+    }
+
+    private static Fixture fixture(MockWebServer server, String token, Clock clock, TiingoRateLimiter limiter) {
         TiingoSettings settings = TiingoTestSupport.settings(token, server);
-        TiingoRateLimiter limiter = TiingoTestSupport.limiter(clock);
         TiingoClient client = new TiingoClient(TiingoTestSupport.restClient(server), settings, limiter);
         TiingoTestSupport.MemoryCursorDao cursorDao = new TiingoTestSupport.MemoryCursorDao();
         TiingoCursorStore cursors = new TiingoCursorStore(cursorDao);
@@ -245,7 +508,11 @@ class TiingoUsMarketFetchJobTest {
             news.add(inv.getArgument(0));
             return 1;
         });
-        when(calendarDao.upsertTradeCalendar(any())).thenReturn(1);
+        List<TradeCalendar> calendars = new CopyOnWriteArrayList<>();
+        when(calendarDao.upsertTradeCalendar(any())).thenAnswer(inv -> {
+            calendars.add(inv.getArgument(0));
+            return 1;
+        });
         when(fundNavDao.upsert(any())).thenReturn(1);
         when(cryptoDailyDao.upsert(any())).thenReturn(1);
         @SuppressWarnings("unchecked")
@@ -255,13 +522,28 @@ class TiingoUsMarketFetchJobTest {
         when(stocks.getIfAvailable()).thenReturn(null);
         when(funds.getIfAvailable()).thenReturn(null);
         TiingoIndexSyncClient sync = new TiingoIndexSyncClient(stocks, funds, Runnable::run);
+        TiingoRetryPolicy retryPolicy = new TiingoRetryPolicy(d -> {
+        }, clock);
         TiingoUsMarketFetchJob job = new TiingoUsMarketFetchJob(
-                settings, client, new TiingoRetryPolicy(d -> {
-        }), cursors, probe, limiter, new FetchJobsConfig(),
+                settings, client, retryPolicy, cursors, probe, limiter, new FetchJobsConfig(),
                 stockInfoDao, stockDailyDao, fundInfoDao, fundNavDao, calendarDao,
                 fxDailyDao, cryptoDailyDao, corpDao, newsDao, sync, clock);
         return new Fixture(job, probe, stockInfoDao, fundInfoDao, stockInfos, fundInfos, stockDailies,
-                news, fxDailyDao, corpDao, cursors, cursorDao);
+                news, fxDailyDao, corpDao, cursors, cursorDao, calendars, sync, retryPolicy);
+    }
+
+    private static String newsPage(int count, String crawlDate) {
+        StringBuilder builder = new StringBuilder("[");
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                builder.append(',');
+            }
+            builder.append("{\"id\":").append(i + 1)
+                    .append(",\"title\":\"t\",\"url\":\"u\",\"description\":\"d\",\"source\":\"reuters.com\",")
+                    .append("\"tickers\":[\"AAPL\"],\"tags\":[],\"publishedDate\":\"")
+                    .append(crawlDate).append("\",\"crawlDate\":\"").append(crawlDate).append("\"}");
+        }
+        return builder.append(']').toString();
     }
 
     private record Fixture(
@@ -276,7 +558,10 @@ class TiingoUsMarketFetchJobTest {
             FxDailyDao fxDailyDao,
             UsCorporateActionDao corpDao,
             TiingoCursorStore cursors,
-            TiingoTestSupport.MemoryCursorDao cursorDao
+            TiingoTestSupport.MemoryCursorDao cursorDao,
+            List<TradeCalendar> calendars,
+            TiingoIndexSyncClient sync,
+            TiingoRetryPolicy retryPolicy
     ) {
     }
 }

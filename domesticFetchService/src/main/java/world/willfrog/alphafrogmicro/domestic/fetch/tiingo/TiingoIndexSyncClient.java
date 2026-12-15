@@ -1,5 +1,6 @@
 package world.willfrog.alphafrogmicro.domestic.fetch.tiingo;
 
+import com.alibaba.ttl.threadpool.TtlExecutors;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -7,6 +8,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.OffExchangeAssetService;
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyncRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeAssetCoreService;
+import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -26,11 +28,11 @@ public class TiingoIndexSyncClient {
     @Autowired
     public TiingoIndexSyncClient(ObjectProvider<OnExchangeAssetCoreService> stocks,
                                  ObjectProvider<OffExchangeAssetService> funds) {
-        this(stocks, funds, Executors.newSingleThreadExecutor(r -> {
+        this(stocks, funds, ttlExecutor(Executors.newSingleThreadExecutor(r -> {
             Thread thread = new Thread(r, "tiingo-index-sync");
             thread.setDaemon(true);
             return thread;
-        }));
+        })));
     }
 
     public TiingoIndexSyncClient(ObjectProvider<OnExchangeAssetCoreService> stocks,
@@ -42,8 +44,14 @@ public class TiingoIndexSyncClient {
     }
 
     public void triggerUsStocksAsync() {
-        CompletableFuture.runAsync(() -> {
-            OnExchangeAssetCoreService service = stocks.getIfAvailable();
+        runAsync("us_stocks", () -> {
+            OnExchangeAssetCoreService service;
+            try {
+                service = stocks.getIfAvailable();
+            } catch (RuntimeException e) {
+                log.error("获取 OnExchangeAssetCoreService 失败，跳过 us_stocks 索引触发", e);
+                return;
+            }
             if (service == null) {
                 log.warn("OnExchangeAssetCoreService 未注入，跳过 us_stocks 索引触发");
                 return;
@@ -57,12 +65,18 @@ public class TiingoIndexSyncClient {
             } catch (RuntimeException e) {
                 log.error("triggerUsStocksIndexSync 失败，已写入的行情不回滚", e);
             }
-        }, executor);
+        });
     }
 
     public void triggerUsFundsAsync() {
-        CompletableFuture.runAsync(() -> {
-            OffExchangeAssetService service = funds.getIfAvailable();
+        runAsync("us_funds", () -> {
+            OffExchangeAssetService service;
+            try {
+                service = funds.getIfAvailable();
+            } catch (RuntimeException e) {
+                log.error("获取 OffExchangeAssetService 失败，跳过 us_funds 索引触发", e);
+                return;
+            }
             if (service == null) {
                 log.warn("OffExchangeAssetService 未注入，跳过 us_funds 索引触发");
                 return;
@@ -75,6 +89,27 @@ public class TiingoIndexSyncClient {
             } catch (RuntimeException e) {
                 log.error("triggerUsFundsIndexSync 失败，已写入的净值不回滚", e);
             }
-        }, executor);
+        });
+    }
+
+    private void runAsync(String label, Runnable action) {
+        String scope = LaneContext.trafficScopeId();
+        CompletableFuture.runAsync(() -> {
+            String previous = LaneContext.trafficScopeId();
+            try {
+                LaneContext.setTrafficScopeId(scope);
+                action.run();
+            } finally {
+                LaneContext.restore(previous);
+            }
+        }, executor).exceptionally(ex -> {
+            log.error("异步索引同步 {} 未捕获异常，已写入的数据不回滚", label, ex);
+            return null;
+        });
+    }
+
+    private static Executor ttlExecutor(Executor raw) {
+        Executor wrapped = TtlExecutors.getTtlExecutor(raw);
+        return wrapped == null ? raw : wrapped;
     }
 }

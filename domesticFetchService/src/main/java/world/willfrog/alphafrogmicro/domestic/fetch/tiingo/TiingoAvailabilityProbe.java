@@ -77,11 +77,12 @@ public class TiingoAvailabilityProbe {
             probed.set(true);
             return;
         }
-        Instant deadline = Instant.now().plusSeconds(5);
-        fxEnabled.set(interpret(probeGet("/tiingo/fx/usdcny/prices"
-                + "?startDate=2020-01-02&endDate=2020-01-03&resampleFreq=1day", deadline)));
-        corporateActionsEnabled.set(interpret(probeGet(
-                "/tiingo/corporate-actions/splits?ticker=AAPL&exDate=2020-08-31", deadline)));
+        Instant fxDeadline = rateLimiter.clock().instant().plusSeconds(5);
+        fxEnabled.set(interpret("外汇日线", probeGet("/tiingo/fx/usdcny/prices"
+                + "?startDate=2020-01-02&endDate=2020-01-03&resampleFreq=1day", fxDeadline)));
+        Instant corpDeadline = rateLimiter.clock().instant().plusSeconds(5);
+        corporateActionsEnabled.set(interpret("公司行为", probeGet(
+                "/tiingo/corporate-actions/splits?ticker=AAPL&exDate=2020-08-31", corpDeadline)));
         probed.set(true);
         log.info("Tiingo 可用性探测完成 fxEnabled={} corporateActionsEnabled={}",
                 fxEnabled.get(), corporateActionsEnabled.get());
@@ -105,13 +106,15 @@ public class TiingoAvailabilityProbe {
         }
     }
 
-    private boolean interpret(int status) {
+    private boolean interpret(String apiName, int status) {
         if (status == 200) {
             return true;
         }
         if (status == 401 || status == 403 || status == 404) {
+            log.warn("Tiingo 探测 {} 返回 HTTP {}，已禁用该子项", apiName, status);
             return false;
         }
+        log.warn("Tiingo 探测 {} 返回 HTTP {}，本轮关闭该子项", apiName, status);
         return false;
     }
 

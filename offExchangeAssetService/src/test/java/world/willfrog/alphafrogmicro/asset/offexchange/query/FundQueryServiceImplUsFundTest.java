@@ -97,6 +97,21 @@ public class FundQueryServiceImplUsFundTest {
     }
 
     @Test
+    public void findUsFundInfoByTsCode_fallsBackToTicker() {
+        FundQueryServiceImpl service = newService();
+        UsFundInfo fund = new UsFundInfo();
+        fund.setTsCode("VFIAX.US");
+        fund.setTicker("VFIAX");
+        when(usFundInfoDao.getByTsCode(anyString())).thenReturn(null);
+        when(usFundInfoDao.getByTicker("VFIAX")).thenReturn(fund);
+
+        List<UsFundInfo> result = service.findUsFundInfoByTsCode("VFIAX");
+
+        assertEquals(1, result.size());
+        assertEquals("VFIAX.US", result.get(0).getTsCode());
+    }
+
+    @Test
     public void findUsFundInfoByTsCode_missingTableReturnsEmpty() {
         FundQueryServiceImpl service = newService();
         when(usFundInfoDao.getByTsCode(anyString())).thenThrow(missingTableException());

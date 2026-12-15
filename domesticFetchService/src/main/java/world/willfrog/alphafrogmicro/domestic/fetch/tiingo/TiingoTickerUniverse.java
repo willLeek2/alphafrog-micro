@@ -136,6 +136,17 @@ public final class TiingoTickerUniverse {
         return row != null && row.isMutualFund() && !isSkippedExchange(row.exchange());
     }
 
+    /**
+     * zip 的 {@code endDate} 为空或晚于等于对照日，视为仍在交易。
+     * 与写入信息表时的 {@code is_active} 判定一致。
+     */
+    public static boolean isActiveOn(TickerRow row, LocalDate today) {
+        if (row == null || today == null) {
+            return false;
+        }
+        return row.endDate() == null || !row.endDate().isBefore(today);
+    }
+
     private static TickerRow toRow(Map<String, Integer> index, List<String> cols) {
         String ticker = col(index, cols, "ticker");
         if (ticker == null || ticker.isBlank()) {

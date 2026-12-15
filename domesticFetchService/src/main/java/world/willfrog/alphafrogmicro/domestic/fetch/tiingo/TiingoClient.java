@@ -33,6 +33,7 @@ public class TiingoClient {
 
     public TiingoHttpResponse getDailyPrices(String ticker, LocalDate start, LocalDate end, Instant deadline) {
         Map<String, String> query = dateQuery(start, end);
+        query.put("resampleFreq", "daily");
         return get("/tiingo/daily/" + ticker + "/prices", query, deadline);
     }
 
@@ -55,10 +56,17 @@ public class TiingoClient {
     }
 
     public TiingoHttpResponse getNews(int limit, int offset, Instant deadline) {
+        return getNews(limit, offset, null, deadline);
+    }
+
+    public TiingoHttpResponse getNews(int limit, int offset, Instant startDate, Instant deadline) {
         Map<String, String> query = new LinkedHashMap<>();
         query.put("sortBy", "crawlDate");
         query.put("limit", Integer.toString(limit));
         query.put("offset", Integer.toString(offset));
+        if (startDate != null) {
+            query.put("startDate", startDate.toString());
+        }
         return get("/tiingo/news", query, deadline);
     }
 

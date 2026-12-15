@@ -19,10 +19,7 @@ public final class TiingoBackfillPlanner {
     }
 
     public static LocalDate effectiveHistoryStart(LocalDate zipStart, LocalDate overrideStart) {
-        LocalDate start = DEFAULT_HISTORY_START;
-        if (zipStart != null && zipStart.isAfter(start)) {
-            start = zipStart;
-        }
+        LocalDate start = zipStart != null ? zipStart : DEFAULT_HISTORY_START;
         if (overrideStart != null) {
             start = overrideStart;
         }

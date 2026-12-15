@@ -3,7 +3,9 @@ package world.willfrog.alphafrogmicro.domestic.fetch.tiingo;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Set;
@@ -12,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * HTTP 429 指数退避。达到最大重试次数后把该 ticker 记下一次，当前批次继续处理其余标的。
+ * deferred 只在本轮窗口内有效，下一轮 {@link #clearDeferred()} 后重新尝试。
  */
 @Component
 @Slf4j
@@ -20,15 +23,21 @@ public class TiingoRetryPolicy {
     public static final int MAX_RETRIES = 5;
 
     private final TiingoSleeper sleeper;
+    private final Clock clock;
     private final Set<String> deferredKeys = ConcurrentHashMap.newKeySet();
 
     @Autowired
     public TiingoRetryPolicy() {
-        this(TiingoSleeper.THREAD);
+        this(TiingoSleeper.THREAD, Clock.system(MarketDateMillis.NEW_YORK));
     }
 
     public TiingoRetryPolicy(TiingoSleeper sleeper) {
+        this(sleeper, Clock.system(MarketDateMillis.NEW_YORK));
+    }
+
+    public TiingoRetryPolicy(TiingoSleeper sleeper, Clock clock) {
         this.sleeper = sleeper == null ? TiingoSleeper.THREAD : sleeper;
+        this.clock = clock == null ? Clock.system(MarketDateMillis.NEW_YORK) : clock;
     }
 
     public boolean isDeferred(String key) {
@@ -39,6 +48,10 @@ public class TiingoRetryPolicy {
         if (key != null && !key.isBlank()) {
             deferredKeys.add(key);
         }
+    }
+
+    public void clearDeferred() {
+        deferredKeys.clear();
     }
 
     public <T> T execute(String key, Instant deadline, Callable<T> call) {
@@ -56,7 +69,7 @@ public class TiingoRetryPolicy {
                 }
                 Duration backoff = Duration.ofMillis(1000L * (1L << attempt));
                 attempt++;
-                if (deadline != null && Instant.now().plus(backoff).isAfter(deadline)) {
+                if (deadline != null && clock.instant().plus(backoff).isAfter(deadline)) {
                     markDeferred(key);
                     log.warn("Tiingo 退避会越过窗口硬停，标的留到后续窗口 key={}", key);
                     return null;

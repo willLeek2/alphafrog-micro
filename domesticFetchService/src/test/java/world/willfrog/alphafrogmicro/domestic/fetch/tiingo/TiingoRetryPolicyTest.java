@@ -4,12 +4,15 @@ import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -55,5 +58,37 @@ class TiingoRetryPolicyTest {
         assertEquals(null, result);
         assertTrue(policy.isDeferred("MSFT"));
         assertEquals(TiingoRetryPolicy.MAX_RETRIES + 1, calls.get());
+        policy.clearDeferred();
+        assertFalse(policy.isDeferred("MSFT"));
+        AtomicInteger secondRound = new AtomicInteger();
+        policy.execute("MSFT", null, () -> {
+            secondRound.incrementAndGet();
+            return "ok";
+        });
+        assertEquals(1, secondRound.get());
+        assertFalse(policy.isDeferred("MSFT"));
+    }
+
+    @Test
+    void fundNavKeyIsDistinctFromBareTicker() {
+        TiingoRetryPolicy policy = new TiingoRetryPolicy(duration -> {
+        });
+        policy.markDeferred("nav:VFINX");
+        assertTrue(policy.isDeferred("nav:VFINX"));
+        assertFalse(policy.isDeferred("VFINX"));
+    }
+
+    @Test
+    void fixedClockDeadlineMarksDeferredWithoutSleepingPastHardStop() {
+        Clock clock = Clock.fixed(Instant.parse("2024-07-03T20:00:00Z"), TiingoTestSupport.NY);
+        List<Duration> sleeps = new ArrayList<>();
+        TiingoRetryPolicy policy = new TiingoRetryPolicy(sleeps::add, clock);
+        Instant deadline = Instant.parse("2024-07-03T20:00:00.500Z");
+        String result = policy.execute("AAPL", deadline, () -> {
+            throw new TiingoRateLimitException(429);
+        });
+        assertEquals(null, result);
+        assertTrue(policy.isDeferred("AAPL"));
+        assertTrue(sleeps.isEmpty());
     }
 }

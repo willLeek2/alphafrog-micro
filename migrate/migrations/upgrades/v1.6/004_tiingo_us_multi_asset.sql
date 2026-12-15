@@ -1,12 +1,10 @@
 -- Tiingo Power 套餐：美股/共同基金/外汇/加密日线、英文新闻、公司行为空表、采集游标。
 -- 交易日历不改建表，只允许写入 NYSE / NASDAQ 行（由采集任务按 SPY.US 日线生成）。
 --
--- 使用方式：停写库采集后，用 psql 执行：
---     psql -v ON_ERROR_STOP=1 -f 004_tiingo_us_multi_asset.sql
--- 必须带 ON_ERROR_STOP=1。本脚本不在 migrate.py 的自动迁移序列里。
+-- 由 migrate.py 扫描 v1.6 目录后自动执行。迁移管理器按整份文件包在一个事务里提交，
+-- 脚本内不要写 BEGIN/COMMIT。手工回退用 rollbacks/v1.6/004_tiingo_us_multi_asset_down.sql。
 -- 可重复执行：表已存在时 CREATE IF NOT EXISTS 不改已有列。
 
-BEGIN;
 
 CREATE TABLE IF NOT EXISTS alphafrog_us_stock_info (
     id BIGSERIAL PRIMARY KEY,
@@ -161,4 +159,3 @@ CREATE INDEX IF NOT EXISTS idx_us_market_news_crawl_date ON alphafrog_us_market_
 CREATE INDEX IF NOT EXISTS idx_us_market_news_tickers_gin ON alphafrog_us_market_news USING GIN (tickers_json);
 CREATE INDEX IF NOT EXISTS idx_us_market_news_tags_gin ON alphafrog_us_market_news USING GIN (tags_json);
 
-COMMIT;

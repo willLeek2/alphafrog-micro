@@ -59,6 +59,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -589,6 +590,33 @@ public class OnExchangeAssetCoreServiceImplTest {
     }
 
     @Test
+    public void getAssetDaily_usStock_normalizesDotShareClassAndLowercase() {
+        service = newService();
+        LocalDate day = LocalDate.of(2024, 7, 3);
+        long millis = MarketDateMillis.toNewYorkEpochMilli(day);
+        UsStockDaily daily = usStockDaily("BRK-A.US", day, 1.0, 1.0, 1L);
+        when(usStockDailyDao.getByTsCodeAndDateRange("BRK-A.US", day, day))
+                .thenReturn(new ArrayList<>(List.of(daily)));
+
+        GetAssetDailyResponse dotted = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("BRK.A.US")
+                .setAssetType("us_stock")
+                .setStartDate(millis)
+                .setEndDate(millis)
+                .build());
+        assertEquals(1, dotted.getItemsCount());
+
+        GetAssetDailyResponse lower = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("brk-a.us")
+                .setAssetType("us_stock")
+                .setStartDate(millis)
+                .setEndDate(millis)
+                .build());
+        assertEquals(1, lower.getItemsCount());
+        verify(usStockDailyDao, times(2)).getByTsCodeAndDateRange("BRK-A.US", day, day);
+    }
+
+    @Test
     public void getAssetDaily_usTableMissing_returnsEmpty() {
         service = newService();
         when(usStockDailyDao.getByTsCodeAndDateRange(anyString(), any(LocalDate.class), any(LocalDate.class)))
@@ -714,7 +742,8 @@ public class OnExchangeAssetCoreServiceImplTest {
     @Test
     public void triggerUsStocksIndexSync_whenSyncing_returnsAcceptedFalse() {
         service = newService();
-        when(meiliSyncCoordinator.triggerUsStocksFullSync()).thenReturn(false);
+        when(meiliSyncCoordinator.triggerUsStocksFullSyncDetailed()).thenReturn(
+                new OnExchangeMeiliSyncCoordinator.SyncTriggerResult(false, "us_stocks sync is already running"));
 
         TriggerSearchIndexSyncResponse response = service.triggerUsStocksIndexSync(
                 TriggerSearchIndexSyncRequest.newBuilder().build());
@@ -726,7 +755,8 @@ public class OnExchangeAssetCoreServiceImplTest {
     @Test
     public void triggerUsStocksIndexSync_whenIdle_returnsAcceptedTrue() {
         service = newService();
-        when(meiliSyncCoordinator.triggerUsStocksFullSync()).thenReturn(true);
+        when(meiliSyncCoordinator.triggerUsStocksFullSyncDetailed()).thenReturn(
+                new OnExchangeMeiliSyncCoordinator.SyncTriggerResult(true, ""));
 
         TriggerSearchIndexSyncResponse response = service.triggerUsStocksIndexSync(
                 TriggerSearchIndexSyncRequest.newBuilder().build());

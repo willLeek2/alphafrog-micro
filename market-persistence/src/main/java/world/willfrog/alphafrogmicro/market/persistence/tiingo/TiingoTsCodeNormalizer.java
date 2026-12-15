@@ -1,99 +1,54 @@
 package world.willfrog.alphafrogmicro.market.persistence.tiingo;
 
 /**
- * 多市场代码规范化：写入数据库和对外返回的代码统一为大写带后缀形式。
- * 股份类别点号改连字符，避免与市场后缀分隔符冲突。
+ * 兼容旧包名。新代码请直接使用 {@link world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer}。
  */
 public final class TiingoTsCodeNormalizer {
 
-    public static final String SUFFIX_US = ".US";
-    public static final String SUFFIX_FX = ".FX";
-    public static final String SUFFIX_CRYPTO = ".CRYPTO";
+    public static final String SUFFIX_US = world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.SUFFIX_US;
+    public static final String SUFFIX_FX = world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.SUFFIX_FX;
+    public static final String SUFFIX_CRYPTO = world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.SUFFIX_CRYPTO;
 
     private TiingoTsCodeNormalizer() {
     }
 
     public static String normalizeUsEquity(String raw) {
-        String trimmed = trimToEmpty(raw).toUpperCase();
-        if (trimmed.isEmpty()) {
-            return "";
-        }
-        if (trimmed.endsWith(SUFFIX_US)) {
-            trimmed = trimmed.substring(0, trimmed.length() - SUFFIX_US.length());
-        }
-        trimmed = shareClassDotToHyphen(trimmed);
-        return trimmed + SUFFIX_US;
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.normalizeUsEquity(raw);
     }
 
     public static String toTiingoUsTicker(String tsCode) {
-        String normalized = normalizeUsEquity(tsCode);
-        if (normalized.endsWith(SUFFIX_US)) {
-            return normalized.substring(0, normalized.length() - SUFFIX_US.length());
-        }
-        return normalized;
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.toTiingoUsTicker(tsCode);
     }
 
     public static String normalizeFx(String raw) {
-        String pair = stripSuffix(trimToEmpty(raw).toUpperCase(), SUFFIX_FX);
-        if (pair.isEmpty()) {
-            return "";
-        }
-        return pair + SUFFIX_FX;
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.normalizeFx(raw);
     }
 
     public static String toTiingoFxTicker(String tsCode) {
-        return stripSuffix(normalizeFx(tsCode), SUFFIX_FX).toLowerCase();
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.toTiingoFxTicker(tsCode);
     }
 
     public static String normalizeCrypto(String raw) {
-        String pair = stripSuffix(trimToEmpty(raw).toUpperCase(), SUFFIX_CRYPTO);
-        if (pair.isEmpty()) {
-            return "";
-        }
-        return pair + SUFFIX_CRYPTO;
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.normalizeCrypto(raw);
     }
 
     public static String toTiingoCryptoTicker(String tsCode) {
-        return stripSuffix(normalizeCrypto(tsCode), SUFFIX_CRYPTO).toLowerCase();
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.toTiingoCryptoTicker(tsCode);
     }
 
-    /**
-     * 新闻入库与查询共用：用户输入 {@code BRK.A.US} 先规范成 {@code BRK-A.US}，
-     * 再得到不带后缀的大写 ticker {@code BRK-A}。
-     */
     public static String toNewsTickerToken(String raw) {
-        String normalized = normalizeUsEquity(raw);
-        return toTiingoUsTicker(normalized);
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.toNewsTickerToken(raw);
     }
 
     public static boolean isUsSuffix(String tsCode) {
-        return trimToEmpty(tsCode).toUpperCase().endsWith(SUFFIX_US);
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.isUsSuffix(tsCode);
     }
 
     public static boolean isFxSuffix(String tsCode) {
-        return trimToEmpty(tsCode).toUpperCase().endsWith(SUFFIX_FX);
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.isFxSuffix(tsCode);
     }
 
     public static boolean isCryptoSuffix(String tsCode) {
-        return trimToEmpty(tsCode).toUpperCase().endsWith(SUFFIX_CRYPTO);
-    }
-
-    private static String shareClassDotToHyphen(String ticker) {
-        int lastDot = ticker.lastIndexOf('.');
-        if (lastDot <= 0 || lastDot == ticker.length() - 1) {
-            return ticker;
-        }
-        return ticker.substring(0, lastDot) + "-" + ticker.substring(lastDot + 1);
-    }
-
-    private static String stripSuffix(String value, String suffix) {
-        if (value.endsWith(suffix)) {
-            return value.substring(0, value.length() - suffix.length());
-        }
-        return value;
-    }
-
-    private static String trimToEmpty(String value) {
-        return value == null ? "" : value.trim();
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.isCryptoSuffix(tsCode);
     }
 }

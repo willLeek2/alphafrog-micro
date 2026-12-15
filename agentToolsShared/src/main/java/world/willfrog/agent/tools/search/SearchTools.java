@@ -100,8 +100,8 @@ public class SearchTools {
     public String getUsMarketNews(
             @P(value = "美股 ticker，支持 | 或逗号分隔，如 AAPL.US|MSFT.US；tickers 与 tags 至少填一项", required = false) String tickers,
             @P(value = "新闻标签，支持 | 或逗号分隔，如 EARNINGS|TECH；tickers 与 tags 至少填一项", required = false) String tags,
-            @P(value = "起始日期 YYYYMMDD 或 ISO-8601，可选", required = false) String startDate,
-            @P(value = "结束日期 YYYYMMDD 或 ISO-8601，可选", required = false) String endDate,
+            @P(value = "起始日期 YYYYMMDD 或 ISO-8601，按 UTC 自然日零点起算，可选", required = false) String startDate,
+            @P(value = "结束日期 YYYYMMDD 或 ISO-8601，按 UTC 自然日含当天最后一纳秒，可选", required = false) String endDate,
             @P(value = "最大返回条数，可选", required = false) Integer limit) {
         List<String> tickerList = parseNewsTokens(tickers);
         List<String> tagList = parseNewsTokens(tags);
@@ -110,13 +110,20 @@ public class SearchTools {
                     "tickers", nvl(tickers), "tags", nvl(tags)));
         }
         int resolvedLimit = limit == null || limit <= 0 ? 20 : Math.min(limit, 100);
+        String startIso;
+        String endIso;
+        try {
+            startIso = toNewsPublishedDate(startDate, true);
+            endIso = toNewsPublishedDate(endDate, false);
+        } catch (DateTimeParseException e) {
+            return newsFail("INVALID_ARGUMENT", "startDate/endDate 必须是 YYYYMMDD 或 ISO-8601，日期按 UTC 自然日解释", Map.of(
+                    "start_date", nvl(startDate), "end_date", nvl(endDate), "message", nvl(e.getMessage())));
+        }
         try {
             GetTodayMarketNewsRequest.Builder builder = GetTodayMarketNewsRequest.newBuilder()
                     .addAllTickers(tickerList)
                     .addAllTags(tagList)
                     .setLimit(resolvedLimit);
-            String startIso = toNewsPublishedDate(startDate, true);
-            String endIso = toNewsPublishedDate(endDate, false);
             if (startIso != null) {
                 builder.setStartPublishedDate(startIso);
             }
@@ -203,22 +210,34 @@ public class SearchTools {
         if (value.isEmpty()) {
             return null;
         }
-        if (value.contains("T") || value.contains("-")) {
-            return value;
+        if (value.contains("T")) {
+            try {
+                return OffsetDateTime.parse(value).toInstant().toString();
+            } catch (DateTimeParseException ignored) {
+                // 再按 UTC Instant 解析
+            }
+            try {
+                return java.time.Instant.parse(value).toString();
+            } catch (DateTimeParseException e) {
+                throw e;
+            }
+        }
+        if (value.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            return utcDayBound(LocalDate.parse(value, DateTimeFormatter.ISO_LOCAL_DATE), startOfDay);
         }
         String digits = value.replaceAll("[^0-9]", "");
-        if (digits.length() < 8) {
-            return null;
+        if (digits.length() != 8) {
+            throw new DateTimeParseException("unsupported news date", value, 0);
         }
-        try {
-            LocalDate date = LocalDate.parse(digits.substring(0, 8), DateTimeFormatter.BASIC_ISO_DATE);
-            if (startOfDay) {
-                return date.atStartOfDay(ZoneOffset.UTC).toInstant().toString();
-            }
-            return date.plusDays(1).atStartOfDay(ZoneOffset.UTC).minusNanos(1).toInstant().toString();
-        } catch (DateTimeParseException e) {
-            return value;
+        LocalDate date = LocalDate.parse(digits, DateTimeFormatter.BASIC_ISO_DATE);
+        return utcDayBound(date, startOfDay);
+    }
+
+    private static String utcDayBound(LocalDate date, boolean startOfDay) {
+        if (startOfDay) {
+            return date.atStartOfDay(ZoneOffset.UTC).toInstant().toString();
         }
+        return date.plusDays(1).atStartOfDay(ZoneOffset.UTC).minusNanos(1).toInstant().toString();
     }
 
     /** 缓存读取前固定实际参数，后续执行沿用该快照。 */

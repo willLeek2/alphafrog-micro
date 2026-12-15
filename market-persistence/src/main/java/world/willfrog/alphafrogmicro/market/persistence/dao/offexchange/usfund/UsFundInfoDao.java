@@ -32,6 +32,10 @@ public interface UsFundInfoDao {
     })
     UsFundInfo getByTsCode(@Param("tsCode") String tsCode);
 
+    @Select("SELECT * FROM alphafrog_us_fund_info WHERE UPPER(ticker) = UPPER(#{ticker})")
+    @ResultMap("usFundInfoMap")
+    UsFundInfo getByTicker(@Param("ticker") String ticker);
+
     @Select("SELECT * FROM alphafrog_us_fund_info " +
             "WHERE ticker ILIKE CONCAT('%', #{keyword}, '%') " +
             "   OR name ILIKE CONCAT('%', #{keyword}, '%') " +

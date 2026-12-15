@@ -54,6 +54,7 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.St
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockInfo;
 import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.TiingoTsCodeNormalizer;
 
 import java.sql.SQLException;
 import java.time.LocalDate;
@@ -149,6 +150,10 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             return GetAssetInfoResponse.newBuilder().build();
         }
         String assetType = normalizeAssetType(request.getAssetType());
+        if (assetType.isEmpty()) {
+            assetType = inferInfoAssetType(tsCode, request.getMarketScope());
+        }
+        tsCode = normalizeIncomingTsCode(tsCode, assetType, request.getMarketScope());
         if (assetType.isEmpty()) {
             assetType = inferInfoAssetType(tsCode, request.getMarketScope());
         }
@@ -284,12 +289,19 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
                 appendUsStockRows(collected, seenKeys, meiliHits);
                 return;
             }
-            UsStockInfo byTsCode = usStockInfoDao.getByTsCode(query);
+            String normalized = normalizeUsQuery(query);
+            UsStockInfo byTsCode = usStockInfoDao.getByTsCode(normalized);
+            if (byTsCode == null && !normalized.equals(query)) {
+                byTsCode = usStockInfoDao.getByTsCode(query);
+            }
             if (byTsCode != null) {
                 appendIfNew(collected, seenKeys, toUsStockInfoItem(byTsCode));
                 return;
             }
-            UsStockInfo byTicker = usStockInfoDao.getByTicker(query);
+            UsStockInfo byTicker = usStockInfoDao.getByTicker(TiingoTsCodeNormalizer.toTiingoUsTicker(normalized));
+            if (byTicker == null) {
+                byTicker = usStockInfoDao.getByTicker(query);
+            }
             if (byTicker != null) {
                 appendIfNew(collected, seenKeys, toUsStockInfoItem(byTicker));
             }
@@ -377,6 +389,10 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             return GetAssetDailyResponse.newBuilder().build();
         }
         String assetType = normalizeDailyAssetType(request.getAssetType());
+        if (assetType.isEmpty()) {
+            assetType = inferDailyAssetType(tsCode);
+        }
+        tsCode = normalizeIncomingTsCode(tsCode, assetType, "");
         if (assetType.isEmpty()) {
             assetType = inferDailyAssetType(tsCode);
         }
@@ -502,7 +518,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
 
     @Override
     public GetFxDailyResponse getFxDaily(GetFxDailyRequest request) {
-        String tsCode = trimToEmpty(request.getTsCode());
+        String tsCode = TiingoTsCodeNormalizer.normalizeFx(trimToEmpty(request.getTsCode()));
         GetFxDailyResponse.Builder response = GetFxDailyResponse.newBuilder();
         if (tsCode.isEmpty()) {
             return response.build();
@@ -526,7 +542,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
 
     @Override
     public GetCryptoDailyResponse getCryptoDaily(GetCryptoDailyRequest request) {
-        String tsCode = trimToEmpty(request.getTsCode());
+        String tsCode = TiingoTsCodeNormalizer.normalizeCrypto(trimToEmpty(request.getTsCode()));
         GetCryptoDailyResponse.Builder response = GetCryptoDailyResponse.newBuilder();
         if (tsCode.isEmpty()) {
             return response.build();
@@ -551,11 +567,12 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
 
     @Override
     public TriggerSearchIndexSyncResponse triggerUsStocksIndexSync(TriggerSearchIndexSyncRequest request) {
-        boolean accepted = meiliSyncCoordinator.triggerUsStocksFullSync();
+        OnExchangeMeiliSyncCoordinator.SyncTriggerResult result =
+                meiliSyncCoordinator.triggerUsStocksFullSyncDetailed();
         TriggerSearchIndexSyncResponse.Builder response = TriggerSearchIndexSyncResponse.newBuilder()
-                .setAccepted(accepted);
-        if (!accepted) {
-            response.setReason("us_stocks sync is already running");
+                .setAccepted(result.accepted());
+        if (!result.accepted()) {
+            response.setReason(result.reason() == null ? "us_stocks sync was not started" : result.reason());
         }
         return response.build();
     }
@@ -937,6 +954,38 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
 
     private boolean isUsStockCode(String tsCode) {
         return tsCode.toUpperCase(Locale.ROOT).endsWith(".US");
+    }
+
+    private String normalizeIncomingTsCode(String tsCode, String assetType, String marketScope) {
+        String trimmed = trimToEmpty(tsCode);
+        if (trimmed.isEmpty()) {
+            return trimmed;
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (ASSET_TYPE_FX.equals(assetType) || upper.endsWith(".FX")) {
+            return TiingoTsCodeNormalizer.normalizeFx(trimmed);
+        }
+        if (ASSET_TYPE_CRYPTO.equals(assetType) || upper.endsWith(".CRYPTO")) {
+            return TiingoTsCodeNormalizer.normalizeCrypto(trimmed);
+        }
+        if (ASSET_TYPE_US_STOCK.equals(assetType)
+                || upper.endsWith(".US")
+                || MARKET_SCOPE_US.equals(normalizeMarketScope(marketScope))) {
+            return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
+        }
+        return trimmed;
+    }
+
+    private String normalizeUsQuery(String query) {
+        String trimmed = trimToEmpty(query);
+        if (trimmed.isEmpty() || trimmed.contains(" ")) {
+            return trimmed;
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (upper.endsWith(".US") || upper.contains(".") || upper.contains("-")) {
+            return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
+        }
+        return trimmed;
     }
 
     private String normalizeAssetType(String assetType) {

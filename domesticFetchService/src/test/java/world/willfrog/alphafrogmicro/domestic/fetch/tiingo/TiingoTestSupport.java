@@ -87,6 +87,7 @@ final class TiingoTestSupport {
                 000002,SHE,Stock,CNY,2010-01-01,
                 ABCD,PINK,Stock,USD,2010-01-01,
                 ZERO,NASDAQ,Stock,USD,2010-01-01,
+                OLD,NASDAQ,Stock,USD,1993-01-22,2020-01-01,
                 """;
     }
 

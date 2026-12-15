@@ -183,7 +183,8 @@ public final class TiingoQuoteMappers {
             row.setExDate(exDate);
             row.setDeclarationDate(MarketDateMillis.parseIsoDate(obj.getString("declarationDate")));
             row.setRecordDate(MarketDateMillis.parseIsoDate(obj.getString("recordDate")));
-            row.setPayDate(MarketDateMillis.parseIsoDate(obj.getString("paymentDate")));
+            row.setPayDate(MarketDateMillis.parseIsoDate(
+                    firstNonBlank(obj.getString("payDate"), obj.getString("paymentDate"))));
             row.setRawPayloadJson(obj.toJSONString());
             rows.add(row);
         }
