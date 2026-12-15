@@ -2,7 +2,7 @@
   "fragment": "tool.parameters.getUsMarketNews",
   "purpose": "TOOL_PARAMETER_DESCRIPTIONS",
   "bodyType": "FIXED",
-  "body": "{\"/properties/endDate/description\":\"结束日期 YYYYMMDD 或 ISO-8601，可选\",\"/properties/limit/description\":\"最大返回条数，可选\",\"/properties/startDate/description\":\"起始日期 YYYYMMDD 或 ISO-8601，可选\",\"/properties/tags/description\":\"新闻标签，支持 | 或逗号分隔，如 EARNINGS|TECH；tickers 与 tags 至少填一项\",\"/properties/tickers/description\":\"美股 ticker，支持 | 或逗号分隔，如 AAPL.US|MSFT.US；tickers 与 tags 至少填一项\"}",
+  "body": "{\"/properties/endDate/description\":\"结束日期 YYYYMMDD 或 ISO-8601，按 UTC 自然日含当天最后一纳秒，可选\",\"/properties/limit/description\":\"最大返回条数，可选\",\"/properties/startDate/description\":\"起始日期 YYYYMMDD 或 ISO-8601，按 UTC 自然日零点起算，可选\",\"/properties/tags/description\":\"新闻标签，支持 | 或逗号分隔，如 EARNINGS|TECH；tickers 与 tags 至少填一项\",\"/properties/tickers/description\":\"美股 ticker，支持 | 或逗号分隔，如 AAPL.US|MSFT.US；tickers 与 tags 至少填一项\"}",
   "variables": [],
   "source": {
     "toolName": "getUsMarketNews",

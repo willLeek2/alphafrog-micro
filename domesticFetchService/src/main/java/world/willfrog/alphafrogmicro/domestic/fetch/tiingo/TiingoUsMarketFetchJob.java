@@ -31,6 +31,7 @@ import world.willfrog.alphafrogmicro.market.persistence.tiingo.TiingoTsCodeNorma
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -189,17 +190,18 @@ public class TiingoUsMarketFetchJob {
                     }
                     written += fetchStockDaily(row, params, deadline);
                 }
-                written += fillMissingNames(deadline);
-                if (written > 0) {
-                    indexSyncClient.triggerUsStocksAsync();
-                }
+                written += fillMissingNames(params, deadline);
                 return written;
             } catch (TiingoQuotaExhaustedException e) {
                 log.info("Tiingo 窗口一因额度或硬停结束: {}", e.getMessage());
+                return written;
+            } catch (RuntimeException e) {
+                log.warn("Tiingo 窗口一解析或调用异常，已写入部分保留: {}", e.getMessage());
+                return written;
+            } finally {
                 if (written > 0) {
                     indexSyncClient.triggerUsStocksAsync();
                 }
-                return written;
             }
         }
     }
@@ -212,7 +214,7 @@ public class TiingoUsMarketFetchJob {
             }
             Instant deadline = TiingoWindowDeadlines.hardStop(clock, TiingoWindow.WINDOW2);
             retryPolicy.clearDeferred();
-            probe.ensureProbed();
+            probe.retryIfDisabled();
             int written = 0;
             int fundWritten = 0;
             try {
@@ -230,16 +232,17 @@ public class TiingoUsMarketFetchJob {
                 } else {
                     log.info("公司行为接口本轮不可用，跳过 corporate-actions");
                 }
-                if (fundWritten > 0) {
-                    indexSyncClient.triggerUsFundsAsync();
-                }
                 return written;
             } catch (TiingoQuotaExhaustedException e) {
                 log.info("Tiingo 窗口二因额度或硬停结束: {}", e.getMessage());
+                return written;
+            } catch (RuntimeException e) {
+                log.warn("Tiingo 窗口二解析或调用异常，已写入部分保留: {}", e.getMessage());
+                return written;
+            } finally {
                 if (fundWritten > 0) {
                     indexSyncClient.triggerUsFundsAsync();
                 }
-                return written;
             }
         }
     }
@@ -321,8 +324,15 @@ public class TiingoUsMarketFetchJob {
             }
             Set<java.time.LocalDate> openDates = new java.util.LinkedHashSet<>(
                     TiingoQuoteMappers.tradeDates(response.bodyUtf8()));
+            if (!TiingoCalendarFactory.coversThrough(openDates, segment.start(), segment.end())) {
+                log.warn("SPY 日历分段未覆盖到段末，不写休市、不推进游标 range={}..{} openDays={}",
+                        segment.start(), segment.end(), openDates.size());
+                break;
+            }
+            Long previousOpenTs = tradeCalendarDao.getActualPreviousTradingDayTimestamp(
+                    "NYSE", MarketDateMillis.toNewYorkEpochMilli(segment.start()));
             List<TradeCalendar> rows = TiingoCalendarFactory.fromSpyOpenDates(
-                    openDates, segment.start(), segment.end());
+                    openDates, segment.start(), segment.end(), previousOpenTs);
             for (TradeCalendar row : rows) {
                 tradeCalendarDao.upsertTradeCalendar(row);
                 count++;
@@ -371,19 +381,31 @@ public class TiingoUsMarketFetchJob {
         }
         if (!response.isOk()) {
             log.warn("美股日线 HTTP {} ticker={}，不推进游标", response.status(), ticker);
+            if (advanceCursor && response.status() == 404) {
+                markPriceCursor(tsCode, start, end, null, nyToday());
+            }
             return 0;
         }
-        List<UsStockDaily> rows = TiingoQuoteMappers.stockDailies(tsCode, response.bodyUtf8());
+        List<UsStockDaily> rows;
+        try {
+            rows = TiingoQuoteMappers.stockDailies(tsCode, response.bodyUtf8());
+        } catch (RuntimeException e) {
+            log.warn("美股日线解析失败 ticker={} error={}", ticker, e.getMessage());
+            return 0;
+        }
         for (UsStockDaily row : rows) {
             usStockDailyDao.upsert(row);
         }
         if (advanceCursor) {
-            advanceDailyCursor(tsCode, latestTradeDate(rows), end);
+            markPriceCursor(tsCode, start, end, latestTradeDate(rows), nyToday());
         }
         return rows.size();
     }
 
-    private int fillMissingNames(Instant deadline) {
+    private int fillMissingNames(TiingoFetchParams params, Instant deadline) {
+        if (params != null && params.tsCode() != null && !params.tsCode().isBlank()) {
+            return 0;
+        }
         int count = 0;
         int remaining = rateLimiter.remainingDayRequests();
         if (remaining <= 0 || !rateLimiter.hasBudget(deadline)) {
@@ -395,13 +417,27 @@ public class TiingoUsMarketFetchJob {
                 break;
             }
             String ticker = TiingoTsCodeNormalizer.toTiingoUsTicker(info.getTsCode());
+            if (retryPolicy.isDeferred("meta:" + ticker)) {
+                continue;
+            }
+            if (cursorStore.getMetaDate(info.getTsCode()).filter(date -> !date.isBefore(nyToday())).isPresent()) {
+                continue;
+            }
             TiingoHttpResponse response = retryPolicy.execute("meta:" + ticker, deadline,
                     () -> client.getDailyMeta(ticker, deadline));
             if (response == null || !response.isOk()) {
                 continue;
             }
-            JSONObject meta = JSON.parseObject(response.bodyUtf8());
-            TiingoQuoteMappers.applyMeta(meta, info);
+            try {
+                JSONObject meta = JSON.parseObject(response.bodyUtf8());
+                TiingoQuoteMappers.applyMeta(meta, info);
+            } catch (RuntimeException e) {
+                log.warn("名称元数据解析失败 ticker={} error={}", ticker, e.getMessage());
+                continue;
+            }
+            if (info.getName() == null || info.getName().isBlank()) {
+                continue;
+            }
             usStockInfoDao.upsert(info);
             cursorStore.saveMeta(info.getTsCode(), nyToday());
             count++;
@@ -416,13 +452,27 @@ public class TiingoUsMarketFetchJob {
                 break;
             }
             String ticker = TiingoTsCodeNormalizer.toTiingoUsTicker(info.getTsCode());
+            if (retryPolicy.isDeferred("meta:" + ticker)) {
+                continue;
+            }
+            if (cursorStore.getMetaDate(info.getTsCode()).filter(date -> !date.isBefore(nyToday())).isPresent()) {
+                continue;
+            }
             TiingoHttpResponse response = retryPolicy.execute("meta:" + ticker, deadline,
                     () -> client.getDailyMeta(ticker, deadline));
             if (response == null || !response.isOk()) {
                 continue;
             }
-            JSONObject meta = JSON.parseObject(response.bodyUtf8());
-            TiingoQuoteMappers.applyMeta(meta, info);
+            try {
+                JSONObject meta = JSON.parseObject(response.bodyUtf8());
+                TiingoQuoteMappers.applyMeta(meta, info);
+            } catch (RuntimeException e) {
+                log.warn("名称元数据解析失败 ticker={} error={}", ticker, e.getMessage());
+                continue;
+            }
+            if (info.getName() == null || info.getName().isBlank()) {
+                continue;
+            }
             usFundInfoDao.upsert(info);
             cursorStore.saveMeta(info.getTsCode(), nyToday());
             count++;
@@ -494,23 +544,34 @@ public class TiingoUsMarketFetchJob {
                                     boolean advanceCursor) {
         TiingoHttpResponse response = retryPolicy.execute("nav:" + ticker, deadline,
                 () -> client.getDailyPrices(ticker, start, end, deadline));
-        if (response == null || !response.isOk()) {
+        if (response == null) {
             return 0;
         }
-        List<UsFundNav> rows = TiingoQuoteMappers.fundNavs(tsCode, response.bodyUtf8());
+        if (!response.isOk()) {
+            if (advanceCursor && response.status() == 404) {
+                markNavCursor(tsCode, start, end, null, nyToday());
+            }
+            return 0;
+        }
+        List<UsFundNav> rows;
+        try {
+            rows = TiingoQuoteMappers.fundNavs(tsCode, response.bodyUtf8());
+        } catch (RuntimeException e) {
+            log.warn("基金净值解析失败 ticker={} error={}", ticker, e.getMessage());
+            return 0;
+        }
         for (UsFundNav row : rows) {
             usFundNavDao.upsert(row);
         }
         if (advanceCursor) {
-            advanceNavCursor(tsCode, latestNavDate(rows), end);
+            markNavCursor(tsCode, start, end, latestNavDate(rows), nyToday());
         }
         return rows.size();
     }
 
     private int fetchFx(TiingoFetchParams params, Instant deadline) {
         int count = 0;
-        LocalDate today = nyToday();
-        LocalDate end = params.endDate() != null ? params.endDate() : today;
+        LocalDate end = params.endDate() != null ? params.endDate() : lastClosedUtcDate();
         for (String raw : settings.fxTickers()) {
             String tsCode = TiingoTsCodeNormalizer.normalizeFx(raw);
             String ticker = TiingoTsCodeNormalizer.toTiingoFxTicker(tsCode);
@@ -541,23 +602,37 @@ public class TiingoUsMarketFetchJob {
                         Instant deadline, boolean advanceCursor) {
         TiingoHttpResponse response = retryPolicy.execute("fx:" + ticker, deadline,
                 () -> client.getFxPrices(ticker, start, end, deadline));
-        if (response == null || !response.isOk()) {
+        if (response == null) {
             return 0;
         }
-        List<FxDaily> rows = TiingoQuoteMappers.fxDailies(tsCode, ticker, response.bodyUtf8());
+        if (!response.isOk()) {
+            if (advanceCursor && response.status() == 404) {
+                markPriceCursor(tsCode, start, end, null, lastClosedUtcDate());
+            }
+            return 0;
+        }
+        List<FxDaily> rows;
+        try {
+            rows = TiingoQuoteMappers.fxDailies(tsCode, ticker, response.bodyUtf8());
+        } catch (RuntimeException e) {
+            log.warn("外汇日线解析失败 ticker={} error={}", ticker, e.getMessage());
+            return 0;
+        }
+        LocalDate cutoff = lastClosedUtcDate();
+        rows = new ArrayList<>(rows);
+        rows.removeIf(row -> row.getTradeDate() != null && row.getTradeDate().isAfter(cutoff));
         for (FxDaily row : rows) {
             fxDailyDao.upsert(row);
         }
         if (advanceCursor) {
-            advanceDailyCursor(tsCode, latestFxDate(rows), end);
+            markPriceCursor(tsCode, start, end, latestFxDate(rows), cutoff);
         }
         return rows.size();
     }
 
     private int fetchCrypto(TiingoFetchParams params, Instant deadline) {
         int count = 0;
-        LocalDate today = nyToday();
-        LocalDate end = params.endDate() != null ? params.endDate() : today;
+        LocalDate end = params.endDate() != null ? params.endDate() : lastClosedUtcDate();
         for (String raw : settings.cryptoTickers()) {
             String tsCode = TiingoTsCodeNormalizer.normalizeCrypto(raw);
             String ticker = TiingoTsCodeNormalizer.toTiingoCryptoTicker(tsCode);
@@ -588,21 +663,37 @@ public class TiingoUsMarketFetchJob {
                             Instant deadline, boolean advanceCursor) {
         TiingoHttpResponse response = retryPolicy.execute("crypto:" + ticker, deadline,
                 () -> client.getCryptoPrices(ticker, start, end, deadline));
-        if (response == null || !response.isOk()) {
+        if (response == null) {
             return 0;
         }
-        List<CryptoDaily> rows = TiingoQuoteMappers.cryptoDailies(tsCode, response.bodyUtf8());
+        if (!response.isOk()) {
+            if (advanceCursor && response.status() == 404) {
+                markPriceCursor(tsCode, start, end, null, lastClosedUtcDate());
+            }
+            return 0;
+        }
+        List<CryptoDaily> rows;
+        try {
+            rows = TiingoQuoteMappers.cryptoDailies(tsCode, response.bodyUtf8());
+        } catch (RuntimeException e) {
+            log.warn("加密日线解析失败 ticker={} error={}", ticker, e.getMessage());
+            return 0;
+        }
+        LocalDate cutoff = lastClosedUtcDate();
+        rows = new ArrayList<>(rows);
+        rows.removeIf(row -> row.getTradeDate() != null && row.getTradeDate().isAfter(cutoff));
         for (CryptoDaily row : rows) {
             cryptoDailyDao.upsert(row);
         }
         if (advanceCursor) {
-            advanceDailyCursor(tsCode, latestCryptoDate(rows), end);
+            markPriceCursor(tsCode, start, end, latestCryptoDate(rows), cutoff);
         }
         return rows.size();
     }
 
     private int fetchNews(Instant deadline) {
         Instant cursor = cursorStore.getNewsCrawlDate().orElse(null);
+        int baseOffset = cursorStore.getNewsOffset().orElse(0);
         Instant maxCrawl = cursor;
         boolean allOk = true;
         boolean reachedEnd = false;
@@ -612,36 +703,50 @@ public class TiingoUsMarketFetchJob {
                 allOk = false;
                 break;
             }
-            int offset = page * NEWS_PAGE_LIMIT;
+            int offset = baseOffset + page * NEWS_PAGE_LIMIT;
             TiingoHttpResponse response = retryPolicy.execute("news", deadline,
                     () -> client.getNews(NEWS_PAGE_LIMIT, offset, cursor, deadline));
             if (response == null || !response.isOk()) {
                 allOk = false;
                 break;
             }
-            List<UsMarketNews> rows = TiingoNewsMapper.parse(response.bodyUtf8());
-            if (rows.isEmpty()) {
-                reachedEnd = true;
+            TiingoNewsMapper.Page parsed;
+            try {
+                parsed = TiingoNewsMapper.parsePage(response.bodyUtf8());
+            } catch (RuntimeException e) {
+                log.warn("新闻页解析失败 offset={} error={}", offset, e.getMessage());
+                allOk = false;
                 break;
             }
-            for (UsMarketNews row : rows) {
+            if (parsed.skipped() > 0) {
+                log.warn("新闻页跳过坏记录 count={} offset={}", parsed.skipped(), offset);
+            }
+            for (UsMarketNews row : parsed.rows()) {
                 usMarketNewsDao.upsert(row);
                 if (row.getCrawlDate() != null && (maxCrawl == null || row.getCrawlDate().isAfter(maxCrawl))) {
                     maxCrawl = row.getCrawlDate();
                 }
             }
-            count += rows.size();
-            if (rows.size() < NEWS_PAGE_LIMIT) {
+            count += parsed.rows().size();
+            if (parsed.rawCount() < NEWS_PAGE_LIMIT) {
                 reachedEnd = true;
                 break;
             }
         }
-        if (allOk && reachedEnd && maxCrawl != null) {
-            cursorStore.saveNewsCrawlDate(maxCrawl);
-        } else if (!allOk) {
+        if (!allOk) {
             log.warn("新闻分页未全部成功，不推进 news:crawlDate 游标");
-        } else if (!reachedEnd) {
-            log.warn("新闻已满 {} 页仍有后续，不推进 news:crawlDate 游标，避免越过未抓页", NEWS_MAX_PAGES);
+        } else if (reachedEnd) {
+            if (maxCrawl != null) {
+                cursorStore.saveNewsCrawlDate(maxCrawl);
+            }
+            cursorStore.saveNewsOffset(0);
+        } else {
+            if (maxCrawl != null) {
+                cursorStore.saveNewsCrawlDate(maxCrawl);
+            }
+            cursorStore.saveNewsOffset(baseOffset + NEWS_MAX_PAGES * NEWS_PAGE_LIMIT);
+            log.info("新闻已满 {} 页，offset 推进到 {}，crawlDate={}",
+                    NEWS_MAX_PAGES, baseOffset + NEWS_MAX_PAGES * NEWS_PAGE_LIMIT, maxCrawl);
         }
         return count;
     }
@@ -677,7 +782,13 @@ public class TiingoUsMarketFetchJob {
         if (response == null || !response.isOk()) {
             return 0;
         }
-        List<UsCorporateAction> rows = TiingoQuoteMappers.splits(response.bodyUtf8());
+        List<UsCorporateAction> rows;
+        try {
+            rows = TiingoQuoteMappers.splits(response.bodyUtf8());
+        } catch (RuntimeException e) {
+            log.warn("拆分记录解析失败 error={}", e.getMessage());
+            return 0;
+        }
         for (UsCorporateAction row : rows) {
             usCorporateActionDao.upsert(row);
         }
@@ -688,25 +799,54 @@ public class TiingoUsMarketFetchJob {
         if (response == null || !response.isOk()) {
             return 0;
         }
-        List<UsCorporateAction> rows = TiingoQuoteMappers.distributions(response.bodyUtf8());
+        List<UsCorporateAction> rows;
+        try {
+            rows = TiingoQuoteMappers.distributions(response.bodyUtf8());
+        } catch (RuntimeException e) {
+            log.warn("分红记录解析失败 error={}", e.getMessage());
+            return 0;
+        }
         for (UsCorporateAction row : rows) {
             usCorporateActionDao.upsert(row);
         }
         return rows.size();
     }
 
-    private void advanceDailyCursor(String tsCode, LocalDate observedMax, LocalDate requestedEnd) {
-        LocalDate next = cursorAdvanceTo(cursorStore.getDailyDate(tsCode).orElse(null), observedMax, requestedEnd);
+    private void markPriceCursor(String tsCode, LocalDate start, LocalDate end,
+                                 LocalDate observedMax, LocalDate publishedCutoff) {
+        LocalDate next = checkedCursorAdvance(cursorStore.getDailyDate(tsCode).orElse(null),
+                start, end, observedMax, publishedCutoff);
         if (next != null) {
             cursorStore.saveDaily(tsCode, next);
         }
     }
 
-    private void advanceNavCursor(String tsCode, LocalDate observedMax, LocalDate requestedEnd) {
-        LocalDate next = cursorAdvanceTo(cursorStore.getNavDate(tsCode).orElse(null), observedMax, requestedEnd);
+    private void markNavCursor(String tsCode, LocalDate start, LocalDate end,
+                               LocalDate observedMax, LocalDate publishedCutoff) {
+        LocalDate next = checkedCursorAdvance(cursorStore.getNavDate(tsCode).orElse(null),
+                start, end, observedMax, publishedCutoff);
         if (next != null) {
             cursorStore.saveNav(tsCode, next);
         }
+    }
+
+    static LocalDate checkedCursorAdvance(LocalDate previous, LocalDate start, LocalDate end,
+                                          LocalDate observedMax, LocalDate publishedCutoff) {
+        LocalDate chosen = cursorAdvanceTo(previous, observedMax, end);
+        LocalDate skipTo = null;
+        if (end != null && publishedCutoff != null) {
+            skipTo = end.isBefore(publishedCutoff) ? end : publishedCutoff.minusDays(1);
+            if (start != null && skipTo.isBefore(start)) {
+                skipTo = null;
+            }
+        }
+        if (skipTo != null && (chosen == null || skipTo.isAfter(chosen))) {
+            chosen = skipTo;
+        }
+        if (chosen == null || (previous != null && !chosen.isAfter(previous))) {
+            return null;
+        }
+        return chosen;
     }
 
     static LocalDate cursorAdvanceTo(LocalDate previous, LocalDate observedMax, LocalDate requestedEnd) {
@@ -765,5 +905,9 @@ public class TiingoUsMarketFetchJob {
 
     private LocalDate nyToday() {
         return clock.instant().atZone(MarketDateMillis.NEW_YORK).toLocalDate();
+    }
+
+    private LocalDate lastClosedUtcDate() {
+        return clock.instant().atZone(ZoneOffset.UTC).toLocalDate().minusDays(1);
     }
 }

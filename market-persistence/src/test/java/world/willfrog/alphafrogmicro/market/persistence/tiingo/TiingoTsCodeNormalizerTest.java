@@ -3,6 +3,7 @@ package world.willfrog.alphafrogmicro.market.persistence.tiingo;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class TiingoTsCodeNormalizerTest {
@@ -24,6 +25,16 @@ public class TiingoTsCodeNormalizerTest {
         assertEquals("btcusd", TiingoTsCodeNormalizer.toTiingoCryptoTicker("BTCUSD.CRYPTO"));
         assertTrue(TiingoTsCodeNormalizer.isFxSuffix("USDCNY.FX"));
         assertTrue(TiingoTsCodeNormalizer.isCryptoSuffix("ETHUSD.CRYPTO"));
+    }
+
+    @Test
+    public void looksLikeUsEquitySymbolAcceptsBareTickerAndShareClass() {
+        assertTrue(TiingoTsCodeNormalizer.looksLikeUsEquitySymbol("AAPL"));
+        assertTrue(TiingoTsCodeNormalizer.looksLikeUsEquitySymbol("BRK.A"));
+        assertTrue(TiingoTsCodeNormalizer.looksLikeUsEquitySymbol("BRK-A.US"));
+        assertFalse(TiingoTsCodeNormalizer.looksLikeUsEquitySymbol("600519.SH"));
+        assertFalse(TiingoTsCodeNormalizer.looksLikeUsEquitySymbol("110022.OF"));
+        assertFalse(TiingoTsCodeNormalizer.looksLikeUsEquitySymbol("USDCNY.FX"));
     }
 
     @Test

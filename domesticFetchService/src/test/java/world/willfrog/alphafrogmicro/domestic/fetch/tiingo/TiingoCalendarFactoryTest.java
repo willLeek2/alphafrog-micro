@@ -10,7 +10,9 @@ import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TiingoCalendarFactoryTest {
 
@@ -45,5 +47,32 @@ class TiingoCalendarFactoryTest {
         assertNotEquals(shanghai, july4Nyse.getCalDateTimestamp());
         assertEquals(2, rows.stream().filter(r ->
                 r.getCalDateTimestamp().equals(july4Nyse.getCalDateTimestamp())).count());
+    }
+
+    @Test
+    void coversThroughRejectsEmptyAndOutOfRangeBars() {
+        assertFalse(TiingoCalendarFactory.coversThrough(Set.of(), LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31)));
+        assertFalse(TiingoCalendarFactory.coversThrough(
+                Set.of(LocalDate.of(2024, 7, 3)), LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31)));
+        assertFalse(TiingoCalendarFactory.coversThrough(
+                Set.of(LocalDate.of(2014, 6, 1)), LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31)));
+        assertTrue(TiingoCalendarFactory.coversThrough(
+                Set.of(LocalDate.of(2014, 12, 26)), LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31)));
+    }
+
+    @Test
+    void previousOpenTsCarriesIntoTheNextSegment() {
+        long prev = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2014, 12, 31));
+        List<TradeCalendar> rows = TiingoCalendarFactory.fromSpyOpenDates(
+                Set.of(LocalDate.of(2015, 1, 2)),
+                LocalDate.of(2015, 1, 1),
+                LocalDate.of(2015, 1, 2),
+                prev);
+        TradeCalendar jan2 = rows.stream()
+                .filter(r -> "NYSE".equals(r.getExchange())
+                        && r.getCalDateTimestamp() == MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2015, 1, 2)))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(prev, jan2.getPreTradeDateTimestamp());
     }
 }

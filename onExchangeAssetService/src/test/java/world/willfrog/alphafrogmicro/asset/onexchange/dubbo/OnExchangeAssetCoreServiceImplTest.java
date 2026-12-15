@@ -617,6 +617,57 @@ public class OnExchangeAssetCoreServiceImplTest {
     }
 
     @Test
+    public void getAssetInfo_bareShareClassAndTickerDefaultToUsStock() {
+        service = newService();
+        UsStockInfo brk = usStockInfo();
+        brk.setTsCode("BRK-A.US");
+        brk.setTicker("BRK-A");
+        when(usStockInfoDao.getByTsCode("BRK-A.US")).thenReturn(brk);
+        when(usStockInfoDao.getByTsCode("AAPL.US")).thenReturn(usStockInfo());
+
+        GetAssetInfoResponse brkResponse = service.getAssetInfo(GetAssetInfoRequest.newBuilder()
+                .setTsCode("BRK.A")
+                .build());
+        assertTrue(brkResponse.hasItem());
+        assertEquals("BRK-A.US", brkResponse.getItem().getTsCode());
+
+        GetAssetInfoResponse aaplResponse = service.getAssetInfo(GetAssetInfoRequest.newBuilder()
+                .setTsCode("AAPL")
+                .build());
+        assertTrue(aaplResponse.hasItem());
+        assertEquals("AAPL.US", aaplResponse.getItem().getTsCode());
+        verify(stockQueryService, never()).findStockInfoByTsCode(anyString());
+    }
+
+    @Test
+    public void getAssetDaily_bareShareClassAndTickerDefaultToUsStock() {
+        service = newService();
+        LocalDate day = LocalDate.of(2024, 7, 3);
+        long millis = MarketDateMillis.toNewYorkEpochMilli(day);
+        when(usStockDailyDao.getByTsCodeAndDateRange("BRK-A.US", day, day))
+                .thenReturn(new ArrayList<>(List.of(usStockDaily("BRK-A.US", day, 1.0, 1.0, 1L))));
+        when(usStockDailyDao.getByTsCodeAndDateRange("AAPL.US", day, day))
+                .thenReturn(new ArrayList<>(List.of(usStockDaily("AAPL.US", day, 1.0, 1.0, 1L))));
+
+        GetAssetDailyResponse brk = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("BRK.A")
+                .setStartDate(millis)
+                .setEndDate(millis)
+                .build());
+        assertEquals(1, brk.getItemsCount());
+        assertEquals("BRK-A.US", brk.getItems(0).getTsCode());
+
+        GetAssetDailyResponse aapl = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("AAPL")
+                .setStartDate(millis)
+                .setEndDate(millis)
+                .build());
+        assertEquals(1, aapl.getItemsCount());
+        verify(usStockDailyDao).getByTsCodeAndDateRange("BRK-A.US", day, day);
+        verify(usStockDailyDao).getByTsCodeAndDateRange("AAPL.US", day, day);
+    }
+
+    @Test
     public void getAssetDaily_usTableMissing_returnsEmpty() {
         service = newService();
         when(usStockDailyDao.getByTsCodeAndDateRange(anyString(), any(LocalDate.class), any(LocalDate.class)))

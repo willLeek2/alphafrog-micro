@@ -40,6 +40,7 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsResponse;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
+import world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer;
 import world.willfrog.alphafrogmicro.portfolioservice.ledger.MarketCalendarPolicy;
 import world.willfrog.alphafrogmicro.portfolioservice.ledger.QuoteRules;
 
@@ -383,7 +384,8 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
     }
 
     private Identity resolveUsStock(String symbol) {
-        String query = likeLiteral(usTicker(symbol));
+        String expected = TiingoTsCodeNormalizer.normalizeUsEquity(symbol);
+        String query = likeLiteral(usTicker(expected));
         int pageSize = 100;
         for (int offset = 0; offset < 1000; offset += pageSize) {
             SearchAssetsResponse response = core.searchAssets(SearchAssetsRequest.newBuilder()
@@ -394,7 +396,7 @@ public class RemoteMarketQuoteGateway implements MarketQuotePort {
                     .setOffset(offset)
                     .build());
             for (AssetInfoItem item : response.getItemsList()) {
-                if (symbol.equalsIgnoreCase(item.getTsCode())) {
+                if (expected.equalsIgnoreCase(item.getTsCode()) || symbol.equalsIgnoreCase(item.getTsCode())) {
                     return new Identity(item.getTsCode(), blankTo(item.getName(), symbol), item.getExchange(),
                             currencyOr(item.getCurrType(), "USD"),
                             item.hasListDate() ? Long.valueOf(item.getListDate()) : null,

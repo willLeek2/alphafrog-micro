@@ -71,7 +71,8 @@ final class MarketDataFundEtfTools {
 
     String getOffExchangeAssetDaily(String tsCode, String startDate, String endDate, String includeDataset) {
         String trimmedTsCode = support.nvl(tsCode).trim();
-        boolean usFund = trimmedTsCode.toUpperCase(Locale.ROOT).endsWith(".US");
+        boolean usFund = trimmedTsCode.toUpperCase(Locale.ROOT).endsWith(".US")
+                || TiingoTsCodeNormalizer.looksLikeUsEquitySymbol(trimmedTsCode);
         String normalizedTsCode = usFund
                 ? TiingoTsCodeNormalizer.normalizeUsEquity(trimmedTsCode)
                 : trimmedTsCode;

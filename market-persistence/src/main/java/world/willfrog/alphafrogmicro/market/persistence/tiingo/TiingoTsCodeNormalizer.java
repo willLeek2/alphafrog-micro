@@ -51,4 +51,8 @@ public final class TiingoTsCodeNormalizer {
     public static boolean isCryptoSuffix(String tsCode) {
         return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.isCryptoSuffix(tsCode);
     }
+
+    public static boolean looksLikeUsEquitySymbol(String raw) {
+        return world.willfrog.alphafrogmicro.common.tiingo.TiingoTsCodeNormalizer.looksLikeUsEquitySymbol(raw);
+    }
 }

@@ -21,23 +21,33 @@ public final class TiingoNewsMapper {
     private TiingoNewsMapper() {
     }
 
+    public record Page(List<UsMarketNews> rows, int rawCount, int skipped) {
+    }
+
     public static List<UsMarketNews> parse(String json) {
+        return parsePage(json).rows();
+    }
+
+    public static Page parsePage(String json) {
         List<UsMarketNews> rows = new ArrayList<>();
         if (json == null || json.isBlank()) {
-            return rows;
+            return new Page(rows, 0, 0);
         }
         Object parsed = JSON.parse(json);
         if (!(parsed instanceof JSONArray array)) {
-            return rows;
+            return new Page(rows, 0, 0);
         }
+        int skipped = 0;
         for (int i = 0; i < array.size(); i++) {
             try {
                 JSONObject obj = array.getJSONObject(i);
                 if (obj == null) {
+                    skipped++;
                     continue;
                 }
                 Long id = obj.getLong("id");
                 if (id == null) {
+                    skipped++;
                     continue;
                 }
                 UsMarketNews news = new UsMarketNews();
@@ -52,10 +62,10 @@ public final class TiingoNewsMapper {
                 news.setCrawlDate(parseInstant(obj.getString("crawlDate")));
                 rows.add(news);
             } catch (RuntimeException ignored) {
-                // 单条坏数据不影响整页其余新闻入库。
+                skipped++;
             }
         }
-        return rows;
+        return new Page(rows, array.size(), skipped);
     }
 
     static List<String> uppercaseTickers(JSONArray raw) {

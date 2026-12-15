@@ -21,21 +21,48 @@ public final class TiingoCalendarFactory {
     public static List<TradeCalendar> fromSpyOpenDates(Set<LocalDate> spyOpenDates,
                                                        LocalDate rangeStart,
                                                        LocalDate rangeEnd) {
+        return fromSpyOpenDates(spyOpenDates, rangeStart, rangeEnd, null);
+    }
+
+    public static List<TradeCalendar> fromSpyOpenDates(Set<LocalDate> spyOpenDates,
+                                                       LocalDate rangeStart,
+                                                       LocalDate rangeEnd,
+                                                       Long previousOpenTs) {
         List<TradeCalendar> rows = new ArrayList<>();
         if (spyOpenDates == null || rangeStart == null || rangeEnd == null || rangeStart.isAfter(rangeEnd)) {
             return rows;
         }
-        Long previousOpenTs = null;
+        Long previous = previousOpenTs;
         for (LocalDate date = rangeStart; !date.isAfter(rangeEnd); date = date.plusDays(1)) {
             boolean open = spyOpenDates.contains(date);
             long ts = MarketDateMillis.toNewYorkEpochMilli(date);
-            rows.add(row("NYSE", ts, open ? 1 : 0, previousOpenTs));
-            rows.add(row("NASDAQ", ts, open ? 1 : 0, previousOpenTs));
+            rows.add(row("NYSE", ts, open ? 1 : 0, previous));
+            rows.add(row("NASDAQ", ts, open ? 1 : 0, previous));
             if (open) {
-                previousOpenTs = ts;
+                previous = ts;
             }
         }
         return rows;
+    }
+
+    /**
+     * 响应里最大开市日不早于段末前 7 个自然日，才认为这段日历已经覆盖到段末，
+     * 才能把段内缺失日期写成休市并推进游标。
+     */
+    public static boolean coversThrough(Set<LocalDate> spyOpenDates, LocalDate segmentStart, LocalDate segmentEnd) {
+        if (spyOpenDates == null || spyOpenDates.isEmpty() || segmentStart == null || segmentEnd == null) {
+            return false;
+        }
+        LocalDate maxInRange = null;
+        for (LocalDate date : spyOpenDates) {
+            if (date == null || date.isBefore(segmentStart) || date.isAfter(segmentEnd)) {
+                continue;
+            }
+            if (maxInRange == null || date.isAfter(maxInRange)) {
+                maxInRange = date;
+            }
+        }
+        return maxInRange != null && !maxInRange.isBefore(segmentEnd.minusDays(7));
     }
 
     private static TradeCalendar row(String exchange, long calTs, int isOpen, Long previousOpenTs) {

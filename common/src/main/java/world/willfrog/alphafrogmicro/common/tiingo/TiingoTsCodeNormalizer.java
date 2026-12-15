@@ -78,6 +78,26 @@ public final class TiingoTsCodeNormalizer {
         return trimToEmpty(tsCode).toUpperCase().endsWith(SUFFIX_CRYPTO);
     }
 
+    /**
+     * 用户可能输入 {@code AAPL}、{@code BRK.A}、{@code BRK-A} 或 {@code BRK-A.US}。
+     * 境内后缀 {@code .SH}/{@code .SZ}/{@code .OF} 等不算美股。
+     */
+    public static boolean looksLikeUsEquitySymbol(String raw) {
+        String trimmed = trimToEmpty(raw).toUpperCase();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        if (trimmed.endsWith(SUFFIX_US)) {
+            return true;
+        }
+        if (trimmed.endsWith(".SH") || trimmed.endsWith(".SZ") || trimmed.endsWith(".OF")
+                || trimmed.endsWith(".HK") || trimmed.endsWith(SUFFIX_FX) || trimmed.endsWith(SUFFIX_CRYPTO)) {
+            return false;
+        }
+        return trimmed.matches("[A-Z]{1,5}(-[A-Z0-9]{1,2})?")
+                || trimmed.matches("[A-Z]{1,5}\\.[A-Z]{1,2}");
+    }
+
     private static String shareClassDotToHyphen(String ticker) {
         int lastDot = ticker.lastIndexOf('.');
         if (lastDot <= 0 || lastDot == ticker.length() - 1) {

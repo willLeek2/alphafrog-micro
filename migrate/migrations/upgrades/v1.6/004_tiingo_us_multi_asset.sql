@@ -158,4 +158,3 @@ CREATE INDEX IF NOT EXISTS idx_us_market_news_published_date ON alphafrog_us_mar
 CREATE INDEX IF NOT EXISTS idx_us_market_news_crawl_date ON alphafrog_us_market_news (crawl_date);
 CREATE INDEX IF NOT EXISTS idx_us_market_news_tickers_gin ON alphafrog_us_market_news USING GIN (tickers_json);
 CREATE INDEX IF NOT EXISTS idx_us_market_news_tags_gin ON alphafrog_us_market_news USING GIN (tags_json);
-

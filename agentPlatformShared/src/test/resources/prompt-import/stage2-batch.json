@@ -1415,13 +1415,13 @@
       "request" : {
         "name" : "tool.description.getExchangeAssetDaily",
         "initialVersion" : {
-          "body" : "查询场内资产日线（股票/ETF/指数/美股/外汇/加密）；simple 模式批量由本工具内部按现有拆批逻辑拆开，不要先调用限额查询工具。searchAssetInfo 结果 assetType=stock 且 ts_code 以 .US 结尾时，必须传 assetType=us_stock。us_stock 的 priceMode 可空、raw_ohlc 或 adjusted；raw_ohlc（默认）四价为未复权，adjusted 时四价为 CRSP 复权价，两种模式都返回 adjClose、divCash、splitFactor。fx/crypto 分别走外汇与加密日线。也支持 mode=advanced，advanced 要求 advancedQuery.asset_type=stock，通过 advancedQuery.conditions 指定指数成分或申万二级/三级行业成分，批量拉取成分股的日线数据。simple 模式继续使用 tsCode + assetType + startDate + endDate。\n",
+          "body" : "查询场内资产日线（股票/ETF/指数/美股/外汇/加密）；simple 模式批量由本工具内部按现有拆批逻辑拆开，不要先调用限额查询工具。searchAssetInfo 结果 assetType=stock 且 ts_code 以 .US 结尾时，必须传 assetType=us_stock。us_stock 的 priceMode 可空、raw_ohlc 或 adjusted；raw_ohlc（默认）四价为未复权，adjusted 时四价为 CRSP 复权价，两种模式都返回 adj_close、div_cash、split_factor。fx/crypto 分别走外汇与加密日线。也支持 mode=advanced，advanced 要求 advancedQuery.asset_type=stock，通过 advancedQuery.conditions 指定指数成分或申万二级/三级行业成分，批量拉取成分股的日线数据。simple 模式继续使用 tsCode + assetType + startDate + endDate。\n",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_DESCRIPTION",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "373c21206ea8b14241b6b0ff52c5cf62afdee145845ef3809975527fa30f1c68"
+            "sourceSha256" : "ab2c9f572f54f77f26d7a26335e1dda35ec217395cc214101779d5e70b316ae8"
           }
         }
       }
@@ -1602,13 +1602,13 @@
       "request" : {
         "name" : "tool.description.getUsMarketNews",
         "initialVersion" : {
-          "body" : "查询本地已入库的英文美股新闻。只查 alphafrog_us_market_news，不走 Exa/Perplexity，也不向 Tiingo 发在线请求。tickers 与 tags 至少填一项。ticker 可写 AAPL 或 AAPL.US（连字符如 BRK-A.US）；tags 大小写不敏感。startDate/endDate 为 YYYYMMDD 或 ISO-8601。limit 默认 20、最大 100。\n",
+          "body" : "查询本地已入库的英文美股新闻。只查 alphafrog_us_market_news，不走 Exa/Perplexity，也不向 Tiingo 发在线请求。tickers 与 tags 至少填一项。ticker 可写 AAPL 或 AAPL.US（连字符如 BRK-A.US）；tags 大小写不敏感。startDate/endDate 为 YYYYMMDD 或 ISO-8601，按 UTC 自然日解释：起始为零点，结束含当天最后一纳秒。limit 默认 20、最大 100。\n",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_DESCRIPTION",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "f3d0594b94615c9aeb5df9cbe1e385307f3f8c1750b23777dbc5aafdd9204ace"
+            "sourceSha256" : "7f83c188c8efa66638ad5c9c1ded71a67a1f18d7c77b9e2b411ac38da8d9c80c"
           }
         }
       }

@@ -38,6 +38,10 @@ public class TiingoCursorStore {
         return "news:crawlDate";
     }
 
+    public static String newsOffsetKey() {
+        return "news:offset";
+    }
+
     public static String spyCalendarKey() {
         return "calendar:SPY.US";
     }
@@ -82,6 +86,20 @@ public class TiingoCursorStore {
         if (crawlDate != null) {
             dao.upsert(newsKey(), crawlDate.toString());
         }
+    }
+
+    public Optional<Integer> getNewsOffset() {
+        return getValue(newsOffsetKey()).map(raw -> {
+            try {
+                return Integer.parseInt(raw.trim());
+            } catch (NumberFormatException e) {
+                return 0;
+            }
+        });
+    }
+
+    public void saveNewsOffset(int offset) {
+        dao.upsert(newsOffsetKey(), Integer.toString(Math.max(0, offset)));
     }
 
     public Optional<String> getValue(String key) {

@@ -34,6 +34,24 @@ class TiingoClientPathTest {
     }
 
     @Test
+    void getNewsStartDateUsesUtcCalendarDate() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(200).setBody("[]"));
+            server.start();
+            TiingoSettings settings = TiingoTestSupport.settings("secret-token", server);
+            TiingoClient client = new TiingoClient(
+                    TiingoTestSupport.restClient(server),
+                    settings,
+                    TiingoTestSupport.limiter(TiingoTestSupport.clock("2024-07-03T20:15:00Z")));
+            client.getNews(1000, 15000, java.time.Instant.parse("2024-01-01T12:05:00Z"), null);
+            RecordedRequest request = server.takeRequest();
+            assertEquals("/tiingo/news", request.getRequestUrl().encodedPath());
+            assertEquals("2024-01-01", request.getRequestUrl().queryParameter("startDate"));
+            assertEquals("15000", request.getRequestUrl().queryParameter("offset"));
+        }
+    }
+
+    @Test
     void corporateActionsUseOfficialBatchAndTickerPaths() throws Exception {
         try (MockWebServer server = new MockWebServer()) {
             server.enqueue(new MockResponse().setResponseCode(200).setBody("[]"));

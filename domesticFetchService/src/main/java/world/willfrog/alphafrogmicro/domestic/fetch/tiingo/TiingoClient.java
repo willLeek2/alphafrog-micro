@@ -65,7 +65,7 @@ public class TiingoClient {
         query.put("limit", Integer.toString(limit));
         query.put("offset", Integer.toString(offset));
         if (startDate != null) {
-            query.put("startDate", startDate.toString());
+            query.put("startDate", startDate.atZone(java.time.ZoneOffset.UTC).toLocalDate().toString());
         }
         return get("/tiingo/news", query, deadline);
     }

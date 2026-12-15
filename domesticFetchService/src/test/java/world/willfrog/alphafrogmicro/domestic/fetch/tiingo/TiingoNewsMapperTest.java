@@ -56,4 +56,16 @@ class TiingoNewsMapperTest {
         assertEquals(null, rows.get(1).getPublishedDate());
         assertEquals(Instant.parse("2024-01-02T00:00:00Z"), rows.get(2).getPublishedDate());
     }
+
+    @Test
+    void parsePageCountsRawArrayLengthWhenSkippingBadRecords() {
+        String json = """
+                [{"title":"missing-id"},
+                 {"id":2,"title":"ok","publishedDate":"2024-01-02T00:00:00Z","crawlDate":"2024-01-02T00:00:01Z"}]
+                """;
+        TiingoNewsMapper.Page page = TiingoNewsMapper.parsePage(json);
+        assertEquals(2, page.rawCount());
+        assertEquals(1, page.skipped());
+        assertEquals(1, page.rows().size());
+    }
 }

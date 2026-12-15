@@ -70,7 +70,28 @@ class SearchToolsGetUsMarketNewsTest {
         ArgumentCaptor<GetTodayMarketNewsRequest> captor = ArgumentCaptor.forClass(GetTodayMarketNewsRequest.class);
         verify(dubbo).getTodayMarketNews(captor.capture());
         assertEquals("2024-06-02T00:00:00Z", captor.getValue().getStartPublishedDate());
-        assertTrue(captor.getValue().getEndPublishedDate().startsWith("2024-06-02T23:59:59"));
+        assertEquals("2024-06-02T23:59:59.999999999Z", captor.getValue().getEndPublishedDate());
+    }
+
+    @Test
+    void getUsMarketNews_compactDateAndLocalDateTimeUseUtcDayBounds() throws Exception {
+        ExternalInfoDubboService dubbo = mock(ExternalInfoDubboService.class);
+        when(dubbo.getTodayMarketNews(any())).thenReturn(GetTodayMarketNewsResponse.newBuilder().build());
+        SearchTools tools = new SearchTools(objectMapper);
+        ReflectionTestUtils.setField(tools, "externalInfoDubboService", dubbo);
+
+        tools.getUsMarketNews("AAPL.US", null, "20240602", "20240602", 5);
+        ArgumentCaptor<GetTodayMarketNewsRequest> compact = ArgumentCaptor.forClass(GetTodayMarketNewsRequest.class);
+        verify(dubbo).getTodayMarketNews(compact.capture());
+        assertEquals("2024-06-02T00:00:00Z", compact.getValue().getStartPublishedDate());
+        assertEquals("2024-06-02T23:59:59.999999999Z", compact.getValue().getEndPublishedDate());
+
+        tools.getUsMarketNews("AAPL.US", null, "2024-06-02T00:00:00", "2024-06-02T00:00:00", 5);
+        ArgumentCaptor<GetTodayMarketNewsRequest> local = ArgumentCaptor.forClass(GetTodayMarketNewsRequest.class);
+        verify(dubbo, org.mockito.Mockito.times(2)).getTodayMarketNews(local.capture());
+        GetTodayMarketNewsRequest localReq = local.getAllValues().get(1);
+        assertEquals("2024-06-02T00:00:00Z", localReq.getStartPublishedDate());
+        assertEquals("2024-06-02T00:00:00Z", localReq.getEndPublishedDate());
     }
 
     @Test

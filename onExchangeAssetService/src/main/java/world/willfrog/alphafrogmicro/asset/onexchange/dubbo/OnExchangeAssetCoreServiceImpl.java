@@ -215,6 +215,12 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         if (indexInfo != null) {
             return GetAssetInfoResponse.newBuilder().setItem(toIndexInfoItem(indexInfo)).build();
         }
+        if (TiingoTsCodeNormalizer.looksLikeUsEquitySymbol(tsCode)) {
+            AssetInfoItem usItem = loadUsStockInfoItem(TiingoTsCodeNormalizer.normalizeUsEquity(tsCode));
+            if (usItem != null) {
+                return GetAssetInfoResponse.newBuilder().setItem(usItem).build();
+            }
+        }
         return GetAssetInfoResponse.newBuilder().build();
     }
 
@@ -447,7 +453,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
 
     private String inferDailyAssetType(String tsCode) {
         String upperTsCode = tsCode.toUpperCase(Locale.ROOT);
-        if (upperTsCode.endsWith(".US")) {
+        if (upperTsCode.endsWith(".US") || TiingoTsCodeNormalizer.looksLikeUsEquitySymbol(tsCode)) {
             return ASSET_TYPE_US_STOCK;
         }
         if (upperTsCode.endsWith(".FX")) {
@@ -942,7 +948,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         if (upperTsCode.endsWith(".CRYPTO")) {
             return ASSET_TYPE_CRYPTO;
         }
-        if (upperTsCode.endsWith(".US")) {
+        if (upperTsCode.endsWith(".US") || TiingoTsCodeNormalizer.looksLikeUsEquitySymbol(tsCode)) {
             return ASSET_TYPE_US_STOCK;
         }
         String scope = trimToEmpty(marketScope).toLowerCase(Locale.ROOT);
@@ -970,7 +976,8 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         }
         if (ASSET_TYPE_US_STOCK.equals(assetType)
                 || upper.endsWith(".US")
-                || MARKET_SCOPE_US.equals(normalizeMarketScope(marketScope))) {
+                || MARKET_SCOPE_US.equals(normalizeMarketScope(marketScope))
+                || TiingoTsCodeNormalizer.looksLikeUsEquitySymbol(trimmed)) {
             return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
         }
         return trimmed;

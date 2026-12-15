@@ -39,6 +39,7 @@ import world.willfrog.racing.idl.RecordExperimentUsageRequest;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -218,9 +219,13 @@ public class SearchTools {
             }
             try {
                 return java.time.Instant.parse(value).toString();
-            } catch (DateTimeParseException e) {
-                throw e;
+            } catch (DateTimeParseException ignored) {
+                // 无时区本地时间按 UTC 解释
             }
+            return LocalDateTime.parse(value, DateTimeFormatter.ISO_LOCAL_DATE_TIME)
+                    .atOffset(ZoneOffset.UTC)
+                    .toInstant()
+                    .toString();
         }
         if (value.matches("\\d{4}-\\d{2}-\\d{2}")) {
             return utcDayBound(LocalDate.parse(value, DateTimeFormatter.ISO_LOCAL_DATE), startOfDay);

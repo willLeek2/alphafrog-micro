@@ -106,6 +106,13 @@ public class TiingoAvailabilityProbe {
         }
     }
 
+    public void retryIfDisabled() {
+        if (!probed.get() || !fxEnabled.get() || !corporateActionsEnabled.get()) {
+            probed.set(false);
+            refresh();
+        }
+    }
+
     private boolean interpret(String apiName, int status) {
         if (status == 200) {
             return true;

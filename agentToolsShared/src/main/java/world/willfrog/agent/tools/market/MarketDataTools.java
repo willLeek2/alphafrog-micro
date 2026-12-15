@@ -2794,7 +2794,8 @@ public class MarketDataTools {
             }
         }
         if (List.of("open", "high", "low", "close", "pre_close", "change", "pct_chg", "amount",
-                "adj_close", "div_cash", "split_factor", "volume").contains(header)) {
+                "adj_close", "div_cash", "split_factor", "volume",
+                "nav_date", "unit_nav", "accum_nav", "adj_nav").contains(header)) {
             try {
                 return Double.parseDouble(raw);
             } catch (NumberFormatException ignored) {
