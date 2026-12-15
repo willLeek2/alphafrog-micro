@@ -34,7 +34,7 @@ class TiingoClientPathTest {
     }
 
     @Test
-    void getNewsStartDateUsesUtcCalendarDate() throws Exception {
+    void getNewsUsesPublishedDateWindowAndOffset() throws Exception {
         try (MockWebServer server = new MockWebServer()) {
             server.enqueue(new MockResponse().setResponseCode(200).setBody("[]"));
             server.start();
@@ -43,11 +43,13 @@ class TiingoClientPathTest {
                     TiingoTestSupport.restClient(server),
                     settings,
                     TiingoTestSupport.limiter(TiingoTestSupport.clock("2024-07-03T20:15:00Z")));
-            client.getNews(1000, 15000, java.time.Instant.parse("2024-01-01T12:05:00Z"), null);
+            client.getNews(1000, 15000, null, LocalDate.of(2024, 7, 4), null);
             RecordedRequest request = server.takeRequest();
             assertEquals("/tiingo/news", request.getRequestUrl().encodedPath());
-            assertEquals("2024-01-01", request.getRequestUrl().queryParameter("startDate"));
+            assertEquals("crawlDate", request.getRequestUrl().queryParameter("sortBy"));
+            assertEquals("2024-07-04", request.getRequestUrl().queryParameter("endDate"));
             assertEquals("15000", request.getRequestUrl().queryParameter("offset"));
+            assertEquals(null, request.getRequestUrl().queryParameter("startDate"));
         }
     }
 

@@ -42,6 +42,18 @@ public class TiingoCursorStore {
         return "news:offset";
     }
 
+    public static String newsBatchStartKey() {
+        return "news:batchStart";
+    }
+
+    public static String newsBatchEndKey() {
+        return "news:batchEnd";
+    }
+
+    public static String newsBatchMaxCrawlKey() {
+        return "news:batchMaxCrawl";
+    }
+
     public static String spyCalendarKey() {
         return "calendar:SPY.US";
     }
@@ -100,6 +112,43 @@ public class TiingoCursorStore {
 
     public void saveNewsOffset(int offset) {
         dao.upsert(newsOffsetKey(), Integer.toString(Math.max(0, offset)));
+    }
+
+    public Optional<LocalDate> getNewsBatchStart() {
+        return getDate(newsBatchStartKey());
+    }
+
+    public void saveNewsBatchStart(LocalDate start) {
+        if (start != null) {
+            saveDate(newsBatchStartKey(), start);
+        }
+    }
+
+    public Optional<LocalDate> getNewsBatchEnd() {
+        return getDate(newsBatchEndKey());
+    }
+
+    public void saveNewsBatchEnd(LocalDate end) {
+        if (end != null) {
+            saveDate(newsBatchEndKey(), end);
+        }
+    }
+
+    public Optional<Instant> getNewsBatchMaxCrawl() {
+        return getValue(newsBatchMaxCrawlKey()).map(TiingoCursorStore::parseInstant);
+    }
+
+    public void saveNewsBatchMaxCrawl(Instant crawlDate) {
+        if (crawlDate != null) {
+            dao.upsert(newsBatchMaxCrawlKey(), crawlDate.toString());
+        }
+    }
+
+    public void clearNewsPaging() {
+        dao.upsert(newsOffsetKey(), "0");
+        dao.upsert(newsBatchStartKey(), "");
+        dao.upsert(newsBatchEndKey(), "");
+        dao.upsert(newsBatchMaxCrawlKey(), "");
     }
 
     public Optional<String> getValue(String key) {

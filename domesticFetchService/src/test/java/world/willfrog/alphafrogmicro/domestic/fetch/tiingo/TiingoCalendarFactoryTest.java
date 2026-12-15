@@ -6,15 +6,20 @@ import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TiingoCalendarFactoryTest {
+
+    private static final LocalDate SEGMENT_START = LocalDate.of(2010, 1, 1);
+    private static final LocalDate SEGMENT_END = LocalDate.of(2014, 12, 31);
 
     @Test
     void holidaysAndWeekendsAreClosedAndTimestampsStayOnNewYorkMidnight() {
@@ -50,14 +55,57 @@ class TiingoCalendarFactoryTest {
     }
 
     @Test
-    void coversThroughRejectsEmptyAndOutOfRangeBars() {
-        assertFalse(TiingoCalendarFactory.coversThrough(Set.of(), LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31)));
+    void coversThroughRejectsEmptySingleLateBarMissingTailAndMidGap() {
+        assertFalse(TiingoCalendarFactory.coversThrough(Set.of(), SEGMENT_START, SEGMENT_END));
         assertFalse(TiingoCalendarFactory.coversThrough(
-                Set.of(LocalDate.of(2024, 7, 3)), LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31)));
+                Set.of(LocalDate.of(2024, 7, 3)), SEGMENT_START, SEGMENT_END));
         assertFalse(TiingoCalendarFactory.coversThrough(
-                Set.of(LocalDate.of(2014, 6, 1)), LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31)));
-        assertTrue(TiingoCalendarFactory.coversThrough(
-                Set.of(LocalDate.of(2014, 12, 26)), LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31)));
+                Set.of(LocalDate.of(2014, 6, 1)), SEGMENT_START, SEGMENT_END));
+        assertFalse(TiingoCalendarFactory.coversThrough(
+                Set.of(LocalDate.of(2014, 12, 26)), SEGMENT_START, SEGMENT_END));
+
+        Set<LocalDate> missingLastThree = new HashSet<>(TiingoTestSupport.nyseOpenDates(SEGMENT_START, SEGMENT_END));
+        missingLastThree.remove(LocalDate.of(2014, 12, 29));
+        missingLastThree.remove(LocalDate.of(2014, 12, 30));
+        missingLastThree.remove(LocalDate.of(2014, 12, 31));
+        assertFalse(TiingoCalendarFactory.coversThrough(missingLastThree, SEGMENT_START, SEGMENT_END));
+
+        Set<LocalDate> jumpToEnd = new HashSet<>(TiingoTestSupport.nyseOpenDates(
+                SEGMENT_START, LocalDate.of(2012, 12, 31)));
+        jumpToEnd.add(LocalDate.of(2014, 12, 31));
+        assertFalse(TiingoCalendarFactory.coversThrough(jumpToEnd, SEGMENT_START, SEGMENT_END));
+    }
+
+    @Test
+    void coversThroughAcceptsRealisticFiveYearNyseOpensAndKnownHolidaysStayClosed() {
+        List<LocalDate> opens = TiingoTestSupport.nyseOpenDates(SEGMENT_START, SEGMENT_END);
+        Set<LocalDate> openSet = new HashSet<>(opens);
+        assertTrue(TiingoCalendarFactory.coversThrough(openSet, SEGMENT_START, SEGMENT_END));
+        assertEquals(LocalDate.of(2010, 1, 4), opens.get(0));
+        assertEquals(LocalDate.of(2014, 12, 31), opens.get(opens.size() - 1));
+        assertFalse(openSet.contains(LocalDate.of(2014, 7, 4)));
+        assertFalse(openSet.contains(LocalDate.of(2014, 12, 25)));
+        assertFalse(openSet.contains(LocalDate.of(2014, 11, 27)));
+
+        List<TradeCalendar> rows = TiingoCalendarFactory.fromSpyOpenDates(openSet, SEGMENT_START, SEGMENT_END);
+        long nyseOpen = rows.stream()
+                .filter(row -> "NYSE".equals(row.getExchange()) && row.getIsOpen() == 1)
+                .count();
+        assertEquals(opens.size(), nyseOpen);
+        assertEquals(0, isOpenOn(rows, "NYSE", LocalDate.of(2014, 7, 4)));
+        assertEquals(0, isOpenOn(rows, "NYSE", LocalDate.of(2014, 12, 25)));
+        assertEquals(0, isOpenOn(rows, "NYSE", LocalDate.of(2014, 11, 27)));
+        assertEquals(1, isOpenOn(rows, "NYSE", LocalDate.of(2014, 12, 31)));
+    }
+
+    @Test
+    void coverageEndTrimsUnpublishedTodayAndLeavesPublishedToday() {
+        LocalDate today = LocalDate.of(2024, 7, 3);
+        Set<LocalDate> throughYesterday = Set.of(LocalDate.of(2024, 7, 2));
+        assertEquals(LocalDate.of(2024, 7, 2),
+                TiingoCalendarFactory.coverageEnd(today, today, throughYesterday));
+        assertEquals(today, TiingoCalendarFactory.coverageEnd(today, today, Set.of(today)));
+        assertEquals(SEGMENT_END, TiingoCalendarFactory.coverageEnd(SEGMENT_END, today, Set.of()));
     }
 
     @Test
@@ -74,5 +122,22 @@ class TiingoCalendarFactoryTest {
                 .findFirst()
                 .orElseThrow();
         assertEquals(prev, jan2.getPreTradeDateTimestamp());
+    }
+
+    @Test
+    void maxOpenOnOrBeforeIgnoresDatesAfterLimit() {
+        assertEquals(LocalDate.of(2014, 12, 26), TiingoCalendarFactory.maxOpenOnOrBefore(
+                Set.of(LocalDate.of(2014, 12, 26), LocalDate.of(2014, 12, 31)),
+                LocalDate.of(2014, 12, 26)));
+        assertNull(TiingoCalendarFactory.maxOpenOnOrBefore(Set.of(LocalDate.of(2015, 1, 2)), SEGMENT_END));
+    }
+
+    private static int isOpenOn(List<TradeCalendar> rows, String exchange, LocalDate date) {
+        long ts = MarketDateMillis.toNewYorkEpochMilli(date);
+        return rows.stream()
+                .filter(row -> exchange.equals(row.getExchange()) && row.getCalDateTimestamp() == ts)
+                .findFirst()
+                .orElseThrow()
+                .getIsOpen();
     }
 }

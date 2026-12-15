@@ -56,16 +56,23 @@ public class TiingoClient {
     }
 
     public TiingoHttpResponse getNews(int limit, int offset, Instant deadline) {
-        return getNews(limit, offset, null, deadline);
+        return getNews(limit, offset, null, null, deadline);
     }
 
-    public TiingoHttpResponse getNews(int limit, int offset, Instant startDate, Instant deadline) {
+    /**
+     * {@code startDate}/{@code endDate} 按官方文档过滤 {@code publishedDate}（YYYY-MM-DD），
+     * {@code sortBy=crawlDate} 固定降序。同一批分页必须沿用同一对日期，只增加 {@code offset}。
+     */
+    public TiingoHttpResponse getNews(int limit, int offset, LocalDate startDate, LocalDate endDate, Instant deadline) {
         Map<String, String> query = new LinkedHashMap<>();
         query.put("sortBy", "crawlDate");
         query.put("limit", Integer.toString(limit));
         query.put("offset", Integer.toString(offset));
         if (startDate != null) {
-            query.put("startDate", startDate.atZone(java.time.ZoneOffset.UTC).toLocalDate().toString());
+            query.put("startDate", startDate.toString());
+        }
+        if (endDate != null) {
+            query.put("endDate", endDate.toString());
         }
         return get("/tiingo/news", query, deadline);
     }

@@ -324,21 +324,33 @@ public class TiingoUsMarketFetchJob {
             }
             Set<java.time.LocalDate> openDates = new java.util.LinkedHashSet<>(
                     TiingoQuoteMappers.tradeDates(response.bodyUtf8()));
-            if (!TiingoCalendarFactory.coversThrough(openDates, segment.start(), segment.end())) {
-                log.warn("SPY 日历分段未覆盖到段末，不写休市、不推进游标 range={}..{} openDays={}",
-                        segment.start(), segment.end(), openDates.size());
+            LocalDate coverageEnd = TiingoCalendarFactory.coverageEnd(segment.end(), today, openDates);
+            if (coverageEnd == null || coverageEnd.isBefore(segment.start())) {
+                log.warn("SPY 日历分段尚未有已确认日期，不写休市、不推进游标 range={}..{}",
+                        segment.start(), segment.end());
+                break;
+            }
+            if (!TiingoCalendarFactory.coversThrough(openDates, segment.start(), coverageEnd)) {
+                log.warn("SPY 日历分段未覆盖段首/段中/段末，不写休市、不推进游标 range={}..{} coverageEnd={} openDays={}",
+                        segment.start(), segment.end(), coverageEnd, openDates.size());
+                break;
+            }
+            LocalDate writeEnd = TiingoCalendarFactory.maxOpenOnOrBefore(openDates, coverageEnd);
+            if (writeEnd == null || writeEnd.isBefore(segment.start())) {
+                log.warn("SPY 日历分段没有落在覆盖区间内的开市日，不写休市、不推进游标 range={}..{}",
+                        segment.start(), coverageEnd);
                 break;
             }
             Long previousOpenTs = tradeCalendarDao.getActualPreviousTradingDayTimestamp(
                     "NYSE", MarketDateMillis.toNewYorkEpochMilli(segment.start()));
             List<TradeCalendar> rows = TiingoCalendarFactory.fromSpyOpenDates(
-                    openDates, segment.start(), segment.end(), previousOpenTs);
+                    openDates, segment.start(), writeEnd, previousOpenTs);
             for (TradeCalendar row : rows) {
                 tradeCalendarDao.upsertTradeCalendar(row);
                 count++;
             }
-            cursorStore.saveSpyCalendar(segment.end());
-            cursor = segment.end();
+            cursorStore.saveSpyCalendar(writeEnd);
+            cursor = writeEnd;
         }
         log.info("已写入 NYSE/NASDAQ 交易日历 rows={} spyCursor={}", count, cursor);
         return count;
@@ -514,8 +526,8 @@ public class TiingoUsMarketFetchJob {
                 ? TiingoTsCodeNormalizer.toTiingoUsTicker(info.getTsCode())
                 : info.getTicker();
         String tsCode = info.getTsCode();
-        LocalDate today = nyToday();
-        LocalDate end = params.endDate() != null ? params.endDate() : today;
+        LocalDate fundCutoff = nyToday().minusDays(1);
+        LocalDate end = params.endDate() != null ? params.endDate() : fundCutoff;
         int count = 0;
         LocalDate historyStart = TiingoBackfillPlanner.effectiveHistoryStart(info.getStartDate(), params.startDate());
         String deferredKey = "nav:" + ticker;
@@ -528,7 +540,7 @@ public class TiingoUsMarketFetchJob {
             if (retryPolicy.isDeferred(deferredKey)) {
                 break;
             }
-            count += storeFundNavSegment(ticker, tsCode, segment.start(), segment.end(), deadline, true);
+            count += storeFundNavSegment(ticker, tsCode, segment.start(), segment.end(), deadline, true, fundCutoff);
             if (retryPolicy.isDeferred(deferredKey)) {
                 break;
             }
@@ -541,7 +553,8 @@ public class TiingoUsMarketFetchJob {
                                     LocalDate start,
                                     LocalDate end,
                                     Instant deadline,
-                                    boolean advanceCursor) {
+                                    boolean advanceCursor,
+                                    LocalDate publishedCutoff) {
         TiingoHttpResponse response = retryPolicy.execute("nav:" + ticker, deadline,
                 () -> client.getDailyPrices(ticker, start, end, deadline));
         if (response == null) {
@@ -549,7 +562,7 @@ public class TiingoUsMarketFetchJob {
         }
         if (!response.isOk()) {
             if (advanceCursor && response.status() == 404) {
-                markNavCursor(tsCode, start, end, null, nyToday());
+                markNavCursor(tsCode, start, end, null, publishedCutoff);
             }
             return 0;
         }
@@ -564,7 +577,7 @@ public class TiingoUsMarketFetchJob {
             usFundNavDao.upsert(row);
         }
         if (advanceCursor) {
-            markNavCursor(tsCode, start, end, latestNavDate(rows), nyToday());
+            markNavCursor(tsCode, start, end, latestNavDate(rows), publishedCutoff);
         }
         return rows.size();
     }
@@ -692,20 +705,35 @@ public class TiingoUsMarketFetchJob {
     }
 
     private int fetchNews(Instant deadline) {
-        Instant cursor = cursorStore.getNewsCrawlDate().orElse(null);
-        int baseOffset = cursorStore.getNewsOffset().orElse(0);
-        Instant maxCrawl = cursor;
+        LocalDate utcToday = clock.instant().atZone(ZoneOffset.UTC).toLocalDate();
+        Instant watermark = cursorStore.getNewsCrawlDate().orElse(null);
+        LocalDate batchStart = cursorStore.getNewsBatchStart().orElse(null);
+        LocalDate batchEnd = cursorStore.getNewsBatchEnd().orElse(null);
+        int offset = cursorStore.getNewsOffset().orElse(0);
+        boolean resume = batchEnd != null || offset > 0;
+        boolean stopOnWatermark = watermark != null;
+        if (!resume) {
+            batchStart = null;
+            batchEnd = utcToday;
+            offset = 0;
+            cursorStore.saveNewsBatchEnd(batchEnd);
+        }
+        Instant maxCrawl = cursorStore.getNewsBatchMaxCrawl().orElse(watermark);
         boolean allOk = true;
         boolean reachedEnd = false;
+        boolean overlapped = false;
         int count = 0;
+        int nextOffset = offset;
         for (int page = 0; page < NEWS_MAX_PAGES; page++) {
             if (!rateLimiter.hasBudget(deadline)) {
                 allOk = false;
                 break;
             }
-            int offset = baseOffset + page * NEWS_PAGE_LIMIT;
+            int requestOffset = offset + page * NEWS_PAGE_LIMIT;
+            LocalDate frozenStart = batchStart;
+            LocalDate frozenEnd = batchEnd;
             TiingoHttpResponse response = retryPolicy.execute("news", deadline,
-                    () -> client.getNews(NEWS_PAGE_LIMIT, offset, cursor, deadline));
+                    () -> client.getNews(NEWS_PAGE_LIMIT, requestOffset, frozenStart, frozenEnd, deadline));
             if (response == null || !response.isOk()) {
                 allOk = false;
                 break;
@@ -714,39 +742,53 @@ public class TiingoUsMarketFetchJob {
             try {
                 parsed = TiingoNewsMapper.parsePage(response.bodyUtf8());
             } catch (RuntimeException e) {
-                log.warn("新闻页解析失败 offset={} error={}", offset, e.getMessage());
+                log.warn("新闻页解析失败 offset={} error={}", requestOffset, e.getMessage());
                 allOk = false;
                 break;
             }
             if (parsed.skipped() > 0) {
-                log.warn("新闻页跳过坏记录 count={} offset={}", parsed.skipped(), offset);
+                log.warn("新闻页跳过坏记录 count={} offset={}", parsed.skipped(), requestOffset);
             }
+            boolean pageOverlappedWatermark = false;
             for (UsMarketNews row : parsed.rows()) {
                 usMarketNewsDao.upsert(row);
                 if (row.getCrawlDate() != null && (maxCrawl == null || row.getCrawlDate().isAfter(maxCrawl))) {
                     maxCrawl = row.getCrawlDate();
                 }
+                if (stopOnWatermark && row.getCrawlDate() != null && !row.getCrawlDate().isAfter(watermark)) {
+                    pageOverlappedWatermark = true;
+                }
             }
             count += parsed.rows().size();
+            nextOffset = requestOffset + parsed.rawCount();
+            if (maxCrawl != null) {
+                cursorStore.saveNewsBatchMaxCrawl(maxCrawl);
+            }
             if (parsed.rawCount() < NEWS_PAGE_LIMIT) {
                 reachedEnd = true;
                 break;
             }
+            if (pageOverlappedWatermark) {
+                overlapped = true;
+                break;
+            }
         }
         if (!allOk) {
-            log.warn("新闻分页未全部成功，不推进 news:crawlDate 游标");
-        } else if (reachedEnd) {
+            log.warn("新闻分页未全部成功，保留本批 startDate/endDate 与 offset，不推进 news:crawlDate");
+        } else if (reachedEnd || overlapped) {
             if (maxCrawl != null) {
                 cursorStore.saveNewsCrawlDate(maxCrawl);
             }
-            cursorStore.saveNewsOffset(0);
+            cursorStore.clearNewsPaging();
         } else {
-            if (maxCrawl != null) {
-                cursorStore.saveNewsCrawlDate(maxCrawl);
+            cursorStore.saveNewsOffset(nextOffset);
+            if (batchEnd != null) {
+                cursorStore.saveNewsBatchEnd(batchEnd);
             }
-            cursorStore.saveNewsOffset(baseOffset + NEWS_MAX_PAGES * NEWS_PAGE_LIMIT);
-            log.info("新闻已满 {} 页，offset 推进到 {}，crawlDate={}",
-                    NEWS_MAX_PAGES, baseOffset + NEWS_MAX_PAGES * NEWS_PAGE_LIMIT, maxCrawl);
+            if (batchStart != null) {
+                cursorStore.saveNewsBatchStart(batchStart);
+            }
+            log.info("新闻已满 {} 页，本批过滤条件不变，offset 推进到 {}", NEWS_MAX_PAGES, nextOffset);
         }
         return count;
     }
@@ -832,21 +874,19 @@ public class TiingoUsMarketFetchJob {
 
     static LocalDate checkedCursorAdvance(LocalDate previous, LocalDate start, LocalDate end,
                                           LocalDate observedMax, LocalDate publishedCutoff) {
-        LocalDate chosen = cursorAdvanceTo(previous, observedMax, end);
-        LocalDate skipTo = null;
-        if (end != null && publishedCutoff != null) {
-            skipTo = end.isBefore(publishedCutoff) ? end : publishedCutoff.minusDays(1);
-            if (start != null && skipTo.isBefore(start)) {
-                skipTo = null;
+        if (observedMax != null) {
+            return cursorAdvanceTo(previous, observedMax, end);
+        }
+        if (end != null && publishedCutoff != null && end.isBefore(publishedCutoff)) {
+            if (start != null && end.isBefore(start)) {
+                return null;
             }
+            if (previous != null && !end.isAfter(previous)) {
+                return null;
+            }
+            return end;
         }
-        if (skipTo != null && (chosen == null || skipTo.isAfter(chosen))) {
-            chosen = skipTo;
-        }
-        if (chosen == null || (previous != null && !chosen.isAfter(previous))) {
-            return null;
-        }
-        return chosen;
+        return null;
     }
 
     static LocalDate cursorAdvanceTo(LocalDate previous, LocalDate observedMax, LocalDate requestedEnd) {
