@@ -926,6 +926,60 @@ class AgentControllerTest {
     }
 
     @Test
+    void sendMessage_acceptedFollowUpInvalidatesCachedRunResultImmediately() {
+        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class)))
+                .thenReturn(AgentRunResultMessage.newBuilder()
+                        .setId("run-1")
+                        .setStatus("COMPLETED")
+                        .setAnswer("第一轮回答")
+                        .build())
+                .thenReturn(AgentRunResultMessage.newBuilder()
+                        .setId("run-1")
+                        .setStatus("COMPLETED")
+                        .setAnswer("第二轮新回答")
+                        .build());
+
+        var first = controller.result(authentication, "run-1");
+        var cached = controller.result(authentication, "run-1");
+        assertEquals("第一轮回答", first.getBody().getData().answer());
+        assertEquals("第一轮回答", cached.getBody().getData().answer());
+        verify(agentDubboService, org.mockito.Mockito.times(1)).getResult(any(GetAgentRunResultRequest.class));
+
+        var response = controller.sendMessage(authentication, "run-1",
+                new AgentMessageSendRequest("继续分析", null, false, false));
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+
+        var afterFollowUp = controller.result(authentication, "run-1");
+        assertEquals("第二轮新回答", afterFollowUp.getBody().getData().answer());
+        verify(agentDubboService, org.mockito.Mockito.times(2)).getResult(any(GetAgentRunResultRequest.class));
+    }
+
+    @Test
+    void sendMessage_rejectedFollowUpKeepsCachedRunResult() {
+        when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(
+                AgentRunResultMessage.newBuilder()
+                        .setId("run-1")
+                        .setStatus("COMPLETED")
+                        .setAnswer("第一轮回答")
+                        .build());
+        when(agentDubboService.sendMessage(any(SendAgentMessageRequest.class))).thenReturn(
+                SendAgentMessageResponse.newBuilder()
+                        .setStatus("rejected")
+                        .setRejectReason("run not completed")
+                        .setRunStatus("EXECUTING")
+                        .build());
+
+        controller.result(authentication, "run-1");
+        var response = controller.sendMessage(authentication, "run-1",
+                new AgentMessageSendRequest("继续分析", null, false, false));
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        var afterRejected = controller.result(authentication, "run-1");
+
+        assertEquals("第一轮回答", afterRejected.getBody().getData().answer());
+        verify(agentDubboService, org.mockito.Mockito.times(1)).getResult(any(GetAgentRunResultRequest.class));
+    }
+
+    @Test
     void observabilityFull_shouldRejectOversizedJsonBeforeParsing() {
         String oversized = "{\"padding\":\"" + "x".repeat(5 * 1024 * 1024 + 1) + "\"}";
         when(agentDubboService.getResult(any(GetAgentRunResultRequest.class))).thenReturn(

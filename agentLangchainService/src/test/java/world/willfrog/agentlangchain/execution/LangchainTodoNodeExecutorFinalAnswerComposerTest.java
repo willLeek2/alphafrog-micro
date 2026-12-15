@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agentlangchain.finance.FinanceResultComposer;
 import world.willfrog.agentlangchain.support.LangchainTestFixtures;
+import world.willfrog.alphafrogmicro.common.racing.prompt.PromptText;
 
 import java.util.List;
 import java.util.Optional;
@@ -131,6 +132,66 @@ class LangchainTodoNodeExecutorFinalAnswerComposerTest {
         when(guard.stopReason(any(), any())).thenReturn(Optional.empty());
         return LangchainTestFixtures.versionedNode(new LangchainTodoNodeExecutor(
                 LangchainTestFixtures.promptService(), guard, composer));
+    }
+
+    @Test
+    void writeFinalAnswer_shouldInjectDialogueContextIntoFinalPrompt() {
+        FinanceResultComposer composer = mock(FinanceResultComposer.class);
+        when(composer.appendFinanceResultBlock(any(), any(), any()))
+                .thenAnswer(invocation -> invocation.getArgument(2));
+        LangchainTodoNodeExecutor executor = newExecutor(composer);
+        FixedChatModel model = new FixedChatModel("最终答案");
+
+        LangchainWorkflowRequest request = LangchainWorkflowRequest.builder()
+                .runId("run-history")
+                .userId("user-h")
+                .userGoal("第二轮的追问")
+                .dialogueContextPrompt(PromptText.runtimeData("上一轮回答了沪深300上涨 2.1%"))
+                .model(LangchainTestFixtures.archivedNodeModel(model))
+                .executionEndpointName(LangchainTestFixtures.NODE_ENDPOINT)
+                .finalAnswerEndpointName(LangchainTestFixtures.NODE_ENDPOINT)
+                .build();
+
+        executor.writeFinalAnswer(request, List.of());
+
+        String prompt = userPromptText(model);
+        assertThat(prompt).contains("历史对话压缩内容：\n上一轮回答了沪深300上涨 2.1%\n\n");
+        assertThat(prompt.indexOf("历史对话压缩内容："))
+                .isLessThan(prompt.indexOf("已完成的任务："));
+    }
+
+    @Test
+    void writeFinalAnswer_shouldOmitHistorySectionWhenRequestHasNoDialogueContext() {
+        FinanceResultComposer composer = mock(FinanceResultComposer.class);
+        when(composer.appendFinanceResultBlock(any(), any(), any()))
+                .thenAnswer(invocation -> invocation.getArgument(2));
+        LangchainTodoNodeExecutor executor = newExecutor(composer);
+        FixedChatModel model = new FixedChatModel("最终答案");
+
+        LangchainWorkflowRequest request = LangchainWorkflowRequest.builder()
+                .runId("run-no-history")
+                .userId("user-h")
+                .userGoal("首轮问题")
+                .model(LangchainTestFixtures.archivedNodeModel(model))
+                .executionEndpointName(LangchainTestFixtures.NODE_ENDPOINT)
+                .finalAnswerEndpointName(LangchainTestFixtures.NODE_ENDPOINT)
+                .build();
+
+        executor.writeFinalAnswer(request, List.of());
+
+        assertThat(userPromptText(model)).doesNotContain("历史对话压缩内容：");
+    }
+
+    private static String userPromptText(FixedChatModel model) {
+        assertThat(model.requests()).isNotEmpty();
+        ChatRequest captured = model.requests().get(model.requests().size() - 1);
+        StringBuilder userText = new StringBuilder();
+        for (dev.langchain4j.data.message.ChatMessage message : captured.messages()) {
+            if (message instanceof dev.langchain4j.data.message.UserMessage userMessage) {
+                userText.append(userMessage.singleText()).append('\n');
+            }
+        }
+        return userText.toString();
     }
 
     /** 固定文本 ChatModel：无论请求内容都返回同一最终答案；记录全部请求供 prompt 断言。 */
