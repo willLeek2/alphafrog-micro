@@ -10,7 +10,7 @@
 BEGIN;
 
 UPDATE alphafrog_config_type
-SET schema_json = (schema_json::jsonb #- '{properties,roles,additionalProperties,properties,allowedRetrievalSources}')::text
+SET schema_json = (schema_json::jsonb #- '{properties,roles,additionalProperties,properties,allowedRetrievalSources}')::jsonb
 WHERE name = 'agent-role-capabilities'
   AND (schema_json::jsonb #> '{properties,roles,additionalProperties,properties}') ? 'allowedRetrievalSources';
 

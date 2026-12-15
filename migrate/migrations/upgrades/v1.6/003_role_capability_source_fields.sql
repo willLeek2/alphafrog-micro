@@ -8,6 +8,6 @@ SET schema_json = jsonb_set(
         '{properties,roles,additionalProperties,properties,allowedRetrievalSources}',
         '{"type": "array", "items": {"type": "string"}}'::jsonb,
         true
-    )::text
+    )::jsonb
 WHERE name = 'agent-role-capabilities'
   AND NOT (schema_json::jsonb #> '{properties,roles,additionalProperties,properties}') ? 'allowedRetrievalSources';
