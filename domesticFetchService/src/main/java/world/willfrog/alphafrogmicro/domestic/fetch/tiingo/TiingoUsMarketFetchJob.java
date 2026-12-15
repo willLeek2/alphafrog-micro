@@ -351,6 +351,11 @@ public class TiingoUsMarketFetchJob {
             }
             cursorStore.saveSpyCalendar(writeEnd);
             cursor = writeEnd;
+            if (writeEnd.isBefore(segment.end())) {
+                log.info("SPY 日历分段只写到已确认日期 {}，早于段末 {}，本轮停止以便下次从下一天继续",
+                        writeEnd, segment.end());
+                break;
+            }
         }
         log.info("已写入 NYSE/NASDAQ 交易日历 rows={} spyCursor={}", count, cursor);
         return count;
@@ -775,9 +780,8 @@ public class TiingoUsMarketFetchJob {
         if (!allOk) {
             log.warn("新闻分页未全部成功，保留本批 startDate/endDate 与 offset，不推进 news:crawlDate");
         } else if (reachedEnd || overlapped) {
-            Instant capped = earlierInstant(maxCrawl, batchCreatedAt);
-            if (capped != null) {
-                cursorStore.saveNewsCrawlDate(capped);
+            if (maxCrawl != null) {
+                cursorStore.saveNewsCrawlDate(earlierInstant(maxCrawl, batchCreatedAt));
             }
             cursorStore.clearNewsPaging();
         } else {

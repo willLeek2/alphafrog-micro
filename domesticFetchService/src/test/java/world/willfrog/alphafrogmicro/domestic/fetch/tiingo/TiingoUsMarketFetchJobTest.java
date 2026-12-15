@@ -260,6 +260,111 @@ class TiingoUsMarketFetchJobTest {
     }
 
     @Test
+    void spyCalendarTruncatedFirstSegmentDoesNotSkipIntoNextSegment() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            List<LocalDate> firstOpens = new ArrayList<>(TiingoTestSupport.nyseOpenDates(
+                    LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 29)));
+            List<LocalDate> remainder = TiingoTestSupport.nyseOpenDates(
+                    LocalDate.of(2014, 12, 30), LocalDate.of(2015, 1, 2));
+            server.setDispatcher(spyCalendarDispatcher(
+                    json(TiingoTestSupport.spyBarsForDates(firstOpens)),
+                    json(TiingoTestSupport.spyBarsForDates(remainder))));
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.job.runWindow1(new TiingoFetchParams(
+                    LocalDate.of(2010, 1, 1), LocalDate.of(2015, 1, 2), "SPY.US"));
+            long dec29 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2014, 12, 29));
+            long dec30 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2014, 12, 30));
+            long dec31 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2014, 12, 31));
+            long jan2 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2015, 1, 2));
+            assertTrue(fx.calendars.stream().anyMatch(row ->
+                    "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == dec29 && row.getIsOpen() == 1));
+            assertTrue(fx.calendars.stream().noneMatch(row -> row.getCalDateTimestamp() == dec30));
+            assertTrue(fx.calendars.stream().noneMatch(row -> row.getCalDateTimestamp() == dec31));
+            assertTrue(fx.calendars.stream().noneMatch(row -> row.getCalDateTimestamp() == jan2));
+            assertEquals("2014-12-29", fx.cursorDao.snapshot().get("calendar:SPY.US"));
+
+            fx.job.runWindow1(new TiingoFetchParams(
+                    LocalDate.of(2010, 1, 1), LocalDate.of(2015, 1, 2), "SPY.US"));
+            assertTrue(fx.calendars.stream().anyMatch(row ->
+                    "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == dec30 && row.getIsOpen() == 1));
+            assertTrue(fx.calendars.stream().anyMatch(row ->
+                    "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == dec31 && row.getIsOpen() == 1));
+            TradeCalendar jan2Nyse = fx.calendars.stream()
+                    .filter(row -> "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == jan2)
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(1, jan2Nyse.getIsOpen());
+            assertEquals(dec31, jan2Nyse.getPreTradeDateTimestamp());
+            assertEquals("2015-01-02", fx.cursorDao.snapshot().get("calendar:SPY.US"));
+        }
+    }
+
+    @Test
+    void spyCalendarHolidaySegmentEndLeavesClosedDaysForNextRun() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            List<LocalDate> firstOpens = TiingoTestSupport.nyseOpenDates(
+                    LocalDate.of(2011, 7, 5), LocalDate.of(2016, 7, 4));
+            List<LocalDate> remainder = TiingoTestSupport.nyseOpenDates(
+                    LocalDate.of(2016, 7, 2), LocalDate.of(2020, 1, 1));
+            server.setDispatcher(new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getRequestUrl().encodedPath();
+                    String full = request.getRequestUrl().toString();
+                    if (path.contains("supported_tickers")) {
+                        Buffer body = new Buffer();
+                        body.write(TiingoTestSupport.zipCsv(TiingoTestSupport.sampleUniverseCsv()));
+                        return new MockResponse().setResponseCode(200).setBody(body);
+                    }
+                    if (path.contains("/tiingo/daily/SPY/prices") && full.contains("startDate=2011-07-05")) {
+                        return json(TiingoTestSupport.spyBarsForDates(firstOpens));
+                    }
+                    if (path.contains("/tiingo/daily/SPY/prices") && full.contains("startDate=2016-07-02")) {
+                        return json(TiingoTestSupport.spyBarsForDates(remainder));
+                    }
+                    if (path.contains("/tiingo/daily/") && path.endsWith("/prices")) {
+                        return json(TiingoTestSupport.dailyBar("2024-07-03", 100));
+                    }
+                    return new MockResponse().setResponseCode(404).setBody("missing");
+                }
+            });
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.job.runWindow1(new TiingoFetchParams(
+                    LocalDate.of(2011, 7, 5), LocalDate.of(2020, 1, 1), "SPY.US"));
+            long jul1 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2016, 7, 1));
+            long jul2 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2016, 7, 2));
+            long jul3 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2016, 7, 3));
+            long jul4 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2016, 7, 4));
+            long jul5 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2016, 7, 5));
+            assertEquals("2016-07-01", fx.cursorDao.snapshot().get("calendar:SPY.US"));
+            assertTrue(fx.calendars.stream().noneMatch(row -> row.getCalDateTimestamp() == jul2));
+            assertTrue(fx.calendars.stream().noneMatch(row -> row.getCalDateTimestamp() == jul3));
+            assertTrue(fx.calendars.stream().noneMatch(row -> row.getCalDateTimestamp() == jul4));
+
+            fx.job.runWindow1(new TiingoFetchParams(
+                    LocalDate.of(2011, 7, 5), LocalDate.of(2020, 1, 1), "SPY.US"));
+            assertTrue(fx.calendars.stream().anyMatch(row ->
+                    "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == jul2 && row.getIsOpen() == 0));
+            assertTrue(fx.calendars.stream().anyMatch(row ->
+                    "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == jul3 && row.getIsOpen() == 0));
+            assertTrue(fx.calendars.stream().anyMatch(row ->
+                    "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == jul4 && row.getIsOpen() == 0));
+            TradeCalendar jul5Nyse = fx.calendars.stream()
+                    .filter(row -> "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == jul5)
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(1, jul5Nyse.getIsOpen());
+            assertEquals(jul1, jul5Nyse.getPreTradeDateTimestamp());
+        }
+    }
+
+    @Test
     void spyCalendarKeepsPreviousOpenAcrossFiveYearSegmentAndDailyIncrement() throws Exception {
         try (MockWebServer server = new MockWebServer()) {
             server.setDispatcher(new Dispatcher() {
@@ -361,6 +466,34 @@ class TiingoUsMarketFetchJobTest {
             assertTrue(newsUrls.stream().noneMatch(u -> u.contains("offset=15000") && u.contains("startDate=")));
             assertTrue(newsUrls.stream().noneMatch(u -> u.contains("startDate=2024-07-04") && u.contains("offset=15000")));
             assertTrue(newsUrls.size() <= 40, "incremental should stop at watermark, news calls=" + newsUrls.size());
+        }
+    }
+
+    @Test
+    void newsEmptyFirstPageDoesNotWriteCrawlWatermarkSoLaterBackfillCanStart() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            NewsCatalog catalog = new NewsCatalog();
+            server.setDispatcher(newsCatalogDispatcher(catalog));
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+            String crawlDate = fx.cursorDao.snapshot().get("news:crawlDate");
+            assertTrue(crawlDate == null || crawlDate.isBlank());
+            assertTrue(fx.news.isEmpty());
+
+            catalog.add(1L, Instant.parse("2024-06-01T12:00:00Z"), Instant.parse("2024-06-01T12:00:01Z"));
+            catalog.add(2L, Instant.parse("2024-06-02T12:00:00Z"), Instant.parse("2024-06-02T12:00:01Z"));
+            catalog.add(3L, Instant.parse("2024-06-03T12:00:00Z"), Instant.parse("2024-06-03T12:00:01Z"));
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+            Set<Long> ids = new HashSet<>();
+            for (UsMarketNews row : fx.news) {
+                ids.add(row.getTiingoId());
+            }
+            assertTrue(ids.contains(1L));
+            assertTrue(ids.contains(2L));
+            assertTrue(ids.contains(3L));
         }
     }
 

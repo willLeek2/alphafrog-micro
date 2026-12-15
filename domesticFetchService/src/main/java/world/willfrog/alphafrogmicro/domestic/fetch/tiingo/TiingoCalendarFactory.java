@@ -5,7 +5,6 @@ import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
 import java.time.DayOfWeek;
 import java.time.LocalDate;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -19,7 +18,7 @@ import java.util.Set;
 public final class TiingoCalendarFactory {
 
     static final int START_COVER_DAYS = 4;
-    static final int MAX_OPEN_GAP_DAYS = 8;
+    static final int MAX_MISSING_WEEKDAYS = 4;
     static final int MAX_TAIL_WEEKDAYS = 2;
 
     private TiingoCalendarFactory() {
@@ -55,7 +54,7 @@ public final class TiingoCalendarFactory {
     /**
      * 段首、段中、段末都覆盖到，才能把缺失日期写成休市并推进游标。
      * 最早开市日不晚于段首后 4 个自然日（周末或周一假期后的首个开市日）；
-     * 相邻开市日间隔不超过 8 个自然日（允许 9·11 那种 7 天休市，拒绝整周 5 个交易日缺失）；
+     * 相邻开市日之间缺失的工作日不超过 4 个（允许 9·11 缺 4 个工作日，拒绝连续缺失 5 个交易日）；
      * 最大开市日之后到段末之间的工作日不超过 2 天。
      */
     public static boolean coversThrough(Set<LocalDate> spyOpenDates, LocalDate segmentStart, LocalDate segmentEnd) {
@@ -72,7 +71,7 @@ public final class TiingoCalendarFactory {
             return false;
         }
         for (int i = 1; i < opens.size(); i++) {
-            if (ChronoUnit.DAYS.between(opens.get(i - 1), opens.get(i)) > MAX_OPEN_GAP_DAYS) {
+            if (weekdaysAfter(opens.get(i - 1), opens.get(i).minusDays(1)) > MAX_MISSING_WEEKDAYS) {
                 return false;
             }
         }

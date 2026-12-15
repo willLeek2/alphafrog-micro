@@ -88,6 +88,17 @@ class TiingoCalendarFactoryTest {
     }
 
     @Test
+    void coversThroughRejectsFiveMissingWeekdaysSpanningWeekendWithEightCalendarDays() {
+        Set<LocalDate> missingAcrossWeekend = new HashSet<>(TiingoTestSupport.nyseOpenDates(SEGMENT_START, SEGMENT_END));
+        missingAcrossWeekend.remove(LocalDate.of(2014, 7, 9));
+        missingAcrossWeekend.remove(LocalDate.of(2014, 7, 10));
+        missingAcrossWeekend.remove(LocalDate.of(2014, 7, 11));
+        missingAcrossWeekend.remove(LocalDate.of(2014, 7, 14));
+        missingAcrossWeekend.remove(LocalDate.of(2014, 7, 15));
+        assertFalse(TiingoCalendarFactory.coversThrough(missingAcrossWeekend, SEGMENT_START, SEGMENT_END));
+    }
+
+    @Test
     void coversThroughRejectsMondayStartMissingFirstTradingWeek() {
         LocalDate mondayStart = LocalDate.of(2014, 7, 7);
         LocalDate afterFirstWeek = LocalDate.of(2014, 7, 18);
