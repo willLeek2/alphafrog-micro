@@ -1716,6 +1716,10 @@ public class AgentController {
                             .setDebugMode(Boolean.TRUE.equals(request.debugMode()))
                             .build()
             );
+            if ("accepted".equalsIgnoreCase(resp.getStatus())) {
+                // 追问已受理并重新启动运行：立即清掉该运行的上一轮结果缓存，避免 30 秒内读到旧回答。
+                runResultCacheService.invalidateRunResult(userId, runId);
+            }
             return ResponseWrapper.success(new AgentMessageSendResponse(
                     resp.getMessageId(),
                     resp.getSeq(),

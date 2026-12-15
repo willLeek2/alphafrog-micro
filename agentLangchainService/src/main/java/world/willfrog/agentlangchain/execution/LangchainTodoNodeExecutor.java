@@ -67,7 +67,7 @@ public class LangchainTodoNodeExecutor {
                                    List<LangchainCompletedTodo> completedTodos) {
         ensureRunnable(request);
         PromptText userPrompt = LangchainTodoUserMessageBuilder.buildFinalUserPrompt(
-                promptService, request.getUserGoal(), completedTodos);
+                promptService, request.getUserGoal(), request.getDialogueContextPrompt(), completedTodos);
         LangchainFinalAnswerAiService answerService = buildFinalAnswerAiService(request, userPrompt);
         if (rootTreeCallBudget != null) {
             rootTreeCallBudget.beforeModelCall(new NodeWorkItemIdentity(

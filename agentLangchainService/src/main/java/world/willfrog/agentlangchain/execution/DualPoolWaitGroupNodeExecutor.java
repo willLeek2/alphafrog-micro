@@ -661,7 +661,9 @@ public class DualPoolWaitGroupNodeExecutor {
                 input.request().getToolSpecifications());
         return List.of(PromptMessage.system(promptService.reactSystemPromptText()),
                 PromptMessage.user(LangchainTodoUserMessageBuilder.buildTodoUserPrompt(
-                        promptService, input.request().getUserGoal(), input.completedTodos(),
+                        promptService, input.request().getUserGoal(),
+                        input.request().getDialogueContextPrompt(),
+                        input.completedTodos(),
                         input.datasetRefs(), input.todo().getDescription(), visible,
                         ToolCapabilityPromptRenderer.renderText(promptService, visible))));
     }

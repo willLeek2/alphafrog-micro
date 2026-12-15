@@ -20,8 +20,21 @@ final class LangchainTodoUserMessageBuilder {
     private LangchainTodoUserMessageBuilder() {
     }
 
+    /** 兼容旧调用：不带历史对话摘要，首轮输出与改造前逐字相同。 */
     static PromptText buildTodoUserPrompt(AgentPromptService promptService,
                                          String userGoal,
+                                         List<LangchainCompletedTodo> completedTodos,
+                                         Map<String, String> datasetRefs,
+                                         String todoDescription,
+                                         List<ToolSpecification> toolSpecifications,
+                                         PromptText renderedToolCapabilities) {
+        return buildTodoUserPrompt(promptService, userGoal, null, completedTodos, datasetRefs,
+                todoDescription, toolSpecifications, renderedToolCapabilities);
+    }
+
+    static PromptText buildTodoUserPrompt(AgentPromptService promptService,
+                                         String userGoal,
+                                         PromptText dialogueContextPrompt,
                                          List<LangchainCompletedTodo> completedTodos,
                                          Map<String, String> datasetRefs,
                                          String todoDescription,
@@ -34,6 +47,14 @@ final class LangchainTodoUserMessageBuilder {
         StringBuilder facts = new StringBuilder("\n\n用户目标：").append(safe(userGoal)).append("\n\n");
         Set<String> toolNames = resolveToolNames(toolSpecifications);
         if (!toolNames.isEmpty()) facts.append("当前可用工具：").append(String.join(", ", toolNames)).append("\n\n");
+        if (hasDialogueContext(dialogueContextPrompt)) {
+            parts.add(PromptText.runtimeData(facts.toString()));
+            facts.setLength(0);
+            // 与规划阶段使用同一个历史标签；摘要整体作为片段拼接，保留它自带的来源记录。
+            parts.add(PromptText.runtimeData("历史对话压缩内容：\n"));
+            parts.add(dialogueContextPrompt);
+            parts.add(PromptText.runtimeData("\n\n"));
+        }
         if (completedTodos != null) {
             for (LangchainCompletedTodo todo : completedTodos) {
                 facts.append("已完成: ").append(safe(todo.getDescription())).append("\n");
@@ -111,14 +132,31 @@ final class LangchainTodoUserMessageBuilder {
         };
     }
 
+    /** 兼容旧调用：不带历史对话摘要，首轮输出与改造前逐字相同。 */
     static PromptText buildFinalUserPrompt(AgentPromptService promptService,
                                           String userGoal,
+                                          List<LangchainCompletedTodo> completedTodos) {
+        return buildFinalUserPrompt(promptService, userGoal, null, completedTodos);
+    }
+
+    static PromptText buildFinalUserPrompt(AgentPromptService promptService,
+                                          String userGoal,
+                                          PromptText dialogueContextPrompt,
                                           List<LangchainCompletedTodo> completedTodos) {
         List<PromptText> parts = new java.util.ArrayList<>();
         parts.add(promptService.finalAnswerStageInstructionText());
         parts.add(PromptText.runtimeData("\n\n"));
         parts.add(promptService.dynamicContextPrefixText());
-        StringBuilder facts = new StringBuilder("\n\n用户问题：").append(safe(userGoal)).append("\n\n已完成的任务：\n");
+        StringBuilder facts = new StringBuilder("\n\n用户问题：").append(safe(userGoal)).append("\n\n");
+        if (hasDialogueContext(dialogueContextPrompt)) {
+            parts.add(PromptText.runtimeData(facts.toString()));
+            facts.setLength(0);
+            // 与规划阶段使用同一个历史标签；摘要整体作为片段拼接，保留它自带的来源记录。
+            parts.add(PromptText.runtimeData("历史对话压缩内容：\n"));
+            parts.add(dialogueContextPrompt);
+            parts.add(PromptText.runtimeData("\n\n"));
+        }
+        facts.append("已完成的任务：\n");
         if (completedTodos != null) {
             for (LangchainCompletedTodo todo : completedTodos) {
                 facts.append("- ").append(safe(todo.getDescription())).append(": ");
@@ -149,5 +187,12 @@ final class LangchainTodoUserMessageBuilder {
 
     private static String safe(String value) {
         return value == null ? "" : value;
+    }
+
+    /** 空值、空串和只有空白字符的摘要都视为没有历史，首轮与无历史输出保持不变。 */
+    private static boolean hasDialogueContext(PromptText dialogueContextPrompt) {
+        return dialogueContextPrompt != null
+                && dialogueContextPrompt.text() != null
+                && !dialogueContextPrompt.text().isBlank();
     }
 }
