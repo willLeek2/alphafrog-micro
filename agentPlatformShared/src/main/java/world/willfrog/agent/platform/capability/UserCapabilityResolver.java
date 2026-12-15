@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import world.willfrog.alphafrogmicro.common.pojo.config.ConfigSnapshot;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
@@ -29,19 +29,29 @@ public class UserCapabilityResolver {
 
     private final ObjectMapper objectMapper;
     private final ObjectProvider<ConfigProfileService> configProfileService;
-    private final boolean ragFeatureEnabled;
-    private final Set<String> ragWhitelistUserIds;
+    private final RagFeatureSettings ragFeatureSettings;
 
+    @Autowired
     public UserCapabilityResolver(
             ObjectMapper objectMapper,
             ObjectProvider<ConfigProfileService> configProfileService,
-            @Value("${alphafrog.rag.feature-enabled:true}") boolean ragFeatureEnabled,
-            @Value("${alphafrog.rag.whitelist-user-ids:}") String ragWhitelistUserIds
+            RagFeatureSettings ragFeatureSettings
     ) {
         this.objectMapper = objectMapper;
         this.configProfileService = configProfileService;
-        this.ragFeatureEnabled = ragFeatureEnabled;
-        this.ragWhitelistUserIds = parseCsv(ragWhitelistUserIds);
+        this.ragFeatureSettings = ragFeatureSettings == null
+                ? RagFeatureSettings.fixed(false, "")
+                : ragFeatureSettings;
+    }
+
+    /** 兼容旧调用与单元测试：固定总开关与白名单，不读取配置中心。 */
+    public UserCapabilityResolver(
+            ObjectMapper objectMapper,
+            ObjectProvider<ConfigProfileService> configProfileService,
+            boolean ragFeatureEnabled,
+            String ragWhitelistUserIds
+    ) {
+        this(objectMapper, configProfileService, RagFeatureSettings.fixed(ragFeatureEnabled, ragWhitelistUserIds));
     }
 
     public UserCapabilities resolve(User user) {
@@ -95,11 +105,22 @@ public class UserCapabilityResolver {
             }
         }
 
-        boolean ragOpen = ragFeatureEnabled || isRagWhitelisted(user);
+        boolean ragOpen = ragFeatureSettings.isRagOpenFor(user);
+        List<String> templateRetrievalSources = template == null
+                ? new ArrayList<>(RoleCapabilityDefaults.DEFAULT_RETRIEVAL_SOURCES)
+                : new ArrayList<>(template.allowedRetrievalSources());
         List<String> retrievalSources = ragOpen
-                ? new ArrayList<>(DEFAULT_RETRIEVAL_SOURCES)
+                ? (overrides.allowedRetrievalSources() != null
+                    ? new ArrayList<>(overrides.allowedRetrievalSources())
+                    : templateRetrievalSources)
                 : new ArrayList<>();
-        if (!ragOpen) {
+        List<String> searchSources = overrides.allowedSearchSources() != null
+                ? new ArrayList<>(overrides.allowedSearchSources())
+                : (template == null
+                    ? new ArrayList<>(RoleCapabilityDefaults.DEFAULT_SEARCH_SOURCES)
+                    : new ArrayList<>(template.allowedSearchSources()));
+        boolean ragToolsAvailable = ragOpen && !retrievalSources.isEmpty();
+        if (!ragToolsAvailable) {
             allowedTools.remove("ragSearch");
             allowedTools.remove("loadDocument");
             if (!deniedTools.contains("ragSearch")) {
@@ -126,7 +147,7 @@ public class UserCapabilityResolver {
                 .allowedModelTiers(modelTiers)
                 .allowedTools(allowedTools)
                 .deniedTools(deniedTools)
-                .allowedSearchSources(List.of("external_info"))
+                .allowedSearchSources(searchSources)
                 .allowedRetrievalSources(retrievalSources)
                 .allowStageConfigOverride(allowStage)
                 .allowDebugMode(allowDebugMode)
@@ -171,11 +192,9 @@ public class UserCapabilityResolver {
         return roleKey;
     }
 
-    private boolean isRagWhitelisted(User user) {
-        if (user == null || user.getUserId() == null) {
-            return false;
-        }
-        return ragWhitelistUserIds.contains(String.valueOf(user.getUserId()));
+    /** 当前账号是否命中知识库开放条件（总开关或白名单），供网关与校验器复用同一判断。 */
+    public boolean isRagOpenFor(User user) {
+        return ragFeatureSettings.isRagOpenFor(user);
     }
 
     private Catalog loadCatalog() {
@@ -199,20 +218,6 @@ public class UserCapabilityResolver {
 
     private static boolean firstNonNull(Boolean override, boolean fallback) {
         return override == null ? fallback : override;
-    }
-
-    private static Set<String> parseCsv(String raw) {
-        Set<String> values = new LinkedHashSet<>();
-        if (raw == null || raw.isBlank()) {
-            return values;
-        }
-        for (String part : raw.split(",")) {
-            String trimmed = part.strip();
-            if (!trimmed.isEmpty()) {
-                values.add(trimmed);
-            }
-        }
-        return values;
     }
 
     private record Catalog(
@@ -306,6 +311,18 @@ public class UserCapabilityResolver {
             boolean fallbackDebug = existing != null && existing.allowDebug();
             Boolean allowDebugMode = readBooleanOrDefault(node, "allowDebugMode",
                     existing == null ? fallbackDebug : existing.allowDebugMode());
+            List<String> allowedSearchSources = readOptionalStringList(node, "allowedSearchSources");
+            if (allowedSearchSources == null) {
+                allowedSearchSources = existing == null
+                        ? RoleCapabilityDefaults.DEFAULT_SEARCH_SOURCES
+                        : existing.allowedSearchSources();
+            }
+            List<String> allowedRetrievalSources = readOptionalStringList(node, "allowedRetrievalSources");
+            if (allowedRetrievalSources == null) {
+                allowedRetrievalSources = existing == null
+                        ? RoleCapabilityDefaults.DEFAULT_RETRIEVAL_SOURCES
+                        : existing.allowedRetrievalSources();
+            }
             return new RoleCapabilityDefaults.RoleTemplate(
                     displayName,
                     tier,
@@ -324,8 +341,23 @@ public class UserCapabilityResolver {
                     readBooleanOrDefault(node, "allowCustomProvider",
                             existing == null ? fallbackDebug : existing.allowCustomProvider()),
                     readBooleanOrDefault(node, "allowAdminDiagnostics",
-                            existing == null ? fallbackDebug : existing.allowAdminDiagnostics())
+                            existing == null ? fallbackDebug : existing.allowAdminDiagnostics()),
+                    allowedSearchSources,
+                    allowedRetrievalSources
             );
+        }
+
+        private static List<String> readOptionalStringList(JsonNode node, String field) {
+            if (node == null || !node.has(field) || node.get(field).isNull() || !node.get(field).isArray()) {
+                return null;
+            }
+            List<String> values = new ArrayList<>();
+            for (JsonNode item : node.get(field)) {
+                if (item != null && item.isTextual() && !item.asText().isBlank()) {
+                    values.add(item.asText());
+                }
+            }
+            return values;
         }
 
         private static Boolean readBooleanOrDefault(JsonNode node, String field, Boolean fallback) {

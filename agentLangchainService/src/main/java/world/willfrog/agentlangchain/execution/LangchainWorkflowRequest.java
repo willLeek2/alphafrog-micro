@@ -44,6 +44,15 @@ public class LangchainWorkflowRequest {
     private Integer maxToolRoundTrips;
     private Boolean webSearchEnabled;
     private Boolean codeInterpreterEnabled;
+    /** 本轮允许使用的网页搜索渠道清单。 */
+    @Builder.Default
+    private List<String> webSearchSources = new ArrayList<>();
+    /** 本轮是否开启智能检索。默认关闭，老调用点不传字段时保持历史行为。 */
+    @Builder.Default
+    private Boolean smartRetrievalEnabled = false;
+    /** 本轮允许使用的知识库文档类型清单。 */
+    @Builder.Default
+    private List<String> retrievalSources = new ArrayList<>();
     /** 创建运行时的管理员标记。false 时模型说明不包含行情库查询。 */
     private Boolean marketQueryVisible;
     private String planningEndpointName;

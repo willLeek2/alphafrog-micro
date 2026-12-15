@@ -29,7 +29,7 @@ public class RagPrefetcher {
      * 默认预检入口。
      */
     public RagPrefetchResult prefetch(String query, String scene) {
-        return prefetch(query, scene, null);
+        return doPrefetch(query, scene, null, null);
     }
 
     /**
@@ -40,11 +40,37 @@ public class RagPrefetcher {
      * @param currentStrength 当前 strength，为空时不会触发降级
      */
     public RagPrefetchResult prefetch(String query, String scene, String currentStrength) {
+        return doPrefetch(query, scene, currentStrength, null);
+    }
+
+    /**
+     * 带文档类型集合的预检入口。
+     *
+     * <p>只有调用方明确提供了非空文档类型集合才执行预检；为空时直接跳过，不访问向量数据库。</p>
+     *
+     * @param query           用户查询（已规范化）
+     * @param scene           场景
+     * @param currentStrength 当前 strength，为空时不会触发降级
+     * @param docTypes        允许预查的文档类型集合
+     */
+    public RagPrefetchResult prefetch(String query, String scene, String currentStrength, List<String> docTypes) {
+        List<String> cleaned = normalizeDocTypes(docTypes);
+        if (cleaned.isEmpty()) {
+            return RagPrefetchResult.noHit();
+        }
+        return doPrefetch(query, scene, currentStrength, cleaned);
+    }
+
+    private RagPrefetchResult doPrefetch(String query, String scene, String currentStrength,
+                                         List<String> docTypes) {
         try {
-            RagSearchRequest request = RagSearchRequest.newBuilder()
+            RagSearchRequest.Builder requestBuilder = RagSearchRequest.newBuilder()
                     .setQueryText(query)
-                    .setTopK(3)
-                    .build();
+                    .setTopK(3);
+            if (docTypes != null && !docTypes.isEmpty()) {
+                requestBuilder.addAllDocTypes(docTypes);
+            }
+            RagSearchRequest request = requestBuilder.build();
 
             RagSearchResponse response = ragSearchService.ragSearch(request);
             if (response == null || response.getItemsCount() == 0) {
@@ -65,6 +91,23 @@ public class RagPrefetcher {
             log.error("RAG 预检失败, query={}", query, e);
             return RagPrefetchResult.noHit();
         }
+    }
+
+    /** 过滤空白文档类型并去重，保持原有顺序。 */
+    private static List<String> normalizeDocTypes(List<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return List.of();
+        }
+        List<String> cleaned = new java.util.ArrayList<>();
+        for (String item : raw) {
+            if (item != null && !item.isBlank()) {
+                String value = item.trim();
+                if (!cleaned.contains(value)) {
+                    cleaned.add(value);
+                }
+            }
+        }
+        return cleaned;
     }
 
     /**

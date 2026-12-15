@@ -11,6 +11,10 @@ public final class RoleCapabilityDefaults {
 
     public static final int DEFAULT_TOOL_CALL_BUDGET = 50;
 
+    /** 未在角色模板或单账号覆盖中配置来源时，默认允许的搜索渠道与知识库文档类型。 */
+    public static final List<String> DEFAULT_SEARCH_SOURCES = List.of("external_info");
+    public static final List<String> DEFAULT_RETRIEVAL_SOURCES = List.of("announcement", "research_report");
+
     public static final List<String> PLATFORM_TOOLS = List.of(
             "getStockInfo",
             "getStockDaily",
@@ -145,7 +149,9 @@ public final class RoleCapabilityDefaults {
             Boolean allowPlannerCandidateCount,
             Boolean allowContextOverride,
             Boolean allowCustomProvider,
-            Boolean allowAdminDiagnostics
+            Boolean allowAdminDiagnostics,
+            List<String> allowedSearchSources,
+            List<String> allowedRetrievalSources
     ) {
         public RoleTemplate(
                 String displayName,
@@ -155,7 +161,37 @@ public final class RoleCapabilityDefaults {
                 boolean allowDebug
         ) {
             this(displayName, observabilityTier, toolCallBudgetOverlays, allowedModelTiers, List.of(),
-                    allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug);
+                    allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug, allowDebug,
+                    null, null);
+        }
+
+        public RoleTemplate(
+                String displayName,
+                ObservabilityTier observabilityTier,
+                Map<String, Integer> toolCallBudgetOverlays,
+                List<String> allowedModelTiers,
+                List<String> deniedTools,
+                Boolean allowStageConfigOverride,
+                Boolean allowDebugMode,
+                Boolean allowCaptureLlmRequests,
+                Boolean allowPlannerCandidateCount,
+                Boolean allowContextOverride,
+                Boolean allowCustomProvider,
+                Boolean allowAdminDiagnostics
+        ) {
+            this(displayName, observabilityTier, toolCallBudgetOverlays, allowedModelTiers, deniedTools,
+                    allowStageConfigOverride, allowDebugMode, allowCaptureLlmRequests,
+                    allowPlannerCandidateCount, allowContextOverride, allowCustomProvider,
+                    allowAdminDiagnostics, null, null);
+        }
+
+        /** 空值表示沿用默认来源清单；显式空数组表示该角色不允许任何对应来源。 */
+        public List<String> allowedSearchSources() {
+            return allowedSearchSources == null ? DEFAULT_SEARCH_SOURCES : allowedSearchSources;
+        }
+
+        public List<String> allowedRetrievalSources() {
+            return allowedRetrievalSources == null ? DEFAULT_RETRIEVAL_SOURCES : allowedRetrievalSources;
         }
 
         public boolean allowDebug() {

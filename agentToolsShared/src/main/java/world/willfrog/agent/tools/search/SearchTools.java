@@ -50,6 +50,9 @@ import java.util.UUID;
 @Component
 public class SearchTools {
 
+    private static final String SEARCH_SOURCE_ID = "external_info";
+    private static final String SEARCH_SOURCE_NAME = "外部资讯搜索";
+
     @Autowired
     @Qualifier("externalInfoDubboService")
     private ExternalInfoDubboService externalInfoDubboService;
@@ -94,6 +97,14 @@ public class SearchTools {
         int limit = resolveMaxResults(runConfig.maxResults(), maxResults);
         boolean effectiveSkipHotCache = runConfig.skipHotCache() != null ? runConfig.skipHotCache() : skipHotCache;
         boolean effectiveSkipRagPrefetch = runConfig.skipRagPrefetch() != null ? runConfig.skipRagPrefetch() : skipRagPrefetch;
+        List<String> allowedWebSearchSources = AgentContext.getWebSearchSources();
+        List<String> retrievalSources = AgentContext.getRetrievalSources();
+        // 只有本轮开启智能检索且允许知识库来源非空、且未要求跳过预查时才请求外部资讯服务做预查；
+        // 其余情况明确跳过预查，由服务侧仅按请求字段判断是否预查。
+        boolean ragPrefetchEnabled = AgentContext.isSmartRetrievalEnabled()
+                && !retrievalSources.isEmpty()
+                && !effectiveSkipRagPrefetch;
+        boolean effectiveSkipRagPrefetchFlag = !ragPrefetchEnabled;
         Map<String, Object> details = new LinkedHashMap<>();
         String experimentId = maxResultsExperimentId == null ? "" : maxResultsExperimentId.strip();
         if (!experimentId.isEmpty()) {
@@ -133,24 +144,35 @@ public class SearchTools {
                 details.put("ordinary_default_source_json", source.getBusinessDefaultSourceJson());
             }
         }
-        WebSearchRequest req = WebSearchRequest.newBuilder()
+        WebSearchRequest.Builder requestBuilder = WebSearchRequest.newBuilder()
                 .setQuery(nvl(query))
                 .setScene(nvl(scene))
                 .setBackend(firstText(runConfig.backend(), backend))
                 .setStrength(firstText(runConfig.strength(), strength))
                 .setSkipHotCache(effectiveSkipHotCache)
-                .setSkipRagPrefetch(effectiveSkipRagPrefetch)
+                .setSkipRagPrefetch(effectiveSkipRagPrefetchFlag)
                 .setTimeRangeStart(nvl(timeRangeStart))
                 .setTimeRangeEnd(nvl(timeRangeEnd))
                 .setMaxResults(limit)
                 .setRunId(nvl(AgentContext.getRunId()))
-                .setUserId(nvl(AgentContext.getUserId()))
-                .build();
-        Map<String, Object> actual = Map.of("query", req.getQuery(), "scene", req.getScene(),
-                "backend", req.getBackend(), "strength", req.getStrength(),
-                "skipHotCache", req.getSkipHotCache(), "skipRagPrefetch", req.getSkipRagPrefetch(),
-                "timeRangeStart", req.getTimeRangeStart(), "timeRangeEnd", req.getTimeRangeEnd(),
-                "maxResults", req.getMaxResults());
+                .setUserId(nvl(AgentContext.getUserId()));
+        requestBuilder.addAllAllowedSources(allowedWebSearchSources);
+        if (ragPrefetchEnabled) {
+            requestBuilder.addAllRagPrefetchDocTypes(retrievalSources);
+        }
+        WebSearchRequest req = requestBuilder.build();
+        Map<String, Object> actual = new LinkedHashMap<>();
+        actual.put("query", req.getQuery());
+        actual.put("scene", req.getScene());
+        actual.put("backend", req.getBackend());
+        actual.put("strength", req.getStrength());
+        actual.put("skipHotCache", req.getSkipHotCache());
+        actual.put("skipRagPrefetch", req.getSkipRagPrefetch());
+        actual.put("timeRangeStart", req.getTimeRangeStart());
+        actual.put("timeRangeEnd", req.getTimeRangeEnd());
+        actual.put("maxResults", req.getMaxResults());
+        actual.put("allowedSources", req.getAllowedSourcesList());
+        actual.put("ragPrefetchDocTypes", req.getRagPrefetchDocTypesList());
         String discriminator;
         try {
             discriminator = details.isEmpty() ? "" : objectMapper.writeValueAsString(details);
@@ -162,6 +184,20 @@ public class SearchTools {
 
     public String searchWebPrepared(PreparedSearchArguments prepared) {
         WebSearchRequest req = prepared.request();
+        if (req.getAllowedSourcesList().isEmpty()) {
+            // 没有允许的搜索来源时直接拒绝，不调用外部资讯服务，也不切换到未选来源。
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("ok", false);
+            payload.put("tool", "searchWeb");
+            payload.put("data", preparedDetails(prepared));
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("code", "CAPABILITY_DISABLED");
+            err.put("message", "本轮没有允许的搜索来源");
+            err.put("details", Map.of());
+            err.put("category", ToolFailureCategory.UNSUPPORTED.name());
+            payload.put("error", err);
+            return writeJson(payload);
+        }
         {
             if (promptReader == null) throw new ModelSendBlockedException(ModelSendBlocked.PROMPT_SOURCE_MISSING,
                     "网页搜索缺少原根正文读取组件");
@@ -226,6 +262,8 @@ public class SearchTools {
                 row.put("source", hit.getSource());
                 row.put("published_date", hit.getPublishedDate());
                 row.put("score", hit.getScore());
+                row.put("source_id", SEARCH_SOURCE_ID);
+                row.put("source_name", SEARCH_SOURCE_NAME);
                 hits.add(row);
             }
 
@@ -237,6 +275,8 @@ public class SearchTools {
                 row.put("index", citation.getIndex());
                 row.put("url", citation.getUrl());
                 row.put("title", citation.getTitle());
+                row.put("source_id", SEARCH_SOURCE_ID);
+                row.put("source_name", SEARCH_SOURCE_NAME);
                 citations.add(row);
             }
 

@@ -2,6 +2,8 @@ package world.willfrog.externalinfo.retrieval;
 
 import com.google.common.util.concurrent.Futures;
 import io.qdrant.client.QdrantClient;
+import io.qdrant.client.grpc.Common.Condition;
+import io.qdrant.client.grpc.Common.Filter;
 import io.qdrant.client.grpc.JsonWithInt.Value;
 import io.qdrant.client.grpc.Points.ScoredPoint;
 import io.qdrant.client.grpc.Points.SearchPoints;
@@ -17,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -75,6 +79,85 @@ class RagSearchServiceImplTest {
         assertEquals(2, response.getItemsCount());
         assertEquals(0, response.getItems(0).getChunkIndex());
         assertEquals(0, response.getItems(1).getChunkIndex());
+    }
+
+    @Test
+    void ragSearchShouldUseMatchAnyForDocTypesAndPreferOverSingleDocType() throws Exception {
+        when(embeddingApiClient.embed("公告")).thenReturn(List.of(0.1f));
+        when(qdrantClient.searchAsync(any(SearchPoints.class)))
+                .thenReturn(Futures.immediateFuture(List.of()));
+
+        service().ragSearch(RagSearchRequest.newBuilder()
+                .setQueryText("公告")
+                .setDocType("ignored_doc_type")
+                .addDocTypes("announcement")
+                .addDocTypes("research_report")
+                .build());
+
+        ArgumentCaptor<SearchPoints> captor = ArgumentCaptor.forClass(SearchPoints.class);
+        verify(qdrantClient).searchAsync(captor.capture());
+        Filter filter = captor.getValue().getFilter();
+        assertEquals(1, filter.getMustCount());
+        Condition condition = filter.getMust(0);
+        assertTrue(condition.hasField());
+        assertEquals("doc_type", condition.getField().getKey());
+        assertTrue(condition.getField().getMatch().hasKeywords());
+        assertEquals(List.of("announcement", "research_report"),
+                condition.getField().getMatch().getKeywords().getStringsList());
+        assertFalse(condition.getField().getMatch().hasKeyword());
+    }
+
+    @Test
+    void ragSearchShouldFallbackToSingleDocTypeWhenDocTypesEmpty() throws Exception {
+        when(embeddingApiClient.embed("公告")).thenReturn(List.of(0.1f));
+        when(qdrantClient.searchAsync(any(SearchPoints.class)))
+                .thenReturn(Futures.immediateFuture(List.of()));
+
+        service().ragSearch(RagSearchRequest.newBuilder()
+                .setQueryText("公告")
+                .setDocType("announcement")
+                .build());
+
+        ArgumentCaptor<SearchPoints> captor = ArgumentCaptor.forClass(SearchPoints.class);
+        verify(qdrantClient).searchAsync(captor.capture());
+        Filter filter = captor.getValue().getFilter();
+        assertEquals(1, filter.getMustCount());
+        Condition condition = filter.getMust(0);
+        assertEquals("doc_type", condition.getField().getKey());
+        assertTrue(condition.getField().getMatch().hasKeyword());
+        assertEquals("announcement", condition.getField().getMatch().getKeyword());
+    }
+
+    @Test
+    void ragSearchShouldCombineDocTypesWithTsCodeAndIndName() throws Exception {
+        when(embeddingApiClient.embed("行业")).thenReturn(List.of(0.1f));
+        when(qdrantClient.searchAsync(any(SearchPoints.class)))
+                .thenReturn(Futures.immediateFuture(List.of()));
+
+        service().ragSearch(RagSearchRequest.newBuilder()
+                .setQueryText("行业")
+                .addDocTypes("announcement")
+                .addDocTypes("research_report")
+                .setTsCode("600519.SH")
+                .setIndName("白酒")
+                .build());
+
+        ArgumentCaptor<SearchPoints> captor = ArgumentCaptor.forClass(SearchPoints.class);
+        verify(qdrantClient).searchAsync(captor.capture());
+        Filter filter = captor.getValue().getFilter();
+        assertEquals(3, filter.getMustCount());
+        assertEquals("doc_type", filter.getMust(0).getField().getKey());
+        assertTrue(filter.getMust(0).getField().getMatch().hasKeywords());
+        assertEquals("ts_code", filter.getMust(1).getField().getKey());
+        assertEquals("600519.SH", filter.getMust(1).getField().getMatch().getKeyword());
+        assertEquals("ind_name", filter.getMust(2).getField().getKey());
+        assertEquals("白酒", filter.getMust(2).getField().getMatch().getKeyword());
+    }
+
+    @Test
+    void defaultCollectionNameShouldBeUnifiedAlphafrogRag() {
+        RagSearchServiceImpl service = new RagSearchServiceImpl(qdrantClient, embeddingApiClient);
+        assertEquals("alphafrog_rag", service.getCollectionName());
     }
 
     private static ScoredPoint scoredPoint(Map<String, Value> payload) {

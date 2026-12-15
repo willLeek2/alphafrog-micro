@@ -1189,6 +1189,11 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         // 所以这里要把规划阶段写进请求的开关落到上下文，否则派发时算出来的目录会比模型看到的那份少。
         AgentContext.setWebSearchEnabled(
                 Boolean.TRUE.equals(context.workflowRequest().getWebSearchEnabled()));
+        // 来源限制同样从工作流请求落回线程上下文，保证并发节点、重试分段与主流程看到同一份限制。
+        AgentContext.setWebSearchSources(context.workflowRequest().getWebSearchSources());
+        AgentContext.setSmartRetrievalEnabled(
+                Boolean.TRUE.equals(context.workflowRequest().getSmartRetrievalEnabled()));
+        AgentContext.setRetrievalSources(context.workflowRequest().getRetrievalSources());
         AgentContext.setMarketQueryVisible(
                 Boolean.TRUE.equals(context.workflowRequest().getMarketQueryVisible()));
         long startedAt = System.currentTimeMillis();
@@ -1271,6 +1276,13 @@ public class DatabaseDualPoolWorkHandler implements DualPoolWorkHandler, Termina
         AgentContext.setPhase("summarizing");
         AgentContext.setStage("final_answer");
         AgentContext.setWorkflow(payload.path("workflow").asText("linear").toLowerCase());
+        // 最终回答阶段同样把工作流请求里的能力开关与来源限制落到线程上下文，保证与节点执行一致。
+        AgentContext.setWebSearchEnabled(
+                Boolean.TRUE.equals(context.workflowRequest().getWebSearchEnabled()));
+        AgentContext.setWebSearchSources(context.workflowRequest().getWebSearchSources());
+        AgentContext.setSmartRetrievalEnabled(
+                Boolean.TRUE.equals(context.workflowRequest().getSmartRetrievalEnabled()));
+        AgentContext.setRetrievalSources(context.workflowRequest().getRetrievalSources());
         boolean openAnswerStream = isRootRun(context.run(), objectMapper);
         String answerStreamClaim = null;
         AutoCloseable answerStreamClaimRenewal = null;

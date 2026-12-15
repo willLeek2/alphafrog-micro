@@ -689,4 +689,86 @@ class AgentRunEventServiceTest extends AgentRunEventServiceTestSupport {
         assertEquals(2, ext.get("turn_generation"));
         assertEquals("info_collection", ext.get("role_key"));
     }
+
+    @Test
+    void extractRunConfig_shouldIntersectSavedSourcesWithPermissionSnapshot() throws Exception {
+        String contextJson = objectMapper.writeValueAsString(Map.of(
+                "config", Map.of(
+                        "webSearch", Map.of(
+                                "enabled", true,
+                                "sources", List.of("external_info", "removed_provider")
+                        ),
+                        "smartRetrieval", Map.of(
+                                "enabled", true,
+                                "sources", List.of("announcement", "research_report")
+                        )
+                )
+        ));
+        String extJson = objectMapper.writeValueAsString(Map.of(
+                "context_json", contextJson,
+                "allowed_search_sources", List.of("external_info"),
+                "allowed_retrieval_sources", List.of("announcement")
+        ));
+
+        AgentRunEventService.RunConfig config = service.extractRunConfig(extJson);
+
+        assertTrue(config.webSearchEnabled());
+        assertEquals(List.of("external_info"), config.webSearchSources());
+        assertTrue(config.smartRetrievalEnabled());
+        assertEquals(List.of("announcement"), config.retrievalSources());
+    }
+
+    @Test
+    void extractRunConfig_shouldDisableSmartRetrievalWhenSnapshotAllowsNoRagSource() throws Exception {
+        String contextJson = objectMapper.writeValueAsString(Map.of(
+                "config", Map.of(
+                        "smartRetrieval", Map.of(
+                                "enabled", true,
+                                "sources", List.of("announcement")
+                        )
+                )
+        ));
+        String extJson = objectMapper.writeValueAsString(Map.of(
+                "context_json", contextJson,
+                "allowed_retrieval_sources", List.of()
+        ));
+
+        AgentRunEventService.RunConfig config = service.extractRunConfig(extJson);
+
+        assertFalse(config.smartRetrievalEnabled());
+        assertTrue(config.retrievalSources().isEmpty());
+    }
+
+    @Test
+    void extractRunConfig_shouldDisableLegacyWebSearchWhenNoSavedSourcesOrSnapshot() throws Exception {
+        // 升级前创建的旧运行只有 webSearch.enabled，没有 sources，也没有权限快照里的允许来源；
+        // 按未选来源不调用、不扣费的规则从严处理：来源为空，工具层拒绝执行。
+        String contextJson = objectMapper.writeValueAsString(Map.of(
+                "config", Map.of("webSearch", Map.of("enabled", true))
+        ));
+        String extJson = objectMapper.writeValueAsString(Map.of("context_json", contextJson));
+
+        AgentRunEventService.RunConfig config = service.extractRunConfig(extJson);
+
+        assertTrue(config.webSearchEnabled());
+        assertTrue(config.webSearchSources().isEmpty());
+        assertFalse(config.smartRetrievalEnabled());
+    }
+
+    @Test
+    void extractRunConfig_shouldKeepSavedSourcesWhenSnapshotMissing() throws Exception {
+        String contextJson = objectMapper.writeValueAsString(Map.of(
+                "config", Map.of(
+                        "webSearch", Map.of("enabled", true, "sources", List.of("external_info")),
+                        "smartRetrieval", Map.of("enabled", true, "sources", List.of("announcement", "research_report"))
+                )
+        ));
+        String extJson = objectMapper.writeValueAsString(Map.of("context_json", contextJson));
+
+        AgentRunEventService.RunConfig config = service.extractRunConfig(extJson);
+
+        assertEquals(List.of("external_info"), config.webSearchSources());
+        assertTrue(config.smartRetrievalEnabled());
+        assertEquals(List.of("announcement", "research_report"), config.retrievalSources());
+    }
 }

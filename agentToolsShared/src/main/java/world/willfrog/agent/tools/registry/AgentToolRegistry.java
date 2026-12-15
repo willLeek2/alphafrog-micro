@@ -36,9 +36,9 @@ public final class AgentToolRegistry {
         MARKET_DATA, RAG, WEB_SEARCH, PYTHON_SANDBOX, SQL_SANDBOX, FINANCE, DOCS, DATASET, COMPACTION, META
     }
 
-    /** 能力开关门控。NONE=常开；WEB_SEARCH/CODE_INTERPRETER 在目录构建期过滤；ADJ_FACTOR 在执行期校验。 */
+    /** 能力开关门控。NONE=常开；WEB_SEARCH/CODE_INTERPRETER/SMART_RETRIEVAL 在目录构建期过滤；ADJ_FACTOR 在执行期校验。 */
     public enum CapabilityGate {
-        NONE, WEB_SEARCH, CODE_INTERPRETER, ADJ_FACTOR
+        NONE, WEB_SEARCH, CODE_INTERPRETER, SMART_RETRIEVAL, ADJ_FACTOR
     }
 
     /** 压缩（截断/摘要/rawRef）资格。EXEMPT 必须带可审查理由。 */
@@ -404,10 +404,10 @@ public final class AgentToolRegistry {
             readOnly(new ToolDeclaration("getSpecialAssetDaily", Domain.MARKET_DATA, CapabilityGate.NONE,
                     Compression.ELIGIBLE, null, CacheFamily.DATASET,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "MarketDataTools", Set.of(Dependency.MARKET_STOCK), "特殊资产日线")),
-            readOnly(new ToolDeclaration("ragSearch", Domain.RAG, CapabilityGate.NONE,
+            readOnly(new ToolDeclaration("ragSearch", Domain.RAG, CapabilityGate.SMART_RETRIEVAL,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "RagTools", Set.of(Dependency.EXTERNAL_INFO, Dependency.SEARCH_BACKEND), "知识库检索")),
-            readOnly(new ToolDeclaration("loadDocument", Domain.RAG, CapabilityGate.NONE,
+            readOnly(new ToolDeclaration("loadDocument", Domain.RAG, CapabilityGate.SMART_RETRIEVAL,
                     Compression.ELIGIBLE, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "RagTools", Set.of(Dependency.DOCUMENT_TARGET), "读取文档原文")),
             weightExemptReadOnly(new ToolDeclaration("searchWeb", Domain.WEB_SEARCH, CapabilityGate.WEB_SEARCH,

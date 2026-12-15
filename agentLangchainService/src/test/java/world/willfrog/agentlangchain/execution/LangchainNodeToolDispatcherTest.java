@@ -2,6 +2,7 @@ package world.willfrog.agentlangchain.execution;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.agent.tool.ToolSpecification;
+import dev.langchain4j.invocation.InvocationParameters;
 import dev.langchain4j.service.tool.ToolExecutor;
 import dev.langchain4j.service.tool.ToolProvider;
 import dev.langchain4j.service.tool.ToolProviderRequest;
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.test.util.ReflectionTestUtils;
+import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.dataanalysis.DataAnalysisOperationIdentity;
 import world.willfrog.agent.platform.dataanalysis.ToolJobAnchor;
 import world.willfrog.agent.platform.exception.RunBudgetException;
@@ -19,10 +21,12 @@ import world.willfrog.agent.platform.wait.WaitGroupMemberPendingException;
 import world.willfrog.agent.platform.wait.WaitMemberDispatchProof;
 import world.willfrog.agent.platform.workitem.NodeWorkItemIdentity;
 import world.willfrog.agentlangchain.tools.DurableToolCallIds;
+import world.willfrog.agentlangchain.tools.LangchainToolInvocationKeys;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
 import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -73,6 +77,47 @@ class LangchainNodeToolDispatcherTest {
         dispatcher.dispatch(new NodeToolDispatcher.DispatchRequest(
                 RUN_ID, SEGMENT, 77L, 2, "normal-member", "normal-call", "normalTool", "{}"));
         verify(treeBudget).beforeToolCall(RUN_ID, 77L, "normal-member");
+    }
+
+    @Test
+    void toolProviderRequestCarriesCurrentContextSourceRestrictions() {
+        AtomicReference<ToolProviderRequest> captured = new AtomicReference<>();
+        ToolProvider capturingProvider = new ToolProvider() {
+            @Override
+            public ToolProviderResult provideTools(ToolProviderRequest request) {
+                captured.set(request);
+                Map<ToolSpecification, ToolExecutor> map = new LinkedHashMap<>();
+                map.put(ToolSpecification.builder().name("normalTool").build(), (req, memoryId) -> "done");
+                return new ToolProviderResult(map);
+            }
+        };
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ToolProvider> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(capturingProvider);
+        LangchainNodeToolDispatcher capturingDispatcher =
+                new LangchainNodeToolDispatcher(provider, objectMapper);
+        AgentContext.setRunId(RUN_ID);
+        AgentContext.setUserId("user-stage3");
+        AgentContext.setWebSearchEnabled(true);
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setWebSearchSources(List.of("external_info"));
+        AgentContext.setRetrievalSources(List.of("announcement", "research_report"));
+        try {
+            capturingDispatcher.dispatch(new NodeToolDispatcher.DispatchRequest(
+                    RUN_ID, SEGMENT, 77L, 0, "normal-member", "normal-call", "normalTool", "{}"));
+
+            InvocationParameters params = captured.get().invocationContext().invocationParameters();
+            assertThat((Object) params.get(LangchainToolInvocationKeys.RUN_ID)).isEqualTo(RUN_ID);
+            assertThat((Object) params.get(LangchainToolInvocationKeys.WEB_SEARCH_ENABLED)).isEqualTo(true);
+            assertThat((Object) params.get(LangchainToolInvocationKeys.CODE_INTERPRETER_ENABLED)).isEqualTo(true);
+            assertThat((Object) params.get(LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED)).isEqualTo(true);
+            assertThat((Object) params.get(LangchainToolInvocationKeys.WEB_SEARCH_SOURCES))
+                    .isEqualTo(List.of("external_info"));
+            assertThat((Object) params.get(LangchainToolInvocationKeys.RETRIEVAL_SOURCES))
+                    .isEqualTo(List.of("announcement", "research_report"));
+        } finally {
+            AgentContext.clear();
+        }
     }
 
     // ==================== 会转后台的工具 ====================

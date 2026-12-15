@@ -1,0 +1,141 @@
+package world.willfrog.externalinfo.channel;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
+import world.willfrog.externalinfo.ingestion.qdrant.QdrantService;
+import world.willfrog.externalinfo.retrieval.RagSearchServiceImpl;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 内置知识库渠道提供者：按文档类型暴露公告与研报两个渠道。
+ *
+ * <p>是否可用完全反映 Qdrant 索引中该文档类型的实时数据状态；是否对某个账号开放
+ * 由掌握账号身份的调用方判定，服务侧不参与白名单判断。</p>
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class KnowledgeBaseChannelProvider implements InformationChannelProvider {
+
+    public static final String DOC_TYPE_ANNOUNCEMENT = "announcement";
+    public static final String DOC_TYPE_RESEARCH_REPORT = "research_report";
+    public static final String PERMISSION_KEY = "allowedRetrievalSources";
+    private static final String CREDIT_HINT = "按文档类型单次检索计费";
+
+    private final QdrantService qdrantService;
+    private final RagSearchServiceImpl ragSearchService;
+
+    @Override
+    public ChannelFamily family() {
+        return ChannelFamily.KNOWLEDGE_BASE;
+    }
+
+    @Override
+    public boolean isEnabledByConfig() {
+        // 服务侧只反映知识库索引真实状态；是否向账号开放由知道账号身份的调用方决定。
+        return true;
+    }
+
+    @Override
+    public List<DynamicChannelDescriptor> discoverChannels() {
+        List<DynamicChannelDescriptor> channels = new ArrayList<>();
+        channels.add(buildDescriptor(
+                DOC_TYPE_ANNOUNCEMENT,
+                "上市公司公告",
+                "沪深港公告原文",
+                5));
+        channels.add(buildDescriptor(
+                DOC_TYPE_RESEARCH_REPORT,
+                "券商研究报告",
+                "行业与公司研报",
+                10));
+        return List.copyOf(channels);
+    }
+
+    private DynamicChannelDescriptor buildDescriptor(String docType, String name, String desc, int cost) {
+        boolean available = probeDocType(docType);
+        return new DynamicChannelDescriptor(
+                docType,
+                ChannelFamily.KNOWLEDGE_BASE,
+                ChannelScopeType.DOC_TYPE,
+                name,
+                desc,
+                available,
+                CREDIT_HINT,
+                PERMISSION_KEY,
+                cost,
+                List.of(docType)
+        );
+    }
+
+    private boolean probeDocType(String docType) {
+        if (qdrantService == null) {
+            return false;
+        }
+        try {
+            return qdrantService.hasIndexedDocType(docType);
+        } catch (Exception e) {
+            log.warn("探测知识库文档类型索引失败，按不可用处理: docType={}, error={}", docType, e.getMessage());
+            return false;
+        }
+    }
+
+    @Override
+    public ChannelQueryResult execute(ChannelQueryRequest request) {
+        if (request == null) {
+            return ChannelQueryResult.failure("INVALID_REQUEST", "知识库渠道查询请求为空");
+        }
+        try {
+            List<String> docTypes = normalizeDocTypes(request.docTypes());
+            if (docTypes.isEmpty() && !request.docType().isBlank()) {
+                docTypes = List.of(request.docType().trim());
+            }
+            RagSearchRequest.Builder builder = RagSearchRequest.newBuilder()
+                    .setQueryText(request.query())
+                    .setTsCode(request.tsCode())
+                    .setIndName(request.indName())
+                    .setTopK(request.topK());
+            if (!request.docType().isBlank()) {
+                builder.setDocType(request.docType().trim());
+            }
+            if (!docTypes.isEmpty()) {
+                builder.addAllDocTypes(docTypes);
+            }
+            RagSearchResponse response = ragSearchService.ragSearch(builder.build());
+            if (response == null) {
+                return ChannelQueryResult.failure("KNOWLEDGE_BASE_SEARCH_FAILED", "知识库检索未返回结果");
+            }
+            return ChannelQueryResult.success(response);
+        } catch (Exception e) {
+            log.warn("知识库渠道执行失败: error={}", e.getMessage());
+            return ChannelQueryResult.failure("KNOWLEDGE_BASE_SEARCH_FAILED",
+                    "知识库检索执行失败: " + safeMessage(e));
+        }
+    }
+
+    private static List<String> normalizeDocTypes(List<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return List.of();
+        }
+        List<String> cleaned = new ArrayList<>();
+        for (String item : raw) {
+            if (item != null && !item.isBlank()) {
+                String value = item.trim();
+                if (!cleaned.contains(value)) {
+                    cleaned.add(value);
+                }
+            }
+        }
+        return cleaned;
+    }
+
+    private static String safeMessage(Throwable error) {
+        String message = error.getMessage();
+        return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
+    }
+}

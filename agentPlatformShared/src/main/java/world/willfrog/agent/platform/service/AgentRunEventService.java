@@ -46,6 +46,7 @@ import java.time.OffsetDateTime;
 import java.time.LocalDate;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -1590,17 +1591,93 @@ public class AgentRunEventService {
             int codeInterpreterMaxCredits = readInt(codeInterpreter, "maxCredits", "max_credits", 0);
             boolean smartRetrievalEnabled = readBoolean(smartRetrieval, "enabled", "enabled", false);
 
+            // 有效来源 = 运行已保存的来源 与 当前权限快照允许来源 的交集。
+            // 追问刷新权限快照但不改 context_json.config，角色权限缩小时以交集为准。
+            List<String> savedSearchSources = readStringListNullable(webSearch, "sources", "sources");
+            List<String> snapshotSearchSources = readStringListNullable(
+                    extMap, "allowed_search_sources", "allowed_search_sources");
+            List<String> webSearchSources = webSearchEnabled
+                    ? intersectSources(savedSearchSources, snapshotSearchSources)
+                    : List.of();
+
+            List<String> savedRetrievalSources = smartRetrievalEnabled
+                    ? readStringListNullable(smartRetrieval, "sources", "sources")
+                    : null;
+            List<String> snapshotRetrievalSources = readStringListNullable(
+                    extMap, "allowed_retrieval_sources", "allowed_retrieval_sources");
+            List<String> retrievalSources;
+            if (!smartRetrievalEnabled) {
+                retrievalSources = List.of();
+            } else {
+                retrievalSources = intersectSources(savedRetrievalSources, snapshotRetrievalSources);
+                if (snapshotRetrievalSources != null && retrievalSources.isEmpty()) {
+                    // 当前权限快照已不允许任何知识库来源，按关闭处理
+                    smartRetrievalEnabled = false;
+                }
+            }
+
             return new RunConfig(
                     webSearchEnabled,
                     webSearchConfig,
                     codeInterpreterEnabled,
                     // 负值规范化为 0
                     Math.max(0, codeInterpreterMaxCredits),
-                    smartRetrievalEnabled
+                    smartRetrievalEnabled,
+                    webSearchSources,
+                    retrievalSources
             );
         } catch (Exception e) {
             return RunConfig.defaults();
         }
+    }
+
+    /**
+     * 读取字符串数组字段。字段不存在或为 null 时返回 null（用于区分“省略”与“显式空数组”）。
+     */
+    private List<String> readStringListNullable(Map<?, ?> parent, String keyCamel, String keySnake) {
+        if (parent == null || parent.isEmpty()) {
+            return null;
+        }
+        Object value = parent.get(keyCamel);
+        if (value == null) {
+            value = parent.get(keySnake);
+        }
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof Collection<?> collection)) {
+            return List.of();
+        }
+        List<String> values = new ArrayList<>();
+        for (Object item : collection) {
+            if (item == null) {
+                continue;
+            }
+            String text = String.valueOf(item).trim();
+            if (!text.isEmpty()) {
+                values.add(text);
+            }
+        }
+        return values;
+    }
+
+    /**
+     * 计算生效来源：若权限快照给出允许清单，取交集；未给出快照则沿用运行已保存的来源。
+     */
+    private static List<String> intersectSources(List<String> saved, List<String> allowedBySnapshot) {
+        if (allowedBySnapshot == null) {
+            return saved == null ? List.of() : List.copyOf(saved);
+        }
+        if (saved == null) {
+            return List.copyOf(allowedBySnapshot);
+        }
+        List<String> result = new ArrayList<>();
+        for (String source : saved) {
+            if (allowedBySnapshot.contains(source) && !result.contains(source)) {
+                result.add(source);
+            }
+        }
+        return result;
     }
 
     /** 便捷方法:只取 webSearch 开关。 */
@@ -2111,21 +2188,37 @@ public class AgentRunEventService {
      * @param webSearchConfig           网页搜索详细配置(backend / strength 等)
      * @param codeInterpreterEnabled    代码解释器是否启用(默认 true,保持历史行为兼容)
      * @param codeInterpreterMaxCredits 代码解释器的信用额度上限(0 表示不限)
-     * @param smartRetrievalEnabled     智能检索是否启用(后端尚未实现,目前仅占位)
+     * @param smartRetrievalEnabled     智能检索是否启用
+     * @param webSearchSources          生效的网页搜索渠道清单
+     * @param retrievalSources          生效的知识库文档类型清单
      */
     public record RunConfig(
             boolean webSearchEnabled,
             AgentContext.WebSearchConfig webSearchConfig,
             boolean codeInterpreterEnabled,
             int codeInterpreterMaxCredits,
-            boolean smartRetrievalEnabled
+            boolean smartRetrievalEnabled,
+            List<String> webSearchSources,
+            List<String> retrievalSources
     ) {
+        public RunConfig(
+                boolean webSearchEnabled,
+                AgentContext.WebSearchConfig webSearchConfig,
+                boolean codeInterpreterEnabled,
+                int codeInterpreterMaxCredits,
+                boolean smartRetrievalEnabled
+        ) {
+            this(webSearchEnabled, webSearchConfig, codeInterpreterEnabled,
+                    codeInterpreterMaxCredits, smartRetrievalEnabled, List.of(), List.of());
+        }
+
         /**
          * 默认配置:webSearch 关、codeInterpreter 开(兼容历史)、smartRetrieval 关。
          * 用于 ext 解析失败时的安全保护。
          */
         public static RunConfig defaults() {
-            return new RunConfig(false, AgentContext.WebSearchConfig.empty(), true, 0, false);
+            return new RunConfig(false, AgentContext.WebSearchConfig.empty(), true, 0, false,
+                    List.of(), List.of());
         }
     }
 

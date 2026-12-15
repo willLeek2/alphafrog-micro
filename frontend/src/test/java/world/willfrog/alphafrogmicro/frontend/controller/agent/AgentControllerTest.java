@@ -32,18 +32,25 @@ import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageRequest;
 import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageResponse;
 import org.springframework.beans.factory.ObjectProvider;
 import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.AgentSourceInvalidException;
 import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditRecordMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditSettlementSummaryMessage;
+import world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsResponse;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.service.config.ConfigProfileService;
+import world.willfrog.alphafrogmicro.externalinfo.idl.DynamicChannelDescriptor;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentArtifactResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentCallDetailResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentMessageSendRequest;
+import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunCreateConfig;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunCreateRequest;
 import world.willfrog.alphafrogmicro.frontend.model.agent.TraceDetailResponse;
 import world.willfrog.alphafrogmicro.frontend.model.agent.TimelineResponse;
@@ -62,6 +69,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.GZIPInputStream;
@@ -84,6 +92,9 @@ class AgentControllerTest {
     private AuthService authService;
     private AgentRunResultCacheService runResultCacheService;
     private AgentCreditGateway creditGateway;
+    private ExternalInfoDubboService externalInfoDubboService;
+    private ObjectMapper objectMapper;
+    private UserCapabilityResolver resolver;
     private AgentController controller;
     private Authentication authentication;
 
@@ -95,15 +106,17 @@ class AgentControllerTest {
         ReflectionTestUtils.setField(runResultCacheService, "agentDubboService", agentDubboService);
         ReflectionTestUtils.setField(runResultCacheService, "cacheTtlSeconds", 30L);
         creditGateway = mock(AgentCreditGateway.class);
+        externalInfoDubboService = mock(ExternalInfoDubboService.class);
         when(agentDubboService.getCallDetail(any(GetAgentCallDetailRequest.class)))
                 .thenReturn(okCallDetail("", "", "", "", ""));
-        ObjectMapper objectMapper = new ObjectMapper();
-        UserCapabilityResolver resolver = liveResolver();
+        objectMapper = new ObjectMapper();
+        resolver = liveResolver();
         controller = new AgentController(new AgentAuthSupport(authService, resolver), creditGateway,
                 objectMapper, runResultCacheService, new AgentTracePartsService(),
                 new AgentTimelineMergeService(objectMapper), mock(ExperimentResultMetricAssembler.class),
                 resolver);
         ReflectionTestUtils.setField(controller, "agentDubboServiceLangchain", agentDubboService);
+        ReflectionTestUtils.setField(controller, "externalInfoDubboService", externalInfoDubboService);
 
         authentication = mock(Authentication.class);
         when(authentication.isAuthenticated()).thenReturn(true);
@@ -285,6 +298,442 @@ class AgentControllerTest {
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_rejectsUnknownWebSearchSourceBeforeCreatingRun() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true));
+
+        AgentSourceInvalidException thrown = assertThrows(AgentSourceInvalidException.class,
+                () -> controller.create(authentication,
+                        createRequestWithConfig(webSearchConfig(true, List.of("bogus")))));
+
+        assertTrue(thrown.getMessage().contains("来源不存在"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_rejectsExplicitEmptyWebSearchSourceArrayBeforeCreatingRun() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true));
+
+        AgentSourceInvalidException thrown = assertThrows(AgentSourceInvalidException.class,
+                () -> controller.create(authentication,
+                        createRequestWithConfig(webSearchConfig(true, List.of()))));
+
+        assertTrue(thrown.getMessage().contains("为空数组"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_rejectsUnavailableWebSearchSourceBeforeCreatingRun() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", false));
+
+        AgentSourceInvalidException thrown = assertThrows(AgentSourceInvalidException.class,
+                () -> controller.create(authentication,
+                        createRequestWithConfig(webSearchConfig(true, List.of("external_info")))));
+
+        assertTrue(thrown.getMessage().contains("来源暂不可用"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_rejectsUnauthorizedWebSearchSourceWithPermissionDenied() {
+        User nonAdmin = new User();
+        nonAdmin.setUserId(99L);
+        nonAdmin.setUserType(1);
+        nonAdmin.setRoleKey("general_research");
+        nonAdmin.setPermissionOverridesJson("{\"allowedSearchSources\":[\"external_info\"]}");
+        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+        when(authService.isUserActive(nonAdmin)).thenReturn(true);
+        when(creditGateway.hasPositiveRemainingCredit("99")).thenReturn(true);
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true),
+                protoDescriptor("other_source", "WEB_SEARCH", true));
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> controller.create(authentication,
+                        createRequestWithConfig(webSearchConfig(true, List.of("other_source")))));
+
+        assertTrue(thrown.getMessage().contains("无权使用"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_rejectsSmartRetrievalWhenRagClosedForAccount() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        AgentController closedController = controllerWithResolver(closedRagResolver());
+        AgentRunCreateConfig enabledConfig = new AgentRunCreateConfig(
+                null, null, null, new AgentRunCreateConfig.SmartRetrieval(true, null));
+        AgentRunCreateConfig explicitSourcesConfig = new AgentRunCreateConfig(
+                null, null, null, new AgentRunCreateConfig.SmartRetrieval(false, List.of("announcement")));
+
+        AgentPermissionDeniedException enabledThrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> closedController.create(authentication, createRequestWithConfig(enabledConfig)));
+        AgentPermissionDeniedException sourcesThrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> closedController.create(authentication, createRequestWithConfig(explicitSourcesConfig)));
+
+        assertTrue(enabledThrown.getMessage().contains("尚未开放知识库检索"));
+        assertTrue(sourcesThrown.getMessage().contains("尚未开放知识库检索"));
+        verify(agentDubboService, never()).createRun(any());
+        verify(externalInfoDubboService, never()).listExternalChannels(any(ListExternalChannelsRequest.class));
+    }
+
+    @Test
+    void create_rejectsInvalidWebSearchSourceInContextConfigBeforeCreatingRun() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true));
+        Map<String, Object> context = Map.of("config", Map.of(
+                "webSearch", Map.of("enabled", true, "sources", List.of("bogus"))));
+
+        AgentSourceInvalidException thrown = assertThrows(AgentSourceInvalidException.class,
+                () -> controller.create(authentication, createRequestWithContext(context)));
+
+        assertTrue(thrown.getMessage().contains("来源不存在"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_rejectsEmptySourceArrayInContextConfigBeforeCreatingRun() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        stubCatalog(protoDescriptor("announcement", "KNOWLEDGE_BASE", true));
+        Map<String, Object> context = Map.of("config", Map.of(
+                "smart_retrieval", Map.of("enabled", true, "sources", List.of())));
+
+        AgentSourceInvalidException thrown = assertThrows(AgentSourceInvalidException.class,
+                () -> controller.create(authentication, createRequestWithContext(context)));
+
+        assertTrue(thrown.getMessage().contains("为空数组"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_rejectsUnauthorizedSourceInContextConfigWithPermissionDenied() {
+        User nonAdmin = new User();
+        nonAdmin.setUserId(99L);
+        nonAdmin.setUserType(1);
+        nonAdmin.setRoleKey("general_research");
+        nonAdmin.setPermissionOverridesJson("{\"allowedSearchSources\":[\"external_info\"]}");
+        when(authService.getUserByUsername("admin")).thenReturn(nonAdmin);
+        when(authService.isUserActive(nonAdmin)).thenReturn(true);
+        when(creditGateway.hasPositiveRemainingCredit("99")).thenReturn(true);
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true),
+                protoDescriptor("other_source", "WEB_SEARCH", true));
+        Map<String, Object> context = Map.of("config", Map.of(
+                "web_search", Map.of("enabled", true, "sources", List.of("other_source"))));
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> controller.create(authentication, createRequestWithContext(context)));
+
+        assertTrue(thrown.getMessage().contains("无权使用"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_rejectsContextConfigSmartRetrievalWhenRagClosed() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        AgentController closedController = controllerWithResolver(closedRagResolver());
+        Map<String, Object> context = Map.of("config", Map.of(
+                "smart_retrieval", Map.of("enabled", true)));
+
+        AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
+                () -> closedController.create(authentication, createRequestWithContext(context)));
+
+        assertTrue(thrown.getMessage().contains("尚未开放知识库检索"));
+        verify(externalInfoDubboService, never()).listExternalChannels(any(ListExternalChannelsRequest.class));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void create_validatesSnakeCaseContextConfigAndPreservesOriginalShape() throws Exception {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder().setId("run-context-source").setStatus("RUN_RECEIVED").build());
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true));
+        Map<String, Object> contextConfig = new LinkedHashMap<>();
+        contextConfig.put("web_search", Map.of("enabled", true, "sources", List.of("external_info")));
+        contextConfig.put("customField", "keep");
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("config", contextConfig);
+        context.put("otherContext", "keep");
+
+        var response = controller.create(authentication, createRequestWithContext(context));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        ArgumentCaptor<CreateAgentRunRequest> captor = ArgumentCaptor.forClass(CreateAgentRunRequest.class);
+        verify(agentDubboService).createRun(captor.capture());
+        Map<String, Object> sentContext = objectMapper.readValue(captor.getValue().getContextJson(), Map.class);
+        assertEquals("keep", sentContext.get("otherContext"));
+        Map<String, Object> sentConfig = (Map<String, Object>) sentContext.get("config");
+        assertTrue(sentConfig.containsKey("web_search"));
+        assertFalse(sentConfig.containsKey("webSearch"));
+        assertEquals("keep", sentConfig.get("customField"));
+        Map<String, Object> webSearch = (Map<String, Object>) sentConfig.get("web_search");
+        assertEquals(true, webSearch.get("enabled"));
+        assertEquals(List.of("external_info"), webSearch.get("sources"));
+        ArgumentCaptor<ListExternalChannelsRequest> channelCaptor =
+                ArgumentCaptor.forClass(ListExternalChannelsRequest.class);
+        verify(externalInfoDubboService).listExternalChannels(channelCaptor.capture());
+        assertEquals("WEB_SEARCH", channelCaptor.getValue().getChannelFamily());
+    }
+
+    @Test
+    void create_ignoresMalformedContextConfigTypesInsteadOfFailingWithClassCast() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder().setId("run-context-malformed").setStatus("RUN_RECEIVED").build());
+        Map<String, Object> context = Map.of("config", Map.of(
+                "web_search", "not-a-map",
+                "smartRetrieval", Map.of("enabled", Map.of("unexpected", true))));
+
+        var response = controller.create(authentication, createRequestWithContext(context));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        verify(externalInfoDubboService, never()).listExternalChannels(any(ListExternalChannelsRequest.class));
+    }
+
+    @Test
+    void create_topLevelConfigTakesPrecedenceOverContextConfig() throws Exception {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder().setId("run-top-config").setStatus("RUN_RECEIVED").build());
+        Map<String, Object> context = Map.of("config", Map.of(
+                "webSearch", Map.of("enabled", true, "sources", List.of("bogus"))));
+        AgentRunCreateConfig topLevelConfig = webSearchConfig(false, null);
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", context, topLevelConfig, null,
+                        null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        verify(externalInfoDubboService, never()).listExternalChannels(any(ListExternalChannelsRequest.class));
+        ArgumentCaptor<CreateAgentRunRequest> captor = ArgumentCaptor.forClass(CreateAgentRunRequest.class);
+        verify(agentDubboService).createRun(captor.capture());
+        Map<String, Object> sentContext = objectMapper.readValue(captor.getValue().getContextJson(), Map.class);
+        Map<String, Object> sentConfig = (Map<String, Object>) sentContext.get("config");
+        Map<String, Object> webSearch = (Map<String, Object>) sentConfig.get("webSearch");
+        assertEquals(false, webSearch.get("enabled"));
+        assertEquals(List.of(), webSearch.get("sources"));
+    }
+
+    @Test
+    void create_requestsOnlyWebSearchFamilyWhenOnlyWebSearchEnabled() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder().setId("run-web-only").setStatus("RUN_RECEIVED").build());
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true),
+                protoDescriptor("announcement", "KNOWLEDGE_BASE", true));
+
+        var response = controller.create(authentication,
+                createRequestWithConfig(webSearchConfig(true, null)));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        ArgumentCaptor<ListExternalChannelsRequest> captor =
+                ArgumentCaptor.forClass(ListExternalChannelsRequest.class);
+        verify(externalInfoDubboService).listExternalChannels(captor.capture());
+        assertEquals(List.of("WEB_SEARCH"),
+                captor.getAllValues().stream().map(ListExternalChannelsRequest::getChannelFamily).toList());
+    }
+
+    @Test
+    void create_ragClosed_withWebSearchAndSmartRetrievalRequestsOnlyWebSearchFamily() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        AgentController closedController = controllerWithResolver(closedRagResolver());
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true),
+                protoDescriptor("announcement", "KNOWLEDGE_BASE", true));
+        AgentRunCreateConfig config = new AgentRunCreateConfig(
+                null,
+                new AgentRunCreateConfig.WebSearch(true, null),
+                null,
+                new AgentRunCreateConfig.SmartRetrieval(true, null));
+
+        assertThrows(AgentPermissionDeniedException.class,
+                () -> closedController.create(authentication, createRequestWithConfig(config)));
+
+        ArgumentCaptor<ListExternalChannelsRequest> captor =
+                ArgumentCaptor.forClass(ListExternalChannelsRequest.class);
+        verify(externalInfoDubboService).listExternalChannels(captor.capture());
+        assertEquals(List.of("WEB_SEARCH"),
+                captor.getAllValues().stream().map(ListExternalChannelsRequest::getChannelFamily).toList());
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_requestsOnlyKnowledgeBaseFamilyWhenOnlySmartRetrievalEnabled() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder().setId("run-kb-only").setStatus("RUN_RECEIVED").build());
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true),
+                protoDescriptor("announcement", "KNOWLEDGE_BASE", true));
+        AgentRunCreateConfig config = new AgentRunCreateConfig(
+                null, null, null,
+                new AgentRunCreateConfig.SmartRetrieval(true, List.of("announcement")));
+
+        var response = controller.create(authentication, createRequestWithConfig(config));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        ArgumentCaptor<ListExternalChannelsRequest> captor =
+                ArgumentCaptor.forClass(ListExternalChannelsRequest.class);
+        verify(externalInfoDubboService).listExternalChannels(captor.capture());
+        assertEquals(List.of("KNOWLEDGE_BASE"),
+                captor.getAllValues().stream().map(ListExternalChannelsRequest::getChannelFamily).toList());
+    }
+
+    @Test
+    void create_requestsBothFamiliesWhenWebSearchAndSmartRetrievalEnabled() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder().setId("run-both").setStatus("RUN_RECEIVED").build());
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true),
+                protoDescriptor("announcement", "KNOWLEDGE_BASE", true));
+        AgentRunCreateConfig config = new AgentRunCreateConfig(
+                null,
+                new AgentRunCreateConfig.WebSearch(true, null),
+                null,
+                new AgentRunCreateConfig.SmartRetrieval(true, List.of("announcement")));
+
+        var response = controller.create(authentication, createRequestWithConfig(config));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        ArgumentCaptor<ListExternalChannelsRequest> captor =
+                ArgumentCaptor.forClass(ListExternalChannelsRequest.class);
+        verify(externalInfoDubboService, org.mockito.Mockito.times(2))
+                .listExternalChannels(captor.capture());
+        assertEquals(List.of("WEB_SEARCH", "KNOWLEDGE_BASE"),
+                captor.getAllValues().stream().map(ListExternalChannelsRequest::getChannelFamily).toList());
+    }
+
+    @Test
+    void create_rejectsEnabledSourceWhenChannelCatalogCallFails() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(externalInfoDubboService.listExternalChannels(any(ListExternalChannelsRequest.class)))
+                .thenThrow(new RpcException("外部资讯服务调用失败"));
+
+        AgentSourceInvalidException thrown = assertThrows(AgentSourceInvalidException.class,
+                () -> controller.create(authentication,
+                        createRequestWithConfig(webSearchConfig(true, null))));
+
+        assertTrue(thrown.getMessage().contains("没有可用的网页搜索来源"));
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void create_autoFillsOmittedWebSearchSourcesAndKeepsOtherConfig() throws Exception {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder().setId("run-source").setStatus("RUN_RECEIVED").build());
+        stubCatalog(protoDescriptor("external_info", "WEB_SEARCH", true));
+        AgentRunCreateConfig config = new AgentRunCreateConfig(
+                "gpt-5@openrouter",
+                new AgentRunCreateConfig.WebSearch(true, null),
+                new AgentRunCreateConfig.CodeInterpreter(true, 10),
+                null);
+
+        var response = controller.create(authentication, createRequestWithConfig(config));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        ArgumentCaptor<CreateAgentRunRequest> captor = ArgumentCaptor.forClass(CreateAgentRunRequest.class);
+        verify(agentDubboService).createRun(captor.capture());
+        Map<String, Object> context = objectMapper.readValue(captor.getValue().getContextJson(), Map.class);
+        Map<String, Object> configMap = (Map<String, Object>) context.get("config");
+        assertEquals("gpt-5@openrouter", configMap.get("model"));
+        Map<String, Object> webSearch = (Map<String, Object>) configMap.get("webSearch");
+        assertEquals(true, webSearch.get("enabled"));
+        assertEquals(List.of("external_info"), webSearch.get("sources"));
+        Map<String, Object> codeInterpreter = (Map<String, Object>) configMap.get("codeInterpreter");
+        assertEquals(true, codeInterpreter.get("enabled"));
+        assertEquals(10, codeInterpreter.get("maxCredits"));
+        assertNull(configMap.get("smartRetrieval"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void create_normalizesSourcesToEmptyWhenSwitchesDisabled() throws Exception {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenReturn(
+                AgentRunMessage.newBuilder().setId("run-disabled").setStatus("RUN_RECEIVED").build());
+        AgentRunCreateConfig config = new AgentRunCreateConfig(
+                null,
+                new AgentRunCreateConfig.WebSearch(false, List.of("bogus")),
+                null,
+                new AgentRunCreateConfig.SmartRetrieval(false, List.of("bogus")));
+
+        var response = controller.create(authentication, createRequestWithConfig(config));
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        ArgumentCaptor<CreateAgentRunRequest> captor = ArgumentCaptor.forClass(CreateAgentRunRequest.class);
+        verify(agentDubboService).createRun(captor.capture());
+        Map<String, Object> context = objectMapper.readValue(captor.getValue().getContextJson(), Map.class);
+        Map<String, Object> configMap = (Map<String, Object>) context.get("config");
+        Map<String, Object> webSearch = (Map<String, Object>) configMap.get("webSearch");
+        assertEquals(false, webSearch.get("enabled"));
+        assertEquals(List.of(), webSearch.get("sources"));
+        Map<String, Object> smartRetrieval = (Map<String, Object>) configMap.get("smartRetrieval");
+        assertEquals(false, smartRetrieval.get("enabled"));
+        assertEquals(List.of(), smartRetrieval.get("sources"));
+    }
+
+    @Test
+    void create_blankMessageStillReturnsLegacyParamErrorWrapper() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("   ", null, null, null,
+                        null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
+        assertEquals("message 不能为空", response.getMessage());
+        verify(agentDubboService, never()).createRun(any());
+    }
+
+    @Test
+    void create_mapsSecondLayerSourceInvalidRpcToParamErrorInsteadOfExternalError() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(
+                new RpcException("agent_source_invalid: 网页搜索来源不存在: bogus"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
+        assertEquals(400, response.getCode());
+        assertEquals("AGENT_SOURCE_INVALID", response.getErrorCode());
+        assertEquals("网页搜索来源不存在: bogus", response.getMessage());
+        verify(agentDubboService).createRun(any());
+    }
+
+    @Test
+    void create_mapsSecondLayerPermissionDeniedRpcToForbiddenInsteadOfExternalError() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "org.apache.dubbo.rpc.RpcException: world.willfrog.agent.platform.capability."
+                        + "AgentPermissionDeniedException: 当前角色无权使用网页搜索来源: other_search"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
+        assertEquals("AGENT_PERMISSION_DENIED", response.getErrorCode());
+        verify(agentDubboService).createRun(any());
+    }
+
+    @Test
+    void create_mapsSourceInvalidRpcWithoutChineseExplanationToDefaultMessage() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException("agent_source_invalid"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null));
+
+        assertEquals(400, response.getCode());
+        assertEquals("AGENT_SOURCE_INVALID", response.getErrorCode());
+        assertEquals("来源选择不合法", response.getMessage());
     }
 
     @Test
@@ -1486,6 +1935,73 @@ class AgentControllerTest {
                 .setRawContentJson(rawContent)
                 .setRawMetaJson(rawMeta)
                 .build();
+    }
+
+    private AgentController controllerWithResolver(UserCapabilityResolver customResolver) {
+        AgentController custom = new AgentController(
+                new AgentAuthSupport(authService, customResolver),
+                creditGateway,
+                objectMapper,
+                runResultCacheService,
+                new AgentTracePartsService(),
+                new AgentTimelineMergeService(objectMapper),
+                mock(ExperimentResultMetricAssembler.class),
+                customResolver);
+        ReflectionTestUtils.setField(custom, "agentDubboServiceLangchain", agentDubboService);
+        ReflectionTestUtils.setField(custom, "externalInfoDubboService", externalInfoDubboService);
+        return custom;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static UserCapabilityResolver closedRagResolver() {
+        ObjectProvider<ConfigProfileService> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(null);
+        return new UserCapabilityResolver(new ObjectMapper(), provider, false, "");
+    }
+
+    private void stubCatalog(DynamicChannelDescriptor... descriptors) {
+        when(externalInfoDubboService.listExternalChannels(any(ListExternalChannelsRequest.class)))
+                .thenAnswer(invocation -> {
+                    ListExternalChannelsRequest request = invocation.getArgument(0);
+                    String family = request.getChannelFamily();
+                    ListExternalChannelsResponse.Builder builder = ListExternalChannelsResponse.newBuilder();
+                    for (DynamicChannelDescriptor descriptor : descriptors) {
+                        if (family == null || family.isBlank()
+                                || family.equalsIgnoreCase(descriptor.getChannelFamily())) {
+                            builder.addChannels(descriptor);
+                        }
+                    }
+                    return builder.build();
+                });
+    }
+
+    private static DynamicChannelDescriptor protoDescriptor(String id, String family, boolean available) {
+        return DynamicChannelDescriptor.newBuilder()
+                .setChannelId(id)
+                .setChannelFamily(family)
+                .setScopeType("backend_channel")
+                .setName(id)
+                .setDesc("")
+                .setAvailable(available)
+                .build();
+    }
+
+    private static AgentRunCreateRequest createRequestWithConfig(AgentRunCreateConfig config) {
+        return new AgentRunCreateRequest("hello", null, config, null,
+                null, null, null, null, null, null, null, null);
+    }
+
+    private static AgentRunCreateRequest createRequestWithContext(Map<String, Object> context) {
+        return new AgentRunCreateRequest("hello", context, null, null,
+                null, null, null, null, null, null, null, null);
+    }
+
+    private static AgentRunCreateConfig webSearchConfig(boolean enabled, List<String> sources) {
+        return new AgentRunCreateConfig(
+                null,
+                new AgentRunCreateConfig.WebSearch(enabled, sources),
+                null,
+                null);
     }
 
     @SuppressWarnings("unchecked")

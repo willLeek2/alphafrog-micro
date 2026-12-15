@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 
 import static io.qdrant.client.ConditionFactory.matchKeyword;
+import static io.qdrant.client.ConditionFactory.matchKeywords;
 
 @Service
 @Slf4j
@@ -26,8 +27,13 @@ public class RagSearchServiceImpl {
     private final QdrantClient qdrantClient;
     private final EmbeddingApiClient embeddingApiClient;
 
-    @org.springframework.beans.factory.annotation.Value("${alphafrog.rag.qdrant.collection:alphafrog_financial_docs}")
-    private String collectionName;
+    /**
+     * 检索与入库共用同一个集合配置键，避免两处配置值不一致；
+     * 兼容旧的 ingest 侧属性名，默认值为 alphafrog_rag。
+     */
+    @org.springframework.beans.factory.annotation.Value(
+            "${alphafrog.rag.qdrant.collection:${alphafrog.rag.ingest.qdrant-collection:alphafrog_rag}}")
+    private String collectionName = "alphafrog_rag";
 
     private static final int DEFAULT_TOP_K = 5;
 
@@ -50,7 +56,12 @@ public class RagSearchServiceImpl {
 
             Filter.Builder filterBuilder = Filter.newBuilder();
             boolean hasFilter = false;
-            if (!request.getDocType().isBlank()) {
+            List<String> docTypes = normalizeDocTypes(request.getDocTypesList());
+            if (!docTypes.isEmpty()) {
+                // doc_types 非空时优先于 doc_type，按“任一匹配”过滤
+                filterBuilder.addMust(matchKeywords("doc_type", docTypes));
+                hasFilter = true;
+            } else if (!request.getDocType().isBlank()) {
                 filterBuilder.addMust(matchKeyword("doc_type", request.getDocType()));
                 hasFilter = true;
             }
@@ -93,6 +104,27 @@ public class RagSearchServiceImpl {
             log.error("RagSearch failed", e);
             return RagSearchResponse.newBuilder().setTotal(0).build();
         }
+    }
+
+    /** 过滤空白项并去重，保持原有顺序。 */
+    private static List<String> normalizeDocTypes(List<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return List.of();
+        }
+        List<String> cleaned = new ArrayList<>();
+        for (String item : raw) {
+            if (item != null && !item.isBlank()) {
+                String value = item.trim();
+                if (!cleaned.contains(value)) {
+                    cleaned.add(value);
+                }
+            }
+        }
+        return cleaned;
+    }
+
+    public String getCollectionName() {
+        return collectionName;
     }
 
     private String getString(Map<String, Value> payload, String key) {

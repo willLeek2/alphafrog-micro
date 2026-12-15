@@ -8,6 +8,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRagPrefetch;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResponse;
+import world.willfrog.externalinfo.config.WebSearchChannelSettings;
 import world.willfrog.externalinfo.search.backend.BackendSearchResult;
 import world.willfrog.externalinfo.search.backend.SearchBackend;
 import world.willfrog.externalinfo.search.cache.HotKeywordCacheService;
@@ -15,7 +16,9 @@ import world.willfrog.externalinfo.search.cache.HotKeywordTtlStrategy;
 import world.willfrog.externalinfo.search.slot.QueryCanonicalizer;
 import world.willfrog.externalinfo.search.slot.SlotExtractor;
 
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * Web 搜索统一编排器。
@@ -44,8 +47,30 @@ public class WebSearchOrchestrator {
     private final HotKeywordCacheService hotKeywordCacheService;
     private final HotKeywordTtlStrategy hotKeywordTtlStrategy;
     private final SearchPromptPreparation promptPreparation;
+    private final WebSearchChannelSettings channelSettings;
+
+    /** 外部资讯搜索渠道标识，只有调用方明确允许时才继续执行 */
+    public static final String SOURCE_EXTERNAL_INFO = "external_info";
 
     public WebSearchResponse search(WebSearchRequest request) {
+        // 来源校验必须放在最前面：未允许 external_info 时不得触达搜索后端、缓存或向量数据库。
+        if (!allowsExternalInfo(request)) {
+            log.warn("WebSearch 请求未允许调用外部资讯搜索渠道: query={}",
+                    request == null ? "" : request.getQuery());
+            return WebSearchResponse.newBuilder()
+                    .setOk(false)
+                    .setErrorCode("SOURCE_NOT_ALLOWED")
+                    .setErrorMessage("未允许调用外部资讯搜索渠道：allowed_sources 不能为空且必须包含 external_info")
+                    .build();
+        }
+        if (!isProviderAllowedByConfig()) {
+            log.warn("当前配置未允许外部资讯搜索渠道: query={}", request.getQuery());
+            return WebSearchResponse.newBuilder()
+                    .setOk(false)
+                    .setErrorCode("SOURCE_NOT_ALLOWED")
+                    .setErrorMessage("当前配置未允许外部资讯搜索渠道：agent.channels.web-search.allowed-providers 中缺少 external_info")
+                    .build();
+        }
         try {
             SearchPromptPreparation.Binding promptBinding = promptPreparation.bind(request);
             // 1. Query 规范化：提取槽位并生成意图模板
@@ -54,7 +79,9 @@ public class WebSearchOrchestrator {
 
             // 2. 热点缓存检查（P2）
             String slotSignature = slotExtractor.computeSlotSignature(slots);
-            String cacheKey = buildCacheKey(canonicalQuery, slotSignature, slotExtractor.computeTimeBucket(slots));
+            String cacheKey = buildCacheKey(canonicalQuery, slotSignature, slotExtractor.computeTimeBucket(slots),
+                    request.getSkipRagPrefetch(), request.getRagPrefetchDocTypesList(),
+                    request.getAllowedSourcesList());
             if (!request.getSkipHotCache()) {
                 HotKeywordCacheService.HotKeywordCacheResult cached =
                         hotKeywordCacheService.findCluster(cacheKey, request.getQuery());
@@ -69,10 +96,11 @@ public class WebSearchOrchestrator {
             WebSearchRequest effectiveRequest = request;
             RagPrefetcher.RagPrefetchResult ragPrefetchResult = RagPrefetcher.RagPrefetchResult.noHit();
 
-            // 3. RAG 预检（P1 实现）
-            if (!request.getSkipRagPrefetch()) {
+            // 3. RAG 预检（P1 实现）：只有显式传入非空预查文档类型时才访问向量数据库
+            if (!request.getSkipRagPrefetch() && !request.getRagPrefetchDocTypesList().isEmpty()) {
                 ragPrefetchResult = ragPrefetcher.prefetch(
-                        request.getQuery(), request.getScene(), request.getStrength());
+                        request.getQuery(), request.getScene(), request.getStrength(),
+                        request.getRagPrefetchDocTypesList());
                 if (ragPrefetchResult.adjustedStrength() != null) {
                     effectiveRequest = request.toBuilder()
                             .setStrength(ragPrefetchResult.adjustedStrength())
@@ -153,13 +181,56 @@ public class WebSearchOrchestrator {
         }
     }
 
+    private boolean allowsExternalInfo(WebSearchRequest request) {
+        if (request == null) {
+            return false;
+        }
+        for (String source : request.getAllowedSourcesList()) {
+            if (source != null && SOURCE_EXTERNAL_INFO.equals(source.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isProviderAllowedByConfig() {
+        if (channelSettings == null) {
+            log.warn("未注入网页搜索渠道配置，按不允许外部资讯搜索处理");
+            return false;
+        }
+        try {
+            return channelSettings.isProviderAllowed(SOURCE_EXTERNAL_INFO);
+        } catch (Exception e) {
+            log.warn("读取网页搜索渠道允许清单失败，按不允许处理: error={}", e.getMessage());
+            return false;
+        }
+    }
+
     private String nvl(String value) {
         return value == null ? "" : value;
     }
 
-    private String buildCacheKey(String intentTemplate, String slotSignature, String timeBucket) {
+    private String buildCacheKey(String intentTemplate, String slotSignature, String timeBucket,
+                                 boolean skipRagPrefetch, List<String> ragPrefetchDocTypes,
+                                 List<String> allowedSources) {
         return "intent=" + nvl(intentTemplate)
                 + "|slots=" + nvl(slotSignature)
-                + "|time_bucket=" + nvl(timeBucket);
+                + "|time_bucket=" + nvl(timeBucket)
+                + "|skip_rag_prefetch=" + skipRagPrefetch
+                + "|rag_doc_types=" + canonicalList(ragPrefetchDocTypes)
+                + "|allowed_sources=" + canonicalList(allowedSources);
+    }
+
+    private String canonicalList(List<String> values) {
+        if (values == null || values.isEmpty()) {
+            return "";
+        }
+        return values.stream()
+                .filter(value -> value != null)
+                .map(String::trim)
+                .filter(value -> !value.isEmpty())
+                .distinct()
+                .sorted()
+                .collect(Collectors.joining(","));
     }
 }

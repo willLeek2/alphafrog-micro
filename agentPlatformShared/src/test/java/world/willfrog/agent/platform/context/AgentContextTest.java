@@ -252,6 +252,39 @@ class AgentContextTest {
         assertNull(AgentContext.getToolJobResumeLeaseVersion());
     }
 
+    @Test
+    void captureAndRestore_shouldPreserveSourceSelectionInChildThread() throws Exception {
+        AgentContext.setWebSearchSources(java.util.List.of("external_info"));
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(java.util.List.of("announcement", "research_report"));
+        AgentContext.ContextSnapshot snapshot = AgentContext.captureRunContext();
+        assertEquals(java.util.List.of("external_info"), snapshot.webSearchSources());
+        assertEquals(Boolean.TRUE, snapshot.smartRetrievalEnabled());
+        assertEquals(java.util.List.of("announcement", "research_report"), snapshot.retrievalSources());
+
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<java.util.List<String>> childSearch = new AtomicReference<>();
+        AtomicReference<Boolean> childSmart = new AtomicReference<>();
+        AtomicReference<java.util.List<String>> childRetrieval = new AtomicReference<>();
+        new Thread(() -> {
+            AgentContext.restoreRunContext(snapshot);
+            childSearch.set(AgentContext.getWebSearchSources());
+            childSmart.set(AgentContext.isSmartRetrievalEnabled());
+            childRetrieval.set(AgentContext.getRetrievalSources());
+            AgentContext.clear();
+            latch.countDown();
+        }).start();
+
+        latch.await();
+        assertEquals(java.util.List.of("external_info"), childSearch.get());
+        assertEquals(Boolean.TRUE, childSmart.get());
+        assertEquals(java.util.List.of("announcement", "research_report"), childRetrieval.get());
+        AgentContext.clear();
+        assertTrue(AgentContext.getWebSearchSources().isEmpty());
+        assertFalse(AgentContext.isSmartRetrievalEnabled());
+        assertTrue(AgentContext.getRetrievalSources().isEmpty());
+    }
+
     // ── helper ──
 
     private static AgentLlmProperties.DataFreshness freshness(String start, String end, String asOf, String desc) {

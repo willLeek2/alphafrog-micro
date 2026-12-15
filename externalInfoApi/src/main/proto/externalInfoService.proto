@@ -36,6 +36,7 @@ message RagSearchRequest {
   string ts_code    = 3;        // 可选，限定公司（如 "600519.SH"）
   string ind_name   = 4;        // 可选，限定行业（如 "电子"）；仅对研报有效
   int32  top_k      = 5;        // 返回条数，0 则服务端默认 5
+  repeated string doc_types = 6; // 允许检索的文档类型集合（非空时优先于 doc_type）
 }
 
 // 单个检索结果
@@ -76,6 +77,11 @@ message WebSearchRequest {
   // 原运行确认的Racing协议消息。
   bytes runtime_call_context = 12;
   bytes prompt_selection = 13;
+
+  // 来源限制：允许调用的搜索渠道标识集合（空表示调用方未声明，服务端拒绝执行）。
+  repeated string allowed_sources = 14;
+  // 联网搜索前允许预查知识库的文档类型集合（空表示跳过预查，不访问向量数据库）。
+  repeated string rag_prefetch_doc_types = 15;
 }
 
 message WebSearchHit {
@@ -215,6 +221,38 @@ message RagRecordMarkRpcResponse {
   int32 affected = 4;
 }
 
+// 动态渠道描述：搜索后端、知识库文档类型及后续扩展数据源统一用它描述。
+message DynamicChannelDescriptor {
+  string channel_id = 1;                // 唯一标识，如 external_info / announcement / research_report
+  string channel_family = 2;            // WEB_SEARCH | KNOWLEDGE_BASE | MARKET_FEED | CUSTOM_PROVIDER
+  string scope_type = 3;                // backend_channel | market_scope | doc_type
+  string name = 4;                      // 展示名称
+  string desc = 5;                      // 来源说明
+  bool available = 6;                   // 是否可用（结合配置开关、密钥与索引状态实时判定）
+  string credit_hint = 7;               // 搜索积分提示文案
+  string required_permission_key = 8;   // 对应角色能力权限字段或权限标识
+  int32 cost = 9;                       // 单次检索参考积分（知识库来源使用）
+  repeated string doc_types = 10;       // 对应的底层文档类型列表
+}
+
+message ListExternalChannelsRequest {
+  string channel_family = 1;            // 可选过滤；为空返回全部渠道
+}
+
+message ListExternalChannelsResponse {
+  repeated DynamicChannelDescriptor channels = 1;
+}
+
+// 解析原文地址归属的文档类型：优先查数据库记录，查不到再由服务端按配置前缀推断。
+message ResolveDocumentSourceRequest {
+  string oss_url = 1;
+}
+
+message ResolveDocumentSourceResponse {
+  string doc_type = 1;                  // 识别出的文档类型；无法识别为空串
+  string resolved_by = 2;               // record | prefix | ""
+}
+
 service ExternalInfoDubboService {
   rpc GetTodayMarketNews(GetTodayMarketNewsRequest) returns (GetTodayMarketNewsResponse);
   rpc RagSearch(RagSearchRequest) returns (RagSearchResponse);
@@ -224,4 +262,6 @@ service ExternalInfoDubboService {
   rpc RagMarkOssUploaded(RagRecordMarkRpcRequest) returns (RagRecordMarkRpcResponse);
   rpc RagMarkVectorized(RagRecordMarkRpcRequest) returns (RagRecordMarkRpcResponse);
   rpc RagUploadDoc(RagUploadDocRpcRequest) returns (RagUploadDocRpcResponse);
+  rpc ListExternalChannels(ListExternalChannelsRequest) returns (ListExternalChannelsResponse);
+  rpc ResolveDocumentSource(ResolveDocumentSourceRequest) returns (ResolveDocumentSourceResponse);
 }
