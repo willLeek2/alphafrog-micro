@@ -709,14 +709,15 @@ public class TiingoUsMarketFetchJob {
         Instant watermark = cursorStore.getNewsCrawlDate().orElse(null);
         LocalDate batchStart = cursorStore.getNewsBatchStart().orElse(null);
         LocalDate batchEnd = cursorStore.getNewsBatchEnd().orElse(null);
+        Instant batchCreatedAt = cursorStore.getNewsBatchCreatedAt().orElse(null);
         int offset = cursorStore.getNewsOffset().orElse(0);
-        boolean resume = batchEnd != null || offset > 0;
+        boolean hadSuccessfulPage = cursorStore.getNewsBatchMaxCrawl().isPresent();
         boolean stopOnWatermark = watermark != null;
-        if (!resume) {
+        if (offset == 0 && !hadSuccessfulPage) {
             batchStart = null;
             batchEnd = utcToday;
+            batchCreatedAt = clock.instant();
             offset = 0;
-            cursorStore.saveNewsBatchEnd(batchEnd);
         }
         Instant maxCrawl = cursorStore.getNewsBatchMaxCrawl().orElse(watermark);
         boolean allOk = true;
@@ -761,9 +762,7 @@ public class TiingoUsMarketFetchJob {
             }
             count += parsed.rows().size();
             nextOffset = requestOffset + parsed.rawCount();
-            if (maxCrawl != null) {
-                cursorStore.saveNewsBatchMaxCrawl(maxCrawl);
-            }
+            persistNewsBatchWindow(batchStart, batchEnd, batchCreatedAt, maxCrawl);
             if (parsed.rawCount() < NEWS_PAGE_LIMIT) {
                 reachedEnd = true;
                 break;
@@ -776,21 +775,43 @@ public class TiingoUsMarketFetchJob {
         if (!allOk) {
             log.warn("新闻分页未全部成功，保留本批 startDate/endDate 与 offset，不推进 news:crawlDate");
         } else if (reachedEnd || overlapped) {
-            if (maxCrawl != null) {
-                cursorStore.saveNewsCrawlDate(maxCrawl);
+            Instant capped = earlierInstant(maxCrawl, batchCreatedAt);
+            if (capped != null) {
+                cursorStore.saveNewsCrawlDate(capped);
             }
             cursorStore.clearNewsPaging();
         } else {
             cursorStore.saveNewsOffset(nextOffset);
-            if (batchEnd != null) {
-                cursorStore.saveNewsBatchEnd(batchEnd);
-            }
-            if (batchStart != null) {
-                cursorStore.saveNewsBatchStart(batchStart);
-            }
+            persistNewsBatchWindow(batchStart, batchEnd, batchCreatedAt, maxCrawl);
             log.info("新闻已满 {} 页，本批过滤条件不变，offset 推进到 {}", NEWS_MAX_PAGES, nextOffset);
         }
         return count;
+    }
+
+    private void persistNewsBatchWindow(LocalDate batchStart, LocalDate batchEnd,
+                                        Instant batchCreatedAt, Instant maxCrawl) {
+        if (batchEnd != null) {
+            cursorStore.saveNewsBatchEnd(batchEnd);
+        }
+        if (batchStart != null) {
+            cursorStore.saveNewsBatchStart(batchStart);
+        }
+        if (batchCreatedAt != null) {
+            cursorStore.saveNewsBatchCreatedAt(batchCreatedAt);
+        }
+        if (maxCrawl != null) {
+            cursorStore.saveNewsBatchMaxCrawl(maxCrawl);
+        }
+    }
+
+    static Instant earlierInstant(Instant left, Instant right) {
+        if (left == null) {
+            return right;
+        }
+        if (right == null || !left.isAfter(right)) {
+            return left;
+        }
+        return right;
     }
 
     private int fetchCorporateActions(TiingoFetchParams params, Instant deadline) {

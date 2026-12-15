@@ -18,8 +18,8 @@ import java.util.Set;
  */
 public final class TiingoCalendarFactory {
 
-    static final int START_COVER_DAYS = 7;
-    static final int MAX_OPEN_GAP_DAYS = 10;
+    static final int START_COVER_DAYS = 4;
+    static final int MAX_OPEN_GAP_DAYS = 8;
     static final int MAX_TAIL_WEEKDAYS = 2;
 
     private TiingoCalendarFactory() {
@@ -54,8 +54,9 @@ public final class TiingoCalendarFactory {
 
     /**
      * 段首、段中、段末都覆盖到，才能把缺失日期写成休市并推进游标。
-     * 最早开市日不晚于段首后 7 天；相邻开市日间隔不超过 10 个自然日；
-     * 最大开市日之后到段末之间的工作日不超过 2 天（周末与一两天假日）。
+     * 最早开市日不晚于段首后 4 个自然日（周末或周一假期后的首个开市日）；
+     * 相邻开市日间隔不超过 8 个自然日（允许 9·11 那种 7 天休市，拒绝整周 5 个交易日缺失）；
+     * 最大开市日之后到段末之间的工作日不超过 2 天。
      */
     public static boolean coversThrough(Set<LocalDate> spyOpenDates, LocalDate segmentStart, LocalDate segmentEnd) {
         List<LocalDate> opens = opensInRange(spyOpenDates, segmentStart, segmentEnd);

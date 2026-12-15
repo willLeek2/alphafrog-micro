@@ -223,13 +223,39 @@ class TiingoUsMarketFetchJobTest {
             Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
             when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
             when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
-            fx.cursorDao.upsert("calendar:SPY.US", "2024-07-02");
+            fx.cursorDao.upsert("calendar:SPY.US", "2024-07-01");
             fx.job.runWindow1(new TiingoFetchParams(
-                    LocalDate.of(2024, 7, 3), LocalDate.of(2024, 7, 3), "SPY.US"));
+                    LocalDate.of(2024, 7, 2), LocalDate.of(2024, 7, 3), "SPY.US"));
+            long yesterdayTs = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2024, 7, 2));
             long todayTs = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2024, 7, 3));
+            assertTrue(fx.calendars.stream().anyMatch(row ->
+                    "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == yesterdayTs && row.getIsOpen() == 1));
             assertTrue(fx.calendars.stream().noneMatch(row ->
                     row.getCalDateTimestamp() == todayTs));
             assertEquals("2024-07-02", fx.cursorDao.snapshot().get("calendar:SPY.US"));
+        }
+    }
+
+    @Test
+    void spyCalendarWriteEndStopsAtLastConfirmedOpenWhenTailWeekdaysMissing() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            List<LocalDate> opens = new ArrayList<>(TiingoTestSupport.nyseOpenDates(
+                    LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 29)));
+            server.setDispatcher(spyCalendarDispatcher(json(TiingoTestSupport.spyBarsForDates(opens)), json("[]")));
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.job.runWindow1(new TiingoFetchParams(
+                    LocalDate.of(2010, 1, 1), LocalDate.of(2014, 12, 31), "SPY.US"));
+            long dec29 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2014, 12, 29));
+            long dec30 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2014, 12, 30));
+            long dec31 = MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2014, 12, 31));
+            assertTrue(fx.calendars.stream().anyMatch(row ->
+                    "NYSE".equals(row.getExchange()) && row.getCalDateTimestamp() == dec29 && row.getIsOpen() == 1));
+            assertTrue(fx.calendars.stream().noneMatch(row -> row.getCalDateTimestamp() == dec30));
+            assertTrue(fx.calendars.stream().noneMatch(row -> row.getCalDateTimestamp() == dec31));
+            assertEquals("2014-12-29", fx.cursorDao.snapshot().get("calendar:SPY.US"));
         }
     }
 
@@ -335,6 +361,92 @@ class TiingoUsMarketFetchJobTest {
             assertTrue(newsUrls.stream().noneMatch(u -> u.contains("offset=15000") && u.contains("startDate=")));
             assertTrue(newsUrls.stream().noneMatch(u -> u.contains("startDate=2024-07-04") && u.contains("offset=15000")));
             assertTrue(newsUrls.size() <= 40, "incremental should stop at watermark, news calls=" + newsUrls.size());
+        }
+    }
+
+    @Test
+    void newsFirstPageFailureRefreshesStaleBatchEndAndIngestsLaterPublishedNews() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            NewsCatalog catalog = new NewsCatalog();
+            catalog.add(90_001L, Instant.parse("2024-07-04T12:00:00Z"), Instant.parse("2024-07-05T04:00:00Z"));
+            for (int i = 0; i < 1100; i++) {
+                catalog.add(80_000L + i,
+                        Instant.parse("2024-07-05T00:30:00Z"),
+                        Instant.parse("2024-07-05T03:59:00Z").minusSeconds(i));
+            }
+            catalog.add(90_002L, Instant.parse("2024-07-05T01:00:00Z"), Instant.parse("2024-07-05T01:05:00Z"));
+            java.util.concurrent.atomic.AtomicBoolean failNews = new java.util.concurrent.atomic.AtomicBoolean(true);
+            server.setDispatcher(failingThenCatalogDispatcher(catalog, failNews));
+            server.start();
+            TiingoTestSupport.MutableClock clock = TiingoTestSupport.mutableClock("2024-07-04T01:20:00-04:00");
+            Fixture fx = fixture(server, "token", clock);
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+            fx.cursorDao.upsert("news:batchEnd", "2024-07-04");
+            fx.cursorDao.upsert("news:offset", "0");
+
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+            assertTrue(fx.news.stream().noneMatch(row -> Long.valueOf(90_002L).equals(row.getTiingoId())));
+
+            failNews.set(false);
+            clock.setIso("2024-07-05T01:20:00-04:00");
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+
+            Set<Long> ids = new HashSet<>();
+            for (UsMarketNews row : fx.news) {
+                ids.add(row.getTiingoId());
+            }
+            assertTrue(ids.contains(90_002L), "new article published after stale endDate must be ingested");
+            assertTrue(ids.contains(90_001L));
+            List<String> newsUrls = takeUrls(server).stream().filter(u -> u.contains("/tiingo/news")).toList();
+            assertTrue(newsUrls.stream().anyMatch(u -> u.contains("endDate=2024-07-05")));
+        }
+    }
+
+    @Test
+    void newsPagingResumesAcrossUtcMidnightAndIngestsNewsExcludedByFrozenEndDate() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            NewsCatalog catalog = NewsCatalog.spanningThreeDays(11_000);
+            server.setDispatcher(newsCatalogDispatcher(catalog));
+            server.start();
+            TiingoTestSupport.MutableClock clock = TiingoTestSupport.mutableClock("2024-07-04T01:20:00-04:00");
+            Fixture fx = fixture(server, "token", clock);
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+            assertEquals("15000", fx.cursorDao.snapshot().get("news:offset"));
+            assertEquals("2024-07-04", fx.cursorDao.snapshot().get("news:batchEnd"));
+            String createdAt = fx.cursorDao.snapshot().get("news:batchCreatedAt");
+            assertTrue(createdAt != null && !createdAt.isBlank());
+
+            clock.setIso("2024-07-05T01:20:00-04:00");
+            catalog.add(40_001L, Instant.parse("2024-07-04T12:00:00Z"), Instant.parse("2024-07-05T04:00:00Z"));
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+            assertEquals("30000", fx.cursorDao.snapshot().get("news:offset"));
+            assertEquals("2024-07-04", fx.cursorDao.snapshot().get("news:batchEnd"));
+
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+            assertEquals("0", fx.cursorDao.snapshot().get("news:offset"));
+            Instant watermark = Instant.parse(fx.cursorDao.snapshot().get("news:crawlDate"));
+            assertFalse(watermark.isAfter(Instant.parse(createdAt)),
+                    "global crawlDate must not pass the batch creation instant");
+
+            catalog.add(50_002L, Instant.parse("2024-07-05T01:00:00Z"), Instant.parse("2024-07-05T01:05:00Z"));
+            for (int i = 0; i < 1100; i++) {
+                catalog.add(60_000L + i,
+                        Instant.parse("2024-07-05T00:30:00Z"),
+                        Instant.parse("2024-07-05T03:59:00Z").minusSeconds(i));
+            }
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+
+            Set<Long> ids = new HashSet<>();
+            for (UsMarketNews row : fx.news) {
+                ids.add(row.getTiingoId());
+            }
+            for (long id = 1; id <= 33_000; id++) {
+                assertTrue(ids.contains(id), "missing tiingo_id " + id);
+            }
+            assertTrue(ids.contains(40_001L));
+            assertTrue(ids.contains(50_002L), "article excluded by frozen endDate must be ingested next batch");
         }
     }
 
@@ -1003,6 +1115,11 @@ class TiingoUsMarketFetchJobTest {
     }
 
     private static Dispatcher newsCatalogDispatcher(NewsCatalog catalog) {
+        return failingThenCatalogDispatcher(catalog, null);
+    }
+
+    private static Dispatcher failingThenCatalogDispatcher(NewsCatalog catalog,
+                                                           java.util.concurrent.atomic.AtomicBoolean failNews) {
         return new Dispatcher() {
             @Override
             public MockResponse dispatch(RecordedRequest request) {
@@ -1014,6 +1131,9 @@ class TiingoUsMarketFetchJobTest {
                     return new MockResponse().setResponseCode(200).setBody(body);
                 }
                 if (path.equals("/tiingo/news")) {
+                    if (failNews != null && failNews.get()) {
+                        return new MockResponse().setResponseCode(500).setBody("unavailable");
+                    }
                     LocalDate start = parseQueryDate(request, "startDate");
                     LocalDate end = parseQueryDate(request, "endDate");
                     int offset = parseQueryInt(request, "offset");

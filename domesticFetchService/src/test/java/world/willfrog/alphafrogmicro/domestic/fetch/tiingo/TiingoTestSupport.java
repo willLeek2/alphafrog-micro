@@ -70,6 +70,39 @@ final class TiingoTestSupport {
         return Clock.fixed(Instant.parse(iso), NY);
     }
 
+    static MutableClock mutableClock(String iso) {
+        return new MutableClock(Instant.parse(iso), NY);
+    }
+
+    static final class MutableClock extends Clock {
+        private volatile Instant instant;
+        private final ZoneId zone;
+
+        MutableClock(Instant instant, ZoneId zone) {
+            this.instant = instant;
+            this.zone = zone;
+        }
+
+        void setIso(String iso) {
+            this.instant = Instant.parse(iso);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return zone;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return new MutableClock(instant, zone);
+        }
+
+        @Override
+        public Instant instant() {
+            return instant;
+        }
+    }
+
     static byte[] zipCsv(String csv) {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(baos)) {

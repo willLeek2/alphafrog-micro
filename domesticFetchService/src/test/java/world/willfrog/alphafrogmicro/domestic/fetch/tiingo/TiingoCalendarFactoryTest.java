@@ -77,6 +77,37 @@ class TiingoCalendarFactoryTest {
     }
 
     @Test
+    void coversThroughRejectsMissingFiveTradingDaysInJuly2014() {
+        Set<LocalDate> missingFiveDayWeek = new HashSet<>(TiingoTestSupport.nyseOpenDates(SEGMENT_START, SEGMENT_END));
+        missingFiveDayWeek.remove(LocalDate.of(2014, 7, 14));
+        missingFiveDayWeek.remove(LocalDate.of(2014, 7, 15));
+        missingFiveDayWeek.remove(LocalDate.of(2014, 7, 16));
+        missingFiveDayWeek.remove(LocalDate.of(2014, 7, 17));
+        missingFiveDayWeek.remove(LocalDate.of(2014, 7, 18));
+        assertFalse(TiingoCalendarFactory.coversThrough(missingFiveDayWeek, SEGMENT_START, SEGMENT_END));
+    }
+
+    @Test
+    void coversThroughRejectsMondayStartMissingFirstTradingWeek() {
+        LocalDate mondayStart = LocalDate.of(2014, 7, 7);
+        LocalDate afterFirstWeek = LocalDate.of(2014, 7, 18);
+        Set<LocalDate> missingFirstWeek = new HashSet<>(TiingoTestSupport.nyseOpenDates(mondayStart, afterFirstWeek));
+        missingFirstWeek.remove(LocalDate.of(2014, 7, 7));
+        missingFirstWeek.remove(LocalDate.of(2014, 7, 8));
+        missingFirstWeek.remove(LocalDate.of(2014, 7, 9));
+        missingFirstWeek.remove(LocalDate.of(2014, 7, 10));
+        missingFirstWeek.remove(LocalDate.of(2014, 7, 11));
+        assertFalse(TiingoCalendarFactory.coversThrough(missingFirstWeek, mondayStart, afterFirstWeek));
+    }
+
+    @Test
+    void coversThroughAcceptsSevenCalendarDayGapLikeSeptember2001() {
+        Set<LocalDate> opens = Set.of(LocalDate.of(2001, 9, 10), LocalDate.of(2001, 9, 17));
+        assertTrue(TiingoCalendarFactory.coversThrough(
+                opens, LocalDate.of(2001, 9, 10), LocalDate.of(2001, 9, 17)));
+    }
+
+    @Test
     void coversThroughAcceptsRealisticFiveYearNyseOpensAndKnownHolidaysStayClosed() {
         List<LocalDate> opens = TiingoTestSupport.nyseOpenDates(SEGMENT_START, SEGMENT_END);
         Set<LocalDate> openSet = new HashSet<>(opens);
