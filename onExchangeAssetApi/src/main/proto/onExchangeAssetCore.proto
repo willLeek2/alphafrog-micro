@@ -18,10 +18,12 @@ package world.willfrog.alphafrogmicro.asset.idl.onexchange;
  */
 
 message GetAssetInfoRequest {
-  // 完整代码，如 000001.SZ / 510300.SH / 000300.SH；按代码精确查询，不做模糊匹配
+  // 完整代码，如 000001.SZ / 510300.SH / 000300.SH / AAPL.US / USDCNY.FX；按代码精确查询
   string tsCode = 1;
-  // stock / etf / index；为空时按代码后缀与各表查询结果判断
+  // stock / etf / index / us_stock / fx / crypto；为空时按代码后缀与各表查询结果判断
   string assetType = 2;
+  // cn / us / all；为空时按后缀推断（.US/.FX/.CRYPTO→us，其余→cn）
+  string marketScope = 3;
 }
 
 message AssetInfoItem {
@@ -92,12 +94,14 @@ message SearchAssetsResponse {
 
 message GetAssetDailyRequest {
   string tsCode = 1;
-  // stock / etf / us_stock；为空时按代码判断
+  // stock / etf / us_stock / fx / crypto；为空时按代码判断
   string assetType = 2;
   int64 startDate = 3;
   int64 endDate = 4;
-  // 可选列：adj_factor / valuation / share_turnover；为空只返回基础行情列
+  // 可选列：adj_factor / valuation / share_turnover / div_cash / split_factor
   repeated string includeColumns = 5;
+  // raw_ohlc（默认，空值等于 raw_ohlc）或 adjusted；adjusted 只对 us_stock 生效
+  string priceMode = 6;
 }
 
 message AssetDailyItem {
@@ -121,6 +125,14 @@ message AssetDailyItem {
   bool hasOhlc = 16;
   // 计价货币：CNY / USD 等
   string currency = 17;
+  // 每股分红金额；includeColumns 含 div_cash 时填写
+  optional double divCash = 18;
+  // 拆股比例；includeColumns 含 split_factor 时填写
+  optional double splitFactor = 19;
+  // 回显口径：raw_ohlc / adjusted
+  string priceMode = 20;
+  // CRSP 复权收盘价；raw_ohlc 与 adjusted 都返回
+  optional double adjClose = 21;
 }
 
 message GetAssetDailyResponse {
@@ -212,6 +224,14 @@ message GetCryptoDailyResponse {
   repeated CryptoDailyItem items = 1;
 }
 
+message TriggerSearchIndexSyncRequest {
+}
+
+message TriggerSearchIndexSyncResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
 /**
   服务定义
  */
@@ -231,4 +251,6 @@ service OnExchangeAssetCoreService {
   rpc getFxDaily(GetFxDailyRequest) returns (GetFxDailyResponse);
   // Tiingo 加密货币日线只读
   rpc getCryptoDaily(GetCryptoDailyRequest) returns (GetCryptoDailyResponse);
+  // 采集写库后异步触发 us_stocks 全量同步；正在同步时 accepted=false
+  rpc triggerUsStocksIndexSync(TriggerSearchIndexSyncRequest) returns (TriggerSearchIndexSyncResponse);
 }

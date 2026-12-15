@@ -18,14 +18,19 @@ import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundPortfolioResponse
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchItem;
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchRequest;
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchResponse;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyncRequest;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyncResponse;
+import world.willfrog.alphafrogmicro.asset.offexchange.meili.OffExchangeMeiliSyncCoordinator;
 import world.willfrog.alphafrogmicro.asset.offexchange.query.FundQueryService;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundNav;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundPortfolio;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundNav;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
 import java.sql.SQLException;
+import java.time.LocalDate;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
@@ -47,11 +52,13 @@ import static org.mockito.Mockito.when;
 public class OffExchangeAssetServiceImplTest {
 
     private FundQueryService fundQueryService;
+    private OffExchangeMeiliSyncCoordinator meiliSyncCoordinator;
     private OffExchangeAssetServiceImpl service;
 
     private OffExchangeAssetServiceImpl newService() {
         fundQueryService = mock(FundQueryService.class);
-        service = new OffExchangeAssetServiceImpl(fundQueryService);
+        meiliSyncCoordinator = mock(OffExchangeMeiliSyncCoordinator.class);
+        service = new OffExchangeAssetServiceImpl(fundQueryService, meiliSyncCoordinator);
         return service;
     }
 
@@ -90,9 +97,10 @@ public class OffExchangeAssetServiceImplTest {
         UsFundInfo fund = new UsFundInfo();
         fund.setTsCode("VFIAX.US");
         fund.setName("Vanguard 500 Index Fund");
-        fund.setFundType("Equity");
-        fund.setCurrency("USD");
-        fund.setExchange("NASDAQ");
+        fund.setTicker("VFIAX");
+        fund.setAssetType("Mutual Fund");
+        fund.setPriceCurrency("USD");
+        fund.setExchangeCode("NASDAQ");
         return fund;
     }
 
@@ -165,7 +173,7 @@ public class OffExchangeAssetServiceImplTest {
         assertEquals("us", item.getMarket());
         assertEquals("USD", item.getCurrency());
         assertEquals("NASDAQ", item.getExchange());
-        assertEquals("Equity", item.getFundType());
+        assertEquals("Mutual Fund", item.getFundType());
         verify(fundQueryService, never()).findFundInfoByTsCode(anyString());
     }
 
@@ -254,7 +262,7 @@ public class OffExchangeAssetServiceImplTest {
         assertEquals(1, response.getItemsCount());
         assertEquals("VFIAX.US", response.getItems(0).getTsCode());
         assertEquals("Vanguard 500 Index Fund", response.getItems(0).getName());
-        assertEquals("Equity", response.getItems(0).getFundType());
+        assertEquals("Mutual Fund", response.getItems(0).getFundType());
         verify(fundQueryService, never()).searchFunds(anyString(), anyInt());
     }
 
@@ -343,12 +351,14 @@ public class OffExchangeAssetServiceImplTest {
     }
 
     @Test
-    public void getFundNavs_us_mapsUnitNav() {
+    public void getFundNavs_us_mapsUnitNavAndAdjNavAsNewYorkMidnight() {
         service = newService();
+        LocalDate navDate = LocalDate.of(2024, 1, 2);
         UsFundNav nav = new UsFundNav();
         nav.setTsCode("VFIAX.US");
-        nav.setNavDate(20240102L);
+        nav.setNavDate(navDate);
         nav.setUnitNav(438.12);
+        nav.setAdjNav(440.0);
         when(fundQueryService.getUsFundNavs("VFIAX.US", 20240101L, 20240131L))
                 .thenReturn(List.of(nav));
 
@@ -358,8 +368,9 @@ public class OffExchangeAssetServiceImplTest {
 
         assertEquals(1, response.getItemsCount());
         assertEquals("VFIAX.US", response.getItems(0).getTsCode());
-        assertEquals(20240102L, response.getItems(0).getNavDate());
+        assertEquals(MarketDateMillis.toNewYorkEpochMilli(navDate), response.getItems(0).getNavDate());
         assertEquals(438.12, response.getItems(0).getUnitNav(), 0.0);
+        assertEquals(440.0, response.getItems(0).getAdjNav(), 0.0);
         verify(fundQueryService, never()).getFundNavs(anyString(), anyLong(), anyLong());
     }
 
@@ -372,7 +383,7 @@ public class OffExchangeAssetServiceImplTest {
         cnNav.setUnitNav(1.2345);
         UsFundNav usNav = new UsFundNav();
         usNav.setTsCode("VFIAX.US");
-        usNav.setNavDate(20240102L);
+        usNav.setNavDate(LocalDate.of(2024, 1, 2));
         usNav.setUnitNav(438.12);
         when(fundQueryService.getFundNavs("000001.OF", 20240101L, 20240131L))
                 .thenReturn(List.of(cnNav));
@@ -529,5 +540,30 @@ public class OffExchangeAssetServiceImplTest {
         assertFalse(response.getItems(0).hasSktMkvRatio());
         assertFalse(response.getItems(0).hasSktFloatRatio());
         assertTrue(response.getItems(0).getSymbol().endsWith(".SH"));
+    }
+
+    @Test
+    public void triggerUsFundsIndexSync_isSyncing_returnsAcceptedFalse() {
+        service = newService();
+        when(meiliSyncCoordinator.triggerUsFundsFullSync())
+                .thenReturn(OffExchangeMeiliSyncCoordinator.TriggerResult.rejected("同步任务已在进行中"));
+
+        TriggerSearchIndexSyncResponse response = service.triggerUsFundsIndexSync(
+                TriggerSearchIndexSyncRequest.newBuilder().build());
+
+        assertFalse(response.getAccepted());
+        assertEquals("同步任务已在进行中", response.getReason());
+    }
+
+    @Test
+    public void triggerUsFundsIndexSync_acceptedWhenCoordinatorStartsSync() {
+        service = newService();
+        when(meiliSyncCoordinator.triggerUsFundsFullSync())
+                .thenReturn(OffExchangeMeiliSyncCoordinator.TriggerResult.ok());
+
+        TriggerSearchIndexSyncResponse response = service.triggerUsFundsIndexSync(
+                TriggerSearchIndexSyncRequest.newBuilder().build());
+
+        assertTrue(response.getAccepted());
     }
 }

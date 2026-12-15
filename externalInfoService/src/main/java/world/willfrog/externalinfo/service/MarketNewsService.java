@@ -5,8 +5,10 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import world.willfrog.externalinfo.config.SearchLlmProperties;
+import world.willfrog.externalinfo.tiingo.TiingoTsCodeNormalizer;
 
 import java.net.URI;
 import java.net.ProxySelector;
@@ -14,7 +16,11 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -46,8 +52,12 @@ public class MarketNewsService {
     private final ObjectMapper objectMapper;
     private final SearchLlmProperties properties;
     private final SearchLlmLocalConfigLoader localConfigLoader;
+    private final JdbcTemplate jdbcTemplate;
 
     public MarketNewsResult getTodayMarketNews(MarketNewsQuery query) {
+        if (hasLocalNewsFilter(query)) {
+            return queryLocalUsMarketNews(query);
+        }
         SearchLlmProperties cfg = localConfigLoader.current().orElse(properties);
         SearchLlmProperties.MarketNewsFeature feature = requireMarketNewsFeature(cfg);
 
@@ -664,11 +674,164 @@ public class MarketNewsService {
         return value == null ? "" : value;
     }
 
+    private boolean hasLocalNewsFilter(MarketNewsQuery query) {
+        return query != null && (!isEmpty(query.tickers()) || !isEmpty(query.tags()));
+    }
+
+    private boolean isEmpty(List<String> values) {
+        if (values == null || values.isEmpty()) {
+            return true;
+        }
+        return values.stream().noneMatch(this::hasText);
+    }
+
+    MarketNewsResult queryLocalUsMarketNews(MarketNewsQuery query) {
+        if (jdbcTemplate == null) {
+            throw new IllegalStateException("JdbcTemplate is required for local US market news query");
+        }
+        UsNewsSql sql = buildUsNewsSql(query);
+        List<MarketNewsItem> items = jdbcTemplate.query(sql.sql(), (ps) -> {
+            int index = 1;
+            for (String bind : sql.binds()) {
+                ps.setString(index++, bind);
+            }
+            if (sql.start() != null) {
+                ps.setTimestamp(index++, Timestamp.from(sql.start()));
+            }
+            if (sql.end() != null) {
+                ps.setTimestamp(index++, Timestamp.from(sql.end()));
+            }
+            ps.setInt(index, sql.limit());
+        }, this::mapUsNewsRow);
+        String updatedAt = resolveUpdatedAt("", items);
+        return new MarketNewsResult(items, updatedAt, "local_us_market_news");
+    }
+
+    UsNewsSql buildUsNewsSql(MarketNewsQuery query) {
+        List<String> tickerTokens = new ArrayList<>();
+        LinkedHashSet<String> seenTickers = new LinkedHashSet<>();
+        if (query.tickers() != null) {
+            for (String raw : query.tickers()) {
+                String token = TiingoTsCodeNormalizer.toNewsTickerToken(raw);
+                if (!hasText(token) || !seenTickers.add(token)) {
+                    continue;
+                }
+                tickerTokens.add(token);
+                tickerTokens.add(token + TiingoTsCodeNormalizer.SUFFIX_US);
+            }
+        }
+        List<String> tagTokens = new ArrayList<>();
+        LinkedHashSet<String> seenTags = new LinkedHashSet<>();
+        if (query.tags() != null) {
+            for (String raw : query.tags()) {
+                if (!hasText(raw)) {
+                    continue;
+                }
+                String tag = raw.trim().toUpperCase(Locale.ROOT);
+                if (seenTags.add(tag)) {
+                    tagTokens.add(tag);
+                }
+            }
+        }
+        StringBuilder sql = new StringBuilder();
+        sql.append("SELECT tiingo_id, published_date, title, source, url, tags_json ");
+        sql.append("FROM alphafrog_us_market_news WHERE 1=1");
+        List<String> binds = new ArrayList<>();
+        if (!tickerTokens.isEmpty()) {
+            sql.append(" AND (");
+            for (int i = 0; i < tickerTokens.size(); i++) {
+                if (i > 0) {
+                    sql.append(" OR ");
+                }
+                sql.append("tickers_json @> ?::jsonb");
+                binds.add(toJsonbSingleton(tickerTokens.get(i)));
+            }
+            sql.append(')');
+        }
+        if (!tagTokens.isEmpty()) {
+            sql.append(" AND (");
+            for (int i = 0; i < tagTokens.size(); i++) {
+                if (i > 0) {
+                    sql.append(" OR ");
+                }
+                sql.append("tags_json @> ?::jsonb");
+                binds.add(toJsonbSingleton(tagTokens.get(i)));
+            }
+            sql.append(')');
+        }
+        Instant start = toInstant(query.startPublishedDate());
+        Instant end = toInstant(query.endPublishedDate());
+        if (start != null) {
+            sql.append(" AND published_date >= ?");
+        }
+        if (end != null) {
+            sql.append(" AND published_date <= ?");
+        }
+        sql.append(" ORDER BY published_date DESC NULLS LAST LIMIT ?");
+        int limit = query.limit() > 0 ? Math.min(query.limit(), 100) : 20;
+        return new UsNewsSql(sql.toString(), binds, start, end, limit);
+    }
+
+    private String toJsonbSingleton(String token) {
+        try {
+            return objectMapper.writeValueAsString(List.of(token));
+        } catch (Exception e) {
+            return "[\"" + token.replace("\"", "\\\"") + "\"]";
+        }
+    }
+
+    private Instant toInstant(String raw) {
+        OffsetDateTime parsed = parseOffsetDateTime(raw);
+        return parsed == null ? null : parsed.toInstant();
+    }
+
+    private MarketNewsItem mapUsNewsRow(ResultSet rs, int rowNum) throws SQLException {
+        long tiingoId = rs.getLong("tiingo_id");
+        Timestamp published = rs.getTimestamp("published_date");
+        String timestamp = published == null ? "" : published.toInstant().toString();
+        String tagsJson = rs.getString("tags_json");
+        return new MarketNewsItem(
+                String.valueOf(tiingoId),
+                timestamp,
+                nvl(rs.getString("title")),
+                nvl(rs.getString("source")),
+                firstTag(tagsJson),
+                nvl(rs.getString("url"))
+        );
+    }
+
+    private String firstTag(String tagsJson) {
+        if (!hasText(tagsJson)) {
+            return "";
+        }
+        try {
+            List<?> parsed = objectMapper.readValue(tagsJson, List.class);
+            if (parsed == null || parsed.isEmpty() || parsed.get(0) == null) {
+                return "";
+            }
+            return String.valueOf(parsed.get(0));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    record UsNewsSql(String sql, List<String> binds, Instant start, Instant end, int limit) {
+    }
+
     public record MarketNewsQuery(String provider,
                                   List<String> languages,
                                   int limit,
                                   String startPublishedDate,
-                                  String endPublishedDate) {
+                                  String endPublishedDate,
+                                  List<String> tickers,
+                                  List<String> tags) {
+        public MarketNewsQuery(String provider,
+                               List<String> languages,
+                               int limit,
+                               String startPublishedDate,
+                               String endPublishedDate) {
+            this(provider, languages, limit, startPublishedDate, endPublishedDate, List.of(), List.of());
+        }
     }
 
     public record MarketNewsResult(List<MarketNewsItem> items, String updatedAt, String provider) {

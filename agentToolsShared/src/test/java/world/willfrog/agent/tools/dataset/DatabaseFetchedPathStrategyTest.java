@@ -120,6 +120,22 @@ class DatabaseFetchedPathStrategyTest {
     }
 
     @Test
+    void resolveTopicUsStockFxCryptoShouldMapToUsListedAsset() {
+        assertEquals("us_listed_asset",
+                DatabaseFetchedPathStrategy.resolveTopic("us_stock_daily"));
+        assertEquals("us_listed_asset",
+                DatabaseFetchedPathStrategy.resolveTopic("fx_daily"));
+        assertEquals("us_listed_asset",
+                DatabaseFetchedPathStrategy.resolveTopic("crypto_daily"));
+    }
+
+    @Test
+    void safeTsCodeKeepsHyphenInUsShareClass() {
+        assertEquals("BRK-A.US", DatabaseFetchedPathStrategy.safeTsCode("BRK-A.US"));
+        assertEquals("000001.SZ", DatabaseFetchedPathStrategy.safeTsCode("000001.SZ"));
+    }
+
+    @Test
     void resolveTopicAdvancedSearchShouldMapToAdvancedSearch() {
         assertEquals("advanced_search",
                 DatabaseFetchedPathStrategy.resolveTopic("market_data_advanced_search"));

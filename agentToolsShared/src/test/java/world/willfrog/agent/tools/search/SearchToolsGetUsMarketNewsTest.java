@@ -1,0 +1,60 @@
+package world.willfrog.agent.tools.search;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
+import world.willfrog.alphafrogmicro.externalinfo.idl.GetTodayMarketNewsRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.GetTodayMarketNewsResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.MarketNewsItemMessage;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class SearchToolsGetUsMarketNewsTest {
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @Test
+    void getUsMarketNews_requiresTickersOrTags() throws Exception {
+        SearchTools tools = new SearchTools(objectMapper);
+        JsonNode root = objectMapper.readTree(tools.getUsMarketNews(null, "  ", null, null, 5));
+        assertEquals(false, root.path("ok").asBoolean());
+        assertEquals("INVALID_ARGUMENT", root.path("error").path("code").asText());
+    }
+
+    @Test
+    void getUsMarketNews_passesTickersAndTagsToDubbo() throws Exception {
+        ExternalInfoDubboService dubbo = mock(ExternalInfoDubboService.class);
+        when(dubbo.getTodayMarketNews(any())).thenReturn(GetTodayMarketNewsResponse.newBuilder()
+                .setProvider("local_us_market_news")
+                .addData(MarketNewsItemMessage.newBuilder()
+                        .setId("42")
+                        .setTimestamp("2024-06-01T14:30:00Z")
+                        .setTitle("Apple earnings")
+                        .setCategory("EARNINGS")
+                        .build())
+                .build());
+        SearchTools tools = new SearchTools(objectMapper);
+        ReflectionTestUtils.setField(tools, "externalInfoDubboService", dubbo);
+
+        JsonNode root = objectMapper.readTree(tools.getUsMarketNews("AAPL.US", "earnings", "20240601", "20240602", 8));
+        assertEquals(true, root.path("ok").asBoolean());
+        assertEquals("42", root.path("data").path("items").get(0).path("id").asText());
+
+        ArgumentCaptor<GetTodayMarketNewsRequest> captor = ArgumentCaptor.forClass(GetTodayMarketNewsRequest.class);
+        verify(dubbo).getTodayMarketNews(captor.capture());
+        assertEquals(List.of("AAPL.US"), captor.getValue().getTickersList());
+        assertEquals(List.of("earnings"), captor.getValue().getTagsList());
+        assertEquals(8, captor.getValue().getLimit());
+        assertTrue(captor.getValue().getStartPublishedDate().startsWith("2024-06-01"));
+    }
+}

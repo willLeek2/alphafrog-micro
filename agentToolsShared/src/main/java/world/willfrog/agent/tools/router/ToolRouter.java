@@ -790,6 +790,13 @@ public class ToolRouter {
                         str(params.get("timeRangeEnd"), params.get("time_range_end"), params.get("arg7")),
                         toIntWithDefault(5, params.get("maxResults"), params.get("max_results"), params.get("arg8"))
                 );
+                case "getUsMarketNews" -> searchTools.getUsMarketNews(
+                        str(params.get("tickers"), params.get("arg0")),
+                        str(params.get("tags"), params.get("arg1")),
+                        dateStr(params.get("startDate"), params.get("start_date"), params.get("arg2")),
+                        dateStr(params.get("endDate"), params.get("end_date"), params.get("arg3")),
+                        toIntOrNull(params.get("limit"), params.get("arg4"))
+                );
                 case "resolveFinanceMethods" -> financeMethodTools.resolveFinanceMethods(
                         str(params.get("query"), params.get("arg0")),
                         str(params.get("context"), params.get("arg1"))

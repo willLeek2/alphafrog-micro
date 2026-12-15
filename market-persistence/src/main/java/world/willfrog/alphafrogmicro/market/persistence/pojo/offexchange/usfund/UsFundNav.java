@@ -11,9 +11,11 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.Instant;
+import java.time.LocalDate;
+
 /**
- * 美国场内基金净值（Tiingo 语义）。
- * 本轮只定义实体，建表 SQL 与写入逻辑由需求 10 提供。
+ * 美国场外共同基金每日净值。unit_nav 映射日终 close，adj_nav 映射 adjClose。
  */
 @Getter
 @Setter
@@ -34,8 +36,26 @@ public class UsFundNav {
     String tsCode;
 
     @Column(name = "nav_date", nullable = false)
-    Long navDate;
+    LocalDate navDate;
 
     @Column(name = "unit_nav")
     Double unitNav;
+
+    @Column(name = "adj_nav")
+    Double adjNav;
+
+    @Column(name = "div_cash")
+    Double divCash;
+
+    @Column(name = "split_factor")
+    Double splitFactor;
+
+    @Column(name = "volume")
+    Long volume;
+
+    @Column(name = "created_at")
+    Instant createdAt;
+
+    @Column(name = "updated_at")
+    Instant updatedAt;
 }

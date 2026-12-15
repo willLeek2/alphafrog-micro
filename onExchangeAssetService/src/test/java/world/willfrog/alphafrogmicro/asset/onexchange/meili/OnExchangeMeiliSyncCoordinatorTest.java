@@ -3,26 +3,36 @@ package world.willfrog.alphafrogmicro.asset.onexchange.meili;
 import org.junit.Test;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import world.willfrog.alphafrogmicro.common.component.MeiliSearchDataSyncService;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.etf.EtfInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.IndexInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.stock.StockInfoDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStockInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.StockInfo;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockInfo;
 
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * MeiliSearch 文档转换单元测试：主键编码为「资产前缀 + __DOT__」，原始 ts_code 保留，
- * 其余字段名与旧实现一致。
+ * MeiliSearch 文档转换单元测试：境内索引主键编码为「资产前缀 + __DOT__」，
+ * 美股 {@code us_stocks} 主键为 {@code toMeiliDotId}（{@code BRK-A.US} → {@code BRK-A__DOT__US}），
+ * 原始 ts_code 保留。同步触发在 {@code isSyncing()} 为 true 时跳过。
  */
 public class OnExchangeMeiliSyncCoordinatorTest {
 
@@ -119,6 +129,70 @@ public class OnExchangeMeiliSyncCoordinatorTest {
     }
 
     @Test
+    public void convertUsStockToMeiliDocument_usesDotIdWithoutPrefix() {
+        UsStockInfo stock = new UsStockInfo();
+        stock.setTsCode("BRK-A.US");
+        stock.setTicker("BRK-A");
+        stock.setName("Berkshire Hathaway");
+        stock.setExchangeCode("NYSE");
+        stock.setAssetType("Stock");
+        stock.setIsActive(true);
+        stock.setPriceCurrency("USD");
+
+        Map<String, Object> doc = OnExchangeMeiliSyncCoordinator.convertUsStockToMeiliDocument(stock);
+
+        assertEquals("BRK-A__DOT__US", doc.get("id"));
+        assertEquals("BRK-A.US", doc.get("ts_code"));
+        assertEquals("BRK-A", doc.get("ticker"));
+        assertEquals("BRK-A", doc.get("symbol"));
+        assertEquals("Berkshire Hathaway", doc.get("name"));
+        assertEquals("NYSE", doc.get("exchange_code"));
+        assertEquals("Stock", doc.get("asset_type"));
+        assertEquals(true, doc.get("is_active"));
+        assertEquals("USD", doc.get("price_currency"));
+        assertFalse(String.valueOf(doc.get("id")).startsWith("us_stock_"));
+    }
+
+    @Test
+    public void triggerUsStocksFullSync_skipsWhenAlreadySyncing() {
+        MeiliClientProvider meiliClientProvider = mock(MeiliClientProvider.class);
+        when(meiliClientProvider.enabled()).thenReturn(true);
+        UsStockInfoDao usStockInfoDao = mock(UsStockInfoDao.class);
+        MeiliSearchDataSyncService syncService = mock(MeiliSearchDataSyncService.class);
+        when(syncService.isSyncing()).thenReturn(true);
+        OnExchangeMeiliSyncCoordinator coordinator = coordinatorWith(
+                mock(JdbcTemplate.class), usStockInfoDao, meiliClientProvider);
+        coordinator.setUsStockSyncService(syncService);
+
+        boolean accepted = coordinator.triggerUsStocksFullSync();
+
+        assertFalse(accepted);
+        verify(usStockInfoDao, never()).getCount();
+        verify(syncService, never()).asyncFullSync(any(), any(), anyInt());
+    }
+
+    @Test
+    public void triggerUsStocksFullSync_startsWhenIdle() {
+        MeiliClientProvider meiliClientProvider = mock(MeiliClientProvider.class);
+        when(meiliClientProvider.enabled()).thenReturn(true);
+        UsStockInfoDao usStockInfoDao = mock(UsStockInfoDao.class);
+        when(usStockInfoDao.getCount()).thenReturn(12);
+        MeiliSearchDataSyncService syncService = mock(MeiliSearchDataSyncService.class);
+        when(syncService.isSyncing()).thenReturn(false);
+        when(syncService.asyncFullSync(any(), any(), eq(12)))
+                .thenReturn(CompletableFuture.completedFuture(MeiliSearchDataSyncService.SyncResult.success(12, 1)));
+        OnExchangeMeiliSyncCoordinator coordinator = coordinatorWith(
+                mock(JdbcTemplate.class), usStockInfoDao, meiliClientProvider);
+        coordinator.setUsStockSyncService(syncService);
+
+        boolean accepted = coordinator.triggerUsStocksFullSync();
+
+        assertTrue(accepted);
+        verify(usStockInfoDao).getCount();
+        verify(syncService).asyncFullSync(any(), any(), eq(12));
+    }
+
+    @Test
     public void checkTiingoTables_usesToRegclassForAllSixTablesAndToleratesMissing() {
         JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
         when(jdbcTemplate.queryForObject(anyString(), eq(String.class))).thenReturn(null);
@@ -143,11 +217,18 @@ public class OnExchangeMeiliSyncCoordinatorTest {
     }
 
     private static OnExchangeMeiliSyncCoordinator coordinatorWith(JdbcTemplate jdbcTemplate) {
+        return coordinatorWith(jdbcTemplate, mock(UsStockInfoDao.class), mock(MeiliClientProvider.class));
+    }
+
+    private static OnExchangeMeiliSyncCoordinator coordinatorWith(JdbcTemplate jdbcTemplate,
+                                                                  UsStockInfoDao usStockInfoDao,
+                                                                  MeiliClientProvider meiliClientProvider) {
         return new OnExchangeMeiliSyncCoordinator(
-                mock(MeiliClientProvider.class),
+                meiliClientProvider,
                 mock(StockInfoDao.class),
                 mock(IndexInfoDao.class),
                 mock(EtfInfoDao.class),
+                usStockInfoDao,
                 jdbcTemplate);
     }
 }

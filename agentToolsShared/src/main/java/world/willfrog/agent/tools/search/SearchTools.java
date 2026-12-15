@@ -16,6 +16,9 @@ import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResultOrigin;
 import world.willfrog.agent.platform.experiment.AgentExperimentClient;
 import world.willfrog.agent.platform.failure.ToolFailureCategory;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
+import world.willfrog.alphafrogmicro.externalinfo.idl.GetTodayMarketNewsRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.GetTodayMarketNewsResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.MarketNewsItemMessage;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchHit;
@@ -35,8 +38,11 @@ import world.willfrog.racing.idl.ExperimentUsageReceipt;
 import world.willfrog.racing.idl.RecordExperimentUsageRequest;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -88,6 +94,131 @@ public class SearchTools {
                             @P(value = "最大返回结果数，可选，默认 5", required = false) int maxResults) {
         return searchWebPrepared(prepareArguments(query, scene, backend, strength, skipHotCache,
                 skipRagPrefetch, timeRangeStart, timeRangeEnd, maxResults));
+    }
+
+    @Tool
+    public String getUsMarketNews(
+            @P(value = "美股 ticker，支持 | 或逗号分隔，如 AAPL.US|MSFT.US；tickers 与 tags 至少填一项", required = false) String tickers,
+            @P(value = "新闻标签，支持 | 或逗号分隔，如 EARNINGS|TECH；tickers 与 tags 至少填一项", required = false) String tags,
+            @P(value = "起始日期 YYYYMMDD 或 ISO-8601，可选", required = false) String startDate,
+            @P(value = "结束日期 YYYYMMDD 或 ISO-8601，可选", required = false) String endDate,
+            @P(value = "最大返回条数，可选", required = false) Integer limit) {
+        List<String> tickerList = parseNewsTokens(tickers);
+        List<String> tagList = parseNewsTokens(tags);
+        if (tickerList.isEmpty() && tagList.isEmpty()) {
+            return newsFail("INVALID_ARGUMENT", "tickers or tags is required", Map.of(
+                    "tickers", nvl(tickers), "tags", nvl(tags)));
+        }
+        int resolvedLimit = limit == null || limit <= 0 ? 20 : Math.min(limit, 100);
+        try {
+            GetTodayMarketNewsRequest.Builder builder = GetTodayMarketNewsRequest.newBuilder()
+                    .addAllTickers(tickerList)
+                    .addAllTags(tagList)
+                    .setLimit(resolvedLimit);
+            String startIso = toNewsPublishedDate(startDate, true);
+            String endIso = toNewsPublishedDate(endDate, false);
+            if (startIso != null) {
+                builder.setStartPublishedDate(startIso);
+            }
+            if (endIso != null) {
+                builder.setEndPublishedDate(endIso);
+            }
+            GetTodayMarketNewsResponse resp = externalInfoDubboService.getTodayMarketNews(builder.build());
+            List<Map<String, Object>> items = new ArrayList<>();
+            for (MarketNewsItemMessage item : resp.getDataList()) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("id", item.getId());
+                row.put("timestamp", item.getTimestamp());
+                row.put("title", item.getTitle());
+                row.put("source", item.getSource());
+                row.put("category", item.getCategory());
+                row.put("url", item.getUrl());
+                items.add(row);
+            }
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("tickers", tickerList);
+            data.put("tags", tagList);
+            data.put("start_date", nvl(startDate));
+            data.put("end_date", nvl(endDate));
+            data.put("limit", resolvedLimit);
+            data.put("provider", resp.getProvider());
+            data.put("updated_at", resp.getUpdatedAt());
+            data.put("count", items.size());
+            data.put("items", items);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("ok", true);
+            payload.put("tool", "getUsMarketNews");
+            payload.put("data", data);
+            payload.put("error", null);
+            return writeJson(payload);
+        } catch (Exception e) {
+            return newsFail("TOOL_ERROR", "Error fetching US market news", Map.of("message", nvl(e.getMessage())));
+        }
+    }
+
+    private String newsFail(String code, String message, Map<String, Object> details) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("ok", false);
+        payload.put("tool", "getUsMarketNews");
+        payload.put("data", Map.of());
+        Map<String, Object> err = new LinkedHashMap<>();
+        err.put("code", code);
+        err.put("message", message);
+        err.put("details", details == null ? Map.of() : details);
+        ToolFailureCategory.putCategoryIfResolved(err, code, null);
+        payload.put("error", err);
+        return writeJson(payload);
+    }
+
+    private List<String> parseNewsTokens(String raw) {
+        String value = nvl(raw).trim();
+        if (value.isEmpty()) {
+            return List.of();
+        }
+        if (value.startsWith("[") && value.endsWith("]")) {
+            try {
+                List<?> parsed = objectMapper.readValue(value, List.class);
+                List<String> tokens = new ArrayList<>();
+                for (Object item : parsed) {
+                    if (item != null && !item.toString().isBlank()) {
+                        tokens.add(item.toString().trim());
+                    }
+                }
+                return tokens;
+            } catch (Exception ignored) {
+                // 非 JSON 数组时按分隔符解析
+            }
+        }
+        List<String> tokens = new ArrayList<>();
+        for (String part : value.split("[,|]")) {
+            if (!part.isBlank()) {
+                tokens.add(part.trim());
+            }
+        }
+        return tokens;
+    }
+
+    private String toNewsPublishedDate(String raw, boolean startOfDay) {
+        String value = nvl(raw).trim();
+        if (value.isEmpty()) {
+            return null;
+        }
+        if (value.contains("T") || value.contains("-")) {
+            return value;
+        }
+        String digits = value.replaceAll("[^0-9]", "");
+        if (digits.length() < 8) {
+            return null;
+        }
+        try {
+            LocalDate date = LocalDate.parse(digits.substring(0, 8), DateTimeFormatter.BASIC_ISO_DATE);
+            if (startOfDay) {
+                return date.atStartOfDay(ZoneOffset.UTC).toInstant().toString();
+            }
+            return date.plusDays(1).atStartOfDay(ZoneOffset.UTC).minusNanos(1).toInstant().toString();
+        } catch (DateTimeParseException e) {
+            return value;
+        }
     }
 
     /** 缓存读取前固定实际参数，后续执行沿用该快照。 */

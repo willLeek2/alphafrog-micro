@@ -1,5 +1,9 @@
 package world.willfrog.alphafrogmicro.asset.onexchange.dubbo;
 
+import com.meilisearch.sdk.Client;
+import com.meilisearch.sdk.Index;
+import com.meilisearch.sdk.SearchRequest;
+import com.meilisearch.sdk.model.SearchResult;
 import org.junit.Test;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -17,6 +21,10 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetFxDailyRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetFxDailyResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsResponse;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.TriggerSearchIndexSyncRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.TriggerSearchIndexSyncResponse;
+import world.willfrog.alphafrogmicro.asset.onexchange.meili.MeiliClientProvider;
+import world.willfrog.alphafrogmicro.asset.onexchange.meili.OnExchangeMeiliSyncCoordinator;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.EtfQueryService;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.IndexQueryService;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.StockQueryService;
@@ -24,23 +32,31 @@ import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.crypto.Cr
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.fx.FxDailyDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStockDailyDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStockInfoDao;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.crypto.CryptoDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfShareSize;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.fx.FxDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.StockDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.StockInfo;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockInfo;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
 import java.sql.SQLException;
+import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
-import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -59,6 +75,8 @@ public class OnExchangeAssetCoreServiceImplTest {
     private UsStockDailyDao usStockDailyDao;
     private FxDailyDao fxDailyDao;
     private CryptoDailyDao cryptoDailyDao;
+    private MeiliClientProvider meiliClientProvider;
+    private OnExchangeMeiliSyncCoordinator meiliSyncCoordinator;
     private OnExchangeAssetCoreServiceImpl service;
 
     private OnExchangeAssetCoreServiceImpl newService() {
@@ -69,8 +87,12 @@ public class OnExchangeAssetCoreServiceImplTest {
         usStockDailyDao = mock(UsStockDailyDao.class);
         fxDailyDao = mock(FxDailyDao.class);
         cryptoDailyDao = mock(CryptoDailyDao.class);
+        meiliClientProvider = mock(MeiliClientProvider.class);
+        meiliSyncCoordinator = mock(OnExchangeMeiliSyncCoordinator.class);
+        when(meiliClientProvider.enabled()).thenReturn(false);
         return new OnExchangeAssetCoreServiceImpl(stockQueryService, indexQueryService, etfQueryService,
-                usStockInfoDao, usStockDailyDao, fxDailyDao, cryptoDailyDao);
+                usStockInfoDao, usStockDailyDao, fxDailyDao, cryptoDailyDao,
+                meiliClientProvider, meiliSyncCoordinator);
     }
 
     private StockInfo stockInfo() {
@@ -123,6 +145,20 @@ public class OnExchangeAssetCoreServiceImplTest {
         index.setWeightRule("自由流通市值加权");
         index.setDesc("反映沪深两市大盘股表现");
         return index;
+    }
+
+    private UsStockInfo usStockInfo() {
+        UsStockInfo usStock = new UsStockInfo();
+        usStock.setTsCode("AAPL.US");
+        usStock.setTicker("AAPL");
+        usStock.setName("Apple Inc");
+        usStock.setExchangeCode("NASDAQ");
+        usStock.setPriceCurrency("USD");
+        usStock.setDescription("Consumer electronics");
+        usStock.setStartDate(LocalDate.of(2026, 3, 8));
+        usStock.setPermaTicker("AAPL");
+        usStock.setOpenFigi("BBG000B9XRY4");
+        return usStock;
     }
 
     private DataAccessException missingTableException() {
@@ -220,6 +256,66 @@ public class OnExchangeAssetCoreServiceImplTest {
     }
 
     @Test
+    public void getAssetInfo_usStock_mapsExchangeCurrencyDescriptionListDateAndExtended() {
+        service = newService();
+        when(usStockInfoDao.getByTsCode("AAPL.US")).thenReturn(usStockInfo());
+
+        GetAssetInfoResponse response = service.getAssetInfo(GetAssetInfoRequest.newBuilder()
+                .setTsCode("AAPL.US")
+                .build());
+
+        assertTrue(response.hasItem());
+        AssetInfoItem item = response.getItem();
+        assertEquals("stock", item.getAssetType());
+        assertEquals("AAPL.US", item.getTsCode());
+        assertEquals("AAPL", item.getSymbol());
+        assertEquals("NASDAQ", item.getExchange());
+        assertEquals("USD", item.getCurrType());
+        assertEquals("Consumer electronics", item.getDescription());
+        assertEquals(MarketDateMillis.toNewYorkEpochMilli(LocalDate.of(2026, 3, 8)), item.getListDate());
+        assertTrue(item.getExtended().contains("\"perma_ticker\":\"AAPL\""));
+        assertTrue(item.getExtended().contains("\"open_figi\":\"BBG000B9XRY4\""));
+        verify(stockQueryService, never()).findStockInfoByTsCode(anyString());
+    }
+
+    @Test
+    public void getAssetInfo_fx_looksUpDailyTableByExactCode() {
+        service = newService();
+        FxDaily fxDaily = new FxDaily();
+        fxDaily.setTsCode("USDCNY.FX");
+        fxDaily.setTicker("USDCNY");
+        when(fxDailyDao.getLatestByTsCode("USDCNY.FX", 1)).thenReturn(new ArrayList<>(List.of(fxDaily)));
+
+        GetAssetInfoResponse response = service.getAssetInfo(GetAssetInfoRequest.newBuilder()
+                .setTsCode("USDCNY.FX")
+                .build());
+
+        assertTrue(response.hasItem());
+        assertEquals("fx", response.getItem().getAssetType());
+        assertEquals("USDCNY", response.getItem().getSymbol());
+    }
+
+    @Test
+    public void getAssetInfo_crypto_looksUpDailyTableByExactCode() {
+        service = newService();
+        CryptoDaily cryptoDaily = new CryptoDaily();
+        cryptoDaily.setTsCode("BTCUSD.CRYPTO");
+        cryptoDaily.setTicker("BTCUSD");
+        cryptoDaily.setQuoteCurrency("USD");
+        when(cryptoDailyDao.getLatestByTsCode("BTCUSD.CRYPTO", 1))
+                .thenReturn(new ArrayList<>(List.of(cryptoDaily)));
+
+        GetAssetInfoResponse response = service.getAssetInfo(GetAssetInfoRequest.newBuilder()
+                .setTsCode("BTCUSD.CRYPTO")
+                .setAssetType("crypto")
+                .build());
+
+        assertTrue(response.hasItem());
+        assertEquals("crypto", response.getItem().getAssetType());
+        assertEquals("USD", response.getItem().getCurrType());
+    }
+
+    @Test
     public void searchAssets_marketScopeCn_searchesStockAndEtf() {
         service = newService();
         when(stockQueryService.searchStocks("平安", 20))
@@ -235,21 +331,20 @@ public class OnExchangeAssetCoreServiceImplTest {
         assertEquals(2, response.getItemsCount());
         assertEquals("000001.SZ", response.getItems(0).getTsCode());
         assertEquals("510300.SH", response.getItems(1).getTsCode());
-        verify(usStockInfoDao, never()).searchByKeyword(anyString(), org.mockito.ArgumentMatchers.anyInt(),
-                org.mockito.ArgumentMatchers.anyInt());
+        verify(usStockInfoDao, never()).searchByKeyword(anyString(), anyInt(), anyInt());
+        verify(usStockInfoDao, never()).getByTsCode(anyString());
     }
 
     @Test
-    public void searchAssets_marketScopeUs_onlySearchesUsStocks() {
+    public void searchAssets_marketScopeUs_usesMeiliHits() throws Exception {
         service = newService();
-        UsStockInfo usStock = new UsStockInfo();
-        usStock.setTsCode("AAPL.US");
-        usStock.setTicker("AAPL");
-        usStock.setName("Apple Inc");
-        usStock.setExchange("NASDAQ");
-        usStock.setCurrency("USD");
-        when(usStockInfoDao.searchByKeyword("Apple", 20, 0))
-                .thenReturn(new ArrayList<>(List.of(usStock)));
+        HashMap<String, Object> hit = new HashMap<>();
+        hit.put("ts_code", "AAPL.US");
+        hit.put("ticker", "AAPL");
+        hit.put("name", "Apple Inc");
+        hit.put("exchange_code", "NASDAQ");
+        hit.put("price_currency", "USD");
+        stubUsStocksMeiliHits(List.of(hit));
 
         SearchAssetsResponse response = service.searchAssets(SearchAssetsRequest.newBuilder()
                 .setQuery("Apple")
@@ -260,8 +355,57 @@ public class OnExchangeAssetCoreServiceImplTest {
         assertEquals("AAPL.US", response.getItems(0).getTsCode());
         assertEquals("AAPL", response.getItems(0).getSymbol());
         assertEquals("USD", response.getItems(0).getCurrType());
-        verify(stockQueryService, never()).searchStocks(anyString(), org.mockito.ArgumentMatchers.anyInt());
-        verify(etfQueryService, never()).searchEtfs(anyString(), org.mockito.ArgumentMatchers.anyInt());
+        verify(stockQueryService, never()).searchStocks(anyString(), anyInt());
+        verify(etfQueryService, never()).searchEtfs(anyString(), anyInt());
+        verify(usStockInfoDao, never()).getByTsCode(anyString());
+    }
+
+    @Test
+    public void searchAssets_meiliZeroHits_fallsBackToExactTsCode() {
+        service = newService();
+        when(usStockInfoDao.getByTsCode("AAPL.US")).thenReturn(usStockInfo());
+
+        SearchAssetsResponse response = service.searchAssets(SearchAssetsRequest.newBuilder()
+                .setQuery("AAPL.US")
+                .setMarketScope("us")
+                .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals("AAPL.US", response.getItems(0).getTsCode());
+        verify(usStockInfoDao).getByTsCode("AAPL.US");
+        verify(usStockInfoDao, never()).searchByKeyword(anyString(), anyInt(), anyInt());
+    }
+
+    @Test
+    public void searchAssets_percentQuery_skipsMeiliAndUsesSqlLimit() {
+        service = newService();
+        when(meiliClientProvider.enabled()).thenReturn(true);
+        when(usStockInfoDao.getAll(0, 20)).thenReturn(new ArrayList<>(List.of(usStockInfo())));
+
+        SearchAssetsResponse response = service.searchAssets(SearchAssetsRequest.newBuilder()
+                .setQuery("%")
+                .setMarketScope("us")
+                .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals("AAPL.US", response.getItems(0).getTsCode());
+        verify(usStockInfoDao).getAll(0, 20);
+        verify(meiliClientProvider, never()).getClient();
+    }
+
+    @Test
+    public void searchAssets_fxAssetType_returnsEmptyWithoutKeywordSearch() {
+        service = newService();
+
+        SearchAssetsResponse response = service.searchAssets(SearchAssetsRequest.newBuilder()
+                .setQuery("USD")
+                .setMarketScope("us")
+                .addAssetTypes("fx")
+                .build());
+
+        assertEquals(0, response.getItemsCount());
+        verify(fxDailyDao, never()).getLatestByTsCode(anyString(), anyInt());
+        verify(usStockInfoDao, never()).getByTsCode(anyString());
     }
 
     @Test
@@ -270,7 +414,7 @@ public class OnExchangeAssetCoreServiceImplTest {
         when(stockQueryService.searchStocks("平安", 20))
                 .thenReturn(new ArrayList<>(List.of(stockInfo())));
         when(etfQueryService.searchEtfs("平安", 20)).thenReturn(new ArrayList<>());
-        when(usStockInfoDao.searchByKeyword("平安", 20, 0)).thenThrow(missingTableException());
+        when(usStockInfoDao.getByTsCode("平安")).thenThrow(missingTableException());
 
         SearchAssetsResponse response = service.searchAssets(SearchAssetsRequest.newBuilder()
                 .setQuery("平安")
@@ -377,9 +521,77 @@ public class OnExchangeAssetCoreServiceImplTest {
     }
 
     @Test
+    public void getAssetDaily_usStock_mapsNewYorkWinterAndSummerDatesAndAlwaysSetsAdjClose() {
+        service = newService();
+        LocalDate winter = LocalDate.of(2026, 3, 8);
+        LocalDate summer = LocalDate.of(2026, 11, 1);
+        long winterMillis = MarketDateMillis.toNewYorkEpochMilli(winter);
+        long summerMillis = MarketDateMillis.toNewYorkEpochMilli(summer);
+        UsStockDaily winterRow = usStockDaily("AAPL.US", winter, 1.0, 10.0, 1000L);
+        UsStockDaily summerRow = usStockDaily("AAPL.US", summer, 2.0, 20.0, 2000L);
+        when(usStockDailyDao.getByTsCodeAndDateRange("AAPL.US", winter, summer))
+                .thenReturn(new ArrayList<>(List.of(winterRow, summerRow)));
+
+        GetAssetDailyResponse response = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("AAPL.US")
+                .setAssetType("us_stock")
+                .setStartDate(winterMillis)
+                .setEndDate(summerMillis)
+                .addIncludeColumns("div_cash")
+                .addIncludeColumns("split_factor")
+                .build());
+
+        assertEquals(2, response.getItemsCount());
+        AssetDailyItem winterItem = response.getItems(0);
+        assertEquals(winterMillis, winterItem.getTradeDate());
+        assertEquals(1.0, winterItem.getClose(), 0.000001);
+        assertEquals(10.0, winterItem.getAdjClose(), 0.000001);
+        assertEquals("raw_ohlc", winterItem.getPriceMode());
+        assertEquals(1000.0, winterItem.getVol(), 0.000001);
+        assertTrue(winterItem.hasDivCash());
+        assertTrue(winterItem.hasSplitFactor());
+        AssetDailyItem summerItem = response.getItems(1);
+        assertEquals(summerMillis, summerItem.getTradeDate());
+        assertEquals(2.0, summerItem.getClose(), 0.000001);
+        assertEquals(20.0, summerItem.getAdjClose(), 0.000001);
+    }
+
+    @Test
+    public void getAssetDaily_usStock_adjustedPutsCrspPricesIntoOhlcAndKeepsAdjClose() {
+        service = newService();
+        LocalDate winter = LocalDate.of(2026, 3, 8);
+        long winterMillis = MarketDateMillis.toNewYorkEpochMilli(winter);
+        UsStockDaily daily = usStockDaily("AAPL.US", winter, 1.0, 15.0, 1000L);
+        daily.setAdjOpen(10.0);
+        daily.setAdjHigh(20.0);
+        daily.setAdjLow(5.0);
+        daily.setAdjClose(15.0);
+        when(usStockDailyDao.getByTsCodeAndDateRange("AAPL.US", winter, winter))
+                .thenReturn(new ArrayList<>(List.of(daily)));
+
+        GetAssetDailyResponse response = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("AAPL.US")
+                .setAssetType("us_stock")
+                .setStartDate(winterMillis)
+                .setEndDate(winterMillis)
+                .setPriceMode("adjusted")
+                .build());
+
+        AssetDailyItem item = response.getItems(0);
+        assertEquals("adjusted", item.getPriceMode());
+        assertEquals(10.0, item.getOpen(), 0.000001);
+        assertEquals(20.0, item.getHigh(), 0.000001);
+        assertEquals(5.0, item.getLow(), 0.000001);
+        assertEquals(15.0, item.getClose(), 0.000001);
+        assertEquals(15.0, item.getAdjClose(), 0.000001);
+        assertFalse(item.hasDivCash());
+        assertFalse(item.hasSplitFactor());
+    }
+
+    @Test
     public void getAssetDaily_usTableMissing_returnsEmpty() {
         service = newService();
-        when(usStockDailyDao.getByTsCodeAndDateRange("AAPL.US", 20240101L, 20240131L))
+        when(usStockDailyDao.getByTsCodeAndDateRange(anyString(), any(LocalDate.class), any(LocalDate.class)))
                 .thenThrow(missingTableException());
 
         GetAssetDailyResponse response = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
@@ -390,6 +602,41 @@ public class OnExchangeAssetCoreServiceImplTest {
                 .build());
 
         assertEquals(0, response.getItemsCount());
+    }
+
+    @Test
+    public void getAssetDaily_fx_routesToFxDailyAndConvertsUtcDates() {
+        service = newService();
+        LocalDate winter = LocalDate.of(2026, 3, 8);
+        LocalDate summer = LocalDate.of(2026, 11, 1);
+        long winterMillis = MarketDateMillis.toUtcEpochMilli(winter);
+        long summerMillis = MarketDateMillis.toUtcEpochMilli(summer);
+        FxDaily winterRow = new FxDaily();
+        winterRow.setTsCode("USDCNY.FX");
+        winterRow.setTradeDate(winter);
+        winterRow.setOpen(7.1);
+        winterRow.setHigh(7.2);
+        winterRow.setLow(7.0);
+        winterRow.setClose(7.15);
+        FxDaily summerRow = new FxDaily();
+        summerRow.setTsCode("USDCNY.FX");
+        summerRow.setTradeDate(summer);
+        summerRow.setClose(7.3);
+        when(fxDailyDao.getByTsCodeAndDateRange("USDCNY.FX", winter, summer))
+                .thenReturn(new ArrayList<>(List.of(winterRow, summerRow)));
+
+        GetAssetDailyResponse response = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("USDCNY.FX")
+                .setAssetType("fx")
+                .setStartDate(winterMillis)
+                .setEndDate(summerMillis)
+                .build());
+
+        assertEquals(2, response.getItemsCount());
+        assertEquals("fx", response.getItems(0).getAssetType());
+        assertEquals(winterMillis, response.getItems(0).getTradeDate());
+        assertEquals(summerMillis, response.getItems(1).getTradeDate());
+        assertEquals(7.15, response.getItems(0).getClose(), 0.000001);
     }
 
     @Test
@@ -424,7 +671,7 @@ public class OnExchangeAssetCoreServiceImplTest {
     @Test
     public void getFxDaily_tableMissing_returnsEmpty() {
         service = newService();
-        when(fxDailyDao.getByTsCodeAndDateRange(anyString(), anyLong(), anyLong()))
+        when(fxDailyDao.getByTsCodeAndDateRange(anyString(), any(LocalDate.class), any(LocalDate.class)))
                 .thenThrow(missingTableException());
 
         GetFxDailyResponse response = service.getFxDaily(GetFxDailyRequest.newBuilder()
@@ -439,7 +686,7 @@ public class OnExchangeAssetCoreServiceImplTest {
     @Test
     public void getFxDaily_otherDatabaseException_rethrows() {
         service = newService();
-        when(fxDailyDao.getByTsCodeAndDateRange(anyString(), anyLong(), anyLong()))
+        when(fxDailyDao.getByTsCodeAndDateRange(anyString(), any(LocalDate.class), any(LocalDate.class)))
                 .thenThrow(otherDatabaseException());
 
         assertThrows(DataAccessException.class, () -> service.getFxDaily(GetFxDailyRequest.newBuilder()
@@ -452,7 +699,7 @@ public class OnExchangeAssetCoreServiceImplTest {
     @Test
     public void getCryptoDaily_tableMissing_returnsEmpty() {
         service = newService();
-        when(cryptoDailyDao.getByTsCodeAndDateRange(anyString(), anyLong(), anyLong()))
+        when(cryptoDailyDao.getByTsCodeAndDateRange(anyString(), any(LocalDate.class), any(LocalDate.class)))
                 .thenThrow(missingTableException());
 
         GetCryptoDailyResponse response = service.getCryptoDaily(GetCryptoDailyRequest.newBuilder()
@@ -465,6 +712,29 @@ public class OnExchangeAssetCoreServiceImplTest {
     }
 
     @Test
+    public void triggerUsStocksIndexSync_whenSyncing_returnsAcceptedFalse() {
+        service = newService();
+        when(meiliSyncCoordinator.triggerUsStocksFullSync()).thenReturn(false);
+
+        TriggerSearchIndexSyncResponse response = service.triggerUsStocksIndexSync(
+                TriggerSearchIndexSyncRequest.newBuilder().build());
+
+        assertFalse(response.getAccepted());
+        assertEquals("us_stocks sync is already running", response.getReason());
+    }
+
+    @Test
+    public void triggerUsStocksIndexSync_whenIdle_returnsAcceptedTrue() {
+        service = newService();
+        when(meiliSyncCoordinator.triggerUsStocksFullSync()).thenReturn(true);
+
+        TriggerSearchIndexSyncResponse response = service.triggerUsStocksIndexSync(
+                TriggerSearchIndexSyncRequest.newBuilder().build());
+
+        assertTrue(response.getAccepted());
+    }
+
+    @Test
     public void isMissingTable_columnDoesNotExistIsNotTreatedAsMissingTable() {
         assertFalse(OnExchangeAssetCoreServiceImpl.isMissingTable(new DataAccessResourceFailureException(
                 "ERROR: column \"close\" of relation \"alphafrog_us_stock_daily\" does not exist")));
@@ -474,5 +744,31 @@ public class OnExchangeAssetCoreServiceImplTest {
     public void isMissingTable_operatorDoesNotExistIsNotTreatedAsMissingTable() {
         assertFalse(OnExchangeAssetCoreServiceImpl.isMissingTable(new DataAccessResourceFailureException(
                 "ERROR: operator does not exist: text = integer")));
+    }
+
+    private UsStockDaily usStockDaily(String tsCode, LocalDate tradeDate, double close, double adjClose, long volume) {
+        UsStockDaily daily = new UsStockDaily();
+        daily.setTsCode(tsCode);
+        daily.setTradeDate(tradeDate);
+        daily.setOpen(close);
+        daily.setHigh(close);
+        daily.setLow(close);
+        daily.setClose(close);
+        daily.setAdjClose(adjClose);
+        daily.setVolume(volume);
+        daily.setDivCash(0.01);
+        daily.setSplitFactor(1.0);
+        return daily;
+    }
+
+    private void stubUsStocksMeiliHits(List<HashMap<String, Object>> hits) throws Exception {
+        when(meiliClientProvider.enabled()).thenReturn(true);
+        Index index = mock(Index.class);
+        Client client = mock(Client.class);
+        when(meiliClientProvider.getClient()).thenReturn(client);
+        when(client.index("us_stocks")).thenReturn(index);
+        SearchResult searchResult = mock(SearchResult.class);
+        when(searchResult.getHits()).thenReturn(new ArrayList<>(hits));
+        when(index.search(any(SearchRequest.class))).thenReturn(searchResult);
     }
 }

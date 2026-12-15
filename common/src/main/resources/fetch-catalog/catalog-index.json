@@ -36,6 +36,8 @@
     { "name": "cb_daily", "file": "fetch-catalog/cb_daily.json" },
     { "name": "stk_ah_comparison", "file": "fetch-catalog/stk_ah_comparison.json" },
     { "name": "fina_indicator", "file": "fetch-catalog/fina_indicator.json" },
-    { "name": "trade_calendar", "file": "fetch-catalog/trade_calendar.json" }
+    { "name": "trade_calendar", "file": "fetch-catalog/trade_calendar.json" },
+    { "name": "tiingo_us_window1", "file": "fetch-catalog/tiingo_us_window1.json" },
+    { "name": "tiingo_us_window2", "file": "fetch-catalog/tiingo_us_window2.json" }
   ]
 }

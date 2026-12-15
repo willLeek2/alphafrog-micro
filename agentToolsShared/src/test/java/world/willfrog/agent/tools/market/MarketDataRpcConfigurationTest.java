@@ -37,13 +37,17 @@ class MarketDataRpcConfigurationTest {
             "marketDomesticFundService",
             "marketDomesticIndexService",
             "marketDomesticListedAssetService",
-            "marketOnExchangeIndexCalendarService");
+            "marketOnExchangeIndexCalendarService",
+            "marketOnExchangeAssetCoreService",
+            "marketOffExchangeAssetService");
     private static final Map<String, String> MARKET_FIELDS = Map.of(
             "marketDomesticStockService", "domesticStockService",
             "marketDomesticFundService", "domesticFundService",
             "marketDomesticIndexService", "domesticIndexService",
             "marketDomesticListedAssetService", "domesticListedAssetService",
-            "marketOnExchangeIndexCalendarService", "indexCalendarService");
+            "marketOnExchangeIndexCalendarService", "indexCalendarService",
+            "marketOnExchangeAssetCoreService", "onExchangeAssetCoreService",
+            "marketOffExchangeAssetService", "offExchangeAssetService");
 
     @Test
     void liveForm_marketReferencesDualSubscribe_ordinaryStaysBetaOnly() {

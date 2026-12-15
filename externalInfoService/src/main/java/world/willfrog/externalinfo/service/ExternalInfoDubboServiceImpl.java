@@ -103,7 +103,9 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
                 request.getLanguagesList(),
                 request.getLimit(),
                 nvl(request.getStartPublishedDate()),
-                nvl(request.getEndPublishedDate())
+                nvl(request.getEndPublishedDate()),
+                request.getTickersList(),
+                request.getTagsList()
         ));
 
         GetTodayMarketNewsResponse.Builder builder = GetTodayMarketNewsResponse.newBuilder()

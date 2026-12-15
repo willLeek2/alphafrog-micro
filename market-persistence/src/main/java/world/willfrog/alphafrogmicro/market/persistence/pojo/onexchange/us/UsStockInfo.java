@@ -11,9 +11,10 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.LocalDate;
+
 /**
- * 美股基础信息（Tiingo 语义）。
- * 本轮只定义实体，建表 SQL 与写入逻辑由需求 10 提供。
+ * 美股主板股票与场内 ETF 基础资料。asset_type 只允许 Stock / ETF。
  */
 @Getter
 @Setter
@@ -21,7 +22,8 @@ import lombok.Setter;
 @Entity
 @Table(name = "alphafrog_us_stock_info",
         uniqueConstraints = {
-                @UniqueConstraint(columnNames = {"ts_code"})
+                @UniqueConstraint(columnNames = {"ts_code"}),
+                @UniqueConstraint(columnNames = {"ticker"})
         })
 public class UsStockInfo {
 
@@ -30,35 +32,39 @@ public class UsStockInfo {
     @Column(name = "id")
     Long id;
 
-    // 统一证券代码，例如 AAPL.US
     @Column(name = "ts_code", nullable = false)
     String tsCode;
 
-    // Tiingo ticker，例如 AAPL
     @Column(name = "ticker", nullable = false)
     String ticker;
 
-    // 证券名称
+    @Column(name = "perma_ticker")
+    String permaTicker;
+
+    @Column(name = "open_figi")
+    String openFigi;
+
     @Column(name = "name")
     String name;
 
-    // 交易所代码
-    @Column(name = "exchange")
-    String exchange;
+    @Column(name = "exchange_code")
+    String exchangeCode;
 
-    // 资产类型，例如 Stock
     @Column(name = "asset_type")
     String assetType;
 
-    // 交易货币
-    @Column(name = "currency")
-    String currency;
+    @Column(name = "price_currency")
+    String priceCurrency;
 
-    // 是否仍在交易
+    @Column(name = "description", columnDefinition = "TEXT")
+    String description;
+
+    @Column(name = "start_date")
+    LocalDate startDate;
+
+    @Column(name = "end_date")
+    LocalDate endDate;
+
     @Column(name = "is_active")
     Boolean isActive;
-
-    // 扩展字段
-    @Column(name = "extended", columnDefinition = "JSONB")
-    String extended;
 }

@@ -20,10 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AgentToolRegistryContractTest {
 
     @Test
-    void declaredToolNames_hasExactly30UniqueNames() {
+    void declaredToolNames_hasExactly31UniqueNames() {
         Set<String> names = AgentToolRegistry.declaredToolNames();
-        assertEquals(30, names.size(), "生产声明面应保持 30 个工具名");
-        assertEquals(30, names.stream().distinct().count(), "工具名必须唯一");
+        assertEquals(31, names.size(), "生产声明面应保持 31 个工具名");
+        assertEquals(31, names.stream().distinct().count(), "工具名必须唯一");
     }
 
     @Test
@@ -64,7 +64,8 @@ class AgentToolRegistryContractTest {
                 "getFinancialReport",
                 "getSpecialAssetDaily",
                 "ragSearch",
-                "loadDocument"
+                "loadDocument",
+                "getUsMarketNews"
         );
         Set<String> actual = AgentToolRegistry.namesWithCompression(AgentToolRegistry.Compression.ELIGIBLE);
         assertEquals(expected, actual, "ELIGIBLE 集合必须与注册表现状一致");
@@ -86,7 +87,7 @@ class AgentToolRegistryContractTest {
 
     @Test
     void cacheSearchSet_matchesFrozenGroundTruth() {
-        Set<String> expected = Set.of("searchStock", "searchFund", "searchIndex", "searchAssetInfo");
+        Set<String> expected = Set.of("searchStock", "searchFund", "searchIndex", "searchAssetInfo", "getUsMarketNews");
         Set<String> actual = AgentToolRegistry.namesInCacheFamily(AgentToolRegistry.CacheFamily.SEARCH);
         assertEquals(expected, actual);
     }
@@ -122,7 +123,8 @@ class AgentToolRegistryContractTest {
                 "searchFund",
                 "getIndexInfo",
                 "searchIndex",
-                "searchAssetInfo"
+                "searchAssetInfo",
+                "getUsMarketNews"
         );
         Set<String> actual = AgentToolRegistry.namesInParallelGroup(AgentToolRegistry.ParallelGroup.SEARCH);
         assertEquals(expected, actual);
@@ -283,7 +285,8 @@ class AgentToolRegistryContractTest {
                 "getListedAssetShareSize",
                 "getFinancialReport",
                 "queryDataset",
-                "queryMarketDb"
+                "queryMarketDb",
+                "getUsMarketNews"
         );
         assertEquals(expected, AgentToolRegistry.namesRepeatGuarded());
     }
@@ -294,8 +297,8 @@ class AgentToolRegistryContractTest {
                 AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.IDEMPOTENT));
         assertEquals(Set.of("spawnSubAgent", "promoteDatasetToPlatform"),
                 AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.UNSAFE));
-        assertEquals(25, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
-                "其余 25 个工具为 READ_ONLY");
+        assertEquals(26, AgentToolRegistry.namesWithRetrySafety(AgentToolRegistry.RetrySafety.READ_ONLY).size(),
+                "其余 26 个工具为 READ_ONLY");
     }
 
     @Test
@@ -362,6 +365,7 @@ class AgentToolRegistryContractTest {
                 Map.entry("ragSearch", "知识库检索"),
                 Map.entry("loadDocument", "读取文档原文"),
                 Map.entry("searchWeb", "网页搜索"),
+                Map.entry("getUsMarketNews", "美股英文新闻"),
                 Map.entry("executePython", "Python 计算与绘图"),
                 Map.entry("queryDataset", "数据集 SQL 统计"),
                 Map.entry("queryMarketDb", "行情库只读查表"),
@@ -373,7 +377,7 @@ class AgentToolRegistryContractTest {
                 Map.entry("spawnSubAgent", "派发子任务"),
                 Map.entry("waitForSubAgent", "等待子任务")
         );
-        assertEquals(30, expected.size(), "冻结表应覆盖 30 个内置工具");
+        assertEquals(31, expected.size(), "冻结表应覆盖 31 个内置工具");
         assertEquals(AgentToolRegistry.declaredToolNames(), expected.keySet(), "冻结表工具名应与声明面一致");
 
         Set<String> seenDisplayNames = new java.util.HashSet<>();
@@ -388,7 +392,7 @@ class AgentToolRegistryContractTest {
             assertEquals(displayName, AgentToolRegistry.displayName(declaration.name()));
             assertEquals(displayName, AgentToolRegistry.findDisplayName(declaration.name()).orElse(null));
         }
-        assertEquals(30, seenDisplayNames.size(), "30 个内置工具应各有不同的中文短名");
+        assertEquals(31, seenDisplayNames.size(), "31 个内置工具应各有不同的中文短名");
     }
 
     @Test

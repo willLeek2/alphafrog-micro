@@ -20,8 +20,10 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.Fu
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundNav;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfShareSize;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
 import java.sql.SQLException;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,8 +38,9 @@ import java.util.regex.Pattern;
  * MeiliSearch 正常返回（包括零条）直接以引擎结果为准，只有引擎调用抛异常才回数据库；
  * 回退时用代码片段模糊查询 + 名称模糊查询并去重（缺陷 1「LIKE 改精确匹配」的配套修复）。
  *
- * 美国共同基金走 Tiingo 预埋的两张表，本轮可能尚未建表；缺表（PostgreSQL SQLState 42P01，
- * 或异常链消息包含 does not exist）时返回空列表并记 warn，不把缺表错误抛给调用方。
+ * 美国共同基金走 alphafrog_us_fund_info / alphafrog_us_fund_nav：缺表（PostgreSQL SQLState 42P01，
+ * 或异常链消息严格匹配 relation "..." does not exist）时返回空列表并记 warn，不把缺表错误抛给调用方。
+ * 关键词为 "%" 或空串时跳过 MeiliSearch，直接 SQL LIMIT；其它关键词先查 us_funds，引擎异常时再按 ts_code 精确回数据库。
  */
 @Slf4j
 @Service
@@ -45,6 +48,8 @@ public class FundQueryServiceImpl implements FundQueryService {
 
     static final String MEILI_ENABLED_PROP = "advanced.meili-enabled";
     static final String FUND_INDEX = "funds";
+    static final String US_FUND_INDEX = "us_funds";
+    static final String SQL_LIST_QUERY = "%";
 
     /** 旧实现 MeiliSearch 检索固定 100 条。 */
     static final int MEILI_SEARCH_LIMIT = 100;
@@ -169,13 +174,26 @@ public class FundQueryServiceImpl implements FundQueryService {
     @Override
     public List<UsFundInfo> searchUsFunds(String keyword, int limit) {
         String normalizedQuery = keyword == null ? "" : keyword.trim();
-        if (normalizedQuery.isEmpty()) {
-            return List.of();
-        }
         int pageLimit = limit > 0 ? limit : MEILI_SEARCH_LIMIT;
+        if (isSqlListQuery(normalizedQuery)) {
+            return listUsFundsFromSql(pageLimit);
+        }
+
+        if (isMeiliEnabled()) {
+            try {
+                Index index = meiliClientProvider.getClient().index(US_FUND_INDEX);
+                SearchResult searchResult = (SearchResult) index.search(
+                        SearchRequest.builder().q(normalizedQuery).limit(MEILI_SEARCH_LIMIT).build());
+                return toUsFundInfosFromMeiliHits(searchResult.getHits(), pageLimit);
+            } catch (Exception e) {
+                log.warn("MeiliSearch query failed for us fund search query={}, fall back to exact DB match",
+                        normalizedQuery, e);
+            }
+        }
+
         try {
-            List<UsFundInfo> rows = usFundInfoDao.searchByKeyword(normalizedQuery, pageLimit, 0);
-            return rows == null ? List.of() : rows;
+            UsFundInfo row = usFundInfoDao.getByTsCode(normalizedQuery);
+            return row == null ? List.of() : List.of(row);
         } catch (DataAccessException e) {
             if (isMissingTable(e)) {
                 log.warn("Tiingo 美国共同基金信息表尚未建表，检索返回空: {}", e.getMessage());
@@ -187,8 +205,10 @@ public class FundQueryServiceImpl implements FundQueryService {
 
     @Override
     public List<UsFundNav> getUsFundNavs(String tsCode, long startDate, long endDate) {
+        LocalDate start = MarketDateMillis.toNewYorkLocalDate(startDate);
+        LocalDate end = MarketDateMillis.toNewYorkLocalDate(endDate);
         try {
-            List<UsFundNav> rows = usFundNavDao.getByTsCodeAndDateRange(tsCode, startDate, endDate);
+            List<UsFundNav> rows = usFundNavDao.getByTsCodeAndDateRange(tsCode, start, end);
             return rows == null ? List.of() : rows;
         } catch (DataAccessException e) {
             if (isMissingTable(e)) {
@@ -236,6 +256,50 @@ public class FundQueryServiceImpl implements FundQueryService {
             results.add(fundInfo);
         }
         return results;
+    }
+
+    private List<UsFundInfo> listUsFundsFromSql(int pageLimit) {
+        try {
+            List<UsFundInfo> rows = usFundInfoDao.getAll(0, pageLimit);
+            return rows == null ? List.of() : rows;
+        } catch (DataAccessException e) {
+            if (isMissingTable(e)) {
+                log.warn("Tiingo 美国共同基金信息表尚未建表，检索返回空: {}", e.getMessage());
+                return List.of();
+            }
+            throw e;
+        }
+    }
+
+    private List<UsFundInfo> toUsFundInfosFromMeiliHits(List<?> hits, int resultLimit) {
+        List<UsFundInfo> results = new ArrayList<>();
+        if (hits == null) {
+            return results;
+        }
+        for (Object hitObj : hits) {
+            if (results.size() >= resultLimit) {
+                break;
+            }
+            if (!(hitObj instanceof Map<?, ?> hit)) {
+                continue;
+            }
+            UsFundInfo fundInfo = new UsFundInfo();
+            fundInfo.setTsCode(stringValue(hit.get("ts_code")));
+            fundInfo.setTicker(emptyToNull(stringValue(hit.get("ticker"))));
+            fundInfo.setName(emptyToNull(stringValue(hit.get("name"))));
+            fundInfo.setExchangeCode(emptyToNull(stringValue(hit.get("exchange_code"))));
+            fundInfo.setAssetType(emptyToNull(stringValue(hit.get("asset_type"))));
+            results.add(fundInfo);
+        }
+        return results;
+    }
+
+    private static boolean isSqlListQuery(String normalizedQuery) {
+        return normalizedQuery.isEmpty() || SQL_LIST_QUERY.equals(normalizedQuery);
+    }
+
+    private String emptyToNull(String value) {
+        return value == null || value.isEmpty() ? null : value;
     }
 
     /**

@@ -26,7 +26,24 @@ import world.willfrog.agent.tools.market.advanced.AdvancedSearchEngine;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchException;
 import world.willfrog.agent.tools.market.advanced.AdvancedSearchRequest;
 import world.willfrog.agent.workflow.AgentRunDatasetRegistry;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchItem;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchRequest;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchResponse;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.OffExchangeAssetService;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.AssetDailyItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.AssetInfoItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.CryptoDailyItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.FxDailyItem;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetDailyRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetDailyResponse;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetCryptoDailyRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetCryptoDailyResponse;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetFxDailyRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetFxDailyResponse;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeAssetCoreService;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMemberItem;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersResponse;
@@ -38,6 +55,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -99,6 +117,16 @@ public class MarketDataTools {
     private static final List<String> STOCK_DAILY_OPTIONAL_COLUMNS = List.of("adj_factor", "valuation", "share_turnover");
     // 指标库扩充：getIndexDaily 可选列（值来自指数每日指标表，服务层按交易日拼入）
     private static final List<String> INDEX_DAILY_OPTIONAL_COLUMNS = List.of("pe_ttm", "pb");
+    private static final ZoneId ZONE_NEW_YORK = ZoneId.of("America/New_York");
+    private static final ZoneId ZONE_UTC = ZoneId.of("UTC");
+    private static final List<String> US_STOCK_DAILY_HEADERS = List.of(
+            "ts_code", "trade_date", "open", "high", "low", "close", "vol",
+            "adj_close", "div_cash", "split_factor");
+    private static final List<String> FX_DAILY_HEADERS = List.of(
+            "ts_code", "trade_date", "open", "high", "low", "close");
+    private static final List<String> CRYPTO_DAILY_HEADERS = List.of(
+            "ts_code", "trade_date", "open", "high", "low", "close", "volume");
+    private static final List<String> US_STOCK_INCLUDE_COLUMNS = List.of("div_cash", "split_factor");
 
     /**
      * Dubbo 引用的股票服务，提供股票基础信息、日线、财务数据查询。
@@ -165,6 +193,14 @@ public class MarketDataTools {
 
     /** 申万行业成分查询引用（场内指数日历服务），用于 getStockSwIndustryInfo 及 advanced 行业成分日线拉取。 */
     private final OnExchangeIndexCalendarService indexCalendarService;
+
+    @Autowired(required = false)
+    @Qualifier("marketOnExchangeAssetCoreService")
+    private OnExchangeAssetCoreService onExchangeAssetCoreService;
+
+    @Autowired(required = false)
+    @Qualifier("marketOffExchangeAssetService")
+    private OffExchangeAssetService offExchangeAssetService;
 
     public MarketDataTools(DatasetWriter datasetWriter,
                            DatasetRegistry datasetRegistry,
@@ -604,11 +640,11 @@ public class MarketDataTools {
             Map<String, Object> params = buildAdvancedParams(mode, advancedQuery);
             return searchAssetInfoAdvanced(params);
         }
-        String scope = nvl(marketScope).trim();
-        if (!scope.isBlank() && !"domestic".equalsIgnoreCase(scope)) {
-            return fail("searchAssetInfo", "INVALID_ARGUMENT", "Only marketScope=domestic is supported in v1",
-                    Map.of("marketScope", scope));
+        String scopeError = validateMarketScope(marketScope);
+        if (scopeError != null) {
+            return scopeError;
         }
+        String scope = normalizeMarketScope(marketScope);
         LinkedHashSet<String> types = parseAssetTypes(assetTypes);
         int maxItems = resolveMaxParallelSearchQueries();
         List<String> queries = parseBatchValues(query);
@@ -617,27 +653,72 @@ public class MarketDataTools {
             return limitError;
         }
         if (queries.size() > 1) {
-            return batchSearch("searchAssetInfo", queries, q -> searchAssetInfoSingle(q, types));
+            return batchSearch("searchAssetInfo", queries, q -> searchAssetInfoSingle(q, types, scope));
         }
         String single = queries.isEmpty() ? query : queries.get(0);
-        return searchAssetInfoSingle(single, types);
+        return searchAssetInfoSingle(single, types, scope);
     }
 
     public String searchAssetInfoAdvanced(Map<String, Object> params) {
         return executeAdvancedSearch("searchAssetInfo", params);
     }
 
-    private String searchAssetInfoSingle(String query, LinkedHashSet<String> types) {
+    private String searchAssetInfoSingle(String query, LinkedHashSet<String> types, String scope) {
         List<Map<String, Object>> items = new ArrayList<>();
         List<Map<String, Object>> partialErrors = new ArrayList<>();
+        boolean searchedUsStockViaStockType = false;
         for (String type : types) {
             switch (type) {
-                case "stock" -> mergeSearchItems(items, partialErrors, query, "stock", searchStockSingle(query));
-                case "index" -> mergeSearchItems(items, partialErrors, query, "index", searchIndexSingle(query));
-                case "off_exchange_fund" -> mergeSearchItems(items, partialErrors, query, "off_exchange_fund", searchFundSingle(query));
-                case "etf" -> mergeSearchItems(items, partialErrors, query, "etf", searchListedAssetEtfSingle(query));
+                case "stock" -> {
+                    if (includesCnMarket(scope)) {
+                        mergeSearchItems(items, partialErrors, query, "stock", searchStockSingle(query));
+                    }
+                    if (includesUsMarket(scope)) {
+                        mergeSearchItems(items, partialErrors, query, "stock", searchUsStockSingle(query));
+                        searchedUsStockViaStockType = true;
+                    }
+                }
+                case "us_stock" -> {
+                    if (!searchedUsStockViaStockType) {
+                        mergeSearchItems(items, partialErrors, query, "us_stock", searchUsStockSingle(query));
+                    }
+                }
+                case "index" -> {
+                    if (includesCnMarket(scope)) {
+                        mergeSearchItems(items, partialErrors, query, "index", searchIndexSingle(query));
+                    }
+                }
+                case "off_exchange_fund" -> {
+                    if (includesCnMarket(scope)) {
+                        mergeSearchItems(items, partialErrors, query, "off_exchange_fund", searchFundSingle(query));
+                    }
+                }
+                case "us_fund" -> {
+                    if (includesUsMarket(scope)) {
+                        mergeSearchItems(items, partialErrors, query, "us_fund", searchUsFundSingle(query));
+                    } else {
+                        partialErrors.add(Map.of(
+                                "asset_type", type,
+                                "query", nvl(query),
+                                "code", "INVALID_ARGUMENT",
+                                "message", "us_fund requires marketScope=us or all"
+                        ));
+                    }
+                }
+                case "etf" -> {
+                    if (includesCnMarket(scope)) {
+                        mergeSearchItems(items, partialErrors, query, "etf", searchListedAssetEtfSingle(query));
+                    }
+                }
+                case "fx", "crypto" -> partialErrors.add(Map.of(
+                        "asset_type", type,
+                        "query", nvl(query),
+                        "code", "INVALID_ARGUMENT",
+                        "message", "Keyword search is not supported for assetType=" + type
+                ));
                 default -> partialErrors.add(Map.of(
                         "asset_type", type,
+                        "query", nvl(query),
                         "code", "INVALID_ARGUMENT",
                         "message", "Unsupported asset type"
                 ));
@@ -649,6 +730,13 @@ public class MarketDataTools {
             if (allUnavailable) {
                 return serviceUnavailable("searchAssetInfo", "DomesticListedAssetService (A5) is not available yet");
             }
+            boolean allInvalidArgument = partialErrors.stream()
+                    .allMatch(err -> "INVALID_ARGUMENT".equals(String.valueOf(err.get("code"))));
+            if (allInvalidArgument) {
+                return fail("searchAssetInfo", "INVALID_ARGUMENT",
+                        String.valueOf(partialErrors.get(0).get("message")),
+                        Map.of("query", nvl(query), "asset_types", new ArrayList<>(types), "partial_errors", partialErrors));
+            }
         }
         if (items.isEmpty()) {
             return fail("searchAssetInfo", "NO_DATA", "No assets found for query", Map.of(
@@ -659,7 +747,7 @@ public class MarketDataTools {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("query", nvl(query));
         data.put("asset_types", new ArrayList<>(types));
-        data.put("market_scope", "domestic");
+        data.put("market_scope", reportMarketScope(scope));
         data.put("count", items.size());
         data.put("items", items);
         if (!partialErrors.isEmpty()) {
@@ -686,11 +774,20 @@ public class MarketDataTools {
         }
         String type = normalizeAssetType(assetType);
         if (type.isBlank()) {
-            return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", "assetType is required: stock|etf|index",
+            return fail("getExchangeAssetDaily", "INVALID_ARGUMENT",
+                    "assetType is required: stock|etf|index|us_stock|fx|crypto",
                     Map.of("assetType", nvl(assetType)));
         }
         String priceModeValue = nvl(priceMode).trim().toLowerCase();
-        if (!priceModeValue.isBlank() && !"raw_ohlc".equals(priceModeValue)) {
+        boolean usStock = "us_stock".equals(type);
+        boolean fxOrCrypto = "fx".equals(type) || "crypto".equals(type);
+        if (usStock) {
+            if (!priceModeValue.isBlank() && !"raw_ohlc".equals(priceModeValue) && !"adjusted".equals(priceModeValue)) {
+                return fail("getExchangeAssetDaily", "INVALID_ARGUMENT",
+                        "us_stock priceMode must be empty, raw_ohlc, or adjusted",
+                        Map.of("priceMode", nvl(priceMode)));
+            }
+        } else if (!priceModeValue.isBlank() && !"raw_ohlc".equals(priceModeValue)) {
             return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", "Only priceMode=raw_ohlc is supported in v1",
                     Map.of("priceMode", nvl(priceMode)));
         }
@@ -712,6 +809,19 @@ public class MarketDataTools {
         }
         if ("index".equals(type)) {
             return getIndexDaily(tsCode, startDate, endDate, null);
+        }
+        if (usStock || fxOrCrypto) {
+            int maxItems = resolveMaxParallelDailyQueries();
+            List<String> tsCodes = parseBatchValues(tsCode);
+            String limitError = batchLimitFailureIfExceeded("getExchangeAssetDaily", "tsCode", tsCodes, maxItems);
+            if (limitError != null) {
+                return limitError;
+            }
+            if (tsCodes.size() > 1) {
+                return batchGetCoreAssetDaily(type, tsCodes, startDate, endDate, priceModeValue);
+            }
+            String singleTsCode = tsCodes.isEmpty() ? tsCode : tsCodes.get(0);
+            return fetchCoreAssetDailySingle(singleTsCode, type, startDate, endDate, priceModeValue);
         }
         return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", "Unsupported assetType: " + type,
                 Map.of("assetType", type));
@@ -848,7 +958,8 @@ public class MarketDataTools {
 
     @Tool
     public String getOffExchangeAssetDaily(String tsCode, String startDate, String endDate, String includeDataset) {
-        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
+        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this,
+                offExchangeAssetService)
                 .getOffExchangeAssetDaily(tsCode, startDate, endDate, includeDataset);
     }
 
@@ -867,20 +978,23 @@ public class MarketDataTools {
 
     @Tool
     public String getEtfAdj(String tsCode, String startDate, String endDate) {
-        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
+        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this,
+                offExchangeAssetService)
                 .getEtfAdj(tsCode, startDate, endDate);
     }
 
     @Tool
     public String getListedAssetShareSize(String tsCode, String startDate, String endDate, String exchange) {
-        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this)
+        return new MarketDataFundEtfTools(domesticFundService, domesticListedAssetService, datasetWriter, datasetRegistry, this,
+                offExchangeAssetService)
                 .getListedAssetShareSize(tsCode, startDate, endDate, exchange);
     }
 
     /**
-     * 查询A股指定区间内的交易日概览。
+     * 查询指定区间内的交易日概览。
      *
      * <p>返回交易日总数、首个/最后交易日，所有日期均来自 alphafrog_trade_calendar。
+     * exchange 支持 SSE/SZSE/BSE 与 NYSE/NASDAQ；NYSE/NASDAQ 的 yyyyMMdd 按 America/New_York 零点转毫秒。
      * first_trading_date/last_trading_date 是毫秒时间戳（与行情数据集里的 trade_date 一致）；
      * 当区间无交易日时为 0，便于调用方明确区分「无交易日」和「异常未返回」。</p>
      */
@@ -891,9 +1005,10 @@ public class MarketDataTools {
     }
 
     /**
-     * 判断单个或多个日期是否为A股交易日。
+     * 判断单个或多个日期是否为交易日。
      *
      * <p>支持单日期、{@code |} 分隔或 JSON 数组批量查询；批量时按 calendar.maxItems 拆批并发执行。
+     * exchange 支持 SSE/SZSE/BSE 与 NYSE/NASDAQ。
      * 返回字段 {@code calendar_record_found} 用于区分「该日期在日历表中无记录」和「有记录但休市」，
      * 防止 LLM 把数据缺口误判为节假日。</p>
      */
@@ -932,6 +1047,379 @@ public class MarketDataTools {
             return fail("searchAssetInfo", "TOOL_ERROR", "Error searching ETF via DomesticListedAssetService",
                     Map.of("message", nvl(e.getMessage())));
         }
+    }
+
+    private String searchUsStockSingle(String query) {
+        if (onExchangeAssetCoreService == null) {
+            return serviceUnavailable("searchAssetInfo", "OnExchangeAssetCoreService is not available yet");
+        }
+        try {
+            SearchAssetsResponse response = onExchangeAssetCoreService.searchAssets(
+                    SearchAssetsRequest.newBuilder()
+                            .setQuery(nvl(query))
+                            .setMarketScope("us")
+                            .addAssetTypes("stock")
+                            .setLimit(20)
+                            .build());
+            if (response.getItemsCount() <= 0) {
+                return fail("searchAssetInfo", "NO_DATA", "No US stocks found for keyword",
+                        Map.of("keyword", nvl(query)));
+            }
+            List<Map<String, Object>> items = new ArrayList<>();
+            response.getItemsList().stream().limit(20).forEach(item -> items.add(assetInfoToSearchRow(item)));
+            return ok("searchAssetInfo", Map.of(
+                    "query", nvl(query),
+                    "count", response.getItemsCount(),
+                    "returned", items.size(),
+                    "items", items
+            ));
+        } catch (Exception e) {
+            return fail("searchAssetInfo", "TOOL_ERROR", "Error searching US stock",
+                    Map.of("message", nvl(e.getMessage())));
+        }
+    }
+
+    private String searchUsFundSingle(String query) {
+        if (offExchangeAssetService == null) {
+            return serviceUnavailable("searchAssetInfo", "OffExchangeAssetService is not available yet");
+        }
+        try {
+            FundSearchResponse response = offExchangeAssetService.searchFunds(
+                    FundSearchRequest.newBuilder()
+                            .setQuery(nvl(query))
+                            .setMarketScope("us")
+                            .build());
+            if (response.getItemsCount() <= 0) {
+                return fail("searchAssetInfo", "NO_DATA", "No US funds found for keyword",
+                        Map.of("keyword", nvl(query)));
+            }
+            List<Map<String, Object>> items = new ArrayList<>();
+            response.getItemsList().stream().limit(20).forEach(item -> {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("ts_code", item.getTsCode());
+                row.put("name", item.getName());
+                items.add(row);
+            });
+            return ok("searchAssetInfo", Map.of(
+                    "query", nvl(query),
+                    "count", response.getItemsCount(),
+                    "returned", items.size(),
+                    "items", items
+            ));
+        } catch (Exception e) {
+            return fail("searchAssetInfo", "TOOL_ERROR", "Error searching US fund",
+                    Map.of("message", nvl(e.getMessage())));
+        }
+    }
+
+    private Map<String, Object> assetInfoToSearchRow(AssetInfoItem item) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("ts_code", item.getTsCode());
+        row.put("name", item.getName());
+        if (!item.getSymbol().isBlank()) {
+            row.put("symbol", item.getSymbol());
+        }
+        if (!item.getExchange().isBlank()) {
+            row.put("exchange", item.getExchange());
+        }
+        return row;
+    }
+
+    private String batchGetCoreAssetDaily(String assetType,
+                                         List<String> tsCodes,
+                                         String startDateStr,
+                                         String endDateStr,
+                                         String priceMode) {
+        List<CompletableFuture<ResultRow>> futures = tsCodes.stream()
+                .map(code -> supplyAsyncWithAgentContext(() -> {
+                    String response = fetchCoreAssetDailySingle(code, assetType, startDateStr, endDateStr, priceMode);
+                    Map<String, Object> payload = readJsonMap(response);
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("ts_code", code);
+                    row.put("ok", Boolean.TRUE.equals(payload.get("ok")));
+                    row.put("data", readNestedMap(payload.get("data")));
+                    row.put("error", readNestedMap(payload.get("error")));
+                    return new ResultRow(row);
+                }))
+                .toList();
+        List<ResultRow> completed = futures.stream().map(CompletableFuture::join).toList();
+        List<Map<String, Object>> results = completed.stream().map(ResultRow::row).toList();
+        long successCount = results.stream().filter(it -> Boolean.TRUE.equals(it.get("ok"))).count();
+        String normalizedStart = compactDate(startDateStr);
+        String normalizedEnd = compactDate(endDateStr);
+        String datasetKind = coreDailyDatasetKind(assetType);
+        List<String> headers = coreDailyHeaders(assetType);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("mode", "batch");
+        data.put("ts_codes", tsCodes);
+        data.put("asset_type", assetType);
+        data.put("start_date", normalizedStart);
+        data.put("end_date", normalizedEnd);
+        data.put("results", results);
+        data.put("success_count", successCount);
+        data.put("failure_count", Math.max(0, results.size() - successCount));
+        attachManifestIfEnabled(datasetKind, normalizedStart, normalizedEnd, tsCodes, headers, results, data);
+        return ok("getExchangeAssetDaily", data);
+    }
+
+    private String fetchCoreAssetDailySingle(String tsCode,
+                                            String assetType,
+                                            String startDateStr,
+                                            String endDateStr,
+                                            String priceMode) {
+        if (onExchangeAssetCoreService == null) {
+            return serviceUnavailable("getExchangeAssetDaily", "OnExchangeAssetCoreService is not available yet");
+        }
+        String normalizedTsCode = nvl(tsCode).trim();
+        String normalizedStart = compactDate(startDateStr);
+        String normalizedEnd = compactDate(endDateStr);
+        ZoneId zone = coreDailyZone(assetType);
+        long startDate = convertToMsTimestamp(normalizedStart, zone);
+        long endDate = convertToMsTimestamp(normalizedEnd, zone);
+        if (normalizedTsCode.isBlank() || startDate <= 0 || endDate <= 0) {
+            return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", policy("marketDateFormatAdvice"), Map.of(
+                    "ts_code", normalizedTsCode,
+                    "asset_type", assetType,
+                    "start_date", normalizedStart,
+                    "end_date", normalizedEnd
+            ));
+        }
+        List<String> headers = coreDailyHeaders(assetType);
+        String datasetKind = coreDailyDatasetKind(assetType);
+        try {
+            if (datasetWriter.isEnabled() && datasetRegistry.isEnabled()) {
+                return datasetRegistry.findReusable(datasetKind, normalizedTsCode, normalizedStart, normalizedEnd, headers)
+                        .map(meta -> ok("getExchangeAssetDaily", datasetDataFromMeta(
+                                normalizedTsCode, normalizedStart, normalizedEnd, headers, meta)))
+                        .orElseGet(() -> fetchCoreAssetDailyFromService(
+                                normalizedTsCode, assetType, normalizedStart, normalizedEnd,
+                                startDate, endDate, priceMode, headers, datasetKind));
+            }
+            return fetchCoreAssetDailyFromService(
+                    normalizedTsCode, assetType, normalizedStart, normalizedEnd,
+                    startDate, endDate, priceMode, headers, datasetKind);
+        } catch (ModelSendBlockedException blocked) {
+            throw blocked;
+        } catch (Exception e) {
+            return fail("getExchangeAssetDaily", "TOOL_ERROR", "Error fetching core asset daily data",
+                    Map.of("message", nvl(e.getMessage())));
+        }
+    }
+
+    private String fetchCoreAssetDailyFromService(String tsCode,
+                                                 String assetType,
+                                                 String startDateStr,
+                                                 String endDateStr,
+                                                 long startDate,
+                                                 long endDate,
+                                                 String priceMode,
+                                                 List<String> headers,
+                                                 String datasetKind) {
+        try {
+            List<Map<String, Object>> previewRows;
+            int rowCount;
+            String datasetId = "";
+            if ("us_stock".equals(assetType)) {
+                String effectivePriceMode = priceMode.isBlank() ? "raw_ohlc" : priceMode;
+                GetAssetDailyResponse response = onExchangeAssetCoreService.getAssetDaily(
+                        GetAssetDailyRequest.newBuilder()
+                                .setTsCode(tsCode)
+                                .setAssetType("us_stock")
+                                .setStartDate(startDate)
+                                .setEndDate(endDate)
+                                .addAllIncludeColumns(US_STOCK_INCLUDE_COLUMNS)
+                                .setPriceMode(effectivePriceMode)
+                                .build());
+                if (response.getItemsCount() <= 0) {
+                    return fail("getExchangeAssetDaily", "NO_DATA", "No daily US stock data found", Map.of(
+                            "ts_code", tsCode, "asset_type", assetType,
+                            "start_date", startDateStr, "end_date", endDateStr));
+                }
+                rowCount = response.getItemsCount();
+                if (datasetWriter.isEnabled()) {
+                    datasetId = writeCoreDailyDataset(datasetKind, assetType, tsCode, startDateStr, endDateStr, headers,
+                            response.getItemsList(), this::usStockDailyDatasetRow);
+                }
+                previewRows = selectDailyResultRows(usStockDailyPreviewRows(response.getItemsList()));
+            } else if ("fx".equals(assetType)) {
+                GetFxDailyResponse response = onExchangeAssetCoreService.getFxDaily(
+                        GetFxDailyRequest.newBuilder()
+                                .setTsCode(tsCode)
+                                .setStartDate(startDate)
+                                .setEndDate(endDate)
+                                .build());
+                if (response.getItemsCount() <= 0) {
+                    return fail("getExchangeAssetDaily", "NO_DATA", "No daily FX data found", Map.of(
+                            "ts_code", tsCode, "asset_type", assetType,
+                            "start_date", startDateStr, "end_date", endDateStr));
+                }
+                rowCount = response.getItemsCount();
+                if (datasetWriter.isEnabled()) {
+                    datasetId = writeCoreDailyDataset(datasetKind, assetType, tsCode, startDateStr, endDateStr, headers,
+                            response.getItemsList(), this::fxDailyDatasetRow);
+                }
+                previewRows = selectDailyResultRows(fxDailyPreviewRows(response.getItemsList()));
+            } else if ("crypto".equals(assetType)) {
+                GetCryptoDailyResponse response = onExchangeAssetCoreService.getCryptoDaily(
+                        GetCryptoDailyRequest.newBuilder()
+                                .setTsCode(tsCode)
+                                .setStartDate(startDate)
+                                .setEndDate(endDate)
+                                .build());
+                if (response.getItemsCount() <= 0) {
+                    return fail("getExchangeAssetDaily", "NO_DATA", "No daily crypto data found", Map.of(
+                            "ts_code", tsCode, "asset_type", assetType,
+                            "start_date", startDateStr, "end_date", endDateStr));
+                }
+                rowCount = response.getItemsCount();
+                if (datasetWriter.isEnabled()) {
+                    datasetId = writeCoreDailyDataset(datasetKind, assetType, tsCode, startDateStr, endDateStr, headers,
+                            response.getItemsList(), this::cryptoDailyDatasetRow);
+                }
+                previewRows = selectDailyResultRows(cryptoDailyPreviewRows(response.getItemsList()));
+            } else {
+                return fail("getExchangeAssetDaily", "INVALID_ARGUMENT", "Unsupported assetType: " + assetType,
+                        Map.of("assetType", assetType));
+            }
+            String source = datasetId == null || datasetId.isBlank() ? "inline" : "created";
+            Map<String, Object> data = datasetData(
+                    tsCode, startDateStr, endDateStr, headers, nvl(datasetId), rowCount, source, false, previewRows);
+            data.put("asset_type", assetType);
+            return ok("getExchangeAssetDaily", data);
+        } catch (ModelSendBlockedException blocked) {
+            throw blocked;
+        } catch (Exception e) {
+            return fail("getExchangeAssetDaily", "TOOL_ERROR", "Error fetching core asset daily data",
+                    Map.of("message", nvl(e.getMessage())));
+        }
+    }
+
+    private <T> String writeCoreDailyDataset(String datasetKind,
+                                            String assetType,
+                                            String tsCode,
+                                            String startDateStr,
+                                            String endDateStr,
+                                            List<String> headers,
+                                            List<T> items,
+                                            Function<T, List<Object>> rowMapper) {
+        String runId = AgentContext.getRunId();
+        String prefix = (runId != null ? runId : "shared") + "-" + assetType;
+        String datasetId = datasetWriter.writeDataset(
+                datasetKind, prefix, tsCode, startDateStr, endDateStr, items, headers, rowMapper);
+        if (datasetRegistry.isEnabled() && datasetId != null && !datasetId.isBlank()) {
+            datasetRegistry.registerDataset(datasetKind, tsCode, startDateStr, endDateStr, headers, datasetId, items.size());
+        }
+        return nvl(datasetId);
+    }
+
+    private List<Object> usStockDailyDatasetRow(AssetDailyItem item) {
+        return Arrays.asList(
+                item.getTsCode(),
+                item.getTradeDate(),
+                item.hasOpen() ? item.getOpen() : null,
+                item.hasHigh() ? item.getHigh() : null,
+                item.hasLow() ? item.getLow() : null,
+                item.hasClose() ? item.getClose() : null,
+                item.hasVol() ? item.getVol() : null,
+                item.hasAdjClose() ? item.getAdjClose() : null,
+                item.hasDivCash() ? item.getDivCash() : null,
+                item.hasSplitFactor() ? item.getSplitFactor() : null
+        );
+    }
+
+    private List<Map<String, Object>> usStockDailyPreviewRows(List<AssetDailyItem> items) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (AssetDailyItem item : items) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ts_code", item.getTsCode());
+            row.put("trade_date", item.getTradeDate());
+            row.put("open", item.hasOpen() ? item.getOpen() : null);
+            row.put("high", item.hasHigh() ? item.getHigh() : null);
+            row.put("low", item.hasLow() ? item.getLow() : null);
+            row.put("close", item.hasClose() ? item.getClose() : null);
+            row.put("vol", item.hasVol() ? item.getVol() : null);
+            row.put("adjClose", item.hasAdjClose() ? item.getAdjClose() : null);
+            row.put("divCash", item.hasDivCash() ? item.getDivCash() : null);
+            row.put("splitFactor", item.hasSplitFactor() ? item.getSplitFactor() : null);
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private List<Object> fxDailyDatasetRow(FxDailyItem item) {
+        return Arrays.asList(
+                item.getTsCode(),
+                item.getTradeDate(),
+                item.hasOpen() ? item.getOpen() : null,
+                item.hasHigh() ? item.getHigh() : null,
+                item.hasLow() ? item.getLow() : null,
+                item.hasClose() ? item.getClose() : null
+        );
+    }
+
+    private List<Map<String, Object>> fxDailyPreviewRows(List<FxDailyItem> items) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (FxDailyItem item : items) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ts_code", item.getTsCode());
+            row.put("trade_date", item.getTradeDate());
+            row.put("open", item.hasOpen() ? item.getOpen() : null);
+            row.put("high", item.hasHigh() ? item.getHigh() : null);
+            row.put("low", item.hasLow() ? item.getLow() : null);
+            row.put("close", item.hasClose() ? item.getClose() : null);
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private List<Object> cryptoDailyDatasetRow(CryptoDailyItem item) {
+        return Arrays.asList(
+                item.getTsCode(),
+                item.getTradeDate(),
+                item.hasOpen() ? item.getOpen() : null,
+                item.hasHigh() ? item.getHigh() : null,
+                item.hasLow() ? item.getLow() : null,
+                item.hasClose() ? item.getClose() : null,
+                item.hasVolume() ? item.getVolume() : null
+        );
+    }
+
+    private List<Map<String, Object>> cryptoDailyPreviewRows(List<CryptoDailyItem> items) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (CryptoDailyItem item : items) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ts_code", item.getTsCode());
+            row.put("trade_date", item.getTradeDate());
+            row.put("open", item.hasOpen() ? item.getOpen() : null);
+            row.put("high", item.hasHigh() ? item.getHigh() : null);
+            row.put("low", item.hasLow() ? item.getLow() : null);
+            row.put("close", item.hasClose() ? item.getClose() : null);
+            row.put("volume", item.hasVolume() ? item.getVolume() : null);
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private static String coreDailyDatasetKind(String assetType) {
+        return switch (assetType) {
+            case "us_stock" -> "us_stock_daily";
+            case "fx" -> "fx_daily";
+            case "crypto" -> "crypto_daily";
+            default -> assetType + "_daily";
+        };
+    }
+
+    private static List<String> coreDailyHeaders(String assetType) {
+        return switch (assetType) {
+            case "us_stock" -> US_STOCK_DAILY_HEADERS;
+            case "fx" -> FX_DAILY_HEADERS;
+            case "crypto" -> CRYPTO_DAILY_HEADERS;
+            default -> DAILY_DATASET_HEADERS;
+        };
+    }
+
+    private static ZoneId coreDailyZone(String assetType) {
+        return "us_stock".equals(assetType) ? ZONE_NEW_YORK : ZONE_UTC;
     }
 
     /**
@@ -2244,8 +2732,8 @@ public class MarketDataTools {
                 return raw;
             }
         }
-        if (List.of("open", "high", "low", "close", "pre_close", "change", "pct_chg", "amount")
-                .contains(header)) {
+        if (List.of("open", "high", "low", "close", "pre_close", "change", "pct_chg", "amount",
+                "adj_close", "div_cash", "split_factor", "volume").contains(header)) {
             try {
                 return Double.parseDouble(raw);
             } catch (NumberFormatException ignored) {
@@ -2275,6 +2763,36 @@ public class MarketDataTools {
             return -1;
         }
         return converted;
+    }
+
+    long convertToMsTimestamp(String dateStr, ZoneId zone) {
+        if (zone == null) {
+            return convertToMsTimestamp(dateStr);
+        }
+        if (dateStr == null) {
+            return -1;
+        }
+        String raw = dateStr.trim();
+        if (raw.isEmpty()) {
+            return -1;
+        }
+        if (raw.matches("\\d{13}")) {
+            try {
+                return Long.parseLong(raw);
+            } catch (NumberFormatException e) {
+                return -1;
+            }
+        }
+        String compact = compactDate(raw);
+        if (!compact.matches("\\d{8}")) {
+            return -1;
+        }
+        try {
+            LocalDate date = LocalDate.parse(compact, BASIC_DATE_FORMATTER);
+            return date.atStartOfDay(zone).toInstant().toEpochMilli();
+        } catch (DateTimeParseException e) {
+            return -1;
+        }
     }
 
     long convertStrictDateToMsTimestamp(String dateStr) {
@@ -2467,10 +2985,53 @@ public class MarketDataTools {
     private String normalizeAssetType(String assetType) {
         String type = nvl(assetType).trim().toLowerCase();
         return switch (type) {
-            case "stock", "etf", "index", "off_exchange_fund" -> type;
+            case "stock", "etf", "index", "off_exchange_fund", "us_stock", "us_fund", "fx", "crypto" -> type;
             case "fund", "off_exchange", "offexchangefund" -> "off_exchange_fund";
             default -> type;
         };
+    }
+
+    private String validateMarketScope(String marketScope) {
+        String raw = nvl(marketScope).trim();
+        if (raw.isEmpty()) {
+            return null;
+        }
+        String normalized = raw.toLowerCase(Locale.ROOT);
+        if ("cn".equals(normalized) || "us".equals(normalized) || "all".equals(normalized)
+                || "domestic".equals(normalized)) {
+            return null;
+        }
+        return fail("searchAssetInfo", "INVALID_ARGUMENT",
+                "marketScope must be cn, us, all, or domestic",
+                Map.of("marketScope", raw));
+    }
+
+    private String normalizeMarketScope(String marketScope) {
+        String raw = nvl(marketScope).trim().toLowerCase(Locale.ROOT);
+        if (raw.isEmpty() || "domestic".equals(raw) || "cn".equals(raw)) {
+            return "cn";
+        }
+        return raw;
+    }
+
+    private String reportMarketScope(String scope) {
+        if ("cn".equals(scope)) {
+            return "domestic";
+        }
+        return scope;
+    }
+
+    private boolean includesCnMarket(String scope) {
+        return "cn".equals(scope) || "all".equals(scope);
+    }
+
+    private boolean includesUsMarket(String scope) {
+        return "us".equals(scope) || "all".equals(scope);
+    }
+
+    boolean isUsExchange(String exchange) {
+        String normalized = nvl(exchange).trim().toUpperCase(Locale.ROOT);
+        return "NYSE".equals(normalized) || "NASDAQ".equals(normalized);
     }
 
     /**

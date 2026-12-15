@@ -29,6 +29,12 @@ class MeiliSearchDataSyncServiceIdTest {
     }
 
     @Test
+    void usIndexIdsOmitAssetPrefix() {
+        assertEquals("BRK-A__DOT__US", MeiliSearchDataSyncService.toMeiliDotId("BRK-A.US"));
+        assertEquals("VFIAX__DOT__US", MeiliSearchDataSyncService.toMeiliDotId("VFIAX.US"));
+    }
+
+    @Test
     void encodedIdsOnlyContainMeiliSafeCharacters() {
         String[] codes = {"000001.SZ", "AB_CD.EF", "BRK-A.US", "000001_SZ"};
         for (String code : codes) {

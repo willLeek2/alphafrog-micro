@@ -227,7 +227,7 @@ public class ManifestWriter {
                 dataType, member.getTsCode(), start, end, memberColumns);
         Path dataFile = DatabaseFetchedPathStrategy.resolveDataPath(
                         Paths.get(databaseFetchedPath), topic, member.getTsCode(), encoded)
-                .resolve(member.getTsCode().replaceAll("[^a-zA-Z0-9.]", "_") + ".csv");
+                .resolve(DatabaseFetchedPathStrategy.safeTsCode(member.getTsCode()) + ".csv");
         try {
             if (Files.isRegularFile(dataFile)) {
                 member.setBytes(Files.size(dataFile));

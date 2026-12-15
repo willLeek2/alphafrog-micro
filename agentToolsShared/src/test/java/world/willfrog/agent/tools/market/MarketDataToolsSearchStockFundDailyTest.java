@@ -766,7 +766,7 @@ class MarketDataToolsSearchStockFundDailyTest {
         assertEquals(Boolean.FALSE, response.get("ok"));
         Map<String, Object> error = errorOf(response);
         assertEquals("INVALID_ARGUMENT", error.get("code"));
-        assertEquals("Only marketScope=domestic is supported in v1", error.get("message"));
+        assertEquals("marketScope must be cn, us, all, or domestic", error.get("message"));
         assertEquals("global", detailsOf(error).get("marketScope"));
         verify(stockService, never()).searchStock(any());
         verify(indexService, never()).searchDomesticIndex(any());

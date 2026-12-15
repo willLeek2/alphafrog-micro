@@ -15,6 +15,8 @@ import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.DomesticFetchRabbitConfig;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagAnnouncementFetchJob;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagResearchReportFetchJob;
+import world.willfrog.alphafrogmicro.domestic.fetch.tiingo.TiingoFetchParams;
+import world.willfrog.alphafrogmicro.domestic.fetch.tiingo.TiingoUsMarketFetchJob;
 import world.willfrog.alphafrogmicro.domestic.idl.*;
 
 import java.util.List;
@@ -41,6 +43,7 @@ public class FetchTopicConsumer {
     private final DomesticTradeCalendarFetchService domesticTradeCalendarFetchService;
     private final RagAnnouncementFetchJob annJob;
     private final RagResearchReportFetchJob reportJob;
+    private final TiingoUsMarketFetchJob tiingoUsMarketFetchJob;
     private final RabbitTemplate rabbitTemplate;
     private final FetchTaskParamResolver paramResolver;
     private final TushareRequestTraceService traceService;
@@ -56,6 +59,7 @@ public class FetchTopicConsumer {
                               DomesticTradeCalendarFetchService domesticTradeCalendarFetchService,
                               RagAnnouncementFetchJob annJob,
                               RagResearchReportFetchJob reportJob,
+                              TiingoUsMarketFetchJob tiingoUsMarketFetchJob,
                               RabbitTemplate rabbitTemplate,
                               FetchTaskParamResolver paramResolver,
                               TushareRequestTraceService traceService) {
@@ -65,6 +69,7 @@ public class FetchTopicConsumer {
         this.domesticTradeCalendarFetchService = domesticTradeCalendarFetchService;
         this.annJob = annJob;
         this.reportJob = reportJob;
+        this.tiingoUsMarketFetchJob = tiingoUsMarketFetchJob;
         this.rabbitTemplate = rabbitTemplate;
         this.paramResolver = paramResolver;
         this.traceService = traceService;
@@ -885,6 +890,22 @@ public class FetchTopicConsumer {
                     result = reportJob.fetchRange(str(p, "start_date"), str(p, "end_date"), industries, offsetParam, pageLimit);
                     break;
                 }
+
+                case "tiingo_us_window1":
+                    if (taskSubType == 1) {
+                        result = tiingoUsMarketFetchJob.runWindow1(TiingoFetchParams.from(p));
+                    } else {
+                        result = -1;
+                    }
+                    break;
+
+                case "tiingo_us_window2":
+                    if (taskSubType == 1) {
+                        result = tiingoUsMarketFetchJob.runWindow2(TiingoFetchParams.from(p));
+                    } else {
+                        result = -1;
+                    }
+                    break;
 
                 default:
                     result = -2;

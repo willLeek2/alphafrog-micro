@@ -160,10 +160,19 @@ message FundPortfolioBySymbolResponse {
   服务定义
  */
 
+message TriggerSearchIndexSyncRequest {
+}
+
+message TriggerSearchIndexSyncResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
 service OffExchangeAssetService {
   rpc getFundInfo(FundInfoRequest) returns (FundInfoResponse);
   rpc searchFunds(FundSearchRequest) returns (FundSearchResponse);
   rpc getFundNavs(FundNavsRequest) returns (FundNavsResponse);
   rpc getFundPortfolio(FundPortfolioRequest) returns (FundPortfolioResponse);
   rpc getFundPortfolioBySymbol(FundPortfolioBySymbolRequest) returns (FundPortfolioBySymbolResponse);
+  rpc triggerUsFundsIndexSync(TriggerSearchIndexSyncRequest) returns (TriggerSearchIndexSyncResponse);
 }

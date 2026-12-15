@@ -5,6 +5,8 @@ import org.apache.dubbo.config.spring.reference.ReferenceBeanBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.OffExchangeAssetService;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeAssetCoreService;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.OnExchangeIndexCalendarService;
 import world.willfrog.alphafrogmicro.common.lane.DualSubscribeSupport;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticFundService;
@@ -48,6 +50,16 @@ public class MarketDataRpcConfiguration {
     @Bean
     public ReferenceBean<OnExchangeIndexCalendarService> marketOnExchangeIndexCalendarService(Environment environment) {
         return dualSubscribe(OnExchangeIndexCalendarService.class, environment);
+    }
+
+    @Bean
+    public ReferenceBean<OnExchangeAssetCoreService> marketOnExchangeAssetCoreService(Environment environment) {
+        return dualSubscribe(OnExchangeAssetCoreService.class, environment);
+    }
+
+    @Bean
+    public ReferenceBean<OffExchangeAssetService> marketOffExchangeAssetService(Environment environment) {
+        return dualSubscribe(OffExchangeAssetService.class, environment);
     }
 
     private static <T> ReferenceBean<T> dualSubscribe(Class<T> serviceType, Environment environment) {

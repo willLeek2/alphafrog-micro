@@ -6,19 +6,24 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.Instant;
+
 /**
- * 美股市场新闻（Tiingo 语义）。
- * 本轮只定义实体，建表 SQL 与写入逻辑由需求 10 提供。
+ * Tiingo 英文财经新闻。tickers_json / tags_json 入库前转大写。
  */
 @Getter
 @Setter
 @NoArgsConstructor
 @Entity
-@Table(name = "alphafrog_us_market_news")
+@Table(name = "alphafrog_us_market_news",
+        uniqueConstraints = {
+                @UniqueConstraint(columnNames = {"tiingo_id"})
+        })
 public class UsMarketNews {
 
     @Id
@@ -26,27 +31,33 @@ public class UsMarketNews {
     @Column(name = "id")
     Long id;
 
-    // 关联的统一证券代码，可为空（市场级新闻）
-    @Column(name = "ts_code")
-    String tsCode;
+    @Column(name = "tiingo_id", nullable = false)
+    Long tiingoId;
 
-    @Column(name = "title")
+    @Column(name = "title", columnDefinition = "TEXT")
     String title;
 
-    @Column(name = "url", length = 1000)
+    @Column(name = "url", columnDefinition = "TEXT")
     String url;
+
+    @Column(name = "description", columnDefinition = "TEXT")
+    String description;
 
     @Column(name = "source")
     String source;
 
-    // 发布时间戳
-    @Column(name = "published_at")
-    Long publishedAt;
+    @Column(name = "tickers_json", columnDefinition = "JSONB")
+    String tickersJson;
 
-    @Column(name = "summary", columnDefinition = "TEXT")
-    String summary;
+    @Column(name = "tags_json", columnDefinition = "JSONB")
+    String tagsJson;
 
-    // 扩展字段
-    @Column(name = "extended", columnDefinition = "JSONB")
-    String extended;
+    @Column(name = "published_date")
+    Instant publishedDate;
+
+    @Column(name = "crawl_date")
+    Instant crawlDate;
+
+    @Column(name = "created_at")
+    Instant createdAt;
 }

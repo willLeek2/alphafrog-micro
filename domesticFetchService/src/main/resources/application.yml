@@ -79,3 +79,8 @@ dubbo:
 
 tushare:
   token: ${TUSHARE_TOKEN}
+
+tiingo:
+  token: ${TIINGO_TOKEN:}
+  fx-tickers: ${TIINGO_FX_TICKERS:usdcny,eurusd}
+  crypto-tickers: ${TIINGO_CRYPTO_TICKERS:btcusd,ethusd}

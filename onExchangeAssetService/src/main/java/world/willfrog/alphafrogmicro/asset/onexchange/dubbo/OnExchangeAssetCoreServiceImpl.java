@@ -1,5 +1,10 @@
 package world.willfrog.alphafrogmicro.asset.onexchange.dubbo;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.meilisearch.sdk.Index;
+import com.meilisearch.sdk.SearchRequest;
+import com.meilisearch.sdk.model.SearchResult;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.springframework.dao.DataAccessException;
@@ -25,6 +30,10 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetFxDailyRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetFxDailyResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SearchAssetsResponse;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.TriggerSearchIndexSyncRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.TriggerSearchIndexSyncResponse;
+import world.willfrog.alphafrogmicro.asset.onexchange.meili.MeiliClientProvider;
+import world.willfrog.alphafrogmicro.asset.onexchange.meili.OnExchangeMeiliSyncCoordinator;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.EtfQueryService;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.IndexQueryService;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.StockQueryService;
@@ -44,12 +53,16 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.St
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.StockInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockInfo;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
 import java.sql.SQLException;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.DoubleConsumer;
@@ -60,7 +73,7 @@ import java.util.regex.Pattern;
  * 场内资产核心查询服务（新契约 OnExchangeAssetCoreService）。
  *
  * 股票、指数分别走共享领域接口 StockQueryService / IndexQueryService；
- * ETF 走 EtfQueryService；Tiingo 美股、外汇、加密本轮只做只读查询，
+ * ETF 走 EtfQueryService；Tiingo 美股、外汇、加密做只读查询，
  * 六张新表尚未建表时安全返回空，不把缺表错误抛给调用方。
  */
 @DubboService
@@ -72,6 +85,8 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
     private static final String ASSET_TYPE_ETF = "etf";
     private static final String ASSET_TYPE_INDEX = "index";
     private static final String ASSET_TYPE_US_STOCK = "us_stock";
+    private static final String ASSET_TYPE_FX = "fx";
+    private static final String ASSET_TYPE_CRYPTO = "crypto";
 
     private static final String MARKET_SCOPE_CN = "cn";
     private static final String MARKET_SCOPE_US = "us";
@@ -83,9 +98,19 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
     private static final String COLUMN_ADJ_FACTOR = "adj_factor";
     private static final String COLUMN_VALUATION = "valuation";
     private static final String COLUMN_SHARE_TURNOVER = "share_turnover";
+    private static final String COLUMN_DIV_CASH = "div_cash";
+    private static final String COLUMN_SPLIT_FACTOR = "split_factor";
+
+    private static final String PRICE_MODE_RAW = "raw_ohlc";
+    private static final String PRICE_MODE_ADJUSTED = "adjusted";
+
+    private static final String US_STOCKS_INDEX = "us_stocks";
+    private static final String SQL_LIST_QUERY = "%";
 
     private static final int DEFAULT_SEARCH_LIMIT = 20;
     private static final int MAX_SEARCH_LIMIT = 100;
+
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     private final StockQueryService stockQueryService;
     private final IndexQueryService indexQueryService;
@@ -94,6 +119,8 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
     private final UsStockDailyDao usStockDailyDao;
     private final FxDailyDao fxDailyDao;
     private final CryptoDailyDao cryptoDailyDao;
+    private final MeiliClientProvider meiliClientProvider;
+    private final OnExchangeMeiliSyncCoordinator meiliSyncCoordinator;
 
     public OnExchangeAssetCoreServiceImpl(StockQueryService stockQueryService,
                                           IndexQueryService indexQueryService,
@@ -101,7 +128,9 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
                                           UsStockInfoDao usStockInfoDao,
                                           UsStockDailyDao usStockDailyDao,
                                           FxDailyDao fxDailyDao,
-                                          CryptoDailyDao cryptoDailyDao) {
+                                          CryptoDailyDao cryptoDailyDao,
+                                          MeiliClientProvider meiliClientProvider,
+                                          OnExchangeMeiliSyncCoordinator meiliSyncCoordinator) {
         this.stockQueryService = stockQueryService;
         this.indexQueryService = indexQueryService;
         this.etfQueryService = etfQueryService;
@@ -109,6 +138,8 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         this.usStockDailyDao = usStockDailyDao;
         this.fxDailyDao = fxDailyDao;
         this.cryptoDailyDao = cryptoDailyDao;
+        this.meiliClientProvider = meiliClientProvider;
+        this.meiliSyncCoordinator = meiliSyncCoordinator;
     }
 
     @Override
@@ -119,15 +150,24 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         }
         String assetType = normalizeAssetType(request.getAssetType());
         if (assetType.isEmpty()) {
+            assetType = inferInfoAssetType(tsCode, request.getMarketScope());
+        }
+        if (assetType.isEmpty()) {
             return getAssetInfoWithInferredType(tsCode);
         }
 
         AssetInfoItem item = null;
         if (ASSET_TYPE_STOCK.equals(assetType)) {
-            List<StockInfo> stockInfos = stockQueryService.findStockInfoByTsCode(tsCode);
-            if (stockInfos != null && !stockInfos.isEmpty()) {
-                item = toStockInfoItem(stockInfos.get(0));
+            if (isUsStockCode(tsCode) || MARKET_SCOPE_US.equals(normalizeMarketScope(request.getMarketScope()))) {
+                item = loadUsStockInfoItem(tsCode);
+            } else {
+                List<StockInfo> stockInfos = stockQueryService.findStockInfoByTsCode(tsCode);
+                if (stockInfos != null && !stockInfos.isEmpty()) {
+                    item = toStockInfoItem(stockInfos.get(0));
+                }
             }
+        } else if (ASSET_TYPE_US_STOCK.equals(assetType)) {
+            item = loadUsStockInfoItem(tsCode);
         } else if (ASSET_TYPE_ETF.equals(assetType)) {
             EtfInfo etfInfo = etfQueryService.findEtfInfoByTsCode(tsCode);
             if (etfInfo != null) {
@@ -138,6 +178,10 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             if (indexInfo != null) {
                 item = toIndexInfoItem(indexInfo);
             }
+        } else if (ASSET_TYPE_FX.equals(assetType)) {
+            item = loadFxInfoItem(tsCode);
+        } else if (ASSET_TYPE_CRYPTO.equals(assetType)) {
+            item = loadCryptoInfoItem(tsCode);
         }
 
         if (item == null) {
@@ -172,10 +216,11 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
     @Override
     public SearchAssetsResponse searchAssets(SearchAssetsRequest request) {
         String query = trimToEmpty(request.getQuery());
-        if (query.isEmpty()) {
+        String marketScope = normalizeMarketScope(request.getMarketScope());
+        boolean sqlListQuery = query.isEmpty() || SQL_LIST_QUERY.equals(query);
+        if (query.isEmpty() && MARKET_SCOPE_CN.equals(marketScope)) {
             return SearchAssetsResponse.newBuilder().build();
         }
-        String marketScope = normalizeMarketScope(request.getMarketScope());
         Set<String> assetTypes = normalizeAssetTypes(request.getAssetTypesList());
         if (assetTypes.isEmpty()) {
             // 契约默认值：stock + etf；指数检索走 OnExchangeIndexCalendarService
@@ -189,7 +234,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         List<AssetInfoItem> collected = new ArrayList<>();
         Set<String> seenKeys = new HashSet<>();
 
-        if (!MARKET_SCOPE_US.equals(marketScope)) {
+        if (!MARKET_SCOPE_US.equals(marketScope) && !query.isEmpty()) {
             if (assetTypes.contains(ASSET_TYPE_STOCK)) {
                 List<StockInfo> stockInfos = stockQueryService.searchStocks(query, fetchLimit);
                 if (stockInfos != null) {
@@ -208,8 +253,8 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             }
         }
 
-        if (!MARKET_SCOPE_CN.equals(marketScope) && assetTypes.contains(ASSET_TYPE_STOCK)) {
-            addUsStockSearchResults(collected, seenKeys, query, fetchLimit);
+        if (!MARKET_SCOPE_CN.equals(marketScope) && includesUsStockSearch(assetTypes)) {
+            addUsStockSearchResults(collected, seenKeys, query, sqlListQuery, fetchLimit);
         }
 
         SearchAssetsResponse.Builder response = SearchAssetsResponse.newBuilder();
@@ -219,17 +264,34 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         return response.build();
     }
 
+    private boolean includesUsStockSearch(Set<String> assetTypes) {
+        return assetTypes.contains(ASSET_TYPE_STOCK) || assetTypes.contains(ASSET_TYPE_US_STOCK);
+    }
+
     private void addUsStockSearchResults(List<AssetInfoItem> collected,
                                          Set<String> seenKeys,
                                          String query,
+                                         boolean sqlListQuery,
                                          int limit) {
         try {
-            List<UsStockInfo> rows = usStockInfoDao.searchByKeyword(query, limit, 0);
-            if (rows == null) {
+            if (sqlListQuery) {
+                List<UsStockInfo> rows = usStockInfoDao.getAll(0, limit);
+                appendUsStockRows(collected, seenKeys, rows);
                 return;
             }
-            for (UsStockInfo row : rows) {
-                appendIfNew(collected, seenKeys, toUsStockInfoItem(row));
+            List<UsStockInfo> meiliHits = searchUsStocksFromMeili(query, limit);
+            if (meiliHits != null && !meiliHits.isEmpty()) {
+                appendUsStockRows(collected, seenKeys, meiliHits);
+                return;
+            }
+            UsStockInfo byTsCode = usStockInfoDao.getByTsCode(query);
+            if (byTsCode != null) {
+                appendIfNew(collected, seenKeys, toUsStockInfoItem(byTsCode));
+                return;
+            }
+            UsStockInfo byTicker = usStockInfoDao.getByTicker(query);
+            if (byTicker != null) {
+                appendIfNew(collected, seenKeys, toUsStockInfoItem(byTicker));
             }
         } catch (DataAccessException e) {
             if (isMissingTable(e)) {
@@ -238,6 +300,64 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             }
             throw e;
         }
+    }
+
+    private void appendUsStockRows(List<AssetInfoItem> collected,
+                                   Set<String> seenKeys,
+                                   List<UsStockInfo> rows) {
+        if (rows == null) {
+            return;
+        }
+        for (UsStockInfo row : rows) {
+            appendIfNew(collected, seenKeys, toUsStockInfoItem(row));
+        }
+    }
+
+    /**
+     * 美股关键词走 {@code us_stocks} 主查；引擎零条或未启用时由调用方做 ts_code/ticker 精确兜底。
+     */
+    private List<UsStockInfo> searchUsStocksFromMeili(String query, int limit) {
+        if (!meiliClientProvider.enabled()) {
+            return List.of();
+        }
+        try {
+            Index index = meiliClientProvider.getClient().index(US_STOCKS_INDEX);
+            SearchResult searchResult = (SearchResult) index.search(
+                    SearchRequest.builder().q(query).limit(limit).build());
+            List<UsStockInfo> hits = new ArrayList<>();
+            if (searchResult.getHits() == null) {
+                return hits;
+            }
+            for (Object hitObj : searchResult.getHits()) {
+                if (hitObj instanceof Map<?, ?> hit) {
+                    UsStockInfo stock = usStockInfoFromMeiliHit(hit);
+                    if (stock.getTsCode() != null && !stock.getTsCode().isBlank()) {
+                        hits.add(stock);
+                    }
+                }
+            }
+            return hits;
+        } catch (Exception e) {
+            log.warn("MeiliSearch 美股检索失败，回退 ts_code/ticker 精确查询: query={}", query, e);
+            return List.of();
+        }
+    }
+
+    private UsStockInfo usStockInfoFromMeiliHit(Map<?, ?> hit) {
+        UsStockInfo stock = new UsStockInfo();
+        stock.setTsCode(stringValue(hit.get("ts_code")));
+        String ticker = stringValue(hit.get("ticker"));
+        stock.setTicker(ticker.isEmpty() ? stringValue(hit.get("symbol")) : ticker);
+        stock.setName(stringValue(hit.get("name")));
+        stock.setExchangeCode(stringValue(hit.get("exchange_code")));
+        stock.setPriceCurrency(stringValue(hit.get("price_currency")));
+        stock.setDescription(stringValue(hit.get("description")));
+        stock.setAssetType(stringValue(hit.get("asset_type")));
+        Object isActive = hit.get("is_active");
+        if (isActive instanceof Boolean active) {
+            stock.setIsActive(active);
+        }
+        return stock;
     }
 
     private void appendIfNew(List<AssetInfoItem> collected, Set<String> seenKeys, AssetInfoItem item) {
@@ -261,6 +381,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             assetType = inferDailyAssetType(tsCode);
         }
         Set<String> includeColumns = normalizeColumns(request.getIncludeColumnsList());
+        String priceMode = normalizePriceMode(request.getPriceMode());
 
         GetAssetDailyResponse.Builder response = GetAssetDailyResponse.newBuilder();
         if (ASSET_TYPE_STOCK.equals(assetType)) {
@@ -284,22 +405,24 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
                 }
             }
         } else if (ASSET_TYPE_US_STOCK.equals(assetType)) {
-            List<UsStockDaily> rows;
-            try {
-                rows = usStockDailyDao.getByTsCodeAndDateRange(
-                        tsCode, request.getStartDate(), request.getEndDate());
-            } catch (DataAccessException e) {
-                if (isMissingTable(e)) {
-                    log.warn("Tiingo 美股日线表尚未建表，返回空: {}", e.getMessage());
-                    return GetAssetDailyResponse.newBuilder().build();
+            List<UsStockDaily> rows = loadUsStockDaily(tsCode, request.getStartDate(), request.getEndDate());
+            for (UsStockDaily row : rows) {
+                if (row != null) {
+                    response.addItems(toUsStockDailyItem(row, includeColumns, priceMode));
                 }
-                throw e;
             }
-            if (rows != null) {
-                for (UsStockDaily row : rows) {
-                    if (row != null) {
-                        response.addItems(toUsStockDailyItem(row));
-                    }
+        } else if (ASSET_TYPE_FX.equals(assetType)) {
+            List<FxDaily> rows = loadFxDaily(tsCode, request.getStartDate(), request.getEndDate());
+            for (FxDaily row : rows) {
+                if (row != null) {
+                    response.addItems(toFxAssetDailyItem(row));
+                }
+            }
+        } else if (ASSET_TYPE_CRYPTO.equals(assetType)) {
+            List<CryptoDaily> rows = loadCryptoDaily(tsCode, request.getStartDate(), request.getEndDate());
+            for (CryptoDaily row : rows) {
+                if (row != null) {
+                    response.addItems(toCryptoAssetDailyItem(row));
                 }
             }
         }
@@ -310,6 +433,12 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         String upperTsCode = tsCode.toUpperCase(Locale.ROOT);
         if (upperTsCode.endsWith(".US")) {
             return ASSET_TYPE_US_STOCK;
+        }
+        if (upperTsCode.endsWith(".FX")) {
+            return ASSET_TYPE_FX;
+        }
+        if (upperTsCode.endsWith(".CRYPTO")) {
+            return ASSET_TYPE_CRYPTO;
         }
         EtfInfo etfInfo = etfQueryService.findEtfInfoByTsCode(tsCode);
         return etfInfo != null ? ASSET_TYPE_ETF : ASSET_TYPE_STOCK;
@@ -378,26 +507,14 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         if (tsCode.isEmpty()) {
             return response.build();
         }
-        List<FxDaily> rows;
-        try {
-            rows = fxDailyDao.getByTsCodeAndDateRange(tsCode, request.getStartDate(), request.getEndDate());
-        } catch (DataAccessException e) {
-            if (isMissingTable(e)) {
-                log.warn("Tiingo 外汇日线表尚未建表，返回空: {}", e.getMessage());
-                return response.build();
-            }
-            throw e;
-        }
-        if (rows == null) {
-            return response.build();
-        }
+        List<FxDaily> rows = loadFxDaily(tsCode, request.getStartDate(), request.getEndDate());
         for (FxDaily row : rows) {
             if (row == null) {
                 continue;
             }
             FxDailyItem.Builder item = FxDailyItem.newBuilder()
                     .setTsCode(nullToEmpty(row.getTsCode()));
-            setLongIfPresent(item::setTradeDate, row.getTradeDate());
+            setUtcTradeDate(item::setTradeDate, row.getTradeDate());
             setDoubleIfPresent(item::setOpen, row.getOpen());
             setDoubleIfPresent(item::setHigh, row.getHigh());
             setDoubleIfPresent(item::setLow, row.getLow());
@@ -414,26 +531,14 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         if (tsCode.isEmpty()) {
             return response.build();
         }
-        List<CryptoDaily> rows;
-        try {
-            rows = cryptoDailyDao.getByTsCodeAndDateRange(tsCode, request.getStartDate(), request.getEndDate());
-        } catch (DataAccessException e) {
-            if (isMissingTable(e)) {
-                log.warn("Tiingo 加密货币日线表尚未建表，返回空: {}", e.getMessage());
-                return response.build();
-            }
-            throw e;
-        }
-        if (rows == null) {
-            return response.build();
-        }
+        List<CryptoDaily> rows = loadCryptoDaily(tsCode, request.getStartDate(), request.getEndDate());
         for (CryptoDaily row : rows) {
             if (row == null) {
                 continue;
             }
             CryptoDailyItem.Builder item = CryptoDailyItem.newBuilder()
                     .setTsCode(nullToEmpty(row.getTsCode()));
-            setLongIfPresent(item::setTradeDate, row.getTradeDate());
+            setUtcTradeDate(item::setTradeDate, row.getTradeDate());
             setDoubleIfPresent(item::setOpen, row.getOpen());
             setDoubleIfPresent(item::setHigh, row.getHigh());
             setDoubleIfPresent(item::setLow, row.getLow());
@@ -442,6 +547,112 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             response.addItems(item.build());
         }
         return response.build();
+    }
+
+    @Override
+    public TriggerSearchIndexSyncResponse triggerUsStocksIndexSync(TriggerSearchIndexSyncRequest request) {
+        boolean accepted = meiliSyncCoordinator.triggerUsStocksFullSync();
+        TriggerSearchIndexSyncResponse.Builder response = TriggerSearchIndexSyncResponse.newBuilder()
+                .setAccepted(accepted);
+        if (!accepted) {
+            response.setReason("us_stocks sync is already running");
+        }
+        return response.build();
+    }
+
+    // ========== 缺表保护的日线加载 ==========
+
+    private List<UsStockDaily> loadUsStockDaily(String tsCode, long startDate, long endDate) {
+        try {
+            List<UsStockDaily> rows = usStockDailyDao.getByTsCodeAndDateRange(
+                    tsCode,
+                    MarketDateMillis.toNewYorkLocalDate(startDate),
+                    MarketDateMillis.toNewYorkLocalDate(endDate));
+            return rows == null ? List.of() : rows;
+        } catch (DataAccessException e) {
+            if (isMissingTable(e)) {
+                log.warn("Tiingo 美股日线表尚未建表，返回空: {}", e.getMessage());
+                return List.of();
+            }
+            throw e;
+        }
+    }
+
+    private List<FxDaily> loadFxDaily(String tsCode, long startDate, long endDate) {
+        try {
+            List<FxDaily> rows = fxDailyDao.getByTsCodeAndDateRange(
+                    tsCode,
+                    MarketDateMillis.toUtcLocalDate(startDate),
+                    MarketDateMillis.toUtcLocalDate(endDate));
+            return rows == null ? List.of() : rows;
+        } catch (DataAccessException e) {
+            if (isMissingTable(e)) {
+                log.warn("Tiingo 外汇日线表尚未建表，返回空: {}", e.getMessage());
+                return List.of();
+            }
+            throw e;
+        }
+    }
+
+    private List<CryptoDaily> loadCryptoDaily(String tsCode, long startDate, long endDate) {
+        try {
+            List<CryptoDaily> rows = cryptoDailyDao.getByTsCodeAndDateRange(
+                    tsCode,
+                    MarketDateMillis.toUtcLocalDate(startDate),
+                    MarketDateMillis.toUtcLocalDate(endDate));
+            return rows == null ? List.of() : rows;
+        } catch (DataAccessException e) {
+            if (isMissingTable(e)) {
+                log.warn("Tiingo 加密货币日线表尚未建表，返回空: {}", e.getMessage());
+                return List.of();
+            }
+            throw e;
+        }
+    }
+
+    private AssetInfoItem loadUsStockInfoItem(String tsCode) {
+        try {
+            UsStockInfo row = usStockInfoDao.getByTsCode(tsCode);
+            return row == null ? null : toUsStockInfoItem(row);
+        } catch (DataAccessException e) {
+            if (isMissingTable(e)) {
+                log.warn("Tiingo 美股信息表尚未建表，返回空: {}", e.getMessage());
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    private AssetInfoItem loadFxInfoItem(String tsCode) {
+        try {
+            List<FxDaily> rows = fxDailyDao.getLatestByTsCode(tsCode, 1);
+            if (rows == null || rows.isEmpty() || rows.get(0) == null) {
+                return null;
+            }
+            return toFxInfoItem(rows.get(0));
+        } catch (DataAccessException e) {
+            if (isMissingTable(e)) {
+                log.warn("Tiingo 外汇日线表尚未建表，返回空: {}", e.getMessage());
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    private AssetInfoItem loadCryptoInfoItem(String tsCode) {
+        try {
+            List<CryptoDaily> rows = cryptoDailyDao.getLatestByTsCode(tsCode, 1);
+            if (rows == null || rows.isEmpty() || rows.get(0) == null) {
+                return null;
+            }
+            return toCryptoInfoItem(rows.get(0));
+        } catch (DataAccessException e) {
+            if (isMissingTable(e)) {
+                log.warn("Tiingo 加密货币日线表尚未建表，返回空: {}", e.getMessage());
+                return null;
+            }
+            throw e;
+        }
     }
 
     // ========== 实体到 proto 的映射 ==========
@@ -514,10 +725,52 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
                 .setTsCode(nullToEmpty(stock.getTsCode()))
                 .setName(nullToEmpty(stock.getName()));
         setStringIfPresent(item::setSymbol, stock.getTicker());
-        setStringIfPresent(item::setExchange, stock.getExchange());
-        setStringIfPresent(item::setCurrType, stock.getCurrency());
-        setStringIfPresent(item::setExtended, stock.getExtended());
+        setStringIfPresent(item::setExchange, stock.getExchangeCode());
+        setStringIfPresent(item::setCurrType, stock.getPriceCurrency());
+        setStringIfPresent(item::setDescription, stock.getDescription());
+        if (stock.getStartDate() != null) {
+            item.setListDate(MarketDateMillis.toNewYorkEpochMilli(stock.getStartDate()));
+        }
+        setStringIfPresent(item::setExtended, usStockExtendedJson(stock));
         return item.build();
+    }
+
+    private AssetInfoItem toFxInfoItem(FxDaily row) {
+        AssetInfoItem.Builder item = AssetInfoItem.newBuilder()
+                .setAssetType(ASSET_TYPE_FX)
+                .setTsCode(nullToEmpty(row.getTsCode()));
+        setStringIfPresent(item::setSymbol, row.getTicker());
+        setStringIfPresent(item::setName, row.getTicker());
+        return item.build();
+    }
+
+    private AssetInfoItem toCryptoInfoItem(CryptoDaily row) {
+        AssetInfoItem.Builder item = AssetInfoItem.newBuilder()
+                .setAssetType(ASSET_TYPE_CRYPTO)
+                .setTsCode(nullToEmpty(row.getTsCode()));
+        setStringIfPresent(item::setSymbol, row.getTicker());
+        setStringIfPresent(item::setName, row.getTicker());
+        setStringIfPresent(item::setCurrType, row.getQuoteCurrency());
+        return item.build();
+    }
+
+    private String usStockExtendedJson(UsStockInfo stock) {
+        Map<String, String> extra = new LinkedHashMap<>();
+        if (stock.getPermaTicker() != null && !stock.getPermaTicker().isBlank()) {
+            extra.put("perma_ticker", stock.getPermaTicker());
+        }
+        if (stock.getOpenFigi() != null && !stock.getOpenFigi().isBlank()) {
+            extra.put("open_figi", stock.getOpenFigi());
+        }
+        if (extra.isEmpty()) {
+            return null;
+        }
+        try {
+            return OBJECT_MAPPER.writeValueAsString(extra);
+        } catch (JsonProcessingException e) {
+            log.warn("序列化美股 extended JSON 失败, tsCode={}", stock.getTsCode(), e);
+            return null;
+        }
     }
 
     private AssetDailyItem toStockDailyItem(StockDaily row, Set<String> includeColumns) {
@@ -553,16 +806,61 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         return item.build();
     }
 
-    private AssetDailyItem toUsStockDailyItem(UsStockDaily row) {
+    private AssetDailyItem toUsStockDailyItem(UsStockDaily row,
+                                              Set<String> includeColumns,
+                                              String priceMode) {
         AssetDailyItem.Builder item = AssetDailyItem.newBuilder()
                 .setAssetType(ASSET_TYPE_US_STOCK)
                 .setTsCode(nullToEmpty(row.getTsCode()))
-                .setCurrency(CURRENCY_USD);
-        setLongIfPresent(item::setTradeDate, row.getTradeDate());
-        setDoubleIfPresent(item::setClose, row.getClose());
+                .setCurrency(CURRENCY_USD)
+                .setPriceMode(priceMode);
+        setNewYorkTradeDate(item::setTradeDate, row.getTradeDate());
+        boolean adjusted = PRICE_MODE_ADJUSTED.equals(priceMode);
+        Double open = adjusted ? row.getAdjOpen() : row.getOpen();
+        Double high = adjusted ? row.getAdjHigh() : row.getHigh();
+        Double low = adjusted ? row.getAdjLow() : row.getLow();
+        Double close = adjusted ? row.getAdjClose() : row.getClose();
+        setDoubleIfPresent(item::setOpen, open);
+        setDoubleIfPresent(item::setHigh, high);
+        setDoubleIfPresent(item::setLow, low);
+        setDoubleIfPresent(item::setClose, close);
+        setDoubleIfPresent(item::setAdjClose, row.getAdjClose());
+        setVolFromLong(item, row.getVolume());
+        if (includeColumns.contains(COLUMN_DIV_CASH)) {
+            setDoubleIfPresent(item::setDivCash, row.getDivCash());
+        }
+        if (includeColumns.contains(COLUMN_SPLIT_FACTOR)) {
+            setDoubleIfPresent(item::setSplitFactor, row.getSplitFactor());
+        }
+        boolean hasOhlc = open != null && high != null && low != null && close != null;
+        item.setHasOhlc(hasOhlc);
+        return item.build();
+    }
+
+    private AssetDailyItem toFxAssetDailyItem(FxDaily row) {
+        AssetDailyItem.Builder item = AssetDailyItem.newBuilder()
+                .setAssetType(ASSET_TYPE_FX)
+                .setTsCode(nullToEmpty(row.getTsCode()));
+        setUtcTradeDate(item::setTradeDate, row.getTradeDate());
         setDoubleIfPresent(item::setOpen, row.getOpen());
         setDoubleIfPresent(item::setHigh, row.getHigh());
         setDoubleIfPresent(item::setLow, row.getLow());
+        setDoubleIfPresent(item::setClose, row.getClose());
+        boolean hasOhlc = row.getOpen() != null && row.getHigh() != null
+                && row.getLow() != null && row.getClose() != null;
+        item.setHasOhlc(hasOhlc);
+        return item.build();
+    }
+
+    private AssetDailyItem toCryptoAssetDailyItem(CryptoDaily row) {
+        AssetDailyItem.Builder item = AssetDailyItem.newBuilder()
+                .setAssetType(ASSET_TYPE_CRYPTO)
+                .setTsCode(nullToEmpty(row.getTsCode()));
+        setUtcTradeDate(item::setTradeDate, row.getTradeDate());
+        setDoubleIfPresent(item::setOpen, row.getOpen());
+        setDoubleIfPresent(item::setHigh, row.getHigh());
+        setDoubleIfPresent(item::setLow, row.getLow());
+        setDoubleIfPresent(item::setClose, row.getClose());
         setDoubleIfPresent(item::setVol, row.getVolume());
         boolean hasOhlc = row.getOpen() != null && row.getHigh() != null
                 && row.getLow() != null && row.getClose() != null;
@@ -619,6 +917,28 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
 
     // ========== 归一化与空值工具 ==========
 
+    private String inferInfoAssetType(String tsCode, String marketScope) {
+        String upperTsCode = tsCode.toUpperCase(Locale.ROOT);
+        if (upperTsCode.endsWith(".FX")) {
+            return ASSET_TYPE_FX;
+        }
+        if (upperTsCode.endsWith(".CRYPTO")) {
+            return ASSET_TYPE_CRYPTO;
+        }
+        if (upperTsCode.endsWith(".US")) {
+            return ASSET_TYPE_US_STOCK;
+        }
+        String scope = trimToEmpty(marketScope).toLowerCase(Locale.ROOT);
+        if (MARKET_SCOPE_US.equals(scope)) {
+            return ASSET_TYPE_US_STOCK;
+        }
+        return "";
+    }
+
+    private boolean isUsStockCode(String tsCode) {
+        return tsCode.toUpperCase(Locale.ROOT).endsWith(".US");
+    }
+
     private String normalizeAssetType(String assetType) {
         String normalized = trimToEmpty(assetType).toLowerCase(Locale.ROOT);
         if ("a_share".equals(normalized) || "listed_stock".equals(normalized)) {
@@ -629,7 +949,10 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         }
         if (ASSET_TYPE_STOCK.equals(normalized)
                 || ASSET_TYPE_ETF.equals(normalized)
-                || ASSET_TYPE_INDEX.equals(normalized)) {
+                || ASSET_TYPE_INDEX.equals(normalized)
+                || ASSET_TYPE_US_STOCK.equals(normalized)
+                || ASSET_TYPE_FX.equals(normalized)
+                || ASSET_TYPE_CRYPTO.equals(normalized)) {
             return normalized;
         }
         return "";
@@ -641,6 +964,14 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             return ASSET_TYPE_US_STOCK;
         }
         return normalizeAssetType(normalized);
+    }
+
+    private String normalizePriceMode(String priceMode) {
+        String normalized = trimToEmpty(priceMode).toLowerCase(Locale.ROOT);
+        if (PRICE_MODE_ADJUSTED.equals(normalized)) {
+            return PRICE_MODE_ADJUSTED;
+        }
+        return PRICE_MODE_RAW;
     }
 
     private String normalizeMarketScope(String marketScope) {
@@ -703,6 +1034,10 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         return value == null ? "" : value;
     }
 
+    private String stringValue(Object value) {
+        return value == null ? "" : String.valueOf(value);
+    }
+
     private void setStringIfPresent(Consumer<String> setter, String value) {
         if (value != null && !value.isBlank()) {
             setter.accept(value);
@@ -718,6 +1053,24 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
     private void setDoubleIfPresent(DoubleConsumer setter, Double value) {
         if (value != null) {
             setter.accept(value);
+        }
+    }
+
+    private void setNewYorkTradeDate(LongConsumer setter, LocalDate tradeDate) {
+        if (tradeDate != null) {
+            setter.accept(MarketDateMillis.toNewYorkEpochMilli(tradeDate));
+        }
+    }
+
+    private void setUtcTradeDate(LongConsumer setter, LocalDate tradeDate) {
+        if (tradeDate != null) {
+            setter.accept(MarketDateMillis.toUtcEpochMilli(tradeDate));
+        }
+    }
+
+    private void setVolFromLong(AssetDailyItem.Builder item, Long volume) {
+        if (volume != null) {
+            item.setVol(volume.doubleValue());
         }
     }
 }

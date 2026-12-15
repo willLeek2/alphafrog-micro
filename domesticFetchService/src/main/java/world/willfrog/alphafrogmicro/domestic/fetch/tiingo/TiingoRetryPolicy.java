@@ -1,0 +1,78 @@
+package world.willfrog.alphafrogmicro.domestic.fetch.tiingo;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * HTTP 429 指数退避。达到最大重试次数后把该 ticker 记下一次，当前批次继续处理其余标的。
+ */
+@Component
+@Slf4j
+public class TiingoRetryPolicy {
+
+    public static final int MAX_RETRIES = 5;
+
+    private final TiingoSleeper sleeper;
+    private final Set<String> deferredKeys = ConcurrentHashMap.newKeySet();
+
+    @Autowired
+    public TiingoRetryPolicy() {
+        this(TiingoSleeper.THREAD);
+    }
+
+    public TiingoRetryPolicy(TiingoSleeper sleeper) {
+        this.sleeper = sleeper == null ? TiingoSleeper.THREAD : sleeper;
+    }
+
+    public boolean isDeferred(String key) {
+        return key != null && deferredKeys.contains(key);
+    }
+
+    public void markDeferred(String key) {
+        if (key != null && !key.isBlank()) {
+            deferredKeys.add(key);
+        }
+    }
+
+    public <T> T execute(String key, Instant deadline, Callable<T> call) {
+        int attempt = 0;
+        while (true) {
+            try {
+                return call.call();
+            } catch (TiingoQuotaExhaustedException e) {
+                throw e;
+            } catch (TiingoRateLimitException | TiingoTransientException e) {
+                if (attempt >= MAX_RETRIES) {
+                    markDeferred(key);
+                    log.warn("Tiingo 重试已用尽，标的留到后续窗口 key={} error={}", key, e.getMessage());
+                    return null;
+                }
+                Duration backoff = Duration.ofMillis(1000L * (1L << attempt));
+                attempt++;
+                if (deadline != null && Instant.now().plus(backoff).isAfter(deadline)) {
+                    markDeferred(key);
+                    log.warn("Tiingo 退避会越过窗口硬停，标的留到后续窗口 key={}", key);
+                    return null;
+                }
+                try {
+                    sleeper.sleep(backoff);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    markDeferred(key);
+                    return null;
+                }
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new TiingoTransientException("Tiingo 调用失败: " + e.getMessage(), e);
+            }
+        }
+    }
+}

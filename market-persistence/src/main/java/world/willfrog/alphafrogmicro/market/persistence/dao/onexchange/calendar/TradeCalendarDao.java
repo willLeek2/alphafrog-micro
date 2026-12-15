@@ -16,6 +16,13 @@ public interface TradeCalendarDao {
             "ON CONFLICT DO NOTHING")
     int insertTradeCalendar(TradeCalendar tradeCalendar);
 
+    @Insert("INSERT INTO alphafrog_trade_calendar (exchange, cal_date_timestamp, is_open, pre_trade_date_timestamp) " +
+            "VALUES (#{exchange}, #{calDateTimestamp}, #{isOpen}, #{preTradeDateTimestamp}) " +
+            "ON CONFLICT (exchange, cal_date_timestamp) DO UPDATE SET " +
+            "is_open = EXCLUDED.is_open, " +
+            "pre_trade_date_timestamp = EXCLUDED.pre_trade_date_timestamp")
+    int upsertTradeCalendar(TradeCalendar tradeCalendar);
+
     @Select("SELECT * FROM alphafrog_trade_calendar WHERE " +
             "cal_date_timestamp BETWEEN #{startDateTimestamp} AND #{endDateTimestamp}")
     List<TradeCalendar> getTradeCalendarByDateRange(@Param("startDateTimestamp") long startDateTimestamp,
