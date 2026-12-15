@@ -177,11 +177,12 @@ public class TiingoUsMarketFetchJob {
                 written += upsertFundInfo(funds);
                 written += writeSpyCalendar(deadline, params);
                 LocalDate today = nyToday();
+                boolean requireActive = params.tsCode() == null || params.tsCode().isBlank();
                 for (TiingoTickerUniverse.TickerRow row : stocks) {
                     if (!params.matches(row.tsCode())) {
                         continue;
                     }
-                    if (!TiingoTickerUniverse.isActiveOn(row, today)) {
+                    if (requireActive && !TiingoTickerUniverse.isActiveOn(row, today)) {
                         continue;
                     }
                     if (!rateLimiter.hasBudget(deadline)) {
@@ -273,7 +274,7 @@ public class TiingoUsMarketFetchJob {
             info.setDescription(row.description());
             info.setStartDate(row.startDate());
             info.setEndDate(row.endDate());
-            info.setIsActive(row.endDate() == null || !row.endDate().isBefore(today));
+            info.setIsActive(TiingoTickerUniverse.isActiveEndDate(row.endDate(), today));
             usStockInfoDao.upsert(info);
             count++;
         }
@@ -296,7 +297,7 @@ public class TiingoUsMarketFetchJob {
             info.setDescription(row.description());
             info.setStartDate(row.startDate());
             info.setEndDate(row.endDate());
-            info.setIsActive(row.endDate() == null || !row.endDate().isBefore(today));
+            info.setIsActive(TiingoTickerUniverse.isActiveEndDate(row.endDate(), today));
             usFundInfoDao.upsert(info);
             count++;
         }
@@ -506,8 +507,9 @@ public class TiingoUsMarketFetchJob {
             if (batch == null || batch.isEmpty()) {
                 break;
             }
+            boolean requireActive = params.tsCode() == null || params.tsCode().isBlank();
             for (UsFundInfo info : batch) {
-                if (info.getIsActive() != null && !info.getIsActive()) {
+                if (requireActive && info.getIsActive() != null && !info.getIsActive()) {
                     continue;
                 }
                 if (!params.matches(info.getTsCode())) {

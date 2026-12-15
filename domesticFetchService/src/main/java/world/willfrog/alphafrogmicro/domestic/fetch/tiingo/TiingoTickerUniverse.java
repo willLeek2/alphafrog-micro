@@ -137,14 +137,31 @@ public final class TiingoTickerUniverse {
     }
 
     /**
-     * zip 的 {@code endDate} 为空或晚于等于对照日，视为仍在交易。
+     * Tiingo 代码表 {@code endDate} 是该代码最后一根已发布日线的日期，不是摘牌日。
+     * 对照日当天该字段通常仍停在上一交易日，因此允许最多 10 个自然日的滞后；
+     * 摘牌代码的结束日会停在更早的历史日期。
+     */
+    public static final int ACTIVE_END_DATE_GRACE_DAYS = 10;
+
+    /**
+     * zip 的 {@code endDate} 为空，或相对对照日不超过 {@link #ACTIVE_END_DATE_GRACE_DAYS} 天，视为仍在交易。
      * 与写入信息表时的 {@code is_active} 判定一致。
      */
     public static boolean isActiveOn(TickerRow row, LocalDate today) {
-        if (row == null || today == null) {
+        if (row == null) {
             return false;
         }
-        return row.endDate() == null || !row.endDate().isBefore(today);
+        return isActiveEndDate(row.endDate(), today);
+    }
+
+    public static boolean isActiveEndDate(LocalDate endDate, LocalDate today) {
+        if (today == null) {
+            return false;
+        }
+        if (endDate == null) {
+            return true;
+        }
+        return !endDate.isBefore(today.minusDays(ACTIVE_END_DATE_GRACE_DAYS));
     }
 
     private static TickerRow toRow(Map<String, Integer> index, List<String> cols) {

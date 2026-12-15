@@ -157,6 +157,42 @@ class TiingoUsMarketFetchJobTest {
     }
 
     @Test
+    void laggedZipEndDateStillActiveAndFetched() throws Exception {
+        String csv = """
+                ticker,exchange,assetType,priceCurrency,startDate,endDate
+                SPY,NYSE,ETF,USD,1993-01-29,2024-07-02
+                """;
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getRequestUrl().encodedPath();
+                    if (path.contains("supported_tickers")) {
+                        Buffer body = new Buffer();
+                        body.write(TiingoTestSupport.zipCsv(csv));
+                        return new MockResponse().setResponseCode(200).setBody(body);
+                    }
+                    if (path.contains("/tiingo/daily/SPY/prices")) {
+                        return json(TiingoTestSupport.dailyBar("2024-07-02", 100));
+                    }
+                    return new MockResponse().setResponseCode(404).setBody("missing");
+                }
+            });
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.job.runWindow1(new TiingoFetchParams(LocalDate.of(2024, 7, 2), LocalDate.of(2024, 7, 2), null));
+            UsStockInfo spy = fx.stockInfos.stream()
+                    .filter(s -> "SPY.US".equals(s.getTsCode()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(Boolean.TRUE, spy.getIsActive());
+            assertTrue(fx.stockDailies.stream().anyMatch(d -> "SPY.US".equals(d.getTsCode())));
+        }
+    }
+
+    @Test
     void spyCalendarEmptyResponseDoesNotWriteClosedOrAdvance() throws Exception {
         try (MockWebServer server = new MockWebServer()) {
             server.setDispatcher(spyCalendarDispatcher(json("[]"), json(spyBarsAt("2014-12-26"))));
