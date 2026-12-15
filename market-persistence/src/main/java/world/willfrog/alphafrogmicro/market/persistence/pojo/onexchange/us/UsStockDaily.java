@@ -11,9 +11,11 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.Instant;
+import java.time.LocalDate;
+
 /**
- * 美股日线行情（Tiingo 语义）。
- * 本轮只定义实体，建表 SQL 与写入逻辑由需求 10 提供。
+ * 美股股票与 ETF 日线：未复权四价、CRSP 复权四价、分红与拆股因子。
  */
 @Getter
 @Setter
@@ -34,7 +36,7 @@ public class UsStockDaily {
     String tsCode;
 
     @Column(name = "trade_date", nullable = false)
-    Long tradeDate;
+    LocalDate tradeDate;
 
     @Column(name = "open")
     Double open;
@@ -49,7 +51,7 @@ public class UsStockDaily {
     Double close;
 
     @Column(name = "volume")
-    Double volume;
+    Long volume;
 
     @Column(name = "adj_open")
     Double adjOpen;
@@ -64,11 +66,17 @@ public class UsStockDaily {
     Double adjClose;
 
     @Column(name = "adj_volume")
-    Double adjVolume;
+    Long adjVolume;
 
     @Column(name = "div_cash")
     Double divCash;
 
     @Column(name = "split_factor")
     Double splitFactor;
+
+    @Column(name = "created_at")
+    Instant createdAt;
+
+    @Column(name = "updated_at")
+    Instant updatedAt;
 }

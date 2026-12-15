@@ -11,9 +11,11 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.Instant;
+import java.time.LocalDate;
+
 /**
- * 外汇日线行情（Tiingo 语义）。
- * 本轮只定义实体，建表 SQL 与写入逻辑由需求 10 提供。
+ * 主流外汇货币对日线。trade_date 按接口返回的 UTC 日期存储。
  */
 @Getter
 @Setter
@@ -33,8 +35,11 @@ public class FxDaily {
     @Column(name = "ts_code", nullable = false)
     String tsCode;
 
+    @Column(name = "ticker", nullable = false)
+    String ticker;
+
     @Column(name = "trade_date", nullable = false)
-    Long tradeDate;
+    LocalDate tradeDate;
 
     @Column(name = "open")
     Double open;
@@ -47,4 +52,10 @@ public class FxDaily {
 
     @Column(name = "close")
     Double close;
+
+    @Column(name = "created_at")
+    Instant createdAt;
+
+    @Column(name = "updated_at")
+    Instant updatedAt;
 }

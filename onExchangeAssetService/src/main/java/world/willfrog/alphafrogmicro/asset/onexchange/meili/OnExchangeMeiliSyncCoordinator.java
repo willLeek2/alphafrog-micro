@@ -12,9 +12,11 @@ import world.willfrog.alphafrogmicro.common.component.MeiliSearchIndexManager;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.etf.EtfInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.index.IndexInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.stock.StockInfoDao;
+import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStockInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.StockInfo;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockInfo;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -28,10 +30,14 @@ import java.util.Map;
  * 合并后只保留这一份：
  * - 用 {@link MeiliClientProvider} 取唯一的客户端；
  * - 监听 {@link ApplicationReadyEvent}（Spring 与 MyBatis 完全就绪后）再初始化索引与同步；
- * - 三个索引的字段配置、文档字段与旧实现保持一致，差异只在文档主键：
+ * - 三个境内索引的字段配置、文档字段与旧实现保持一致，差异只在文档主键：
  *   新增 id 字段（{@code stock_000001__DOT__SZ}），同时保留原始 ts_code。
  *
- * Tiingo 六张新表本轮不建表，这里只做启动预检；缺表时仅记录日志，不影响境内三个索引。
+ * 美股 {@code us_stocks} 索引在 Tiingo 美股信息表存在时初始化，主键固定为 {@code id}，
+ * 文档 id 使用 {@link MeiliSearchDataSyncService#toMeiliDotId(String)}（{@code BRK-A.US}
+ * → {@code BRK-A__DOT__US}），不加 {@code us_stock_} 前缀。采集写库后通过
+ * {@link #triggerUsStocksFullSync()} 触发全量同步；{@code isSyncing()} 为 true 时跳过，
+ * 避免与启动、定时任务重叠。
  */
 @Slf4j
 @Component
@@ -40,6 +46,7 @@ public class OnExchangeMeiliSyncCoordinator {
     static final String STOCK_INDEX = "stocks";
     static final String INDEX_INDEX = "indices";
     static final String ETF_INDEX = "etfs";
+    static final String US_STOCK_INDEX = "us_stocks";
 
     private static final int SYNC_BATCH_SIZE = 500;
 
@@ -57,26 +64,30 @@ public class OnExchangeMeiliSyncCoordinator {
     private final StockInfoDao stockInfoDao;
     private final IndexInfoDao indexInfoDao;
     private final EtfInfoDao etfInfoDao;
+    private final UsStockInfoDao usStockInfoDao;
     private final JdbcTemplate jdbcTemplate;
 
     private volatile MeiliSearchDataSyncService stockSyncService;
     private volatile MeiliSearchDataSyncService indexSyncService;
     private volatile MeiliSearchDataSyncService etfSyncService;
+    private volatile MeiliSearchDataSyncService usStockSyncService;
 
     public OnExchangeMeiliSyncCoordinator(MeiliClientProvider meiliClientProvider,
                                           StockInfoDao stockInfoDao,
                                           IndexInfoDao indexInfoDao,
                                           EtfInfoDao etfInfoDao,
+                                          UsStockInfoDao usStockInfoDao,
                                           JdbcTemplate jdbcTemplate) {
         this.meiliClientProvider = meiliClientProvider;
         this.stockInfoDao = stockInfoDao;
         this.indexInfoDao = indexInfoDao;
         this.etfInfoDao = etfInfoDao;
+        this.usStockInfoDao = usStockInfoDao;
         this.jdbcTemplate = jdbcTemplate;
     }
 
     /**
-     * 应用就绪后初始化三个索引，并在开启自动同步时触发全量同步。
+     * 应用就绪后初始化境内三个索引；美股信息表存在时再初始化 {@code us_stocks}。
      * 索引初始化与同步各自隔离，单个索引失败不影响其它索引。
      */
     @EventListener(ApplicationReadyEvent.class)
@@ -87,6 +98,9 @@ public class OnExchangeMeiliSyncCoordinator {
         }
         checkTiingoTables();
         initializeIndices();
+        if (usStockInfoTableExists()) {
+            initializeUsStocksIndex();
+        }
         if (!meiliClientProvider.autoSyncEnabled()) {
             log.info("MeiliSearch 自动同步已禁用，跳过启动全量同步");
             return;
@@ -94,6 +108,7 @@ public class OnExchangeMeiliSyncCoordinator {
         triggerStockFullSync();
         triggerIndexFullSync();
         triggerEtfFullSync();
+        triggerUsStocksFullSync();
     }
 
     private void initializeIndices() {
@@ -134,7 +149,7 @@ public class OnExchangeMeiliSyncCoordinator {
     }
 
     /**
-     * 初始化单个索引；成功时创建对应的同步服务，失败返回 null。
+     * 初始化单个境内索引；成功时创建对应的同步服务，失败返回 null。
      * 注意：initializeIndex() 现在按旧主键 ts_code 建索引（为旧服务回滚安全），
      * 新主键 id 由同步组件在数据拉取成功后自行迁移。
      */
@@ -150,8 +165,34 @@ public class OnExchangeMeiliSyncCoordinator {
     }
 
     /**
-     * 预检 Tiingo 六张新表是否存在。
-     * 本轮不执行 Tiingo 同步，缺表只记录日志；建表与抓取写入属于需求 10。
+     * 美股 {@code us_stocks} 必须按主键 {@code id} 建索引，不能走 {@code initializeIndex()}。
+     * 采集写库后触发同步时若启动阶段尚未建索引，这里会补一次初始化。
+     */
+    private synchronized void initializeUsStocksIndex() {
+        if (usStockSyncService != null) {
+            return;
+        }
+        try {
+            Client client = meiliClientProvider.getClient();
+            MeiliSearchIndexManager usStockIndexManager = new MeiliSearchIndexManager(
+                    client,
+                    US_STOCK_INDEX,
+                    new String[]{"name", "ticker", "ts_code", "symbol"},
+                    new String[]{"exchange_code", "asset_type", "is_active"},
+                    new String[]{"name", "ts_code"});
+            if (!usStockIndexManager.initializeIndexWithPrimaryKey("id")) {
+                log.error("MeiliSearch {} 索引初始化失败", US_STOCK_INDEX);
+                return;
+            }
+            log.info("MeiliSearch {} 索引初始化成功", US_STOCK_INDEX);
+            usStockSyncService = new MeiliSearchDataSyncService(client, US_STOCK_INDEX, SYNC_BATCH_SIZE);
+        } catch (Exception e) {
+            log.error("初始化 MeiliSearch {} 索引失败: {}", US_STOCK_INDEX, e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 预检 Tiingo 六张新表是否存在。缺表只记录日志，不影响境内三个索引。
      */
     void checkTiingoTables() {
         List<String> missingTables = new ArrayList<>();
@@ -171,8 +212,18 @@ public class OnExchangeMeiliSyncCoordinator {
         if (missingTables.isEmpty()) {
             log.info("Tiingo 六张新表均已建表: {}", String.join(", ", TIINGO_TABLES));
         } else {
-            log.info("Tiingo 表尚未建表，跳过对应同步（本轮不执行 Tiingo 抓取与同步）: {}",
-                    String.join(", ", missingTables));
+            log.info("Tiingo 表尚未建表，跳过对应同步: {}", String.join(", ", missingTables));
+        }
+    }
+
+    boolean usStockInfoTableExists() {
+        try {
+            String existingTable = jdbcTemplate.queryForObject(
+                    "SELECT to_regclass('public.alphafrog_us_stock_info')", String.class);
+            return existingTable != null;
+        } catch (Exception e) {
+            log.warn("美股信息表存在性预检失败: {}", e.getMessage());
+            return false;
         }
     }
 
@@ -229,6 +280,46 @@ public class OnExchangeMeiliSyncCoordinator {
         }
     }
 
+    /**
+     * 触发 {@code us_stocks} 全量同步。正在同步、Meili 未启用或索引不可用时返回 false。
+     * 采集写库后的 RPC 与启动、定时任务共用本方法，内部用 {@code isSyncing()} 避免重叠。
+     */
+    public record SyncTriggerResult(boolean accepted, String reason) {
+    }
+
+    public boolean triggerUsStocksFullSync() {
+        return triggerUsStocksFullSyncDetailed().accepted();
+    }
+
+    public SyncTriggerResult triggerUsStocksFullSyncDetailed() {
+        if (!meiliClientProvider.enabled()) {
+            return new SyncTriggerResult(false, "meili is not enabled");
+        }
+        if (usStockSyncService == null) {
+            initializeUsStocksIndex();
+        }
+        MeiliSearchDataSyncService syncService = usStockSyncService;
+        if (syncService == null) {
+            return new SyncTriggerResult(false, "us_stocks index is unavailable");
+        }
+        if (syncService.isSyncing()) {
+            return new SyncTriggerResult(false, "us_stocks sync is already running");
+        }
+        try {
+            int totalCount = usStockInfoDao.getCount();
+            MeiliSearchDataSyncService.FetchFunction<UsStockInfo> fetchFunction =
+                    (offset, limit) -> usStockInfoDao.getAll(offset, limit);
+            syncService.asyncFullSync(fetchFunction,
+                            OnExchangeMeiliSyncCoordinator::convertUsStockToMeiliDocument, totalCount)
+                    .thenAccept(result -> logSyncResult(US_STOCK_INDEX, result));
+            return new SyncTriggerResult(true, "");
+        } catch (Exception e) {
+            log.error("[{}] 触发全量同步失败: {}", US_STOCK_INDEX, e.getMessage(), e);
+            String message = e.getMessage() == null ? "us_stocks sync failed" : e.getMessage();
+            return new SyncTriggerResult(false, message);
+        }
+    }
+
     private void logSyncResult(String indexName, MeiliSearchDataSyncService.SyncResult result) {
         if (result.isSuccess()) {
             log.info("[{}] MeiliSearch 同步完成: {}", indexName, result.getMessage());
@@ -264,8 +355,21 @@ public class OnExchangeMeiliSyncCoordinator {
         triggerEtfFullSync();
     }
 
+    @Scheduled(cron = "${advanced.meili-sync-cron-us-stocks:0 15 3 * * ?}")
+    public void scheduledUsStocksFullSync() {
+        if (!isScheduledSyncEnabled()) {
+            return;
+        }
+        log.info("[{}] 定时同步任务触发", US_STOCK_INDEX);
+        triggerUsStocksFullSync();
+    }
+
     private boolean isScheduledSyncEnabled() {
         return meiliClientProvider.enabled() && meiliClientProvider.autoSyncEnabled();
+    }
+
+    void setUsStockSyncService(MeiliSearchDataSyncService usStockSyncService) {
+        this.usStockSyncService = usStockSyncService;
     }
 
     // ========== 文档转换（字段与旧实现一致，新增 id 并保留原始 ts_code） ==========
@@ -312,6 +416,25 @@ public class OnExchangeMeiliSyncCoordinator {
         doc.put("index_name", etf.getIndexName());
         doc.put("mgr_name", etf.getMgrName());
         doc.put("list_status", etf.getListStatus());
+        return doc;
+    }
+
+    /**
+     * 美股文档主键只用 {@code toMeiliDotId}：{@code BRK-A.US} → {@code BRK-A__DOT__US}，
+     * 不加 {@code us_stock_} 前缀；原始 {@code ts_code} 作为普通属性保留。
+     */
+    static Map<String, Object> convertUsStockToMeiliDocument(UsStockInfo stock) {
+        Map<String, Object> doc = new HashMap<>();
+        doc.put("id", MeiliSearchDataSyncService.toMeiliDotId(stock.getTsCode()));
+        doc.put("ts_code", stock.getTsCode());
+        doc.put("ticker", stock.getTicker());
+        doc.put("symbol", stock.getTicker());
+        doc.put("name", stock.getName());
+        doc.put("exchange_code", stock.getExchangeCode());
+        doc.put("asset_type", stock.getAssetType());
+        doc.put("is_active", stock.getIsActive());
+        doc.put("price_currency", stock.getPriceCurrency());
+        doc.put("description", stock.getDescription());
         return doc;
     }
 

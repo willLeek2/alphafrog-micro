@@ -314,6 +314,16 @@ public class MeiliSearchIndexManager {
     }
 
     /**
+     * 按指定主键创建或对齐索引，再写入可搜索/可过滤/可排序字段。
+     * 美股 {@code us_stocks} 与美国基金 {@code us_funds} 必须走这里，主键固定为 {@code id}，
+     * 不能走 {@link #initializeIndex()}（默认 {@code ts_code} 主键）。
+     */
+    public boolean initializeIndexWithPrimaryKey(String primaryKey) {
+        ensurePrimaryKey(primaryKey);
+        return configureIndex();
+    }
+
+    /**
      * 获取索引统计信息
      */
     public Map<String, Object> getStats() {

@@ -380,6 +380,10 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
         return timeout != null ? timeout : 1800;
     }
     
+    public String getLaneTrafficScopeId() {
+        return laneTrafficScopeId;
+    }
+
     /**
      * 手动触发重新加载（外部调用）
      */

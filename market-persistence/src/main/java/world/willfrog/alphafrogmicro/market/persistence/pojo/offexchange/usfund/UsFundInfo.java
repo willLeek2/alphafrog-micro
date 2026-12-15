@@ -11,9 +11,10 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.LocalDate;
+
 /**
- * 美国场内基金基础信息（Tiingo 语义）。
- * 本轮只定义实体，建表 SQL 与写入逻辑由需求 10 提供。
+ * 美国场外共同基金基础档案。asset_type 固定 Mutual Fund。
  */
 @Getter
 @Setter
@@ -21,7 +22,8 @@ import lombok.Setter;
 @Entity
 @Table(name = "alphafrog_us_fund_info",
         uniqueConstraints = {
-                @UniqueConstraint(columnNames = {"ts_code"})
+                @UniqueConstraint(columnNames = {"ts_code"}),
+                @UniqueConstraint(columnNames = {"ticker"})
         })
 public class UsFundInfo {
 
@@ -33,21 +35,36 @@ public class UsFundInfo {
     @Column(name = "ts_code", nullable = false)
     String tsCode;
 
+    @Column(name = "ticker", nullable = false)
+    String ticker;
+
+    @Column(name = "perma_ticker")
+    String permaTicker;
+
+    @Column(name = "open_figi")
+    String openFigi;
+
     @Column(name = "name")
     String name;
 
-    @Column(name = "fund_type")
-    String fundType;
+    @Column(name = "exchange_code")
+    String exchangeCode;
 
-    @Column(name = "currency")
-    String currency;
+    @Column(name = "asset_type")
+    String assetType;
 
-    @Column(name = "exchange")
-    String exchange;
+    @Column(name = "price_currency")
+    String priceCurrency;
+
+    @Column(name = "description", columnDefinition = "TEXT")
+    String description;
+
+    @Column(name = "start_date")
+    LocalDate startDate;
+
+    @Column(name = "end_date")
+    LocalDate endDate;
 
     @Column(name = "is_active")
     Boolean isActive;
-
-    @Column(name = "extended", columnDefinition = "JSONB")
-    String extended;
 }

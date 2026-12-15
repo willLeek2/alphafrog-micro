@@ -11,10 +11,15 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.support.AmqpHeaders;
 import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.stereotype.Service;
+import com.alibaba.ttl.threadpool.TtlExecutors;
+import org.springframework.beans.factory.annotation.Value;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.DomesticFetchRabbitConfig;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagAnnouncementFetchJob;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagResearchReportFetchJob;
+import world.willfrog.alphafrogmicro.domestic.fetch.tiingo.FetchLaneScope;
+import world.willfrog.alphafrogmicro.domestic.fetch.tiingo.TiingoFetchParams;
+import world.willfrog.alphafrogmicro.domestic.fetch.tiingo.TiingoUsMarketFetchJob;
 import world.willfrog.alphafrogmicro.domestic.idl.*;
 
 import java.util.List;
@@ -41,9 +46,13 @@ public class FetchTopicConsumer {
     private final DomesticTradeCalendarFetchService domesticTradeCalendarFetchService;
     private final RagAnnouncementFetchJob annJob;
     private final RagResearchReportFetchJob reportJob;
+    private final TiingoUsMarketFetchJob tiingoUsMarketFetchJob;
     private final RabbitTemplate rabbitTemplate;
     private final FetchTaskParamResolver paramResolver;
     private final TushareRequestTraceService traceService;
+
+    @Value("${AF_LANE_TRAFFIC_SCOPE_ID:}")
+    private String trafficScopeId;
 
     // 异步任务执行线程池
     private ExecutorService taskExecutor;
@@ -56,6 +65,7 @@ public class FetchTopicConsumer {
                               DomesticTradeCalendarFetchService domesticTradeCalendarFetchService,
                               RagAnnouncementFetchJob annJob,
                               RagResearchReportFetchJob reportJob,
+                              TiingoUsMarketFetchJob tiingoUsMarketFetchJob,
                               RabbitTemplate rabbitTemplate,
                               FetchTaskParamResolver paramResolver,
                               TushareRequestTraceService traceService) {
@@ -65,6 +75,7 @@ public class FetchTopicConsumer {
         this.domesticTradeCalendarFetchService = domesticTradeCalendarFetchService;
         this.annJob = annJob;
         this.reportJob = reportJob;
+        this.tiingoUsMarketFetchJob = tiingoUsMarketFetchJob;
         this.rabbitTemplate = rabbitTemplate;
         this.paramResolver = paramResolver;
         this.traceService = traceService;
@@ -73,7 +84,7 @@ public class FetchTopicConsumer {
     @PostConstruct
     public void init() {
         // 创建线程池：核心线程数 2，最大线程数 4，队列容量 100
-        this.taskExecutor = new ThreadPoolExecutor(
+        ThreadPoolExecutor raw = new ThreadPoolExecutor(
                 2, 4, 60, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<>(100),
                 new ThreadFactory() {
@@ -85,6 +96,8 @@ public class FetchTopicConsumer {
                 },
                 new ThreadPoolExecutor.CallerRunsPolicy()
         );
+        ExecutorService ttl = TtlExecutors.getTtlExecutorService(raw);
+        this.taskExecutor = ttl == null ? raw : ttl;
         log.info("Fetch task executor initialized");
     }
 
@@ -885,6 +898,24 @@ public class FetchTopicConsumer {
                     result = reportJob.fetchRange(str(p, "start_date"), str(p, "end_date"), industries, offsetParam, pageLimit);
                     break;
                 }
+
+                case "tiingo_us_window1":
+                    if (taskSubType == 1) {
+                        result = FetchLaneScope.call(trafficScopeId,
+                                () -> tiingoUsMarketFetchJob.runWindow1(TiingoFetchParams.from(p)));
+                    } else {
+                        result = -1;
+                    }
+                    break;
+
+                case "tiingo_us_window2":
+                    if (taskSubType == 1) {
+                        result = FetchLaneScope.call(trafficScopeId,
+                                () -> tiingoUsMarketFetchJob.runWindow2(TiingoFetchParams.from(p)));
+                    } else {
+                        result = -1;
+                    }
+                    break;
 
                 default:
                     result = -2;

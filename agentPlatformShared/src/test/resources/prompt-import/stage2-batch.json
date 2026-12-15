@@ -1,6 +1,6 @@
 {
   "baselineCommit" : "c241f5c0f2f04ab021faac354af274368543c039",
-  "memberCount" : 115,
+  "memberCount" : 117,
   "items" : [
     {
       "operation" : "CreatePrompt",
@@ -905,13 +905,13 @@
       "request" : {
         "name" : "tool.capability.searchAssetInfo",
         "initialVersion" : {
-          "body" : "统一搜索股票、ETF、指数和场外基金；ETF 筛选使用 assetTypes=etf，场外基金使用 assetTypes=off_exchange_fund。",
+          "body" : "统一搜索股票、ETF、指数、场外基金、美股和美国基金；ETF 筛选使用 assetTypes=etf，场外基金使用 assetTypes=off_exchange_fund，美股使用 us_stock 或 marketScope=us。",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_CAPABILITY",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "d3b461c606e52f2a2de9078e55e249bf1549d6d2038833267ae7370800e534b8"
+            "sourceSha256" : "e3b22e7ff2d92b9b9dd937bf5be0e7e7ed534f2a6dc06b89eafde63c701a8a5a"
           }
         }
       }
@@ -956,13 +956,13 @@
       "request" : {
         "name" : "tool.capability.getExchangeAssetDaily",
         "initialVersion" : {
-          "body" : "查询股票、ETF 或指数等场内资产日线数据。",
+          "body" : "查询股票、ETF、指数、美股、外汇或加密货币等场内资产日线数据。",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_CAPABILITY",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "74cfa59bd3bd939f40a1c9b33fdc028f4dad5f51f6e08fa04cc75dc33e061cde"
+            "sourceSha256" : "f22eaaa2dcbcf7abc0aecbf3df0377b88d243e56d86c18031c218a3988ff40de"
           }
         }
       }
@@ -980,6 +980,23 @@
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
             "sourceSha256" : "3eb55dcac699d25b5859b671ee6c82fb0edec7999fd01a364bd430b96af25b6b"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.capability.getUsMarketNews",
+      "request" : {
+        "name" : "tool.capability.getUsMarketNews",
+        "initialVersion" : {
+          "body" : "按股票代码或主题标签查询本地已入库的英文美股新闻。",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_CAPABILITY",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "4e61529248e804287d538f52db162adde225018dc3f048e9296398794566b07e"
           }
         }
       }
@@ -1398,13 +1415,13 @@
       "request" : {
         "name" : "tool.description.getExchangeAssetDaily",
         "initialVersion" : {
-          "body" : "查询场内资产日线（股票/ETF/指数）；simple 模式批量由本工具内部按现有拆批逻辑拆开，不要先调用限额查询工具。也支持 mode=advanced，advanced 要求 advancedQuery.asset_type=stock，通过 advancedQuery.conditions 指定指数成分或申万二级/三级行业成分，批量拉取成分股的日线数据。simple 模式继续使用 tsCode + assetType + startDate + endDate。\n",
+          "body" : "查询场内资产日线（股票/ETF/指数/美股/外汇/加密）；simple 模式批量由本工具内部按现有拆批逻辑拆开，不要先调用限额查询工具。searchAssetInfo 结果 assetType=stock 且 ts_code 以 .US 结尾时，必须传 assetType=us_stock。us_stock 的 priceMode 可空、raw_ohlc 或 adjusted；raw_ohlc（默认）四价为未复权，adjusted 时四价为 CRSP 复权价，两种模式都返回 adj_close、div_cash、split_factor。fx/crypto 分别走外汇与加密日线。也支持 mode=advanced，advanced 要求 advancedQuery.asset_type=stock，通过 advancedQuery.conditions 指定指数成分或申万二级/三级行业成分，批量拉取成分股的日线数据。simple 模式继续使用 tsCode + assetType + startDate + endDate。\n",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_DESCRIPTION",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "7ad800e35222da1c71d628ad555a5abd663bd74b5d83d022ed48c2f89fbff9b3"
+            "sourceSha256" : "ab2c9f572f54f77f26d7a26335e1dda35ec217395cc214101779d5e70b316ae8"
           }
         }
       }
@@ -1483,13 +1500,13 @@
       "request" : {
         "name" : "tool.description.getOffExchangeAssetDaily",
         "initialVersion" : {
-          "body" : "查询场外基金净值序列。参数要求：tsCode 为基金代码；startDate/endDate 为 YYYYMMDD。不用于 ETF 场内日线回测。\n返回字段：nav_date（净值日期）、unit_nav（单位净值）、accum_nav（累计净值，未披露时为 null）、adj_nav（复权净值）。默认返回前 20 行预览；需要整段净值序列做区间收益等指标计算时，传 includeDataset=true，整段序列将写入数据集并返回 dataset_id（供后续分析复用），不传或 false 保持轻量预览。返回与数据集行序不保证，需要顺序时自行按 nav_date 排序。\n",
+          "body" : "查询场外基金净值序列。参数要求：tsCode 为基金代码；startDate/endDate 为 YYYYMMDD。以 .US 结尾的代码走美国共同基金，日期按美东零点解释，返回 unit_nav 与 adj_nav。不用于 ETF 场内日线回测。\n返回字段：nav_date（净值日期）、unit_nav（单位净值）、accum_nav（累计净值，未披露时为 null）、adj_nav（复权净值）。默认返回前 20 行预览；需要整段净值序列做区间收益等指标计算时，传 includeDataset=true，整段序列将写入数据集并返回 dataset_id（供后续分析复用），不传或 false 保持轻量预览。返回与数据集行序不保证，需要顺序时自行按 nav_date 排序。\n",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_DESCRIPTION",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "bbd80b40fa27a619ad2901a603925d1549ec7253f3e0a72e5400d08be075b2b1"
+            "sourceSha256" : "2a16d15b9a044993b7c2259d476a710bce30aa04e1c6d7eff964f2ac9e7fe569"
           }
         }
       }
@@ -1568,13 +1585,30 @@
       "request" : {
         "name" : "tool.description.getTradingDaysSummary",
         "initialVersion" : {
-          "body" : "查询A股交易日区间概览。参数要求：startDate/endDate 必须严格使用 YYYYMMDD；exchange 支持 SSE/SZSE/BSE，可选，默认 SSE。返回 trading_days_count、first_trading_date、last_trading_date；first_trading_date/last_trading_date 是毫秒时间戳（与行情数据一致），区间无交易日时为 0。涉及交易日数量、首个交易日、最后交易日时禁止猜测，必须调用本工具。\n",
+          "body" : "查询交易日区间概览。参数要求：startDate/endDate 必须严格使用 YYYYMMDD；exchange 支持 SSE/SZSE/BSE 与 NYSE/NASDAQ，可选，默认 SSE。NYSE/NASDAQ 的 yyyyMMdd 按 America/New_York 零点转毫秒。返回 trading_days_count、first_trading_date、last_trading_date；first_trading_date/last_trading_date 是毫秒时间戳（与行情数据一致），区间无交易日时为 0。涉及交易日数量、首个交易日、最后交易日时禁止猜测，必须调用本工具。\n",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_DESCRIPTION",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "2c139575365c4cc4ae3b24235e3dd78bd0d77f4ade4c7dbc92cbeeeb5b030a08"
+            "sourceSha256" : "eded254810786d0d2afcf6bc5aa1d460fe200074ae333956a46597b95a48e753"
+          }
+        }
+      }
+    },
+    {
+      "operation" : "CreatePrompt",
+      "key" : "tool.description.getUsMarketNews",
+      "request" : {
+        "name" : "tool.description.getUsMarketNews",
+        "initialVersion" : {
+          "body" : "查询本地已入库的英文美股新闻。只查 alphafrog_us_market_news，不走 Exa/Perplexity，也不向 Tiingo 发在线请求。tickers 与 tags 至少填一项。ticker 可写 AAPL 或 AAPL.US（连字符如 BRK-A.US）；tags 大小写不敏感。startDate/endDate 为 YYYYMMDD 或 ISO-8601，按 UTC 自然日解释：起始为零点，结束含当天最后一纳秒。limit 默认 20、最大 100。\n",
+          "bodyType" : "PROMPT_BODY_FIXED",
+          "purpose" : "TOOL_DESCRIPTION",
+          "importOrigin" : {
+            "sourceName" : "alphafrog-micro",
+            "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
+            "sourceSha256" : "7f83c188c8efa66638ad5c9c1ded71a67a1f18d7c77b9e2b411ac38da8d9c80c"
           }
         }
       }
@@ -1585,13 +1619,13 @@
       "request" : {
         "name" : "tool.description.isTradingDay",
         "initialVersion" : {
-          "body" : "查询单个或多个日期是否为A股交易日。参数要求：date 支持单个 YYYYMMDD、| 分隔的多个 YYYYMMDD 或 JSON 数组；多个日期由本工具内部按现有拆批逻辑拆开，不要先调用限额查询工具；exchange 支持 SSE/SZSE/BSE，可选，默认 SSE。单日返回 is_trading_day 和 calendar_record_found；批量返回 data.mode=batch、data.results、success_count、failure_count。涉及某日是否交易日时禁止猜测，必须调用本工具。\n",
+          "body" : "查询单个或多个日期是否为交易日。参数要求：date 支持单个 YYYYMMDD、| 分隔的多个 YYYYMMDD 或 JSON 数组；多个日期由本工具内部按现有拆批逻辑拆开，不要先调用限额查询工具；exchange 支持 SSE/SZSE/BSE 与 NYSE/NASDAQ，可选，默认 SSE。NYSE/NASDAQ 的 yyyyMMdd 按 America/New_York 零点转毫秒。单日返回 is_trading_day 和 calendar_record_found；批量返回 data.mode=batch、data.results、success_count、failure_count。涉及某日是否交易日时禁止猜测，必须调用本工具。\n",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_DESCRIPTION",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "9d42bd4e5464a475a177ee4dbfc90c6d584965d9de4b0956cb87060f0553757c"
+            "sourceSha256" : "65f03cc7b565d6db0ec05b51351fb38da2908520aa22e023ac08ce77ba47ab14"
           }
         }
       }
@@ -1755,13 +1789,13 @@
       "request" : {
         "name" : "tool.description.searchAssetInfo",
         "initialVersion" : {
-          "body" : "统一搜索股票/ETF/指数/场外基金基本信息；也支持 mode=advanced。advanced 要求 advancedQuery.asset_type=stock|etf，stock 支持 index_component / sw_industry_l2_component / sw_industry_l3_component，etf 支持 has_stock。simple 模式继续使用 query + assetTypes。对 index_component 的 NONE/NONE 默认取最新公告期完整快照，单边 NONE 表示不限制该侧边界。\n",
+          "body" : "统一搜索股票/ETF/指数/场外基金/美股/美国基金基本信息；也支持 mode=advanced。advanced 要求 advancedQuery.asset_type=stock|etf，stock 支持 index_component / sw_industry_l2_component / sw_industry_l3_component，etf 支持 has_stock。simple 模式继续使用 query + assetTypes；marketScope 取值 cn|us|all|domestic（domestic 与 cn 相同）；assetTypes 可含 us_stock、us_fund、fx、crypto。fx/crypto 关键词搜索会返回明确不支持，不要当成无数据。searchAssetInfo 结果 assetType=stock 且 ts_code 以 .US 结尾时，getExchangeAssetDaily 必须传 assetType=us_stock。对 index_component 的 NONE/NONE 默认取最新公告期完整快照，单边 NONE 表示不限制该侧边界。\n",
           "bodyType" : "PROMPT_BODY_FIXED",
           "purpose" : "TOOL_DESCRIPTION",
           "importOrigin" : {
             "sourceName" : "alphafrog-micro",
             "sourceRevision" : "c241f5c0f2f04ab021faac354af274368543c039",
-            "sourceSha256" : "e0838b74d3a377cd67134e21b1c4b95e772d35d3535b01d80666d5a7d15d123b"
+            "sourceSha256" : "6aba2910d8412d7c8bb6f82d98968af3dacadf3a2e6c440b5cb4bcad2a919a53"
           }
         }
       }

@@ -134,7 +134,7 @@ public final class AgentToolRegistry {
      * 其余取值必须为 null，防止「静默缺席」与「理由泛滥」两种漂移。
      *
      * <p>{@code displayName} 是给用户看的中文短名，可为 null（扩展工具未配置时）；
-     * 内置 30 个工具全部非空，契约测试逐一冻结。</p>
+         * 内置 31 个工具全部非空，契约测试逐一冻结。</p>
      */
     public record ToolDeclaration(
             String name,
@@ -413,6 +413,10 @@ public final class AgentToolRegistry {
             weightExemptReadOnly(new ToolDeclaration("searchWeb", Domain.WEB_SEARCH, CapabilityGate.WEB_SEARCH,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "SearchTools", Set.of(Dependency.EXTERNAL_INFO, Dependency.SEARCH_BACKEND), "网页搜索")),
+            guardedReadOnly(new ToolDeclaration("getUsMarketNews", Domain.WEB_SEARCH, CapabilityGate.NONE,
+                    Compression.ELIGIBLE, null, CacheFamily.SEARCH,
+                    Set.of(ParallelGroup.SEARCH), BatchCountKeys.NONE, CanonicalSpec.NONE, "SearchTools",
+                    Set.of(Dependency.EXTERNAL_INFO), "美股英文新闻")),
             pythonSandbox(new ToolDeclaration("executePython", Domain.PYTHON_SANDBOX, CapabilityGate.CODE_INTERPRETER,
                     Compression.EXCLUDED, null, CacheFamily.NONE,
                     Set.of(), BatchCountKeys.NONE, CanonicalSpec.NONE, "PythonSandboxTools", Set.of(Dependency.SANDBOX_GATEWAY, Dependency.SANDBOX_EXECUTOR),

@@ -11,9 +11,11 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.Instant;
+import java.time.LocalDate;
+
 /**
- * 加密货币日线行情（Tiingo 语义）。
- * 本轮只定义实体，建表 SQL 与写入逻辑由需求 10 提供。
+ * 主流加密货币日线。成交量允许小数；trade_count 映射 tradesDone。
  */
 @Getter
 @Setter
@@ -33,8 +35,17 @@ public class CryptoDaily {
     @Column(name = "ts_code", nullable = false)
     String tsCode;
 
+    @Column(name = "ticker", nullable = false)
+    String ticker;
+
+    @Column(name = "base_currency")
+    String baseCurrency;
+
+    @Column(name = "quote_currency")
+    String quoteCurrency;
+
     @Column(name = "trade_date", nullable = false)
-    Long tradeDate;
+    LocalDate tradeDate;
 
     @Column(name = "open")
     Double open;
@@ -50,4 +61,16 @@ public class CryptoDaily {
 
     @Column(name = "volume")
     Double volume;
+
+    @Column(name = "volume_notional")
+    Double volumeNotional;
+
+    @Column(name = "trade_count")
+    Long tradeCount;
+
+    @Column(name = "created_at")
+    Instant createdAt;
+
+    @Column(name = "updated_at")
+    Instant updatedAt;
 }

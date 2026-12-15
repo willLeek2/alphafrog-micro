@@ -51,12 +51,15 @@ public interface FundQueryService {
 
     /**
      * 按关键词检索美国共同基金。
+     * 关键词为 {@code %} 或空串时跳过 MeiliSearch，直接按 SQL LIMIT 列出；
+     * 其它关键词先查 {@code us_funds}，引擎异常时再按 ts_code 精确回数据库。
      * 缺表时返回空列表并记 warn，不抛异常。
      */
     List<UsFundInfo> searchUsFunds(String keyword, int limit);
 
     /**
      * 按代码与净值日期范围查询美国共同基金净值。
+     * {@code startDate}/{@code endDate} 是毫秒时间戳，按 America/New_York 当日零点换成 {@code LocalDate} 再查库。
      * 缺表时返回空列表并记 warn，不抛异常。
      */
     List<UsFundNav> getUsFundNavs(String tsCode, long startDate, long endDate);

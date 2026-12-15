@@ -81,6 +81,15 @@ public class MeiliSearchDataSyncService {
         return assetPrefix + "_" + encodedCode;
     }
 
+    /**
+     * 美股 {@code us_stocks} 与美国基金 {@code us_funds} 文档主键：把 {@code ts_code} 里的 {@code .}
+     * 换成 {@code __DOT__}，保留连字符，不加资产类型前缀。
+     * 例如 {@code BRK-A.US} → {@code BRK-A__DOT__US}。
+     */
+    public static String toMeiliDotId(String tsCode) {
+        return toMeiliId("", tsCode);
+    }
+
     private static final int DEFAULT_BATCH_SIZE = 500;
     private static final int DEFAULT_THREAD_POOL_SIZE = 2;
     private static final long BATCH_SUBMIT_INTERVAL_MS = 100; // 每批提交间隔，避免打爆 MeiliSearch

@@ -50,6 +50,9 @@ class UserCapabilityResolverTest {
         assertTrue(caps.allowsTool("executePython"));
         assertTrue(caps.allowsTool("searchWeb"));
         assertEquals(10, caps.budgetFor("searchWeb"));
+        assertTrue(caps.allowsTool("getUsMarketNews"));
+        assertEquals(50, caps.budgetFor("getUsMarketNews"));
+        assertTrue(caps.allowedTools().contains("getUsMarketNews"));
         assertFalse(caps.allowCustomProvider());
         assertFalse(caps.allowDebugMode());
     }
@@ -92,6 +95,8 @@ class UserCapabilityResolverTest {
         assertFalse(caps.allowsTool("queryMarketDb"));
         assertFalse(caps.allowsTool("spawnSubAgent"));
         assertEquals(30, caps.budgetFor("searchWeb"));
+        assertTrue(caps.allowsTool("getUsMarketNews"));
+        assertEquals(30, caps.budgetFor("getUsMarketNews"));
     }
 
     @Test

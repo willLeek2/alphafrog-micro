@@ -31,7 +31,7 @@ class MarketNewsServiceTest {
     void setUp() {
         properties = new SearchLlmProperties();
         lenient().when(localConfigLoader.current()).thenReturn(Optional.empty());
-        service = new MarketNewsService(new ObjectMapper(), properties, localConfigLoader);
+        service = new MarketNewsService(new ObjectMapper(), properties, localConfigLoader, null);
     }
 
     @Test
@@ -83,7 +83,7 @@ class MarketNewsServiceTest {
         SearchLlmProperties cfg = buildMultiProfileConfig();
         lenient().when(localConfigLoader.current()).thenReturn(Optional.of(cfg));
 
-        MarketNewsService testService = new MarketNewsService(new ObjectMapper(), properties, localConfigLoader) {
+        MarketNewsService testService = new MarketNewsService(new ObjectMapper(), properties, localConfigLoader, null) {
             @Override
             MarketNewsResponse executeProfileSearch(SearchLlmProperties.MarketNewsFeature feature,
                                                     SearchLlmProperties.MarketNewsProfile profile,
@@ -117,7 +117,7 @@ class MarketNewsServiceTest {
         lenient().when(localConfigLoader.current()).thenReturn(Optional.of(cfg));
         List<String> providersUsed = new ArrayList<>();
 
-        MarketNewsService testService = new MarketNewsService(new ObjectMapper(), properties, localConfigLoader) {
+        MarketNewsService testService = new MarketNewsService(new ObjectMapper(), properties, localConfigLoader, null) {
             @Override
             MarketNewsResponse executeProfileSearch(SearchLlmProperties.MarketNewsFeature feature,
                                                     SearchLlmProperties.MarketNewsProfile profile,

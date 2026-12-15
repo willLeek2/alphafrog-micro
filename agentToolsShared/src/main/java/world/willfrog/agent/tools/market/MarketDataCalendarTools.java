@@ -6,12 +6,13 @@ import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradingDayStatusRespon
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradingDaysCountRequest;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticTradingDaysCountResponse;
 
+import java.time.ZoneId;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
-/** A 股交易日查询工具族的唯一生产实现。 */
+/** 交易日查询工具族的唯一生产实现。SSE/SZSE/BSE 用上海时区，NYSE/NASDAQ 用纽约时区。 */
 final class MarketDataCalendarTools {
 
     private final DomesticIndexService domesticIndexService;
@@ -25,9 +26,9 @@ final class MarketDataCalendarTools {
     String getTradingDaysSummary(String startDate, String endDate, String exchange) {
         String normalizedStart = support.normalizeStrictDate(startDate);
         String normalizedEnd = support.normalizeStrictDate(endDate);
-        long startMs = support.convertStrictDateToMsTimestamp(normalizedStart);
-        long endMs = support.convertStrictDateToMsTimestamp(normalizedEnd);
         String normalizedExchange = support.normalizeExchange(exchange);
+        long startMs = toCalendarMillis(normalizedStart, normalizedExchange);
+        long endMs = toCalendarMillis(normalizedEnd, normalizedExchange);
         if (startMs <= 0 || endMs <= 0 || startMs > endMs) {
             return support.fail("getTradingDaysSummary", "INVALID_ARGUMENT",
                     support.policy("marketCalendarRangeAdvice"), Map.of(
@@ -73,8 +74,8 @@ final class MarketDataCalendarTools {
 
     private String isTradingDaySingle(String date, String exchange) {
         String normalizedDate = support.normalizeStrictDate(date);
-        long dateMs = support.convertStrictDateToMsTimestamp(normalizedDate);
         String normalizedExchange = support.normalizeExchange(exchange);
+        long dateMs = toCalendarMillis(normalizedDate, normalizedExchange);
         if (dateMs <= 0) {
             return support.fail("isTradingDay", "INVALID_ARGUMENT", support.policy("marketCalendarDateAdvice"), Map.of(
                     "exchange", normalizedExchange, "date", support.nvl(date)));
@@ -123,6 +124,13 @@ final class MarketDataCalendarTools {
                 "success_count", successCount,
                 "failure_count", Math.max(0, results.size() - successCount)));
         return result;
+    }
+
+    private long toCalendarMillis(String yyyyMMdd, String exchange) {
+        if (support.isUsExchange(exchange)) {
+            return support.convertToMsTimestamp(yyyyMMdd, ZoneId.of("America/New_York"));
+        }
+        return support.convertStrictDateToMsTimestamp(yyyyMMdd);
     }
 
     private record CalendarRow(Map<String, Object> row) { }

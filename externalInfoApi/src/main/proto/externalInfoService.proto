@@ -12,6 +12,9 @@ message GetTodayMarketNewsRequest {
   repeated string languages = 3;
   string start_published_date = 4;
   string end_published_date = 5;
+  // 非空时只查本地 alphafrog_us_market_news，不走 Exa/Perplexity，不请求 Tiingo
+  repeated string tickers = 6;
+  repeated string tags = 7;
 }
 
 message MarketNewsItemMessage {

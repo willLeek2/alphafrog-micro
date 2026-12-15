@@ -15,6 +15,8 @@ import org.springframework.boot.test.context.SpringBootTest;
                 "AF_DB_MAIN_USER=alphafrog",
                 "AF_DB_MAIN_PASSWORD=alphafrog",
                 "TUSHARE_TOKEN=test-token",
+                "tiingo.token=",
+                "TIINGO_TOKEN=",
                 "alphafrog.config.nacos.enabled=false",
                 "spring.rabbitmq.listener.simple.auto-startup=false",
                 "spring.rabbitmq.listener.direct.auto-startup=false",

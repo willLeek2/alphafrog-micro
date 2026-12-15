@@ -88,6 +88,29 @@ class ExternalInfoDubboServiceImplTest {
                         && List.of("zh").equals(query.languages())
                         && "2026-02-26T00:00:00+08:00".equals(query.startPublishedDate())
                         && "2026-02-26T23:59:59+08:00".equals(query.endPublishedDate())
+                        && query.tickers().isEmpty()
+                        && query.tags().isEmpty()
+        ));
+    }
+
+    @Test
+    void getTodayMarketNews_shouldPassTickersAndTags() {
+        ExternalInfoDubboServiceImpl service = new ExternalInfoDubboServiceImpl(
+                marketNewsService, ragSearchService, webSearchOrchestrator,
+                null, null, null, null);
+        when(marketNewsService.getTodayMarketNews(org.mockito.ArgumentMatchers.any())).thenReturn(
+                new MarketNewsService.MarketNewsResult(List.of(), "", "local_us_market_news"));
+
+        service.getTodayMarketNews(GetTodayMarketNewsRequest.newBuilder()
+                .addTickers("AAPL.US")
+                .addTags("EARNINGS")
+                .setLimit(5)
+                .build());
+
+        verify(marketNewsService).getTodayMarketNews(argThat(query ->
+                List.of("AAPL.US").equals(query.tickers())
+                        && List.of("EARNINGS").equals(query.tags())
+                        && query.limit() == 5
         ));
     }
 

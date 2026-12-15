@@ -1,0 +1,39 @@
+{
+  "dataType": "tiingo_us_window2",
+  "label": "Tiingo 美东 01:15 窗口：共同基金净值、外汇、加密、新闻",
+  "description": "拉取共同基金净值、白名单外汇与加密日线、英文新闻分页，接口可用时拉取公司行为",
+  "serviceModule": "tiingoUsMarketFetchJob",
+  "taskVariants": [
+    {
+      "subType": 1,
+      "label": "当天增量与历史回补",
+      "description": "执行窗口二：基金净值、外汇、加密、新闻与可选公司行为",
+      "requiredParams": [],
+      "optionalParams": ["start_date", "end_date", "ts_code"],
+      "paramDefs": {
+        "start_date": {
+          "label": "开始日期",
+          "description": "可选，覆盖单只标的回补起始日，格式 yyyy-MM-dd",
+          "type": "string",
+          "format": "yyyy-MM-dd",
+          "default": null
+        },
+        "end_date": {
+          "label": "结束日期",
+          "description": "可选，覆盖单只标的回补结束日，格式 yyyy-MM-dd",
+          "type": "string",
+          "format": "yyyy-MM-dd",
+          "default": null
+        },
+        "ts_code": {
+          "label": "标的代码",
+          "description": "可选，只处理一只基金或外汇/加密代码",
+          "type": "string",
+          "default": null
+        }
+      },
+      "specialFlags": []
+    }
+  ],
+  "taskSetVariants": []
+}

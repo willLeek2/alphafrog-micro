@@ -2,6 +2,8 @@ package world.willfrog.agent.platform.prompt;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import java.math.BigInteger;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -11,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import org.springframework.context.annotation.Import;
 import org.springframework.stereotype.Component;
+import world.willfrog.agent.platform.service.ToolDescriptionTexts;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.experiment.ExperimentRunContextFactory;
@@ -47,6 +50,16 @@ public final class AgentPromptTextReader {
         this.runs = runs;
         this.json = json;
         this.reader = reader;
+    }
+
+    @PostConstruct
+    void registerHostedReader() {
+        ToolDescriptionTexts.attachHostedReader(this);
+    }
+
+    @PreDestroy
+    void unregisterHostedReader() {
+        ToolDescriptionTexts.detachHostedReader(this);
     }
 
     public RootPrompts current() {

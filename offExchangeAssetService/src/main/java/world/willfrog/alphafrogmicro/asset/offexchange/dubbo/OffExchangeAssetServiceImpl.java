@@ -18,13 +18,19 @@ import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundPortfolioResponse
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchItem;
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchRequest;
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.FundSearchResponse;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyncRequest;
+import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyncResponse;
+import world.willfrog.alphafrogmicro.asset.offexchange.meili.OffExchangeMeiliSyncCoordinator;
 import world.willfrog.alphafrogmicro.asset.offexchange.query.FundQueryService;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundNav;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundPortfolio;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundNav;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
+import world.willfrog.alphafrogmicro.market.persistence.tiingo.TiingoTsCodeNormalizer;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
@@ -32,7 +38,7 @@ import java.util.function.DoubleConsumer;
 import java.util.function.LongConsumer;
 
 /**
- * 场外资产新契约 {@code OffExchangeAssetService} 的实现（5 个 RPC）。
+ * 场外资产新契约 {@code OffExchangeAssetService} 的实现（查询 RPC 加 us_funds 同步触发）。
  *
  * 业务逻辑全部在 {@link FundQueryService}，这里只做「proto 请求 → 领域服务 → proto 响应」的映射。
  * marketScope 取值 cn / us / all，空值按 cn：
@@ -41,6 +47,7 @@ import java.util.function.LongConsumer;
  * - proto 里 optional 的数值/字符串字段逐个判空后再赋值，避免 null 自动拆箱抛空指针（缺陷 2）。
  *
  * 异常处理与旧实现一致：DAO 异常记 error 日志并返回空响应，不把异常抛给调用方。
+ * 美国共同基金持仓没有数据：getFundPortfolio 在 marketScope=us 时返回空列表，不报错。
  */
 @DubboService
 @Service
@@ -50,14 +57,18 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
     private static final String MARKET_SCOPE_CN = "cn";
     private static final String MARKET_SCOPE_US = "us";
     private static final String MARKET_SCOPE_ALL = "all";
+    private static final String US_FUND_TYPE = "Mutual Fund";
 
     /** 检索固定取 100 条，与旧基金检索一致 */
     private static final int SEARCH_LIMIT = 100;
 
     private final FundQueryService fundQueryService;
+    private final OffExchangeMeiliSyncCoordinator meiliSyncCoordinator;
 
-    public OffExchangeAssetServiceImpl(FundQueryService fundQueryService) {
+    public OffExchangeAssetServiceImpl(FundQueryService fundQueryService,
+                                       OffExchangeMeiliSyncCoordinator meiliSyncCoordinator) {
         this.fundQueryService = fundQueryService;
+        this.meiliSyncCoordinator = meiliSyncCoordinator;
     }
 
     @Override
@@ -67,6 +78,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
             return FundInfoResponse.newBuilder().build();
         }
         String marketScope = normalizeMarketScope(request.getMarketScope());
+        String usTsCode = normalizeUsFundTsCode(tsCode, marketScope);
         try {
             FundInfoResponse.Builder response = FundInfoResponse.newBuilder();
             if (!MARKET_SCOPE_US.equals(marketScope)) {
@@ -80,7 +92,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
                 }
             }
             if (!MARKET_SCOPE_CN.equals(marketScope)) {
-                List<UsFundInfo> usFunds = fundQueryService.findUsFundInfoByTsCode(tsCode);
+                List<UsFundInfo> usFunds = fundQueryService.findUsFundInfoByTsCode(usTsCode);
                 if (usFunds != null) {
                     for (UsFundInfo fund : usFunds) {
                         if (fund != null) {
@@ -117,7 +129,8 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
                 }
             }
             if (!MARKET_SCOPE_CN.equals(marketScope)) {
-                List<UsFundInfo> usFunds = fundQueryService.searchUsFunds(query, SEARCH_LIMIT);
+                List<UsFundInfo> usFunds = fundQueryService.searchUsFunds(
+                        normalizeUsFundSearchQuery(query), SEARCH_LIMIT);
                 if (usFunds != null) {
                     for (UsFundInfo fund : usFunds) {
                         if (fund != null) {
@@ -143,6 +156,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         long startDate = request.getStartDateTimestamp();
         long endDate = request.getEndDateTimestamp();
         String marketScope = normalizeMarketScope(request.getMarketScope());
+        String usTsCode = normalizeUsFundTsCode(tsCode, marketScope);
         try {
             FundNavsResponse.Builder response = FundNavsResponse.newBuilder();
             if (!MARKET_SCOPE_US.equals(marketScope)) {
@@ -156,7 +170,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
                 }
             }
             if (!MARKET_SCOPE_CN.equals(marketScope)) {
-                List<UsFundNav> usNavs = fundQueryService.getUsFundNavs(tsCode, startDate, endDate);
+                List<UsFundNav> usNavs = fundQueryService.getUsFundNavs(usTsCode, startDate, endDate);
                 if (usNavs != null) {
                     for (UsFundNav nav : usNavs) {
                         if (nav != null) {
@@ -233,6 +247,23 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         }
     }
 
+    @Override
+    public TriggerSearchIndexSyncResponse triggerUsFundsIndexSync(TriggerSearchIndexSyncRequest request) {
+        try {
+            OffExchangeMeiliSyncCoordinator.TriggerResult result = meiliSyncCoordinator.triggerUsFundsFullSync();
+            return TriggerSearchIndexSyncResponse.newBuilder()
+                    .setAccepted(result.isAccepted())
+                    .setReason(result.reason())
+                    .build();
+        } catch (Exception e) {
+            log.error("Error occurred while triggering us_funds index sync", e);
+            return TriggerSearchIndexSyncResponse.newBuilder()
+                    .setAccepted(false)
+                    .setReason(e.getMessage() == null ? "触发全量同步失败" : e.getMessage())
+                    .build();
+        }
+    }
+
     // ========== 实体 → proto 映射 ==========
 
     private FundInfoItem toFundInfoItem(FundInfo fund) {
@@ -271,9 +302,9 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
                 .setTsCode(nullToEmpty(fund.getTsCode()))
                 .setName(nullToEmpty(fund.getName()))
                 .setMarket(MARKET_SCOPE_US);
-        setStringIfPresent(item::setFundType, fund.getFundType());
-        setStringIfPresent(item::setCurrency, fund.getCurrency());
-        setStringIfPresent(item::setExchange, fund.getExchange());
+        setStringIfPresent(item::setFundType, resolveUsFundType(fund.getAssetType()));
+        setStringIfPresent(item::setCurrency, fund.getPriceCurrency());
+        setStringIfPresent(item::setExchange, fund.getExchangeCode());
         return item.build();
     }
 
@@ -292,7 +323,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         FundSearchItem.Builder item = FundSearchItem.newBuilder()
                 .setTsCode(nullToEmpty(fund.getTsCode()))
                 .setName(nullToEmpty(fund.getName()));
-        setStringIfPresent(item::setFundType, fund.getFundType());
+        setStringIfPresent(item::setFundType, resolveUsFundType(fund.getAssetType()));
         return item.build();
     }
 
@@ -314,9 +345,20 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
     private FundNavItem toUsFundNavItem(UsFundNav nav) {
         FundNavItem.Builder item = FundNavItem.newBuilder()
                 .setTsCode(nullToEmpty(nav.getTsCode()));
-        setLongIfPresent(item::setNavDate, nav.getNavDate());
+        LocalDate navDate = nav.getNavDate();
+        if (navDate != null) {
+            item.setNavDate(MarketDateMillis.toNewYorkEpochMilli(navDate));
+        }
         setDoubleIfPresent(item::setUnitNav, nav.getUnitNav());
+        setDoubleIfPresent(item::setAdjNav, nav.getAdjNav());
         return item.build();
+    }
+
+    private String resolveUsFundType(String assetType) {
+        if (assetType == null || assetType.isBlank()) {
+            return US_FUND_TYPE;
+        }
+        return assetType;
     }
 
     private FundPortfolioItem toFundPortfolioItem(FundPortfolio portfolio) {
@@ -333,6 +375,30 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
     }
 
     // ========== 归一化与空值工具 ==========
+
+    private String normalizeUsFundTsCode(String tsCode, String marketScope) {
+        String trimmed = trimToEmpty(tsCode);
+        if (trimmed.isEmpty()) {
+            return trimmed;
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (MARKET_SCOPE_US.equals(marketScope) || upper.endsWith(".US")) {
+            return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
+        }
+        return trimmed;
+    }
+
+    private String normalizeUsFundSearchQuery(String query) {
+        String trimmed = trimToEmpty(query);
+        if (trimmed.isEmpty() || trimmed.contains(" ")) {
+            return trimmed;
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (upper.endsWith(".US") || upper.contains(".") || upper.contains("-")) {
+            return TiingoTsCodeNormalizer.normalizeUsEquity(trimmed);
+        }
+        return trimmed;
+    }
 
     private String normalizeMarketScope(String marketScope) {
         String normalized = trimToEmpty(marketScope).toLowerCase(Locale.ROOT);
