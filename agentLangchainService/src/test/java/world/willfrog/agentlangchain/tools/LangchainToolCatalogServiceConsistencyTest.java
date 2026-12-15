@@ -107,6 +107,7 @@ class LangchainToolCatalogServiceConsistencyTest {
                 loadToolGuideTool,
                 rereadToolHandler,
                 true,
+                true,
                 true
         ).stream()
                 .map(dev.langchain4j.agent.tool.ToolSpecification::name)

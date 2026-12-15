@@ -308,6 +308,13 @@ public class LangchainNodeToolDispatcher implements NodeToolDispatcher {
         if (userId != null && !userId.isBlank()) {
             params.put(LangchainToolInvocationKeys.USER_ID, userId);
         }
+        // 把当前线程上下文里的能力开关与来源限制显式带进目录请求，避免后台线程上下文不全时丢掉限制。
+        // 代码解释器开关在线程上下文里没有独立字段，沿用目录提供者的默认开启值；关闭时规划目录不会给出该工具。
+        params.put(LangchainToolInvocationKeys.WEB_SEARCH_ENABLED, AgentContext.isWebSearchEnabled());
+        params.put(LangchainToolInvocationKeys.CODE_INTERPRETER_ENABLED, true);
+        params.put(LangchainToolInvocationKeys.SMART_RETRIEVAL_ENABLED, AgentContext.isSmartRetrievalEnabled());
+        params.put(LangchainToolInvocationKeys.WEB_SEARCH_SOURCES, List.copyOf(AgentContext.getWebSearchSources()));
+        params.put(LangchainToolInvocationKeys.RETRIEVAL_SOURCES, List.copyOf(AgentContext.getRetrievalSources()));
         // 这条用户消息只用于满足目录请求的形式要求，不参与任何提示词；目录本身与它无关。
         UserMessage userMessage = UserMessage.from("dual_pool_node_tool_lookup");
         return ToolProviderRequest.builder()

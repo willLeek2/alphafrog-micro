@@ -80,6 +80,37 @@ class DatabaseDualPoolWorkHandlerFinalAnswerClaimTest {
     }
 
     @Test
+    void executeFinalAnswerSyncsSourceRestrictionsFromWorkflowRequest() throws Exception {
+        String runId = "run-source-sync";
+        LangchainLinearRunPipelineImpl runContext = mock(LangchainLinearRunPipelineImpl.class);
+        LangchainTodoNodeExecutor todoNodeExecutor = mock(LangchainTodoNodeExecutor.class);
+        AgentRunEventService eventService = mock(AgentRunEventService.class);
+        LangchainWorkflowRequest request = mock(LangchainWorkflowRequest.class);
+        when(request.getWebSearchEnabled()).thenReturn(true);
+        when(request.getWebSearchSources()).thenReturn(List.of("external_info"));
+        when(request.getSmartRetrievalEnabled()).thenReturn(true);
+        when(request.getRetrievalSources()).thenReturn(List.of("announcement", "research_report"));
+        when(runContext.rebuildDualPoolNodeContext(runId)).thenReturn(rootContext(runId, request));
+        when(eventService.tryClaimAnswerStream(runId)).thenReturn(null);
+        when(todoNodeExecutor.writeFinalAnswer(eq(request), anyList())).thenAnswer(invocation -> {
+            assertTrue(AgentContext.isWebSearchEnabled());
+            assertEquals(List.of("external_info"), AgentContext.getWebSearchSources());
+            assertTrue(AgentContext.isSmartRetrievalEnabled());
+            assertEquals(List.of("announcement", "research_report"), AgentContext.getRetrievalSources());
+            return "完整回答";
+        });
+
+        Map<String, Object> result = ReflectionTestUtils.invokeMethod(
+                handler(runContext, todoNodeExecutor, eventService),
+                "executeFinalAnswer", runId, objectMapper.createObjectNode());
+
+        assertEquals("完整回答", result.get("finalAnswer"));
+        assertTrue(AgentContext.isSmartRetrievalEnabled());
+        assertEquals(List.of("announcement", "research_report"), AgentContext.getRetrievalSources());
+        assertEquals(List.of("external_info"), AgentContext.getWebSearchSources());
+    }
+
+    @Test
     void writeFinalAnswerFailure_stillClosesRenewalAndReleasesClaim() throws Exception {
         String runId = "run-claim-release";
         LangchainLinearRunPipelineImpl runContext = mock(LangchainLinearRunPipelineImpl.class);

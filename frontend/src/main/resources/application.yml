@@ -89,11 +89,24 @@ alphafrog:
       enabled: ${AF_CONFIG_NACOS_ENABLED:true}
       server-addr: ${NACOS_ADDRESS:127.0.0.1}:8848
       namespace: ${AF_CONFIG_NACOS_NAMESPACE:}
+      group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+      subscriptions:
+        - data-id: ${AF_CONFIG_NACOS_AGENT_LLM_DATA_ID:agent-llm.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_AGENT_LLM_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_SEARCH_LLM_DATA_ID:search-llm.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_EXTERNAL_INFO_SEARCH_LLM_CONFIG_FILE:}
   rag:
+    feature-enabled: ${AF_RAG_FEATURE_ENABLED:false}
+    allowlist-user-ids: ${AF_RAG_ALLOWLIST_USER_IDS:}
     ingest:
       external-info-service-url: ${AF_EXTERNAL_INFO_SERVICE_URL:http://alphafrog-external-info-service:18096}
 
 agent:
+  channels:
+    web-search:
+      allowed-providers: ${AF_AGENT_WEB_SEARCH_ALLOWED_PROVIDERS:external_info}
   run-result:
     cache-ttl-seconds: ${AF_AGENT_RUN_RESULT_CACHE_TTL_SECONDS:30}
 

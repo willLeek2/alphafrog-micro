@@ -97,6 +97,7 @@ public class LangchainToolCatalogService {
                 loadToolGuideTool,
                 rereadToolHandler,
                 true,
+                true,
                 true
         );
 

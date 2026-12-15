@@ -23,12 +23,33 @@ public record PermissionOverrides(
         Boolean allowPlannerCandidateCount,
         Boolean allowContextOverride,
         Boolean allowCustomProvider,
-        Boolean allowAdminDiagnostics
+        Boolean allowAdminDiagnostics,
+        List<String> allowedSearchSources,
+        List<String> allowedRetrievalSources
 ) {
+
+    public PermissionOverrides(
+            ObservabilityTier observabilityTier,
+            Map<String, Integer> toolCallBudgets,
+            List<String> deniedTools,
+            List<String> allowedModelTiers,
+            Boolean allowStageConfigOverride,
+            Boolean allowDebugMode,
+            Boolean allowCaptureLlmRequests,
+            Boolean allowPlannerCandidateCount,
+            Boolean allowContextOverride,
+            Boolean allowCustomProvider,
+            Boolean allowAdminDiagnostics
+    ) {
+        this(observabilityTier, toolCallBudgets, deniedTools, allowedModelTiers,
+                allowStageConfigOverride, allowDebugMode, allowCaptureLlmRequests,
+                allowPlannerCandidateCount, allowContextOverride, allowCustomProvider,
+                allowAdminDiagnostics, null, null);
+    }
 
     public static PermissionOverrides empty() {
         return new PermissionOverrides(null, Map.of(), List.of(), List.of(),
-                null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null);
     }
 
     public static PermissionOverrides parse(String rawJson, ObjectMapper objectMapper) {
@@ -57,11 +78,21 @@ public record PermissionOverrides(
                     readBoolean(root, "allowPlannerCandidateCount"),
                     readBoolean(root, "allowContextOverride"),
                     readBoolean(root, "allowCustomProvider"),
-                    readBoolean(root, "allowAdminDiagnostics")
+                    readBoolean(root, "allowAdminDiagnostics"),
+                    readOptionalStringList(root.get("allowedSearchSources")),
+                    readOptionalStringList(root.get("allowedRetrievalSources"))
             );
         } catch (Exception ignored) {
             return empty();
         }
+    }
+
+    /** 未填写该字段时返回 null（表示沿用角色模板），显式空数组返回空列表（表示不允许任何来源）。 */
+    private static List<String> readOptionalStringList(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        return readStringList(node);
     }
 
     private static Boolean readBoolean(JsonNode root, String field) {

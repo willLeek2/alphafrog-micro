@@ -633,6 +633,24 @@ public class ToolRouter {
                 ));
                 return unexecutedDirectOutcome(toolName, result, startedAt, consumedPerTool);
             }
+            // 能力校验：知识库检索工具必须同时满足「智能检索已开启」且「至少选中一个知识库来源」，
+            // 否则模型强行调用时直接拒绝，不访问外部资讯服务。
+            if (("ragSearch".equals(toolName) || "loadDocument".equals(toolName))
+                    && (!AgentContext.isSmartRetrievalEnabled()
+                    || AgentContext.getRetrievalSources().isEmpty())) {
+                result = writeJson(Map.of(
+                        "ok", false,
+                        "tool", toolName,
+                        "data", Map.of(),
+                        "error", Map.of(
+                                "code", "CAPABILITY_DISABLED",
+                                "message", "smartRetrieval is disabled for this run or no retrieval sources are selected",
+                                "details", Map.of(),
+                                "category", ToolFailureCategory.UNSUPPORTED.name()
+                        )
+                ));
+                return unexecutedDirectOutcome(toolName, result, startedAt, consumedPerTool);
+            }
             // 统一入口负责兼容参数别名（ts_code/code 等），工具实现层只接收标准参数。
             result = switch (toolName) {
                 case "getStockInfo" -> marketDataTools.getStockInfo(

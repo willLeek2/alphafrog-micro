@@ -29,7 +29,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class LangchainBeanNameWiringTest {
 
     /** 由别的模块或框架提供、不在本模块源码里的 Bean 名字。 */
-    private static final Set<String> EXTERNAL_BEAN_NAMES = Set.of();
+    private static final Set<String> EXTERNAL_BEAN_NAMES = Set.of(
+            // 由 agentToolsShared 的 ExternalInfoRpcConfiguration 提供，供创建 Run 前校验来源选择使用。
+            "externalInfoDubboService"
+    );
 
     private static final Pattern BEAN_NAME =
             Pattern.compile("@Bean\\s*\\(\\s*name\\s*=\\s*\"([^\"]+)\"");

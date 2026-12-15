@@ -126,6 +126,12 @@ public class AgentContext {
      * 与 webSearchEnabled 配合使用,搜索工具据此选择具体后端和参数。
      */
     private static final ThreadLocal<WebSearchConfig> WEB_SEARCH_CONFIG_HOLDER = new ThreadLocal<>();
+    /** 本轮允许使用的网页搜索渠道标识清单（创建任务时校验并规范化后的结果）。 */
+    private static final ThreadLocal<List<String>> WEB_SEARCH_SOURCES_HOLDER = new ThreadLocal<>();
+    /** 本轮是否开启智能检索（内置知识库检索）。未设置时按关闭处理。 */
+    private static final ThreadLocal<Boolean> SMART_RETRIEVAL_ENABLED_HOLDER = new ThreadLocal<>();
+    /** 本轮允许使用的知识库文档类型清单（创建任务时校验并规范化后的结果）。 */
+    private static final ThreadLocal<List<String>> RETRIEVAL_SOURCES_HOLDER = new ThreadLocal<>();
     /**
      * Planner 从用户目标中抽取的实体列表(如"沪深300"、"中证500")。
      * 网页搜索结果 payload 会带上 requested_entities。
@@ -483,6 +489,58 @@ public class AgentContext {
     /** 清理网页搜索配置。 */
     public static void clearWebSearchConfig() {
         WEB_SEARCH_CONFIG_HOLDER.remove();
+    }
+
+    /** 设置本轮允许使用的网页搜索渠道清单。null 或空等价于没有允许渠道。 */
+    public static void setWebSearchSources(List<String> sources) {
+        if (sources == null || sources.isEmpty()) {
+            WEB_SEARCH_SOURCES_HOLDER.remove();
+            return;
+        }
+        WEB_SEARCH_SOURCES_HOLDER.set(List.copyOf(sources));
+    }
+
+    /** 读取本轮允许使用的网页搜索渠道清单。未设置时返回空列表。 */
+    public static List<String> getWebSearchSources() {
+        List<String> sources = WEB_SEARCH_SOURCES_HOLDER.get();
+        return sources == null ? List.of() : sources;
+    }
+
+    public static void clearWebSearchSources() {
+        WEB_SEARCH_SOURCES_HOLDER.remove();
+    }
+
+    /** 设置本轮是否开启智能检索。 */
+    public static void setSmartRetrievalEnabled(boolean enabled) {
+        SMART_RETRIEVAL_ENABLED_HOLDER.set(enabled);
+    }
+
+    /** 本轮是否开启智能检索。未设置时按关闭处理。 */
+    public static boolean isSmartRetrievalEnabled() {
+        return Boolean.TRUE.equals(SMART_RETRIEVAL_ENABLED_HOLDER.get());
+    }
+
+    public static void clearSmartRetrievalEnabled() {
+        SMART_RETRIEVAL_ENABLED_HOLDER.remove();
+    }
+
+    /** 设置本轮允许使用的知识库文档类型清单。null 或空等价于没有允许来源。 */
+    public static void setRetrievalSources(List<String> sources) {
+        if (sources == null || sources.isEmpty()) {
+            RETRIEVAL_SOURCES_HOLDER.remove();
+            return;
+        }
+        RETRIEVAL_SOURCES_HOLDER.set(List.copyOf(sources));
+    }
+
+    /** 读取本轮允许使用的知识库文档类型清单。未设置时返回空列表。 */
+    public static List<String> getRetrievalSources() {
+        List<String> sources = RETRIEVAL_SOURCES_HOLDER.get();
+        return sources == null ? List.of() : sources;
+    }
+
+    public static void clearRetrievalSources() {
+        RETRIEVAL_SOURCES_HOLDER.remove();
     }
 
     /**
@@ -876,7 +934,10 @@ public class AgentContext {
                 getToolJobResumeToken(),
                 getToolJobResumeLeaseVersion(),
                 getLastMileHintPrompt(),
-                getMarketQueryVisible()
+                getMarketQueryVisible(),
+                getWebSearchSources(),
+                SMART_RETRIEVAL_ENABLED_HOLDER.get(),
+                getRetrievalSources()
         );
     }
 
@@ -993,6 +1054,21 @@ public class AgentContext {
         } else {
             setMarketQueryVisible(snapshot.marketQueryVisible());
         }
+        if (snapshot.webSearchSources() == null) {
+            clearWebSearchSources();
+        } else {
+            setWebSearchSources(snapshot.webSearchSources());
+        }
+        if (snapshot.smartRetrievalEnabled() == null) {
+            clearSmartRetrievalEnabled();
+        } else {
+            setSmartRetrievalEnabled(snapshot.smartRetrievalEnabled());
+        }
+        if (snapshot.retrievalSources() == null) {
+            clearRetrievalSources();
+        } else {
+            setRetrievalSources(snapshot.retrievalSources());
+        }
     }
 
     /**
@@ -1023,6 +1099,9 @@ public class AgentContext {
         clearWebSearchEnabled();
         clearMarketQueryVisible();
         clearWebSearchConfig();
+        clearWebSearchSources();
+        clearSmartRetrievalEnabled();
+        clearRetrievalSources();
         clearExtractedEntities();
         clearReasoningEffort();
         clearStageConfig();
@@ -1097,7 +1176,10 @@ public class AgentContext {
             String toolJobResumeToken,
             Long toolJobResumeLeaseVersion,
             PromptText lastMileHintPrompt,
-            Boolean marketQueryVisible
+            Boolean marketQueryVisible,
+            List<String> webSearchSources,
+            Boolean smartRetrievalEnabled,
+            List<String> retrievalSources
     ) {
         public ContextSnapshot(String runId, String userId, Boolean debugMode, Boolean webSearchEnabled,
                                WebSearchConfig webSearchConfig, List<String> extractedEntities,
@@ -1108,7 +1190,23 @@ public class AgentContext {
                                String toolJobResumeToken, Long toolJobResumeLeaseVersion) {
             this(runId, userId, debugMode, webSearchEnabled, webSearchConfig, extractedEntities, reasoningEffort,
                     stageConfig, effectiveExecutionStageConfig, workflow, dataFreshness, promptRunSelection, null,
-                    lastMileHint, debugObservabilitySessionId, toolJobResumeToken, toolJobResumeLeaseVersion, null, null);
+                    lastMileHint, debugObservabilitySessionId, toolJobResumeToken, toolJobResumeLeaseVersion, null, null,
+                    null, null, null);
+        }
+
+        public ContextSnapshot(String runId, String userId, Boolean debugMode, Boolean webSearchEnabled,
+                               WebSearchConfig webSearchConfig, List<String> extractedEntities,
+                               String reasoningEffort, RunStageConfig stageConfig,
+                               StageLlmConfig effectiveExecutionStageConfig, String workflow,
+                               AgentLlmProperties.DataFreshness dataFreshness, PromptRunSelection promptRunSelection,
+                               FrozenPromptOverlay frozenPromptOverlay, String lastMileHint,
+                               String debugObservabilitySessionId, String toolJobResumeToken,
+                               Long toolJobResumeLeaseVersion, PromptText lastMileHintPrompt,
+                               Boolean marketQueryVisible) {
+            this(runId, userId, debugMode, webSearchEnabled, webSearchConfig, extractedEntities, reasoningEffort,
+                    stageConfig, effectiveExecutionStageConfig, workflow, dataFreshness, promptRunSelection,
+                    frozenPromptOverlay, lastMileHint, debugObservabilitySessionId, toolJobResumeToken,
+                    toolJobResumeLeaseVersion, lastMileHintPrompt, marketQueryVisible, null, null, null);
         }
     }
 

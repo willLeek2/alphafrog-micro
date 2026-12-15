@@ -5,7 +5,8 @@ import org.springframework.context.annotation.Configuration;
 
 @Configuration
 @EnableConfigurationProperties({
-        SearchLlmProperties.class
+        SearchLlmProperties.class,
+        DocumentSourceProperties.class
 })
 public class ExternalInfoConfig {
 }

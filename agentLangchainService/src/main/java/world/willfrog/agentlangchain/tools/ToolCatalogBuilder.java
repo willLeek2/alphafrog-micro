@@ -46,7 +46,8 @@ final class ToolCatalogBuilder {
                                                        LoadToolGuideTool loadToolGuideTool,
                                                        RereadToolHandler rereadToolHandler,
                                                        boolean webSearchEnabled,
-                                                       boolean codeInterpreterEnabled) {
+                                                       boolean codeInterpreterEnabled,
+                                                       boolean smartRetrievalEnabled) {
         List<ToolSpecification> specifications = new ArrayList<>();
         addSpecsIfPresent(specifications, marketDataTools);
         addSpecsIfPresent(specifications, ragTools);
@@ -61,7 +62,7 @@ final class ToolCatalogBuilder {
 
         List<ToolSpecification> filtered = specifications.stream()
                 .filter(spec -> isCapabilityEnabled(AgentToolRegistry.require(spec.name()).capabilityGate(),
-                        webSearchEnabled, codeInterpreterEnabled))
+                        webSearchEnabled, codeInterpreterEnabled, smartRetrievalEnabled))
                 .collect(Collectors.toCollection(ArrayList::new));
 
         List<ToolSpecification> merged = MarketDataAdvancedToolCatalog.mergeCanonical(filtered);
@@ -90,11 +91,15 @@ final class ToolCatalogBuilder {
         }
     }
 
-    private static boolean isCapabilityEnabled(CapabilityGate gate, boolean webSearchEnabled, boolean codeInterpreterEnabled) {
+    private static boolean isCapabilityEnabled(CapabilityGate gate,
+                                               boolean webSearchEnabled,
+                                               boolean codeInterpreterEnabled,
+                                               boolean smartRetrievalEnabled) {
         return switch (gate) {
             case NONE -> true;
             case WEB_SEARCH -> webSearchEnabled;
             case CODE_INTERPRETER -> codeInterpreterEnabled;
+            case SMART_RETRIEVAL -> smartRetrievalEnabled;
             case ADJ_FACTOR -> true;
         };
     }

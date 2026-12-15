@@ -13,6 +13,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * RAG 待处理记录查询 + 状态更新服务。
@@ -71,6 +72,35 @@ public class RagRecordService {
         log.info("[RagRecordService] findUnprocessed docType={} rows={} sql={}",
                 docType, rows.size(), sql);
         return rows;
+    }
+
+    // ── 原文归属查询 ───────────────────────────────────────────
+
+    /**
+     * 按原文地址（oss_url）查找对应文档类型。
+     *
+     * <p>先查公告分表 alphafrog_rag_announcement，未命中再查研报分表
+     * alphafrog_rag_research_report，均未命中返回空。</p>
+     */
+    public Optional<String> findDocTypeByOssUrl(String ossUrl) {
+        if (ossUrl == null || ossUrl.isBlank()) {
+            return Optional.empty();
+        }
+        String url = ossUrl.trim();
+        if (existsByOssUrl(ANN_TABLE, url)) {
+            return Optional.of("announcement");
+        }
+        if (existsByOssUrl(REPORT_TABLE, url)) {
+            return Optional.of("research_report");
+        }
+        return Optional.empty();
+    }
+
+    private boolean existsByOssUrl(String table, String ossUrl) {
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT 1 FROM " + table + " WHERE oss_url = ? LIMIT 1",
+                new Object[]{ossUrl});
+        return rows != null && !rows.isEmpty();
     }
 
     // ── 更新 ──────────────────────────────────────────────────

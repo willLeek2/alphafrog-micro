@@ -10,6 +10,8 @@ import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResultItem;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ResolveDocumentSourceRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ResolveDocumentSourceResponse;
 import world.willfrog.agent.platform.artifact.RunRawRefStore;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
@@ -38,6 +40,10 @@ public class RagTools {
     private static final int RAG_SEARCH_MAX_SNIPPETS_PER_DOC = 2;
     private static final int LOAD_DOCUMENT_PREVIEW_CHARS = 1600;
     private static final int LOAD_DOCUMENT_FULL_CONTENT_MAX_CHARS = 6000;
+    private static final Map<String, String> SOURCE_NAMES = Map.of(
+            "announcement", "上市公司公告",
+            "research_report", "券商研究报告"
+    );
 
     @Autowired
     @Qualifier("externalInfoDubboService")
@@ -65,10 +71,36 @@ public class RagTools {
     @Tool
     public String ragSearch(String queryText, String docType, String tsCode, String indName, int topK) {
         try {
+            if (!AgentContext.isSmartRetrievalEnabled()) {
+                return SandboxJobResponses.fail(objectMapper, "ragSearch", "CAPABILITY_DISABLED",
+                        "smartRetrieval is disabled for this run", Map.of());
+            }
+            List<String> allowedDocTypes = AgentContext.getRetrievalSources();
+            if (allowedDocTypes.isEmpty()) {
+                return SandboxJobResponses.fail(objectMapper, "ragSearch", "CAPABILITY_DISABLED",
+                        "本轮没有允许的知识库来源", Map.of());
+            }
+            if (externalInfoDubboService == null) {
+                return SandboxJobResponses.fail(objectMapper, "ragSearch", "TOOL_ERROR",
+                        "外部资讯服务调用组件不可用", Map.of());
+            }
+            String requestedDocType = nvl(docType).trim();
+            List<String> effectiveDocTypes;
+            if (!requestedDocType.isEmpty()) {
+                if (!allowedDocTypes.contains(requestedDocType)) {
+                    return SandboxJobResponses.fail(objectMapper, "ragSearch", "SOURCE_NOT_ALLOWED",
+                            "当前任务未允许检索该知识库来源: " + requestedDocType,
+                            Map.of("docType", requestedDocType), ToolFailureCategory.UNSUPPORTED);
+                }
+                effectiveDocTypes = List.of(requestedDocType);
+            } else {
+                effectiveDocTypes = allowedDocTypes;
+            }
             int k = (topK <= 0 || topK > MAX_TOP_K) ? 5 : topK;
             RagSearchRequest req = RagSearchRequest.newBuilder()
                     .setQueryText(nvl(queryText))
-                    .setDocType(nvl(docType))
+                    .setDocType(requestedDocType)
+                    .addAllDocTypes(effectiveDocTypes)
                     .setTsCode(nvl(tsCode))
                     .setIndName(nvl(indName))
                     .setTopK(k)
@@ -123,7 +155,8 @@ public class RagTools {
 
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("query", nvl(queryText));
-            data.put("doc_type", nvl(docType));
+            data.put("doc_type", requestedDocType);
+            data.put("doc_types", effectiveDocTypes);
             data.put("summary", summary);
             data.put("top_refs", topRefs);
             data.put("omitted_refs", omittedRefs);
@@ -152,6 +185,15 @@ public class RagTools {
     @Tool
     public String loadDocument(String ossUrl) {
         try {
+            if (!AgentContext.isSmartRetrievalEnabled()) {
+                return SandboxJobResponses.fail(objectMapper, "loadDocument", "CAPABILITY_DISABLED",
+                        "smartRetrieval is disabled for this run", Map.of());
+            }
+            List<String> allowedDocTypes = AgentContext.getRetrievalSources();
+            if (allowedDocTypes.isEmpty()) {
+                return SandboxJobResponses.fail(objectMapper, "loadDocument", "CAPABILITY_DISABLED",
+                        "本轮没有允许的知识库来源", Map.of());
+            }
             if (ossUrl == null || ossUrl.isBlank()) {
                 return SandboxJobResponses.fail(objectMapper, "loadDocument", "INVALID_ARGUMENT",
                         "ossUrl is empty", Map.of());
@@ -163,6 +205,23 @@ public class RagTools {
                 PromptText message = promptPreparation.policy("ragRawRefRedirectInstruction", Map.of());
                 return DocumentToolPromptPreparation.failure(objectMapper, "loadDocument", "INVALID_ARGUMENT",
                         message, Map.of()).text();
+            }
+            if (externalInfoDubboService == null) {
+                return SandboxJobResponses.fail(objectMapper, "loadDocument", "TOOL_ERROR",
+                        "外部资讯服务调用组件不可用", Map.of());
+            }
+            // 读取原文前先确认文档归属的知识库来源，只允许读取本轮选中的来源。
+            ResolveDocumentSourceResponse resolved = externalInfoDubboService.resolveDocumentSource(
+                    ResolveDocumentSourceRequest.newBuilder().setOssUrl(ossUrl).build());
+            String ownerDocType = resolved == null ? "" : nvl(resolved.getDocType()).trim();
+            if (ownerDocType.isEmpty()) {
+                return SandboxJobResponses.fail(objectMapper, "loadDocument", "SOURCE_NOT_ALLOWED",
+                        "无法确认文档所属知识库来源", Map.of("oss_url", ossUrl), ToolFailureCategory.UNSUPPORTED);
+            }
+            if (!allowedDocTypes.contains(ownerDocType)) {
+                return SandboxJobResponses.fail(objectMapper, "loadDocument", "SOURCE_NOT_ALLOWED",
+                        "当前任务未允许读取该知识库来源: " + ownerDocType,
+                        Map.of("doc_type", ownerDocType), ToolFailureCategory.UNSUPPORTED);
             }
             var httpClient = java.net.http.HttpClient.newHttpClient();
             var request = java.net.http.HttpRequest.newBuilder()
@@ -185,6 +244,8 @@ public class RagTools {
             String body = response.body();
             boolean truncated = body.length() > ragShortDocFullThreshold();
             data.put("oss_url", ossUrl);
+            data.put("source_id", ownerDocType);
+            data.put("source_name", sourceDisplayName(ownerDocType));
             data.put("section_path", null);
             data.put("content_length", body.length());
             data.put("preview_start", 0);
@@ -216,6 +277,14 @@ public class RagTools {
     }
 
     private String nvl(String s) { return s == null ? "" : s; }
+
+    private String sourceDisplayName(String docType) {
+        String key = nvl(docType).trim();
+        if (key.isEmpty()) {
+            return "知识库";
+        }
+        return SOURCE_NAMES.getOrDefault(key, key);
+    }
 
     private void attachRawRef(Map<String, Object> data, String displayName) {
         String runId = AgentContext.getRunId();
@@ -294,6 +363,8 @@ public class RagTools {
         row.put("source_key", sourceKey);
         row.put("score", item.getScore());
         row.put("doc_type", item.getDocType());
+        row.put("source_id", nvl(item.getDocType()));
+        row.put("source_name", sourceDisplayName(item.getDocType()));
         row.put("ts_code", item.getTsCode());
         row.put("ind_name", item.getIndName());
         row.put("title", item.getTitle());
@@ -315,6 +386,8 @@ public class RagTools {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("source_key", sourceKey);
         row.put("title", item.getTitle());
+        row.put("source_id", nvl(item.getDocType()));
+        row.put("source_name", sourceDisplayName(item.getDocType()));
         row.put("chunk_index", chunkIndex);
         row.put("reason", reason);
         return row;

@@ -206,6 +206,98 @@ class LangchainAiPlannerTest {
     }
 
     @Test
+    void twoStagePlannerShouldAppendSourceRestrictionRuntimeDataWhenEnabled() {
+        SequentialRecordingChatModel model = new SequentialRecordingChatModel(
+                """
+                {"overallPlan":{"mode":"LINEAR","detail":"先检索公告，再总结。"}}
+                """,
+                """
+                {"analysis":"按来源限制检索并总结。","items":[{"id":"todo_1","sequence":1,"description":"检索公告并总结"}]}
+                """);
+
+        planner.plan(LangchainPlanningRequest.builder()
+                .runId("run-source-note")
+                .userGoal("查公告并总结")
+                .model(LangchainTestFixtures.archivedNodeModel(model))
+                .planningEndpointName(LangchainTestFixtures.NODE_ENDPOINT)
+                .toolSpecifications(List.of())
+                .executionMode(PlanExecutionMode.LINEAR)
+                .maxTodos(3)
+                .webSearchEnabled(true)
+                .webSearchSources(List.of("external_info"))
+                .smartRetrievalEnabled(true)
+                .retrievalSources(List.of("announcement", "research_report"))
+                .build());
+
+        assertThat(model.requests).hasSize(2);
+        for (ChatRequest request : model.requests) {
+            assertThat(request.toString())
+                    .contains("本轮允许使用的知识库来源：上市公司公告（announcement）、券商研究报告（research_report）；只允许检索上述来源，未列出的来源禁止调用。")
+                    .contains("本轮允许使用的搜索来源：外部资讯搜索（external_info）。");
+        }
+    }
+
+    @Test
+    void twoStagePlannerShouldOmitSourceNoteWhenRequestDisablesSources() {
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
+        AgentContext.setWebSearchEnabled(true);
+        AgentContext.setWebSearchSources(List.of("external_info"));
+        SequentialRecordingChatModel model = new SequentialRecordingChatModel(
+                """
+                {"overallPlan":{"mode":"LINEAR","detail":"顺序分析。"}}
+                """,
+                """
+                {"analysis":"直接回答。","items":[{"id":"todo_1","sequence":1,"description":"整理结论"}]}
+                """);
+
+        planner.plan(LangchainPlanningRequest.builder()
+                .runId("run-source-note-off")
+                .userGoal("整理现有信息")
+                .model(LangchainTestFixtures.archivedNodeModel(model))
+                .planningEndpointName(LangchainTestFixtures.NODE_ENDPOINT)
+                .toolSpecifications(List.of())
+                .executionMode(PlanExecutionMode.LINEAR)
+                .maxTodos(3)
+                .webSearchEnabled(false)
+                .webSearchSources(List.of("external_info"))
+                .smartRetrievalEnabled(false)
+                .retrievalSources(List.of("announcement"))
+                .build());
+
+        assertThat(model.requests).hasSize(2);
+        assertThat(model.requests.toString())
+                .doesNotContain("本轮允许使用的知识库来源")
+                .doesNotContain("本轮允许使用的搜索来源");
+    }
+
+    @Test
+    void singleStagePlannerShouldAppendSourceRestrictionsFromContextAndShowUnknownIdDirectly() {
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement", "custom_kb"));
+        AgentContext.setWebSearchEnabled(true);
+        AgentContext.setWebSearchSources(List.of("external_info"));
+        RecordingChatModel model = new RecordingChatModel("""
+                {"analysis":"按来源限制回答。","items":[{"id":"todo_1","sequence":1,"description":"整理结论"}]}
+                """);
+
+        LangchainTestFixtures.versionedPlanner(LangchainTestFixtures.legacySingleStageLlmProperties()).plan(
+                LangchainPlanningRequest.builder()
+                        .runId("run-single-source-note")
+                        .userGoal("查公告")
+                        .model(LangchainTestFixtures.archivedNodeModel(model))
+                        .planningEndpointName(LangchainTestFixtures.NODE_ENDPOINT)
+                        .toolSpecifications(List.of())
+                        .executionMode(PlanExecutionMode.LINEAR)
+                        .maxTodos(3)
+                        .build());
+
+        assertThat(model.lastRequest.toString())
+                .contains("本轮允许使用的知识库来源：上市公司公告（announcement）、custom_kb；只允许检索上述来源，未列出的来源禁止调用。")
+                .contains("本轮允许使用的搜索来源：外部资讯搜索（external_info）。");
+    }
+
+    @Test
     void plan_shouldRejectMissingModel() {
         assertThatThrownBy(() -> planner.plan(LangchainPlanningRequest.builder()
                 .userGoal("hello")

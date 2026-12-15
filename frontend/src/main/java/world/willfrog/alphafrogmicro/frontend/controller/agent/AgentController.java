@@ -5,6 +5,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.apache.dubbo.rpc.RpcException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -56,14 +58,21 @@ import world.willfrog.alphafrogmicro.agent.idl.SendAgentMessageResponse;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentMessagesRequest;
 import world.willfrog.alphafrogmicro.agent.idl.ListAgentMessagesResponse;
 import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
+import world.willfrog.agent.platform.capability.AgentSourceInvalidException;
 import world.willfrog.agent.platform.capability.DebugParamInspector;
 import world.willfrog.agent.platform.capability.ObservabilityTier;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.agent.platform.channel.SourceSelectionValidator;
+import world.willfrog.externalinfo.channel.DynamicChannelDescriptor;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsResponse;
 import world.willfrog.alphafrogmicro.common.agent.AgentRunTerminalStatus;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.common.dto.ResponseWrapper;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunCreateConfig;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentRunCreateRequest;
 import world.willfrog.alphafrogmicro.frontend.model.agent.ExperimentResultMetricsRequest;
 import world.willfrog.alphafrogmicro.frontend.model.agent.AgentArtifactResponse;
@@ -126,12 +135,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class AgentController {
 
     private static final String AGENT_RUNS = "/api/agent/runs";
+    private static final String CHANNEL_FAMILY_WEB_SEARCH = "WEB_SEARCH";
+    private static final String CHANNEL_FAMILY_KNOWLEDGE_BASE = "KNOWLEDGE_BASE";
 
     private static final int OBSERVABILITY_FULL_MAX_BYTES = 5 * 1024 * 1024;
     private static final int INLINE_FULL_MAX_BYTES = 256 * 1024;
 
     @DubboReference(group = "langchain", check = false)
     private AgentDubboService agentDubboServiceLangchain;
+
+    @Autowired
+    @Qualifier("marketNewsExternalInfoService")
+    private ExternalInfoDubboService externalInfoDubboService;
 
     private final AgentAuthSupport authSupport;
     private final AgentCreditGateway creditGateway;
@@ -211,6 +226,37 @@ public class AgentController {
             return ResponseWrapper.paramError("message 不能为空");
         }
         try {
+            AgentRunCreateConfig requestedConfig = request.config();
+            UserCapabilities capabilities = userCapabilityResolver.resolve(caller.user());
+            boolean ragOpen = userCapabilityResolver.isRagOpenFor(caller.user());
+            SourceSelectionValidator.RawSelection rawSelection = requestedConfig != null
+                    ? rawSelectionFromConfig(requestedConfig)
+                    : rawSelectionFromContext(request.context());
+            boolean webSearchEnabled = rawSelection.webSearchEnabled();
+            List<String> webSearchSources = rawSelection.webSearchSources();
+            boolean smartRetrievalEnabled = rawSelection.smartRetrievalEnabled();
+            List<String> smartRetrievalSources = rawSelection.smartRetrievalSources();
+            List<DynamicChannelDescriptor> channelCatalog = List.of();
+            // 按需拉取对应渠道大类目录：知识库未开放时智能检索会直接按权限拒绝，
+            // 只开网页搜索或只开知识库时也不应探测另一类渠道（尤其是知识库会访问向量数据库）。
+            boolean needWebSearchCatalog = webSearchEnabled;
+            boolean needKnowledgeBaseCatalog = smartRetrievalEnabled && ragOpen;
+            if (needWebSearchCatalog || needKnowledgeBaseCatalog) {
+                List<DynamicChannelDescriptor> mergedCatalog = new ArrayList<>();
+                if (needWebSearchCatalog) {
+                    mergedCatalog.addAll(loadChannelCatalog(CHANNEL_FAMILY_WEB_SEARCH));
+                }
+                if (needKnowledgeBaseCatalog) {
+                    mergedCatalog.addAll(loadChannelCatalog(CHANNEL_FAMILY_KNOWLEDGE_BASE));
+                }
+                channelCatalog = mergedCatalog;
+            }
+            SourceSelectionValidator.NormalizedSelection normalizedSelection = SourceSelectionValidator.validate(
+                    rawSelection,
+                    capabilities,
+                    ragOpen,
+                    channelCatalog);
+            AgentRunCreateConfig normalizedConfig = normalizeSourceSelection(requestedConfig, normalizedSelection);
             Map<String, Object> contextMap = request.context() == null
                     ? new HashMap<>()
                     : new HashMap<>(request.context());
@@ -231,9 +277,9 @@ public class AgentController {
             String modelName = nvl(request.modelName());
             String endpointName = nvl(request.endpointName());
             Integer plannerCandidateCount = request.plannerCandidateCount();
-            if (request.config() != null) {
-                contextMap.put("config", request.config());
-                ParsedModelSelection modelSelection = parseModelSelection(request.config().model());
+            if (normalizedConfig != null) {
+                contextMap.put("config", normalizedConfig);
+                ParsedModelSelection modelSelection = parseModelSelection(normalizedConfig.model());
                 if (!modelSelection.modelName().isBlank()) {
                     modelName = modelSelection.modelName();
                 }
@@ -274,6 +320,8 @@ public class AgentController {
                             .build());
             return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (AgentPermissionDeniedException e) {
+            throw e;
+        } catch (AgentSourceInvalidException e) {
             throw e;
         } catch (RpcException e) {
             return handleRpcError(e, "创建 agent run");
@@ -1955,7 +2003,25 @@ public class AgentController {
         if (msg.contains("invalid status filter")) {
             return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "status 参数非法");
         }
-        if (msg.contains("agent_permission_denied") || msg.contains("无权使用调试")) {
+        if (msg.contains("agent_source_invalid")
+                || msg.contains("agentsourceinvalidexception")
+                || msg.contains("来源不存在")
+                || msg.contains("来源暂不可用")
+                || msg.contains("来源列表不能为空")
+                || msg.contains("没有可用的网页搜索来源")
+                || msg.contains("没有可用的知识库检索来源")) {
+            return ResponseWrapper.<T>builder()
+                    .code(ResponseCode.PARAM_ERROR.getCode())
+                    .errorCode(AgentSourceInvalidException.ERROR_CODE)
+                    .message(extractSourceInvalidMessage(e.getMessage()))
+                    .timestamp(System.currentTimeMillis())
+                    .build();
+        }
+        if (msg.contains("agent_permission_denied")
+                || msg.contains("agentpermissiondeniedexception")
+                || msg.contains("无权使用调试")
+                || msg.contains("当前角色无权使用")
+                || msg.contains("尚未开放知识库检索")) {
             return ResponseWrapper.permissionDenied(
                     e.getMessage() == null || e.getMessage().isBlank()
                             ? "当前业务角色无权使用调试与阶段模型覆盖参数"
@@ -1963,6 +2029,32 @@ public class AgentController {
                     null);
         }
         return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
+    }
+
+    /**
+     * 从 RPC 异常信息中提取中文说明作为来源校验失败提示；提取不到时返回默认文案。
+     */
+    private String extractSourceInvalidMessage(String rawMessage) {
+        if (rawMessage == null || rawMessage.isBlank()) {
+            return "来源选择不合法";
+        }
+        String firstLine = rawMessage.split("\\r?\\n")[0];
+        String candidate = firstLine.trim();
+        int firstChinese = -1;
+        for (int i = 0; i < candidate.length(); i++) {
+            if (Character.UnicodeScript.of(candidate.charAt(i)) == Character.UnicodeScript.HAN) {
+                firstChinese = i;
+                break;
+            }
+        }
+        if (firstChinese < 0) {
+            return "来源选择不合法";
+        }
+        String extracted = candidate.substring(firstChinese).trim();
+        while (extracted.startsWith(":") || extracted.startsWith("：")) {
+            extracted = extracted.substring(1).trim();
+        }
+        return extracted.isBlank() ? "来源选择不合法" : extracted;
     }
 
     private <T> ResponseWrapper<T> handleError(Exception e, String action) {
@@ -2223,6 +2315,154 @@ public class AgentController {
                     denied,
                     capabilities.roleKey());
         }
+    }
+
+    /**
+     * 拉取指定渠道大类的实时渠道目录。远程调用失败时记录日志并返回空目录，
+     * 由来源选择校验器按 fail-closed（出问题就拒绝继续）规则处理开启来源的请求。
+     */
+    private List<DynamicChannelDescriptor> loadChannelCatalog(String channelFamily) {
+        ExternalInfoDubboService service = externalInfoDubboService;
+        if (service == null) {
+            log.warn("外部资讯渠道目录服务未注入，来源校验按空目录处理: family={}", channelFamily);
+            return List.of();
+        }
+        try {
+            ListExternalChannelsResponse response = service.listExternalChannels(
+                    ListExternalChannelsRequest.newBuilder()
+                            .setChannelFamily(channelFamily)
+                            .build());
+            if (response == null) {
+                log.warn("外部资讯渠道目录返回为空，来源校验按空目录处理: family={}", channelFamily);
+                return List.of();
+            }
+            return SourceSelectionValidator.fromProtoDescriptors(response.getChannelsList());
+        } catch (RpcException e) {
+            log.error("查询外部资讯渠道目录失败，来源校验按空目录处理: family={}, error={}",
+                    channelFamily, e.getMessage());
+            return List.of();
+        } catch (Exception e) {
+            log.error("查询外部资讯渠道目录失败，来源校验按空目录处理: family={}", channelFamily, e);
+            return List.of();
+        }
+    }
+
+    /** 从顶层创建配置读取来源选择；未出现的开关按关闭处理。 */
+    private static SourceSelectionValidator.RawSelection rawSelectionFromConfig(AgentRunCreateConfig config) {
+        boolean webSearchEnabled = config.webSearch() != null
+                && Boolean.TRUE.equals(config.webSearch().enabled());
+        List<String> webSearchSources = config.webSearch() == null ? null : config.webSearch().sources();
+        boolean smartRetrievalEnabled = config.smartRetrieval() != null
+                && Boolean.TRUE.equals(config.smartRetrieval().enabled());
+        List<String> smartRetrievalSources = config.smartRetrieval() == null
+                ? null
+                : config.smartRetrieval().sources();
+        return new SourceSelectionValidator.RawSelection(
+                webSearchEnabled, webSearchSources, smartRetrievalEnabled, smartRetrievalSources);
+    }
+
+    /**
+     * 顶层 config 为空时，从 context.config 解析来源选择用于第一层校验。
+     * 兼容 camelCase 与 snake_case 分区名；类型不符合预期时按未开启处理，避免类型转换异常。
+     */
+    private static SourceSelectionValidator.RawSelection rawSelectionFromContext(Map<String, Object> context) {
+        Object configRaw = context == null ? null : context.get("config");
+        if (!(configRaw instanceof Map<?, ?> configMap)) {
+            return new SourceSelectionValidator.RawSelection(false, null, false, null);
+        }
+        Map<?, ?> webSearch = firstContextSection(configMap, "webSearch", "web_search");
+        Map<?, ?> smartRetrieval = firstContextSection(configMap, "smartRetrieval", "smart_retrieval");
+        return new SourceSelectionValidator.RawSelection(
+                readContextEnabled(webSearch),
+                readContextSources(webSearch),
+                readContextEnabled(smartRetrieval),
+                readContextSources(smartRetrieval));
+    }
+
+    private static Map<?, ?> firstContextSection(Map<?, ?> config, String camelKey, String snakeKey) {
+        Object camel = config.get(camelKey);
+        if (camel instanceof Map<?, ?> camelMap) {
+            return camelMap;
+        }
+        Object snake = config.get(snakeKey);
+        if (snake instanceof Map<?, ?> snakeMap) {
+            return snakeMap;
+        }
+        return null;
+    }
+
+    private static boolean readContextEnabled(Map<?, ?> section) {
+        if (section == null) {
+            return false;
+        }
+        Object enabled = section.get("enabled");
+        if (enabled instanceof Boolean boolValue) {
+            return boolValue;
+        }
+        if (enabled instanceof String text) {
+            return Boolean.parseBoolean(text.trim());
+        }
+        return false;
+    }
+
+    /** 缺失或 null 返回 null（走自动补齐）；显式空数组返回空列表（由校验器拒绝）。 */
+    private static List<String> readContextSources(Map<?, ?> section) {
+        if (section == null || !section.containsKey("sources")) {
+            return null;
+        }
+        Object raw = section.get("sources");
+        if (raw == null) {
+            return null;
+        }
+        List<String> result = new ArrayList<>();
+        if (raw instanceof List<?> values) {
+            for (Object value : values) {
+                if (value == null) {
+                    continue;
+                }
+                result.add(contextScalarText(value));
+            }
+            return result;
+        }
+        result.add(contextScalarText(raw));
+        return result;
+    }
+
+    private static String contextScalarText(Object value) {
+        if (value instanceof String text) {
+            return text;
+        }
+        if (value instanceof Boolean || value instanceof Number) {
+            return String.valueOf(value);
+        }
+        return "";
+    }
+
+    /**
+     * 把校验器规范化后的来源写回创建任务的配置对象：保持模型与代码解释器配置不变，
+     * 原请求未出现的开关保持为 null（视为关闭）。
+     */
+    private AgentRunCreateConfig normalizeSourceSelection(
+            AgentRunCreateConfig original,
+            SourceSelectionValidator.NormalizedSelection normalized) {
+        if (original == null) {
+            return null;
+        }
+        AgentRunCreateConfig.WebSearch webSearch = original.webSearch() == null
+                ? null
+                : new AgentRunCreateConfig.WebSearch(
+                        normalized.webSearchEnabled(),
+                        normalized.webSearchSources() == null ? List.of() : normalized.webSearchSources());
+        AgentRunCreateConfig.SmartRetrieval smartRetrieval = original.smartRetrieval() == null
+                ? null
+                : new AgentRunCreateConfig.SmartRetrieval(
+                        normalized.smartRetrievalEnabled(),
+                        normalized.smartRetrievalSources() == null ? List.of() : normalized.smartRetrievalSources());
+        return new AgentRunCreateConfig(
+                original.model(),
+                webSearch,
+                original.codeInterpreter(),
+                smartRetrieval);
     }
 
     private static void putIfPresent(Map<String, Object> target, String key, Object value) {

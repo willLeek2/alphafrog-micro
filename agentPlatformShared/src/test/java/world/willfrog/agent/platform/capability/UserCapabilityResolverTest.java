@@ -4,9 +4,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.env.Environment;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.service.config.ConfigProfileService;
 
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -134,6 +138,59 @@ class UserCapabilityResolverTest {
         assertFalse(caps.allowsTool("ragSearch"));
         assertFalse(caps.allowsTool("loadDocument"));
         assertTrue(caps.allowedRetrievalSources().isEmpty());
+    }
+
+    @Test
+    void ragOpenIsReReadFromMemoryConfigWithoutRebuildingResolver() {
+        NacosMemoryConfigs memory = new NacosMemoryConfigs();
+        Environment environment = mock(Environment.class);
+        RagFeatureSettings settings = new RagFeatureSettings(new ObjectMapper(), environment, memory);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ConfigProfileService> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(null);
+        UserCapabilityResolver live = new UserCapabilityResolver(new ObjectMapper(), provider, settings);
+        User user = new User();
+        user.setUserId(77L);
+
+        UserCapabilities closed = live.resolve(user);
+        assertFalse(closed.allowsTool("ragSearch"));
+        assertFalse(closed.allowsTool("loadDocument"));
+        assertTrue(closed.allowedRetrievalSources().isEmpty());
+        assertEquals(List.of("external_info"), closed.allowedSearchSources());
+        assertFalse(live.isRagOpenFor(user));
+        assertFalse(live.isRagOpenFor(null));
+
+        memory.put("agent-llm.json",
+                "{\"alphafrog\":{\"rag\":{\"feature-enabled\":false,\"allowlist-user-ids\":[77]}}}"
+                        .getBytes(StandardCharsets.UTF_8));
+        UserCapabilities allowlisted = live.resolve(user);
+        assertTrue(allowlisted.allowsTool("ragSearch"));
+        assertTrue(allowlisted.allowsTool("loadDocument"));
+        assertEquals(List.of("announcement", "research_report"), allowlisted.allowedRetrievalSources());
+        assertTrue(live.isRagOpenFor(user));
+
+        User other = new User();
+        other.setUserId(88L);
+        assertFalse(live.isRagOpenFor(other));
+
+        memory.put("agent-llm.json",
+                "{\"alphafrog\":{\"rag\":{\"feature-enabled\":true,\"allowlist-user-ids\":[]}}}"
+                        .getBytes(StandardCharsets.UTF_8));
+        UserCapabilities opened = live.resolve(other);
+        assertTrue(opened.allowsTool("ragSearch"));
+        assertEquals(List.of("announcement", "research_report"), opened.allowedRetrievalSources());
+    }
+
+    @Test
+    void permissionOverridesCanNarrowSources() {
+        User user = new User();
+        user.setRoleKey("general_research");
+        user.setPermissionOverridesJson(
+                "{\"allowedSearchSources\":[\"external_info\"],\"allowedRetrievalSources\":[\"announcement\"]}");
+        UserCapabilities caps = resolver.resolve(user);
+        assertEquals(List.of("external_info"), caps.allowedSearchSources());
+        assertEquals(List.of("announcement"), caps.allowedRetrievalSources());
+        assertTrue(caps.allowsTool("ragSearch"));
     }
 
     @Test

@@ -204,6 +204,8 @@ class AgentToolRegistryContractTest {
                 AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.CODE_INTERPRETER));
         assertEquals(Set.of("getEtfAdj"),
                 AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.ADJ_FACTOR));
+        assertEquals(Set.of("ragSearch", "loadDocument"),
+                AgentToolRegistry.namesWithCapabilityGate(AgentToolRegistry.CapabilityGate.SMART_RETRIEVAL));
     }
 
     @Test

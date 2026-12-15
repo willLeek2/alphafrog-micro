@@ -1,15 +1,21 @@
 package world.willfrog.agentlangchain.facade;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.capability.AgentPermissionDeniedException;
 import world.willfrog.agent.platform.capability.DebugParamInspector;
 import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
+import world.willfrog.agent.platform.channel.SourceSelectionValidator;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.service.AgentCreditService;
@@ -26,7 +32,12 @@ import world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest;
 import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.common.deployment.DeploymentIdentity;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsResponse;
+import world.willfrog.externalinfo.channel.DynamicChannelDescriptor;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,6 +61,14 @@ public class AgentLangchainRunService {
     private final UserCapabilityResolver userCapabilityResolver;
     private final AgentModelCatalogService modelCatalogService;
     private final ObjectMapper objectMapper;
+
+    /**
+     * 外部资讯渠道目录服务（按需注入）。未注入时，开启来源选择的请求按 fail-closed 拒绝，
+     * 不创建 Run；来源全部关闭的历史请求不依赖它。
+     */
+    @Autowired(required = false)
+    @Qualifier("externalInfoDubboService")
+    private ExternalInfoDubboService externalInfoDubboService;
 
     public AgentRunMessage createRun(CreateAgentRunRequest request) {
         String userId = request.getUserId();
@@ -93,6 +112,10 @@ public class AgentLangchainRunService {
             capabilitySnapshot.put(RunCapabilitySnapshot.INTERNAL_CAPTURE_LLM_REQUESTS, true);
             captureLlmRequests = false;
         }
+        // 第二层来源校验：网关之后，运行服务按账号权限与实时渠道目录再校验一次来源选择，
+        // 通过后把规范化后的来源写回 context_json，再创建 Run。
+        String validatedContextJson = validateAndNormalizeSourceSelection(
+                request.getContextJson(), user, capabilities);
 
         LangchainLinearRunPipeline pipeline = linearRunPipelineProvider.getIfAvailable();
         AgentRun run = null;
@@ -109,7 +132,7 @@ public class AgentLangchainRunService {
             AgentRunEventService.RunCreation creation = agentEventService.createRun(
                     userId,
                     message,
-                    request.getContextJson(),
+                    validatedContextJson,
                     request.getIdempotencyKey(),
                     modelTarget.modelName(),
                     modelTarget.endpointName(),
@@ -167,6 +190,223 @@ public class AgentLangchainRunService {
                 markEnqueueFailed(agentEventService, run, e);
             }
             throw e;
+        }
+    }
+
+    /**
+     * 校验并规范化本次创建请求里的来源选择。
+     *
+     * <p>从 {@code context_json.config} 读取网页搜索与智能检索的开关和来源清单；
+     * 能力开关关闭或请求没有配置时按全部关闭处理，原样返回上下文文本。
+     * 渠道目录在需要校验启用中的能力时实时拉取，拉取失败按 fail-closed 拒绝创建。</p>
+     */
+    private String validateAndNormalizeSourceSelection(String contextJson,
+                                                       User user,
+                                                       UserCapabilities capabilities) {
+        ParsedSourceSelection parsed = parseSourceSelection(contextJson);
+        SourceSelectionValidator.RawSelection raw = new SourceSelectionValidator.RawSelection(
+                parsed.webSearchEnabled(),
+                parsed.webSearchSources(),
+                parsed.smartRetrievalEnabled(),
+                parsed.smartRetrievalSources());
+        boolean ragOpen = userCapabilityResolver.isRagOpenFor(user);
+        List<DynamicChannelDescriptor> channelCatalog = List.of();
+        // 按需拉取对应渠道大类的目录：知识库未开放时智能检索会直接按权限拒绝，
+        // 只开网页搜索或只开知识库时也不应探测另一类渠道（尤其是知识库会访问向量数据库）。
+        boolean needWebSearchCatalog = parsed.webSearchEnabled();
+        boolean needKnowledgeBaseCatalog = parsed.smartRetrievalEnabled() && ragOpen;
+        if (needWebSearchCatalog || needKnowledgeBaseCatalog) {
+            channelCatalog = loadChannelCatalogFailClosed(needWebSearchCatalog, needKnowledgeBaseCatalog);
+        }
+        SourceSelectionValidator.NormalizedSelection normalized = SourceSelectionValidator.validate(
+                raw, capabilities, ragOpen, channelCatalog);
+        return applyNormalizedSourceSelection(contextJson, parsed, normalized);
+    }
+
+    /**
+     * 解析 context_json.config 中的来源配置；空文本、没有 config 或解析失败都按全部关闭处理。
+     */
+    private ParsedSourceSelection parseSourceSelection(String contextJson) {
+        if (contextJson == null || contextJson.isBlank() || objectMapper == null) {
+            return ParsedSourceSelection.allOff();
+        }
+        JsonNode root;
+        try {
+            root = objectMapper.readTree(contextJson);
+        } catch (Exception ignored) {
+            return ParsedSourceSelection.allOff();
+        }
+        if (root == null || !root.isObject()) {
+            return ParsedSourceSelection.allOff();
+        }
+        JsonNode config = root.get("config");
+        if (config == null || !config.isObject()) {
+            return ParsedSourceSelection.allOff();
+        }
+        String webSearchField = firstObjectSection(config, "webSearch", "web_search");
+        String smartRetrievalField = firstObjectSection(config, "smartRetrieval", "smart_retrieval");
+        JsonNode webSearch = webSearchField == null ? null : config.get(webSearchField);
+        JsonNode smartRetrieval = smartRetrievalField == null ? null : config.get(smartRetrievalField);
+        return new ParsedSourceSelection(
+                readEnabled(webSearch),
+                readSources(webSearch),
+                readEnabled(smartRetrieval),
+                readSources(smartRetrieval),
+                root,
+                webSearchField,
+                smartRetrievalField);
+    }
+
+    private static String firstObjectSection(JsonNode config, String camelKey, String snakeKey) {
+        JsonNode camel = config.get(camelKey);
+        if (camel != null && camel.isObject()) {
+            return camelKey;
+        }
+        JsonNode snake = config.get(snakeKey);
+        if (snake != null && snake.isObject()) {
+            return snakeKey;
+        }
+        return null;
+    }
+
+    private static boolean readEnabled(JsonNode section) {
+        if (section == null || !section.isObject()) {
+            return false;
+        }
+        JsonNode enabled = section.get("enabled");
+        if (enabled == null || enabled.isNull()) {
+            return false;
+        }
+        return enabled.asBoolean(false);
+    }
+
+    /** 缺失或 null 返回 null；显式空数组返回空列表。 */
+    private static List<String> readSources(JsonNode section) {
+        if (section == null || !section.isObject() || !section.has("sources")) {
+            return null;
+        }
+        JsonNode sources = section.get("sources");
+        if (sources == null || sources.isNull()) {
+            return null;
+        }
+        List<String> result = new ArrayList<>();
+        if (sources.isArray()) {
+            for (JsonNode item : sources) {
+                if (item == null || item.isNull()) {
+                    continue;
+                }
+                result.add(item.asText());
+            }
+            return result;
+        }
+        result.add(sources.asText());
+        return result;
+    }
+
+    /**
+     * 把校验器规范化后的来源写回 context_json.config 里原有的配置分区。
+     *
+     * <p>只更新原本存在的 webSearch / smartRetrieval 分区，不新增分区、不改动其他字段；
+     * 没有任何需要写回的分区时原样返回原始文本，保持历史请求格式不变。</p>
+     */
+    private String applyNormalizedSourceSelection(String contextJson,
+                                                  ParsedSourceSelection parsed,
+                                                  SourceSelectionValidator.NormalizedSelection normalized) {
+        if (!(parsed.root() instanceof ObjectNode root) || objectMapper == null) {
+            return contextJson;
+        }
+        JsonNode configNode = root.get("config");
+        if (!(configNode instanceof ObjectNode config)) {
+            return contextJson;
+        }
+        boolean changed = false;
+        if (parsed.webSearchField() != null && config.get(parsed.webSearchField()) instanceof ObjectNode section) {
+            section.put("enabled", normalized.webSearchEnabled());
+            writeSources(section, normalized.webSearchSources());
+            changed = true;
+        }
+        if (parsed.smartRetrievalField() != null
+                && config.get(parsed.smartRetrievalField()) instanceof ObjectNode section) {
+            section.put("enabled", normalized.smartRetrievalEnabled());
+            writeSources(section, normalized.smartRetrievalSources());
+            changed = true;
+        }
+        if (!changed) {
+            return contextJson;
+        }
+        try {
+            return objectMapper.writeValueAsString(root);
+        } catch (Exception e) {
+            throw new IllegalStateException("无法写回来源选择配置", e);
+        }
+    }
+
+    private static void writeSources(ObjectNode section, List<String> sources) {
+        ArrayNode array = section.putArray("sources");
+        if (sources == null) {
+            return;
+        }
+        for (String source : sources) {
+            array.add(source);
+        }
+    }
+
+    /**
+     * 只拉取本次校验需要的渠道大类目录。服务未注入或远程调用失败时记录错误并拒绝继续，
+     * 不允许在没有目录的情况下创建启用来源的 Run。
+     */
+    private List<DynamicChannelDescriptor> loadChannelCatalogFailClosed(boolean includeWebSearch,
+                                                                        boolean includeKnowledgeBase) {
+        ExternalInfoDubboService service = externalInfoDubboService;
+        if (service == null) {
+            log.error("外部资讯渠道目录服务未注入，无法校验来源选择");
+            throw new IllegalStateException("无法获取渠道目录，暂不能校验来源");
+        }
+        List<String> families = new ArrayList<>();
+        if (includeWebSearch) {
+            families.add("WEB_SEARCH");
+        }
+        if (includeKnowledgeBase) {
+            families.add("KNOWLEDGE_BASE");
+        }
+        List<DynamicChannelDescriptor> channels = new ArrayList<>();
+        Map<String, Boolean> seen = new LinkedHashMap<>();
+        try {
+            for (String family : families) {
+                ListExternalChannelsResponse response = service.listExternalChannels(
+                        ListExternalChannelsRequest.newBuilder().setChannelFamily(family).build());
+                if (response == null) {
+                    log.warn("外部资讯渠道目录返回为空，来源校验按空目录处理: family={}", family);
+                    continue;
+                }
+                for (DynamicChannelDescriptor descriptor : SourceSelectionValidator.fromProtoDescriptors(
+                        response.getChannelsList())) {
+                    if (descriptor == null || descriptor.channelId() == null) {
+                        continue;
+                    }
+                    if (seen.putIfAbsent(descriptor.channelId(), Boolean.TRUE) == null) {
+                        channels.add(descriptor);
+                    }
+                }
+            }
+            return List.copyOf(channels);
+        } catch (Exception e) {
+            log.error("查询外部资讯渠道目录失败，暂不能校验来源: {}", e.getMessage(), e);
+            throw new IllegalStateException("无法获取渠道目录，暂不能校验来源", e);
+        }
+    }
+
+    private record ParsedSourceSelection(
+            boolean webSearchEnabled,
+            List<String> webSearchSources,
+            boolean smartRetrievalEnabled,
+            List<String> smartRetrievalSources,
+            JsonNode root,
+            String webSearchField,
+            String smartRetrievalField
+    ) {
+        static ParsedSourceSelection allOff() {
+            return new ParsedSourceSelection(false, null, false, null, null, null, null);
         }
     }
 

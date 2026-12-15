@@ -36,4 +36,12 @@ public class LangchainPlanningRequest {
     private String planningModelName;
     /** Provider order sent to OpenRouter for planning (diagnostics). */
     private List<String> planningProviderOrder;
+    /** 本轮是否开启网页搜索；为空时规划器回退读取线程上下文。 */
+    private Boolean webSearchEnabled;
+    /** 本轮允许使用的网页搜索渠道清单；为空时规划器回退读取线程上下文。 */
+    private List<String> webSearchSources;
+    /** 本轮是否开启智能检索；为空时规划器回退读取线程上下文。 */
+    private Boolean smartRetrievalEnabled;
+    /** 本轮允许使用的知识库文档类型清单；为空时规划器回退读取线程上下文。 */
+    private List<String> retrievalSources;
 }

@@ -20,6 +20,7 @@ final class BackgroundPromptContext implements AutoCloseable {
         return new BackgroundPromptContext(run, todo, sequence, call);
     }
     private BackgroundPromptContext(AgentRun run, String todo, Integer seq, String call) {
+        // 完整快照包含网页搜索与智能检索的来源限制，关闭时原样恢复，避免后台线程丢失本轮限制。
         previous = AgentContext.captureRunContext();
         todoId = AgentContext.getTodoId(); sequence = AgentContext.getTodoSequence();
         toolCallId = AgentContext.getToolCallId();
@@ -28,6 +29,7 @@ final class BackgroundPromptContext implements AutoCloseable {
         AgentContext.clearPromptRunSelection(); AgentContext.clearDataFreshness();
     }
     @Override public void close() {
+        // 快照不含 todo/toolCallId，恢复完整快照后单独补回调用身份；runId/userId 随快照恢复。
         AgentContext.restoreRunContext(previous);
         AgentContext.setTodoContext(todoId, sequence); AgentContext.setToolCallId(toolCallId);
     }

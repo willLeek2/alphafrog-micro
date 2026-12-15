@@ -12,6 +12,9 @@ import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResultItem;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ResolveDocumentSourceRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.ResolveDocumentSourceResponse;
+import org.mockito.ArgumentCaptor;
 
 import com.sun.net.httpserver.HttpServer;
 import java.lang.reflect.Field;
@@ -60,6 +63,8 @@ class RagToolsTest {
         injectService(tools, service);
         AgentContext.setRunId("run-1");
         AgentContext.setUserId("user-1");
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
 
         Map<String, Object> response = objectMapper.readValue(
                 tools.ragSearch("现金流", "announcement", "600519.SH", "", 5),
@@ -80,6 +85,8 @@ class RagToolsTest {
         List<Map<String, Object>> topRefs = (List<Map<String, Object>>) data.get("top_refs");
         Map<String, Object> ref = topRefs.get(0);
         assertEquals("rag_ref_001", ref.get("ref_id"));
+        assertEquals("announcement", ref.get("source_id"));
+        assertEquals("上市公司公告", ref.get("source_name"));
         assertEquals("oss://reports/600519-2024.md#chunk=12", ref.get("source_key"));
         assertEquals(12, ref.get("chunk_index"));
         assertNotNull(ref.get("preview"));
@@ -107,8 +114,15 @@ class RagToolsTest {
         try {
             StubRunRawRefStore rawRefStore = new StubRunRawRefStore();
             RagTools tools = configure(new RagTools(objectMapper, Optional.of(rawRefStore), Optional.empty()));
+            ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+            when(service.resolveDocumentSource(any(ResolveDocumentSourceRequest.class)))
+                    .thenReturn(ResolveDocumentSourceResponse.newBuilder()
+                            .setDocType("announcement").setResolvedBy("record").build());
+            injectService(tools, service);
             AgentContext.setRunId("run-doc");
             AgentContext.setUserId("user-doc");
+            AgentContext.setSmartRetrievalEnabled(true);
+            AgentContext.setRetrievalSources(List.of("announcement"));
 
             Map<String, Object> response = objectMapper.readValue(
                     tools.loadDocument("http://127.0.0.1:" + server.getAddress().getPort() + "/doc"),
@@ -118,6 +132,8 @@ class RagToolsTest {
             assertEquals(Boolean.TRUE, response.get("ok"));
             @SuppressWarnings("unchecked")
             Map<String, Object> data = (Map<String, Object>) response.get("data");
+            assertEquals("announcement", data.get("source_id"));
+            assertEquals("上市公司公告", data.get("source_name"));
             assertEquals(Boolean.TRUE, data.get("truncated"));
             assertEquals("raw_ref_001", data.get("rawRef"));
             assertFalse(data.containsKey("content"), "full document must be hidden after rawRef registration");
@@ -131,6 +147,8 @@ class RagToolsTest {
     @Test
     void loadDocumentShouldRejectRawRefArgument() throws Exception {
         RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
 
         Map<String, Object> response = objectMapper.readValue(
                 tools.loadDocument("raw_ref_001"),
@@ -141,6 +159,107 @@ class RagToolsTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> error = (Map<String, Object>) response.get("error");
         assertEquals("INVALID_ARGUMENT", error.get("code"));
+    }
+
+    @Test
+    void ragSearchWithoutSmartRetrievalReturnsCapabilityDisabled() throws Exception {
+        ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+        RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        injectService(tools, service);
+
+        Map<String, Object> response = objectMapper.readValue(
+                tools.ragSearch("q", "announcement", "", "", 5),
+                new TypeReference<>() {}
+        );
+
+        assertEquals(Boolean.FALSE, response.get("ok"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> error = (Map<String, Object>) response.get("error");
+        assertEquals("CAPABILITY_DISABLED", error.get("code"));
+        org.mockito.Mockito.verify(service, org.mockito.Mockito.never()).ragSearch(any(RagSearchRequest.class));
+    }
+
+    @Test
+    void ragSearchRejectsDisallowedDocTypeWithoutCallingService() throws Exception {
+        ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+        RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        injectService(tools, service);
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
+
+        Map<String, Object> response = objectMapper.readValue(
+                tools.ragSearch("q", "research_report", "", "", 5),
+                new TypeReference<>() {}
+        );
+
+        assertEquals(Boolean.FALSE, response.get("ok"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> error = (Map<String, Object>) response.get("error");
+        assertEquals("SOURCE_NOT_ALLOWED", error.get("code"));
+        org.mockito.Mockito.verify(service, org.mockito.Mockito.never()).ragSearch(any(RagSearchRequest.class));
+    }
+
+    @Test
+    void ragSearchBlankDocTypeSendsAllAllowedDocTypes() throws Exception {
+        ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+        when(service.ragSearch(any(RagSearchRequest.class))).thenReturn(RagSearchResponse.newBuilder().setTotal(0).build());
+        RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        injectService(tools, service);
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement", "research_report"));
+
+        Map<String, Object> response = objectMapper.readValue(
+                tools.ragSearch("q", "", "", "", 5),
+                new TypeReference<>() {}
+        );
+
+        assertEquals(Boolean.TRUE, response.get("ok"));
+        ArgumentCaptor<RagSearchRequest> captor = ArgumentCaptor.forClass(RagSearchRequest.class);
+        org.mockito.Mockito.verify(service).ragSearch(captor.capture());
+        assertEquals(List.of("announcement", "research_report"), captor.getValue().getDocTypesList());
+    }
+
+    @Test
+    void loadDocumentRejectsOwnerNotSelected() throws Exception {
+        ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+        when(service.resolveDocumentSource(any(ResolveDocumentSourceRequest.class)))
+                .thenReturn(ResolveDocumentSourceResponse.newBuilder()
+                        .setDocType("research_report").setResolvedBy("prefix").build());
+        RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        injectService(tools, service);
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
+
+        Map<String, Object> response = objectMapper.readValue(
+                tools.loadDocument("http://example.invalid/research/doc.md"),
+                new TypeReference<>() {}
+        );
+
+        assertEquals(Boolean.FALSE, response.get("ok"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> error = (Map<String, Object>) response.get("error");
+        assertEquals("SOURCE_NOT_ALLOWED", error.get("code"));
+    }
+
+    @Test
+    void loadDocumentRejectsUnknownOwner() throws Exception {
+        ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+        when(service.resolveDocumentSource(any(ResolveDocumentSourceRequest.class)))
+                .thenReturn(ResolveDocumentSourceResponse.getDefaultInstance());
+        RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        injectService(tools, service);
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
+
+        Map<String, Object> response = objectMapper.readValue(
+                tools.loadDocument("http://example.invalid/unknown/doc.md"),
+                new TypeReference<>() {}
+        );
+
+        assertEquals(Boolean.FALSE, response.get("ok"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> error = (Map<String, Object>) response.get("error");
+        assertEquals("SOURCE_NOT_ALLOWED", error.get("code"));
     }
 
     private void injectService(RagTools tools, ExternalInfoDubboService service) throws Exception {
