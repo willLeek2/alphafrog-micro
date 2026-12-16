@@ -12,10 +12,14 @@ import org.springframework.stereotype.Service;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResultItem;
+import world.willfrog.externalinfo.config.RagFeatureSwitch;
+import world.willfrog.externalinfo.config.RagQdrantSettings;
+import world.willfrog.externalinfo.ingestion.RagErrorCodes;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static io.qdrant.client.ConditionFactory.matchKeyword;
 import static io.qdrant.client.ConditionFactory.matchKeywords;
@@ -24,32 +28,50 @@ import static io.qdrant.client.ConditionFactory.matchKeywords;
 @Slf4j
 public class RagSearchServiceImpl {
 
-    private final QdrantClient qdrantClient;
-    private final EmbeddingApiClient embeddingApiClient;
-
-    /**
-     * 检索与入库共用同一个集合配置键，避免两处配置值不一致；
-     * 兼容旧的 ingest 侧属性名，默认值为 alphafrog_rag。
-     */
-    @org.springframework.beans.factory.annotation.Value(
-            "${alphafrog.rag.qdrant.collection:${alphafrog.rag.ingest.qdrant-collection:alphafrog_rag}}")
-    private String collectionName = "alphafrog_rag";
-
     private static final int DEFAULT_TOP_K = 5;
 
+    /** 检索 gRPC 调用的最长等待。 */
+    private static final long SEARCH_TIMEOUT_SECONDS = 5;
+
+    private final RagQdrantSettings settings;
+    private final QdrantClientProvider clientProvider;
+    private final RagFeatureSwitch featureSwitch;
+    private final EmbeddingApiClient embeddingApiClient;
+
     @Autowired
-    public RagSearchServiceImpl(QdrantClient qdrantClient, EmbeddingApiClient embeddingApiClient) {
-        this.qdrantClient = qdrantClient;
+    public RagSearchServiceImpl(RagQdrantSettings settings,
+                                QdrantClientProvider clientProvider,
+                                RagFeatureSwitch featureSwitch,
+                                EmbeddingApiClient embeddingApiClient) {
+        this.settings = settings;
+        this.clientProvider = clientProvider;
+        this.featureSwitch = featureSwitch;
         this.embeddingApiClient = embeddingApiClient;
     }
 
     public RagSearchResponse ragSearch(RagSearchRequest request) {
+        // 知识库完全关闭（总开关关闭且白名单为空）时不调向量化服务、不连向量库，直接按未开放返回
+        if (featureSwitch != null && featureSwitch.isFullyClosed()) {
+            log.info("知识库完全关闭，检索按功能未开放返回: query={}", request.getQueryText());
+            return RagSearchResponse.newBuilder()
+                    .setTotal(0)
+                    .setErrorCode(RagErrorCodes.RAG_FEATURE_DISABLED)
+                    .setErrorMessage("知识库功能未开放（总开关关闭且白名单为空）")
+                    .build();
+        }
         try {
             int topK = request.getTopK() > 0 ? request.getTopK() : DEFAULT_TOP_K;
-            List<Float> queryVec = embeddingApiClient.embed(request.getQueryText());
+            List<Float> queryVec;
+            try {
+                queryVec = embeddingApiClient.embed(request.getQueryText());
+            } catch (Exception e) {
+                log.warn("向量化服务调用失败: {}", e.getMessage());
+                return errorResponse(RagErrorCodes.EMBEDDING_UNAVAILABLE,
+                        "向量化服务调用失败: " + safeMessage(e));
+            }
 
             SearchPoints.Builder builder = SearchPoints.newBuilder()
-                    .setCollectionName(collectionName)
+                    .setCollectionName(settings.current().collection())
                     .addAllVector(queryVec)
                     .setLimit(topK)
                     .setWithPayload(WithPayloadSelector.newBuilder().setEnable(true).build());
@@ -58,7 +80,7 @@ public class RagSearchServiceImpl {
             boolean hasFilter = false;
             List<String> docTypes = normalizeDocTypes(request.getDocTypesList());
             if (!docTypes.isEmpty()) {
-                // doc_types 非空时优先于 doc_type，按“任一匹配”过滤
+                // doc_types 非空时优先于 doc_type，按"任一匹配"过滤
                 filterBuilder.addMust(matchKeywords("doc_type", docTypes));
                 hasFilter = true;
             } else if (!request.getDocType().isBlank()) {
@@ -77,7 +99,20 @@ public class RagSearchServiceImpl {
                 builder.setFilter(filterBuilder.build());
             }
 
-            List<ScoredPoint> points = qdrantClient.searchAsync(builder.build()).get();
+            List<ScoredPoint> points;
+            try {
+                // get() 同时负责建集合与冷却判断，冷却期内抛 VectorStoreUnavailableException
+                QdrantClient client = clientProvider.get();
+                points = client.searchAsync(builder.build())
+                        .get(SEARCH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return errorResponse(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, "向量库检索被中断");
+            } catch (Exception e) {
+                log.warn("向量库检索失败: {}", e.getMessage());
+                return errorResponse(RagErrorCodes.VECTOR_STORE_UNAVAILABLE,
+                        "向量库检索失败: " + safeMessage(e));
+            }
 
             List<RagSearchResultItem> items = new ArrayList<>();
             for (ScoredPoint p : points) {
@@ -102,8 +137,22 @@ public class RagSearchServiceImpl {
                     .build();
         } catch (Exception e) {
             log.error("RagSearch failed", e);
-            return RagSearchResponse.newBuilder().setTotal(0).build();
+            return errorResponse(RagErrorCodes.INTERNAL, "知识库检索内部错误: " + safeMessage(e));
         }
+    }
+
+    /** 构造失败响应：total 为 0，带固定错误码与给人看的原因说明。 */
+    private static RagSearchResponse errorResponse(String errorCode, String errorMessage) {
+        return RagSearchResponse.newBuilder()
+                .setTotal(0)
+                .setErrorCode(errorCode)
+                .setErrorMessage(errorMessage)
+                .build();
+    }
+
+    private static String safeMessage(Throwable error) {
+        String message = error.getMessage();
+        return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
     }
 
     /** 过滤空白项并去重，保持原有顺序。 */
@@ -124,7 +173,7 @@ public class RagSearchServiceImpl {
     }
 
     public String getCollectionName() {
-        return collectionName;
+        return settings.current().collection();
     }
 
     private String getString(Map<String, Value> payload, String key) {

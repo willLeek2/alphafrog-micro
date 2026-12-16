@@ -162,11 +162,6 @@ alphafrog:
     # 知识库开放开关与白名单：完全关闭（开关 false 且白名单空）时服务端不列渠道、不预查、不访问向量库
     feature-enabled: ${AF_RAG_FEATURE_ENABLED:false}
     allowlist-user-ids: ${AF_RAG_ALLOWLIST_USER_IDS:}
-    ingest:
-      qdrant-host: ${AF_QDRANT_HOST:shared-qdrant}
-      qdrant-http-port: ${AF_QDRANT_HTTP_PORT:6333}
-      qdrant-collection: ${AF_RAG_QDRANT_COLLECTION:${AF_QDRANT_COLLECTION:alphafrog_rag}}
-      embedding-dim: ${AF_RAG_EMBEDDING_DIM:1024}
     oss:
       endpoint: ${AF_OSS_ENDPOINT:oss-ap-southeast-1-internal.aliyuncs.com}
       bucket: ${AF_OSS_BUCKET:}
@@ -174,11 +169,12 @@ alphafrog:
       access-key-secret: ${AF_OSS_ACCESS_KEY_SECRET:}
       path-prefix: ${AF_OSS_PATH_PREFIX:alphafrog-rag}
     # RAG 语义检索（P7-05）：Qdrant gRPC 连接 + Embedding API
-    # host/collection 须与 ingest 侧保持一致（即与 AF_QDRANT_HOST 及 AF_RAG_QDRANT_COLLECTION 同一组）
+    # 写入端（HTTP）与检索端（gRPC）共用这一组配置；rag-embedding 热配置可按字段覆盖
     qdrant:
       host: ${AF_QDRANT_HOST:shared-qdrant}
       port: ${AF_QDRANT_PORT:6334}
-      collection: ${AF_RAG_QDRANT_COLLECTION:${AF_QDRANT_COLLECTION:alphafrog_rag}}
+      http-port: ${AF_QDRANT_HTTP_PORT:6333}
+      collection: ${AF_QDRANT_COLLECTION:alphafrog_rag}
     # 原文地址前缀到文档类型的兜底映射（数据库记录查不到时使用）
     document-source:
       prefixes:

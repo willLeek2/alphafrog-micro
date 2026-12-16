@@ -8,6 +8,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRagPrefetch;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResponse;
+import world.willfrog.externalinfo.config.RagFeatureSwitch;
 import world.willfrog.externalinfo.config.WebSearchChannelSettings;
 import world.willfrog.externalinfo.search.backend.BackendSearchResult;
 import world.willfrog.externalinfo.search.backend.SearchBackend;
@@ -48,6 +49,7 @@ public class WebSearchOrchestrator {
     private final HotKeywordTtlStrategy hotKeywordTtlStrategy;
     private final SearchPromptPreparation promptPreparation;
     private final WebSearchChannelSettings channelSettings;
+    private final RagFeatureSwitch ragFeatureSwitch;
 
     /** 外部资讯搜索渠道标识，只有调用方明确允许时才继续执行 */
     public static final String SOURCE_EXTERNAL_INFO = "external_info";
@@ -96,8 +98,12 @@ public class WebSearchOrchestrator {
             WebSearchRequest effectiveRequest = request;
             RagPrefetcher.RagPrefetchResult ragPrefetchResult = RagPrefetcher.RagPrefetchResult.noHit();
 
-            // 3. RAG 预检（P1 实现）：只有显式传入非空预查文档类型时才访问向量数据库
-            if (!request.getSkipRagPrefetch() && !request.getRagPrefetchDocTypesList().isEmpty()) {
+            // 3. RAG 预检：服务端开关兜底。知识库完全关闭、调用方要求跳过、未给文档类型、
+            // 或该请求对应的账号不被放行时，一律不访问向量数据库
+            if (!ragFullyClosed()
+                    && !request.getSkipRagPrefetch()
+                    && !request.getRagPrefetchDocTypesList().isEmpty()
+                    && prefetchAllowedForUser(request)) {
                 ragPrefetchResult = ragPrefetcher.prefetch(
                         request.getQuery(), request.getScene(), request.getStrength(),
                         request.getRagPrefetchDocTypesList());
@@ -204,6 +210,26 @@ public class WebSearchOrchestrator {
             log.warn("读取网页搜索渠道允许清单失败，按不允许处理: error={}", e.getMessage());
             return false;
         }
+    }
+
+    /** 知识库是否完全关闭（总开关关闭且白名单为空）；开关不可用时按完全关闭处理，不预查。 */
+    private boolean ragFullyClosed() {
+        return ragFeatureSwitch == null || ragFeatureSwitch.isFullyClosed();
+    }
+
+    /**
+     * 判断该请求是否允许预查：请求带 user_id 时按「总开关为真或该用户在白名单」判断；
+     * user_id 为空时只有总开关为真才预查。
+     */
+    private boolean prefetchAllowedForUser(WebSearchRequest request) {
+        if (ragFeatureSwitch == null) {
+            return false;
+        }
+        String userId = request.getUserId();
+        if (userId == null || userId.isBlank()) {
+            return ragFeatureSwitch.isFeatureEnabled();
+        }
+        return ragFeatureSwitch.isOpenFor(userId.trim());
     }
 
     private String nvl(String value) {

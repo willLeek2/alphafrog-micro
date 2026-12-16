@@ -5,6 +5,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
+import world.willfrog.externalinfo.config.RagFeatureSwitch;
 import world.willfrog.externalinfo.ingestion.qdrant.QdrantService;
 import world.willfrog.externalinfo.retrieval.RagSearchServiceImpl;
 
@@ -14,8 +15,9 @@ import java.util.List;
 /**
  * 内置知识库渠道提供者：按文档类型暴露公告与研报两个渠道。
  *
- * <p>是否可用完全反映 Qdrant 索引中该文档类型的实时数据状态；是否对某个账号开放
- * 由掌握账号身份的调用方判定，服务侧不参与白名单判断。</p>
+ * <p>知识库完全关闭（总开关关闭且白名单为空）时不列出渠道、也不探测向量库，
+ * 保证对向量库零访问。未完全关闭时，是否可用反映 Qdrant 索引中该文档类型的实时
+ * 数据状态；是否对某个账号开放由掌握账号身份的调用方判定。</p>
  */
 @Slf4j
 @Component
@@ -29,6 +31,7 @@ public class KnowledgeBaseChannelProvider implements InformationChannelProvider 
 
     private final QdrantService qdrantService;
     private final RagSearchServiceImpl ragSearchService;
+    private final RagFeatureSwitch ragFeatureSwitch;
 
     @Override
     public ChannelFamily family() {
@@ -37,12 +40,16 @@ public class KnowledgeBaseChannelProvider implements InformationChannelProvider 
 
     @Override
     public boolean isEnabledByConfig() {
-        // 服务侧只反映知识库索引真实状态；是否向账号开放由知道账号身份的调用方决定。
-        return true;
+        // 完全关闭时按未启用处理；否则保持既有语义：是否向账号开放由知道账号身份的调用方决定。
+        return !ragFullyClosed();
     }
 
     @Override
     public List<DynamicChannelDescriptor> discoverChannels() {
+        if (ragFullyClosed()) {
+            log.info("知识库完全关闭，渠道目录不列出知识库渠道，也不探测向量库");
+            return List.of();
+        }
         List<DynamicChannelDescriptor> channels = new ArrayList<>();
         channels.add(buildDescriptor(
                 DOC_TYPE_ANNOUNCEMENT,
@@ -83,6 +90,11 @@ public class KnowledgeBaseChannelProvider implements InformationChannelProvider 
             log.warn("探测知识库文档类型索引失败，按不可用处理: docType={}, error={}", docType, e.getMessage());
             return false;
         }
+    }
+
+    /** 知识库是否完全关闭（总开关关闭且白名单为空）；开关不可用时按开启处理，保持旧语义。 */
+    private boolean ragFullyClosed() {
+        return ragFeatureSwitch != null && ragFeatureSwitch.isFullyClosed();
     }
 
     @Override

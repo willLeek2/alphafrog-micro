@@ -239,6 +239,9 @@ public class RagEmbeddingLocalConfigLoader implements ApplicationListener<NacosL
             if (fileMapper == null) {
                 ObjectMapper copy = objectMapper.copy();
                 copy.setPropertyNamingStrategy(PropertyNamingStrategies.LOWER_CAMEL_CASE);
+                // 显式容忍未知字段：热配置里出现本类尚未声明的键时不能让整份配置解析失败
+                copy.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                        false);
                 fileMapper = copy;
             }
             return fileMapper;
