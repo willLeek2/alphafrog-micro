@@ -7,6 +7,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import world.willfrog.alphafrogmicro.domestic.idl.DomesticIndexService;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 
@@ -23,6 +24,8 @@ class RagAdminAccessControllerTest {
     @Mock
     private ExternalInfoDubboService externalInfoDubboService;
     @Mock
+    private DomesticIndexService domesticIndexService;
+    @Mock
     private Authentication authentication;
 
     @BeforeEach
@@ -37,10 +40,16 @@ class RagAdminAccessControllerTest {
         assertForbidden(new RagUploadDocController(adminUserAccessService, externalInfoDubboService)
                 .uploadDoc(authentication, Map.of()));
 
-        RagRecordController records = new RagRecordController(adminUserAccessService, externalInfoDubboService);
+        RagRecordController records = new RagRecordController(adminUserAccessService, externalInfoDubboService,
+                domesticIndexService);
         assertForbidden(records.listUnprocessed(authentication, Map.of()));
         assertForbidden(records.markOssUploaded(authentication, Map.of()));
         assertForbidden(records.markVectorized(authentication, Map.of()));
+
+        assertForbidden(new RagDocumentController(adminUserAccessService, externalInfoDubboService)
+                .readDocument(authentication, Map.of()));
+        assertForbidden(new RagReconcileController(adminUserAccessService, externalInfoDubboService)
+                .reconcile(authentication));
 
         assertForbidden(new RagFetchTriggerController(adminUserAccessService)
                 .trigger(authentication, Map.of()));
