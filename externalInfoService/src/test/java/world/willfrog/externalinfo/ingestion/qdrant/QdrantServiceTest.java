@@ -139,7 +139,7 @@ class QdrantServiceTest {
     }
 
     @Test
-    void upsertShouldPropagateProviderCooldownFailureAsIs() {
+    void upsertShouldMapProviderCooldownFailureToVectorStoreUnavailable502() {
         QdrantClientProvider provider = mock(QdrantClientProvider.class);
         VectorStoreUnavailableException cooldown =
                 new VectorStoreUnavailableException("上次建集合失败，30 秒后重试: h1:6334:coll:1024");
@@ -147,10 +147,14 @@ class QdrantServiceTest {
         QdrantService service = new QdrantService(
                 settings("127.0.0.1", 6333, "test_collection", 4), provider, new ObjectMapper());
 
-        // 冷却期内 provider.get() 抛出的异常原样向外传，不再包装
-        VectorStoreUnavailableException thrown = assertThrows(VectorStoreUnavailableException.class,
+        // 建集合失败或冷却期内不再原样外抛 VectorStoreUnavailableException，
+        // 而是转成 VECTOR_STORE_UNAVAILABLE(502)，两条写入入口才不会漏进兜底分支回 500；
+        // 原始异常保留在原因链里便于排查
+        RagOperationException error = assertThrows(RagOperationException.class,
                 () -> service.upsert(ingestRequest("ann_1", "announcement", 1, 4)));
-        assertSame(cooldown, thrown);
+        assertEquals(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, error.getErrorCode());
+        assertEquals(502, error.getHttpStatus());
+        assertSame(cooldown, error.getCause());
     }
 
     @Test

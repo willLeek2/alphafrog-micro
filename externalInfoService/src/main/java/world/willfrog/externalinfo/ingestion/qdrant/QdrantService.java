@@ -21,6 +21,7 @@ import world.willfrog.externalinfo.config.RagQdrantSettings;
 import world.willfrog.externalinfo.ingestion.RagErrorCodes;
 import world.willfrog.externalinfo.ingestion.RagOperationException;
 import world.willfrog.externalinfo.retrieval.QdrantClientProvider;
+import world.willfrog.externalinfo.retrieval.VectorStoreUnavailableException;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -124,8 +125,15 @@ public class QdrantService {
         }
 
         if (clientProvider != null) {
-            // 触发建集合与冷却判断：冷却期内这里抛出的异常原样向外传
-            clientProvider.get();
+            // 触发建集合与冷却判断：建集合失败或冷却期内抛出的向量库不可用异常
+            // 统一转成 VECTOR_STORE_UNAVAILABLE(502)，两条写入入口（内网 HTTP 与 Dubbo）
+            // 都按 RagOperationException 的状态码如实返回，不再漏进兜底分支回 500 INTERNAL
+            try {
+                clientProvider.get();
+            } catch (VectorStoreUnavailableException e) {
+                throw new RagOperationException(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, 502,
+                        "向量库客户端不可用: " + e.getMessage(), e);
+            }
         }
 
         try (CloseableHttpClient client = buildHttpClient()) {
