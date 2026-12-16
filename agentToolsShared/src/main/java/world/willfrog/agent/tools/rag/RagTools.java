@@ -7,6 +7,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ExternalInfoDubboService;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReadDocumentRpcRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReadDocumentRpcResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResultItem;
@@ -40,6 +42,10 @@ public class RagTools {
     private static final int RAG_SEARCH_MAX_SNIPPETS_PER_DOC = 2;
     private static final int LOAD_DOCUMENT_PREVIEW_CHARS = 1600;
     private static final int LOAD_DOCUMENT_FULL_CONTENT_MAX_CHARS = 6000;
+    /** 每次读原文远程请求的 limit（字符数），与前端网关默认值一致。 */
+    private static final long READ_DOCUMENT_PAGE_LIMIT = 200_000;
+    /** 纯对象路径翻页拼接正文的总量上限（字符数），达到即截断保护，避免超长文档撑爆上下文。 */
+    private static final int LOAD_DOCUMENT_TOTAL_MAX_CHARS = 2_000_000;
     private static final Map<String, String> SOURCE_NAMES = Map.of(
             "announcement", "上市公司公告",
             "research_report", "券商研究报告"
@@ -106,6 +112,12 @@ public class RagTools {
                     .setTopK(k)
                     .build();
             RagSearchResponse resp = externalInfoDubboService.ragSearch(req);
+            if (!resp.getErrorCode().isEmpty()) {
+                // 服务端带错误码表示本次没有真正执行检索，按工具失败返回，
+                // 不能把 total=0 当成没有相关资料；错误码与说明原样透传给上层。
+                return SandboxJobResponses.fail(objectMapper, "ragSearch", resp.getErrorCode(),
+                        nvl(resp.getErrorMessage()), Map.of());
+            }
 
             List<Map<String, Object>> fullRefs = new ArrayList<>();
             List<Map<String, Object>> topRefs = new ArrayList<>();
@@ -223,47 +235,66 @@ public class RagTools {
                         "当前任务未允许读取该知识库来源: " + ownerDocType,
                         Map.of("doc_type", ownerDocType), ToolFailureCategory.UNSUPPORTED);
             }
-            var httpClient = java.net.http.HttpClient.newHttpClient();
-            var request = java.net.http.HttpRequest.newBuilder()
-                    .uri(java.net.URI.create(ossUrl))
-                    .timeout(java.time.Duration.ofSeconds(30))
-                    .GET()
-                    .build();
-            var response = httpClient.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+            if (ossUrl.startsWith("http://") || ossUrl.startsWith("https://")) {
+                // HTTP 网址：直接 GET 一次拉全文（原有行为保持不变）。
+                var httpClient = java.net.http.HttpClient.newHttpClient();
+                var request = java.net.http.HttpRequest.newBuilder()
+                        .uri(java.net.URI.create(ossUrl))
+                        .timeout(java.time.Duration.ofSeconds(30))
+                        .GET()
+                        .build();
+                var response = httpClient.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
 
-            if (response.statusCode() != 200) {
-                // 同一码按状态码区分事实：429 系是上游限流，其余非 200（5xx 等）按上游或系统故障；
-                // 原 code 仍写 HTTP_ERROR，message 说明状态。
-                return SandboxJobResponses.fail(objectMapper, "loadDocument", "HTTP_ERROR",
-                        "Status " + response.statusCode(), Map.of(),
-                        response.statusCode() == 429
-                                ? ToolFailureCategory.RATE_LIMITED_OR_CAPACITY
-                                : ToolFailureCategory.UPSTREAM_OR_SYSTEM);
+                if (response.statusCode() != 200) {
+                    // 同一码按状态码区分事实：429 系是上游限流，其余非 200（5xx 等）按上游或系统故障；
+                    // 原 code 仍写 HTTP_ERROR，message 说明状态。
+                    return SandboxJobResponses.fail(objectMapper, "loadDocument", "HTTP_ERROR",
+                            "Status " + response.statusCode(), Map.of(),
+                            response.statusCode() == 429
+                                    ? ToolFailureCategory.RATE_LIMITED_OR_CAPACITY
+                                    : ToolFailureCategory.UPSTREAM_OR_SYSTEM);
+                }
+                return documentResult(ownerDocType, ossUrl, response.body(), Map.of());
             }
-            Map<String, Object> data = new LinkedHashMap<>();
-            String body = response.body();
-            boolean truncated = body.length() > ragShortDocFullThreshold();
-            data.put("oss_url", ossUrl);
-            data.put("source_id", ownerDocType);
-            data.put("source_name", sourceDisplayName(ownerDocType));
-            data.put("section_path", null);
-            data.put("content_length", body.length());
-            data.put("preview_start", 0);
-            data.put("preview", truncate(body, truncated ? loadDocumentPreviewChars() : body.length()));
-            data.put("preview_length", ((String) data.get("preview")).length());
-            data.put("truncated", truncated);
-            if (truncated) {
-                data.put("needs_raw_ref", true);
-                data.put("content", body);
-                attachRawRef(data, "loadDocument");
-            } else {
-                data.put("content", body);
+            // 纯对象路径：走读原文远程接口按页拉取全文，避免单次超大响应。
+            long offset = 0;
+            StringBuilder contentBuilder = new StringBuilder();
+            long totalLength = 0;
+            boolean contentTruncated = false;
+            try {
+                while (true) {
+                    RagReadDocumentRpcResponse page = externalInfoDubboService.ragReadDocument(
+                            RagReadDocumentRpcRequest.newBuilder()
+                                    .setOssKey(ossUrl)
+                                    .setOffset(offset)
+                                    .setLimit(READ_DOCUMENT_PAGE_LIMIT)
+                                    .build());
+                    if (page.getHttpStatus() != 200) {
+                        return readDocumentFailure(page);
+                    }
+                    contentBuilder.append(page.getContent());
+                    totalLength = page.getTotalLength();
+                    if (page.getNextOffset() < 0) {
+                        break;
+                    }
+                    if (contentBuilder.length() >= LOAD_DOCUMENT_TOTAL_MAX_CHARS) {
+                        // 拼接正文达到总量上限时截断保护，恰好截在上限并停止翻页。
+                        contentBuilder.setLength(LOAD_DOCUMENT_TOTAL_MAX_CHARS);
+                        contentTruncated = true;
+                        break;
+                    }
+                    offset = page.getNextOffset();
+                }
+            } catch (Exception e) {
+                // 读原文远程调用本身失败（Dubbo 超时、序列化异常等）与 INTERNAL 同属上游或系统故障，
+                // 在这里按 UPSTREAM_OR_SYSTEM 返回，不能落入外层 catch 被写成 TOOL_ERROR；
+                // 翻页段内不会产生阻止发送类异常，仍先按原因链识别以保住该语义。
+                ModelSendBlocks.rethrowIfBlocked(e);
+                return SandboxJobResponses.fail(objectMapper, "loadDocument", "UPSTREAM_OR_SYSTEM",
+                        nvl(e.getMessage()), Map.of(), ToolFailureCategory.UPSTREAM_OR_SYSTEM);
             }
-            Map<String, Object> result = new LinkedHashMap<>();
-            result.put("ok", true);
-            result.put("tool", "loadDocument");
-            result.put("data", data);
-            return DocumentToolPromptPreparation.envelope(objectMapper, result, List.of()).text();
+            return documentResult(ownerDocType, ossUrl, contentBuilder.toString(),
+                    Map.of("content_truncated", contentTruncated, "total_length", totalLength));
         } catch (ModelSendBlockedException blocked) {
             throw blocked;
         } catch (Exception e) {
@@ -274,6 +305,60 @@ public class RagTools {
             return SandboxJobResponses.fail(objectMapper, "loadDocument", "TOOL_ERROR",
                     nvl(e.getMessage()), Map.of(), ToolFailureCategory.UPSTREAM_OR_SYSTEM);
         }
+    }
+
+    /**
+     * 读原文远程接口返回非 200 时按服务端错误码映射工具失败。
+     *
+     * <p>服务端错误码固定大写、成功时为空串：能明确归到「对象不存在 / 请求参数不合法」的
+     * 按 TOOL_ERROR 返回；其余（INTERNAL、未知码、空码）按上游或系统故障返回并显式带类别。
+     * 服务端错误码原样放进 details.error_code，便于上层与排查定位。</p>
+     */
+    private String readDocumentFailure(RagReadDocumentRpcResponse page) {
+        String errorCode = nvl(page.getErrorCode());
+        if ("DOCUMENT_NOT_FOUND".equals(errorCode) || "INVALID_REQUEST".equals(errorCode)) {
+            return SandboxJobResponses.fail(objectMapper, "loadDocument", "TOOL_ERROR",
+                    page.getError(), Map.of("error_code", errorCode));
+        }
+        return SandboxJobResponses.fail(objectMapper, "loadDocument", "UPSTREAM_OR_SYSTEM",
+                page.getError(), Map.of("error_code", errorCode),
+                ToolFailureCategory.UPSTREAM_OR_SYSTEM);
+    }
+
+    /**
+     * 组装 loadDocument 读回正文后的成功响应。
+     *
+     * <p>data 的字段与顺序与既有 HTTP 直读分支完全一致；{@code extraData} 供纯对象路径
+     * 追加 {@code content_truncated}（翻页拼接是否因总量上限截断，false 表示读全了）与
+     * {@code total_length}（服务端返回的全文长度）。读回的正文照旧经过短文直出阈值判断，
+     * 超过阈值时注册 rawRef 暂存原文、供模型分段重读。</p>
+     */
+    private String documentResult(String ownerDocType, String ossUrl, String body,
+                                  Map<String, Object> extraData) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        boolean truncated = body.length() > ragShortDocFullThreshold();
+        data.put("oss_url", ossUrl);
+        data.put("source_id", ownerDocType);
+        data.put("source_name", sourceDisplayName(ownerDocType));
+        data.put("section_path", null);
+        data.put("content_length", body.length());
+        data.put("preview_start", 0);
+        data.put("preview", truncate(body, truncated ? loadDocumentPreviewChars() : body.length()));
+        data.put("preview_length", ((String) data.get("preview")).length());
+        data.put("truncated", truncated);
+        if (truncated) {
+            data.put("needs_raw_ref", true);
+            data.put("content", body);
+            attachRawRef(data, "loadDocument");
+        } else {
+            data.put("content", body);
+        }
+        data.putAll(extraData);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("ok", true);
+        result.put("tool", "loadDocument");
+        result.put("data", data);
+        return DocumentToolPromptPreparation.envelope(objectMapper, result, List.of()).text();
     }
 
     private String nvl(String s) { return s == null ? "" : s; }
