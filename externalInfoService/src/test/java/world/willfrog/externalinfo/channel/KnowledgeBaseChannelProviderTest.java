@@ -8,6 +8,7 @@ import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
 import world.willfrog.externalinfo.config.RagFeatureSwitch;
+import world.willfrog.externalinfo.ingestion.RagErrorCodes;
 import world.willfrog.externalinfo.ingestion.qdrant.QdrantService;
 import world.willfrog.externalinfo.retrieval.RagSearchServiceImpl;
 
@@ -15,6 +16,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -161,6 +163,125 @@ class KnowledgeBaseChannelProviderTest {
         ChannelQueryResult result = provider.execute(null);
         assertFalse(result.ok());
         verifyNoInteractions(ragSearchService);
+    }
+
+    /** 总开关关闭、白名单只有 5 的服务（不完全关闭）：按请求账号逐个判断放行。 */
+    private static KnowledgeBaseChannelProvider allowlistProvider(QdrantService qdrantService,
+                                                                  RagSearchServiceImpl ragSearchService) {
+        return new KnowledgeBaseChannelProvider(qdrantService, ragSearchService,
+                new RagFeatureSwitch(new ObjectMapper(),
+                        new MockEnvironment().withProperty(RagFeatureSwitch.KEY_ALLOWLIST, "5"),
+                        new NacosMemoryConfigs()));
+    }
+
+    @Test
+    void executeShouldRejectWhenFullyClosedWithoutTouchingSearch() {
+        RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
+        KnowledgeBaseChannelProvider provider = fullyClosedProvider(
+                mock(QdrantService.class), ragSearchService);
+
+        // 完全关闭：即使请求带白名单账号也不执行检索，按功能未开放失败返回
+        ChannelQueryResult result = provider.execute(ChannelQueryRequest.builder()
+                .channelId("announcement")
+                .query("茅台年报")
+                .userId("5")
+                .build());
+
+        assertFalse(result.ok());
+        assertEquals(RagErrorCodes.RAG_FEATURE_DISABLED, result.errorCode());
+        assertFalse(result.errorMessage().isBlank());
+        verifyNoInteractions(ragSearchService);
+    }
+
+    @Test
+    void executeShouldAllowAllowlistedUserWhenFeatureDisabled() {
+        RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
+        RagSearchResponse response = RagSearchResponse.newBuilder().setTotal(1).build();
+        when(ragSearchService.ragSearch(any(RagSearchRequest.class))).thenReturn(response);
+        KnowledgeBaseChannelProvider provider = allowlistProvider(mock(QdrantService.class), ragSearchService);
+
+        // 总开关关闭但账号在白名单：放行执行，检索成功包成成功结果
+        ChannelQueryResult result = provider.execute(ChannelQueryRequest.builder()
+                .channelId("announcement")
+                .query("茅台年报")
+                .userId("5")
+                .build());
+
+        assertTrue(result.ok());
+        assertEquals(response, result.payload());
+    }
+
+    @Test
+    void executeShouldRejectUserOutsideAllowlistWhenFeatureDisabled() {
+        RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
+        KnowledgeBaseChannelProvider provider = allowlistProvider(mock(QdrantService.class), ragSearchService);
+
+        ChannelQueryResult result = provider.execute(ChannelQueryRequest.builder()
+                .channelId("announcement")
+                .query("茅台年报")
+                .userId("99")
+                .build());
+
+        assertFalse(result.ok());
+        assertEquals(RagErrorCodes.RAG_FEATURE_DISABLED, result.errorCode());
+        verifyNoInteractions(ragSearchService);
+    }
+
+    @Test
+    void executeShouldRejectBlankUserWhenFeatureDisabled() {
+        RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
+        KnowledgeBaseChannelProvider provider = allowlistProvider(mock(QdrantService.class), ragSearchService);
+
+        // 未带 user_id 且总开关关闭：不放行，不执行检索
+        ChannelQueryResult result = provider.execute(ChannelQueryRequest.builder()
+                .channelId("announcement")
+                .query("茅台年报")
+                .build());
+
+        assertFalse(result.ok());
+        assertEquals(RagErrorCodes.RAG_FEATURE_DISABLED, result.errorCode());
+        verifyNoInteractions(ragSearchService);
+    }
+
+    @Test
+    void executeShouldRejectWhenFeatureSwitchMissing() {
+        RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
+        KnowledgeBaseChannelProvider provider = new KnowledgeBaseChannelProvider(
+                mock(QdrantService.class), ragSearchService, null);
+
+        // 开关对象缺失按完全关闭处理，与另外两处使用开关的方向一致
+        ChannelQueryResult result = provider.execute(ChannelQueryRequest.builder()
+                .channelId("announcement")
+                .query("茅台年报")
+                .userId("5")
+                .build());
+
+        assertFalse(result.ok());
+        assertEquals(RagErrorCodes.RAG_FEATURE_DISABLED, result.errorCode());
+        verifyNoInteractions(ragSearchService);
+    }
+
+    @Test
+    void executeShouldPropagateRagSearchErrorCodeAsFailure() {
+        RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
+        when(ragSearchService.ragSearch(any(RagSearchRequest.class)))
+                .thenReturn(RagSearchResponse.newBuilder()
+                        .setTotal(0)
+                        .setErrorCode(RagErrorCodes.VECTOR_STORE_UNAVAILABLE)
+                        .setErrorMessage("向量库检索失败: 连接断开")
+                        .build());
+        KnowledgeBaseChannelProvider provider = provider(mock(QdrantService.class), ragSearchService);
+
+        ChannelQueryResult result = provider.execute(ChannelQueryRequest.builder()
+                .channelId("announcement")
+                .query("茅台年报")
+                .build());
+
+        // 检索带错误码表示本次没有真正执行检索：按失败返回并原样带出错误码与说明，不能包成成功
+        assertFalse(result.ok());
+        assertEquals(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, result.errorCode());
+        assertEquals("向量库检索失败: 连接断开", result.errorMessage());
+        assertNull(result.payload());
     }
 
     @Test

@@ -50,8 +50,9 @@ public class RagSearchServiceImpl {
     }
 
     public RagSearchResponse ragSearch(RagSearchRequest request) {
-        // 知识库完全关闭（总开关关闭且白名单为空）时不调向量化服务、不连向量库，直接按未开放返回
-        if (featureSwitch != null && featureSwitch.isFullyClosed()) {
+        // 开关对象缺失按完全关闭处理（与 KnowledgeBaseChannelProvider、WebSearchOrchestrator 方向一致）：
+        // 拿不到开关就不判断放行、不调向量化服务、不连向量库，直接按未开放返回
+        if (featureSwitch == null || featureSwitch.isFullyClosed()) {
             log.info("知识库完全关闭，检索按功能未开放返回: query={}", request.getQueryText());
             return RagSearchResponse.newBuilder()
                     .setTotal(0)

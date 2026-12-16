@@ -3,6 +3,7 @@ package world.willfrog.externalinfo.search;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.mock.env.MockEnvironment;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
@@ -32,6 +33,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -291,6 +293,57 @@ class WebSearchOrchestratorTest {
 
         assertTrue(response.getOk());
         verify(ragPrefetcher).prefetch(eq("茅台"), eq("finance"), eq("standard"), eq(List.of("announcement")));
+    }
+
+    @Test
+    void searchShouldUseDifferentCacheKeysForAllowedAndBlockedUsers() {
+        stubSuccessfulSearch();
+        // 总开关关闭、白名单只有 42：用户 42 放行预查、用户 99 不放行，两人查同一查询
+        orchestrator = orchestratorWith(closedSwitch("42"));
+        when(ragPrefetcher.prefetch(eq("茅台"), eq("finance"), eq("standard"), eq(List.of("announcement"))))
+                .thenReturn(RagPrefetcher.RagPrefetchResult.noHit());
+
+        // 白名单用户搜两次：同一查询、同一用户 → 两次 cacheKey 相同，第二次才能命中第一次写入的缓存
+        WebSearchRequest allowedFirst = request(true, List.of("announcement"), false).toBuilder()
+                .setSkipHotCache(false).setUserId("42").build();
+        WebSearchRequest allowedSecond = request(true, List.of("announcement"), false).toBuilder()
+                .setSkipHotCache(false).setUserId("42").build();
+        orchestrator.search(allowedFirst);
+        orchestrator.search(allowedSecond);
+
+        // 未放行用户搜同一查询：缓存键必须不同，不能复用放行用户的预查结果缓存
+        WebSearchRequest blocked = request(true, List.of("announcement"), false).toBuilder()
+                .setSkipHotCache(false).setUserId("99").build();
+        orchestrator.search(blocked);
+
+        ArgumentCaptor<String> keyCaptor = ArgumentCaptor.forClass(String.class);
+        verify(hotKeywordCacheService, times(3)).findCluster(keyCaptor.capture(), eq("茅台"));
+        assertEquals(keyCaptor.getAllValues().get(0), keyCaptor.getAllValues().get(1));
+        assertNotEquals(keyCaptor.getAllValues().get(0), keyCaptor.getAllValues().get(2));
+        // 差异就来自缓存键里的放行标记
+        assertTrue(keyCaptor.getAllValues().get(0).contains("rag_prefetch_allowed=true"));
+        assertTrue(keyCaptor.getAllValues().get(2).contains("rag_prefetch_allowed=false"));
+    }
+
+    @Test
+    void searchShouldKeepSameCacheKeyAcrossUsersWhenKnowledgeBaseFullyClosed() {
+        stubSuccessfulSearch();
+        // 知识库完全关闭（总开关关闭且白名单为空）：所有用户的放行标记相同，
+        // 缓存键不因用户不同而变化，与「没有知识库参与」的查询原有缓存行为一致
+        orchestrator = orchestratorWith(closedSwitch(null));
+
+        WebSearchRequest first = request(true, List.of("announcement"), false).toBuilder()
+                .setSkipHotCache(false).setUserId("42").build();
+        WebSearchRequest second = request(true, List.of("announcement"), false).toBuilder()
+                .setSkipHotCache(false).setUserId("99").build();
+        orchestrator.search(first);
+        orchestrator.search(second);
+
+        ArgumentCaptor<String> keyCaptor = ArgumentCaptor.forClass(String.class);
+        verify(hotKeywordCacheService, times(2)).findCluster(keyCaptor.capture(), eq("茅台"));
+        assertEquals(keyCaptor.getAllValues().get(0), keyCaptor.getAllValues().get(1));
+        assertTrue(keyCaptor.getAllValues().get(0).contains("rag_prefetch_allowed=false"));
+        verifyNoInteractions(ragPrefetcher);
     }
 
     private void stubSuccessfulSearch() {
