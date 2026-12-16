@@ -366,6 +366,101 @@ def test_records_passthrough_preserves_bigint_ms(monkeypatch):
     assert isinstance(records[0]["ann_date"], int)
 
 
+# ── 补偿扫描: stage 与读原文 ─────────────────────────────────
+
+
+def test_get_unprocessed_announcements_stage_uploaded_sent(monkeypatch):
+    """stage="uploaded" → 请求体带 {"stage": "uploaded"}（补偿扫描入口）。"""
+    body = {"docType": "announcement", "count": 0, "records": []}
+    client, rec = _patched_client(monkeypatch, _FakeResponse(200, body))
+
+    client.get_unprocessed_announcements(stage="uploaded")
+
+    assert rec.calls[0]["json"]["stage"] == "uploaded"
+
+
+def test_get_unprocessed_reports_stage_uploaded_sent(monkeypatch):
+    body = {"docType": "research_report", "count": 0, "records": []}
+    client, rec = _patched_client(monkeypatch, _FakeResponse(200, body))
+
+    client.get_unprocessed_reports(stage="uploaded")
+
+    assert rec.calls[0]["json"]["stage"] == "uploaded"
+
+
+def test_get_unprocessed_stage_other_values_not_sent(monkeypatch):
+    """stage 不传 / pending / 其他值 → 请求体都不带 stage 字段。"""
+    body = {"docType": "announcement", "count": 0, "records": []}
+    client, rec = _patched_client(monkeypatch, _FakeResponse(200, body))
+
+    client.get_unprocessed_announcements()
+    client.get_unprocessed_announcements(stage="pending")
+    client.get_unprocessed_announcements(stage="bogus")
+
+    assert len(rec.calls) == 3
+    for call in rec.calls:
+        assert "stage" not in call["json"]
+
+
+def test_get_unprocessed_stage_uploaded_records_include_oss_url(monkeypatch):
+    """补偿扫描返回的记录带 ossUrl 字段，原样透传给 run.py。"""
+    body = {
+        "docType": "announcement",
+        "count": 1,
+        "records": [
+            {"id": 9, "ts_code": "000001.SZ", "ann_date": 1748736000000,
+             "title": "t", "url": "u", "ossUrl": "alphafrog-rag/ann/9.md"},
+        ],
+    }
+    client, _ = _patched_client(monkeypatch, _FakeResponse(200, body))
+
+    records = client.get_unprocessed_announcements(stage="uploaded")
+
+    assert records[0]["ossUrl"] == "alphafrog-rag/ann/9.md"
+
+
+def test_read_document_payload_and_response(monkeypatch):
+    """read_document → POST /rag/documents/read，请求体 ossKey/offset/limit。"""
+    body = {"content": "第一页", "offset": 0, "nextOffset": 200000,
+            "totalLength": 250000, "truncated": True}
+    client, rec = _patched_client(monkeypatch, _FakeResponse(200, body))
+
+    resp = client.read_document("alphafrog-rag/ann/9.md", offset=0, limit=200000)
+
+    call = rec.calls[0]
+    assert call["url"] == "http://localhost:8090/rag/documents/read"
+    assert call["json"] == {
+        "ossKey": "alphafrog-rag/ann/9.md",
+        "offset": 0,
+        "limit": 200000,
+    }
+    assert resp["content"] == "第一页"
+    assert resp["nextOffset"] == 200000
+
+
+def test_read_document_limit_none_not_sent(monkeypatch):
+    """limit 传 None → 不上送 limit 字段，用服务端默认值。"""
+    body = {"content": "x", "offset": 0, "nextOffset": -1,
+            "totalLength": 1, "truncated": False}
+    client, rec = _patched_client(monkeypatch, _FakeResponse(200, body))
+
+    client.read_document("alphafrog-rag/ann/9.md")
+
+    assert rec.calls[0]["json"] == {"ossKey": "alphafrog-rag/ann/9.md", "offset": 0}
+
+
+def test_read_document_raises_on_404(monkeypatch):
+    """对象不存在 → HTTP 404 抛 RuntimeError，不吞错。"""
+    client = DbClient(_make_config())
+    client._jwt = "jwt123"
+    client.session = _RecorderSession(
+        _FakeResponse(404, {"error": "not found", "errorCode": "DOCUMENT_NOT_FOUND"})
+    )
+
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        client.read_document("alphafrog-rag/ann/missing.md")
+
+
 # ── 配置: 旧字段已彻底消失 ───────────────────────────────────
 
 

@@ -1,0 +1,338 @@
+"""run.py --resume-uploaded 补偿扫描路径的单元测试。
+
+不依赖真实 DB / frontend / Jina / OSS / Embedding / Qdrant，全程 monkeypatch：
+
+- DbClient 的取记录 / 读原文 / 标记方法换成内存桩，记录调用参数；
+- run 模块里的 get_embeddings / ingest_vectors 换成桩；
+- run 模块里的 crawl_url / upload_doc 换成"一旦调用就失败"的桩，
+  证明补偿扫描不会重新抓网页、不会重新上传。
+
+覆盖：
+  1. 公告正常路径：stage=uploaded 取记录 → 读原文 → 切块 → ingest → 标记
+  2. truncated 时按 nextOffset 翻页拼接
+  3. nextOffset 没有前进时停止翻页（不死循环）
+  4. 记录缺少 ossUrl 时跳过
+  5. 读回正文为空时跳过
+  6. ingest 失败不标记
+  7. 研报路径的 docId / metadata / 标记
+  8. 原 process_announcements 全流程在上游重构后行为不变
+"""
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+# 把 rag_ingestion 目录加入 path，允许 import 同包模块
+_RAG_DIR = os.path.dirname(os.path.abspath(__file__))
+if _RAG_DIR not in sys.path:
+    sys.path.insert(0, _RAG_DIR)
+
+import run
+from run import (
+    _chunk_embed_ingest,
+    process_announcements,
+    read_document_full,
+    resume_announcements,
+    resume_reports,
+)
+
+
+# ── 桩 ───────────────────────────────────────────────────────
+
+
+class _FakeDb:
+    """内存版 DbClient 桩，记录取记录 / 读原文 / 写状态调用。"""
+
+    def __init__(self, records=None, pages=None):
+        self.records = records or []
+        self.pages = pages or {}      # ossUrl -> [按顺序的响应 dict]
+        self._page_idx = {}
+        self.list_calls = []
+        self.read_calls = []
+        self.marked = []              # (方法名, record_id)
+        self.oss_updated = []         # (方法名, record_id, oss_url)
+
+    def get_unprocessed_announcements(self, **kwargs):
+        self.list_calls.append(("ann", kwargs))
+        return self.records
+
+    def get_unprocessed_reports(self, **kwargs):
+        self.list_calls.append(("research", kwargs))
+        return self.records
+
+    def read_document(self, oss_key, offset=0, limit=None):
+        self.read_calls.append({"ossKey": oss_key, "offset": offset, "limit": limit})
+        seq = self.pages[oss_key]
+        idx = self._page_idx.get(oss_key, 0)
+        if idx >= len(seq):
+            raise AssertionError(f"翻页次数超出预期: {oss_key} offset={offset}")
+        self._page_idx[oss_key] = idx + 1
+        return seq[idx]
+
+    def update_announcement_oss_url(self, record_id, oss_url):
+        self.oss_updated.append(("update_announcement_oss_url", record_id, oss_url))
+
+    def update_report_oss_url(self, record_id, oss_url):
+        self.oss_updated.append(("update_report_oss_url", record_id, oss_url))
+
+    def mark_announcement_vectorized(self, record_id):
+        self.marked.append(("mark_announcement_vectorized", record_id))
+
+    def mark_report_vectorized(self, record_id):
+        self.marked.append(("mark_report_vectorized", record_id))
+
+
+class _IngestRecorder:
+    """替换 run.ingest_vectors，记录调用并返回固定结果。"""
+
+    def __init__(self, result=True):
+        self.result = result
+        self.calls = []
+
+    def __call__(self, cfg, doc_id, doc_type, chunks, embeddings, metadata):
+        self.calls.append({
+            "doc_id": doc_id,
+            "doc_type": doc_type,
+            "chunks": list(chunks),
+            "embeddings": embeddings,
+            "metadata": dict(metadata),
+        })
+        return self.result
+
+
+def _forbid(name):
+    """补偿扫描绝不应该重新抓网页 / 重新上传。"""
+    def _fail(*args, **kwargs):
+        raise AssertionError(f"{name} 不应被调用")
+    return _fail
+
+
+@pytest.fixture
+def patched_run(monkeypatch):
+    """统一替换 run 模块里的外部依赖；返回 ingest 记录器（按用例改 result）。"""
+    recorder = _IngestRecorder(result=True)
+    monkeypatch.setattr(run, "ingest_vectors", recorder)
+    monkeypatch.setattr(run, "get_embeddings", lambda texts, cfg: [[0.1, 0.2] for _ in texts])
+    monkeypatch.setattr(run, "crawl_url", _forbid("crawl_url"))
+    monkeypatch.setattr(run, "upload_doc", _forbid("upload_doc"))
+    return recorder
+
+
+_CFG = SimpleNamespace()
+
+
+# ── read_document_full 翻页 ──────────────────────────────────
+
+
+def test_read_document_full_single_page():
+    db = _FakeDb(pages={"k": [{"content": "正文", "offset": 0, "nextOffset": -1,
+                               "totalLength": 2, "truncated": False}]})
+    assert read_document_full(db, "k") == "正文"
+    assert db.read_calls == [{"ossKey": "k", "offset": 0, "limit": None}]
+
+
+def test_read_document_full_paginates_by_next_offset():
+    db = _FakeDb(pages={"k": [
+        {"content": "AAAA", "offset": 0, "nextOffset": 4, "totalLength": 8, "truncated": True},
+        {"content": "BBBB", "offset": 4, "nextOffset": -1, "totalLength": 8, "truncated": False},
+    ]})
+    assert read_document_full(db, "k") == "AAAABBBB"
+    assert [c["offset"] for c in db.read_calls] == [0, 4]
+
+
+def test_read_document_full_stops_when_next_offset_not_advancing():
+    """服务端异常返回 nextOffset 不前进 → 停止翻页，不死循环。"""
+    db = _FakeDb(pages={"k": [
+        {"content": "AAAA", "offset": 0, "nextOffset": 0, "totalLength": 8, "truncated": True},
+    ]})
+    assert read_document_full(db, "k") == "AAAA"
+    assert len(db.read_calls) == 1
+
+
+# ── 补偿扫描：公告 ───────────────────────────────────────────
+
+
+def test_resume_announcements_happy_path(patched_run):
+    oss = "alphafrog-rag/ann/000001.SZ/20260315_标题.md"
+    db = _FakeDb(
+        records=[{"id": 9, "ts_code": "000001.SZ", "ann_date": 1797350400000,
+                  "title": "公告标题", "url": "http://example.invalid/page", "ossUrl": oss}],
+        pages={oss: [{"content": "已上传的公告正文", "offset": 0, "nextOffset": -1,
+                      "totalLength": 8, "truncated": False}]},
+    )
+
+    resume_announcements(db, _CFG, limit=10, offset=0)
+
+    # 取记录带 stage=uploaded，且 limit/offset 透传
+    assert db.list_calls == [("ann", {"limit": 10, "offset": 0, "stage": "uploaded"})]
+    assert len(patched_run.calls) == 1
+    call = patched_run.calls[0]
+    assert call["doc_id"] == "ann_9"
+    assert call["doc_type"] == "announcement"
+    assert call["chunks"] == ["已上传的公告正文"]
+    assert call["metadata"] == {
+        "doc_type": "announcement",
+        "ts_code": "000001.SZ",
+        "ann_date": 1797350400000,
+        "title": "公告标题",
+        "oss_url": oss,
+    }
+    # 成功才标记
+    assert db.marked == [("mark_announcement_vectorized", 9)]
+    # 不重新抓网页、不重新上传
+    assert db.oss_updated == []
+
+
+def test_resume_announcements_skips_record_without_oss_url(patched_run):
+    db = _FakeDb(records=[{"id": 10, "ts_code": "000001.SZ", "ann_date": 1797350400000,
+                           "title": "无对象路径", "url": "u"}])
+
+    resume_announcements(db, _CFG)
+
+    assert patched_run.calls == []
+    assert db.marked == []
+    assert db.read_calls == []
+
+
+def test_resume_announcements_skips_empty_content(patched_run):
+    oss = "alphafrog-rag/ann/empty.md"
+    db = _FakeDb(
+        records=[{"id": 11, "ts_code": "000001.SZ", "ann_date": 1797350400000,
+                  "title": "空正文", "url": "u", "ossUrl": oss}],
+        pages={oss: [{"content": "", "offset": 0, "nextOffset": -1,
+                      "totalLength": 0, "truncated": False}]},
+    )
+
+    resume_announcements(db, _CFG)
+
+    assert patched_run.calls == []
+    assert db.marked == []
+
+
+def test_resume_announcements_ingest_failure_does_not_mark(patched_run):
+    patched_run.result = False
+    oss = "alphafrog-rag/ann/fail.md"
+    db = _FakeDb(
+        records=[{"id": 12, "ts_code": "000001.SZ", "ann_date": 1797350400000,
+                  "title": "写入失败", "url": "u", "ossUrl": oss}],
+        pages={oss: [{"content": "正文内容", "offset": 0, "nextOffset": -1,
+                      "totalLength": 4, "truncated": False}]},
+    )
+
+    resume_announcements(db, _CFG)
+
+    assert len(patched_run.calls) == 1
+    assert db.marked == []
+
+
+def test_resume_announcements_paginated_text_is_chunked(patched_run):
+    """truncated 的长文翻页拼接后整体切块。"""
+    oss = "alphafrog-rag/ann/long.md"
+    db = _FakeDb(
+        records=[{"id": 13, "ts_code": "000001.SZ", "ann_date": 1797350400000,
+                  "title": "长文", "url": "u", "ossUrl": oss}],
+        pages={oss: [
+            {"content": "AAAA", "offset": 0, "nextOffset": 4, "totalLength": 8, "truncated": True},
+            {"content": "BBBB", "offset": 4, "nextOffset": -1, "totalLength": 8, "truncated": False},
+        ]},
+    )
+
+    resume_announcements(db, _CFG)
+
+    assert patched_run.calls[0]["chunks"] == ["AAAABBBB"]
+    assert [c["offset"] for c in db.read_calls] == [0, 4]
+
+
+# ── 补偿扫描：研报 ───────────────────────────────────────────
+
+
+def test_resume_reports_happy_path(patched_run):
+    oss = "alphafrog-rag/research/600519.SH/20260310_研报.txt"
+    db = _FakeDb(
+        records=[{"id": 5, "ts_code": "600519.SH", "trade_date": 1797264000000,
+                  "title": "研报标题", "abstr": "摘要", "url": "http://example.invalid/a.pdf",
+                  "ossUrl": oss}],
+        pages={oss: [{"content": "已上传的研报正文", "offset": 0, "nextOffset": -1,
+                      "totalLength": 8, "truncated": False}]},
+    )
+
+    resume_reports(db, _CFG, limit=20, offset=0)
+
+    assert db.list_calls == [("research", {"limit": 20, "offset": 0, "stage": "uploaded"})]
+    call = patched_run.calls[0]
+    assert call["doc_id"] == "report_5"
+    assert call["doc_type"] == "research_report"
+    assert call["chunks"] == ["已上传的研报正文"]
+    assert call["metadata"] == {
+        "doc_type": "research_report",
+        "ts_code": "600519.SH",
+        "trade_date": 1797264000000,
+        "title": "研报标题",
+        "oss_url": oss,
+    }
+    assert db.marked == [("mark_report_vectorized", 5)]
+
+
+def test_resume_reports_empty_ts_code_falls_back_to_empty_string(patched_run):
+    oss = "alphafrog-rag/research/nocode.txt"
+    db = _FakeDb(
+        records=[{"id": 6, "trade_date": 1797264000000, "title": "无代码研报",
+                  "abstr": "摘要", "url": "", "ossUrl": oss}],
+        pages={oss: [{"content": "摘要文本", "offset": 0, "nextOffset": -1,
+                      "totalLength": 4, "truncated": False}]},
+    )
+
+    resume_reports(db, _CFG)
+
+    assert patched_run.calls[0]["metadata"]["ts_code"] == ""
+    assert db.marked == [("mark_report_vectorized", 6)]
+
+
+# ── 共用「切块到标记」逻辑：原全量路径行为不变 ────────────────
+
+
+def test_process_announcements_still_crawls_uploads_and_marks(monkeypatch, patched_run):
+    """重构后 process_announcements 仍走：抓网页 → 上传 → 写 oss_url → 切块 → ingest → 标记。"""
+    crawl_calls = []
+    upload_calls = []
+
+    def fake_crawl(url, cfg, timeout=60):
+        crawl_calls.append(url)
+        return "# 公告\n全文内容"
+
+    def fake_upload(cfg, doc_type, ts_code, date, title, content, file_extension=".md"):
+        upload_calls.append((doc_type, ts_code, date, title, content))
+        return "alphafrog-rag/ann/000001.SZ/20260315_公告.md"
+
+    monkeypatch.setattr(run, "crawl_url", fake_crawl)
+    monkeypatch.setattr(run, "upload_doc", fake_upload)
+    db = _FakeDb(
+        records=[{"id": 21, "ts_code": "000001.SZ", "ann_date": 1797350400000,
+                  "title": "公告标题", "url": "http://example.invalid/page"}],
+    )
+
+    process_announcements(db, _CFG, limit=1)
+
+    assert crawl_calls == ["http://example.invalid/page"]
+    assert upload_calls == [("ann", "000001.SZ", 1797350400000, "公告标题", "# 公告\n全文内容")]
+    assert db.oss_updated == [("update_announcement_oss_url", 21,
+                               "alphafrog-rag/ann/000001.SZ/20260315_公告.md")]
+    call = patched_run.calls[0]
+    assert call["doc_id"] == "ann_21"
+    assert call["metadata"]["oss_url"] == "alphafrog-rag/ann/000001.SZ/20260315_公告.md"
+    assert db.marked == [("mark_announcement_vectorized", 21)]
+
+
+def test_chunk_embed_ingest_empty_text_no_ingest(patched_run):
+    """空文本切不出块 → 不调用 ingest、不标记。"""
+    db = _FakeDb()
+
+    _chunk_embed_ingest(
+        db, _CFG, doc_kind="ann", record_id=1,
+        ts_code_val="000001.SZ", date_val=1797350400000, title="t",
+        markdown_text="   ", oss_url="k",
+    )
+
+    assert patched_run.calls == []
+    assert db.marked == []
