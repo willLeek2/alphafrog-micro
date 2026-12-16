@@ -11,8 +11,11 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import world.willfrog.externalinfo.config.RagQdrantSettings;
 import world.willfrog.externalinfo.ingestion.RagErrorCodes;
 import world.willfrog.externalinfo.ingestion.RagOperationException;
+import world.willfrog.externalinfo.retrieval.QdrantClientProvider;
+import world.willfrog.externalinfo.retrieval.VectorStoreUnavailableException;
 
 import java.util.List;
 import java.util.Map;
@@ -22,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -124,6 +128,28 @@ class RagIngestControllerTest {
         Map<String, Object> body = bodyOf(response);
         assertEquals(RagErrorCodes.INTERNAL, body.get("errorCode"));
         assertTrue(body.get("error").toString().contains("意外错误"));
+    }
+
+    @Test
+    void ingestShouldReturn502VectorStoreUnavailableWhenProviderInCooldown() {
+        // 真实 QdrantService + 冷却期内抛向量库不可用异常的客户端提供者，
+        // 验证完整写入入口链路：控制器最终回 502 + VECTOR_STORE_UNAVAILABLE，不再落 500 INTERNAL
+        QdrantClientProvider provider = mock(QdrantClientProvider.class);
+        when(provider.get()).thenThrow(
+                new VectorStoreUnavailableException("上次建集合失败，30 秒后重试: h1:6334:coll:2"));
+        QdrantService realService = new QdrantService(
+                new RagQdrantSettings("127.0.0.1", 6334, 6333, "test_collection", 2),
+                provider, new ObjectMapper());
+        RagIngestController controller = new RagIngestController(realService);
+
+        // 切片向量长度与集合维度一致（各 2），保证异常只来自建集合冷却判断
+        ResponseEntity<?> response = controller.ingest(request("ann_7", 1));
+
+        assertEquals(502, response.getStatusCode().value());
+        Map<String, Object> body = bodyOf(response);
+        assertEquals(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, body.get("errorCode"));
+        assertEquals("ann_7", body.get("docId"));
+        assertTrue(body.get("error").toString().contains("上次建集合失败"));
     }
 
     @Test

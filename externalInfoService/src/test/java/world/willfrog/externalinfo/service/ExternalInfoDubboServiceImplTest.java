@@ -28,6 +28,7 @@ import world.willfrog.externalinfo.channel.ChannelScopeType;
 import world.willfrog.externalinfo.channel.DynamicChannelDescriptor;
 import world.willfrog.externalinfo.channel.InformationChannelProvider;
 import world.willfrog.externalinfo.config.DocumentSourceProperties;
+import world.willfrog.externalinfo.config.RagQdrantSettings;
 import world.willfrog.externalinfo.ingestion.RagErrorCodes;
 import world.willfrog.externalinfo.ingestion.RagOperationException;
 import world.willfrog.externalinfo.ingestion.db.RagRecordListRequest;
@@ -36,6 +37,8 @@ import world.willfrog.externalinfo.ingestion.oss.OssUploadService;
 import world.willfrog.externalinfo.ingestion.qdrant.QdrantService;
 import world.willfrog.externalinfo.ingestion.qdrant.RagIngestRequest;
 import world.willfrog.externalinfo.reconciliation.RagReconcileService;
+import world.willfrog.externalinfo.retrieval.QdrantClientProvider;
+import world.willfrog.externalinfo.retrieval.VectorStoreUnavailableException;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -478,6 +481,36 @@ class ExternalInfoDubboServiceImplTest {
         assertEquals(500, response.getHttpStatus());
         assertEquals(RagErrorCodes.INTERNAL, response.getErrorCode());
         assertTrue(response.getError().contains("意外错误"));
+    }
+
+    @Test
+    void ragIngest_shouldReturn502VectorStoreUnavailableWhenProviderInCooldown() {
+        // 真实 QdrantService + 冷却期内抛向量库不可用异常的客户端提供者，
+        // 验证完整 Dubbo 写入入口链路：最终按 502 + VECTOR_STORE_UNAVAILABLE 返回，不再落 500 INTERNAL
+        QdrantClientProvider provider = mock(QdrantClientProvider.class);
+        when(provider.get()).thenThrow(
+                new VectorStoreUnavailableException("上次建集合失败，30 秒后重试: h1:6334:coll:2"));
+        QdrantService realQdrant = new QdrantService(
+                new RagQdrantSettings("127.0.0.1", 6334, 6333, "test_collection", 2),
+                provider, new ObjectMapper());
+        ExternalInfoDubboServiceImpl service = new ExternalInfoDubboServiceImpl(
+                marketNewsService, ragSearchService, webSearchOrchestrator,
+                realQdrant, ossUploadService, ragRecordService, new ObjectMapper(),
+                null, null, ragReconcileService);
+
+        // 切片向量长度与集合维度一致（各 2），保证异常只来自建集合冷却判断
+        RagIngestRpcResponse response = service.ragIngest(RagIngestRpcRequest.newBuilder()
+                .setDocId("ann_7")
+                .addChunks(RagIngestChunk.newBuilder()
+                        .setText("片段")
+                        .addAllEmbedding(List.of(0.1, 0.2))
+                        .build())
+                .build());
+
+        assertEquals(502, response.getHttpStatus());
+        assertEquals(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, response.getErrorCode());
+        assertEquals("ann_7", response.getDocId());
+        assertTrue(response.getError().contains("上次建集合失败"));
     }
 
     // ── ragListUnprocessed：stage 透传与 records_json 键名契约 ─

@@ -200,6 +200,25 @@ class RagSearchServiceImplTest {
     }
 
     @Test
+    void missingFeatureSwitchShouldReturnRagFeatureDisabledWithoutTouchingAnything() {
+        // 开关对象为 null 时按完全关闭处理，与其他两处（渠道提供者、联网搜索编排）方向一致：
+        // 拿不到开关就不放行，不调向量化服务，也不访问向量库
+        RagSearchServiceImpl service = new RagSearchServiceImpl(
+                new RagQdrantSettings("h1", 6334, 6333, "test_collection", 1024),
+                clientProvider, null, embeddingApiClient);
+
+        var response = service.ragSearch(RagSearchRequest.newBuilder()
+                .setQueryText("茅台")
+                .addDocTypes("announcement")
+                .build());
+
+        assertEquals(0, response.getTotal());
+        assertEquals(RagErrorCodes.RAG_FEATURE_DISABLED, response.getErrorCode());
+        assertFalse(response.getErrorMessage().isBlank());
+        verifyNoInteractions(embeddingApiClient, clientProvider, qdrantClient);
+    }
+
+    @Test
     void embeddingFailureShouldReturnEmbeddingUnavailable() {
         when(embeddingApiClient.embed("茅台")).thenThrow(new IllegalStateException("向量化服务超时"));
         RagSearchServiceImpl service = openService("test_collection");

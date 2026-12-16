@@ -6,6 +6,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
 import world.willfrog.externalinfo.config.RagFeatureSwitch;
+import world.willfrog.externalinfo.ingestion.RagErrorCodes;
 import world.willfrog.externalinfo.ingestion.qdrant.QdrantService;
 import world.willfrog.externalinfo.retrieval.RagSearchServiceImpl;
 
@@ -17,7 +18,8 @@ import java.util.List;
  *
  * <p>知识库完全关闭（总开关关闭且白名单为空）时不列出渠道、也不探测向量库，
  * 保证对向量库零访问。未完全关闭时，是否可用反映 Qdrant 索引中该文档类型的实时
- * 数据状态；是否对某个账号开放由掌握账号身份的调用方判定。</p>
+ * 数据状态；执行查询时服务端再按请求里的 user_id 做一次放行兜底判断（与
+ * WebSearchOrchestrator 预查口径一致），检索返回的错误码原样作为失败结果带出。</p>
  */
 @Slf4j
 @Component
@@ -106,6 +108,13 @@ public class KnowledgeBaseChannelProvider implements InformationChannelProvider 
         if (request == null) {
             return ChannelQueryResult.failure("INVALID_REQUEST", "知识库渠道查询请求为空");
         }
+        // 与 WebSearchOrchestrator 预查同一口径的用户放行判断：完全关闭、白名单外账号、
+        // 或未带账号且总开关关闭时，一律不触达检索，按功能未开放失败返回
+        if (!queryAllowedForUser(request)) {
+            log.info("知识库渠道不放行本次查询: channelId={}, userId={}", request.channelId(), request.userId());
+            return ChannelQueryResult.failure(RagErrorCodes.RAG_FEATURE_DISABLED,
+                    "知识库功能未开放（总开关关闭且该账号未在白名单）");
+        }
         try {
             List<String> docTypes = normalizeDocTypes(request.docTypes());
             if (docTypes.isEmpty() && !request.docType().isBlank()) {
@@ -126,12 +135,35 @@ public class KnowledgeBaseChannelProvider implements InformationChannelProvider 
             if (response == null) {
                 return ChannelQueryResult.failure("KNOWLEDGE_BASE_SEARCH_FAILED", "知识库检索未返回结果");
             }
+            // 检索带错误码表示本次没有真正执行检索（完全关闭、向量化失败、向量库不可用等），
+            // 按失败返回并原样带出错误码与说明，不能再包成 total=0 的成功结果
+            if (!response.getErrorCode().isEmpty()) {
+                log.warn("知识库渠道检索返回错误: channelId={}, errorCode={}, error={}",
+                        request.channelId(), response.getErrorCode(), response.getErrorMessage());
+                return ChannelQueryResult.failure(response.getErrorCode(), response.getErrorMessage());
+            }
             return ChannelQueryResult.success(response);
         } catch (Exception e) {
             log.warn("知识库渠道执行失败: error={}", e.getMessage());
             return ChannelQueryResult.failure("KNOWLEDGE_BASE_SEARCH_FAILED",
                     "知识库检索执行失败: " + safeMessage(e));
         }
+    }
+
+    /**
+     * 判断该请求是否放行知识库检索，与 WebSearchOrchestrator 的预查口径一致：
+     * 开关对象不可用按不放行；请求带 user_id 时按「总开关为真或该用户在白名单」判断；
+     * user_id 为空时只有总开关为真才放行。
+     */
+    private boolean queryAllowedForUser(ChannelQueryRequest request) {
+        if (ragFeatureSwitch == null) {
+            return false;
+        }
+        String userId = request.userId();
+        if (userId == null || userId.isBlank()) {
+            return ragFeatureSwitch.isFeatureEnabled();
+        }
+        return ragFeatureSwitch.isOpenFor(userId.trim());
     }
 
     private static List<String> normalizeDocTypes(List<String> raw) {

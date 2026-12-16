@@ -79,11 +79,15 @@ public class WebSearchOrchestrator {
             SlotExtractor.SlotResult slots = slotExtractor.extract(request.getQuery());
             String canonicalQuery = queryCanonicalizer.canonicalize(request.getQuery(), slots);
 
-            // 2. 热点缓存检查（P2）
+            // 2. 热点缓存检查（P2）。缓存键带上「该用户是否放行 RAG 预查」：
+            // 预查结果（rag_prefetch 摘要、strength 降级）会进响应，放行与未放行的用户
+            // 不能复用同一份缓存，所以先按用户算放行标记再查缓存；知识库完全关闭时
+            // 所有用户的标记都是 false，键与原有行为保持一致
+            boolean prefetchAllowed = prefetchAllowedForUser(request);
             String slotSignature = slotExtractor.computeSlotSignature(slots);
             String cacheKey = buildCacheKey(canonicalQuery, slotSignature, slotExtractor.computeTimeBucket(slots),
                     request.getSkipRagPrefetch(), request.getRagPrefetchDocTypesList(),
-                    request.getAllowedSourcesList());
+                    request.getAllowedSourcesList(), prefetchAllowed);
             if (!request.getSkipHotCache()) {
                 HotKeywordCacheService.HotKeywordCacheResult cached =
                         hotKeywordCacheService.findCluster(cacheKey, request.getQuery());
@@ -99,11 +103,11 @@ public class WebSearchOrchestrator {
             RagPrefetcher.RagPrefetchResult ragPrefetchResult = RagPrefetcher.RagPrefetchResult.noHit();
 
             // 3. RAG 预检：服务端开关兜底。知识库完全关闭、调用方要求跳过、未给文档类型、
-            // 或该请求对应的账号不被放行时，一律不访问向量数据库
+            // 或该请求对应的账号不被放行时，一律不访问向量数据库（放行标记已在缓存键阶段算好）
             if (!ragFullyClosed()
                     && !request.getSkipRagPrefetch()
                     && !request.getRagPrefetchDocTypesList().isEmpty()
-                    && prefetchAllowedForUser(request)) {
+                    && prefetchAllowed) {
                 ragPrefetchResult = ragPrefetcher.prefetch(
                         request.getQuery(), request.getScene(), request.getStrength(),
                         request.getRagPrefetchDocTypesList());
@@ -236,15 +240,17 @@ public class WebSearchOrchestrator {
         return value == null ? "" : value;
     }
 
+    /** 拼热点缓存键；rag_prefetch_allowed 是「该用户是否放行 RAG 预查」，放行与未放行用户不共用缓存。 */
     private String buildCacheKey(String intentTemplate, String slotSignature, String timeBucket,
                                  boolean skipRagPrefetch, List<String> ragPrefetchDocTypes,
-                                 List<String> allowedSources) {
+                                 List<String> allowedSources, boolean ragPrefetchAllowed) {
         return "intent=" + nvl(intentTemplate)
                 + "|slots=" + nvl(slotSignature)
                 + "|time_bucket=" + nvl(timeBucket)
                 + "|skip_rag_prefetch=" + skipRagPrefetch
                 + "|rag_doc_types=" + canonicalList(ragPrefetchDocTypes)
-                + "|allowed_sources=" + canonicalList(allowedSources);
+                + "|allowed_sources=" + canonicalList(allowedSources)
+                + "|rag_prefetch_allowed=" + ragPrefetchAllowed;
     }
 
     private String canonicalList(List<String> values) {
