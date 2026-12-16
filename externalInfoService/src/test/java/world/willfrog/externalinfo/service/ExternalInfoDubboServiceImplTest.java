@@ -483,15 +483,15 @@ class ExternalInfoDubboServiceImplTest {
     // ── ragListUnprocessed：stage 透传与 records_json 键名契约 ─
 
     @Test
-    void ragListUnprocessed_shouldPassStageAndReturnCamelKeyRecordsJson() throws Exception {
+    void ragListUnprocessed_shouldPassStageAndReturnColumnKeyRecordsJson() throws Exception {
         ExternalInfoDubboServiceImpl service = newRagService();
         Map<String, Object> record = new LinkedHashMap<>();
         record.put("id", 7L);
-        record.put("tsCode", "600519.SH");
-        record.put("annDate", 1710460800000L);
+        record.put("ts_code", "600519.SH");
+        record.put("ann_date", 1710460800000L);
         record.put("title", "年报");
         record.put("url", "https://example/a.pdf");
-        record.put("ossUrl", "alphafrog-rag/ann/600519.SH/20240315_年报.md");
+        record.put("oss_url", "alphafrog-rag/ann/600519.SH/20240315_年报.md");
         when(ragRecordService.findUnprocessed(any(RagRecordListRequest.class)))
                 .thenReturn(List.of(record));
 
@@ -504,11 +504,11 @@ class ExternalInfoDubboServiceImplTest {
         assertEquals(200, response.getHttpStatus());
         assertEquals(1, response.getCount());
         var recordsNode = new ObjectMapper().readTree(response.getRecordsJson());
-        assertEquals("600519.SH", recordsNode.get(0).get("tsCode").asText());
-        assertEquals("alphafrog-rag/ann/600519.SH/20240315_年报.md", recordsNode.get(0).get("ossUrl").asText());
-        // 契约是 lowerCamelCase 键，不再输出 snake_case
-        assertTrue(recordsNode.get(0).has("ossUrl"));
-        assertFalse(recordsNode.get(0).has("oss_url"));
+        assertEquals("600519.SH", recordsNode.get(0).get("ts_code").asText());
+        assertEquals("alphafrog-rag/ann/600519.SH/20240315_年报.md", recordsNode.get(0).get("oss_url").asText());
+        // 契约是原表列名（snake_case），入库脚本按这些键读取
+        assertTrue(recordsNode.get(0).has("oss_url"));
+        assertFalse(recordsNode.get(0).has("ossUrl"));
 
         ArgumentCaptor<RagRecordListRequest> captor = ArgumentCaptor.forClass(RagRecordListRequest.class);
         verify(ragRecordService).findUnprocessed(captor.capture());

@@ -57,9 +57,9 @@ public class RagRecordService {
     // ── 查询 ──────────────────────────────────────────────────
 
     /**
-     * 查询待处理记录。返回 List<Map<String,Object>>，键名为 lowerCamelCase
-     * （id / tsCode / annDate 或 tradeDate / title / url / abstr / ossUrl），
-     * 与 records_json 的字段契约一致。
+     * 查询待处理记录。返回 List<Map<String,Object>>，键名以原表列名为准
+     * （id / ts_code / ann_date 或 trade_date / title / url / abstr / oss_url），
+     * 与 fetch_scripts 入库脚本读取的字段名一致；records_json 原样透出这些键。
      */
     public List<Map<String, Object>> findUnprocessed(RagRecordListRequest req) {
         String docType = req.getDocType();
@@ -76,13 +76,9 @@ public class RagRecordService {
         params.add(offset);
 
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, params.toArray());
-        List<Map<String, Object>> records = new ArrayList<>(rows.size());
-        for (Map<String, Object> row : rows) {
-            records.add(toCamelKeyRecord(row));
-        }
         log.info("[RagRecordService] findUnprocessed docType={} stage={} rows={} sql={}",
-                docType, req.getStage(), records.size(), sql);
-        return records;
+                docType, req.getStage(), rows.size(), sql);
+        return rows;
     }
 
     // ── 对账查询 ───────────────────────────────────────────────
@@ -372,7 +368,7 @@ public class RagRecordService {
         }
     }
 
-    /** 把数据库列名（snake_case）转换成 lowerCamelCase 键，与 records_json 的字段契约一致。 */
+    /** 把数据库列名（snake_case）转换成 lowerCamelCase 键；只供对账内部使用的 listVectorized 结果使用。 */
     static Map<String, Object> toCamelKeyRecord(Map<String, Object> row) {
         Map<String, Object> converted = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : row.entrySet()) {

@@ -271,7 +271,7 @@ class RagRecordServiceTest {
     }
 
     @Test
-    void findUnprocessedShouldReturnLowerCamelCaseKeys() {
+    void findUnprocessedShouldKeepColumnNames() {
         JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
         Map<String, Object> row = new java.util.LinkedHashMap<>();
         row.put("id", 7L);
@@ -290,11 +290,13 @@ class RagRecordServiceTest {
         assertEquals(1, records.size());
         Map<String, Object> record = records.get(0);
         assertEquals(7L, record.get("id"));
-        assertEquals("600519.SH", record.get("tsCode"));
+        assertEquals("600519.SH", record.get("ts_code"));
+        assertEquals(1739462400000L, record.get("ann_date"));
         assertEquals("年度报告", record.get("title"));
-        assertEquals("alphafrog-rag/ann/600519.SH/20250213_年度报告.md", record.get("ossUrl"));
-        assertFalse(record.containsKey("ts_code"));
-        assertFalse(record.containsKey("oss_url"));
+        assertEquals("alphafrog-rag/ann/600519.SH/20250213_年度报告.md", record.get("oss_url"));
+        // 入库脚本按原表列名读取，服务端不得改成驼峰键
+        assertFalse(record.containsKey("tsCode"));
+        assertFalse(record.containsKey("ossUrl"));
     }
 
     @Test
