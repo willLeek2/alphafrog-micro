@@ -512,6 +512,95 @@ class RagToolsTest {
         assertEquals("向量化服务调用失败", error.get("message"));
     }
 
+    @Test
+    void ragSearchUnknownServerErrorCodeIsPassedThroughAsIs() throws Exception {
+        ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+        when(service.ragSearch(any(RagSearchRequest.class))).thenReturn(RagSearchResponse.newBuilder()
+                .setTotal(0)
+                .setErrorCode("SOMETHING_NEW")
+                .setErrorMessage("服务端新增的错误码")
+                .build());
+        RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        injectService(tools, service);
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
+
+        Map<String, Object> response = objectMapper.readValue(
+                tools.ragSearch("现金流", "", "", "", 5),
+                new TypeReference<>() {}
+        );
+
+        // 工具侧不枚举错误码：服务端给了什么就原样带出，避免新增错误码被当成「没有相关资料」
+        assertEquals(Boolean.FALSE, response.get("ok"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> error = (Map<String, Object>) response.get("error");
+        assertEquals("SOMETHING_NEW", error.get("code"));
+        assertEquals("服务端新增的错误码", error.get("message"));
+    }
+
+    @Test
+    void ragSearchEmptyErrorCodeWithZeroHitsIsNormalEmptyResult() throws Exception {
+        ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+        when(service.ragSearch(any(RagSearchRequest.class))).thenReturn(RagSearchResponse.newBuilder()
+                .setTotal(0)
+                .build());
+        RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        injectService(tools, service);
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
+
+        Map<String, Object> response = objectMapper.readValue(
+                tools.ragSearch("现金流", "", "", "", 5),
+                new TypeReference<>() {}
+        );
+
+        // 错误码为空才是真正的「没有相关资料」：正常成功、命中 0 条
+        assertEquals(Boolean.TRUE, response.get("ok"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) response.get("data");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> summary = (Map<String, Object>) data.get("summary");
+        assertEquals(0, summary.get("hit_count"));
+        assertEquals(List.of(), data.get("top_refs"));
+    }
+
+    @Test
+    void loadDocumentPureObjectPathStopsWhenPagingDoesNotAdvance() throws Exception {
+        ExternalInfoDubboService service = mock(ExternalInfoDubboService.class);
+        when(service.resolveDocumentSource(any(ResolveDocumentSourceRequest.class)))
+                .thenReturn(ResolveDocumentSourceResponse.newBuilder()
+                        .setDocType("announcement").setResolvedBy("record").build());
+        // 服务端异常：下一页位置等于当前请求位置，翻页永远不会前进
+        when(service.ragReadDocument(any(RagReadDocumentRpcRequest.class))).thenAnswer(invocation -> {
+            RagReadDocumentRpcRequest request = invocation.getArgument(0);
+            return RagReadDocumentRpcResponse.newBuilder()
+                    .setHttpStatus(200)
+                    .setContent("")
+                    .setOffset(request.getOffset())
+                    .setNextOffset(request.getOffset())
+                    .setTotalLength(10)
+                    .build();
+        });
+        RagTools tools = configure(new RagTools(objectMapper, Optional.empty(), Optional.empty()));
+        injectService(tools, service);
+        AgentContext.setSmartRetrievalEnabled(true);
+        AgentContext.setRetrievalSources(List.of("announcement"));
+
+        Map<String, Object> response = objectMapper.readValue(
+                tools.loadDocument("alphafrog-rag/ann/600519.SH/20240315_stuck.md"),
+                new TypeReference<>() {}
+        );
+
+        // 必须在一次调用后就按上游故障返回，不能无限翻页，也不能把半截正文当成完整原文
+        org.mockito.Mockito.verify(service, org.mockito.Mockito.times(1))
+                .ragReadDocument(any(RagReadDocumentRpcRequest.class));
+        assertEquals(Boolean.FALSE, response.get("ok"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> error = (Map<String, Object>) response.get("error");
+        assertEquals("UPSTREAM_OR_SYSTEM", error.get("code"));
+        assertEquals("UPSTREAM_OR_SYSTEM", error.get("category"));
+    }
+
     private void injectService(RagTools tools, ExternalInfoDubboService service) throws Exception {
         Field field = RagTools.class.getDeclaredField("externalInfoDubboService");
         field.setAccessible(true);

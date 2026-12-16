@@ -2,6 +2,8 @@ package world.willfrog.externalinfo.ingestion.qdrant;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -63,6 +65,17 @@ public class RagIngestController {
             return failure(500, RagErrorCodes.INTERNAL,
                     "internal error: " + e.getMessage(), request.getDocId(), 0);
         }
+    }
+
+    /**
+     * 请求体本身解析失败（不是合法 JSON、字段类型不对）时，Spring 默认只回 400 且没有错误码。
+     * 这里统一成 400 + INVALID_REQUEST，和 Dubbo 路径里「元数据不是合法 JSON」的错误码标签一致，
+     * 调用方两条路径拿到的标签才稳定。
+     */
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<Map<String, Object>> handleUnreadableBody(HttpMessageNotReadableException e) {
+        log.warn("[RagIngestController] 请求体无法解析: {}", e.getMessage());
+        return failure(400, RagErrorCodes.INVALID_REQUEST, "request body is not readable", "", 0);
     }
 
     /** 按错误码与 HTTP 状态码构造失败响应体：error（可读原因）+ errorCode（固定码）。 */

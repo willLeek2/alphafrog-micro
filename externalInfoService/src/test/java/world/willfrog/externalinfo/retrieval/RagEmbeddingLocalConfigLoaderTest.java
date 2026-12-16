@@ -66,4 +66,29 @@ class RagEmbeddingLocalConfigLoaderTest {
         assertEquals("secret-key", loader.current().orElseThrow().getApiKey());
         assertEquals("text-embedding-3-small", loader.current().orElseThrow().getModel());
     }
+
+    @Test
+    void load_shouldTolerateUnknownKeysAndBindQdrantFields() throws Exception {
+        Path configFile = tempDir.resolve("rag-embedding.local.json");
+        // someFutureKey 是本类尚未声明的键：热配置里出现新键不能让整份配置解析失败
+        Files.writeString(configFile,
+                "{\"dimensions\":1024,\"qdrantHost\":\"10.9.9.10\",\"qdrantPort\":6334,"
+                        + "\"qdrantHttpPort\":6333,\"qdrantCollection\":\"alphafrog_rag_beta\","
+                        + "\"someFutureKey\":\"x\"}",
+                StandardCharsets.UTF_8);
+
+        // 调用方传入的 mapper 开着「遇到未知字段就报错」，加载器自己的副本必须把它关掉
+        RagEmbeddingLocalConfigLoader loader = new RagEmbeddingLocalConfigLoader(new ObjectMapper()
+                .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, true));
+        ReflectionTestUtils.setField(loader, "configFile", configFile.toString());
+
+        loader.load();
+
+        RagEmbeddingProperties props = loader.current().orElseThrow();
+        assertEquals(1024, props.getDimensions());
+        assertEquals("10.9.9.10", props.getQdrantHost());
+        assertEquals(6334, props.getQdrantPort());
+        assertEquals(6333, props.getQdrantHttpPort());
+        assertEquals("alphafrog_rag_beta", props.getQdrantCollection());
+    }
 }

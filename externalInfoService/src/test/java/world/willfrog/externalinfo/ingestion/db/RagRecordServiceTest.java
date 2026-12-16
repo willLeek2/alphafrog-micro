@@ -285,6 +285,8 @@ class RagRecordServiceTest {
 
         RagRecordListRequest req = new RagRecordListRequest();
         req.setDocType("announcement");
+        // 这条用例证明的是服务端不再改写键名；JDBC 驱动以列标签（原表列名）作为 Map 的键这一层
+        // 属于 Spring JdbcTemplate.queryForList 的既定行为，只能到远程环境用真实数据库核对
         List<Map<String, Object>> records = service.findUnprocessed(req);
 
         assertEquals(1, records.size());

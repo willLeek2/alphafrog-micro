@@ -92,9 +92,13 @@ public class KnowledgeBaseChannelProvider implements InformationChannelProvider 
         }
     }
 
-    /** 知识库是否完全关闭（总开关关闭且白名单为空）；开关不可用时按开启处理，保持旧语义。 */
+    /**
+     * 知识库是否完全关闭（总开关关闭且白名单为空）。开关对象不可用时按完全关闭处理，
+     * 和 WebSearchOrchestrator 的方向一致：拿不到开关就不展示、不访问向量库（生产中开关总会注入，
+     * 这里只是测试或装配异常时的保守方向）。
+     */
     private boolean ragFullyClosed() {
-        return ragFeatureSwitch != null && ragFeatureSwitch.isFullyClosed();
+        return ragFeatureSwitch == null || ragFeatureSwitch.isFullyClosed();
     }
 
     @Override

@@ -277,6 +277,14 @@ public class RagTools {
                     if (page.getNextOffset() < 0) {
                         break;
                     }
+                    if (page.getNextOffset() <= offset) {
+                        // 服务端给的下一页位置没有前进：继续翻页只会原地打转，工具线程会无限循环。
+                        // 按上游或系统故障如实返回，不把读到的一半正文当成完整原文交给模型。
+                        return SandboxJobResponses.fail(objectMapper, "loadDocument", "UPSTREAM_OR_SYSTEM",
+                                "read document paging did not advance: nextOffset=" + page.getNextOffset()
+                                        + " offset=" + offset,
+                                Map.of(), ToolFailureCategory.UPSTREAM_OR_SYSTEM);
+                    }
                     if (contentBuilder.length() >= LOAD_DOCUMENT_TOTAL_MAX_CHARS) {
                         // 拼接正文达到总量上限时截断保护，恰好截在上限并停止翻页。
                         contentBuilder.setLength(LOAD_DOCUMENT_TOTAL_MAX_CHARS);

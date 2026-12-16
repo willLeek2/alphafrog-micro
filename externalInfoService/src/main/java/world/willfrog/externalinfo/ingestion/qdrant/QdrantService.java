@@ -90,7 +90,9 @@ public class QdrantService {
         for (int i = 0; i < chunks.size(); i++) {
             RagIngestRequest.ChunkItem chunk = chunks.get(i);
             if (chunk.getEmbedding() == null || chunk.getEmbedding().isEmpty()) {
-                throw new RagOperationException(RagErrorCodes.VECTOR_STORE_WRITE_INCOMPLETE, 502,
+                // 空向量本质上也是「长度不等于集合维度」，和维度不匹配归同一个错误码，
+                // 调用方按 EMBEDDING_DIM_MISMATCH 过滤维度类故障时不会漏掉它
+                throw new RagOperationException(RagErrorCodes.EMBEDDING_DIM_MISMATCH, 502,
                         "第 " + (i + 1) + " 个切片没有向量");
             }
             if (chunk.getEmbedding().size() != current.embeddingDim()) {

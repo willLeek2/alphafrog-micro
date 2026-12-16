@@ -177,6 +177,8 @@ public class RagReconcileService {
         List<RagReconcileDocMismatch> objectCheckFailed = new ArrayList<>();
         for (VectorizedDoc doc : vectorizedByDocId.values()) {
             if (doc.ossUrl().isEmpty()) {
+                // 「已向量化但记录没有对象路径」和「对象存储里查不到对象」都记进 object_missing：
+                // 两者对验收来说都是「已向量化的记录在对象存储里没有可读原文」，靠 reason 文案区分
                 objectMissing.add(RagReconcileDocMismatch.newBuilder()
                         .setDocType(doc.docType()).setRecordId(doc.recordId()).setDocId(doc.docId())
                         .setReason("已向量化但记录没有对象路径")

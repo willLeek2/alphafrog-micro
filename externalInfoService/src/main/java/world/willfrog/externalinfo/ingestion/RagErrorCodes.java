@@ -17,10 +17,10 @@ public final class RagErrorCodes {
     /** 向量库无法连接、超时、返回非 2xx 或处于建集合失败冷却期。 */
     public static final String VECTOR_STORE_UNAVAILABLE = "VECTOR_STORE_UNAVAILABLE";
 
-    /** 实际写入点数少于切片数，或切片缺少向量。 */
+    /** 实际写入点数少于切片数。 */
     public static final String VECTOR_STORE_WRITE_INCOMPLETE = "VECTOR_STORE_WRITE_INCOMPLETE";
 
-    /** 切片向量长度与集合维度不一致。 */
+    /** 切片向量长度与集合维度不一致，或切片根本没有向量。 */
     public static final String EMBEDDING_DIM_MISMATCH = "EMBEDDING_DIM_MISMATCH";
 
     /** 读原文时对象不存在。 */

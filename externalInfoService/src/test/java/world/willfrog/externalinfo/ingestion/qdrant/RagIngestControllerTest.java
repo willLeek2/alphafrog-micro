@@ -1,11 +1,16 @@
 package world.willfrog.externalinfo.ingestion.qdrant;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import world.willfrog.externalinfo.ingestion.RagErrorCodes;
 import world.willfrog.externalinfo.ingestion.RagOperationException;
 
@@ -19,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @ExtendWith(MockitoExtension.class)
 class RagIngestControllerTest {
@@ -135,5 +142,27 @@ class RagIngestControllerTest {
         assertEquals(400, response.getStatusCode().value());
         assertEquals(RagErrorCodes.INVALID_REQUEST, bodyOf(response).get("errorCode"));
         assertNull(bodyOf(response).get("upserted"));
+    }
+
+    @Test
+    void ingestShouldReturn400InvalidRequestWhenBodyIsUnreadable() throws Exception {
+        RagIngestController controller = new RagIngestController(qdrantService);
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        // 请求体不是合法 JSON：Spring 在进入方法体之前就抛 HttpMessageNotReadableException，
+        // 控制器要把它统一成 400 + INVALID_REQUEST，而不是 Spring 默认的没有错误码的错误体
+        MvcResult result = mockMvc.perform(post("/rag/ingest")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"docId\": \"ann_7\", \"chunks\": ["))
+                .andExpect(status().isBadRequest())
+                .andReturn();
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = new ObjectMapper().readValue(
+                result.getResponse().getContentAsString(), Map.class);
+        assertEquals(RagErrorCodes.INVALID_REQUEST, body.get("errorCode"));
+        assertEquals("request body is not readable", body.get("error"));
+        assertNull(body.get("upserted"));
+        verifyNoInteractions(qdrantService);
     }
 }

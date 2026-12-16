@@ -98,21 +98,22 @@ public class QdrantClientProvider {
     }
 
     /**
-     * 确保集合与四个 keyword 索引存在。集合不存在时 {@code getCollectionInfoAsync}
-     * 的 future 以错误结束，按"需要创建集合"处理；连接类失败会在创建或建索引步骤失败
-     * 并进入冷却，不会静默放行。
+     * 确保集合与四个 keyword 索引存在。先用向量库专门的「集合是否存在」接口询问：
+     * 只有服务端明确回答不存在才建集合；查询本身失败（网络、超时、权限）原因不明，
+     * 直接让本次确保失败进入冷却，不能当成「集合不存在」去对已存在的集合重复建集合，
+     * 否则一次网络抖动会被放大成至少 30 秒的知识库不可用。
      */
     private void ensureCollection(RagQdrantSettings.Settings current) throws Exception {
-        CollectionInfo info = null;
+        boolean exists;
         try {
-            info = client.getCollectionInfoAsync(current.collection())
+            Boolean answer = client.collectionExistsAsync(current.collection())
                     .get(RPC_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            exists = answer != null && answer;
         } catch (Exception e) {
-            log.info("[QdrantClientProvider] 查询集合 {} 信息失败，按集合不存在处理: {}",
-                    current.collection(), safeMessage(e));
+            throw new IllegalStateException("查询向量库集合是否存在失败: " + safeMessage(e), e);
         }
         Map<String, PayloadSchemaInfo> existingIndexes;
-        if (info == null) {
+        if (!exists) {
             client.createCollectionAsync(current.collection(), VectorParams.newBuilder()
                             .setDistance(Distance.Cosine)
                             .setSize(current.embeddingDim())
@@ -122,6 +123,8 @@ public class QdrantClientProvider {
                     current.collection(), current.embeddingDim());
             existingIndexes = Map.of();
         } else {
+            CollectionInfo info = client.getCollectionInfoAsync(current.collection())
+                    .get(RPC_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             existingIndexes = info.getPayloadSchemaMap();
         }
         for (String field : INDEX_FIELDS) {

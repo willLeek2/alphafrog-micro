@@ -262,6 +262,8 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
         try {
             RagRecordListRequest httpRequest = new RagRecordListRequest();
             httpRequest.setDocType(request.getDocType());
+            // proto 的 int32 默认值 0 表示「调用方没有指定」，此时不设置、由服务层取默认 50；
+            // 也就是说这条接口无法表达「只数数、返回 0 条」，需要计数的调用方请用对账接口
             if (request.getLimit() > 0) {
                 httpRequest.setLimit(request.getLimit());
             }

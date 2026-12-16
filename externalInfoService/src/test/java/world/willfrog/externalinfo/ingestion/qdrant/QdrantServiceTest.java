@@ -117,7 +117,8 @@ class QdrantServiceTest {
 
         RagOperationException error = assertThrows(RagOperationException.class,
                 () -> service.upsert(ingestRequest("ann_1", "announcement", 2, 0)));
-        assertEquals(RagErrorCodes.VECTOR_STORE_WRITE_INCOMPLETE, error.getErrorCode());
+        // 空向量归维度不匹配，而不是写入不完整
+        assertEquals(RagErrorCodes.EMBEDDING_DIM_MISMATCH, error.getErrorCode());
         assertEquals(502, error.getHttpStatus());
         assertTrue(error.getMessage().contains("没有向量"));
         // 整次写入不发送：不触发建集合判断，也不发 HTTP

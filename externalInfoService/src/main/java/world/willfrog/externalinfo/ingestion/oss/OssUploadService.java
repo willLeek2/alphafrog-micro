@@ -95,6 +95,8 @@ public class OssUploadService {
         }
         String key = ossKey.trim();
         String prefix = pathPrefix + "/";
+        // 含 ".." 的路径一律拒绝是有意的取舍：文件名本身带 ".." 的合法对象也会被拒绝，
+        // 换来的是不依赖各对象存储实现路径规范化的差异、彻底杜绝前缀穿越
         if (!key.startsWith(prefix) || key.contains("..")) {
             throw new RagOperationException(RagErrorCodes.INVALID_REQUEST, 400,
                     "只允许读取知识库前缀 " + prefix + " 下的对象，且路径不得包含 ..");

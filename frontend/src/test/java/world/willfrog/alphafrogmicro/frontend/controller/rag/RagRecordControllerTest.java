@@ -124,6 +124,11 @@ class RagRecordControllerTest {
 
         long expectedStart = yyyymmddToMs("20240101");
         long expectedEnd = yyyymmddToMs("20240315") + ONE_DAY_MS - 1;
+        // 用独立算出的固定值再核一遍，避免测试和实现用同一个公式互相印证：
+        // 2024-01-01 北京时间零点 = 2023-12-31T16:00:00Z = 1704038400000；
+        // 2024-03-15 北京时间零点 = 2024-03-14T16:00:00Z = 1710432000000，加一天减一毫秒 = 1710518399999
+        assertEquals(1704038400000L, expectedStart);
+        assertEquals(1710518399999L, expectedEnd);
         ArgumentCaptor<DomesticIndexWeightByTsCodeAndDateRangeRequest> weightCaptor =
                 ArgumentCaptor.forClass(DomesticIndexWeightByTsCodeAndDateRangeRequest.class);
         // 重复的指数按入参逐个调用，共 3 次
