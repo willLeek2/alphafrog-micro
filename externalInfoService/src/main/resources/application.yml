@@ -150,6 +150,14 @@ external-info:
       market-news-query-template: ${AF_EXTERNAL_INFO_SEARCH_PROMPTS_MARKET_NEWS_QUERY_TEMPLATE:}
 
 alphafrog:
+  # 知识库独立数据源：host 为空时知识库组件沿用上方主库数据源，不新建连接池
+  datasource:
+    rag:
+      host: ${AF_DB_RAG_HOST:}
+      port: ${AF_DB_RAG_PORT:5432}
+      database: ${AF_DB_RAG_DATABASE:alphafrog_rag}
+      user: ${AF_DB_RAG_USER:}
+      password: ${AF_DB_RAG_PASSWORD:}
   rag:
     ingest:
       qdrant-host: ${AF_QDRANT_HOST:shared-qdrant}
