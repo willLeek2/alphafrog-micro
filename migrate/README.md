@@ -91,3 +91,20 @@ db/
 - 每个脚本只包含一个逻辑变更
 - Python 检查脚本使用 `[OK]`/`[WARN]`/`[INFO]` 前缀输出
 - Python 脚本返回 0 表示通过，非 0 表示需要手动处理
+
+## 独立知识库（alphafrog_rag）初始化
+
+独立知识库 `alphafrog_rag` 与业务主库 `alphafrog` 是两个独立的数据库。知识库的建表脚本在
+`migrate/rag_database/` 目录下（当前为 `001_rag_documents.sql`，创建公告表
+`alphafrog_rag_announcement` 和研报表 `alphafrog_rag_research_report`）。
+
+现有迁移工具 `migrate.py` 只面向业务主库（读取 `.env` 的 `AF_DB_MAIN_*` 变量或
+`migrate_config.yml` 的一套连接），并且只枚举 `migrations/upgrades/` 下的版本目录，
+不会执行 `migrate/rag_database/` 目录。因此知识库初始化需要由运维在独立存储服务器上
+手工执行：
+
+```bash
+psql -h $AF_DB_RAG_HOST -p $AF_DB_RAG_PORT -U $AF_DB_RAG_USER -d $AF_DB_RAG_DATABASE -f migrate/rag_database/001_rag_documents.sql
+```
+
+脚本内全部语句带 `IF NOT EXISTS`，可重复执行，重复执行不会报错、也不会改动已有数据。

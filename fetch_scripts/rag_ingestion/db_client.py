@@ -102,17 +102,21 @@ class DbClient:
         ts_code=None,
         title_patterns: list = None,
         title_match: dict = None,
+        stage: str = None,
     ) -> List[Dict[str, Any]]:
-        """查询 vectorized=FALSE 且 oss_url IS NULL 的公告记录。
+        """查询未处理完的公告记录。
 
         可选过滤：ann_date 起止（YYYYMMDD 字符串）、ts_code (str / list / TsCodeFilter)、
                   title_patterns 模糊匹配（OR 关系）。
+        stage：None 或 "pending" = 尚未上传原文（vectorized=FALSE 且 oss_url IS NULL）；
+               "uploaded" = 已上传原文但未完成向量化（补偿扫描用）。
         """
         records = self._post_unprocessed(
             doc_type="ann",
             limit=limit, offset=offset,
             date_from=date_from, date_to=date_to,
             ts_code=ts_code, title_patterns=title_patterns, title_match=title_match,
+            stage=stage,
         )
         return self._renormalize_date_field(records, "ann_date")
 
@@ -135,13 +139,15 @@ class DbClient:
         ts_code=None,
         title_patterns: list = None,
         title_match: dict = None,
+        stage: str = None,
     ) -> List[Dict[str, Any]]:
-        """查询 vectorized=FALSE 且 oss_url IS NULL 的研报记录。"""
+        """查询未处理完的研报记录，stage 含义见 get_unprocessed_announcements。"""
         records = self._post_unprocessed(
             doc_type="research",
             limit=limit, offset=offset,
             date_from=date_from, date_to=date_to,
             ts_code=ts_code, title_patterns=title_patterns, title_match=title_match,
+            stage=stage,
         )
         return self._renormalize_date_field(records, "trade_date")
 
@@ -152,6 +158,23 @@ class DbClient:
     def mark_report_vectorized(self, record_id: int) -> None:
         """标记研报记录 vectorized = TRUE。"""
         self._post_mark("research", "mark-vectorized", record_id)
+
+    # ── 读原文（补偿扫描用）───────────────────────────────────
+
+    def read_document(self, oss_key: str, offset: int = 0, limit: int = None) -> Dict[str, Any]:
+        """调用 POST /rag/documents/read 按对象路径读回已上传的正文。
+
+        oss_key 是对象存储里的纯对象路径（记录返回的 ossUrl 字段值）；
+        offset / limit 单位都是字符；limit 传 None 时不上送该字段，用服务端默认值。
+        返回服务端 JSON：content / offset / nextOffset / totalLength / truncated。
+        """
+        payload: Dict[str, Any] = {
+            "ossKey": oss_key,
+            "offset": int(offset),
+        }
+        if limit is not None:
+            payload["limit"] = int(limit)
+        return self._post("/rag/documents/read", payload, timeout=self._read_timeout)
 
     # ── 内部 ──────────────────────────────────────────────────
 
@@ -166,6 +189,7 @@ class DbClient:
         ts_code,
         title_patterns: Optional[List[str]],
         title_match: Optional[Dict[str, Any]] = None,
+        stage: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         api_doc_type = self._normalize_doc_type(doc_type)
         payload: Dict[str, Any] = {
@@ -173,6 +197,10 @@ class DbClient:
             "limit": int(limit),
             "offset": int(offset),
         }
+        # 只有 stage="uploaded"（补偿扫描：已上传原文但未向量化）才上送该字段；
+        # 不传或 "pending" 服务端按原有条件（尚未上传原文）处理。
+        if stage == "uploaded":
+            payload["stage"] = "uploaded"
         if date_from:
             payload["dateFrom"] = date_from
         if date_to:
