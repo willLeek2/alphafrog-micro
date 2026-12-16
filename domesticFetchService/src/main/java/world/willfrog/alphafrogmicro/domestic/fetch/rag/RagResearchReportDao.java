@@ -1,6 +1,7 @@
 package world.willfrog.alphafrogmicro.domestic.fetch.rag;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
@@ -19,7 +20,7 @@ public class RagResearchReportDao {
 
     private final JdbcTemplate jdbcTemplate;
 
-    public RagResearchReportDao(JdbcTemplate jdbcTemplate) {
+    public RagResearchReportDao(@Qualifier("ragJdbcTemplate") JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
     }
 
