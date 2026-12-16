@@ -403,20 +403,20 @@ def test_get_unprocessed_stage_other_values_not_sent(monkeypatch):
 
 
 def test_get_unprocessed_stage_uploaded_records_include_oss_url(monkeypatch):
-    """补偿扫描返回的记录带 ossUrl 字段，原样透传给 run.py。"""
+    """补偿扫描返回的记录带 oss_url 字段，原样透传给 run.py。"""
     body = {
         "docType": "announcement",
         "count": 1,
         "records": [
             {"id": 9, "ts_code": "000001.SZ", "ann_date": 1748736000000,
-             "title": "t", "url": "u", "ossUrl": "alphafrog-rag/ann/9.md"},
+             "title": "t", "url": "u", "oss_url": "alphafrog-rag/ann/9.md"},
         ],
     }
     client, _ = _patched_client(monkeypatch, _FakeResponse(200, body))
 
     records = client.get_unprocessed_announcements(stage="uploaded")
 
-    assert records[0]["ossUrl"] == "alphafrog-rag/ann/9.md"
+    assert records[0]["oss_url"] == "alphafrog-rag/ann/9.md"
 
 
 def test_read_document_payload_and_response(monkeypatch):

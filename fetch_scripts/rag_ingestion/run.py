@@ -20,7 +20,7 @@ RAG Ingestion 主入口脚本。
 用法（补偿扫描，处理已上传原文但未完成向量化的记录）：
   python run.py --resume-uploaded --doc-type ann --limit 50
   python run.py --resume-uploaded --doc-type all
-  # 从服务端读回已上传的正文（按 ossUrl 调读原文接口，超长自动翻页拼接），
+  # 从服务端读回已上传的正文（按 oss_url 调读原文接口，超长自动翻页拼接），
   # 直接切块、向量化、写入，成功才标记 vectorized；不重新抓网页、不重新上传。
 
 用法（YAML 任务配置模式）：
@@ -307,14 +307,14 @@ def resume_announcements(db: DbClient, cfg, limit: int = 50, offset: int = 0):
     print(f"[run] Resuming {len(records)} uploaded announcements...")
     for rec in tqdm(records, desc="Resume announcements"):
         record_id = rec["id"]
-        oss_url = rec.get("ossUrl")
+        oss_url = rec.get("oss_url")
         try:
             print(f"  [ann] id={record_id} ts_code={rec.get('ts_code')} ann_date={rec['ann_date']}")
             print(f"        title={rec['title']!r}")
             if not oss_url:
-                print(f"  [skip] id={record_id} 记录缺少 ossUrl，无法读回原文")
+                print(f"  [skip] id={record_id} 记录缺少 oss_url，无法读回原文")
                 continue
-            print(f"        ossUrl={oss_url}")
+            print(f"        oss_url={oss_url}")
             markdown_text = read_document_full(db, oss_url)
             if not markdown_text.strip():
                 print(f"  [skip] id={record_id} 读回正文为空")
@@ -343,14 +343,14 @@ def resume_reports(db: DbClient, cfg, limit: int = 50, offset: int = 0):
     print(f"[run] Resuming {len(records)} uploaded research reports...")
     for rec in tqdm(records, desc="Resume reports"):
         record_id = rec["id"]
-        oss_url = rec.get("ossUrl")
+        oss_url = rec.get("oss_url")
         try:
             print(f"  [rep] id={record_id} ts_code={rec.get('ts_code', '')} trade_date={rec['trade_date']}")
             print(f"        title={rec['title']!r}")
             if not oss_url:
-                print(f"  [skip] id={record_id} 记录缺少 ossUrl，无法读回原文")
+                print(f"  [skip] id={record_id} 记录缺少 oss_url，无法读回原文")
                 continue
-            print(f"        ossUrl={oss_url}")
+            print(f"        oss_url={oss_url}")
             markdown_text = read_document_full(db, oss_url)
             if not markdown_text.strip():
                 print(f"  [skip] id={record_id} 读回正文为空")

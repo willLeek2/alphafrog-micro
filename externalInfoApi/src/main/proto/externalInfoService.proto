@@ -217,7 +217,7 @@ message RagRecordListRpcResponse {
   string error = 2;
   string doc_type = 3;
   int32 count = 4;
-  string records_json = 5;      // 记录数组 JSON，每条含 id / tsCode / 日期 / title / url / ossUrl（研报另含 abstr）
+  string records_json = 5;      // 记录数组 JSON，字段名与原表列名一致：id / ts_code / ann_date（公告）或 trade_date（研报）/ title / url / oss_url（研报另含 abstr）
 }
 
 message RagRecordMarkRpcRequest {

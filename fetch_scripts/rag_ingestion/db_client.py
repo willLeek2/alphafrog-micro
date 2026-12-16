@@ -164,7 +164,7 @@ class DbClient:
     def read_document(self, oss_key: str, offset: int = 0, limit: int = None) -> Dict[str, Any]:
         """调用 POST /rag/documents/read 按对象路径读回已上传的正文。
 
-        oss_key 是对象存储里的纯对象路径（记录返回的 ossUrl 字段值）；
+        oss_key 是对象存储里的纯对象路径（记录返回的 oss_url 字段值）；
         offset / limit 单位都是字符；limit 传 None 时不上送该字段，用服务端默认值。
         返回服务端 JSON：content / offset / nextOffset / totalLength / truncated。
         """

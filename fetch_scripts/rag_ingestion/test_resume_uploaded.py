@@ -11,7 +11,7 @@
   1. 公告正常路径：stage=uploaded 取记录 → 读原文 → 切块 → ingest → 标记
   2. truncated 时按 nextOffset 翻页拼接
   3. nextOffset 没有前进时停止翻页（不死循环）
-  4. 记录缺少 ossUrl 时跳过
+  4. 记录缺少 oss_url 时跳过
   5. 读回正文为空时跳过
   6. ingest 失败不标记
   7. 研报路径的 docId / metadata / 标记
@@ -46,7 +46,7 @@ class _FakeDb:
 
     def __init__(self, records=None, pages=None):
         self.records = records or []
-        self.pages = pages or {}      # ossUrl -> [按顺序的响应 dict]
+        self.pages = pages or {}      # oss_url -> [按顺序的响应 dict]
         self._page_idx = {}
         self.list_calls = []
         self.read_calls = []
@@ -157,7 +157,7 @@ def test_resume_announcements_happy_path(patched_run):
     oss = "alphafrog-rag/ann/000001.SZ/20260315_标题.md"
     db = _FakeDb(
         records=[{"id": 9, "ts_code": "000001.SZ", "ann_date": 1797350400000,
-                  "title": "公告标题", "url": "http://example.invalid/page", "ossUrl": oss}],
+                  "title": "公告标题", "url": "http://example.invalid/page", "oss_url": oss}],
         pages={oss: [{"content": "已上传的公告正文", "offset": 0, "nextOffset": -1,
                       "totalLength": 8, "truncated": False}]},
     )
@@ -199,7 +199,7 @@ def test_resume_announcements_skips_empty_content(patched_run):
     oss = "alphafrog-rag/ann/empty.md"
     db = _FakeDb(
         records=[{"id": 11, "ts_code": "000001.SZ", "ann_date": 1797350400000,
-                  "title": "空正文", "url": "u", "ossUrl": oss}],
+                  "title": "空正文", "url": "u", "oss_url": oss}],
         pages={oss: [{"content": "", "offset": 0, "nextOffset": -1,
                       "totalLength": 0, "truncated": False}]},
     )
@@ -215,7 +215,7 @@ def test_resume_announcements_ingest_failure_does_not_mark(patched_run):
     oss = "alphafrog-rag/ann/fail.md"
     db = _FakeDb(
         records=[{"id": 12, "ts_code": "000001.SZ", "ann_date": 1797350400000,
-                  "title": "写入失败", "url": "u", "ossUrl": oss}],
+                  "title": "写入失败", "url": "u", "oss_url": oss}],
         pages={oss: [{"content": "正文内容", "offset": 0, "nextOffset": -1,
                       "totalLength": 4, "truncated": False}]},
     )
@@ -231,7 +231,7 @@ def test_resume_announcements_paginated_text_is_chunked(patched_run):
     oss = "alphafrog-rag/ann/long.md"
     db = _FakeDb(
         records=[{"id": 13, "ts_code": "000001.SZ", "ann_date": 1797350400000,
-                  "title": "长文", "url": "u", "ossUrl": oss}],
+                  "title": "长文", "url": "u", "oss_url": oss}],
         pages={oss: [
             {"content": "AAAA", "offset": 0, "nextOffset": 4, "totalLength": 8, "truncated": True},
             {"content": "BBBB", "offset": 4, "nextOffset": -1, "totalLength": 8, "truncated": False},
@@ -252,7 +252,7 @@ def test_resume_reports_happy_path(patched_run):
     db = _FakeDb(
         records=[{"id": 5, "ts_code": "600519.SH", "trade_date": 1797264000000,
                   "title": "研报标题", "abstr": "摘要", "url": "http://example.invalid/a.pdf",
-                  "ossUrl": oss}],
+                  "oss_url": oss}],
         pages={oss: [{"content": "已上传的研报正文", "offset": 0, "nextOffset": -1,
                       "totalLength": 8, "truncated": False}]},
     )
@@ -278,7 +278,7 @@ def test_resume_reports_empty_ts_code_falls_back_to_empty_string(patched_run):
     oss = "alphafrog-rag/research/nocode.txt"
     db = _FakeDb(
         records=[{"id": 6, "trade_date": 1797264000000, "title": "无代码研报",
-                  "abstr": "摘要", "url": "", "ossUrl": oss}],
+                  "abstr": "摘要", "url": "", "oss_url": oss}],
         pages={oss: [{"content": "摘要文本", "offset": 0, "nextOffset": -1,
                       "totalLength": 4, "truncated": False}]},
     )
