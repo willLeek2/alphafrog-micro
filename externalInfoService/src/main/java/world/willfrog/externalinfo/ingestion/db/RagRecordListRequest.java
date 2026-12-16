@@ -11,21 +11,28 @@ import java.util.Map;
  * <p>对应 fetch_scripts/rag_ingestion 侧 DbClient.get_unprocessed_announcements /
  * get_unprocessed_reports 的所有过滤条件。
  *
- * <p>tsCode 字段支持三种形态（与 Python 侧 TsCodeFilter.from_yaml 对齐）：
+ * <p>tsCode 字段支持两种形态：
  * <ul>
  *   <li>{@code null}：不过滤</li>
  *   <li>{@code String}：单个 ts_code 精确匹配</li>
  *   <li>{@code List<String>}：多个 ts_code IN 列表</li>
- *   <li>{@code Map<String,Object>}：结构化配置，
- *       例：{@code {"type":"select", "conditions":{"index_codes":["000300.SH"], "member_date_from":"20240101"}}}
- *       → 走 EXISTS 子查询</li>
  * </ul>
+ * 按指数成分股筛选（type=select）要在网关先展开成代码列表再传，本服务不再接收。</p>
  */
 @Data
 public class RagRecordListRequest {
 
     /** 文档类型："announcement" | "research_report" */
     private String docType;
+
+    /**
+     * 查询阶段，供补偿扫描使用：
+     * <ul>
+     *   <li>空或 "pending"：尚未上传原文（vectorized = FALSE AND oss_url IS NULL）</li>
+     *   <li>"uploaded"：已上传原文但未完成向量化（vectorized = FALSE AND oss_url IS NOT NULL）</li>
+     * </ul>
+     */
+    private String stage;
 
     /** 单次最多返回条数，默认 50 */
     private Integer limit = 50;
