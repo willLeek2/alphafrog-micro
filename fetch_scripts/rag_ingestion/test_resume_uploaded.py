@@ -10,7 +10,8 @@
 覆盖：
   1. 公告正常路径：stage=uploaded 取记录 → 读原文 → 切块 → ingest → 标记
   2. truncated 时按 nextOffset 翻页拼接
-  3. nextOffset 没有前进时停止翻页（不死循环）
+  3. nextOffset 不是整数或没有前进时抛错，不把半篇正文当成全文（不死循环）
+     补偿扫描遇到这种翻页异常时该条不切块、不标记
   4. 记录缺少 oss_url 时跳过
   5. 读回正文为空时跳过
   6. ingest 失败不标记
@@ -141,12 +142,23 @@ def test_read_document_full_paginates_by_next_offset():
     assert [c["offset"] for c in db.read_calls] == [0, 4]
 
 
-def test_read_document_full_stops_when_next_offset_not_advancing():
-    """服务端异常返回 nextOffset 不前进 → 停止翻页，不死循环。"""
+def test_read_document_full_raises_when_next_offset_not_advancing():
+    """服务端异常返回 nextOffset 不前进 → 抛错，不把半篇当全文，也不死循环。"""
     db = _FakeDb(pages={"k": [
         {"content": "AAAA", "offset": 0, "nextOffset": 0, "totalLength": 8, "truncated": True},
     ]})
-    assert read_document_full(db, "k") == "AAAA"
+    with pytest.raises(RuntimeError, match="没有前进"):
+        read_document_full(db, "k")
+    assert len(db.read_calls) == 1
+
+
+def test_read_document_full_raises_when_next_offset_not_integer():
+    """服务端返回的 nextOffset 不是整数（缺失、字符串）→ 抛错。"""
+    db = _FakeDb(pages={"k": [
+        {"content": "AAAA", "offset": 0, "nextOffset": "4", "totalLength": 8, "truncated": True},
+    ]})
+    with pytest.raises(RuntimeError, match="没有前进"):
+        read_document_full(db, "k")
     assert len(db.read_calls) == 1
 
 
@@ -224,6 +236,23 @@ def test_resume_announcements_ingest_failure_does_not_mark(patched_run):
 
     assert len(patched_run.calls) == 1
     assert db.marked == []
+
+
+def test_resume_announcements_paging_error_does_not_chunk_or_mark(patched_run):
+    """翻页异常时该条按失败处理：不切块、不写入、不标记，留待下一轮补偿扫描。"""
+    oss = "alphafrog-rag/ann/stuck.md"
+    db = _FakeDb(
+        records=[{"id": 15, "ts_code": "000001.SZ", "ann_date": 1797350400000,
+                  "title": "翻页卡住", "url": "u", "oss_url": oss}],
+        pages={oss: [{"content": "AAAA", "offset": 0, "nextOffset": 0,
+                      "totalLength": 8, "truncated": True}]},
+    )
+
+    resume_announcements(db, _CFG)
+
+    assert patched_run.calls == []
+    assert db.marked == []
+    assert len(db.read_calls) == 1
 
 
 def test_resume_announcements_paginated_text_is_chunked(patched_run):

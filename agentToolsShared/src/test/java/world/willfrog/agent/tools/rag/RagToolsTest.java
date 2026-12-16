@@ -362,6 +362,9 @@ class RagToolsTest {
         assertEquals("raw_ref_001", data.get("rawRef"));
         assertNotNull(rawRefStore.registeredContent);
         assertTrue(rawRefStore.registeredContent.contains("页".repeat(200_000)));
+        // rawRef 里保存的全文快照也要带截断标记和全文长度，模型重读原文时才知道内容不完整
+        assertTrue(rawRefStore.registeredContent.contains("\"content_truncated\":true"));
+        assertTrue(rawRefStore.registeredContent.contains("\"total_length\":3000000"));
     }
 
     @Test

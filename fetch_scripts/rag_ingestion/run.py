@@ -278,7 +278,9 @@ def read_document_full(db: DbClient, oss_key: str) -> str:
     """按对象路径读回已上传的正文；truncated 时按 nextOffset 继续翻页拼接。
 
     offset / nextOffset 单位都是字符；nextOffset 为 -1 表示没有后续页。
-    翻页位置没有前进时停止，避免服务端返回异常值导致死循环。
+    服务端给的 nextOffset 不是整数、或没有严格大于当前 offset 时直接抛错：
+    这时读到的只是半篇正文，不能当成全文（否则会被标成已向量化，另一半永久缺失，
+    补偿扫描也不会再挑中它）；抛错后调用方按单条失败处理，记录保留在待补偿状态。
     """
     parts: list = []
     offset = 0
@@ -288,8 +290,11 @@ def read_document_full(db: DbClient, oss_key: str) -> str:
         if not body.get("truncated"):
             break
         next_offset = body.get("nextOffset", -1)
-        if not isinstance(next_offset, int) or next_offset <= offset:
-            break
+        if not isinstance(next_offset, int) or isinstance(next_offset, bool) or next_offset <= offset:
+            raise RuntimeError(
+                f"读原文翻页异常：服务端返回的 nextOffset={next_offset!r} 没有前进（当前 offset={offset}），"
+                f"oss_url={oss_key}"
+            )
         offset = next_offset
     return "".join(parts)
 

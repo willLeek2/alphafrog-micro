@@ -354,6 +354,9 @@ public class RagTools {
         data.put("preview", truncate(body, truncated ? loadDocumentPreviewChars() : body.length()));
         data.put("preview_length", ((String) data.get("preview")).length());
         data.put("truncated", truncated);
+        // 额外字段（如读原文的 content_truncated / total_length）要先并进来，
+        // 再登记 rawRef：rawRef 保存的是此刻 data 的快照，否则模型重读原文时看不到截断标记
+        data.putAll(extraData);
         if (truncated) {
             data.put("needs_raw_ref", true);
             data.put("content", body);
@@ -361,7 +364,6 @@ public class RagTools {
         } else {
             data.put("content", body);
         }
-        data.putAll(extraData);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("ok", true);
         result.put("tool", "loadDocument");
