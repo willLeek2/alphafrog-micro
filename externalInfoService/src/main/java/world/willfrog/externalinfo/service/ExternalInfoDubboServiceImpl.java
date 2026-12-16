@@ -17,6 +17,10 @@ import world.willfrog.alphafrogmicro.externalinfo.idl.MarketNewsItemMessage;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagIngestChunk;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagIngestRpcRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagIngestRpcResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReadDocumentRpcRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReadDocumentRpcResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReconcileRpcRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReconcileRpcResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagRecordListRpcRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagRecordListRpcResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagRecordMarkRpcRequest;
@@ -34,6 +38,8 @@ import world.willfrog.externalinfo.channel.ChannelCatalogRegistry;
 import world.willfrog.externalinfo.channel.ChannelFamily;
 import world.willfrog.externalinfo.channel.DynamicChannelDescriptor;
 import world.willfrog.externalinfo.config.DocumentSourceProperties;
+import world.willfrog.externalinfo.ingestion.RagErrorCodes;
+import world.willfrog.externalinfo.ingestion.RagOperationException;
 import world.willfrog.externalinfo.ingestion.db.RagRecordListRequest;
 import world.willfrog.externalinfo.ingestion.db.RagRecordMarkRequest;
 import world.willfrog.externalinfo.ingestion.db.RagRecordService;
@@ -41,6 +47,7 @@ import world.willfrog.externalinfo.ingestion.oss.OssUploadService;
 import world.willfrog.externalinfo.ingestion.oss.RagUploadDocRequest;
 import world.willfrog.externalinfo.ingestion.qdrant.QdrantService;
 import world.willfrog.externalinfo.ingestion.qdrant.RagIngestRequest;
+import world.willfrog.externalinfo.reconciliation.RagReconcileService;
 import world.willfrog.externalinfo.retrieval.RagSearchServiceImpl;
 import world.willfrog.externalinfo.search.WebSearchOrchestrator;
 
@@ -62,6 +69,7 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
     private final ObjectMapper objectMapper;
     private final ChannelCatalogRegistry channelCatalogRegistry;
     private final DocumentSourceProperties documentSourceProperties;
+    private final RagReconcileService ragReconcileService;
 
     @Autowired
     public ExternalInfoDubboServiceImpl(MarketNewsService marketNewsService,
@@ -72,7 +80,8 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
                                         RagRecordService ragRecordService,
                                         ObjectMapper objectMapper,
                                         ChannelCatalogRegistry channelCatalogRegistry,
-                                        DocumentSourceProperties documentSourceProperties) {
+                                        DocumentSourceProperties documentSourceProperties,
+                                        RagReconcileService ragReconcileService) {
         this.marketNewsService = marketNewsService;
         this.ragSearchService = ragSearchService;
         this.webSearchOrchestrator = webSearchOrchestrator;
@@ -82,9 +91,10 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
         this.objectMapper = objectMapper;
         this.channelCatalogRegistry = channelCatalogRegistry;
         this.documentSourceProperties = documentSourceProperties;
+        this.ragReconcileService = ragReconcileService;
     }
 
-    /** 兼容旧的 7 参数构造方式，渠道目录与文档来源配置为空时相关方法按空结果处理。 */
+    /** 兼容旧的 7 参数构造方式，渠道目录、文档来源配置与对账服务为空时相关方法按空结果处理。 */
     public ExternalInfoDubboServiceImpl(MarketNewsService marketNewsService,
                                         RagSearchServiceImpl ragSearchService,
                                         WebSearchOrchestrator webSearchOrchestrator,
@@ -93,7 +103,7 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
                                         RagRecordService ragRecordService,
                                         ObjectMapper objectMapper) {
         this(marketNewsService, ragSearchService, webSearchOrchestrator, qdrantService,
-                ossUploadService, ragRecordService, objectMapper, null, null);
+                ossUploadService, ragRecordService, objectMapper, null, null, null);
     }
 
     @Override
@@ -157,7 +167,7 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
     @Override
     public RagIngestRpcResponse ragIngest(RagIngestRpcRequest request) {
         if (request.getDocId().isBlank()) {
-            return RagIngestRpcResponse.newBuilder().setHttpStatus(400).setError("docId is required").build();
+            return ingestFailure(400, RagErrorCodes.INVALID_REQUEST, "docId is required", "", 0);
         }
         RagIngestRequest httpRequest = new RagIngestRequest();
         httpRequest.setDocId(request.getDocId());
@@ -171,19 +181,52 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
                 try {
                     item.setMetadata(objectMapper.readValue(chunk.getMetadataJson(), new TypeReference<>() { }));
                 } catch (JsonProcessingException e) {
-                    return RagIngestRpcResponse.newBuilder()
-                            .setHttpStatus(400).setError("invalid chunk metadata_json").build();
+                    return ingestFailure(400, RagErrorCodes.INVALID_REQUEST,
+                            "invalid chunk metadata_json", request.getDocId(), 0);
                 }
             }
             chunks.add(item);
         }
         httpRequest.setChunks(chunks);
-        int upserted = qdrantService.upsert(httpRequest);
-        return RagIngestRpcResponse.newBuilder()
-                .setHttpStatus(200)
-                .setDocId(request.getDocId())
-                .setUpserted(upserted)
-                .build();
+        try {
+            int upserted = qdrantService.upsert(httpRequest);
+            if (upserted < chunks.size()) {
+                // 理论上 upsert 要么全写入要么抛错；出现部分写入按写入不完整如实上报
+                return ingestFailure(502, RagErrorCodes.VECTOR_STORE_WRITE_INCOMPLETE,
+                        "requested " + chunks.size() + " chunks but upserted " + upserted,
+                        request.getDocId(), upserted);
+            }
+            return RagIngestRpcResponse.newBuilder()
+                    .setHttpStatus(200)
+                    .setDocId(request.getDocId())
+                    .setUpserted(upserted)
+                    .build();
+        } catch (RagOperationException e) {
+            log.warn("[ExternalInfoDubboServiceImpl] ragIngest 写入失败: docId={}, errorCode={}, error={}",
+                    request.getDocId(), e.getErrorCode(), e.getMessage());
+            return ingestFailure(e.getHttpStatus(), e.getErrorCode(), e.getMessage(),
+                    request.getDocId(), 0);
+        } catch (Exception e) {
+            log.error("[ExternalInfoDubboServiceImpl] ragIngest 未分类异常: docId={}", request.getDocId(), e);
+            return ingestFailure(500, RagErrorCodes.INTERNAL,
+                    "internal error: " + e.getMessage(), request.getDocId(), 0);
+        }
+    }
+
+    /** 按错误码与 HTTP 状态码构造 ragIngest 的失败响应。 */
+    private static RagIngestRpcResponse ingestFailure(int httpStatus, String errorCode, String error,
+                                                      String docId, int upserted) {
+        RagIngestRpcResponse.Builder builder = RagIngestRpcResponse.newBuilder()
+                .setHttpStatus(httpStatus)
+                .setErrorCode(errorCode)
+                .setError(error == null ? "" : error);
+        if (docId != null && !docId.isBlank()) {
+            builder.setDocId(docId);
+        }
+        if (upserted > 0) {
+            builder.setUpserted(upserted);
+        }
+        return builder.build();
     }
 
     @Override
@@ -225,6 +268,7 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
             httpRequest.setOffset(Math.max(0, request.getOffset()));
             httpRequest.setDateFrom(emptyToNull(request.getDateFrom()));
             httpRequest.setDateTo(emptyToNull(request.getDateTo()));
+            httpRequest.setStage(emptyToNull(request.getStage()));
             if (!request.getTsCodeJson().isBlank()) {
                 httpRequest.setTsCode(objectMapper.readValue(request.getTsCodeJson(), Object.class));
             }
@@ -275,6 +319,64 @@ public class ExternalInfoDubboServiceImpl extends DubboExternalInfoDubboServiceT
             return RagRecordMarkRpcResponse.newBuilder().setHttpStatus(400).setError(nvl(e.getMessage())).build();
         } catch (Exception e) {
             return RagRecordMarkRpcResponse.newBuilder().setHttpStatus(500).setError("internal error").build();
+        }
+    }
+
+    @Override
+    public RagReadDocumentRpcResponse ragReadDocument(RagReadDocumentRpcRequest request) {
+        String ossKey = request == null ? "" : nvl(request.getOssKey()).trim();
+        if (ossKey.isEmpty()) {
+            return RagReadDocumentRpcResponse.newBuilder()
+                    .setHttpStatus(400)
+                    .setErrorCode(RagErrorCodes.INVALID_REQUEST)
+                    .setError("oss_key is required")
+                    .build();
+        }
+        try {
+            OssUploadService.OssReadResult result =
+                    ossUploadService.readObject(ossKey, request.getOffset(), request.getLimit());
+            return RagReadDocumentRpcResponse.newBuilder()
+                    .setHttpStatus(200)
+                    .setContent(result.content())
+                    .setOffset(result.offset())
+                    .setNextOffset(result.nextOffset())
+                    .setTotalLength(result.totalLength())
+                    .setTruncated(result.truncated())
+                    .build();
+        } catch (RagOperationException e) {
+            log.warn("[ExternalInfoDubboServiceImpl] ragReadDocument 失败: ossKey={}, errorCode={}, error={}",
+                    ossKey, e.getErrorCode(), e.getMessage());
+            return RagReadDocumentRpcResponse.newBuilder()
+                    .setHttpStatus(e.getHttpStatus())
+                    .setErrorCode(e.getErrorCode())
+                    .setError(nvl(e.getMessage()))
+                    .build();
+        } catch (Exception e) {
+            log.error("[ExternalInfoDubboServiceImpl] ragReadDocument 未分类异常: ossKey={}", ossKey, e);
+            return RagReadDocumentRpcResponse.newBuilder()
+                    .setHttpStatus(500)
+                    .setErrorCode(RagErrorCodes.INTERNAL)
+                    .setError("internal error")
+                    .build();
+        }
+    }
+
+    @Override
+    public RagReconcileRpcResponse ragReconcile(RagReconcileRpcRequest request) {
+        if (ragReconcileService == null) {
+            return RagReconcileRpcResponse.newBuilder()
+                    .setHttpStatus(500)
+                    .setError("reconcile service unavailable")
+                    .build();
+        }
+        try {
+            return ragReconcileService.reconcile();
+        } catch (Exception e) {
+            log.error("[ExternalInfoDubboServiceImpl] ragReconcile 对账失败: {}", e.getMessage(), e);
+            return RagReconcileRpcResponse.newBuilder()
+                    .setHttpStatus(500)
+                    .setError("reconcile failed: " + e.getMessage())
+                    .build();
         }
     }
 
