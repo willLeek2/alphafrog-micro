@@ -7,6 +7,7 @@ import org.springframework.mock.env.MockEnvironment;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.WebSearchResponse;
+import world.willfrog.externalinfo.config.RagFeatureSwitch;
 import world.willfrog.externalinfo.config.WebSearchChannelSettings;
 import world.willfrog.externalinfo.search.backend.BackendMeta;
 import world.willfrog.externalinfo.search.backend.BackendSearchResult;
@@ -46,6 +47,7 @@ class WebSearchOrchestratorTest {
     private HotKeywordTtlStrategy hotKeywordTtlStrategy;
     private WebSearchPromptTestFixture promptFixture;
     private WebSearchChannelSettings channelSettings;
+    private RagFeatureSwitch ragFeatureSwitch;
     private WebSearchOrchestrator orchestrator;
 
     @BeforeEach
@@ -60,10 +62,29 @@ class WebSearchOrchestratorTest {
         promptFixture = new WebSearchPromptTestFixture(new ObjectMapper());
         channelSettings = new WebSearchChannelSettings(
                 new ObjectMapper(), new MockEnvironment(), new NacosMemoryConfigs());
+        // 预查场景默认总开关打开（不完全关闭）；完全关闭的用例单独构造开关
+        ragFeatureSwitch = new RagFeatureSwitch(new ObjectMapper(),
+                new MockEnvironment().withProperty(RagFeatureSwitch.KEY_FEATURE_ENABLED, "true"),
+                new NacosMemoryConfigs());
         orchestrator = new WebSearchOrchestrator(
                 backendRouter, resultNormalizer, slotExtractor, queryCanonicalizer,
                 ragPrefetcher, hotKeywordCacheService, hotKeywordTtlStrategy, promptFixture.preparation,
-                channelSettings);
+                channelSettings, ragFeatureSwitch);
+    }
+
+    private RagFeatureSwitch closedSwitch(String allowlistRaw) {
+        MockEnvironment environment = new MockEnvironment();
+        if (allowlistRaw != null) {
+            environment.setProperty(RagFeatureSwitch.KEY_ALLOWLIST, allowlistRaw);
+        }
+        return new RagFeatureSwitch(new ObjectMapper(), environment, new NacosMemoryConfigs());
+    }
+
+    private WebSearchOrchestrator orchestratorWith(RagFeatureSwitch featureSwitch) {
+        return new WebSearchOrchestrator(
+                backendRouter, resultNormalizer, slotExtractor, queryCanonicalizer,
+                ragPrefetcher, hotKeywordCacheService, hotKeywordTtlStrategy, promptFixture.preparation,
+                channelSettings, featureSwitch);
     }
 
     @Test
@@ -97,7 +118,7 @@ class WebSearchOrchestratorTest {
                 new WebSearchChannelSettings(new ObjectMapper(),
                         new MockEnvironment().withProperty(
                                 WebSearchChannelSettings.KEY_ALLOWED_WEB_SEARCH_PROVIDERS, "other"),
-                        new NacosMemoryConfigs()));
+                        new NacosMemoryConfigs()), ragFeatureSwitch);
         WebSearchRequest request = request(true, List.of("announcement"), false);
 
         WebSearchResponse response = orchestrator.search(request);
@@ -110,7 +131,7 @@ class WebSearchOrchestratorTest {
         WebSearchOrchestrator missingSettings = new WebSearchOrchestrator(
                 backendRouter, resultNormalizer, slotExtractor, queryCanonicalizer,
                 ragPrefetcher, hotKeywordCacheService, hotKeywordTtlStrategy, promptFixture.preparation,
-                null);
+                null, ragFeatureSwitch);
         WebSearchResponse missingSettingsResponse = missingSettings.search(request);
         assertFalse(missingSettingsResponse.getOk());
         assertEquals("SOURCE_NOT_ALLOWED", missingSettingsResponse.getErrorCode());
@@ -210,6 +231,66 @@ class WebSearchOrchestratorTest {
         assertTrue(response.getOk());
         verifyNoInteractions(ragPrefetcher);
         verify(backendRouter).resolve(any(WebSearchRequest.class));
+    }
+
+    @Test
+    void searchShouldSkipPrefetchWhenKnowledgeBaseFullyClosed() {
+        stubSuccessfulSearch();
+        orchestrator = orchestratorWith(closedSwitch(null));
+
+        WebSearchResponse response = orchestrator.search(request(true, List.of("announcement"), false));
+
+        assertTrue(response.getOk());
+        assertFalse(response.getRagPrefetch().getUsed());
+        // 完全关闭：即使请求要求预查也不访问向量库
+        verifyNoInteractions(ragPrefetcher);
+        verify(backendRouter).resolve(any(WebSearchRequest.class));
+    }
+
+    @Test
+    void searchShouldPrefetchForAllowlistedUserWhenFeatureDisabled() {
+        stubSuccessfulSearch();
+        orchestrator = orchestratorWith(closedSwitch("42"));
+        when(ragPrefetcher.prefetch(eq("茅台"), eq("finance"), eq("standard"), eq(List.of("announcement"))))
+                .thenReturn(RagPrefetcher.RagPrefetchResult.noHit());
+
+        WebSearchRequest allowlisted = request(true, List.of("announcement"), false).toBuilder()
+                .setUserId("42")
+                .build();
+        WebSearchResponse allowlistedResponse = orchestrator.search(allowlisted);
+        assertTrue(allowlistedResponse.getOk());
+        verify(ragPrefetcher).prefetch(eq("茅台"), eq("finance"), eq("standard"), eq(List.of("announcement")));
+
+        // 非白名单账号：跳过预查
+        clearInvocations(ragPrefetcher);
+        WebSearchRequest otherUser = request(true, List.of("announcement"), false).toBuilder()
+                .setUserId("99")
+                .build();
+        WebSearchResponse otherResponse = orchestrator.search(otherUser);
+        assertTrue(otherResponse.getOk());
+        assertFalse(otherResponse.getRagPrefetch().getUsed());
+        verifyNoInteractions(ragPrefetcher);
+
+        // user_id 为空且总开关关闭：同样跳过
+        clearInvocations(ragPrefetcher);
+        WebSearchResponse anonymousResponse = orchestrator.search(request(true, List.of("announcement"), false));
+        assertTrue(anonymousResponse.getOk());
+        verifyNoInteractions(ragPrefetcher);
+    }
+
+    @Test
+    void searchShouldPrefetchAnyUserWhenFeatureEnabled() {
+        stubSuccessfulSearch();
+        when(ragPrefetcher.prefetch(eq("茅台"), eq("finance"), eq("standard"), eq(List.of("announcement"))))
+                .thenReturn(RagPrefetcher.RagPrefetchResult.noHit());
+
+        WebSearchRequest withUser = request(true, List.of("announcement"), false).toBuilder()
+                .setUserId("anyone")
+                .build();
+        WebSearchResponse response = orchestrator.search(withUser);
+
+        assertTrue(response.getOk());
+        verify(ragPrefetcher).prefetch(eq("茅台"), eq("finance"), eq("standard"), eq(List.of("announcement")));
     }
 
     private void stubSuccessfulSearch() {

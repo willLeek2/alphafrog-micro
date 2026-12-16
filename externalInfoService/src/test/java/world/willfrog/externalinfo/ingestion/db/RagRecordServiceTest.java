@@ -9,10 +9,12 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -194,6 +196,160 @@ class RagRecordServiceTest {
         assertEquals(Optional.empty(), service.findDocTypeByOssUrl("  "));
         assertEquals(Optional.empty(), service.findDocTypeByOssUrl(null));
         verifyNoInteractions(jdbcTemplate);
+    }
+
+    @Test
+    void selectTsCodeShouldBeRejectedWithoutTouchingIndexWeightTable() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        RagRecordService service = new RagRecordService(jdbcTemplate);
+        RagRecordListRequest req = new RagRecordListRequest();
+        req.setDocType("announcement");
+        req.setTsCode(Map.of(
+                "type", "select",
+                "conditions", Map.of("index_codes", List.of("000300.SH"))));
+
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> service.findUnprocessed(req));
+        assertTrue(error.getMessage().contains("tsCode.type=select 不再支持"));
+        verifyNoInteractions(jdbcTemplate);
+    }
+
+    @Test
+    void generatedSqlShouldNeverReferenceIndexWeightTable() {
+        CapturedQuery captured = runFindUnprocessed(req -> {
+            req.setDocType("announcement");
+            req.setTsCode(List.of("600519.SH", "000858.SZ"));
+        });
+
+        assertFalse(captured.sql.contains("alphafrog_index_weight"));
+        assertTrue(captured.sql.contains("d.ts_code IN (?,?)"));
+    }
+
+    @Test
+    void defaultStageShouldKeepPendingCondition() {
+        CapturedQuery captured = runFindUnprocessed(req -> req.setDocType("announcement"));
+
+        assertTrue(captured.sql.contains("d.vectorized = FALSE"));
+        assertTrue(captured.sql.contains("d.oss_url IS NULL"));
+        assertFalse(captured.sql.contains("d.oss_url IS NOT NULL"));
+    }
+
+    @Test
+    void uploadedStageShouldRequireUploadedOssUrl() {
+        CapturedQuery captured = runFindUnprocessed(req -> {
+            req.setDocType("research_report");
+            req.setStage("uploaded");
+        });
+
+        assertTrue(captured.sql.contains("d.vectorized = FALSE"));
+        assertTrue(captured.sql.contains("d.oss_url IS NOT NULL"));
+        assertFalse(captured.sql.contains("d.oss_url IS NULL"));
+    }
+
+    @Test
+    void unknownStageShouldBeRejected() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        RagRecordService service = new RagRecordService(jdbcTemplate);
+        RagRecordListRequest req = new RagRecordListRequest();
+        req.setDocType("announcement");
+        req.setStage("done");
+
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> service.findUnprocessed(req));
+        assertTrue(error.getMessage().contains("stage"));
+        verifyNoInteractions(jdbcTemplate);
+    }
+
+    @Test
+    void selectShouldIncludeOssUrlColumnForBothTables() {
+        CapturedQuery announcement = runFindUnprocessed(req -> req.setDocType("announcement"));
+        assertTrue(announcement.sql.contains("SELECT d.id, d.ts_code, d.ann_date, d.title, d.url, d.oss_url"));
+
+        CapturedQuery report = runFindUnprocessed(req -> req.setDocType("research_report"));
+        assertTrue(report.sql.contains(
+                "SELECT d.id, d.ts_code, d.trade_date, d.title, d.abstr, d.url, d.oss_url"));
+    }
+
+    @Test
+    void findUnprocessedShouldReturnLowerCamelCaseKeys() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        Map<String, Object> row = new java.util.LinkedHashMap<>();
+        row.put("id", 7L);
+        row.put("ts_code", "600519.SH");
+        row.put("ann_date", 1739462400000L);
+        row.put("title", "年度报告");
+        row.put("url", "http://example/a.pdf");
+        row.put("oss_url", "alphafrog-rag/ann/600519.SH/20250213_年度报告.md");
+        when(jdbcTemplate.queryForList(anyString(), any(Object[].class))).thenReturn(List.of(row));
+        RagRecordService service = new RagRecordService(jdbcTemplate);
+
+        RagRecordListRequest req = new RagRecordListRequest();
+        req.setDocType("announcement");
+        List<Map<String, Object>> records = service.findUnprocessed(req);
+
+        assertEquals(1, records.size());
+        Map<String, Object> record = records.get(0);
+        assertEquals(7L, record.get("id"));
+        assertEquals("600519.SH", record.get("tsCode"));
+        assertEquals("年度报告", record.get("title"));
+        assertEquals("alphafrog-rag/ann/600519.SH/20250213_年度报告.md", record.get("ossUrl"));
+        assertFalse(record.containsKey("ts_code"));
+        assertFalse(record.containsKey("oss_url"));
+    }
+
+    @Test
+    void countByStageShouldQueryAllThreeStages() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        when(jdbcTemplate.queryForObject(anyString(), eq(Long.class)))
+                .thenReturn(4L, 2L, 9L);
+        RagRecordService service = new RagRecordService(jdbcTemplate);
+
+        RagRecordService.StageCounts counts = service.countByStage("announcement");
+
+        assertEquals("announcement", counts.docType());
+        assertEquals(4L, counts.pending());
+        assertEquals(2L, counts.uploadedNotVectorized());
+        assertEquals(9L, counts.vectorized());
+
+        org.mockito.ArgumentCaptor<String> sqlCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(jdbcTemplate, times(3)).queryForObject(sqlCaptor.capture(), eq(Long.class));
+        List<String> sqls = sqlCaptor.getAllValues();
+        assertTrue(sqls.get(0).contains("alphafrog_rag_announcement"));
+        assertTrue(sqls.get(0).contains("vectorized = FALSE AND oss_url IS NULL"));
+        assertTrue(sqls.get(1).contains("vectorized = FALSE AND oss_url IS NOT NULL"));
+        assertTrue(sqls.get(2).contains("vectorized = TRUE"));
+    }
+
+    @Test
+    void countByStageShouldRejectUnknownDocType() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        RagRecordService service = new RagRecordService(jdbcTemplate);
+
+        assertThrows(IllegalArgumentException.class, () -> service.countByStage("news"));
+        verifyNoInteractions(jdbcTemplate);
+    }
+
+    @Test
+    void listVectorizedShouldReturnIdAndOssUrlWithCamelKey() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        Map<String, Object> row = new java.util.LinkedHashMap<>();
+        row.put("id", 12L);
+        row.put("oss_url", "alphafrog-rag/research/600519.SH/20250213_x.md");
+        when(jdbcTemplate.queryForList(anyString())).thenReturn(List.of(row));
+        RagRecordService service = new RagRecordService(jdbcTemplate);
+
+        List<Map<String, Object>> rows = service.listVectorized("research_report");
+
+        assertEquals(1, rows.size());
+        assertEquals(12L, rows.get(0).get("id"));
+        assertEquals("alphafrog-rag/research/600519.SH/20250213_x.md", rows.get(0).get("ossUrl"));
+
+        org.mockito.ArgumentCaptor<String> sqlCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(jdbcTemplate).queryForList(sqlCaptor.capture());
+        String sql = sqlCaptor.getValue();
+        assertTrue(sql.contains("alphafrog_rag_research_report"));
+        assertTrue(sql.contains("SELECT d.id, d.oss_url"));
+        assertTrue(sql.contains("WHERE d.vectorized = TRUE"));
     }
 
     private CapturedQuery runFindUnprocessed(RequestCustomizer customizer) {

@@ -1,9 +1,13 @@
 package world.willfrog.externalinfo.channel;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.mock.env.MockEnvironment;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagSearchResponse;
+import world.willfrog.externalinfo.config.RagFeatureSwitch;
 import world.willfrog.externalinfo.ingestion.qdrant.QdrantService;
 import world.willfrog.externalinfo.retrieval.RagSearchServiceImpl;
 
@@ -20,12 +24,28 @@ import static org.mockito.Mockito.when;
 
 class KnowledgeBaseChannelProviderTest {
 
+    /** 总开关打开（不完全关闭）的服务：渠道目录照常列出并探测。 */
+    private static KnowledgeBaseChannelProvider provider(QdrantService qdrantService,
+                                                         RagSearchServiceImpl ragSearchService) {
+        return new KnowledgeBaseChannelProvider(qdrantService, ragSearchService,
+                new RagFeatureSwitch(new ObjectMapper(),
+                        new MockEnvironment().withProperty(RagFeatureSwitch.KEY_FEATURE_ENABLED, "true"),
+                        new NacosMemoryConfigs()));
+    }
+
+    /** 知识库完全关闭（默认环境：开关关闭且白名单为空）的服务。 */
+    private static KnowledgeBaseChannelProvider fullyClosedProvider(QdrantService qdrantService,
+                                                                    RagSearchServiceImpl ragSearchService) {
+        return new KnowledgeBaseChannelProvider(qdrantService, ragSearchService,
+                new RagFeatureSwitch(new ObjectMapper(), new MockEnvironment(), new NacosMemoryConfigs()));
+    }
+
     @Test
     void discoverChannelsShouldReflectRealtimeIndexProbe() {
         QdrantService qdrantService = mock(QdrantService.class);
         when(qdrantService.hasIndexedDocType("announcement")).thenReturn(true);
         when(qdrantService.hasIndexedDocType("research_report")).thenReturn(false);
-        KnowledgeBaseChannelProvider provider = new KnowledgeBaseChannelProvider(
+        KnowledgeBaseChannelProvider provider = provider(
                 qdrantService, mock(RagSearchServiceImpl.class));
 
         assertTrue(provider.isEnabledByConfig());
@@ -61,7 +81,7 @@ class KnowledgeBaseChannelProviderTest {
         when(qdrantService.hasIndexedDocType("announcement"))
                 .thenThrow(new IllegalStateException("qdrant 超时"));
         when(qdrantService.hasIndexedDocType("research_report")).thenReturn(true);
-        KnowledgeBaseChannelProvider provider = new KnowledgeBaseChannelProvider(
+        KnowledgeBaseChannelProvider provider = provider(
                 qdrantService, mock(RagSearchServiceImpl.class));
 
         List<DynamicChannelDescriptor> channels = provider.discoverChannels();
@@ -75,8 +95,7 @@ class KnowledgeBaseChannelProviderTest {
         RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
         RagSearchResponse response = RagSearchResponse.newBuilder().setTotal(0).build();
         when(ragSearchService.ragSearch(any(RagSearchRequest.class))).thenReturn(response);
-        KnowledgeBaseChannelProvider provider = new KnowledgeBaseChannelProvider(
-                mock(QdrantService.class), ragSearchService);
+        KnowledgeBaseChannelProvider provider = provider(mock(QdrantService.class), ragSearchService);
 
         ChannelQueryResult result = provider.execute(ChannelQueryRequest.builder()
                 .channelId("announcement")
@@ -104,8 +123,7 @@ class KnowledgeBaseChannelProviderTest {
         RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
         when(ragSearchService.ragSearch(any(RagSearchRequest.class)))
                 .thenReturn(RagSearchResponse.newBuilder().build());
-        KnowledgeBaseChannelProvider provider = new KnowledgeBaseChannelProvider(
-                mock(QdrantService.class), ragSearchService);
+        KnowledgeBaseChannelProvider provider = provider(mock(QdrantService.class), ragSearchService);
 
         provider.execute(ChannelQueryRequest.builder()
                 .channelId("research_report")
@@ -124,8 +142,7 @@ class KnowledgeBaseChannelProviderTest {
         RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
         when(ragSearchService.ragSearch(any(RagSearchRequest.class)))
                 .thenThrow(new IllegalStateException("检索失败"));
-        KnowledgeBaseChannelProvider provider = new KnowledgeBaseChannelProvider(
-                mock(QdrantService.class), ragSearchService);
+        KnowledgeBaseChannelProvider provider = provider(mock(QdrantService.class), ragSearchService);
 
         ChannelQueryResult result = provider.execute(ChannelQueryRequest.builder()
                 .channelId("announcement")
@@ -139,11 +156,39 @@ class KnowledgeBaseChannelProviderTest {
     @Test
     void executeShouldRejectNullRequestWithoutCalls() {
         RagSearchServiceImpl ragSearchService = mock(RagSearchServiceImpl.class);
-        KnowledgeBaseChannelProvider provider = new KnowledgeBaseChannelProvider(
-                mock(QdrantService.class), ragSearchService);
+        KnowledgeBaseChannelProvider provider = provider(mock(QdrantService.class), ragSearchService);
 
         ChannelQueryResult result = provider.execute(null);
         assertFalse(result.ok());
         verifyNoInteractions(ragSearchService);
+    }
+
+    @Test
+    void fullyClosedShouldListNoChannelsAndSkipVectorStoreProbe() {
+        QdrantService qdrantService = mock(QdrantService.class);
+        KnowledgeBaseChannelProvider provider = fullyClosedProvider(qdrantService, mock(RagSearchServiceImpl.class));
+
+        // 完全关闭：不列渠道、不探测向量库，保证零访问
+        assertTrue(provider.discoverChannels().isEmpty());
+        assertFalse(provider.isEnabledByConfig());
+        verifyNoInteractions(qdrantService);
+    }
+
+    @Test
+    void allowlistedAccountCaseStillKeepsChannelListedWhenNotFullyClosed() {
+        // 白名单非空 → 不完全关闭：渠道照常列出并探测
+        QdrantService qdrantService = mock(QdrantService.class);
+        when(qdrantService.hasIndexedDocType("announcement")).thenReturn(true);
+        KnowledgeBaseChannelProvider provider = new KnowledgeBaseChannelProvider(
+                qdrantService, mock(RagSearchServiceImpl.class),
+                new RagFeatureSwitch(new ObjectMapper(),
+                        new MockEnvironment().withProperty(RagFeatureSwitch.KEY_ALLOWLIST, "5"),
+                        new NacosMemoryConfigs()));
+
+        // 白名单非空 → 不完全关闭：渠道按未关闭处理
+        assertTrue(provider.isEnabledByConfig());
+        List<DynamicChannelDescriptor> channels = provider.discoverChannels();
+        assertEquals(2, channels.size());
+        assertTrue(channels.get(0).available());
     }
 }

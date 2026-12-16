@@ -1,0 +1,139 @@
+package world.willfrog.externalinfo.ingestion.qdrant;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import world.willfrog.externalinfo.ingestion.RagErrorCodes;
+import world.willfrog.externalinfo.ingestion.RagOperationException;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class RagIngestControllerTest {
+
+    @Mock
+    private QdrantService qdrantService;
+
+    private static RagIngestRequest request(String docId, int chunkCount) {
+        RagIngestRequest request = new RagIngestRequest();
+        request.setDocId(docId);
+        request.setDocType("announcement");
+        java.util.List<RagIngestRequest.ChunkItem> chunks = new java.util.ArrayList<>();
+        for (int i = 0; i < chunkCount; i++) {
+            RagIngestRequest.ChunkItem item = new RagIngestRequest.ChunkItem();
+            item.setText("片段 " + i);
+            item.setEmbedding(List.of(0.1, 0.2));
+            chunks.add(item);
+        }
+        request.setChunks(chunks);
+        return request;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> bodyOf(ResponseEntity<?> response) {
+        return (Map<String, Object>) response.getBody();
+    }
+
+    @Test
+    void ingestShouldRejectBlankDocIdWith400AndErrorCode() {
+        RagIngestController controller = new RagIngestController(qdrantService);
+
+        ResponseEntity<?> response = controller.ingest(request("  ", 1));
+
+        assertEquals(HttpStatus.BAD_REQUEST, response.getStatusCode());
+        Map<String, Object> body = bodyOf(response);
+        assertEquals(RagErrorCodes.INVALID_REQUEST, body.get("errorCode"));
+        assertEquals("docId is required", body.get("error"));
+        assertFalse(body.containsKey("docId"));
+        verifyNoInteractions(qdrantService);
+    }
+
+    @Test
+    void ingestShouldReturnUpsertedAndDocIdOnSuccess() {
+        RagIngestController controller = new RagIngestController(qdrantService);
+        when(qdrantService.upsert(any(RagIngestRequest.class))).thenReturn(2);
+
+        ResponseEntity<?> response = controller.ingest(request("ann_7", 2));
+
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+        Map<String, Object> body = bodyOf(response);
+        assertEquals(2, body.get("upserted"));
+        assertEquals("ann_7", body.get("docId"));
+        // 成功响应没有错误码与错误信息
+        assertFalse(body.containsKey("errorCode"));
+        assertFalse(body.containsKey("error"));
+    }
+
+    @Test
+    void ingestShouldMapRagOperationExceptionToHttpStatusAndErrorCode() {
+        RagIngestController controller = new RagIngestController(qdrantService);
+        when(qdrantService.upsert(any(RagIngestRequest.class))).thenThrow(
+                new RagOperationException(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, 502, "向量库写入返回非 2xx"));
+
+        ResponseEntity<?> response = controller.ingest(request("ann_7", 2));
+
+        assertEquals(502, response.getStatusCode().value());
+        Map<String, Object> body = bodyOf(response);
+        assertEquals(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, body.get("errorCode"));
+        assertTrue(body.get("error").toString().contains("向量库写入返回非 2xx"));
+        assertEquals("ann_7", body.get("docId"));
+    }
+
+    @Test
+    void ingestShouldReturn502WriteIncompleteWhenUpsertedLessThanChunks() {
+        RagIngestController controller = new RagIngestController(qdrantService);
+        when(qdrantService.upsert(any(RagIngestRequest.class))).thenReturn(1);
+
+        ResponseEntity<?> response = controller.ingest(request("ann_7", 2));
+
+        assertEquals(502, response.getStatusCode().value());
+        Map<String, Object> body = bodyOf(response);
+        assertEquals(RagErrorCodes.VECTOR_STORE_WRITE_INCOMPLETE, body.get("errorCode"));
+        assertEquals(1, body.get("upserted"));
+        assertTrue(body.get("error").toString().contains("requested 2 chunks but upserted 1"));
+    }
+
+    @Test
+    void ingestShouldReturn500InternalOnUnexpectedFailure() {
+        RagIngestController controller = new RagIngestController(qdrantService);
+        when(qdrantService.upsert(any(RagIngestRequest.class)))
+                .thenThrow(new IllegalStateException("意外错误"));
+
+        ResponseEntity<?> response = controller.ingest(request("ann_7", 1));
+
+        assertEquals(500, response.getStatusCode().value());
+        Map<String, Object> body = bodyOf(response);
+        assertEquals(RagErrorCodes.INTERNAL, body.get("errorCode"));
+        assertTrue(body.get("error").toString().contains("意外错误"));
+    }
+
+    @Test
+    void ingestShouldHandleNullChunksAsZero() {
+        RagIngestController controller = new RagIngestController(qdrantService);
+        RagIngestRequest request = new RagIngestRequest();
+        request.setDocId("ann_7");
+        request.setChunks(null);
+
+        // chunks 为空时 upsert 按请求非法拒绝（400 INVALID_REQUEST）
+        when(qdrantService.upsert(any(RagIngestRequest.class))).thenThrow(
+                new RagOperationException(RagErrorCodes.INVALID_REQUEST, 400, "chunks 不能为空"));
+
+        ResponseEntity<?> response = controller.ingest(request);
+
+        assertEquals(400, response.getStatusCode().value());
+        assertEquals(RagErrorCodes.INVALID_REQUEST, bodyOf(response).get("errorCode"));
+        assertNull(bodyOf(response).get("upserted"));
+    }
+}
