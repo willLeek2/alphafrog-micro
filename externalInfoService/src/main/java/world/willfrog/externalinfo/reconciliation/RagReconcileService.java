@@ -194,13 +194,7 @@ public class RagReconcileService {
         // 检查结果与 docsToCheck 一一对齐：exists 表示对象在不在，failure 非空表示检查本身失败
         List<ObjectCheckResult> checkResults = List.of();
         if (!docsToCheck.isEmpty()) {
-            OSS ossClient = ossUploadService.newClient();
-            try {
-                checkResults = checkObjectsConcurrently(docsToCheck, ossClient);
-            } finally {
-                // 哪怕中途异常也要关闭客户端，不泄漏连接
-                ossClient.shutdown();
-            }
+            checkResults = checkObjects(docsToCheck);
         }
         // 归档仍按数据库遍历顺序输出，便于逐条核对
         int checkIndex = 0;
@@ -249,6 +243,33 @@ public class RagReconcileService {
                 .addAllObjectMissing(objectMissing)
                 .addAllObjectCheckFailed(objectCheckFailed);
         return builder.build();
+    }
+
+    /**
+     * 建一个 OSS 客户端并发检查全部记录，返回结果顺序与入参一致。
+     *
+     * <p>客户端建不出来（例如缺少对象存储配置）时，与逐条检查失败同一处理：
+     * 每条记录都记为检查失败、原因写「对象存储客户端创建失败」，报告其余部分照常产出，
+     * 不让一处配置问题吞掉整份对账结果。这与改造前「每条各自建客户端失败、各记一条」的结果一致。</p>
+     */
+    private List<ObjectCheckResult> checkObjects(List<VectorizedDoc> docs) {
+        OSS ossClient;
+        try {
+            ossClient = ossUploadService.newClient();
+        } catch (Exception e) {
+            String reason = "对象存储客户端创建失败: " + safeMessage(e);
+            List<ObjectCheckResult> failed = new ArrayList<>(docs.size());
+            for (int i = 0; i < docs.size(); i++) {
+                failed.add(ObjectCheckResult.failed(reason));
+            }
+            return failed;
+        }
+        try {
+            return checkObjectsConcurrently(docs, ossClient);
+        } finally {
+            // 哪怕中途异常也要关闭客户端，不泄漏连接
+            ossClient.shutdown();
+        }
     }
 
     /**

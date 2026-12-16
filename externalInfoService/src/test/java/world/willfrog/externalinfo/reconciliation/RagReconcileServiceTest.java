@@ -37,6 +37,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -308,6 +309,33 @@ class RagReconcileServiceTest {
         verify(sharedClient, times(1)).shutdown();
         assertTrue(response.getObjectMissingList().isEmpty());
         assertTrue(response.getObjectCheckFailedList().isEmpty());
+    }
+
+    @Test
+    void reconcileShouldRecordCheckFailedForEveryDocWhenOssClientCannotBeBuilt() {
+        stubStageCounts(0, 0, 2, 0, 0, 0);
+        when(ragRecordService.listVectorized("announcement")).thenReturn(List.of(
+                vectorized(1, "alphafrog-rag/ann/k1.md"),
+                vectorized(2, "alphafrog-rag/ann/k2.md")));
+        when(ragRecordService.listVectorized("research_report")).thenReturn(List.of());
+        when(clientProvider.get()).thenReturn(qdrantClient);
+        stubCounts(2, 2, 0);
+        when(qdrantClient.scrollAsync(any(ScrollPoints.class)))
+                .thenReturn(Futures.immediateFuture(scrollPage(null, "ann_1", "ann_2")));
+
+        // 共享客户端建不出来（例如缺少对象存储配置）：与改造前逐条建客户端失败同一结果，
+        // 每条记录都记入 object_check_failed，报告其余部分（点数、双向比对）照常产出
+        when(ossUploadService.newClient()).thenThrow(new IllegalArgumentException("endpoint is null"));
+
+        RagReconcileRpcResponse response = newService().reconcile();
+
+        assertEquals(2, response.getVectorTotalPoints());
+        assertTrue(response.getMissingInVectorStoreList().isEmpty());
+        assertTrue(response.getObjectMissingList().isEmpty());
+        assertEquals(List.of("ann_1", "ann_2"), mismatchDocIds(response.getObjectCheckFailedList()));
+        assertTrue(response.getObjectCheckFailed(0).getReason().contains("对象存储客户端创建失败"));
+        assertTrue(response.getObjectCheckFailed(0).getReason().contains("endpoint is null"));
+        verify(ossUploadService, never()).doesObjectExist(any(OSS.class), anyString());
     }
 
     @Test
