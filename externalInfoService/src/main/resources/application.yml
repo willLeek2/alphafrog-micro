@@ -159,6 +159,9 @@ alphafrog:
       user: ${AF_DB_RAG_USER:}
       password: ${AF_DB_RAG_PASSWORD:}
   rag:
+    # 知识库开放开关与白名单：完全关闭（开关 false 且白名单空）时服务端不列渠道、不预查、不访问向量库
+    feature-enabled: ${AF_RAG_FEATURE_ENABLED:false}
+    allowlist-user-ids: ${AF_RAG_ALLOWLIST_USER_IDS:}
     ingest:
       qdrant-host: ${AF_QDRANT_HOST:shared-qdrant}
       qdrant-http-port: ${AF_QDRANT_HTTP_PORT:6333}
