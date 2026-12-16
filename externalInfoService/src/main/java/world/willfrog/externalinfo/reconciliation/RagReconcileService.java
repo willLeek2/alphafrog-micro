@@ -1,5 +1,6 @@
 package world.willfrog.externalinfo.reconciliation;
 
+import com.aliyun.oss.OSS;
 import io.qdrant.client.QdrantClient;
 import io.qdrant.client.WithPayloadSelectorFactory;
 import io.qdrant.client.grpc.Common.Filter;
@@ -24,6 +25,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static io.qdrant.client.ConditionFactory.matchKeyword;
@@ -41,7 +46,8 @@ import static io.qdrant.client.ConditionFactory.matchKeyword;
  * </ul>
  *
  * <p>数据库与对象存储逐条检查互不短路：单条对象检查失败只记入 object_check_failed，
- * 不影响其余记录。向量库访问失败（连不上、超时、建集合冷却期）直接抛异常，
+ * 不影响其余记录。对象检查一次对账只建一个 OSS 客户端，用 8 并发的固定线程池查询，
+ * 输出顺序仍与数据库遍历顺序一致。向量库访问失败（连不上、超时、建集合冷却期）直接抛异常，
  * 由调用方按服务不可用返回，不产出半份对账结果。</p>
  */
 @Service
@@ -62,6 +68,9 @@ public class RagReconcileService {
 
     /** 翻页保护上限：正常远小于此值，防住向量库返回异常时死循环。 */
     private static final int MAX_SCROLL_PAGES = 10_000;
+
+    /** 对象存在性检查的并发数：单客户端 + 多线程查询，试点 1000 条以内可在秒级查完。 */
+    private static final int OBJECT_CHECK_CONCURRENCY = 8;
 
     private final RagRecordService ragRecordService;
     private final QdrantClientProvider clientProvider;
@@ -172,9 +181,29 @@ public class RagReconcileService {
             }
         }
 
-        // 4. 对象存储存在性检查：逐条独立，失败不短路
+        // 4. 对象存储存在性检查：一次对账只建一个客户端，8 并发查询，逐条独立，失败不短路。
+        // 试点规模最多上千条记录，旧实现每条新建客户端再关闭，串行查完容易拖到 Dubbo 超时
         List<RagReconcileDocMismatch> objectMissing = new ArrayList<>();
         List<RagReconcileDocMismatch> objectCheckFailed = new ArrayList<>();
+        List<VectorizedDoc> docsToCheck = new ArrayList<>();
+        for (VectorizedDoc doc : vectorizedByDocId.values()) {
+            if (!doc.ossUrl().isEmpty()) {
+                docsToCheck.add(doc);
+            }
+        }
+        // 检查结果与 docsToCheck 一一对齐：exists 表示对象在不在，failure 非空表示检查本身失败
+        List<ObjectCheckResult> checkResults = List.of();
+        if (!docsToCheck.isEmpty()) {
+            OSS ossClient = ossUploadService.newClient();
+            try {
+                checkResults = checkObjectsConcurrently(docsToCheck, ossClient);
+            } finally {
+                // 哪怕中途异常也要关闭客户端，不泄漏连接
+                ossClient.shutdown();
+            }
+        }
+        // 归档仍按数据库遍历顺序输出，便于逐条核对
+        int checkIndex = 0;
         for (VectorizedDoc doc : vectorizedByDocId.values()) {
             if (doc.ossUrl().isEmpty()) {
                 // 「已向量化但记录没有对象路径」和「对象存储里查不到对象」都记进 object_missing：
@@ -185,19 +214,18 @@ public class RagReconcileService {
                         .build());
                 continue;
             }
-            try {
-                if (!ossUploadService.doesObjectExist(doc.ossUrl())) {
-                    objectMissing.add(RagReconcileDocMismatch.newBuilder()
-                            .setDocType(doc.docType()).setRecordId(doc.recordId()).setDocId(doc.docId())
-                            .setOssUrl(doc.ossUrl())
-                            .setReason("对象存储里查不到该对象")
-                            .build());
-                }
-            } catch (Exception e) {
+            ObjectCheckResult result = checkResults.get(checkIndex++);
+            if (result.failure() != null) {
                 objectCheckFailed.add(RagReconcileDocMismatch.newBuilder()
                         .setDocType(doc.docType()).setRecordId(doc.recordId()).setDocId(doc.docId())
                         .setOssUrl(doc.ossUrl())
-                        .setReason("对象存在性检查失败: " + e.getMessage())
+                        .setReason("对象存在性检查失败: " + result.failure())
+                        .build());
+            } else if (!result.exists()) {
+                objectMissing.add(RagReconcileDocMismatch.newBuilder()
+                        .setDocType(doc.docType()).setRecordId(doc.recordId()).setDocId(doc.docId())
+                        .setOssUrl(doc.ossUrl())
+                        .setReason("对象存储里查不到该对象")
                         .build());
             }
         }
@@ -221,6 +249,55 @@ public class RagReconcileService {
                 .addAllObjectMissing(objectMissing)
                 .addAllObjectCheckFailed(objectCheckFailed);
         return builder.build();
+    }
+
+    /**
+     * 用固定线程池并发检查每条记录的对象存在性，返回结果顺序与入参一致。
+     *
+     * <p>单条检查的异常只记在该条结果里（failure 字段），不影响其余记录；
+     * 线程池在返回前关闭，异常时同样关闭不泄漏。</p>
+     */
+    private List<ObjectCheckResult> checkObjectsConcurrently(List<VectorizedDoc> docs, OSS ossClient) {
+        ExecutorService pool = Executors.newFixedThreadPool(OBJECT_CHECK_CONCURRENCY);
+        try {
+            List<Future<ObjectCheckResult>> futures = new ArrayList<>(docs.size());
+            for (VectorizedDoc doc : docs) {
+                futures.add(pool.submit(() -> {
+                    try {
+                        return ObjectCheckResult.of(ossUploadService.doesObjectExist(ossClient, doc.ossUrl()));
+                    } catch (Exception e) {
+                        // 单条检查失败只影响该条：记入结果，由归档阶段写进 object_check_failed
+                        return ObjectCheckResult.failed(safeMessage(e));
+                    }
+                }));
+            }
+            List<ObjectCheckResult> results = new ArrayList<>(docs.size());
+            for (Future<ObjectCheckResult> future : futures) {
+                try {
+                    results.add(future.get());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    results.add(ObjectCheckResult.failed("对象存在性检查被中断"));
+                } catch (ExecutionException e) {
+                    results.add(ObjectCheckResult.failed(safeMessage(e.getCause() == null ? e : e.getCause())));
+                }
+            }
+            return results;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** 单条对象存在性检查的结果：exists 表示对象在不在，failure 非空表示检查本身失败。 */
+    private record ObjectCheckResult(boolean exists, String failure) {
+
+        static ObjectCheckResult of(boolean exists) {
+            return new ObjectCheckResult(exists, null);
+        }
+
+        static ObjectCheckResult failed(String message) {
+            return new ObjectCheckResult(false, message);
+        }
     }
 
     /** 已向量化记录的最小信息：所属文档类型、记录 id、doc_id、对象路径。 */
@@ -259,6 +336,12 @@ public class RagReconcileService {
             }
         }
         return 0;
+    }
+
+    /** 异常信息兜底：message 为空时用异常类名，避免报告里出现 "检查失败: null"。 */
+    private static String safeMessage(Throwable error) {
+        String message = error.getMessage();
+        return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
     }
 
     private static long requireCount(java.util.concurrent.Future<Long> future, String collection) {

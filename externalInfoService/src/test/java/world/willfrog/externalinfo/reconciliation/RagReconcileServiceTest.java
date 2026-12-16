@@ -1,5 +1,6 @@
 package world.willfrog.externalinfo.reconciliation;
 
+import com.aliyun.oss.OSS;
 import com.google.common.util.concurrent.Futures;
 import io.qdrant.client.QdrantClient;
 import io.qdrant.client.grpc.Common.Filter;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagReconcileDocMismatch;
 import world.willfrog.alphafrogmicro.externalinfo.idl.RagReconcileRpcResponse;
 import world.willfrog.externalinfo.config.RagQdrantSettings;
@@ -21,6 +23,7 @@ import world.willfrog.externalinfo.ingestion.oss.OssUploadService;
 import world.willfrog.externalinfo.retrieval.QdrantClientProvider;
 import world.willfrog.externalinfo.retrieval.VectorStoreUnavailableException;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,8 +33,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -53,6 +58,10 @@ class RagReconcileServiceTest {
 
     @Mock
     private OssUploadService ossUploadService;
+
+    /** 对账复用的共享 OSS 客户端桩。 */
+    @Mock
+    private OSS ossClient;
 
     private RagReconcileService newService() {
         return new RagReconcileService(ragRecordService, clientProvider,
@@ -127,8 +136,9 @@ class RagReconcileServiceTest {
         when(qdrantClient.scrollAsync(any(ScrollPoints.class)))
                 .thenReturn(Futures.immediateFuture(
                         scrollPage(null, "ann_1", "report_2")));
-        when(ossUploadService.doesObjectExist("alphafrog-rag/ann/k1.md")).thenReturn(true);
-        when(ossUploadService.doesObjectExist("alphafrog-rag/report/k2.md")).thenReturn(true);
+        when(ossUploadService.newClient()).thenReturn(ossClient);
+        when(ossUploadService.doesObjectExist(eq(ossClient), eq("alphafrog-rag/ann/k1.md"))).thenReturn(true);
+        when(ossUploadService.doesObjectExist(eq(ossClient), eq("alphafrog-rag/report/k2.md"))).thenReturn(true);
 
         RagReconcileRpcResponse response = newService().reconcile();
 
@@ -165,7 +175,8 @@ class RagReconcileServiceTest {
         when(qdrantClient.scrollAsync(any(ScrollPoints.class)))
                 .thenReturn(Futures.immediateFuture(
                         scrollPage(null, "report_99")));
-        when(ossUploadService.doesObjectExist("alphafrog-rag/ann/k.md")).thenReturn(true);
+        when(ossUploadService.newClient()).thenReturn(ossClient);
+        when(ossUploadService.doesObjectExist(eq(ossClient), eq("alphafrog-rag/ann/k.md"))).thenReturn(true);
 
         RagReconcileRpcResponse response = newService().reconcile();
 
@@ -251,8 +262,9 @@ class RagReconcileServiceTest {
         when(qdrantClient.scrollAsync(any(ScrollPoints.class)))
                 .thenReturn(Futures.immediateFuture(
                         scrollPage(null, "ann_1", "ann_3", "ann_4")));
-        when(ossUploadService.doesObjectExist("alphafrog-rag/ann/gone.md")).thenReturn(false);
-        when(ossUploadService.doesObjectExist("alphafrog-rag/ann/broken.md"))
+        when(ossUploadService.newClient()).thenReturn(ossClient);
+        when(ossUploadService.doesObjectExist(eq(ossClient), eq("alphafrog-rag/ann/gone.md"))).thenReturn(false);
+        when(ossUploadService.doesObjectExist(eq(ossClient), eq("alphafrog-rag/ann/broken.md")))
                 .thenThrow(new IllegalStateException("对象存储接口超时"));
 
         RagReconcileRpcResponse response = newService().reconcile();
@@ -266,6 +278,86 @@ class RagReconcileServiceTest {
         assertTrue(response.getObjectCheckFailed(0).getReason().contains("对象存储接口超时"));
         assertFalse(mismatchDocIds(response.getObjectMissingList()).contains("ann_4"));
         assertTrue(response.getMissingInVectorStoreList().isEmpty());
+    }
+
+    @Test
+    void reconcileShouldBuildOnlyOneOssClientPerRun() {
+        stubStageCounts(0, 0, 2, 0, 0, 0);
+        when(ragRecordService.listVectorized("announcement")).thenReturn(List.of(
+                vectorized(1, "alphafrog-rag/ann/k1.md"),
+                vectorized(2, "alphafrog-rag/ann/k2.md")));
+        when(ragRecordService.listVectorized("research_report")).thenReturn(List.of());
+        when(clientProvider.get()).thenReturn(qdrantClient);
+        stubCounts(2, 2, 0);
+        when(qdrantClient.scrollAsync(any(ScrollPoints.class)))
+                .thenReturn(Futures.immediateFuture(scrollPage(null, "ann_1", "ann_2")));
+
+        // 用计数桩服务验证：多条记录只走一次 buildOssClient，不再每条新建客户端
+        OSS sharedClient = mock(OSS.class);
+        when(sharedClient.doesObjectExist(anyString(), anyString())).thenReturn(true);
+        CountingOssUploadService countingService = new CountingOssUploadService(sharedClient);
+        ReflectionTestUtils.setField(countingService, "bucket", "reconcile-bucket");
+        RagReconcileService service = new RagReconcileService(ragRecordService, clientProvider,
+                new RagQdrantSettings("h1", 6334, 6333, COLLECTION, 1024), countingService);
+
+        RagReconcileRpcResponse response = service.reconcile();
+
+        assertEquals(1, countingService.buildOssClientCalls);
+        verify(sharedClient, times(2)).doesObjectExist(anyString(), anyString());
+        // 共享客户端由对账方关闭，且只关一次
+        verify(sharedClient, times(1)).shutdown();
+        assertTrue(response.getObjectMissingList().isEmpty());
+        assertTrue(response.getObjectCheckFailedList().isEmpty());
+    }
+
+    @Test
+    void reconcileShouldKeepOrderAndIsolateSingleFailureUnderConcurrency() {
+        // 12 条记录超过 8 并发线程数：第 3、7 条对象缺失，第 10 条检查抛异常，其余正常。
+        // 异常只影响该条，object_missing / object_check_failed 仍按数据库遍历顺序输出
+        List<Map<String, Object>> records = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            records.add(vectorized(i, "alphafrog-rag/ann/k" + i + ".md"));
+        }
+        stubStageCounts(0, 0, 12, 0, 0, 0);
+        when(ragRecordService.listVectorized("announcement")).thenReturn(records);
+        when(ragRecordService.listVectorized("research_report")).thenReturn(List.of());
+        when(clientProvider.get()).thenReturn(qdrantClient);
+        stubCounts(12, 12, 0);
+        when(qdrantClient.scrollAsync(any(ScrollPoints.class))).thenReturn(Futures.immediateFuture(
+                scrollPage(null, "ann_1", "ann_2", "ann_3", "ann_4", "ann_5",
+                        "ann_6", "ann_7", "ann_8", "ann_9", "ann_10", "ann_11", "ann_12")));
+        when(ossUploadService.newClient()).thenReturn(ossClient);
+        when(ossUploadService.doesObjectExist(eq(ossClient), anyString())).thenReturn(true);
+        when(ossUploadService.doesObjectExist(eq(ossClient), eq("alphafrog-rag/ann/k3.md"))).thenReturn(false);
+        when(ossUploadService.doesObjectExist(eq(ossClient), eq("alphafrog-rag/ann/k7.md"))).thenReturn(false);
+        when(ossUploadService.doesObjectExist(eq(ossClient), eq("alphafrog-rag/ann/k10.md")))
+                .thenThrow(new IllegalStateException("对象存储接口超时"));
+
+        RagReconcileRpcResponse response = newService().reconcile();
+
+        assertEquals(List.of("ann_3", "ann_7"), mismatchDocIds(response.getObjectMissingList()));
+        assertEquals(List.of("ann_10"), mismatchDocIds(response.getObjectCheckFailedList()));
+        assertTrue(response.getObjectCheckFailed(0).getReason().contains("对象存储接口超时"));
+        assertTrue(response.getMissingInVectorStoreList().isEmpty());
+        assertTrue(response.getOrphanInVectorStoreList().isEmpty());
+        // 12 条记录全部用同一个共享客户端查询，全程没有第二条客户端
+        verify(ossUploadService, times(12)).doesObjectExist(eq(ossClient), anyString());
+    }
+
+    /** 记录 buildOssClient 调用次数的桩服务：验证一次对账只建一个客户端。 */
+    private static class CountingOssUploadService extends OssUploadService {
+        private final OSS client;
+        private int buildOssClientCalls;
+
+        CountingOssUploadService(OSS client) {
+            this.client = client;
+        }
+
+        @Override
+        protected OSS buildOssClient() {
+            buildOssClientCalls++;
+            return client;
+        }
     }
 
     @Test

@@ -154,6 +154,27 @@ public class OssUploadService {
         }
     }
 
+    /**
+     * 用调用方传入的客户端检查对象是否存在；不负责关闭客户端。
+     *
+     * <p>供一次对账建一个客户端、反复查询多条记录的场景使用，避免每条记录
+     * 都重新建连与 TLS 握手；关闭时机由建客户端的调用方统一控制。</p>
+     */
+    public boolean doesObjectExist(OSS ossClient, String ossKey) {
+        String key = ossKey == null ? "" : ossKey.trim();
+        return ossClient.doesObjectExist(bucket, key);
+    }
+
+    /**
+     * 新建一个供批量操作复用的内网 OSS 客户端，由调用方用完后自行 shutdown。
+     *
+     * <p>内部仍走受保护的 {@link #buildOssClient()}，测试注入桩客户端的口子不变；
+     * 对账这类一次要查上百条记录的调用方，只用建一次客户端。</p>
+     */
+    public OSS newClient() {
+        return buildOssClient();
+    }
+
     /** 新建内网 OSS 客户端；拆成独立方法便于测试注入桩客户端（与上传同口径）。 */
     protected OSS buildOssClient() {
         return new OSSClientBuilder().build(endpoint, accessKeyId, accessKeySecret);

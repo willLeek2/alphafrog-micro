@@ -18,6 +18,7 @@ import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -235,6 +236,24 @@ class OssUploadServiceTest {
         assertTrue(service.doesObjectExist(PREFIX + "/ann/a.md"));
         assertFalse(service.doesObjectExist(PREFIX + "/ann/gone.md"));
         verify(oss, times(2)).shutdown();
+    }
+
+    @Test
+    void doesObjectExistWithSharedClientShouldNotShutdownCallerOwnedClient() {
+        // 传入客户端的重载供一次对账建一个客户端反复查询：查完不关，关闭时机由调用方控制
+        when(oss.doesObjectExist(BUCKET, PREFIX + "/ann/a.md")).thenReturn(true);
+        when(oss.doesObjectExist(BUCKET, PREFIX + "/ann/b.md")).thenReturn(false);
+
+        assertTrue(service.doesObjectExist(oss, PREFIX + "/ann/a.md"));
+        assertFalse(service.doesObjectExist(oss, PREFIX + "/ann/b.md"));
+        verify(oss, never()).shutdown();
+    }
+
+    @Test
+    void newClientShouldDelegateToBuildOssClientWithoutClosing() {
+        // newClient 是 buildOssClient 的公开入口：一次对账只建一个客户端、用完由调用方关闭
+        assertSame(oss, service.newClient());
+        verify(oss, never()).shutdown();
     }
 
     @Test
