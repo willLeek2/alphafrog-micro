@@ -58,6 +58,10 @@ message RagSearchResultItem {
 message RagSearchResponse {
   repeated RagSearchResultItem items = 1;
   int32 total = 2;              // 实际返回条数
+  // 检索失败时的固定错误码（大写下划线，如 EMBEDDING_UNAVAILABLE / VECTOR_STORE_UNAVAILABLE /
+  // RAG_FEATURE_DISABLED / INTERNAL）；成功时为空串。非空表示本次没有真正执行检索，total 为 0 不能当作"没有相关资料"。
+  string error_code = 3;
+  string error_message = 4;     // 给人看的原因说明
 }
 
 // ==================== WebSearch 统一搜索（P0）====================
@@ -175,6 +179,8 @@ message RagIngestRpcResponse {
   string error = 2;
   string doc_id = 3;
   int32 upserted = 4;
+  // 写入失败时的固定错误码：VECTOR_STORE_UNAVAILABLE / VECTOR_STORE_WRITE_INCOMPLETE / EMBEDDING_DIM_MISMATCH / INVALID_REQUEST / INTERNAL
+  string error_code = 5;
 }
 
 message RagUploadDocRpcRequest {
@@ -201,6 +207,9 @@ message RagRecordListRpcRequest {
   string ts_code_json = 6;
   repeated string title_patterns = 7;
   string title_match_json = 8;
+  // 查询阶段：空或 "pending" = 尚未上传原文（vectorized = FALSE AND oss_url IS NULL）；
+  // "uploaded" = 已上传原文但未完成向量化（vectorized = FALSE AND oss_url IS NOT NULL），供补偿扫描使用。
+  string stage = 9;
 }
 
 message RagRecordListRpcResponse {
@@ -208,7 +217,7 @@ message RagRecordListRpcResponse {
   string error = 2;
   string doc_type = 3;
   int32 count = 4;
-  string records_json = 5;
+  string records_json = 5;      // 记录数组 JSON，字段名与原表列名一致：id / ts_code / ann_date（公告）或 trade_date（研报）/ title / url / oss_url（研报另含 abstr）
 }
 
 message RagRecordMarkRpcRequest {
@@ -222,6 +231,58 @@ message RagRecordMarkRpcResponse {
   string error = 2;
   int64 record_id = 3;
   int32 affected = 4;
+}
+
+// 读取知识库原文：按对象路径从对象存储读取正文的一个字符窗口。
+// offset / limit / next_offset / total_length 的单位都是字符（不是字节），避免把一个汉字切成两半。
+message RagReadDocumentRpcRequest {
+  string oss_key = 1;           // 对象路径（如 alphafrog-rag/ann/600519.SH/20240315_xxx.md），只允许知识库前缀下
+  int64 offset = 2;             // 起始字符位置，0 表示从头
+  int64 limit = 3;              // 最多返回的字符数，0 表示服务端默认 20 万；上限 100 万
+}
+
+message RagReadDocumentRpcResponse {
+  int32 http_status = 1;
+  string error = 2;
+  string error_code = 3;        // INVALID_REQUEST / DOCUMENT_NOT_FOUND / INTERNAL
+  string content = 4;           // 正文片段
+  int64 offset = 5;             // 本次片段的起始字符位置
+  int64 next_offset = 6;        // 下一页的起始位置；没有后续时为 -1
+  int64 total_length = 7;       // 全文字符数
+  bool truncated = 8;           // 本次是否因 limit 截断（等价于 next_offset != -1）
+}
+
+// 知识库对账：数据库两张记录表与向量库集合之间的双向核对，供试点验收使用。
+message RagReconcileRpcRequest {
+}
+
+message RagReconcileTableReport {
+  string doc_type = 1;                      // announcement | research_report
+  int64 pending = 2;                        // 待处理：vectorized = FALSE AND oss_url IS NULL
+  int64 uploaded_not_vectorized = 3;        // 已上传未向量化：vectorized = FALSE AND oss_url IS NOT NULL
+  int64 vectorized = 4;                     // 已向量化：vectorized = TRUE
+}
+
+message RagReconcileDocMismatch {
+  string doc_type = 1;
+  int64 record_id = 2;                      // 向量库里多出来的点没有对应记录时为 0
+  string doc_id = 3;                        // ann_<记录id> / report_<记录id>
+  string oss_url = 4;                       // 对象存在性检查相关的不一致里带上对象路径
+  string reason = 5;                        // 原因说明
+}
+
+message RagReconcileRpcResponse {
+  int32 http_status = 1;
+  string error = 2;
+  repeated RagReconcileTableReport tables = 3;
+  int64 vector_total_points = 4;            // 向量库精确总点数（count, exact = true）
+  map<string, int64> vector_points_by_doc_type = 5;   // 按文档类型统计的点数
+  map<string, int64> points_per_doc = 6;    // 每个有点的 doc_id 的点数（按文档的点数分布）
+  repeated RagReconcileDocMismatch missing_in_vector_store = 7;   // 数据库已向量化、向量库里没有点
+  repeated RagReconcileDocMismatch orphan_in_vector_store = 8;    // 向量库里有点、数据库里没有对应的已向量化记录
+  int64 points_without_doc_id = 9;          // 没有 doc_id 字段的旧点数量（无法归属）
+  repeated RagReconcileDocMismatch object_missing = 10;            // 已向量化但对象存储里查不到对象
+  repeated RagReconcileDocMismatch object_check_failed = 11;       // 对象存在性检查本身失败（网络或接口异常）
 }
 
 // 动态渠道描述：搜索后端、知识库文档类型及后续扩展数据源统一用它描述。
@@ -267,4 +328,6 @@ service ExternalInfoDubboService {
   rpc RagUploadDoc(RagUploadDocRpcRequest) returns (RagUploadDocRpcResponse);
   rpc ListExternalChannels(ListExternalChannelsRequest) returns (ListExternalChannelsResponse);
   rpc ResolveDocumentSource(ResolveDocumentSourceRequest) returns (ResolveDocumentSourceResponse);
+  rpc RagReadDocument(RagReadDocumentRpcRequest) returns (RagReadDocumentRpcResponse);
+  rpc RagReconcile(RagReconcileRpcRequest) returns (RagReconcileRpcResponse);
 }

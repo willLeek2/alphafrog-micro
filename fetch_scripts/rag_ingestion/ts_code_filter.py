@@ -3,7 +3,9 @@ RAG ingestion 的 ts_code 过滤抽象。
 
 支持两种过滤来源:
 - list: 直接给一个 ts_code 列表
-- select: 从 alphafrog_index_weight 表中按指数 + 成分股日期范围选
+- select: 按指数 + 成分股日期范围筛选。本模块只负责解析和校验配置，
+  筛选条件以 {"type": "select", "conditions": {...}} 的形态原样上送，
+  由服务端/网关把指数展开成成分股代码列表（本脚本不再直连数据库）。
 
 YAML 配置示例:
     ts_code:
@@ -21,8 +23,6 @@ YAML 配置示例:
 """
 from dataclasses import dataclass, field
 from typing import Literal, Union
-
-from date_utils import yyyymmdd_to_ms
 
 
 class ConfigError(ValueError):
@@ -85,39 +85,3 @@ class TsCodeFilter:
         raise ConfigError(
             f"scenario {scenario_name!r}: ts_code 格式不支持 {type(raw).__name__}"
         )
-
-    def to_sql_clause(
-        self, *, asset_code_column: str = "d.ts_code"
-    ) -> tuple[str, list]:
-        """生成 WHERE 子句片段 + 参数, 用于嵌入主 SQL。
-
-        asset_code_column: 外层查询的资产代码列完整限定名, 例如 "d.ts_code"。
-        两个调用点 (announcement / research) 都用同一个别名 d。
-        """
-        if self.type == "list":
-            ph = ",".join(["%s"] * len(self.values))
-            return f"{asset_code_column} IN ({ph})", list(self.values)
-
-        if self.type == "select":
-            conds: list[str] = []
-            params: list = []
-            idx_codes: list[str] = self.conditions["index_codes"]
-            idx_ph = ",".join(["%s"] * len(idx_codes))
-            conds.append(f"w.index_code IN ({idx_ph})")
-            params.extend(idx_codes)
-            if "member_date_from" in self.conditions:
-                conds.append("w.trade_date >= %s")
-                params.append(yyyymmdd_to_ms(self.conditions["member_date_from"]))
-            if "member_date_to" in self.conditions:
-                conds.append("w.trade_date < %s")
-                params.append(
-                    yyyymmdd_to_ms(self.conditions["member_date_to"]) + 86_400_000
-                )
-            where = " AND ".join(conds)
-            return (
-                f"EXISTS (SELECT 1 FROM alphafrog_index_weight w "
-                f"WHERE w.con_code = {asset_code_column} AND {where})",
-                params,
-            )
-
-        return "", []

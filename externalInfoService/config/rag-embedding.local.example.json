@@ -1,6 +1,11 @@
 {
+  "_说明": "rag-embedding 热加载配置示例（复制为 rag-embedding.local.json 或经配置中心下发）。baseUrl/apiKey/model/dimensions 覆盖 embedding 默认值；qdrantHost/qdrantPort/qdrantHttpPort/qdrantCollection 为空或 0 时表示不覆盖 alphafrog.rag.qdrant.* 的环境变量默认值，非空（端口大于 0）时立即覆盖并向量库客户端按新地址重建。",
   "baseUrl": "https://api.openai.com/v1",
   "apiKey": "${AF_EMBEDDING_API_KEY}",
   "model": "text-embedding-3-small",
-  "dimensions": 1024
+  "dimensions": 1024,
+  "qdrantHost": "",
+  "qdrantPort": 0,
+  "qdrantHttpPort": 0,
+  "qdrantCollection": ""
 }

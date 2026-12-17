@@ -1,12 +1,23 @@
 package world.willfrog.externalinfo.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import world.willfrog.alphafrogmicro.externalinfo.idl.GetTodayMarketNewsRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ListExternalChannelsResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagIngestChunk;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagIngestRpcRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagIngestRpcResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReadDocumentRpcRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReadDocumentRpcResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReconcileRpcRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagReconcileRpcResponse;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagRecordListRpcRequest;
+import world.willfrog.alphafrogmicro.externalinfo.idl.RagRecordListRpcResponse;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ResolveDocumentSourceRequest;
 import world.willfrog.alphafrogmicro.externalinfo.idl.ResolveDocumentSourceResponse;
 import world.willfrog.externalinfo.channel.ChannelCatalogRegistry;
@@ -17,15 +28,28 @@ import world.willfrog.externalinfo.channel.ChannelScopeType;
 import world.willfrog.externalinfo.channel.DynamicChannelDescriptor;
 import world.willfrog.externalinfo.channel.InformationChannelProvider;
 import world.willfrog.externalinfo.config.DocumentSourceProperties;
+import world.willfrog.externalinfo.config.RagQdrantSettings;
+import world.willfrog.externalinfo.ingestion.RagErrorCodes;
+import world.willfrog.externalinfo.ingestion.RagOperationException;
+import world.willfrog.externalinfo.ingestion.db.RagRecordListRequest;
 import world.willfrog.externalinfo.ingestion.db.RagRecordService;
+import world.willfrog.externalinfo.ingestion.oss.OssUploadService;
+import world.willfrog.externalinfo.ingestion.qdrant.QdrantService;
+import world.willfrog.externalinfo.ingestion.qdrant.RagIngestRequest;
+import world.willfrog.externalinfo.reconciliation.RagReconcileService;
+import world.willfrog.externalinfo.retrieval.QdrantClientProvider;
+import world.willfrog.externalinfo.retrieval.VectorStoreUnavailableException;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -46,6 +70,15 @@ class ExternalInfoDubboServiceImplTest {
 
     @Mock
     private RagRecordService ragRecordService;
+
+    @Mock
+    private QdrantService qdrantService;
+
+    @Mock
+    private OssUploadService ossUploadService;
+
+    @Mock
+    private RagReconcileService ragReconcileService;
 
     @Test
     void getTodayMarketNews_shouldDelegateAndMapResponse() {
@@ -225,7 +258,7 @@ class ExternalInfoDubboServiceImplTest {
         // registry 为空时同样返回空列表而不抛异常
         ExternalInfoDubboServiceImpl withoutRegistry = new ExternalInfoDubboServiceImpl(
                 marketNewsService, ragSearchService, webSearchOrchestrator,
-                null, null, ragRecordService, null, null, null);
+                null, null, ragRecordService, null, null, null, null);
         assertEquals(0, withoutRegistry.listExternalChannels(
                 ListExternalChannelsRequest.newBuilder().build()).getChannelsCount());
     }
@@ -303,7 +336,7 @@ class ExternalInfoDubboServiceImplTest {
     void resolveDocumentSource_shouldUseDefaultPrefixesWhenPropertiesMissing() {
         ExternalInfoDubboServiceImpl service = new ExternalInfoDubboServiceImpl(
                 marketNewsService, ragSearchService, webSearchOrchestrator,
-                null, null, ragRecordService, null, new ChannelCatalogRegistry(List.of()), null);
+                null, null, ragRecordService, null, new ChannelCatalogRegistry(List.of()), null, null);
         when(ragRecordService.findDocTypeByOssUrl("bucket/ann/x.md")).thenReturn(Optional.empty());
 
         ResolveDocumentSourceResponse response = service.resolveDocumentSource(
@@ -317,7 +350,325 @@ class ExternalInfoDubboServiceImplTest {
                                                     DocumentSourceProperties properties) {
         return new ExternalInfoDubboServiceImpl(
                 marketNewsService, ragSearchService, webSearchOrchestrator,
-                null, null, ragRecordService, null, registry, properties);
+                null, null, ragRecordService, null, registry, properties, null);
+    }
+
+    /** 携带全部知识库依赖的服务，用于 ragIngest / ragReadDocument / ragReconcile 测试。 */
+    private ExternalInfoDubboServiceImpl newRagService() {
+        return new ExternalInfoDubboServiceImpl(
+                marketNewsService, ragSearchService, webSearchOrchestrator,
+                qdrantService, ossUploadService, ragRecordService, new ObjectMapper(),
+                null, null, ragReconcileService);
+    }
+
+    // ── ragIngest：状态码与错误码如实上报 ──────────────────────
+
+    @Test
+    void ragIngest_shouldReturn400AndErrorCodeWhenDocIdBlank() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+
+        RagIngestRpcResponse response = service.ragIngest(RagIngestRpcRequest.newBuilder()
+                .setDocId("  ")
+                .build());
+
+        assertEquals(400, response.getHttpStatus());
+        assertEquals(RagErrorCodes.INVALID_REQUEST, response.getErrorCode());
+        assertFalse(response.getError().isEmpty());
+        verifyNoInteractions(qdrantService);
+    }
+
+    @Test
+    void ragIngest_shouldReturn400AndErrorCodeWhenMetadataJsonInvalid() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+
+        RagIngestRpcResponse response = service.ragIngest(RagIngestRpcRequest.newBuilder()
+                .setDocId("ann_1")
+                .addChunks(RagIngestChunk.newBuilder()
+                        .setText("片段")
+                        .addAllEmbedding(List.of(0.1, 0.2))
+                        .setMetadataJson("{不是 json")
+                        .build())
+                .build());
+
+        assertEquals(400, response.getHttpStatus());
+        assertEquals(RagErrorCodes.INVALID_REQUEST, response.getErrorCode());
+        verifyNoInteractions(qdrantService);
+    }
+
+    @Test
+    void ragIngest_shouldUpsertAndReturn200WithDocId() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(qdrantService.upsert(any(RagIngestRequest.class))).thenReturn(2);
+
+        RagIngestRpcResponse response = service.ragIngest(RagIngestRpcRequest.newBuilder()
+                .setDocId("ann_7")
+                .setDocType("announcement")
+                .addChunks(RagIngestChunk.newBuilder()
+                        .setText("第一段")
+                        .addAllEmbedding(List.of(0.1, 0.2))
+                        .setMetadataJson("{\"docId\":\"ann_7\"}")
+                        .build())
+                .addChunks(RagIngestChunk.newBuilder()
+                        .setText("第二段")
+                        .addAllEmbedding(List.of(0.3, 0.4))
+                        .build())
+                .build());
+
+        assertEquals(200, response.getHttpStatus());
+        assertEquals("ann_7", response.getDocId());
+        assertEquals(2, response.getUpserted());
+        assertEquals("", response.getErrorCode());
+
+        ArgumentCaptor<RagIngestRequest> captor = ArgumentCaptor.forClass(RagIngestRequest.class);
+        verify(qdrantService).upsert(captor.capture());
+        RagIngestRequest sent = captor.getValue();
+        assertEquals("ann_7", sent.getDocId());
+        assertEquals("announcement", sent.getDocType());
+        assertEquals(2, sent.getChunks().size());
+        assertEquals(List.of(0.1, 0.2), sent.getChunks().get(0).getEmbedding());
+        assertEquals("第一段", sent.getChunks().get(0).getText());
+        assertEquals("ann_7", sent.getChunks().get(0).getMetadata().get("docId"));
+    }
+
+    @Test
+    void ragIngest_shouldMapRagOperationExceptionToHttpStatusAndErrorCode() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(qdrantService.upsert(any(RagIngestRequest.class))).thenThrow(
+                new RagOperationException(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, 502, "向量库写入失败"));
+
+        RagIngestRpcResponse response = service.ragIngest(RagIngestRpcRequest.newBuilder()
+                .setDocId("ann_7")
+                .addChunks(RagIngestChunk.newBuilder()
+                        .setText("片段")
+                        .addAllEmbedding(List.of(0.1))
+                        .build())
+                .build());
+
+        assertEquals(502, response.getHttpStatus());
+        assertEquals(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, response.getErrorCode());
+        assertEquals("ann_7", response.getDocId());
+        assertTrue(response.getError().contains("向量库写入失败"));
+    }
+
+    @Test
+    void ragIngest_shouldReturn502WriteIncompleteWhenUpsertedLessThanChunks() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(qdrantService.upsert(any(RagIngestRequest.class))).thenReturn(1);
+
+        RagIngestRpcResponse response = service.ragIngest(RagIngestRpcRequest.newBuilder()
+                .setDocId("ann_7")
+                .addChunks(RagIngestChunk.newBuilder().setText("第一段").addAllEmbedding(List.of(0.1)).build())
+                .addChunks(RagIngestChunk.newBuilder().setText("第二段").addAllEmbedding(List.of(0.2)).build())
+                .build());
+
+        assertEquals(502, response.getHttpStatus());
+        assertEquals(RagErrorCodes.VECTOR_STORE_WRITE_INCOMPLETE, response.getErrorCode());
+        assertEquals(1, response.getUpserted());
+        assertTrue(response.getError().contains("requested 2 chunks but upserted 1"));
+    }
+
+    @Test
+    void ragIngest_shouldReturn500OnUnexpectedFailure() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(qdrantService.upsert(any(RagIngestRequest.class)))
+                .thenThrow(new IllegalStateException("意外错误"));
+
+        RagIngestRpcResponse response = service.ragIngest(RagIngestRpcRequest.newBuilder()
+                .setDocId("ann_7")
+                .addChunks(RagIngestChunk.newBuilder().setText("片段").addAllEmbedding(List.of(0.1)).build())
+                .build());
+
+        assertEquals(500, response.getHttpStatus());
+        assertEquals(RagErrorCodes.INTERNAL, response.getErrorCode());
+        assertTrue(response.getError().contains("意外错误"));
+    }
+
+    @Test
+    void ragIngest_shouldReturn502VectorStoreUnavailableWhenProviderInCooldown() {
+        // 真实 QdrantService + 冷却期内抛向量库不可用异常的客户端提供者，
+        // 验证完整 Dubbo 写入入口链路：最终按 502 + VECTOR_STORE_UNAVAILABLE 返回，不再落 500 INTERNAL
+        QdrantClientProvider provider = mock(QdrantClientProvider.class);
+        when(provider.get()).thenThrow(
+                new VectorStoreUnavailableException("上次建集合失败，30 秒后重试: h1:6334:coll:2"));
+        QdrantService realQdrant = new QdrantService(
+                new RagQdrantSettings("127.0.0.1", 6334, 6333, "test_collection", 2),
+                provider, new ObjectMapper());
+        ExternalInfoDubboServiceImpl service = new ExternalInfoDubboServiceImpl(
+                marketNewsService, ragSearchService, webSearchOrchestrator,
+                realQdrant, ossUploadService, ragRecordService, new ObjectMapper(),
+                null, null, ragReconcileService);
+
+        // 切片向量长度与集合维度一致（各 2），保证异常只来自建集合冷却判断
+        RagIngestRpcResponse response = service.ragIngest(RagIngestRpcRequest.newBuilder()
+                .setDocId("ann_7")
+                .addChunks(RagIngestChunk.newBuilder()
+                        .setText("片段")
+                        .addAllEmbedding(List.of(0.1, 0.2))
+                        .build())
+                .build());
+
+        assertEquals(502, response.getHttpStatus());
+        assertEquals(RagErrorCodes.VECTOR_STORE_UNAVAILABLE, response.getErrorCode());
+        assertEquals("ann_7", response.getDocId());
+        assertTrue(response.getError().contains("上次建集合失败"));
+    }
+
+    // ── ragListUnprocessed：stage 透传与 records_json 键名契约 ─
+
+    @Test
+    void ragListUnprocessed_shouldPassStageAndReturnColumnKeyRecordsJson() throws Exception {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        Map<String, Object> record = new LinkedHashMap<>();
+        record.put("id", 7L);
+        record.put("ts_code", "600519.SH");
+        record.put("ann_date", 1710460800000L);
+        record.put("title", "年报");
+        record.put("url", "https://example/a.pdf");
+        record.put("oss_url", "alphafrog-rag/ann/600519.SH/20240315_年报.md");
+        when(ragRecordService.findUnprocessed(any(RagRecordListRequest.class)))
+                .thenReturn(List.of(record));
+
+        RagRecordListRpcResponse response = service.ragListUnprocessed(RagRecordListRpcRequest.newBuilder()
+                .setDocType("announcement")
+                .setStage("uploaded")
+                .setLimit(10)
+                .build());
+
+        assertEquals(200, response.getHttpStatus());
+        assertEquals(1, response.getCount());
+        var recordsNode = new ObjectMapper().readTree(response.getRecordsJson());
+        assertEquals("600519.SH", recordsNode.get(0).get("ts_code").asText());
+        assertEquals("alphafrog-rag/ann/600519.SH/20240315_年报.md", recordsNode.get(0).get("oss_url").asText());
+        // 契约是原表列名（snake_case），入库脚本按这些键读取
+        assertTrue(recordsNode.get(0).has("oss_url"));
+        assertFalse(recordsNode.get(0).has("ossUrl"));
+
+        ArgumentCaptor<RagRecordListRequest> captor = ArgumentCaptor.forClass(RagRecordListRequest.class);
+        verify(ragRecordService).findUnprocessed(captor.capture());
+        assertEquals("uploaded", captor.getValue().getStage());
+        assertEquals(10, captor.getValue().getLimit());
+    }
+
+    @Test
+    void ragListUnprocessed_shouldReturn400WhenStageUnsupported() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(ragRecordService.findUnprocessed(any(RagRecordListRequest.class)))
+                .thenThrow(new IllegalArgumentException("stage 只支持 pending 或 uploaded"));
+
+        RagRecordListRpcResponse response = service.ragListUnprocessed(RagRecordListRpcRequest.newBuilder()
+                .setDocType("announcement")
+                .setStage("done")
+                .build());
+
+        assertEquals(400, response.getHttpStatus());
+        assertTrue(response.getError().contains("stage"));
+    }
+
+    // ── ragReadDocument：读原文 ────────────────────────────────
+
+    @Test
+    void ragReadDocument_shouldReturn400WhenOssKeyMissing() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+
+        RagReadDocumentRpcResponse response = service.ragReadDocument(RagReadDocumentRpcRequest.newBuilder()
+                .setOssKey("  ")
+                .build());
+
+        assertEquals(400, response.getHttpStatus());
+        assertEquals(RagErrorCodes.INVALID_REQUEST, response.getErrorCode());
+        verifyNoInteractions(ossUploadService);
+    }
+
+    @Test
+    void ragReadDocument_shouldReturnWindowContent() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(ossUploadService.readObject("alphafrog-rag/ann/a.md", 10, 100))
+                .thenReturn(new OssUploadService.OssReadResult("内容片段", 10, 30, 100, true));
+
+        RagReadDocumentRpcResponse response = service.ragReadDocument(RagReadDocumentRpcRequest.newBuilder()
+                .setOssKey("alphafrog-rag/ann/a.md")
+                .setOffset(10)
+                .setLimit(100)
+                .build());
+
+        assertEquals(200, response.getHttpStatus());
+        assertEquals("内容片段", response.getContent());
+        assertEquals(10, response.getOffset());
+        assertEquals(30, response.getNextOffset());
+        assertEquals(100, response.getTotalLength());
+        assertTrue(response.getTruncated());
+    }
+
+    @Test
+    void ragReadDocument_shouldMapDocumentNotFound() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(ossUploadService.readObject("alphafrog-rag/ann/gone.md", 0, 0)).thenThrow(
+                new RagOperationException(RagErrorCodes.DOCUMENT_NOT_FOUND, 404, "对象不存在"));
+
+        RagReadDocumentRpcResponse response = service.ragReadDocument(RagReadDocumentRpcRequest.newBuilder()
+                .setOssKey("alphafrog-rag/ann/gone.md")
+                .build());
+
+        assertEquals(404, response.getHttpStatus());
+        assertEquals(RagErrorCodes.DOCUMENT_NOT_FOUND, response.getErrorCode());
+        assertTrue(response.getError().contains("对象不存在"));
+    }
+
+    @Test
+    void ragReadDocument_shouldReturn500OnUnexpectedFailure() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(ossUploadService.readObject("alphafrog-rag/ann/a.md", 0, 0))
+                .thenThrow(new IllegalStateException("意外错误"));
+
+        RagReadDocumentRpcResponse response = service.ragReadDocument(RagReadDocumentRpcRequest.newBuilder()
+                .setOssKey("alphafrog-rag/ann/a.md")
+                .build());
+
+        assertEquals(500, response.getHttpStatus());
+        assertEquals(RagErrorCodes.INTERNAL, response.getErrorCode());
+    }
+
+    // ── ragReconcile：对账 ─────────────────────────────────────
+
+    @Test
+    void ragReconcile_shouldReturnReportOnSuccess() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        RagReconcileRpcResponse report = RagReconcileRpcResponse.newBuilder()
+                .setHttpStatus(200)
+                .setVectorTotalPoints(42)
+                .putVectorPointsByDocType("announcement", 30)
+                .build();
+        when(ragReconcileService.reconcile()).thenReturn(report);
+
+        RagReconcileRpcResponse response = service.ragReconcile(RagReconcileRpcRequest.newBuilder().build());
+
+        assertEquals(200, response.getHttpStatus());
+        assertEquals(42, response.getVectorTotalPoints());
+        assertEquals(30, response.getVectorPointsByDocTypeOrThrow("announcement"));
+    }
+
+    @Test
+    void ragReconcile_shouldReturn500WhenReconcileFails() {
+        ExternalInfoDubboServiceImpl service = newRagService();
+        when(ragReconcileService.reconcile()).thenThrow(new IllegalStateException("向量库不可用"));
+
+        RagReconcileRpcResponse response = service.ragReconcile(RagReconcileRpcRequest.newBuilder().build());
+
+        assertEquals(500, response.getHttpStatus());
+        assertTrue(response.getError().contains("向量库不可用"));
+    }
+
+    @Test
+    void ragReconcile_shouldReturn500WhenServiceMissing() {
+        // 旧 7 参构造没有对账服务：按 500 返回而不是抛异常
+        ExternalInfoDubboServiceImpl service = new ExternalInfoDubboServiceImpl(
+                marketNewsService, ragSearchService, webSearchOrchestrator,
+                null, null, null, null);
+
+        RagReconcileRpcResponse response = service.ragReconcile(RagReconcileRpcRequest.newBuilder().build());
+
+        assertEquals(500, response.getHttpStatus());
+        assertTrue(response.getError().contains("reconcile service unavailable"));
     }
 
     private static DocumentSourceProperties configuredProperties() {

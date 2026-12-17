@@ -1,8 +1,10 @@
 package world.willfrog.externalinfo.ingestion.db;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import world.willfrog.externalinfo.config.RagDataSourceConfiguration;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -10,7 +12,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -19,14 +21,18 @@ import java.util.Optional;
  * RAG 待处理记录查询 + 状态更新服务。
  *
  * <p>对应 fetch_scripts/rag_ingestion/db_client.py 旧实现的 SQL 部分。
- * 旧实现直接 psycopg2 连库，本类把同样的 SQL 暴露为 HTTP 端点供 fetch_scripts 远程调用。
+ * 旧实现直接 psycopg2 连库，本类把同样的 SQL 暴露为 HTTP 端点供 fetch_scripts 远程调用。</p>
+ *
+ * <p>本类读写知识库独立数据源（{@code ragJdbcTemplate}）：配置了
+ * {@code alphafrog.datasource.rag.host} 时绑定独立连接池，否则沿用主库数据源。
+ * {@code MarketNewsService} 等其余数据库访问仍走主库。</p>
  *
  * <p>与旧 DAO 的差异：
  * <ul>
  *   <li>domesticFetchService 旧 DAO 只暴露 findUnprocessed(limit)，没有日期/ts_code/title 过滤；
  *       本服务是 fetch_scripts 全量过滤能力的 server-side 镜像</li>
- *   <li>alphafrog_index_weight 表（CSI 300 / 905 成分股）跨服务读，使用
- *       EXISTS 子查询直接命中同一库的另一张表（与外部 fetch_scripts 通信时由本服务承担 join）</li>
+ *   <li>按指数成分股筛选（type=select 的 EXISTS 子查询）已移除：改由网关先调成分股接口
+ *       展开成代码列表再传入，本服务收到 select 形态直接报错</li>
  *   <li>announcement / research_report 两张表走并列分支，避免运行时拼 SQL 字符串</li>
  * </ul>
  */
@@ -36,7 +42,6 @@ public class RagRecordService {
 
     private static final String ANN_TABLE = "alphafrog_rag_announcement";
     private static final String REPORT_TABLE = "alphafrog_rag_research_report";
-    private static final String WEIGHT_TABLE = "alphafrog_index_weight";
 
     private static final DateTimeFormatter YYYYMMDD = DateTimeFormatter.ofPattern("yyyyMMdd");
 
@@ -44,15 +49,18 @@ public class RagRecordService {
 
     private final JdbcTemplate jdbcTemplate;
 
-    public RagRecordService(JdbcTemplate jdbcTemplate) {
+    public RagRecordService(
+            @Qualifier(RagDataSourceConfiguration.RAG_JDBC_TEMPLATE_BEAN) JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
     }
 
     // ── 查询 ──────────────────────────────────────────────────
 
     /**
-     * 查询待处理记录。返回 List<Map<String,Object>>，字段名以原表列名为准
-     * （ann_date / trade_date / ts_code / title / url / abstr），与 fetch_scripts 旧客户端兼容。
+     * 查询待处理记录。返回 List<Map<String,Object>>，键名以原表列名为准
+     * （公告：id / ts_code / ann_date / title / url / oss_url；
+     * 研报：id / ts_code / trade_date / title / abstr / ind_name / url / oss_url），
+     * 与 fetch_scripts 入库脚本读取的字段名一致；records_json 原样透出这些键。
      */
     public List<Map<String, Object>> findUnprocessed(RagRecordListRequest req) {
         String docType = req.getDocType();
@@ -69,9 +77,52 @@ public class RagRecordService {
         params.add(offset);
 
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, params.toArray());
-        log.info("[RagRecordService] findUnprocessed docType={} rows={} sql={}",
-                docType, rows.size(), sql);
+        log.info("[RagRecordService] findUnprocessed docType={} stage={} rows={} sql={}",
+                docType, req.getStage(), rows.size(), sql);
         return rows;
+    }
+
+    // ── 对账查询 ───────────────────────────────────────────────
+
+    /**
+     * 按文档类型统计三个阶段的记录数，供知识库对账使用：
+     * 待处理（vectorized = FALSE 且 oss_url IS NULL）、
+     * 已上传未向量化（vectorized = FALSE 且 oss_url IS NOT NULL）、
+     * 已向量化（vectorized = TRUE）。
+     */
+    public StageCounts countByStage(String docType) {
+        String table = tableForDocType(docType);
+        Long pending = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM " + table + " WHERE vectorized = FALSE AND oss_url IS NULL",
+                Long.class);
+        Long uploaded = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM " + table + " WHERE vectorized = FALSE AND oss_url IS NOT NULL",
+                Long.class);
+        Long vectorized = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM " + table + " WHERE vectorized = TRUE",
+                Long.class);
+        return new StageCounts(docType,
+                pending == null ? 0 : pending,
+                uploaded == null ? 0 : uploaded,
+                vectorized == null ? 0 : vectorized);
+    }
+
+    /** 已向量化记录的阶段计数。 */
+    public record StageCounts(String docType, long pending, long uploadedNotVectorized, long vectorized) {
+    }
+
+    /**
+     * 返回已向量化记录的 id 与 ossUrl（键名 lowerCamelCase），供知识库对账比对。
+     */
+    public List<Map<String, Object>> listVectorized(String docType) {
+        String table = tableForDocType(docType);
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT d.id, d.oss_url FROM " + table + " d WHERE d.vectorized = TRUE");
+        List<Map<String, Object>> result = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            result.add(toCamelKeyRecord(row));
+        }
+        return result;
     }
 
     // ── 原文归属查询 ───────────────────────────────────────────
@@ -157,21 +208,21 @@ public class RagRecordService {
     /** 拼装主 SQL：列选择 + WHERE 子句 + 参数。 */
     private SqlAndParams buildUnprocessedQuery(String docType, RagRecordListRequest req) {
         String table = tableForDocType(docType);
-        // 公告: id, ts_code, ann_date, title, url
-        // 研报: id, ts_code, trade_date, title, abstr, url
+        // 公告: id, ts_code, ann_date, title, url, oss_url
+        // 研报: id, ts_code, trade_date, title, abstr, ind_name, url, oss_url
         String dateColumn = "announcement".equals(docType) ? "ann_date" : "trade_date";
         String select;
         if ("announcement".equals(docType)) {
-            select = "SELECT d.id, d.ts_code, d.ann_date, d.title, d.url ";
+            select = "SELECT d.id, d.ts_code, d.ann_date, d.title, d.url, d.oss_url ";
         } else {
-            select = "SELECT d.id, d.ts_code, d.trade_date, d.title, d.abstr, d.url ";
+            select = "SELECT d.id, d.ts_code, d.trade_date, d.title, d.abstr, d.ind_name, d.url, d.oss_url ";
         }
         String fromClause = "FROM " + table + " d ";
 
         List<String> conditions = new ArrayList<>();
         List<Object> params = new ArrayList<>();
         conditions.add("d.vectorized = FALSE");
-        conditions.add("d.oss_url IS NULL");
+        appendStageCondition(conditions, req.getStage());
 
         appendDateConditions(conditions, params, dateColumn, req.getDateFrom(), req.getDateTo());
         appendTsCodeConditions(conditions, params, req.getTsCode());
@@ -179,6 +230,24 @@ public class RagRecordService {
 
         String where = "WHERE " + String.join(" AND ", conditions) + " ";
         return new SqlAndParams(select + fromClause + where, params);
+    }
+
+    /**
+     * 按查询阶段生成 oss_url 条件：
+     * 空或 pending 是"尚未上传原文"（oss_url IS NULL）；
+     * uploaded 是"已上传原文但未完成向量化"（oss_url IS NOT NULL）；其他值报错。
+     */
+    private void appendStageCondition(List<String> conditions, String stage) {
+        String normalized = stage == null ? "" : stage.trim();
+        if (normalized.isEmpty() || "pending".equals(normalized)) {
+            conditions.add("d.oss_url IS NULL");
+            return;
+        }
+        if ("uploaded".equals(normalized)) {
+            conditions.add("d.oss_url IS NOT NULL");
+            return;
+        }
+        throw new IllegalArgumentException("stage 只支持 pending 或 uploaded, got: " + normalized);
     }
 
     private void appendDateConditions(List<String> conditions, List<Object> params,
@@ -226,58 +295,11 @@ public class RagRecordService {
             return;
         }
         if (raw instanceof Map) {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> m = (Map<String, Object>) raw;
-            appendSelectTsCodeCondition(conditions, params, m);
-            return;
+            // 按指数成分股筛选改由网关先展开成代码列表，本服务不再执行跨表子查询
+            throw new IllegalArgumentException("按指数筛选要在网关先展开成代码列表，tsCode.type=select 不再支持");
         }
         throw new IllegalArgumentException(
                 "tsCode must be str / list / map, got " + raw.getClass().getName());
-    }
-
-    /** type=select 走 EXISTS 子查询，与 fetch_scripts 侧 TsCodeFilter 一致。 */
-    private void appendSelectTsCodeCondition(List<String> conditions, List<Object> params,
-                                             Map<String, Object> raw) {
-        Object typeObj = raw.get("type");
-        if (!"select".equals(typeObj)) {
-            throw new IllegalArgumentException("tsCode.type must be 'select', got " + typeObj);
-        }
-        Object condsObj = raw.get("conditions");
-        if (!(condsObj instanceof Map)) {
-            throw new IllegalArgumentException("tsCode.conditions must be a map");
-        }
-        @SuppressWarnings("unchecked")
-        Map<String, Object> conds = (Map<String, Object>) condsObj;
-        Object idxObj = conds.get("index_codes");
-        if (!(idxObj instanceof List) || ((List<?>) idxObj).isEmpty()) {
-            throw new IllegalArgumentException("tsCode.conditions.index_codes must be non-empty list");
-        }
-        List<String> indexCodes = new ArrayList<>();
-        for (Object o : (List<?>) idxObj) {
-            if (o != null) indexCodes.add(o.toString());
-        }
-
-        List<String> inner = new ArrayList<>();
-        List<Object> innerParams = new ArrayList<>();
-        String idxPh = String.join(",", Collections.nCopies(indexCodes.size(), "?"));
-        inner.add("w.index_code IN (" + idxPh + ")");
-        innerParams.addAll(indexCodes);
-
-        Object memberFrom = conds.get("member_date_from");
-        if (memberFrom instanceof String && !((String) memberFrom).isBlank()) {
-            inner.add("w.trade_date >= ?");
-            innerParams.add(yyyymmddToMs((String) memberFrom));
-        }
-        Object memberTo = conds.get("member_date_to");
-        if (memberTo instanceof String && !((String) memberTo).isBlank()) {
-            inner.add("w.trade_date < ?");
-            innerParams.add(yyyymmddToMs((String) memberTo) + 86_400_000L);
-        }
-
-        String innerWhere = String.join(" AND ", inner);
-        conditions.add("EXISTS (SELECT 1 FROM " + WEIGHT_TABLE
-                + " w WHERE w.con_code = d.ts_code AND " + innerWhere + ")");
-        params.addAll(innerParams);
     }
 
     private void appendTitleConditions(List<String> conditions, List<Object> params,
@@ -345,6 +367,32 @@ public class RagRecordService {
         for (String p : cleaned) {
             params.add("%" + p + "%");
         }
+    }
+
+    /** 把数据库列名（snake_case）转换成 lowerCamelCase 键；只供对账内部使用的 listVectorized 结果使用。 */
+    static Map<String, Object> toCamelKeyRecord(Map<String, Object> row) {
+        Map<String, Object> converted = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : row.entrySet()) {
+            converted.put(toCamelKey(entry.getKey()), entry.getValue());
+        }
+        return converted;
+    }
+
+    private static String toCamelKey(String column) {
+        if (column == null || column.indexOf('_') < 0) {
+            return column;
+        }
+        StringBuilder sb = new StringBuilder(column.length());
+        boolean upperNext = false;
+        for (char ch : column.toCharArray()) {
+            if (ch == '_') {
+                upperNext = true;
+                continue;
+            }
+            sb.append(upperNext ? Character.toUpperCase(ch) : ch);
+            upperNext = false;
+        }
+        return sb.toString();
     }
 
     private static String stringValue(Object value) {

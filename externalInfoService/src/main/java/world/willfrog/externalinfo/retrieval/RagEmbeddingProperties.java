@@ -35,4 +35,28 @@ public class RagEmbeddingProperties {
      * 必须与 ingestion 脚本使用的维度一致。
      */
     private int dimensions = 0;
+
+    /**
+     * 覆盖向量库 gRPC 地址。
+     * 为空表示不覆盖，继续使用 alphafrog.rag.qdrant.host 的默认值。
+     */
+    private String qdrantHost = "";
+
+    /**
+     * 覆盖向量库 gRPC 端口。
+     * 为 0 表示不覆盖，继续使用 alphafrog.rag.qdrant.port 的默认值。
+     */
+    private int qdrantPort = 0;
+
+    /**
+     * 覆盖向量库 HTTP 端口（写入端使用）。
+     * 为 0 表示不覆盖，继续使用 alphafrog.rag.qdrant.http-port 的默认值。
+     */
+    private int qdrantHttpPort = 0;
+
+    /**
+     * 覆盖向量库集合名。
+     * 为空表示不覆盖，继续使用 alphafrog.rag.qdrant.collection 的默认值。
+     */
+    private String qdrantCollection = "";
 }
