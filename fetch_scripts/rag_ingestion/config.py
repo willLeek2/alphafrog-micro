@@ -36,6 +36,20 @@ class Config:
     # 当 endpoint 为 OpenRouter 时可显式指定 provider 优先级
     embedding_provider_order: list = field(default_factory=list)
 
+    # ── embedding 请求的限流保护参数 ────────────────────────────
+    # 单次 embedding 请求最多携带的切片条数（env: EMBEDDING_BATCH_SIZE，默认 64）。
+    # 年报类公告一篇就有 300~600 片，整包发一个请求会被上游供应商限流
+    # （HTTP 429，2026-12-17 测试环境真实故障），必须分批发送。
+    embedding_batch_size: int = 64
+
+    # 可重试错误（HTTP 429 / 5xx / 连接或读写超时）的最大重试次数，
+    # 0 表示不重试（env: EMBEDDING_MAX_RETRIES，默认 4）
+    embedding_max_retries: int = 4
+
+    # 单次 embedding 请求超时秒数（env: EMBEDDING_TIMEOUT_SECONDS，默认 120）。
+    # 256 片一批实测约 28.5 秒，留足余量
+    embedding_timeout_seconds: int = 120
+
 
 def load_config() -> Config:
     return Config(
@@ -54,6 +68,13 @@ def load_config() -> Config:
         # provider order：逗号分隔列表，如 "openai,azure"
         embedding_provider_order=_parse_provider_order(
             os.environ.get("EMBEDDING_PROVIDER_ORDER", "")
+        ),
+
+        # 限流保护参数：批次大小 / 重试次数 / 单次请求超时秒数
+        embedding_batch_size=_parse_positive_int_env("EMBEDDING_BATCH_SIZE", 64),
+        embedding_max_retries=_parse_int_env("EMBEDDING_MAX_RETRIES", 4),
+        embedding_timeout_seconds=_parse_positive_int_env(
+            "EMBEDDING_TIMEOUT_SECONDS", 120
         ),
 
         login_username=os.environ.get("ALPHAFROG_ADMIN_USERNAME", ""),
@@ -78,6 +99,35 @@ def _parse_provider_order(raw: str) -> list:
     if not raw or not raw.strip():
         return []
     return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def _parse_int_env(env_name: str, default: int) -> int:
+    """
+    从环境变量读整数。
+    未设置/为空 → default；格式非法（不是整数）→ 打一行提示后回退 default。
+    ≤0 的含义由调用方决定：例如 EMBEDDING_MAX_RETRIES=0 表示"不重试"，是合法值。
+    """
+    raw = os.environ.get(env_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        print(f"  [config] {env_name}={raw} 不是合法整数，回退为默认值 {default}")
+        return default
+
+
+def _parse_positive_int_env(env_name: str, default: int) -> int:
+    """
+    从环境变量读正整数。
+    未设置/为空 → default；格式非法或 ≤0 → 打一行提示后回退 default
+    （批次大小、超时秒数这类值必须 >0 才有意义）。
+    """
+    value = _parse_int_env(env_name, default)
+    if value <= 0:
+        print(f"  [config] {env_name}={value} 必须 >0，回退为默认值 {default}")
+        return default
+    return value
 
 
 def config_with_embedding_override(cfg: Config, emb: dict) -> Config:
@@ -109,6 +159,9 @@ def config_with_embedding_override(cfg: Config, emb: dict) -> Config:
             emb.get("provider", {}).get("order")
             or cfg.embedding_provider_order
         ),
+        embedding_batch_size=cfg.embedding_batch_size,
+        embedding_max_retries=cfg.embedding_max_retries,
+        embedding_timeout_seconds=cfg.embedding_timeout_seconds,
     )
 
 
@@ -136,4 +189,7 @@ def config_with_auth_override(cfg: Config, auth: dict) -> Config:
         aliyun_access_key_id=cfg.aliyun_access_key_id,
         aliyun_access_key_secret=cfg.aliyun_access_key_secret,
         embedding_provider_order=cfg.embedding_provider_order,
+        embedding_batch_size=cfg.embedding_batch_size,
+        embedding_max_retries=cfg.embedding_max_retries,
+        embedding_timeout_seconds=cfg.embedding_timeout_seconds,
     )
