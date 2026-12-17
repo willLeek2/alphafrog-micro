@@ -261,13 +261,15 @@ class RagRecordServiceTest {
     }
 
     @Test
-    void selectShouldIncludeOssUrlColumnForBothTables() {
+    void selectShouldIncludeOssUrlColumnForBothTablesAndIndNameForReportOnly() {
         CapturedQuery announcement = runFindUnprocessed(req -> req.setDocType("announcement"));
         assertTrue(announcement.sql.contains("SELECT d.id, d.ts_code, d.ann_date, d.title, d.url, d.oss_url"));
+        // ind_name（行业名称）是研报表才有的列，公告分支的 SELECT 不能带出来
+        assertFalse(announcement.sql.contains("ind_name"));
 
         CapturedQuery report = runFindUnprocessed(req -> req.setDocType("research_report"));
         assertTrue(report.sql.contains(
-                "SELECT d.id, d.ts_code, d.trade_date, d.title, d.abstr, d.url, d.oss_url"));
+                "SELECT d.id, d.ts_code, d.trade_date, d.title, d.abstr, d.ind_name, d.url, d.oss_url"));
     }
 
     @Test
@@ -299,6 +301,32 @@ class RagRecordServiceTest {
         // 入库脚本按原表列名读取，服务端不得改成驼峰键
         assertFalse(record.containsKey("tsCode"));
         assertFalse(record.containsKey("ossUrl"));
+    }
+
+    @Test
+    void findUnprocessedShouldKeepIndNameForResearchReport() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        Map<String, Object> row = new java.util.LinkedHashMap<>();
+        row.put("id", 9L);
+        row.put("ts_code", "600519.SH");
+        row.put("trade_date", 1739462400000L);
+        row.put("title", "食品饮料行业深度报告");
+        row.put("abstr", "摘要");
+        row.put("ind_name", "食品饮料");
+        row.put("url", "http://example/r.pdf");
+        row.put("oss_url", "alphafrog-rag/research/600519.SH/20250213_食品饮料行业深度报告.md");
+        when(jdbcTemplate.queryForList(anyString(), any(Object[].class))).thenReturn(List.of(row));
+        RagRecordService service = new RagRecordService(jdbcTemplate);
+
+        RagRecordListRequest req = new RagRecordListRequest();
+        req.setDocType("research_report");
+        // 同公告分支的道理：queryForList 以 JDBC 列标签作为 Map 的键，服务端不改写键名；
+        // 研报 SELECT 多查出来的 ind_name（行业名称）也要原样出现在记录里
+        List<Map<String, Object>> records = service.findUnprocessed(req);
+
+        assertEquals(1, records.size());
+        assertEquals("食品饮料", records.get(0).get("ind_name"));
+        assertFalse(records.get(0).containsKey("indName"));
     }
 
     @Test

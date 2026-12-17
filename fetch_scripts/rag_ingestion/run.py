@@ -76,12 +76,14 @@ def _chunk_embed_ingest(
     title: str,
     markdown_text: str,
     oss_url: str,
+    ind_name_val: str = "",    # 研报的行业名称，只写进研报 metadata；公告不传
 ) -> None:
     """切块 → embedding → 写入向量库 → 只有写入成功才标记 vectorized。
 
     process_announcements / process_reports / resume_* 三条路径共用这一段。
-    docId 拼法（ann_<记录id> / report_<记录id>）与 metadata 字段名必须保持不变，
-    服务端对账按同样的规则从数据库记录拼 docId。
+    docId 拼法（ann_<记录id> / report_<记录id>）与既有 metadata 字段名必须保持不变，
+    服务端对账按同样的规则从数据库记录拼 docId；
+    研报在此基础上新增 ind_name（行业名称）一项，公告不加。
     """
     chunks = chunk_text(markdown_text)
     if not chunks:
@@ -109,6 +111,7 @@ def _chunk_embed_ingest(
             "trade_date": date_val,
             "title": title,
             "oss_url": oss_url,
+            "ind_name": ind_name_val or "",
         }
     success = ingest_vectors(
         cfg,
@@ -268,6 +271,7 @@ def process_reports(
                 doc_kind="research", record_id=record_id,
                 ts_code_val=ts_code_val, date_val=trade_date, title=title,
                 markdown_text=markdown_text, oss_url=oss_url,
+                ind_name_val=rec.get("ind_name") or "",
             )
 
         except Exception as e:
@@ -366,6 +370,7 @@ def resume_reports(db: DbClient, cfg, limit: int = 50, offset: int = 0):
                 doc_kind="research", record_id=record_id,
                 ts_code_val=rec.get("ts_code", ""), date_val=rec["trade_date"], title=rec["title"],
                 markdown_text=markdown_text, oss_url=oss_url,
+                ind_name_val=rec.get("ind_name") or "",
             )
         except Exception as e:
             print(f"  [error] id={record_id}: {e}")

@@ -15,7 +15,8 @@
   4. 记录缺少 oss_url 时跳过
   5. 读回正文为空时跳过
   6. ingest 失败不标记
-  7. 研报路径的 docId / metadata / 标记
+  7. 研报路径的 docId / metadata / 标记（含研报 metadata 新增的 ind_name 行业名称；
+     记录缺 ind_name 或为 None 时补成空字符串；公告路径不带 ind_name）
   8. 原 process_announcements 全流程在上游重构后行为不变
 """
 import os
@@ -33,6 +34,7 @@ import run
 from run import (
     _chunk_embed_ingest,
     process_announcements,
+    process_reports,
     read_document_full,
     resume_announcements,
     resume_reports,
@@ -192,6 +194,8 @@ def test_resume_announcements_happy_path(patched_run):
     }
     # 成功才标记
     assert db.marked == [("mark_announcement_vectorized", 9)]
+    # 公告 metadata 不带研报专有的 ind_name
+    assert "ind_name" not in call["metadata"]
     # 不重新抓网页、不重新上传
     assert db.oss_updated == []
 
@@ -281,7 +285,7 @@ def test_resume_reports_happy_path(patched_run):
     db = _FakeDb(
         records=[{"id": 5, "ts_code": "600519.SH", "trade_date": 1797264000000,
                   "title": "研报标题", "abstr": "摘要", "url": "http://example.invalid/a.pdf",
-                  "oss_url": oss}],
+                  "ind_name": "食品饮料", "oss_url": oss}],
         pages={oss: [{"content": "已上传的研报正文", "offset": 0, "nextOffset": -1,
                       "totalLength": 8, "truncated": False}]},
     )
@@ -299,6 +303,7 @@ def test_resume_reports_happy_path(patched_run):
         "trade_date": 1797264000000,
         "title": "研报标题",
         "oss_url": oss,
+        "ind_name": "食品饮料",
     }
     assert db.marked == [("mark_report_vectorized", 5)]
 
@@ -315,6 +320,8 @@ def test_resume_reports_empty_ts_code_falls_back_to_empty_string(patched_run):
     resume_reports(db, _CFG)
 
     assert patched_run.calls[0]["metadata"]["ts_code"] == ""
+    # 记录里没有 ind_name 字段时，metadata 里补成空字符串，不报错
+    assert patched_run.calls[0]["metadata"]["ind_name"] == ""
     assert db.marked == [("mark_report_vectorized", 6)]
 
 
@@ -350,6 +357,8 @@ def test_process_announcements_still_crawls_uploads_and_marks(monkeypatch, patch
     call = patched_run.calls[0]
     assert call["doc_id"] == "ann_21"
     assert call["metadata"]["oss_url"] == "alphafrog-rag/ann/000001.SZ/20260315_公告.md"
+    # 公告 metadata 不带研报专有的 ind_name
+    assert "ind_name" not in call["metadata"]
     assert db.marked == [("mark_announcement_vectorized", 21)]
 
 
@@ -365,3 +374,58 @@ def test_chunk_embed_ingest_empty_text_no_ingest(patched_run):
 
     assert patched_run.calls == []
     assert db.marked == []
+
+
+# ── 研报全量路径：ind_name 写进 metadata ─────────────────────
+
+
+def _patch_reports_crawl_and_upload(monkeypatch):
+    """研报全量路径要抓网页、上传 OSS；换成记录调用的桩（公告用例同款做法）。"""
+    def fake_crawl(url, cfg, timeout=60):
+        return "# 研报\n全文内容"
+
+    def fake_upload(cfg, doc_type, ts_code, date, title, content, file_extension=".md"):
+        return "alphafrog-rag/research/600519.SH/20260310_研报.md"
+
+    monkeypatch.setattr(run, "crawl_url", fake_crawl)
+    monkeypatch.setattr(run, "upload_doc", fake_upload)
+
+
+def test_process_reports_passes_ind_name_into_metadata(monkeypatch, patched_run):
+    """研报记录里有 ind_name 时，写进 chunk metadata 且值不变。"""
+    _patch_reports_crawl_and_upload(monkeypatch)
+    db = _FakeDb(
+        records=[{"id": 31, "ts_code": "600519.SH", "trade_date": 1797264000000,
+                  "title": "研报标题", "abstr": "摘要",
+                  "url": "http://example.invalid/a.pdf", "ind_name": "食品饮料"}],
+    )
+
+    process_reports(db, _CFG, limit=1)
+
+    assert len(patched_run.calls) == 1
+    call = patched_run.calls[0]
+    assert call["doc_id"] == "report_31"
+    assert call["doc_type"] == "research_report"
+    assert call["metadata"]["ind_name"] == "食品饮料"
+    assert db.marked == [("mark_report_vectorized", 31)]
+
+
+def test_process_reports_missing_or_none_ind_name_becomes_empty_string(monkeypatch, patched_run):
+    """记录里没有 ind_name、或值为 None 时，metadata 里 ind_name 补成空字符串。"""
+    _patch_reports_crawl_and_upload(monkeypatch)
+    db = _FakeDb(
+        records=[
+            {"id": 32, "ts_code": "600519.SH", "trade_date": 1797264000000,
+             "title": "缺 ind_name", "abstr": "摘要", "url": "http://example.invalid/a.pdf"},
+            {"id": 33, "ts_code": "000858.SZ", "trade_date": 1797264000000,
+             "title": "ind_name 为 None", "abstr": "摘要", "url": "http://example.invalid/b.pdf",
+             "ind_name": None},
+        ],
+    )
+
+    process_reports(db, _CFG, limit=2)
+
+    assert [c["doc_id"] for c in patched_run.calls] == ["report_32", "report_33"]
+    assert patched_run.calls[0]["metadata"]["ind_name"] == ""
+    assert patched_run.calls[1]["metadata"]["ind_name"] == ""
+    assert db.marked == [("mark_report_vectorized", 32), ("mark_report_vectorized", 33)]

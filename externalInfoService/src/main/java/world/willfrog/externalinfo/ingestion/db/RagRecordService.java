@@ -58,7 +58,8 @@ public class RagRecordService {
 
     /**
      * 查询待处理记录。返回 List<Map<String,Object>>，键名以原表列名为准
-     * （id / ts_code / ann_date 或 trade_date / title / url / abstr / oss_url），
+     * （公告：id / ts_code / ann_date / title / url / oss_url；
+     * 研报：id / ts_code / trade_date / title / abstr / ind_name / url / oss_url），
      * 与 fetch_scripts 入库脚本读取的字段名一致；records_json 原样透出这些键。
      */
     public List<Map<String, Object>> findUnprocessed(RagRecordListRequest req) {
@@ -208,13 +209,13 @@ public class RagRecordService {
     private SqlAndParams buildUnprocessedQuery(String docType, RagRecordListRequest req) {
         String table = tableForDocType(docType);
         // 公告: id, ts_code, ann_date, title, url, oss_url
-        // 研报: id, ts_code, trade_date, title, abstr, url, oss_url
+        // 研报: id, ts_code, trade_date, title, abstr, ind_name, url, oss_url
         String dateColumn = "announcement".equals(docType) ? "ann_date" : "trade_date";
         String select;
         if ("announcement".equals(docType)) {
             select = "SELECT d.id, d.ts_code, d.ann_date, d.title, d.url, d.oss_url ";
         } else {
-            select = "SELECT d.id, d.ts_code, d.trade_date, d.title, d.abstr, d.url, d.oss_url ";
+            select = "SELECT d.id, d.ts_code, d.trade_date, d.title, d.abstr, d.ind_name, d.url, d.oss_url ";
         }
         String fromClause = "FROM " + table + " d ";
 
