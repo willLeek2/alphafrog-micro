@@ -56,7 +56,7 @@ from tqdm import tqdm
 
 from config import load_config, config_with_embedding_override, config_with_auth_override
 from db_client import DbClient
-from jina_reader import crawl_url
+from jina_reader import crawl_url, extract_markdown_body
 from oss_uploader import upload_doc
 from chunker import chunk_text
 from embedder import get_embeddings
@@ -307,7 +307,9 @@ def resume_announcements(db: DbClient, cfg, limit: int = 50, offset: int = 0):
     """补偿扫描公告：读取已上传的原文 → 切块 → 向量化 → 成功才标记。
 
     只处理「已上传原文但未完成向量化」的记录（stage=uploaded），
-    不重新抓网页、不重新上传 OSS。"""
+    不重新抓网页、不重新上传 OSS。
+    读回的原文按「Markdown Content:」之后有没有正文判断（与全量路径同一条规则）：
+    旧逻辑上传过「只有固定头、没有正文」的对象，这里不能把它切成切片标成已向量化。"""
     records = db.get_unprocessed_announcements(limit=limit, offset=offset, stage="uploaded")
     if not records:
         print("[run] No uploaded-but-unvectorized announcements found.")
@@ -325,8 +327,8 @@ def resume_announcements(db: DbClient, cfg, limit: int = 50, offset: int = 0):
                 continue
             print(f"        oss_url={oss_url}")
             markdown_text = read_document_full(db, oss_url)
-            if not markdown_text.strip():
-                print(f"  [skip] id={record_id} 读回正文为空")
+            if not extract_markdown_body(markdown_text):
+                print(f"  [skip] id={record_id} 读回原文没有正文（为空，或只有网页转换服务的固定头）")
                 continue
             print(f"  [read] id={record_id} content_len={len(markdown_text)} chars")
             _chunk_embed_ingest(
@@ -342,7 +344,8 @@ def resume_announcements(db: DbClient, cfg, limit: int = 50, offset: int = 0):
 def resume_reports(db: DbClient, cfg, limit: int = 50, offset: int = 0):
     """补偿扫描研报：读取已上传的正文 → 切块 → 向量化 → 成功才标记。
 
-    「摘要当正文」上传的记录同样适用，对象里存的就是摘要文本；
+    「摘要当正文」上传的记录同样适用，对象里存的就是摘要文本（没有固定头，
+    「Markdown Content:」之后有没有正文这条规则对它等价于整段非空）；
     不重新抓网页、不重新上传 OSS。"""
     records = db.get_unprocessed_reports(limit=limit, offset=offset, stage="uploaded")
     if not records:
@@ -361,8 +364,8 @@ def resume_reports(db: DbClient, cfg, limit: int = 50, offset: int = 0):
                 continue
             print(f"        oss_url={oss_url}")
             markdown_text = read_document_full(db, oss_url)
-            if not markdown_text.strip():
-                print(f"  [skip] id={record_id} 读回正文为空")
+            if not extract_markdown_body(markdown_text):
+                print(f"  [skip] id={record_id} 读回原文没有正文（为空，或只有网页转换服务的固定头）")
                 continue
             print(f"  [read] id={record_id} content_len={len(markdown_text)} chars")
             _chunk_embed_ingest(

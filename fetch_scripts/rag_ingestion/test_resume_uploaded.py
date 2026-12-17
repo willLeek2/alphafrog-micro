@@ -13,7 +13,9 @@
   3. nextOffset 不是整数或没有前进时抛错，不把半篇正文当成全文（不死循环）
      补偿扫描遇到这种翻页异常时该条不切块、不标记
   4. 记录缺少 oss_url 时跳过
-  5. 读回正文为空时跳过
+  5. 读回正文为空时跳过；读回的对象只有网页转换服务的固定头、没有正文时同样跳过
+     （旧逻辑上传过的空正文对象，补偿扫描不能把它标成已向量化）；
+     摘要文本没有固定头，照常切块标记
   6. ingest 失败不标记
   7. 研报路径的 docId / metadata / 标记（含研报 metadata 新增的 ind_name 行业名称；
      记录缺 ind_name 或为 None 时补成空字符串；公告路径不带 ind_name）
@@ -226,6 +228,25 @@ def test_resume_announcements_skips_empty_content(patched_run):
     assert db.marked == []
 
 
+def test_resume_announcements_skips_header_only_content(patched_run):
+    """旧逻辑上传的对象只有 Jina 固定头、没有正文：读回后按「没有正文」跳过，不切块、不标记。"""
+    oss = "alphafrog-rag/ann/header-only.md"
+    header_only = ("Title: 中国石油:中国石油2023年年度报告\n"
+                   "URL Source: https://static.cninfo.com.cn/finalpage/2024-03-28/xxxx.PDF\n"
+                   "Markdown Content:\n")
+    db = _FakeDb(
+        records=[{"id": 14, "ts_code": "601857.SH", "ann_date": 1797350400000,
+                  "title": "只有固定头", "url": "u", "oss_url": oss}],
+        pages={oss: [{"content": header_only, "offset": 0, "nextOffset": -1,
+                      "totalLength": len(header_only), "truncated": False}]},
+    )
+
+    resume_announcements(db, _CFG)
+
+    assert patched_run.calls == []
+    assert db.marked == []
+
+
 def test_resume_announcements_ingest_failure_does_not_mark(patched_run):
     patched_run.result = False
     oss = "alphafrog-rag/ann/fail.md"
@@ -323,6 +344,40 @@ def test_resume_reports_empty_ts_code_falls_back_to_empty_string(patched_run):
     # 记录里没有 ind_name 字段时，metadata 里补成空字符串，不报错
     assert patched_run.calls[0]["metadata"]["ind_name"] == ""
     assert db.marked == [("mark_report_vectorized", 6)]
+
+
+def test_resume_reports_skips_header_only_content(patched_run):
+    """研报补偿扫描遇到只有固定头的对象同样跳过（摘要非空也无法回退：对象已上传，这里不重抓）。"""
+    oss = "alphafrog-rag/research/600519.SH/20260310_header-only.md"
+    header_only = ("Title: 某研报\nURL Source: https://example.invalid/a.pdf\nMarkdown Content:\n")
+    db = _FakeDb(
+        records=[{"id": 7, "ts_code": "600519.SH", "trade_date": 1797264000000,
+                  "title": "只有固定头", "abstr": "摘要", "url": "u", "oss_url": oss}],
+        pages={oss: [{"content": header_only, "offset": 0, "nextOffset": -1,
+                      "totalLength": len(header_only), "truncated": False}]},
+    )
+
+    resume_reports(db, _CFG)
+
+    assert patched_run.calls == []
+    assert db.marked == []
+
+
+def test_resume_reports_abstract_text_without_marker_is_resumed(patched_run):
+    """「摘要当正文」上传的对象没有固定头：整段就是正文，照常切块、标记。"""
+    oss = "alphafrog-rag/research/600519.SH/20260310_摘要.txt"
+    db = _FakeDb(
+        records=[{"id": 8, "ts_code": "600519.SH", "trade_date": 1797264000000,
+                  "title": "摘要回退上传", "abstr": "摘要", "url": "u", "oss_url": oss}],
+        pages={oss: [{"content": "这是摘要文本，没有固定头。", "offset": 0, "nextOffset": -1,
+                      "totalLength": 14, "truncated": False}]},
+    )
+
+    resume_reports(db, _CFG)
+
+    assert patched_run.calls[0]["doc_id"] == "report_8"
+    assert patched_run.calls[0]["chunks"] == ["这是摘要文本，没有固定头。"]
+    assert db.marked == [("mark_report_vectorized", 8)]
 
 
 # ── 共用「切块到标记」逻辑：原全量路径行为不变 ────────────────
