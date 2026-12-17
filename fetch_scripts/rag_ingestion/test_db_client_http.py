@@ -9,8 +9,9 @@
 - 不再依赖 psycopg2 / PG_DSN / DSN 环境变量
 - service_base_url 可以是任意字符串, 路径拼接是测点
 - 错误响应 (HTTP 4xx/5xx) 必须 raise RuntimeError, 不允许静默吞错
-- 旧式 str / list ts_code 直接走 HTTP tsCode 字段,
-  dict (type=list/select) 走 HTTP tsCode 字段 (服务端再次校验)
+- 旧式 str / list ts_code 直接走 HTTP tsCode 字段;
+  type=list (TsCodeFilter 实例或 dict) 拆成代码数组上送, type=select 的 dict 原样上送
+  (知识库服务只接受字符串或字符串数组, 收到 type=list 的对象会报 400)
 """
 import os
 import sys
@@ -235,7 +236,10 @@ def test_get_unprocessed_announcements_dict_ts_code_passes_through(monkeypatch):
 
 
 def test_get_unprocessed_announcements_TsCodeFilter_instance_serialized(monkeypatch):
-    """TsCodeFilter 实例也支持, 拆成 dict 上送。"""
+    """TsCodeFilter(type=list) 实例 → 只上送代码数组（裸数组），不上送 type/values 对象。
+
+    知识库服务 RagRecordService.appendTsCodeConditions 只接受字符串或字符串数组，
+    收到 {"type": "list", "values": [...]} 对象会报 400（泳道实测）。"""
     body = {"docType": "announcement", "count": 0, "records": []}
     client, rec = _patched_client(monkeypatch, _FakeResponse(200, body))
 
@@ -245,10 +249,46 @@ def test_get_unprocessed_announcements_TsCodeFilter_instance_serialized(monkeypa
     )
     client.get_unprocessed_announcements(ts_code=f)
 
+    assert rec.calls[0]["json"]["tsCode"] == ["600519.SH", "601318.SH"]
+
+
+def test_get_unprocessed_announcements_TsCodeFilter_select_instance_serialized(monkeypatch):
+    """TsCodeFilter(type=select) 实例 → 条件对象原样上送，由网关展开成分股。"""
+    body = {"docType": "announcement", "count": 0, "records": []}
+    client, rec = _patched_client(monkeypatch, _FakeResponse(200, body))
+
+    f = TsCodeFilter.from_yaml(
+        {"type": "select",
+         "conditions": {"index_codes": ["000300.SH"], "member_date_from": "20240101", "member_date_to": "20241231"}},
+        scenario_name="S",
+    )
+    client.get_unprocessed_announcements(ts_code=f)
+
     assert rec.calls[0]["json"]["tsCode"] == {
-        "type": "list",
-        "values": ["600519.SH", "601318.SH"],
+        "type": "select",
+        "conditions": {"index_codes": ["000300.SH"], "member_date_from": "20240101", "member_date_to": "20241231"},
     }
+
+
+def test_get_unprocessed_announcements_dict_ts_code_list_becomes_bare_array(monkeypatch):
+    """dict 写法 type=list + values → 拆成代码数组上送（不再把对象原样上送给服务端）。"""
+    body = {"docType": "announcement", "count": 0, "records": []}
+    client, rec = _patched_client(monkeypatch, _FakeResponse(200, body))
+
+    client.get_unprocessed_announcements(ts_code={"type": "list", "values": ["600519.SH", "000858.SZ"]})
+
+    assert rec.calls[0]["json"]["tsCode"] == ["600519.SH", "000858.SZ"]
+
+
+def test_get_unprocessed_announcements_dict_ts_code_list_without_values_raises(monkeypatch):
+    """dict 写法 type=list 但 values 不是数组 → 本地 TypeError，不发 HTTP。"""
+    client = DbClient(_make_config())
+    client._jwt = "jwt123"
+    client.session = _RecorderSession(_FakeResponse(200, {"docType": "announcement", "count": 0, "records": []}))
+
+    with pytest.raises(TypeError, match="values 必须是代码数组"):
+        client.get_unprocessed_announcements(ts_code={"type": "list", "values": "600519.SH"})
+    assert client.session.calls == []
 
 
 def test_get_unprocessed_rejects_unknown_doc_type():

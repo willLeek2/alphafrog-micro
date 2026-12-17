@@ -249,21 +249,33 @@ class DbClient:
     def _normalize_ts_code_for_http(raw, *, scenario_name: str):
         """ts_code → HTTP 端可序列化形态。
 
-        - str: 原样上送
-        - list: 原样上送
-        - dict: 原样上送（type=list/select + values/conditions）
-        - TsCodeFilter 实例: 拆解为 dict 上送
+        - str: 原样上送（单个代码）
+        - list: 原样上送（代码数组，服务端按 IN (...) 整体查询，limit 是全局上限）
+        - TsCodeFilter 实例或 dict，type=list: 只上送 values 里的代码数组。
+          知识库服务（RagRecordService.appendTsCodeConditions）只接受字符串或字符串数组，
+          收到 {"type": "list", "values": [...]} 这种对象会直接报 400，所以这里拆成数组。
+        - TsCodeFilter 实例或 dict，type=select: 条件对象原样上送，
+          由服务端/网关把指数展开成成分股代码列表。
         - None: 不上送（调用方跳过此字段）
         """
         if raw is None:
             return None
         if isinstance(raw, TsCodeFilter):
             if raw.type == "list":
-                return {"type": "list", "values": list(raw.values)}
+                return list(raw.values)
             if raw.type == "select":
                 return {"type": "select", "conditions": dict(raw.conditions)}
             return None
-        if isinstance(raw, (str, list, dict)):
+        if isinstance(raw, dict):
+            if raw.get("type") == "list":
+                values = raw.get("values")
+                if not isinstance(values, list):
+                    raise TypeError(
+                        f"ts_code.type=list 时 values 必须是代码数组，scenario={scenario_name!r} 收到 {type(values).__name__}"
+                    )
+                return list(values)
+            return raw
+        if isinstance(raw, (str, list)):
             return raw
         raise TypeError(
             f"ts_code 必须是 str / list / dict / TsCodeFilter，scenario={scenario_name!r} 收到 {type(raw).__name__}"
