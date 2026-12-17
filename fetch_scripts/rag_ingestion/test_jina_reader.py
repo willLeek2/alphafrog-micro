@@ -62,9 +62,15 @@ def test_extract_body_marker_missing_returns_whole_text_stripped():
     assert extract_markdown_body("  没有固定头的正文  ") == "没有固定头的正文"
 
 
-def test_extract_body_uses_last_marker():
+def test_extract_body_uses_first_marker():
+    """固定头在最前面，按第一次出现切；正文里再次出现这几个字不会被误判成空正文。"""
     text = HEADER_ONLY + "正文里也提到了 Markdown Content: 这几个字\n"
-    assert extract_markdown_body(text) == "这几个字"
+    assert extract_markdown_body(text) == "正文里也提到了 Markdown Content: 这几个字"
+
+
+def test_extract_body_body_ending_with_marker_is_not_empty():
+    text = HEADER_ONLY + "正常正文。\nMarkdown Content:"
+    assert extract_markdown_body(text) == "正常正文。\nMarkdown Content:"
 
 
 def test_extract_body_whitespace_only_is_empty():

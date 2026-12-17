@@ -19,8 +19,9 @@ def extract_markdown_body(text: str) -> str:
     源页面渲染不出正文时（2026-12-17 泳道扩量实测：601857、601888、601899 三家公司的年报），
     Jina 仍返回 HTTP 200，但正文为空、只剩那段固定头（约 180 个字符）。
     调用方按「正文是否为空」决定跳过还是回退摘要，不能把这段固定头当成正文。
+    固定头总在响应最前面，所以按第一次出现的位置切：正文里即使再次出现这几个字也不会被误判。
     """
-    idx = text.rfind(JINA_CONTENT_MARKER)
+    idx = text.find(JINA_CONTENT_MARKER)
     body = text[idx + len(JINA_CONTENT_MARKER):] if idx >= 0 else text
     return body.strip()
 
