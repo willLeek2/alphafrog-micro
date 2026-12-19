@@ -1,6 +1,7 @@
 package world.willfrog.alphafrogmicro.market.persistence.dao;
 
 import org.apache.ibatis.annotations.Insert;
+import org.apache.ibatis.annotations.Select;
 import org.junit.Test;
 import world.willfrog.alphafrogmicro.market.persistence.dao.offexchange.fund.FundNavDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.offexchange.usfund.UsFundNavDao;
@@ -50,11 +51,19 @@ public class QuoteInsertWrittenAtSqlTest {
     }
 
     private static void assertWritesCutoff(Method method) {
-        String sql = String.join(" ", method.getAnnotation(Insert.class).value());
+        String sql = sqlText(method);
         String upper = sql.toUpperCase(Locale.ROOT);
         assertTrue(method.getName() + " missing written_at", upper.contains("WRITTEN_AT"));
         assertTrue(method.getName() + " missing Shanghai now()", sql.contains("timezone('Asia/Shanghai', now())"));
         assertTrue(method.getName() + " missing data_revision 1 on insert",
                 upper.contains("DATA_REVISION") && sql.contains(", 1"));
+    }
+
+    private static String sqlText(Method method) {
+        Insert insert = method.getAnnotation(Insert.class);
+        if (insert != null) {
+            return String.join(" ", insert.value());
+        }
+        return String.join(" ", method.getAnnotation(Select.class).value());
     }
 }

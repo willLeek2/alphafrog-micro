@@ -1,6 +1,5 @@
 package world.willfrog.alphafrogmicro.market.persistence.dao.offexchange.usfund;
 
-import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Result;
@@ -55,7 +54,7 @@ public interface UsFundNavDao {
     List<UsFundNav> getLatestByTsCode(@Param("tsCode") String tsCode,
                                       @Param("limit") int limit);
 
-    @Insert({
+    @Select({
             "WITH locked AS (",
             "  SELECT * FROM alphafrog_us_fund_nav",
             "  WHERE ts_code = #{tsCode} AND nav_date = #{navDate} FOR UPDATE",
@@ -63,7 +62,8 @@ public interface UsFundNavDao {
             "  INSERT INTO alphafrog_us_fund_nav",
             "  (ts_code, nav_date, unit_nav, adj_nav, div_cash, split_factor, volume,",
             "   created_at, updated_at, written_at, data_revision)",
-            "  SELECT #{tsCode}, #{navDate}, #{unitNav}, #{adjNav}, #{divCash}, #{splitFactor}, #{volume},",
+            "  SELECT #{tsCode}, #{navDate}, #{unitNav}::numeric(20,6), #{adjNav}::numeric(20,6),",
+            "         #{divCash}::numeric(20,6), #{splitFactor}::numeric(20,6), #{volume}::bigint,",
             "         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, timezone('Asia/Shanghai', now()), 1",
             "  WHERE NOT EXISTS (SELECT 1 FROM locked)",
             "  RETURNING id",
@@ -74,21 +74,26 @@ public interface UsFundNavDao {
             "  SELECT ts_code, nav_date, unit_nav, adj_nav, div_cash, split_factor, volume,",
             "         written_at, created_at, updated_at, COALESCE(data_revision, 0), timezone('Asia/Shanghai', now())",
             "  FROM locked",
-            "  WHERE unit_nav IS DISTINCT FROM #{unitNav} OR adj_nav IS DISTINCT FROM #{adjNav}",
-            "     OR div_cash IS DISTINCT FROM #{divCash} OR split_factor IS DISTINCT FROM #{splitFactor}",
-            "     OR volume IS DISTINCT FROM #{volume}",
+            "  WHERE unit_nav IS DISTINCT FROM #{unitNav}::numeric(20,6)",
+            "     OR adj_nav IS DISTINCT FROM #{adjNav}::numeric(20,6)",
+            "     OR div_cash IS DISTINCT FROM #{divCash}::numeric(20,6)",
+            "     OR split_factor IS DISTINCT FROM #{splitFactor}::numeric(20,6)",
+            "     OR volume IS DISTINCT FROM #{volume}::bigint",
             "  RETURNING id",
             "), updated AS (",
             "  UPDATE alphafrog_us_fund_nav AS live SET",
-            "    unit_nav = #{unitNav}, adj_nav = #{adjNav}, div_cash = #{divCash},",
-            "    split_factor = #{splitFactor}, volume = #{volume},",
+            "    unit_nav = #{unitNav}::numeric(20,6), adj_nav = #{adjNav}::numeric(20,6),",
+            "    div_cash = #{divCash}::numeric(20,6), split_factor = #{splitFactor}::numeric(20,6),",
+            "    volume = #{volume}::bigint,",
             "    updated_at = CURRENT_TIMESTAMP, written_at = timezone('Asia/Shanghai', now()),",
             "    data_revision = COALESCE(live.data_revision, 0) + 1",
             "  FROM locked",
             "  WHERE live.ts_code = locked.ts_code AND live.nav_date = locked.nav_date",
-            "    AND (locked.unit_nav IS DISTINCT FROM #{unitNav} OR locked.adj_nav IS DISTINCT FROM #{adjNav}",
-            "     OR locked.div_cash IS DISTINCT FROM #{divCash} OR locked.split_factor IS DISTINCT FROM #{splitFactor}",
-            "     OR locked.volume IS DISTINCT FROM #{volume})",
+            "    AND (locked.unit_nav IS DISTINCT FROM #{unitNav}::numeric(20,6)",
+            "     OR locked.adj_nav IS DISTINCT FROM #{adjNav}::numeric(20,6)",
+            "     OR locked.div_cash IS DISTINCT FROM #{divCash}::numeric(20,6)",
+            "     OR locked.split_factor IS DISTINCT FROM #{splitFactor}::numeric(20,6)",
+            "     OR locked.volume IS DISTINCT FROM #{volume}::bigint)",
             "  RETURNING live.id",
             ")",
             "SELECT COALESCE((SELECT COUNT(*) FROM inserted), 0) + COALESCE((SELECT COUNT(*) FROM updated), 0)"

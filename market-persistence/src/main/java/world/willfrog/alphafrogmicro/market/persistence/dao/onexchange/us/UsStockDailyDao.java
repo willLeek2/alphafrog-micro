@@ -1,6 +1,5 @@
 package world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us;
 
-import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Result;
@@ -62,7 +61,7 @@ public interface UsStockDailyDao {
     List<UsStockDaily> getLatestByTsCode(@Param("tsCode") String tsCode,
                                          @Param("limit") int limit);
 
-    @Insert({
+    @Select({
             "WITH locked AS (",
             "  SELECT * FROM alphafrog_us_stock_daily",
             "  WHERE ts_code = #{tsCode} AND trade_date = #{tradeDate} FOR UPDATE",
@@ -71,8 +70,11 @@ public interface UsStockDailyDao {
             "  (ts_code, trade_date, open, high, low, close, volume,",
             "   adj_open, adj_high, adj_low, adj_close, adj_volume, div_cash, split_factor,",
             "   created_at, updated_at, written_at, data_revision)",
-            "  SELECT #{tsCode}, #{tradeDate}, #{open}, #{high}, #{low}, #{close}, #{volume},",
-            "         #{adjOpen}, #{adjHigh}, #{adjLow}, #{adjClose}, #{adjVolume}, #{divCash}, #{splitFactor},",
+            "  SELECT #{tsCode}, #{tradeDate}, #{open}::numeric(20,6), #{high}::numeric(20,6),",
+            "         #{low}::numeric(20,6), #{close}::numeric(20,6), #{volume}::bigint,",
+            "         #{adjOpen}::numeric(20,6), #{adjHigh}::numeric(20,6), #{adjLow}::numeric(20,6),",
+            "         #{adjClose}::numeric(20,6), #{adjVolume}::bigint, #{divCash}::numeric(20,6),",
+            "         #{splitFactor}::numeric(20,6),",
             "         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, timezone('Asia/Shanghai', now()), 1",
             "  WHERE NOT EXISTS (SELECT 1 FROM locked)",
             "  RETURNING id",
@@ -85,28 +87,31 @@ public interface UsStockDailyDao {
             "         adj_open, adj_high, adj_low, adj_close, adj_volume, div_cash, split_factor,",
             "         written_at, created_at, updated_at, COALESCE(data_revision, 0), timezone('Asia/Shanghai', now())",
             "  FROM locked",
-            "  WHERE open IS DISTINCT FROM #{open} OR high IS DISTINCT FROM #{high}",
-            "     OR low IS DISTINCT FROM #{low} OR close IS DISTINCT FROM #{close}",
-            "     OR volume IS DISTINCT FROM #{volume} OR adj_open IS DISTINCT FROM #{adjOpen}",
-            "     OR adj_high IS DISTINCT FROM #{adjHigh} OR adj_low IS DISTINCT FROM #{adjLow}",
-            "     OR adj_close IS DISTINCT FROM #{adjClose} OR adj_volume IS DISTINCT FROM #{adjVolume}",
-            "     OR div_cash IS DISTINCT FROM #{divCash} OR split_factor IS DISTINCT FROM #{splitFactor}",
+            "  WHERE open IS DISTINCT FROM #{open}::numeric(20,6) OR high IS DISTINCT FROM #{high}::numeric(20,6)",
+            "     OR low IS DISTINCT FROM #{low}::numeric(20,6) OR close IS DISTINCT FROM #{close}::numeric(20,6)",
+            "     OR volume IS DISTINCT FROM #{volume}::bigint OR adj_open IS DISTINCT FROM #{adjOpen}::numeric(20,6)",
+            "     OR adj_high IS DISTINCT FROM #{adjHigh}::numeric(20,6) OR adj_low IS DISTINCT FROM #{adjLow}::numeric(20,6)",
+            "     OR adj_close IS DISTINCT FROM #{adjClose}::numeric(20,6) OR adj_volume IS DISTINCT FROM #{adjVolume}::bigint",
+            "     OR div_cash IS DISTINCT FROM #{divCash}::numeric(20,6) OR split_factor IS DISTINCT FROM #{splitFactor}::numeric(20,6)",
             "  RETURNING id",
             "), updated AS (",
             "  UPDATE alphafrog_us_stock_daily AS live SET",
-            "    open = #{open}, high = #{high}, low = #{low}, close = #{close}, volume = #{volume},",
-            "    adj_open = #{adjOpen}, adj_high = #{adjHigh}, adj_low = #{adjLow}, adj_close = #{adjClose},",
-            "    adj_volume = #{adjVolume}, div_cash = #{divCash}, split_factor = #{splitFactor},",
+            "    open = #{open}::numeric(20,6), high = #{high}::numeric(20,6), low = #{low}::numeric(20,6),",
+            "    close = #{close}::numeric(20,6), volume = #{volume}::bigint,",
+            "    adj_open = #{adjOpen}::numeric(20,6), adj_high = #{adjHigh}::numeric(20,6),",
+            "    adj_low = #{adjLow}::numeric(20,6), adj_close = #{adjClose}::numeric(20,6),",
+            "    adj_volume = #{adjVolume}::bigint, div_cash = #{divCash}::numeric(20,6),",
+            "    split_factor = #{splitFactor}::numeric(20,6),",
             "    updated_at = CURRENT_TIMESTAMP, written_at = timezone('Asia/Shanghai', now()),",
             "    data_revision = COALESCE(live.data_revision, 0) + 1",
             "  FROM locked",
             "  WHERE live.ts_code = locked.ts_code AND live.trade_date = locked.trade_date",
-            "    AND (locked.open IS DISTINCT FROM #{open} OR locked.high IS DISTINCT FROM #{high}",
-            "     OR locked.low IS DISTINCT FROM #{low} OR locked.close IS DISTINCT FROM #{close}",
-            "     OR locked.volume IS DISTINCT FROM #{volume} OR locked.adj_open IS DISTINCT FROM #{adjOpen}",
-            "     OR locked.adj_high IS DISTINCT FROM #{adjHigh} OR locked.adj_low IS DISTINCT FROM #{adjLow}",
-            "     OR locked.adj_close IS DISTINCT FROM #{adjClose} OR locked.adj_volume IS DISTINCT FROM #{adjVolume}",
-            "     OR locked.div_cash IS DISTINCT FROM #{divCash} OR locked.split_factor IS DISTINCT FROM #{splitFactor})",
+            "    AND (locked.open IS DISTINCT FROM #{open}::numeric(20,6) OR locked.high IS DISTINCT FROM #{high}::numeric(20,6)",
+            "     OR locked.low IS DISTINCT FROM #{low}::numeric(20,6) OR locked.close IS DISTINCT FROM #{close}::numeric(20,6)",
+            "     OR locked.volume IS DISTINCT FROM #{volume}::bigint OR locked.adj_open IS DISTINCT FROM #{adjOpen}::numeric(20,6)",
+            "     OR locked.adj_high IS DISTINCT FROM #{adjHigh}::numeric(20,6) OR locked.adj_low IS DISTINCT FROM #{adjLow}::numeric(20,6)",
+            "     OR locked.adj_close IS DISTINCT FROM #{adjClose}::numeric(20,6) OR locked.adj_volume IS DISTINCT FROM #{adjVolume}::bigint",
+            "     OR locked.div_cash IS DISTINCT FROM #{divCash}::numeric(20,6) OR locked.split_factor IS DISTINCT FROM #{splitFactor}::numeric(20,6))",
             "  RETURNING live.id",
             ")",
             "SELECT COALESCE((SELECT COUNT(*) FROM inserted), 0) + COALESCE((SELECT COUNT(*) FROM updated), 0)"

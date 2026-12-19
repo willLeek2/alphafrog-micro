@@ -80,6 +80,14 @@ public interface StockQuoteDao {
     })
     int updateDailyBasicAndBumpRevision(StockDaily stockDaily);
 
+    @Select({
+            "SELECT (valuation IS DISTINCT FROM #{valuation}::jsonb",
+            "    OR share_turnover IS DISTINCT FROM #{shareTurnover}::jsonb)",
+            "FROM alphafrog_stock_daily",
+            "WHERE ts_code = #{tsCode} AND trade_date = #{tradeDate}"
+    })
+    Boolean dailyBasicChanged(StockDaily pojo);
+
     @Insert({
             "INSERT INTO alphafrog_stock_daily (ts_code, trade_date, adj_factor, written_at, data_revision) ",
             "VALUES (#{tsCode}, #{tradeDate}, #{adjFactor}, timezone('Asia/Shanghai', now()), 1) ",

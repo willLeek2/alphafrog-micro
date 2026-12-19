@@ -46,27 +46,42 @@ public class QuoteOverwriteSqlTest {
     }
 
     @Test
+    public void dailyBasicChanged_comparesJsonbInDatabase() throws Exception {
+        Method method = StockQuoteDao.class.getMethod(
+                "dailyBasicChanged",
+                world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.StockDaily.class);
+        String sql = String.join(" ", method.getAnnotation(Select.class).value());
+        String upper = sql.toUpperCase(Locale.ROOT);
+        assertTrue(sql.contains("#{valuation}::jsonb"));
+        assertTrue(sql.contains("#{shareTurnover}::jsonb"));
+        assertTrue(upper.contains("IS DISTINCT FROM"));
+    }
+
+    @Test
     public void usStockUpsert_locksAndArchivesOnChange() throws Exception {
         Method method = UsStockDailyDao.class.getMethod(
                 "upsert", world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsStockDaily.class);
-        String sql = String.join(" ", method.getAnnotation(Insert.class).value());
+        String sql = String.join(" ", method.getAnnotation(Select.class).value());
         String upper = sql.toUpperCase(Locale.ROOT);
         assertTrue(upper.contains("FOR UPDATE"));
         assertTrue(upper.contains("ALPHAFROG_US_STOCK_DAILY_HISTORY"));
         assertTrue(upper.contains("IS DISTINCT FROM"));
         assertTrue(upper.contains("COALESCE(DATA_REVISION, 0)"));
         assertTrue(upper.contains("NOT EXISTS (SELECT 1 FROM LOCKED)"));
+        assertTrue(sql.contains("::numeric(20,6)"));
+        assertTrue(sql.contains("#{adjClose}::numeric(20,6)"));
     }
 
     @Test
     public void usFundUpsert_locksAndArchivesOnChange() throws Exception {
         Method method = UsFundNavDao.class.getMethod(
                 "upsert", world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.usfund.UsFundNav.class);
-        String sql = String.join(" ", method.getAnnotation(Insert.class).value());
+        String sql = String.join(" ", method.getAnnotation(Select.class).value());
         String upper = sql.toUpperCase(Locale.ROOT);
         assertTrue(upper.contains("FOR UPDATE"));
         assertTrue(upper.contains("ALPHAFROG_US_FUND_NAV_HISTORY"));
         assertTrue(upper.contains("IS DISTINCT FROM"));
         assertTrue(upper.contains("NAV_DATE"));
+        assertTrue(sql.contains("#{unitNav}::numeric(20,6)"));
     }
 }
