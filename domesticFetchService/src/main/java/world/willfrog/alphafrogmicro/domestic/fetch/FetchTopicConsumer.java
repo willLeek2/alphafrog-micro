@@ -646,6 +646,7 @@ public class FetchTopicConsumer {
                                         .setTradeDate(tradeDate)
                                         .setOffset(num(p, "offset"))
                                         .setLimit(num(p, "limit"))
+                                        .setTsCode(str(p, "ts_code"))
                                         .build();
                         result = domesticStockFetchService.fetchStockDailyByTradeDate(request).getFetchedItemsCount();
                     } else if (taskSubType == 3) {
@@ -655,6 +656,7 @@ public class FetchTopicConsumer {
                                         .setEndDate(str(p, "end_date"))
                                         .setOffset(num(p, "offset"))
                                         .setLimit(num(p, "limit"))
+                                        .setTsCode(str(p, "ts_code"))
                                         .build();
                         result = domesticStockFetchService.fetchStockDailyAllByDateRange(request).getFetchedItemsCount();
                     } else {
@@ -830,6 +832,7 @@ public class FetchTopicConsumer {
                                         .setTradeDate(tradeDate)
                                         .setOffset(num(p, "offset"))
                                         .setLimit(num(p, "limit"))
+                                        .setTsCode(str(p, "ts_code"))
                                         .build();
                         result = domesticStockFetchService.fetchAdjFactorByTradeDate(request).getFetchedItemsCount();
                     } else {

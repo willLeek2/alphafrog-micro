@@ -10,13 +10,19 @@
       "label": "按交易日抓取",
       "description": "按单个交易日抓取当日全部股票复权因子，写回日线表",
       "requiredParams": ["trade_date"],
-      "optionalParams": ["offset", "limit"],
+      "optionalParams": ["offset", "limit", "ts_code"],
       "paramDefs": {
         "trade_date": {
           "label": "交易日",
           "description": "目标交易日，格式 yyyyMMdd，直接传给 TuShare",
           "type": "string",
           "format": "yyyyMMdd",
+          "default": null
+        },
+        "ts_code": {
+          "label": "证券代码",
+          "description": "可选。传入则只抓该标的当日复权因子；不传则按交易日抓全市场",
+          "type": "string",
           "default": null
         },
         "offset": {
@@ -45,7 +51,7 @@
       "expandDescription": "将 trade_dates.start_date 到 trade_dates.end_date 之间的每个交易日生成一条叶子任务",
       "expandStrategy": "trade_dates",
       "requiredParams": ["trade_dates"],
-      "optionalParams": ["offset", "limit"],
+      "optionalParams": ["offset", "limit", "ts_code"],
       "paramDefs": {
         "trade_dates.start_date": {
           "label": "开始日期",
@@ -72,6 +78,12 @@
           "description": "TuShare 分页每页条数，默认 6000",
           "type": "number",
           "default": 6000
+        },
+        "ts_code": {
+          "label": "证券代码",
+          "description": "可选。传入则每个交易日只抓该标的；不传则按交易日抓全市场",
+          "type": "string",
+          "default": null
         }
       },
       "specialFlags": [],

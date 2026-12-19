@@ -10,13 +10,19 @@
       "label": "按交易日抓取",
       "description": "按单个交易日抓取当日全部股票日线数据",
       "requiredParams": ["trade_date"],
-      "optionalParams": ["offset", "limit"],
+      "optionalParams": ["offset", "limit", "ts_code"],
       "paramDefs": {
         "trade_date": {
           "label": "交易日",
           "description": "目标交易日，格式 yyyyMMdd，直接传给 TuShare",
           "type": "string",
           "format": "yyyyMMdd",
+          "default": null
+        },
+        "ts_code": {
+          "label": "证券代码",
+          "description": "可选。传入则只抓该标的当日日线；不传则按交易日抓全市场",
+          "type": "string",
           "default": null
         },
         "offset": {
@@ -39,7 +45,7 @@
       "label": "历史初始化",
       "description": "按固定的日期范围批量抓取全部股票日线数据",
       "requiredParams": ["start_date", "end_date"],
-      "optionalParams": ["offset", "limit"],
+      "optionalParams": ["offset", "limit", "ts_code"],
       "paramDefs": {
         "start_date": {
           "label": "开始日期",
@@ -53,6 +59,12 @@
           "description": "日期范围的结束日期，格式 yyyyMMdd",
           "type": "string",
           "format": "yyyyMMdd",
+          "default": null
+        },
+        "ts_code": {
+          "label": "证券代码",
+          "description": "可选。传入则只抓该标的日期范围内日线；不传则按日期范围抓全市场",
+          "type": "string",
           "default": null
         },
         "offset": {
@@ -81,7 +93,7 @@
       "expandDescription": "将 trade_dates.start_date 到 trade_dates.end_date 之间的每个交易日生成一条叶子任务",
       "expandStrategy": "trade_dates",
       "requiredParams": ["trade_dates"],
-      "optionalParams": ["offset", "limit"],
+      "optionalParams": ["offset", "limit", "ts_code"],
       "paramDefs": {
         "trade_dates.start_date": {
           "label": "开始日期",
@@ -108,6 +120,12 @@
           "description": "TuShare 分页每页条数",
           "type": "number",
           "default": 6000
+        },
+        "ts_code": {
+          "label": "证券代码",
+          "description": "可选。传入则每个交易日只抓该标的；不传则按交易日抓全市场",
+          "type": "string",
+          "default": null
         }
       },
       "specialFlags": [],

@@ -231,6 +231,7 @@ message DomesticStockDailyFetchByTradeDateRequest {
   int64 tradeDate = 1;
   int32 offset = 2;
   int32 limit = 3;
+  string ts_code = 4;  // 可选；空则按交易日抓全市场
 }
 
 message DomesticStockDailyFetchByTradeDateResponse {
@@ -244,6 +245,7 @@ message DomesticStockDailyFetchAllByDateRangeRequest {
   string endDate = 2;
   int32 offset = 3;
   int32 limit = 4;
+  string ts_code = 5;  // 可选；空则按日期范围抓全市场
 }
 
 message DomesticStockDailyFetchAllByDateRangeResponse {
@@ -388,6 +390,7 @@ message DomesticAdjFactorFetchByTradeDateRequest {
   int64 tradeDate = 1;  // 交易日时间戳
   int32 offset = 2;
   int32 limit = 3;
+  string ts_code = 4;  // 可选；空则按交易日抓全市场
 }
 
 message DomesticAdjFactorFetchByTradeDateResponse {

@@ -47,6 +47,7 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
 
         params.put("api_name", "daily");
         queryParams.put("trade_date", tradeDate);
+        putTsCodeIfPresent(queryParams, request.getTsCode());
         queryParams.put("limit", limit);
         queryParams.put("offset", offset);
         params.put("fields", "ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg," +
@@ -569,6 +570,7 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
         if (endDate != null && !endDate.isBlank()) {
             queryParams.put("end_date", endDate);
         }
+        putTsCodeIfPresent(queryParams, request.getTsCode());
         queryParams.put("offset", offset);
         queryParams.put("limit", effectiveLimit);
         params.put("fields", "ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount");
@@ -679,6 +681,7 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
 
         params.put("api_name", "adj_factor");
         queryParams.put("trade_date", tradeDate);
+        putTsCodeIfPresent(queryParams, request.getTsCode());
         queryParams.put("limit", limit);
         queryParams.put("offset", offset);
         params.put("fields", "ts_code,trade_date,adj_factor");
@@ -824,5 +827,12 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
         }
         return DomesticFinaIndicatorFetchByPeriodResponse.newBuilder().setStatus("success")
                 .setFetchedItemsCount(result).build();
+    }
+
+    /** 证券代码非空时写入 TuShare 查询参数；空串不写，保持按日或按区间抓全市场。 */
+    private static void putTsCodeIfPresent(Map<String, Object> queryParams, String tsCode) {
+        if (tsCode != null && !tsCode.isBlank()) {
+            queryParams.put("ts_code", tsCode.trim());
+        }
     }
 }
