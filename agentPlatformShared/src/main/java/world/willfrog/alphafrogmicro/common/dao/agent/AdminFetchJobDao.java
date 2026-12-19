@@ -156,10 +156,15 @@ public interface AdminFetchJobDao {
 
     /**
      * 叶子任务最终失败时累加累计失败数与连续失败数。
+     *
+     * <p>只更新仍处于活跃或取消收尾中（PENDING/RUNNING/CANCELLING）的批次；
+     * 终态批次（SUCCESS/FAILURE/PARTIAL_SUCCESS/CANCELLED/TIMEOUT）里人工重试的任务再次失败时，
+     * 不会再改动终态批次的失败累计字段。返回值 0 表示批次已处于终态（或不存在），调用方应直接跳过。</p>
      */
     @Update("UPDATE alphafrog_admin_fetch_job SET " +
             "total_failures = total_failures + 1, consecutive_failures = consecutive_failures + 1, " +
-            "updated_at = #{updatedAt} WHERE job_uuid = #{jobUuid}")
+            "updated_at = #{updatedAt} WHERE job_uuid = #{jobUuid} " +
+            "AND status IN ('PENDING', 'RUNNING', 'CANCELLING')")
     int incrementFailureCounters(@Param("jobUuid") String jobUuid,
                                  @Param("updatedAt") OffsetDateTime updatedAt);
 
@@ -172,10 +177,16 @@ public interface AdminFetchJobDao {
                                  @Param("updatedAt") OffsetDateTime updatedAt);
 
     /**
-     * 按登录名统计同时运行中的批次数（占配额的状态：PENDING、RUNNING、CANCELLING）。
+     * 按登录名统计占用配额的批次数。
+     *
+     * <p>口径（负责人 2026-12-19 裁定）：只要批次里还有 PENDING、RUNNING 或 CANCELLING 状态的
+     * 叶子任务，这个批次就占用一个名额；不按批次自身的 status 判断。这样终态批次里被人工重试
+     * 重新排队的任务也会占配额，避免通过反复重试绕过用户并发上限。</p>
      */
-    @Select("SELECT COUNT(*) FROM alphafrog_admin_fetch_job " +
-            "WHERE created_by = #{createdBy} AND status IN ('PENDING', 'RUNNING', 'CANCELLING')")
+    @Select("SELECT COUNT(*) FROM alphafrog_admin_fetch_job j " +
+            "WHERE j.created_by = #{createdBy} AND EXISTS (" +
+            "SELECT 1 FROM alphafrog_admin_fetch_task t " +
+            "WHERE t.job_uuid = j.job_uuid AND t.status IN ('PENDING', 'RUNNING', 'CANCELLING'))")
     int countActiveByCreatedBy(@Param("createdBy") String createdBy);
 
     @Select("SELECT COUNT(*) FROM alphafrog_admin_fetch_job WHERE status = #{status}")
@@ -197,17 +208,24 @@ public interface AdminFetchJobDao {
                                        @Param("limit") int limit);
 
     /**
-     * 人工重试失败任务时，把已进入终态的批次恢复为 RUNNING（清空结束与停止/取消字段），
-     * 让后续计数刷新重新生效。待裁定设计点：是否允许终态批次被人工重试重新激活。
+     * 终态批次人工重试后刷新任务计数：只更新六个计数列和 updated_at，
+     * 绝不覆盖批次状态、结束时间、停止原因、停止触发类型、停止时间、取消字段等终态信息。
      */
-    @Update("UPDATE alphafrog_admin_fetch_job SET status = 'RUNNING', finished_at = NULL, " +
-            "stop_reason = NULL, stop_trigger = NULL, stopped_at = NULL, " +
-            "cancel_mode = NULL, cancel_requested_at = NULL, cancel_requested_by = NULL, " +
+    @Update("UPDATE alphafrog_admin_fetch_job SET " +
+            "pending_count = #{pendingCount}, running_count = #{runningCount}, " +
+            "success_count = #{successCount}, failure_count = #{failureCount}, " +
+            "cancelled_count = #{cancelledCount}, timeout_count = #{timeoutCount}, " +
             "updated_at = #{updatedAt} " +
             "WHERE job_uuid = #{jobUuid} " +
             "AND status IN ('SUCCESS', 'FAILURE', 'PARTIAL_SUCCESS', 'CANCELLED', 'TIMEOUT')")
-    int reactivateJob(@Param("jobUuid") String jobUuid,
-                      @Param("updatedAt") OffsetDateTime updatedAt);
+    int updateTerminalCounters(@Param("jobUuid") String jobUuid,
+                               @Param("pendingCount") int pendingCount,
+                               @Param("runningCount") int runningCount,
+                               @Param("successCount") int successCount,
+                               @Param("failureCount") int failureCount,
+                               @Param("cancelledCount") int cancelledCount,
+                               @Param("timeoutCount") int timeoutCount,
+                               @Param("updatedAt") OffsetDateTime updatedAt);
 
     @Select("<script>" +
             "SELECT * FROM alphafrog_admin_fetch_job " +

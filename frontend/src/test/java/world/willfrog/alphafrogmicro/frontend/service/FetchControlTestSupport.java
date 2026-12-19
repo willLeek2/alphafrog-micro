@@ -30,8 +30,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
@@ -112,8 +116,12 @@ final class FetchControlTestSupport {
         a.setAttemptNo(attemptNo);
         a.setStatus(status);
         a.setFetchedItemsCount(0);
-        a.setCreatedAt(OffsetDateTime.now());
-        a.setUpdatedAt(OffsetDateTime.now());
+        OffsetDateTime now = OffsetDateTime.now();
+        a.setCreatedAt(now);
+        // 测试夹具里直接构造的尝试默认视为已经派发过（dispatched_at 与 created_at 相同）；
+        // 人工重试新创建的未派发尝试由代码显式把 dispatched_at 置空。
+        a.setDispatchedAt(now);
+        a.setUpdatedAt(now);
         return a;
     }
 
@@ -212,8 +220,123 @@ final class FetchControlTestSupport {
             }
         }
 
+        static final Set<String> ACTIVE_ATTEMPT_STATUSES = Set.of("PENDING", "RUNNING", "CANCELLING");
+
+        void addExistingAttempt(AdminFetchAttempt attempt) {
+            synchronized (this) {
+                attempts.add(attempt);
+                latestAttemptByTask.put(attempt.getTaskUuid(), attempt);
+                maxAttemptNo.merge(attempt.getTaskUuid(), attempt.getAttemptNo(), Math::max);
+            }
+        }
+
+        AdminFetchTask taskByUuid(String taskUuid) {
+            return tasksByUuid.get(taskUuid);
+        }
+
         AdminFetchTaskDao taskDao() {
             AdminFetchTaskDao dao = mock(AdminFetchTaskDao.class);
+            when(dao.listByJobUuidAndStatuses(anyString(), anyList())).thenAnswer(invocation -> {
+                String jobUuid = invocation.getArgument(0);
+                List<String> statuses = invocation.getArgument(1);
+                Set<String> statusSet = new LinkedHashSet<>(statuses == null ? List.of() : statuses);
+                List<AdminFetchTask> out = new ArrayList<>();
+                List<Long> ids = new ArrayList<>(tasksById.keySet());
+                Collections.sort(ids);
+                for (Long id : ids) {
+                    AdminFetchTask t = tasksById.get(id);
+                    if (jobUuid.equals(t.getJobUuid()) && statusSet.contains(t.getStatus())) {
+                        out.add(t);
+                    }
+                }
+                return out;
+            });
+            when(dao.listFailureTaskUuidsByJobUuid(anyString())).thenAnswer(invocation -> {
+                String jobUuid = invocation.getArgument(0);
+                List<String> out = new ArrayList<>();
+                List<Long> ids = new ArrayList<>(tasksById.keySet());
+                Collections.sort(ids);
+                for (Long id : ids) {
+                    AdminFetchTask t = tasksById.get(id);
+                    if (jobUuid.equals(t.getJobUuid()) && "FAILURE".equals(t.getStatus())) {
+                        out.add(t.getTaskUuid());
+                    }
+                }
+                return out;
+            });
+            when(dao.markRunningIfPending(anyString(), any())).thenAnswer(invocation -> {
+                AdminFetchTask t = tasksByUuid.get((String) invocation.getArgument(0));
+                if (t != null && "PENDING".equals(t.getStatus())) {
+                    t.setStatus("RUNNING");
+                    t.setUpdatedAt(invocation.getArgument(1));
+                    return 1;
+                }
+                return 0;
+            });
+            when(dao.updateStatusConditional(anyString(), anyString(), any(), anyList())).thenAnswer(invocation -> {
+                AdminFetchTask t = tasksByUuid.get((String) invocation.getArgument(0));
+                String newStatus = invocation.getArgument(1);
+                List<String> expected = invocation.getArgument(3);
+                if (t == null || expected == null || !expected.contains(t.getStatus())) {
+                    return 0;
+                }
+                t.setStatus(newStatus);
+                t.setUpdatedAt(invocation.getArgument(2));
+                return 1;
+            });
+            when(dao.updateTerminalStatus(anyString(), anyString(), anyInt(), any(), any(), any(), anyList()))
+                    .thenAnswer(invocation -> {
+                        AdminFetchTask t = tasksByUuid.get((String) invocation.getArgument(0));
+                        String newStatus = invocation.getArgument(1);
+                        List<String> expected = invocation.getArgument(6);
+                        if (t == null || expected == null || !expected.contains(t.getStatus())) {
+                            return 0;
+                        }
+                        t.setStatus(newStatus);
+                        t.setFetchedItemsCount(invocation.getArgument(2));
+                        t.setMessage(invocation.getArgument(3));
+                        t.setUpdatedAt(invocation.getArgument(4));
+                        t.setFinishedAt(invocation.getArgument(5));
+                        return 1;
+                    });
+            when(dao.updateStatusAndClearFinishedAt(anyString(), anyString(), any(), anyList())).thenAnswer(invocation -> {
+                AdminFetchTask t = tasksByUuid.get((String) invocation.getArgument(0));
+                String newStatus = invocation.getArgument(1);
+                List<String> expected = invocation.getArgument(3);
+                if (t == null || expected == null || !expected.contains(t.getStatus())) {
+                    return 0;
+                }
+                t.setStatus(newStatus);
+                t.setFinishedAt(null);
+                t.setUpdatedAt(invocation.getArgument(2));
+                return 1;
+            });
+            when(dao.resetToPending(anyString(), any())).thenAnswer(invocation -> {
+                AdminFetchTask t = tasksByUuid.get((String) invocation.getArgument(0));
+                if (t != null && ("RUNNING".equals(t.getStatus()) || "CANCELLING".equals(t.getStatus()))) {
+                    t.setStatus("PENDING");
+                    t.setUpdatedAt(invocation.getArgument(1));
+                    return 1;
+                }
+                return 0;
+            });
+            when(dao.countStatusGroupByJobUuid(anyString())).thenAnswer(invocation -> {
+                String jobUuid = invocation.getArgument(0);
+                Map<String, Integer> counts = new LinkedHashMap<>();
+                for (AdminFetchTask t : tasksByUuid.values()) {
+                    if (jobUuid.equals(t.getJobUuid())) {
+                        counts.merge(t.getStatus(), 1, Integer::sum);
+                    }
+                }
+                List<Map<String, Object>> rows = new ArrayList<>();
+                for (Map.Entry<String, Integer> e : counts.entrySet()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("status", e.getKey());
+                    row.put("count", e.getValue());
+                    rows.add(row);
+                }
+                return rows;
+            });
             when(dao.listPendingByJobUuidAfterId(anyString(), anyLong(), anyInt())).thenAnswer(invocation -> {
                 String jobUuid = invocation.getArgument(0);
                 long afterId = invocation.getArgument(1);
@@ -241,9 +364,296 @@ final class FetchControlTestSupport {
             return dao;
         }
 
+        private String jobUuidOf(AdminFetchAttempt attempt) {
+            if (attempt.getJobUuid() != null) {
+                return attempt.getJobUuid();
+            }
+            AdminFetchTask t = tasksByUuid.get(attempt.getTaskUuid());
+            return t != null ? t.getJobUuid() : null;
+        }
+
         AdminFetchAttemptDao attemptDao() {
             AdminFetchAttemptDao dao = mock(AdminFetchAttemptDao.class);
-            when(dao.listActiveByTaskUuid(anyString())).thenReturn(List.of());
+            when(dao.listActiveByTaskUuid(anyString())).thenAnswer(inv -> {
+                String taskUuid = inv.getArgument(0);
+                List<AdminFetchAttempt> out = new ArrayList<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (taskUuid.equals(a.getTaskUuid()) && ACTIVE_ATTEMPT_STATUSES.contains(a.getStatus())) {
+                            out.add(a);
+                        }
+                    }
+                }
+                return out;
+            });
+            when(dao.countActiveByJobUuid(anyString())).thenAnswer(inv -> {
+                String jobUuid = inv.getArgument(0);
+                int count = 0;
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (!jobUuid.equals(jobUuidOf(a))) {
+                            continue;
+                        }
+                        boolean activeDispatched = "RUNNING".equals(a.getStatus())
+                                || "CANCELLING".equals(a.getStatus())
+                                || ("PENDING".equals(a.getStatus()) && a.getDispatchedAt() != null);
+                        if (activeDispatched) {
+                            count++;
+                        }
+                    }
+                }
+                return count;
+            });
+            when(dao.findLatestDispatchAtByJobUuid(anyString())).thenAnswer(inv -> {
+                String jobUuid = inv.getArgument(0);
+                OffsetDateTime latest = null;
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (!jobUuid.equals(jobUuidOf(a)) || a.getDispatchedAt() == null) {
+                            continue;
+                        }
+                        if (latest == null || a.getDispatchedAt().isAfter(latest)) {
+                            latest = a.getDispatchedAt();
+                        }
+                    }
+                }
+                return latest;
+            });
+            when(dao.markDispatched(anyString(), any(), any())).thenAnswer(inv -> {
+                String attemptUuid = inv.getArgument(0);
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (attemptUuid.equals(a.getAttemptUuid()) && "PENDING".equals(a.getStatus())
+                                && a.getDispatchedAt() == null) {
+                            a.setDispatchedAt(inv.getArgument(1));
+                            a.setUpdatedAt(inv.getArgument(2));
+                            return 1;
+                        }
+                    }
+                }
+                return 0;
+            });
+            when(dao.listPendingUndispatchedByJobUuid(anyString(), anyInt())).thenAnswer(inv -> {
+                String jobUuid = inv.getArgument(0);
+                int limit = inv.getArgument(1);
+                List<AdminFetchAttempt> out = new ArrayList<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (jobUuid.equals(jobUuidOf(a)) && "PENDING".equals(a.getStatus())
+                                && a.getDispatchedAt() == null) {
+                            out.add(a);
+                        }
+                    }
+                }
+                out.sort(Comparator.comparing(AdminFetchAttempt::getCreatedAt,
+                        Comparator.nullsFirst(Comparator.naturalOrder())));
+                return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
+            });
+            when(dao.listPendingUndispatchedJobUuids(anyInt())).thenAnswer(inv -> {
+                int limit = inv.getArgument(0);
+                Set<String> jobUuids = new LinkedHashSet<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if ("PENDING".equals(a.getStatus()) && a.getDispatchedAt() == null) {
+                            String jobUuid = jobUuidOf(a);
+                            if (jobUuid != null) {
+                                jobUuids.add(jobUuid);
+                            }
+                        }
+                    }
+                }
+                List<String> out = new ArrayList<>(jobUuids);
+                return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
+            });
+            when(dao.listDueRetriesByJobUuid(anyString(), any(), anyInt())).thenAnswer(inv -> {
+                String jobUuid = inv.getArgument(0);
+                OffsetDateTime now = inv.getArgument(1);
+                int limit = inv.getArgument(2);
+                List<AdminFetchAttempt> out = new ArrayList<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (jobUuid.equals(jobUuidOf(a)) && "FAILURE".equals(a.getStatus())
+                                && a.getNextRetryAt() != null && !a.getNextRetryAt().isAfter(now)) {
+                            out.add(a);
+                        }
+                    }
+                }
+                out.sort(Comparator.comparing(AdminFetchAttempt::getNextRetryAt));
+                return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
+            });
+            when(dao.getByAttemptUuid(anyString())).thenAnswer(inv -> {
+                String attemptUuid = inv.getArgument(0);
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (attemptUuid.equals(a.getAttemptUuid())) {
+                            return a;
+                        }
+                    }
+                }
+                return null;
+            });
+            when(dao.markStarted(anyString(), any(), any())).thenAnswer(inv -> {
+                String attemptUuid = inv.getArgument(0);
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (attemptUuid.equals(a.getAttemptUuid()) && "PENDING".equals(a.getStatus())) {
+                            a.setStatus("RUNNING");
+                            a.setStartedAt(inv.getArgument(1));
+                            a.setUpdatedAt(inv.getArgument(2));
+                            return 1;
+                        }
+                    }
+                }
+                return 0;
+            });
+            when(dao.updateHeartbeatIfRunning(anyString(), any(), any())).thenAnswer(inv -> {
+                String attemptUuid = inv.getArgument(0);
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (attemptUuid.equals(a.getAttemptUuid())
+                                && ("RUNNING".equals(a.getStatus()) || "CANCELLING".equals(a.getStatus()))) {
+                            a.setHeartbeatAt(inv.getArgument(1));
+                            a.setUpdatedAt(inv.getArgument(2));
+                            return 1;
+                        }
+                    }
+                }
+                return 0;
+            });
+            when(dao.updateStatusConditional(anyString(), anyString(), any(), anyList())).thenAnswer(inv -> {
+                String attemptUuid = inv.getArgument(0);
+                String newStatus = inv.getArgument(1);
+                List<String> expected = inv.getArgument(3);
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (attemptUuid.equals(a.getAttemptUuid()) && expected != null && expected.contains(a.getStatus())) {
+                            a.setStatus(newStatus);
+                            a.setUpdatedAt(inv.getArgument(2));
+                            return 1;
+                        }
+                    }
+                }
+                return 0;
+            });
+            when(dao.markTerminal(anyString(), anyString(), any(), any(), any(), any(), any(), any(),
+                    any(), any(), any(), any(), any(), any(), any(), any(), anyList())).thenAnswer(inv -> {
+                String attemptUuid = inv.getArgument(0);
+                String newStatus = inv.getArgument(1);
+                List<String> expected = inv.getArgument(16);
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (!attemptUuid.equals(a.getAttemptUuid()) || expected == null
+                                || !expected.contains(a.getStatus())) {
+                            continue;
+                        }
+                        a.setStatus(newStatus);
+                        a.setFetchedItemsCount(inv.getArgument(2));
+                        a.setMessage(inv.getArgument(3));
+                        a.setCompletionStatus(inv.getArgument(4));
+                        a.setErrorCategory(inv.getArgument(5));
+                        a.setErrorSummary(inv.getArgument(6));
+                        a.setFinishedAt(inv.getArgument(14));
+                        a.setUpdatedAt(inv.getArgument(15));
+                        return 1;
+                    }
+                }
+                return 0;
+            });
+            when(dao.setNextRetryAt(anyString(), any(), any())).thenAnswer(inv -> {
+                String attemptUuid = inv.getArgument(0);
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (attemptUuid.equals(a.getAttemptUuid()) && "FAILURE".equals(a.getStatus())) {
+                            a.setNextRetryAt(inv.getArgument(1));
+                            a.setUpdatedAt(inv.getArgument(2));
+                            return 1;
+                        }
+                    }
+                }
+                return 0;
+            });
+            when(dao.clearNextRetryAtIfSet(anyString(), any())).thenAnswer(inv -> {
+                String attemptUuid = inv.getArgument(0);
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (attemptUuid.equals(a.getAttemptUuid()) && a.getNextRetryAt() != null) {
+                            a.setNextRetryAt(null);
+                            a.setUpdatedAt(inv.getArgument(1));
+                            return 1;
+                        }
+                    }
+                }
+                return 0;
+            });
+            when(dao.listStalePending(any(), anyInt())).thenAnswer(inv -> {
+                OffsetDateTime cutoff = inv.getArgument(0);
+                int limit = inv.getArgument(1);
+                List<AdminFetchAttempt> out = new ArrayList<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if ("PENDING".equals(a.getStatus()) && a.getDispatchedAt() != null
+                                && a.getDispatchedAt().isBefore(cutoff)) {
+                            out.add(a);
+                        }
+                    }
+                }
+                return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
+            });
+            when(dao.listStaleRunning(any(), anyInt())).thenAnswer(inv -> {
+                OffsetDateTime cutoff = inv.getArgument(0);
+                int limit = inv.getArgument(1);
+                List<AdminFetchAttempt> out = new ArrayList<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (("RUNNING".equals(a.getStatus()) || "CANCELLING".equals(a.getStatus()))
+                                && a.getUpdatedAt() != null && a.getUpdatedAt().isBefore(cutoff)) {
+                            out.add(a);
+                        }
+                    }
+                }
+                return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
+            });
+            when(dao.listByJobUuidAndStatuses(anyString(), anyList())).thenAnswer(inv -> {
+                String jobUuid = inv.getArgument(0);
+                List<String> statuses = inv.getArgument(1);
+                Set<String> statusSet = new LinkedHashSet<>(statuses == null ? List.of() : statuses);
+                List<AdminFetchAttempt> out = new ArrayList<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (jobUuid.equals(jobUuidOf(a)) && statusSet.contains(a.getStatus())) {
+                            out.add(a);
+                        }
+                    }
+                }
+                return out;
+            });
+            when(dao.listDueRetries(any(), anyInt())).thenAnswer(inv -> {
+                OffsetDateTime now = inv.getArgument(0);
+                int limit = inv.getArgument(1);
+                List<AdminFetchAttempt> out = new ArrayList<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if ("FAILURE".equals(a.getStatus()) && a.getNextRetryAt() != null
+                                && !a.getNextRetryAt().isAfter(now)) {
+                            out.add(a);
+                        }
+                    }
+                }
+                out.sort(Comparator.comparing(AdminFetchAttempt::getNextRetryAt));
+                return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
+            });
+            when(dao.listByTaskUuid(anyString())).thenAnswer(inv -> {
+                String taskUuid = inv.getArgument(0);
+                List<AdminFetchAttempt> out = new ArrayList<>();
+                synchronized (this) {
+                    for (AdminFetchAttempt a : attempts) {
+                        if (taskUuid.equals(a.getTaskUuid())) {
+                            out.add(a);
+                        }
+                    }
+                }
+                return out;
+            });
             when(dao.getLatestByTaskUuid(anyString())).thenAnswer(inv -> latestAttemptByTask.get(inv.getArgument(0)));
             when(dao.maxAttemptNoByTaskUuid(anyString())).thenAnswer(inv -> {
                 Integer n = maxAttemptNo.get(inv.getArgument(0));
@@ -271,12 +681,74 @@ final class FetchControlTestSupport {
             AdminFetchJobDao dao = mock(AdminFetchJobDao.class);
             when(dao.getByJobUuid(job.getJobUuid())).thenAnswer(inv -> job);
             when(dao.getByJobUuidForUpdate(job.getJobUuid())).thenAnswer(inv -> job);
+            when(dao.listByStatuses(anyList(), anyInt())).thenAnswer(inv -> {
+                List<String> statuses = inv.getArgument(0);
+                if (statuses != null && statuses.contains(job.getStatus())) {
+                    return List.of(job);
+                }
+                return List.of();
+            });
             when(dao.markRunningIfPending(anyString(), any())).thenAnswer(inv -> {
                 if ("PENDING".equals(job.getStatus())) {
                     job.setStatus("RUNNING");
                     return 1;
                 }
                 return 0;
+            });
+            when(dao.incrementFailureCounters(anyString(), any())).thenAnswer(inv -> {
+                // 模拟 DAO SQL 的 status IN ('PENDING','RUNNING','CANCELLING') 保护：终态批次不更新失败计数
+                if (!"PENDING".equals(job.getStatus()) && !"RUNNING".equals(job.getStatus())
+                        && !"CANCELLING".equals(job.getStatus())) {
+                    return 0;
+                }
+                if (job.getConsecutiveFailures() == null) {
+                    job.setConsecutiveFailures(0);
+                }
+                if (job.getTotalFailures() == null) {
+                    job.setTotalFailures(0);
+                }
+                job.setConsecutiveFailures(job.getConsecutiveFailures() + 1);
+                job.setTotalFailures(job.getTotalFailures() + 1);
+                job.setUpdatedAt(inv.getArgument(1));
+                return 1;
+            });
+            when(dao.resetConsecutiveFailures(anyString(), any())).thenAnswer(inv -> {
+                job.setConsecutiveFailures(0);
+                job.setUpdatedAt(inv.getArgument(1));
+                return 1;
+            });
+            when(dao.updateTerminalCounters(anyString(), anyInt(), anyInt(), anyInt(), anyInt(),
+                    anyInt(), anyInt(), any())).thenAnswer(inv -> {
+                if (!"SUCCESS".equals(job.getStatus()) && !"FAILURE".equals(job.getStatus())
+                        && !"PARTIAL_SUCCESS".equals(job.getStatus()) && !"CANCELLED".equals(job.getStatus())
+                        && !"TIMEOUT".equals(job.getStatus())) {
+                    return 0;
+                }
+                job.setPendingCount(inv.getArgument(1));
+                job.setRunningCount(inv.getArgument(2));
+                job.setSuccessCount(inv.getArgument(3));
+                job.setFailureCount(inv.getArgument(4));
+                job.setCancelledCount(inv.getArgument(5));
+                job.setTimeoutCount(inv.getArgument(6));
+                job.setUpdatedAt(inv.getArgument(7));
+                return 1;
+            });
+            when(dao.updateCounters(anyString(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(),
+                    any(), any(), any())).thenAnswer(inv -> {
+                job.setPendingCount(inv.getArgument(1));
+                job.setRunningCount(inv.getArgument(2));
+                job.setSuccessCount(inv.getArgument(3));
+                job.setFailureCount(inv.getArgument(4));
+                job.setCancelledCount(inv.getArgument(5));
+                job.setTimeoutCount(inv.getArgument(6));
+                if (inv.getArgument(7) != null) {
+                    job.setStatus(inv.getArgument(7));
+                }
+                job.setUpdatedAt(inv.getArgument(8));
+                if (inv.getArgument(9) != null) {
+                    job.setFinishedAt(inv.getArgument(9));
+                }
+                return 1;
             });
             return dao;
         }
@@ -312,5 +784,15 @@ final class FetchControlTestSupport {
 
     static ThreadPoolTaskScheduler schedulerMock() {
         return mock(ThreadPoolTaskScheduler.class);
+    }
+
+    /** 真实线程池调度器（测试用），调用方负责 shutdown。 */
+    static ThreadPoolTaskScheduler realScheduler(int poolSize) {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(poolSize);
+        scheduler.setThreadNamePrefix("fetch-control-test-scheduler-");
+        scheduler.setRemoveOnCancelPolicy(true);
+        scheduler.initialize();
+        return scheduler;
     }
 }

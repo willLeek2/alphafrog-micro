@@ -9,10 +9,12 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminIdempotencyDao;
+import world.willfrog.alphafrogmicro.common.dao.agent.FetchAdvisoryLockDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminIdempotency;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.OffsetDateTime;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -26,16 +28,19 @@ import java.util.function.Function;
  * FETCH_JOB_CREATE + 同一个键」。请求内容的哈希是请求体规范化 JSON（所有对象键按字典序排序）
  * 的 SHA-256 十六进制字符串。</p>
  *
- * <p>流程（impl-contract.md 第 7 节）：
+ * <p>流程（impl-contract.md 第 7 节，v1.7 平台 01 并发修复）：
  * <ol>
- *   <li>先按 {@code (operatorId, action, idempotencyKey)} 查已有记录（不管 target_id）；</li>
+ *   <li>在同一个数据库事务里先对 {@code (operatorId, action, idempotencyKey)} 获取 PostgreSQL
+ *       事务级咨询锁（{@code pg_advisory_xact_lock}，事务提交或回滚时自动释放），保证同一个键
+ *       在同一时刻只有一个请求在做「查询 → 插占位 → 创建批次 → 改完成」；</li>
+ *   <li>按 {@code (operatorId, action, idempotencyKey)} 查已有记录（不管 target_id）；</li>
  *   <li>已有记录且内容哈希不同 → 409 {@code IDEMPOTENCY_KEY_CONFLICT}；</li>
  *   <li>已有记录且状态 PROCESSING → 409 {@code IDEMPOTENCY_IN_PROGRESS}；</li>
  *   <li>已有记录且状态 COMPLETED → 直接重放保存的响应 JSON，并加 {@code idempotentReplay=true}；</li>
- *   <li>没有记录 → 插入占位行（target_id='pending'，状态 PROCESSING）；插入返回 0（并发冲突）就重新按第 1 步判断；</li>
- *   <li>在同一个数据库事务里执行业务创建回调（校验、配额、插入批次与任务、审计）并
+ *   <li>没有记录 → 插入占位行（target_id='pending'，状态 PROCESSING）；插入返回 0 就重新按第 2 步判断；</li>
+ *   <li>在同一个事务里执行业务创建回调（校验、配额、插入批次与任务、审计）并
  *       {@code completePlaceholder} 把占位行改成 target_id=jobUuid、状态 COMPLETED、response_json=响应 JSON；</li>
- *   <li>任何异常（校验失败、配额超限、数据库回滚等）都会删除占位行后再把异常抛出。</li>
+ *   <li>任何异常都会让整个事务回滚，占位行随之消失，不需要再单独删除占位行。</li>
  * </ol>
  * </p>
  *
@@ -55,17 +60,21 @@ public class FetchIdempotencyService {
             .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
 
     private final AdminIdempotencyDao adminIdempotencyDao;
+    private final FetchAdvisoryLockDao advisoryLockDao;
     private final TransactionTemplate transactionTemplate;
 
     public FetchIdempotencyService(AdminIdempotencyDao adminIdempotencyDao,
+                                   FetchAdvisoryLockDao advisoryLockDao,
                                    PlatformTransactionManager transactionManager) {
-        this(adminIdempotencyDao, new TransactionTemplate(transactionManager));
+        this(adminIdempotencyDao, advisoryLockDao, new TransactionTemplate(transactionManager));
     }
 
     /** 单元测试可直接注入 TransactionTemplate（例如用回调式假事务管理器）。 */
     FetchIdempotencyService(AdminIdempotencyDao adminIdempotencyDao,
+                            FetchAdvisoryLockDao advisoryLockDao,
                             TransactionTemplate transactionTemplate) {
         this.adminIdempotencyDao = adminIdempotencyDao;
+        this.advisoryLockDao = advisoryLockDao;
         this.transactionTemplate = transactionTemplate;
     }
 
@@ -140,31 +149,38 @@ public class FetchIdempotencyService {
             throw new IllegalArgumentException("requestHash 不能为空");
         }
 
-        AdminIdempotency existing = adminIdempotencyDao.findByKey(operatorId, action, key);
-        if (existing != null) {
-            return handleExisting(existing, requestHash);
-        }
-
-        int inserted = adminIdempotencyDao.insertProcessing(
-                operatorId, action, PLACEHOLDER_TARGET_ID, key, requestHash, STATUS_PROCESSING, "{}");
-        if (inserted == 0) {
-            AdminIdempotency again = adminIdempotencyDao.findByKey(operatorId, action, key);
-            if (again == null) {
-                // 极罕见：占位冲突后立刻被失败请求删掉，按处理中返回让调用方稍后重试
-                throw FetchApiException.conflict("IDEMPOTENCY_IN_PROGRESS",
-                        "相同 Idempotency-Key 的请求正在处理中，请稍后重试");
-            }
-            return handleExisting(again, requestHash);
-        }
-
-        AdminIdempotency placeholder = adminIdempotencyDao.findByKey(operatorId, action, key);
-        if (placeholder == null || placeholder.getId() == null) {
-            throw new IllegalStateException("幂等占位记录写入后无法查询到，无法继续创建批次");
-        }
-        Long placeholderId = placeholder.getId();
-
+        int lockKey = FetchAdvisoryLockKeys.idempotencyKey(operatorId, action, key);
+        IdempotencyResult result;
         try {
-            CreateOutcome outcome = transactionTemplate.execute(status -> {
+            result = transactionTemplate.execute(status -> {
+                // 固定加锁顺序第一步：幂等键事务级咨询锁。之后 creator 内部（创建批次）才会获取管理员配额锁。
+                advisoryLockDao.acquireXactLock(FetchAdvisoryLockKeys.IDEMPOTENCY_NAMESPACE, lockKey);
+
+                AdminIdempotency existing = adminIdempotencyDao.findByKey(operatorId, action, key);
+                if (existing != null) {
+                    return handleExisting(existing, requestHash);
+                }
+
+                int inserted = adminIdempotencyDao.insertProcessing(
+                        operatorId, action, PLACEHOLDER_TARGET_ID, key, requestHash, STATUS_PROCESSING, "{}");
+                if (inserted == 0) {
+                    AdminIdempotency again = adminIdempotencyDao.findByKey(operatorId, action, key);
+                    if (again == null) {
+                        // 极端异常：占位冲突后记录又不存在，按处理中返回让调用方稍后重试
+                        throw FetchApiException.conflict("IDEMPOTENCY_IN_PROGRESS",
+                                "相同 Idempotency-Key 的请求正在处理中，请稍后重试");
+                    }
+                    return handleExisting(again, requestHash);
+                }
+
+                AdminIdempotency placeholder = adminIdempotencyDao.findByKey(operatorId, action, key);
+                if (placeholder == null || placeholder.getId() == null) {
+                    throw new IllegalStateException("幂等占位记录写入后无法查询到，无法继续创建批次");
+                }
+                Long placeholderId = placeholder.getId();
+
+                // 业务创建、配额检查、插入任务、完成占位行全在同一个事务里：
+                // 任何异常都会整体回滚，占位行不会残留为 PROCESSING。
                 CreateOutcome created = creator.apply(placeholderId);
                 if (created == null || created.targetId() == null || created.targetId().isBlank()) {
                     throw new IllegalStateException("创建回调没有返回有效的目标标识");
@@ -177,20 +193,32 @@ public class FetchIdempotencyService {
                 if (completed != 1) {
                     throw new IllegalStateException("幂等占位记录完成失败，影响行数=" + completed);
                 }
-                return created;
+                return new IdempotencyResult(created.response(), false, created.targetId());
             });
-            if (outcome == null) {
-                throw new IllegalStateException("创建事务没有返回结果");
-            }
-            return new IdempotencyResult(outcome.response(), false, outcome.targetId());
         } catch (RuntimeException | Error e) {
-            try {
-                adminIdempotencyDao.deleteById(placeholderId);
-            } catch (Exception cleanupError) {
-                log.error("幂等占位记录清理失败 id={}，可能残留 PROCESSING 占位行，请人工检查", placeholderId, cleanupError);
-            }
+            log.warn("幂等创建失败，事务已回滚，占位记录不会残留：operatorId={} action={} key={} 原因={}",
+                    operatorId, action, key, e.getMessage());
             throw e;
         }
+        if (result == null) {
+            throw new IllegalStateException("幂等创建事务没有返回结果");
+        }
+        return result;
+    }
+
+    /**
+     * 运维清理：删除早于 {@code cutoff} 仍处于 PROCESSING 状态的残留占位记录，返回删除条数。
+     *
+     * <p>正常请求在单个事务内完成或回滚，不会留下占位记录；本方法用于清理旧版本遗留在
+     * {@code alphafrog_admin_idempotency} 里的 PROCESSING 记录（等价 SQL：
+     * {@code DELETE FROM alphafrog_admin_idempotency WHERE status = 'PROCESSING' AND updated_at < :cutoff}）。
+     * 调用时应传入明显早于当前时间的 cutoff（例如 10 分钟前），避免删掉正在处理的请求。</p>
+     */
+    public int cleanupStaleProcessing(OffsetDateTime cutoff) {
+        if (cutoff == null) {
+            throw new IllegalArgumentException("cutoff 不能为空");
+        }
+        return adminIdempotencyDao.deleteStaleProcessing(cutoff);
     }
 
     private IdempotencyResult handleExisting(AdminIdempotency existing, String requestHash) {

@@ -47,6 +47,7 @@ class AdminFetchControlDaoBindingTest {
         configuration.addMapper(AdminFetchAttemptDao.class);
         configuration.addMapper(AdminFetchTaskEventDao.class);
         configuration.addMapper(AdminIdempotencyDao.class);
+        configuration.addMapper(FetchAdvisoryLockDao.class);
     }
 
     @Test
@@ -98,7 +99,7 @@ class AdminFetchControlDaoBindingTest {
                 "startedAt", "finishedAt", "fetchedItemsCount", "message", "completionStatus",
                 "heartbeatAt", "errorCategory", "errorSummary", "errorDataSource", "errorApi",
                 "requestParamsSummary", "upstreamErrorCode", "upstreamErrorMessage", "errorOccurredAt",
-                "suspectDefinition", "nextRetryAt", "createdAt", "updatedAt");
+                "suspectDefinition", "nextRetryAt", "dispatchedAt", "createdAt", "updatedAt");
     }
 
     @Test
@@ -171,16 +172,36 @@ class AdminFetchControlDaoBindingTest {
                 .contains("AND status IN ('PENDING', 'RUNNING')");
         assertThat(sql(AdminFetchJobDao.class, "incrementFailureCounters", params))
                 .contains("total_failures = total_failures + 1")
-                .contains("consecutive_failures = consecutive_failures + 1");
+                .contains("consecutive_failures = consecutive_failures + 1")
+                .contains("AND status IN ('PENDING', 'RUNNING', 'CANCELLING')");
         assertThat(sql(AdminFetchJobDao.class, "resetConsecutiveFailures", params))
                 .contains("consecutive_failures = 0");
-        assertThat(sql(AdminFetchJobDao.class, "countActiveByCreatedBy", params))
+        // v1.7 平台 01 阻塞项 2：配额占用改成按任务表判断（批次下还有 PENDING/RUNNING/CANCELLING 任务就算占用一个名额），
+        // 不再看批次自身状态，这样终态批次被人工重试、任务重新排队时仍然计入配额，任务全部结束后自动释放。
+        String quotaSql = sql(AdminFetchJobDao.class, "countActiveByCreatedBy", params);
+        assertThat(quotaSql)
                 .contains("created_by = ?")
-                .contains("status IN ('PENDING', 'RUNNING', 'CANCELLING')");
-        assertThat(sql(AdminFetchJobDao.class, "reactivateJob", params))
-                .contains("SET status = 'RUNNING'")
-                .contains("finished_at = NULL")
+                .contains("EXISTS (SELECT 1 FROM alphafrog_admin_fetch_task t")
+                .contains("t.job_uuid = j.job_uuid")
+                .contains("t.status IN ('PENDING', 'RUNNING', 'CANCELLING')")
+                .doesNotContain("j.status IN");
+        assertThat(sql(AdminFetchJobDao.class, "updateTerminalCounters", params))
+                .contains("pending_count = ?")
+                .contains("running_count = ?")
+                .contains("success_count = ?")
+                .contains("failure_count = ?")
+                .contains("cancelled_count = ?")
+                .contains("timeout_count = ?")
+                .contains("updated_at = ?")
+                .doesNotContain("status =")
+                .doesNotContain("finished_at")
+                .doesNotContain("stop_")
+                .doesNotContain("cancel_")
                 .contains("AND status IN ('SUCCESS', 'FAILURE', 'PARTIAL_SUCCESS', 'CANCELLED', 'TIMEOUT')");
+        // reactivateJob 已删除：终态批次不能被改回 RUNNING
+        assertThat(AdminFetchJobDao.class.getDeclaredMethods())
+                .extracting(Method::getName)
+                .doesNotContain("reactivateJob");
     }
 
     @Test
@@ -226,6 +247,12 @@ class AdminFetchControlDaoBindingTest {
                 .contains("AND status IN").contains("finished_at = ?");
         assertThat(sql(AdminFetchTaskDao.class, "resetToPending", params))
                 .contains("SET status = 'PENDING'").contains("AND status IN ('RUNNING', 'CANCELLING')");
+        // 阻塞项 2：人工重试把任务改回 PENDING 时必须同时清空上一次的 finished_at
+        assertThat(sql(AdminFetchTaskDao.class, "updateStatusAndClearFinishedAt", params))
+                .contains("SET status = ?")
+                .contains("finished_at = NULL")
+                .contains("updated_at = ?")
+                .contains("AND status IN");
         assertThat(sql(AdminFetchTaskDao.class, "listPendingByJobUuidAfterId", params))
                 .contains("status = 'PENDING'").contains("id > ?").contains("ORDER BY id ASC LIMIT ?");
         assertThat(sql(AdminFetchTaskDao.class, "listByJobUuidAndStatuses", params))
@@ -268,6 +295,7 @@ class AdminFetchControlDaoBindingTest {
         params.put("upstreamErrorMessage", "boom");
         params.put("errorOccurredAt", OffsetDateTime.now());
         params.put("suspectDefinition", null);
+        params.put("dispatchedAt", OffsetDateTime.now());
 
         assertThat(sql(AdminFetchAttemptDao.class, "markStarted", params))
                 .contains("SET status = 'RUNNING'")
@@ -290,11 +318,47 @@ class AdminFetchControlDaoBindingTest {
         assertThat(sql(AdminFetchAttemptDao.class, "listDueRetries", params))
                 .contains("status = 'FAILURE'").contains("next_retry_at <= ?")
                 .contains("ORDER BY next_retry_at ASC, id ASC LIMIT ?");
+        // 阻塞项 1：批次维度并发/间隔统计和到期重试共用同一套额度
+        // dispatched_at 为 NULL 的人工重试 PENDING 尝试尚未派发，不计入活跃数、不参与间隔、不算派发超时
+        assertThat(sql(AdminFetchAttemptDao.class, "countActiveByJobUuid", params))
+                .contains("COUNT(*)")
+                .contains("alphafrog_admin_fetch_task t")
+                .contains("t.job_uuid = ?")
+                .contains("a.status IN ('RUNNING', 'CANCELLING')")
+                .contains("a.status = 'PENDING' AND a.dispatched_at IS NOT NULL");
+        assertThat(sql(AdminFetchAttemptDao.class, "findLatestDispatchAtByJobUuid", params))
+                .contains("MAX(a.dispatched_at)")
+                .contains("t.job_uuid = ?")
+                .contains("a.dispatched_at IS NOT NULL");
+        assertThat(sql(AdminFetchAttemptDao.class, "markDispatched", params))
+                .contains("SET dispatched_at = ?")
+                .contains("updated_at = ?")
+                .contains("status = 'PENDING'")
+                .contains("dispatched_at IS NULL");
+        assertThat(sql(AdminFetchAttemptDao.class, "listPendingUndispatchedByJobUuid", params))
+                .contains("t.job_uuid = ?")
+                .contains("a.status = 'PENDING'")
+                .contains("a.dispatched_at IS NULL")
+                .contains("ORDER BY a.created_at ASC, a.id ASC LIMIT ?");
+        assertThat(sql(AdminFetchAttemptDao.class, "listPendingUndispatchedJobUuids", params))
+                .contains("DISTINCT")
+                .contains("a.status = 'PENDING'")
+                .contains("a.dispatched_at IS NULL")
+                .contains("LIMIT ?");
+        assertThat(sql(AdminFetchAttemptDao.class, "listDueRetriesByJobUuid", params))
+                .contains("status = 'FAILURE'")
+                .contains("next_retry_at IS NOT NULL")
+                .contains("next_retry_at <= ?")
+                .contains("t.job_uuid = ?")
+                .contains("ORDER BY")
+                .contains("LIMIT ?");
         assertThat(sql(AdminFetchAttemptDao.class, "listStaleRunning", params))
                 .contains("status IN ('RUNNING', 'CANCELLING')")
                 .contains("COALESCE(heartbeat_at, started_at, updated_at) < ?");
         assertThat(sql(AdminFetchAttemptDao.class, "listStalePending", params))
-                .contains("status = 'PENDING'").contains("created_at < ?");
+                .contains("status = 'PENDING'")
+                .contains("dispatched_at IS NOT NULL")
+                .contains("dispatched_at < ?");
         assertThat(sql(AdminFetchAttemptDao.class, "listActiveByTaskUuid", params))
                 .contains("status IN ('PENDING', 'RUNNING', 'CANCELLING')");
         assertThat(sql(AdminFetchAttemptDao.class, "listByJobUuidAndStatuses", params))
@@ -332,6 +396,17 @@ class AdminFetchControlDaoBindingTest {
                 .contains("job_uuid = ?").contains("event_type = ?").contains("LIMIT 1");
         assertThat(sql(AdminFetchTaskEventDao.class, "deleteByJobUuid", params))
                 .contains("WHERE job_uuid = ?");
+        Map<String, Object> rejection = new HashMap<>();
+        rejection.put("taskUuid", "task-1");
+        rejection.put("attemptUuid", "attempt-1");
+        rejection.put("reportType", "result");
+        rejection.put("reason", "lease_expired");
+        assertThat(sql(AdminFetchTaskEventDao.class, "countRejectionEvent", rejection))
+                .contains("COUNT(*)")
+                .contains("event_type = 'ATTEMPT_RESULT'")
+                .contains("payload->>'attemptUuid' = ?")
+                .contains("payload->>'reportType' = ?")
+                .contains("payload->>'reason' = ?");
 
         Map<String, Object> idem = new HashMap<>();
         idem.put("operatorId", "admin");
@@ -351,6 +426,19 @@ class AdminFetchControlDaoBindingTest {
                 .contains("DELETE FROM alphafrog_admin_idempotency WHERE id = ?");
         assertThat(sql(AdminIdempotencyDao.class, "findById", idem))
                 .contains("WHERE id = ? LIMIT 1");
+        // 阻塞项 4：残留 PROCESSING 占位记录的运维清理语句
+        Map<String, Object> cleanup = new HashMap<>();
+        cleanup.put("cutoff", OffsetDateTime.now());
+        assertThat(sql(AdminIdempotencyDao.class, "deleteStaleProcessing", cleanup))
+                .contains("DELETE FROM alphafrog_admin_idempotency")
+                .contains("status = 'PROCESSING'")
+                .contains("updated_at < ?");
+        // 阻塞项 4/6：两个命名空间的事务级咨询锁
+        Map<String, Object> lock = new HashMap<>();
+        lock.put("namespace", 1);
+        lock.put("key", 2);
+        assertThat(sql(FetchAdvisoryLockDao.class, "acquireXactLock", lock))
+                .contains("pg_advisory_xact_lock(?, ?)");
     }
 
     // ==================== 辅助方法 ====================
@@ -361,7 +449,8 @@ class AdminFetchControlDaoBindingTest {
                 AdminFetchTaskDao.class,
                 AdminFetchAttemptDao.class,
                 AdminFetchTaskEventDao.class,
-                AdminIdempotencyDao.class);
+                AdminIdempotencyDao.class,
+                FetchAdvisoryLockDao.class);
     }
 
     private String sql(Class<?> mapper, String methodName, Map<String, Object> params) {

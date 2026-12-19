@@ -39,7 +39,6 @@ public class FetchLeaseRecoveryJob {
 
     private final AtomicBoolean leaseRunning = new AtomicBoolean(false);
     private final AtomicBoolean pendingRunning = new AtomicBoolean(false);
-    private final AtomicBoolean pendingCompensationRunning = new AtomicBoolean(false);
     private volatile long lastLeaseRunMillis = 0L;
     private volatile long lastPendingRunMillis = 0L;
 
@@ -99,9 +98,5 @@ public class FetchLeaseRecoveryJob {
 
     public boolean isPendingScanRunning() {
         return pendingRunning.get();
-    }
-
-    public boolean isPendingCompensationRunning() {
-        return pendingCompensationRunning.get();
     }
 }

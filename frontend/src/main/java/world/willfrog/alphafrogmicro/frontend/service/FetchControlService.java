@@ -32,15 +32,21 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 管理员抓取任务控制面的核心编排服务：派发、尝试/事件状态流转、自动重试、失败阈值停止、
@@ -54,11 +60,18 @@ import java.util.concurrent.Semaphore;
  * 提交后才入队消息（{@code (task_uuid, attempt_no)} 唯一索引继续兜底防重）。</p>
  *
  * <p><b>事件写入规则（负责人 2026-12-19 硬要求）：</b>事件和带原状态条件的更新放在同一事务里；
- * 只有条件更新影响行数等于 1 才写事件；影响 0 行（迟到/重复结果）只记日志，不写事件表、不改任务与计数。</p>
+ * 只有条件更新影响行数等于 1 才写事件；影响 0 行（迟到/重复结果）默认只记日志，不写事件表、不改任务与计数。
+ * 唯一例外是「租约过期导致的拒绝」：尝试已经被租约过期扫描记为终态（message 或 error_summary 等于
+ * {@value #LEASE_EXPIRED_SUMMARY}）后，执行侧迟到的 started/结果消息会被拒绝并写一条
+ * {@code ATTEMPT_RESULT} 拒绝事件（payload 含 reportType/status=REJECTED/reason=lease_expired 等），
+ * 同任务、同尝试、同 reportType 只写一次。</p>
  *
  * <p><b>限速（负责人 2026-12-19 裁定）：</b>本版新管理员批次派发不使用旧的 rateLimitingService 令牌桶；
- * 改用批次自己的 worker_threads（并发容量，信号量）和 task_interval_ms（提交间隔）控制，
- * 完成一轮后由后台 PENDING 补偿扫描继续处理剩余 PENDING 任务，不写失败、不计失败数。</p>
+ * 改用批次自己的 worker_threads（并发容量）和 task_interval_ms（整个批次共用的最小派发间隔）控制。
+ * 每一轮派发都是非阻塞的：在事务内锁住批次行后，先检查「活跃尝试数」与「距上次派发的时间」，
+ * 额度用完立刻结束本轮，不睡眠、不等待、不改剩余任务状态、不写失败、不计失败数；
+ * 剩余任务由 fetchControlTaskScheduler 在允许的时间点触发下一轮，PENDING 补偿扫描和到期重试
+ * 共用同一套额度检查，并作为进程重启/漏触发时的兜底。</p>
  */
 @Service
 @Slf4j
@@ -68,11 +81,17 @@ public class FetchControlService {
     public static final String STOP_REASON_FAILURE_THRESHOLD = "FAILURE_THRESHOLD";
     public static final String STOP_TRIGGER_CONSECUTIVE = "CONSECUTIVE";
     public static final String STOP_TRIGGER_TOTAL = "TOTAL";
+    /** 租约过期扫描写入尝试 message / error_summary 的固定文案，也用于识别租约过期后的迟到消息。 */
+    public static final String LEASE_EXPIRED_SUMMARY = "心跳超时，租约过期";
+    public static final String REJECTION_REASON_LEASE_EXPIRED = "lease_expired";
+    public static final String REJECTION_REPORT_TYPE_STARTED = "started";
+    public static final String REJECTION_REPORT_TYPE_RESULT = "result";
 
     private static final int DISPATCH_BATCH_SIZE = 200;
     private static final int RETRY_SCAN_LIMIT = 200;
     private static final int RECOVERY_SCAN_LIMIT = 200;
     private static final int RECOVERY_JOB_SCAN_LIMIT = 50;
+    private static final long MIN_QUOTA_POLL_DELAY_MS = 1000L;
     private static final ZoneId ZONE_SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final int DEFAULT_TRADE_CALENDAR_LIMIT = 5000;
 
@@ -95,6 +114,14 @@ public class FetchControlService {
     private final Executor fetchJobDispatchExecutor;
     private final Executor fetchControlCoordinatorExecutor;
     private final ThreadPoolTaskScheduler fetchControlTaskScheduler;
+
+    /** 每个批次一把进程内互斥锁，防止同一进程里两个派发轮次同时跑。 */
+    private final ConcurrentHashMap<String, ReentrantLock> dispatchRoundLocks = new ConcurrentHashMap<>();
+    /** 某批次已有一个轮次在跑、又被请求再跑一轮时记一个标记，当前轮次结束后立刻补跑。 */
+    private final ConcurrentHashMap<String, AtomicBoolean> dispatchRerunFlags = new ConcurrentHashMap<>();
+    /** 待触发的下一轮派发任务（按批次去重，避免同一批次堆积大量重复调度任务）。 */
+    private final Object dispatchScheduleMonitor = new Object();
+    private final Map<String, ScheduledDispatchRound> scheduledDispatchRounds = new HashMap<>();
 
     @DubboReference
     private DomesticTradeCalendarFetchService domesticTradeCalendarFetchService;
@@ -156,12 +183,114 @@ public class FetchControlService {
         }
     }
 
+    /** 事务提交后才更新内存状态服务的一条待办记录。 */
+    private record MemoryStatusUpdate(String taskUuid, String taskName, Integer taskSubType,
+                                      String status, Integer fetchedItemsCount, String message) {
+    }
+
+    private void applyMemoryStatusUpdates(List<MemoryStatusUpdate> updates) {
+        if (updates == null || updates.isEmpty()) {
+            return;
+        }
+        for (MemoryStatusUpdate u : updates) {
+            fetchTaskStatusService.updateStatus(u.taskUuid(), u.taskName(), u.taskSubType(),
+                    u.status(), u.fetchedItemsCount(), u.message());
+        }
+    }
+
+    /**
+     * 尝试是否已被租约过期扫描记为终态（普通取消/失败的终态不算）。
+     */
+    static boolean isLeaseExpiredTerminalAttempt(AdminFetchAttempt attempt) {
+        if (attempt == null || !FetchStatuses.isTerminalTaskStatus(attempt.getStatus())) {
+            return false;
+        }
+        return LEASE_EXPIRED_SUMMARY.equals(attempt.getMessage())
+                || LEASE_EXPIRED_SUMMARY.equals(attempt.getErrorSummary());
+    }
+
+    /**
+     * 在已经锁住批次/任务行的事务里，处理租约过期后迟到的 started/结果消息。
+     *
+     * <p>只有尝试已经是租约过期终态（message 或 error_summary 等于固定文案
+     * {@value #LEASE_EXPIRED_SUMMARY}）才写拒绝事件；普通迟到/重复消息不写。
+     * 事件沿用 {@code ATTEMPT_RESULT}，payload 包含 reportType（started/result）、status=REJECTED、
+     * reason=lease_expired、attemptUuid、attemptNo、attemptStatus、rejectedAt 等字段。
+     * 同任务、同尝试、同 reportType、同 reason 已有事件时不再重复插入。</p>
+     *
+     * @return true 表示这条迟到消息属于租约过期拒绝（调用方不用再按普通迟到记录）
+     */
+    private boolean handleLateMessageForLeaseExpiredInTx(String jobUuid, String taskUuid,
+                                                         AdminFetchAttempt attempt, String reportType,
+                                                         JSONObject payload, String reportedStatus,
+                                                         OffsetDateTime now) {
+        if (!isLeaseExpiredTerminalAttempt(attempt)) {
+            return false;
+        }
+        String resolvedTaskUuid = taskUuid != null ? taskUuid : attempt.getTaskUuid();
+        String attemptUuid = attempt.getAttemptUuid();
+        if (resolvedTaskUuid == null || attemptUuid == null) {
+            log.info("租约过期迟到消息缺少任务或尝试标识，无法写拒绝事件 taskUuid={} attemptUuid={} attemptNo={} reason={}",
+                    resolvedTaskUuid, attemptUuid, attempt.getAttemptNo(), REJECTION_REASON_LEASE_EXPIRED);
+            return true;
+        }
+        String jobUuidForEvent = jobUuid != null ? jobUuid : null;
+        int existing = eventDao.countRejectionEvent(resolvedTaskUuid, attemptUuid, reportType,
+                REJECTION_REASON_LEASE_EXPIRED);
+        if (existing > 0) {
+            log.info("租约过期迟到消息的拒绝事件已存在，不重复写入 taskUuid={} attemptUuid={} attemptNo={} reason={} reportType={} attemptStatus={}",
+                    resolvedTaskUuid, attemptUuid, attempt.getAttemptNo(), REJECTION_REASON_LEASE_EXPIRED,
+                    reportType, attempt.getStatus());
+            return true;
+        }
+        Map<String, Object> rejection = new LinkedHashMap<>();
+        rejection.put("reportType", reportType);
+        rejection.put("status", "REJECTED");
+        rejection.put("reason", REJECTION_REASON_LEASE_EXPIRED);
+        rejection.put("attemptUuid", attemptUuid);
+        rejection.put("attemptNo", attempt.getAttemptNo());
+        rejection.put("attemptStatus", attempt.getStatus());
+        rejection.put("attemptMessage", attempt.getMessage());
+        rejection.put("rejectedAt", now.toString());
+        if (REJECTION_REPORT_TYPE_STARTED.equals(reportType)) {
+            if (payload != null) {
+                if (payload.get("heartbeat_at") != null) {
+                    rejection.put("heartbeatAt", payload.get("heartbeat_at"));
+                }
+                if (payload.get("lease_expires_at") != null) {
+                    rejection.put("leaseExpiresAt", payload.get("lease_expires_at"));
+                }
+                if (payload.get("event") != null) {
+                    rejection.put("event", payload.get("event"));
+                }
+            }
+        } else {
+            if (reportedStatus != null) {
+                rejection.put("reportedStatus", reportedStatus);
+            }
+            if (payload != null) {
+                if (payload.get("fetched_items_count") != null) {
+                    rejection.put("fetchedItemsCount", payload.get("fetched_items_count"));
+                }
+                if (payload.get("completion_status") != null) {
+                    rejection.put("completionStatus", payload.get("completion_status"));
+                }
+            }
+        }
+        eventRecorder.record(jobUuidForEvent, resolvedTaskUuid, attempt.getAttemptNo(),
+                FetchTaskEventType.ATTEMPT_RESULT, rejection, null);
+        log.info("租约过期后收到迟到消息，已记录拒绝事件 taskUuid={} attemptUuid={} attemptNo={} reason={} reportType={} attemptStatus={}",
+                resolvedTaskUuid, attemptUuid, attempt.getAttemptNo(), REJECTION_REASON_LEASE_EXPIRED,
+                reportType, attempt.getStatus());
+        return true;
+    }
+
     // ==================== 批次派发 ====================
 
     /**
-     * 异步启动一个批次的派发：把协调循环提交到独立的协调线程池（fetchControlCoordinatorExecutor），
-     * 协调循环再把每个任务的「认领 + 入队」提交到 fetchJobDispatchExecutor。
-     * 两个线程池分开，彻底避免旧实现在同一个线程池里等待自己提交的任务而卡死。
+     * 异步启动一个批次的派发：把一轮派发提交到独立的协调线程池（fetchControlCoordinatorExecutor）。
+     * 一轮派发内部只做「检查额度 → 认领 → 入队」，不做任何等待并发名额或睡眠的阻塞操作，
+     * 因此不会出现旧实现那种协调线程等待自己提交任务而卡死的问题。
      */
     public void dispatchJobAsync(String jobUuid, int workerThreads, int taskIntervalMs) {
         fetchControlCoordinatorExecutor.execute(() -> {
@@ -174,140 +303,472 @@ public class FetchControlService {
     }
 
     /**
-     * 批次派发协调循环（键集分页 id > afterId + 并发容量信号量 + 任务间隔）。
+     * 批次派发入口：同步执行「一轮」非阻塞派发后立即返回。
+     *
+     * <p>一轮派发的规则：</p>
+     * <ul>
+     *   <li>worker_threads 限制的是该批次已经派发出去、还没结束的尝试数（尝试状态 PENDING/RUNNING/CANCELLING）；</li>
+     *   <li>task_interval_ms 是整个批次共用的相邻两次派发最小间隔（取该批次最新一条已派发尝试的 dispatched_at 判断）；</li>
+     *   <li>名额用完或间隔未到就立刻结束本轮，不睡眠、不等待、不改剩余任务状态、不写失败、不计失败数；</li>
+     *   <li>如果因为名额或间隔提前结束，会用 fetchControlTaskScheduler 在允许的时间点安排下一轮；
+     *       尝试结束等事件也会触发下一轮，后台 PENDING 补偿扫描作为重启和兜底入口。</li>
+     * </ul>
      *
      * @param jobUuid        批次标识
      * @param workerThreads  并发容量（>=1，来自批次 execution_options 快照）
-     * @param taskIntervalMs 两次提交之间的间隔毫秒（>=0）
+     * @param taskIntervalMs 整个批次共用的最小派发间隔毫秒（>=0）
      */
     public void dispatchJob(String jobUuid, int workerThreads, int taskIntervalMs) {
-        AdminFetchJob initialJob = jobDao.getByJobUuid(jobUuid);
-        if (initialJob == null) {
-            return;
+        runDispatchRound(jobUuid, workerThreads, taskIntervalMs, "initial");
+    }
+
+    private enum ClaimStatus {
+        CLAIMED,
+        SKIPPED,
+        QUOTA_FULL,
+        INTERVAL_NOT_ELAPSED,
+        JOB_INACTIVE
+    }
+
+    private record ClaimOutcome(ClaimStatus status, ClaimedAttempt claimed, long waitMillis) {
+        static ClaimOutcome of(ClaimStatus status, long waitMillis) {
+            return new ClaimOutcome(status, null, waitMillis);
         }
-        if (!FetchStatuses.isActiveJobStatus(initialJob.getStatus())) {
-            log.info("批次状态不是 PENDING/RUNNING，跳过派发 jobUuid={} status={}", jobUuid, initialJob.getStatus());
+
+        static ClaimOutcome skipped() {
+            return new ClaimOutcome(ClaimStatus.SKIPPED, null, 0L);
+        }
+
+        static ClaimOutcome claimed(ClaimedAttempt claimed) {
+            return new ClaimOutcome(ClaimStatus.CLAIMED, claimed, 0L);
+        }
+    }
+
+    private enum DispatchStopReason {
+        DONE,
+        JOB_INACTIVE,
+        QUOTA_FULL,
+        INTERVAL_NOT_ELAPSED
+    }
+
+    private record DispatchRoundOutcome(DispatchStopReason stopReason, int dispatched, long waitMillis) {
+    }
+
+    private static final class ScheduledDispatchRound {
+        ScheduledFuture<?> future;
+        final long runAtMillis;
+
+        ScheduledDispatchRound(long runAtMillis) {
+            this.runAtMillis = runAtMillis;
+        }
+    }
+
+    /**
+     * 执行一轮派发。同一批次的多个入口（初始派发、补偿扫描、到期重试、定时补派、尝试结束触发）
+     * 全部经过这里和非阻塞的 {@link #claimCandidateTask}，共享同一份并发与间隔额度。
+     */
+    void runDispatchRound(String jobUuid, int workerThreads, int taskIntervalMs, String trigger) {
+        if (jobUuid == null || jobUuid.isBlank()) {
             return;
         }
         int concurrency = Math.max(1, workerThreads);
         int intervalMs = Math.max(0, taskIntervalMs);
-        Semaphore semaphore = new Semaphore(concurrency);
-        long afterId = 0;
+        ReentrantLock lock = dispatchRoundLocks.computeIfAbsent(jobUuid, k -> new ReentrantLock());
+        if (!lock.tryLock()) {
+            // 同一批次已有轮次在跑：记一个补跑标记，当前轮次结束后会立刻再跑一轮，避免漏掉唤醒。
+            dispatchRerunFlags.computeIfAbsent(jobUuid, k -> new AtomicBoolean(false)).set(true);
+            return;
+        }
+        try {
+            while (true) {
+                AtomicBoolean rerun = dispatchRerunFlags.get(jobUuid);
+                if (rerun != null) {
+                    rerun.set(false);
+                }
+                DispatchRoundOutcome outcome = runDispatchRoundBody(jobUuid, concurrency, intervalMs, trigger);
+                if (outcome.stopReason() == DispatchStopReason.QUOTA_FULL
+                        || outcome.stopReason() == DispatchStopReason.INTERVAL_NOT_ELAPSED) {
+                    long delayMillis = computeNextRoundDelay(outcome, intervalMs);
+                    scheduleDispatchRound(jobUuid, delayMillis, concurrency, intervalMs);
+                }
+                AtomicBoolean flag = dispatchRerunFlags.get(jobUuid);
+                if (flag == null || !flag.get()) {
+                    break;
+                }
+            }
+        } catch (Exception e) {
+            log.error("批次派发轮次异常 jobUuid={} trigger={}", jobUuid, trigger, e);
+        } finally {
+            lock.unlock();
+        }
+    }
 
+    private DispatchRoundOutcome runDispatchRoundBody(String jobUuid, int concurrency, int intervalMs, String trigger) {
+        AdminFetchJob initialJob = jobDao.getByJobUuid(jobUuid);
+        if (initialJob == null) {
+            return new DispatchRoundOutcome(DispatchStopReason.JOB_INACTIVE, 0, 0L);
+        }
+        boolean activeJob = FetchStatuses.isActiveJobStatus(initialJob.getStatus());
+        boolean terminalJob = FetchStatuses.isTerminalJobStatus(initialJob.getStatus());
+        if (!activeJob && !terminalJob) {
+            return new DispatchRoundOutcome(DispatchStopReason.JOB_INACTIVE, 0, 0L);
+        }
+        int dispatched = 0;
+
+        // 先处理人工重试已经创建、但还没派发的 PENDING 尝试（dispatched_at 为 NULL）。
+        // 它们和普通派发、到期重试共用同一份 worker_threads 并发名额与 task_interval_ms 间隔额度；
+        // 终态批次（不恢复 RUNNING）也只补派这一类人工重试尝试，不重新派发普通 PENDING 任务。
+        List<AdminFetchAttempt> pendingManualRetries;
+        try {
+            pendingManualRetries = attemptDao.listPendingUndispatchedByJobUuid(jobUuid, DISPATCH_BATCH_SIZE);
+        } catch (Exception e) {
+            log.error("查询待派发的人工重试尝试失败 jobUuid={}", jobUuid, e);
+            pendingManualRetries = null;
+        }
+        if (pendingManualRetries != null) {
+            for (AdminFetchAttempt pendingAttempt : pendingManualRetries) {
+                if (pendingAttempt == null || pendingAttempt.getAttemptUuid() == null) {
+                    continue;
+                }
+                if (pendingAttempt.getTaskUuid() != null
+                        && redisStateService.getCancelFlag(pendingAttempt.getTaskUuid()) != null) {
+                    // 任务已有取消标志：不再为它派发，交给取消流程收尾
+                    continue;
+                }
+                ClaimOutcome claim = claimExistingAttempt(jobUuid, pendingAttempt.getAttemptUuid(),
+                        concurrency, intervalMs);
+                if (claim.status() == ClaimStatus.CLAIMED && claim.claimed() != null) {
+                    executeClaimedAttempt(claim.claimed(), trigger);
+                    dispatched++;
+                    continue;
+                }
+                if (claim.status() == ClaimStatus.QUOTA_FULL) {
+                    return new DispatchRoundOutcome(DispatchStopReason.QUOTA_FULL, dispatched, claim.waitMillis());
+                }
+                if (claim.status() == ClaimStatus.INTERVAL_NOT_ELAPSED) {
+                    return new DispatchRoundOutcome(DispatchStopReason.INTERVAL_NOT_ELAPSED, dispatched, claim.waitMillis());
+                }
+                if (claim.status() == ClaimStatus.JOB_INACTIVE) {
+                    return new DispatchRoundOutcome(DispatchStopReason.JOB_INACTIVE, dispatched, 0L);
+                }
+                // SKIPPED：尝试/任务状态已变化或已被其他实例处理，继续看下一条
+            }
+        }
+        if (!activeJob) {
+            // 终态批次只补派人工重试创建的未派发尝试，不自动重试、不重算终态、不重新派发普通 PENDING 任务
+            return new DispatchRoundOutcome(DispatchStopReason.DONE, dispatched, 0L);
+        }
+
+        // 处理该批次已经到期、等待自动重试的失败尝试：和普通待派发任务共用同一份并发/间隔额度。
+        List<AdminFetchAttempt> dueRetries;
+        try {
+            dueRetries = attemptDao.listDueRetriesByJobUuid(jobUuid, OffsetDateTime.now(), RETRY_SCAN_LIMIT);
+        } catch (Exception e) {
+            log.error("查询批次到期重试尝试失败 jobUuid={}", jobUuid, e);
+            dueRetries = null;
+        }
+        if (dueRetries != null) {
+            for (AdminFetchAttempt dueAttempt : dueRetries) {
+                if (dueAttempt == null || dueAttempt.getAttemptUuid() == null || dueAttempt.getTaskUuid() == null) {
+                    continue;
+                }
+                OffsetDateTime now = OffsetDateTime.now();
+                if (redisStateService.getCancelFlag(dueAttempt.getTaskUuid()) != null) {
+                    // 已有取消标志：任务不应再重试；清掉重试标记即可（任务状态由取消流程负责）
+                    attemptDao.clearNextRetryAtIfSet(dueAttempt.getAttemptUuid(), now);
+                    continue;
+                }
+                AdminFetchTask task = taskDao.getByTaskUuid(dueAttempt.getTaskUuid());
+                if (task == null || !FetchStatuses.PENDING.equals(task.getStatus())
+                        || (task.getJobUuid() != null && !jobUuid.equals(task.getJobUuid()))) {
+                    attemptDao.clearNextRetryAtIfSet(dueAttempt.getAttemptUuid(), now);
+                    continue;
+                }
+                ClaimOutcome claim = claimCandidateTask(jobUuid, task.getTaskUuid(), "retry",
+                        concurrency, intervalMs, true, dueAttempt.getAttemptUuid());
+                if (claim.status() == ClaimStatus.CLAIMED && claim.claimed() != null) {
+                    executeClaimedAttempt(claim.claimed(), "retry");
+                    dispatched++;
+                    continue;
+                }
+                if (claim.status() == ClaimStatus.QUOTA_FULL) {
+                    return new DispatchRoundOutcome(DispatchStopReason.QUOTA_FULL, dispatched, claim.waitMillis());
+                }
+                if (claim.status() == ClaimStatus.INTERVAL_NOT_ELAPSED) {
+                    return new DispatchRoundOutcome(DispatchStopReason.INTERVAL_NOT_ELAPSED, dispatched, claim.waitMillis());
+                }
+                if (claim.status() == ClaimStatus.JOB_INACTIVE) {
+                    return new DispatchRoundOutcome(DispatchStopReason.JOB_INACTIVE, dispatched, 0L);
+                }
+                // SKIPPED：任务被别的流程处理/锁冲突，继续看下一条
+            }
+        }
+
+        // 再处理 PENDING 且没有活跃尝试、也不在等待自动重试的任务（键集分页 id > afterId，不漏不重）。
+        long afterId = 0;
         while (true) {
             List<AdminFetchTask> pendingTasks = taskDao.listPendingByJobUuidAfterId(jobUuid, afterId, DISPATCH_BATCH_SIZE);
             if (pendingTasks == null || pendingTasks.isEmpty()) {
                 break;
             }
-            List<CompletableFuture<Void>> roundFutures = new ArrayList<>();
             for (AdminFetchTask candidate : pendingTasks) {
                 if (candidate.getId() != null) {
                     afterId = Math.max(afterId, candidate.getId());
                 }
-                AdminFetchJob freshJob = jobDao.getByJobUuid(jobUuid);
-                if (freshJob == null || !FetchStatuses.isActiveJobStatus(freshJob.getStatus())) {
-                    log.info("批次在派发过程中进入非活跃状态，结束本轮派发 jobUuid={} status={}",
-                            jobUuid, freshJob == null ? "DELETED" : freshJob.getStatus());
-                    joinQuietly(roundFutures);
-                    return;
-                }
-                // 取消标志预检查：已写取消标志的任务不再为它创建新尝试（保持状态，由取消流程/扫描收尾）
                 if (redisStateService.getCancelFlag(candidate.getTaskUuid()) != null) {
+                    // 取消标志预检查：已写取消标志的任务不再为它创建新尝试
                     continue;
                 }
-                try {
-                    semaphore.acquire();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    log.info("批次派发被中断 jobUuid={}", jobUuid);
-                    joinQuietly(roundFutures);
-                    return;
+                List<AdminFetchAttempt> active = attemptDao.listActiveByTaskUuid(candidate.getTaskUuid());
+                if (active != null && !active.isEmpty()) {
+                    continue;
                 }
-                if (intervalMs > 0) {
-                    try {
-                        Thread.sleep(intervalMs);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        semaphore.release();
-                        joinQuietly(roundFutures);
+                AdminFetchAttempt latest = attemptDao.getLatestByTaskUuid(candidate.getTaskUuid());
+                if (latest != null && FetchStatuses.FAILURE.equals(latest.getStatus())
+                        && latest.getNextRetryAt() != null) {
+                    // 等待自动重试（未到期或已到期）由到期重试分支/RetryJob 负责，避免抢跑
+                    continue;
+                }
+                ClaimOutcome claim = claimCandidateTask(jobUuid, candidate.getTaskUuid(), trigger,
+                        concurrency, intervalMs, false, null);
+                if (claim.status() == ClaimStatus.CLAIMED && claim.claimed() != null) {
+                    executeClaimedAttempt(claim.claimed(), trigger);
+                    dispatched++;
+                    continue;
+                }
+                if (claim.status() == ClaimStatus.QUOTA_FULL) {
+                    return new DispatchRoundOutcome(DispatchStopReason.QUOTA_FULL, dispatched, claim.waitMillis());
+                }
+                if (claim.status() == ClaimStatus.INTERVAL_NOT_ELAPSED) {
+                    return new DispatchRoundOutcome(DispatchStopReason.INTERVAL_NOT_ELAPSED, dispatched, claim.waitMillis());
+                }
+                if (claim.status() == ClaimStatus.JOB_INACTIVE) {
+                    return new DispatchRoundOutcome(DispatchStopReason.JOB_INACTIVE, dispatched, 0L);
+                }
+            }
+        }
+        return new DispatchRoundOutcome(DispatchStopReason.DONE, dispatched, 0L);
+    }
+
+    private long computeNextRoundDelay(DispatchRoundOutcome outcome, int intervalMs) {
+        if (outcome.stopReason() == DispatchStopReason.INTERVAL_NOT_ELAPSED) {
+            return Math.max(1L, outcome.waitMillis());
+        }
+        // 名额已满：间隔还没到就等到允许派发的时间点；间隔已到则用短轮询兜底
+        //（正常情况下尝试结束时 triggerDispatchAfterAttemptTerminal 会立刻唤醒下一轮）。
+        if (intervalMs > 0 && outcome.waitMillis() > 0) {
+            return outcome.waitMillis();
+        }
+        return Math.max(MIN_QUOTA_POLL_DELAY_MS, intervalMs);
+    }
+
+    private void scheduleDispatchRound(String jobUuid, long delayMs, int workerThreads, int taskIntervalMs) {
+        if (fetchControlTaskScheduler == null) {
+            return;
+        }
+        long delay = Math.max(0L, delayMs);
+        long runAtMillis = System.currentTimeMillis() + delay;
+        synchronized (dispatchScheduleMonitor) {
+            ScheduledDispatchRound existing = scheduledDispatchRounds.get(jobUuid);
+            if (existing != null) {
+                boolean existingPending = existing.future == null || !existing.future.isDone();
+                if (existingPending) {
+                    if (existing.runAtMillis <= runAtMillis) {
+                        // 已经有更早（或同时）的下一轮在排队，不重复堆积任务
                         return;
                     }
-                }
-                final String taskUuid = candidate.getTaskUuid();
-                CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
-                    try {
-                        dispatchCandidateTask(jobUuid, taskUuid, "initial");
-                    } catch (Exception e) {
-                        log.error("派发任务失败 taskUuid={} jobUuid={}", taskUuid, jobUuid, e);
-                    } finally {
-                        semaphore.release();
+                    if (existing.future != null) {
+                        existing.future.cancel(false);
                     }
-                }, fetchJobDispatchExecutor);
-                roundFutures.add(future);
+                }
             }
-            joinQuietly(roundFutures);
+            ScheduledDispatchRound holder = new ScheduledDispatchRound(runAtMillis);
+            scheduledDispatchRounds.put(jobUuid, holder);
+            try {
+                ScheduledFuture<?> future = fetchControlTaskScheduler.schedule(() -> {
+                    synchronized (dispatchScheduleMonitor) {
+                        if (scheduledDispatchRounds.get(jobUuid) == holder) {
+                            scheduledDispatchRounds.remove(jobUuid);
+                        }
+                    }
+                    runDispatchRound(jobUuid, workerThreads, taskIntervalMs, "scheduled");
+                }, new Date(runAtMillis));
+                if (future == null) {
+                    if (scheduledDispatchRounds.get(jobUuid) == holder) {
+                        scheduledDispatchRounds.remove(jobUuid);
+                    }
+                    return;
+                }
+                holder.future = future;
+                if (future.isDone() && scheduledDispatchRounds.get(jobUuid) == holder) {
+                    scheduledDispatchRounds.remove(jobUuid);
+                }
+            } catch (Exception e) {
+                if (scheduledDispatchRounds.get(jobUuid) == holder) {
+                    scheduledDispatchRounds.remove(jobUuid);
+                }
+                log.warn("调度下一轮批次派发失败 jobUuid={} delayMs={}", jobUuid, delay, e);
+            }
         }
     }
 
-    private void joinQuietly(List<CompletableFuture<Void>> futures) {
-        if (futures == null || futures.isEmpty()) {
+    /**
+     * 某次尝试进入终态（成功、失败、取消、超时、派发失败等）后，按允许的时间点安排下一轮派发：
+     * 活跃批次及时补齐 worker_threads 容量（不需要等默认 30 秒一次的补偿扫描）；
+     * 终态批次只有在还存在人工重试创建但尚未派发的 PENDING 尝试时，才继续补派下一批人工重试尝试。
+     */
+    void triggerDispatchAfterAttemptTerminal(String jobUuid) {
+        if (jobUuid == null || jobUuid.isBlank()) {
             return;
         }
         try {
-            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+            AdminFetchJob job = jobDao.getByJobUuid(jobUuid);
+            if (job == null) {
+                return;
+            }
+            boolean activeJob = FetchStatuses.isActiveJobStatus(job.getStatus());
+            boolean terminalJob = FetchStatuses.isTerminalJobStatus(job.getStatus());
+            if (!activeJob && !terminalJob) {
+                return;
+            }
+            if (terminalJob) {
+                List<AdminFetchAttempt> pendingManualRetries =
+                        attemptDao.listPendingUndispatchedByJobUuid(jobUuid, 1);
+                if (pendingManualRetries == null || pendingManualRetries.isEmpty()) {
+                    return;
+                }
+            }
+            int workerThreads = Math.max(1, executionOptionsService.workerThreads(job));
+            int intervalMs = Math.max(0, executionOptionsService.taskIntervalMs(job));
+            long delayMillis = remainingIntervalDelay(jobUuid, intervalMs);
+            scheduleDispatchRound(jobUuid, delayMillis, workerThreads, intervalMs);
         } catch (Exception e) {
-            log.warn("等待本轮派发任务完成时出现异常（后台任务自身已捕获异常）", e);
+            log.warn("尝试结束后触发下一轮派发失败 jobUuid={}", jobUuid, e);
+        }
+    }
+
+    private long remainingIntervalDelay(String jobUuid, int intervalMs) {
+        if (intervalMs <= 0) {
+            return 0L;
+        }
+        try {
+            OffsetDateTime latestAt = attemptDao.findLatestDispatchAtByJobUuid(jobUuid);
+            if (latestAt == null) {
+                return 0L;
+            }
+            long nextAllowedMillis = latestAt.toInstant().toEpochMilli() + intervalMs;
+            long nowMillis = System.currentTimeMillis();
+            if (nextAllowedMillis <= nowMillis) {
+                return 0L;
+            }
+            return nextAllowedMillis - nowMillis + 1L;
+        } catch (Exception e) {
+            log.warn("计算下一轮派发等待时间失败 jobUuid={}，立即重试", jobUuid, e);
+            return 0L;
         }
     }
 
     /**
-     * 单任务认领 + 入队入口：在事务里用 SKIP LOCKED 锁住任务行，确认没有活跃尝试后插入 PENDING 尝试，
-     * 提交事务后再入队消息（或走 trade_calendar Dubbo 路径）。
+     * 单任务认领 + 入队入口：在事务里用 SKIP LOCKED 锁住任务行，确认没有活跃尝试、批次额度允许后
+     * 插入 PENDING 尝试，提交事务后再入队消息（或走 trade_calendar Dubbo 路径）。
      *
-     * @return 认领并已提交的尝试；未认领（任务已变化/被锁/等待重试）返回 null
+     * @return 认领并已提交的尝试；未认领（已超分批次数/间隔/任务已变化/被锁/等待重试）返回 null
      */
     public ClaimedAttempt claimAndDispatchCandidate(String jobUuid, String taskUuid, String trigger) {
-        return dispatchCandidateTask(jobUuid, taskUuid, trigger);
-    }
-
-    /**
-     * 事务内认领一条任务并创建 PENDING 尝试；提交后执行入队。
-     */
-    private ClaimedAttempt dispatchCandidateTask(String jobUuid, String taskUuid, String trigger) {
         if (taskUuid == null || taskUuid.isBlank()) {
             return null;
         }
         if (redisStateService.getCancelFlag(taskUuid) != null) {
             return null;
         }
-        ClaimedAttempt claimed;
+        int workerThreads = Integer.MAX_VALUE;
+        int intervalMs = 0;
+        if (jobUuid != null) {
+            AdminFetchJob job = jobDao.getByJobUuid(jobUuid);
+            if (job == null || !FetchStatuses.isActiveJobStatus(job.getStatus())) {
+                return null;
+            }
+            workerThreads = Math.max(1, executionOptionsService.workerThreads(job));
+            intervalMs = Math.max(0, executionOptionsService.taskIntervalMs(job));
+        }
+        ClaimOutcome outcome = claimCandidateTask(jobUuid, taskUuid, trigger, workerThreads, intervalMs, false, null);
+        if (outcome.status() != ClaimStatus.CLAIMED || outcome.claimed() == null) {
+            return null;
+        }
+        executeClaimedAttempt(outcome.claimed(), trigger);
+        return outcome.claimed();
+    }
+
+    /**
+     * 事务内认领一条任务并创建 PENDING 尝试。
+     *
+     * <p><b>并发与间隔检查放在同一个事务、并且先锁批次行（SELECT ... FOR UPDATE）：</b>
+     * 同一批次的所有认领事务（初始派发、补偿扫描、到期重试、人工重试补派，以及多实例部署时的其他进程）
+     * 都会在批次行锁上串行，后进入的事务能看到前一个已提交的新尝试/实际派发时间，所以活跃尝试数不会突破
+     * worker_threads，相邻两次派发的 dispatched_at 间隔也不会小于 task_interval_ms。
+     * 如果额度不够，这里直接返回 QUOTA_FULL / INTERVAL_NOT_ELAPSED，不修改任何任务状态。</p>
+     */
+    private ClaimOutcome claimCandidateTask(String jobUuid, String taskUuid, String trigger,
+                                            int workerThreads, int taskIntervalMs,
+                                            boolean fromDueRetry, String dueAttemptUuid) {
+        if (taskUuid == null || taskUuid.isBlank()) {
+            return ClaimOutcome.skipped();
+        }
+        int concurrency = Math.max(1, workerThreads);
+        int intervalMs = Math.max(0, taskIntervalMs);
+        ClaimOutcome outcome;
         try {
-            claimed = txTemplate.execute(status -> {
+            outcome = txTemplate.execute(status -> {
                 OffsetDateTime now = OffsetDateTime.now();
                 AdminFetchJob job = null;
                 if (jobUuid != null) {
                     job = jobDao.getByJobUuidForUpdate(jobUuid);
                     if (job == null || !FetchStatuses.isActiveJobStatus(job.getStatus())) {
-                        return null;
+                        return ClaimOutcome.of(ClaimStatus.JOB_INACTIVE, 0L);
+                    }
+                    ClaimOutcome blocked = evaluateQuotaAndInterval(jobUuid, concurrency, intervalMs, now);
+                    if (blocked != null) {
+                        return blocked;
                     }
                 }
                 // 原子认领：SELECT ... FOR UPDATE SKIP LOCKED 锁住 PENDING 任务行（已被别的派发事务锁住则跳过）
                 if (!taskClaimDao.lockPendingTaskRowSkipLocked(taskUuid)) {
-                    return null;
+                    return ClaimOutcome.skipped();
                 }
                 AdminFetchTask task = taskDao.getByTaskUuid(taskUuid);
                 if (task == null || !FetchStatuses.PENDING.equals(task.getStatus())) {
-                    return null;
+                    if (fromDueRetry && dueAttemptUuid != null) {
+                        attemptDao.clearNextRetryAtIfSet(dueAttemptUuid, now);
+                    }
+                    return ClaimOutcome.skipped();
                 }
                 List<AdminFetchAttempt> activeAttempts = attemptDao.listActiveByTaskUuid(taskUuid);
                 if (activeAttempts != null && !activeAttempts.isEmpty()) {
-                    // 已经有活跃尝试（并发派发/人工重试/补偿扫描），不重复创建
-                    return null;
+                    // 已经有活跃尝试（并发派发/人工重试/补偿扫描），不重复创建；陈旧的重试标记清掉
+                    if (fromDueRetry && dueAttemptUuid != null) {
+                        attemptDao.clearNextRetryAtIfSet(dueAttemptUuid, now);
+                    }
+                    return ClaimOutcome.skipped();
                 }
                 AdminFetchAttempt latest = attemptDao.getLatestByTaskUuid(taskUuid);
                 if (latest != null && FetchStatuses.FAILURE.equals(latest.getStatus()) && latest.getNextRetryAt() != null) {
-                    // 正在等待自动重试或已到期等待 RetryJob 处理，避免抢跑
-                    return null;
+                    if (!fromDueRetry) {
+                        // 正在等待自动重试或已到期等待 RetryJob 处理，避免抢跑
+                        return ClaimOutcome.skipped();
+                    }
+                    if (dueAttemptUuid != null && !dueAttemptUuid.equals(latest.getAttemptUuid())) {
+                        // 到期扫描给的是更旧的一次失败尝试，把陈旧标记清掉
+                        attemptDao.clearNextRetryAtIfSet(dueAttemptUuid, now);
+                        return ClaimOutcome.skipped();
+                    }
+                }
+                // 到期重试：只有真正确认要占额度并创建新尝试时才清 next_retry_at；
+                // 清空和插入新尝试在同一个事务里，任何异常回滚都会保留 next_retry_at，下一轮再来。
+                if (fromDueRetry && dueAttemptUuid != null) {
+                    int cleared = attemptDao.clearNextRetryAtIfSet(dueAttemptUuid, now);
+                    if (cleared != 1) {
+                        return ClaimOutcome.skipped();
+                    }
                 }
                 Integer maxNo = attemptDao.maxAttemptNoByTaskUuid(taskUuid);
                 int nextNo = (maxNo == null ? 0 : maxNo) + 1;
@@ -318,6 +779,8 @@ public class FetchControlService {
                 attempt.setAttemptNo(nextNo);
                 attempt.setStatus(FetchStatuses.PENDING);
                 attempt.setSuspectDefinition(false);
+                // 认领和实际派发在同一个事务/同一个入口里完成，dispatched_at 直接记为派发时间
+                attempt.setDispatchedAt(now);
                 attempt.setCreatedAt(now);
                 attempt.setUpdatedAt(now);
                 attemptDao.insert(attempt);
@@ -333,18 +796,105 @@ public class FetchControlService {
                         job.setStatus(FetchStatuses.RUNNING);
                     }
                 }
-                return new ClaimedAttempt(attempt, task, job);
+                return ClaimOutcome.claimed(new ClaimedAttempt(attempt, task, job));
             });
         } catch (org.springframework.dao.DuplicateKeyException dup) {
             // 唯一索引 (task_uuid, attempt_no) 兜底：另一个派发已为同号尝试认领成功
             log.info("创建尝试时命中唯一索引，跳过本次派发 taskUuid={}", taskUuid);
-            return null;
+            return ClaimOutcome.skipped();
         }
-        if (claimed == null) {
-            return null;
+        return outcome == null ? ClaimOutcome.skipped() : outcome;
+    }
+
+    /**
+     * 检查批次的派发额度：worker_threads 并发名额和 task_interval_ms 相邻派发最小间隔。
+     * 调用方必须已经锁住批次行（FOR UPDATE），保证并发判断在事务内串行、多实例一致。
+     *
+     * @return 额度不足或间隔未到时的 {@link ClaimOutcome}；允许继续派发时返回 null
+     */
+    private ClaimOutcome evaluateQuotaAndInterval(String jobUuid, int concurrency, int intervalMs, OffsetDateTime now) {
+        // 活跃尝试数：已经派发出去但还没结束的尝试（RUNNING/CANCELLING，以及 dispatched_at 非空的 PENDING）
+        int activeCount = attemptDao.countActiveByJobUuid(jobUuid);
+        long waitMillis = 0L;
+        if (intervalMs > 0) {
+            OffsetDateTime latestAt = attemptDao.findLatestDispatchAtByJobUuid(jobUuid);
+            if (latestAt != null) {
+                long nextAllowedMillis = latestAt.toInstant().toEpochMilli() + intervalMs;
+                long nowMillis = now.toInstant().toEpochMilli();
+                if (nextAllowedMillis > nowMillis) {
+                    // +1ms 抵消毫秒取整，保证调度器实际触发时与上次派发的间隔不小于 task_interval_ms
+                    waitMillis = nextAllowedMillis - nowMillis + 1L;
+                }
+            }
         }
-        executeClaimedAttempt(claimed, trigger);
-        return claimed;
+        if (activeCount >= concurrency) {
+            return new ClaimOutcome(ClaimStatus.QUOTA_FULL, null, waitMillis);
+        }
+        if (waitMillis > 0) {
+            return new ClaimOutcome(ClaimStatus.INTERVAL_NOT_ELAPSED, null, waitMillis);
+        }
+        return null;
+    }
+
+    /**
+     * 认领一条已经由人工重试创建好、但尚未派发的 PENDING 尝试（dispatched_at 为 NULL）。
+     *
+     * <p>与 {@link #claimCandidateTask} 使用同一套批次额度和间隔检查：先锁批次行，再检查活跃尝试数
+     * 与距上次实际派发的时间，满足条件才在同一事务里写入 dispatched_at（标记本次派发成功并记录时间），
+     * 提交后再入队消息。活跃批次和终态批次都允许认领人工重试尝试；终态批次不会被改回 RUNNING。</p>
+     */
+    private ClaimOutcome claimExistingAttempt(String jobUuid, String attemptUuid,
+                                              int workerThreads, int taskIntervalMs) {
+        if (jobUuid == null || jobUuid.isBlank() || attemptUuid == null || attemptUuid.isBlank()) {
+            return ClaimOutcome.skipped();
+        }
+        int concurrency = Math.max(1, workerThreads);
+        int intervalMs = Math.max(0, taskIntervalMs);
+        ClaimOutcome outcome = txTemplate.execute(status -> {
+            OffsetDateTime now = OffsetDateTime.now();
+            AdminFetchJob job = jobDao.getByJobUuidForUpdate(jobUuid);
+            if (job == null || (!FetchStatuses.isActiveJobStatus(job.getStatus())
+                    && !FetchStatuses.isTerminalJobStatus(job.getStatus()))) {
+                return ClaimOutcome.of(ClaimStatus.JOB_INACTIVE, 0L);
+            }
+            ClaimOutcome blocked = evaluateQuotaAndInterval(jobUuid, concurrency, intervalMs, now);
+            if (blocked != null) {
+                return blocked;
+            }
+            AdminFetchAttempt attempt = attemptDao.getByAttemptUuid(attemptUuid);
+            if (attempt == null || !FetchStatuses.PENDING.equals(attempt.getStatus())
+                    || attempt.getDispatchedAt() != null) {
+                return ClaimOutcome.skipped();
+            }
+            AdminFetchTask task = taskDao.getByTaskUuidForUpdate(attempt.getTaskUuid());
+            if (task == null || !FetchStatuses.PENDING.equals(task.getStatus())
+                    || (task.getJobUuid() != null && !jobUuid.equals(task.getJobUuid()))) {
+                return ClaimOutcome.skipped();
+            }
+            if (redisStateService.getCancelFlag(task.getTaskUuid()) != null) {
+                return ClaimOutcome.skipped();
+            }
+            // 条件更新：只有仍是 PENDING 且尚未派发时才会写入 dispatched_at；多实例并发只有一个成功
+            int marked = attemptDao.markDispatched(attemptUuid, now, now);
+            if (marked != 1) {
+                return ClaimOutcome.skipped();
+            }
+            attempt.setDispatchedAt(now);
+            attempt.setUpdatedAt(now);
+            if (FetchStatuses.PENDING.equals(job.getStatus())) {
+                int row = jobDao.markRunningIfPending(job.getJobUuid(), now);
+                if (row == 1) {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("from", FetchStatuses.PENDING);
+                    payload.put("to", FetchStatuses.RUNNING);
+                    payload.put("reason", "dispatch");
+                    eventRecorder.record(job.getJobUuid(), null, null, FetchTaskEventType.STATUS_CHANGED, payload, null);
+                    job.setStatus(FetchStatuses.RUNNING);
+                }
+            }
+            return ClaimOutcome.claimed(new ClaimedAttempt(attempt, task, job));
+        });
+        return outcome == null ? ClaimOutcome.skipped() : outcome;
     }
 
     /**
@@ -431,6 +981,8 @@ public class FetchControlService {
                 settings.getErrorSummaryMaxChars());
         String message = FetchTextSanitizer.sanitizeMessage(summary, settings.getLogMaxChars());
         AdminFetchAttempt attempt = claimed.attempt();
+        String jobUuidForTrigger = attempt.getJobUuid() != null ? attempt.getJobUuid() : claimed.task().getJobUuid();
+        List<MemoryStatusUpdate> deferredUpdates = new ArrayList<>();
         try {
             String outcome = txTemplate.execute(status -> {
                 String jobUuid = attempt.getJobUuid() != null ? attempt.getJobUuid() : claimed.task().getJobUuid();
@@ -456,13 +1008,16 @@ public class FetchControlService {
                 }
                 return applyFailureOutcomeInTx(job, task, attempt, FetchStatuses.FAILURE,
                         FetchErrorCategory.TRANSIENT_ERROR.name(), summary, message, 0,
-                        taskStatusBefore, null, true, trigger, now);
+                        taskStatusBefore, null, true, trigger, now, deferredUpdates);
             });
+            // 所有内存状态更新都在事务提交之后做
+            applyMemoryStatusUpdates(deferredUpdates);
             if (outcome != null) {
                 AdminFetchTask task = claimed.task();
                 fetchTaskStatusService.updateStatus(task.getTaskUuid(), task.getTaskName(), task.getTaskSubType(),
                         FetchStatuses.toInMemoryStatus(outcome), 0, message);
             }
+            triggerDispatchAfterAttemptTerminal(jobUuidForTrigger);
         } catch (Exception e) {
             log.error("处理派发失败状态时异常 attemptUuid={}", attempt.getAttemptUuid(), e);
         }
@@ -495,7 +1050,9 @@ public class FetchControlService {
                 if (lockedTask == null || !FetchStatuses.PENDING.equals(lockedTask.getStatus())) {
                     return false;
                 }
-                if (job != null && !FetchStatuses.isActiveJobStatus(job.getStatus())) {
+                if (job != null && !FetchStatuses.isActiveJobStatus(job.getStatus())
+                        && !FetchStatuses.isTerminalJobStatus(job.getStatus())) {
+                    // 活跃批次和终态批次（人工重试）都允许开始执行；仅拒绝 CANCELLING 等中间状态
                     return false;
                 }
                 int startedRows = attemptDao.markStarted(attemptUuid, now, now);
@@ -874,7 +1431,8 @@ public class FetchControlService {
         }
         AdminFetchAttempt attempt = attemptDao.getByAttemptUuid(attemptUuid);
         if (attempt == null) {
-            log.info("迟到/未知的开始消息：尝试不存在 attemptUuid={}", attemptUuid);
+            log.info("迟到/未知的开始消息：尝试不存在 taskUuid={} attemptUuid={} attemptNo={} reason={}",
+                    null, attemptUuid, null, "attempt_not_found");
             return;
         }
         String taskUuid = attempt.getTaskUuid();
@@ -901,24 +1459,31 @@ public class FetchControlService {
             // 然后再发 started 消息；因此这里读到 RUNNING 是正常路径，不能用「markStarted 必须影响 1 行」来判定。
             AdminFetchAttempt freshAttempt = attemptDao.getByAttemptUuid(attemptUuid);
             if (freshAttempt == null) {
-                log.info("迟到/重复的开始消息：尝试不存在，忽略 attemptUuid={}", attemptUuid);
+                log.info("迟到/重复的开始消息：尝试不存在，忽略 taskUuid={} attemptUuid={} attemptNo={} reason={}",
+                        taskUuid, attemptUuid, null, "attempt_not_found");
                 return false;
             }
             String attemptStatus = freshAttempt.getStatus();
             if (FetchStatuses.PENDING.equals(attemptStatus)) {
                 int rows = attemptDao.markStarted(attemptUuid, now, now);
                 if (rows != 1) {
-                    log.info("迟到/重复的开始消息：尝试已不是 PENDING，忽略 attemptUuid={} taskUuid={}", attemptUuid, taskUuid);
+                    log.info("迟到/重复的开始消息：尝试已不是 PENDING，忽略 taskUuid={} attemptUuid={} attemptNo={} reason={}",
+                            taskUuid, attemptUuid, freshAttempt.getAttemptNo(), "attempt_status_changed");
                     return false;
                 }
             } else if (!FetchStatuses.RUNNING.equals(attemptStatus)) {
-                // 尝试已进入 CANCELLING 或终态（已取消/超时/换新）：迟到开始消息，忽略，不写事件
-                log.info("迟到开始消息：尝试状态已不是 PENDING/RUNNING（{}），忽略 attemptUuid={} taskUuid={}",
-                        attemptStatus, attemptUuid, taskUuid);
+                // 尝试已进入终态（取消、超时、租约过期）或 CANCELLING：迟到开始消息，忽略状态更新。
+                // 其中「租约过期导致的终态」是事件写入规则的例外：写一条 ATTEMPT_RESULT 拒绝事件（同尝试同 reportType 只写一次）。
+                if (!handleLateMessageForLeaseExpiredInTx(jobUuid, taskUuid, freshAttempt,
+                        REJECTION_REPORT_TYPE_STARTED, payload, null, now)) {
+                    log.info("迟到开始消息：尝试状态已不是 PENDING/RUNNING（{}），忽略 taskUuid={} attemptUuid={} attemptNo={} reason={}",
+                            attemptStatus, taskUuid, attemptUuid, freshAttempt.getAttemptNo(), "attempt_not_running");
+                }
                 return false;
             }
             if (task == null) {
-                log.info("开始消息对应任务不存在，忽略 attemptUuid={} taskUuid={}", attemptUuid, taskUuid);
+                log.info("开始消息对应任务不存在，忽略 taskUuid={} attemptUuid={} attemptNo={} reason={}",
+                        taskUuid, attemptUuid, freshAttempt.getAttemptNo(), "task_not_found");
                 return false;
             }
             if (heartbeatAtMillis != null) {
@@ -928,7 +1493,8 @@ public class FetchControlService {
             // 重复的 started 消息或任务已终态时影响 0 行，只记日志。
             int taskRows = taskDao.markRunningIfPending(task.getTaskUuid(), now);
             if (taskRows != 1) {
-                log.info("迟到/重复的开始消息：任务已不是 PENDING，忽略 attemptUuid={} taskUuid={}", attemptUuid, taskUuid);
+                log.info("迟到/重复的开始消息：任务已不是 PENDING，忽略 taskUuid={} attemptUuid={} attemptNo={} reason={}",
+                        taskUuid, attemptUuid, freshAttempt.getAttemptNo(), "task_not_pending");
                 return false;
             }
             Map<String, Object> sc = new LinkedHashMap<>();
@@ -1060,6 +1626,7 @@ public class FetchControlService {
         String snapshotJobUuid = attemptSnapshot.getJobUuid();
         String taskNameFromPayload = payload.getString("task_name");
         Integer taskSubTypeFromPayload = payload.getInteger("task_sub_type");
+        List<MemoryStatusUpdate> deferredUpdates = new ArrayList<>();
 
         String inMemoryStatus = txTemplate.execute(status -> {
             OffsetDateTime now = OffsetDateTime.now();
@@ -1081,8 +1648,8 @@ public class FetchControlService {
                         finalRequestParamsSummary, finalUpstreamCode, finalUpstreamMessage, finalOccurredAt,
                         finalSuspectDefinition, now, now, FetchStatuses.NON_TERMINAL);
                 if (rows != 1) {
-                    log.info("迟到/重复结果：尝试状态已变化，丢弃 attemptUuid={} reportedStatus={}", attemptUuid, reportedStatus);
-                    return null;
+                    return handleLateAttemptResultInTx(jobUuid, taskUuid, attemptUuid, attemptSnapshot,
+                            reportedStatus, payload, now);
                 }
                 Map<String, Object> resultPayload = new LinkedHashMap<>();
                 resultPayload.put("status", FetchStatuses.CANCELLED);
@@ -1123,8 +1690,8 @@ public class FetchControlService {
                             finalMessage, finalCompletion, null, null, null, null, null, null, null,
                             null, null, now, now, FetchStatuses.NON_TERMINAL);
                     if (rows != 1) {
-                        log.info("迟到/重复结果：尝试状态已变化，丢弃 attemptUuid={} reportedStatus=SUCCESS", attemptUuid);
-                        return null;
+                        return handleLateAttemptResultInTx(jobUuid, taskUuid, attemptUuid, attemptSnapshot,
+                                reportedStatus, payload, now);
                     }
                     Map<String, Object> resultPayload = new LinkedHashMap<>();
                     resultPayload.put("status", FetchStatuses.SUCCESS);
@@ -1168,8 +1735,8 @@ public class FetchControlService {
                             finalRequestParamsSummary, finalUpstreamCode, finalUpstreamMessage, finalOccurredAt,
                             finalSuspectDefinition, now, now, FetchStatuses.NON_TERMINAL);
                     if (rows != 1) {
-                        log.info("迟到/重复结果：尝试状态已变化，丢弃 attemptUuid={} reportedStatus=CANCELLED", attemptUuid);
-                        return null;
+                        return handleLateAttemptResultInTx(jobUuid, taskUuid, attemptUuid, attemptSnapshot,
+                                reportedStatus, payload, now);
                     }
                     Map<String, Object> resultPayload = new LinkedHashMap<>();
                     resultPayload.put("status", FetchStatuses.CANCELLED);
@@ -1210,8 +1777,8 @@ public class FetchControlService {
                             finalRequestParamsSummary, finalUpstreamCode, finalUpstreamMessage, finalOccurredAt,
                             finalSuspectDefinition, now, now, FetchStatuses.NON_TERMINAL);
                     if (rows != 1) {
-                        log.info("迟到/重复结果：尝试状态已变化，丢弃 attemptUuid={} reportedStatus={}", attemptUuid, reportedStatus);
-                        return null;
+                        return handleLateAttemptResultInTx(jobUuid, taskUuid, attemptUuid, attemptSnapshot,
+                                reportedStatus, payload, now);
                     }
                     Map<String, Object> resultPayload = new LinkedHashMap<>();
                     resultPayload.put("status", reportedStatus);
@@ -1232,11 +1799,13 @@ public class FetchControlService {
                     }
                     return applyFailureOutcomeInTx(job, task, attemptSnapshot, reportedStatus,
                             finalCategory, finalErrorSummary, finalMessage, finalFetched,
-                            taskStatusBefore, finalLimitDetail, true, "result_message", now);
+                            taskStatusBefore, finalLimitDetail, true, "result_message", now, deferredUpdates);
                 }
             }
         });
 
+        // 所有内存状态更新都在事务提交之后执行
+        applyMemoryStatusUpdates(deferredUpdates);
         if (inMemoryStatus != null) {
             AdminFetchTask t = taskDao.getByTaskUuid(taskUuid);
             String taskName = taskNameFromPayload != null ? taskNameFromPayload : (t != null ? t.getTaskName() : null);
@@ -1244,11 +1813,38 @@ public class FetchControlService {
             fetchTaskStatusService.updateStatus(taskUuid, taskName, subType,
                     FetchStatuses.toInMemoryStatus(inMemoryStatus), finalFetched, finalMessage);
         }
+        if (inMemoryStatus != null) {
+            // 一次尝试已结束（无论成功/失败/取消），若批次仍有名额且间隔已到，立刻补派下一轮。
+            AdminFetchTask t = taskDao.getByTaskUuid(taskUuid);
+            String jobUuidForTrigger = snapshotJobUuid != null ? snapshotJobUuid : (t != null ? t.getJobUuid() : null);
+            triggerDispatchAfterAttemptTerminal(jobUuidForTrigger);
+        }
     }
 
     /**
      * 旧 v1 结果消息（没有 attempt_uuid）兼容分支：按 taskUuid 条件更新任务；事件 job_uuid 允许为 null。
      */
+    /**
+     * 迟到结果（尝试条件更新影响 0 行）的统一处理：
+     * 如果尝试是因为租约过期被标成终态，写一条拒绝事件（同任务/同尝试/同 reportType 只写一次）；
+     * 普通迟到/重复结果只记日志（带 taskUuid、attemptUuid、attemptNo、reason 四个字段），不写事件。
+     */
+    private String handleLateAttemptResultInTx(String jobUuid, String taskUuid, String attemptUuid,
+                                               AdminFetchAttempt attemptSnapshot, String reportedStatus,
+                                               JSONObject payload, OffsetDateTime now) {
+        AdminFetchAttempt fresh = attemptDao.getByAttemptUuid(attemptUuid);
+        AdminFetchAttempt effective = fresh != null ? fresh : attemptSnapshot;
+        if (handleLateMessageForLeaseExpiredInTx(jobUuid, taskUuid, effective, REJECTION_REPORT_TYPE_RESULT,
+                payload, reportedStatus, now)) {
+            return null;
+        }
+        log.info("迟到/重复结果：尝试状态已变化，丢弃 taskUuid={} attemptUuid={} attemptNo={} reportedStatus={} reason={}",
+                taskUuid, attemptUuid,
+                effective != null ? effective.getAttemptNo() : null,
+                reportedStatus, "late_or_duplicate");
+        return null;
+    }
+
     private void handleLegacyResult(JSONObject payload) {
         String taskUuid = payload.getString("task_uuid");
         if (taskUuid == null || taskUuid.isBlank()) {
@@ -1368,7 +1964,8 @@ public class FetchControlService {
                                            String attemptStatus, String errorCategory, String errorSummary,
                                            String message, Integer fetched, String taskStatusBefore,
                                            Map<String, Object> limitDetail, boolean writeFailureEvent,
-                                           String trigger, OffsetDateTime now) {
+                                           String trigger, OffsetDateTime now,
+                                           List<MemoryStatusUpdate> deferredUpdates) {
         AdminFetchSettings settings = adminFetchConfig.current();
         String jobUuid = job != null ? job.getJobUuid()
                 : (attempt.getJobUuid() != null ? attempt.getJobUuid() : task.getJobUuid());
@@ -1453,7 +2050,7 @@ public class FetchControlService {
         sc.put("to", attemptStatus);
         eventRecorder.record(jobUuid, taskUuid, attempt.getAttemptNo(), FetchTaskEventType.STATUS_CHANGED, sc, null);
         if (job != null) {
-            onFinalTaskFailureInTx(job, attempt, errorSummary, message, now);
+            onFinalTaskFailureInTx(job, attempt, errorSummary, message, now, deferredUpdates);
         }
         if (jobUuid != null) {
             counterService.refreshJobCountersInTx(jobUuid);
@@ -1465,6 +2062,11 @@ public class FetchControlService {
     /**
      * 自动重试判定（纯函数，便于单测）：只有结果为 FAILURE、错误分类为 TRANSIENT_ERROR、
      * attempt_no <= retry_max_attempts、任务仍在 PENDING/RUNNING、批次仍活跃（或没有批次）时才自动重试。
+     *
+     * <p><b>终态批次人工重试的既定行为：</b>终态批次（SUCCESS/FAILURE/PARTIAL_SUCCESS/CANCELLED/TIMEOUT）
+     * 即使还有剩余自动重试次数，人工重试出来的新尝试再次遇到瞬时错误也会直接进入最终失败，
+     * 不会自动重试。原因是终态批次不允许被改回 RUNNING，也不应该由后台扫描自动继续重试；
+     * 需要再次重试时由管理员显式调用人工重试接口。</p>
      */
     public static boolean shouldAutoRetry(String attemptStatus, String errorCategory, Integer attemptNo,
                                           int retryMaxAttempts, String taskStatusBefore, String jobStatusOrNull) {
@@ -1504,11 +2106,14 @@ public class FetchControlService {
      * 失败计数与阈值停止（调用方已在事务里锁住批次行）。
      */
     private void onFinalTaskFailureInTx(AdminFetchJob job, AdminFetchAttempt failingAttempt,
-                                        String errorSummary, String message, OffsetDateTime now) {
+                                        String errorSummary, String message, OffsetDateTime now,
+                                        List<MemoryStatusUpdate> deferredUpdates) {
         if (job == null) {
             return;
         }
         String jobUuid = job.getJobUuid();
+        // SQL 层用 status IN ('PENDING','RUNNING','CANCELLING') 保护：终态批次人工重试再次失败时
+        // incrementFailureCounters 影响 0 行，这里直接返回，不改终态批次的失败计数/状态/停止字段。
         int incremented = jobDao.incrementFailureCounters(jobUuid, now);
         if (incremented != 1) {
             return;
@@ -1538,7 +2143,7 @@ public class FetchControlService {
             lastSummary = FetchTextSanitizer.sanitize(message, settings.getErrorSummaryMaxChars());
         }
         requestStopForFailureThresholdInTx(fresh, stopTrigger, consecutive, total, firstSummary, lastSummary,
-                settings, failingAttempt, now);
+                settings, failingAttempt, now, deferredUpdates);
     }
 
     /**
@@ -1549,7 +2154,7 @@ public class FetchControlService {
     private void requestStopForFailureThresholdInTx(AdminFetchJob job, String stopTrigger, int consecutive, int total,
                                                     String firstErrorSummary, String lastErrorSummary,
                                                     AdminFetchSettings settings, AdminFetchAttempt failingAttempt,
-                                                    OffsetDateTime now) {
+                                                    OffsetDateTime now, List<MemoryStatusUpdate> deferredUpdates) {
         String jobUuid = job.getJobUuid();
         int updated = jobDao.markStoppedByFailureThreshold(jobUuid, stopTrigger, consecutive, total, now, now);
         if (updated != 1) {
@@ -1611,7 +2216,10 @@ public class FetchControlService {
                 eventRecorder.record(jobUuid, pt.getTaskUuid(),
                         latest != null ? latest.getAttemptNo() : null,
                         FetchTaskEventType.STATUS_CHANGED, sc, null);
-                fetchTaskStatusService.updateStatus(pt.getTaskUuid(), pt.getTaskName(), pt.getTaskSubType(), "cancelled", null, stopMessage);
+                if (deferredUpdates != null) {
+                    deferredUpdates.add(new MemoryStatusUpdate(pt.getTaskUuid(), pt.getTaskName(), pt.getTaskSubType(),
+                            "cancelled", null, stopMessage));
+                }
             }
         }
 
@@ -1636,7 +2244,10 @@ public class FetchControlService {
                 eventRecorder.record(jobUuid, rt.getTaskUuid(),
                         latest != null ? latest.getAttemptNo() : null,
                         FetchTaskEventType.STATUS_CHANGED, sc, null);
-                fetchTaskStatusService.updateStatus(rt.getTaskUuid(), rt.getTaskName(), rt.getTaskSubType(), "cancelling", null, stopMessage);
+                if (deferredUpdates != null) {
+                    deferredUpdates.add(new MemoryStatusUpdate(rt.getTaskUuid(), rt.getTaskName(), rt.getTaskSubType(),
+                            "cancelling", null, stopMessage));
+                }
             }
         }
     }
@@ -1678,10 +2289,16 @@ public class FetchControlService {
         }
         final String finalMode = mode;
         final String finalReason = reason;
-        return txTemplate.execute(status -> cancelJobInTx(jobUuid, finalMode, finalReason, actor));
+        List<MemoryStatusUpdate> deferredUpdates = new ArrayList<>();
+        Map<String, Object> result = txTemplate.execute(status ->
+                cancelJobInTx(jobUuid, finalMode, finalReason, actor, deferredUpdates));
+        // 只有事务提交成功后，才把任务状态写入内存状态服务
+        applyMemoryStatusUpdates(deferredUpdates);
+        return result;
     }
 
-    private Map<String, Object> cancelJobInTx(String jobUuid, String mode, String reason, String actor) {
+    private Map<String, Object> cancelJobInTx(String jobUuid, String mode, String reason, String actor,
+                                              List<MemoryStatusUpdate> deferredUpdates) {
         OffsetDateTime now = OffsetDateTime.now();
         AdminFetchJob job = jobDao.getByJobUuidForUpdate(jobUuid);
         if (job == null) {
@@ -1712,11 +2329,11 @@ public class FetchControlService {
                     for (AdminFetchTask task : eligible) {
                         redisStateService.setCancelFlag(task.getTaskUuid(), FetchRedisStateService.MODE_FORCE);
                         if (FetchStatuses.PENDING.equals(task.getStatus())) {
-                            if (cancelPendingTaskInTx(task, FetchRedisStateService.MODE_FORCE, defaultCancelMessage(safeReason, false), actor, now)) {
+                            if (cancelPendingTaskInTx(task, FetchRedisStateService.MODE_FORCE, defaultCancelMessage(safeReason, false), actor, now, deferredUpdates)) {
                                 cancelled++;
                             }
                         } else if (FetchStatuses.RUNNING.equals(task.getStatus())) {
-                            if (forceCancelRunningTaskInTx(task, safeReason, actor, now)) {
+                            if (forceCancelRunningTaskInTx(task, safeReason, actor, now, deferredUpdates)) {
                                 cancelled++;
                             }
                         }
@@ -1769,16 +2386,16 @@ public class FetchControlService {
             }
             for (AdminFetchTask task : eligible) {
                 if (FetchStatuses.PENDING.equals(task.getStatus())) {
-                    if (cancelPendingTaskInTx(task, mode, defaultCancelMessage(safeReason, false), actor, now)) {
+                    if (cancelPendingTaskInTx(task, mode, defaultCancelMessage(safeReason, false), actor, now, deferredUpdates)) {
                         cancelledTasks++;
                     }
                 } else if (FetchStatuses.RUNNING.equals(task.getStatus())) {
                     if (FetchRedisStateService.MODE_FORCE.equals(mode)) {
-                        if (forceCancelRunningTaskInTx(task, safeReason, actor, now)) {
+                        if (forceCancelRunningTaskInTx(task, safeReason, actor, now, deferredUpdates)) {
                             cancelledTasks++;
                         }
                     } else {
-                        if (gracefulCancelRunningTaskInTx(task, actor, now)) {
+                        if (gracefulCancelRunningTaskInTx(task, actor, now, deferredUpdates)) {
                             cancelledTasks++;
                         }
                     }
@@ -1812,7 +2429,8 @@ public class FetchControlService {
         return force ? "Force cancelled by admin" : "Cancelled by admin";
     }
 
-    private boolean cancelPendingTaskInTx(AdminFetchTask task, String mode, String message, String actor, OffsetDateTime now) {
+    private boolean cancelPendingTaskInTx(AdminFetchTask task, String mode, String message, String actor, OffsetDateTime now,
+                                          List<MemoryStatusUpdate> deferredUpdates) {
         String jobUuid = task.getJobUuid();
         int rows = taskDao.updateTerminalStatus(task.getTaskUuid(), FetchStatuses.CANCELLED,
                 task.getFetchedItemsCount() != null ? task.getFetchedItemsCount() : 0,
@@ -1841,11 +2459,15 @@ public class FetchControlService {
         sc.put("from", FetchStatuses.PENDING);
         sc.put("to", FetchStatuses.CANCELLED);
         eventRecorder.record(jobUuid, task.getTaskUuid(), attemptNo, FetchTaskEventType.STATUS_CHANGED, sc, actor);
-        fetchTaskStatusService.updateStatus(task.getTaskUuid(), task.getTaskName(), task.getTaskSubType(), "cancelled", null, message);
+        if (deferredUpdates != null) {
+            deferredUpdates.add(new MemoryStatusUpdate(task.getTaskUuid(), task.getTaskName(), task.getTaskSubType(),
+                    "cancelled", null, message));
+        }
         return true;
     }
 
-    private boolean gracefulCancelRunningTaskInTx(AdminFetchTask task, String actor, OffsetDateTime now) {
+    private boolean gracefulCancelRunningTaskInTx(AdminFetchTask task, String actor, OffsetDateTime now,
+                                                  List<MemoryStatusUpdate> deferredUpdates) {
         String jobUuid = task.getJobUuid();
         int rows = taskDao.updateStatusConditional(task.getTaskUuid(), FetchStatuses.CANCELLING, now,
                 List.of(FetchStatuses.RUNNING));
@@ -1864,11 +2486,15 @@ public class FetchControlService {
         sc.put("mode", FetchRedisStateService.MODE_GRACEFUL);
         sc.put("actor", actor);
         eventRecorder.record(jobUuid, task.getTaskUuid(), attemptNo, FetchTaskEventType.STATUS_CHANGED, sc, actor);
-        fetchTaskStatusService.updateStatus(task.getTaskUuid(), task.getTaskName(), task.getTaskSubType(), "cancelling", null, null);
+        if (deferredUpdates != null) {
+            deferredUpdates.add(new MemoryStatusUpdate(task.getTaskUuid(), task.getTaskName(), task.getTaskSubType(),
+                    "cancelling", null, null));
+        }
         return true;
     }
 
-    private boolean forceCancelRunningTaskInTx(AdminFetchTask task, String safeReason, String actor, OffsetDateTime now) {
+    private boolean forceCancelRunningTaskInTx(AdminFetchTask task, String safeReason, String actor, OffsetDateTime now,
+                                               List<MemoryStatusUpdate> deferredUpdates) {
         String jobUuid = task.getJobUuid();
         String oldStatus = task.getStatus();
         String message = defaultCancelMessage(safeReason, true);
@@ -1899,7 +2525,10 @@ public class FetchControlService {
         sc.put("to", FetchStatuses.CANCELLED);
         sc.put("mode", FetchRedisStateService.MODE_FORCE);
         eventRecorder.record(jobUuid, task.getTaskUuid(), attemptNo, FetchTaskEventType.STATUS_CHANGED, sc, actor);
-        fetchTaskStatusService.updateStatus(task.getTaskUuid(), task.getTaskName(), task.getTaskSubType(), "cancelled", null, message);
+        if (deferredUpdates != null) {
+            deferredUpdates.add(new MemoryStatusUpdate(task.getTaskUuid(), task.getTaskName(), task.getTaskSubType(),
+                    "cancelled", null, message));
+        }
         return true;
     }
 
@@ -2044,29 +2673,15 @@ public class FetchControlService {
             return rejectedRetry(sourceTaskUuid, "当前状态不允许重试: " + status);
         }
 
-        String jobStatusBefore = job != null ? job.getStatus() : null;
-        if (job != null && FetchStatuses.isTerminalJobStatus(jobStatusBefore)) {
-            // 待确认设计点（impl-contract.md §4.5 与 §9）：人工重试终态批次的失败任务时，把批次恢复为 RUNNING，
-            // 清空 finished_at 与 stop/cancel 字段，让计数刷新重新生效；若后续裁定不允许，删掉这一段即可。
-            int reactivated = jobDao.reactivateJob(jobUuid, now);
-            if (reactivated == 1) {
-                Map<String, Object> jobSc = new LinkedHashMap<>();
-                jobSc.put("from", jobStatusBefore);
-                jobSc.put("to", FetchStatuses.RUNNING);
-                jobSc.put("reason", "manual_retry");
-                jobSc.put("actor", operator);
-                eventRecorder.record(jobUuid, null, null, FetchTaskEventType.STATUS_CHANGED, jobSc, operator);
-                job.setStatus(FetchStatuses.RUNNING);
-            } else {
-                log.warn("人工重试恢复终态批次为 RUNNING 影响 0 行 jobUuid={} status={}", jobUuid, jobStatusBefore);
-            }
-        }
-
+        // 负责人 2026-12-19 裁定：不批准终态批次恢复为 RUNNING。
+        // 批次保持原终态与完成/停止/取消字段，人工重试只在这条任务下创建新尝试，
+        // 计数刷新由 AdminFetchJobCounterService 的终态分支只更新计数字段完成。
         Integer maxNo = attemptDao.maxAttemptNoByTaskUuid(sourceTaskUuid);
         int nextNo = (maxNo == null ? 0 : maxNo) + 1;
         String attemptUuid = UUID.randomUUID().toString();
 
-        int taskRows = taskDao.updateStatusConditional(sourceTaskUuid, FetchStatuses.PENDING, now, List.of(status));
+        // 任务改回 PENDING 时必须清掉上一次执行留下的 finished_at，否则页面上重试中的任务仍显示旧的结束时间
+        int taskRows = taskDao.updateStatusAndClearFinishedAt(sourceTaskUuid, FetchStatuses.PENDING, now, List.of(status));
         if (taskRows != 1) {
             return rejectedRetry(sourceTaskUuid, "任务状态已变化，重试失败");
         }
@@ -2077,6 +2692,9 @@ public class FetchControlService {
         attempt.setAttemptNo(nextNo);
         attempt.setStatus(FetchStatuses.PENDING);
         attempt.setSuspectDefinition(false);
+        // 人工重试先创建 PENDING 尝试，但此时还没拿到批次并发名额/没真正派发：
+        // dispatched_at 保持 NULL，等统一派发入口检查额度通过后再写入实际派发时间。
+        attempt.setDispatchedAt(null);
         attempt.setCreatedAt(now);
         attempt.setUpdatedAt(now);
         attemptDao.insert(attempt);
@@ -2122,38 +2740,62 @@ public class FetchControlService {
         return new RetryOutcome(result, false, existingAttemptUuid, null);
     }
 
-    /** 把已经创建好的 PENDING 尝试异步派发（人工重试、补偿等使用）。 */
+    /**
+     * 把人工重试已经创建好、尚未派发的 PENDING 尝试交给统一派发入口异步处理。
+     *
+     * <p>不再直接调用 {@code executeClaimedAttempt} 绕过批次额度：改为按批次跑一轮
+     * {@link #runDispatchRound}，由 {@link #claimExistingAttempt} 在事务里检查并占用
+     * worker_threads 并发名额与 task_interval_ms 间隔，和其他派发入口共享同一份额度。
+     * 额度不足或间隔未到时由调度器安全地安排下一轮。</p>
+     */
     public void enqueueExistingAttemptAsync(String attemptUuid, String trigger) {
         Runnable runnable = () -> {
             try {
-                executeExistingAttempt(attemptUuid, trigger);
+                AdminFetchAttempt attempt = attemptDao.getByAttemptUuid(attemptUuid);
+                if (attempt == null || !FetchStatuses.PENDING.equals(attempt.getStatus())
+                        || attempt.getDispatchedAt() != null) {
+                    return;
+                }
+                String jobUuid = attempt.getJobUuid();
+                AdminFetchTask task = taskDao.getByTaskUuid(attempt.getTaskUuid());
+                if (jobUuid == null && task != null) {
+                    jobUuid = task.getJobUuid();
+                }
+                if (jobUuid == null) {
+                    // 旧 v1 单任务（不归属批次）：没有批次额度概念，保持原来的直接派发行为
+                    dispatchLegacyExistingAttempt(attempt, task, trigger);
+                    return;
+                }
+                AdminFetchJob job = jobDao.getByJobUuid(jobUuid);
+                if (job == null) {
+                    log.info("批次不存在，放弃派发已创建尝试 attemptUuid={} jobUuid={}", attemptUuid, jobUuid);
+                    return;
+                }
+                int workerThreads = Math.max(1, executionOptionsService.workerThreads(job));
+                int intervalMs = Math.max(0, executionOptionsService.taskIntervalMs(job));
+                runDispatchRound(jobUuid, workerThreads, intervalMs, trigger);
             } catch (Exception e) {
-                log.error("异步执行已创建尝试失败 attemptUuid={}", attemptUuid, e);
+                log.error("异步派发已创建尝试失败 attemptUuid={}", attemptUuid, e);
             }
         };
         fetchJobDispatchExecutor.execute(runnable);
     }
 
-    private void executeExistingAttempt(String attemptUuid, String trigger) {
-        AdminFetchAttempt attempt = attemptDao.getByAttemptUuid(attemptUuid);
-        if (attempt == null || !FetchStatuses.PENDING.equals(attempt.getStatus())) {
+    /**
+     * 旧 v1 单任务（不归属批次）的人工重试尝试：没有批次并发/间隔额度，保持原直接派发行为。
+     */
+    private void dispatchLegacyExistingAttempt(AdminFetchAttempt attempt, AdminFetchTask task, String trigger) {
+        if (task == null || !FetchStatuses.PENDING.equals(task.getStatus())) {
             return;
         }
-        AdminFetchTask task = taskDao.getByTaskUuid(attempt.getTaskUuid());
-        if (task == null) {
-            log.warn("尝试对应任务不存在，无法派发 attemptUuid={} taskUuid={}", attemptUuid, attempt.getTaskUuid());
+        OffsetDateTime now = OffsetDateTime.now();
+        Integer marked = txTemplate.execute(status -> attemptDao.markDispatched(attempt.getAttemptUuid(), now, now));
+        if (marked == null || marked != 1) {
             return;
         }
-        AdminFetchJob job = null;
-        String jobUuid = attempt.getJobUuid() != null ? attempt.getJobUuid() : task.getJobUuid();
-        if (jobUuid != null) {
-            job = jobDao.getByJobUuid(jobUuid);
-            if (job == null || !FetchStatuses.isActiveJobStatus(job.getStatus())) {
-                log.info("批次非活跃，放弃派发已创建尝试 attemptUuid={} jobUuid={}", attemptUuid, jobUuid);
-                return;
-            }
-        }
-        executeClaimedAttempt(new ClaimedAttempt(attempt, task, job), trigger);
+        attempt.setDispatchedAt(now);
+        attempt.setUpdatedAt(now);
+        executeClaimedAttempt(new ClaimedAttempt(attempt, task, null), trigger);
     }
 
     // ==================== 删除级联 ====================
@@ -2200,7 +2842,11 @@ public class FetchControlService {
     // ==================== 后台扫描：到期重试（FetchAttemptRetryJob） ====================
 
     /**
-     * 扫描到期的自动重试：抢占 next_retry_at（清空），确认任务与批次仍可重试后按派发流程创建新尝试并入队。
+     * 扫描到期的自动重试：按批次分组，交给该批次的统一派发轮次处理。
+     *
+     * <p>到期重试和普通待派发任务共用同一份 worker_threads / task_interval_ms 额度：
+     * 只有真正确认占用额度并创建新尝试时才清 next_retry_at；额度不够时保留到期状态，
+     * 该批次本轮提前结束，由调度器触发下一轮再来。</p>
      */
     public void runDueRetries() {
         OffsetDateTime now = OffsetDateTime.now();
@@ -2214,6 +2860,7 @@ public class FetchControlService {
         if (due == null || due.isEmpty()) {
             return;
         }
+        Set<String> activeJobUuids = new LinkedHashSet<>();
         for (AdminFetchAttempt attempt : due) {
             try {
                 if (attempt == null || attempt.getAttemptUuid() == null || attempt.getTaskUuid() == null) {
@@ -2229,20 +2876,36 @@ public class FetchControlService {
                     attemptDao.clearNextRetryAtIfSet(attempt.getAttemptUuid(), now);
                     continue;
                 }
-                if (task.getJobUuid() != null) {
-                    AdminFetchJob job = jobDao.getByJobUuid(task.getJobUuid());
-                    if (job == null || !FetchStatuses.isActiveJobStatus(job.getStatus())) {
-                        attemptDao.clearNextRetryAtIfSet(attempt.getAttemptUuid(), now);
-                        continue;
+                if (task.getJobUuid() == null) {
+                    // 旧 v1 单任务（不归属批次）：保持旧行为，不受批次额度限制
+                    ClaimOutcome claim = claimCandidateTask(null, task.getTaskUuid(), "retry",
+                            Integer.MAX_VALUE, 0, true, attempt.getAttemptUuid());
+                    if (claim.status() == ClaimStatus.CLAIMED && claim.claimed() != null) {
+                        executeClaimedAttempt(claim.claimed(), "retry");
                     }
-                }
-                int claimed = attemptDao.clearNextRetryAtIfSet(attempt.getAttemptUuid(), now);
-                if (claimed != 1) {
                     continue;
                 }
-                dispatchCandidateTask(task.getJobUuid(), task.getTaskUuid(), "retry");
+                AdminFetchJob job = jobDao.getByJobUuid(task.getJobUuid());
+                if (job == null || !FetchStatuses.isActiveJobStatus(job.getStatus())) {
+                    attemptDao.clearNextRetryAtIfSet(attempt.getAttemptUuid(), now);
+                    continue;
+                }
+                activeJobUuids.add(task.getJobUuid());
             } catch (Exception e) {
                 log.error("处理到期重试异常 attemptUuid={}", attempt.getAttemptUuid(), e);
+            }
+        }
+        for (String jobUuid : activeJobUuids) {
+            try {
+                AdminFetchJob job = jobDao.getByJobUuid(jobUuid);
+                if (job == null || !FetchStatuses.isActiveJobStatus(job.getStatus())) {
+                    continue;
+                }
+                int workerThreads = Math.max(1, executionOptionsService.workerThreads(job));
+                int intervalMs = Math.max(0, executionOptionsService.taskIntervalMs(job));
+                runDispatchRound(jobUuid, workerThreads, intervalMs, "retry");
+            } catch (Exception e) {
+                log.error("按批次处理到期重试异常 jobUuid={}", jobUuid, e);
             }
         }
     }
@@ -2250,48 +2913,58 @@ public class FetchControlService {
     // ==================== 后台扫描：PENDING 补偿派发（FetchLeaseRecoveryJob） ====================
 
     /**
-     * 活跃批次（PENDING/RUNNING）下仍为 PENDING、且没有任何活跃尝试、也不在等待重试的任务，补做派发。
+     * 活跃批次（PENDING/RUNNING）下仍为 PENDING、且没有任何活跃尝试、也不在等待重试的任务，补做派发；
+     * 同时补派终态批次里人工重试创建但尚未派发的 PENDING 尝试（例如进程重启前没来得及触发下一轮）。
+     * 每个批次只跑一轮非阻塞派发，同样受 worker_threads / task_interval_ms 限制；
+     * 额度不够或间隔未到时由调度器继续触发下一轮，本扫描作为进程重启/漏触发时的兜底入口。
      */
     public void runPendingCompensationScan() {
-        List<AdminFetchJob> jobs;
+        Set<String> jobUuids = new LinkedHashSet<>();
         try {
-            jobs = jobDao.listByStatuses(FetchStatuses.ACTIVE_JOB_STATUSES, RECOVERY_JOB_SCAN_LIMIT);
-        } catch (Exception e) {
-            log.error("查询活跃批次失败", e);
-            return;
-        }
-        if (jobs == null || jobs.isEmpty()) {
-            return;
-        }
-        for (AdminFetchJob job : jobs) {
-            String jobUuid = job.getJobUuid();
-            try {
-                long afterId = 0;
-                while (true) {
-                    List<AdminFetchTask> pending = taskDao.listPendingByJobUuidAfterId(jobUuid, afterId, DISPATCH_BATCH_SIZE);
-                    if (pending == null || pending.isEmpty()) {
-                        break;
-                    }
-                    for (AdminFetchTask task : pending) {
-                        if (task.getId() != null) {
-                            afterId = Math.max(afterId, task.getId());
-                        }
-                        if (redisStateService.getCancelFlag(task.getTaskUuid()) != null) {
-                            continue;
-                        }
-                        List<AdminFetchAttempt> active = attemptDao.listActiveByTaskUuid(task.getTaskUuid());
-                        if (active != null && !active.isEmpty()) {
-                            continue;
-                        }
-                        AdminFetchAttempt latest = attemptDao.getLatestByTaskUuid(task.getTaskUuid());
-                        if (latest != null && FetchStatuses.FAILURE.equals(latest.getStatus())
-                                && latest.getNextRetryAt() != null) {
-                            // 等待自动重试（未到期或已到期）由 RetryJob 负责，避免抢跑
-                            continue;
-                        }
-                        dispatchCandidateTask(jobUuid, task.getTaskUuid(), "pending_compensation");
+            List<AdminFetchJob> jobs = jobDao.listByStatuses(FetchStatuses.ACTIVE_JOB_STATUSES, RECOVERY_JOB_SCAN_LIMIT);
+            if (jobs != null) {
+                for (AdminFetchJob job : jobs) {
+                    if (job != null && job.getJobUuid() != null && !job.getJobUuid().isBlank()) {
+                        jobUuids.add(job.getJobUuid());
                     }
                 }
+            }
+        } catch (Exception e) {
+            log.error("查询活跃批次失败", e);
+        }
+        try {
+            List<String> pendingJobUuids = attemptDao.listPendingUndispatchedJobUuids(RECOVERY_JOB_SCAN_LIMIT);
+            if (pendingJobUuids != null) {
+                for (String jobUuid : pendingJobUuids) {
+                    if (jobUuid != null && !jobUuid.isBlank()) {
+                        jobUuids.add(jobUuid);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.error("查询待派发人工重试批次失败", e);
+        }
+        for (String jobUuid : jobUuids) {
+            try {
+                AdminFetchJob job = jobDao.getByJobUuid(jobUuid);
+                if (job == null) {
+                    continue;
+                }
+                boolean activeJob = FetchStatuses.isActiveJobStatus(job.getStatus());
+                boolean terminalJob = FetchStatuses.isTerminalJobStatus(job.getStatus());
+                if (!activeJob && !terminalJob) {
+                    continue;
+                }
+                if (terminalJob) {
+                    List<AdminFetchAttempt> pendingManualRetries =
+                            attemptDao.listPendingUndispatchedByJobUuid(jobUuid, 1);
+                    if (pendingManualRetries == null || pendingManualRetries.isEmpty()) {
+                        continue;
+                    }
+                }
+                int workerThreads = Math.max(1, executionOptionsService.workerThreads(job));
+                int intervalMs = Math.max(0, executionOptionsService.taskIntervalMs(job));
+                runDispatchRound(jobUuid, workerThreads, intervalMs, "pending_compensation");
             } catch (Exception e) {
                 log.error("PENDING 补偿派发异常 jobUuid={}", jobUuid, e);
             }
@@ -2329,6 +3002,7 @@ public class FetchControlService {
                 AdminFetchTask taskSnapshot = taskDao.getByTaskUuid(attempt.getTaskUuid());
                 String jobUuid = attempt.getJobUuid() != null ? attempt.getJobUuid()
                         : (taskSnapshot != null ? taskSnapshot.getJobUuid() : null);
+                List<MemoryStatusUpdate> deferredUpdates = new ArrayList<>();
                 String outcome = txTemplate.execute(status -> {
                     OffsetDateTime nowTx = OffsetDateTime.now();
                     AdminFetchJob job = jobUuid != null ? jobDao.getByJobUuidForUpdate(jobUuid) : null;
@@ -2372,14 +3046,17 @@ public class FetchControlService {
                     }
                     return applyFailureOutcomeInTx(job, task, attempt, FetchStatuses.FAILURE,
                             FetchErrorCategory.TRANSIENT_ERROR.name(), summary, summary, null,
-                            taskStatusBefore, null, true, "pending_timeout", nowTx);
+                            taskStatusBefore, null, true, "pending_timeout", nowTx, deferredUpdates);
                 });
+                // 事务提交后才写内存状态
+                applyMemoryStatusUpdates(deferredUpdates);
                 if (outcome != null) {
                     fetchTaskStatusService.updateStatus(attempt.getTaskUuid(),
                             taskSnapshot != null ? taskSnapshot.getTaskName() : null,
                             taskSnapshot != null ? taskSnapshot.getTaskSubType() : null,
                             FetchStatuses.toInMemoryStatus(outcome), null, "执行程序未确认开始（派发超时）");
                 }
+                triggerDispatchAfterAttemptTerminal(jobUuid);
             } catch (Exception e) {
                 log.error("处理派发超时尝试异常 attemptUuid={}", attempt.getAttemptUuid(), e);
             }
@@ -2423,6 +3100,7 @@ public class FetchControlService {
                 AdminFetchTask taskSnapshot = taskDao.getByTaskUuid(attempt.getTaskUuid());
                 String jobUuidSnapshot = attempt.getJobUuid() != null ? attempt.getJobUuid()
                         : (taskSnapshot != null ? taskSnapshot.getJobUuid() : null);
+                List<MemoryStatusUpdate> deferredUpdates = new ArrayList<>();
                 String outcome = txTemplate.execute(status -> {
                     OffsetDateTime nowTx = OffsetDateTime.now();
                     AdminFetchJob job = jobUuidSnapshot != null ? jobDao.getByJobUuidForUpdate(jobUuidSnapshot) : null;
@@ -2487,14 +3165,17 @@ public class FetchControlService {
                     }
                     return applyFailureOutcomeInTx(job, task, attempt, FetchStatuses.FAILURE,
                             FetchErrorCategory.TRANSIENT_ERROR.name(), summary, summary, null,
-                            taskStatusBefore, null, true, "lease_expired", nowTx);
+                            taskStatusBefore, null, true, "lease_expired", nowTx, deferredUpdates);
                 });
+                // 事务提交后才写内存状态
+                applyMemoryStatusUpdates(deferredUpdates);
                 if (outcome != null) {
                     fetchTaskStatusService.updateStatus(attempt.getTaskUuid(),
                             taskSnapshot != null ? taskSnapshot.getTaskName() : null,
                             taskSnapshot != null ? taskSnapshot.getTaskSubType() : null,
                             FetchStatuses.toInMemoryStatus(outcome), null, "心跳超时，租约过期");
                 }
+                triggerDispatchAfterAttemptTerminal(jobUuidSnapshot);
             } catch (Exception e) {
                 log.error("处理租约过期尝试异常 attemptUuid={}", attempt.getAttemptUuid(), e);
             }

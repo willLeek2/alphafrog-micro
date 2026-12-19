@@ -9,6 +9,7 @@ import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchAttemptDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchJobDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskEventDao;
+import world.willfrog.alphafrogmicro.common.dao.agent.FetchAdvisoryLockDao;
 import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig;
 import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchSettings;
 import world.willfrog.alphafrogmicro.common.fetchcontrol.FetchTaskEventType;
@@ -42,6 +43,7 @@ import java.util.UUID;
 public class AdminFetchJobService {
 
     private final AdminFetchJobDao adminFetchJobDao;
+    private final FetchAdvisoryLockDao fetchAdvisoryLockDao;
     private final AdminFetchTaskDao adminFetchTaskDao;
     private final AdminFetchAttemptDao adminFetchAttemptDao;
     private final AdminFetchTaskEventDao adminFetchTaskEventDao;
@@ -334,7 +336,14 @@ public class AdminFetchJobService {
                     "展开后的叶子任务数超过上限 " + maxLeafTasks + "，当前 " + leafTasks.size());
         }
 
-        // 用户配额：同一创建人活跃批次（PENDING/RUNNING）数量不能达到/超过 user_running_job_limit
+        // 用户配额严格串行化：同一管理员并发提交不同幂等键的请求时，不能同时通过配额检查。
+        // 固定加锁顺序：FetchIdempotencyService 已先在同一个事务里拿到幂等键咨询锁，
+        // 这里再获取按管理员（createdBy）的配额咨询锁；所有创建路径都按「幂等键锁 → 配额锁」顺序，
+        // 不会出现两个事务互相等待对方的锁而死锁。事务提交/回滚后两把锁自动释放。
+        fetchAdvisoryLockDao.acquireXactLock(FetchAdvisoryLockKeys.QUOTA_NAMESPACE,
+                FetchAdvisoryLockKeys.quotaKey(createdBy));
+        // 配额口径：只要批次里还有 PENDING/RUNNING/CANCELLING 的任务，这个批次就算占用一个名额
+        // （终态批次里人工重试重新排队的任务同样占名额，不能靠重试绕过上限）。
         int activeJobs = adminFetchJobDao.countActiveByCreatedBy(createdBy);
         int quotaLimit = Math.max(1, settings.userRunningJobLimit());
         if (activeJobs >= quotaLimit) {

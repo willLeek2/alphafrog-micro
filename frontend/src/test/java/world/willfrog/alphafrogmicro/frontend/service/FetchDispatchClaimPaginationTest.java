@@ -65,7 +65,9 @@ class FetchDispatchClaimPaginationTest {
                 new FetchControlTestSupport.NoopTxManager(), dispatchPool, coordinatorPool,
                 FetchControlTestSupport.schedulerMock());
         try {
-            serviceWithRealPools.dispatchJob(jobUuid, 8, 0);
+            // 非阻塞派发：一轮派发不再自己阻塞等待并发名额，所以容量给足（=任务总数）、间隔 0，
+            // 一轮内走完键集分页把所有 1200 条任务认领完（分页断言：每页都带上页最大 id 作为 afterId）。
+            serviceWithRealPools.dispatchJob(jobUuid, total, 0);
         } finally {
             dispatchPool.shutdownNow();
             coordinatorPool.shutdownNow();
@@ -153,6 +155,7 @@ class FetchDispatchClaimPaginationTest {
                     mock(FetchTaskStatusService.class), FetchControlTestSupport.auditMock(),
                     new FetchControlTestSupport.NoopTxManager(), dispatchPool, coordinatorPool,
                     FetchControlTestSupport.schedulerMock());
+            // 容量 2：task-1 和 task-3 各占一个名额；task-2 被 SKIP LOCKED 跳过，不影响其他任务继续
             s2.dispatchJob(jobUuid, 2, 0);
         } finally {
             dispatchPool.shutdownNow();

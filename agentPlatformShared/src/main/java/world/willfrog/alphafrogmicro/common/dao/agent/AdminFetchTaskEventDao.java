@@ -69,4 +69,21 @@ public interface AdminFetchTaskEventDao {
 
     @Delete("DELETE FROM alphafrog_admin_fetch_task_event WHERE job_uuid = #{jobUuid}")
     int deleteByJobUuid(@Param("jobUuid") String jobUuid);
+
+    /**
+     * 统计某条尝试的「租约过期拒绝事件」条数，用于写入前去重。
+     *
+     * <p>租约过期后执行侧可能反复补发迟到的心跳/开始/结果消息；拒绝事件按
+     * 任务 + 尝试 + 上报类型（reportType，例如 heartbeat/started/result）+ 原因（reason）只保留一条。
+     * 调用方需要在事务里先锁住批次/任务行，保证并发重复上报时只有一个事务写入成功。</p>
+     */
+    @Select("SELECT COUNT(*) FROM alphafrog_admin_fetch_task_event " +
+            "WHERE task_uuid = #{taskUuid} AND event_type = 'ATTEMPT_RESULT' " +
+            "AND payload->>'attemptUuid' = #{attemptUuid} " +
+            "AND payload->>'reportType' = #{reportType} " +
+            "AND payload->>'reason' = #{reason}")
+    int countRejectionEvent(@Param("taskUuid") String taskUuid,
+                            @Param("attemptUuid") String attemptUuid,
+                            @Param("reportType") String reportType,
+                            @Param("reason") String reason);
 }

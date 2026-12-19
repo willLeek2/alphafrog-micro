@@ -65,7 +65,9 @@ class FetchDispatchNoSelfDeadlockTest {
                 singleThreadDispatchPool, coordinatorPool, FetchControlTestSupport.schedulerMock());
 
         try {
-            service.dispatchJobAsync(jobUuid, 1, 0);
+            // 非阻塞派发：一轮里按 worker_threads 名额认领任务并直接入队，不再把任务丢回同一个线程池再等待；
+            // 容量给足（=任务总数）时，即使派发线程池只有 1 个线程，也应立即完成全部 25 条。
+            service.dispatchJobAsync(jobUuid, total, 0);
             long deadline = System.currentTimeMillis() + 5000L;
             while (System.currentTimeMillis() < deadline) {
                 if (state.attempts.size() == total && sentMessages.size() == total) {

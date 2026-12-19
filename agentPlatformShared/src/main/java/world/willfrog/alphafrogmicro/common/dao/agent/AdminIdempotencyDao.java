@@ -3,6 +3,8 @@ package world.willfrog.alphafrogmicro.common.dao.agent;
 import org.apache.ibatis.annotations.*;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminIdempotency;
 
+import java.time.OffsetDateTime;
+
 /**
  * admin 幂等记录（alphafrog_admin_idempotency）数据访问接口。
  * <p>
@@ -89,4 +91,12 @@ public interface AdminIdempotencyDao {
     @Select("SELECT * FROM alphafrog_admin_idempotency WHERE id = #{id} LIMIT 1")
     @ResultMap("adminIdempotencyResultMap")
     AdminIdempotency findById(@Param("id") Long id);
+
+    /**
+     * 运维清理：删除早于 cutoff 仍停在 PROCESSING 的残留占位记录。
+     * 正常请求在同一个事务里完成或回滚，不会留下占位记录；只有旧版本或进程异常中断才可能残留。
+     */
+    @Delete("DELETE FROM alphafrog_admin_idempotency " +
+            "WHERE status = 'PROCESSING' AND updated_at < #{cutoff}")
+    int deleteStaleProcessing(@Param("cutoff") OffsetDateTime cutoff);
 }

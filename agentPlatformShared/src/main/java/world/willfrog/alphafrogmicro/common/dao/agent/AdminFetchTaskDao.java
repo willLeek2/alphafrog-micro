@@ -147,6 +147,25 @@ public interface AdminFetchTaskDao {
     int resetToPending(@Param("taskUuid") String taskUuid,
                        @Param("updatedAt") OffsetDateTime updatedAt);
 
+    /**
+     * 人工重试：把失败类终态任务改回 PENDING，同时清空上一次执行留下的 finished_at。
+     * 带原状态条件，避免与并发状态变化冲突。
+     */
+    @Update("<script>" +
+            "UPDATE alphafrog_admin_fetch_task SET status = #{status}, finished_at = NULL, " +
+            "updated_at = #{updatedAt} " +
+            "WHERE task_uuid = #{taskUuid} " +
+            "<choose>" +
+            "<when test='expectedStatuses != null and !expectedStatuses.isEmpty()'>AND status IN " +
+            "<foreach collection='expectedStatuses' item='expectedStatus' open='(' separator=',' close=')'>#{expectedStatus}</foreach></when>" +
+            "<otherwise>AND 1 = 0</otherwise>" +
+            "</choose>" +
+            "</script>")
+    int updateStatusAndClearFinishedAt(@Param("taskUuid") String taskUuid,
+                                       @Param("status") String status,
+                                       @Param("updatedAt") OffsetDateTime updatedAt,
+                                       @Param("expectedStatuses") List<String> expectedStatuses);
+
     @Select("<script>" +
             "SELECT * FROM alphafrog_admin_fetch_task " +
             "<where>" +

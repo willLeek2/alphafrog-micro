@@ -23,13 +23,14 @@ public interface AdminFetchAttemptDao {
             "started_at, finished_at, fetched_items_count, message, completion_status, " +
             "heartbeat_at, error_category, error_summary, error_data_source, error_api, " +
             "request_params_summary, upstream_error_code, upstream_error_message, error_occurred_at, " +
-            "suspect_definition, next_retry_at, created_at, updated_at" +
+            "suspect_definition, next_retry_at, dispatched_at, created_at, updated_at" +
             ") VALUES (" +
             "#{attemptUuid}, #{taskUuid}, #{jobUuid}, #{attemptNo}, COALESCE(#{status}, 'PENDING'), " +
             "#{startedAt}, #{finishedAt}, #{fetchedItemsCount}, #{message}, #{completionStatus}, " +
             "#{heartbeatAt}, #{errorCategory}, #{errorSummary}, #{errorDataSource}, #{errorApi}, " +
             "#{requestParamsSummary}, #{upstreamErrorCode}, #{upstreamErrorMessage}, #{errorOccurredAt}, " +
             "COALESCE(CAST(#{suspectDefinition} AS BOOLEAN), FALSE), #{nextRetryAt}, " +
+            "CAST(#{dispatchedAt} AS TIMESTAMP WITH TIME ZONE), " +
             "COALESCE(CAST(#{createdAt} AS TIMESTAMP WITH TIME ZONE), CURRENT_TIMESTAMP), " +
             "COALESCE(CAST(#{updatedAt} AS TIMESTAMP WITH TIME ZONE), CURRENT_TIMESTAMP)" +
             ")")
@@ -59,6 +60,7 @@ public interface AdminFetchAttemptDao {
             @Result(property = "errorOccurredAt", column = "error_occurred_at"),
             @Result(property = "suspectDefinition", column = "suspect_definition"),
             @Result(property = "nextRetryAt", column = "next_retry_at"),
+            @Result(property = "dispatchedAt", column = "dispatched_at"),
             @Result(property = "createdAt", column = "created_at"),
             @Result(property = "updatedAt", column = "updated_at")
     })
@@ -216,11 +218,22 @@ public interface AdminFetchAttemptDao {
                                              @Param("limit") int limit);
 
     /**
+     * 标记人工重试创建、尚未派发的 PENDING 尝试为「已派发」，写入实际派发时间。
+     * 返回 1 表示本次事务抢到了派发权；返回 0 表示尝试状态已变化或已被其他实例派发。
+     */
+    @Update("UPDATE alphafrog_admin_fetch_attempt SET dispatched_at = #{dispatchedAt}, updated_at = #{updatedAt} " +
+            "WHERE attempt_uuid = #{attemptUuid} AND status = 'PENDING' AND dispatched_at IS NULL")
+    int markDispatched(@Param("attemptUuid") String attemptUuid,
+                       @Param("dispatchedAt") OffsetDateTime dispatchedAt,
+                       @Param("updatedAt") OffsetDateTime updatedAt);
+
+    /**
      * 派发后长时间未确认开始的 PENDING 尝试（派发超时扫描用）。
+     * dispatched_at 为 NULL 的 PENDING 尝试是人工重试已创建但尚未派发的尝试，不算派发超时。
      */
     @Select("SELECT * FROM alphafrog_admin_fetch_attempt " +
-            "WHERE status = 'PENDING' AND created_at < #{cutoff} " +
-            "ORDER BY created_at ASC, id ASC LIMIT #{limit}")
+            "WHERE status = 'PENDING' AND dispatched_at IS NOT NULL AND dispatched_at < #{cutoff} " +
+            "ORDER BY dispatched_at ASC, id ASC LIMIT #{limit}")
     @ResultMap("adminFetchAttemptResultMap")
     List<AdminFetchAttempt> listStalePending(@Param("cutoff") OffsetDateTime cutoff,
                                              @Param("limit") int limit);
@@ -232,6 +245,63 @@ public interface AdminFetchAttemptDao {
             "AND status IN ('PENDING', 'RUNNING', 'CANCELLING') ORDER BY attempt_no ASC, id ASC")
     @ResultMap("adminFetchAttemptResultMap")
     List<AdminFetchAttempt> listActiveByTaskUuid(@Param("taskUuid") String taskUuid);
+
+    /**
+     * 某个批次当前「已派发但还没结束」的尝试数。
+     *
+     * <p>口径：RUNNING/CANCELLING 一定已经派发；PENDING 里只有 dispatched_at 非空的才算已派发。
+     * 人工重试刚创建、dispatched_at 为 NULL 的 PENDING 尝试不占 worker_threads 并发名额，
+     * 等拿到名额、写入 dispatched_at 后才计入。通过任务表关联批次，避免历史尝试 job_uuid 为空时漏算。</p>
+     */
+    @Select("SELECT COUNT(*) FROM alphafrog_admin_fetch_attempt a " +
+            "JOIN alphafrog_admin_fetch_task t ON a.task_uuid = t.task_uuid " +
+            "WHERE t.job_uuid = #{jobUuid} AND (" +
+            "a.status IN ('RUNNING', 'CANCELLING') " +
+            "OR (a.status = 'PENDING' AND a.dispatched_at IS NOT NULL))")
+    int countActiveByJobUuid(@Param("jobUuid") String jobUuid);
+
+    /**
+     * 某个批次最近一次实际派发时间（MAX(dispatched_at)）；没有已派发尝试时返回 null。
+     * 用于跨轮次、跨进程重启、多实例共享的 task_interval_ms 最小派发间隔判断。
+     */
+    @Select("SELECT MAX(a.dispatched_at) FROM alphafrog_admin_fetch_attempt a " +
+            "JOIN alphafrog_admin_fetch_task t ON a.task_uuid = t.task_uuid " +
+            "WHERE t.job_uuid = #{jobUuid} AND a.dispatched_at IS NOT NULL")
+    OffsetDateTime findLatestDispatchAtByJobUuid(@Param("jobUuid") String jobUuid);
+
+    /**
+     * 某个批次下人工重试已创建、但尚未派发的 PENDING 尝试（dispatched_at 为 NULL）。
+     * 按创建顺序先到先派；它们和普通派发/到期重试共用同一份并发与间隔额度。
+     */
+    @Select("SELECT a.* FROM alphafrog_admin_fetch_attempt a " +
+            "JOIN alphafrog_admin_fetch_task t ON a.task_uuid = t.task_uuid " +
+            "WHERE t.job_uuid = #{jobUuid} AND a.status = 'PENDING' AND a.dispatched_at IS NULL " +
+            "ORDER BY a.created_at ASC, a.id ASC LIMIT #{limit}")
+    @ResultMap("adminFetchAttemptResultMap")
+    List<AdminFetchAttempt> listPendingUndispatchedByJobUuid(@Param("jobUuid") String jobUuid,
+                                                             @Param("limit") int limit);
+
+    /**
+     * 存在「人工重试已创建但尚未派发」尝试的批次编号（进程重启/漏触发时补偿扫描用）。
+     */
+    @Select("SELECT DISTINCT COALESCE(a.job_uuid, t.job_uuid) FROM alphafrog_admin_fetch_attempt a " +
+            "JOIN alphafrog_admin_fetch_task t ON a.task_uuid = t.task_uuid " +
+            "WHERE a.status = 'PENDING' AND a.dispatched_at IS NULL " +
+            "AND COALESCE(a.job_uuid, t.job_uuid) IS NOT NULL LIMIT #{limit}")
+    List<String> listPendingUndispatchedJobUuids(@Param("limit") int limit);
+
+    /**
+     * 某个批次下到期需要自动重试的失败尝试（next_retry_at 已到期）。
+     */
+    @Select("SELECT a.* FROM alphafrog_admin_fetch_attempt a " +
+            "JOIN alphafrog_admin_fetch_task t ON a.task_uuid = t.task_uuid " +
+            "WHERE t.job_uuid = #{jobUuid} AND a.status = 'FAILURE' " +
+            "AND a.next_retry_at IS NOT NULL AND a.next_retry_at <= #{now} " +
+            "ORDER BY a.next_retry_at ASC, a.id ASC LIMIT #{limit}")
+    @ResultMap("adminFetchAttemptResultMap")
+    List<AdminFetchAttempt> listDueRetriesByJobUuid(@Param("jobUuid") String jobUuid,
+                                                    @Param("now") OffsetDateTime now,
+                                                    @Param("limit") int limit);
 
     /**
      * 按批次与状态集合查询尝试；statuses 为空返回空列表。

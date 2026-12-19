@@ -78,11 +78,47 @@ public class AdminFetchJobCounterService {
         if (job == null) {
             return;
         }
+        TaskCounts counts = countTasks(jobUuid);
+        OffsetDateTime now = OffsetDateTime.now();
+        int runningForCounter = counts.running + counts.cancelling;
+
         if (FetchStatuses.isTerminalJobStatus(job.getStatus())) {
-            // 已终态批次：冻结计数与状态，不再刷新（updateCounters 的 SQL 里也有同样保护）
+            // 终态批次允许人工重试任务，但批次状态本身必须保持终态（例如 FAILURE 不会变回 RUNNING）。
+            // 这里只刷新六个任务计数列和 updated_at，绝不改写 status、finished_at、stop_*、cancel_* 字段；
+            // 页面因此仍显示原终态，同时能通过计数看到重试任务重新排队/运行/结束。
+            int updated = adminFetchJobDao.updateTerminalCounters(
+                    jobUuid, counts.pending, runningForCounter, counts.success, counts.failure,
+                    counts.cancelled, counts.timeout, now);
+            if (updated == 0) {
+                log.warn("刷新终态批次计数时 updateTerminalCounters 影响 0 行 jobUuid={}", jobUuid);
+            }
             return;
         }
 
+        String newStatus = deriveStatus(job.getStatus(), job.getStopReason(), counts.pending, counts.running,
+                counts.cancelling, counts.success, counts.failure, counts.cancelled, counts.timeout);
+        OffsetDateTime finishedAt = FetchStatuses.isTerminalJobStatus(newStatus) ? now : null;
+
+        int updated = adminFetchJobDao.updateCounters(
+                jobUuid, counts.pending, runningForCounter, counts.success, counts.failure,
+                counts.cancelled, counts.timeout, newStatus, now, finishedAt);
+        if (updated == 0) {
+            log.warn("刷新批次计数时 updateCounters 影响 0 行，可能批次已进入终态或被并发修改 jobUuid={}", jobUuid);
+            return;
+        }
+        if (!Objects.equals(job.getStatus(), newStatus)) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("from", job.getStatus());
+            payload.put("to", newStatus);
+            eventRecorder.record(jobUuid, null, null, FetchTaskEventType.STATUS_CHANGED, payload, null);
+        }
+    }
+
+    private record TaskCounts(int pending, int running, int cancelling, int success,
+                              int failure, int cancelled, int timeout) {
+    }
+
+    private TaskCounts countTasks(String jobUuid) {
         List<Map<String, Object>> rows = adminFetchTaskDao.countStatusGroupByJobUuid(jobUuid);
         int pending = 0;
         int running = 0;
@@ -112,24 +148,7 @@ public class AdminFetchJobCounterService {
                 }
             }
         }
-
-        String newStatus = deriveStatus(job.getStatus(), job.getStopReason(), pending, running, cancelling, success, failure, cancelled, timeout);
-        OffsetDateTime now = OffsetDateTime.now();
-        OffsetDateTime finishedAt = FetchStatuses.isTerminalJobStatus(newStatus) ? now : null;
-        int runningForCounter = running + cancelling;
-
-        int updated = adminFetchJobDao.updateCounters(
-                jobUuid, pending, runningForCounter, success, failure, cancelled, timeout, newStatus, now, finishedAt);
-        if (updated == 0) {
-            log.warn("刷新批次计数时 updateCounters 影响 0 行，可能批次已进入终态或被并发修改 jobUuid={}", jobUuid);
-            return;
-        }
-        if (!Objects.equals(job.getStatus(), newStatus)) {
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("from", job.getStatus());
-            payload.put("to", newStatus);
-            eventRecorder.record(jobUuid, null, null, FetchTaskEventType.STATUS_CHANGED, payload, null);
-        }
+        return new TaskCounts(pending, running, cancelling, success, failure, cancelled, timeout);
     }
 
     /**

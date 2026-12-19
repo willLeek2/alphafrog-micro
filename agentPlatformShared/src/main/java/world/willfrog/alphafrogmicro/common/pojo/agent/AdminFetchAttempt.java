@@ -70,6 +70,14 @@ public class AdminFetchAttempt {
     /** 瞬时错误自动重试计划时间；非空表示等待重试 */
     private OffsetDateTime nextRetryAt;
 
+    /**
+     * 实际派发时间（控制面把尝试真正入队/发起执行的时刻）。
+     * <p>普通派发和自动重试在认领事务里写入；人工重试创建尝试时先为 NULL（表示已创建、等待拿到
+     * 批次并发名额与派发间隔后再派发），派发成功写入实际时间。NULL 的 PENDING 尝试不计入
+     * worker_threads 活跃数，也不参与 task_interval_ms 的相邻派发间隔计算。</p>
+     */
+    private OffsetDateTime dispatchedAt;
+
     private OffsetDateTime createdAt;
 
     private OffsetDateTime updatedAt;
