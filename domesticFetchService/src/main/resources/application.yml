@@ -53,6 +53,9 @@ alphafrog:
         - data-id: ${AF_CONFIG_NACOS_FETCH_JOBS_DATA_ID:fetch-jobs.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_FETCH_JOBS_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_ADMIN_FETCH_DATA_ID:admin-fetch.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_ADMIN_FETCH_CONFIG_FILE:}
 
 logging:
   level:

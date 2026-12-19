@@ -7,6 +7,14 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * admin 抓取叶子任务（alphafrog_admin_fetch_task）数据访问接口。
+ * <p>
+ * v1.7 平台 01 新增：带原状态条件的状态流转（PENDING→RUNNING、条件终态更新、
+ * RUNNING/CANCELLING→PENDING 重置）、按状态集合的批量查询/计数、行锁查询，
+ * 以及按 id 键集分页（避免 offset 翻页漏派）。
+ * </p>
+ */
 @Mapper
 public interface AdminFetchTaskDao {
 
@@ -46,6 +54,14 @@ public interface AdminFetchTaskDao {
     })
     AdminFetchTask getByTaskUuid(String taskUuid);
 
+    /**
+     * 事务内锁叶子任务行（SELECT ... FOR UPDATE），用于派发前原子认领：
+     * 确认任务仍为 PENDING 且没有活跃尝试后再插入新尝试。
+     */
+    @Select("SELECT * FROM alphafrog_admin_fetch_task WHERE task_uuid = #{taskUuid} FOR UPDATE")
+    @ResultMap("adminFetchTaskResultMap")
+    AdminFetchTask getByTaskUuidForUpdate(@Param("taskUuid") String taskUuid);
+
     @Update("UPDATE alphafrog_admin_fetch_task SET status = #{status}, updated_at = #{updatedAt} WHERE task_uuid = #{taskUuid}")
     int updateStatus(@Param("taskUuid") String taskUuid,
                      @Param("status") String status,
@@ -54,6 +70,14 @@ public interface AdminFetchTaskDao {
     @Update("UPDATE alphafrog_admin_fetch_task SET status = 'RUNNING', updated_at = #{updatedAt} WHERE task_uuid = #{taskUuid}")
     int markRunning(@Param("taskUuid") String taskUuid,
                     @Param("updatedAt") OffsetDateTime updatedAt);
+
+    /**
+     * 执行程序确认开始后，把仍为 PENDING 的任务改为 RUNNING（带原状态条件）。
+     */
+    @Update("UPDATE alphafrog_admin_fetch_task SET status = 'RUNNING', updated_at = #{updatedAt} " +
+            "WHERE task_uuid = #{taskUuid} AND status = 'PENDING'")
+    int markRunningIfPending(@Param("taskUuid") String taskUuid,
+                             @Param("updatedAt") OffsetDateTime updatedAt);
 
     @Update("UPDATE alphafrog_admin_fetch_task SET status = 'SUCCESS', fetched_items_count = #{fetchedItemsCount}, " +
             "updated_at = #{updatedAt}, finished_at = #{finishedAt} WHERE task_uuid = #{taskUuid}")
@@ -69,6 +93,59 @@ public interface AdminFetchTaskDao {
                     @Param("message") String message,
                     @Param("updatedAt") OffsetDateTime updatedAt,
                     @Param("finishedAt") OffsetDateTime finishedAt);
+
+    /**
+     * 带原状态条件的状态更新（不改 message / finished_at）。
+     * expectedStatuses 为空时匹配 0 行，避免误更新。
+     */
+    @Update("<script>" +
+            "UPDATE alphafrog_admin_fetch_task SET status = #{status}, updated_at = #{updatedAt} " +
+            "WHERE task_uuid = #{taskUuid} " +
+            "<choose>" +
+            "<when test='expectedStatuses != null and !expectedStatuses.isEmpty()'>AND status IN " +
+            "<foreach collection='expectedStatuses' item='expectedStatus' open='(' separator=',' close=')'>#{expectedStatus}</foreach></when>" +
+            "<otherwise>AND 1 = 0</otherwise>" +
+            "</choose>" +
+            "</script>")
+    int updateStatusConditional(@Param("taskUuid") String taskUuid,
+                                @Param("status") String status,
+                                @Param("updatedAt") OffsetDateTime updatedAt,
+                                @Param("expectedStatuses") List<String> expectedStatuses);
+
+    /**
+     * 带原状态条件的终态更新。
+     * <p>
+     * message 为 null 时保留任务原有 message（COALESCE），避免成功结果把已有日志清空；
+     * finishedAt 按传入值写入。影响 0 行表示任务已不在期望状态（被取消/超时或晚到结果）。
+     * </p>
+     */
+    @Update("<script>" +
+            "UPDATE alphafrog_admin_fetch_task SET status = #{status}, " +
+            "fetched_items_count = #{fetchedItemsCount}, " +
+            "message = COALESCE(CAST(#{message} AS TEXT), message), " +
+            "updated_at = #{updatedAt}, finished_at = #{finishedAt} " +
+            "WHERE task_uuid = #{taskUuid} " +
+            "<choose>" +
+            "<when test='expectedStatuses != null and !expectedStatuses.isEmpty()'>AND status IN " +
+            "<foreach collection='expectedStatuses' item='expectedStatus' open='(' separator=',' close=')'>#{expectedStatus}</foreach></when>" +
+            "<otherwise>AND 1 = 0</otherwise>" +
+            "</choose>" +
+            "</script>")
+    int updateTerminalStatus(@Param("taskUuid") String taskUuid,
+                             @Param("status") String status,
+                             @Param("fetchedItemsCount") int fetchedItemsCount,
+                             @Param("message") String message,
+                             @Param("updatedAt") OffsetDateTime updatedAt,
+                             @Param("finishedAt") OffsetDateTime finishedAt,
+                             @Param("expectedStatuses") List<String> expectedStatuses);
+
+    /**
+     * 瞬时错误安排重试时，把仍在运行/取消收尾中的任务重置为 PENDING。
+     */
+    @Update("UPDATE alphafrog_admin_fetch_task SET status = 'PENDING', updated_at = #{updatedAt} " +
+            "WHERE task_uuid = #{taskUuid} AND status IN ('RUNNING', 'CANCELLING')")
+    int resetToPending(@Param("taskUuid") String taskUuid,
+                       @Param("updatedAt") OffsetDateTime updatedAt);
 
     @Select("<script>" +
             "SELECT * FROM alphafrog_admin_fetch_task " +
@@ -132,11 +209,41 @@ public interface AdminFetchTaskDao {
     int countByJobUuidAndStatus(@Param("jobUuid") String jobUuid,
                                 @Param("status") String status);
 
+    /**
+     * 按状态集合统计批次下的任务数；statuses 为空返回 0。
+     */
+    @Select("<script>" +
+            "SELECT COUNT(*) FROM alphafrog_admin_fetch_task WHERE job_uuid = #{jobUuid} " +
+            "<choose>" +
+            "<when test='statuses != null and !statuses.isEmpty()'>AND status IN " +
+            "<foreach collection='statuses' item='status' open='(' separator=',' close=')'>#{status}</foreach></when>" +
+            "<otherwise>AND 1 = 0</otherwise>" +
+            "</choose>" +
+            "</script>")
+    int countByJobUuidAndStatuses(@Param("jobUuid") String jobUuid,
+                                  @Param("statuses") List<String> statuses);
+
     @Select("SELECT * FROM alphafrog_admin_fetch_task WHERE job_uuid = #{jobUuid} ORDER BY created_at DESC LIMIT #{limit} OFFSET #{offset}")
     @ResultMap("adminFetchTaskResultMap")
     List<AdminFetchTask> listByJobUuid(@Param("jobUuid") String jobUuid,
                                        @Param("limit") int limit,
                                        @Param("offset") int offset);
+
+    /**
+     * 按批次与状态集合查询任务（如取消时查询 PENDING/RUNNING/CANCELLING 的 eligible 列表）。
+     */
+    @Select("<script>" +
+            "SELECT * FROM alphafrog_admin_fetch_task WHERE job_uuid = #{jobUuid} " +
+            "<choose>" +
+            "<when test='statuses != null and !statuses.isEmpty()'>AND status IN " +
+            "<foreach collection='statuses' item='status' open='(' separator=',' close=')'>#{status}</foreach></when>" +
+            "<otherwise>AND 1 = 0</otherwise>" +
+            "</choose>" +
+            " ORDER BY id ASC" +
+            "</script>")
+    @ResultMap("adminFetchTaskResultMap")
+    List<AdminFetchTask> listByJobUuidAndStatuses(@Param("jobUuid") String jobUuid,
+                                                  @Param("statuses") List<String> statuses);
 
     @Select("SELECT task_uuid FROM alphafrog_admin_fetch_task WHERE job_uuid = #{jobUuid} AND status = 'FAILURE' ORDER BY created_at DESC")
     List<String> listFailureTaskUuidsByJobUuid(@Param("jobUuid") String jobUuid);
@@ -152,12 +259,43 @@ public interface AdminFetchTaskDao {
                                               @Param("limit") int limit,
                                               @Param("offset") int offset);
 
+    /**
+     * 键集分页：按 id 升序取 afterId 之后的 PENDING 任务，避免 offset 翻页在状态变化时漏派。
+     */
+    @Select("SELECT * FROM alphafrog_admin_fetch_task " +
+            "WHERE job_uuid = #{jobUuid} AND status = 'PENDING' AND id > #{afterId} " +
+            "ORDER BY id ASC LIMIT #{limit}")
+    @ResultMap("adminFetchTaskResultMap")
+    List<AdminFetchTask> listPendingByJobUuidAfterId(@Param("jobUuid") String jobUuid,
+                                                     @Param("afterId") long afterId,
+                                                     @Param("limit") int limit);
+
+    /**
+     * 按状态查询属于某个批次（job_uuid 非空）的任务，供后台扫描使用。
+     */
+    @Select("SELECT * FROM alphafrog_admin_fetch_task " +
+            "WHERE status = #{status} AND job_uuid IS NOT NULL ORDER BY id ASC LIMIT #{limit}")
+    @ResultMap("adminFetchTaskResultMap")
+    List<AdminFetchTask> listByStatusAndJobNotNull(@Param("status") String status,
+                                                   @Param("limit") int limit);
+
     @Update("UPDATE alphafrog_admin_fetch_task SET status = 'CANCELLED', message = #{message}, updated_at = #{updatedAt}, finished_at = #{finishedAt} " +
             "WHERE job_uuid = #{jobUuid} AND status IN ('PENDING', 'RUNNING')")
     int cancelByJobUuid(@Param("jobUuid") String jobUuid,
                         @Param("message") String message,
                         @Param("updatedAt") OffsetDateTime updatedAt,
                         @Param("finishedAt") OffsetDateTime finishedAt);
+
+    /**
+     * 与 {@link #cancelByJobUuid} 相同 SQL 的显式命名别名（契约 §3.3 提到该名字；
+     * 它是一次性批量更新，拿不到逐条 task_uuid，不会产生逐条事件，W3 取消用逐条条件更新）。
+     */
+    @Update("UPDATE alphafrog_admin_fetch_task SET status = 'CANCELLED', message = #{message}, updated_at = #{updatedAt}, finished_at = #{finishedAt} " +
+            "WHERE job_uuid = #{jobUuid} AND status IN ('PENDING', 'RUNNING')")
+    int cancelTasksByJobUuid(@Param("jobUuid") String jobUuid,
+                             @Param("message") String message,
+                             @Param("updatedAt") OffsetDateTime updatedAt,
+                             @Param("finishedAt") OffsetDateTime finishedAt);
 
     @Delete("DELETE FROM alphafrog_admin_fetch_task WHERE job_uuid = #{jobUuid}")
     int deleteByJobUuid(@Param("jobUuid") String jobUuid);

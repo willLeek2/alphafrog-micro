@@ -5,20 +5,36 @@ import com.alibaba.fastjson2.JSONObject;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchAttemptDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchJobDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskDao;
+import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskEventDao;
+import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig;
+import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchSettings;
+import world.willfrog.alphafrogmicro.common.fetchcontrol.FetchTaskEventType;
+import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchAttempt;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchJob;
+import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTask;
+import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTaskEvent;
 import world.willfrog.alphafrogmicro.frontend.service.AdminFetchJobExpansionService.LeafTask;
 import world.willfrog.alphafrogmicro.frontend.service.AdminFetchJobMeta.TaskVariantMeta;
 
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 /**
- * admin 抓取任务批次（Job）服务
+ * admin 抓取任务批次（Job）服务：目录、预览、幂等创建、查询、取消/删除/重试入口。
+ *
+ * <p>v1.7 起本类只做「接口编排 + 查询视图」：创建时在同一事务里完成幂等占位记录完成、参数校验展开、
+ * 配额检查、批次与任务落库、审计调用，事务提交后再触发 {@link FetchControlService#dispatchJobAsync}；
+ * 取消、删除、人工重试、状态流转、重试/阈值/租约恢复都在 {@link FetchControlService}。</p>
  */
 @Service
 @Slf4j
@@ -27,16 +43,21 @@ public class AdminFetchJobService {
 
     private final AdminFetchJobDao adminFetchJobDao;
     private final AdminFetchTaskDao adminFetchTaskDao;
+    private final AdminFetchAttemptDao adminFetchAttemptDao;
+    private final AdminFetchTaskEventDao adminFetchTaskEventDao;
     private final AdminFetchJobExpansionService expansionService;
     private final AdminFetchJobPreviewService previewService;
-    private final AdminFetchJobCounterService counterService;
+    private final FetchIdempotencyService idempotencyService;
+    private final FetchExecutionOptionsService executionOptionsService;
+    private final FetchControlService fetchControlService;
+    private final FetchRedisStateService redisStateService;
     private final FetchQueueService fetchQueueService;
+    private final FetchAuditRecorder auditRecorder;
+    private final AdminFetchConfig adminFetchConfig;
 
     private static final ZoneId ZONE_SHANGHAI = ZoneId.of("Asia/Shanghai");
-    private static final int MAX_LEAF_TASKS = 5000;
-    private static final int DEFAULT_WORKER_THREADS = 4;
-    private static final int DEFAULT_TASK_INTERVAL_MS = 200;
     private static final Set<String> VALID_MODES = Set.of("tasks", "task_sets", "fetch_info", "all");
+    private static final int DEFAULT_PREVIEW_LIMIT = 20;
 
     // ==================== Catalog ====================
 
@@ -83,6 +104,12 @@ public class AdminFetchJobService {
         map.put("label", vm.label());
         map.put("description", vm.description());
         map.put("allowedTaskSetModes", vm.allowedTaskSetModes());
+        if (vm.expandStrategy() != null) {
+            map.put("expandStrategy", vm.expandStrategy());
+        }
+        if (vm.expandParam() != null) {
+            map.put("expandParam", vm.expandParam());
+        }
         List<Map<String, Object>> fieldMaps = new ArrayList<>();
         for (AdminFetchJobMeta.FieldMeta f : vm.fields()) {
             Map<String, Object> fm = new LinkedHashMap<>();
@@ -95,6 +122,27 @@ public class AdminFetchJobService {
             fm.put("effectiveWhen", convertConditionToMap(f.effectiveWhen()));
             fm.put("requiredWhen", convertConditionToMap(f.requiredWhen()));
             fm.put("ignoredWhen", convertConditionToMap(f.ignoredWhen()));
+            if (f.min() != null) {
+                fm.put("min", f.min());
+            }
+            if (f.max() != null) {
+                fm.put("max", f.max());
+            }
+            if (f.choices() != null && !f.choices().isEmpty()) {
+                fm.put("choices", f.choices());
+            }
+            if (f.fixed() != null) {
+                fm.put("fixed", f.fixed());
+            }
+            if (f.fixedValue() != null) {
+                fm.put("fixedValue", f.fixedValue());
+            }
+            if (f.conflictsWith() != null && !f.conflictsWith().isEmpty()) {
+                fm.put("conflictsWith", f.conflictsWith());
+            }
+            if (f.dependsOn() != null && !f.dependsOn().isEmpty()) {
+                fm.put("dependsOn", f.dependsOn());
+            }
             if (f.validation() != null) {
                 Map<String, Object> vmMap = new LinkedHashMap<>();
                 vmMap.put("min", f.validation().min());
@@ -199,46 +247,110 @@ public class AdminFetchJobService {
         return previewService.previewJob(body);
     }
 
-    // ==================== Job 创建 ====================
+    // ==================== Job 创建（幂等） ====================
 
-    @Transactional
-    public Map<String, Object> createJob(Map<String, Object> body, String createdBy) {
+    /** 创建回调里回填给外层的元信息（事务提交后触发派发用）。 */
+    private static final class CreateMeta {
+        int workerThreads;
+        int taskIntervalMs;
+    }
+
+    /**
+     * 幂等创建批次：同一个操作人 + FETCH_JOB_CREATE + 同一个 Idempotency-Key 且请求体内容相同，
+     * 重复请求返回首次保存的响应（带 idempotentReplay=true），不重复创建、不重复派发。
+     */
+    public Map<String, Object> createJob(Map<String, Object> body, String createdBy,
+                                         String operatorId, String idempotencyKey) {
         if (body == null) {
-            throw new IllegalArgumentException("请求体不能为空");
+            throw FetchApiException.badRequest("INVALID_PARAM", "请求体不能为空");
         }
+        String key = FetchIdempotencyService.validateKeyHeader(idempotencyKey);
+        String operator = (operatorId == null || operatorId.isBlank()) ? createdBy : operatorId;
+        String requestHash = FetchIdempotencyService.requestHash(body);
+        CreateMeta meta = new CreateMeta();
+        FetchIdempotencyService.IdempotencyResult result = idempotencyService.execute(
+                operator, FetchControlService.IDEM_ACTION_FETCH_JOB_CREATE, key, requestHash,
+                placeholderId -> createJobInTx(body, createdBy, operator, meta));
+        if (!result.replay() && result.targetId() != null) {
+            // 事务已提交（幂等占位记录已完成、任务已落库），再触发异步派发
+            try {
+                fetchControlService.dispatchJobAsync(result.targetId(), meta.workerThreads, meta.taskIntervalMs);
+            } catch (Exception e) {
+                // 派发启动失败不影响创建结果：后台 PENDING 补偿扫描会继续派发剩余 PENDING 任务
+                log.error("创建批次后启动异步派发失败 jobUuid={}，将由 PENDING 补偿扫描接管", result.targetId(), e);
+            }
+        }
+        return result.response();
+    }
 
+    private FetchIdempotencyService.CreateOutcome createJobInTx(Map<String, Object> body, String createdBy,
+                                                                String operatorId, CreateMeta meta) {
         String mode = expansionService.getString(body, "mode");
         if (mode == null || !VALID_MODES.contains(mode)) {
-            throw new IllegalArgumentException("mode 必须是 tasks / task_sets / fetch_info / all 之一");
+            throw FetchApiException.badRequest("INVALID_PARAM", "mode 必须是 tasks / task_sets / fetch_info / all 之一");
         }
-
         String label = expansionService.getString(body, "label");
         if (label == null) {
             label = "";
         }
 
-        List<LeafTask> leafTasks = expansionService.expandJobBody(body, mode);
+        FetchExecutionOptionsService.ValidationResult optionsResult = executionOptionsService.validate(body);
+        if (!optionsResult.valid()) {
+            StringBuilder sb = new StringBuilder();
+            for (FetchExecutionOptionsService.OptionError oe : optionsResult.errors()) {
+                if (!sb.isEmpty()) {
+                    sb.append("；");
+                }
+                sb.append(oe.message());
+            }
+            throw FetchApiException.badRequest("INVALID_EXECUTION_OPTIONS", sb.toString());
+        }
+        Map<String, Object> executionOptions = optionsResult.values();
+        int workerThreads = intValue(executionOptions.get("workerThreads"), adminFetchConfig.current().workerThreads());
+        int taskIntervalMs = intValue(executionOptions.get("taskIntervalMs"), adminFetchConfig.current().taskIntervalMs());
+        meta.workerThreads = workerThreads;
+        meta.taskIntervalMs = taskIntervalMs;
 
+        List<LeafTask> leafTasks;
+        List<FetchParamValidationError> paramErrors = new ArrayList<>();
+        try {
+            leafTasks = expansionService.expandJobBodyCollectingErrors(body, mode, paramErrors);
+        } catch (FetchParamValidationException e) {
+            throw FetchApiException.badRequest("INVALID_PARAM", FetchParamValidationException.joinMessagesStatic(e.getErrors()));
+        } catch (IllegalArgumentException e) {
+            throw FetchApiException.badRequest("INVALID_PARAM", e.getMessage());
+        }
+        if (!paramErrors.isEmpty()) {
+            throw FetchApiException.badRequest("INVALID_PARAM", FetchParamValidationException.joinMessagesStatic(paramErrors));
+        }
         if (leafTasks.isEmpty()) {
-            throw new IllegalArgumentException("没有可执行的任务，请检查请求体中的 tasks / task_sets / fetch_info 配置");
+            throw FetchApiException.badRequest("INVALID_PARAM",
+                    "没有可执行的任务，请检查请求体中的 tasks / task_sets / fetch_info 配置");
+        }
+        AdminFetchSettings settings = adminFetchConfig.current();
+        int maxLeafTasks = Math.max(1, settings.maxLeafTasks());
+        if (leafTasks.size() > maxLeafTasks) {
+            throw FetchApiException.badRequest("INVALID_PARAM",
+                    "展开后的叶子任务数超过上限 " + maxLeafTasks + "，当前 " + leafTasks.size());
         }
 
-        if (leafTasks.size() > MAX_LEAF_TASKS) {
-            throw new IllegalArgumentException("展开后的叶子任务数超过上限 " + MAX_LEAF_TASKS + "，当前 " + leafTasks.size());
+        // 用户配额：同一创建人活跃批次（PENDING/RUNNING）数量不能达到/超过 user_running_job_limit
+        int activeJobs = adminFetchJobDao.countActiveByCreatedBy(createdBy);
+        int quotaLimit = Math.max(1, settings.userRunningJobLimit());
+        if (activeJobs >= quotaLimit) {
+            throw FetchApiException.tooManyRequests("QUOTA_EXCEEDED",
+                    "当前活跃批次数 " + activeJobs + " 已达到用户上限 " + quotaLimit + "，请等待现有批次结束后再创建");
         }
-
-        Map<String, Object> executionOptions = parseExecutionOptions(body);
-        int workerThreads = (Integer) executionOptions.get("workerThreads");
-        int taskIntervalMs = (Integer) executionOptions.get("taskIntervalMs");
 
         String jobUuid = UUID.randomUUID().toString();
         OffsetDateTime now = OffsetDateTime.now();
+        int previewLimit = Math.max(1, settings.previewLimit());
 
         AdminFetchJob job = new AdminFetchJob();
         job.setJobUuid(jobUuid);
         job.setMode(mode);
         job.setLabel(label);
-        job.setStatus("PENDING");
+        job.setStatus(FetchStatuses.PENDING);
         job.setRequestedSpec(JSONObject.toJSONString(body));
         job.setNormalizedSpec(buildNormalizedSpec(body, leafTasks));
         job.setExpandedTaskCount(leafTasks.size());
@@ -246,6 +358,11 @@ public class AdminFetchJobService {
         job.setRunningCount(0);
         job.setSuccessCount(0);
         job.setFailureCount(0);
+        job.setCancelledCount(0);
+        job.setTimeoutCount(0);
+        job.setConsecutiveFailures(0);
+        job.setTotalFailures(0);
+        job.setPreviewLimit(previewLimit);
         job.setCreatedBy(createdBy);
         job.setCreatedAt(now);
         job.setUpdatedAt(now);
@@ -258,13 +375,13 @@ public class AdminFetchJobService {
             leaf.taskUuid = taskUuid;
             leaf.dispatchPayload = expansionService.buildDispatchPayload(taskUuid, leaf.taskName, leaf.taskSubType, leaf.taskParams);
 
-            var task = new world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTask();
+            AdminFetchTask task = new AdminFetchTask();
             task.setTaskUuid(taskUuid);
             task.setJobUuid(jobUuid);
             task.setTemplateKey(leaf.taskName);
             task.setTaskName(leaf.taskName);
             task.setTaskSubType(leaf.taskSubType);
-            task.setStatus("PENDING");
+            task.setStatus(FetchStatuses.PENDING);
             task.setSourceKind(leaf.sourceKind);
             task.setSourceIndex(leaf.sourceIndex);
             task.setTaskSetMode(leaf.taskSetMode);
@@ -276,52 +393,34 @@ public class AdminFetchJobService {
             task.setUpdatedAt(now);
             adminFetchTaskDao.insert(task);
 
-            Map<String, Object> p = new LinkedHashMap<>();
-            p.put("taskUuid", taskUuid);
-            p.put("taskName", leaf.taskName);
-            p.put("taskSubType", leaf.taskSubType);
-            p.put("status", "PENDING");
-            preview.add(p);
+            if (preview.size() < previewLimit) {
+                Map<String, Object> p = new LinkedHashMap<>();
+                p.put("taskUuid", taskUuid);
+                p.put("taskName", leaf.taskName);
+                p.put("taskSubType", leaf.taskSubType);
+                p.put("status", FetchStatuses.PENDING);
+                preview.add(p);
+            }
         }
 
-        expansionService.dispatchJobAsync(jobUuid, workerThreads, taskIntervalMs);
+        Map<String, Object> auditDetail = new LinkedHashMap<>();
+        auditDetail.put("mode", mode);
+        auditDetail.put("label", label);
+        auditDetail.put("expandedTaskCount", leafTasks.size());
+        auditDetail.put("workerThreads", workerThreads);
+        auditDetail.put("taskIntervalMs", taskIntervalMs);
+        auditRecorder.record(FetchAuditRecorder.ACTION_FETCH_JOB_CREATE, FetchAuditRecorder.TARGET_FETCH_JOB,
+                jobUuid, operatorId, auditDetail);
 
+        Map<String, Object> jobMap = convertJobToMap(job);
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("job", convertJobToMap(job));
+        result.put("job", jobMap);
+        result.put("jobUuid", jobUuid);
         result.put("itemsPreview", preview);
         result.put("executionOptions", executionOptions);
         result.put("orchestrationMode", "SERVER_ASYNC");
         result.put("message", "Job creation request received and is being processed.");
-        return result;
-    }
-
-    private Map<String, Object> parseExecutionOptions(Map<String, Object> body) {
-        Map<String, Object> defaults = new LinkedHashMap<>();
-        defaults.put("workerThreads", DEFAULT_WORKER_THREADS);
-        defaults.put("taskIntervalMs", DEFAULT_TASK_INTERVAL_MS);
-
-        Object eoRaw = body.get("execution_options");
-        if (!(eoRaw instanceof Map<?, ?> eoMap)) {
-            return defaults;
-        }
-        @SuppressWarnings("unchecked")
-        Map<String, Object> eo = (Map<String, Object>) eoMap;
-
-        Object wt = eo.get("worker_threads");
-        if (wt != null) {
-            int w = expansionService.getIntValue(wt, DEFAULT_WORKER_THREADS);
-            if (w >= 1 && w <= 20) {
-                defaults.put("workerThreads", w);
-            }
-        }
-        Object ti = eo.get("task_interval_ms");
-        if (ti != null) {
-            int t = expansionService.getIntValue(ti, DEFAULT_TASK_INTERVAL_MS);
-            if (t >= 0 && t <= 5000) {
-                defaults.put("taskIntervalMs", t);
-            }
-        }
-        return defaults;
+        return new FetchIdempotencyService.CreateOutcome(jobUuid, result);
     }
 
     private String buildNormalizedSpec(Map<String, Object> body, List<LeafTask> leafTasks) {
@@ -349,29 +448,35 @@ public class AdminFetchJobService {
         if (job == null) {
             return null;
         }
-
         List<Map<String, Object>> rows = adminFetchTaskDao.countStatusGroupByJobUuid(jobUuid);
         int pendingCount = 0;
         int runningCount = 0;
+        int cancellingCount = 0;
         int successCount = 0;
         int failureCount = 0;
         int cancelledCount = 0;
-        for (Map<String, Object> row : rows) {
-            String status = row.get("status") instanceof String s ? s : "";
-            Number count = row.get("count") instanceof Number n ? n : 0;
-            int c = count.intValue();
-            switch (status) {
-                case "PENDING" -> pendingCount = c;
-                case "RUNNING" -> runningCount = c;
-                case "SUCCESS" -> successCount = c;
-                case "FAILURE" -> failureCount = c;
-                case "CANCELLED" -> cancelledCount = c;
-                default -> {
-                    // 忽略未知状态
+        int timeoutCount = 0;
+        if (rows != null) {
+            for (Map<String, Object> row : rows) {
+                String status = row.get("status") instanceof String s ? s.toUpperCase() : "";
+                Number count = row.get("count") instanceof Number n ? n : 0;
+                int c = count.intValue();
+                switch (status) {
+                    case "PENDING" -> pendingCount = c;
+                    case "RUNNING" -> runningCount = c;
+                    case "CANCELLING" -> cancellingCount = c;
+                    case "SUCCESS" -> successCount = c;
+                    case "FAILURE" -> failureCount = c;
+                    case "CANCELLED" -> cancelledCount = c;
+                    case "TIMEOUT" -> timeoutCount = c;
+                    default -> {
+                        // 忽略未知状态
+                    }
                 }
             }
         }
-        int expandedTaskCount = pendingCount + runningCount + successCount + failureCount + cancelledCount;
+        int expandedTaskCount = pendingCount + runningCount + cancellingCount + successCount
+                + failureCount + cancelledCount + timeoutCount;
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("jobUuid", jobUuid);
@@ -379,10 +484,18 @@ public class AdminFetchJobService {
         result.put("expandedTaskCount", expandedTaskCount);
         result.put("pendingCount", pendingCount);
         result.put("runningCount", runningCount);
+        result.put("cancellingCount", cancellingCount);
         result.put("successCount", successCount);
         result.put("failureCount", failureCount);
         result.put("cancelledCount", cancelledCount);
+        result.put("timeoutCount", timeoutCount);
+        result.put("cancelMode", job.getCancelMode());
+        result.put("stopReason", job.getStopReason());
+        result.put("stopTrigger", job.getStopTrigger());
+        result.put("consecutiveFailures", job.getConsecutiveFailures());
+        result.put("totalFailures", job.getTotalFailures());
         result.put("updatedAt", formatDateTime(job.getUpdatedAt()));
+        result.put("finishedAt", formatDateTime(job.getFinishedAt()));
         return result;
     }
 
@@ -401,6 +514,18 @@ public class AdminFetchJobService {
         }
         int runningJobs = adminFetchJobDao.countRunning();
         int runningTasks = adminFetchTaskDao.countRunning();
+        int cancellingJobs = 0;
+        try {
+            cancellingJobs = adminFetchJobDao.countByStatus(FetchStatuses.CANCELLING);
+        } catch (Exception e) {
+            log.warn("Failed to count cancelling jobs", e);
+        }
+        int runningLeases = 0;
+        try {
+            runningLeases = redisStateService.countActiveLeases();
+        } catch (Exception e) {
+            log.warn("Failed to count active leases", e);
+        }
 
         OffsetDateTime todayStart = LocalDate.now(ZONE_SHANGHAI).atStartOfDay(ZONE_SHANGHAI).toOffsetDateTime();
         OffsetDateTime todayEnd = todayStart.plusDays(1);
@@ -413,6 +538,8 @@ public class AdminFetchJobService {
         summary.put("queueConsumers", queueStats != null ? queueStats.consumers() : 0);
         summary.put("runningJobs", runningJobs);
         summary.put("runningTasks", runningTasks);
+        summary.put("cancellingJobs", cancellingJobs);
+        summary.put("runningLeases", runningLeases);
         summary.put("successToday", successToday);
         summary.put("failureToday", failureToday);
 
@@ -434,139 +561,89 @@ public class AdminFetchJobService {
         map.put("requestedSpec", parseJson(job.getRequestedSpec()));
         map.put("normalizedSpec", parseJson(job.getNormalizedSpec()));
         map.put("executionOptions", parseJson(job.getExecutionOptions()));
+        map.put("cancelRequestedAt", formatDateTime(job.getCancelRequestedAt()));
+        map.put("stoppedAt", formatDateTime(job.getStoppedAt()));
 
-        int pending = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, "PENDING");
-        int running = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, "RUNNING");
-        int success = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, "SUCCESS");
-        int failure = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, "FAILURE");
+        int pending = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, FetchStatuses.PENDING);
+        int running = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, FetchStatuses.RUNNING);
+        int cancelling = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, FetchStatuses.CANCELLING);
+        int success = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, FetchStatuses.SUCCESS);
+        int failure = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, FetchStatuses.FAILURE);
+        int cancelled = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, FetchStatuses.CANCELLED);
+        int timeout = adminFetchTaskDao.countByJobUuidAndStatus(jobUuid, FetchStatuses.TIMEOUT);
         Map<String, Object> expansionSummary = new LinkedHashMap<>();
         expansionSummary.put("pending", pending);
         expansionSummary.put("running", running);
+        expansionSummary.put("cancelling", cancelling);
         expansionSummary.put("success", success);
         expansionSummary.put("failure", failure);
+        expansionSummary.put("cancelled", cancelled);
+        expansionSummary.put("timeout", timeout);
         map.put("expansionSummary", expansionSummary);
+        map.put("cancellingCount", cancelling);
+        map.put("cancelledCount", cancelled);
+        map.put("timeoutCount", timeout);
 
-        Map<String, Object> executionOptions = parseJsonToMap(job.getExecutionOptions());
-        int workerThreads = executionOptions.get("workerThreads") instanceof Number n ? n.intValue() : DEFAULT_WORKER_THREADS;
-        int taskIntervalMs = executionOptions.get("taskIntervalMs") instanceof Number n ? n.intValue() : DEFAULT_TASK_INTERVAL_MS;
+        // 失败阈值停止时第一条/最后一条失败摘要：来自批次级 STOPPED_BY_FAILURE_THRESHOLD 事件
+        String firstErrorSummary = null;
+        String lastErrorSummary = null;
+        try {
+            AdminFetchTaskEvent stopEvent = adminFetchTaskEventDao.findLatestByJobUuidAndType(
+                    jobUuid, FetchTaskEventType.STOPPED_BY_FAILURE_THRESHOLD.name());
+            if (stopEvent != null && stopEvent.getPayload() != null) {
+                JSONObject p = JSON.parseObject(stopEvent.getPayload());
+                if (p != null) {
+                    firstErrorSummary = p.getString("firstErrorSummary");
+                    lastErrorSummary = p.getString("lastErrorSummary");
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Failed to load stop event payload jobUuid={}", jobUuid, e);
+        }
+        map.put("firstErrorSummary", firstErrorSummary);
+        map.put("lastErrorSummary", lastErrorSummary);
+        map.put("consecutiveFailures", job.getConsecutiveFailures() != null ? job.getConsecutiveFailures() : 0);
+        map.put("totalFailures", job.getTotalFailures() != null ? job.getTotalFailures() : 0);
 
+        int workerThreads = executionOptionsService.workerThreads(job);
+        int taskIntervalMs = executionOptionsService.taskIntervalMs(job);
         Map<String, Object> dispatchStats = new LinkedHashMap<>();
-        dispatchStats.put("dispatchedCount", job.getExpandedTaskCount() - pending);
+        int expanded = job.getExpandedTaskCount() != null ? job.getExpandedTaskCount() : (pending + running + cancelling + success + failure + cancelled + timeout);
+        dispatchStats.put("dispatchedCount", Math.max(0, expanded - pending));
         dispatchStats.put("pendingDispatchCount", pending);
         dispatchStats.put("workerThreads", workerThreads);
         dispatchStats.put("taskIntervalMs", taskIntervalMs);
+        FetchExecutionOptionsService.Limits limits = executionOptionsService.limitsFromJob(job);
+        dispatchStats.put("limits", executionOptionsService.toLimitsPayload(limits));
         map.put("dispatchStats", dispatchStats);
         map.put("orchestrationNote", "当前由服务端异步派发，页面关闭不影响任务继续运行");
 
-        List<world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTask> previewTasks = adminFetchTaskDao.listByJobUuid(jobUuid, 20, 0);
-        map.put("tasksPreview", previewTasks.stream().map(this::convertTaskToPreviewMap).toList());
+        int previewLimit = job.getPreviewLimit() != null && job.getPreviewLimit() > 0
+                ? job.getPreviewLimit() : DEFAULT_PREVIEW_LIMIT;
+        List<AdminFetchTask> previewTasks = adminFetchTaskDao.listByJobUuid(jobUuid, previewLimit, 0);
+        List<Map<String, Object>> previewMaps = new ArrayList<>();
+        if (previewTasks != null) {
+            for (AdminFetchTask task : previewTasks) {
+                previewMaps.add(convertTaskToPreviewMap(task));
+            }
+        }
+        map.put("previewLimit", previewLimit);
+        map.put("tasksPreview", previewMaps);
         return map;
     }
 
-    // ==================== 取消 ====================
+    // ==================== 取消 / 删除 / 重试（委托给控制服务） ====================
 
-    @Transactional
-    public Map<String, Object> cancelJob(String jobUuid) {
-        AdminFetchJob job = adminFetchJobDao.getByJobUuid(jobUuid);
-        if (job == null) {
-            throw new IllegalArgumentException("Job not found");
-        }
-        OffsetDateTime now = OffsetDateTime.now();
-        int cancelledTasks = adminFetchTaskDao.cancelByJobUuid(jobUuid, "Cancelled by user", now, now);
-        adminFetchJobDao.updateStatus(jobUuid, "CANCELLED", now, now);
-
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("jobUuid", jobUuid);
-        res.put("cancelledTasks", cancelledTasks);
-        res.put("status", "CANCELLED");
-        return res;
+    public Map<String, Object> cancelJob(String jobUuid, Map<String, Object> body, String actor) {
+        return fetchControlService.cancelJob(jobUuid, body, actor);
     }
 
-    // ==================== 删除 ====================
-
-    @Transactional
-    public void deleteJob(String jobUuid) {
-        AdminFetchJob job = adminFetchJobDao.getByJobUuid(jobUuid);
-        if (job == null) {
-            throw new IllegalArgumentException("Job not found");
-        }
-        adminFetchTaskDao.deleteByJobUuid(jobUuid);
-        adminFetchJobDao.deleteByJobUuid(jobUuid);
+    public void deleteJob(String jobUuid, String operator) {
+        fetchControlService.deleteJob(jobUuid, operator);
     }
 
-    // ==================== 重试 ====================
-
-    @Transactional
-    public Map<String, Object> retryJobFailures(String jobUuid) {
-        AdminFetchJob job = adminFetchJobDao.getByJobUuid(jobUuid);
-        if (job == null) {
-            throw new IllegalArgumentException("Job not found");
-        }
-        List<String> failureUuids = adminFetchTaskDao.listFailureTaskUuidsByJobUuid(jobUuid);
-        if (failureUuids.isEmpty()) {
-            Map<String, Object> res = new LinkedHashMap<>();
-            res.put("jobUuid", jobUuid);
-            res.put("retriedCount", 0);
-            res.put("message", "No failed tasks to retry");
-            return res;
-        }
-
-        Map<String, Object> executionOptions = parseJsonToMap(job.getExecutionOptions());
-        int workerThreads = executionOptions.get("workerThreads") instanceof Number n ? n.intValue() : DEFAULT_WORKER_THREADS;
-        int taskIntervalMs = executionOptions.get("taskIntervalMs") instanceof Number n ? n.intValue() : DEFAULT_TASK_INTERVAL_MS;
-
-        List<Map<String, Object>> results = new ArrayList<>();
-        OffsetDateTime now = OffsetDateTime.now();
-        for (String sourceUuid : failureUuids) {
-            var sourceTask = adminFetchTaskDao.getByTaskUuid(sourceUuid);
-            Map<String, Object> r = new LinkedHashMap<>();
-            r.put("sourceTaskUuid", sourceUuid);
-            if (sourceTask == null || sourceTask.getDispatchPayload() == null) {
-                r.put("success", false);
-                r.put("message", "source task or payload missing");
-                results.add(r);
-                continue;
-            }
-            String newTaskUuid = UUID.randomUUID().toString();
-            var newTask = new world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTask();
-            newTask.setTaskUuid(newTaskUuid);
-            newTask.setJobUuid(jobUuid);
-            newTask.setTemplateKey(sourceTask.getTemplateKey() != null ? sourceTask.getTemplateKey() : sourceTask.getTaskName());
-            newTask.setTaskName(sourceTask.getTaskName());
-            newTask.setTaskSubType(sourceTask.getTaskSubType());
-            newTask.setStatus("PENDING");
-            newTask.setSourceKind(sourceTask.getSourceKind());
-            newTask.setSourceIndex(sourceTask.getSourceIndex());
-            newTask.setTaskSetMode(sourceTask.getTaskSetMode());
-            newTask.setParamsSummary(sourceTask.getParamsSummary());
-            newTask.setInputParams(sourceTask.getInputParams());
-            // 重新生成 dispatchPayload，确保包含新的 task_uuid
-            Map<String, Object> oldPayloadMap = parseJsonToMap(sourceTask.getDispatchPayload());
-            Object tp = oldPayloadMap.get("task_params");
-            Map<String, Object> params = new LinkedHashMap<>();
-            if (tp instanceof Map<?, ?> m) {
-                params = new LinkedHashMap<>((Map<String, Object>) m);
-            }
-            newTask.setDispatchPayload(expansionService.buildDispatchPayload(newTaskUuid, sourceTask.getTaskName(), sourceTask.getTaskSubType(), params));
-            newTask.setCreatedBy(sourceTask.getCreatedBy());
-            newTask.setCreatedAt(now);
-            newTask.setUpdatedAt(now);
-            newTask.setRetryOfTaskUuid(sourceUuid);
-            adminFetchTaskDao.insert(newTask);
-
-            r.put("newTaskUuid", newTaskUuid);
-            r.put("success", true);
-            results.add(r);
-        }
-
-        counterService.refreshJobCounters(jobUuid);
-        expansionService.dispatchJobAsync(jobUuid, workerThreads, taskIntervalMs);
-
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("jobUuid", jobUuid);
-        res.put("retriedCount", results.stream().filter(m -> Boolean.TRUE.equals(m.get("success"))).count());
-        res.put("results", results);
-        return res;
+    public Map<String, Object> retryJobFailures(String jobUuid, String operator) {
+        return fetchControlService.retryJobFailures(jobUuid, operator);
     }
 
     // ==================== 转换工具 ====================
@@ -582,6 +659,13 @@ public class AdminFetchJobService {
         map.put("runningCount", job.getRunningCount());
         map.put("successCount", job.getSuccessCount());
         map.put("failureCount", job.getFailureCount());
+        map.put("cancelledCount", job.getCancelledCount() != null ? job.getCancelledCount() : 0);
+        map.put("timeoutCount", job.getTimeoutCount() != null ? job.getTimeoutCount() : 0);
+        map.put("cancelMode", job.getCancelMode());
+        map.put("cancelRequestedBy", job.getCancelRequestedBy());
+        map.put("stopReason", job.getStopReason());
+        map.put("stopTrigger", job.getStopTrigger());
+        map.put("stoppedAt", formatDateTime(job.getStoppedAt()));
         map.put("createdBy", job.getCreatedBy());
         map.put("createdAt", formatDateTime(job.getCreatedAt()));
         map.put("updatedAt", formatDateTime(job.getUpdatedAt()));
@@ -589,7 +673,7 @@ public class AdminFetchJobService {
         return map;
     }
 
-    private Map<String, Object> convertTaskToPreviewMap(world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTask task) {
+    private Map<String, Object> convertTaskToPreviewMap(AdminFetchTask task) {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("taskUuid", task.getTaskUuid());
         map.put("taskName", task.getTaskName());
@@ -599,7 +683,50 @@ public class AdminFetchJobService {
         map.put("sourceIndex", task.getSourceIndex());
         map.put("taskSetMode", task.getTaskSetMode());
         map.put("createdAt", formatDateTime(task.getCreatedAt()));
+        map.put("finishedAt", formatDateTime(task.getFinishedAt()));
+        map.put("fetchedItemsCount", task.getFetchedItemsCount());
+        map.put("message", task.getMessage());
+        try {
+            AdminFetchAttempt latest = adminFetchAttemptDao.getLatestByTaskUuid(task.getTaskUuid());
+            if (latest != null) {
+                map.put("attemptNo", latest.getAttemptNo());
+                map.put("completionStatus", latest.getCompletionStatus());
+                map.put("heartbeatAt", formatDateTime(latest.getHeartbeatAt()));
+                map.put("errorSummary", latest.getErrorSummary());
+                map.put("errorCategory", latest.getErrorCategory());
+            } else {
+                map.put("attemptNo", null);
+                map.put("completionStatus", null);
+                map.put("heartbeatAt", null);
+            }
+            FetchRedisStateService.LeaseReadResult leaseRead = redisStateService.readLease(task.getTaskUuid());
+            long leaseExpiresAtMillis = 0L;
+            if (leaseRead != null && leaseRead.available() && leaseRead.lease() != null
+                    && (latest == null || leaseRead.lease().attemptUuid() == null
+                    || leaseRead.lease().attemptUuid().equals(latest.getAttemptUuid()))) {
+                leaseExpiresAtMillis = leaseRead.lease().expiresAt();
+            }
+            map.put("leaseExpiresAt", leaseExpiresAtMillis > 0
+                    ? formatDateTime(OffsetDateTime.ofInstant(java.time.Instant.ofEpochMilli(leaseExpiresAtMillis), ZONE_SHANGHAI))
+                    : null);
+        } catch (Exception e) {
+            log.debug("Failed to enrich tasksPreview item taskUuid={}: {}", task.getTaskUuid(), e.getMessage());
+        }
         return map;
+    }
+
+    private static int intValue(Object value, int defaultValue) {
+        if (value instanceof Number n) {
+            return n.intValue();
+        }
+        if (value != null) {
+            try {
+                return Integer.parseInt(value.toString().trim());
+            } catch (NumberFormatException ignored) {
+                return defaultValue;
+            }
+        }
+        return defaultValue;
     }
 
     private String formatDateTime(OffsetDateTime dateTime) {
@@ -618,21 +745,5 @@ public class AdminFetchJobService {
         } catch (Exception e) {
             return json;
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> parseJsonToMap(String json) {
-        if (json == null || json.isBlank()) {
-            return new LinkedHashMap<>();
-        }
-        try {
-            Object obj = JSON.parseObject(json);
-            if (obj instanceof Map) {
-                return (Map<String, Object>) obj;
-            }
-        } catch (Exception e) {
-            log.warn("Failed to parse json to map: {}", json);
-        }
-        return new LinkedHashMap<>();
     }
 }
