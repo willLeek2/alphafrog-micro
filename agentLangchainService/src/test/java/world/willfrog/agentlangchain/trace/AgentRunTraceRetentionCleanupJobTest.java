@@ -8,11 +8,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentRunTraceProperties;
 import world.willfrog.agent.platform.config.AgentRunTraceSettings;
+import world.willfrog.agent.platform.service.AgentRunTraceMetrics;
 import world.willfrog.agentlangchain.AgentLangchainApplication;
 
 import java.util.ArrayDeque;
@@ -32,8 +34,8 @@ import static org.mockito.Mockito.when;
 
 /**
  * 运行轨迹到期清理任务单元测试：用内存数据库端口和记录型停顿实现覆盖分批循环、批次上限与
- * 剩余到期行数统计、统计失败降级、删除失败日志、单实例锁跳过、热开关、汇总日志字段以及
- * 调度触发只提交任务不阻塞。全程不连接真实 PostgreSQL。
+ * 剩余到期行数统计、统计失败降级、删除失败日志、单实例锁跳过、热开关、汇总日志字段、
+ * 写入累计指标快照接入及降级，以及调度触发只提交任务不阻塞。全程不连接真实 PostgreSQL。
  */
 class AgentRunTraceRetentionCleanupJobTest {
 
@@ -284,6 +286,88 @@ class AgentRunTraceRetentionCleanupJobTest {
     }
 
     @Test
+    void summaryLogUsesInjectedWriteMetricsSnapshotValues() {
+        AgentRunTraceMetrics metrics = mock(AgentRunTraceMetrics.class);
+        when(metrics.snapshot()).thenReturn(new AgentRunTraceMetrics.MetricsSnapshot(2L, 3L, 4L, 5L));
+        database.session.deleteOutcomes(0L);
+
+        jobWith(Runnable::run, metrics).cleanupOnce();
+
+        assertThat(onlySummaryMessage()).matches(
+                SUMMARY_PREFIX + " deleted=0 batches=1 remainingDueRows=0 writeFailures=2 retries=3 "
+                        + "retrySuccess=4 retryFailure=5 durationMs=\\d+");
+        assertThat(metricsAt(Level.ERROR)).isEmpty();
+        verify(metrics, times(1)).snapshot();
+    }
+
+    @Test
+    void cleanupFailedLogAndSummaryUseInjectedWriteMetricsSnapshotValues() {
+        AgentRunTraceMetrics metrics = mock(AgentRunTraceMetrics.class);
+        when(metrics.snapshot()).thenReturn(new AgentRunTraceMetrics.MetricsSnapshot(7L, 8L, 9L, 10L));
+        properties.getCleanup().setBatchSize(2);
+        properties.getCleanup().setPauseMillis(0L);
+        database.session.deleteOutcomes(2L, new IllegalStateException("database unavailable"));
+
+        jobWith(Runnable::run, metrics).cleanupOnce();
+
+        List<ILoggingEvent> failedEvents = metricsLogs.list.stream()
+                .filter(event -> event.getFormattedMessage().startsWith(FAILED_PREFIX))
+                .toList();
+        assertThat(failedEvents).hasSize(1);
+        assertThat(failedEvents.get(0).getFormattedMessage()).matches(
+                FAILED_PREFIX + " stage=delete_batch deleted=2 batches=1 remainingDueRows=unknown "
+                        + "writeFailures=7 retries=8 retrySuccess=9 retryFailure=10 durationMs=\\d+ "
+                        + "reason=IllegalStateException");
+        assertThat(onlySummaryMessage()).matches(
+                SUMMARY_PREFIX + " deleted=2 batches=1 remainingDueRows=unknown writeFailures=7 retries=8 "
+                        + "retrySuccess=9 retryFailure=10 durationMs=\\d+");
+        verify(metrics, times(1)).snapshot();
+    }
+
+    @Test
+    void metricsSnapshotFailureLogsWarningAndWritesUnknownWithoutFailingRound() {
+        AgentRunTraceMetrics metrics = mock(AgentRunTraceMetrics.class);
+        when(metrics.snapshot()).thenThrow(new IllegalStateException("metrics unavailable"));
+        database.session.deleteOutcomes(0L);
+
+        jobWith(Runnable::run, metrics).cleanupOnce();
+
+        assertThat(onlySummaryMessage()).matches(
+                SUMMARY_PREFIX + " deleted=0 batches=1 remainingDueRows=0 writeFailures=unknown "
+                        + "retries=unknown retrySuccess=unknown retryFailure=unknown durationMs=\\d+");
+        assertThat(metricsAt(Level.ERROR)).isEmpty();
+        assertThat(metricsMessages()).noneMatch(message -> message.startsWith(FAILED_PREFIX));
+        List<ILoggingEvent> warnings = jobLogs.list.stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .filter(event -> event.getFormattedMessage().contains("读取运行轨迹写入累计指标快照失败"))
+                .toList();
+        assertThat(warnings).hasSize(1);
+        assertThat(warnings.get(0).getFormattedMessage())
+                .contains("记为 unknown")
+                .contains("本轮清理结果不受影响");
+        assertThat(warnings.get(0).getThrowableProxy()).isNotNull();
+        assertThat(database.session.closeCalls).isEqualTo(1);
+    }
+
+    @Test
+    void summaryReflectsCountersRecordedOnRealAgentRunTraceMetrics() {
+        AgentRunTraceMetrics metrics = new AgentRunTraceMetrics((io.micrometer.core.instrument.MeterRegistry) null);
+        metrics.recordWriteFailure("db_error", "MULTI", 10L, 1L);
+        metrics.recordWriteFailure("queue_full", "MULTI", 10L, 1L);
+        metrics.recordWriteRetry("db_error", "TOOL_OUTPUT", 10L, 1L);
+        metrics.recordBackfillSuccess("ok", "TOOL_OUTPUT", 10L, 1L);
+        metrics.recordBackfillSuccess("ok", "TOOL_OUTPUT", 10L, 1L);
+        metrics.recordBackfillFailure("expired", "RAW_HTTP", 10L, 1L);
+        database.session.deleteOutcomes(0L);
+
+        jobWith(Runnable::run, metrics).cleanupOnce();
+
+        assertThat(onlySummaryMessage()).matches(
+                SUMMARY_PREFIX + " deleted=0 batches=1 remainingDueRows=0 writeFailures=2 retries=1 "
+                        + "retrySuccess=2 retryFailure=1 durationMs=\\d+");
+    }
+
+    @Test
     void scheduledTriggerReadsHotSwitchAndOnlySubmitsTask() {
         when(settings.cleanupEnabled()).thenReturn(false, true, true);
         List<Runnable> submitted = new ArrayList<>();
@@ -385,6 +469,15 @@ class AgentRunTraceRetentionCleanupJobTest {
         assertThat(scheduled.cron()).isEqualTo("${agent.run-trace.cleanup.cron:0 0 3 * * *}");
         assertThat(scheduled.zone()).isEqualTo("${agent.run-trace.cleanup.zone:Asia/Shanghai}");
 
+        var springConstructor = AgentRunTraceRetentionCleanupJob.class.getConstructor(
+                AgentRunTraceSettings.class,
+                AgentRunTraceProperties.class,
+                AgentRunTraceCleanupDatabase.class,
+                AgentRunTraceMetrics.class);
+        assertThat(springConstructor.isAnnotationPresent(Autowired.class))
+                .as("Spring 构造器注入必须包含写入指标组件")
+                .isTrue();
+
         SpringBootApplication application = AgentLangchainApplication.class
                 .getAnnotation(SpringBootApplication.class);
         assertThat(application).isNotNull();
@@ -395,9 +488,13 @@ class AgentRunTraceRetentionCleanupJobTest {
     }
 
     private AgentRunTraceRetentionCleanupJob jobWith(Executor executor) {
+        return jobWith(executor, null);
+    }
+
+    private AgentRunTraceRetentionCleanupJob jobWith(Executor executor, AgentRunTraceMetrics metrics) {
         return new AgentRunTraceRetentionCleanupJob(settings, properties, database, executor, millis -> {
             pauses.add(millis);
-        });
+        }, metrics);
     }
 
     private List<String> metricsMessages() {

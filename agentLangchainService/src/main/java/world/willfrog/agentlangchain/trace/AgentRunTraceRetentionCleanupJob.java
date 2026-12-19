@@ -8,6 +8,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentRunTraceProperties;
 import world.willfrog.agent.platform.config.AgentRunTraceSettings;
+import world.willfrog.agent.platform.service.AgentRunTraceMetrics;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -35,7 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * <p>每轮执行结束（拿到清理会话后）固定输出一条 {@code AF_TRAJECTORY_CLEANUP event=CLEANUP_SUMMARY}
  * 结构化日志；结构化日志统一走固定 logger 名 {@code AgentRunTraceMetrics}，日志里不出现内容原文
- * 或凭据。</p>
+ * 或凭据。汇总日志的 {@code writeFailures}、{@code retries}、{@code retrySuccess}、
+ * {@code retryFailure} 四个字段读取 {@link AgentRunTraceMetrics#snapshot()} 的进程内写入累计值；
+ * 快照获取异常时单独记告警、四个字段写 {@code unknown}，不把本轮清理记为失败。</p>
  */
 @Component
 public class AgentRunTraceRetentionCleanupJob {
@@ -67,6 +70,7 @@ public class AgentRunTraceRetentionCleanupJob {
     private final AgentRunTraceSettings settings;
     private final AgentRunTraceProperties properties;
     private final AgentRunTraceCleanupDatabase database;
+    private final AgentRunTraceMetrics metrics;
     private final Executor cleanupExecutor;
     private final ExecutorService ownedExecutor;
     private final Sleeper sleeper;
@@ -74,14 +78,23 @@ public class AgentRunTraceRetentionCleanupJob {
     /** 防止上一轮还没结束又排队提交下一轮；一次只允许一个清理任务在途或排队。 */
     private final AtomicBoolean taskInFlight = new AtomicBoolean(false);
 
-    /** Spring 使用的构造器：创建本任务专属的单线程守护执行器。 */
-    @Autowired
+    /** 兼容旧调用方的构造器：不注入写入指标，汇总四个写入指标字段按 0 输出。 */
     public AgentRunTraceRetentionCleanupJob(AgentRunTraceSettings settings,
                                             AgentRunTraceProperties properties,
                                             AgentRunTraceCleanupDatabase database) {
+        this(settings, properties, database, (AgentRunTraceMetrics) null);
+    }
+
+    /** Spring 使用的构造器：创建本任务专属的单线程守护执行器并注入写入服务指标组件。 */
+    @Autowired
+    public AgentRunTraceRetentionCleanupJob(AgentRunTraceSettings settings,
+                                            AgentRunTraceProperties properties,
+                                            AgentRunTraceCleanupDatabase database,
+                                            AgentRunTraceMetrics metrics) {
         this.settings = settings;
         this.properties = properties;
         this.database = database;
+        this.metrics = metrics;
         this.ownedExecutor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, THREAD_NAME);
             thread.setDaemon(true);
@@ -91,23 +104,34 @@ public class AgentRunTraceRetentionCleanupJob {
         this.sleeper = Thread::sleep;
     }
 
-    /** 测试使用的构造器：注入执行器，避免测试依赖真实后台线程。 */
+    /** 测试使用的构造器：注入执行器，避免测试依赖真实后台线程；写入指标按 0 输出。 */
     AgentRunTraceRetentionCleanupJob(AgentRunTraceSettings settings,
                                      AgentRunTraceProperties properties,
                                      AgentRunTraceCleanupDatabase database,
                                      Executor cleanupExecutor) {
-        this(settings, properties, database, cleanupExecutor, Thread::sleep);
+        this(settings, properties, database, cleanupExecutor, Thread::sleep, null);
     }
 
-    /** 测试使用的构造器：同时注入执行器与批间停顿实现。 */
+    /** 测试使用的构造器：注入执行器与批间停顿实现；写入指标按 0 输出。 */
     AgentRunTraceRetentionCleanupJob(AgentRunTraceSettings settings,
                                      AgentRunTraceProperties properties,
                                      AgentRunTraceCleanupDatabase database,
                                      Executor cleanupExecutor,
                                      Sleeper sleeper) {
+        this(settings, properties, database, cleanupExecutor, sleeper, null);
+    }
+
+    /** 测试使用的完整构造器：注入执行器、批间停顿实现与写入指标 mock/spy。 */
+    AgentRunTraceRetentionCleanupJob(AgentRunTraceSettings settings,
+                                     AgentRunTraceProperties properties,
+                                     AgentRunTraceCleanupDatabase database,
+                                     Executor cleanupExecutor,
+                                     Sleeper sleeper,
+                                     AgentRunTraceMetrics metrics) {
         this.settings = settings;
         this.properties = properties;
         this.database = database;
+        this.metrics = metrics;
         this.cleanupExecutor = cleanupExecutor;
         this.ownedExecutor = null;
         this.sleeper = sleeper;
@@ -168,8 +192,9 @@ public class AgentRunTraceRetentionCleanupJob {
             session = database.openLockedSession(CLEANUP_ADVISORY_LOCK_KEY);
         } catch (RuntimeException failure) {
             stats.remainingDueRows = REMAINING_UNKNOWN;
-            logCleanupFailed("acquire_lock", stats, startedAtNanos, failure);
-            logSummary(stats, startedAtNanos);
+            WriteMetrics write = currentWriteMetrics();
+            logCleanupFailed("acquire_lock", stats, startedAtNanos, failure, write);
+            logSummary(stats, startedAtNanos, write);
             return;
         }
         if (session == null) {
@@ -195,10 +220,11 @@ public class AgentRunTraceRetentionCleanupJob {
                         closeFailure.getClass().getSimpleName(), closeFailure);
             }
         }
+        WriteMetrics write = currentWriteMetrics();
         if (cleanupFailure != null) {
-            logCleanupFailed("delete_batch", stats, startedAtNanos, cleanupFailure);
+            logCleanupFailed("delete_batch", stats, startedAtNanos, cleanupFailure, write);
         }
-        logSummary(stats, startedAtNanos);
+        logSummary(stats, startedAtNanos, write);
     }
 
     /** 循环分批删除，直到某批少于批次大小（正常删完）或达到单次批次上限。 */
@@ -259,9 +285,9 @@ public class AgentRunTraceRetentionCleanupJob {
     private void logCleanupFailed(String stage,
                                   RunStats stats,
                                   long startedAtNanos,
-                                  RuntimeException failure) {
+                                  RuntimeException failure,
+                                  WriteMetrics write) {
         long durationMs = elapsedMillis(startedAtNanos);
-        WriteMetrics write = WriteMetrics.ZERO;
         METRICS_LOG.error("AF_TRAJECTORY_CLEANUP event=CLEANUP_FAILED stage={} deleted={} batches={} "
                         + "remainingDueRows=unknown writeFailures={} retries={} retrySuccess={} retryFailure={} "
                         + "durationMs={} reason={}",
@@ -270,14 +296,44 @@ public class AgentRunTraceRetentionCleanupJob {
                 durationMs, failure.getClass().getSimpleName(), failure);
     }
 
-    private void logSummary(RunStats stats, long startedAtNanos) {
+    private void logSummary(RunStats stats, long startedAtNanos, WriteMetrics write) {
         long durationMs = elapsedMillis(startedAtNanos);
-        WriteMetrics write = WriteMetrics.ZERO;
         METRICS_LOG.info("AF_TRAJECTORY_CLEANUP event=CLEANUP_SUMMARY deleted={} batches={} "
                         + "remainingDueRows={} writeFailures={} retries={} retrySuccess={} retryFailure={} "
                         + "durationMs={}",
                 stats.deleted, stats.batches, stats.remainingDueRows,
                 write.writeFailures(), write.retries(), write.retrySuccess(), write.retryFailure(), durationMs);
+    }
+
+    /**
+     * 读取写入服务的进程内累计指标快照并映射到清理汇总字段。
+     *
+     * <p>字段对应：{@code writeFailures ← snapshot.writeFailures()}、
+     * {@code retries ← snapshot.writeRetries()}、{@code retrySuccess ← snapshot.backfillSuccesses()}、
+     * {@code retryFailure ← snapshot.backfillFailures()}。未注入指标组件（兼容构造器）时按 0 输出；
+     * 读取异常或快照为空时单独记告警、四个字段统一写 {@code unknown}，不把本轮清理记为失败。</p>
+     */
+    private WriteMetrics currentWriteMetrics() {
+        if (metrics == null) {
+            return WriteMetrics.ZERO;
+        }
+        try {
+            AgentRunTraceMetrics.MetricsSnapshot snapshot = metrics.snapshot();
+            if (snapshot == null) {
+                log.warn("运行轨迹写入累计指标快照为空，清理汇总四个写入指标字段记为 unknown，本轮清理结果不受影响");
+                return WriteMetrics.UNKNOWN;
+            }
+            return new WriteMetrics(
+                    Long.toString(snapshot.writeFailures()),
+                    Long.toString(snapshot.writeRetries()),
+                    Long.toString(snapshot.backfillSuccesses()),
+                    Long.toString(snapshot.backfillFailures()));
+        } catch (RuntimeException failure) {
+            log.warn("读取运行轨迹写入累计指标快照失败，清理汇总四个写入指标字段记为 unknown，"
+                            + "本轮清理结果不受影响: error={}",
+                    failure.getClass().getSimpleName(), failure);
+            return WriteMetrics.UNKNOWN;
+        }
     }
 
     /** 读取热开关；配置读取本身异常时按关闭处理，不向调度器抛出。 */
@@ -346,17 +402,18 @@ public class AgentRunTraceRetentionCleanupJob {
     }
 
     /**
-     * 写入/补写侧累计计数，汇总日志要带固定字段。
+     * 写入/补写侧累计计数在汇总日志里的四个字段。
      *
-     * <p>清理任务与写入服务在本批实现里分开落地，当前拿不到写入服务的实时计数快照，
-     * 因此四个字段固定输出 0；字段名与写入侧固定前缀日志保持同一口径，后续合并写入服务
-     * 时在这里接入真实计数即可。</p>
+     * <p>值来自 {@link AgentRunTraceMetrics#snapshot()} 的当前进程内累计值；未注入指标组件时用
+     * 字符串 {@code "0"}，快照读取异常时四个字段统一用字符串 {@code "unknown"}。</p>
      */
-    private record WriteMetrics(long writeFailures,
-                                long retries,
-                                long retrySuccess,
-                                long retryFailure) {
-        private static final WriteMetrics ZERO = new WriteMetrics(0, 0, 0, 0);
+    private record WriteMetrics(String writeFailures,
+                                String retries,
+                                String retrySuccess,
+                                String retryFailure) {
+        private static final WriteMetrics ZERO = new WriteMetrics("0", "0", "0", "0");
+        private static final WriteMetrics UNKNOWN =
+                new WriteMetrics("unknown", "unknown", "unknown", "unknown");
     }
 
     /** 批间停顿抽象，便于单元测试用记录器替换真实休眠。 */

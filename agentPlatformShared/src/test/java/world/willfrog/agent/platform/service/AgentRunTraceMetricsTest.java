@@ -8,7 +8,12 @@ import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.service.AgentRunTraceTestSupport.FakeClock;
 import world.willfrog.agent.platform.service.AgentRunTraceTestSupport.LogCapture;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -19,7 +24,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * 写入指标与固定前缀结构化日志：四个必需计数、低基数标签、日志格式、限频率、不泄漏原文/密钥、异常不外抛。
+ * 写入指标与固定前缀结构化日志：四个必需计数、进程内累计快照、低基数标签、日志格式、限频率、
+ * 不泄漏原文/密钥、异常不外抛。
  */
 class AgentRunTraceMetricsTest {
 
@@ -41,6 +47,12 @@ class AgentRunTraceMetricsTest {
             assertEquals(1.0, counter(registry, AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE, "expired", "RAW_HTTP"));
             assertEquals(1.0, counter(registry, AgentRunTraceMetrics.COUNTER_TOOL_OUTPUT_DEGRADED,
                     "raw_read_failed", "TOOL_OUTPUT"));
+
+            AgentRunTraceMetrics.MetricsSnapshot snapshot = metrics.snapshot();
+            assertEquals(1L, snapshot.writeFailures());
+            assertEquals(1L, snapshot.writeRetries());
+            assertEquals(1L, snapshot.backfillSuccesses());
+            assertEquals(1L, snapshot.backfillFailures());
 
             List<ILoggingEvent> events = capture.events();
             assertEquals(5, events.size());
@@ -110,6 +122,11 @@ class AgentRunTraceMetricsTest {
             });
             assertEquals(5, capture.messages().size(), "没有 MeterRegistry 时仍输出结构化日志");
         }
+        AgentRunTraceMetrics.MetricsSnapshot noRegistrySnapshot = noRegistry.snapshot();
+        assertEquals(1L, noRegistrySnapshot.writeFailures(), "没有 MeterRegistry 时本地累计仍要递增");
+        assertEquals(1L, noRegistrySnapshot.writeRetries());
+        assertEquals(1L, noRegistrySnapshot.backfillSuccesses());
+        assertEquals(1L, noRegistrySnapshot.backfillFailures());
 
         MeterRegistry broken = new SimpleMeterRegistry() {
             @Override
@@ -120,6 +137,71 @@ class AgentRunTraceMetricsTest {
         };
         AgentRunTraceMetrics withBroken = new AgentRunTraceMetrics(broken, () -> 1_000L, 60_000L, 100);
         assertDoesNotThrow(() -> withBroken.recordWriteFailure("db_error", "PROMPT", 1L, 1L));
+        assertDoesNotThrow(() -> withBroken.recordWriteRetry("db_error", "PROMPT", 1L, 1L));
+        assertDoesNotThrow(() -> withBroken.recordBackfillSuccess("ok", "PROMPT", 1L, 1L));
+        assertDoesNotThrow(() -> withBroken.recordBackfillFailure("expired", "PROMPT", 1L, 1L));
+        AgentRunTraceMetrics.MetricsSnapshot brokenSnapshot = withBroken.snapshot();
+        assertEquals(1L, brokenSnapshot.writeFailures(), "注册中心异常时本地累计仍要递增");
+        assertEquals(1L, brokenSnapshot.writeRetries());
+        assertEquals(1L, brokenSnapshot.backfillSuccesses());
+        assertEquals(1L, brokenSnapshot.backfillFailures());
+    }
+
+    @Test
+    void snapshotIsCumulativePerRequiredCounterAndExcludesDegradedCount() {
+        AgentRunTraceMetrics metrics = new AgentRunTraceMetrics((MeterRegistry) null, () -> 1_000L, 60_000L, 0);
+
+        metrics.recordWriteFailure("db_error", "MULTI", 1L, 1L);
+        metrics.recordWriteFailure("queue_full", "PROMPT", 1L, 1L);
+        metrics.recordWriteFailure("mask_failed", "TOOL_OUTPUT", 1L, 1L);
+        metrics.recordWriteRetry("db_error", "TOOL_OUTPUT", 1L, 1L);
+        metrics.recordBackfillSuccess("ok", "RAW_HTTP", 1L, 1L);
+        metrics.recordBackfillSuccess("ok", "RAW_HTTP", 1L, 1L);
+        metrics.recordBackfillFailure("expired", "RAW_HTTP", 1L, 1L);
+        metrics.recordBackfillFailure("queue_full", "RAW_HTTP", 1L, 1L);
+        metrics.recordToolOutputDegraded("raw_read_failed", 1L, 1L);
+
+        AgentRunTraceMetrics.MetricsSnapshot first = metrics.snapshot();
+        assertEquals(3L, first.writeFailures());
+        assertEquals(1L, first.writeRetries());
+        assertEquals(2L, first.backfillSuccesses());
+        assertEquals(2L, first.backfillFailures());
+
+        AgentRunTraceMetrics.MetricsSnapshot second = metrics.snapshot();
+        assertEquals(first, second, "快照读取不重置累计值");
+    }
+
+    @Test
+    void snapshotIsThreadSafeUnderConcurrentRecording() throws Exception {
+        AgentRunTraceMetrics metrics = new AgentRunTraceMetrics((MeterRegistry) null, () -> 1_000L, 60_000L, 0);
+        int threads = 4;
+        int iterations = 100;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int thread = 0; thread < threads; thread++) {
+                futures.add(pool.submit(() -> {
+                    for (int i = 0; i < iterations; i++) {
+                        metrics.recordWriteFailure("db_error", "MULTI", 1L, 1L);
+                        metrics.recordWriteRetry("db_error", "MULTI", 1L, 1L);
+                        metrics.recordBackfillSuccess("ok", "MULTI", 1L, 1L);
+                        metrics.recordBackfillFailure("expired", "MULTI", 1L, 1L);
+                    }
+                }));
+            }
+            for (Future<?> future : futures) {
+                future.get(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        AgentRunTraceMetrics.MetricsSnapshot snapshot = metrics.snapshot();
+        long expected = (long) threads * iterations;
+        assertEquals(expected, snapshot.writeFailures());
+        assertEquals(expected, snapshot.writeRetries());
+        assertEquals(expected, snapshot.backfillSuccesses());
+        assertEquals(expected, snapshot.backfillFailures());
     }
 
     private static void assertLog(ILoggingEvent event, Level expectedLevel, String expectedMessage) {

@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
@@ -51,6 +52,10 @@ import java.util.regex.Pattern;
  * 字段，绝不输出内容原文、请求头、密钥值或异常消息。</p>
  *
  * <p>本类所有公开方法都吞掉内部异常，绝不向调用方抛出，避免指标或日志问题翻转一次成功调用。</p>
+ *
+ * <p>除 Micrometer 计数外，本类始终在进程内用线程安全累加器维护四个必需计数的本地累计值，
+ * 通过 {@link #snapshot()} 提供给清理任务等读取；即使没有 {@link MeterRegistry} 或注册中心
+ * 异常，本地累计值仍会正常递增。</p>
  */
 @Component
 public class AgentRunTraceMetrics {
@@ -99,6 +104,12 @@ public class AgentRunTraceMetrics {
     private final int maxLogsPerWindow;
     private final ConcurrentMap<String, Counter> counterCache = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, LogWindowState> logWindows = new ConcurrentHashMap<>();
+
+    /** 四个必需计数的进程内累计值，不依赖 MeterRegistry，供清理汇总日志读取。 */
+    private final LongAdder writeFailureCount = new LongAdder();
+    private final LongAdder writeRetryCount = new LongAdder();
+    private final LongAdder backfillSuccessCount = new LongAdder();
+    private final LongAdder backfillFailureCount = new LongAdder();
 
     /**
      * Spring 注入构造：{@link MeterRegistry} 可缺失，缺失时只输出结构化日志、不注册计数。
@@ -158,8 +169,26 @@ public class AgentRunTraceMetrics {
         record(Event.WRITE_DEGRADED, reason, "TOOL_OUTPUT", bytes, durationMs);
     }
 
+    /**
+     * 返回当前进程内累计计数快照，读取不依赖 {@link MeterRegistry}、不重置累计值。
+     *
+     * <p>字段对应关系：{@code writeFailures} 是写入失败累计，{@code writeRetries} 是补写尝试累计，
+     * {@code backfillSuccesses} 是补写成功累计，{@code backfillFailures} 是补写失败累计。
+     * 清理任务把它们写入汇总日志的 {@code writeFailures}、{@code retries}、{@code retrySuccess}、
+     * {@code retryFailure} 四个字段。</p>
+     */
+    public MetricsSnapshot snapshot() {
+        return new MetricsSnapshot(
+                writeFailureCount.sum(),
+                writeRetryCount.sum(),
+                backfillSuccessCount.sum(),
+                backfillFailureCount.sum());
+    }
+
     private void record(Event event, String reason, String contentType, long bytes, long durationMs) {
         try {
+            // 先维护本地累计值：后续注册中心或日志步骤即使异常，必需计数的本地累计也不丢。
+            incrementLocalCount(event);
             String safeReason = normalizeReason(reason);
             String safeContentType = normalizeContentType(contentType);
             long safeBytes = Math.max(0L, bytes);
@@ -176,6 +205,18 @@ public class AgentRunTraceMetrics {
             }
         } catch (Throwable ignored) {
             // 指标与日志永远不向调用方抛出，避免影响写入主路径。
+        }
+    }
+
+    private void incrementLocalCount(Event event) {
+        switch (event) {
+            case WRITE_FAILURE -> writeFailureCount.increment();
+            case WRITE_RETRY -> writeRetryCount.increment();
+            case BACKFILL_SUCCESS -> backfillSuccessCount.increment();
+            case BACKFILL_FAILURE -> backfillFailureCount.increment();
+            case WRITE_DEGRADED -> {
+                // 降级计数不属于四个必需写入计数，不计入快照。
+            }
         }
     }
 
@@ -261,5 +302,21 @@ public class AgentRunTraceMetrics {
     private static final class LogWindowState {
         long window = Long.MIN_VALUE;
         int count;
+    }
+
+    /**
+     * 四个必需写入计数的进程内累计快照。
+     *
+     * @param writeFailures     写入失败累计（{@code alphafrog.agent.run_trace.write.failure.total}）
+     * @param writeRetries      补写尝试累计（{@code alphafrog.agent.run_trace.write.retry.total}）
+     * @param backfillSuccesses 补写成功累计（{@code alphafrog.agent.run_trace.backfill.success.total}）
+     * @param backfillFailures  补写失败累计（{@code alphafrog.agent.run_trace.backfill.failure.total}）
+     */
+    public record MetricsSnapshot(long writeFailures,
+                                  long writeRetries,
+                                  long backfillSuccesses,
+                                  long backfillFailures) {
+        /** 全零快照，供没有累计值的历史读取方使用。 */
+        public static final MetricsSnapshot ZERO = new MetricsSnapshot(0L, 0L, 0L, 0L);
     }
 }
