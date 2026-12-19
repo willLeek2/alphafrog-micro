@@ -72,6 +72,19 @@ class AgentRunTraceDetailMapperSqlTest {
     }
 
     @Test
+    void runWriteSerializationAndTracePresenceStatementsUseExpectedSql() {
+        assertThat(XML)
+                .as("事务级咨询锁按运行锁键加锁，且用 SELECT 1 包裹 void 返回函数")
+                .contains("<select id=\"acquireRunWriteLock\" resultType=\"int\">")
+                .contains("pg_advisory_xact_lock(#{lockKey})")
+                .contains("SELECT 1")
+                .as("同一运行内按 (run_id, trace_id) 判断是否已有行")
+                .contains("<select id=\"countByRunIdAndTraceId\" resultType=\"int\">")
+                .contains("WHERE run_id = #{runId}")
+                .contains("AND trace_id = #{traceId}");
+    }
+
+    @Test
     void dueBatchDeleteAndRemainingCountUseExpiresIndexColumns() {
         assertThat(XML)
                 .contains("WHERE expires_at &lt; CURRENT_TIMESTAMP")

@@ -27,7 +27,7 @@ import java.util.regex.Pattern;
  *       并执行补写尝试时计一次）</li>
  *   <li>{@code alphafrog.agent.run_trace.backfill.success.total}：补写成功</li>
  *   <li>{@code alphafrog.agent.run_trace.backfill.failure.total}：补写失败（待写队列满丢弃新负载、
- *       负载超过保留窗口被移除）</li>
+ *       负载超过保留窗口被移除、补写再次写入数据库失败）</li>
  * </ul>
  *
  * <p>另外提供一个低基数的工具输出降级计数 {@code alphafrog.agent.run_trace.tool_output.degraded.total}：
@@ -153,7 +153,7 @@ public class AgentRunTraceMetrics {
         record(Event.BACKFILL_SUCCESS, reason, contentType, bytes, durationMs);
     }
 
-    /** 记一次补写失败（待写队列满丢弃新负载、超过保留窗口被移除）。 */
+    /** 记一次补写失败（待写队列满丢弃新负载、超过保留窗口被移除、补写再次写入数据库失败）。 */
     public void recordBackfillFailure(String reason, String contentType, long bytes, long durationMs) {
         record(Event.BACKFILL_FAILURE, reason, contentType, bytes, durationMs);
     }

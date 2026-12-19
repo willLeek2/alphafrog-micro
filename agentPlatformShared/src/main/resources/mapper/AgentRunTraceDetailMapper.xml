@@ -23,6 +23,23 @@
         content, content_truncated, occurred_at, expires_at, created_at
     </sql>
 
+    <!--
+        事务级咨询锁：同一运行编号的写入在事务内串行化，事务结束自动释放。
+        pg_advisory_xact_lock 返回 void，用 SELECT 1 包一层，MyBatis 才能按整数读取。
+    -->
+    <select id="acquireRunWriteLock" resultType="int">
+        SELECT 1
+        FROM (SELECT pg_advisory_xact_lock(#{lockKey})) AS lock_acquired
+    </select>
+
+    <!-- 同一运行内某个调用编号是否已有行：命中 (run_id, trace_id) 唯一约束最左前缀。 -->
+    <select id="countByRunIdAndTraceId" resultType="int">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_trace_detail
+        WHERE run_id = #{runId}
+          AND trace_id = #{traceId}
+    </select>
+
     <!-- 单条幂等写入：命中唯一约束时忽略并返回 0，不更新已有行。 -->
     <insert id="insertIgnore" parameterType="world.willfrog.agent.platform.entity.AgentRunTraceDetail"
             useGeneratedKeys="true" keyProperty="id" keyColumn="id">

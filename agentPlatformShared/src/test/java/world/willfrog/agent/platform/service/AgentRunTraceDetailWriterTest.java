@@ -8,6 +8,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import world.willfrog.agent.platform.config.AgentRunTraceProperties;
 import world.willfrog.agent.platform.config.AgentRunTraceSettings;
 import world.willfrog.agent.platform.entity.AgentRunTraceContentType;
@@ -52,6 +53,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -599,6 +601,188 @@ class AgentRunTraceDetailWriterTest {
     }
 
     @Test
+    void repeatedTraceIdArrivalWithDifferentContentIsIgnoredAsWholePayload() {
+        Fixture f = fixture();
+        f.setInsertHandler(rows -> {
+            f.written.addAll(rows);
+            return rows.size();
+        });
+        when(f.mapper.countByRunIdAndTraceId("run-dup-all", "trace-dup-all")).thenReturn(0, 1);
+        try (LogCapture rootLogs = new LogCapture(org.slf4j.Logger.ROOT_LOGGER_NAME)) {
+            // 首次到达：PROMPT + MODEL_OUTPUT 两行。
+            f.writer.writeModelCall("run-dup-all", "trace-dup-all", OCCURRED,
+                    "prompt-first", null, "output-first", null);
+            await("第一次到达写入两行", () -> f.written.size() == 2
+                    && f.writer.runningTaskCount() == 0 && f.writer.queuedTaskCount() == 0);
+
+            // 二次到达：内容集合不同（多了 RAW_HTTP），按已有行整笔忽略，不调用批量插入也不拿新序号。
+            AgentRunTraceRawHttp rawHttp = new AgentRunTraceRawHttp(
+                    "https://h/p", "POST", Map.of(), "{}", 200, Map.of(), "resp");
+            f.writer.writeModelCall("run-dup-all", "trace-dup-all", OCCURRED,
+                    "prompt-second", null, "output-second", rawHttp);
+            await("第二次到达整笔忽略并记录重复日志", () -> countLogsContaining(rootLogs, "重复到达") == 1
+                    && f.writer.runningTaskCount() == 0 && f.writer.queuedTaskCount() == 0);
+
+            assertEquals(2, f.written.size(), "第二次到达不应插入任何新类型或新分片");
+            assertEquals(1, f.insertAttempts.size(), "已有行时不调用批量插入");
+            assertEquals(0, f.writer.pendingQueueSize());
+            assertEquals(0.0, f.countTotal(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE));
+            assertEquals(2, f.tx.commits(), "两次到达各执行一次写入事务");
+            assertEquals(0, f.tx.rollbacks());
+            verify(f.allocator, times(2)).next("run-dup-all");
+            String logs = String.join("\n", rootLogs.messages());
+            assertTrue(logs.contains("inserted=0 total=3"), "重复日志应记录本次负载行数与插入 0 行: " + logs);
+        }
+    }
+
+    @Test
+    void transactionLocksRunFirstThenChecksDuplicateTraceBeforeInsert() {
+        Fixture f = fixture();
+        when(f.mapper.countByRunIdAndTraceId("run-lock", "trace-lock")).thenReturn(1);
+        try (LogCapture rootLogs = new LogCapture(org.slf4j.Logger.ROOT_LOGGER_NAME)) {
+            f.writer.writeModelCall("run-lock", "trace-lock", OCCURRED, "prompt", null, "output", null);
+            await("重复到达处理完成", () -> countLogsContaining(rootLogs, "重复到达") == 1
+                    && f.writer.runningTaskCount() == 0 && f.writer.queuedTaskCount() == 0);
+
+            long expectedLockKey = AgentRunTraceDetailWriter.runWriteLockKey("run-lock");
+            InOrder order = inOrder(f.mapper);
+            order.verify(f.mapper).acquireRunWriteLock(expectedLockKey);
+            order.verify(f.mapper).countByRunIdAndTraceId("run-lock", "trace-lock");
+            verify(f.mapper, never()).countByRunIdAndCallSeq(anyString(), anyLong());
+            verify(f.mapper, never()).insertIgnoreBatch(anyList());
+            assertEquals(0, f.insertAttempts.size());
+            assertEquals(1, f.tx.begins());
+            assertEquals(1, f.tx.commits());
+            assertEquals(0, f.tx.rollbacks());
+        }
+    }
+
+    @Test
+    void callSeqCollisionInsideTransactionReallocatesAndRebuildsOnlyInsertedRows() {
+        Fixture f = fixture();
+        when(f.mapper.countByRunIdAndCallSeq("run-seq", 1001L)).thenReturn(1);
+        when(f.mapper.countByRunIdAndCallSeq("run-seq", 1002L)).thenReturn(1);
+        f.writer.writeModelCall("run-seq", "trace-seq", OCCURRED, "prompt-body", null, "output-body", null);
+        await("撞号后换号写入完成", () -> f.written.size() == 2
+                && f.writer.runningTaskCount() == 0 && f.writer.queuedTaskCount() == 0);
+
+        assertEquals(List.of(1003L, 1003L), List.of(f.written.get(0).getCallSeq(), f.written.get(1).getCallSeq()),
+                "1001 与 1002 都被占用时应继续换到 1003");
+        assertEquals(1, f.insertAttempts.size());
+        for (AgentRunTraceDetail row : f.insertAttempts.get(0)) {
+            assertEquals(1003L, row.getCallSeq());
+        }
+        verify(f.allocator, times(3)).next("run-seq");
+        assertEquals(0.0, f.countTotal(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE));
+
+        long lockKey = AgentRunTraceDetailWriter.runWriteLockKey("run-seq");
+        InOrder order = inOrder(f.mapper);
+        order.verify(f.mapper).acquireRunWriteLock(lockKey);
+        order.verify(f.mapper).countByRunIdAndTraceId("run-seq", "trace-seq");
+        order.verify(f.mapper).countByRunIdAndCallSeq("run-seq", 1001L);
+        order.verify(f.mapper).countByRunIdAndCallSeq("run-seq", 1002L);
+        order.verify(f.mapper).countByRunIdAndCallSeq("run-seq", 1003L);
+        order.verify(f.mapper).insertIgnoreBatch(anyList());
+    }
+
+    @Test
+    void callSeqCollisionExceedingReassignLimitFailsIntoPendingQueue() {
+        Fixture f = fixture();
+        when(f.mapper.countByRunIdAndCallSeq(eq("run-cap"), anyLong())).thenReturn(1);
+        when(f.allocator.next("run-cap")).thenReturn(7L);
+        f.writer.writeModelCall("run-cap", "trace-cap", OCCURRED, "prompt", null, null, null);
+        await("连续撞号超过上限后进入待写队列", () -> f.writer.pendingQueueSize() == 1
+                && f.writer.runningTaskCount() == 0 && f.writer.pendingInFlightCount() == 0);
+
+        verify(f.allocator, times(1 + AgentRunTraceDetailWriter.MAX_CALL_SEQ_REASSIGN_ATTEMPTS)).next("run-cap");
+        assertEquals(0, f.insertAttempts.size(), "序号持续冲突时不应执行批量插入");
+        assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE, "db_error", "PROMPT"));
+        assertEquals(0.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE));
+        assertEquals(1, f.tx.begins());
+        assertEquals(0, f.tx.commits());
+        assertEquals(1, f.tx.rollbacks());
+    }
+
+    @Test
+    void runWriteLockKeyIsDeterministicAndScopedByRunId() {
+        long key = AgentRunTraceDetailWriter.runWriteLockKey("run-lock-a");
+        String source = "agent-run-trace-write|run-lock-a";
+        long expected = UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8)).getMostSignificantBits();
+        assertEquals(expected, key);
+        assertEquals(key, AgentRunTraceDetailWriter.runWriteLockKey("run-lock-a"));
+        assertNotEquals(key, AgentRunTraceDetailWriter.runWriteLockKey("run-lock-b"));
+    }
+
+    @Test
+    void backfillRepeatedDbFailureCountsBackfillFailureInsteadOfWriteFailure() {
+        Fixture f = fixture();
+        f.setInsertHandler(rows -> {
+            throw new RuntimeException("db down");
+        });
+        try (LogCapture metricsLogs = new LogCapture(AgentRunTraceMetrics.LOGGER_NAME)) {
+            f.writer.writeModelCall("run-bff", "trace-bff", OCCURRED, "prompt", null, null, null);
+            await("首次失败进入待写队列", () -> f.writer.pendingQueueSize() == 1
+                    && f.writer.runningTaskCount() == 0 && f.writer.pendingInFlightCount() == 0);
+            assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE, "db_error", "PROMPT"));
+            assertEquals(0.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE));
+
+            f.writer.backfillDuePendingPayloads();
+            await("补写再次失败计入 backfill.failure", () -> f.countTotal(
+                    AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE) == 1.0
+                    && f.writer.pendingInFlightCount() == 0 && f.writer.runningTaskCount() == 0);
+
+            assertEquals(1, f.writer.pendingQueueSize(), "补写失败保留在待写队列等待下一轮");
+            assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE, "db_error", "PROMPT"));
+            assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE, "db_error", "PROMPT"),
+                    "补写再次失败不再重复计入 write.failure");
+            assertEquals(1.0, f.countTotal(AgentRunTraceMetrics.COUNTER_WRITE_RETRY));
+            String metricsText = String.join("\n", metricsLogs.messages());
+            assertTrue(metricsText.contains("event=BACKFILL_FAILURE reason=db_error contentType=PROMPT"));
+        }
+    }
+
+    @Test
+    void directLogsAreRateLimitedPerEventWithInjectedClock() {
+        Fixture f = fixture();
+        for (int i = 0; i < AgentRunTraceDetailWriter.WRITER_MAX_LOGS_PER_WINDOW; i++) {
+            assertTrue(f.writer.allowLog(AgentRunTraceDetailWriter.LOG_EVENT_PREPARE_ERROR),
+                    "同一窗口内第 " + (i + 1) + " 条日志应允许输出");
+        }
+        assertFalse(f.writer.allowLog(AgentRunTraceDetailWriter.LOG_EVENT_PREPARE_ERROR),
+                "同一事件超过每窗口上限后应被限频");
+        assertTrue(f.writer.allowLog(AgentRunTraceDetailWriter.LOG_EVENT_DUPLICATE_ARRIVAL),
+                "不同事件各自独立计数限频");
+
+        f.clock.advance(AgentRunTraceDetailWriter.WRITER_LOG_WINDOW_MILLIS);
+        assertTrue(f.writer.allowLog(AgentRunTraceDetailWriter.LOG_EVENT_PREPARE_ERROR),
+                "进入下一个 60 秒窗口后恢复输出");
+        assertTrue(f.writer.allowLog(AgentRunTraceDetailWriter.LOG_EVENT_PREPARE_ERROR),
+                "新窗口重新开始计数");
+    }
+
+    @Test
+    void repeatedDuplicateArrivalLogsAreCappedWithinOneWindow() {
+        Fixture f = fixture();
+        f.setInsertHandler(rows -> 0);
+        try (LogCapture rootLogs = new LogCapture(org.slf4j.Logger.ROOT_LOGGER_NAME)) {
+            for (int i = 0; i < 12; i++) {
+                f.writer.writeModelCall("run-logcap", "trace-logcap-" + i, OCCURRED, "p", null, null, null);
+            }
+            await("12 条重复到达处理完成且日志限频为 10 条", () -> f.insertAttempts.size() == 12
+                    && f.writer.runningTaskCount() == 0 && f.writer.queuedTaskCount() == 0
+                    && countLogsContaining(rootLogs, "重复到达") == 10);
+            assertEquals(10, countLogsContaining(rootLogs, "重复到达"));
+
+            f.clock.advance(AgentRunTraceDetailWriter.WRITER_LOG_WINDOW_MILLIS);
+            f.writer.writeModelCall("run-logcap", "trace-logcap-12", OCCURRED, "p", null, null, null);
+            await("进入下一窗口后重复日志恢复输出", () -> f.insertAttempts.size() == 13
+                    && f.writer.runningTaskCount() == 0 && f.writer.queuedTaskCount() == 0
+                    && countLogsContaining(rootLogs, "重复到达") == 11);
+            assertEquals(11, countLogsContaining(rootLogs, "重复到达"));
+        }
+    }
+
+    @Test
     void workerFailsOnceMovesToPendingWithoutSleepingRetry() throws Exception {
         Fixture f = fixture();
         f.setInsertHandler(rows -> {
@@ -641,9 +825,13 @@ class AgentRunTraceDetailWriterTest {
             await("未到期负载都被尝试补写", () -> f.countTotal(AgentRunTraceMetrics.COUNTER_WRITE_RETRY) >= 2.0
                     && f.writer.pendingInFlightCount() == 0 && f.writer.runningTaskCount() == 0);
             assertEquals(2, f.writer.pendingQueueSize());
-            assertEquals(0.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE));
+            assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE, "db_error", "RAW_HTTP"));
+            assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE, "db_error", "TOOL_OUTPUT"));
+            assertEquals(2.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE));
+            assertEquals(2.0, f.countTotal(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE),
+                    "补写再次写入失败计 backfill.failure，不再放大 write.failure");
 
-            // 到达 2 小时：含 RAW_HTTP 的负载过期被移除并计 backfill.failure。
+            // 到达 2 小时：含 RAW_HTTP 的负载过期被移除并计 backfill.failure；TOOL_OUTPUT 再次补写失败继续留在队列。
             f.clock.set(t0 + TimeUnit.HOURS.toMillis(2));
             f.writer.backfillDuePendingPayloads();
             await("RAW_HTTP 负载过期移除且 TOOL_OUTPUT 补写尝试完成",
@@ -651,14 +839,16 @@ class AgentRunTraceDetailWriterTest {
                             && f.writer.pendingInFlightCount() == 0 && f.writer.runningTaskCount() == 0);
             assertEquals(1, f.writer.pendingQueueSize());
             assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE, "expired", "RAW_HTTP"));
-            assertEquals(0.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE) - 1.0);
+            assertEquals(2.0, f.count(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE, "db_error", "TOOL_OUTPUT"));
+            assertEquals(4.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE));
+            assertEquals(2.0, f.countTotal(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE));
 
             // 到达 24 小时：其余内容类型负载过期被移除。
             f.clock.set(t0 + TimeUnit.HOURS.toMillis(24) + 1L);
             f.writer.backfillDuePendingPayloads();
             await("TOOL_OUTPUT 负载过期移除", () -> f.writer.pendingQueueSize() == 0);
             assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE, "expired", "TOOL_OUTPUT"));
-            assertEquals(2.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE));
+            assertEquals(5.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE));
 
             String logs = String.join("\n", metricsLogs.messages());
             assertTrue(logs.contains("event=BACKFILL_FAILURE reason=expired contentType=RAW_HTTP"));
@@ -1237,6 +1427,16 @@ class AgentRunTraceDetailWriterTest {
         Fixture fixture = new Fixture(customizer, masker, writerThreads, defaultSnapshot());
         fixtures.add(fixture);
         return fixture;
+    }
+
+    private static int countLogsContaining(LogCapture capture, String keyword) {
+        int count = 0;
+        for (String message : capture.messages()) {
+            if (message != null && message.contains(keyword)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static boolean hasNoLoneSurrogate(String text) {

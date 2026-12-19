@@ -27,6 +27,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 
@@ -67,7 +69,13 @@ import java.util.function.LongSupplier;
  * </ol>
  *
  * <h2>写入、失败与补写</h2>
- * <p>所有分片在同一个数据库事务内调用 {@link AgentRunTraceDetailMapper#insertIgnoreBatch} 整笔写入；
+ * <p>所有分片在同一个数据库事务内写入：先按运行编号获取 PostgreSQL 事务级咨询锁，把同一运行的写入
+ * 串行化；再统计该 {@code (run_id, trace_id)} 是否已有行，已有行时整笔按重复到达忽略（插入 0 行，
+ * 不插入任何新类型或新分片），避免同一调用编号二次到达时混入不同分片并拿到新序号；没有已有行时，
+ * 在同一事务内用 {@code countByRunIdAndCallSeq} 核对待插入的 {@code call_seq} 是否已被同一运行的
+ * 其它调用编号占用，撞号时重新向 {@link AgentRunTraceCallSeqAllocator} 申请并重建本次待插入行
+ * （最多 {@value #MAX_CALL_SEQ_REASSIGN_ATTEMPTS} 次，不改动数据库已有行，也不改动已准备的负载），
+ * 超过上限按写入失败处理；随后调用 {@link AgentRunTraceDetailMapper#insertIgnoreBatch} 整笔写入。
  * 唯一约束冲突（{@code ON CONFLICT DO NOTHING}）视为成功并记录重复命中；整笔回滚失败后，把同一份
  * 已准备负载（脱敏、截断、分片、{@code call_seq}、{@code expires_at}、{@code content_truncated}
  * 全部固定）放进进程内待写队列。工作线程只执行一次写入尝试，不在工作线程睡眠或自动重试。</p>
@@ -77,7 +85,8 @@ import java.util.function.LongSupplier;
  * 不直接访问数据库。提交被写入线程池拒绝（队列已满）时，负载留在待写队列等待下一分钟，不丢失、
  * 不重复计补写失败。超过保留窗口仍未写入的负载被移除并计 backfill.failure（reason=expired）：
  * 含 RAW_HTTP 的负载保留窗口为 {@code pendingRetentionHoursRawHttp}（默认 2 小时），其余为
- * {@code pendingRetentionHoursOther}（默认 24 小时）。补写成功移除并计 backfill.success。</p>
+ * {@code pendingRetentionHoursOther}（默认 24 小时）。补写成功移除并计 backfill.success；
+ * 补写再次写入失败保留在待写队列并计 backfill.failure（reason=db_error），不计入 write.failure。</p>
  *
  * <h2>队列上限、字节估算与内存最坏占用</h2>
  * <p>写入任务队列受 {@code queueMaxBytes}（默认 64 MB）与 {@code queueMaxItems}（默认 2000）双上限约束；
@@ -106,7 +115,11 @@ import java.util.function.LongSupplier;
  * <h2>指标与日志</h2>
  * <p>写入失败、补写尝试、补写成功、补写失败以及工具输出降级保存统一交给
  * {@link AgentRunTraceMetrics} 计数并输出固定前缀 {@code AF_TRAJECTORY_WRITE} 结构化日志，日志限频率，
- * 绝不打印内容原文、请求头、密钥值或异常消息。</p>
+ * 绝不打印内容原文、请求头、密钥值或异常消息。本服务自身的直接日志（准备失败、数据库写入失败转待写、
+ * 待写队列满丢弃、补写写入失败、负载过期移除、停机丢弃、rawRef 读取降级、脱敏失败降级、内部异常、
+ * 读取密钥失败、重复到达等）同样按事件名做限频率（每 60 秒每事件最多 10 条），只保留原有中文说明与
+ * 关键字段（runId、traceId、contentType、长度、异常类名与计数），不打印内容原文与凭据；停机汇总等
+ * 低频 INFO 日志不做限频率。</p>
  *
  * <h2>稳定内联子代理调用编号</h2>
  * <p>{@link #stableInlineTraceId(String, int, String, int, int, int, int, String)} 与
@@ -144,6 +157,44 @@ public class AgentRunTraceDetailWriter {
     static final int MAX_RUN_ID_LENGTH = 64;
     /** trace_id 列宽。 */
     static final int MAX_TRACE_ID_LENGTH = 256;
+    /** 写入事务内调用序号撞号时的最大重新分配次数。 */
+    static final int MAX_CALL_SEQ_REASSIGN_ATTEMPTS = 64;
+    /** 写入事务内咨询锁键前缀（与运行编号拼接后做 UUID 名称哈希）。 */
+    static final String RUN_WRITE_LOCK_KEY_PREFIX = "agent-run-trace-write|";
+    /** 写入服务直接日志限频率窗口（毫秒）。 */
+    static final long WRITER_LOG_WINDOW_MILLIS = 60_000L;
+    /** 写入服务直接日志每个事件每窗口最多输出条数。 */
+    static final int WRITER_MAX_LOGS_PER_WINDOW = 10;
+
+    /** 直接日志事件名：准备失败。 */
+    static final String LOG_EVENT_PREPARE_ERROR = "prepare_error";
+    /** 直接日志事件名：数据库写入失败转入待写队列。 */
+    static final String LOG_EVENT_WRITE_TO_PENDING = "write_to_pending";
+    /** 直接日志事件名：待写队列满丢弃新负载。 */
+    static final String LOG_EVENT_PENDING_QUEUE_FULL = "pending_queue_full";
+    /** 直接日志事件名：补写再次写入失败。 */
+    static final String LOG_EVENT_BACKFILL_WRITE_FAILED = "backfill_write_failed";
+    /** 直接日志事件名：待写负载超过保留窗口被移除。 */
+    static final String LOG_EVENT_PENDING_EXPIRED = "pending_expired";
+    /** 直接日志事件名：停机时丢弃未完成的失败负载。 */
+    static final String LOG_EVENT_SHUTDOWN_DROP_PAYLOAD = "shutdown_drop_payload";
+    /** 直接日志事件名：rawRef 读取降级。 */
+    static final String LOG_EVENT_RAW_REF_DEGRADED = "raw_ref_degraded";
+    /** 直接日志事件名：脱敏失败降级为占位符。 */
+    static final String LOG_EVENT_MASK_FAILED = "mask_failed";
+    /** 直接日志事件名：后台处理内部异常。 */
+    static final String LOG_EVENT_INTERNAL_ERROR = "internal_error";
+    /** 直接日志事件名：RAW_HTTP JSON 组装失败。 */
+    static final String LOG_EVENT_RAW_HTTP_ASSEMBLY_FAILED = "raw_http_assembly_failed";
+    /** 直接日志事件名：读取平台模型服务方密钥失败。 */
+    static final String LOG_EVENT_SECRET_READ_FAILED = "secret_read_failed";
+    /** 直接日志事件名：重复到达（INFO）。 */
+    static final String LOG_EVENT_DUPLICATE_ARRIVAL = "duplicate_arrival";
+    /** 直接日志事件名：补写扫描异常。 */
+    static final String LOG_EVENT_BACKFILL_SCAN_ERROR = "backfill_scan_error";
+    /** 直接日志事件名：停机过程异常。 */
+    static final String LOG_EVENT_SHUTDOWN_ERROR = "shutdown_error";
+
     /** 每小时毫秒数。 */
     private static final long MILLIS_PER_HOUR = 3_600_000L;
     /** 仅用于 RAW_HTTP 原始片段组装的独立 ObjectMapper（不受应用全局命名策略影响）。 */
@@ -165,6 +216,8 @@ public class AgentRunTraceDetailWriter {
     private final long shutdownAwaitSeconds;
 
     private final ReentrantLock pendingLock = new ReentrantLock();
+    /** 直接日志按固定事件名的限频率窗口状态；键只有上面定义的少量固定事件名。 */
+    private final ConcurrentMap<String, LogWindowState> logWindows = new ConcurrentHashMap<>();
     /** 按首次入队顺序保存的待写负载。 */
     private final LinkedHashMap<Long, PendingEntry> pendingEntries = new LinkedHashMap<>();
     private long pendingBytes;
@@ -479,12 +532,16 @@ public class AgentRunTraceDetailWriter {
                 PreparedTracePayload payload = entry.payload();
                 metrics.recordBackfillFailure("expired", payload.contentTypeLabel(),
                         entry.estimatedBytes(), expired.ageMillis());
-                log.warn("运行轨迹待写负载超过保留窗口，已移除: runId={} traceId={} contentType={} bytes={} ageMs={}",
-                        payload.runId(), payload.traceId(), payload.contentTypeLabel(),
-                        entry.estimatedBytes(), expired.ageMillis());
+                if (allowLog(LOG_EVENT_PENDING_EXPIRED)) {
+                    log.warn("运行轨迹待写负载超过保留窗口，已移除: runId={} traceId={} contentType={} bytes={} ageMs={}",
+                            payload.runId(), payload.traceId(), payload.contentTypeLabel(),
+                            entry.estimatedBytes(), expired.ageMillis());
+                }
             }
         } catch (Throwable t) {
-            log.warn("运行轨迹补写扫描异常: error={}", t.getClass().getSimpleName());
+            if (allowLog(LOG_EVENT_BACKFILL_SCAN_ERROR)) {
+                log.warn("运行轨迹补写扫描异常: error={}", t.getClass().getSimpleName());
+            }
         }
     }
 
@@ -516,7 +573,9 @@ public class AgentRunTraceDetailWriter {
                             + "queuedTaskDropped={} queuedBytesDropped={} awaitSeconds={}",
                     pendingCount, pendingBytesSnapshot, queuedDropped, queuedDroppedBytes, shutdownAwaitSeconds);
         } catch (Throwable t) {
-            log.warn("运行轨迹长期明细写入服务停机异常: error={}", t.getClass().getSimpleName());
+            if (allowLog(LOG_EVENT_SHUTDOWN_ERROR)) {
+                log.warn("运行轨迹长期明细写入服务停机异常: error={}", t.getClass().getSimpleName());
+            }
         }
     }
 
@@ -528,8 +587,10 @@ public class AgentRunTraceDetailWriter {
         } catch (Throwable t) {
             try {
                 metrics.recordWriteFailure("internal_error", task.contentTypeLabel(), task.estimatedBytes(), 0L);
-                log.warn("运行轨迹长期明细后台处理异常: runId={} traceId={} contentType={} error={}",
-                        task.runId(), task.traceId(), task.contentTypeLabel(), t.getClass().getSimpleName());
+                if (allowLog(LOG_EVENT_INTERNAL_ERROR)) {
+                    log.warn("运行轨迹长期明细后台处理异常: runId={} traceId={} contentType={} error={}",
+                            task.runId(), task.traceId(), task.contentTypeLabel(), t.getClass().getSimpleName());
+                }
             } catch (Throwable ignored) {
                 // 兜底，避免工作线程退出。
             }
@@ -544,8 +605,10 @@ public class AgentRunTraceDetailWriter {
         } catch (Throwable t) {
             long durationMs = Math.max(0L, clockMillis.getAsLong() - startedMillis);
             metrics.recordWriteFailure("prepare_error", task.contentTypeLabel(), task.estimatedBytes(), durationMs);
-            log.warn("运行轨迹长期明细准备失败: runId={} traceId={} contentType={} error={}",
-                    task.runId(), task.traceId(), task.contentTypeLabel(), t.getClass().getSimpleName());
+            if (allowLog(LOG_EVENT_PREPARE_ERROR)) {
+                log.warn("运行轨迹长期明细准备失败: runId={} traceId={} contentType={} error={}",
+                        task.runId(), task.traceId(), task.contentTypeLabel(), t.getClass().getSimpleName());
+            }
             return;
         }
         if (payload == null) {
@@ -559,27 +622,46 @@ public class AgentRunTraceDetailWriter {
             metrics.recordWriteFailure("db_error", payload.contentTypeLabel(), payload.estimatedBytes(), durationMs);
             if (shutdown) {
                 // 停机等待超时后工作线程被中断：待写队列不持久化，此处丢弃并记录，不再重新放回待写队列。
-                log.info("运行轨迹写入服务已停机，丢弃未完成的失败负载: runId={} traceId={} contentType={} bytes={}",
-                        payload.runId(), payload.traceId(), payload.contentTypeLabel(), payload.estimatedBytes());
+                if (allowLog(LOG_EVENT_SHUTDOWN_DROP_PAYLOAD)) {
+                    log.info("运行轨迹写入服务已停机，丢弃未完成的失败负载: runId={} traceId={} contentType={} bytes={}",
+                            payload.runId(), payload.traceId(), payload.contentTypeLabel(), payload.estimatedBytes());
+                }
                 return;
             }
-            log.warn("运行轨迹长期明细写入失败，转入进程内待写队列: runId={} traceId={} contentType={} bytes={} error={}",
-                    payload.runId(), payload.traceId(), payload.contentTypeLabel(),
-                    payload.estimatedBytes(), t.getClass().getSimpleName());
+            if (allowLog(LOG_EVENT_WRITE_TO_PENDING)) {
+                log.warn("运行轨迹长期明细写入失败，转入进程内待写队列: runId={} traceId={} contentType={} bytes={} error={}",
+                        payload.runId(), payload.traceId(), payload.contentTypeLabel(),
+                        payload.estimatedBytes(), t.getClass().getSimpleName());
+            }
             boolean added = offerPending(payload, clockMillis.getAsLong());
             if (!added) {
                 if (shutdown) {
-                    log.info("运行轨迹写入服务已停机，丢弃未完成的失败负载: runId={} traceId={} contentType={} bytes={}",
-                            payload.runId(), payload.traceId(), payload.contentTypeLabel(), payload.estimatedBytes());
+                    if (allowLog(LOG_EVENT_SHUTDOWN_DROP_PAYLOAD)) {
+                        log.info("运行轨迹写入服务已停机，丢弃未完成的失败负载: runId={} traceId={} contentType={} bytes={}",
+                                payload.runId(), payload.traceId(), payload.contentTypeLabel(), payload.estimatedBytes());
+                    }
                     return;
                 }
                 metrics.recordBackfillFailure("queue_full", payload.contentTypeLabel(), payload.estimatedBytes(), 0L);
-                log.error("运行轨迹待写队列已满，丢弃新的失败负载: runId={} traceId={} contentType={} bytes={}",
-                        payload.runId(), payload.traceId(), payload.contentTypeLabel(), payload.estimatedBytes());
+                if (allowLog(LOG_EVENT_PENDING_QUEUE_FULL)) {
+                    log.error("运行轨迹待写队列已满，丢弃新的失败负载: runId={} traceId={} contentType={} bytes={}",
+                            payload.runId(), payload.traceId(), payload.contentTypeLabel(), payload.estimatedBytes());
+                }
             }
         }
     }
 
+    /**
+     * 在一个数据库事务内完成同一运行写入的串行化、重复到达判断、调用序号核对与整笔插入：
+     * <ol>
+     *   <li>按运行编号获取 PostgreSQL 事务级咨询锁，同一运行的写入串行化到事务结束；</li>
+     *   <li>统计该 {@code (run_id, trace_id)} 是否已有行，已有行时整笔视为重复到达，直接返回 0，
+     *       不插入任何新内容类型或新分片，避免同一调用编号对应两个 {@code call_seq}；</li>
+     *   <li>核对本次负载的 {@code call_seq} 是否已被同一运行的其它 {@code trace_id} 占用，
+     *       被占用时在同一事务内重新向分配器申请并重建本次待插入行（不改动数据库已有行）；</li>
+     *   <li>调用 {@link AgentRunTraceDetailMapper#insertIgnoreBatch} 整笔写入。</li>
+     * </ol>
+     */
     private int insertRows(PreparedTracePayload payload) {
         if (payload.rows().isEmpty()) {
             return 0;
@@ -587,13 +669,91 @@ public class AgentRunTraceDetailWriter {
         if (transactionTemplate == null) {
             throw new IllegalStateException("事务管理器不可用");
         }
-        Integer inserted = transactionTemplate.execute(status -> mapper.insertIgnoreBatch(payload.rows()));
+        Integer inserted = transactionTemplate.execute(status -> {
+            mapper.acquireRunWriteLock(runWriteLockKey(payload.runId()));
+            if (mapper.countByRunIdAndTraceId(payload.runId(), payload.traceId()) > 0) {
+                return 0;
+            }
+            return mapper.insertIgnoreBatch(rowsWithUniqueCallSeq(payload));
+        });
         return inserted == null ? 0 : inserted;
+    }
+
+    /**
+     * 在写入事务内核对调用序号：若已被同一运行的其它调用编号占用，循环重新申请并核对，
+     * 最多重新分配 {@value #MAX_CALL_SEQ_REASSIGN_ATTEMPTS} 次；仍冲突则抛异常，按写入失败进入待写队列。
+     * 撞号换号只影响本次插入的行，已准备的负载（补写重试复用）保持不变。
+     */
+    private List<AgentRunTraceDetail> rowsWithUniqueCallSeq(PreparedTracePayload payload) {
+        long callSeq = payload.callSeq();
+        int reassignments = 0;
+        while (mapper.countByRunIdAndCallSeq(payload.runId(), callSeq) > 0) {
+            if (reassignments >= MAX_CALL_SEQ_REASSIGN_ATTEMPTS) {
+                throw new IllegalStateException("调用序号连续被占用，放弃本次写入: reassignments=" + reassignments);
+            }
+            callSeq = callSeqAllocator.next(payload.runId());
+            reassignments++;
+        }
+        if (callSeq == payload.callSeq()) {
+            return payload.rows();
+        }
+        List<AgentRunTraceDetail> rebuilt = new ArrayList<>(payload.rows().size());
+        for (AgentRunTraceDetail row : payload.rows()) {
+            rebuilt.add(copyRowWithCallSeq(row, callSeq));
+        }
+        return rebuilt;
+    }
+
+    private static AgentRunTraceDetail copyRowWithCallSeq(AgentRunTraceDetail row, long callSeq) {
+        return AgentRunTraceDetail.builder()
+                .id(row.getId())
+                .runId(row.getRunId())
+                .callSeq(callSeq)
+                .traceId(row.getTraceId())
+                .contentType(row.getContentType())
+                .chunkNo(row.getChunkNo())
+                .chunkTotal(row.getChunkTotal())
+                .content(row.getContent())
+                .contentTruncated(row.getContentTruncated())
+                .occurredAt(row.getOccurredAt())
+                .expiresAt(row.getExpiresAt())
+                .createdAt(row.getCreatedAt())
+                .build();
+    }
+
+    /** 按运行编号计算 PostgreSQL 事务级咨询锁的 64 位锁键：固定前缀 + runId 的 UUID 名称哈希高 64 位。 */
+    static long runWriteLockKey(String runId) {
+        String source = RUN_WRITE_LOCK_KEY_PREFIX + (runId == null ? "" : runId);
+        return UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8)).getMostSignificantBits();
+    }
+
+    /**
+     * 写入服务直接日志限频率判断：同一事件名在 60 秒窗口内最多允许输出 10 条。
+     * 事件名只来自本类内固定的少量常量，状态表大小有界；使用注入时钟便于单元测试。
+     */
+    boolean allowLog(String eventName) {
+        if (eventName == null || WRITER_MAX_LOGS_PER_WINDOW <= 0) {
+            return false;
+        }
+        long now = clockMillis.getAsLong();
+        long window = Math.floorDiv(now, WRITER_LOG_WINDOW_MILLIS);
+        LogWindowState state = logWindows.computeIfAbsent(eventName, ignored -> new LogWindowState());
+        synchronized (state) {
+            if (state.window != window) {
+                state.window = window;
+                state.count = 0;
+            }
+            if (state.count >= WRITER_MAX_LOGS_PER_WINDOW) {
+                return false;
+            }
+            state.count++;
+            return true;
+        }
     }
 
     private void logDuplicateIfAny(PreparedTracePayload payload, int inserted) {
         int total = payload.rows().size();
-        if (inserted < total) {
+        if (inserted < total && allowLog(LOG_EVENT_DUPLICATE_ARRIVAL)) {
             log.info("运行轨迹明细重复到达，按唯一约束冲突忽略: runId={} traceId={} inserted={} total={}",
                     payload.runId(), payload.traceId(), Math.max(0, inserted), total);
         }
@@ -636,10 +796,13 @@ public class AgentRunTraceDetailWriter {
             } finally {
                 pendingLock.unlock();
             }
-            metrics.recordWriteFailure("db_error", payload.contentTypeLabel(), entry.estimatedBytes(), durationMs);
-            log.warn("运行轨迹补写写入失败，保留在待写队列等待下一轮: runId={} traceId={} contentType={} bytes={} error={}",
-                    payload.runId(), payload.traceId(), payload.contentTypeLabel(),
-                    entry.estimatedBytes(), t.getClass().getSimpleName());
+            // 补写再次写入失败属于补写失败计数（backfill.failure{reason=db_error}），不重复计入 write.failure。
+            metrics.recordBackfillFailure("db_error", payload.contentTypeLabel(), entry.estimatedBytes(), durationMs);
+            if (allowLog(LOG_EVENT_BACKFILL_WRITE_FAILED)) {
+                log.warn("运行轨迹补写写入失败，保留在待写队列等待下一轮: runId={} traceId={} contentType={} bytes={} error={}",
+                        payload.runId(), payload.traceId(), payload.contentTypeLabel(),
+                        entry.estimatedBytes(), t.getClass().getSimpleName());
+            }
         }
     }
 
@@ -709,8 +872,10 @@ public class AgentRunTraceDetailWriter {
             List<String> keys = settings.platformModelApiKeys();
             return keys == null ? List.of() : keys;
         } catch (Throwable t) {
-            log.warn("读取平台模型服务方密钥值失败，本次脱敏仅使用文本规则: error={}",
-                    t.getClass().getSimpleName());
+            if (allowLog(LOG_EVENT_SECRET_READ_FAILED)) {
+                log.warn("读取平台模型服务方密钥值失败，本次脱敏仅使用文本规则: error={}",
+                        t.getClass().getSimpleName());
+            }
             return List.of();
         }
     }
@@ -743,7 +908,9 @@ public class AgentRunTraceDetailWriter {
             assembled = assembleRawHttp(rawHttp);
         } catch (Throwable t) {
             metrics.recordWriteFailure("raw_http_assembly_failed", AgentRunTraceContentType.RAW_HTTP.code(), 0L, 0L);
-            log.warn("原始请求响应 JSON 组装失败，跳过 RAW_HTTP: error={}", t.getClass().getSimpleName());
+            if (allowLog(LOG_EVENT_RAW_HTTP_ASSEMBLY_FAILED)) {
+                log.warn("原始请求响应 JSON 组装失败，跳过 RAW_HTTP: error={}", t.getClass().getSimpleName());
+            }
             return;
         }
         ResolvedContent masked = maskContent(AgentRunTraceContentType.RAW_HTTP, assembled, knownSecretValues);
@@ -786,7 +953,9 @@ public class AgentRunTraceDetailWriter {
         if (result == null || result.failed()) {
             long bytes = utf8Length(rawContent);
             metrics.recordWriteFailure("mask_failed", type.code(), bytes, 0L);
-            log.warn("运行轨迹内容脱敏失败，按保守占位符保存: contentType={} bytes={}", type.code(), bytes);
+            if (allowLog(LOG_EVENT_MASK_FAILED)) {
+                log.warn("运行轨迹内容脱敏失败，按保守占位符保存: contentType={} bytes={}", type.code(), bytes);
+            }
             // 脱敏失败绝不使用原始内容，固定写保守占位符。
             return new ResolvedContent(AgentRunTraceCredentialMasker.REDACTED);
         }
@@ -840,14 +1009,18 @@ public class AgentRunTraceDetailWriter {
                 return new ResolvedToolOutput(raw, false, null);
             }
             metrics.recordToolOutputDegraded("raw_read_empty", utf8Length(envelope), readDuration);
-            log.warn("工具输出 rawRef 原文读取为空，降级保存压缩信封: envelopeBytes={} rawRefLength={}",
-                    utf8Length(envelope), rawRef.length());
+            if (allowLog(LOG_EVENT_RAW_REF_DEGRADED)) {
+                log.warn("工具输出 rawRef 原文读取为空，降级保存压缩信封: envelopeBytes={} rawRefLength={}",
+                        utf8Length(envelope), rawRef.length());
+            }
             return hasText(envelope) ? new ResolvedToolOutput(envelope, true, "raw_read_empty") : null;
         } catch (Throwable t) {
             long readDuration = Math.max(0L, clockMillis.getAsLong() - readStarted);
             metrics.recordToolOutputDegraded("raw_read_failed", utf8Length(envelope), readDuration);
-            log.warn("工具输出 rawRef 原文读取失败，降级保存压缩信封: envelopeBytes={} rawRefLength={} error={}",
-                    utf8Length(envelope), rawRef.length(), t.getClass().getSimpleName());
+            if (allowLog(LOG_EVENT_RAW_REF_DEGRADED)) {
+                log.warn("工具输出 rawRef 原文读取失败，降级保存压缩信封: envelopeBytes={} rawRefLength={} error={}",
+                        utf8Length(envelope), rawRef.length(), t.getClass().getSimpleName());
+            }
             return hasText(envelope) ? new ResolvedToolOutput(envelope, true, "raw_read_failed") : null;
         }
     }
@@ -1238,6 +1411,12 @@ public class AgentRunTraceDetailWriter {
     }
 
     private record ExpiredEntry(PendingEntry entry, long ageMillis) {
+    }
+
+    /** 单个日志事件的限频率窗口状态，按事件名在并发表中各存一条。 */
+    private static final class LogWindowState {
+        private long window = Long.MIN_VALUE;
+        private int count;
     }
 
     private static final class PendingEntry {

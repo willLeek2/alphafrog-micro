@@ -9,15 +9,41 @@ import java.util.List;
 /**
  * 运行轨迹长期明细表 {@code alphafrog_agent_run_trace_detail} 的 SQL 入口。
  *
- * <p>写入路径只使用 {@code ON CONFLICT (run_id, trace_id, content_type, chunk_no) DO NOTHING}：
- * 重复到达按分片忽略并视为成功，不更新已有行。查询索引 {@code (run_id, call_seq, id)} 支撑按运行顺序
- * 取回明细；清理路径按 {@code (expires_at, id)} 索引分批定位并删除到期行，只操作本表。</p>
+ * <p>写入路径先在同一数据库事务内获取按运行编号计算的事务级咨询锁
+ * （{@link #acquireRunWriteLock(long)}），把同一运行的写入串行化，再用
+ * {@link #countByRunIdAndTraceId(String, String)} 判断该调用编号是否已有行：已有行时整笔按重复到达忽略，
+ * 不再插入新内容类型或新分片；没有行时才核对调用序号并调用 {@link #insertIgnoreBatch}，写入语句使用
+ * {@code ON CONFLICT (run_id, trace_id, content_type, chunk_no) DO NOTHING}，重复到达按分片忽略并视为成功，
+ * 不更新已有行。查询索引 {@code (run_id, call_seq, id)} 支撑按运行顺序取回明细；清理路径按
+ * {@code (expires_at, id)} 索引分批定位并删除到期行，只操作本表。</p>
  *
  * <p>调用方约束：批量写入与按主键集合删除都要求传入非空集合；空集合的展开会拼出非法 SQL，
  * 调用方必须先判空跳过。</p>
  */
 @Mapper
 public interface AgentRunTraceDetailMapper {
+
+    /**
+     * 在同一运行编号的写入事务内获取 PostgreSQL 事务级咨询锁，把同一运行的写入串行化。
+     *
+     * <p>锁键由调用方按运行编号计算成 64 位整数；锁在事务提交或回滚时自动释放。
+     * SQL 用 {@code SELECT 1} 包一层，是因为 {@code pg_advisory_xact_lock} 返回 void，
+     * MyBatis 不能直接把它当成整数读取。</p>
+     *
+     * @param lockKey 按运行编号计算的 64 位锁键
+     * @return 固定返回 1（拿锁成功才会返回；拿不到锁会等待到事务结束或超时）
+     */
+    int acquireRunWriteLock(@Param("lockKey") long lockKey);
+
+    /**
+     * 统计同一运行内某个调用编号已有的行数，用于判断该调用是否已到达过。
+     *
+     * <p>查询条件 {@code (run_id, trace_id)} 命中唯一约束最左前缀，重复到达时整笔写入按重复忽略。</p>
+     *
+     * @return 已有的行数；0 表示该调用编号尚未写入
+     */
+    int countByRunIdAndTraceId(@Param("runId") String runId,
+                               @Param("traceId") String traceId);
 
     /**
      * 单条幂等写入。
