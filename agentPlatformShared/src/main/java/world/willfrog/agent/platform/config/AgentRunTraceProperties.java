@@ -8,14 +8,22 @@ import org.springframework.stereotype.Component;
  * 运行轨迹长期留存的启动绑定配置。
  *
  * <p>这里只放修改后需要重启才生效的调优参数：写入服务队列与待写队列上限、保留窗口、停机等待，
- * 以及清理任务的调度、批次与超时。热读项（保留天数、模型输出截断、原始请求响应与工具输出上限、
+ * 以及清理任务的批次与超时。热读项（保留天数、模型输出截断、原始请求响应与工具输出上限、
  * 清理停用开关）在 {@code agent-llm.json} 的 {@code agent.runTrace} 下，由
  * {@link AgentRunTraceSettings} 读取，不放在本类。</p>
  *
  * <p>属性前缀按 Spring Boot 约定写成 kebab-case {@code agent.run-trace}；宽松绑定同时接受
  * 配置里的 {@code agent.runTrace.*} 与 {@code agent.run-trace.*}，嵌套字段同样支持 camelCase
- * 与 kebab-case。注意 {@code @Scheduled} 的占位符解析不做宽松绑定，注解里引用的键名需与
- * 实际配置写法一致。</p>
+ * 与 kebab-case。</p>
+ *
+ * <p>清理调度键例外：{@code agent.run-trace.cleanup.cron} 与
+ * {@code agent.run-trace.cleanup.zone} 不放在本类，也不参与宽松绑定。Spring 的
+ * {@code @Scheduled} 占位符解析只按精确键名查环境属性，不做宽松绑定，所以这两个键只能写成
+ * 短横线形式 {@code agent.run-trace.cleanup.cron} / {@code agent.run-trace.cleanup.zone}；
+ * 写成驼峰 {@code agent.runTrace.cleanup.cron} 会静默回退到默认值（{@code 0 0 3 * * *} /
+ * {@code Asia/Shanghai}）。清理任务通过 {@code @Value} 用同一组短横线占位符读取实际生效值并在
+ * 启动日志中打印。其余清理调优字段（batchSize、maxBatchesPerRun、pauseMillis、lockTimeoutMs、
+ * statementTimeoutMs）仍由本属性类绑定。</p>
  */
 @Component
 @ConfigurationProperties(prefix = "agent.run-trace")
@@ -53,15 +61,15 @@ public class AgentRunTraceProperties {
         private int shutdownAwaitSeconds = 30;
     }
 
-    /** 运行轨迹到期清理任务的启动绑定参数。 */
+    /**
+     * 运行轨迹到期清理任务的启动绑定参数。
+     *
+     * <p>这里只包含调优字段，不包含调度用的 cron 与 zone：那两个键由清理任务直接通过
+     * {@code @Scheduled} / {@code @Value} 的短横线占位符读取，不经过本属性类的宽松绑定。
+     * 详见类注释。</p>
+     */
     @Data
     public static class Cleanup {
-        /** Spring 调度 cron，默认每天凌晨 3 点；启动后固定，不随 Nacos 热改。 */
-        private String cron = "0 0 3 * * *";
-
-        /** 调度时区，默认 Asia/Shanghai；启动后固定。 */
-        private String zone = "Asia/Shanghai";
-
         /** 每批删除行数，默认 1000。 */
         private int batchSize = 1000;
 

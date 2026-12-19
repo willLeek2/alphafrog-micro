@@ -1,9 +1,11 @@
 package world.willfrog.agentlangchain.trace;
 
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentRunTraceProperties;
@@ -39,6 +41,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 或凭据。汇总日志的 {@code writeFailures}、{@code retries}、{@code retrySuccess}、
  * {@code retryFailure} 四个字段读取 {@link AgentRunTraceMetrics#snapshot()} 的进程内写入累计值；
  * 快照获取异常时单独记告警、四个字段写 {@code unknown}，不把本轮清理记为失败。</p>
+ *
+ * <p>指标口径：{@code CLEANUP_SUMMARY} 与 {@code CLEANUP_FAILED} 两条日志都固定带
+ * {@code scope=process_cumulative}，表示 {@code writeFailures}、{@code retries}、
+ * {@code retrySuccess}、{@code retryFailure} 四个字段是本进程启动以来的累计快照值：既不是本轮
+ * 清理的增量，也不是多实例/全集群合计（每个实例各自上报自己的累计值，跨实例不自动相加）。
+ * 其余字段（{@code deleted}、{@code batches}、{@code remainingDueRows}、{@code durationMs}）
+ * 描述本轮清理本身。</p>
+ *
+ * <p>调度参数来源：{@code @Scheduled} 的 cron 与 zone 占位符直接按环境属性解析，Spring 占位符
+ * 不做宽松绑定，因此只能配置为短横线键名 {@code agent.run-trace.cleanup.cron} 与
+ * {@code agent.run-trace.cleanup.zone}；写成驼峰 {@code agent.runTrace.cleanup.cron} 会静默
+ * 回退到默认值。本类用 {@code @Value} 注入同一组占位符，在 {@link #logEffectiveSchedule()}
+ * 启动时打印实际生效值，修改需重启服务。清理调优字段（batchSize、maxBatchesPerRun、
+ * pauseMillis、lockTimeoutMs、statementTimeoutMs）仍由 {@link AgentRunTraceProperties} 绑定。</p>
  */
 @Component
 public class AgentRunTraceRetentionCleanupJob {
@@ -66,6 +82,24 @@ public class AgentRunTraceRetentionCleanupJob {
     private static final long DEFAULT_LOCK_TIMEOUT_MS = 5000L;
     private static final long DEFAULT_STATEMENT_TIMEOUT_MS = 30000L;
     private static final String THREAD_NAME = "agent-run-trace-cleanup";
+    private static final String DEFAULT_CLEANUP_CRON = "0 0 3 * * *";
+    private static final String DEFAULT_CLEANUP_ZONE = "Asia/Shanghai";
+
+    /**
+     * 实际生效的调度 cron，与 {@link #scheduledTrigger()} 上 {@code @Scheduled} 占位符使用同一键名与默认值。
+     *
+     * <p>字段初始值即默认值，保证直接 new 出来的测试对象也可读取；Spring 注入时会按环境属性覆盖。</p>
+     */
+    @Value("${agent.run-trace.cleanup.cron:0 0 3 * * *}")
+    private String effectiveCleanupCron = DEFAULT_CLEANUP_CRON;
+
+    /**
+     * 实际生效的调度时区，与 {@link #scheduledTrigger()} 上 {@code @Scheduled} 占位符使用同一键名与默认值。
+     *
+     * <p>字段初始值即默认值，保证直接 new 出来的测试对象也可读取；Spring 注入时会按环境属性覆盖。</p>
+     */
+    @Value("${agent.run-trace.cleanup.zone:Asia/Shanghai}")
+    private String effectiveCleanupZone = DEFAULT_CLEANUP_ZONE;
 
     private final AgentRunTraceSettings settings;
     private final AgentRunTraceProperties properties;
@@ -135,6 +169,30 @@ public class AgentRunTraceRetentionCleanupJob {
         this.cleanupExecutor = cleanupExecutor;
         this.ownedExecutor = null;
         this.sleeper = sleeper;
+    }
+
+    /**
+     * 启动后打印一次实际生效的调度参数，便于确认环境属性是否按预期覆盖默认值。
+     *
+     * <p>只打印 cron 与 zone，不打印任何凭据或密钥。Spring 注入完 {@code @Value} 字段后执行；
+     * 直接 new 出来的测试对象也可手动调用，字段为默认值。</p>
+     */
+    @PostConstruct
+    void logEffectiveSchedule() {
+        log.info("运行轨迹到期清理调度参数已生效: cron={} zone={}；调度键只能写成短横线 "
+                        + "agent.run-trace.cleanup.cron 与 agent.run-trace.cleanup.zone（@Scheduled 占位符不做"
+                        + "宽松绑定，驼峰写法会静默回退默认值），修改调度配置需重启服务",
+                effectiveCleanupCron, effectiveCleanupZone);
+    }
+
+    /** 测试与诊断观察用：返回实际生效的清理调度 cron 配置值。 */
+    String effectiveCleanupCron() {
+        return effectiveCleanupCron;
+    }
+
+    /** 测试与诊断观察用：返回实际生效的清理调度时区配置值。 */
+    String effectiveCleanupZone() {
+        return effectiveCleanupZone;
     }
 
     /**
@@ -288,9 +346,11 @@ public class AgentRunTraceRetentionCleanupJob {
                                   RuntimeException failure,
                                   WriteMetrics write) {
         long durationMs = elapsedMillis(startedAtNanos);
-        METRICS_LOG.error("AF_TRAJECTORY_CLEANUP event=CLEANUP_FAILED stage={} deleted={} batches={} "
-                        + "remainingDueRows=unknown writeFailures={} retries={} retrySuccess={} retryFailure={} "
-                        + "durationMs={} reason={}",
+        // 固定带 scope=process_cumulative：四个写入指标字段是本进程启动以来的累计快照值，
+        // 既不是本轮增量，也不是多实例/全集群合计，跨实例不自动相加。
+        METRICS_LOG.error("AF_TRAJECTORY_CLEANUP event=CLEANUP_FAILED scope=process_cumulative stage={} "
+                        + "deleted={} batches={} remainingDueRows=unknown writeFailures={} retries={} "
+                        + "retrySuccess={} retryFailure={} durationMs={} reason={}",
                 stage, stats.deleted, stats.batches,
                 write.writeFailures(), write.retries(), write.retrySuccess(), write.retryFailure(),
                 durationMs, failure.getClass().getSimpleName(), failure);
@@ -298,9 +358,11 @@ public class AgentRunTraceRetentionCleanupJob {
 
     private void logSummary(RunStats stats, long startedAtNanos, WriteMetrics write) {
         long durationMs = elapsedMillis(startedAtNanos);
-        METRICS_LOG.info("AF_TRAJECTORY_CLEANUP event=CLEANUP_SUMMARY deleted={} batches={} "
-                        + "remainingDueRows={} writeFailures={} retries={} retrySuccess={} retryFailure={} "
-                        + "durationMs={}",
+        // 固定带 scope=process_cumulative：四个写入指标字段是本进程启动以来的累计快照值，
+        // 既不是本轮增量，也不是多实例/全集群合计，跨实例不自动相加。
+        METRICS_LOG.info("AF_TRAJECTORY_CLEANUP event=CLEANUP_SUMMARY scope=process_cumulative deleted={} "
+                        + "batches={} remainingDueRows={} writeFailures={} retries={} retrySuccess={} "
+                        + "retryFailure={} durationMs={}",
                 stats.deleted, stats.batches, stats.remainingDueRows,
                 write.writeFailures(), write.retries(), write.retrySuccess(), write.retryFailure(), durationMs);
     }
@@ -310,8 +372,10 @@ public class AgentRunTraceRetentionCleanupJob {
      *
      * <p>字段对应：{@code writeFailures ← snapshot.writeFailures()}、
      * {@code retries ← snapshot.writeRetries()}、{@code retrySuccess ← snapshot.backfillSuccesses()}、
-     * {@code retryFailure ← snapshot.backfillFailures()}。未注入指标组件（兼容构造器）时按 0 输出；
-     * 读取异常或快照为空时单独记告警、四个字段统一写 {@code unknown}，不把本轮清理记为失败。</p>
+     * {@code retryFailure ← snapshot.backfillFailures()}。这四个值都是本进程启动以来的累计快照，
+     * 不是本轮清理增量，也不是全集群合计；对应日志固定带 {@code scope=process_cumulative} 标明口径。
+     * 未注入指标组件（兼容构造器）时按 0 输出；读取异常或快照为空时单独记告警、四个字段统一写
+     * {@code unknown}，不把本轮清理记为失败。</p>
      */
     private WriteMetrics currentWriteMetrics() {
         if (metrics == null) {
@@ -404,7 +468,8 @@ public class AgentRunTraceRetentionCleanupJob {
     /**
      * 写入/补写侧累计计数在汇总日志里的四个字段。
      *
-     * <p>值来自 {@link AgentRunTraceMetrics#snapshot()} 的当前进程内累计值；未注入指标组件时用
+     * <p>值来自 {@link AgentRunTraceMetrics#snapshot()} 的当前进程内累计值（不是本轮增量，
+     * 也不是跨实例合计，日志里用 {@code scope=process_cumulative} 标明）；未注入指标组件时用
      * 字符串 {@code "0"}，快照读取异常时四个字段统一用字符串 {@code "unknown"}。</p>
      */
     private record WriteMetrics(String writeFailures,

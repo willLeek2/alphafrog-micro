@@ -4,19 +4,24 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import jakarta.annotation.PostConstruct;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.config.AgentRunTraceProperties;
 import world.willfrog.agent.platform.config.AgentRunTraceSettings;
 import world.willfrog.agent.platform.service.AgentRunTraceMetrics;
 import world.willfrog.agentlangchain.AgentLangchainApplication;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,12 +40,15 @@ import static org.mockito.Mockito.when;
 /**
  * 运行轨迹到期清理任务单元测试：用内存数据库端口和记录型停顿实现覆盖分批循环、批次上限与
  * 剩余到期行数统计、统计失败降级、删除失败日志、单实例锁跳过、热开关、汇总日志字段、
- * 写入累计指标快照接入及降级，以及调度触发只提交任务不阻塞。全程不连接真实 PostgreSQL。
+ * 写入累计指标快照接入及降级，调度参数注入与启动日志，以及调度触发只提交任务不阻塞。
+ * 全程不连接真实 PostgreSQL。
  */
 class AgentRunTraceRetentionCleanupJobTest {
 
-    private static final String SUMMARY_PREFIX = "AF_TRAJECTORY_CLEANUP event=CLEANUP_SUMMARY";
-    private static final String FAILED_PREFIX = "AF_TRAJECTORY_CLEANUP event=CLEANUP_FAILED";
+    private static final String SUMMARY_PREFIX =
+            "AF_TRAJECTORY_CLEANUP event=CLEANUP_SUMMARY scope=process_cumulative";
+    private static final String FAILED_PREFIX =
+            "AF_TRAJECTORY_CLEANUP event=CLEANUP_FAILED scope=process_cumulative";
 
     private final Logger jobLogger = (Logger) LoggerFactory.getLogger(AgentRunTraceRetentionCleanupJob.class);
     private final Logger metricsLogger = (Logger) LoggerFactory.getLogger("AgentRunTraceMetrics");
@@ -460,6 +468,40 @@ class AgentRunTraceRetentionCleanupJobTest {
     }
 
     @Test
+    void effectiveScheduleFieldsDefaultAndInitLogsActualValuesWithoutThrowing() {
+        jobLogger.setLevel(Level.INFO);
+        AgentRunTraceRetentionCleanupJob job = jobWith(Runnable::run);
+
+        assertThat(job.effectiveCleanupCron()).isEqualTo("0 0 3 * * *");
+        assertThat(job.effectiveCleanupZone()).isEqualTo("Asia/Shanghai");
+
+        job.logEffectiveSchedule();
+
+        List<ILoggingEvent> infoLogs = jobLogs.list.stream()
+                .filter(event -> event.getLevel() == Level.INFO)
+                .filter(event -> event.getFormattedMessage().contains("调度参数已生效"))
+                .toList();
+        assertThat(infoLogs).hasSize(1);
+        assertThat(infoLogs.get(0).getFormattedMessage())
+                .contains("cron=0 0 3 * * *")
+                .contains("zone=Asia/Shanghai")
+                .contains("修改调度配置需重启服务");
+
+        ReflectionTestUtils.setField(job, "effectiveCleanupCron", "0 15 4 * * *");
+        ReflectionTestUtils.setField(job, "effectiveCleanupZone", "UTC");
+        job.logEffectiveSchedule();
+
+        List<ILoggingEvent> overriddenLogs = jobLogs.list.stream()
+                .filter(event -> event.getLevel() == Level.INFO)
+                .filter(event -> event.getFormattedMessage().contains("调度参数已生效"))
+                .toList();
+        assertThat(overriddenLogs).hasSize(2);
+        assertThat(overriddenLogs.get(1).getFormattedMessage())
+                .contains("cron=0 15 4 * * *")
+                .contains("zone=UTC");
+    }
+
+    @Test
     void jobIsComponentScannedAndScheduledAnnotationUsesKebabCasePlaceholders() throws Exception {
         assertThat(AgentRunTraceRetentionCleanupJob.class.isAnnotationPresent(Component.class)).isTrue();
         Scheduled scheduled = AgentRunTraceRetentionCleanupJob.class
@@ -468,6 +510,20 @@ class AgentRunTraceRetentionCleanupJobTest {
         assertThat(scheduled).isNotNull();
         assertThat(scheduled.cron()).isEqualTo("${agent.run-trace.cleanup.cron:0 0 3 * * *}");
         assertThat(scheduled.zone()).isEqualTo("${agent.run-trace.cleanup.zone:Asia/Shanghai}");
+
+        Field cronField = AgentRunTraceRetentionCleanupJob.class.getDeclaredField("effectiveCleanupCron");
+        Value cronValue = cronField.getAnnotation(Value.class);
+        assertThat(cronValue).isNotNull();
+        assertThat(cronValue.value()).isEqualTo("${agent.run-trace.cleanup.cron:0 0 3 * * *}");
+        Field zoneField = AgentRunTraceRetentionCleanupJob.class.getDeclaredField("effectiveCleanupZone");
+        Value zoneValue = zoneField.getAnnotation(Value.class);
+        assertThat(zoneValue).isNotNull();
+        assertThat(zoneValue.value()).isEqualTo("${agent.run-trace.cleanup.zone:Asia/Shanghai}");
+
+        Method initMethod = AgentRunTraceRetentionCleanupJob.class.getDeclaredMethod("logEffectiveSchedule");
+        assertThat(initMethod.isAnnotationPresent(PostConstruct.class))
+                .as("启动日志方法必须在 Spring 注入 @Value 字段后执行")
+                .isTrue();
 
         var springConstructor = AgentRunTraceRetentionCleanupJob.class.getConstructor(
                 AgentRunTraceSettings.class,
