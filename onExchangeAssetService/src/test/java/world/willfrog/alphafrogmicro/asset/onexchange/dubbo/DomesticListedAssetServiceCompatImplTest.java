@@ -96,6 +96,22 @@ public class DomesticListedAssetServiceCompatImplTest {
         assertEquals("000001", item.getSymbol());
         assertEquals("domesticStockService", item.getSourceService());
         assertTrue(item.hasListDate());
+        assertFalse(item.hasDelistDate());
+    }
+
+    @Test
+    public void getListedAssetInfo_stock_usesDedicatedPositiveDelistDate() {
+        service = newService();
+        when(stockQueryService.findStockInfoByTsCode("000001.SZ"))
+                .thenReturn(new ArrayList<>(List.of(stockInfo())));
+        when(stockQueryService.getEarliestPositiveDelistDate("000001.SZ")).thenReturn(20200101L);
+
+        ListedAssetInfoResponse response = service.getListedAssetInfo(ListedAssetInfoRequest.newBuilder()
+                .setTsCode("000001.SZ")
+                .setAssetType("stock")
+                .build());
+
+        assertEquals(20200101L, response.getItem().getDelistDate());
     }
 
     @Test

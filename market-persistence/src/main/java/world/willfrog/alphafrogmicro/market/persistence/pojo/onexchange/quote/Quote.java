@@ -46,7 +46,7 @@ public class Quote {
     public LocalDateTime writtenAt;
 
     @Column(name = "data_revision")
-    public Integer dataRevision;
+    public Long dataRevision;
 
 
     @Override

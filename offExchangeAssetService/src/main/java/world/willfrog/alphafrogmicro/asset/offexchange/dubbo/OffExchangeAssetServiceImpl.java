@@ -151,6 +151,8 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
 
     @Override
     public FundNavsResponse getFundNavs(FundNavsRequest request) {
+        OffsetDateTime cutoff = AvailabilityCutoff.resolve(
+                request.getDecisionTime(), request.getAvailableBefore());
         String tsCode = trimToEmpty(request.getTsCode());
         if (tsCode.isEmpty()) {
             return FundNavsResponse.newBuilder().build();
@@ -159,8 +161,6 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         long endDate = request.getEndDateTimestamp();
         String marketScope = normalizeMarketScope(request.getMarketScope());
         String usTsCode = normalizeUsFundTsCode(tsCode, marketScope);
-        OffsetDateTime cutoff = AvailabilityCutoff.resolve(
-                request.getDecisionTime(), request.getAvailableBefore());
         try {
             FundNavsResponse.Builder response = FundNavsResponse.newBuilder();
             if (!MARKET_SCOPE_US.equals(marketScope)) {
@@ -345,7 +345,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         setDoubleIfPresent(item::setNetAsset, nav.getNetAsset());
         setDoubleIfPresent(item::setTotalNetAsset, nav.getTotalNetAsset());
         setDoubleIfPresent(item::setAdjNav, nav.getAdjNav());
-        item.setWrittenAt(AvailabilityCutoff.formatShanghai(nav.getWrittenAt()));
+        AvailabilityCutoff.setWrittenAtIfPresent(item::setWrittenAt, nav.getWrittenAt());
         if (nav.getDataRevision() != null) {
             item.setDataRevision(nav.getDataRevision());
         }
@@ -361,7 +361,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         }
         setDoubleIfPresent(item::setUnitNav, nav.getUnitNav());
         setDoubleIfPresent(item::setAdjNav, nav.getAdjNav());
-        item.setWrittenAt(AvailabilityCutoff.formatShanghai(nav.getWrittenAt()));
+        AvailabilityCutoff.setWrittenAtIfPresent(item::setWrittenAt, nav.getWrittenAt());
         if (nav.getDataRevision() != null) {
             item.setDataRevision(nav.getDataRevision());
         }

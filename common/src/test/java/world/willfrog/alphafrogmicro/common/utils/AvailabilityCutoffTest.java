@@ -32,6 +32,10 @@ class AvailabilityCutoffTest {
                 "2026-01-05T15:00:00+08:00",
                 "2026-01-05T12:00:00+08:00");
         assertEquals(OffsetDateTime.parse("2026-01-05T12:00:00+08:00"), cutoff);
+        OffsetDateTime decisionEarlier = AvailabilityCutoff.resolve(
+                "2026-01-05T11:00:00+08:00",
+                "2026-01-05T12:00:00+08:00");
+        assertEquals(OffsetDateTime.parse("2026-01-05T11:00:00+08:00"), decisionEarlier);
     }
 
     @Test
@@ -59,10 +63,18 @@ class AvailabilityCutoffTest {
     }
 
     @Test
-    void positiveOrNull_zeroEarliestFallsBackToRow() {
-        assertEquals(Long.valueOf(20991231L), AvailabilityCutoff.positiveOrNull(0L, 20991231L));
-        assertNull(AvailabilityCutoff.positiveOrNull(0L, 0L));
-        assertEquals(Long.valueOf(20200101L), AvailabilityCutoff.positiveOrNull(20200101L, 0L));
+    void fundAnnDate_millisBecomesNextShanghaiMidnight() {
+        long millis = OffsetDateTime.of(2024, 1, 3, 0, 0, 0, 0, ZoneOffset.ofHours(8)).toInstant().toEpochMilli();
+        OffsetDateTime available = AvailabilityCutoff.fromFundAnnDate(millis);
+        assertEquals(OffsetDateTime.of(2024, 1, 4, 0, 0, 0, 0, ZoneOffset.ofHours(8)), available);
+    }
+
+    @Test
+    void positiveDedicated_omitsNonPositive() {
+        assertNull(AvailabilityCutoff.positiveDedicated(null));
+        assertNull(AvailabilityCutoff.positiveDedicated(0L));
+        assertNull(AvailabilityCutoff.positiveDedicated(-1L));
+        assertEquals(Long.valueOf(20200101L), AvailabilityCutoff.positiveDedicated(20200101L));
     }
 
     @Test

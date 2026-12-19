@@ -67,6 +67,7 @@ public class DomesticStockServiceCompatImplTest {
     public void getStockInfoByTsCode_mapsAllFieldsOneToOne() {
         StockQueryService stockQueryService = mock(StockQueryService.class);
         when(stockQueryService.findStockInfoByTsCode("600519.SH")).thenReturn(List.of(fullStock()));
+        when(stockQueryService.getEarliestPositiveDelistDate("600519.SH")).thenReturn(20991231L);
         DomesticStockServiceCompatImpl impl = new DomesticStockServiceCompatImpl(stockQueryService);
 
         DomesticStockInfoByTsCodeResponse response = impl.getStockInfoByTsCode(

@@ -10,6 +10,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.function.Consumer;
 
 /**
  * 资产查询的「当时可见」截止时点：解析决策时点与额外截止，并判断一行是否应返回。
@@ -92,12 +93,18 @@ public final class AvailabilityCutoff {
                 .format(OFFSET_SECONDS);
     }
 
-    public static Long positiveOrNull(Long earliest, Long fallback) {
-        Long value = (earliest != null && earliest > 0) ? earliest : fallback;
-        if (value == null || value <= 0) {
+    public static void setWrittenAtIfPresent(Consumer<String> setter, LocalDateTime writtenAt) {
+        String formatted = formatShanghai(writtenAt);
+        if (!formatted.isEmpty()) {
+            setter.accept(formatted);
+        }
+    }
+
+    public static Long positiveDedicated(Long earliest) {
+        if (earliest == null || earliest <= 0) {
             return null;
         }
-        return value;
+        return earliest;
     }
 
     private static OffsetDateTime parseOptional(String raw) {

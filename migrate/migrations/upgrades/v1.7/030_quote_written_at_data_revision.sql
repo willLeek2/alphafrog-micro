@@ -5,28 +5,28 @@
 
 ALTER TABLE alphafrog_stock_daily
     ADD COLUMN IF NOT EXISTS written_at TIMESTAMP,
-    ADD COLUMN IF NOT EXISTS data_revision INT;
+    ADD COLUMN IF NOT EXISTS data_revision BIGINT;
 
 ALTER TABLE alphafrog_domestic_etf_daily
     ADD COLUMN IF NOT EXISTS written_at TIMESTAMP,
-    ADD COLUMN IF NOT EXISTS data_revision INT;
+    ADD COLUMN IF NOT EXISTS data_revision BIGINT;
 
 ALTER TABLE alphafrog_index_daily
     ADD COLUMN IF NOT EXISTS written_at TIMESTAMP,
-    ADD COLUMN IF NOT EXISTS data_revision INT;
+    ADD COLUMN IF NOT EXISTS data_revision BIGINT;
 
 ALTER TABLE alphafrog_fund_nav
     ADD COLUMN IF NOT EXISTS written_at TIMESTAMP,
-    ADD COLUMN IF NOT EXISTS data_revision INT;
+    ADD COLUMN IF NOT EXISTS data_revision BIGINT;
 
 ALTER TABLE alphafrog_domestic_etf_adj_factor
     ADD COLUMN IF NOT EXISTS written_at TIMESTAMP,
-    ADD COLUMN IF NOT EXISTS data_revision INT;
+    ADD COLUMN IF NOT EXISTS data_revision BIGINT;
 
 ALTER TABLE alphafrog_us_stock_daily
     ADD COLUMN IF NOT EXISTS written_at TIMESTAMP,
-    ADD COLUMN IF NOT EXISTS data_revision INT;
+    ADD COLUMN IF NOT EXISTS data_revision BIGINT;
 
 ALTER TABLE alphafrog_us_fund_nav
     ADD COLUMN IF NOT EXISTS written_at TIMESTAMP,
-    ADD COLUMN IF NOT EXISTS data_revision INT;
+    ADD COLUMN IF NOT EXISTS data_revision BIGINT;

@@ -85,5 +85,5 @@ public class UsStockDaily {
     LocalDateTime writtenAt;
 
     @Column(name = "data_revision")
-    Integer dataRevision;
+    Long dataRevision;
 }

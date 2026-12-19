@@ -41,4 +41,19 @@ public class StockInfoDaoSqlTest {
         assertFalse("代码片段检索不能退回大小写不敏感精确匹配: " + sql,
                 upperSql.contains("UPPER(TS_CODE) = UPPER("));
     }
+
+    @Test
+    public void getEarliestPositiveDelistDate_usesMinPositiveCaseInsensitiveMatch() throws Exception {
+        Method method = StockInfoDao.class.getMethod("getEarliestPositiveDelistDate", String.class);
+        Select select = method.getAnnotation(Select.class);
+
+        String sql = String.join(" ", select.value());
+        String upperSql = sql.toUpperCase(Locale.ROOT);
+
+        assertTrue("必须取最早正值: " + sql, upperSql.contains("MIN(DELIST_DATE)"));
+        assertTrue("必须排除空值: " + sql, upperSql.contains("DELIST_DATE IS NOT NULL"));
+        assertTrue("必须排除非正值: " + sql, sql.contains("delist_date > 0"));
+        assertTrue("必须大小写不敏感精确匹配: " + sql, sql.contains("UPPER(ts_code) = UPPER("));
+        assertFalse("专用退市日查询不允许模糊匹配: " + sql, upperSql.contains("LIKE"));
+    }
 }

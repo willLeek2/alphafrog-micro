@@ -27,6 +27,8 @@ message ListedAssetInfoItem {
   optional string listStatus = 9;
   optional int64 listDate = 10;
   // 缺省表示未退市。库里为空、-1 或 0 时不设置本字段。
+  // 这一版新增该字段，字段清单版本号从 3 升到 4（最终是 4）。
+  // 老版本调用方读不到这个字段时，同样按未退市处理。
   optional int64 delistDate = 11;
   optional string etfType = 12;
   optional string indexCode = 13;
@@ -96,16 +98,16 @@ message ListedAssetAdjFactorItem {
   string tsCode = 1;
   int64 tradeDate = 2;
   double adjFactor = 3;
-  string writtenAt = 4;
-  optional int32 dataRevision = 5;
+  optional string writtenAt = 4;
+  optional int64 dataRevision = 5;
 }
 
 message ListedAssetAdjFactorRequest {
   string tsCode = 1;
   int64 startDate = 2;
   int64 endDate = 3;
-  string decisionTime = 4;
-  string availableBefore = 5;
+  optional string decisionTime = 4;
+  optional string availableBefore = 5;
 }
 
 message ListedAssetAdjFactorResponse {

@@ -360,7 +360,7 @@ public class OnExchangeIndexCalendarServiceImpl
             }
         }
         builder.addAllMissingFields(missingFields);
-        builder.setWrittenAt(AvailabilityCutoff.formatShanghai(indexDaily.getWrittenAt()));
+        AvailabilityCutoff.setWrittenAtIfPresent(builder::setWrittenAt, indexDaily.getWrittenAt());
         if (indexDaily.getDataRevision() != null) {
             builder.setDataRevision(indexDaily.getDataRevision());
         }

@@ -460,7 +460,7 @@ public class OnExchangeAssetCoreServiceImplTest {
         assertTrue(item.hasClose());
         assertFalse(item.hasPreClose());
         assertFalse(item.hasAdjFactor());
-        assertEquals("", item.getWrittenAt());
+        assertFalse(item.hasWrittenAt());
         assertFalse(item.hasDataRevision());
     }
 
@@ -868,7 +868,7 @@ public class OnExchangeAssetCoreServiceImplTest {
         visible.setTradeDate(20240102L);
         visible.setClose(10.0);
         visible.setWrittenAt(LocalDateTime.of(2026, 1, 5, 14, 0, 0));
-        visible.setDataRevision(1);
+        visible.setDataRevision(1L);
         StockDaily hidden = new StockDaily();
         hidden.setTsCode("000001.SZ");
         hidden.setTradeDate(20240103L);
@@ -894,7 +894,7 @@ public class OnExchangeAssetCoreServiceImplTest {
         assertEquals("2026-01-05T14:00:00+08:00", response.getItems(0).getWrittenAt());
         assertEquals(1, response.getItems(0).getDataRevision());
         assertEquals(20240104L, response.getItems(1).getTradeDate());
-        assertEquals("", response.getItems(1).getWrittenAt());
+        assertFalse(response.getItems(1).hasWrittenAt());
     }
 
     @Test
@@ -906,14 +906,24 @@ public class OnExchangeAssetCoreServiceImplTest {
                         .setAssetType("stock")
                         .setDecisionTime("2026-01-05xyz")
                         .build()));
-        assertEquals(AvailabilityCutoff.FORMAT_REJECTED, thrown.getMessage());
+        assertEquals("决策时点格式无法识别", thrown.getMessage());
     }
 
     @Test
-    public void getAssetInfo_zeroDelistDate_omitsField() {
+    public void getAssetDaily_emptyTsCodeWithIllegalDecisionTime_throwsFixedMessage() {
+        service = newService();
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () ->
+                service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                        .setDecisionTime("2026-01-05xyz")
+                        .build()));
+        assertEquals("决策时点格式无法识别", thrown.getMessage());
+    }
+
+    @Test
+    public void getAssetInfo_dedicatedDelistNullPlusRowPositive_omitsField() {
         service = newService();
         StockInfo stock = stockInfo();
-        stock.setDelistDate(0L);
+        stock.setDelistDate(20200101L);
         when(stockQueryService.findStockInfoByTsCode("000001.SZ"))
                 .thenReturn(new ArrayList<>(List.of(stock)));
         when(stockQueryService.getEarliestPositiveDelistDate("000001.SZ")).thenReturn(null);
@@ -928,20 +938,39 @@ public class OnExchangeAssetCoreServiceImplTest {
     }
 
     @Test
-    public void getAssetInfo_earliestPositiveDelistDate_overridesZeroOnRow() {
+    public void getAssetInfo_dedicatedDelistTakesPositiveOverNullOnRow() {
+        assertDedicatedDelist(null, 20200101L, 20200101L);
+    }
+
+    @Test
+    public void getAssetInfo_dedicatedDelistTakesPositiveOverMinusOneOnRow() {
+        assertDedicatedDelist(-1L, 20200101L, 20200101L);
+    }
+
+    @Test
+    public void getAssetInfo_dedicatedDelistTakesPositiveOverZeroOnRow() {
+        assertDedicatedDelist(0L, 20200101L, 20200101L);
+    }
+
+    @Test
+    public void getAssetInfo_dedicatedDelistTakesEarlierOfTwoPositives() {
+        assertDedicatedDelist(20201231L, 20150101L, 20150101L);
+    }
+
+    private void assertDedicatedDelist(Long rowValue, Long dedicated, long expected) {
         service = newService();
         StockInfo stock = stockInfo();
-        stock.setDelistDate(0L);
+        stock.setDelistDate(rowValue);
         when(stockQueryService.findStockInfoByTsCode("000001.SZ"))
                 .thenReturn(new ArrayList<>(List.of(stock)));
-        when(stockQueryService.getEarliestPositiveDelistDate("000001.SZ")).thenReturn(20200101L);
+        when(stockQueryService.getEarliestPositiveDelistDate("000001.SZ")).thenReturn(dedicated);
 
         GetAssetInfoResponse response = service.getAssetInfo(GetAssetInfoRequest.newBuilder()
                 .setTsCode("000001.SZ")
                 .setAssetType("stock")
                 .build());
 
-        assertEquals(20200101L, response.getItem().getDelistDate());
+        assertEquals(expected, response.getItem().getDelistDate());
     }
 
     @Test
@@ -952,7 +981,7 @@ public class OnExchangeAssetCoreServiceImplTest {
         row.setTradeDate(20240102L);
         row.setAdjFactor(1.2);
         row.setWrittenAt(LocalDateTime.of(2026, 1, 5, 15, 0, 0));
-        row.setDataRevision(1);
+        row.setDataRevision(1L);
         when(etfQueryService.getEtfAdjFactorsByTsCodeAndDateRange("510300.SH", 20240101L, 20240131L))
                 .thenReturn(List.of(row));
 

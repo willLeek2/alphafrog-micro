@@ -32,5 +32,5 @@ public class EtfAdjFactor {
     private LocalDateTime writtenAt;
 
     @Column(name = "data_revision")
-    private Integer dataRevision;
+    private Long dataRevision;
 }

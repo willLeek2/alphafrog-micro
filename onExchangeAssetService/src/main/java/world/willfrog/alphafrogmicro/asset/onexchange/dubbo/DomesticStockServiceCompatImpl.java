@@ -127,9 +127,8 @@ public class DomesticStockServiceCompatImpl
         if (stockInfo.getListDate() != null) {
             builder.setListDate(stockInfo.getListDate());
         }
-        Long delistDate = AvailabilityCutoff.positiveOrNull(
-                stockQueryService.getEarliestPositiveDelistDate(stockInfo.getTsCode()),
-                stockInfo.getDelistDate());
+        Long delistDate = AvailabilityCutoff.positiveDedicated(
+                stockQueryService.getEarliestPositiveDelistDate(stockInfo.getTsCode()));
         if (delistDate != null) {
             builder.setDelistDate(delistDate);
         }

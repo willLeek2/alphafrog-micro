@@ -58,6 +58,6 @@ public class FundNav {
     LocalDateTime writtenAt;
 
     @Column(name = "data_revision")
-    Integer dataRevision;
+    Long dataRevision;
 
 }

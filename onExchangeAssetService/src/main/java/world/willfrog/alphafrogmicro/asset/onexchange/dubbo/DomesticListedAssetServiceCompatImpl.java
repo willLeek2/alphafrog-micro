@@ -143,13 +143,12 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
 
     @Override
     public ListedAssetAdjFactorResponse getListedAssetAdjFactors(ListedAssetAdjFactorRequest request) {
+        OffsetDateTime cutoff = AvailabilityCutoff.resolve(
+                request.getDecisionTime(), request.getAvailableBefore());
         String tsCode = trimToEmpty(request.getTsCode());
         if (tsCode.isEmpty()) {
             return ListedAssetAdjFactorResponse.newBuilder().build();
         }
-
-        OffsetDateTime cutoff = AvailabilityCutoff.resolve(
-                request.getDecisionTime(), request.getAvailableBefore());
         ListedAssetAdjFactorResponse.Builder response = ListedAssetAdjFactorResponse.newBuilder();
         try {
             List<EtfAdjFactor> rows = etfQueryService.getEtfAdjFactorsByTsCodeAndDateRange(
@@ -162,8 +161,8 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
                         continue;
                     }
                     ListedAssetAdjFactorItem.Builder item = ListedAssetAdjFactorItem.newBuilder()
-                            .setTsCode(nullToEmpty(row.getTsCode()))
-                            .setWrittenAt(AvailabilityCutoff.formatShanghai(row.getWrittenAt()));
+                            .setTsCode(nullToEmpty(row.getTsCode()));
+                    AvailabilityCutoff.setWrittenAtIfPresent(item::setWrittenAt, row.getWrittenAt());
                     setLongIfPresent(item::setTradeDate, row.getTradeDate());
                     setDoubleIfPresent(item::setAdjFactor, row.getAdjFactor());
                     if (row.getDataRevision() != null) {
@@ -185,7 +184,7 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
             if (rows == null || rows.isEmpty()) {
                 return null;
             }
-            return toStockInfoItem(rows.get(0));
+            return toStockInfoItem(rows.get(0), true);
         } catch (Exception e) {
             log.error("Error getting stock info for tsCode={}", tsCode, e);
             return null;
@@ -210,12 +209,12 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
         try {
             List<StockInfo> rows = stockQueryService.searchStockInfoByName(query, limit);
             if (rows != null) {
-                rows.forEach(row -> response.addItems(toStockInfoItem(row)));
+                rows.forEach(row -> response.addItems(toStockInfoItem(row, false)));
             }
             if (looksLikeTsCode(query)) {
                 List<StockInfo> codeRows = stockQueryService.searchStockInfoByTsCodeLike(query, limit);
                 if (codeRows != null) {
-                    codeRows.forEach(row -> response.addItems(toStockInfoItem(row)));
+                    codeRows.forEach(row -> response.addItems(toStockInfoItem(row, false)));
                 }
             }
         } catch (Exception e) {
@@ -278,7 +277,7 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
         return true;
     }
 
-    private ListedAssetInfoItem toStockInfoItem(StockInfo stock) {
+    private ListedAssetInfoItem toStockInfoItem(StockInfo stock, boolean loadDedicatedDelist) {
         ListedAssetInfoItem.Builder item = ListedAssetInfoItem.newBuilder()
                 .setAssetType(ASSET_TYPE_STOCK)
                 .setTsCode(nullToEmpty(stock.getTsCode()))
@@ -291,9 +290,10 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
         setStringIfPresent(item::setIndustry, stock.getIndustry());
         setStringIfPresent(item::setListStatus, stock.getListStatus());
         setLongIfPresent(item::setListDate, stock.getListDate());
-        setLongIfPresent(item::setDelistDate, AvailabilityCutoff.positiveOrNull(
-                stockQueryService.getEarliestPositiveDelistDate(stock.getTsCode()),
-                stock.getDelistDate()));
+        if (loadDedicatedDelist) {
+            setLongIfPresent(item::setDelistDate, AvailabilityCutoff.positiveDedicated(
+                    stockQueryService.getEarliestPositiveDelistDate(stock.getTsCode())));
+        }
         return item.build();
     }
 
