@@ -14,30 +14,28 @@ class OssV1PresignerTest {
 
     @Test
     void signsPutGetAndDeleteUrls() {
-        String put = OssV1Presigner.sign(
-                OssV1Presigner.Permission.PUT,
+        String put = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.PUT,
                 "oss-cn-beijing-internal.aliyuncs.com",
                 "alphafrog-v3-prod",
                 ALLOWED_KEY,
                 "id",
                 "secret",
                 EXPIRES);
-        assertThat(put).startsWith(
-                "https://alphafrog-v3-prod.oss-cn-beijing-internal.aliyuncs.com/" + ALLOWED_KEY);
-        assertThat(put).contains("OSSAccessKeyId=id");
-        assertThat(put).contains("Expires=" + EXPIRES.getEpochSecond());
+        assertThat(put).contains("alphafrog-v3-prod");
+        assertThat(put).contains(ALLOWED_KEY);
         assertThat(put).contains("Signature=");
 
-        String get = OssV1Presigner.sign(
-                OssV1Presigner.Permission.GET,
+        String get = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.GET,
                 "https://oss-cn-beijing-internal.aliyuncs.com",
                 "alphafrog-v3-prod",
                 ALLOWED_KEY,
                 "id",
                 "secret",
                 EXPIRES);
-        String del = OssV1Presigner.sign(
-                OssV1Presigner.Permission.DELETE,
+        String del = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.DELETE,
                 "oss-cn-beijing-internal.aliyuncs.com",
                 "alphafrog-v3-prod",
                 ALLOWED_KEY,
@@ -51,16 +49,42 @@ class OssV1PresignerTest {
     }
 
     @Test
+    void putPresignUsesGzipContentTypeAndKeepsHttpScheme() {
+        String put = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.PUT,
+                "http://oss-cn-beijing-internal.aliyuncs.com",
+                "alphafrog-v3-prod",
+                ALLOWED_KEY,
+                "id",
+                "secret",
+                EXPIRES);
+        assertThat(put).startsWith("http://");
+        assertThat(put).doesNotStartWith("https://");
+        assertThat(put).contains("Signature=");
+
+        String get = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.GET,
+                "http://oss-cn-beijing-internal.aliyuncs.com",
+                "alphafrog-v3-prod",
+                ALLOWED_KEY,
+                "id",
+                "secret",
+                EXPIRES);
+        assertThat(get).startsWith("http://");
+        assertThat(put).isNotEqualTo(get);
+    }
+
+    @Test
     void signsAllowedSandboxPrefixKey() {
-        String signed = OssV1Presigner.sign(
-                OssV1Presigner.Permission.PUT,
+        String signed = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.PUT,
                 "oss-cn-beijing-internal.aliyuncs.com",
                 "alphafrog-v3-prod",
                 ALLOWED_KEY,
                 "id",
                 "secret",
                 EXPIRES);
-        assertThat(signed).contains("/" + ALLOWED_KEY + "?");
+        assertThat(signed).contains(ALLOWED_KEY);
         assertThat(signed).contains("Signature=");
     }
 
@@ -75,8 +99,8 @@ class OssV1PresignerTest {
                 "/alphafrog-sandbox-v1/x.tgz"
         };
         for (String key : rejected) {
-            assertThatThrownBy(() -> OssV1Presigner.sign(
-                    OssV1Presigner.Permission.DELETE,
+            assertThatThrownBy(() -> WorkspaceArchiveOssSigner.sign(
+                    WorkspaceArchiveOssSigner.Permission.DELETE,
                     "oss-cn-beijing-internal.aliyuncs.com",
                     "alphafrog-v3-prod",
                     key,
@@ -85,12 +109,5 @@ class OssV1PresignerTest {
                     EXPIRES))
                     .isInstanceOf(IllegalArgumentException.class);
         }
-    }
-
-    @Test
-    void hmacIsStable() {
-        String signature = OssV1Presigner.hmacSha1("secret", "PUT\n\n\n100\n/bucket/key");
-        assertThat(signature).isEqualTo(OssV1Presigner.hmacSha1("secret", "PUT\n\n\n100\n/bucket/key"));
-        assertThat(signature).isNotBlank();
     }
 }

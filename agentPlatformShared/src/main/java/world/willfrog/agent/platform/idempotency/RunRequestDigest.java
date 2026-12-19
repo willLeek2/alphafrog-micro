@@ -48,8 +48,14 @@ public final class RunRequestDigest {
         ordered.put("debugMode", fingerprint.debugMode());
         ordered.put("generateArtifacts", fingerprint.generateArtifacts());
         ordered.put("stageConfigJson", canonicalizeText(fingerprint.stageConfigJson(), objectMapper));
-        ordered.put("workspaceRestoreVersionId", fingerprint.workspaceRestoreVersionId());
-        ordered.put("workspaceRestoreLogicalWorkspaceId", fingerprint.workspaceRestoreLogicalWorkspaceId());
+        if (fingerprint.workspaceRestoreVersionId() != null
+                && !fingerprint.workspaceRestoreVersionId().isBlank()) {
+            ordered.put("workspaceRestoreVersionId", fingerprint.workspaceRestoreVersionId());
+        }
+        if (fingerprint.workspaceRestoreLogicalWorkspaceId() != null
+                && !fingerprint.workspaceRestoreLogicalWorkspaceId().isBlank()) {
+            ordered.put("workspaceRestoreLogicalWorkspaceId", fingerprint.workspaceRestoreLogicalWorkspaceId());
+        }
         String canonical;
         try {
             canonical = objectMapper.writeValueAsString(ordered);

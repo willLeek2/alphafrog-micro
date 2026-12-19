@@ -21,9 +21,10 @@ final class WorkspaceArchiveOssKeys {
 
     static void requireAllowed(String objectKey) {
         if (objectKey == null || objectKey.isBlank()
+                || objectKey.startsWith("/")
                 || !objectKey.startsWith(ALLOWED_PREFIX)
                 || objectKey.contains("..")) {
-            log.warn("拒绝越出 {} 前缀的归档对象路径: {}", ALLOWED_PREFIX, objectKey);
+            log.error("拒绝越出 {} 前缀的归档对象路径: {}", ALLOWED_PREFIX, objectKey);
             throw new IllegalArgumentException(
                     "只允许操作 " + ALLOWED_PREFIX + " 下的对象，且路径不得包含 ..");
         }

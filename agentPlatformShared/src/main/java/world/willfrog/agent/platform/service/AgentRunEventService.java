@@ -29,8 +29,10 @@ import world.willfrog.agent.platform.idempotency.RunRequestFingerprint;
 import world.willfrog.agent.platform.coordination.RunCoordinationStore;
 import world.willfrog.agent.platform.lease.ProcessInstanceIdentity;
 import world.willfrog.agent.platform.lease.RunServiceLeaseStore;
+import world.willfrog.agent.platform.entity.WorkspaceArchiveVersion;
 import world.willfrog.agent.platform.mapper.AgentRunEventMapper;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper;
 import world.willfrog.agent.platform.model.AgentRunEventEnvelope;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agent.platform.prompt.PromptRunSelection;
@@ -48,11 +50,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executors;
@@ -99,6 +103,7 @@ public class AgentRunEventService {
 
     /** Redis 事件序号 key 前缀,完整 key 为 {@code agent:run:event_seq:<runId>} */
     private static final String EVENT_SEQ_KEY_PREFIX = "agent:run:event_seq:";
+    private static final Set<String> RECOVERABLE_ARCHIVE_STATUSES = Set.of("READY", "PARTIAL");
     /** 最终回答实时推流抢占键前缀：同一运行同一时间只允许一个 worker 推流。 */
     private static final String ANSWER_STREAM_CLAIM_KEY_PREFIX = "agent:answer_stream:claim:";
     private static final Duration ANSWER_STREAM_CLAIM_TTL = Duration.ofSeconds(300);
@@ -156,6 +161,13 @@ public class AgentRunEventService {
     private final ProcessInstanceIdentity instanceIdentity;
     /** 子运行控制编号的解析入口；生产默认实现永远返回空。 */
     private final ChildRunControlBinding childRunControlBinding;
+
+    /**
+     * 归档版本表查询。创建 Run 时核验恢复来源并冻结真实对象路径；
+     * 未请求恢复时不会访问。
+     */
+    @Autowired(required = false)
+    private WorkspaceArchiveVersionMapper workspaceArchiveVersionMapper;
 
     /**
      * 旧参数构造重载：直接构造本类的测试与调用方不提供子运行控制绑定，按「普通请求」处理。
@@ -428,14 +440,14 @@ public class AgentRunEventService {
         world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(ext, capabilitySnapshot);
         ext.put("turn_generation", 1);
         ext.put("generate_artifacts", generateArtifacts);
-        String frozenRestoreVersionId = blankToNull(workspaceRestoreVersionId);
-        String frozenRestoreLogicalId = blankToNull(workspaceRestoreLogicalWorkspaceId);
-        if (frozenRestoreVersionId != null) {
-            ext.put("workspace_restore_version_id", frozenRestoreVersionId);
-            ext.put("workspace_restore_parent_version_id", frozenRestoreVersionId);
-        }
-        if (frozenRestoreLogicalId != null) {
-            ext.put("workspace_restore_logical_workspace_id", frozenRestoreLogicalId);
+        FrozenWorkspaceRestore frozenRestore = freezeWorkspaceRestore(
+                userId, workspaceRestoreVersionId, workspaceRestoreLogicalWorkspaceId);
+        if (frozenRestore != null) {
+            ext.put("workspace_restore_version_id", frozenRestore.versionId());
+            ext.put("workspace_restore_parent_version_id", frozenRestore.versionId());
+            ext.put("workspace_restore_logical_workspace_id", frozenRestore.logicalWorkspaceId());
+            ext.put("workspace_restore_object_key", frozenRestore.objectKey());
+            ext.put("workspace_restore_sha256", frozenRestore.archiveSha256());
         }
         if (stageConfigJson != null && !stageConfigJson.isBlank()) {
             try {
@@ -706,9 +718,17 @@ public class AgentRunEventService {
         ext.remove("acceptance_fixture_id");
         ext.remove("acceptance_control_id");
         ext.remove("debug_observability");
-        ext.remove("workspace_restore_version_id");
-        ext.remove("workspace_restore_logical_workspace_id");
-        ext.remove("workspace_restore_parent_version_id");
+        Iterator<String> restoreFieldNames = ext.fieldNames();
+        List<String> restoreKeys = new ArrayList<>();
+        while (restoreFieldNames.hasNext()) {
+            String name = restoreFieldNames.next();
+            if (name.startsWith("workspace_restore_")) {
+                restoreKeys.add(name);
+            }
+        }
+        for (String restoreKey : restoreKeys) {
+            ext.remove(restoreKey);
+        }
         if (modelName != null && !modelName.isBlank()) {
             ext.put("model_name", modelName);
         }
@@ -2267,6 +2287,66 @@ public class AgentRunEventService {
             return null;
         }
         return value.trim();
+    }
+
+    private FrozenWorkspaceRestore freezeWorkspaceRestore(
+            String userId, String workspaceRestoreVersionId, String workspaceRestoreLogicalWorkspaceId) {
+        String versionId = requireUuidOrNull(workspaceRestoreVersionId, "workspaceRestoreVersionId");
+        String logicalId = requireUuidOrNull(
+                workspaceRestoreLogicalWorkspaceId, "workspaceRestoreLogicalWorkspaceId");
+        if (versionId == null && logicalId == null) {
+            return null;
+        }
+        if (workspaceArchiveVersionMapper == null) {
+            throw new IllegalStateException("无法核验工作区归档版本");
+        }
+        WorkspaceArchiveVersion version = versionId != null
+                ? workspaceArchiveVersionMapper.findById(versionId)
+                : workspaceArchiveVersionMapper.findLatestRecoverable(logicalId);
+        if (version == null
+                || version.getVersionId() == null || version.getVersionId().isBlank()
+                || version.getLogicalWorkspaceId() == null || version.getLogicalWorkspaceId().isBlank()
+                || version.getObjectKey() == null || version.getObjectKey().isBlank()) {
+            throw new IllegalArgumentException("找不到可恢复的工作区归档版本");
+        }
+        if (logicalId != null && !sameUuid(logicalId, version.getLogicalWorkspaceId())) {
+            throw new IllegalArgumentException("工作区归档版本不属于指定的逻辑工作区");
+        }
+        if (!Objects.equals(userId, version.getUserId())) {
+            throw new IllegalArgumentException("禁止跨账号恢复工作区归档");
+        }
+        if (version.getStatus() == null || !RECOVERABLE_ARCHIVE_STATUSES.contains(version.getStatus())) {
+            throw new IllegalArgumentException("工作区归档版本当前不可恢复");
+        }
+        return new FrozenWorkspaceRestore(
+                version.getVersionId(),
+                version.getLogicalWorkspaceId(),
+                version.getObjectKey(),
+                version.getArchiveSha256() == null ? "" : version.getArchiveSha256());
+    }
+
+    private static String requireUuidOrNull(String raw, String field) {
+        String value = blankToNull(raw);
+        if (value == null) {
+            return null;
+        }
+        try {
+            return UUID.fromString(value).toString();
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(field + " 不是合法 UUID");
+        }
+    }
+
+    private static boolean sameUuid(String left, String right) {
+        try {
+            return UUID.fromString(left).equals(UUID.fromString(right));
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private record FrozenWorkspaceRestore(
+            String versionId, String logicalWorkspaceId, String objectKey, String archiveSha256) {
     }
 
 }

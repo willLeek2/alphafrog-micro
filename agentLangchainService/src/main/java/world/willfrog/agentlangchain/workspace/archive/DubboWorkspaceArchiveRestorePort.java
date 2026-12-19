@@ -25,7 +25,13 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
             retries = 0,
             methods = {
                     @org.apache.dubbo.config.annotation.Method(
-                            name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0)
+                            name = "persistWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0)
             })
     private PythonSandboxService sandbox;
 
@@ -37,8 +43,6 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
     private String ossAccessKeyId = "";
     @Value("${agent.workspace.archive.oss-access-key-secret:}")
     private String ossAccessKeySecret = "";
-    @Value("${agent.workspace.archive.oss-prefix:alphafrog-sandbox-v1}")
-    private String ossPrefix = "alphafrog-sandbox-v1";
     @Value("${agent.workspace.archive.signed-url-ttl-seconds:600}")
     private long signedUrlTtlSeconds = 600L;
 
@@ -60,15 +64,14 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
             log.info("对象存储尚未配置，跳过工作区恢复: runId={}", run.getId());
             return;
         }
-        String objectKey = ossPrefix + "/" + versionId + ".tgz";
-        String storedKey = readExt(run, "workspace_restore_object_key");
-        if (storedKey != null && !storedKey.isBlank()) {
-            objectKey = storedKey;
+        String objectKey = readExt(run, "workspace_restore_object_key");
+        if (objectKey == null || objectKey.isBlank()) {
+            throw new IllegalStateException("工作区归档恢复缺少已冻结的对象路径: runId=" + run.getId());
         }
         WorkspaceArchiveOssKeys.requireAllowed(objectKey);
         Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
-        String downloadUrl = OssV1Presigner.sign(
-                OssV1Presigner.Permission.GET, ossEndpoint, ossBucket, objectKey,
+        String downloadUrl = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.GET, ossEndpoint, ossBucket, objectKey,
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
         RestoreWorkspaceVersionResponse response = sandbox.restoreWorkspaceVersion(
                 RestoreWorkspaceVersionRequest.newBuilder()

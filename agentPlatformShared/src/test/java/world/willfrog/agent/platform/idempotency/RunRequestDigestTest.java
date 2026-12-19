@@ -81,6 +81,16 @@ class RunRequestDigestTest {
     }
 
     @Test
+    void blankRestoreFieldsDoNotEnterTheDigestMap() {
+        String omitted = RunRequestDigest.digest(fingerprint("hello", "{}"), objectMapper);
+        String blank = RunRequestDigest.digest(
+                new RunRequestFingerprint("u-1", "hello", "{}", "m", "e", "p", false, 3, false, true, "{}",
+                        "  ", ""),
+                objectMapper);
+        assertThat(blank).isEqualTo(omitted);
+    }
+
+    @Test
     void missingArgumentsFailClosed() {
         assertThatThrownBy(() -> RunRequestDigest.digest(null, objectMapper))
                 .isInstanceOf(IllegalArgumentException.class);

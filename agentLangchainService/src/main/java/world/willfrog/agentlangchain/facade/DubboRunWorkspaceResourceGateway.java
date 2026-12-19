@@ -79,7 +79,7 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
         }
         WorkspaceQueryOutcome outcome = response.getOutcome();
         if (outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND) {
-            if (!response.hasWorkspace() || !response.hasLastActiveAt()) {
+            if (!response.hasWorkspace()) {
                 return new WorkspaceLookup(WorkspaceState.NEVER_CREATED, null, runId);
             }
             WorkspaceInfo workspace = response.getWorkspace();
@@ -91,6 +91,9 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
                 case "deleting" -> WorkspaceState.DELETING;
                 default -> throw unconfirmed(runId, "查询状态");
             };
+            if (!response.hasLastActiveAt()) {
+                return new WorkspaceLookup(WorkspaceState.NEVER_CREATED, null, runId);
+            }
             return new WorkspaceLookup(state, requireText(workspace.getWorkspaceId(), "workspaceId"), runId);
         }
         if (outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND_DELETED) {

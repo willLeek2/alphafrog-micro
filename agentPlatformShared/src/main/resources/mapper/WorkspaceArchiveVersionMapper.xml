@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.WorkspaceArchiveVersionMapper">
+
+    <resultMap id="WorkspaceArchiveVersionMap"
+               type="world.willfrog.agent.platform.entity.WorkspaceArchiveVersion">
+        <id property="versionId" column="version_id"/>
+        <result property="logicalWorkspaceId" column="logical_workspace_id"/>
+        <result property="userId" column="user_id"/>
+        <result property="objectKey" column="object_key"/>
+        <result property="archiveSha256" column="archive_sha256"/>
+        <result property="status" column="status"/>
+    </resultMap>
+
+    <select id="findById" resultMap="WorkspaceArchiveVersionMap">
+        SELECT version_id, logical_workspace_id, user_id, object_key, archive_sha256, status
+          FROM alphafrog_sandbox_workspace_version
+         WHERE version_id = #{versionId}::uuid
+    </select>
+
+    <select id="findLatestRecoverable" resultMap="WorkspaceArchiveVersionMap">
+        SELECT version_id, logical_workspace_id, user_id, object_key, archive_sha256, status
+          FROM alphafrog_sandbox_workspace_version
+         WHERE logical_workspace_id = #{logicalWorkspaceId}::uuid
+           AND status IN ('READY', 'PARTIAL')
+         ORDER BY created_at DESC, version_id DESC
+         LIMIT 1
+    </select>
+</mapper>

@@ -130,8 +130,8 @@ public class WorkspaceArchiveOrchestrator {
                 + ".tgz";
         WorkspaceArchiveOssKeys.requireAllowed(objectKey);
         Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
-        String uploadUrl = OssV1Presigner.sign(
-                OssV1Presigner.Permission.PUT, ossEndpoint, ossBucket, objectKey,
+        String uploadUrl = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.PUT, ossEndpoint, ossBucket, objectKey,
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
         String completedAt = run.getCompletedAt().withOffsetSameInstant(ZoneOffset.UTC).toString();
         String idempotencyKey = run.getId() + ":" + completedAt;
@@ -182,8 +182,8 @@ public class WorkspaceArchiveOrchestrator {
             return;
         }
         Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
-        String deleteUrl = OssV1Presigner.sign(
-                OssV1Presigner.Permission.DELETE, ossEndpoint, ossBucket, stale.getObjectKey(),
+        String deleteUrl = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.DELETE, ossEndpoint, ossBucket, stale.getObjectKey(),
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
         sandbox.pruneWorkspaceVersions(PruneWorkspaceVersionsRequest.newBuilder()
                 .setWorkspaceId(workspaceId)

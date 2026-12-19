@@ -75,6 +75,7 @@ public class RestTemplateConfig {
             @Value("${sandbox.service.long-read-timeout-millis:2100000}") long longReadMillis,
             @Value("${sandbox.service.short-read-timeout-millis:10000}") long shortReadMillis,
             @Value("${sandbox.service.workspace-read-timeout-millis:120000}") long workspaceReadMillis,
+            @Value("${sandbox.service.archive-read-timeout-millis:600000}") long archiveReadMillis,
             @Value("${sandbox.service.max-task-timeout-millis:1800000}") long maxTaskTimeoutMillis,
             @Value("${sandbox.service.queue-prepare-margin-millis:300000}") long queuePrepareMarginMillis,
             @Value("${sandbox.service.pool-max-total:200}") long poolMaxTotal,
@@ -84,7 +85,7 @@ public class RestTemplateConfig {
         // 连接池 bean 通常最先创建；在这里也做全套校验，保证任何一个 bean 的
         // 创建路径都能让坏配置在 context 启动时立刻失败。
         validateTimeoutConfiguration(connectMillis, shortReadMillis, workspaceReadMillis,
-                600000L, longReadMillis, maxTaskTimeoutMillis, queuePrepareMarginMillis,
+                archiveReadMillis, longReadMillis, maxTaskTimeoutMillis, queuePrepareMarginMillis,
                 poolMaxTotal, poolMaxPerRoute, poolValidateAfterInactivityMillis);
         PoolingHttpClientConnectionManager connectionManager = new PoolingHttpClientConnectionManager();
         connectionManager.setMaxTotal(Math.toIntExact(poolMaxTotal));
@@ -118,6 +119,7 @@ public class RestTemplateConfig {
             @Value("${sandbox.service.long-read-timeout-millis:2100000}") long longReadMillis,
             @Value("${sandbox.service.short-read-timeout-millis:10000}") long shortReadMillis,
             @Value("${sandbox.service.workspace-read-timeout-millis:120000}") long workspaceReadMillis,
+            @Value("${sandbox.service.archive-read-timeout-millis:600000}") long archiveReadMillis,
             @Value("${sandbox.service.max-task-timeout-millis:1800000}") long maxTaskTimeoutMillis,
             @Value("${sandbox.service.queue-prepare-margin-millis:300000}") long queuePrepareMarginMillis,
             @Value("${sandbox.service.pool-max-total:200}") long poolMaxTotal,
@@ -125,7 +127,7 @@ public class RestTemplateConfig {
             @Value("${sandbox.service.pool-validate-after-inactivity-millis:2000}") long poolValidateAfterInactivityMillis
     ) {
         validateTimeoutConfiguration(connectMillis, shortReadMillis, workspaceReadMillis,
-                600000L, longReadMillis, maxTaskTimeoutMillis, queuePrepareMarginMillis,
+                archiveReadMillis, longReadMillis, maxTaskTimeoutMillis, queuePrepareMarginMillis,
                 poolMaxTotal, poolMaxPerRoute, poolValidateAfterInactivityMillis);
         return buildRestTemplate(connectionManager, connectMillis, longReadMillis);
     }
@@ -137,6 +139,7 @@ public class RestTemplateConfig {
             @Value("${sandbox.service.long-read-timeout-millis:2100000}") long longReadMillis,
             @Value("${sandbox.service.short-read-timeout-millis:10000}") long shortReadMillis,
             @Value("${sandbox.service.workspace-read-timeout-millis:120000}") long workspaceReadMillis,
+            @Value("${sandbox.service.archive-read-timeout-millis:600000}") long archiveReadMillis,
             @Value("${sandbox.service.max-task-timeout-millis:1800000}") long maxTaskTimeoutMillis,
             @Value("${sandbox.service.queue-prepare-margin-millis:300000}") long queuePrepareMarginMillis,
             @Value("${sandbox.service.pool-max-total:200}") long poolMaxTotal,
@@ -147,7 +150,7 @@ public class RestTemplateConfig {
         // config so a single misconfiguration fails fast regardless of which bean
         // Spring instantiates first.
         validateTimeoutConfiguration(connectMillis, shortReadMillis, workspaceReadMillis,
-                600000L, longReadMillis, maxTaskTimeoutMillis, queuePrepareMarginMillis,
+                archiveReadMillis, longReadMillis, maxTaskTimeoutMillis, queuePrepareMarginMillis,
                 poolMaxTotal, poolMaxPerRoute, poolValidateAfterInactivityMillis);
         return buildRestTemplate(connectionManager, connectMillis, shortReadMillis);
     }
@@ -159,6 +162,7 @@ public class RestTemplateConfig {
             @Value("${sandbox.service.long-read-timeout-millis:2100000}") long longReadMillis,
             @Value("${sandbox.service.short-read-timeout-millis:10000}") long shortReadMillis,
             @Value("${sandbox.service.workspace-read-timeout-millis:120000}") long workspaceReadMillis,
+            @Value("${sandbox.service.archive-read-timeout-millis:600000}") long archiveReadMillis,
             @Value("${sandbox.service.max-task-timeout-millis:1800000}") long maxTaskTimeoutMillis,
             @Value("${sandbox.service.queue-prepare-margin-millis:300000}") long queuePrepareMarginMillis,
             @Value("${sandbox.service.pool-max-total:200}") long poolMaxTotal,
@@ -166,7 +170,7 @@ public class RestTemplateConfig {
             @Value("${sandbox.service.pool-validate-after-inactivity-millis:2000}") long poolValidateAfterInactivityMillis
     ) {
         validateTimeoutConfiguration(connectMillis, shortReadMillis, workspaceReadMillis,
-                600000L, longReadMillis, maxTaskTimeoutMillis, queuePrepareMarginMillis,
+                archiveReadMillis, longReadMillis, maxTaskTimeoutMillis, queuePrepareMarginMillis,
                 poolMaxTotal, poolMaxPerRoute, poolValidateAfterInactivityMillis);
         return buildRestTemplate(connectionManager, connectMillis, workspaceReadMillis);
     }
