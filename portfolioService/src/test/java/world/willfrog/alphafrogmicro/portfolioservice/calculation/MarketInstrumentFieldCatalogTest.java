@@ -21,7 +21,7 @@ class MarketInstrumentFieldCatalogTest {
                 "vol", "amount", "adj_factor", "adj_close_cumulative",
                 "unit_nav", "accum_nav", "adj_nav", "ann_date", "ex_date"
         ), fieldIds);
-        assertEquals("2", MarketInstrumentFieldCatalog.PROVIDER_VERSION);
+        assertEquals("3", MarketInstrumentFieldCatalog.PROVIDER_VERSION);
     }
 
     @Test
@@ -63,7 +63,9 @@ class MarketInstrumentFieldCatalogTest {
         FieldDescriptor constructed = MarketInstrumentFieldCatalog.require("adj_close_cumulative");
         assertEquals(AdjustmentBasis.CUMULATIVE_ADJUSTED, constructed.getAdjustmentBasis());
         assertEquals("累计复权构造收盘价", constructed.getDisplayName());
-        assertEquals(AdjustmentBasis.RAW, MarketInstrumentFieldCatalog.require("adj_nav").getAdjustmentBasis());
+        assertEquals(AdjustmentBasis.SOURCE_CUMULATIVE, MarketInstrumentFieldCatalog.require("adj_nav").getAdjustmentBasis());
+        assertTrue(Arrays.stream(AdjustmentBasis.values())
+                .anyMatch(value -> value == AdjustmentBasis.SOURCE_CUMULATIVE));
         assertEquals(ValueType.DECIMAL, constructed.getValueType());
         assertEquals("CNY", constructed.getUnit());
 

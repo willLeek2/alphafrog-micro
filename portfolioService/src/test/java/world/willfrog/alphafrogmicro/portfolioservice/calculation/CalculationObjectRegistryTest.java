@@ -86,8 +86,9 @@ class CalculationObjectRegistryTest {
         assertEquals(2, response.getSeries().size());
         assertTrue(response.getSeries().get(0).getItems().isEmpty());
         assertTrue(response.getSeries().get(1).getItems().isEmpty());
-        assertEquals("无数据；数据快照服务尚未接入", response.getNoDataReason());
+        assertEquals("无数据", response.getNoDataReason());
         assertEquals("", response.getDataSnapshotId());
+        assertEquals("数据快照服务尚未接入", response.getDataSnapshotReason());
         assertEquals("Asia/Shanghai", response.getTimezone());
         assertEquals(AdjustmentBasis.RAW, response.getSeries().get(0).getAdjustmentBasis());
         assertEquals(AdjustmentBasis.CUMULATIVE_ADJUSTED, response.getSeries().get(1).getAdjustmentBasis());

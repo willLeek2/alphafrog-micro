@@ -49,9 +49,10 @@ public class CatalogMarketInstrumentProvider implements CalculationObjectProvide
                 .decisionTime(request.getDecisionTime())
                 .timezone(timezone)
                 .dataSnapshotId("")
+                .dataSnapshotReason("数据快照服务尚未接入")
                 .dataCutoffDate(null)
                 .series(List.copyOf(series))
-                .noDataReason("无数据；数据快照服务尚未接入")
+                .noDataReason("无数据")
                 .build();
     }
 }

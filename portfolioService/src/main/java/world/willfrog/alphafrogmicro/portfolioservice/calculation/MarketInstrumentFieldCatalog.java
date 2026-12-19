@@ -11,7 +11,7 @@ import java.util.Map;
  * 构造价字段 {@code adj_close_cumulative} 的复权方式为 {@link AdjustmentBasis#CUMULATIVE_ADJUSTED}。
  */
 public final class MarketInstrumentFieldCatalog {
-    public static final String PROVIDER_VERSION = "2";
+    public static final String PROVIDER_VERSION = "3";
     public static final String ADJ_FACTOR = "adj_factor";
     public static final String ADJ_CLOSE_CUMULATIVE = "adj_close_cumulative";
 
@@ -34,7 +34,7 @@ public final class MarketInstrumentFieldCatalog {
                         AdjustmentBasis.CUMULATIVE_ADJUSTED, false),
                 field("unit_nav", "单位净值", ValueType.DECIMAL, "CNY", AdjustmentBasis.RAW, true),
                 field("accum_nav", "累计净值", ValueType.DECIMAL, "CNY", AdjustmentBasis.RAW, true),
-                field("adj_nav", "复权净值", ValueType.DECIMAL, "CNY", AdjustmentBasis.RAW, true),
+                field("adj_nav", "复权净值", ValueType.DECIMAL, "CNY", AdjustmentBasis.SOURCE_CUMULATIVE, true),
                 field("ann_date", "公告日", ValueType.DATE, null, AdjustmentBasis.NONE, false),
                 field("ex_date", "除权除息日", ValueType.DATE, null, AdjustmentBasis.NONE, false)
         );
