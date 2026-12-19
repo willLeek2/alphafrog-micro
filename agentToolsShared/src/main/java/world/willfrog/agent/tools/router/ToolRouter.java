@@ -26,6 +26,7 @@ import world.willfrog.agent.platform.dataanalysis.ToolJobInjectedInterruption;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
 import world.willfrog.agent.platform.service.AgentRunTraceDetailWriter;
+import world.willfrog.agent.platform.service.ToolTraceDetailIdContext;
 import world.willfrog.agent.platform.capability.RunCapabilitySnapshot;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -1224,6 +1225,9 @@ public class ToolRouter {
      * <p>调用线程只序列化原始参数、构造压缩输出引用并非阻塞入队；被测缓存命中且结果曾被压缩时，
      * 不在调用线程按 rawRef 读原文，而是把压缩信封、rawRef 与只在后台写入线程执行的读取回调交给
      * {@link AgentRunTraceDetailWriter.ToolOutputSource#ofCompressed}。写入服务内部异常不改变工具返回。</p>
+     *
+     * <p>长期明细的 {@code trace_id} 优先取 {@link ToolTraceDetailIdContext} 当前线程装上的稳定编号
+     * （双池内联工具路径用来避免合成编号跨回合重号），没有时装回传入的原 {@code traceId}。</p>
      */
     private void writeToolCallTraceDetail(String runId,
                                           String traceId,
@@ -1237,7 +1241,12 @@ public class ToolRouter {
             return;
         }
         try {
-            if (traceId == null || traceId.isBlank()) {
+            // 双池内联同步工具在派发层装上的稳定长期编号只替换长期明细的 trace_id；
+            // 观测轨迹、SSE 事件、缓存与其他幂等键仍使用 recordObservability 得到的原 traceId。
+            String stableTraceDetailId = ToolTraceDetailIdContext.current();
+            String detailTraceId = stableTraceDetailId == null || stableTraceDetailId.isBlank()
+                    ? traceId : stableTraceDetailId;
+            if (detailTraceId == null || detailTraceId.isBlank()) {
                 return;
             }
             String paramsJson = serializeToolParams(originalParams);
@@ -1249,10 +1258,10 @@ public class ToolRouter {
                 AgentRunTraceDetailWriter.RawToolOutputReader reader = rawRef.isBlank()
                         ? null
                         : () -> readRawToolOutput(runId, userId, rawRef);
-                writer.writeToolCall(runId, traceId, occurredAt, paramsJson,
+                writer.writeToolCall(runId, detailTraceId, occurredAt, paramsJson,
                         AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, rawRef, reader));
             } else {
-                writer.writeToolCallText(runId, traceId, occurredAt, paramsJson, observabilityResult);
+                writer.writeToolCallText(runId, detailTraceId, occurredAt, paramsJson, observabilityResult);
             }
         } catch (Throwable t) {
             log.warn("工具调用长期明细写入失败，保留工具返回与现有轨迹: runId={} tool={} error={}",

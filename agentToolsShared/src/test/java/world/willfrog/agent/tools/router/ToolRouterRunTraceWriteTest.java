@@ -16,6 +16,7 @@ import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.config.StressTestProperties;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.display.ToolSummaryRefinerCoordinator;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
@@ -23,6 +24,7 @@ import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
 import world.willfrog.agent.platform.service.AgentRunTraceDetailWriter;
+import world.willfrog.agent.platform.service.ToolTraceDetailIdContext;
 import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
 import world.willfrog.agent.tools.compaction.ToolOutputCompactionService;
@@ -389,6 +391,46 @@ class ToolRouterRunTraceWriteTest {
         verify(observabilityService).recordToolCall(eq("run-sync-1"), any(), eq("getStockInfo"),
                 anyMap(), eq(okJson), anyLong(), eq(true), anyBoolean(), anyBoolean(), anyString(),
                 anyString(), anyLong(), anyLong(), isNull(), any(), any());
+    }
+
+    @Test
+    void threadContextStableTraceIdOverridesOnlyTraceDetailWrite() {
+        String okJson = "{\"ok\":true,\"tool\":\"getStockInfo\",\"data\":{}}";
+        when(marketDataTools.getStockInfo("600519.SH")).thenReturn(okJson);
+        passThroughCache(cacheService);
+        ToolSummaryRefinerCoordinator refiner = mock(ToolSummaryRefinerCoordinator.class);
+        ToolRouter router = router(cacheService);
+        ReflectionTestUtils.setField(router, "toolSummaryRefinerCoordinator", refiner);
+
+        try (ToolTraceDetailIdContext.Scope ignored =
+                     ToolTraceDetailIdContext.install("stable-inline-trace-1")) {
+            ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
+                    "getStockInfo", Map.of("tsCode", "600519.SH"));
+            assertTrue(result.isSuccess());
+        }
+
+        verify(writer).writeToolCallText(eq("run-sync-1"), eq("stable-inline-trace-1"),
+                any(OffsetDateTime.class), anyString(), eq(okJson));
+        verify(observabilityService).recordToolCall(eq("run-sync-1"), any(), eq("getStockInfo"),
+                anyMap(), eq(okJson), anyLong(), eq(true), anyBoolean(), anyBoolean(), anyString(),
+                anyString(), anyLong(), anyLong(), isNull(), any(), any());
+        verify(refiner).refineAsync(eq("run-sync-1"), eq("trace-sync-1"), any(), any());
+        assertEquals(null, ToolTraceDetailIdContext.current(), "作用域结束后线程上下文必须清除");
+    }
+
+    @Test
+    void blankThreadContextFallsBackToObservabilityTraceId() {
+        String okJson = "{\"ok\":true,\"tool\":\"getStockInfo\",\"data\":{}}";
+        when(marketDataTools.getStockInfo("600519.SH")).thenReturn(okJson);
+        passThroughCache(cacheService);
+
+        try (ToolTraceDetailIdContext.Scope ignored = ToolTraceDetailIdContext.install("   ")) {
+            router(cacheService).invokeWithMeta("getStockInfo", Map.of("tsCode", "600519.SH"));
+        }
+
+        verify(writer).writeToolCallText(eq("run-sync-1"), eq("trace-sync-1"),
+                any(OffsetDateTime.class), anyString(), eq(okJson));
+        assertEquals(null, ToolTraceDetailIdContext.current());
     }
 
     // ==================== 四类被拒绝路径不写长期明细 ====================
