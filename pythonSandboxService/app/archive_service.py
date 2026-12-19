@@ -322,6 +322,19 @@ def restore_workspace_version(
             workspace_id=request.workspace_id,
             file_count=file_count,
         )
+    except (ArchiveRejected, ArchivePrefixRejected, ArchiveProtocolRejected) as error:
+        store.abort_workspace_restore(request.workspace_id)
+        logger.warning(
+            "WORKSPACE_VERSION_RESTORE_REJECTED workspace=%s version=%s error=%s",
+            request.workspace_id,
+            request.version_id,
+            error,
+        )
+        return RestoreWorkspaceVersionResponse(
+            result=RESULT_REJECTED,
+            workspace_id=request.workspace_id,
+            error=str(error),
+        )
     except Exception as error:
         store.abort_workspace_restore(request.workspace_id)
         logger.warning(
@@ -364,11 +377,11 @@ def prune_workspace_version(
         delete_object(request.delete_url)
     except ArchivePrefixRejected as error:
         return PruneWorkspaceVersionsResponse(
-            deleted=False, outcome="BUSY", error=str(error)
+            deleted=False, outcome="REJECTED", error=str(error)
         )
     except ArchiveProtocolRejected as error:
         return PruneWorkspaceVersionsResponse(
-            deleted=False, outcome="BUSY", error=str(error)
+            deleted=False, outcome="REJECTED", error=str(error)
         )
     except ArchiveHttpError as error:
         return PruneWorkspaceVersionsResponse(

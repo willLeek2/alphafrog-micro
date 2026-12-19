@@ -4,9 +4,12 @@ import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.stereotype.Service;
 import world.willfrog.alphafrogmicro.sandbox.idl.DeleteWorkspaceRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.DeleteWorkspaceResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.ListExpiredWorkspaceVersionsRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceExpiryCandidatesRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceExpiryCandidatesResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceVersionsResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
+import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceVersion;
 import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceDeleteOutcome;
@@ -34,6 +37,8 @@ public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetenti
                             name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
                     @org.apache.dubbo.config.annotation.Method(
                             name = "listWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listExpiredWorkspaceVersions", timeout = 610_000, retries = 0),
                     @org.apache.dubbo.config.annotation.Method(
                             name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0)
             })
@@ -154,9 +159,28 @@ public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetenti
 
     @Override
     public List<ArchiveVersion> listExpiredArchives(String pageToken, int pageSize) {
-        throw new UnsupportedOperationException(
-                "需要网关 RPC 转发 POST /workspaces/versions/expired；"
-                        + "协调器拿到一页后由 WorkspaceArchiveOrchestrator.pruneExpiredArchive 签发 DELETE 再 prune");
+        if (pageSize <= 0) {
+            throw new IllegalArgumentException("过期归档分页大小无效");
+        }
+        ListWorkspaceVersionsResponse response = sandbox.listExpiredWorkspaceVersions(
+                ListExpiredWorkspaceVersionsRequest.newBuilder()
+                        .setPageSize(pageSize)
+                        .setPageToken(pageToken == null ? "" : pageToken)
+                        .build());
+        requireHealthy(response != null && !response.hasErrorDetail() && response.getError().isBlank(),
+                "沙箱没有确认过期归档页");
+        requireHealthy(response.getVersionsCount() <= pageSize, "沙箱过期归档页超过请求上限");
+        List<ArchiveVersion> result = new ArrayList<>(response.getVersionsCount());
+        for (WorkspaceVersion version : response.getVersionsList()) {
+            requireHealthy(version != null && !version.getVersionId().isBlank(),
+                    "沙箱过期归档页缺少版本编号");
+            result.add(new ArchiveVersion(
+                    version.getVersionId(),
+                    version.getWorkspaceId(),
+                    version.getLogicalWorkspaceId(),
+                    version.getObjectKey()));
+        }
+        return List.copyOf(result);
     }
 
     private static OffsetDateTime parseTime(String value) {

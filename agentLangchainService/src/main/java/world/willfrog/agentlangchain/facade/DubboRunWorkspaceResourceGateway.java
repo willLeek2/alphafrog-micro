@@ -36,6 +36,8 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
                     @org.apache.dubbo.config.annotation.Method(
                             name = "listWorkspaceVersions", timeout = 610_000, retries = 0),
                     @org.apache.dubbo.config.annotation.Method(
+                            name = "listExpiredWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
                             name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0)
             })
     private PythonSandboxService sandbox;

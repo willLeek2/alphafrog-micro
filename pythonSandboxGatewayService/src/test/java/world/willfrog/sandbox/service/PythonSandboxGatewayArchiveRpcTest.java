@@ -6,6 +6,8 @@ import org.springframework.http.MediaType;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
+import world.willfrog.alphafrogmicro.sandbox.idl.ListExpiredWorkspaceVersionsRequest;
+import world.willfrog.alphafrogmicro.sandbox.idl.ListWorkspaceVersionsResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.RestoreWorkspaceVersionRequest;
@@ -66,6 +68,27 @@ class PythonSandboxGatewayArchiveRpcTest {
 
         assertEquals("MISSING", response.getResult());
         assertEquals("workspace not found", response.getError());
+        server.verify();
+    }
+
+    @Test
+    void listExpiredForwardsPositivePageSize() {
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+        server.expect(once(), requestTo("http://sandbox/workspaces/versions/expired"))
+                .andRespond(withSuccess("""
+                        {"versions":[{"version_id":"11111111-1111-1111-1111-111111111111","object_key":"alphafrog-sandbox-v1/a.tgz"}]}
+                        """, MediaType.APPLICATION_JSON));
+
+        ListWorkspaceVersionsResponse response = gateway.listExpiredWorkspaceVersions(
+                ListExpiredWorkspaceVersionsRequest.newBuilder()
+                        .setPageSize(20)
+                        .build());
+
+        assertEquals(1, response.getVersionsCount());
+        assertEquals("11111111-1111-1111-1111-111111111111",
+                response.getVersions(0).getVersionId());
         server.verify();
     }
 

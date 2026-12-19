@@ -40,7 +40,9 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
                     @org.apache.dubbo.config.annotation.Method(
                             name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
                     @org.apache.dubbo.config.annotation.Method(
-                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0)
+                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listExpiredWorkspaceVersions", timeout = 610_000, retries = 0)
             })
     private PythonSandboxService sandbox;
 

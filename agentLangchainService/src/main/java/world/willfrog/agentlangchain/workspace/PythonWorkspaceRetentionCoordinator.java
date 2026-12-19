@@ -69,7 +69,6 @@ public class PythonWorkspaceRetentionCoordinator {
 
     /**
      * 分页 {@code expires_at < now()} 的归档版本，前缀校验后签发 DELETE，再删对象删行。
-     * 沙箱 HTTP 已提供 {@code POST /workspaces/versions/expired}；网关 RPC 未接通时本轮跳过。
      */
     private void scanExpiredArchives() {
         if (archiveOrchestrator == null) {

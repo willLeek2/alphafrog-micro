@@ -1418,6 +1418,28 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     }
 
     @Override
+    public ListWorkspaceVersionsResponse listExpiredWorkspaceVersions(
+            ListExpiredWorkspaceVersionsRequest request) {
+        String endpoint = sandboxUrl + "/workspaces/versions/expired";
+        if (request == null || request.getPageSize() <= 0) {
+            return ListWorkspaceVersionsResponse.newBuilder()
+                    .setError("listExpiredWorkspaceVersions rejected: positive pageSize is required")
+                    .setErrorDetail(invalidArchiveArgument())
+                    .build();
+        }
+        ArchiveHttpCall call = postArchiveJson(endpoint, SandboxProtoJsonCodec.toJson(request, objectMapper));
+        if (call.detail() != null) {
+            return ListWorkspaceVersionsResponse.newBuilder()
+                    .setError(call.error())
+                    .setErrorDetail(call.detail())
+                    .build();
+        }
+        ListWorkspaceVersionsResponse.Builder result = ListWorkspaceVersionsResponse.newBuilder();
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result);
+        return result.build();
+    }
+
+    @Override
     public PruneWorkspaceVersionsResponse pruneWorkspaceVersions(PruneWorkspaceVersionsRequest request) {
         String endpoint = sandboxUrl + "/workspaces/versions/prune";
         if (request == null

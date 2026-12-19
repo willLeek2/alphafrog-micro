@@ -382,6 +382,41 @@ class ArchiveServiceTest(unittest.TestCase):
         store.delete_workspace_version_row.assert_not_called()
         self.assertEqual(response.outcome, "MISSING")
 
+    def test_restore_rejected_archive_is_not_busy(self):
+        from app.archive_pack import ArchiveRejected
+
+        store = mock.Mock()
+        store.try_begin_workspace_restore.return_value = RestoreLockDecision(outcome="STARTED")
+        request = RestoreWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="restore-1",
+            download_url="https://example.test/alphafrog-sandbox-v1/get",
+        )
+        with mock.patch("app.archive_service.download_to_file"), mock.patch(
+            "app.archive_service.unpack_workspace",
+            side_effect=ArchiveRejected("越界路径：../x"),
+        ), mock.patch("app.archive_service.os.close"), mock.patch(
+            "app.archive_service.tempfile.mkstemp", return_value=(3, "/tmp/ws-archive-dl-x.tgz")
+        ), mock.patch.object(Path, "unlink"):
+            response = restore_workspace_version(store, request, Path("/tmp/ws"))
+        store.abort_workspace_restore.assert_called_once()
+        self.assertEqual(response.result, RESULT_REJECTED)
+
+    def test_prune_prefix_reject_is_not_busy(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_id.return_value = _version_row()
+        request = PruneWorkspaceVersionsRequest(
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="prune-1",
+            delete_url="https://example.test/alphafrog-rag/secret.md",
+        )
+        response = prune_workspace_version(store, request)
+        store.delete_workspace_version_row.assert_not_called()
+        self.assertEqual(response.outcome, "REJECTED")
+
 
 if __name__ == "__main__":
     unittest.main()
