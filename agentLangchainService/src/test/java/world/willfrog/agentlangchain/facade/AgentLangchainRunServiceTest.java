@@ -111,7 +111,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
         CreateAgentRunRequest request = CreateAgentRunRequest.newBuilder()
                 .setUserId("u1")
@@ -127,7 +127,7 @@ class AgentLangchainRunServiceTest {
         assertEquals("run123", message.getId());
         verify(eventService).createRun(eq("u1"), eq("analyze stocks"), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), eq("stable"), eq(GENERATION), eq("lane-a"),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V2), eq(true), anyBoolean(), any());
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), eq(true), anyBoolean(), any(), any(), any());
         verify(pipeline).launchAsync(run);
     }
 
@@ -143,7 +143,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any())).thenReturn(
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
 
         runService.createRun(CreateAgentRunRequest.newBuilder()
@@ -171,7 +171,7 @@ class AgentLangchainRunServiceTest {
         assertThrows(LangchainRunRejectedException.class, () -> runService.createRun(request));
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
         verify(pipeline, never()).launchAsync(any());
     }
 
@@ -198,7 +198,7 @@ class AgentLangchainRunServiceTest {
                 eq("stable"), eq(GENERATION));
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
         verify(pipeline, never()).launchAsync(any());
     }
 
@@ -223,7 +223,7 @@ class AgentLangchainRunServiceTest {
         existing.setUserId("u1");
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(existing, false));
 
         var message = runService.createRun(CreateAgentRunRequest.newBuilder()
@@ -244,7 +244,7 @@ class AgentLangchainRunServiceTest {
         run.setUserId("u1");
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
         CreateAgentRunRequest request = CreateAgentRunRequest.newBuilder()
                 .setUserId("u1")
@@ -256,7 +256,7 @@ class AgentLangchainRunServiceTest {
         runService.createRun(request);
         verify(eventService).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), eq("stable"), eq(GENERATION), isNull(),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any());
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any(), any(), any());
         // 受理入口核对用的也是本进程的部署标识与代际，不是请求里自报的那一对；请求没带上下文时传过去的就是空字符串。
         verify(runAdmissionExtension).admitRequestContext(eq(""), eq("stable"), eq(GENERATION));
     }
@@ -284,7 +284,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any())).thenReturn(
+                eq(SchedulerVersionPolicy.DUAL_POOL_V2), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
         org.mybatis.spring.MyBatisSystemException failure =
                 new org.mybatis.spring.MyBatisSystemException(
@@ -318,7 +318,7 @@ class AgentLangchainRunServiceTest {
         assertTrue(thrown.deniedFields().contains("modelName"));
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -334,7 +334,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
         String contextJson = "{\"config\":{\"model\":\" gpt-5@openrouter \"}}";
 
@@ -348,7 +348,7 @@ class AgentLangchainRunServiceTest {
 
         verify(eventService).createRun(eq("u1"), eq("catalog model"), eq(contextJson), any(),
                 eq("gpt-5"), eq("openrouter"), anyBoolean(), any(), anyInt(), anyBoolean(), any(),
-                anyString(), anyString(), any(), anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyString(), any(), anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -363,7 +363,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
 
         runService.createRun(CreateAgentRunRequest.newBuilder()
@@ -374,7 +374,7 @@ class AgentLangchainRunServiceTest {
 
         verify(eventService).createRun(eq("u1"), eq("catalog model by id"), any(), any(),
                 eq("gpt-5"), eq("openrouter"), anyBoolean(), any(), anyInt(), anyBoolean(), any(),
-                anyString(), anyString(), any(), anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyString(), any(), anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -396,7 +396,7 @@ class AgentLangchainRunServiceTest {
         assertEquals(List.of("config.model"), thrown.deniedFields());
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -419,7 +419,7 @@ class AgentLangchainRunServiceTest {
         assertEquals(List.of("config.model"), thrown.deniedFields());
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -441,7 +441,7 @@ class AgentLangchainRunServiceTest {
         assertEquals(List.of("config.model"), thrown.deniedFields());
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -463,7 +463,7 @@ class AgentLangchainRunServiceTest {
         assertEquals(List.of("config.model"), thrown.deniedFields());
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -483,7 +483,7 @@ class AgentLangchainRunServiceTest {
         assertEquals(List.of("config.model"), thrown.deniedFields());
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -502,7 +502,7 @@ class AgentLangchainRunServiceTest {
         assertEquals(List.of("config.model"), thrown.deniedFields());
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -517,7 +517,7 @@ class AgentLangchainRunServiceTest {
         assertTrue(thrown.deniedFields().contains("provider"));
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     private static AgentModelCatalogService.ModelCatalogItem catalogItem(
@@ -538,7 +538,7 @@ class AgentLangchainRunServiceTest {
         assertTrue(thrown.getMessage().contains(AgentPermissionDeniedException.ERROR_CODE));
         verify(eventService, never()).createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any());
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any());
     }
 
     @Test
@@ -552,7 +552,7 @@ class AgentLangchainRunServiceTest {
         run.setStatus(AgentRunStatus.RECEIVED);
         when(eventService.createRun(anyString(), anyString(), any(), any(), any(), any(),
                 anyBoolean(), any(), anyInt(), anyBoolean(), any(), anyString(), anyString(), any(),
-                anyString(), anyBoolean(), anyBoolean(), any())).thenReturn(
+                anyString(), anyBoolean(), anyBoolean(), any(), any(), any())).thenReturn(
                 new AgentRunEventService.RunCreation(run, true));
 
         runService.createRun(CreateAgentRunRequest.newBuilder()
@@ -569,7 +569,7 @@ class AgentLangchainRunServiceTest {
                     return Boolean.TRUE.equals(data.get("internal_capture_llm_requests"))
                             && data.containsKey("allowed_tools")
                             && !Boolean.TRUE.equals(data.get("capture_llm_requests"));
-                }));
+                }), any(), any());
     }
 
     private static UserCapabilities defaultCapabilities() {
