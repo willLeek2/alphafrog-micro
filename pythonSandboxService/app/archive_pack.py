@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
+import stat
 import tarfile
 import tempfile
 from dataclasses import dataclass
@@ -75,18 +77,59 @@ def _inside(root: Path, candidate: Path) -> bool:
         return False
 
 
-def _resolve_or_loop(path: Path) -> Path | None:
+def _symlink_skip_reason(root: Path, child: Path) -> str | None:
+    """Classify a symlink: circular, outbound, or internal (None = drop silently).
+
+    Path.resolve() on 3.13+ does not raise on a circular symlink, so loop
+    detection uses os.stat() / errno.ELOOP. In-workspace checks use
+    os.path.realpath after the loop check.
+    """
     try:
-        return path.resolve()
-    except (OSError, RuntimeError):
-        return None
+        os.stat(child)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return "circular-symlink"
+    real = Path(os.path.realpath(str(child)))
+    if not _inside(root, real):
+        return "outbound-symlink"
+    return None
+
+
+def _special_skip_reason(mode: int) -> str | None:
+    if stat.S_ISFIFO(mode):
+        return "fifo"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        return "device"
+    return None
+
+
+def _entry_decision(root: Path, child: Path) -> tuple[str, list[str]]:
+    """Return ('pack' | 'drop' | 'skip', skip reasons)."""
+    try:
+        info = os.lstat(child)
+    except OSError:
+        return "drop", []
+    mode = info.st_mode
+    if stat.S_ISLNK(mode):
+        reason = _symlink_skip_reason(root, child)
+        if reason:
+            return "skip", [reason]
+        return "drop", []
+    if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
+        return "pack", []
+    special = _special_skip_reason(mode)
+    if special:
+        return "skip", [special]
+    return "drop", []
 
 
 def iter_archive_entries(root: Path) -> Iterable[tuple[Path, str, list[str]]]:
     """Yield (path, archive_name, skipped_reasons) for files and directories to include."""
     if not root.exists():
         return
-    root = root.resolve()
+    root = Path(os.path.realpath(str(root)))
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
         kept_dirs = []
@@ -94,12 +137,11 @@ def iter_archive_entries(root: Path) -> Iterable[tuple[Path, str, list[str]]]:
             if _is_excluded(dirname):
                 continue
             child = current / dirname
-            if child.is_symlink():
+            kind, reasons = _entry_decision(root, child)
+            if kind == "skip":
+                yield child, "", reasons
                 continue
-            resolved = _resolve_or_loop(child)
-            if resolved is None:
-                continue
-            if not _inside(root, resolved):
+            if kind != "pack":
                 continue
             kept_dirs.append(dirname)
         dirnames[:] = kept_dirs
@@ -110,16 +152,62 @@ def iter_archive_entries(root: Path) -> Iterable[tuple[Path, str, list[str]]]:
             if _is_excluded(filename):
                 continue
             child = current / filename
-            if child.is_symlink():
-                target = _resolve_or_loop(child)
-                if target is None:
-                    yield child, "", ["circular-symlink"]
-                    continue
-                if not _inside(root, target):
-                    yield child, "", ["outbound-symlink"]
-                    continue
+            kind, reasons = _entry_decision(root, child)
+            if kind == "skip":
+                yield child, "", reasons
+                continue
+            if kind != "pack":
+                continue
             rel = child.relative_to(root).as_posix()
             yield child, rel, []
+
+
+class _LimitedWriter:
+    """Count compressed bytes written to the packed file and abort past reject_limit_bytes.
+
+    Overflow is recorded here and raised after the gzip/tar context exits, so the
+    compressor can finish closing without writing a truncated gzip trailer into
+    an exception path.
+    """
+
+    def __init__(self, raw, reject_limit_bytes: int):
+        self._raw = raw
+        self._reject_limit_bytes = reject_limit_bytes
+        self.written = 0
+        self.overflow = False
+
+    def write(self, data) -> int:
+        n = len(data)
+        if self.overflow:
+            return n
+        next_size = self.written + n
+        if next_size > self._reject_limit_bytes:
+            self.overflow = True
+            self.written = next_size
+            return n
+        self.written = next_size
+        return self._raw.write(data)
+
+    def flush(self):
+        flush = getattr(self._raw, "flush", None)
+        if flush is not None:
+            return flush()
+        return None
+
+    def close(self):
+        close = getattr(self._raw, "close", None)
+        if close is not None:
+            return close()
+        return None
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
 
 
 def pack_workspace(
@@ -128,6 +216,7 @@ def pack_workspace(
     soft_limit_bytes: int = DEFAULT_SOFT_LIMIT_BYTES,
     reject_limit_bytes: int = DEFAULT_REJECT_LIMIT_BYTES,
     max_entries: int = DEFAULT_MAX_ENTRIES,
+    unpack_max_bytes: int = DEFAULT_UNPACK_MAX_BYTES,
 ) -> PackedArchive:
     """Pack the workspace directory to a temp file. Missing directory is an empty archive."""
     skipped: list[str] = []
@@ -148,18 +237,37 @@ def pack_workspace(
     tmp_path = Path(raw_path)
     try:
         file_count = 0
-        with tarfile.open(tmp_path, mode="w:gz") as tar:
-            for path, archive_name in names:
-                tar.add(
-                    path,
-                    arcname=archive_name,
-                    recursive=False,
-                    filter=_regular_file_filter,
-                )
-                # 内部符号链接会被过滤器丢掉，不能再计入压缩包条目数。
-                if path.is_symlink():
-                    continue
-                file_count += 1
+        raw_total = 0
+        limiter: _LimitedWriter | None = None
+        with tmp_path.open("wb") as raw:
+            limiter = _LimitedWriter(raw, reject_limit_bytes)
+            with tarfile.open(fileobj=limiter, mode="w:gz") as tar:
+                for path, archive_name in names:
+                    try:
+                        info = os.lstat(path)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        raw_total += info.st_size
+                        if raw_total > unpack_max_bytes:
+                            raise ArchiveRejected(
+                                f"解包后至少 {raw_total} 字节，超过上限 {unpack_max_bytes}"
+                            )
+                    tar.inodes.clear()
+                    before = len(tar.getmembers())
+                    tar.add(
+                        path,
+                        arcname=archive_name,
+                        recursive=False,
+                        filter=_regular_file_filter,
+                    )
+                    file_count += len(tar.getmembers()) - before
+                    if limiter.overflow:
+                        break
+        if limiter is not None and limiter.overflow:
+            raise ArchiveRejected(
+                f"压缩包 {limiter.written} 字节，超过拒绝上限 {reject_limit_bytes}"
+            )
         size = tmp_path.stat().st_size
         if size > reject_limit_bytes:
             raise ArchiveRejected(

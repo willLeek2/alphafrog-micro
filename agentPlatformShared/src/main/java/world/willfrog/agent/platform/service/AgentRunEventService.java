@@ -414,8 +414,13 @@ public class AgentRunEventService {
         }
         log.info("[AgentRunEventService] 创建 Run: userId={}, stageConfigJson={}, isAdmin={}, schedulerVersion={}",
                 userId, stageConfigJson, isAdmin, frozenSchedulerVersion);
-        // 生成无连字符 UUID 作为 runId
-        String runId = java.util.UUID.randomUUID().toString().replace("-", "");
+        AgentRun hiddenToReset = normalizedIdempotencyKey == null
+                ? null
+                : runMapper.findHiddenByUserIdempotencyKey(userId, normalizedIdempotencyKey);
+        // 同键已隐藏行复用原 runId，避免唯一索引冲突，也让 ext 里的根身份与主表一致。
+        String runId = hiddenToReset != null
+                ? hiddenToReset.getId()
+                : java.util.UUID.randomUUID().toString().replace("-", "");
 
         // ── 构建 ext 字段:聚合所有 run 级配置 ──
         Map<String, Object> ext = new HashMap<>();
@@ -518,20 +523,21 @@ public class AgentRunEventService {
         AgentRunEvent received;
         try {
             received = rootCreationTransactionTemplate().execute(status -> {
-                runMapper.insert(run);
+                persistOrResetHiddenRun(run, normalizedIdempotencyKey);
+                String persistedId = run.getId();
                 // 排进共享候选与创建同一条事务：资格行缺了，这条 Run 在候选里就没有位置，
                 // 而候选是三个版本共用的唯一入口——旧版本的 Run 也没有第二条路会来补它。
                 // 与版本无关：记的是这条 Run 自己冻结的版本，新建的每一条都在候选里。
-                if (!coordinationStore.ensure(runId)) {
-                    log.warn("这条 Run 建出来却没有排进共享候选，需要人看一眼: runId={}", runId);
+                if (!coordinationStore.ensure(persistedId)) {
+                    log.warn("这条 Run 建出来却没有排进共享候选，需要人看一眼: runId={}", persistedId);
                 }
                 // 领取服务所有权与创建同一条事务：拿不到就整次回滚，库里不留下无人认领的 Run。
-                if (leaseStore.acquire(runId, instanceIdentity.value(), serviceLeaseTtl()).isEmpty()) {
+                if (leaseStore.acquire(persistedId, instanceIdentity.value(), serviceLeaseTtl()).isEmpty()) {
                     throw new IllegalStateException(
-                            "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + runId);
+                            "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + persistedId);
                 }
                 // 接收事实与 Run 主记录同一条事务：只落库，投射留到提交之后。
-                return persistEvent(runId, "RUN_RECEIVED", ext);
+                return persistEvent(persistedId, "RUN_RECEIVED", ext);
             });
         } catch (DuplicateKeyException duplicate) {
             // 同一瞬间两个请求带着同一个键一起进来：唯一索引只放行一条，另一条在这里读回同一个 Run。
@@ -539,15 +545,33 @@ public class AgentRunEventService {
                 throw duplicate;
             }
             AgentRun raced = runMapper.findByUserIdempotencyKey(userId, normalizedIdempotencyKey);
-            if (raced == null) {
+            if (raced != null) {
+                log.info("[AgentRunEventService] 幂等键并发命中，读回先写入的那条 Run: userId={}, runId={}",
+                        userId, raced.getId());
+                return new RunCreation(
+                        reprojectReceivedFact(requireSameRequestDigest(raced, requestDigest, userId)), false);
+            }
+            AgentRun hidden = runMapper.findHiddenByUserIdempotencyKey(userId, normalizedIdempotencyKey);
+            if (hidden == null) {
                 // 唯一索引报的是别的冲突（例如主键重复），这种情况不能猜，原样抛出。
                 throw duplicate;
             }
-            log.info("[AgentRunEventService] 幂等键并发命中，读回先写入的那条 Run: userId={}, runId={}",
-                    userId, raced.getId());
-            return new RunCreation(
-                    reprojectReceivedFact(requireSameRequestDigest(raced, requestDigest, userId)), false);
+            log.info("[AgentRunEventService] 幂等键撞上已隐藏行，改为复位该行: userId={}, runId={}",
+                    userId, hidden.getId());
+            received = rootCreationTransactionTemplate().execute(status -> {
+                persistOrResetHiddenRun(run, normalizedIdempotencyKey);
+                String persistedId = run.getId();
+                if (!coordinationStore.ensure(persistedId)) {
+                    log.warn("这条 Run 建出来却没有排进共享候选，需要人看一眼: runId={}", persistedId);
+                }
+                if (leaseStore.acquire(persistedId, instanceIdentity.value(), serviceLeaseTtl()).isEmpty()) {
+                    throw new IllegalStateException(
+                            "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + persistedId);
+                }
+                return persistEvent(persistedId, "RUN_RECEIVED", ext);
+            });
         }
+        runId = run.getId();
 
         // 事务已经提交，Run 与接收事实都在库里了，这时才把接收事实投射到 Redis 与实时频道。
         // 投射失败不回退创建：数据库那一行是权威，事件流可以由它重建。
@@ -2287,6 +2311,28 @@ public class AgentRunEventService {
             return null;
         }
         return value.trim();
+    }
+
+    /**
+     * 同键已隐藏行复位成新创建；没有隐藏行时插入新行。
+     * 复位抢不到行时按唯一冲突处理，让调用方读回可见行。
+     */
+    private void persistOrResetHiddenRun(AgentRun run, String normalizedIdempotencyKey) {
+        if (normalizedIdempotencyKey != null) {
+            AgentRun hidden = runMapper.findHiddenByUserIdempotencyKey(
+                    run.getUserId(), normalizedIdempotencyKey);
+            if (hidden != null) {
+                run.setId(hidden.getId());
+                int reset = runMapper.resetHiddenForCreate(run);
+                if (reset == 1) {
+                    log.info("[AgentRunEventService] 复位已隐藏 Run 作为新创建: userId={}, runId={}",
+                            run.getUserId(), run.getId());
+                    return;
+                }
+                throw new DuplicateKeyException("hidden-reset-miss:" + hidden.getId());
+            }
+        }
+        runMapper.insert(run);
     }
 
     private FrozenWorkspaceRestore freezeWorkspaceRestore(

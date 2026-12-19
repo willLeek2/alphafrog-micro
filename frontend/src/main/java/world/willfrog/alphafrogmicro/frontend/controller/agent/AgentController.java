@@ -2061,6 +2061,10 @@ public class AgentController {
                             : e.getMessage(),
                     null);
         }
+        ResponseWrapper<T> restoreError = mapWorkspaceRestoreError(e.getMessage());
+        if (restoreError != null) {
+            return restoreError;
+        }
         return ResponseWrapper.error(ResponseCode.EXTERNAL_SERVICE_ERROR, action + "失败");
     }
 
@@ -2068,8 +2072,12 @@ public class AgentController {
      * 从 RPC 异常信息中提取中文说明作为来源校验失败提示；提取不到时返回默认文案。
      */
     private String extractSourceInvalidMessage(String rawMessage) {
+        return extractChineseReason(rawMessage, "来源选择不合法");
+    }
+
+    private String extractChineseReason(String rawMessage, String fallback) {
         if (rawMessage == null || rawMessage.isBlank()) {
-            return "来源选择不合法";
+            return fallback;
         }
         String firstLine = rawMessage.split("\\r?\\n")[0];
         String candidate = firstLine.trim();
@@ -2081,13 +2089,13 @@ public class AgentController {
             }
         }
         if (firstChinese < 0) {
-            return "来源选择不合法";
+            return fallback;
         }
         String extracted = candidate.substring(firstChinese).trim();
         while (extracted.startsWith(":") || extracted.startsWith("：")) {
             extracted = extracted.substring(1).trim();
         }
-        return extracted.isBlank() ? "来源选择不合法" : extracted;
+        return extracted.isBlank() ? fallback : extracted;
     }
 
     private <T> ResponseWrapper<T> handleError(Exception e, String action) {
@@ -2130,7 +2138,27 @@ public class AgentController {
         if (msg.contains("invalid status filter")) {
             return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "status 参数非法");
         }
+        ResponseWrapper<T> restoreError = mapWorkspaceRestoreError(e.getMessage());
+        if (restoreError != null) {
+            return restoreError;
+        }
         return ResponseWrapper.error(ResponseCode.SYSTEM_ERROR, action + "失败");
+    }
+
+    private <T> ResponseWrapper<T> mapWorkspaceRestoreError(String rawMessage) {
+        String msg = rawMessage == null ? "" : rawMessage.toLowerCase();
+        if (msg.contains("禁止跨账号") || msg.contains("跨账号恢复")) {
+            return ResponseWrapper.error(ResponseCode.FORBIDDEN, extractChineseReason(rawMessage, "禁止跨账号恢复工作区归档"));
+        }
+        if (msg.contains("找不到可恢复的工作区归档版本")) {
+            return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, extractChineseReason(rawMessage, "找不到可恢复的工作区归档版本"));
+        }
+        if (msg.contains("不是合法 uuid")
+                || msg.contains("不属于指定的逻辑工作区")
+                || msg.contains("当前不可恢复")) {
+            return ResponseWrapper.error(ResponseCode.PARAM_ERROR, extractChineseReason(rawMessage, "工作区归档恢复参数不合法"));
+        }
+        return null;
     }
 
     private AgentRunResultMessage loadRunResult(String userId, String runId, boolean isAdmin) {

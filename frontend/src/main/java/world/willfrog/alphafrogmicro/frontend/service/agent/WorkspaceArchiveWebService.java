@@ -1,88 +1,102 @@
 package world.willfrog.alphafrogmicro.frontend.service.agent;
 
-import com.aliyun.oss.ClientBuilderConfiguration;
-import com.aliyun.oss.HttpMethod;
-import com.aliyun.oss.OSS;
-import com.aliyun.oss.OSSClientBuilder;
-import com.aliyun.oss.common.comm.Protocol;
-import com.aliyun.oss.model.GeneratePresignedUrlRequest;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
-import org.springframework.beans.factory.annotation.Value;
+import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.WorkspaceArchiveVersion;
+import world.willfrog.alphafrogmicro.agent.idl.SignWorkspaceArchiveGetRequest;
+import world.willfrog.alphafrogmicro.agent.idl.SignWorkspaceArchiveGetResponse;
+import world.willfrog.alphafrogmicro.agent.idl.WorkspaceArchiveSignService;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminAuditLogDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.WorkspaceArchiveQueryDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminAuditLog;
 
-import java.net.URL;
-import java.time.Instant;
-import java.time.OffsetDateTime;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
- * 用户按逻辑工作区列出归档版本；管理员按运行编号直查主表后签发只读链接，并写入审计日志。
+ * 用户按逻辑工作区列出归档版本；管理员按运行编号直查主表后向 langchain 申请只读链接，并写入审计日志。
  */
 @Service
 @RequiredArgsConstructor
 public class WorkspaceArchiveWebService {
 
     static final String ARCHIVE_HINT = "归档只保留文件，不保留已安装的软件包和正在运行的进程";
-    private static final String ALLOWED_PREFIX = "alphafrog-sandbox-v1/";
+    private static final Set<String> READABLE_STATUSES = Set.of("READY", "PARTIAL");
+    private static final String OSS_UNCONFIGURED = "oss-unconfigured";
 
     private final WorkspaceArchiveQueryDao archiveQueryDao;
     private final AdminAuditLogDao adminAuditLogDao;
     private final ObjectMapper objectMapper;
 
-    @Value("${agent.workspace.archive.oss-endpoint:}")
-    private String ossEndpoint = "";
-    @Value("${agent.workspace.archive.oss-bucket:}")
-    private String ossBucket = "";
-    @Value("${agent.workspace.archive.oss-access-key-id:}")
-    private String ossAccessKeyId = "";
-    @Value("${agent.workspace.archive.oss-access-key-secret:}")
-    private String ossAccessKeySecret = "";
-    @Value("${agent.workspace.archive.signed-url-ttl-seconds:900}")
-    private long signedUrlTtlSeconds = 900L;
+    @DubboReference(group = "langchain", check = false)
+    private WorkspaceArchiveSignService archiveSignService;
 
     public Map<String, Object> listForUser(String userId, String runId) {
         AgentRun run = archiveQueryDao.findOwnedVisibleRun(runId, userId);
-        if (run == null) {
+        if (run != null) {
+            return listByRun(run, userId);
+        }
+        String logicalId = archiveQueryDao.findLogicalWorkspaceIdByRunIdAndUserId(runId, userId);
+        if (logicalId == null || logicalId.isBlank()) {
             return null;
         }
-        return listByRun(run);
+        return listByLogical(runId, logicalId, userId);
     }
 
     public Map<String, Object> listForAdmin(String runId) {
         AgentRun run = archiveQueryDao.findRunById(runId);
-        if (run == null) {
+        if (run != null) {
+            return listByRun(run, run.getUserId());
+        }
+        String logicalId = archiveQueryDao.findLogicalWorkspaceIdByRunId(runId);
+        if (logicalId == null || logicalId.isBlank()) {
             return null;
         }
-        return listByRun(run);
+        String userId = archiveQueryDao.findUserIdByRunId(runId);
+        return listByLogical(runId, logicalId, userId);
     }
 
     public Map<String, Object> issueAdminReadUrl(String operatorId, String runId, String versionId) {
-        AgentRun run = archiveQueryDao.findRunById(runId);
-        if (run == null) {
-            return null;
-        }
         WorkspaceArchiveVersion version = archiveQueryDao.findVersionById(versionId);
         if (version == null) {
             return Map.of();
         }
-        String logicalId = resolveLogicalWorkspaceId(run);
-        if (logicalId == null || !logicalId.equals(version.getLogicalWorkspaceId())) {
+        AgentRun run = archiveQueryDao.findRunById(runId);
+        if (run == null) {
+            if (runId == null || !runId.equals(version.getRunId())) {
+                return Map.of();
+            }
+        } else {
+            String logicalId = resolveLogicalWorkspaceId(run);
+            if (logicalId == null || !logicalId.equals(version.getLogicalWorkspaceId())) {
+                return Map.of();
+            }
+        }
+        if (version.getStatus() == null || !READABLE_STATUSES.contains(version.getStatus())) {
             return Map.of();
         }
-        requireAllowed(version.getObjectKey());
-        Instant expiresAt = Instant.now().plusSeconds(clampSignedUrlTtlSeconds(signedUrlTtlSeconds));
+        if (archiveSignService == null) {
+            throw new WorkspaceArchiveOssUnavailableException("对象存储签发服务暂不可用");
+        }
+        SignWorkspaceArchiveGetResponse signed = archiveSignService.signGet(
+                SignWorkspaceArchiveGetRequest.newBuilder()
+                        .setObjectKey(nvl(version.getObjectKey()))
+                        .build());
+        if (signed == null || signed.getUrl().isBlank()) {
+            if (signed != null && OSS_UNCONFIGURED.equals(signed.getError())) {
+                throw new WorkspaceArchiveOssUnavailableException("对象存储尚未配置，无法签发归档阅读链接");
+            }
+            return Map.of();
+        }
         AdminAuditLog audit = new AdminAuditLog();
         audit.setAuditId(UUID.randomUUID().toString());
         audit.setOperatorId(operatorId == null ? "" : operatorId);
@@ -90,25 +104,28 @@ public class WorkspaceArchiveWebService {
         audit.setTargetType("WORKSPACE_ARCHIVE_VERSION");
         audit.setTargetId(versionId);
         audit.setBeforeJson("{}");
-        audit.setAfterJson("{\"runId\":\"" + runId + "\",\"versionId\":\"" + versionId + "\"}");
+        audit.setAfterJson(afterJson(runId, versionId));
         audit.setReason("authorized-content-view");
         audit.setIdempotencyKey("workspace-archive-view:" + operatorId + ":" + versionId);
         adminAuditLogDao.insert(audit);
-        String url = signGet(version.getObjectKey(), expiresAt);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("runId", runId);
         payload.put("versionId", versionId);
-        payload.put("url", url);
-        payload.put("expiresAt", expiresAt.toString());
+        payload.put("url", signed.getUrl());
+        payload.put("expiresAt", signed.getExpiresAt());
         payload.put("hint", ARCHIVE_HINT);
         return payload;
     }
 
-    private Map<String, Object> listByRun(AgentRun run) {
+    private Map<String, Object> listByRun(AgentRun run, String userId) {
         String logicalId = resolveLogicalWorkspaceId(run);
+        return listByLogical(run.getId(), logicalId, userId);
+    }
+
+    private Map<String, Object> listByLogical(String runId, String logicalId, String userId) {
         List<Map<String, Object>> versions = new ArrayList<>();
-        if (logicalId != null) {
-            List<WorkspaceArchiveVersion> rows = archiveQueryDao.listByLogicalWorkspaceId(logicalId);
+        if (logicalId != null && userId != null && !userId.isBlank()) {
+            List<WorkspaceArchiveVersion> rows = archiveQueryDao.listByLogicalWorkspaceId(logicalId, userId);
             if (rows != null) {
                 for (WorkspaceArchiveVersion row : rows) {
                     versions.add(toUserVersion(row));
@@ -116,7 +133,7 @@ public class WorkspaceArchiveWebService {
             }
         }
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("runId", run.getId());
+        payload.put("runId", runId);
         payload.put("logicalWorkspaceId", logicalId);
         payload.put("hint", ARCHIVE_HINT);
         payload.put("versions", versions);
@@ -131,17 +148,37 @@ public class WorkspaceArchiveWebService {
         return archiveQueryDao.findLogicalWorkspaceIdByRunId(run.getId());
     }
 
-    private Map<String, Object> toUserVersion(WorkspaceArchiveVersion row) {
+    Map<String, Object> toUserVersion(WorkspaceArchiveVersion row) {
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("versionId", row.getVersionId());
         item.put("parentVersionId", row.getParentVersionId());
+        item.put("runId", row.getRunId());
+        item.put("archiveSha256", row.getArchiveSha256());
         item.put("archiveSizeBytes", row.getArchiveSizeBytes());
         item.put("fileCount", row.getFileCount());
         item.put("createdAt", formatTime(row.getCreatedAt()));
         item.put("terminalStatus", row.getTerminalStatus());
         item.put("versionStatus", row.getStatus());
         item.put("rejectReason", row.getRejectReason());
+        item.put("softLimitExceeded", isSoftLimitExceeded(row));
         return item;
+    }
+
+    private static boolean isSoftLimitExceeded(WorkspaceArchiveVersion row) {
+        String reason = row.getRejectReason();
+        if (reason == null || reason.isBlank()) {
+            return false;
+        }
+        String normalized = reason.trim().toLowerCase().replace('-', '_');
+        return "soft_limit_exceeded".equals(normalized) || "soft_limit".equals(normalized);
+    }
+
+    private String afterJson(String runId, String versionId) {
+        try {
+            return objectMapper.writeValueAsString(Map.of("runId", nvl(runId), "versionId", nvl(versionId)));
+        } catch (JsonProcessingException ignored) {
+            return "{}";
+        }
     }
 
     private String readExt(AgentRun run, String key) {
@@ -157,47 +194,14 @@ public class WorkspaceArchiveWebService {
         }
     }
 
-    private static String formatTime(OffsetDateTime value) {
+    private static String formatTime(java.time.OffsetDateTime value) {
         if (value == null) {
             return null;
         }
         return value.toInstant().toString();
     }
 
-    static long clampSignedUrlTtlSeconds(long ttlSeconds) {
-        return Math.min(Math.max(ttlSeconds, 60L), 3600L);
-    }
-
-    private static void requireAllowed(String objectKey) {
-        if (objectKey == null || objectKey.isBlank()
-                || objectKey.startsWith("/")
-                || !objectKey.startsWith(ALLOWED_PREFIX)
-                || objectKey.contains("..")) {
-            throw new IllegalArgumentException("只允许操作 " + ALLOWED_PREFIX + " 下的对象，且路径不得包含 ..");
-        }
-    }
-
-    private String signGet(String objectKey, Instant expiresAt) {
-        if (ossEndpoint.isBlank() || ossBucket.isBlank()
-                || ossAccessKeyId.isBlank() || ossAccessKeySecret.isBlank()) {
-            throw new IllegalStateException("对象存储尚未配置，无法签发归档阅读链接");
-        }
-        ClientBuilderConfiguration configuration = new ClientBuilderConfiguration();
-        String trimmed = ossEndpoint.trim();
-        if (trimmed.startsWith("http://")) {
-            configuration.setProtocol(Protocol.HTTP);
-        } else if (trimmed.startsWith("https://")) {
-            configuration.setProtocol(Protocol.HTTPS);
-        }
-        OSS client = new OSSClientBuilder().build(trimmed, ossAccessKeyId, ossAccessKeySecret, configuration);
-        try {
-            GeneratePresignedUrlRequest request = new GeneratePresignedUrlRequest(
-                    ossBucket, objectKey, HttpMethod.GET);
-            request.setExpiration(Date.from(expiresAt));
-            URL signed = client.generatePresignedUrl(request);
-            return signed.toString();
-        } finally {
-            client.shutdown();
-        }
+    private static String nvl(String value) {
+        return value == null ? "" : value;
     }
 }

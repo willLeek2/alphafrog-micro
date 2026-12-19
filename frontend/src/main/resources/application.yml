@@ -109,13 +109,6 @@ agent:
       allowed-providers: ${AF_AGENT_WEB_SEARCH_ALLOWED_PROVIDERS:external_info}
   run-result:
     cache-ttl-seconds: ${AF_AGENT_RUN_RESULT_CACHE_TTL_SECONDS:30}
-  workspace:
-    archive:
-      oss-endpoint: ${AF_OSS_ENDPOINT:oss-ap-southeast-1-internal.aliyuncs.com}
-      oss-bucket: ${AF_OSS_BUCKET:}
-      oss-access-key-id: ${AF_OSS_ACCESS_KEY_ID:}
-      oss-access-key-secret: ${AF_OSS_ACCESS_KEY_SECRET:}
-      signed-url-ttl-seconds: ${AF_AGENT_WORKSPACE_ARCHIVE_SIGNED_URL_TTL_SECONDS:900}
 
 dubbo:
   protocol:

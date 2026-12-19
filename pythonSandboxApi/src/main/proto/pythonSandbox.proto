@@ -607,6 +607,8 @@ message PersistWorkspaceVersionRequest {
   string completedAt = 10;
   string userId = 11;
   string logicalWorkspaceId = 12;
+  // 编排侧签发的单次删除链接；沙箱在拒绝或跳过上传后用它删掉已写入的对象。
+  string deleteUrl = 13;
 }
 
 message PersistWorkspaceVersionResponse {
@@ -615,6 +617,8 @@ message PersistWorkspaceVersionResponse {
   string error = 3;
   SandboxErrorDetail errorDetail = 4;
   repeated WorkspaceVersion staleVersions = 5;
+  bool softLimitExceeded = 6;
+  repeated string skipped = 7;
 }
 
 message RestoreWorkspaceVersionRequest {

@@ -21,15 +21,18 @@ public interface PythonWorkspaceRetentionPort {
      * 分页列出 {@code expires_at} 已过期的归档版本。
      * 协调器应对每条：校验对象键前缀 {@code alphafrog-sandbox-v1/}，由编排器签发 DELETE，
      * 再调用沙箱 prune（先删对象再删行）；失败保留行下次重试。
+     * 下一页必须使用返回的 {@code nextPageToken}，不能把已删行的 versionId 当作游标。
      * 沙箱 HTTP：{@code POST /workspaces/versions/expired}。
      */
-    List<ArchiveVersion> listExpiredArchives(String pageToken, int pageSize);
+    ExpiredArchivePage listExpiredArchives(String pageToken, int pageSize);
 
     record Workspace(String runId, String workspaceId, String workspaceGeneration,
                      OffsetDateTime lastActiveAt) { }
 
     record ArchiveVersion(String versionId, String workspaceId, String logicalWorkspaceId,
                           String objectKey) { }
+
+    record ExpiredArchivePage(List<ArchiveVersion> versions, String nextPageToken) { }
 
     enum LookupState { FOUND, DELETED, NOT_FOUND }
 

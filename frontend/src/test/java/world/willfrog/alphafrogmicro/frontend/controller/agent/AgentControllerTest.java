@@ -753,6 +753,49 @@ class AgentControllerTest {
     }
 
     @Test
+    void create_mapsCrossAccountWorkspaceRestoreRpcToForbidden() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "java.lang.IllegalArgumentException: 禁止跨账号恢复工作区归档"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
+        assertEquals("禁止跨账号恢复工作区归档", response.getMessage());
+        verify(agentDubboService).createRun(any());
+    }
+
+    @Test
+    void create_mapsMissingWorkspaceArchiveRpcToNotFound() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "java.lang.IllegalArgumentException: 找不到可恢复的工作区归档版本"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.DATA_NOT_FOUND.getCode(), response.getCode());
+        assertEquals("找不到可恢复的工作区归档版本", response.getMessage());
+    }
+
+    @Test
+    void create_mapsUnrecoverableWorkspaceArchiveRpcToParamError() {
+        when(authService.isUserActive(any(User.class))).thenReturn(true);
+        when(agentDubboService.createRun(any())).thenThrow(new RpcException(
+                "java.lang.IllegalArgumentException: 工作区归档版本当前不可恢复"));
+
+        var response = controller.create(authentication,
+                new AgentRunCreateRequest("hello", null, null, null,
+                        null, null, null, null, null, null, null, null, null, null));
+
+        assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
+        assertEquals("工作区归档版本当前不可恢复", response.getMessage());
+    }
+
+    @Test
     void create_mapsSourceInvalidRpcWithoutChineseExplanationToDefaultMessage() {
         when(authService.isUserActive(any(User.class))).thenReturn(true);
         when(agentDubboService.createRun(any())).thenThrow(new RpcException("agent_source_invalid"));

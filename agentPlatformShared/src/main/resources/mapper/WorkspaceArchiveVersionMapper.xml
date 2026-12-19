@@ -38,6 +38,7 @@
           FROM alphafrog_sandbox_workspace_version
          WHERE logical_workspace_id = #{logicalWorkspaceId}::uuid
            AND status IN ('READY', 'PARTIAL')
+           AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
          ORDER BY created_at DESC, version_id DESC
          LIMIT 1
     </select>
@@ -46,6 +47,7 @@
         SELECT <include refid="versionColumns"/>
           FROM alphafrog_sandbox_workspace_version
          WHERE logical_workspace_id = #{logicalWorkspaceId}::uuid
+           AND user_id = #{userId}
          ORDER BY created_at DESC, version_id DESC
     </select>
 

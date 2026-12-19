@@ -1682,6 +1682,7 @@ async def persist_workspace_version(request: PersistWorkspaceVersionRequest):
         soft_limit_bytes=limits["archiveSoftLimitBytes"],
         reject_limit_bytes=limits["archiveRejectLimitBytes"],
         max_entries=limits["archiveMaxEntries"],
+        unpack_max_bytes=limits["archiveUnpackMaxBytes"],
     )
 
 

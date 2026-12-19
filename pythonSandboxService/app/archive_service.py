@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import tarfile
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -24,6 +26,7 @@ from app.archive_pack import (
     DEFAULT_REJECT_LIMIT_BYTES,
     DEFAULT_SOFT_LIMIT_BYTES,
     DEFAULT_UNPACK_MAX_BYTES,
+    STREAM_CHUNK_BYTES,
     ArchiveRejected,
     pack_workspace,
     unpack_workspace,
@@ -99,6 +102,29 @@ def _version_status(terminal_status: str) -> str:
     return "READY"
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _logical_workspace_id(store, request: PersistWorkspaceVersionRequest) -> str:
+    logical_id = (request.logical_workspace_id or "").strip()
+    if logical_id:
+        return logical_id
+    parent_id = (request.parent_version_id or "").strip()
+    if parent_id:
+        parent = store.find_workspace_version_by_id(parent_id)
+        if parent is not None and parent.logical_workspace_id:
+            return parent.logical_workspace_id
+    return request.workspace_id
+
+
 def _abort_uploaded_object(request: PersistWorkspaceVersionRequest) -> None:
     delete_url = (request.delete_url or "").strip()
     if not delete_url:
@@ -128,6 +154,7 @@ def persist_workspace_version(
     soft_limit_bytes: int = DEFAULT_SOFT_LIMIT_BYTES,
     reject_limit_bytes: int = DEFAULT_REJECT_LIMIT_BYTES,
     max_entries: int = DEFAULT_MAX_ENTRIES,
+    unpack_max_bytes: int = DEFAULT_UNPACK_MAX_BYTES,
 ) -> PersistWorkspaceVersionResponse:
     try:
         require_allowed_object_key(request.object_key)
@@ -138,6 +165,12 @@ def persist_workspace_version(
 
     existing = store.find_workspace_version_by_idempotency(request.idempotency_key)
     if existing is not None:
+        if existing.status == "REJECTED":
+            return PersistWorkspaceVersionResponse(
+                version=_to_info(existing),
+                result=RESULT_REJECTED,
+                error=existing.reject_reason,
+            )
         stale = store.list_stale_workspace_versions(
             existing.logical_workspace_id, keep=max_versions
         )
@@ -162,11 +195,12 @@ def persist_workspace_version(
             soft_limit_bytes=soft_limit_bytes,
             reject_limit_bytes=reject_limit_bytes,
             max_entries=max_entries,
+            unpack_max_bytes=unpack_max_bytes,
         )
     except ArchiveRejected as rejected:
         completed_at = _parse_time(request.completed_at)
         row = store.insert_workspace_version(
-            logical_workspace_id=request.logical_workspace_id or request.workspace_id,
+            logical_workspace_id=_logical_workspace_id(store, request),
             workspace_id=request.workspace_id,
             run_id=request.run_id,
             user_id=request.user_id or "",
@@ -215,7 +249,7 @@ def persist_workspace_version(
         expires_at = completed_at + timedelta(days=retention_days)
         try:
             row = store.insert_workspace_version(
-                logical_workspace_id=request.logical_workspace_id or request.workspace_id,
+                logical_workspace_id=_logical_workspace_id(store, request),
                 workspace_id=request.workspace_id,
                 run_id=request.run_id,
                 user_id=request.user_id or "",
@@ -230,7 +264,7 @@ def persist_workspace_version(
                 completed_at=completed_at,
                 idempotency_key=request.idempotency_key,
                 source_task_id=request.source_task_id or None,
-                reject_reason=None,
+                reject_reason="soft_limit_exceeded" if packed.soft_limit_exceeded else None,
                 expires_at=expires_at,
             )
         except Exception as error:
@@ -309,6 +343,11 @@ def restore_workspace_version(
         download_to_file(
             request.download_url, download_path, max_bytes=unpack_max_bytes
         )
+        recorded = store.find_workspace_version_by_id(request.version_id)
+        if recorded is not None and recorded.archive_sha256:
+            digest = _file_sha256(download_path)
+            if digest != recorded.archive_sha256:
+                raise ArchiveRejected("压缩包摘要与记录不一致")
         file_count = unpack_workspace(
             download_path,
             workspace_dir,
@@ -326,6 +365,34 @@ def restore_workspace_version(
             file_count=file_count,
         )
     except (ArchiveRejected, ArchivePrefixRejected, ArchiveProtocolRejected) as error:
+        store.abort_workspace_restore(request.workspace_id)
+        logger.warning(
+            "WORKSPACE_VERSION_RESTORE_REJECTED workspace=%s version=%s error=%s",
+            request.workspace_id,
+            request.version_id,
+            error,
+        )
+        return RestoreWorkspaceVersionResponse(
+            result=RESULT_REJECTED,
+            workspace_id=request.workspace_id,
+            error=str(error),
+        )
+    except ArchiveHttpError as error:
+        store.abort_workspace_restore(request.workspace_id)
+        result = RESULT_REJECTED if error.status == 413 else RESULT_BUSY
+        logger.warning(
+            "WORKSPACE_VERSION_RESTORE_HTTP workspace=%s version=%s status=%s error=%s",
+            request.workspace_id,
+            request.version_id,
+            error.status,
+            error,
+        )
+        return RestoreWorkspaceVersionResponse(
+            result=result,
+            workspace_id=request.workspace_id,
+            error=str(error),
+        )
+    except (tarfile.TarError, EOFError) as error:
         store.abort_workspace_restore(request.workspace_id)
         logger.warning(
             "WORKSPACE_VERSION_RESTORE_REJECTED workspace=%s version=%s error=%s",

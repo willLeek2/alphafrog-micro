@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
 from psycopg.rows import dict_row
@@ -53,6 +55,31 @@ class PersistIdleSnapshot:
 class RestoreLockDecision:
     outcome: str
     restored_version_id: Optional[str] = None
+
+
+def encode_expired_page_token(expires_at: datetime, version_id: str) -> str:
+    """Encode the expired-list cursor as (expires_at, version_id) so the next
+    page does not look up a row that may already have been deleted."""
+    aware = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=timezone.utc)
+    stamp = aware.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    raw = f"{stamp}|{version_id}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_expired_page_token(token: str) -> Tuple[datetime, str]:
+    padded = token + "=" * ((4 - len(token) % 4) % 4)
+    try:
+        payload = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        stamp, version_id = payload.split("|", 1)
+        uuid.UUID(version_id)
+        if stamp.endswith("Z"):
+            stamp = stamp[:-1] + "+00:00"
+        expires_at = datetime.fromisoformat(stamp)
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return expires_at, version_id
+    except (ValueError, AttributeError, TypeError, binascii.Error, UnicodeDecodeError) as error:
+        raise ValueError("page_token must be a cursor issued by this method") from error
 
 
 def _row_to_version(row: dict) -> VersionRow:
@@ -296,7 +323,7 @@ def list_versions(
             cur.execute(
                 """
                 SELECT * FROM alphafrog_sandbox_workspace_version
-                 WHERE workspace_id = %s
+                 WHERE (workspace_id = %s OR logical_workspace_id = %s)
                    AND (created_at, version_id) < (
                         SELECT created_at, version_id
                           FROM alphafrog_sandbox_workspace_version
@@ -305,17 +332,17 @@ def list_versions(
                  ORDER BY created_at DESC, version_id DESC
                  LIMIT %s
                 """,
-                (workspace_id, page_token, page_size + 1),
+                (workspace_id, workspace_id, page_token, page_size + 1),
             )
         else:
             cur.execute(
                 """
                 SELECT * FROM alphafrog_sandbox_workspace_version
-                 WHERE workspace_id = %s
+                 WHERE workspace_id = %s OR logical_workspace_id = %s
                  ORDER BY created_at DESC, version_id DESC
                  LIMIT %s
                 """,
-                (workspace_id, page_size + 1),
+                (workspace_id, workspace_id, page_size + 1),
             )
         rows = [_row_to_version(row) for row in cur.fetchall()]
     next_token = ""
@@ -334,11 +361,10 @@ def list_expired_versions(
     """
     if page_size <= 0:
         raise ValueError("page_size must be positive")
+    cursor_expires_at = None
+    cursor_version_id = ""
     if page_token:
-        try:
-            uuid.UUID(page_token)
-        except (ValueError, AttributeError, TypeError) as error:
-            raise ValueError("page_token must be a version_id issued by this method") from error
+        cursor_expires_at, cursor_version_id = decode_expired_page_token(page_token)
     with conn.cursor(row_factory=dict_row) as cur:
         if page_token:
             cur.execute(
@@ -346,15 +372,11 @@ def list_expired_versions(
                 SELECT * FROM alphafrog_sandbox_workspace_version
                  WHERE expires_at IS NOT NULL
                    AND expires_at < now()
-                   AND (expires_at, version_id) > (
-                        SELECT expires_at, version_id
-                          FROM alphafrog_sandbox_workspace_version
-                         WHERE version_id = %s
-                   )
+                   AND (expires_at, version_id) > (%s, %s)
                  ORDER BY expires_at ASC, version_id ASC
                  LIMIT %s
                 """,
-                (page_token, page_size + 1),
+                (to_db_time(cursor_expires_at), cursor_version_id, page_size + 1),
             )
         else:
             cur.execute(
@@ -370,7 +392,8 @@ def list_expired_versions(
         rows = [_row_to_version(row) for row in cur.fetchall()]
     next_token = ""
     if len(rows) > page_size:
-        next_token = rows[page_size - 1].version_id
+        last = rows[page_size - 1]
+        next_token = encode_expired_page_token(last.expires_at, last.version_id)
         rows = rows[:page_size]
     return rows, next_token
 
@@ -383,14 +406,15 @@ def try_begin_restore(
     version_id: str,
     lock_seconds: float = RESTORE_LOCK_SECONDS,
 ) -> RestoreLockDecision:
-    """短事务占住「恢复进行中」。已恢复同一版本直接返回已完成。
+    """短事务占住「恢复进行中」。空闲 ACTIVE 且已有恢复版本时直接返回已完成。
 
     租约过期后允许抢锁，避免进程崩溃后 ``restore_in_progress`` 永久挡住执行。
     """
     with conn.transaction():
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
-                "SELECT restored_version_id, restore_in_progress, restore_lock_expires_at, run_id"
+                "SELECT restored_version_id, restore_in_progress, restore_lock_expires_at,"
+                " run_id, status, holder_task_id"
                 " FROM alphafrog_sandbox_workspace"
                 " WHERE workspace_id = %s FOR UPDATE",
                 (workspace_id,),
@@ -403,8 +427,14 @@ def try_begin_restore(
                 if row["restored_version_id"] is not None
                 else None
             )
-            if current == version_id:
+            if (
+                row["status"] == "ACTIVE"
+                and row["holder_task_id"] is None
+                and current is not None
+            ):
                 return RestoreLockDecision(outcome="EXISTING", restored_version_id=current)
+            if row["status"] != "ACTIVE" or row["holder_task_id"] is not None:
+                return RestoreLockDecision(outcome="BUSY")
             cur.execute(
                 """
                 UPDATE alphafrog_sandbox_workspace
@@ -443,7 +473,8 @@ def finish_restore(
                 UPDATE alphafrog_sandbox_workspace_version
                    SET last_used_at = now(),
                        expires_at = now() + make_interval(days => %s)
-                 WHERE logical_workspace_id = (
+                 WHERE status IN ('READY', 'PARTIAL')
+                   AND logical_workspace_id = (
                         SELECT logical_workspace_id
                           FROM alphafrog_sandbox_workspace_version
                          WHERE version_id = %s

@@ -9,6 +9,7 @@ import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.WorkspaceArchiveVersion;
 
 import java.util.List;
+import java.util.UUID;
 
 /**
  * 用户与管理员查询归档版本时直接读运行主表和版本表，不绕行管理员分页扫描。
@@ -37,10 +38,26 @@ public interface WorkspaceArchiveQueryDao {
             + "WHERE run_id = #{runId} ORDER BY created_at DESC, version_id DESC LIMIT 1")
     String findLogicalWorkspaceIdByRunId(@Param("runId") String runId);
 
+    @Select("SELECT logical_workspace_id::text FROM alphafrog_sandbox_workspace_version "
+            + "WHERE run_id = #{runId} AND user_id = #{userId} "
+            + "ORDER BY created_at DESC, version_id DESC LIMIT 1")
+    String findLogicalWorkspaceIdByRunIdAndUserId(@Param("runId") String runId, @Param("userId") String userId);
+
+    @Select("SELECT user_id FROM alphafrog_sandbox_workspace_version "
+            + "WHERE run_id = #{runId} ORDER BY created_at DESC, version_id DESC LIMIT 1")
+    String findUserIdByRunId(@Param("runId") String runId);
+
+    default List<WorkspaceArchiveVersion> listByLogicalWorkspaceId(String logicalWorkspaceId, String userId) {
+        if (!isUuid(logicalWorkspaceId) || userId == null || userId.isBlank()) {
+            return List.of();
+        }
+        return selectByLogicalWorkspaceIdAndUser(logicalWorkspaceId, userId);
+    }
+
     @Select("SELECT version_id, logical_workspace_id, workspace_id, run_id, user_id, parent_version_id, "
             + "object_key, archive_sha256, archive_size_bytes, file_count, status, terminal_status, "
             + "reject_reason, created_at FROM alphafrog_sandbox_workspace_version "
-            + "WHERE logical_workspace_id = #{logicalWorkspaceId}::uuid "
+            + "WHERE logical_workspace_id = #{logicalWorkspaceId}::uuid AND user_id = #{userId} "
             + "ORDER BY created_at DESC, version_id DESC")
     @Results(id = "archiveVersionRow", value = {
             @Result(property = "versionId", column = "version_id"),
@@ -58,8 +75,16 @@ public interface WorkspaceArchiveQueryDao {
             @Result(property = "rejectReason", column = "reject_reason"),
             @Result(property = "createdAt", column = "created_at")
     })
-    List<WorkspaceArchiveVersion> listByLogicalWorkspaceId(
-            @Param("logicalWorkspaceId") String logicalWorkspaceId);
+    List<WorkspaceArchiveVersion> selectByLogicalWorkspaceIdAndUser(
+            @Param("logicalWorkspaceId") String logicalWorkspaceId,
+            @Param("userId") String userId);
+
+    default WorkspaceArchiveVersion findVersionById(String versionId) {
+        if (!isUuid(versionId)) {
+            return null;
+        }
+        return selectVersionById(versionId);
+    }
 
     @Select("SELECT version_id, logical_workspace_id, workspace_id, run_id, user_id, parent_version_id, "
             + "object_key, archive_sha256, archive_size_bytes, file_count, status, terminal_status, "
@@ -81,5 +106,17 @@ public interface WorkspaceArchiveQueryDao {
             @Result(property = "rejectReason", column = "reject_reason"),
             @Result(property = "createdAt", column = "created_at")
     })
-    WorkspaceArchiveVersion findVersionById(@Param("versionId") String versionId);
+    WorkspaceArchiveVersion selectVersionById(@Param("versionId") String versionId);
+
+    static boolean isUuid(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        try {
+            UUID.fromString(value);
+            return true;
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
 }

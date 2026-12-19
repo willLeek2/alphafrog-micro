@@ -183,7 +183,9 @@ public class WorkspaceArchiveOrchestrator {
         if (run == null || job == null || job.getCompletedAt() == null) {
             return;
         }
-        if ("SUCCEEDED".equals(job.getStatus()) || "SKIPPED".equals(job.getStatus())) {
+        if ("SUCCEEDED".equals(job.getStatus())
+                || "SKIPPED".equals(job.getStatus())
+                || "REJECTED".equals(job.getStatus())) {
             return;
         }
         if (ossEndpoint.isBlank() || ossBucket.isBlank()
@@ -212,6 +214,9 @@ public class WorkspaceArchiveOrchestrator {
         String uploadUrl = WorkspaceArchiveOssSigner.sign(
                 WorkspaceArchiveOssSigner.Permission.PUT, ossEndpoint, ossBucket, objectKey,
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
+        String deleteUrl = WorkspaceArchiveOssSigner.sign(
+                WorkspaceArchiveOssSigner.Permission.DELETE, ossEndpoint, ossBucket, objectKey,
+                ossAccessKeyId, ossAccessKeySecret, expiresAt);
         String completedAt = frozenCompletedAt.withOffsetSameInstant(ZoneOffset.UTC).toString();
         String idempotencyKey = run.getId() + ":" + completedAt;
         PersistWorkspaceVersionResponse persisted = LaneScopeGateway.call(run, () ->
@@ -224,6 +229,7 @@ public class WorkspaceArchiveOrchestrator {
                                 .setTerminalStatus(terminalStatus)
                                 .setIdempotencyKey(idempotencyKey)
                                 .setUploadUrl(uploadUrl)
+                                .setDeleteUrl(deleteUrl)
                                 .setObjectKey(objectKey)
                                 .setCompletedAt(completedAt)
                                 .setUserId(nvl(run.getUserId()))
@@ -239,10 +245,14 @@ public class WorkspaceArchiveOrchestrator {
                     persisted.getError());
             return;
         }
-        if ("REJECTED".equals(persisted.getResult())
-                || (!persisted.getError().isBlank()
-                    && !"CREATED".equals(persisted.getResult())
-                    && !"EXISTING".equals(persisted.getResult()))) {
+        if ("REJECTED".equals(persisted.getResult())) {
+            jobs.markStatus(run.getId(), frozenCompletedAt, "REJECTED", null, objectKey,
+                    persisted.getError());
+            return;
+        }
+        if (!persisted.getError().isBlank()
+                && !"CREATED".equals(persisted.getResult())
+                && !"EXISTING".equals(persisted.getResult())) {
             jobs.markStatus(run.getId(), frozenCompletedAt, "FAILED", null, objectKey,
                     persisted.getError());
             return;
@@ -323,21 +333,8 @@ public class WorkspaceArchiveOrchestrator {
     }
 
     long effectiveSignedUrlTtlSeconds() {
-        long ttl = signedUrlTtlSeconds;
-        if (nacosMemoryConfigs != null) {
-            var raw = nacosMemoryConfigs.get("python-sandbox.json");
-            if (raw.isPresent()) {
-                try {
-                    JsonNode value = objectMapper.readTree(raw.get()).get("archiveSignedUrlTtlSeconds");
-                    if (value != null && value.canConvertToLong()) {
-                        ttl = value.longValue();
-                    }
-                } catch (Exception ignored) {
-                    // 热配置解析失败时沿用启动值。
-                }
-            }
-        }
-        return WorkspaceArchiveOssSigner.clampTtlSeconds(ttl);
+        return WorkspaceArchiveSignedUrlTtl.effective(
+                signedUrlTtlSeconds, nacosMemoryConfigs, objectMapper);
     }
 
     private String readExt(AgentRun run, String key) {

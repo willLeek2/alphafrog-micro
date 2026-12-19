@@ -68,5 +68,19 @@ class AgentRunFamilyMapperBindingTest {
                 .getBoundSql(Map.of("userId", "u", "idempotencyKey", "k"));
         assertThat(byDeployment.getSql()).contains("user_hidden_at IS NULL");
         assertThat(byIdempotency.getSql()).contains("user_hidden_at IS NULL");
+
+        BoundSql hidden = configuration.getMappedStatement(prefix + "findHiddenByUserIdempotencyKey")
+                .getBoundSql(Map.of("userId", "u", "idempotencyKey", "k"));
+        assertThat(hidden.getSql()).contains("user_hidden_at IS NOT NULL");
+
+        Map<String, Object> resumeParams = new HashMap<>();
+        resumeParams.put("id", "r1");
+        resumeParams.put("userId", "u");
+        BoundSql resume = configuration.getMappedStatement(prefix + "resetForResume")
+                .getBoundSql(resumeParams);
+        BoundSql followUp = configuration.getMappedStatement(prefix + "admitFollowUpForDeployment")
+                .getBoundSql(deploymentParams);
+        assertThat(resume.getSql()).contains("user_hidden_at IS NULL");
+        assertThat(followUp.getSql()).contains("user_hidden_at IS NULL");
     }
 }

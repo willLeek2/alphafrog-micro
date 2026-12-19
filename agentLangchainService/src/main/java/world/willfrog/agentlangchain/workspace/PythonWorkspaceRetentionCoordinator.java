@@ -77,12 +77,12 @@ public class PythonWorkspaceRetentionCoordinator {
         try {
             String cursor = "";
             while (true) {
-                List<PythonWorkspaceRetentionPort.ArchiveVersion> page =
+                PythonWorkspaceRetentionPort.ExpiredArchivePage page =
                         sandbox.listExpiredArchives(cursor, PAGE_SIZE);
-                if (page == null || page.isEmpty()) {
+                if (page == null || page.versions() == null || page.versions().isEmpty()) {
                     return;
                 }
-                for (PythonWorkspaceRetentionPort.ArchiveVersion version : page) {
+                for (PythonWorkspaceRetentionPort.ArchiveVersion version : page.versions()) {
                     if (version == null || version.versionId() == null || version.versionId().isBlank()) {
                         continue;
                     }
@@ -97,10 +97,11 @@ public class PythonWorkspaceRetentionCoordinator {
                                 version.versionId(), failure);
                     }
                 }
-                cursor = page.get(page.size() - 1).versionId();
-                if (page.size() < PAGE_SIZE) {
+                String next = page.nextPageToken();
+                if (next == null || next.isBlank()) {
                     return;
                 }
+                cursor = next;
             }
         } catch (UnsupportedOperationException missingRpc) {
             log.debug("过期归档扫描等待网关 RPC: {}", missingRpc.getMessage());

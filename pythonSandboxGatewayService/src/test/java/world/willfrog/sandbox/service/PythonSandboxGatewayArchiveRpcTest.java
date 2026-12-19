@@ -13,6 +13,8 @@ import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionResponse
 import world.willfrog.alphafrogmicro.sandbox.idl.RestoreWorkspaceVersionRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.RestoreWorkspaceVersionResponse;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.springframework.test.web.client.ExpectedCount.once;
@@ -44,6 +46,33 @@ class PythonSandboxGatewayArchiveRpcTest {
         assertEquals("BUSY", response.getResult());
         assertEquals("workspace containers still running", response.getError());
         assertFalse(response.hasErrorDetail());
+        server.verify();
+    }
+
+    @Test
+    void persistKeepsSoftLimitAndSkippedEntries() {
+        RestTemplate restTemplate = new RestTemplate();
+        MockRestServiceServer server = MockRestServiceServer.createServer(restTemplate);
+        PythonSandboxGatewayServiceImpl gateway = newGateway(restTemplate);
+        server.expect(once(), requestTo("http://sandbox/workspaces/versions/persist"))
+                .andRespond(withSuccess("""
+                        {"result":"CREATED","soft_limit_exceeded":true,"skipped":["fifo:pipe","outbound-symlink:out"]}
+                        """, MediaType.APPLICATION_JSON));
+
+        PersistWorkspaceVersionResponse response = gateway.persistWorkspaceVersion(
+                PersistWorkspaceVersionRequest.newBuilder()
+                        .setRunId("run-1")
+                        .setWorkspaceId("ws-1")
+                        .setIdempotencyKey("k")
+                        .setUploadUrl("https://example.test/put")
+                        .setDeleteUrl("https://example.test/delete")
+                        .setObjectKey("alphafrog-sandbox-v1/run-1.tgz")
+                        .setCompletedAt("2026-12-19T12:00:00Z")
+                        .build());
+
+        assertEquals("CREATED", response.getResult());
+        assertEquals(true, response.getSoftLimitExceeded());
+        assertEquals(List.of("fifo:pipe", "outbound-symlink:out"), response.getSkippedList());
         server.verify();
     }
 

@@ -1006,10 +1006,9 @@ class ListExpiredWorkspaceVersionsRequest(BaseModel):
     def validate_page_token(self) -> "ListExpiredWorkspaceVersionsRequest":
         self.page_token = self.page_token.strip()
         if self.page_token:
-            try:
-                uuid.UUID(self.page_token)
-            except (ValueError, AttributeError, TypeError):
-                raise ValueError("page_token must be a version_id issued by this endpoint") from None
+            from app.store.versions import decode_expired_page_token
+
+            decode_expired_page_token(self.page_token)
         return self
 
 

@@ -83,6 +83,17 @@ public interface AgentRunMapper {
     AgentRun findByUserIdempotencyKey(@Param("userId") String userId,
                                       @Param("idempotencyKey") String idempotencyKey);
 
+    /**
+     * 读回同一用户同一幂等键、但已被软隐藏的 Run。创建路径用它复位该行，避免唯一索引冲突。
+     */
+    AgentRun findHiddenByUserIdempotencyKey(@Param("userId") String userId,
+                                           @Param("idempotencyKey") String idempotencyKey);
+
+    /**
+     * 把软隐藏行复位成一次新的创建：清隐藏标记、写回新请求字段。只更新仍处于隐藏态的那一行。
+     */
+    int resetHiddenForCreate(AgentRun run);
+
     AgentRun findByIdAndUserForDeployment(
             @Param("id") String id,
             @Param("userId") String userId,

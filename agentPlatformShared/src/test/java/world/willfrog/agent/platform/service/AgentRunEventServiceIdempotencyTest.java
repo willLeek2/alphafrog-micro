@@ -189,6 +189,32 @@ class AgentRunEventServiceIdempotencyTest {
     }
 
     @Test
+    void hiddenRunWithSameKeyIsResetInsteadOfInsert() {
+        AgentRun hidden = existingRun("r-hidden", digest("old", "{}"));
+        when(runMapper.findByUserIdempotencyKey(USER, KEY)).thenReturn(null);
+        when(runMapper.findHiddenByUserIdempotencyKey(USER, KEY)).thenReturn(hidden);
+        when(runMapper.resetHiddenForCreate(any())).thenReturn(1);
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.increment(anyString())).thenReturn(1L);
+        AgentRun reset = existingRun("r-hidden", digest("hello", "{}"));
+        when(runMapper.findByIdAndUserForDeployment(
+                org.mockito.ArgumentMatchers.eq("r-hidden"), anyString(), anyString(),
+                org.mockito.ArgumentMatchers.nullable(String.class)))
+                .thenReturn(reset);
+
+        AgentRunEventService.RunCreation creation = service.createRun(USER, "hello", "{}", KEY, "m", "e",
+                false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false);
+
+        assertThat(creation.created()).isTrue();
+        assertThat(creation.run().getId()).isEqualTo("r-hidden");
+        verify(runMapper, never()).insert(any());
+        ArgumentCaptor<AgentRun> captor = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).resetHiddenForCreate(captor.capture());
+        assertThat(captor.getValue().getId()).isEqualTo("r-hidden");
+        assertThat(captor.getValue().getIdempotencyKey()).isEqualTo(KEY);
+    }
+
+    @Test
     void blankKeyBehavesLikeNoKeyAtAll() {
         stubFreshCreate();
 

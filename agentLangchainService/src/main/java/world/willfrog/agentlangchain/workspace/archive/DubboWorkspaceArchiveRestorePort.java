@@ -132,21 +132,8 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
     }
 
     private long effectiveSignedUrlTtlSeconds() {
-        long ttl = signedUrlTtlSeconds;
-        if (nacosMemoryConfigs != null) {
-            var raw = nacosMemoryConfigs.get("python-sandbox.json");
-            if (raw.isPresent()) {
-                try {
-                    JsonNode value = objectMapper.readTree(raw.get()).get("archiveSignedUrlTtlSeconds");
-                    if (value != null && value.canConvertToLong()) {
-                        ttl = value.longValue();
-                    }
-                } catch (Exception ignored) {
-                    // 热配置解析失败时沿用启动值。
-                }
-            }
-        }
-        return WorkspaceArchiveOssSigner.clampTtlSeconds(ttl);
+        return WorkspaceArchiveSignedUrlTtl.effective(
+                signedUrlTtlSeconds, nacosMemoryConfigs, objectMapper);
     }
 
     private String readExt(AgentRun run, String key) {

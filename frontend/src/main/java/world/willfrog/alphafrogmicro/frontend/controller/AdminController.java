@@ -10,6 +10,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
+import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveOssUnavailableException;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
@@ -796,11 +797,16 @@ public class AdminController {
         User adminUser = authService.getUserByUsername(authentication.getName());
         String operatorId = adminUser == null || adminUser.getUserId() == null
                 ? "" : String.valueOf(adminUser.getUserId());
-        Map<String, Object> payload = workspaceArchiveWebService.issueAdminReadUrl(operatorId, runId, versionId);
-        if (payload == null || payload.isEmpty()) {
-            return ResponseEntity.status(404).body(Map.of("error", "Run or version not found"));
+        try {
+            Map<String, Object> payload = workspaceArchiveWebService.issueAdminReadUrl(operatorId, runId, versionId);
+            if (payload == null || payload.isEmpty()) {
+                return ResponseEntity.status(404).body(Map.of("error", "Run or version not found"));
+            }
+            return ResponseEntity.ok(payload);
+        } catch (WorkspaceArchiveOssUnavailableException unavailable) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("error", unavailable.getMessage()));
         }
-        return ResponseEntity.ok(payload);
     }
 
     @PostMapping("/agent-runs/{runId}/stop")

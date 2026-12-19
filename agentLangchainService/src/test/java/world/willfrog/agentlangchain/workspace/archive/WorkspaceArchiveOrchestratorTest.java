@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -176,6 +177,7 @@ class WorkspaceArchiveOrchestratorTest {
         assertEquals(job.getCompletedAt(), OffsetDateTime.parse(persist.getCompletedAt()));
         assertEquals("COMPLETED", persist.getTerminalStatus());
         assertEquals("22222222-2222-2222-2222-222222222222", persist.getParentVersionId());
+        assertFalse(persist.getDeleteUrl().isBlank());
         assertEquals("saved-lane", persistLane.get());
 
         ArgumentCaptor<PruneWorkspaceVersionsRequest> pruneCaptor =
@@ -183,6 +185,77 @@ class WorkspaceArchiveOrchestratorTest {
         verify(sandbox).pruneWorkspaceVersions(pruneCaptor.capture());
         assertEquals("workspace-stale", pruneCaptor.getValue().getWorkspaceId());
         assertEquals("44444444-4444-4444-4444-444444444444", pruneCaptor.getValue().getVersionId());
+        verify(jobs).markStatus(eq("run-1"), eq(job.getCompletedAt()), eq("SUCCEEDED"),
+                eq("33333333-3333-3333-3333-333333333333"),
+                eq("alphafrog-sandbox-v1/run-1/v.tgz"), any());
+    }
+
+    @Test
+    void persistMapsRejectedResultToNonRetryableRejectedStatus() {
+        AgentRun run = persistRun();
+        WorkspaceArchiveJob job = frozenJob();
+        when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(true);
+        when(sandbox.queryWorkspace(any(QueryWorkspaceRequest.class))).thenReturn(
+                QueryWorkspaceResponse.newBuilder()
+                        .setWorkspace(WorkspaceInfo.newBuilder()
+                                .setWorkspaceId("workspace-new")
+                                .setWorkspaceGeneration("gen-new")
+                                .setOwnedByRunId("run-1")
+                                .setStatus("sealed")
+                                .build())
+                        .build());
+        when(sandbox.persistWorkspaceVersion(any())).thenReturn(
+                PersistWorkspaceVersionResponse.newBuilder()
+                        .setResult("REJECTED")
+                        .setError("archive too large")
+                        .build());
+
+        orchestrator.persistIfConfigured(run, job);
+
+        verify(jobs).markStatus(eq("run-1"), eq(job.getCompletedAt()), eq("REJECTED"),
+                eq(null), any(), eq("archive too large"));
+        verify(sandbox, never()).pruneWorkspaceVersions(any());
+    }
+
+    @Test
+    void persistDoesNotReplayRejectedJob() {
+        AgentRun run = persistRun();
+        WorkspaceArchiveJob job = frozenJob();
+        job.setStatus("REJECTED");
+
+        orchestrator.persistIfConfigured(run, job);
+
+        verify(sandbox, never()).queryWorkspace(any());
+        verify(jobs, never()).markStatus(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void persistSkippedFilesStillSucceed() {
+        AgentRun run = persistRun();
+        WorkspaceArchiveJob job = frozenJob();
+        when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(true);
+        when(sandbox.queryWorkspace(any(QueryWorkspaceRequest.class))).thenReturn(
+                QueryWorkspaceResponse.newBuilder()
+                        .setWorkspace(WorkspaceInfo.newBuilder()
+                                .setWorkspaceId("workspace-new")
+                                .setWorkspaceGeneration("gen-new")
+                                .setOwnedByRunId("run-1")
+                                .setStatus("sealed")
+                                .build())
+                        .build());
+        when(sandbox.persistWorkspaceVersion(any())).thenReturn(
+                PersistWorkspaceVersionResponse.newBuilder()
+                        .setResult("CREATED")
+                        .setVersion(WorkspaceVersion.newBuilder()
+                                .setVersionId("33333333-3333-3333-3333-333333333333")
+                                .setObjectKey("alphafrog-sandbox-v1/run-1/v.tgz")
+                                .build())
+                        .addSkipped("fifo:pipe")
+                        .setSoftLimitExceeded(true)
+                        .build());
+
+        orchestrator.persistIfConfigured(run, job);
+
         verify(jobs).markStatus(eq("run-1"), eq(job.getCompletedAt()), eq("SUCCEEDED"),
                 eq("33333333-3333-3333-3333-333333333333"),
                 eq("alphafrog-sandbox-v1/run-1/v.tgz"), any());

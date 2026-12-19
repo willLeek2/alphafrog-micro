@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tarfile
 import tempfile
 import unittest
@@ -81,6 +82,69 @@ class ArchivePackTest(unittest.TestCase):
             packed = self._pack(root)
             self.assertEqual(1, packed.file_count)
             self.assertTrue(any("circular-symlink" in note for note in packed.skipped))
+
+    def test_internal_symlinks_do_not_consume_entry_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "real.txt").write_text("hello", encoding="utf-8")
+            for index in range(20):
+                (root / f"link{index}.txt").symlink_to("real.txt")
+            packed = self._pack(root, max_entries=3)
+            self.assertEqual(1, packed.file_count)
+
+    def test_fifo_is_skipped_and_not_packed(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "keep.txt").write_text("ok", encoding="utf-8")
+            os.mkfifo(root / "pipe")
+            packed = self._pack(root)
+            self.assertEqual(1, packed.file_count)
+            self.assertTrue(any("fifo" in note for note in packed.skipped))
+            with tarfile.open(packed.path, "r:gz") as tar:
+                names = [member.name for member in tar.getmembers()]
+                types = [member.type for member in tar.getmembers()]
+            self.assertNotIn("pipe", names)
+            self.assertNotIn(tarfile.FIFOTYPE, types)
+
+    def test_hardlink_is_packed_as_regular_file(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            src = root / "a.txt"
+            src.write_text("hello", encoding="utf-8")
+            os.link(src, root / "b.txt")
+            packed = self._pack(root)
+            self.assertEqual(2, packed.file_count)
+            with tarfile.open(packed.path, "r:gz") as tar:
+                members = {member.name: member for member in tar.getmembers()}
+            self.assertTrue(members["a.txt"].isreg())
+            self.assertTrue(members["b.txt"].isreg())
+            self.assertFalse(members["a.txt"].islnk())
+            self.assertFalse(members["b.txt"].islnk())
+
+    def test_outbound_dir_symlink_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            outside = Path(tempfile.mkdtemp())
+            (outside / "secret.txt").write_text("no", encoding="utf-8")
+            (root / "keep.txt").write_text("ok", encoding="utf-8")
+            (root / "out").symlink_to(outside)
+            packed = self._pack(root)
+            self.assertEqual(1, packed.file_count)
+            self.assertTrue(any("outbound-symlink" in note for note in packed.skipped))
+
+    def test_pack_aborts_when_raw_bytes_exceed_unpack_max(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "big.txt").write_bytes(b"x" * 100)
+            with self.assertRaises(ArchiveRejected):
+                pack_workspace(root, unpack_max_bytes=10)
+
+    def test_pack_aborts_when_compressed_size_exceeds_reject_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "big.txt").write_bytes(os.urandom(64 * 1024))
+            with self.assertRaises(ArchiveRejected):
+                pack_workspace(root, reject_limit_bytes=32)
 
     def test_rejects_too_many_entries(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

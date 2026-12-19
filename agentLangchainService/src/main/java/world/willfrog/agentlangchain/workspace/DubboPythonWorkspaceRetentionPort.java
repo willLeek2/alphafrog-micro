@@ -158,7 +158,7 @@ public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetenti
     }
 
     @Override
-    public List<ArchiveVersion> listExpiredArchives(String pageToken, int pageSize) {
+    public ExpiredArchivePage listExpiredArchives(String pageToken, int pageSize) {
         if (pageSize <= 0) {
             throw new IllegalArgumentException("过期归档分页大小无效");
         }
@@ -180,7 +180,7 @@ public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetenti
                     version.getLogicalWorkspaceId(),
                     version.getObjectKey()));
         }
-        return List.copyOf(result);
+        return new ExpiredArchivePage(List.copyOf(result), response.getNextPageToken());
     }
 
     private static OffsetDateTime parseTime(String value) {

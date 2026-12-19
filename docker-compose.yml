@@ -524,6 +524,11 @@ services:
       AF_CONFIG_NACOS_DATA_ID: "code-refine.json"
       AF_CONFIG_NACOS_GROUP: "alphafrog-config"
       AF_AGENT_FLOW_CODE_REFINE_CONFIG_FILE: "/app/config-dynamic/code-refine.local.json"
+      AF_OSS_ENDPOINT: ${AF_OSS_ENDPOINT:-oss-ap-southeast-1-internal.aliyuncs.com}
+      AF_OSS_BUCKET: ${AF_OSS_BUCKET}
+      AF_OSS_ACCESS_KEY_ID: ${AF_OSS_ACCESS_KEY_ID}
+      AF_OSS_ACCESS_KEY_SECRET: ${AF_OSS_ACCESS_KEY_SECRET}
+      AF_AGENT_WORKSPACE_ARCHIVE_ENABLED: ${AF_AGENT_WORKSPACE_ARCHIVE_ENABLED:-false}
       AF_DEBUG_OBSERVABILITY_ROOT: /app/logs/agent-debug-observability
       JAVA_TOOL_OPTIONS: "-Xms512m -Xmx1g ${AF_JAVA_PROXY_OPTIONS--Dhttp.proxyHost=host.docker.internal -Dhttp.proxyPort=7890 -Dhttps.proxyHost=host.docker.internal -Dhttps.proxyPort=7890 -Dhttp.nonProxyHosts=localhost|127.0.0.1|nacos|redis|rabbitmq|meilisearch|llm.frogwch.com|host.docker.internal} -javaagent:/otel/javaagent.jar"
       NO_PROXY: ${NO_PROXY-localhost,127.0.0.1,nacos,redis,rabbitmq,meilisearch,llm.frogwch.com,host.docker.internal}
