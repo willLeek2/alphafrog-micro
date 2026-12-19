@@ -59,6 +59,25 @@ class MarketInstrumentFieldCatalogTest {
     }
 
     @Test
+    void fundNavHasAvailableTime() {
+        DescribeFieldsResponse fund = describe(SymbolTypes.FUND);
+        assertTrue(field(fund, "unit_nav").getHasAvailableTime());
+        assertTrue(field(fund, "adj_nav").getHasAvailableTime());
+    }
+
+    @Test
+    void usStockCloseHasNoAvailableTime() {
+        DescribeFieldsResponse usStock = describe(SymbolTypes.US_STOCK);
+        assertFalse(field(usStock, "close").getHasAvailableTime());
+    }
+
+    @Test
+    void etfAdjFactorHasAvailableTime() {
+        DescribeFieldsResponse etf = describe(SymbolTypes.ETF);
+        assertTrue(field(etf, "adj_factor").getHasAvailableTime());
+    }
+
+    @Test
     void cumulativeAdjustedIsPresentAndAsOfAdjustedIsAbsent() {
         FieldDescriptor constructed = MarketInstrumentFieldCatalog.require("adj_close_cumulative");
         assertEquals(AdjustmentBasis.CUMULATIVE_ADJUSTED, constructed.getAdjustmentBasis());
@@ -81,5 +100,19 @@ class MarketInstrumentFieldCatalogTest {
         assertFalse(enumHasAsOf);
         assertTrue(Arrays.stream(AdjustmentBasis.values())
                 .anyMatch(value -> value == AdjustmentBasis.CUMULATIVE_ADJUSTED));
+    }
+
+    private static DescribeFieldsResponse describe(String symbolType) {
+        return new CatalogMarketInstrumentProvider().describeFields(DescribeFieldsRequest.builder()
+                .objectType(CalculationObjectType.MARKET_INSTRUMENT.name())
+                .symbolType(symbolType)
+                .build());
+    }
+
+    private static FieldDescriptor field(DescribeFieldsResponse response, String fieldId) {
+        return response.getFields().stream()
+                .filter(item -> fieldId.equals(item.getFieldId()))
+                .findFirst()
+                .orElseThrow();
     }
 }

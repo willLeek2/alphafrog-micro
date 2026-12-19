@@ -104,6 +104,34 @@ class CalculationObjectRegistryTest {
         assertEquals("Asia/Shanghai", response.getTimezone());
     }
 
+    @Test
+    void explicitIanaTimezoneIsEchoedOnResponse() {
+        FetchSeriesResponse response = registry.fetchSeries(validFetch()
+                .timezone("America/New_York")
+                .build());
+        assertEquals("America/New_York", response.getTimezone());
+    }
+
+    @Test
+    void invalidTimezoneRejected() {
+        InvalidCalculationRequestException ex = assertThrows(
+                InvalidCalculationRequestException.class,
+                () -> registry.fetchSeries(validFetch().timezone("Not/AZone").build()));
+        assertEquals(ResponseCode.PARAM_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("timezone 非法"));
+        assertTrue(ex.getMessage().contains(EXAMPLE_OBJECT_ID));
+    }
+
+    @Test
+    void unregisteredFieldRejected() {
+        InvalidCalculationRequestException ex = assertThrows(
+                InvalidCalculationRequestException.class,
+                () -> registry.fetchSeries(validFetch().fields(List.of("close", "not_a_field")).build()));
+        assertEquals(ResponseCode.PARAM_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("字段 not_a_field 不在字段清单中"));
+        assertTrue(ex.getMessage().contains(EXAMPLE_OBJECT_ID));
+    }
+
     private static FetchSeriesRequest.FetchSeriesRequestBuilder validFetch() {
         return FetchSeriesRequest.builder()
                 .objectType(CalculationObjectType.MARKET_INSTRUMENT.name())
