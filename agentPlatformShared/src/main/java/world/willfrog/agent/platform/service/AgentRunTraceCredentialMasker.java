@@ -173,10 +173,14 @@ public final class AgentRunTraceCredentialMasker {
             "(?i)(\\b(?:proxy-authorization|authorization|set-cookie|cookie|x-api-key|api-key"
                     + "|x-auth-token|x-api-token|api-token|x-goog-api-key|openai-api-key"
                     + "|x-openai-api-key)[ \\t]*+:[ \\t]*+)[^\\r\\n]*");
+    // 引号值统一写成「非引号/非反斜杠片段 + 若干转义片段」的线性写法，
+    // 不用 `(?:转义|单个字符)*` 循环分组，避免长值（数万字符以上）按字符递归导致 StackOverflowError。
     private static final Pattern DOUBLE_QUOTED_SECRET_ASSIGNMENT = Pattern.compile(
-            "(?i)([\"']?" + SECRET_KEY_PATTERN + "[\"']?[ \\t]*+[:=][ \\t]*+\")((?:\\\\.|[^\"\\\\\\r\\n])*)\"");
+            "(?i)([\"']?" + SECRET_KEY_PATTERN + "[\"']?[ \\t]*+[:=][ \\t]*+\")"
+                    + "([^\"\\\\\\r\\n]*(?:\\\\.[^\"\\\\\\r\\n]*)*)\"");
     private static final Pattern SINGLE_QUOTED_SECRET_ASSIGNMENT = Pattern.compile(
-            "(?i)([\"']?" + SECRET_KEY_PATTERN + "[\"']?[ \\t]*+[:=][ \\t]*+')((?:\\\\.|[^'\\\\\\r\\n])*)'");
+            "(?i)([\"']?" + SECRET_KEY_PATTERN + "[\"']?[ \\t]*+[:=][ \\t]*+')"
+                    + "([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'");
     /**
      * 未加引号的赋值；遇到已经是 [REDACTED] 的值直接跳过，保证幂等且不吞掉后面的 URL 片段等分隔内容。
      * 取值在下一个敏感字段赋值、分隔符或行尾之前停止，避免同一行里的后续字段名被一并吞掉。
@@ -200,9 +204,11 @@ public final class AgentRunTraceCredentialMasker {
     private static final Pattern JWT_VALUE = Pattern.compile(
             "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])");
     private static final Pattern UNCLOSED_DOUBLE_QUOTED_ASSIGNMENT = Pattern.compile(
-            "(?im)([\"']?" + SECRET_KEY_PATTERN + "[\"']?[ \\t]*+[:=][ \\t]*+\")(?:\\\\.|[^\"\\\\\\r\\n])*\\\\?$");
+            "(?im)([\"']?" + SECRET_KEY_PATTERN + "[\"']?[ \\t]*+[:=][ \\t]*+\")"
+                    + "[^\"\\\\\\r\\n]*(?:\\\\.[^\"\\\\\\r\\n]*)*\\\\?$");
     private static final Pattern UNCLOSED_SINGLE_QUOTED_ASSIGNMENT = Pattern.compile(
-            "(?im)([\"']?" + SECRET_KEY_PATTERN + "[\"']?[ \\t]*+[:=][ \\t]*+')(?:\\\\.|[^'\\\\\\r\\n])*\\\\?$");
+            "(?im)([\"']?" + SECRET_KEY_PATTERN + "[\"']?[ \\t]*+[:=][ \\t]*+')"
+                    + "[^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?$");
     /** 文本结尾处尚未写完的常见密钥形状前缀，作为兜底替换。 */
     private static final Pattern SHAPED_PARTIAL = Pattern.compile(
             "(?i)(?<![A-Za-z0-9_])(?:sk-|sk_|ak_|pk_|rk_|ghp_|gho_|ghu_|ghs_|ghr_|xox[baprs]_|ya29_"
@@ -366,8 +372,9 @@ public final class AgentRunTraceCredentialMasker {
                 String key = entry.getKey() == null ? null : String.valueOf(entry.getKey());
                 Object child = entry.getValue();
                 String normalized = normalizeKey(key);
-                if (!normalized.isEmpty() && isUsageCounterKey(normalized)) {
-                    // 用量计数字段原样保留，不递归、不按 token 后缀误遮。
+                if (!normalized.isEmpty() && isUsageCounterKey(normalized) && child instanceof Number) {
+                    // 只有数值型用量计数叶子字段原样保留；容器（例如 usage 对象/数组）继续递归脱敏，
+                    // 避免用量子树里的 api_key、token 等字符串凭据被整体跳过。
                     out.put(key, child);
                     continue;
                 }

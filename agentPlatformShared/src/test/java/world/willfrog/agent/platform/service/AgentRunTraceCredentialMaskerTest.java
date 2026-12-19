@@ -13,12 +13,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import world.willfrog.agent.platform.service.AgentRunTraceCredentialMasker.MaskResult;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -184,6 +186,90 @@ class AgentRunTraceCredentialMaskerTest {
         assertEquals(2, root.at("/usage/completion_tokens").asInt());
         assertEquals(3, root.at("/usage/total_tokens").asInt());
         assertEquals("456", root.at("/usage_text/total_tokens").asText());
+    }
+
+    @Test
+    void usageNumericLeavesStayButCredentialsInsideUsageContainersAreMasked() throws Exception {
+        String input = """
+                {
+                  "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "total_tokens": 30,
+                    "api_key": "usage-api-key-secret",
+                    "token": "usage-token-secret",
+                    "billing": {"client_secret": "usage-nested-client-secret"},
+                    "details": [
+                      {"cached_tokens": 4, "password": "usage-list-password-secret"},
+                      [{"refresh_token": "usage-deep-array-secret"}]
+                    ]
+                  },
+                  "token_usage": {"total": 120, "access_token": "token-usage-access-secret"},
+                  "usage_numbers": {"note": "普通文本", "nested": {"input_tokens": 40, "secret": "usage-nested-secret"}}
+                }
+                """;
+
+        String masked = AgentRunTraceCredentialMasker.mask("TOOL_PARAMS", input, List.of());
+        JsonNode root = MAPPER.readTree(masked);
+
+        assertEquals(10, root.at("/usage/prompt_tokens").asInt());
+        assertEquals(20, root.at("/usage/completion_tokens").asInt());
+        assertEquals(30, root.at("/usage/total_tokens").asInt());
+        assertEquals(REDACTED, root.at("/usage/api_key").asText());
+        assertEquals(REDACTED, root.at("/usage/token").asText());
+        assertEquals(REDACTED, root.at("/usage/billing/client_secret").asText());
+        assertEquals(4, root.at("/usage/details/0/cached_tokens").asInt());
+        assertEquals(REDACTED, root.at("/usage/details/0/password").asText());
+        assertEquals(REDACTED, root.at("/usage/details/1/0/refresh_token").asText());
+        assertEquals(120, root.at("/token_usage/total").asInt());
+        assertEquals(REDACTED, root.at("/token_usage/access_token").asText());
+        assertEquals(40, root.at("/usage_numbers/nested/input_tokens").asInt());
+        assertEquals("普通文本", root.at("/usage_numbers/note").asText());
+        assertEquals(REDACTED, root.at("/usage_numbers/nested/secret").asText());
+        for (String secret : List.of("usage-api-key-secret", "usage-token-secret",
+                "usage-nested-client-secret", "usage-list-password-secret", "usage-deep-array-secret",
+                "token-usage-access-secret", "usage-nested-secret")) {
+            assertFalse(masked.contains(secret), "用量容器内凭据不应保留明文: " + secret);
+        }
+    }
+
+    @Test
+    void longQuotedValuesAreMaskedOnDefaultStackWithoutTouchingSurroundings() throws Exception {
+        String longValue = "a".repeat(100_000);
+        String doubleQuoted = "note=keep password=\"" + longValue + "\" tail=keep";
+        String singleQuoted = "note=keep api_key='" + longValue + "' tail=keep";
+        String unclosedDouble = "note=keep secret=\"" + longValue;
+        String unclosedSingle = "note=keep secret='" + longValue;
+
+        assertEquals("note=keep password=\"[REDACTED]\" tail=keep",
+                maskOnNewThreadWithDefaultStack("MODEL_OUTPUT", doubleQuoted));
+        assertEquals("note=keep api_key='[REDACTED]' tail=keep",
+                maskOnNewThreadWithDefaultStack("MODEL_OUTPUT", singleQuoted));
+        assertEquals("note=keep secret=\"[REDACTED]",
+                maskOnNewThreadWithDefaultStack("MODEL_OUTPUT", unclosedDouble));
+        assertEquals("note=keep secret='[REDACTED]",
+                maskOnNewThreadWithDefaultStack("MODEL_OUTPUT", unclosedSingle));
+    }
+
+    private static String maskOnNewThreadWithDefaultStack(String contentType, String content) throws Exception {
+        AtomicReference<MaskResult> result = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                result.set(AgentRunTraceCredentialMasker.maskWithResult(contentType, content, List.of()));
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, "masker-long-value-test");
+        // 不显式设置栈大小：使用平台默认栈，确保长引号值不会在各正则匹配中递归过深导致 StackOverflowError。
+        thread.start();
+        thread.join(30_000L);
+        assertFalse(thread.isAlive(), "长值脱敏应在超时前完成");
+        assertNull(failure.get(), () -> "长值脱敏不应向线程外抛异常: " + failure.get());
+        MaskResult masked = result.get();
+        assertNotNull(masked, "长值脱敏应返回结果");
+        assertFalse(masked.failed(), "长值脱敏不应因栈溢出回落为整体占位符");
+        return masked.content();
     }
 
     @Test

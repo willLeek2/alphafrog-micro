@@ -846,6 +846,45 @@ class OpenRouterProviderRoutedChatModelTest {
     }
 
     @Test
+    void doChat_shouldIgnoreWriterErrorAndReturnOriginalSuccessResult() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-or-writer-error");
+        AgentContext.setUserId("user-or");
+        AgentContext.setPhase("execution");
+        String sse = """
+                data: {"id":"gen-or-writer-error","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}
+
+                data: {"id":"gen-or-writer-error","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}}
+
+                data: [DONE]
+
+                """;
+        HttpServer server = startServer(200, "text/event-stream", sse, Map.of(), null);
+        try {
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            doThrow(new OutOfMemoryError("simulated")).when(writer)
+                    .writeModelCall(any(), any(), any(), any(), any(), any(), any());
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            OpenRouterProviderRoutedChatModel model = newTraceModel(baseUrl,
+                    mock(AgentRunObservabilityService.class), mock(AgentRunEventService.class), writer);
+
+            ChatResponse response = model.doChat(ChatRequest.builder()
+                    .messages(List.of(new UserMessage("hello")))
+                    .build());
+
+            assertEquals("ok", response.aiMessage().text());
+            assertNotNull(response.metadata().tokenUsage());
+            assertEquals(5, response.metadata().tokenUsage().inputTokenCount());
+            assertEquals(6, response.metadata().tokenUsage().outputTokenCount());
+            assertEquals(11, response.metadata().tokenUsage().totalTokenCount());
+            verify(writer, times(1)).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    @Test
     void doChat_failurePath_shouldNotWriteTraceDetail() throws Exception {
         AgentContext.clear();
         AgentContext.setRunId("run-or-http-fail");

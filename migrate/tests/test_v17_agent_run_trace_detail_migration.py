@@ -344,6 +344,18 @@ class V17AgentRunTraceDetailMigrationTest(unittest.TestCase):
         self.assertNotIn("DROP TABLE", text[:begin].upper(), "删除语句必须在事务内")
         self.assertEqual(text.count("BEGIN;"), 1)
         self.assertEqual(text.count("COMMIT;"), 1)
+        # 回退脚本只允许删除本次新建的明细表：统计 DROP 关键字出现次数必须为 1，防止将来误加其它删除语句。
+        drop_tokens = re.findall(r"(?i)\bDROP\b", text)
+        self.assertEqual(1, len(drop_tokens), "回退脚本中只允许出现一处 DROP 语句")
+        drop_table_statements = re.findall(
+            rf"(?i)\bDROP\s+TABLE\s+IF\s+EXISTS\s+{TABLE_NAME}\s*;",
+            text,
+        )
+        self.assertEqual(
+            1,
+            len(drop_table_statements),
+            f"唯一的 DROP 语句必须删除 {TABLE_NAME}",
+        )
 
 
 if __name__ == "__main__":

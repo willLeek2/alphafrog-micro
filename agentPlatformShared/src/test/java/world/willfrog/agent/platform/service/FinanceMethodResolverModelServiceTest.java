@@ -716,6 +716,28 @@ class FinanceMethodResolverModelServiceTest {
     }
 
     @Test
+    void resolve_shouldRethrowBlockedWhenTraceDetailWriterThrowsError() {
+        AgentContext.setRunId("run-fin-blocked-writer-error");
+        FinanceMethodResolverModelService service = serviceWithModel();
+        ModelSendBlockedException blocked = new ModelSendBlockedException(
+                ModelSendBlocked.PROMPT_UNREADABLE, "提示词不可读");
+        when(model.chat(anyList())).thenThrow(blocked);
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        // 本用例模型调用已抛阻断异常，写入服务不会被调用；用 lenient 桩模拟“写入服务一旦被调用就会抛 Error”，
+        // 断言阻断异常仍优先原样抛出且写入确实未发生。
+        lenient().doThrow(new OutOfMemoryError("simulated")).when(writer)
+                .writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        service.setTraceDetailWriter(writer);
+
+        ModelSendBlockedException thrown = assertThrows(ModelSendBlockedException.class,
+                () -> service.resolve("my query", null, "catalog-text"));
+
+        assertSame(blocked, thrown);
+        verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(0L, service.rawHttpDegradedCount());
+    }
+
+    @Test
     void resolve_shouldSkipTraceDetailWhenRunIdBlankAndLogWarning() {
         FinanceMethodResolverModelService service = serviceWithModel();
         // 夹具在构造服务时可能补默认 runId；构造后再清空，模拟真正缺失运行上下文的场景。

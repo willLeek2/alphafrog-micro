@@ -239,18 +239,7 @@ public class DashScopeChatModel implements ChatModel {
                 completion = objectMapper.readValue(responseJson, ChatCompletionResponse.class);
                 // 非流式响应也可能包含 reasoning_content
                 reasoningContent = extractReasoningContentFromResponse(responseJson);
-                // 补齐非流式缺口：响应体 id 赋给 generationId，非流式 usage 构造 usageMap（保留 cost 等原始字段）。
-                if (generationId == null || generationId.isBlank()) {
-                    generationId = completion.id();
-                }
-                if (usageMap == null) {
-                    usageMap = extractUsageMapFromResponse(responseJson);
-                    if (usageMap == null && completion.usage() != null) {
-                        usageMap = objectMapper.convertValue(completion.usage(),
-                                new TypeReference<Map<String, Object>>() {
-                                });
-                    }
-                }
+                // 非流式完整正文：供成功路径的长期留存使用，保持模型原始正文（含 <think> 标签）。
                 rawModelOutputContent = extractModelOutputContent(completion);
             }
 
@@ -449,25 +438,6 @@ public class DashScopeChatModel implements ChatModel {
             log.warn("运行轨迹长期留存组装模型调用内容异常（已忽略）: entry={} traceId={} error={}",
                     endpointName, llmTraceId, t.getClass().getSimpleName());
         }
-    }
-
-    private Map<String, Object> extractUsageMapFromResponse(String responseJson) {
-        if (responseJson == null || responseJson.isBlank()) {
-            return null;
-        }
-        try {
-            Map<String, Object> json = objectMapper.readValue(responseJson, new TypeReference<>() {
-            });
-            Object usage = json.get("usage");
-            if (usage instanceof Map<?, ?> usageObject) {
-                Map<String, Object> copy = new LinkedHashMap<>();
-                usageObject.forEach((key, value) -> copy.put(String.valueOf(key), value));
-                return copy;
-            }
-        } catch (Exception e) {
-            log.debug("从非流式响应提取 usage 失败: {}", e.getMessage());
-        }
-        return null;
     }
 
     private String extractModelOutputContent(ChatCompletionResponse completion) {

@@ -623,7 +623,7 @@ class DashScopeChatModelTest {
         return Boolean.TRUE.equals(result);
     }
 
-    // ── 运行轨迹长期留存：流式/非流式成功路径挂接、缺口修复、异常隔离 ──
+    // ── 运行轨迹长期留存：流式/非流式成功路径挂接、异常隔离 ──
 
     @Test
     void doChat_streamingSuccess_shouldWriteTraceDetailOnceWithAggregatedRawContent() throws Exception {
@@ -716,7 +716,7 @@ class DashScopeChatModelTest {
     }
 
     @Test
-    void doChat_nonStreamingSuccess_shouldWriteTraceDetailAndFillGenerationIdAndUsageMap() throws Exception {
+    void doChat_nonStreamingSuccess_shouldWriteTraceDetailWithRawResponseBody() throws Exception {
         AgentContext.clear();
         AgentContext.setRunId("run-ds-nonstream");
         AgentContext.setUserId("user-ds");
@@ -772,20 +772,20 @@ class DashScopeChatModelTest {
                                     && "ds-nonstream-header-1".equals(e.getValue())),
                     rawHttp.responseHeaders().toString());
 
-            // 补齐缺口：非流式响应体 id 作为 generation_id，usage 构造 usageMap 使 actual_cost 可读。
+            // 非流式路径不在本批补齐 generation_id / usageMap：事件里不带 generation_id 与 actual_cost，
+            // 保持补齐前的行为；分词用量计数仍照常上报。
             ArgumentCaptor<Object> payloadCaptor = ArgumentCaptor.forClass(Object.class);
             verify(eventService).append(eq("run-ds-nonstream"), eq("user-ds"), eq("LLM_CALL_FINISHED"),
                     payloadCaptor.capture());
             @SuppressWarnings("unchecked")
             Map<String, Object> finishedPayload = (Map<String, Object>) payloadCaptor.getValue();
-            assertEquals("chatcmpl-ds-nonstream", finishedPayload.get("generation_id"));
-            assertNotNull(finishedPayload.get("actual_cost"));
-            assertEquals(0.0123d, ((Number) finishedPayload.get("actual_cost")).doubleValue(), 1e-9);
+            assertNull(finishedPayload.get("generation_id"));
+            assertNull(finishedPayload.get("actual_cost"));
             assertEquals(8, finishedPayload.get("input_tokens"));
             assertEquals(2, finishedPayload.get("output_tokens"));
             assertEquals(10, finishedPayload.get("total_tokens"));
 
-            // usageMap 从非流式响应体 usage 构造，cached_tokens 正常进入现有观测调用。
+            // 未从非流式响应体构造 usageMap，cachedTokens 仍按补齐前的原路径从 completion.usage() 读取，结果为 3。
             ArgumentCaptor<Integer> cachedCaptor = ArgumentCaptor.forClass(Integer.class);
             verify(observabilityService).recordLlmCallWithRawHttp(
                     eq("run-ds-nonstream"), eq("execution"), any(), cachedCaptor.capture(),
@@ -873,6 +873,45 @@ class DashScopeChatModelTest {
                     .build());
 
             assertEquals("ok", response.aiMessage().text());
+            verify(writer, times(1)).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    @Test
+    void doChat_shouldIgnoreWriterErrorAndReturnOriginalSuccessResult() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-ds-writer-error");
+        AgentContext.setUserId("user-ds");
+        AgentContext.setPhase("execution");
+        String sse = """
+                data: {"id":"gen-ds-writer-error","object":"chat.completion.chunk","created":1,"model":"qwen-plus","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}
+
+                data: {"id":"gen-ds-writer-error","object":"chat.completion.chunk","created":1,"model":"qwen-plus","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}}
+
+                data: [DONE]
+
+                """;
+        HttpServer server = startServer(200, "text/event-stream", sse, Map.of());
+        try {
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            doThrow(new OutOfMemoryError("simulated")).when(writer)
+                    .writeModelCall(any(), any(), any(), any(), any(), any(), any());
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            DashScopeChatModel model = newTraceModel(baseUrl,
+                    mock(AgentRunObservabilityService.class), mock(AgentRunEventService.class), writer);
+
+            ChatResponse response = model.doChat(ChatRequest.builder()
+                    .messages(List.of(new UserMessage("hello")))
+                    .build());
+
+            assertEquals("ok", response.aiMessage().text());
+            assertNotNull(response.metadata().tokenUsage());
+            assertEquals(5, response.metadata().tokenUsage().inputTokenCount());
+            assertEquals(6, response.metadata().tokenUsage().outputTokenCount());
+            assertEquals(11, response.metadata().tokenUsage().totalTokenCount());
             verify(writer, times(1)).writeModelCall(any(), any(), any(), any(), any(), any(), any());
         } finally {
             server.stop(0);
