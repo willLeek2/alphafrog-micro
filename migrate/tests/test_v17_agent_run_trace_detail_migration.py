@@ -1,0 +1,259 @@
+"""v1.7 运行轨迹长期明细表迁移脚本的静态检查。
+
+本机不连数据库：这里盯的是脚本在进入真库前就能发现的问题——文件名不符合框架规则、
+版本目录序号不连续、脚本自己写了事务控制语句、版本清单被提前登记、建表/建索引不是幂等写法、
+表结构缺列缺约束或误加级联外键。回退脚本按现有格式单独校验。
+"""
+
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from migrate.migrate import Migration, MigrationPlanner
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MIGRATIONS_DIR = REPO_ROOT / "migrate" / "migrations"
+MANIFEST_PATH = REPO_ROOT / "migrate" / "version_manifest.json"
+TRACE_SCRIPT = "010_agent_run_trace_detail.sql"
+TRACE_ROLLBACK_SCRIPT = "010_agent_run_trace_detail_down.sql"
+TRACE_VERSION_DIR = "v1.7"
+TABLE_NAME = "alphafrog_agent_run_trace_detail"
+EXPECTED_COLUMNS = [
+    "id",
+    "run_id",
+    "call_seq",
+    "trace_id",
+    "content_type",
+    "chunk_no",
+    "chunk_total",
+    "content",
+    "content_truncated",
+    "occurred_at",
+    "expires_at",
+    "created_at",
+]
+EXPECTED_CONTENT_TYPES = [
+    "PROMPT",
+    "REASONING",
+    "MODEL_OUTPUT",
+    "TOOL_PARAMS",
+    "TOOL_OUTPUT",
+    "RAW_HTTP",
+]
+
+
+class V17AgentRunTraceDetailMigrationTest(unittest.TestCase):
+
+    def _upgrade_path(self) -> Path:
+        return MIGRATIONS_DIR / "upgrades" / TRACE_VERSION_DIR / TRACE_SCRIPT
+
+    def _rollback_path(self) -> Path:
+        return REPO_ROOT / "migrate" / "rollbacks" / TRACE_VERSION_DIR / TRACE_ROLLBACK_SCRIPT
+
+    def _upgrade_text(self) -> str:
+        return self._upgrade_path().read_text(encoding="utf-8")
+
+    def test_filename_matches_framework_pattern(self):
+        parsed = Migration.from_file(self._upgrade_path())
+        self.assertIsNotNone(parsed, "文件名必须符合框架的 序号_描述.sql 规则")
+        self.assertEqual(TRACE_VERSION_DIR, parsed.module)
+        self.assertEqual("010", parsed.version)
+        self.assertTrue(parsed.description)
+
+    def test_planner_includes_trace_script_for_current_versions(self):
+        planner = MigrationPlanner(MANIFEST_PATH, MIGRATIONS_DIR)
+        migrations, _ = planner.plan_current("v1.1")
+        filenames = [migration.filename for migration in migrations]
+        self.assertIn(
+            TRACE_SCRIPT,
+            filenames,
+            "规划器必须把 010_agent_run_trace_detail.sql 排进计划",
+        )
+        script = next(migration for migration in migrations if migration.filename == TRACE_SCRIPT)
+        self.assertEqual(TRACE_VERSION_DIR, script.module)
+        self.assertTrue(script.checksum)
+
+    def test_sequence_numbers_in_v17_are_contiguous(self):
+        version_dir = MIGRATIONS_DIR / "upgrades" / TRACE_VERSION_DIR
+        for path in version_dir.glob("*"):
+            if path.is_file() and re.match(r"^[0-9]+_", path.name):
+                self.assertIsNotNone(
+                    Migration.from_file(path),
+                    f"v1.7 目录下的脚本文件名必须符合框架规则：{path.name}",
+                )
+        numbers = sorted(
+            int(re.match(r"^(\d+)_", path.name).group(1))
+            for path in version_dir.glob("[0-9]*_*.sql")
+            if re.match(r"^(\d+)_", path.name)
+        )
+        self.assertIn(10, numbers, "平台 06 的编号段从 010_ 开始，本脚本必须存在")
+        self.assertEqual(
+            list(range(numbers[0], numbers[0] + len(numbers))),
+            numbers,
+            "同一个版本目录里的序号必须连续，中间不能缺号或重号",
+        )
+        self.assertEqual(len(numbers), len(set(numbers)), "同一个版本目录里不能出现重复序号")
+
+    def test_upgrade_script_does_not_control_transactions_itself(self):
+        text = self._upgrade_text()
+        for token in ("BEGIN;", "COMMIT;", "ROLLBACK;", "\\"):
+            self.assertNotIn(
+                token,
+                text,
+                f"迁移管理器按整份文件执行并且自己管事务，脚本里不允许出现 {token!r}",
+            )
+        self.assertIsNone(
+            re.search(r"(?im)^\s*(BEGIN|COMMIT|ROLLBACK)\b", text),
+            "脚本里不允许出现任何行首事务控制语句",
+        )
+
+    def test_manifest_does_not_contain_v17(self):
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        tags = [version["tag"] for version in manifest["versions"]]
+        self.assertNotIn(TRACE_VERSION_DIR, tags, "开发中版本不写入 version_manifest.json")
+        upgrades = [
+            upgrade
+            for version in manifest["versions"]
+            for upgrade in version.get("upgrades", [])
+        ]
+        self.assertFalse(
+            any(upgrade.startswith(TRACE_VERSION_DIR + "/") for upgrade in upgrades),
+            "version_manifest.json 不能提前登记 v1.7 目录",
+        )
+
+    def test_upgrade_script_is_idempotent(self):
+        text = self._upgrade_text()
+        self.assertIn(f"CREATE TABLE IF NOT EXISTS {TABLE_NAME}", text)
+        self.assertIn(
+            "CREATE INDEX IF NOT EXISTS idx_agent_run_trace_detail_run_seq",
+            text,
+        )
+        self.assertIn(
+            "CREATE INDEX IF NOT EXISTS idx_agent_run_trace_detail_expires",
+            text,
+        )
+        create_statements = re.findall(r"CREATE\s+(?:TABLE|INDEX)\b[^;]*;", text, re.S)
+        self.assertEqual(3, len(create_statements), "应有 1 条建表与 2 条建索引语句")
+        for statement in create_statements:
+            self.assertRegex(
+                statement,
+                r"^CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\b",
+                "所有建表与建索引语句都必须带 IF NOT EXISTS",
+            )
+        upper = text.upper()
+        for forbidden in (r"\bDROP TABLE\b", r"\bDROP INDEX\b", r"\bALTER TABLE\b",
+                          r"\bTRUNCATE\b", r"\bDELETE FROM\b"):
+            self.assertIsNone(
+                re.search(forbidden, upper),
+                f"升级脚本只建新结构，不允许出现 {forbidden}",
+            )
+
+    def test_upgrade_script_defines_expected_table_columns_and_constraints(self):
+        text = self._upgrade_text()
+        self.assertIn(f"CREATE TABLE IF NOT EXISTS {TABLE_NAME}", text)
+        expected_definitions = [
+            "id BIGSERIAL PRIMARY KEY",
+            "run_id VARCHAR(64) NOT NULL",
+            "call_seq BIGINT NOT NULL",
+            "trace_id VARCHAR(256) NOT NULL",
+            "content_type VARCHAR(32) NOT NULL",
+            "chunk_no INTEGER NOT NULL DEFAULT 0",
+            "chunk_total INTEGER NOT NULL DEFAULT 1",
+            "content TEXT NOT NULL",
+            "content_truncated BOOLEAN NOT NULL DEFAULT FALSE",
+            "occurred_at TIMESTAMPTZ NOT NULL",
+            "expires_at TIMESTAMPTZ NOT NULL",
+            "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+        ]
+        for definition in expected_definitions:
+            self.assertIn(definition, text, f"表结构缺少字段定义：{definition}")
+
+        self.assertIn(
+            "CONSTRAINT uq_agent_run_trace_detail_chunk "
+            "UNIQUE (run_id, trace_id, content_type, chunk_no)",
+            text,
+            "幂等唯一约束必须按 (run_id, trace_id, content_type, chunk_no)",
+        )
+        content_check = re.search(
+            r"CHECK\s*\(\s*content_type\s+IN\s*\(([^)]*)\)\s*\)",
+            text,
+            re.S,
+        )
+        self.assertIsNotNone(content_check, "content_type 必须有英文短码 CHECK 约束")
+        self.assertEqual(
+            EXPECTED_CONTENT_TYPES,
+            re.findall(r"'([A-Z0-9_]+)'", content_check.group(1)),
+            "content_type 只允许六个固定英文短码",
+        )
+        self.assertIn("CHECK (chunk_no >= 0)", text)
+        self.assertIn("CHECK (chunk_total >= 1)", text)
+        self.assertIn("CHECK (chunk_no < chunk_total)", text)
+
+        self.assertIn(
+            "ON alphafrog_agent_run_trace_detail (run_id, call_seq, id)",
+            text,
+            "按运行顺序读取的普通索引必须存在",
+        )
+        self.assertIn(
+            "ON alphafrog_agent_run_trace_detail (expires_at, id)",
+            text,
+            "清理任务按到期时间定位的普通索引必须存在",
+        )
+        self.assertNotRegex(
+            text,
+            r"CREATE\s+UNIQUE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_agent_run_trace_detail_",
+            "运行查询索引和到期索引都必须是普通索引",
+        )
+
+    def test_upgrade_script_has_no_foreign_key_or_cascade(self):
+        upper = self._upgrade_text().upper()
+        self.assertNotIn("REFERENCES", upper, "长期明细表不设外键，运行删除后明细保留到到期")
+        self.assertNotIn("FOREIGN KEY", upper)
+        self.assertNotIn("ON DELETE CASCADE", upper)
+
+    def test_upgrade_script_comments_every_table_and_column_in_chinese(self):
+        text = self._upgrade_text()
+        self.assertIn(f"COMMENT ON TABLE {TABLE_NAME} IS", text)
+        for column in EXPECTED_COLUMNS:
+            self.assertIn(
+                f"COMMENT ON COLUMN {TABLE_NAME}.{column} IS",
+                text,
+                f"列 {column} 缺少中文 COMMENT ON 注释",
+            )
+
+    def test_scripts_do_not_hardcode_account_or_owner(self):
+        for path in (self._upgrade_path(), self._rollback_path()):
+            text = path.read_text(encoding="utf-8")
+            upper = text.upper()
+            self.assertNotIn("OWNER TO", upper, f"{path.name} 不能写死属主")
+            self.assertNotIn("GRANT ", upper, f"{path.name} 不能写死授权账号")
+            self.assertNotIn("SET ROLE", upper, f"{path.name} 不能切换账号")
+            for account in ("alphafrogbeta", "af_observe_ro", "afobserve_ro"):
+                self.assertNotIn(account, text, f"{path.name} 不能写死环境账号 {account}")
+
+    def test_rollback_script_follows_existing_format(self):
+        path = self._rollback_path()
+        self.assertTrue(path.is_file(), "回退脚本必须与升级脚本同目录序号成对存在")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(
+            f"psql -v ON_ERROR_STOP=1 -f {TRACE_ROLLBACK_SCRIPT}",
+            text,
+            "回退脚本头注释必须写明 psql 执行用法",
+        )
+        begin = text.find("BEGIN;")
+        drop = text.find(f"DROP TABLE IF EXISTS {TABLE_NAME};")
+        commit = text.find("COMMIT;")
+        self.assertGreaterEqual(begin, 0, "回退脚本必须自带 BEGIN;")
+        self.assertGreater(drop, begin, "回退脚本必须在事务内删除新表")
+        self.assertGreater(commit, drop, "回退脚本必须在删除后 COMMIT;")
+        self.assertNotIn("DROP TABLE", text[:begin].upper(), "删除语句必须在事务内")
+        self.assertEqual(text.count("BEGIN;"), 1)
+        self.assertEqual(text.count("COMMIT;"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

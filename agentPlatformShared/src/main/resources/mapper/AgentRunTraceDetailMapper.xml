@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.AgentRunTraceDetailMapper">
+
+    <resultMap id="AgentRunTraceDetailMap" type="world.willfrog.agent.platform.entity.AgentRunTraceDetail">
+        <id property="id" column="id"/>
+        <result property="runId" column="run_id"/>
+        <result property="callSeq" column="call_seq"/>
+        <result property="traceId" column="trace_id"/>
+        <result property="contentType" column="content_type"/>
+        <result property="chunkNo" column="chunk_no"/>
+        <result property="chunkTotal" column="chunk_total"/>
+        <result property="content" column="content"/>
+        <result property="contentTruncated" column="content_truncated"/>
+        <result property="occurredAt" column="occurred_at"/>
+        <result property="expiresAt" column="expires_at"/>
+        <result property="createdAt" column="created_at"/>
+    </resultMap>
+
+    <sql id="Columns">
+        id, run_id, call_seq, trace_id, content_type, chunk_no, chunk_total,
+        content, content_truncated, occurred_at, expires_at, created_at
+    </sql>
+
+    <!-- 单条幂等写入：命中唯一约束时忽略并返回 0，不更新已有行。 -->
+    <insert id="insertIgnore" parameterType="world.willfrog.agent.platform.entity.AgentRunTraceDetail"
+            useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO alphafrog_agent_run_trace_detail
+        (run_id, call_seq, trace_id, content_type, chunk_no, chunk_total, content,
+         content_truncated, occurred_at, expires_at, created_at)
+        VALUES
+        (#{runId}, #{callSeq}, #{traceId}, #{contentType}, COALESCE(#{chunkNo}, 0),
+         COALESCE(#{chunkTotal}, 1), #{content}, COALESCE(#{contentTruncated}, FALSE),
+         #{occurredAt}, #{expiresAt}, COALESCE(#{createdAt}, CURRENT_TIMESTAMP))
+        ON CONFLICT (run_id, trace_id, content_type, chunk_no) DO NOTHING
+    </insert>
+
+    <!-- 批量幂等写入：一次逻辑调用的全部内容与分片在同一事务内提交；items 必须非空。 -->
+    <insert id="insertIgnoreBatch">
+        INSERT INTO alphafrog_agent_run_trace_detail
+        (run_id, call_seq, trace_id, content_type, chunk_no, chunk_total, content,
+         content_truncated, occurred_at, expires_at, created_at)
+        VALUES
+        <foreach collection="items" item="item" separator=",">
+            (#{item.runId}, #{item.callSeq}, #{item.traceId}, #{item.contentType},
+             COALESCE(#{item.chunkNo}, 0), COALESCE(#{item.chunkTotal}, 1), #{item.content},
+             COALESCE(#{item.contentTruncated}, FALSE), #{item.occurredAt}, #{item.expiresAt},
+             COALESCE(#{item.createdAt}, CURRENT_TIMESTAMP))
+        </foreach>
+        ON CONFLICT (run_id, trace_id, content_type, chunk_no) DO NOTHING
+    </insert>
+
+    <!-- 按运行取回全部明细：按 (call_seq, id) 升序，序号并列时靠主键兜底。 -->
+    <select id="listByRunId" resultMap="AgentRunTraceDetailMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_run_trace_detail
+        WHERE run_id = #{runId}
+        ORDER BY call_seq ASC, id ASC
+    </select>
+
+    <!-- 按运行游标分页取回明细；游标使用上一页最后一条的 (call_seq, id)。 -->
+    <select id="listByRunIdAfter" resultMap="AgentRunTraceDetailMap">
+        SELECT <include refid="Columns"/>
+        FROM alphafrog_agent_run_trace_detail
+        WHERE run_id = #{runId}
+          AND (call_seq &gt; #{afterCallSeq}
+               OR (call_seq = #{afterCallSeq} AND id &gt; #{afterId}))
+        ORDER BY call_seq ASC, id ASC
+        LIMIT #{limit}
+    </select>
+
+    <!-- 同一运行内某个调用序号是否已被占用：退路序号写入前核对重号。 -->
+    <select id="countByRunIdAndCallSeq" resultType="int">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_trace_detail
+        WHERE run_id = #{runId}
+          AND call_seq = #{callSeq}
+    </select>
+
+    <!-- 按 (expires_at, id) 索引取一批已到期行的主键。 -->
+    <select id="listDueIds" resultType="long">
+        SELECT id
+        FROM alphafrog_agent_run_trace_detail
+        WHERE expires_at &lt; CURRENT_TIMESTAMP
+        ORDER BY expires_at ASC, id ASC
+        LIMIT #{limit}
+    </select>
+
+    <!-- 按主键集合删除；ids 必须非空。 -->
+    <delete id="deleteByIds">
+        DELETE FROM alphafrog_agent_run_trace_detail
+        WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+    </delete>
+
+    <!--
+        按 (expires_at, id) 索引定位并删除一批已到期行。
+        清理任务在单条短事务内调用，只删除本表，不修改运行表与事件表。
+    -->
+    <delete id="deleteDueBatch">
+        DELETE FROM alphafrog_agent_run_trace_detail
+        WHERE id IN (
+            SELECT id
+            FROM alphafrog_agent_run_trace_detail
+            WHERE expires_at &lt; CURRENT_TIMESTAMP
+            ORDER BY expires_at ASC, id ASC
+            LIMIT #{limit}
+        )
+    </delete>
+
+    <!-- 统计剩余已到期行数，供清理任务达到批次上限时记录 remainingDueRows。 -->
+    <select id="countDue" resultType="long">
+        SELECT COUNT(*)
+        FROM alphafrog_agent_run_trace_detail
+        WHERE expires_at &lt; CURRENT_TIMESTAMP
+    </select>
+</mapper>

@@ -27,7 +27,8 @@ class MapperStatementCoverageTest {
     private static final List<Class<?>> MAPPERS = List.of(
             AsyncToolTaskMapper.class,
             RunCancellationMapper.class,
-            WaitGroupMapper.class);
+            WaitGroupMapper.class,
+            AgentRunTraceDetailMapper.class);
 
     @Test
     void everyMapperMethodHasStatement() throws Exception {
