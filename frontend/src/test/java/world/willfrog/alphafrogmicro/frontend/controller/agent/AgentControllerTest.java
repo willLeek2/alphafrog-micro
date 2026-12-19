@@ -63,6 +63,7 @@ import world.willfrog.alphafrogmicro.frontend.service.agent.ExperimentResultMetr
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCreditGateway;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTracePartsService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTimelineMergeService;
+import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
 
 import java.math.BigDecimal;
 import java.io.ByteArrayInputStream;
@@ -134,6 +135,35 @@ class AgentControllerTest {
                         .setRunStatus("RECEIVED")
                         .build()
         );
+    }
+
+    @Test
+    void listWorkspaceVersionsReturnsOwnedPayload() {
+        WorkspaceArchiveWebService archive = mock(WorkspaceArchiveWebService.class);
+        ReflectionTestUtils.setField(controller, "workspaceArchiveWebService", archive);
+        when(archive.listForUser("1127", "run-1")).thenReturn(Map.of(
+                "runId", "run-1",
+                "hint", "归档只保留文件，不保留已安装的软件包和正在运行的进程",
+                "versions", List.of()));
+
+        var response = controller.listWorkspaceVersions(authentication, "run-1");
+
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
+        assertEquals("run-1", response.getData().get("runId"));
+        assertEquals("归档只保留文件，不保留已安装的软件包和正在运行的进程",
+                response.getData().get("hint"));
+        verify(archive).listForUser("1127", "run-1");
+    }
+
+    @Test
+    void listWorkspaceVersionsReturnsNotFoundWhenRunHiddenOrForeign() {
+        WorkspaceArchiveWebService archive = mock(WorkspaceArchiveWebService.class);
+        ReflectionTestUtils.setField(controller, "workspaceArchiveWebService", archive);
+        when(archive.listForUser("1127", "run-missing")).thenReturn(null);
+
+        var response = controller.listWorkspaceVersions(authentication, "run-missing");
+
+        assertEquals(ResponseCode.DATA_NOT_FOUND.getCode(), response.getCode());
     }
 
     @Test

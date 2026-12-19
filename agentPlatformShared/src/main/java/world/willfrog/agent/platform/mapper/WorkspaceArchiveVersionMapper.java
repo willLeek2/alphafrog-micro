@@ -10,4 +10,9 @@ public interface WorkspaceArchiveVersionMapper {
     WorkspaceArchiveVersion findById(@Param("versionId") String versionId);
 
     WorkspaceArchiveVersion findLatestRecoverable(@Param("logicalWorkspaceId") String logicalWorkspaceId);
+
+    java.util.List<WorkspaceArchiveVersion> listByLogicalWorkspaceId(
+            @Param("logicalWorkspaceId") String logicalWorkspaceId);
+
+    String findLogicalWorkspaceIdByRunId(@Param("runId") String runId);
 }

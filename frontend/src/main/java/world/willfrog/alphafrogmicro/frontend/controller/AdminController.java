@@ -4,11 +4,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
+import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
 import world.willfrog.agent.platform.capability.UserCapabilities;
 import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.admin.idl.*;
@@ -45,6 +47,9 @@ public class AdminController {
 
     @DubboReference
     private AdminService adminService;
+
+    @Autowired(required = false)
+    private WorkspaceArchiveWebService workspaceArchiveWebService;
 
     @PostMapping("/login")
     public ResponseEntity<String> login(@RequestBody Map<String, Object> loginRequest) {
@@ -759,6 +764,42 @@ public class AdminController {
         payload.put("snapshotJson", AgentExternalObservabilityMapper.parseToJson(
                 OUTBOUND_JSON, response.getSnapshotJson(), AgentExternalObservabilityMapper.View.ADMIN));
         payload.put("lastError", AgentExternalObservabilityMapper.safePreview(response.getLastError(), 10_000));
+        return ResponseEntity.ok(payload);
+    }
+
+    @GetMapping("/agent-runs/{runId}/workspace-versions")
+    public ResponseEntity<?> listWorkspaceVersions(Authentication authentication,
+                                                   @PathVariable String runId) {
+        if (!isAdmin(authentication)) {
+            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        }
+        if (workspaceArchiveWebService == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "工作区归档查询暂不可用"));
+        }
+        Map<String, Object> payload = workspaceArchiveWebService.listForAdmin(runId);
+        if (payload == null) {
+            return ResponseEntity.status(404).body(Map.of("error", "Run not found"));
+        }
+        return ResponseEntity.ok(payload);
+    }
+
+    @GetMapping("/agent-runs/{runId}/workspace-versions/{versionId}/content")
+    public ResponseEntity<?> viewWorkspaceVersion(Authentication authentication,
+                                                  @PathVariable String runId,
+                                                  @PathVariable String versionId) {
+        if (!isAdmin(authentication)) {
+            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+        }
+        if (workspaceArchiveWebService == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "工作区归档查询暂不可用"));
+        }
+        User adminUser = authService.getUserByUsername(authentication.getName());
+        String operatorId = adminUser == null || adminUser.getUserId() == null
+                ? "" : String.valueOf(adminUser.getUserId());
+        Map<String, Object> payload = workspaceArchiveWebService.issueAdminReadUrl(operatorId, runId, versionId);
+        if (payload == null || payload.isEmpty()) {
+            return ResponseEntity.status(404).body(Map.of("error", "Run or version not found"));
+        }
         return ResponseEntity.ok(payload);
     }
 

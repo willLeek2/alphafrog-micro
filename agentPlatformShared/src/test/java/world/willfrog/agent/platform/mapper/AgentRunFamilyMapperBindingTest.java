@@ -39,5 +39,34 @@ class AgentRunFamilyMapperBindingTest {
         BoundSql count = configuration.getMappedStatement(prefix + "countByUser").getBoundSql(params);
         assertThat(list.getSql()).contains("run_row.ext").contains("child_run");
         assertThat(count.getSql()).contains("run_row.ext").contains("child_run");
+
+        Map<String, Object> idParams = new HashMap<>();
+        idParams.put("id", "r1");
+        idParams.put("userId", "u");
+        BoundSql byId = configuration.getMappedStatement(prefix + "findByIdAndUser").getBoundSql(idParams);
+        BoundSql byIdUpdate = configuration.getMappedStatement(prefix + "findByIdAndUserForUpdate")
+                .getBoundSql(idParams);
+        assertThat(byId.getSql()).contains("user_hidden_at IS NULL");
+        assertThat(byIdUpdate.getSql()).contains("user_hidden_at IS NULL");
+
+        BoundSql children = configuration.getMappedStatement(prefix + "listChildRunsByRootForUpdate")
+                .getBoundSql(Map.of("rootRunId", "root"));
+        assertThat(children.getSql()).contains("child.ext");
+
+        BoundSql hide = configuration.getMappedStatement(prefix + "hideUnarchived")
+                .getBoundSql(Map.of("id", "r1", "userId", "u", "reason", "workspace-not-archived"));
+        assertThat(hide.getSql()).contains("deletion_started_at IS NULL");
+        assertThat(hide.getSql()).doesNotContain("deletion_started_at IS NOT NULL");
+
+        Map<String, Object> deploymentParams = new HashMap<>();
+        deploymentParams.put("id", "r1");
+        deploymentParams.put("userId", "u");
+        deploymentParams.put("deploymentId", "beta-test");
+        BoundSql byDeployment = configuration.getMappedStatement(prefix + "findByIdAndUserForDeployment")
+                .getBoundSql(deploymentParams);
+        BoundSql byIdempotency = configuration.getMappedStatement(prefix + "findByUserIdempotencyKey")
+                .getBoundSql(Map.of("userId", "u", "idempotencyKey", "k"));
+        assertThat(byDeployment.getSql()).contains("user_hidden_at IS NULL");
+        assertThat(byIdempotency.getSql()).contains("user_hidden_at IS NULL");
     }
 }

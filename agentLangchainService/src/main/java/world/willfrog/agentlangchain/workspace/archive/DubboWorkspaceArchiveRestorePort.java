@@ -15,12 +15,19 @@ import world.willfrog.alphafrogmicro.sandbox.idl.RestoreWorkspaceVersionRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.RestoreWorkspaceVersionResponse;
 
 import java.time.Instant;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 @Component
 @Slf4j
 public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestorePort {
 
+    private static final Set<String> SUCCESS_RESULTS = Set.of("RESTORED", "EXISTING");
+    private static final long RESTORE_WAIT_DEADLINE_MS = TimeUnit.MINUTES.toMillis(9);
+    private static final long RESTORE_POLL_MS = 1_000L;
+
     private final ObjectMapper objectMapper;
+    volatile Sleeper sleeper = Thread::sleep;
 
     @DubboReference(
             timeout = 2_100_000,
@@ -78,22 +85,48 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
         String downloadUrl = WorkspaceArchiveOssSigner.sign(
                 WorkspaceArchiveOssSigner.Permission.GET, ossEndpoint, ossBucket, objectKey,
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
-        RestoreWorkspaceVersionResponse response = sandbox.restoreWorkspaceVersion(
-                RestoreWorkspaceVersionRequest.newBuilder()
-                        .setRunId(run.getId())
-                        .setWorkspaceId(workspaceId)
-                        .setWorkspaceGeneration(workspaceGeneration == null ? "" : workspaceGeneration)
-                        .setVersionId(versionId)
-                        .setIdempotencyKey("restore:" + run.getId() + ":" + versionId)
-                        .setDownloadUrl(downloadUrl)
-                        .build());
-        if (response == null || response.hasErrorDetail() || !response.getError().isBlank()) {
+        RestoreWorkspaceVersionRequest request = RestoreWorkspaceVersionRequest.newBuilder()
+                .setRunId(run.getId())
+                .setWorkspaceId(workspaceId)
+                .setWorkspaceGeneration(workspaceGeneration == null ? "" : workspaceGeneration)
+                .setVersionId(versionId)
+                .setIdempotencyKey("restore:" + run.getId() + ":" + versionId)
+                .setDownloadUrl(downloadUrl)
+                .build();
+        long deadline = System.currentTimeMillis() + RESTORE_WAIT_DEADLINE_MS;
+        while (true) {
+            RestoreWorkspaceVersionResponse response = sandbox.restoreWorkspaceVersion(request);
+            if (response == null || response.hasErrorDetail()) {
+                throw new IllegalStateException("工作区归档恢复失败: "
+                        + (response == null ? "empty" : response.getError()));
+            }
+            if (SUCCESS_RESULTS.contains(response.getResult())) {
+                return;
+            }
+            if ("BUSY".equals(response.getResult())) {
+                if (System.currentTimeMillis() >= deadline) {
+                    throw new IllegalStateException("工作区归档恢复等待超时: " + response.getError());
+                }
+                sleepQuietly();
+                continue;
+            }
             throw new IllegalStateException("工作区归档恢复失败: "
-                    + (response == null ? "empty" : response.getError()));
+                    + (response.getError().isBlank() ? response.getResult() : response.getError()));
         }
-        if ("BUSY".equals(response.getResult())) {
-            throw new IllegalStateException("工作区归档正在恢复，请稍后重试");
+    }
+
+    private void sleepQuietly() {
+        try {
+            sleeper.sleep(RESTORE_POLL_MS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("工作区归档恢复等待被中断", interrupted);
         }
+    }
+
+    @FunctionalInterface
+    interface Sleeper {
+        void sleep(long millis) throws InterruptedException;
     }
 
     private long effectiveSignedUrlTtlSeconds() {

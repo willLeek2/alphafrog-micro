@@ -5,18 +5,24 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.core.task.TaskExecutor;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.entity.WorkspaceArchiveJob;
 import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.PruneWorkspaceVersionsRequest;
+import world.willfrog.alphafrogmicro.sandbox.idl.PruneWorkspaceVersionsResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
 import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceResponse;
@@ -25,6 +31,7 @@ import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceVersion;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -78,6 +85,10 @@ public class WorkspaceArchiveOrchestrator {
     @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
 
+    @Autowired(required = false)
+    @Qualifier("workspaceArchiveExecutor")
+    private TaskExecutor archiveExecutor;
+
     public WorkspaceArchiveOrchestrator(AgentRunMapper runs,
                                         WorkspaceArchiveJobMapper jobs,
                                         ObjectMapper objectMapper) {
@@ -108,70 +119,139 @@ public class WorkspaceArchiveOrchestrator {
                     event.runId(), run.getStatus());
             return;
         }
-        String parentVersionId = readExt(run, "workspace_restore_parent_version_id");
+        String parentVersionId = jobs.findLatestSucceededVersionId(run.getId());
+        if (parentVersionId == null || parentVersionId.isBlank()) {
+            parentVersionId = readExt(run, "workspace_restore_parent_version_id");
+        }
         if (parentVersionId == null || parentVersionId.isBlank()) {
             parentVersionId = readExt(run, "workspace_restore_version_id");
         }
         String jobId = UUID.randomUUID().toString();
         jobs.insertFrozenSnapshot(jobId, run.getId(), run.getUserId(), run.getCompletedAt(),
                 run.getStatus().name(), blankToNull(parentVersionId));
-        persistIfConfigured(run);
+        WorkspaceArchiveJob job = jobs.findByRunAndCompletedAt(run.getId(), run.getCompletedAt());
+        if (job == null) {
+            return;
+        }
+        submitPersist(run, job);
+    }
+
+    @Scheduled(fixedDelayString = "${agent.workspace.archive.retry-ms:30000}",
+            initialDelayString = "${agent.workspace.archive.retry-initial-ms:15000}")
+    public void retryUnfinishedJobs() {
+        List<WorkspaceArchiveJob> pending = jobs.listRetryable(20);
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        for (WorkspaceArchiveJob job : pending) {
+            try {
+                AgentRun run = runs.findById(job.getRunId());
+                if (run == null) {
+                    continue;
+                }
+                persistIfConfigured(run, job);
+            } catch (RuntimeException failure) {
+                log.warn("归档补偿上传失败，保留待重试: runId={} completedAt={}",
+                        job.getRunId(), job.getCompletedAt(), failure);
+            }
+        }
+    }
+
+    private void submitPersist(AgentRun run, WorkspaceArchiveJob job) {
+        if (archiveExecutor == null) {
+            persistIfConfigured(run, job);
+            return;
+        }
+        archiveExecutor.execute(() -> {
+            try {
+                persistIfConfigured(run, job);
+            } catch (RuntimeException failure) {
+                log.warn("归档异步上传失败，保留待重试: runId={} completedAt={}",
+                        job.getRunId(), job.getCompletedAt(), failure);
+            }
+        });
     }
 
     void persistIfConfigured(AgentRun run) {
+        WorkspaceArchiveJob job = jobs.findByRunAndCompletedAt(run.getId(), run.getCompletedAt());
+        persistIfConfigured(run, job);
+    }
+
+    void persistIfConfigured(AgentRun run, WorkspaceArchiveJob job) {
+        if (run == null || job == null || job.getCompletedAt() == null) {
+            return;
+        }
+        if ("SUCCEEDED".equals(job.getStatus()) || "SKIPPED".equals(job.getStatus())) {
+            return;
+        }
         if (ossEndpoint.isBlank() || ossBucket.isBlank()
                 || ossAccessKeyId.isBlank() || ossAccessKeySecret.isBlank()) {
             log.info("对象存储尚未配置，归档快照已冻结、暂不上传: runId={}", run.getId());
             return;
         }
-        QueryWorkspaceResponse query = sandbox.queryWorkspace(
-                QueryWorkspaceRequest.newBuilder().setRunId(run.getId()).build());
+        if (!runs.isWorkspaceRetentionSettled(run.getId())) {
+            log.info("工作区责任尚未结清，归档保持待重试: runId={}", run.getId());
+            return;
+        }
+        OffsetDateTime frozenCompletedAt = job.getCompletedAt();
+        String terminalStatus = nvl(job.getTerminalStatus());
+        String parentVersionId = nvl(job.getParentVersionId());
+        QueryWorkspaceResponse query = LaneScopeGateway.call(run, () -> sandbox.queryWorkspace(
+                QueryWorkspaceRequest.newBuilder().setRunId(run.getId()).build()));
         if (query == null || !query.hasWorkspace()) {
-            jobs.markStatus(run.getId(), run.getCompletedAt(), "SKIPPED", null, null, "no-local-workspace");
+            jobs.markStatus(run.getId(), frozenCompletedAt, "SKIPPED", null, null, "no-local-workspace");
             return;
         }
         String workspaceId = query.getWorkspace().getWorkspaceId();
-        String objectKey = ossPrefix + "/" + run.getId() + "/" + run.getCompletedAt().toInstant()
+        String objectKey = ossPrefix + "/" + run.getId() + "/" + frozenCompletedAt.toInstant()
                 + ".tgz";
         WorkspaceArchiveOssKeys.requireAllowed(objectKey);
         Instant expiresAt = Instant.now().plusSeconds(effectiveSignedUrlTtlSeconds());
         String uploadUrl = WorkspaceArchiveOssSigner.sign(
                 WorkspaceArchiveOssSigner.Permission.PUT, ossEndpoint, ossBucket, objectKey,
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
-        String completedAt = run.getCompletedAt().withOffsetSameInstant(ZoneOffset.UTC).toString();
+        String completedAt = frozenCompletedAt.withOffsetSameInstant(ZoneOffset.UTC).toString();
         String idempotencyKey = run.getId() + ":" + completedAt;
-        PersistWorkspaceVersionResponse persisted = sandbox.persistWorkspaceVersion(
-                PersistWorkspaceVersionRequest.newBuilder()
-                        .setRunId(run.getId())
-                        .setWorkspaceId(workspaceId)
-                        .setWorkspaceGeneration(query.getWorkspace().getWorkspaceGeneration())
-                        .setParentVersionId(nvl(readExt(run, "workspace_restore_parent_version_id")))
-                        .setTerminalStatus(run.getStatus().name())
-                        .setIdempotencyKey(idempotencyKey)
-                        .setUploadUrl(uploadUrl)
-                        .setObjectKey(objectKey)
-                        .setCompletedAt(completedAt)
-                        .setUserId(nvl(run.getUserId()))
-                        .setLogicalWorkspaceId(nvl(readExt(run, "workspace_restore_logical_workspace_id")))
-                        .build());
-        if (persisted == null || persisted.hasErrorDetail() || !persisted.getError().isBlank()) {
-            jobs.markStatus(run.getId(), run.getCompletedAt(), "FAILED", null, objectKey,
+        PersistWorkspaceVersionResponse persisted = LaneScopeGateway.call(run, () ->
+                sandbox.persistWorkspaceVersion(
+                        PersistWorkspaceVersionRequest.newBuilder()
+                                .setRunId(run.getId())
+                                .setWorkspaceId(workspaceId)
+                                .setWorkspaceGeneration(query.getWorkspace().getWorkspaceGeneration())
+                                .setParentVersionId(parentVersionId)
+                                .setTerminalStatus(terminalStatus)
+                                .setIdempotencyKey(idempotencyKey)
+                                .setUploadUrl(uploadUrl)
+                                .setObjectKey(objectKey)
+                                .setCompletedAt(completedAt)
+                                .setUserId(nvl(run.getUserId()))
+                                .setLogicalWorkspaceId(nvl(readExt(run, "workspace_restore_logical_workspace_id")))
+                                .build()));
+        if (persisted == null || persisted.hasErrorDetail()) {
+            jobs.markStatus(run.getId(), frozenCompletedAt, "FAILED", null, objectKey,
                     persisted == null ? "empty-persist-response" : persisted.getError());
             return;
         }
         if ("BUSY".equals(persisted.getResult())) {
-            jobs.markStatus(run.getId(), run.getCompletedAt(), "PENDING", null, objectKey,
+            jobs.markStatus(run.getId(), frozenCompletedAt, "PENDING", null, objectKey,
+                    persisted.getError());
+            return;
+        }
+        if ("REJECTED".equals(persisted.getResult())
+                || (!persisted.getError().isBlank()
+                    && !"CREATED".equals(persisted.getResult())
+                    && !"EXISTING".equals(persisted.getResult()))) {
+            jobs.markStatus(run.getId(), frozenCompletedAt, "FAILED", null, objectKey,
                     persisted.getError());
             return;
         }
         WorkspaceVersion version = persisted.getVersion();
-        jobs.markStatus(run.getId(), run.getCompletedAt(),
-                "REJECTED".equals(persisted.getResult()) ? "FAILED" : "SUCCEEDED",
+        jobs.markStatus(run.getId(), frozenCompletedAt, "SUCCEEDED",
                 version.getVersionId().isBlank() ? null : version.getVersionId(),
                 version.getObjectKey().isBlank() ? objectKey : version.getObjectKey(),
                 persisted.getError());
         for (WorkspaceVersion stale : persisted.getStaleVersionsList()) {
-            pruneStale(stale);
+            pruneStale(run, stale);
         }
     }
 
@@ -186,10 +266,10 @@ public class WorkspaceArchiveOrchestrator {
         if (workspaceId != null && !workspaceId.isBlank()) {
             stale.setWorkspaceId(workspaceId);
         }
-        pruneStale(stale.build());
+        pruneStale(null, stale.build());
     }
 
-    private void pruneStale(WorkspaceVersion stale) {
+    private void pruneStale(AgentRun run, WorkspaceVersion stale) {
         if (stale.getObjectKey().isBlank() || stale.getVersionId().isBlank()) {
             return;
         }
@@ -216,12 +296,28 @@ public class WorkspaceArchiveOrchestrator {
         String deleteUrl = WorkspaceArchiveOssSigner.sign(
                 WorkspaceArchiveOssSigner.Permission.DELETE, ossEndpoint, ossBucket, stale.getObjectKey(),
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
-        sandbox.pruneWorkspaceVersions(PruneWorkspaceVersionsRequest.newBuilder()
+        PruneWorkspaceVersionsRequest request = PruneWorkspaceVersionsRequest.newBuilder()
                 .setWorkspaceId(pruneWorkspaceId)
                 .setVersionId(stale.getVersionId())
                 .setIdempotencyKey("prune:" + stale.getVersionId())
                 .setDeleteUrl(deleteUrl)
-                .build());
+                .build();
+        PruneWorkspaceVersionsResponse pruned = run == null
+                ? sandbox.pruneWorkspaceVersions(request)
+                : LaneScopeGateway.call(run, () -> sandbox.pruneWorkspaceVersions(request));
+        if (pruned == null || pruned.hasErrorDetail()) {
+            log.warn("淘汰过期版本未得到确认: versionId={} error={}",
+                    stale.getVersionId(), pruned == null ? "empty" : pruned.getError());
+            return;
+        }
+        if ("BUSY".equals(pruned.getOutcome())) {
+            log.info("淘汰过期版本忙碌，下次重试: versionId={}", stale.getVersionId());
+            return;
+        }
+        if ("REJECTED".equals(pruned.getOutcome()) && !pruned.getDeleted()) {
+            log.warn("淘汰过期版本被拒绝: versionId={} error={}",
+                    stale.getVersionId(), pruned.getError());
+        }
     }
 
     long effectiveSignedUrlTtlSeconds() {

@@ -14,6 +14,14 @@ public class SandboxRunWorkspaceDeletionCoordinator implements RunWorkspaceDelet
     private RunWorkspaceResourceGateway gateway;
 
     @Override
+    public boolean hasCreatedLocalWorkspace(String runId) {
+        if (gateway == null) {
+            throw new IllegalStateException("沙箱工作区删除接口暂不可用，Run 删除标记已保留，请稍后重试");
+        }
+        return gateway.hasCreatedLocalWorkspace(runId);
+    }
+
+    @Override
     public void sealFindAndDelete(List<String> runIds) {
         validateRunIds(runIds);
         if (gateway == null) {

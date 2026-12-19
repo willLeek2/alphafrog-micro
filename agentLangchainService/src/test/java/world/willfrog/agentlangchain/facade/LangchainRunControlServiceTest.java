@@ -139,14 +139,14 @@ class LangchainRunControlServiceTest {
         ReflectionTestUtils.setField(service, "familyDeletionService", family);
         when(readService.requireWritableRun("r1", "u1"))
                 .thenReturn(run(AgentRunStatus.COMPLETED));
-        when(family.beginDeletion("r1", "u1"))
-                .thenReturn(new AgentRunFamilyDeletionService.DeletionPlan(
-                        List.of("r1"), List.of("r1")));
+        when(family.snapshotDeletableFamily("r1", "u1"))
+                .thenReturn(List.of(run(AgentRunStatus.COMPLETED)));
+        when(family.needsWorkspaceLookup(any())).thenReturn(true);
 
         assertThrows(IllegalStateException.class, () -> service.deleteRun(
                 DeleteAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build()));
 
-        verify(family).beginDeletion("r1", "u1");
+        verify(family).snapshotDeletableFamily("r1", "u1");
         verify(family, never()).finishDeletionAfterResourcesConfirmed(anyString(), anyString(), anyList());
         verify(stateStore, never()).clear(anyString());
     }
@@ -157,16 +157,44 @@ class LangchainRunControlServiceTest {
         ReflectionTestUtils.setField(service, "familyDeletionService", family);
         when(readService.requireWritableRun("r1", "u1"))
                 .thenReturn(run(AgentRunStatus.COMPLETED));
-        when(family.beginDeletion("r1", "u1"))
-                .thenReturn(new AgentRunFamilyDeletionService.DeletionPlan(
-                        List.of("r1"), List.of()));
+        when(family.snapshotDeletableFamily("r1", "u1"))
+                .thenReturn(List.of(run(AgentRunStatus.COMPLETED)));
+        when(family.needsWorkspaceLookup(any())).thenReturn(false);
+        when(family.classify(any(), any()))
+                .thenReturn(new AgentRunFamilyDeletionService.DeletionClassification(
+                        List.of("r1"), List.of(), List.of("r1"), List.of()));
         when(family.finishDeletionAfterResourcesConfirmed("r1", "u1", List.of("r1")))
                 .thenReturn(List.of("r1"));
 
         service.deleteRun(DeleteAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
 
-        verify(family).beginDeletion("r1", "u1");
+        verify(family).snapshotDeletableFamily("r1", "u1");
+        verify(family).beginPhysicalDeletion("r1", "u1", List.of("r1"));
         verify(family).finishDeletionAfterResourcesConfirmed("r1", "u1", List.of("r1"));
+        verify(stateStore).clear("r1");
+    }
+
+    @Test
+    void unarchivedLocalWorkspaceIsHiddenWithoutSealOrPhysicalDelete() {
+        AgentRunFamilyDeletionService family = mock(AgentRunFamilyDeletionService.class);
+        RunWorkspaceDeletionCoordinator coordinator = mock(RunWorkspaceDeletionCoordinator.class);
+        ReflectionTestUtils.setField(service, "familyDeletionService", family);
+        ReflectionTestUtils.setField(service, "workspaceDeletionCoordinator", coordinator);
+        when(readService.requireWritableRun("r1", "u1"))
+                .thenReturn(run(AgentRunStatus.COMPLETED));
+        when(family.snapshotDeletableFamily("r1", "u1"))
+                .thenReturn(List.of(run(AgentRunStatus.COMPLETED)));
+        when(family.needsWorkspaceLookup(any())).thenReturn(true);
+        when(family.classify(any(), any()))
+                .thenReturn(new AgentRunFamilyDeletionService.DeletionClassification(
+                        List.of("r1"), List.of("r1"), List.of(), List.of()));
+
+        service.deleteRun(DeleteAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
+
+        verify(family).beginPhysicalDeletion("r1", "u1", List.of());
+        verify(coordinator, never()).sealFindAndDelete(any());
+        verify(family, never()).finishDeletionAfterResourcesConfirmed(anyString(), anyString(), anyList());
+        verify(family).hideUnarchivedRuns("u1", List.of("r1"));
         verify(stateStore).clear("r1");
     }
 

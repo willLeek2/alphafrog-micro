@@ -44,6 +44,9 @@ public interface AgentRunMapper {
     /** 终态且所有异步责任已结清的 Run 才能进入自动清理；数据库条件负责并发复核。 */
     int markWorkspaceCleanupStarted(@Param("id") String id);
 
+    /** 归档上传前确认等待组已空、沙箱异步任务未运行或停机已确认。 */
+    boolean isWorkspaceRetentionSettled(@Param("id") String id);
+
     /** 沙箱报告活跃时间变化后，只撤销尚未完成的自动清理标记。 */
     int clearWorkspaceCleanupStarted(@Param("id") String id);
 

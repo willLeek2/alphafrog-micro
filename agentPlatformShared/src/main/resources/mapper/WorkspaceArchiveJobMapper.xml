@@ -12,11 +12,53 @@
         ON CONFLICT (run_id, completed_at) DO NOTHING
     </insert>
 
+    <resultMap id="WorkspaceArchiveJobMap" type="world.willfrog.agent.platform.entity.WorkspaceArchiveJob">
+        <id property="jobId" column="job_id"/>
+        <result property="runId" column="run_id"/>
+        <result property="userId" column="user_id"/>
+        <result property="completedAt" column="completed_at"/>
+        <result property="terminalStatus" column="terminal_status"/>
+        <result property="parentVersionId" column="parent_version_id"/>
+        <result property="objectKey" column="object_key"/>
+        <result property="versionId" column="version_id"/>
+        <result property="status" column="status"/>
+        <result property="errorText" column="error_text"/>
+    </resultMap>
+
+    <sql id="jobColumns">
+        job_id, run_id, user_id, completed_at, terminal_status, parent_version_id,
+        object_key, version_id, status, error_text
+    </sql>
+
     <select id="hasSucceeded" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM alphafrog_agent_workspace_archive_job
              WHERE run_id = #{runId} AND status = 'SUCCEEDED'
         )
+    </select>
+
+    <select id="findByRunAndCompletedAt" resultMap="WorkspaceArchiveJobMap">
+        SELECT <include refid="jobColumns"/>
+          FROM alphafrog_agent_workspace_archive_job
+         WHERE run_id = #{runId} AND completed_at = #{completedAt}
+    </select>
+
+    <select id="findLatestSucceededVersionId" resultType="string">
+        SELECT version_id::text
+          FROM alphafrog_agent_workspace_archive_job
+         WHERE run_id = #{runId}
+           AND status = 'SUCCEEDED'
+           AND version_id IS NOT NULL
+         ORDER BY completed_at DESC, version_id DESC
+         LIMIT 1
+    </select>
+
+    <select id="listRetryable" resultMap="WorkspaceArchiveJobMap">
+        SELECT <include refid="jobColumns"/>
+          FROM alphafrog_agent_workspace_archive_job
+         WHERE status IN ('PENDING', 'FAILED')
+         ORDER BY updated_at ASC, job_id ASC
+         LIMIT #{limit}
     </select>
 
     <update id="markStatus">

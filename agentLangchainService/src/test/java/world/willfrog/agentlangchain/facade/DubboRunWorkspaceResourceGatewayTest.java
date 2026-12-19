@@ -152,6 +152,27 @@ class DubboRunWorkspaceResourceGatewayTest {
     }
 
     @Test
+    void hasCreatedLocalWorkspaceRequiresFoundWorkspaceAndLastActiveAt() {
+        when(sandbox.queryWorkspace(any())).thenReturn(QueryWorkspaceResponse.newBuilder()
+                .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
+                .setWorkspace(workspace("run-a", "active"))
+                .setLastActiveAt("2026-09-27T00:00:00Z")
+                .build());
+        assertTrue(gateway.hasCreatedLocalWorkspace("run-a"));
+
+        when(sandbox.queryWorkspace(any())).thenReturn(QueryWorkspaceResponse.newBuilder()
+                .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
+                .setWorkspace(workspace("run-a", "sealed"))
+                .build());
+        assertFalse(gateway.hasCreatedLocalWorkspace("run-a"));
+
+        when(sandbox.queryWorkspace(any())).thenReturn(QueryWorkspaceResponse.newBuilder()
+                .setOutcome(WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND)
+                .build());
+        assertFalse(gateway.hasCreatedLocalWorkspace("run-a"));
+    }
+
+    @Test
     void foreignRunIsRejectedBeforeSandboxCall() {
         when(runs.findById("run-a")).thenReturn(run("run-a", "other-deployment", "other-lane"));
         assertThrows(IllegalStateException.class, () -> gateway.sealRun("run-a"));

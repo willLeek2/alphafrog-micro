@@ -28,27 +28,80 @@ public class AgentRunFamilyDeletionService {
     private final ChildRunIntentStore children;
     private final WorkspaceArchiveJobMapper archiveJobs;
 
-    /** 全部 Run 先持久禁止新资源；只有明确冻结为关闭的 Run 可以跳过沙箱确认。 */
+    /** 锁住可删除的调用树并返回当前行，不写删除标记。 */
     @Transactional
-    public DeletionPlan beginDeletion(String rootRunId, String userId) {
-        List<AgentRun> family = lockDeletableFamily(rootRunId, userId);
-        List<String> workspaceRunIds = new ArrayList<>();
-        for (AgentRun run : family) {
-            if (runs.markDeletionStarted(run.getId(), userId) != 1) {
-                throw new IllegalStateException("无法持久标记待删除 Run：" + run.getId());
-            }
-            if (!workspaceExplicitlyDisabled(run)) {
-                workspaceRunIds.add(run.getId());
-            }
-        }
-        return new DeletionPlan(family.stream().map(AgentRun::getId).toList(), workspaceRunIds);
+    public List<AgentRun> snapshotDeletableFamily(String rootRunId, String userId) {
+        return lockDeletableFamily(rootRunId, userId);
     }
 
-    public record DeletionPlan(List<String> runIds, List<String> workspaceRunIds) {
-        public DeletionPlan {
+    /** 按归档结果与本地工作区存在性划分隐藏与物理删除。 */
+    public DeletionClassification classify(List<AgentRun> family, LocalWorkspaceProbe probe) {
+        List<String> hideRunIds = new ArrayList<>();
+        List<String> physicalRunIds = new ArrayList<>();
+        List<String> workspaceRunIds = new ArrayList<>();
+        for (AgentRun run : family) {
+            boolean archived = archiveJobs != null && archiveJobs.hasSucceeded(run.getId());
+            boolean disabled = workspaceExplicitlyDisabled(run);
+            if (!disabled && !archived && probe.hasCreatedLocalWorkspace(run.getId())) {
+                hideRunIds.add(run.getId());
+            } else {
+                physicalRunIds.add(run.getId());
+                if (!disabled) {
+                    workspaceRunIds.add(run.getId());
+                }
+            }
+        }
+        return new DeletionClassification(
+                family.stream().map(AgentRun::getId).toList(),
+                hideRunIds,
+                physicalRunIds,
+                workspaceRunIds);
+    }
+
+    public boolean needsWorkspaceLookup(AgentRun run) {
+        return !workspaceExplicitlyDisabled(run);
+    }
+
+    /** 只给将物理删除的 Run 写删除标记。隐藏路径不写 deletion_started_at。 */
+    @Transactional
+    public void beginPhysicalDeletion(String rootRunId, String userId, List<String> physicalRunIds) {
+        List<AgentRun> family = lockDeletableFamily(rootRunId, userId);
+        java.util.Set<String> allowed = family.stream().map(AgentRun::getId)
+                .collect(java.util.stream.Collectors.toSet());
+        for (String runId : physicalRunIds) {
+            if (!allowed.contains(runId)) {
+                throw new IllegalStateException("物理删除名单与当前调用树不一致：" + runId);
+            }
+            if (runs.markDeletionStarted(runId, userId) != 1) {
+                throw new IllegalStateException("无法持久标记待删除 Run：" + runId);
+            }
+        }
+    }
+
+    @Transactional
+    public void hideUnarchivedRuns(String userId, List<String> hideRunIds) {
+        for (String runId : hideRunIds) {
+            if (runs.hideUnarchived(runId, userId, "workspace-not-archived") != 1) {
+                throw new IllegalStateException("隐藏未归档 Run 时状态已变化：" + runId);
+            }
+        }
+    }
+
+    public record DeletionClassification(List<String> runIds,
+                                         List<String> hideRunIds,
+                                         List<String> physicalRunIds,
+                                         List<String> workspaceRunIds) {
+        public DeletionClassification {
             runIds = List.copyOf(runIds);
+            hideRunIds = List.copyOf(hideRunIds);
+            physicalRunIds = List.copyOf(physicalRunIds);
             workspaceRunIds = List.copyOf(workspaceRunIds);
         }
+    }
+
+    @FunctionalInterface
+    public interface LocalWorkspaceProbe {
+        boolean hasCreatedLocalWorkspace(String runId);
     }
 
     private static boolean workspaceExplicitlyDisabled(AgentRun run) {
@@ -67,32 +120,43 @@ public class AgentRunFamilyDeletionService {
         }
     }
 
-    /** 需要工作区确认的 Run 已经封口、查盘和删盘后，才允许物理删除整棵树。 */
+    /** 需要工作区确认的 Run 已经封口、查盘和删盘后，才允许物理删除这些行。 */
     @Transactional
     public List<String> finishDeletionAfterResourcesConfirmed(String rootRunId, String userId,
-                                                               List<String> confirmedRunIds) {
+                                                               List<String> physicalRunIds) {
         List<AgentRun> family = lockDeletableFamily(rootRunId, userId);
-        List<String> expected = family.stream().map(AgentRun::getId).toList();
-        if (confirmedRunIds == null || !confirmedRunIds.equals(expected)) {
+        java.util.Set<String> familyIds = family.stream().map(AgentRun::getId)
+                .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
+        java.util.Set<String> physical = physicalRunIds == null
+                ? java.util.Set.of()
+                : new java.util.LinkedHashSet<>(physicalRunIds);
+        if (!familyIds.containsAll(physical)) {
             throw new IllegalStateException("整棵调用树的删除计划与资源确认结果不一致");
         }
         for (AgentRun run : family) {
-            if (!runs.isDeletionStarted(run.getId())) {
-                throw new IllegalStateException("Run 的持久删除标记缺失：" + run.getId());
+            boolean marked = runs.isDeletionStarted(run.getId());
+            boolean expectedPhysical = physical.contains(run.getId());
+            if (marked != expectedPhysical) {
+                throw new IllegalStateException("Run 的持久删除标记与物理删除名单不一致：" + run.getId());
             }
         }
         // 子意图可能引用更深一层的子 Run：先删关系，再删 Run 主记录。
         runs.deleteChildIntentsByRoot(rootRunId);
-        List<String> deleted = new ArrayList<>(family.size());
+        List<String> deleted = new ArrayList<>(physical.size());
         for (int i = 0; i < family.size() - 1; i++) {
             AgentRun child = family.get(i);
+            if (!physical.contains(child.getId())) {
+                continue;
+            }
             finishOne(child, userId);
             deleted.add(child.getId());
         }
         runs.deleteEmptyTreeCapacityByRoot(rootRunId);
         AgentRun root = family.get(family.size() - 1);
-        finishOne(root, userId);
-        deleted.add(rootRunId);
+        if (physical.contains(root.getId())) {
+            finishOne(root, userId);
+            deleted.add(rootRunId);
+        }
         return List.copyOf(deleted);
     }
 
@@ -127,14 +191,6 @@ public class AgentRunFamilyDeletionService {
     }
 
     private void finishOne(AgentRun run, String userId) {
-        boolean keepLocalWorkspace = !workspaceExplicitlyDisabled(run)
-                && (archiveJobs == null || !archiveJobs.hasSucceeded(run.getId()));
-        if (keepLocalWorkspace) {
-            if (runs.hideUnarchived(run.getId(), userId, "workspace-not-archived") != 1) {
-                throw new IllegalStateException("隐藏未归档 Run 时状态已变化：" + run.getId());
-            }
-            return;
-        }
         if (runs.deleteMarkedByIdAndUser(run.getId(), userId) != 1) {
             throw new IllegalStateException("删除 Run 时状态已变化：" + run.getId());
         }

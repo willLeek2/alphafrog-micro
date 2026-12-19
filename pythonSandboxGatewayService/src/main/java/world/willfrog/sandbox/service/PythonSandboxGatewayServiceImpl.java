@@ -1365,7 +1365,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                     .build();
         }
         PersistWorkspaceVersionResponse.Builder result = PersistWorkspaceVersionResponse.newBuilder();
-        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result, Set.of("error", "errorDetail"));
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result);
         return result.build();
     }
 
@@ -1392,7 +1392,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                     .build();
         }
         RestoreWorkspaceVersionResponse.Builder result = RestoreWorkspaceVersionResponse.newBuilder();
-        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result, Set.of("error", "errorDetail"));
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result);
         return result.build();
     }
 
@@ -1413,7 +1413,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                     .build();
         }
         ListWorkspaceVersionsResponse.Builder result = ListWorkspaceVersionsResponse.newBuilder();
-        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result, Set.of("error", "errorDetail"));
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result);
         return result.build();
     }
 
@@ -1439,7 +1439,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                     .build();
         }
         PruneWorkspaceVersionsResponse.Builder result = PruneWorkspaceVersionsResponse.newBuilder();
-        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result, Set.of("error", "errorDetail"));
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result);
         return result.build();
     }
 

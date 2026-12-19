@@ -113,6 +113,7 @@ import world.willfrog.alphafrogmicro.frontend.service.agent.AgentRunResultCacheS
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentCreditGateway;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTracePartsService;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentTimelineMergeService;
+import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveWebService;
 
 import java.util.Optional;
 
@@ -156,6 +157,9 @@ public class AgentController {
     private final AgentTimelineMergeService timelineMergeService;
     private final ExperimentResultMetricAssembler experimentResultMetricAssembler;
     private final UserCapabilityResolver userCapabilityResolver;
+
+    @Autowired(required = false)
+    private WorkspaceArchiveWebService workspaceArchiveWebService;
 
     private AgentDubboService resolveService() {
         return agentDubboServiceLangchain;
@@ -400,6 +404,28 @@ public class AgentController {
             return handleRpcError(e, "查询 agent run");
         } catch (Exception e) {
             return handleError(e, "查询 agent run");
+        }
+    }
+
+    @GetMapping(AGENT_RUNS + "/{runId}/workspace-versions")
+    public ResponseWrapper<Map<String, Object>> listWorkspaceVersions(Authentication authentication,
+                                                                      @PathVariable("runId") String runId) {
+        AgentAuthSupport.AgentAuthContext caller = authSupport.resolve(authentication);
+        String userId = caller.userId();
+        if (userId == null) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
+        if (workspaceArchiveWebService == null) {
+            return ResponseWrapper.error(ResponseCode.SERVICE_UNAVAILABLE, "工作区归档查询暂不可用");
+        }
+        try {
+            Map<String, Object> payload = workspaceArchiveWebService.listForUser(userId, runId);
+            if (payload == null) {
+                return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, "run 不存在");
+            }
+            return ResponseWrapper.success(payload);
+        } catch (Exception e) {
+            return handleError(e, "查询工作区归档版本");
         }
     }
 

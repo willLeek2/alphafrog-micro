@@ -128,16 +128,27 @@ public class LangchainRunControlService {
         if (familyDeletionService == null) {
             throw new IllegalStateException("调用树删除服务不可用");
         }
-        AgentRunFamilyDeletionService.DeletionPlan deletion =
-                familyDeletionService.beginDeletion(run.getId(), run.getUserId());
+        List<AgentRun> family = familyDeletionService.snapshotDeletableFamily(run.getId(), run.getUserId());
+        boolean needsLookup = family.stream().anyMatch(familyDeletionService::needsWorkspaceLookup);
+        if (needsLookup && workspaceDeletionCoordinator == null) {
+            throw new IllegalStateException("沙箱工作区删除协调服务暂不可用，请稍后重试");
+        }
+        AgentRunFamilyDeletionService.LocalWorkspaceProbe probe = needsLookup
+                ? workspaceDeletionCoordinator::hasCreatedLocalWorkspace
+                : ignored -> false;
+        AgentRunFamilyDeletionService.DeletionClassification deletion =
+                familyDeletionService.classify(family, probe);
+        familyDeletionService.beginPhysicalDeletion(
+                run.getId(), run.getUserId(), deletion.physicalRunIds());
         if (!deletion.workspaceRunIds().isEmpty()) {
-            if (workspaceDeletionCoordinator == null) {
-                throw new IllegalStateException("沙箱工作区删除协调服务暂不可用，请稍后重试");
-            }
             workspaceDeletionCoordinator.sealFindAndDelete(deletion.workspaceRunIds());
         }
-        for (String deletedRunId : familyDeletionService.finishDeletionAfterResourcesConfirmed(
-                run.getId(), run.getUserId(), deletion.runIds())) {
+        if (!deletion.physicalRunIds().isEmpty()) {
+            familyDeletionService.finishDeletionAfterResourcesConfirmed(
+                    run.getId(), run.getUserId(), deletion.physicalRunIds());
+        }
+        familyDeletionService.hideUnarchivedRuns(run.getUserId(), deletion.hideRunIds());
+        for (String deletedRunId : deletion.runIds()) {
             stateStore.clear(deletedRunId);
         }
         return AgentEmpty.newBuilder().build();

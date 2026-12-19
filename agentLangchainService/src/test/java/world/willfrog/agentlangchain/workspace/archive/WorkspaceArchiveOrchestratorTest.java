@@ -1,17 +1,35 @@
 package world.willfrog.agentlangchain.workspace.archive;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.entity.WorkspaceArchiveJob;
 import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.alphafrogmicro.common.lane.LaneContext;
+import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionRequest;
+import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.PruneWorkspaceVersionsRequest;
+import world.willfrog.alphafrogmicro.sandbox.idl.PruneWorkspaceVersionsResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
+import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceRequest;
+import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceInfo;
+import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceVersion;
 
 import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -21,8 +39,21 @@ class WorkspaceArchiveOrchestratorTest {
 
     private final AgentRunMapper runs = mock(AgentRunMapper.class);
     private final WorkspaceArchiveJobMapper jobs = mock(WorkspaceArchiveJobMapper.class);
+    private final PythonSandboxService sandbox = mock(PythonSandboxService.class);
     private final WorkspaceArchiveOrchestrator orchestrator =
             new WorkspaceArchiveOrchestrator(runs, jobs, new ObjectMapper());
+
+    @BeforeEach
+    void bindSandbox() {
+        ReflectionTestUtils.setField(orchestrator, "sandbox", sandbox);
+        ReflectionTestUtils.setField(orchestrator, "ossEndpoint",
+                "https://oss-cn-beijing-internal.aliyuncs.com");
+        ReflectionTestUtils.setField(orchestrator, "ossBucket", "alphafrog-v3-prod");
+        ReflectionTestUtils.setField(orchestrator, "ossAccessKeyId", "id");
+        ReflectionTestUtils.setField(orchestrator, "ossAccessKeySecret", "secret");
+        ReflectionTestUtils.setField(orchestrator, "ossPrefix", "alphafrog-sandbox-v1");
+        LaneContext.restore(null);
+    }
 
     @Test
     void skipsConservativeExpiredEvent() {
@@ -51,6 +82,27 @@ class WorkspaceArchiveOrchestratorTest {
     }
 
     @Test
+    void followUpParentIsPreviousGeneratedVersion() {
+        AgentRun run = new AgentRun();
+        run.setId("run-1");
+        run.setUserId("user-1");
+        run.setStatus(AgentRunStatus.COMPLETED);
+        run.setCompletedAt(OffsetDateTime.parse("2026-12-19T13:00:00Z"));
+        run.setExt("{\"workspace_restore_parent_version_id\":\"11111111-1111-1111-1111-111111111111\"}");
+        when(runs.findById("run-1")).thenReturn(run);
+        when(jobs.findLatestSucceededVersionId("run-1"))
+                .thenReturn("22222222-2222-2222-2222-222222222222");
+
+        orchestrator.onRunFinalized(new AgentRunFinalizedEvent("run-1", 1L, "COMPLETED", false));
+
+        verify(jobs).insertFrozenSnapshot(anyString(), org.mockito.ArgumentMatchers.eq("run-1"),
+                org.mockito.ArgumentMatchers.eq("user-1"),
+                org.mockito.ArgumentMatchers.eq(run.getCompletedAt()),
+                org.mockito.ArgumentMatchers.eq("COMPLETED"),
+                org.mockito.ArgumentMatchers.eq("22222222-2222-2222-2222-222222222222"));
+    }
+
+    @Test
     void skipsWhenFollowUpClearedCompletedAt() {
         AgentRun run = new AgentRun();
         run.setId("run-1");
@@ -61,5 +113,114 @@ class WorkspaceArchiveOrchestratorTest {
         orchestrator.onRunFinalized(new AgentRunFinalizedEvent("run-1", 1L, "COMPLETED", false));
 
         verify(jobs, never()).insertFrozenSnapshot(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void leavesPendingWhenWorkspaceRetentionNotSettled() {
+        AgentRun run = persistRun();
+        WorkspaceArchiveJob job = frozenJob();
+        when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(false);
+
+        orchestrator.persistIfConfigured(run, job);
+
+        verify(sandbox, never()).queryWorkspace(any());
+        verify(sandbox, never()).persistWorkspaceVersion(any());
+        verify(jobs, never()).markStatus(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void persistReadsFrozenSnapshotAndPrunesStaleWorkspaceIdentity() {
+        AgentRun run = persistRun();
+        run.setCompletedAt(OffsetDateTime.parse("2026-12-19T18:00:00Z"));
+        run.setExt("{\"workspace_restore_parent_version_id\":\"11111111-1111-1111-1111-111111111111\"}");
+        WorkspaceArchiveJob job = frozenJob();
+        AtomicReference<String> persistLane = new AtomicReference<>();
+        when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(true);
+        when(sandbox.queryWorkspace(any(QueryWorkspaceRequest.class))).thenReturn(
+                QueryWorkspaceResponse.newBuilder()
+                        .setWorkspace(WorkspaceInfo.newBuilder()
+                                .setWorkspaceId("workspace-new")
+                                .setWorkspaceGeneration("gen-new")
+                                .setOwnedByRunId("run-1")
+                                .setStatus("sealed")
+                                .build())
+                        .build());
+        when(sandbox.persistWorkspaceVersion(any())).thenAnswer(invocation -> {
+            persistLane.set(LaneContext.trafficScopeId());
+            return PersistWorkspaceVersionResponse.newBuilder()
+                    .setResult("CREATED")
+                    .setVersion(WorkspaceVersion.newBuilder()
+                            .setVersionId("33333333-3333-3333-3333-333333333333")
+                            .setObjectKey("alphafrog-sandbox-v1/run-1/v.tgz")
+                            .build())
+                    .addStaleVersions(WorkspaceVersion.newBuilder()
+                            .setVersionId("44444444-4444-4444-4444-444444444444")
+                            .setWorkspaceId("workspace-stale")
+                            .setLogicalWorkspaceId("logical-stale")
+                            .setObjectKey("alphafrog-sandbox-v1/old/v.tgz")
+                            .build())
+                    .build();
+        });
+        when(sandbox.pruneWorkspaceVersions(any())).thenReturn(
+                PruneWorkspaceVersionsResponse.newBuilder()
+                        .setDeleted(true)
+                        .setOutcome("DELETED")
+                        .build());
+
+        orchestrator.persistIfConfigured(run, job);
+
+        ArgumentCaptor<PersistWorkspaceVersionRequest> persistCaptor =
+                ArgumentCaptor.forClass(PersistWorkspaceVersionRequest.class);
+        verify(sandbox).persistWorkspaceVersion(persistCaptor.capture());
+        PersistWorkspaceVersionRequest persist = persistCaptor.getValue();
+        assertEquals(job.getCompletedAt(), OffsetDateTime.parse(persist.getCompletedAt()));
+        assertEquals("COMPLETED", persist.getTerminalStatus());
+        assertEquals("22222222-2222-2222-2222-222222222222", persist.getParentVersionId());
+        assertEquals("saved-lane", persistLane.get());
+
+        ArgumentCaptor<PruneWorkspaceVersionsRequest> pruneCaptor =
+                ArgumentCaptor.forClass(PruneWorkspaceVersionsRequest.class);
+        verify(sandbox).pruneWorkspaceVersions(pruneCaptor.capture());
+        assertEquals("workspace-stale", pruneCaptor.getValue().getWorkspaceId());
+        assertEquals("44444444-4444-4444-4444-444444444444", pruneCaptor.getValue().getVersionId());
+        verify(jobs).markStatus(eq("run-1"), eq(job.getCompletedAt()), eq("SUCCEEDED"),
+                eq("33333333-3333-3333-3333-333333333333"),
+                eq("alphafrog-sandbox-v1/run-1/v.tgz"), any());
+    }
+
+    @Test
+    void retryUnfinishedJobsReplaysPendingRows() {
+        WorkspaceArchiveJob job = frozenJob();
+        AgentRun run = persistRun();
+        when(jobs.listRetryable(20)).thenReturn(List.of(job));
+        when(runs.findById("run-1")).thenReturn(run);
+        when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(false);
+
+        orchestrator.retryUnfinishedJobs();
+
+        verify(runs).isWorkspaceRetentionSettled("run-1");
+        verify(sandbox, never()).persistWorkspaceVersion(any());
+    }
+
+    private static AgentRun persistRun() {
+        AgentRun run = new AgentRun();
+        run.setId("run-1");
+        run.setUserId("user-1");
+        run.setLaneTag("saved-lane");
+        run.setStatus(AgentRunStatus.COMPLETED);
+        run.setCompletedAt(OffsetDateTime.parse("2026-12-19T12:00:00Z"));
+        return run;
+    }
+
+    private static WorkspaceArchiveJob frozenJob() {
+        WorkspaceArchiveJob job = new WorkspaceArchiveJob();
+        job.setJobId("job-1");
+        job.setRunId("run-1");
+        job.setUserId("user-1");
+        job.setCompletedAt(OffsetDateTime.parse("2026-12-19T12:00:00Z"));
+        job.setTerminalStatus("COMPLETED");
+        job.setParentVersionId("22222222-2222-2222-2222-222222222222");
+        job.setStatus("PENDING");
+        return job;
     }
 }

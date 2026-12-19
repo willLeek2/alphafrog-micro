@@ -9,8 +9,16 @@ import lombok.Data;
 public class WorkspaceArchiveVersion {
     private String versionId;
     private String logicalWorkspaceId;
+    private String workspaceId;
+    private String runId;
     private String userId;
+    private String parentVersionId;
     private String objectKey;
     private String archiveSha256;
+    private Long archiveSizeBytes;
+    private Integer fileCount;
     private String status;
+    private String terminalStatus;
+    private String rejectReason;
+    private java.time.OffsetDateTime createdAt;
 }

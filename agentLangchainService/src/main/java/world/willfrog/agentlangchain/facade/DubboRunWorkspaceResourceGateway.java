@@ -113,6 +113,19 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
     }
 
     @Override
+    public boolean hasCreatedLocalWorkspace(String runId) {
+        AgentRun run = requireRun(runId);
+        QueryWorkspaceResponse response = LaneScopeGateway.call(run, () -> sandbox.queryWorkspace(
+                QueryWorkspaceRequest.newBuilder().setRunId(runId).build()));
+        if (response == null || response.hasErrorDetail()) {
+            throw unconfirmed(runId, "查询");
+        }
+        return response.getOutcome() == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND
+                && response.hasWorkspace()
+                && response.hasLastActiveAt();
+    }
+
+    @Override
     public void deleteWorkspace(String runId, String workspaceId, String idempotencyKey) {
         AgentRun run = requireRun(runId);
         String safeWorkspaceId = requireText(workspaceId, "workspaceId");
