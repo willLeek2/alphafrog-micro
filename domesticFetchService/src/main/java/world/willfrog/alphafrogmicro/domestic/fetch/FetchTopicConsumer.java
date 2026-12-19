@@ -13,6 +13,7 @@ import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.stereotype.Service;
 import com.alibaba.ttl.threadpool.TtlExecutors;
 import org.springframework.beans.factory.annotation.Value;
+import world.willfrog.alphafrogmicro.common.lane.LaneQueueNames;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.DomesticFetchRabbitConfig;
 import world.willfrog.alphafrogmicro.domestic.fetch.rag.RagAnnouncementFetchJob;
@@ -1771,16 +1772,19 @@ public class FetchTopicConsumer {
 
     /** 通过 RabbitMQ 发送任务/尝试事件（started/result）到结果交换机。 */
     private void sendResultPayload(String taskUuid, JSONObject payload) {
+        // 结果交换机保持共用；结果路由键与任务队列一样按流量范围隔离，避免候选泳道的结果被主实例旧消费者抢走。
+        String routingKey = LaneQueueNames.qualify(
+                DomesticFetchRabbitConfig.FETCH_RESULT_ROUTING_KEY, trafficScopeId);
         try {
             if (log.isDebugEnabled()) {
                 log.debug("Sending fetch task message exchange={} routingKey={} payload={}",
                         DomesticFetchRabbitConfig.FETCH_RESULT_EXCHANGE,
-                        DomesticFetchRabbitConfig.FETCH_RESULT_ROUTING_KEY,
+                        routingKey,
                         payload.toJSONString());
             }
             rabbitTemplate.convertAndSend(
                     DomesticFetchRabbitConfig.FETCH_RESULT_EXCHANGE,
-                    DomesticFetchRabbitConfig.FETCH_RESULT_ROUTING_KEY,
+                    routingKey,
                     payload.toJSONString());
         } catch (Exception e) {
             log.error("Failed to send fetch task result for {}", taskUuid, e);

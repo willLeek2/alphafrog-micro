@@ -12,7 +12,8 @@ import world.willfrog.alphafrogmicro.frontend.config.TaskProducerRabbitConfig;
 import world.willfrog.alphafrogmicro.frontend.service.FetchControlService;
 
 /**
- * 抓取结果消息监听器（队列 {@code fetch.result.queue.frontend}）。
+ * 抓取结果消息监听器（队列名由 {@link TaskProducerRabbitConfig#fetchResultQueueName()} 按流量范围隔离，
+ * 基础队列名为 {@code fetch.result.queue.frontend}）。
  *
  * <p>v1.7 起本类只做两件事：解析 JSON、交给 {@link FetchControlService#recordAttemptResult} 处理所有
  * 数据库/内存状态流转（带 attempt_uuid 的新结果消息、event=started 开始事件、不带 attempt_uuid 的旧 v1
@@ -30,7 +31,7 @@ public class FetchTaskStatusListener {
 
     private final FetchControlService fetchControlService;
 
-    @RabbitListener(queues = TaskProducerRabbitConfig.FETCH_RESULT_QUEUE)
+    @RabbitListener(queues = "#{@taskProducerRabbitConfig.fetchResultQueueName()}")
     public void listenFetchTaskStatus(String message,
                                       Channel channel,
                                       @Header(AmqpHeaders.DELIVERY_TAG) long tag) {
