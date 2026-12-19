@@ -97,6 +97,9 @@ alphafrog:
         - data-id: ${AF_CONFIG_NACOS_SEARCH_LLM_DATA_ID:search-llm.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_EXTERNAL_INFO_SEARCH_LLM_CONFIG_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_ADMIN_FETCH_DATA_ID:admin-fetch.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_ADMIN_FETCH_CONFIG_FILE:}
   rag:
     feature-enabled: ${AF_RAG_FEATURE_ENABLED:false}
     allowlist-user-ids: ${AF_RAG_ALLOWLIST_USER_IDS:}

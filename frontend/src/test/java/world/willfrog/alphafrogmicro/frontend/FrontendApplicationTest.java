@@ -26,6 +26,7 @@ import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityPro
                 "alphafrog.config.nacos.enabled=false",
                 "spring.rabbitmq.listener.simple.auto-startup=false",
                 "spring.rabbitmq.listener.direct.auto-startup=false",
+                "alphafrog.fetch-control.scheduling.enabled=false",
                 "spring.data.redis.host=127.0.0.1",
                 "spring.data.redis.port=6379",
                 "spring.data.redis.password=Excited1s",

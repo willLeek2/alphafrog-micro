@@ -6,6 +6,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import world.willfrog.alphafrogmicro.domestic.fetch.FetchLimitGuard;
+import world.willfrog.alphafrogmicro.domestic.fetch.FetchTaskContext;
+import world.willfrog.alphafrogmicro.domestic.fetch.FetchUpstreamError;
+import world.willfrog.alphafrogmicro.domestic.fetch.LimitExceededException;
+import world.willfrog.alphafrogmicro.domestic.fetch.TaskCancelledException;
+import world.willfrog.alphafrogmicro.domestic.fetch.UpstreamRequestFailedException;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.FetchJobsConfig;
 import world.willfrog.alphafrogmicro.market.persistence.dao.offexchange.usfund.UsFundInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.offexchange.usfund.UsFundNavDao;
@@ -157,10 +163,12 @@ public class TiingoUsMarketFetchJob {
         synchronized (runLock) {
             if (!settings.hasToken()) {
                 log.warn("TIINGO_TOKEN 为空，跳过 tiingo_us_window1");
+                failOnMissingToken();
                 return 0;
             }
             Instant deadline = TiingoWindowDeadlines.hardStop(clock, TiingoWindow.WINDOW1);
             retryPolicy.clearDeferred();
+            FetchLimitGuard.checkpoint();
             int written = 0;
             try {
                 List<TiingoTickerUniverse.TickerRow> parsed = downloadUniverse(deadline);
@@ -179,6 +187,7 @@ public class TiingoUsMarketFetchJob {
                 LocalDate today = nyToday();
                 boolean requireActive = params.tsCode() == null || params.tsCode().isBlank();
                 for (TiingoTickerUniverse.TickerRow row : stocks) {
+                    FetchLimitGuard.checkpoint();
                     if (!params.matches(row.tsCode())) {
                         continue;
                     }
@@ -192,11 +201,21 @@ public class TiingoUsMarketFetchJob {
                     written += fetchStockDaily(row, params, deadline);
                 }
                 written += fillMissingNames(params, deadline);
+                failIfUpstreamError("Tiingo 窗口一");
                 return written;
+            } catch (TaskCancelledException | LimitExceededException e) {
+                throw e;
             } catch (TiingoQuotaExhaustedException e) {
                 log.info("Tiingo 窗口一因额度或硬停结束: {}", e.getMessage());
+                failIfUpstreamError("Tiingo 窗口一");
                 return written;
             } catch (RuntimeException e) {
+                if (FetchTaskContext.current() != null) {
+                    if (e instanceof UpstreamRequestFailedException up) {
+                        throw up;
+                    }
+                    throw new UpstreamRequestFailedException("Tiingo 窗口一执行失败: " + e.getMessage(), e);
+                }
                 log.warn("Tiingo 窗口一解析或调用异常，已写入部分保留: {}", e.getMessage());
                 return written;
             } finally {
@@ -211,10 +230,12 @@ public class TiingoUsMarketFetchJob {
         synchronized (runLock) {
             if (!settings.hasToken()) {
                 log.warn("TIINGO_TOKEN 为空，跳过 tiingo_us_window2");
+                failOnMissingToken();
                 return 0;
             }
             Instant deadline = TiingoWindowDeadlines.hardStop(clock, TiingoWindow.WINDOW2);
             retryPolicy.clearDeferred();
+            FetchLimitGuard.checkpoint();
             probe.retryIfDisabled();
             int written = 0;
             int fundWritten = 0;
@@ -233,11 +254,21 @@ public class TiingoUsMarketFetchJob {
                 } else {
                     log.info("公司行为接口本轮不可用，跳过 corporate-actions");
                 }
+                failIfUpstreamError("Tiingo 窗口二");
                 return written;
+            } catch (TaskCancelledException | LimitExceededException e) {
+                throw e;
             } catch (TiingoQuotaExhaustedException e) {
                 log.info("Tiingo 窗口二因额度或硬停结束: {}", e.getMessage());
+                failIfUpstreamError("Tiingo 窗口二");
                 return written;
             } catch (RuntimeException e) {
+                if (FetchTaskContext.current() != null) {
+                    if (e instanceof UpstreamRequestFailedException up) {
+                        throw up;
+                    }
+                    throw new UpstreamRequestFailedException("Tiingo 窗口二执行失败: " + e.getMessage(), e);
+                }
                 log.warn("Tiingo 窗口二解析或调用异常，已写入部分保留: {}", e.getMessage());
                 return written;
             } finally {
@@ -245,6 +276,28 @@ public class TiingoUsMarketFetchJob {
                     indexSyncClient.triggerUsFundsAsync();
                 }
             }
+        }
+    }
+
+    /** 队列任务里缺少 Tiingo token 属于本地配置错误，必须上报失败而不是静默成功 0 条。 */
+    private void failOnMissingToken() {
+        FetchTaskContext ctx = FetchTaskContext.current();
+        if (ctx == null) {
+            return;
+        }
+        ctx.recordUpstreamError(new FetchUpstreamError(FetchUpstreamError.Kind.CONFIG_MISSING_TOKEN,
+                TiingoClient.DATA_SOURCE, "tiingo", null, "Tiingo token 未配置", null, null,
+                "tiingo", System.currentTimeMillis()));
+        throw new UpstreamRequestFailedException("Tiingo token 未配置");
+    }
+
+    /** 队列任务上下文里，若客户端记录了上游错误（如 401/403），在窗口结束前按失败上报。 */
+    private void failIfUpstreamError(String label) {
+        FetchTaskContext ctx = FetchTaskContext.current();
+        if (ctx != null && ctx.hasUpstreamError()) {
+            String message = ctx.getLastUpstreamError().getUpstreamErrorMessage();
+            throw new UpstreamRequestFailedException(label + " 收到上游错误: "
+                    + (message == null ? ctx.getLastUpstreamError().getKind() : message));
         }
     }
 
@@ -262,6 +315,7 @@ public class TiingoUsMarketFetchJob {
         int count = 0;
         LocalDate today = nyToday();
         for (TiingoTickerUniverse.TickerRow row : stocks) {
+            FetchLimitGuard.checkpoint();
             UsStockInfo info = new UsStockInfo();
             info.setTsCode(row.tsCode());
             info.setTicker(row.ticker());
@@ -277,6 +331,7 @@ public class TiingoUsMarketFetchJob {
             info.setIsActive(TiingoTickerUniverse.isActiveEndDate(row.endDate(), today));
             usStockInfoDao.upsert(info);
             count++;
+            FetchLimitGuard.addItems(1);
         }
         return count;
     }
@@ -285,6 +340,7 @@ public class TiingoUsMarketFetchJob {
         int count = 0;
         LocalDate today = nyToday();
         for (TiingoTickerUniverse.TickerRow row : funds) {
+            FetchLimitGuard.checkpoint();
             UsFundInfo info = new UsFundInfo();
             info.setTsCode(row.tsCode());
             info.setTicker(row.ticker());
@@ -300,6 +356,7 @@ public class TiingoUsMarketFetchJob {
             info.setIsActive(TiingoTickerUniverse.isActiveEndDate(row.endDate(), today));
             usFundInfoDao.upsert(info);
             count++;
+            FetchLimitGuard.addItems(1);
         }
         return count;
     }
@@ -313,6 +370,7 @@ public class TiingoUsMarketFetchJob {
         LocalDate cursor = lastCompleted;
         for (TiingoBackfillPlanner.DateSegment segment :
                 TiingoBackfillPlanner.remainingSegments(start, end, lastCompleted)) {
+            FetchLimitGuard.checkpoint();
             if (!rateLimiter.hasBudget(deadline)) {
                 break;
             }
@@ -350,6 +408,7 @@ public class TiingoUsMarketFetchJob {
                 tradeCalendarDao.upsertTradeCalendar(row);
                 count++;
             }
+            FetchLimitGuard.addItems(rows.size());
             cursorStore.saveSpyCalendar(writeEnd);
             cursor = writeEnd;
             if (writeEnd.isBefore(segment.end())) {
@@ -374,11 +433,13 @@ public class TiingoUsMarketFetchJob {
         LocalDate lastCompleted = cursorStore.getDailyDate(tsCode).orElse(null);
         for (TiingoBackfillPlanner.DateSegment segment :
                 TiingoBackfillPlanner.remainingSegments(historyStart, end, lastCompleted)) {
+            FetchLimitGuard.checkpoint();
             if (!rateLimiter.hasBudget(deadline)) {
                 break;
             }
             int stored = storeStockSegment(ticker, tsCode, segment.start(), segment.end(), deadline, true);
             count += stored;
+            FetchLimitGuard.addItems(stored);
             if (retryPolicy.isDeferred(ticker)) {
                 break;
             }
@@ -431,6 +492,7 @@ public class TiingoUsMarketFetchJob {
         }
         List<UsStockInfo> missingStocks = usStockInfoDao.listActiveMissingName(remaining);
         for (UsStockInfo info : missingStocks) {
+            FetchLimitGuard.checkpoint();
             if (!rateLimiter.hasBudget(deadline)) {
                 break;
             }
@@ -459,6 +521,7 @@ public class TiingoUsMarketFetchJob {
             usStockInfoDao.upsert(info);
             cursorStore.saveMeta(info.getTsCode(), nyToday());
             count++;
+            FetchLimitGuard.addItems(1);
         }
         remaining = rateLimiter.remainingDayRequests();
         if (remaining <= 0 || !rateLimiter.hasBudget(deadline)) {
@@ -466,6 +529,7 @@ public class TiingoUsMarketFetchJob {
         }
         List<UsFundInfo> missingFunds = usFundInfoDao.listActiveMissingName(remaining);
         for (UsFundInfo info : missingFunds) {
+            FetchLimitGuard.checkpoint();
             if (!rateLimiter.hasBudget(deadline)) {
                 break;
             }
@@ -494,6 +558,7 @@ public class TiingoUsMarketFetchJob {
             usFundInfoDao.upsert(info);
             cursorStore.saveMeta(info.getTsCode(), nyToday());
             count++;
+            FetchLimitGuard.addItems(1);
         }
         return count;
     }
@@ -503,12 +568,14 @@ public class TiingoUsMarketFetchJob {
         int offset = 0;
         int limit = 500;
         while (true) {
+            FetchLimitGuard.checkpoint();
             List<UsFundInfo> batch = usFundInfoDao.getAll(offset, limit);
             if (batch == null || batch.isEmpty()) {
                 break;
             }
             boolean requireActive = params.tsCode() == null || params.tsCode().isBlank();
             for (UsFundInfo info : batch) {
+                FetchLimitGuard.checkpoint();
                 if (requireActive && info.getIsActive() != null && !info.getIsActive()) {
                     continue;
                 }
@@ -541,13 +608,16 @@ public class TiingoUsMarketFetchJob {
         LocalDate lastCompleted = cursorStore.getNavDate(tsCode).orElse(null);
         for (TiingoBackfillPlanner.DateSegment segment :
                 TiingoBackfillPlanner.remainingSegments(historyStart, end, lastCompleted)) {
+            FetchLimitGuard.checkpoint();
             if (!rateLimiter.hasBudget(deadline)) {
                 break;
             }
             if (retryPolicy.isDeferred(deferredKey)) {
                 break;
             }
-            count += storeFundNavSegment(ticker, tsCode, segment.start(), segment.end(), deadline, true, fundCutoff);
+            int stored = storeFundNavSegment(ticker, tsCode, segment.start(), segment.end(), deadline, true, fundCutoff);
+            count += stored;
+            FetchLimitGuard.addItems(stored);
             if (retryPolicy.isDeferred(deferredKey)) {
                 break;
             }
@@ -593,6 +663,7 @@ public class TiingoUsMarketFetchJob {
         int count = 0;
         LocalDate end = params.endDate() != null ? params.endDate() : lastClosedUtcDate();
         for (String raw : settings.fxTickers()) {
+            FetchLimitGuard.checkpoint();
             String tsCode = TiingoTsCodeNormalizer.normalizeFx(raw);
             String ticker = TiingoTsCodeNormalizer.toTiingoFxTicker(tsCode);
             if (params.tsCode() != null && !params.matches(tsCode) && !params.tsCode().equalsIgnoreCase(ticker)) {
@@ -606,13 +677,16 @@ public class TiingoUsMarketFetchJob {
             LocalDate lastCompleted = cursorStore.getDailyDate(tsCode).orElse(null);
             for (TiingoBackfillPlanner.DateSegment segment :
                     TiingoBackfillPlanner.remainingSegments(historyStart, end, lastCompleted)) {
+                FetchLimitGuard.checkpoint();
                 if (!rateLimiter.hasBudget(deadline)) {
                     break;
                 }
                 if (retryPolicy.isDeferred(deferredKey)) {
                     break;
                 }
-                count += storeFx(ticker, tsCode, segment.start(), segment.end(), deadline, true);
+                int stored = storeFx(ticker, tsCode, segment.start(), segment.end(), deadline, true);
+                count += stored;
+                FetchLimitGuard.addItems(stored);
             }
         }
         return count;
@@ -654,6 +728,7 @@ public class TiingoUsMarketFetchJob {
         int count = 0;
         LocalDate end = params.endDate() != null ? params.endDate() : lastClosedUtcDate();
         for (String raw : settings.cryptoTickers()) {
+            FetchLimitGuard.checkpoint();
             String tsCode = TiingoTsCodeNormalizer.normalizeCrypto(raw);
             String ticker = TiingoTsCodeNormalizer.toTiingoCryptoTicker(tsCode);
             if (params.tsCode() != null && !params.matches(tsCode) && !params.tsCode().equalsIgnoreCase(ticker)) {
@@ -667,13 +742,16 @@ public class TiingoUsMarketFetchJob {
             LocalDate lastCompleted = cursorStore.getDailyDate(tsCode).orElse(null);
             for (TiingoBackfillPlanner.DateSegment segment :
                     TiingoBackfillPlanner.remainingSegments(historyStart, end, lastCompleted)) {
+                FetchLimitGuard.checkpoint();
                 if (!rateLimiter.hasBudget(deadline)) {
                     break;
                 }
                 if (retryPolicy.isDeferred(deferredKey)) {
                     break;
                 }
-                count += storeCrypto(ticker, tsCode, segment.start(), segment.end(), deadline, true);
+                int stored = storeCrypto(ticker, tsCode, segment.start(), segment.end(), deadline, true);
+                count += stored;
+                FetchLimitGuard.addItems(stored);
             }
         }
         return count;
@@ -733,6 +811,7 @@ public class TiingoUsMarketFetchJob {
         int count = 0;
         int nextOffset = offset;
         for (int page = 0; page < NEWS_MAX_PAGES; page++) {
+            FetchLimitGuard.checkpoint();
             if (!rateLimiter.hasBudget(deadline)) {
                 allOk = false;
                 break;
@@ -768,6 +847,7 @@ public class TiingoUsMarketFetchJob {
                 }
             }
             count += parsed.rows().size();
+            FetchLimitGuard.addItems(parsed.rows().size());
             nextOffset = requestOffset + parsed.rawCount();
             persistNewsBatchWindow(batchStart, batchEnd, batchCreatedAt, maxCrawl);
             if (parsed.rawCount() < NEWS_PAGE_LIMIT) {
@@ -821,6 +901,7 @@ public class TiingoUsMarketFetchJob {
     }
 
     private int fetchCorporateActions(TiingoFetchParams params, Instant deadline) {
+        FetchLimitGuard.checkpoint();
         int count = 0;
         LocalDate today = nyToday();
         if (params.tsCode() != null && !params.tsCode().isBlank()) {
@@ -861,6 +942,7 @@ public class TiingoUsMarketFetchJob {
         for (UsCorporateAction row : rows) {
             usCorporateActionDao.upsert(row);
         }
+        FetchLimitGuard.addItems(rows.size());
         return rows.size();
     }
 
@@ -878,6 +960,7 @@ public class TiingoUsMarketFetchJob {
         for (UsCorporateAction row : rows) {
             usCorporateActionDao.upsert(row);
         }
+        FetchLimitGuard.addItems(rows.size());
         return rows.size();
     }
 

@@ -177,8 +177,10 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
         boolean hasApiRange = apiStep > 0 && apiEnd >= apiStart;
 
         for (String tsCode : allTsCode) {
+            FetchLimitGuard.checkpoint();
             if (hasApiRange) {
                 for (int apiOff = apiStart; apiOff <= apiEnd; apiOff += apiStep) {
+                    FetchLimitGuard.checkpoint();
                     int pageResult = fetchIndexDailyByTradeDateSinglePage(tsCode, tradeDateTimestamp, apiOff, apiStep);
                     if (pageResult < 0) {
                         log.error("Failed to fetch index_daily for ts_code {} on trade date {} with apiOffset={}", tsCode, tradeDateTimestamp, apiOff);
@@ -186,9 +188,8 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
                                 .setFetchedItemsCount(pageResult).build();
                     }
                     _counter += pageResult;
-                    try {
-                        Thread.sleep(200);
-                    } catch (InterruptedException e) {
+                    FetchLimitGuard.addItems(pageResult);
+                    if (!FetchLimitGuard.sleepMillis(200)) {
                         log.error("Thread sleep interrupted.");
                     }
                 }
@@ -201,9 +202,8 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
                             .setFetchedItemsCount(pageResult).build();
                 }
                 _counter += pageResult;
-                try {
-                    Thread.sleep(200);
-                } catch (InterruptedException e) {
+                FetchLimitGuard.addItems(pageResult);
+                if (!FetchLimitGuard.sleepMillis(200)) {
                     log.error("Thread sleep interrupted.");
                 }
             }
@@ -247,8 +247,10 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
         boolean hasApiRange2 = apiStep2 > 0 && apiEnd2 >= apiStart2;
 
         for (String tsCode : allTsCode) {
+            FetchLimitGuard.checkpoint();
             if (hasApiRange2) {
                 for (int apiOff = apiStart2; apiOff <= apiEnd2; apiOff += apiStep2) {
+                    FetchLimitGuard.checkpoint();
                     int pageResult = fetchIndexDailyAllByDateRangeSinglePage(tsCode, startDateTimestamp, endDateTimestamp, apiOff, apiStep2);
                     if (pageResult < 0) {
                         log.error("Failed to fetch index_daily all for ts_code {} between {} and {} with apiOffset={}",
@@ -257,9 +259,8 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
                                 .setFetchedItemsCount(pageResult).build();
                     }
                     _counter += pageResult;
-                    try {
-                        Thread.sleep(200);
-                    } catch (InterruptedException e) {
+                    FetchLimitGuard.addItems(pageResult);
+                    if (!FetchLimitGuard.sleepMillis(200)) {
                         log.error("Thread sleep interrupted.");
                     }
                 }
@@ -272,9 +273,8 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
                             .setFetchedItemsCount(pageResult).build();
                 }
                 _counter += pageResult;
-                try {
-                    Thread.sleep(200);
-                } catch (InterruptedException e) {
+                FetchLimitGuard.addItems(pageResult);
+                if (!FetchLimitGuard.sleepMillis(200)) {
                     log.error("Thread sleep interrupted.");
                 }
             }
@@ -314,8 +314,10 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
         boolean hasApiRange3 = apiStep3 > 0 && apiEnd3 >= apiStart3;
 
         for (String tsCode : allTsCode) {
+            FetchLimitGuard.checkpoint();
             if (hasApiRange3) {
                 for (int apiOff = apiStart3; apiOff <= apiEnd3; apiOff += apiStep3) {
+                    FetchLimitGuard.checkpoint();
                     int pageResult = fetchIndexWeightByDateRangeSinglePage(tsCode, startDate, endDate, apiOff, apiStep3);
                     if (pageResult < 0) {
                         log.error("Failed to fetch index_weight for ts_code {} between {} and {} with apiOffset={}",
@@ -324,9 +326,8 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
                                 .setFetchedItemsCount(pageResult).build();
                     }
                     _counter += pageResult;
-                    try {
-                        Thread.sleep(200);
-                    } catch (InterruptedException e) {
+                    FetchLimitGuard.addItems(pageResult);
+                    if (!FetchLimitGuard.sleepMillis(200)) {
                         log.error("Thread sleep interrupted.");
                     }
                 }
@@ -339,9 +340,8 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
                             .setFetchedItemsCount(pageResult).build();
                 }
                 _counter += pageResult;
-                try {
-                    Thread.sleep(200);
-                } catch (InterruptedException e) {
+                FetchLimitGuard.addItems(pageResult);
+                if (!FetchLimitGuard.sleepMillis(200)) {
                     log.error("Thread sleep interrupted.");
                 }
             }
@@ -1070,7 +1070,12 @@ public class DomesticIndexFetchServiceImpl extends DomesticIndexFetchServiceImpl
 
         JSONObject response = tuShareRequestUtils.createTusharePostRequest(params);
         TuShareResponseUtils.DataWrapper wrapper = TuShareResponseUtils.extractData(response, "index_daily");
-        if (wrapper == null || !wrapper.hasData()) {
+        if (wrapper == null) {
+            // 响应为空、上游报错、缺少 data/fields 都按失败返回，不能报成功 0 条
+            log.warn("TuShare index_daily 响应无效 ts_code={}, offset={}", tsCode, apiOffset);
+            return -1;
+        }
+        if (!wrapper.hasData()) {
             return 0;
         }
         return domesticIndexStoreUtils.storeIndexDailyByRawTuShareOutput(wrapper.getItems(), wrapper.getFields());

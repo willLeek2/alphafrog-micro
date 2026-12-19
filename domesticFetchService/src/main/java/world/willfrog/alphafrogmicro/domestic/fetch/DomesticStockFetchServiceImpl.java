@@ -157,6 +157,9 @@ public class DomesticStockFetchServiceImpl extends DomesticStockFetchServiceImpl
                 return -2;
             }
             return result;
+        } catch (TaskCancelledException | LimitExceededException e) {
+            // 取消/超限必须向上冒泡，交给消费端生成 cancelled/timeout 结果
+            throw e;
         } catch (Exception e) {
             log.error("Failed to fetch stock daily data by date range", e);
             return -1;

@@ -385,6 +385,14 @@ public class FetchJobsConfig implements ApplicationListener<NacosLocalConfigWrit
     }
 
     /**
+     * 采集进程实例编号（{@code spring.application.instance-id}，缺省为容器 HOSTNAME）。
+     * 执行侧租约实例值在此基础上拼接进程启动随机后缀，见 {@code FetchTaskLeaseManager}。
+     */
+    public String getInstanceId() {
+        return instanceId;
+    }
+
+    /**
      * 手动触发重新加载（外部调用）
      */
     public void reload() {

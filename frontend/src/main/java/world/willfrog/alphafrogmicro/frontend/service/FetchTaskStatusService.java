@@ -11,9 +11,13 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class FetchTaskStatusService {
 
+    public static final String STATUS_PENDING = "pending";
     public static final String STATUS_RUNNING = "running";
+    public static final String STATUS_CANCELLING = "cancelling";
     public static final String STATUS_SUCCESS = "success";
     public static final String STATUS_FAILURE = "failure";
+    public static final String STATUS_CANCELLED = "cancelled";
+    public static final String STATUS_TIMEOUT = "timeout";
 
     private final ConcurrentHashMap<String, FetchTaskStatus> statusMap = new ConcurrentHashMap<>();
 
