@@ -14,6 +14,7 @@ import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchAttemptDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchJobDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskEventDao;
+import world.willfrog.alphafrogmicro.common.dao.agent.FetchAdvisoryLockDao;
 import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig;
 import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchSettings;
 import world.willfrog.alphafrogmicro.common.fetchcontrol.FetchErrorCategory;
@@ -99,6 +100,7 @@ public class FetchControlService {
     private final AdminFetchTaskDao taskDao;
     private final AdminFetchAttemptDao attemptDao;
     private final AdminFetchTaskEventDao eventDao;
+    private final FetchAdvisoryLockDao fetchAdvisoryLockDao;
     private final FetchEventRecorder eventRecorder;
     private final AdminFetchJobCounterService counterService;
     private final FetchExecutionOptionsService executionOptionsService;
@@ -132,6 +134,7 @@ public class FetchControlService {
             AdminFetchTaskDao taskDao,
             AdminFetchAttemptDao attemptDao,
             AdminFetchTaskEventDao eventDao,
+            FetchAdvisoryLockDao fetchAdvisoryLockDao,
             FetchEventRecorder eventRecorder,
             AdminFetchJobCounterService counterService,
             FetchExecutionOptionsService executionOptionsService,
@@ -150,6 +153,7 @@ public class FetchControlService {
         this.taskDao = taskDao;
         this.attemptDao = attemptDao;
         this.eventDao = eventDao;
+        this.fetchAdvisoryLockDao = fetchAdvisoryLockDao;
         this.eventRecorder = eventRecorder;
         this.counterService = counterService;
         this.executionOptionsService = executionOptionsService;
@@ -707,6 +711,12 @@ public class FetchControlService {
      * 都会在批次行锁上串行，后进入的事务能看到前一个已提交的新尝试/实际派发时间，所以活跃尝试数不会突破
      * worker_threads，相邻两次派发的 dispatched_at 间隔也不会小于 task_interval_ms。
      * 如果额度不够，这里直接返回 QUOTA_FULL / INTERVAL_NOT_ELAPSED，不修改任何任务状态。</p>
+     *
+     * <p><b>当前时间必须在拿到批次行锁之后才读取：</b>等待批次行锁可能阻塞很久；
+     * 如果在拿锁前就取时间，等待期间的耗时不会计入 dispatched_at，记录下来的派发时间会早于真实派发时间，
+     * 紧接着的下一次派发就会误以为 task_interval_ms 已经过去而提前派发。因此这里把
+     * {@code OffsetDateTime.now()} 放到 {@code getByJobUuidForUpdate} 返回之后；
+     * 旧 v1 单任务（jobUuid 为空）没有批次行锁，直接取当前时间。</p>
      */
     private ClaimOutcome claimCandidateTask(String jobUuid, String taskUuid, String trigger,
                                             int workerThreads, int taskIntervalMs,
@@ -719,17 +729,22 @@ public class FetchControlService {
         ClaimOutcome outcome;
         try {
             outcome = txTemplate.execute(status -> {
-                OffsetDateTime now = OffsetDateTime.now();
                 AdminFetchJob job = null;
+                OffsetDateTime now;
                 if (jobUuid != null) {
                     job = jobDao.getByJobUuidForUpdate(jobUuid);
                     if (job == null || !FetchStatuses.isActiveJobStatus(job.getStatus())) {
                         return ClaimOutcome.of(ClaimStatus.JOB_INACTIVE, 0L);
                     }
+                    // 拿到批次行锁之后才取时间：等待锁的时间不能漏算，dispatched_at 才是实际派发时间
+                    now = OffsetDateTime.now();
                     ClaimOutcome blocked = evaluateQuotaAndInterval(jobUuid, concurrency, intervalMs, now);
                     if (blocked != null) {
                         return blocked;
                     }
+                } else {
+                    // 旧 v1 单任务（不归属批次）没有批次行锁，直接取当前时间
+                    now = OffsetDateTime.now();
                 }
                 // 原子认领：SELECT ... FOR UPDATE SKIP LOCKED 锁住 PENDING 任务行（已被别的派发事务锁住则跳过）
                 if (!taskClaimDao.lockPendingTaskRowSkipLocked(taskUuid)) {
@@ -842,6 +857,10 @@ public class FetchControlService {
      * <p>与 {@link #claimCandidateTask} 使用同一套批次额度和间隔检查：先锁批次行，再检查活跃尝试数
      * 与距上次实际派发的时间，满足条件才在同一事务里写入 dispatched_at（标记本次派发成功并记录时间），
      * 提交后再入队消息。活跃批次和终态批次都允许认领人工重试尝试；终态批次不会被改回 RUNNING。</p>
+     *
+     * <p>和 {@link #claimCandidateTask} 一样，当前时间在拿到批次行锁之后才读取：
+     * 等待行锁的时间可能比 task_interval_ms 还长，如果拿锁前就取时间，写入的 dispatched_at
+     * 会早于实际派发时间，下一次派发会误判间隔已过而提前派发。</p>
      */
     private ClaimOutcome claimExistingAttempt(String jobUuid, String attemptUuid,
                                               int workerThreads, int taskIntervalMs) {
@@ -851,12 +870,13 @@ public class FetchControlService {
         int concurrency = Math.max(1, workerThreads);
         int intervalMs = Math.max(0, taskIntervalMs);
         ClaimOutcome outcome = txTemplate.execute(status -> {
-            OffsetDateTime now = OffsetDateTime.now();
             AdminFetchJob job = jobDao.getByJobUuidForUpdate(jobUuid);
             if (job == null || (!FetchStatuses.isActiveJobStatus(job.getStatus())
                     && !FetchStatuses.isTerminalJobStatus(job.getStatus()))) {
                 return ClaimOutcome.of(ClaimStatus.JOB_INACTIVE, 0L);
             }
+            // 拿到批次行锁之后才取时间：dispatched_at 要表示实际派发时间，并用于下一次间隔判断
+            OffsetDateTime now = OffsetDateTime.now();
             ClaimOutcome blocked = evaluateQuotaAndInterval(jobUuid, concurrency, intervalMs, now);
             if (blocked != null) {
                 return blocked;
@@ -2537,6 +2557,12 @@ public class FetchControlService {
     /**
      * 旧 v1 批量重试端点 {@code POST /admin/fetch-tasks:retry}：
      * 对每条任务在同一 task_uuid 下创建新尝试（不再新建任务行）。
+     *
+     * <p>异常传播：按管理员配额超限时抛出 {@link FetchApiException}（HTTP 429、错误码 QUOTA_EXCEEDED），
+     * 它会直接向上抛给控制器，不再被包装成某一条任务的失败结果，这样控制器能返回 429。
+     * 注意这里每条任务各自在独立事务里处理：如果一次传入跨批次的多个任务，可能出现前面的任务已经
+     * 重试成功（它的状态更新和尝试插入已经提交）、后面的任务才触发配额 429 的情况。
+     * 保持现有逐条处理语义，不回滚前面已成功的任务，调用方看到 429 时需要知道可能已经部分成功。</p>
      */
     public List<Map<String, Object>> retryTasks(List<String> taskUuids, String operator) {
         List<Map<String, Object>> results = new ArrayList<>();
@@ -2547,6 +2573,9 @@ public class FetchControlService {
             try {
                 RetryOutcome outcome = retryOneTask(sourceTaskUuid, operator, FetchAuditRecorder.ACTION_FETCH_TASK_RETRY);
                 results.add(outcome.result());
+            } catch (FetchApiException e) {
+                // 配额超限等业务异常必须继续向上抛，控制器才能返回 429 / 对应错误码
+                throw e;
             } catch (Exception e) {
                 log.error("人工重试任务异常 sourceTaskUuid={}", sourceTaskUuid, e);
                 results.add(retryErrorResult(sourceTaskUuid, "retry failed: " + e.getMessage()));
@@ -2557,6 +2586,13 @@ public class FetchControlService {
 
     /**
      * 批次失败任务重试端点 {@code POST /admin/fetch-jobs/{jobUuid}:retry-failures}。
+     *
+     * <p>配额超限时同样直接抛出 {@link FetchApiException}（HTTP 429、QUOTA_EXCEEDED）给控制器。
+     * 该端点重试的都是同一个批次里的失败任务：第一条任务通过配额检查后，任务变回 PENDING，
+     * 这个批次就占住了名额，后面同批次的任务看到批次已占名额就不会再重复检查配额，
+     * 所以正常情况下不会出现「前面已重试成功、后面才 429」。只有极端情况下（例如第一条重试任务
+     * 在后续循环开始前已经被执行侧快速结束、批次再次不再占名额），后面任务才可能再次检查配额并 429；
+     * 这时同样按上面的异常传播规则返回 429，前面已成功的任务已经提交、不会回滚。</p>
      */
     public Map<String, Object> retryJobFailures(String jobUuid, String operator) {
         AdminFetchJob job = jobDao.getByJobUuid(jobUuid);
@@ -2577,6 +2613,9 @@ public class FetchControlService {
             try {
                 RetryOutcome outcome = retryOneTask(sourceUuid, operator, FetchAuditRecorder.ACTION_FETCH_JOB_RETRY_FAILURES);
                 results.add(outcome.result());
+            } catch (FetchApiException e) {
+                // 配额超限等业务异常必须继续向上抛，控制器才能返回 429 / 对应错误码
+                throw e;
             } catch (Exception e) {
                 log.error("重试批次失败任务异常 jobUuid={} sourceTaskUuid={}", jobUuid, sourceUuid, e);
                 results.add(retryErrorResult(sourceUuid, "retry failed: " + e.getMessage()));
@@ -2611,6 +2650,10 @@ public class FetchControlService {
         RetryOutcome outcome;
         try {
             outcome = txTemplate.execute(status -> retryOneTaskInTx(sourceTaskUuid, operator, auditAction));
+        } catch (FetchApiException e) {
+            // 配额超限等业务异常原样向上抛给控制器（HTTP 429 + QUOTA_EXCEEDED），
+            // 不能像普通异常那样吞成单任务失败结果，否则控制器拿不到正确的状态码和错误码
+            throw e;
         } catch (Exception e) {
             log.error("人工重试事务异常 sourceTaskUuid={}", sourceTaskUuid, e);
             return new RetryOutcome(retryErrorResult(sourceTaskUuid, "retry failed: " + e.getMessage()), false, null, null);
@@ -2673,6 +2716,13 @@ public class FetchControlService {
             return rejectedRetry(sourceTaskUuid, "当前状态不允许重试: " + status);
         }
 
+        // 人工重试也受按管理员并发配额约束：终态批次不能靠反复人工重试绕过 user_running_job_limit。
+        // 只在批次当前还没有占用名额时才检查配额；配额超限会抛 429 并让当前事务整体回滚，
+        // 因此任务的 PENDING 更新和新尝试插入都不会发生。旧 v1 单任务（job == null）不做配额检查。
+        if (job != null) {
+            enforceQuotaForRetryIfBatchNotYetCounted(job, jobUuid);
+        }
+
         // 负责人 2026-12-19 裁定：不批准终态批次恢复为 RUNNING。
         // 批次保持原终态与完成/停止/取消字段，人工重试只在这条任务下创建新尝试，
         // 计数刷新由 AdminFetchJobCounterService 的终态分支只更新计数字段完成。
@@ -2724,6 +2774,52 @@ public class FetchControlService {
         result.put("success", true);
         result.put("message", "retry created");
         return new RetryOutcome(result, true, attemptUuid, jobUuid);
+    }
+
+    /**
+     * 人工重试的按管理员并发配额检查。
+     *
+     * <p>配额口径与创建路径完全一致：一个批次下只要还有 PENDING / RUNNING / CANCELLING 的任务，
+     * 这个批次就占用一个名额。能走到这里的任务已经是可重试的终态（FAILURE / CANCELLED / TIMEOUT），
+     * 不属于上面三种状态，所以：</p>
+     * <ul>
+     *   <li>批次里还有别的活跃任务（countByJobUuidAndStatuses &gt; 0）时，这个批次已经占着名额，
+     *       同一批次内的重试不会增加占用，直接放行，不再检查管理员总配额；</li>
+     *   <li>批次里没有任何活跃任务时（例如终态批次里的任务全部失败），这次重试会让批次重新占用一个名额，
+     *       所以要先拿创建人对应的管理员配额咨询锁，再在同一事务里统计该管理员当前活跃批次数并和
+     *       user_running_job_limit 比较；达到或超过上限就抛 429 QUOTA_EXCEEDED，事务回滚，
+     *       任务状态和尝试表都不会被修改。</li>
+     * </ul>
+     *
+     * <p><b>加锁顺序（为什么不会死锁）：</b>创建路径固定是「幂等键锁 → 管理员配额锁」，而且创建事务只插入
+     * 新的批次/任务行，不会去锁已有的批次行或任务行；这里人工重试固定是
+     * 「批次行锁 → 任务行锁 → 管理员配额锁」，也不拿幂等键锁。因此持有配额锁的创建事务不会反过来等待
+     * 人工重试已经持有的批次行/任务行锁，两条路径之间不会形成循环等待。</p>
+     */
+    private void enforceQuotaForRetryIfBatchNotYetCounted(AdminFetchJob job, String jobUuid) {
+        String createdBy = job.getCreatedBy();
+        if (createdBy == null || createdBy.isBlank()) {
+            // 早期历史批次可能没有创建人，没法归属到任何管理员；保持原有行为，不做配额检查
+            log.info("批次缺少创建人，跳过人工重试的管理员配额检查 jobUuid={}", jobUuid);
+            return;
+        }
+        int activeTaskCount = taskDao.countByJobUuidAndStatuses(jobUuid, FetchStatuses.NON_TERMINAL);
+        if (activeTaskCount > 0) {
+            // 批次已经占着名额（例如批次里还有另一个 PENDING/RUNNING/CANCELLING 任务），
+            // 同一批次内的重试不重复占用名额，也不需要再检查管理员总配额
+            return;
+        }
+        // 与创建路径使用同一把管理员配额咨询锁（命名空间和配额键算法都相同），
+        // 保证人工重试和创建批次同时发生时，双方统计到的活跃批次数是串行且一致的
+        fetchAdvisoryLockDao.acquireXactLock(FetchAdvisoryLockKeys.QUOTA_NAMESPACE,
+                FetchAdvisoryLockKeys.quotaKey(createdBy));
+        AdminFetchSettings settings = adminFetchConfig.current();
+        int activeJobs = jobDao.countActiveByCreatedBy(createdBy);
+        int quotaLimit = Math.max(1, settings.userRunningJobLimit());
+        if (activeJobs >= quotaLimit) {
+            throw FetchApiException.tooManyRequests("QUOTA_EXCEEDED",
+                    "当前活跃批次数 " + activeJobs + " 已达到用户上限 " + quotaLimit + "，请等待现有批次结束后再重试");
+        }
     }
 
     private RetryOutcome rejectedRetry(String sourceTaskUuid, String message) {

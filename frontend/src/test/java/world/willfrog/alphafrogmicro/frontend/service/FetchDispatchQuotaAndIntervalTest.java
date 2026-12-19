@@ -18,6 +18,8 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -204,6 +206,43 @@ class FetchDispatchQuotaAndIntervalTest {
         } finally {
             scheduler.shutdown();
         }
+    }
+
+    @Test
+    void dispatchedAtUsesTimeAfterWaitingForJobRowLockSoNextDispatchStillRespectsInterval() {
+        int intervalMs = 200;
+        long simulatedLockWaitMs = 300;
+        Harness h = new Harness("job-lock-wait", 2, FetchControlTestSupport.schedulerMock());
+        AtomicInteger lockCalls = new AtomicInteger();
+        AtomicLong waitFinishedAt = new AtomicLong();
+        // 模拟 getByJobUuidForUpdate 等待批次行锁：第一次调用阻塞 300ms 再返回
+        org.mockito.Mockito.when(h.jobDao.getByJobUuidForUpdate(h.jobUuid)).thenAnswer(inv -> {
+            if (lockCalls.getAndIncrement() == 0) {
+                try {
+                    Thread.sleep(simulatedLockWaitMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                waitFinishedAt.set(System.currentTimeMillis());
+            }
+            return h.state.job;
+        });
+
+        h.service.dispatchJob(h.jobUuid, 4, intervalMs);
+
+        assertEquals(1, h.state.attempts.size(),
+                "第一条派发等待行锁 300ms 后才拿到锁并记录实际派发时间；紧接着的第二条派发"
+                        + "与第一条实际间隔只有几毫秒，少于 task_interval_ms=200ms，必须被拒绝");
+        assertEquals(1, h.sent.size(), "间隔未到时只能派发第一条任务");
+        AdminFetchAttempt first = h.state.attempts.get(0);
+        assertNotNull(first.getDispatchedAt());
+        long dispatchedAtMillis = first.getDispatchedAt().toInstant().toEpochMilli();
+        assertTrue(dispatchedAtMillis >= waitFinishedAt.get(),
+                "dispatched_at 必须不早于等待批次行锁结束的时间（不能使用拿锁前取的时间）："
+                        + "dispatched_at=" + dispatchedAtMillis + "，等待结束=" + waitFinishedAt.get());
+        assertEquals("PENDING", h.state.tasksByUuid.get("task-2").getStatus(),
+                "第二条任务应保持 PENDING，等待下一轮派发");
+        verify(h.jobDao, times(2)).getByJobUuidForUpdate(h.jobUuid);
     }
 
     @Test

@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -176,6 +177,42 @@ class FetchManualRetryQuotaTest {
         } finally {
             scheduler.shutdown();
         }
+    }
+
+    @Test
+    void manualRetryClaimRecordsDispatchTimeAfterWaitingForJobRowLock() {
+        Harness h = new Harness("job-manual-lock-wait", 1, FetchControlTestSupport.schedulerMock(), 4, 0);
+        AdminFetchTask t1 = h.state.tasksByUuid.get("task-1");
+        t1.setStatus("PENDING");
+        t1.setFinishedAt(null);
+        AdminFetchAttempt queued = FetchControlTestSupport.attempt(
+                "manual-lock-wait", "task-1", h.jobUuid, 2, "PENDING");
+        queued.setDispatchedAt(null);
+        h.state.addExistingAttempt(queued);
+
+        AtomicLong waitFinishedAt = new AtomicLong();
+        // 模拟 claimExistingAttempt 里的 getByJobUuidForUpdate 等待批次行锁 300ms
+        org.mockito.Mockito.when(h.jobDao.getByJobUuidForUpdate(h.jobUuid)).thenAnswer(inv -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            waitFinishedAt.set(System.currentTimeMillis());
+            return h.state.job;
+        });
+
+        long begin = System.currentTimeMillis();
+        h.service.enqueueExistingAttemptAsync("manual-lock-wait", "manual_retry");
+
+        assertEquals(1, h.sent.size(), "等锁结束后人工重试尝试应正常派发");
+        assertNotNull(queued.getDispatchedAt());
+        long dispatchedAtMillis = queued.getDispatchedAt().toInstant().toEpochMilli();
+        assertTrue(dispatchedAtMillis >= waitFinishedAt.get(),
+                "人工重试尝试的 dispatched_at 必须不早于等待批次行锁结束的时间："
+                        + "dispatched_at=" + dispatchedAtMillis + "，等待结束=" + waitFinishedAt.get());
+        assertTrue(System.currentTimeMillis() - begin >= 250,
+                "测试应确实模拟了约 300ms 的等待行锁耗时");
     }
 
     @Test

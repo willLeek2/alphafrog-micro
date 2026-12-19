@@ -11,6 +11,7 @@ import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchAttemptDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchJobDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminFetchTaskEventDao;
+import world.willfrog.alphafrogmicro.common.dao.agent.FetchAdvisoryLockDao;
 import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchConfig;
 import world.willfrog.alphafrogmicro.common.fetchconfig.AdminFetchSettings;
 import world.willfrog.alphafrogmicro.common.fetchcontrol.FetchTaskEventType;
@@ -188,9 +189,26 @@ final class FetchControlTestSupport {
                                           FetchAuditRecorder audit, PlatformTransactionManager txManager,
                                           Executor dispatchExecutor, Executor coordinatorExecutor,
                                           ThreadPoolTaskScheduler scheduler) {
-        return new FetchControlService(jobDao, taskDao, attemptDao, eventDao, eventRecorder, counterService,
+        // 默认给一个什么都不做的咨询锁 DAO，保持只关心其它逻辑的老用例不用改动；
+        // 需要验证配额锁互斥/加锁次数的测试请用带 FetchAdvisoryLockDao 参数的重载传入 FakeAdvisoryLockDao。
+        return newService(jobDao, taskDao, attemptDao, eventDao, eventRecorder, counterService,
                 executionOptionsService, redis, config, rabbit, rabbitConfig, claimDao, statusService, audit,
-                txManager, dispatchExecutor, coordinatorExecutor, scheduler);
+                txManager, dispatchExecutor, coordinatorExecutor, scheduler, mock(FetchAdvisoryLockDao.class));
+    }
+
+    static FetchControlService newService(AdminFetchJobDao jobDao, AdminFetchTaskDao taskDao,
+                                          AdminFetchAttemptDao attemptDao, AdminFetchTaskEventDao eventDao,
+                                          FetchEventRecorder eventRecorder, AdminFetchJobCounterService counterService,
+                                          FetchExecutionOptionsService executionOptionsService,
+                                          FetchRedisStateService redis, AdminFetchConfig config,
+                                          RabbitTemplate rabbit, TaskProducerRabbitConfig rabbitConfig,
+                                          FetchTaskClaimDao claimDao, FetchTaskStatusService statusService,
+                                          FetchAuditRecorder audit, PlatformTransactionManager txManager,
+                                          Executor dispatchExecutor, Executor coordinatorExecutor,
+                                          ThreadPoolTaskScheduler scheduler, FetchAdvisoryLockDao fetchAdvisoryLockDao) {
+        return new FetchControlService(jobDao, taskDao, attemptDao, eventDao, fetchAdvisoryLockDao,
+                eventRecorder, counterService, executionOptionsService, redis, config, rabbit, rabbitConfig,
+                claimDao, statusService, audit, txManager, dispatchExecutor, coordinatorExecutor, scheduler);
     }
 
     /**
@@ -361,6 +379,18 @@ final class FetchControlTestSupport {
             });
             when(dao.getByTaskUuid(anyString())).thenAnswer(inv -> tasksByUuid.get((String) inv.getArgument(0)));
             when(dao.getByTaskUuidForUpdate(anyString())).thenAnswer(inv -> tasksByUuid.get((String) inv.getArgument(0)));
+            when(dao.countByJobUuidAndStatuses(anyString(), anyList())).thenAnswer(invocation -> {
+                String jobUuid = invocation.getArgument(0);
+                List<String> statuses = invocation.getArgument(1);
+                Set<String> statusSet = new LinkedHashSet<>(statuses == null ? List.of() : statuses);
+                int count = 0;
+                for (AdminFetchTask t : tasksByUuid.values()) {
+                    if (jobUuid.equals(t.getJobUuid()) && statusSet.contains(t.getStatus())) {
+                        count++;
+                    }
+                }
+                return count;
+            });
             return dao;
         }
 
@@ -687,6 +717,18 @@ final class FetchControlTestSupport {
                     return List.of(job);
                 }
                 return List.of();
+            });
+            when(dao.countActiveByCreatedBy(anyString())).thenAnswer(inv -> {
+                String createdBy = inv.getArgument(0);
+                if (createdBy == null || !createdBy.equals(job.getCreatedBy())) {
+                    return 0;
+                }
+                for (AdminFetchTask t : tasksByUuid.values()) {
+                    if (ACTIVE_ATTEMPT_STATUSES.contains(t.getStatus())) {
+                        return 1;
+                    }
+                }
+                return 0;
             });
             when(dao.markRunningIfPending(anyString(), any())).thenAnswer(inv -> {
                 if ("PENDING".equals(job.getStatus())) {

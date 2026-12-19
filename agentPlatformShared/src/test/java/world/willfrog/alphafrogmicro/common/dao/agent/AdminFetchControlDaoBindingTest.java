@@ -2,17 +2,28 @@ package world.willfrog.alphafrogmicro.common.dao.agent;
 
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.mapping.BoundSql;
+import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.mapping.ResultMap;
 import org.apache.ibatis.mapping.ResultMapping;
 import org.apache.ibatis.session.Configuration;
+import org.apache.ibatis.session.SqlSession;
+import org.apache.ibatis.session.defaults.DefaultSqlSessionFactory;
+import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchAttempt;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTaskEvent;
 
+import javax.sql.DataSource;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.Types;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -20,10 +31,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * 平台 01 抓取任务控制面数据访问接口的 host-only 绑定测试（不连数据库）。
@@ -438,7 +453,222 @@ class AdminFetchControlDaoBindingTest {
         lock.put("namespace", 1);
         lock.put("key", 2);
         assertThat(sql(FetchAdvisoryLockDao.class, "acquireXactLock", lock))
-                .contains("pg_advisory_xact_lock(?, ?)");
+                .contains("SELECT 1 FROM (SELECT pg_advisory_xact_lock(?, ?)) AS locked");
+    }
+
+    /**
+     * 第二轮复核问题 1：pg_advisory_xact_lock 虽然在 PostgreSQL 里返回 void，
+     * 但这条 SELECT 仍然返回一行结果；DAO 如果声明成 void，MyBatis 在真实数据库上会报
+     * "No constructor found in void matching [java.lang.Object]"。
+     *
+     * <p>这里检查两件事：方法返回类型和 MappedStatement 的结果映射类型不是 void、
+     * 是可映射的整数类型；绑定后的 SQL 用「SELECT 1 FROM (SELECT ...) AS locked」包裹写法。</p>
+     */
+    @Test
+    void advisoryLockDaoDeclaresMappableIntegerResultAndUsesWrapperSql() throws Exception {
+        Method method = FetchAdvisoryLockDao.class.getMethod("acquireXactLock", int.class, int.class);
+        assertThat(method.getReturnType())
+                .as("acquireXactLock 不能声明成 void，必须是 Integer 或 int 这种 MyBatis 可映射类型")
+                .isNotEqualTo(void.class);
+        assertThat(boxedType(method.getReturnType()))
+                .as("acquireXactLock 的返回类型应是 Integer/int")
+                .isEqualTo(Integer.class);
+
+        MappedStatement statement =
+                configuration.getMappedStatement(FetchAdvisoryLockDao.class.getName() + ".acquireXactLock");
+        assertThat(statement.getResultMaps())
+                .as("MappedStatement 必须有结果映射，不能是 void")
+                .isNotEmpty();
+        for (ResultMap resultMap : statement.getResultMaps()) {
+            assertThat(resultMap.getType())
+                    .as("结果映射类型不能是 void")
+                    .isNotEqualTo(void.class);
+            assertThat(boxedType(resultMap.getType()))
+                    .as("结果映射类型应是 MyBatis 可映射的 Integer/int")
+                    .isEqualTo(Integer.class);
+        }
+
+        Map<String, Object> params = new HashMap<>();
+        params.put("namespace", 1);
+        params.put("key", 2);
+        String boundSql = sql(FetchAdvisoryLockDao.class, "acquireXactLock", params);
+        assertThat(boundSql)
+                .as("SQL 必须用 SELECT 1 包一层，避免把 pg_advisory_xact_lock 的 void 结果交给 MyBatis 映射")
+                .startsWith("SELECT 1 FROM (SELECT pg_advisory_xact_lock(?, ?)) AS locked")
+                .doesNotStartWith("SELECT pg_advisory_xact_lock");
+    }
+
+    /**
+     * 用真实 MyBatis SqlSession + 最小假 JDBC 执行 acquireXactLock：
+     * 假 PreparedStatement 收到 SQL 和两个绑定参数后返回一行 1；
+     * 如果 DAO 还是旧的 void 声明，MyBatis 会在构造结果对象时抛 ExecutorException，本用例会失败；
+     * 返回 Integer 的包裹 SQL 则应正常返回 1。
+     */
+    @Test
+    void advisoryLockDaoExecutesThroughRealMyBatisAndReturnsOne() throws Exception {
+        List<Integer> boundInts = new ArrayList<>();
+        AtomicReference<String> executedSql = new AtomicReference<>();
+        FakeJdbc fakeJdbc = new FakeJdbc(boundInts, executedSql);
+        DataSource dataSource = mock(DataSource.class);
+        when(dataSource.getConnection()).thenAnswer(inv -> fakeJdbc.connection());
+
+        Configuration execConfig = new Configuration();
+        execConfig.setEnvironment(new Environment("advisory-lock-fake-jdbc",
+                new JdbcTransactionFactory(), dataSource));
+        execConfig.addMapper(FetchAdvisoryLockDao.class);
+
+        Object result;
+        try (SqlSession session = new DefaultSqlSessionFactory(execConfig).openSession()) {
+            // 通过反射调用，让本用例在旧代码把方法声明成 void 时仍然能编译到运行时，
+            // 然后在真实 MyBatis 执行阶段报错失败（而不是在编译阶段就看不到运行结果）
+            Method method = FetchAdvisoryLockDao.class.getMethod("acquireXactLock", int.class, int.class);
+            try {
+                result = method.invoke(session.getMapper(FetchAdvisoryLockDao.class), 11, 22);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                if (e.getCause() instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                throw e;
+            }
+        }
+
+        assertThat(result).as("包裹 SQL 的固定返回值 1 应被 MyBatis 映射成 Integer 1").isEqualTo(1);
+        assertThat(boundInts).as("namespace 和 key 两个参数应按顺序绑定").containsExactly(11, 22);
+        assertThat(executedSql.get())
+                .isEqualTo("SELECT 1 FROM (SELECT pg_advisory_xact_lock(?, ?)) AS locked");
+    }
+
+    /** 最小假 JDBC：只为驱动真实 MyBatis 执行一条返回一行整数 1 的查询，不连任何数据库。 */
+    private static final class FakeJdbc {
+        private final ResultSetMetaData metaData;
+        private final ResultSet resultSet;
+        private final PreparedStatement preparedStatement;
+        private final Connection connection;
+
+        FakeJdbc(List<Integer> boundInts, AtomicReference<String> executedSql) {
+            this.metaData = (ResultSetMetaData) Proxy.newProxyInstance(
+                    ResultSetMetaData.class.getClassLoader(),
+                    new Class<?>[]{ResultSetMetaData.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "getColumnCount" -> 1;
+                        case "getColumnLabel", "getColumnName" -> "locked";
+                        case "getColumnType" -> Types.INTEGER;
+                        case "getColumnClassName" -> Integer.class.getName();
+                        case "getColumnTypeName" -> "int4";
+                        case "toString" -> "FakeResultSetMetaData";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> proxy == args[0];
+                        default -> defaultValue(method.getReturnType());
+                    });
+            AtomicInteger rowIndex = new AtomicInteger();
+            this.resultSet = (ResultSet) Proxy.newProxyInstance(
+                    ResultSet.class.getClassLoader(),
+                    new Class<?>[]{ResultSet.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "next" -> rowIndex.getAndIncrement() == 0;
+                        case "getMetaData" -> metaData;
+                        case "getInt" -> 1;
+                        case "getObject" -> 1;
+                        case "getString" -> "1";
+                        case "wasNull" -> false;
+                        case "isClosed" -> false;
+                        case "close" -> null;
+                        case "toString" -> "FakeResultSet";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> proxy == args[0];
+                        default -> defaultValue(method.getReturnType());
+                    });
+            Object[] connectionHolder = new Object[1];
+            this.preparedStatement = (PreparedStatement) Proxy.newProxyInstance(
+                    PreparedStatement.class.getClassLoader(),
+                    new Class<?>[]{PreparedStatement.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "setInt" -> {
+                            boundInts.add((Integer) args[1]);
+                            yield null;
+                        }
+                        case "execute" -> true;
+                        case "executeQuery" -> resultSet;
+                        case "getResultSet" -> resultSet;
+                        case "getMoreResults" -> false;
+                        case "getUpdateCount" -> -1;
+                        case "isClosed" -> false;
+                        case "getConnection" -> connectionHolder[0];
+                        case "getWarnings" -> null;
+                        case "close", "clearParameters" -> null;
+                        case "toString" -> "FakePreparedStatement";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> proxy == args[0];
+                        default -> defaultValue(method.getReturnType());
+                    });
+            this.connection = (Connection) Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[]{Connection.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "prepareStatement" -> {
+                            executedSql.set((String) args[0]);
+                            yield preparedStatement;
+                        }
+                        case "getAutoCommit" -> false;
+                        case "setAutoCommit" -> null;
+                        case "commit", "rollback", "close" -> null;
+                        case "isClosed" -> false;
+                        case "getWarnings" -> null;
+                        case "toString" -> "FakeConnection";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> proxy == args[0];
+                        default -> defaultValue(method.getReturnType());
+                    });
+            connectionHolder[0] = connection;
+        }
+
+        Connection connection() {
+            return connection;
+        }
+
+        private static Object defaultValue(Class<?> type) {
+            if (!type.isPrimitive()) {
+                return null;
+            }
+            if (type == boolean.class) {
+                return false;
+            }
+            if (type == int.class) {
+                return 0;
+            }
+            if (type == long.class) {
+                return 0L;
+            }
+            if (type == double.class) {
+                return 0d;
+            }
+            if (type == float.class) {
+                return 0f;
+            }
+            if (type == short.class) {
+                return (short) 0;
+            }
+            if (type == byte.class) {
+                return (byte) 0;
+            }
+            if (type == char.class) {
+                return '\0';
+            }
+            return null;
+        }
+    }
+
+    private static Class<?> boxedType(Class<?> type) {
+        if (type == int.class) {
+            return Integer.class;
+        }
+        if (type == long.class) {
+            return Long.class;
+        }
+        if (type == boolean.class) {
+            return Boolean.class;
+        }
+        return type;
     }
 
     // ==================== 辅助方法 ====================

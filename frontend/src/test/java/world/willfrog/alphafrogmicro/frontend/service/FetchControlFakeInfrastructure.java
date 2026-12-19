@@ -38,7 +38,7 @@ final class FetchControlFakeInfrastructure {
         private final AtomicInteger acquireCount = new AtomicInteger();
 
         @Override
-        public void acquireXactLock(int namespace, int key) {
+        public Integer acquireXactLock(int namespace, int key) {
             if (!TransactionSynchronizationManager.isSynchronizationActive()) {
                 throw new IllegalStateException("FakeAdvisoryLockDao 必须在 Spring 事务同步激活时调用");
             }
@@ -53,6 +53,8 @@ final class FetchControlFakeInfrastructure {
                     lock.unlock();
                 }
             });
+            // 和真实 DAO 的 SQL 一样固定返回 1，表示锁已拿到
+            return 1;
         }
 
         int acquireCount() {
