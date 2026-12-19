@@ -1,0 +1,106 @@
+package world.willfrog.alphafrogmicro.portfolioservice.calculation;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class CalculationObjectRegistryTest {
+    /**
+     * 测试库补数窗口示例，仅作注释与构造请求，不是生产过滤条件。
+     * 600900.SH 600036.SH 000001.SZ 510300.SH，2026-01-05 到 2026-09-28。
+     */
+    private static final String EXAMPLE_OBJECT_ID = "600900.SH";
+
+    private CalculationObjectRegistry registry;
+
+    @BeforeEach
+    void setUp() {
+        registry = new CalculationObjectRegistry(List.of(new CatalogMarketInstrumentProvider()));
+    }
+
+    @Test
+    void resolveUnknownObjectTypeRejected() {
+        InvalidCalculationRequestException ex = assertThrows(
+                InvalidCalculationRequestException.class,
+                () -> registry.resolve("NOT_A_TYPE"));
+        assertEquals(ResponseCode.PARAM_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("objectType 不支持"));
+    }
+
+    @Test
+    void reservedPortfolioResultIsUnsupported() {
+        UnsupportedCalculationObjectException ex = assertThrows(
+                UnsupportedCalculationObjectException.class,
+                () -> registry.describeFields(DescribeFieldsRequest.builder()
+                        .objectType(CalculationObjectType.PORTFOLIO_RESULT.name())
+                        .build()));
+        assertEquals(CalculationObjectType.PORTFOLIO_RESULT, ex.getObjectType());
+        assertEquals(ResponseCode.BUSINESS_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("未支持"));
+    }
+
+    @Test
+    void reservedExternalIsUnsupportedOnFetch() {
+        UnsupportedCalculationObjectException ex = assertThrows(
+                UnsupportedCalculationObjectException.class,
+                () -> registry.fetchSeries(validFetch().objectType(CalculationObjectType.EXTERNAL.name()).build()));
+        assertEquals(CalculationObjectType.EXTERNAL, ex.getObjectType());
+        assertEquals(ResponseCode.BUSINESS_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("EXTERNAL"));
+        assertTrue(ex.getMessage().contains("未支持"));
+    }
+
+    @Test
+    void missingTimezoneOnDecisionTimeRejected() {
+        InvalidCalculationRequestException ex = assertThrows(
+                InvalidCalculationRequestException.class,
+                () -> registry.fetchSeries(validFetch().decisionTime("2026-09-28T15:00:00").build()));
+        assertEquals(ResponseCode.PARAM_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("时区"));
+        assertTrue(ex.getMessage().contains(EXAMPLE_OBJECT_ID));
+    }
+
+    @Test
+    void invertedDatesRejected() {
+        InvalidCalculationRequestException ex = assertThrows(
+                InvalidCalculationRequestException.class,
+                () -> registry.fetchSeries(validFetch()
+                        .fromDate("2026-09-28")
+                        .toDate("2026-01-05")
+                        .build()));
+        assertEquals(ResponseCode.PARAM_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("toDate 不得早于 fromDate"));
+        assertTrue(ex.getMessage().contains(EXAMPLE_OBJECT_ID));
+    }
+
+    @Test
+    void emptySeriesWhenProviderHasNoData() {
+        FetchSeriesResponse response = registry.fetchSeries(validFetch().build());
+        assertEquals(2, response.getSeries().size());
+        assertTrue(response.getSeries().get(0).getItems().isEmpty());
+        assertTrue(response.getSeries().get(1).getItems().isEmpty());
+        assertEquals("无数据", response.getNoDataReason());
+        assertNull(response.getDataSnapshotId());
+        assertEquals("Asia/Shanghai", response.getTimezone());
+        assertEquals(AdjustmentBasis.RAW, response.getSeries().get(0).getAdjustmentBasis());
+        assertEquals(AdjustmentBasis.CUMULATIVE_ADJUSTED, response.getSeries().get(1).getAdjustmentBasis());
+    }
+
+    private static FetchSeriesRequest.FetchSeriesRequestBuilder validFetch() {
+        return FetchSeriesRequest.builder()
+                .objectType(CalculationObjectType.MARKET_INSTRUMENT.name())
+                .objectId(EXAMPLE_OBJECT_ID)
+                .symbolType(SymbolTypes.STOCK)
+                .fields(List.of("close", "adj_close_cumulative"))
+                .fromDate("2026-01-05")
+                .toDate("2026-09-28")
+                .decisionTime("2026-09-28T15:00:00+08:00");
+    }
+}
