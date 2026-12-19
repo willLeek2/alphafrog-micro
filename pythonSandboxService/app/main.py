@@ -34,6 +34,7 @@ from .models import (
     ExecuteRequest,
     ExecuteResult,
     ExecutionEnvironment,
+    ListExpiredWorkspaceVersionsRequest,
     ListWorkspaceExpiryCandidatesRequest,
     ListWorkspaceExpiryCandidatesResponse,
     ListWorkspaceVersionsRequest,
@@ -57,6 +58,7 @@ from .models import (
     WorkspaceStatus,
 )
 from .archive_service import (
+    list_expired_workspace_versions as list_expired_workspace_versions_service,
     list_workspace_versions as list_workspace_versions_service,
     persist_workspace_version as persist_workspace_version_service,
     prune_workspace_version as prune_workspace_version_service,
@@ -1659,9 +1661,14 @@ async def list_workspace_expiry_candidates(
     )
 
 
+def _archive_limits() -> dict[str, int]:
+    return dynamic_config.archive_snapshot()
+
+
 @app.post("/workspaces/versions/persist", response_model=PersistWorkspaceVersionResponse)
 async def persist_workspace_version(request: PersistWorkspaceVersionRequest):
     directory = _workspace_directory(request.workspace_id)
+    limits = _archive_limits()
     return await asyncio.to_thread(
         persist_workspace_version_service,
         task_store,
@@ -1670,20 +1677,38 @@ async def persist_workspace_version(request: PersistWorkspaceVersionRequest):
         containers_stopped=lambda workspace_id: workspace_has_no_running_containers(
             config, task_store, workspace_id
         ),
+        retention_days=limits["archiveRetentionDays"],
+        max_versions=limits["workspaceVersionMaxCount"],
+        soft_limit_bytes=limits["archiveSoftLimitBytes"],
+        reject_limit_bytes=limits["archiveRejectLimitBytes"],
+        max_entries=limits["archiveMaxEntries"],
     )
 
 
 @app.post("/workspaces/versions/restore", response_model=RestoreWorkspaceVersionResponse)
 async def restore_workspace_version(request: RestoreWorkspaceVersionRequest):
     directory = _workspace_directory(request.workspace_id)
+    limits = _archive_limits()
     return await asyncio.to_thread(
-        restore_workspace_version_service, task_store, request, directory
+        restore_workspace_version_service,
+        task_store,
+        request,
+        directory,
+        unpack_max_bytes=limits["archiveUnpackMaxBytes"],
+        max_entries=limits["archiveMaxEntries"],
     )
 
 
 @app.post("/workspaces/versions/list", response_model=ListWorkspaceVersionsResponse)
 async def list_workspace_versions(request: ListWorkspaceVersionsRequest):
     return await asyncio.to_thread(list_workspace_versions_service, task_store, request)
+
+
+@app.post("/workspaces/versions/expired", response_model=ListWorkspaceVersionsResponse)
+async def list_expired_workspace_versions(request: ListExpiredWorkspaceVersionsRequest):
+    return await asyncio.to_thread(
+        list_expired_workspace_versions_service, task_store, request
+    )
 
 
 @app.post("/workspaces/versions/prune", response_model=PruneWorkspaceVersionsResponse)

@@ -13,6 +13,7 @@ from app.store._rows import from_db_time, to_db_time
 
 
 MAX_KEPT_VERSIONS = 3
+RESTORE_LOCK_SECONDS = 600.0
 
 
 @dataclass(frozen=True)
@@ -276,7 +277,7 @@ def list_stale_versions(
         cur.execute(
             """
             SELECT * FROM alphafrog_sandbox_workspace_version
-             WHERE logical_workspace_id = %s AND status = 'READY'
+             WHERE logical_workspace_id = %s AND status IN ('READY', 'PARTIAL')
              ORDER BY created_at DESC, version_id DESC
             """,
             (logical_workspace_id,),
@@ -324,14 +325,72 @@ def list_versions(
     return rows, next_token
 
 
+def list_expired_versions(
+    conn, *, page_size: int, page_token: str = ""
+) -> Tuple[List[VersionRow], str]:
+    """一页已过 ``expires_at`` 的归档版本，按过期时刻和版本号排序。
+
+    失败删对象或删行后仍留下该行，下一轮扫描会再次返回它。
+    """
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    if page_token:
+        try:
+            uuid.UUID(page_token)
+        except (ValueError, AttributeError, TypeError) as error:
+            raise ValueError("page_token must be a version_id issued by this method") from error
+    with conn.cursor(row_factory=dict_row) as cur:
+        if page_token:
+            cur.execute(
+                """
+                SELECT * FROM alphafrog_sandbox_workspace_version
+                 WHERE expires_at IS NOT NULL
+                   AND expires_at < now()
+                   AND (expires_at, version_id) > (
+                        SELECT expires_at, version_id
+                          FROM alphafrog_sandbox_workspace_version
+                         WHERE version_id = %s
+                   )
+                 ORDER BY expires_at ASC, version_id ASC
+                 LIMIT %s
+                """,
+                (page_token, page_size + 1),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT * FROM alphafrog_sandbox_workspace_version
+                 WHERE expires_at IS NOT NULL
+                   AND expires_at < now()
+                 ORDER BY expires_at ASC, version_id ASC
+                 LIMIT %s
+                """,
+                (page_size + 1,),
+            )
+        rows = [_row_to_version(row) for row in cur.fetchall()]
+    next_token = ""
+    if len(rows) > page_size:
+        next_token = rows[page_size - 1].version_id
+        rows = rows[:page_size]
+    return rows, next_token
+
+
 def try_begin_restore(
-    conn, *, workspace_id: str, run_id: str, version_id: str
+    conn,
+    *,
+    workspace_id: str,
+    run_id: str,
+    version_id: str,
+    lock_seconds: float = RESTORE_LOCK_SECONDS,
 ) -> RestoreLockDecision:
-    """短事务占住「恢复进行中」。已恢复同一版本直接返回已完成。"""
+    """短事务占住「恢复进行中」。已恢复同一版本直接返回已完成。
+
+    租约过期后允许抢锁，避免进程崩溃后 ``restore_in_progress`` 永久挡住执行。
+    """
     with conn.transaction():
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
-                "SELECT restored_version_id, restore_in_progress, run_id"
+                "SELECT restored_version_id, restore_in_progress, restore_lock_expires_at, run_id"
                 " FROM alphafrog_sandbox_workspace"
                 " WHERE workspace_id = %s FOR UPDATE",
                 (workspace_id,),
@@ -346,13 +405,20 @@ def try_begin_restore(
             )
             if current == version_id:
                 return RestoreLockDecision(outcome="EXISTING", restored_version_id=current)
-            if row["restore_in_progress"]:
-                return RestoreLockDecision(outcome="BUSY")
             cur.execute(
-                "UPDATE alphafrog_sandbox_workspace"
-                " SET restore_in_progress = TRUE, status_changed_at = now()"
-                " WHERE workspace_id = %s AND restore_in_progress = FALSE",
-                (workspace_id,),
+                """
+                UPDATE alphafrog_sandbox_workspace
+                   SET restore_in_progress = TRUE,
+                       restore_lock_expires_at = now() + make_interval(secs => %s),
+                       status_changed_at = now()
+                 WHERE workspace_id = %s
+                   AND (
+                        restore_in_progress = FALSE
+                        OR restore_lock_expires_at IS NULL
+                        OR restore_lock_expires_at < now()
+                   )
+                """,
+                (lock_seconds, workspace_id),
             )
             if cur.rowcount != 1:
                 return RestoreLockDecision(outcome="BUSY")
@@ -364,8 +430,8 @@ def finish_restore(conn, *, workspace_id: str, version_id: str) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 "UPDATE alphafrog_sandbox_workspace"
-                " SET restore_in_progress = FALSE, restored_version_id = %s,"
-                " status_changed_at = now()"
+                " SET restore_in_progress = FALSE, restore_lock_expires_at = NULL,"
+                " restored_version_id = %s, status_changed_at = now()"
                 " WHERE workspace_id = %s",
                 (version_id, workspace_id),
             )
@@ -376,18 +442,51 @@ def abort_restore(conn, *, workspace_id: str) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 "UPDATE alphafrog_sandbox_workspace"
-                " SET restore_in_progress = FALSE, status_changed_at = now()"
+                " SET restore_in_progress = FALSE, restore_lock_expires_at = NULL,"
+                " status_changed_at = now()"
                 " WHERE workspace_id = %s",
                 (workspace_id,),
             )
 
 
-def delete_version_row(conn, *, workspace_id: str, version_id: str) -> bool:
+def version_identity_matches(
+    row: VersionRow, *, workspace_id: str, logical_workspace_id: str = ""
+) -> bool:
+    """淘汰身份：历史版本属于旧运行，不要求新运行的物理工作区号。"""
+    if row.workspace_id == workspace_id:
+        return True
+    if row.logical_workspace_id == workspace_id:
+        return True
+    if logical_workspace_id and row.logical_workspace_id == logical_workspace_id:
+        return True
+    return False
+
+
+def delete_version_row(
+    conn,
+    *,
+    version_id: str,
+    workspace_id: str = "",
+    logical_workspace_id: str = "",
+) -> bool:
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
-                "DELETE FROM alphafrog_sandbox_workspace_version"
-                " WHERE workspace_id = %s AND version_id = %s",
-                (workspace_id, version_id),
+                """
+                DELETE FROM alphafrog_sandbox_workspace_version
+                 WHERE version_id = %s
+                   AND (
+                        workspace_id = %s
+                        OR logical_workspace_id = %s
+                        OR (%s <> '' AND logical_workspace_id = %s)
+                   )
+                """,
+                (
+                    version_id,
+                    workspace_id,
+                    workspace_id,
+                    logical_workspace_id,
+                    logical_workspace_id,
+                ),
             )
             return cur.rowcount == 1

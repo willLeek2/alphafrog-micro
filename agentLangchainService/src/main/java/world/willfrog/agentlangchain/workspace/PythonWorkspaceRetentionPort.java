@@ -17,8 +17,19 @@ public interface PythonWorkspaceRetentionPort {
     /** Agent 已按本轮 Nacos 保留期核对到期；沙箱在状态锁中比较活动时间并核对容器。 */
     DeleteResult deleteIfUnchanged(Workspace workspace);
 
+    /**
+     * 分页列出 {@code expires_at} 已过期的归档版本。
+     * 协调器应对每条：校验对象键前缀 {@code alphafrog-sandbox-v1/}，由编排器签发 DELETE，
+     * 再调用沙箱 prune（先删对象再删行）；失败保留行下次重试。
+     * 沙箱 HTTP：{@code POST /workspaces/versions/expired}。
+     */
+    List<ArchiveVersion> listExpiredArchives(String pageToken, int pageSize);
+
     record Workspace(String runId, String workspaceId, String workspaceGeneration,
                      OffsetDateTime lastActiveAt) { }
+
+    record ArchiveVersion(String versionId, String workspaceId, String logicalWorkspaceId,
+                          String objectKey) { }
 
     enum LookupState { FOUND, DELETED, NOT_FOUND }
 

@@ -643,6 +643,11 @@ message ListWorkspaceVersionsRequest {
   string pageToken = 3;
 }
 
+message ListExpiredWorkspaceVersionsRequest {
+  int32 pageSize = 1;
+  string pageToken = 2;
+}
+
 message ListWorkspaceVersionsResponse {
   repeated WorkspaceVersion versions = 1;
   string nextPageToken = 2;
@@ -698,6 +703,8 @@ service PythonSandboxService {
   rpc restoreWorkspaceVersion(RestoreWorkspaceVersionRequest)
       returns (RestoreWorkspaceVersionResponse);
   rpc listWorkspaceVersions(ListWorkspaceVersionsRequest)
+      returns (ListWorkspaceVersionsResponse);
+  rpc listExpiredWorkspaceVersions(ListExpiredWorkspaceVersionsRequest)
       returns (ListWorkspaceVersionsResponse);
   rpc pruneWorkspaceVersions(PruneWorkspaceVersionsRequest)
       returns (PruneWorkspaceVersionsResponse);

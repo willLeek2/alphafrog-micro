@@ -4,10 +4,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.tools.python.WorkspaceArchiveRestorePort;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
 import world.willfrog.alphafrogmicro.sandbox.idl.RestoreWorkspaceVersionRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.RestoreWorkspaceVersionResponse;
@@ -43,8 +45,11 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
     private String ossAccessKeyId = "";
     @Value("${agent.workspace.archive.oss-access-key-secret:}")
     private String ossAccessKeySecret = "";
-    @Value("${agent.workspace.archive.signed-url-ttl-seconds:600}")
-    private long signedUrlTtlSeconds = 600L;
+    @Value("${agent.workspace.archive.signed-url-ttl-seconds:900}")
+    private long signedUrlTtlSeconds = WorkspaceArchiveOssSigner.DEFAULT_SIGNED_URL_TTL_SECONDS;
+
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
 
     public DubboWorkspaceArchiveRestorePort(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
@@ -69,7 +74,7 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
             throw new IllegalStateException("工作区归档恢复缺少已冻结的对象路径: runId=" + run.getId());
         }
         WorkspaceArchiveOssKeys.requireAllowed(objectKey);
-        Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
+        Instant expiresAt = Instant.now().plusSeconds(effectiveSignedUrlTtlSeconds());
         String downloadUrl = WorkspaceArchiveOssSigner.sign(
                 WorkspaceArchiveOssSigner.Permission.GET, ossEndpoint, ossBucket, objectKey,
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
@@ -89,6 +94,24 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
         if ("BUSY".equals(response.getResult())) {
             throw new IllegalStateException("工作区归档正在恢复，请稍后重试");
         }
+    }
+
+    private long effectiveSignedUrlTtlSeconds() {
+        long ttl = signedUrlTtlSeconds;
+        if (nacosMemoryConfigs != null) {
+            var raw = nacosMemoryConfigs.get("python-sandbox.json");
+            if (raw.isPresent()) {
+                try {
+                    JsonNode value = objectMapper.readTree(raw.get()).get("archiveSignedUrlTtlSeconds");
+                    if (value != null && value.canConvertToLong()) {
+                        ttl = value.longValue();
+                    }
+                } catch (Exception ignored) {
+                    // 热配置解析失败时沿用启动值。
+                }
+            }
+        }
+        return WorkspaceArchiveOssSigner.clampTtlSeconds(ttl);
     }
 
     private String readExt(AgentRun run, String key) {

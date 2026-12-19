@@ -330,6 +330,12 @@ class DurableTaskStore:
                 conn, workspace_id=workspace_id, page_size=page_size, page_token=page_token
             )
 
+    def list_expired_workspace_versions(self, page_size: int, page_token: str = ""):
+        with self._pool.connection() as conn:
+            return versions.list_expired_versions(
+                conn, page_size=page_size, page_token=page_token
+            )
+
     def try_begin_workspace_restore(self, workspace_id: str, run_id: str, version_id: str):
         with self._pool.connection() as conn:
             return versions.try_begin_restore(
@@ -344,8 +350,13 @@ class DurableTaskStore:
         with self._pool.connection() as conn:
             versions.abort_restore(conn, workspace_id=workspace_id)
 
-    def delete_workspace_version_row(self, workspace_id: str, version_id: str) -> bool:
+    def delete_workspace_version_row(
+        self, workspace_id: str, version_id: str, logical_workspace_id: str = ""
+    ) -> bool:
         with self._pool.connection() as conn:
             return versions.delete_version_row(
-                conn, workspace_id=workspace_id, version_id=version_id
+                conn,
+                version_id=version_id,
+                workspace_id=workspace_id,
+                logical_workspace_id=logical_workspace_id,
             )

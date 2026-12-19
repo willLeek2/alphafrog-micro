@@ -55,7 +55,7 @@ agent:
       oss-access-key-id: ${AF_OSS_ACCESS_KEY_ID:}
       oss-access-key-secret: ${AF_OSS_ACCESS_KEY_SECRET:}
       oss-prefix: ${AF_AGENT_WORKSPACE_ARCHIVE_OSS_PREFIX:alphafrog-sandbox-v1}
-      signed-url-ttl-seconds: ${AF_AGENT_WORKSPACE_ARCHIVE_SIGNED_URL_TTL_SECONDS:600}
+      signed-url-ttl-seconds: ${AF_AGENT_WORKSPACE_ARCHIVE_SIGNED_URL_TTL_SECONDS:900}
   run:
     # rawRef 原文存储。root-dir 空白时由 RunRawRefLocalStore 按 AgentStoragePaths
     # 的 artifact 根解析到 /data/agent_artifacts/raw-ref，不落 java.io.tmpdir。
@@ -103,6 +103,9 @@ alphafrog:
         - data-id: ${AF_CONFIG_NACOS_PROMPT_OVERLAY_DATA_ID:agent-prompt-overlay.json}
           group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
           target-file: ${AF_AGENT_PROMPT_OVERLAY_FILE:}
+        - data-id: ${AF_CONFIG_NACOS_PYTHON_SANDBOX_DATA_ID:python-sandbox.json}
+          group: ${AF_CONFIG_NACOS_GROUP:alphafrog-config}
+          target-file: ${AF_AGENT_PYTHON_SANDBOX_CONFIG_FILE:}
 
 stress:
   test:

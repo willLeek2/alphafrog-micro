@@ -33,7 +33,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_sbwv_object_key
     ON alphafrog_sandbox_workspace_version (object_key);
 
 CREATE INDEX IF NOT EXISTS idx_sbwv_logical_created
-    ON alphafrog_sandbox_workspace_version (logical_workspace_id, created_at DESC, version_id);
+    ON alphafrog_sandbox_workspace_version (logical_workspace_id, created_at DESC, version_id DESC);
 
 CREATE INDEX IF NOT EXISTS idx_sbwv_parent
     ON alphafrog_sandbox_workspace_version (parent_version_id);

@@ -152,6 +152,13 @@ public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetenti
         throw new IllegalStateException("沙箱返回未知的条件删盘结果");
     }
 
+    @Override
+    public List<ArchiveVersion> listExpiredArchives(String pageToken, int pageSize) {
+        throw new UnsupportedOperationException(
+                "需要网关 RPC 转发 POST /workspaces/versions/expired；"
+                        + "协调器拿到一页后由 WorkspaceArchiveOrchestrator.pruneExpiredArchive 签发 DELETE 再 prune");
+    }
+
     private static OffsetDateTime parseTime(String value) {
         requireHealthy(value != null && !value.isBlank(), "沙箱工作区时间缺失");
         try {

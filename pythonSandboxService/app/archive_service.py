@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -19,12 +20,16 @@ from app.archive_http import (
     require_allowed_object_key,
 )
 from app.archive_pack import (
+    DEFAULT_MAX_ENTRIES,
+    DEFAULT_REJECT_LIMIT_BYTES,
+    DEFAULT_SOFT_LIMIT_BYTES,
     DEFAULT_UNPACK_MAX_BYTES,
     ArchiveRejected,
     pack_workspace,
     unpack_workspace,
 )
 from app.models import (
+    ListExpiredWorkspaceVersionsRequest,
     ListWorkspaceVersionsRequest,
     ListWorkspaceVersionsResponse,
     PersistWorkspaceVersionRequest,
@@ -46,6 +51,8 @@ RESULT_REJECTED = "REJECTED"
 RESULT_RESTORED = "RESTORED"
 RESULT_MISSING = "MISSING"
 PARTIAL_TERMINAL_STATUSES = frozenset({"CANCELED", "PARTIAL"})
+RESTORE_WAIT_TIMEOUT_SECONDS = 30.0
+RESTORE_WAIT_POLL_SECONDS = 0.2
 
 
 def _format_time(value: Optional[datetime]) -> str:
@@ -118,6 +125,9 @@ def persist_workspace_version(
     containers_stopped: Callable[[str], bool],
     retention_days: int = 30,
     max_versions: int = version_store.MAX_KEPT_VERSIONS,
+    soft_limit_bytes: int = DEFAULT_SOFT_LIMIT_BYTES,
+    reject_limit_bytes: int = DEFAULT_REJECT_LIMIT_BYTES,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
 ) -> PersistWorkspaceVersionResponse:
     try:
         require_allowed_object_key(request.object_key)
@@ -147,7 +157,12 @@ def persist_workspace_version(
             result=RESULT_BUSY, error="workspace containers still running"
         )
     try:
-        packed = pack_workspace(workspace_dir)
+        packed = pack_workspace(
+            workspace_dir,
+            soft_limit_bytes=soft_limit_bytes,
+            reject_limit_bytes=reject_limit_bytes,
+            max_entries=max_entries,
+        )
     except ArchiveRejected as rejected:
         completed_at = _parse_time(request.completed_at)
         row = store.insert_workspace_version(
@@ -255,37 +270,49 @@ def restore_workspace_version(
     store,
     request: RestoreWorkspaceVersionRequest,
     workspace_dir: Path,
+    *,
+    unpack_max_bytes: int = DEFAULT_UNPACK_MAX_BYTES,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    wait_timeout_seconds: float = RESTORE_WAIT_TIMEOUT_SECONDS,
 ) -> RestoreWorkspaceVersionResponse:
-    lock = store.try_begin_workspace_restore(
-        request.workspace_id, request.run_id, request.version_id
-    )
-    if lock.outcome == "EXISTING":
-        return RestoreWorkspaceVersionResponse(
-            result=RESULT_EXISTING,
-            restored_version_id=lock.restored_version_id or request.version_id,
-            workspace_id=request.workspace_id,
+    deadline = time.monotonic() + max(wait_timeout_seconds, 0.0)
+    while True:
+        lock = store.try_begin_workspace_restore(
+            request.workspace_id, request.run_id, request.version_id
         )
-    if lock.outcome == "BUSY":
-        return RestoreWorkspaceVersionResponse(
-            result=RESULT_BUSY,
-            workspace_id=request.workspace_id,
-            error="restore already in progress",
-        )
-    if lock.outcome == "MISSING":
-        return RestoreWorkspaceVersionResponse(
-            result=RESULT_MISSING,
-            workspace_id=request.workspace_id,
-            error="workspace not found",
-        )
+        if lock.outcome == "EXISTING":
+            return RestoreWorkspaceVersionResponse(
+                result=RESULT_EXISTING,
+                restored_version_id=lock.restored_version_id or request.version_id,
+                workspace_id=request.workspace_id,
+            )
+        if lock.outcome == "STARTED":
+            break
+        if lock.outcome == "MISSING":
+            return RestoreWorkspaceVersionResponse(
+                result=RESULT_MISSING,
+                workspace_id=request.workspace_id,
+                error="workspace not found",
+            )
+        if time.monotonic() >= deadline:
+            return RestoreWorkspaceVersionResponse(
+                result=RESULT_BUSY,
+                workspace_id=request.workspace_id,
+                error="restore already in progress",
+            )
+        time.sleep(RESTORE_WAIT_POLL_SECONDS)
     fd, raw_path = tempfile.mkstemp(prefix="ws-archive-dl-", suffix=".tgz")
     os.close(fd)
     download_path = Path(raw_path)
     try:
         download_to_file(
-            request.download_url, download_path, max_bytes=DEFAULT_UNPACK_MAX_BYTES
+            request.download_url, download_path, max_bytes=unpack_max_bytes
         )
         file_count = unpack_workspace(
-            download_path, workspace_dir, unpack_max_bytes=DEFAULT_UNPACK_MAX_BYTES
+            download_path,
+            workspace_dir,
+            unpack_max_bytes=unpack_max_bytes,
+            max_entries=max_entries,
         )
         store.finish_workspace_restore(request.workspace_id, request.version_id)
         return RestoreWorkspaceVersionResponse(
@@ -328,7 +355,10 @@ def prune_workspace_version(
     store, request: PruneWorkspaceVersionsRequest
 ) -> PruneWorkspaceVersionsResponse:
     row = store.find_workspace_version_by_id(request.version_id)
-    if row is None or row.workspace_id != request.workspace_id:
+    logical_id = getattr(request, "logical_workspace_id", "") or ""
+    if row is None or not version_store.version_identity_matches(
+        row, workspace_id=request.workspace_id, logical_workspace_id=logical_id
+    ):
         return PruneWorkspaceVersionsResponse(deleted=False, outcome="MISSING")
     try:
         delete_object(request.delete_url)
@@ -344,9 +374,23 @@ def prune_workspace_version(
         return PruneWorkspaceVersionsResponse(
             deleted=False, outcome="BUSY", error=str(error)
         )
-    deleted = store.delete_workspace_version_row(request.workspace_id, request.version_id)
+    deleted = store.delete_workspace_version_row(
+        row.workspace_id, request.version_id, row.logical_workspace_id
+    )
     return PruneWorkspaceVersionsResponse(
         deleted=deleted,
         deleted_version_ids=[request.version_id] if deleted else [],
         outcome="DELETED" if deleted else "MISSING",
+    )
+
+
+def list_expired_workspace_versions(
+    store, request: ListExpiredWorkspaceVersionsRequest
+) -> ListWorkspaceVersionsResponse:
+    rows, next_token = store.list_expired_workspace_versions(
+        request.page_size, request.page_token
+    )
+    return ListWorkspaceVersionsResponse(
+        versions=[_to_info(row) for row in rows],
+        next_page_token=next_token,
     )

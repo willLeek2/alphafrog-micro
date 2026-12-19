@@ -22,6 +22,13 @@ import java.util.Objects;
 final class WorkspaceArchiveOssSigner {
 
     static final String PUT_CONTENT_TYPE = "application/gzip";
+    static final long MIN_SIGNED_URL_TTL_SECONDS = 60L;
+    static final long MAX_SIGNED_URL_TTL_SECONDS = 3600L;
+    static final long DEFAULT_SIGNED_URL_TTL_SECONDS = 900L;
+
+    static long clampTtlSeconds(long ttlSeconds) {
+        return Math.min(Math.max(ttlSeconds, MIN_SIGNED_URL_TTL_SECONDS), MAX_SIGNED_URL_TTL_SECONDS);
+    }
 
     enum Permission {
         GET,

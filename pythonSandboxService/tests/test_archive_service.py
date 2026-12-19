@@ -14,9 +14,14 @@ from app.archive_service import (
     RESULT_EXISTING,
     RESULT_REJECTED,
     persist_workspace_version,
+    prune_workspace_version,
     restore_workspace_version,
 )
-from app.models import PersistWorkspaceVersionRequest, RestoreWorkspaceVersionRequest
+from app.models import (
+    PersistWorkspaceVersionRequest,
+    PruneWorkspaceVersionsRequest,
+    RestoreWorkspaceVersionRequest,
+)
 from app.store.versions import PersistIdleSnapshot, RestoreLockDecision, VersionRow
 
 
@@ -314,8 +319,68 @@ class ArchiveServiceTest(unittest.TestCase):
             idempotency_key="restore-1",
             download_url="https://example.test/alphafrog-sandbox-v1/get",
         )
-        response = restore_workspace_version(store, request, Path("/tmp/ws"))
+        response = restore_workspace_version(
+            store, request, Path("/tmp/ws"), wait_timeout_seconds=0
+        )
         self.assertEqual(response.result, RESULT_BUSY)
+
+    def test_restore_waits_for_existing_instead_of_failing_busy(self):
+        store = mock.Mock()
+        store.try_begin_workspace_restore.side_effect = [
+            RestoreLockDecision(outcome="BUSY"),
+            RestoreLockDecision(
+                outcome="EXISTING",
+                restored_version_id="11111111-1111-1111-1111-111111111111",
+            ),
+        ]
+        request = RestoreWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="restore-1",
+            download_url="https://example.test/alphafrog-sandbox-v1/get",
+        )
+        with mock.patch("app.archive_service.time.sleep") as sleeper, mock.patch(
+            "app.archive_service.download_to_file"
+        ) as downloader:
+            response = restore_workspace_version(
+                store, request, Path("/tmp/ws"), wait_timeout_seconds=1
+            )
+        sleeper.assert_called()
+        downloader.assert_not_called()
+        self.assertEqual(response.result, RESULT_EXISTING)
+
+    def test_prune_accepts_logical_workspace_id_or_stale_row_workspace(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_id.return_value = _version_row()
+        store.delete_workspace_version_row.return_value = True
+        request = PruneWorkspaceVersionsRequest(
+            workspace_id="22222222-2222-2222-2222-222222222222",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="prune-1",
+            delete_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+        )
+        with mock.patch("app.archive_service.delete_object") as deleter:
+            response = prune_workspace_version(store, request)
+        deleter.assert_called_once()
+        store.delete_workspace_version_row.assert_called_once()
+        self.assertTrue(response.deleted)
+        self.assertEqual(response.outcome, "DELETED")
+
+    def test_prune_rejects_unrelated_workspace_id(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_id.return_value = _version_row()
+        request = PruneWorkspaceVersionsRequest(
+            workspace_id="44444444-4444-4444-4444-444444444444",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="prune-1",
+            delete_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+        )
+        with mock.patch("app.archive_service.delete_object") as deleter:
+            response = prune_workspace_version(store, request)
+        deleter.assert_not_called()
+        store.delete_workspace_version_row.assert_not_called()
+        self.assertEqual(response.outcome, "MISSING")
 
 
 if __name__ == "__main__":

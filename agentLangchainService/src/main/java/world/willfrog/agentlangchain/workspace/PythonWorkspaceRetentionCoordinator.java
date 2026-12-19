@@ -8,6 +8,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agentlangchain.workspace.archive.WorkspaceArchiveOrchestrator;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
@@ -38,6 +39,10 @@ public class PythonWorkspaceRetentionCoordinator {
     @Autowired(required = false)
     private PythonWorkspaceRetentionPort sandbox;
 
+    /** 归档编排未启用时不过期对象；过期扫描仍走本协调器分页。 */
+    @Autowired(required = false)
+    private WorkspaceArchiveOrchestrator archiveOrchestrator;
+
     /** 清理扫描周期（毫秒）。@Scheduled 启动时读一次定死，改后需重启；此处绑定仅供回读展示。 */
     @Value("${agent.python-workspace.cleanup-scan-ms:60000}")
     private long cleanupScanMs;
@@ -59,6 +64,48 @@ public class PythonWorkspaceRetentionCoordinator {
         String deploymentId = ownership.requireIdentity().deploymentId();
         scanInterruptedCleanup(deploymentId);
         scanNewCandidates(deploymentId);
+        scanExpiredArchives();
+    }
+
+    /**
+     * 分页 {@code expires_at < now()} 的归档版本，前缀校验后签发 DELETE，再删对象删行。
+     * 沙箱 HTTP 已提供 {@code POST /workspaces/versions/expired}；网关 RPC 未接通时本轮跳过。
+     */
+    private void scanExpiredArchives() {
+        if (archiveOrchestrator == null) {
+            return;
+        }
+        try {
+            String cursor = "";
+            while (true) {
+                List<PythonWorkspaceRetentionPort.ArchiveVersion> page =
+                        sandbox.listExpiredArchives(cursor, PAGE_SIZE);
+                if (page == null || page.isEmpty()) {
+                    return;
+                }
+                for (PythonWorkspaceRetentionPort.ArchiveVersion version : page) {
+                    if (version == null || version.versionId() == null || version.versionId().isBlank()) {
+                        continue;
+                    }
+                    try {
+                        String workspaceId = version.workspaceId() == null || version.workspaceId().isBlank()
+                                ? version.logicalWorkspaceId()
+                                : version.workspaceId();
+                        archiveOrchestrator.pruneExpiredArchive(
+                                workspaceId, version.versionId(), version.objectKey());
+                    } catch (RuntimeException failure) {
+                        log.warn("过期归档删除失败，保留版本行下次重试: versionId={}",
+                                version.versionId(), failure);
+                    }
+                }
+                cursor = page.get(page.size() - 1).versionId();
+                if (page.size() < PAGE_SIZE) {
+                    return;
+                }
+            }
+        } catch (UnsupportedOperationException missingRpc) {
+            log.debug("过期归档扫描等待网关 RPC: {}", missingRpc.getMessage());
+        }
     }
 
     private void scanInterruptedCleanup(String deploymentId) {

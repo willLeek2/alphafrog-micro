@@ -998,11 +998,27 @@ class ListWorkspaceVersionsResponse(BaseModel):
     error: Optional[str] = None
 
 
+class ListExpiredWorkspaceVersionsRequest(BaseModel):
+    page_size: int = Field(default=20, gt=0)
+    page_token: str = ""
+
+    @model_validator(mode="after")
+    def validate_page_token(self) -> "ListExpiredWorkspaceVersionsRequest":
+        self.page_token = self.page_token.strip()
+        if self.page_token:
+            try:
+                uuid.UUID(self.page_token)
+            except (ValueError, AttributeError, TypeError):
+                raise ValueError("page_token must be a version_id issued by this endpoint") from None
+        return self
+
+
 class PruneWorkspaceVersionsRequest(BaseModel):
     workspace_id: str = Field(..., min_length=1)
     version_id: str = Field(..., min_length=1)
     idempotency_key: str = Field(..., min_length=1)
     delete_url: str = Field(..., min_length=1)
+    logical_workspace_id: str = ""
 
     @model_validator(mode="after")
     def validate_stripped_ids(self) -> "PruneWorkspaceVersionsRequest":
@@ -1010,6 +1026,7 @@ class PruneWorkspaceVersionsRequest(BaseModel):
         self.version_id = self.version_id.strip()
         self.idempotency_key = self.idempotency_key.strip()
         self.delete_url = self.delete_url.strip()
+        self.logical_workspace_id = self.logical_workspace_id.strip()
         if not self.workspace_id or not self.version_id or not self.idempotency_key:
             raise ValueError("workspace_id, version_id and idempotency_key must not be blank")
         if not self.delete_url:

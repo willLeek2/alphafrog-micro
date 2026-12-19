@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Component;
@@ -12,6 +13,7 @@ import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionResponse;
 import world.willfrog.alphafrogmicro.sandbox.idl.PruneWorkspaceVersionsRequest;
@@ -70,8 +72,11 @@ public class WorkspaceArchiveOrchestrator {
     private String ossAccessKeySecret = "";
     @Value("${agent.workspace.archive.oss-prefix:alphafrog-sandbox-v1}")
     private String ossPrefix = "alphafrog-sandbox-v1";
-    @Value("${agent.workspace.archive.signed-url-ttl-seconds:600}")
-    private long signedUrlTtlSeconds = 600L;
+    @Value("${agent.workspace.archive.signed-url-ttl-seconds:900}")
+    private long signedUrlTtlSeconds = WorkspaceArchiveOssSigner.DEFAULT_SIGNED_URL_TTL_SECONDS;
+
+    @Autowired(required = false)
+    private NacosMemoryConfigs nacosMemoryConfigs;
 
     public WorkspaceArchiveOrchestrator(AgentRunMapper runs,
                                         WorkspaceArchiveJobMapper jobs,
@@ -129,7 +134,7 @@ public class WorkspaceArchiveOrchestrator {
         String objectKey = ossPrefix + "/" + run.getId() + "/" + run.getCompletedAt().toInstant()
                 + ".tgz";
         WorkspaceArchiveOssKeys.requireAllowed(objectKey);
-        Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
+        Instant expiresAt = Instant.now().plusSeconds(effectiveSignedUrlTtlSeconds());
         String uploadUrl = WorkspaceArchiveOssSigner.sign(
                 WorkspaceArchiveOssSigner.Permission.PUT, ossEndpoint, ossBucket, objectKey,
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
@@ -166,12 +171,38 @@ public class WorkspaceArchiveOrchestrator {
                 version.getObjectKey().isBlank() ? objectKey : version.getObjectKey(),
                 persisted.getError());
         for (WorkspaceVersion stale : persisted.getStaleVersionsList()) {
-            pruneStale(workspaceId, stale);
+            pruneStale(stale);
         }
     }
 
-    private void pruneStale(String workspaceId, WorkspaceVersion stale) {
+    /**
+     * 过期归档清理入口：前缀校验后签发 DELETE，沙箱先删对象再删行。
+     * 失败保留版本行，下一轮扫描重试。
+     */
+    public void pruneExpiredArchive(String workspaceId, String versionId, String objectKey) {
+        WorkspaceVersion.Builder stale = WorkspaceVersion.newBuilder()
+                .setVersionId(nvl(versionId))
+                .setObjectKey(nvl(objectKey));
+        if (workspaceId != null && !workspaceId.isBlank()) {
+            stale.setWorkspaceId(workspaceId);
+        }
+        pruneStale(stale.build());
+    }
+
+    private void pruneStale(WorkspaceVersion stale) {
         if (stale.getObjectKey().isBlank() || stale.getVersionId().isBlank()) {
+            return;
+        }
+        String pruneWorkspaceId = !stale.getWorkspaceId().isBlank()
+                ? stale.getWorkspaceId()
+                : stale.getLogicalWorkspaceId();
+        if (pruneWorkspaceId.isBlank()) {
+            log.warn("跳过缺少工作区身份的归档删除: versionId={}", stale.getVersionId());
+            return;
+        }
+        if (ossEndpoint.isBlank() || ossBucket.isBlank()
+                || ossAccessKeyId.isBlank() || ossAccessKeySecret.isBlank()) {
+            log.info("对象存储尚未配置，归档删除保留下次重试: versionId={}", stale.getVersionId());
             return;
         }
         try {
@@ -181,16 +212,34 @@ public class WorkspaceArchiveOrchestrator {
                     stale.getVersionId(), stale.getObjectKey());
             return;
         }
-        Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
+        Instant expiresAt = Instant.now().plusSeconds(effectiveSignedUrlTtlSeconds());
         String deleteUrl = WorkspaceArchiveOssSigner.sign(
                 WorkspaceArchiveOssSigner.Permission.DELETE, ossEndpoint, ossBucket, stale.getObjectKey(),
                 ossAccessKeyId, ossAccessKeySecret, expiresAt);
         sandbox.pruneWorkspaceVersions(PruneWorkspaceVersionsRequest.newBuilder()
-                .setWorkspaceId(workspaceId)
+                .setWorkspaceId(pruneWorkspaceId)
                 .setVersionId(stale.getVersionId())
                 .setIdempotencyKey("prune:" + stale.getVersionId())
                 .setDeleteUrl(deleteUrl)
                 .build());
+    }
+
+    long effectiveSignedUrlTtlSeconds() {
+        long ttl = signedUrlTtlSeconds;
+        if (nacosMemoryConfigs != null) {
+            var raw = nacosMemoryConfigs.get("python-sandbox.json");
+            if (raw.isPresent()) {
+                try {
+                    JsonNode value = objectMapper.readTree(raw.get()).get("archiveSignedUrlTtlSeconds");
+                    if (value != null && value.canConvertToLong()) {
+                        ttl = value.longValue();
+                    }
+                } catch (Exception ignored) {
+                    // 热配置解析失败时沿用启动值。
+                }
+            }
+        }
+        return WorkspaceArchiveOssSigner.clampTtlSeconds(ttl);
     }
 
     private String readExt(AgentRun run, String key) {
