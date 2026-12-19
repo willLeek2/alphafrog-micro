@@ -47,8 +47,9 @@ final class AgentRunTraceTestSupport {
         }
     }
 
-    /** 记录事务开始/提交/回滚次数的轻量事务管理器，不连接真实数据库。 */
+    /** 记录事务开始/提交/回滚次数以及当前是否处于事务内的轻量事务管理器，不连接真实数据库。 */
     static final class TrackingTransactionManager implements PlatformTransactionManager {
+        private volatile boolean active;
         private int begins;
         private int commits;
         private int rollbacks;
@@ -56,17 +57,20 @@ final class AgentRunTraceTestSupport {
         @Override
         public TransactionStatus getTransaction(TransactionDefinition definition) {
             begins++;
+            active = true;
             return new SimpleTransactionStatus();
         }
 
         @Override
         public void commit(TransactionStatus status) {
             commits++;
+            active = false;
         }
 
         @Override
         public void rollback(TransactionStatus status) {
             rollbacks++;
+            active = false;
         }
 
         int begins() {
@@ -79,6 +83,11 @@ final class AgentRunTraceTestSupport {
 
         int rollbacks() {
             return rollbacks;
+        }
+
+        /** 当前是否处于 getTransaction 之后、commit/rollback 之前的事务内。 */
+        boolean isActive() {
+            return active;
         }
     }
 

@@ -61,7 +61,10 @@ import java.util.function.LongSupplier;
  *   <li>再按热配置截断：MODEL_OUTPUT 仅在截断开关打开且 maxChars &gt; 0 时截断；RAW_HTTP 按
  *       rawHttpMaxChars；TOOL_OUTPUT 按 toolOutputMaxChars；PROMPT、REASONING、TOOL_PARAMS 不截断。
  *       截断格式沿用现有约定 {@code 前面部分 + "...[truncated]"}，截断时该内容所有分片
- *       {@code content_truncated=true}；压缩工具输出原文读取失败降级保存信封时同样标记为截断；</li>
+ *       {@code content_truncated=true}；压缩工具输出原文读取失败降级保存信封时同样标记为截断；
+ *       压缩工具输出原文读取按本次快照的 toolOutputMaxChars 有界读取（传入读取上限
+ *       {@code toolOutputMaxChars + 2}，多出的 2 个字符用于让写入服务判断「确实还有更多」并保留
+ *       1 个字符判断代理对边界），读取结果超出上限时仍由本类统一截断并标记截断；</li>
  *   <li>按 100000 字符切片，切片边界不拆开代理对（surrogate pair）；</li>
  *   <li>计算 {@code expires_at = occurred_at + retentionDays}（允许 0 天，此时与 occurred_at 相等）；</li>
  *   <li>为本次逻辑调用分配一次 {@code call_seq}，同一 {@code trace_id} 的所有内容与分片共用该序号与
@@ -69,13 +72,16 @@ import java.util.function.LongSupplier;
  * </ol>
  *
  * <h2>写入、失败与补写</h2>
- * <p>所有分片在同一个数据库事务内写入：先按运行编号获取 PostgreSQL 事务级咨询锁，把同一运行的写入
- * 串行化；再统计该 {@code (run_id, trace_id)} 是否已有行，已有行时整笔按重复到达忽略（插入 0 行，
- * 不插入任何新类型或新分片），避免同一调用编号二次到达时混入不同分片并拿到新序号；没有已有行时，
- * 在同一事务内用 {@code countByRunIdAndCallSeq} 核对待插入的 {@code call_seq} 是否已被同一运行的
- * 其它调用编号占用，撞号时重新向 {@link AgentRunTraceCallSeqAllocator} 申请并重建本次待插入行
- * （最多 {@value #MAX_CALL_SEQ_REASSIGN_ATTEMPTS} 次，不改动数据库已有行，也不改动已准备的负载），
- * 超过上限按写入失败处理；随后调用 {@link AgentRunTraceDetailMapper#insertIgnoreBatch} 整笔写入。
+ * <p>所有分片在同一个数据库事务内写入：事务开头先执行 {@code setLocalLockTimeout} 设置只对当前事务
+ * 有效的本地锁等待超时（5 秒）与语句超时（30 秒），再按运行编号获取 PostgreSQL 事务级咨询锁，把同一
+ * 运行的写入串行化；再统计该 {@code (run_id, trace_id)} 是否已有行，已有行时整笔按重复到达忽略
+ * （插入 0 行，不插入任何新类型或新分片），避免同一调用编号二次到达时混入不同分片并拿到新序号；
+ * 没有已有行时，在同一事务内用 {@code countByRunIdAndCallSeq} 核对本次待插入的 {@code call_seq} 是否已被
+ * 同一运行的其它调用编号占用，撞号时事务返回会话内约定的哨兵值（不插入任何行），由外层循环在事务
+ * 结束后重新向 {@link AgentRunTraceCallSeqAllocator} 申请序号（不在持有咨询锁或数据库事务时访问 Redis）、
+ * 重建本次待插入行并重试事务，最多重新分配 {@value #MAX_CALL_SEQ_REASSIGN_ATTEMPTS} 次，不改动数据库
+ * 已有行，也不改动已准备的负载，超过上限按写入失败处理；未撞号时调用
+ * {@link AgentRunTraceDetailMapper#insertIgnoreBatch} 整笔写入。
  * 唯一约束冲突（{@code ON CONFLICT DO NOTHING}）视为成功并记录重复命中；整笔回滚失败后，把同一份
  * 已准备负载（脱敏、截断、分片、{@code call_seq}、{@code expires_at}、{@code content_truncated}
  * 全部固定）放进进程内待写队列。工作线程只执行一次写入尝试，不在工作线程睡眠或自动重试。</p>
@@ -157,8 +163,12 @@ public class AgentRunTraceDetailWriter {
     static final int MAX_RUN_ID_LENGTH = 64;
     /** trace_id 列宽。 */
     static final int MAX_TRACE_ID_LENGTH = 256;
-    /** 写入事务内调用序号撞号时的最大重新分配次数。 */
+    /** 调用序号撞号后最多重新分配次数（换号在事务外进行）。 */
     static final int MAX_CALL_SEQ_REASSIGN_ATTEMPTS = 64;
+    /** 写入事务内发现调用序号撞号且未插入任何行时返回的哨兵值。 */
+    static final int CALL_SEQ_COLLISION_SENTINEL = -1;
+    /** 压缩工具输出原文读取上限在配置上限之外额外多读的字符数（判断截断与代理对边界）。 */
+    static final int TOOL_OUTPUT_READ_EXTRA_CHARS = 2;
     /** 写入事务内咨询锁键前缀（与运行编号拼接后做 UUID 名称哈希）。 */
     static final String RUN_WRITE_LOCK_KEY_PREFIX = "agent-run-trace-write|";
     /** 写入服务直接日志限频率窗口（毫秒）。 */
@@ -652,15 +662,21 @@ public class AgentRunTraceDetailWriter {
     }
 
     /**
-     * 在一个数据库事务内完成同一运行写入的串行化、重复到达判断、调用序号核对与整笔插入：
+     * 写入一次逻辑调用的全部行。每次写入事务内只做串行化、重复到达判断、调用序号核对与整笔插入，
+     * 不在持有咨询锁或数据库事务时访问 Redis：
      * <ol>
+     *   <li>事务开头先调用 {@code setLocalLockTimeout} 设置仅当前事务有效的本地锁等待超时与语句超时；</li>
      *   <li>按运行编号获取 PostgreSQL 事务级咨询锁，同一运行的写入串行化到事务结束；</li>
      *   <li>统计该 {@code (run_id, trace_id)} 是否已有行，已有行时整笔视为重复到达，直接返回 0，
      *       不插入任何新内容类型或新分片，避免同一调用编号对应两个 {@code call_seq}；</li>
-     *   <li>核对本次负载的 {@code call_seq} 是否已被同一运行的其它 {@code trace_id} 占用，
-     *       被占用时在同一事务内重新向分配器申请并重建本次待插入行（不改动数据库已有行）；</li>
-     *   <li>调用 {@link AgentRunTraceDetailMapper#insertIgnoreBatch} 整笔写入。</li>
+     *   <li>核对本次负载的 {@code call_seq} 是否已被同一运行的其它 {@code trace_id} 占用；
+     *       被占用时不插入任何行，事务返回哨兵值 {@link #CALL_SEQ_COLLISION_SENTINEL}；</li>
+     *   <li>未撞号时调用 {@link AgentRunTraceDetailMapper#insertIgnoreBatch} 整笔写入。</li>
      * </ol>
+     *
+     * <p>事务返回哨兵值之后，外层循环才向分配器申请新序号（此时事务已结束、咨询锁已释放）、
+     * 重建本次待插入行并重新开启事务核对与写入；最多重新分配
+     * {@value #MAX_CALL_SEQ_REASSIGN_ATTEMPTS} 次，超过上限抛异常按写入失败处理。</p>
      */
     private int insertRows(PreparedTracePayload payload) {
         if (payload.rows().isEmpty()) {
@@ -669,36 +685,42 @@ public class AgentRunTraceDetailWriter {
         if (transactionTemplate == null) {
             throw new IllegalStateException("事务管理器不可用");
         }
-        Integer inserted = transactionTemplate.execute(status -> {
-            mapper.acquireRunWriteLock(runWriteLockKey(payload.runId()));
-            if (mapper.countByRunIdAndTraceId(payload.runId(), payload.traceId()) > 0) {
-                return 0;
-            }
-            return mapper.insertIgnoreBatch(rowsWithUniqueCallSeq(payload));
-        });
-        return inserted == null ? 0 : inserted;
-    }
-
-    /**
-     * 在写入事务内核对调用序号：若已被同一运行的其它调用编号占用，循环重新申请并核对，
-     * 最多重新分配 {@value #MAX_CALL_SEQ_REASSIGN_ATTEMPTS} 次；仍冲突则抛异常，按写入失败进入待写队列。
-     * 撞号换号只影响本次插入的行，已准备的负载（补写重试复用）保持不变。
-     */
-    private List<AgentRunTraceDetail> rowsWithUniqueCallSeq(PreparedTracePayload payload) {
-        long callSeq = payload.callSeq();
+        List<AgentRunTraceDetail> rows = payload.rows();
         int reassignments = 0;
-        while (mapper.countByRunIdAndCallSeq(payload.runId(), callSeq) > 0) {
+        while (true) {
+            List<AgentRunTraceDetail> candidateRows = rows;
+            Integer result = transactionTemplate.execute(status -> {
+                mapper.setLocalLockTimeout();
+                mapper.acquireRunWriteLock(runWriteLockKey(payload.runId()));
+                if (mapper.countByRunIdAndTraceId(payload.runId(), payload.traceId()) > 0) {
+                    return 0;
+                }
+                long callSeq = candidateRows.get(0).getCallSeq();
+                if (mapper.countByRunIdAndCallSeq(payload.runId(), callSeq) > 0) {
+                    return CALL_SEQ_COLLISION_SENTINEL;
+                }
+                return mapper.insertIgnoreBatch(candidateRows);
+            });
+            int inserted = result == null ? 0 : result;
+            if (inserted != CALL_SEQ_COLLISION_SENTINEL) {
+                return inserted;
+            }
             if (reassignments >= MAX_CALL_SEQ_REASSIGN_ATTEMPTS) {
                 throw new IllegalStateException("调用序号连续被占用，放弃本次写入: reassignments=" + reassignments);
             }
-            callSeq = callSeqAllocator.next(payload.runId());
+            long newCallSeq = callSeqAllocator.next(payload.runId());
             reassignments++;
+            rows = rebuildRowsWithCallSeq(payload.rows(), newCallSeq);
         }
-        if (callSeq == payload.callSeq()) {
-            return payload.rows();
-        }
-        List<AgentRunTraceDetail> rebuilt = new ArrayList<>(payload.rows().size());
-        for (AgentRunTraceDetail row : payload.rows()) {
+    }
+
+    /**
+     * 用指定调用序号重建本次待插入行；撞号换号只影响本次插入的行，
+     * 已准备的负载（补写重试复用）保持不变。
+     */
+    private static List<AgentRunTraceDetail> rebuildRowsWithCallSeq(List<AgentRunTraceDetail> rows, long callSeq) {
+        List<AgentRunTraceDetail> rebuilt = new ArrayList<>(rows.size());
+        for (AgentRunTraceDetail row : rows) {
             rebuilt.add(copyRowWithCallSeq(row, callSeq));
         }
         return rebuilt;
@@ -928,7 +950,7 @@ public class AgentRunTraceDetailWriter {
         if (toolOutput == null || !toolOutput.hasContent()) {
             return;
         }
-        ResolvedToolOutput resolved = resolveToolOutput(toolOutput);
+        ResolvedToolOutput resolved = resolveToolOutput(toolOutput, snapshot);
         if (resolved == null || !hasText(resolved.content())) {
             return;
         }
@@ -986,7 +1008,7 @@ public class AgentRunTraceDetailWriter {
         return RAW_HTTP_MAPPER.writeValueAsString(root);
     }
 
-    private ResolvedToolOutput resolveToolOutput(ToolOutputSource source) {
+    private ResolvedToolOutput resolveToolOutput(ToolOutputSource source, AgentRunTraceSettings.Snapshot snapshot) {
         if (source == null) {
             return null;
         }
@@ -1003,7 +1025,10 @@ public class AgentRunTraceDetailWriter {
         }
         long readStarted = clockMillis.getAsLong();
         try {
-            String raw = reader.read();
+            // 按本次快照的工具输出上限有界读取：多读 2 个字符用于后续截断判断是否确实更长，
+            // 并保留 1 个字符判断代理对边界；读取结果超出上限时由 truncateContent 统一截断并标记。
+            int readLimit = toolOutputRawReadLimit(snapshot.toolOutputMaxChars());
+            String raw = reader.read(readLimit);
             long readDuration = Math.max(0L, clockMillis.getAsLong() - readStarted);
             if (hasText(raw)) {
                 return new ResolvedToolOutput(raw, false, null);
@@ -1023,6 +1048,21 @@ public class AgentRunTraceDetailWriter {
             }
             return hasText(envelope) ? new ResolvedToolOutput(envelope, true, "raw_read_failed") : null;
         }
+    }
+
+    /**
+     * 计算压缩工具输出原文的读取上限：配置上限为正时多读 {@value #TOOL_OUTPUT_READ_EXTRA_CHARS} 个字符，
+     * 便于后续截断判断「确实还有更多」并保留 1 个字符判断代理对边界；上限为非正或接近 int 上界时
+     * 返回 {@link Integer#MAX_VALUE}，保证传给读取回调的字符上限始终为正且不发生 int 溢出。
+     */
+    static int toolOutputRawReadLimit(int toolOutputMaxChars) {
+        if (toolOutputMaxChars <= 0) {
+            return Integer.MAX_VALUE;
+        }
+        if (toolOutputMaxChars > Integer.MAX_VALUE - TOOL_OUTPUT_READ_EXTRA_CHARS) {
+            return Integer.MAX_VALUE;
+        }
+        return toolOutputMaxChars + TOOL_OUTPUT_READ_EXTRA_CHARS;
     }
 
     private TruncatedContent truncateContent(AgentRunTraceContentType type,
@@ -1276,12 +1316,16 @@ public class AgentRunTraceDetailWriter {
     @FunctionalInterface
     public interface RawToolOutputReader {
         /**
-         * 读取完整工具输出原文（例如通过 {@code ToolOutputRefService.read} 按 rawRef 读取）。
+         * 有界读取工具输出原文（例如通过 {@code ToolOutputRefService.read} 按 rawRef 分页读取，
+         * 累计读到 {@code maxChars} 个字符即停止翻页）。
          *
-         * @return 原文；返回 null 或空串按读取失败降级处理
+         * @param maxChars 本次最多需要读取的字符数，始终为正；通常为配置的 toolOutputMaxChars 加 2，
+         *                 多出的字符用于让写入服务判断是否确实还有更多内容并保留代理对边界判断
+         * @return 原文（可能略多于 {@code maxChars} 或完整内容，交由写入服务按配置上限统一截断）；
+         *         返回 null 或空串按读取失败降级处理
          * @throws Exception 读取失败时抛出，写入服务会保存压缩信封并记录降级
          */
-        String read() throws Exception;
+        String read(int maxChars) throws Exception;
     }
 
     /**
@@ -1308,7 +1352,8 @@ public class AgentRunTraceDetailWriter {
         /**
          * 传压缩信封 + rawRef + 读取回调。
          *
-         * <p>后台写入线程会先调用 {@code rawReader} 读取原文；读取失败或返回空时保存
+         * <p>后台写入线程会先按本次快照的 toolOutputMaxChars 算出有界读取上限（上限 + 2）并调用
+         * {@code rawReader.read(maxChars)} 读取原文；读取失败或返回空时保存
          * {@code envelope}，并把该内容行标记为 {@code content_truncated=true}、记录降级计数与日志。
          * {@code rawRef} 为空或 {@code rawReader} 为空时不调用回调，直接保存信封并记录降级。</p>
          *

@@ -12,8 +12,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * 运行轨迹长期明细 Mapper 映射文件的 SQL 文本断言。
  *
- * <p>本机不连数据库，只核对映射文件结构合法、写入冲突口径、查询排序、到期分批与计数语句，
- * 以及只操作长期明细表本身。真实数据库行为由 Beta 验证流程覆盖。</p>
+ * <p>本机不连数据库，只核对映射文件结构合法、写入冲突口径、本地超时与串行化语句、
+ * 调用编号核对语句，以及本 Mapper 不再保留未使用的读取与清理语句。
+ * 真实数据库行为由 Beta 验证流程覆盖。</p>
  */
 class AgentRunTraceDetailMapperSqlTest {
 
@@ -34,16 +35,11 @@ class AgentRunTraceDetailMapperSqlTest {
     }
 
     @Test
-    void xmlIsWellFormedAndUsesExpectedNamespaceAndResultMap() throws Exception {
+    void xmlIsWellFormedAndUsesExpectedNamespace() throws Exception {
         Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder()
                 .parse(new java.io.ByteArrayInputStream(XML.getBytes(StandardCharsets.UTF_8)));
         assertThat(document.getDocumentElement().getAttribute("namespace"))
                 .isEqualTo("world.willfrog.agent.platform.mapper.AgentRunTraceDetailMapper");
-        assertThat(XML)
-                .contains("type=\"world.willfrog.agent.platform.entity.AgentRunTraceDetail\"")
-                .contains("<result property=\"contentTruncated\" column=\"content_truncated\"/>")
-                .contains("<result property=\"occurredAt\" column=\"occurred_at\"/>")
-                .contains("<result property=\"expiresAt\" column=\"expires_at\"/>");
     }
 
     @Test
@@ -52,21 +48,21 @@ class AgentRunTraceDetailMapperSqlTest {
                 .contains("INSERT INTO " + TABLE)
                 .contains(CONFLICT_TARGET);
         assertThat(XML.split("ON CONFLICT \\(run_id, trace_id, content_type, chunk_no\\) DO NOTHING", -1))
-                .as("单条写入与批量写入都必须使用同一冲突忽略语义")
-                .hasSize(3);
+                .as("仅保留实际使用的批量幂等写入语句")
+                .hasSize(2);
         assertThat(XML)
                 .as("批量写入按 items 展开")
                 .contains("<foreach collection=\"items\"");
+        assertThat(XML)
+                .as("生产代码不调用的单条写入语句已删除")
+                .doesNotContain("<insert id=\"insertIgnore\"");
     }
 
     @Test
-    void runQueriesOrderByCallSeqAndId() {
+    void callSeqCheckStatementUsesRunIdAndCallSeq() {
         assertThat(XML)
-                .contains("WHERE run_id = #{runId}")
-                .contains("ORDER BY call_seq ASC, id ASC")
-                .contains("LIMIT #{limit}");
-        assertThat(XML).as("按运行内调用序号核对重号")
-                .contains("countByRunIdAndCallSeq")
+                .as("按运行内调用序号核对重号")
+                .contains("<select id=\"countByRunIdAndCallSeq\" resultType=\"int\">")
                 .contains("WHERE run_id = #{runId}")
                 .contains("AND call_seq = #{callSeq}");
     }
@@ -74,6 +70,10 @@ class AgentRunTraceDetailMapperSqlTest {
     @Test
     void runWriteSerializationAndTracePresenceStatementsUseExpectedSql() {
         assertThat(XML)
+                .as("写入事务开头设置仅当前事务有效的本地锁等待与语句超时")
+                .contains("<select id=\"setLocalLockTimeout\" resultType=\"int\">")
+                .contains("set_config('lock_timeout', '5s', true)")
+                .contains("set_config('statement_timeout', '30s', true)")
                 .as("事务级咨询锁按运行锁键加锁，且用 SELECT 1 包裹 void 返回函数")
                 .contains("<select id=\"acquireRunWriteLock\" resultType=\"int\">")
                 .contains("pg_advisory_xact_lock(#{lockKey})")
@@ -85,17 +85,17 @@ class AgentRunTraceDetailMapperSqlTest {
     }
 
     @Test
-    void dueBatchDeleteAndRemainingCountUseExpiresIndexColumns() {
+    void unusedReadAndCleanupStatementsAreRemoved() {
         assertThat(XML)
-                .contains("WHERE expires_at &lt; CURRENT_TIMESTAMP")
-                .contains("ORDER BY expires_at ASC, id ASC")
-                .contains("LIMIT #{limit}");
-        assertThat(XML).as("按主键集合删除")
-                .contains("<foreach collection=\"ids\"");
-        assertThat(XML).as("剩余到期行数统计")
-                .contains("SELECT COUNT(*)");
-        assertThat(XML).as("清理用批次删除只删本表")
-                .contains("DELETE FROM " + TABLE)
+                .as("生产代码从不调用的读取与清理语句已删除，清理改由清理任务自身 SQL 负责")
+                .doesNotContain("<select id=\"listByRunId\"")
+                .doesNotContain("id=\"listByRunIdAfter\"")
+                .doesNotContain("id=\"listDueIds\"")
+                .doesNotContain("id=\"deleteByIds\"")
+                .doesNotContain("id=\"deleteDueBatch\"")
+                .doesNotContain("id=\"countDue\"")
+                .doesNotContain("<delete")
+                .doesNotContain("ORDER BY call_seq")
                 .doesNotContain("alphafrog_agent_run_event")
                 .doesNotContain("alphafrog_agent_run ");
     }

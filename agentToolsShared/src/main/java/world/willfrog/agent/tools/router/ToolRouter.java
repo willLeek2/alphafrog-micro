@@ -231,7 +231,7 @@ public class ToolRouter {
     @Autowired(required = false)
     private ToolOutputRefService toolOutputRefService;
 
-    /** rawRef 原文分页读取的最大轮次，防止异常实现导致死循环。 */
+    /** rawRef 原文分页读取的绝对轮次上限，防止异常实现导致死循环（读到所需字符数即提前停止）。 */
     private static final int MAX_RAW_OUTPUT_READ_PAGES = 10_000;
 
     private static final ToolDisplaySummaryGenerator FALLBACK_SUMMARY_GENERATOR =
@@ -277,7 +277,8 @@ public class ToolRouter {
         // 按指定概率随机返回失败，用于观察 ReAct 重试与降级是否正常工作
         if (stressTestProperties.getToolFailureRate() > 0 && Math.random() < stressTestProperties.getToolFailureRate()) {
             String errorResult = invocationError(toolName, "Simulated failure for stress test");
-            recordObservability(toolName, params, params, errorResult, 0, false, null, false, null);
+            // 压测注入失败没有调用真实工具，仅保留现有观测/结果/防重计数，不写运行轨迹长期明细。
+            recordObservability(toolName, params, params, errorResult, 0, false, null, false, null, false);
             getOrCreateToolCallTimer(nvl(toolName)).record(0, TimeUnit.MILLISECONDS);
             // 压测注入失败没有调用真实工具，防重计数不算这次。
             return ToolInvocationResult.builder()
@@ -412,8 +413,8 @@ public class ToolRouter {
             observed = new LinkedHashMap<>(actualParams == null ? Map.of() : actualParams);
         }
         observed.put("weightLimitWaitMillis", weightLimitWaitMillis);
-        recordObservability(toolName, observed, params, observabilityResult, durationMs, success, cacheMeta,
-                cached.isObservabilityCompressed(), cached.getObservabilityRawRef());
+        recordObservability(toolName, observed, originalParams, observabilityResult, durationMs, success, cacheMeta,
+                cached.isObservabilityCompressed(), cached.getObservabilityRawRef(), true);
 
         // 按 toolName 分桶上报耗时指标
         getOrCreateToolCallTimer(nvl(toolName)).record(durationMs, TimeUnit.MILLISECONDS);
@@ -1170,7 +1171,8 @@ public class ToolRouter {
                                      boolean success,
                                      ToolResultCacheService.CacheMeta cacheMeta,
                                      boolean compressedOutput,
-                                     String compressedRawRef) {
+                                     String compressedRawRef,
+                                     boolean traceDetailAllowed) {
         String runId = AgentContext.getRunId();
         if (runId == null || runId.isBlank()) {
             return;
@@ -1210,10 +1212,13 @@ public class ToolRouter {
                 summary.displaySummary()
         );
         // 实际执行的工具调用（成功或失败结果）写入运行轨迹长期明细：
-        // TOOL_PARAMS 取原始入参（不含观测诊断附加字段），TOOL_OUTPUT 取完整观测原文或错误文本；
-        // 被拒绝且未执行的四类路径不会走到这里。
-        writeToolCallTraceDetail(runId, traceId, toolName, originalParams, result,
-                compressedOutput, compressedRawRef);
+        // TOOL_PARAMS 取原始入参副本（不含观测诊断附加字段，也不受工具后续修改参数 Map 影响），
+        // TOOL_OUTPUT 取完整观测原文或错误文本；被拒绝且未执行的四类路径不会走到这里，
+        // 压测注入假失败只模拟失败、没有调用真实工具，也不写长期明细。
+        if (traceDetailAllowed) {
+            writeToolCallTraceDetail(runId, traceId, toolName, originalParams, result,
+                    compressedOutput, compressedRawRef);
+        }
         if (traceId != null && toolSummaryRefinerCoordinator != null) {
             toolSummaryRefinerCoordinator.refineAsync(runId, traceId, summaryContext, summary);
         }
@@ -1257,7 +1262,7 @@ public class ToolRouter {
                 String userId = AgentContext.getUserId();
                 AgentRunTraceDetailWriter.RawToolOutputReader reader = rawRef.isBlank()
                         ? null
-                        : () -> readRawToolOutput(runId, userId, rawRef);
+                        : maxChars -> readRawToolOutput(runId, userId, rawRef, maxChars);
                 writer.writeToolCall(runId, detailTraceId, occurredAt, paramsJson,
                         AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, rawRef, reader));
             } else {
@@ -1287,13 +1292,16 @@ public class ToolRouter {
     }
 
     /**
-     * 在后台写入线程按 rawRef 读取完整工具输出原文。
+     * 在后台写入线程按 rawRef 有界读取工具输出原文：最多读取 {@code maxChars} 个字符，
+     * 累计内容长度达到上限即停止翻页，不把远大于配置上限的原文全部读完。
      *
      * <p>使用显式 runId/userId 重载，不依赖 {@link AgentContext} 线程态；ToolOutputRefService
-     * 的单次读取长度受 reread 上限约束，这里按 nextOffset 分页读完。读取失败、为空或服务缺失
+     * 的单次读取长度受 reread 上限约束，这里按 nextOffset 分页读取，遇到 {@code hasMore=false}
+     * 或读够上限即停止。{@code maxChars <= 0} 时按读完处理。返回内容可能略多于
+     * {@code maxChars}，交由写入服务按配置上限统一截断并设置截断标记。读取失败、为空或服务缺失
      * 都会抛出异常或返回空串，由写入服务保存压缩信封、标记截断并记录降级计数。</p>
      */
-    private String readRawToolOutput(String runId, String userId, String rawRef) throws Exception {
+    private String readRawToolOutput(String runId, String userId, String rawRef, int maxChars) throws Exception {
         ToolOutputRefService refService = toolOutputRefService;
         if (refService == null) {
             throw new IllegalStateException("工具输出原文读取服务不可用");
@@ -1308,6 +1316,9 @@ public class ToolRouter {
             String content = read.getContent();
             if (content != null) {
                 out.append(content);
+            }
+            if (maxChars > 0 && out.length() >= maxChars) {
+                return out.toString();
             }
             if (!read.isHasMore()) {
                 return out.toString();

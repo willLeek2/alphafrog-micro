@@ -114,6 +114,10 @@ class AgentRunTraceDetailWriterTest {
         assertEquals(0, f.tx.rollbacks());
         assertEquals(1, f.insertAttempts.size(), "整笔调用只应调用一次批量写入");
         assertEquals(List.of("run-1"), f.allocatorRuns);
+        InOrder writeOrder = inOrder(f.mapper);
+        writeOrder.verify(f.mapper).setLocalLockTimeout();
+        writeOrder.verify(f.mapper).acquireRunWriteLock(AgentRunTraceDetailWriter.runWriteLockKey("run-1"));
+        verify(f.mapper, times(1)).setLocalLockTimeout();
         assertEquals(4, f.maskerCalls.get(), "四类内容各脱敏一次");
         verify(f.settings, times(1)).snapshot();
         verify(f.settings, times(1)).platformModelApiKeys();
@@ -646,6 +650,7 @@ class AgentRunTraceDetailWriterTest {
 
             long expectedLockKey = AgentRunTraceDetailWriter.runWriteLockKey("run-lock");
             InOrder order = inOrder(f.mapper);
+            order.verify(f.mapper).setLocalLockTimeout();
             order.verify(f.mapper).acquireRunWriteLock(expectedLockKey);
             order.verify(f.mapper).countByRunIdAndTraceId("run-lock", "trace-lock");
             verify(f.mapper, never()).countByRunIdAndCallSeq(anyString(), anyLong());
@@ -658,10 +663,19 @@ class AgentRunTraceDetailWriterTest {
     }
 
     @Test
-    void callSeqCollisionInsideTransactionReallocatesAndRebuildsOnlyInsertedRows() {
+    void callSeqCollisionReassignsOutsideTransactionAndRebuildsOnlyInsertedRows() {
         Fixture f = fixture();
         when(f.mapper.countByRunIdAndCallSeq("run-seq", 1001L)).thenReturn(1);
         when(f.mapper.countByRunIdAndCallSeq("run-seq", 1002L)).thenReturn(1);
+        List<Boolean> allocatorActiveTx = new CopyOnWriteArrayList<>();
+        List<Integer> allocatorCommittedTx = new CopyOnWriteArrayList<>();
+        AtomicLong allocatorSeq = new AtomicLong(1000L);
+        doAnswer(invocation -> {
+            allocatorActiveTx.add(f.tx.isActive());
+            allocatorCommittedTx.add(f.tx.commits());
+            return allocatorSeq.incrementAndGet();
+        }).when(f.allocator).next(anyString());
+
         f.writer.writeModelCall("run-seq", "trace-seq", OCCURRED, "prompt-body", null, "output-body", null);
         await("撞号后换号写入完成", () -> f.written.size() == 2
                 && f.writer.runningTaskCount() == 0 && f.writer.queuedTaskCount() == 0);
@@ -675,14 +689,32 @@ class AgentRunTraceDetailWriterTest {
         verify(f.allocator, times(3)).next("run-seq");
         assertEquals(0.0, f.countTotal(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE));
 
+        // 每次 allocator.next 都不在事务内，且发生在收到撞号哨兵、事务提交返回之后：
+        // 首次准备负载时提交数 0；第一次换号时提交数 1；第二次换号时提交数 2。
+        assertEquals(List.of(false, false, false), allocatorActiveTx,
+                "撞号换号不得在写入事务（持有咨询锁）内调用分配器");
+        assertEquals(List.of(0, 1, 2), allocatorCommittedTx,
+                "必须先由事务返回撞号哨兵并结束事务，再调用分配器换号");
+        assertEquals(3, f.tx.begins(), "首次尝试 + 两次撞号重试各执行一次事务");
+        assertEquals(3, f.tx.commits());
+        assertEquals(0, f.tx.rollbacks());
+
         long lockKey = AgentRunTraceDetailWriter.runWriteLockKey("run-seq");
         InOrder order = inOrder(f.mapper);
+        order.verify(f.mapper).setLocalLockTimeout();
         order.verify(f.mapper).acquireRunWriteLock(lockKey);
         order.verify(f.mapper).countByRunIdAndTraceId("run-seq", "trace-seq");
         order.verify(f.mapper).countByRunIdAndCallSeq("run-seq", 1001L);
+        order.verify(f.mapper).setLocalLockTimeout();
+        order.verify(f.mapper).acquireRunWriteLock(lockKey);
+        order.verify(f.mapper).countByRunIdAndTraceId("run-seq", "trace-seq");
         order.verify(f.mapper).countByRunIdAndCallSeq("run-seq", 1002L);
+        order.verify(f.mapper).setLocalLockTimeout();
+        order.verify(f.mapper).acquireRunWriteLock(lockKey);
+        order.verify(f.mapper).countByRunIdAndTraceId("run-seq", "trace-seq");
         order.verify(f.mapper).countByRunIdAndCallSeq("run-seq", 1003L);
         order.verify(f.mapper).insertIgnoreBatch(anyList());
+        verify(f.mapper, times(1)).insertIgnoreBatch(anyList());
     }
 
     @Test
@@ -698,9 +730,11 @@ class AgentRunTraceDetailWriterTest {
         assertEquals(0, f.insertAttempts.size(), "序号持续冲突时不应执行批量插入");
         assertEquals(1.0, f.count(AgentRunTraceMetrics.COUNTER_WRITE_FAILURE, "db_error", "PROMPT"));
         assertEquals(0.0, f.countTotal(AgentRunTraceMetrics.COUNTER_BACKFILL_FAILURE));
-        assertEquals(1, f.tx.begins());
-        assertEquals(0, f.tx.commits());
-        assertEquals(1, f.tx.rollbacks());
+        // 首次尝试 + 64 次换号重试，每次撞号事务都正常提交（哨兵值不插入，不抛异常回滚）。
+        int expectedTransactions = 1 + AgentRunTraceDetailWriter.MAX_CALL_SEQ_REASSIGN_ATTEMPTS;
+        assertEquals(expectedTransactions, f.tx.begins());
+        assertEquals(expectedTransactions, f.tx.commits());
+        assertEquals(0, f.tx.rollbacks());
     }
 
     @Test
@@ -1039,12 +1073,14 @@ class AgentRunTraceDetailWriterTest {
         Fixture f = fixture();
         f.platformKeys = List.of("known-secret-tool-1234");
         List<String> readerThreads = new CopyOnWriteArrayList<>();
+        AtomicInteger receivedMaxChars = new AtomicInteger(-1);
         CountDownLatch readerStarted = new CountDownLatch(1);
         CountDownLatch releaseRead = new CountDownLatch(1);
         String rawText = "full-output known-secret-tool-1234 tail";
         String envelope = "{\"format\":\"tool_result truncated\",\"data\":{\"summary\":\"short\"}}";
         AgentRunTraceDetailWriter.ToolOutputSource source = AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(
-                envelope, "raw-ref-1", () -> {
+                envelope, "raw-ref-1", maxChars -> {
+                    receivedMaxChars.set(maxChars);
                     readerThreads.add(Thread.currentThread().getName());
                     readerStarted.countDown();
                     if (!releaseRead.await(5, TimeUnit.SECONDS)) {
@@ -1072,6 +1108,7 @@ class AgentRunTraceDetailWriterTest {
         assertEquals("full-output [REDACTED] tail", output.getContent());
         assertFalse(output.getContent().contains("known-secret-tool-1234"));
         assertEquals(Boolean.FALSE, output.getContentTruncated());
+        assertEquals(100_002, receivedMaxChars.get(), "读取回调收到的上限应为配置的 toolOutputMaxChars(100000) + 2");
         assertEquals(params.getCallSeq(), output.getCallSeq());
         assertEquals(params.getExpiresAt(), output.getExpiresAt());
         assertEquals("trace-tool", output.getTraceId());
@@ -1085,12 +1122,12 @@ class AgentRunTraceDetailWriterTest {
         try (LogCapture metricsLogs = new LogCapture(AgentRunTraceMetrics.LOGGER_NAME);
              LogCapture rootLogs = new LogCapture(org.slf4j.Logger.ROOT_LOGGER_NAME)) {
             f.writer.writeToolCall("run-tf", "trace-f1", OCCURRED, null,
-                    AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-ref-secret-1", () -> {
+                    AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-ref-secret-1", maxChars -> {
                         throw new IllegalStateException("raw-ref-secret-boom");
                     }));
             await("读取失败保存信封", () -> f.written.size() == 1);
             f.writer.writeToolCall("run-tf", "trace-f2", OCCURRED, null,
-                    AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-ref-2", () -> ""));
+                    AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-ref-2", maxChars -> ""));
             await("读取为空保存信封", () -> f.written.size() == 2);
             f.writer.writeToolCall("run-tf", "trace-f3", OCCURRED, null,
                     AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-ref-3", null));
@@ -1122,6 +1159,96 @@ class AgentRunTraceDetailWriterTest {
                 }
             }
         }
+    }
+
+    @Test
+    void compressedToolOutputReadLimitAddsMarginAndHandlesOverflow() {
+        assertEquals(100_002, AgentRunTraceDetailWriter.toolOutputRawReadLimit(100_000),
+                "正常配置上限应加 2 个字符，用于判断截断与代理对边界");
+        assertEquals(102, AgentRunTraceDetailWriter.toolOutputRawReadLimit(100));
+        assertEquals(Integer.MAX_VALUE, AgentRunTraceDetailWriter.toolOutputRawReadLimit(Integer.MAX_VALUE),
+                "接近 int 上界时钳制为 Integer.MAX_VALUE，不发生溢出");
+        assertEquals(Integer.MAX_VALUE, AgentRunTraceDetailWriter.toolOutputRawReadLimit(Integer.MAX_VALUE - 1));
+        assertEquals(Integer.MAX_VALUE, AgentRunTraceDetailWriter.toolOutputRawReadLimit(0));
+        assertEquals(Integer.MAX_VALUE, AgentRunTraceDetailWriter.toolOutputRawReadLimit(-1));
+    }
+
+    @Test
+    void compressedToolOutputUsesSnapshotLimitAndTruncatesOnlyWhenLongerThanLimit() {
+        Fixture f = fixture();
+        f.snapshot = new AgentRunTraceSettings.Snapshot(180, false, 0, 1_572_864, 1000, true);
+        String envelope = "{\"format\":\"tool_result truncated\",\"data\":{\"summary\":\"short\"}}";
+        AtomicInteger shortLimit = new AtomicInteger(-1);
+        AtomicInteger longLimit = new AtomicInteger(-1);
+        AtomicInteger exactLimit = new AtomicInteger(-1);
+        AtomicInteger updatedLimit = new AtomicInteger(-1);
+
+        // 原文短于上限：完整读取、不截断、不标截断。
+        f.writer.writeToolCall("run-lim", "trace-short", OCCURRED, null,
+                AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-short", maxChars -> {
+                    shortLimit.set(maxChars);
+                    return "short-output";
+                }));
+        await("短原文落库", () -> f.written.size() == 1);
+        assertEquals(1002, shortLimit.get());
+        assertEquals("short-output", f.written.get(0).getContent());
+        assertEquals(Boolean.FALSE, f.written.get(0).getContentTruncated());
+
+        // 原文超过上限：读取回调按上限 1002 停止，写入服务截断到 1000 并标记 content_truncated=true。
+        f.writer.writeToolCall("run-lim", "trace-long", OCCURRED, null,
+                AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-long", maxChars -> {
+                    longLimit.set(maxChars);
+                    return "a".repeat(maxChars);
+                }));
+        await("长原文落库", () -> f.written.size() == 2);
+        assertEquals(1002, longLimit.get());
+        assertEquals("a".repeat(1000) + AgentRunTraceDetailWriter.TRUNCATED_SUFFIX,
+                f.written.get(1).getContent());
+        assertEquals(Boolean.TRUE, f.written.get(1).getContentTruncated());
+
+        // 原文长度恰好等于上限：不应误标截断。
+        f.writer.writeToolCall("run-lim", "trace-exact", OCCURRED, null,
+                AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-exact", maxChars -> {
+                    exactLimit.set(maxChars);
+                    return "b".repeat(1000);
+                }));
+        await("等长原文落库", () -> f.written.size() == 3);
+        assertEquals(1002, exactLimit.get());
+        assertEquals("b".repeat(1000), f.written.get(2).getContent());
+        assertEquals(Boolean.FALSE, f.written.get(2).getContentTruncated());
+
+        // 热配置更新后，新负载按新快照的上限 + 2 传入读取回调。
+        f.snapshot = new AgentRunTraceSettings.Snapshot(180, false, 0, 1_572_864, 500, true);
+        f.writer.writeToolCall("run-lim", "trace-updated", OCCURRED, null,
+                AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-updated", maxChars -> {
+                    updatedLimit.set(maxChars);
+                    return "c".repeat(maxChars);
+                }));
+        await("热配置调小后原文落库", () -> f.written.size() == 4);
+        assertEquals(502, updatedLimit.get());
+        assertEquals("c".repeat(500) + AgentRunTraceDetailWriter.TRUNCATED_SUFFIX,
+                f.written.get(3).getContent());
+        assertEquals(Boolean.TRUE, f.written.get(3).getContentTruncated());
+    }
+
+    @Test
+    void compressedToolOutputTruncationDoesNotSplitSurrogatePairAtLimit() {
+        Fixture f = fixture();
+        f.snapshot = new AgentRunTraceSettings.Snapshot(180, false, 0, 1_572_864, 3, true);
+        String envelope = "{\"format\":\"tool_result truncated\",\"data\":{\"summary\":\"short\"}}";
+        AtomicInteger receivedLimit = new AtomicInteger(-1);
+        f.writer.writeToolCall("run-sur", "trace-sur", OCCURRED, null,
+                AgentRunTraceDetailWriter.ToolOutputSource.ofCompressed(envelope, "raw-sur", maxChars -> {
+                    receivedLimit.set(maxChars);
+                    return "ab😀x";
+                }));
+        await("代理对边界原文落库", () -> f.written.size() == 1);
+        assertEquals(5, receivedLimit.get());
+        String content = f.written.get(0).getContent();
+        assertEquals("ab" + AgentRunTraceDetailWriter.TRUNCATED_SUFFIX, content,
+                "截断边界不能拆开代理对，应向前退一格");
+        assertTrue(hasNoLoneSurrogate(content));
+        assertEquals(Boolean.TRUE, f.written.get(0).getContentTruncated());
     }
 
     // ==================== 稳定内联调用编号 ====================

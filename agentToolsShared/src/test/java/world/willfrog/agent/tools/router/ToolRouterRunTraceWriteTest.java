@@ -10,20 +10,30 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import world.willfrog.agent.platform.artifact.PersistentArtifactRegistration;
 import world.willfrog.agent.platform.artifact.RawPayloadLocator;
 import world.willfrog.agent.platform.artifact.ToolOutputReadResult;
 import world.willfrog.agent.platform.artifact.ToolOutputRefService;
 import world.willfrog.agent.platform.config.AgentLlmProperties;
+import world.willfrog.agent.platform.config.AgentRunTraceProperties;
+import world.willfrog.agent.platform.config.AgentRunTraceSettings;
 import world.willfrog.agent.platform.config.StressTestProperties;
 import world.willfrog.agent.platform.context.AgentContext;
 import world.willfrog.agent.platform.display.ToolSummaryRefinerCoordinator;
 import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.entity.AgentRunTraceContentType;
+import world.willfrog.agent.platform.entity.AgentRunTraceDetail;
 import world.willfrog.agent.platform.exception.RunBudgetException;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.mapper.AgentRunTraceDetailMapper;
 import world.willfrog.agent.platform.service.AgentLlmLocalConfigLoader;
 import world.willfrog.agent.platform.service.AgentRunBudgetService;
 import world.willfrog.agent.platform.service.AgentRunObservabilityService;
+import world.willfrog.agent.platform.service.AgentRunTraceCallSeqAllocator;
 import world.willfrog.agent.platform.service.AgentRunTraceDetailWriter;
+import world.willfrog.agent.platform.service.AgentRunTraceMetrics;
 import world.willfrog.agent.platform.service.ToolTraceDetailIdContext;
 import world.willfrog.agent.platform.treebudget.PerToolCallBudgetStore;
 import world.willfrog.agent.tools.compaction.RereadToolHandler;
@@ -40,10 +50,14 @@ import world.willfrog.agent.tools.search.SearchTools;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -59,11 +73,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -111,6 +127,10 @@ class ToolRouterRunTraceWriteTest {
     }
 
     private ToolRouter router(ToolResultCacheService cache) {
+        return router(cache, new StressTestProperties());
+    }
+
+    private ToolRouter router(ToolResultCacheService cache, StressTestProperties stressTestProperties) {
         ToolRouter router = new ToolRouter(
                 marketDataTools,
                 mock(RagTools.class),
@@ -127,7 +147,7 @@ class ToolRouterRunTraceWriteTest {
                 observabilityService,
                 objectMapper,
                 new SimpleMeterRegistry(),
-                new StressTestProperties()
+                stressTestProperties
         );
         ReflectionTestUtils.setField(router, "runTraceDetailWriter", writer);
         ReflectionTestUtils.setField(router, "toolOutputRefService", toolOutputRefService);
@@ -317,7 +337,7 @@ class ToolRouterRunTraceWriteTest {
         try {
             Future<?> future = background.submit(() -> {
                 try {
-                    readResult.set(reader.read());
+                    readResult.set(reader.read(100_002));
                 } catch (Throwable t) {
                     readFailure.set(t);
                 }
@@ -371,7 +391,7 @@ class ToolRouterRunTraceWriteTest {
         AgentRunTraceDetailWriter.RawToolOutputReader reader =
                 (AgentRunTraceDetailWriter.RawToolOutputReader) readerObject;
         AgentContext.clear();
-        assertThrows(Exception.class, reader::read, "读取失败抛给写入服务，由其降级保存信封并计数");
+        assertThrows(Exception.class, () -> reader.read(100_002), "读取失败抛给写入服务，由其降级保存信封并计数");
         assertEquals(compressedEnvelope, ReflectionTestUtils.invokeMethod(sourceCaptor.getValue(), "text"));
     }
 
@@ -431,6 +451,262 @@ class ToolRouterRunTraceWriteTest {
         verify(writer).writeToolCallText(eq("run-sync-1"), eq("trace-sync-1"),
                 any(OffsetDateTime.class), anyString(), eq(okJson));
         assertEquals(null, ToolTraceDetailIdContext.current());
+    }
+
+    @Test
+    void toolParamsSnapshotIsImmuneToLaterParamsMutation() throws Exception {
+        Map<String, Object> mutableParams = new LinkedHashMap<>();
+        mutableParams.put("tsCode", "600519.SH");
+        String okJson = "{\"ok\":true,\"tool\":\"getStockInfo\",\"data\":{}}";
+        when(marketDataTools.getStockInfo("600519.SH")).thenReturn(okJson);
+        when(cacheService.executeWithCache(anyString(), anyMap(), anyString(), any(Supplier.class)))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> received = inv.getArgument(1);
+                    // 模拟个别工具/缓存层在执行过程中直接修改传入的参数 Map。
+                    received.put("mutatedByTool", true);
+                    @SuppressWarnings("unchecked")
+                    Supplier<ToolResultCacheService.ToolExecutionOutcome> supplier = inv.getArgument(3);
+                    ToolResultCacheService.ToolExecutionOutcome outcome = supplier.get();
+                    return ToolResultCacheService.CachedToolCallResult.builder()
+                            .result(outcome.getResult())
+                            .observabilityResult(outcome.getResult())
+                            .durationMs(outcome.getDurationMs())
+                            .success(outcome.isSuccess())
+                            .build();
+                });
+
+        ToolRouter.ToolInvocationResult result = router(cacheService).invokeWithMeta("getStockInfo", mutableParams);
+
+        assertTrue(result.isSuccess());
+        assertTrue(mutableParams.containsKey("mutatedByTool"), "测试确实发生了对原参数 Map 的修改");
+        ArgumentCaptor<String> paramsCaptor = ArgumentCaptor.forClass(String.class);
+        verify(writer).writeToolCallText(eq("run-sync-1"), eq("trace-sync-1"),
+                any(OffsetDateTime.class), paramsCaptor.capture(), eq(okJson));
+        JsonNode params = objectMapper.readTree(paramsCaptor.getValue());
+        assertEquals("600519.SH", params.path("tsCode").asText());
+        assertFalse(params.has("mutatedByTool"), "TOOL_PARAMS 必须是调用前的原始参数副本，不受后续 Map 修改影响");
+    }
+
+    @Test
+    void stressInjectedFailureKeepsObservabilityButDoesNotWriteTraceDetail() {
+        StressTestProperties stress = new StressTestProperties();
+        stress.setToolFailureRate(1.0);
+        ToolRouter router = router(cacheService, stress);
+
+        ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
+                "getStockInfo", Map.of("tsCode", "600519.SH"));
+
+        assertFalse(result.isSuccess());
+        assertFalse(result.isExecuted());
+        assertTrue(result.getOutput().contains("Simulated failure for stress test"));
+        verify(observabilityService).recordToolCall(eq("run-sync-1"), any(), eq("getStockInfo"),
+                anyMap(), eq(result.getOutput()), anyLong(), eq(false), anyBoolean(), anyBoolean(),
+                anyString(), anyString(), anyLong(), anyLong(), any(), any(), any());
+        verifyNoInteractions(writer);
+        verifyNoInteractions(cacheService);
+    }
+
+    @Test
+    void compressedRawOutputReadsOnlyNeededPagesAndWriterTruncatesLongOutput() throws Exception {
+        String envelope = "{\"ok\":true,\"tool\":\"searchStock\",\"data\":{"
+                + "\"format\":\"tool_result truncated\",\"rawRef\":\"raw_long\",\"summary\":\"short\"}}";
+        stubCompressedCacheHit(cacheService, envelope, "raw_long");
+        // 210000 字符、每页 30000 字符共 7 页；配置上限 100000 时只需读到第 4 页（120000 字符）即停。
+        String fullRaw = "x".repeat(200_000) + "y".repeat(10_000);
+        FakePagingToolOutputRefService fakeRefService =
+                new FakePagingToolOutputRefService(fullRaw, 30_000);
+        List<AgentRunTraceDetail> rows = new CopyOnWriteArrayList<>();
+        CountDownLatch written = new CountDownLatch(1);
+        AgentRunTraceDetailWriter realWriter = realWriter(rows, written, 100_000);
+        ToolRouter router = router(cacheService);
+        ReflectionTestUtils.setField(router, "runTraceDetailWriter", realWriter);
+        ReflectionTestUtils.setField(router, "toolOutputRefService", fakeRefService);
+        try {
+            ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
+                    "searchStock", Map.of("keyword", "abc"));
+            assertTrue(result.isSuccess());
+            assertTrue(written.await(5, TimeUnit.SECONDS), "后台写入线程应完成写入");
+
+            assertEquals(List.of(0, 30_000, 60_000, 90_000), fakeRefService.requestedOffsets,
+                    "读取到第 4 页累计 120000 字符已达到上限 100002 即停止，不能把 7 页全部读完");
+            List<AgentRunTraceDetail> outputs = rowsOfType(rows, AgentRunTraceContentType.TOOL_OUTPUT);
+            assertFalse(outputs.isEmpty());
+            for (AgentRunTraceDetail row : outputs) {
+                assertEquals(Boolean.TRUE, row.getContentTruncated(), "截断内容的所有分片都应标记截断");
+            }
+            assertEquals("x".repeat(100_000) + AgentRunTraceDetailWriter.TRUNCATED_SUFFIX,
+                    joinedContentOfType(rows, AgentRunTraceContentType.TOOL_OUTPUT),
+                    "超出配置上限的原文应由写入服务截断为前 100000 字符加截断标记");
+        } finally {
+            realWriter.shutdown();
+        }
+    }
+
+    @Test
+    void shortRawOutputIsReadInFullWithoutTruncation() throws Exception {
+        String envelope = "{\"ok\":true,\"tool\":\"searchStock\",\"data\":{"
+                + "\"format\":\"tool_result truncated\",\"rawRef\":\"raw_short\",\"summary\":\"short\"}}";
+        stubCompressedCacheHit(cacheService, envelope, "raw_short");
+        String fullRaw = "b".repeat(45_000);
+        FakePagingToolOutputRefService fakeRefService =
+                new FakePagingToolOutputRefService(fullRaw, 30_000);
+        List<AgentRunTraceDetail> rows = new CopyOnWriteArrayList<>();
+        CountDownLatch written = new CountDownLatch(1);
+        AgentRunTraceDetailWriter realWriter = realWriter(rows, written, 100_000);
+        ToolRouter router = router(cacheService);
+        ReflectionTestUtils.setField(router, "runTraceDetailWriter", realWriter);
+        ReflectionTestUtils.setField(router, "toolOutputRefService", fakeRefService);
+        try {
+            ToolRouter.ToolInvocationResult result = router.invokeWithMeta(
+                    "searchStock", Map.of("keyword", "abc"));
+            assertTrue(result.isSuccess());
+            assertTrue(written.await(5, TimeUnit.SECONDS), "后台写入线程应完成写入");
+
+            assertEquals(List.of(0, 30_000), fakeRefService.requestedOffsets,
+                    "原文短于上限时应分页读到 hasMore=false 完整读取");
+            AgentRunTraceDetail output = rowOfType(rows, AgentRunTraceContentType.TOOL_OUTPUT);
+            assertEquals(fullRaw, output.getContent());
+            assertEquals(Boolean.FALSE, output.getContentTruncated(), "未超过上限不应标记截断");
+        } finally {
+            realWriter.shutdown();
+        }
+    }
+
+    private void stubCompressedCacheHit(ToolResultCacheService cache, String envelope, String rawRef) {
+        when(cache.executeWithCache(eq("searchStock"), anyMap(), anyString(), any(Supplier.class)))
+                .thenReturn(ToolResultCacheService.CachedToolCallResult.builder()
+                        .result(envelope)
+                        .observabilityResult(envelope)
+                        .success(true)
+                        .durationMs(10L)
+                        .cacheMeta(ToolResultCacheService.CacheMeta.builder()
+                                .eligible(true)
+                                .hit(true)
+                                .key("k")
+                                .ttlRemainingMs(-1L)
+                                .source("redis")
+                                .estimatedSavedDurationMs(0L)
+                                .build())
+                        .observabilityCompressed(true)
+                        .observabilityRawRef(rawRef)
+                        .build());
+    }
+
+    private static AgentRunTraceDetail rowOfType(List<AgentRunTraceDetail> rows, AgentRunTraceContentType type) {
+        for (AgentRunTraceDetail row : rows) {
+            if (type.code().equals(row.getContentType())) {
+                return row;
+            }
+        }
+        throw new AssertionError("没有找到内容类型 " + type + " 的行");
+    }
+
+    private static List<AgentRunTraceDetail> rowsOfType(List<AgentRunTraceDetail> rows,
+                                                        AgentRunTraceContentType type) {
+        List<AgentRunTraceDetail> matched = new ArrayList<>();
+        for (AgentRunTraceDetail row : rows) {
+            if (type.code().equals(row.getContentType())) {
+                matched.add(row);
+            }
+        }
+        return matched;
+    }
+
+    private static String joinedContentOfType(List<AgentRunTraceDetail> rows,
+                                              AgentRunTraceContentType type) {
+        List<AgentRunTraceDetail> matched = rowsOfType(rows, type);
+        matched.sort(Comparator.comparingInt(AgentRunTraceDetail::getChunkNo));
+        StringBuilder joined = new StringBuilder();
+        for (AgentRunTraceDetail row : matched) {
+            joined.append(row.getContent());
+        }
+        return joined.toString();
+    }
+
+    /** 用真实写入服务配合替身 Mapper/配置/事务管理器，验证从 ToolRouter 回调到写入截断的完整链路。 */
+    private static AgentRunTraceDetailWriter realWriter(List<AgentRunTraceDetail> rows,
+                                                        CountDownLatch writtenLatch,
+                                                        int toolOutputMaxChars) {
+        AgentRunTraceDetailMapper mapper = mock(AgentRunTraceDetailMapper.class);
+        doAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            List<AgentRunTraceDetail> inserted = inv.getArgument(0);
+            rows.addAll(inserted);
+            writtenLatch.countDown();
+            return inserted.size();
+        }).when(mapper).insertIgnoreBatch(anyList());
+        AgentRunTraceSettings settings = mock(AgentRunTraceSettings.class);
+        when(settings.snapshot()).thenReturn(new AgentRunTraceSettings.Snapshot(
+                180, false, 0, 1_572_864, toolOutputMaxChars, true));
+        when(settings.platformModelApiKeys()).thenReturn(List.of());
+        AgentRunTraceCallSeqAllocator allocator = mock(AgentRunTraceCallSeqAllocator.class);
+        when(allocator.next(anyString())).thenReturn(1001L);
+        AgentRunTraceProperties properties = new AgentRunTraceProperties();
+        properties.getWriter().setShutdownAwaitSeconds(0);
+        PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        return new AgentRunTraceDetailWriter(mapper, settings, properties, allocator,
+                new AgentRunTraceMetrics(new SimpleMeterRegistry()), transactionManager);
+    }
+
+    /** 分页读取替身：按固定页大小从内存原文切片，记录每次请求的偏移用于断言读了多少页。 */
+    private static final class FakePagingToolOutputRefService implements ToolOutputRefService {
+        private final String fullContent;
+        private final int pageSize;
+        private final List<Integer> requestedOffsets = new CopyOnWriteArrayList<>();
+
+        private FakePagingToolOutputRefService(String fullContent, int pageSize) {
+            this.fullContent = fullContent;
+            this.pageSize = pageSize;
+        }
+
+        @Override
+        public ToolOutputReadResult read(String runId, String userId, String rawRef,
+                                         int offset, int limit, String keyword) {
+            requestedOffsets.add(offset);
+            int total = fullContent.length();
+            int safeOffset = Math.max(0, Math.min(offset, total));
+            int end = Math.min(total, safeOffset + pageSize);
+            return ToolOutputReadResult.builder()
+                    .content(fullContent.substring(safeOffset, end))
+                    .hasMore(end < total)
+                    .nextOffset(end)
+                    .totalLength(total)
+                    .build();
+        }
+
+        @Override
+        public ToolOutputReadResult read(String rawRef, int offset, int limit, String keyword) {
+            throw new UnsupportedOperationException("测试替身只支持显式上下文分页读取");
+        }
+
+        @Override
+        public PersistentArtifactRegistration registerRawOutput(String logicalId, String displayName, String content) {
+            throw new UnsupportedOperationException("测试替身不支持注册");
+        }
+
+        @Override
+        public PersistentArtifactRegistration registerRawOutput(String runId, String userId, String logicalId,
+                                                                 String displayName, String content) {
+            throw new UnsupportedOperationException("测试替身不支持注册");
+        }
+
+        @Override
+        public PersistentArtifactRegistration rebindFromLocator(String logicalId, String displayName,
+                                                                 RawPayloadLocator locator) {
+            throw new UnsupportedOperationException("测试替身不支持重新绑定");
+        }
+
+        @Override
+        public RawPayloadLocator locatorFor(String rawRef) {
+            throw new UnsupportedOperationException("测试替身不支持定位");
+        }
+
+        @Override
+        public RawPayloadLocator locatorFor(String runId, String userId, String rawRef) {
+            throw new UnsupportedOperationException("测试替身不支持定位");
+        }
     }
 
     // ==================== 四类被拒绝路径不写长期明细 ====================
