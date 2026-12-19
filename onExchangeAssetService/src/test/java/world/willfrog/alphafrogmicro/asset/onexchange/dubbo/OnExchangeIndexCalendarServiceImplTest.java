@@ -364,13 +364,13 @@ public class OnExchangeIndexCalendarServiceImplTest {
     }
 
     @Test
-    public void getIndexDailyByTsCodeAndDateRange_cutoffDropsLaterRows() {
+    public void getIndexDailyByTsCodeAndDateRange_cutoffDoesNotDropLaterRows() {
         IndexDaily visible = daily("000300.SH", 20240102L, 10.5);
         visible.setWrittenAt(LocalDateTime.of(2026, 1, 5, 14, 0, 0));
-        IndexDaily hidden = daily("000300.SH", 20240103L, 11.0);
-        hidden.setWrittenAt(LocalDateTime.of(2026, 1, 5, 16, 0, 0));
+        IndexDaily later = daily("000300.SH", 20240103L, 11.0);
+        later.setWrittenAt(LocalDateTime.of(2026, 1, 5, 16, 0, 0));
         when(indexQueryService.getIndexDailyByTsCodeAndDateRange("000300.SH", 20240101L, 20240131L))
-                .thenReturn(List.of(visible, hidden));
+                .thenReturn(List.of(visible, later));
         when(indexQueryService.getIndexCompleteness("000300.SH", 20240101L, 20240131L))
                 .thenReturn(new IndexQueryService.IndexCompleteness(
                         true, 2, 2, 0, List.of(), false));
@@ -383,9 +383,12 @@ public class OnExchangeIndexCalendarServiceImplTest {
                         .setDecisionTime("2026-01-05T15:00:00+08:00")
                         .build());
 
-        assertEquals(1, response.getItemsCount());
+        assertEquals(2, response.getItemsCount());
         assertEquals(20240102L, response.getItems(0).getTradeDate());
         assertEquals("2026-01-05T14:00:00+08:00", response.getItems(0).getWrittenAt());
+        assertEquals("", response.getItems(0).getCreatedAt());
+        assertEquals(20240103L, response.getItems(1).getTradeDate());
+        assertEquals("2026-01-05T16:00:00+08:00", response.getItems(1).getWrittenAt());
     }
 
     @Test

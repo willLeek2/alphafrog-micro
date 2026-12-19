@@ -163,6 +163,7 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
                     ListedAssetAdjFactorItem.Builder item = ListedAssetAdjFactorItem.newBuilder()
                             .setTsCode(nullToEmpty(row.getTsCode()));
                     AvailabilityCutoff.setWrittenAtIfPresent(item::setWrittenAt, row.getWrittenAt());
+                    item.setCreatedAt(AvailabilityCutoff.formatShanghai(row.getCreatedAt()));
                     setLongIfPresent(item::setTradeDate, row.getTradeDate());
                     setDoubleIfPresent(item::setAdjFactor, row.getAdjFactor());
                     if (row.getDataRevision() != null) {

@@ -30,7 +30,8 @@ public interface EtfDailyDao {
             @Result(property = "vol", column = "vol"),
             @Result(property = "amount", column = "amount"),
             @Result(property = "writtenAt", column = "written_at"),
-            @Result(property = "dataRevision", column = "data_revision")
+            @Result(property = "dataRevision", column = "data_revision"),
+            @Result(property = "createdAt", column = "created_at")
     })
     List<EtfDaily> getByTsCodeAndDateRange(@Param("tsCode") String tsCode,
                                           @Param("startDate") long startDate,

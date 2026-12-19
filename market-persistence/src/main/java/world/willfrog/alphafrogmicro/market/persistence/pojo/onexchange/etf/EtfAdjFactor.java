@@ -33,4 +33,7 @@ public class EtfAdjFactor {
 
     @Column(name = "data_revision")
     private Long dataRevision;
+
+    @Column(name = "created_at")
+    private LocalDateTime createdAt;
 }

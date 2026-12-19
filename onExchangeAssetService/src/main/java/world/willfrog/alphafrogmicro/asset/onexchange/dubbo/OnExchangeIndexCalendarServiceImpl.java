@@ -37,7 +37,6 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.In
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexWeight;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.SwIndustryMember;
 
-import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -100,8 +99,7 @@ public class OnExchangeIndexCalendarServiceImpl
     @Override
     public IndexDailyByTsCodeAndDateRangeResponse getIndexDailyByTsCodeAndDateRange(
             IndexDailyByTsCodeAndDateRangeRequest request) {
-        OffsetDateTime cutoff = AvailabilityCutoff.resolve(
-                request.getDecisionTime(), request.getAvailableBefore());
+        AvailabilityCutoff.resolve(request.getDecisionTime(), request.getAvailableBefore());
         List<IndexDaily> indexDailies;
         try {
             indexDailies = indexQueryService.getIndexDailyByTsCodeAndDateRange(
@@ -137,8 +135,7 @@ public class OnExchangeIndexCalendarServiceImpl
         IndexDailyByTsCodeAndDateRangeResponse.Builder builder =
                 IndexDailyByTsCodeAndDateRangeResponse.newBuilder();
         for (IndexDaily indexDaily : indexDailies) {
-            if (indexDaily != null
-                    && AvailabilityCutoff.visible(cutoff, AvailabilityCutoff.fromShanghai(indexDaily.getWrittenAt()))) {
+            if (indexDaily != null) {
                 builder.addItems(toIndexDailyItem(indexDaily, wantPeTtm, wantPb, basicByTradeDate));
             }
         }
@@ -364,6 +361,7 @@ public class OnExchangeIndexCalendarServiceImpl
         if (indexDaily.getDataRevision() != null) {
             builder.setDataRevision(indexDaily.getDataRevision());
         }
+        builder.setCreatedAt("");
         return builder.build();
     }
 

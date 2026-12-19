@@ -102,6 +102,7 @@ message FundNavItem {
   optional double adjNav = 9;
   optional string writtenAt = 10;
   optional int64 dataRevision = 11;
+  string createdAt = 12;
 }
 
 // 根据基金代码和时间范围，查询基金净值

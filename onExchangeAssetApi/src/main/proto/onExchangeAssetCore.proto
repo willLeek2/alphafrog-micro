@@ -143,6 +143,8 @@ message AssetDailyItem {
   // 写入时刻，东八区 ISO-8601；库里为空时不设置本字段
   optional string writtenAt = 22;
   optional int64 dataRevision = 23;
+  // 插入时钟，不是可用时间；没有 created_at 列时返回空字符串
+  string createdAt = 24;
 }
 
 message GetAssetDailyResponse {
@@ -167,6 +169,7 @@ message EtfAdjFactorItem {
   optional double adjFactor = 3;
   optional string writtenAt = 4;
   optional int64 dataRevision = 5;
+  string createdAt = 6;
 }
 
 message GetEtfAdjFactorsResponse {

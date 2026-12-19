@@ -37,6 +37,7 @@ import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStoc
 import world.willfrog.alphafrogmicro.common.utils.AvailabilityCutoff;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.crypto.CryptoDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfAdjFactor;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfShareSize;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.fx.FxDaily;
@@ -861,7 +862,7 @@ public class OnExchangeAssetCoreServiceImplTest {
     }
 
     @Test
-    public void getAssetDaily_cutoffDropsRowsWrittenAfterDecisionTime() {
+    public void getAssetDaily_stockCutoffDoesNotDropRowsWrittenAfterDecisionTime() {
         service = newService();
         StockDaily visible = new StockDaily();
         visible.setTsCode("000001.SZ");
@@ -869,17 +870,17 @@ public class OnExchangeAssetCoreServiceImplTest {
         visible.setClose(10.0);
         visible.setWrittenAt(LocalDateTime.of(2026, 1, 5, 14, 0, 0));
         visible.setDataRevision(1L);
-        StockDaily hidden = new StockDaily();
-        hidden.setTsCode("000001.SZ");
-        hidden.setTradeDate(20240103L);
-        hidden.setClose(10.5);
-        hidden.setWrittenAt(LocalDateTime.of(2026, 1, 5, 16, 0, 0));
+        StockDaily later = new StockDaily();
+        later.setTsCode("000001.SZ");
+        later.setTradeDate(20240103L);
+        later.setClose(10.5);
+        later.setWrittenAt(LocalDateTime.of(2026, 1, 5, 16, 0, 0));
         StockDaily noTime = new StockDaily();
         noTime.setTsCode("000001.SZ");
         noTime.setTradeDate(20240104L);
         noTime.setClose(10.8);
         when(stockQueryService.getStockDailyByTsCodeAndDateRange("000001.SZ", 20240101L, 20240131L))
-                .thenReturn(new ArrayList<>(List.of(visible, hidden, noTime)));
+                .thenReturn(new ArrayList<>(List.of(visible, later, noTime)));
 
         GetAssetDailyResponse response = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
                 .setTsCode("000001.SZ")
@@ -889,12 +890,56 @@ public class OnExchangeAssetCoreServiceImplTest {
                 .setDecisionTime("2026-01-05T15:00:00+08:00")
                 .build());
 
+        assertEquals(3, response.getItemsCount());
+        assertEquals(20240102L, response.getItems(0).getTradeDate());
+        assertEquals("2026-01-05T14:00:00+08:00", response.getItems(0).getWrittenAt());
+        assertEquals(1, response.getItems(0).getDataRevision());
+        assertEquals("", response.getItems(0).getCreatedAt());
+        assertEquals(20240103L, response.getItems(1).getTradeDate());
+        assertEquals("2026-01-05T16:00:00+08:00", response.getItems(1).getWrittenAt());
+        assertEquals(20240104L, response.getItems(2).getTradeDate());
+        assertFalse(response.getItems(2).hasWrittenAt());
+        assertEquals("", response.getItems(2).getCreatedAt());
+    }
+
+    @Test
+    public void getAssetDaily_etfCutoffDropsRowsWrittenAfterDecisionTime() {
+        service = newService();
+        EtfDaily visible = new EtfDaily();
+        visible.setTsCode("510300.SH");
+        visible.setTradeDate(20240102L);
+        visible.setClose(4.2);
+        visible.setWrittenAt(LocalDateTime.of(2026, 1, 5, 14, 0, 0));
+        visible.setDataRevision(1L);
+        visible.setCreatedAt(LocalDateTime.of(2026, 1, 5, 13, 0, 0));
+        EtfDaily hidden = new EtfDaily();
+        hidden.setTsCode("510300.SH");
+        hidden.setTradeDate(20240103L);
+        hidden.setClose(4.3);
+        hidden.setWrittenAt(LocalDateTime.of(2026, 1, 5, 16, 0, 0));
+        EtfDaily noTime = new EtfDaily();
+        noTime.setTsCode("510300.SH");
+        noTime.setTradeDate(20240104L);
+        noTime.setClose(4.4);
+        when(etfQueryService.getEtfDailyByTsCodeAndDateRange("510300.SH", 20240101L, 20240131L))
+                .thenReturn(new ArrayList<>(List.of(visible, hidden, noTime)));
+
+        GetAssetDailyResponse response = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("510300.SH")
+                .setAssetType("etf")
+                .setStartDate(20240101L)
+                .setEndDate(20240131L)
+                .setDecisionTime("2026-01-05T15:00:00+08:00")
+                .build());
+
         assertEquals(2, response.getItemsCount());
         assertEquals(20240102L, response.getItems(0).getTradeDate());
         assertEquals("2026-01-05T14:00:00+08:00", response.getItems(0).getWrittenAt());
         assertEquals(1, response.getItems(0).getDataRevision());
+        assertEquals("2026-01-05T13:00:00+08:00", response.getItems(0).getCreatedAt());
         assertEquals(20240104L, response.getItems(1).getTradeDate());
         assertFalse(response.getItems(1).hasWrittenAt());
+        assertEquals("", response.getItems(1).getCreatedAt());
     }
 
     @Test
@@ -995,5 +1040,6 @@ public class OnExchangeAssetCoreServiceImplTest {
         assertEquals(1, response.getItemsCount());
         assertEquals("2026-01-05T15:00:00+08:00", response.getItems(0).getWrittenAt());
         assertEquals(1, response.getItems(0).getDataRevision());
+        assertEquals("", response.getItems(0).getCreatedAt());
     }
 }

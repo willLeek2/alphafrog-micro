@@ -21,7 +21,8 @@ public interface EtfAdjFactorDao {
             @Result(property = "tradeDate", column = "trade_date"),
             @Result(property = "adjFactor", column = "adj_factor"),
             @Result(property = "writtenAt", column = "written_at"),
-            @Result(property = "dataRevision", column = "data_revision")
+            @Result(property = "dataRevision", column = "data_revision"),
+            @Result(property = "createdAt", column = "created_at")
     })
     List<EtfAdjFactor> getByTsCodeAndDateRange(@Param("tsCode") String tsCode,
                                               @Param("startDate") long startDate,

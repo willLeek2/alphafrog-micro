@@ -349,6 +349,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         if (nav.getDataRevision() != null) {
             item.setDataRevision(nav.getDataRevision());
         }
+        item.setCreatedAt("");
         return item.build();
     }
 
@@ -365,6 +366,7 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         if (nav.getDataRevision() != null) {
             item.setDataRevision(nav.getDataRevision());
         }
+        item.setCreatedAt(AvailabilityCutoff.formatInstant(nav.getCreatedAt()));
         return item.build();
     }
 

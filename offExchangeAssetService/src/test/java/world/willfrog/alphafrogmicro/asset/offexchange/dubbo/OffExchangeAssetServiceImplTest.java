@@ -440,6 +440,7 @@ public class OffExchangeAssetServiceImplTest {
 
         assertEquals(1, response.getItemsCount());
         assertEquals(20240102L, response.getItems(0).getNavDate());
+        assertEquals("", response.getItems(0).getCreatedAt());
     }
 
     @Test

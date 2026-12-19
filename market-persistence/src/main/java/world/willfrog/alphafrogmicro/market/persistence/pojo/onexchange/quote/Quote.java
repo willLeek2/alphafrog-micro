@@ -48,6 +48,9 @@ public class Quote {
     @Column(name = "data_revision")
     public Long dataRevision;
 
+    @Column(name = "created_at")
+    public LocalDateTime createdAt;
+
 
     @Override
     public String toString() {

@@ -416,7 +416,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
                     tsCode, request.getStartDate(), request.getEndDate());
             if (rows != null) {
                 for (StockDaily row : rows) {
-                    if (row != null && visibleByWrittenAt(cutoff, row.getWrittenAt())) {
+                    if (row != null) {
                         response.addItems(toStockDailyItem(row, includeColumns));
                     }
                 }
@@ -434,7 +434,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         } else if (ASSET_TYPE_US_STOCK.equals(assetType)) {
             List<UsStockDaily> rows = loadUsStockDaily(tsCode, request.getStartDate(), request.getEndDate());
             for (UsStockDaily row : rows) {
-                if (row != null && visibleByWrittenAt(cutoff, row.getWrittenAt())) {
+                if (row != null) {
                     response.addItems(toUsStockDailyItem(row, includeColumns, priceMode));
                 }
             }
@@ -492,6 +492,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
             EtfAdjFactorItem.Builder item = EtfAdjFactorItem.newBuilder()
                     .setTsCode(nullToEmpty(row.getTsCode()));
             AvailabilityCutoff.setWrittenAtIfPresent(item::setWrittenAt, row.getWrittenAt());
+            item.setCreatedAt(AvailabilityCutoff.formatShanghai(row.getCreatedAt()));
             setLongIfPresent(item::setTradeDate, row.getTradeDate());
             setDoubleIfPresent(item::setAdjFactor, row.getAdjFactor());
             if (row.getDataRevision() != null) {
@@ -828,7 +829,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         if (includeColumns.contains(COLUMN_SHARE_TURNOVER)) {
             setStringIfPresent(item::setShareTurnover, row.getShareTurnover());
         }
-        applyWrittenFields(item, row.getWrittenAt(), row.getDataRevision());
+        applyWrittenFields(item, row.getWrittenAt(), row.getDataRevision(), row.getCreatedAt());
         return item.build();
     }
 
@@ -841,7 +842,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         boolean hasOhlc = row.getOpen() != null && row.getHigh() != null
                 && row.getLow() != null && row.getClose() != null;
         item.setHasOhlc(hasOhlc);
-        applyWrittenFields(item, row.getWrittenAt(), row.getDataRevision());
+        applyWrittenFields(item, row.getWrittenAt(), row.getDataRevision(), row.getCreatedAt());
         return item.build();
     }
 
@@ -873,7 +874,8 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         }
         boolean hasOhlc = open != null && high != null && low != null && close != null;
         item.setHasOhlc(hasOhlc);
-        applyWrittenFields(item, row.getWrittenAt(), row.getDataRevision());
+        applyWrittenFields(item, row.getWrittenAt(), row.getDataRevision(), null);
+        item.setCreatedAt(AvailabilityCutoff.formatInstant(row.getCreatedAt()));
         return item.build();
     }
 
@@ -926,11 +928,15 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         return AvailabilityCutoff.visible(cutoff, AvailabilityCutoff.fromShanghai(writtenAt));
     }
 
-    private void applyWrittenFields(AssetDailyItem.Builder item, LocalDateTime writtenAt, Long revision) {
+    private void applyWrittenFields(AssetDailyItem.Builder item,
+                                    LocalDateTime writtenAt,
+                                    Long revision,
+                                    LocalDateTime createdAt) {
         AvailabilityCutoff.setWrittenAtIfPresent(item::setWrittenAt, writtenAt);
         if (revision != null) {
             item.setDataRevision(revision);
         }
+        item.setCreatedAt(AvailabilityCutoff.formatShanghai(createdAt));
     }
 
     // ========== 缺表保护 ==========

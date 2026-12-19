@@ -90,6 +90,7 @@ message IndexDailyItem {
   optional double pb = 14;
   optional string writtenAt = 15;
   optional int64 dataRevision = 16;
+  string createdAt = 17;
 }
 
 // 根据时间范围获取单一指数行情
