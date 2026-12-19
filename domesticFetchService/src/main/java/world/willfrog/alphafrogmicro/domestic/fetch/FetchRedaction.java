@@ -1,45 +1,28 @@
 package world.willfrog.alphafrogmicro.domestic.fetch;
 
 import com.alibaba.fastjson.JSON;
-
-import java.util.regex.Pattern;
+import world.willfrog.alphafrogmicro.common.fetchcontrol.FetchSecretRedactor;
 
 /**
  * 凭据脱敏与文本截断工具。
  * <p>错误摘要、请求参数摘要、上游错误原文和失败调试请求都只保留“脱敏后再截断”的文本，
- * 避免 TuShare token、Tiingo token 等凭据明文落库或进消息队列。</p>
+ * 避免 TuShare token、Tiingo token、密码、api-key、access-key 等凭据明文落库或进消息队列。</p>
+ *
+ * <p>脱敏规则与执行侧、控制面共用 {@link FetchSecretRedactor}（定义在 common 模块），
+ * 保证两边对同一段文本的掩码结果一致；本类只额外提供截断、参数摘要序列化等执行侧工具方法。</p>
  */
 public final class FetchRedaction {
-
-    /** JSON 字段形式：{"token":"xxx"} / {"api_key": "xxx"} 等 */
-    private static final Pattern JSON_SECRET = Pattern.compile(
-            "(?i)(\"(?:token|access_token|api_key|apikey|secret|password)\"\\s*:\\s*\")[^\"]*(\")");
-
-    /** URL 查询串或普通 key=value 形式：token=xxx（前面允许是 ?、&、空白、引号、括号或行首） */
-    private static final Pattern KEY_VALUE_SECRET = Pattern.compile(
-            "(?i)((?:^|[?&\\s\"'(,;])(?:token|access_token|api_key|apikey|secret|password)=)[^&\\s\"']+");
-
-    /** HTTP 头形式：Authorization: Token xxx */
-    private static final Pattern AUTH_HEADER_SECRET = Pattern.compile(
-            "(?i)((?:authorization|x-api-key)\\s*[:=]\\s*)(?:Token\\s+)?[^\\s,;\"']+");
-
-    private static final String MASK = "***";
 
     private FetchRedaction() {
     }
 
     /**
-     * 把文本里出现的 token / api_key / secret / password 值替换为 {@code ***}。
-     * null 或空串原样返回。
+     * 把文本里出现的 token / api-key / access-key / secret / password / passwd 等敏感值，
+     * 以及 {@code Authorization: Bearer xxx}、{@code Authorization: Token xxx} 的整段凭据
+     * 替换为 {@code ***}。null 或空串原样返回。
      */
     public static String redact(String text) {
-        if (text == null || text.isEmpty()) {
-            return text;
-        }
-        String result = JSON_SECRET.matcher(text).replaceAll("$1" + MASK + "$2");
-        result = KEY_VALUE_SECRET.matcher(result).replaceAll("$1" + MASK);
-        result = AUTH_HEADER_SECRET.matcher(result).replaceAll("$1" + MASK);
-        return result;
+        return FetchSecretRedactor.redact(text);
     }
 
     /** 先脱敏，再按字符数截断（超过 maxChars 时只保留前 maxChars 个字符）。 */

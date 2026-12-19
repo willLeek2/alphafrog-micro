@@ -33,7 +33,13 @@ public enum FetchTaskEventType {
     /** 任务最终失败（确定性失败，或瞬时错误重试次数用尽）。 */
     FAILED,
 
-    /** 一次尝试的结果上报已处理（包含迟到或重复结果被拒绝的情况）。 */
+    /**
+     * 一次尝试的上报被接收并写入终态（只有带原状态条件的更新影响 1 行时才写）。
+     *
+     * <p>租约过期后收到的迟到心跳或迟到结果被拒绝时，也会写一条本类型事件，
+     * payload 里用 reason（例如 lease_expired）和 reportType（例如 heartbeat / result）
+     * 标明被拒绝的上报与原因；其他原因的普通迟到或重复结果只记日志、不写事件。</p>
+     */
     ATTEMPT_RESULT,
 
     /** 任务或批次的状态发生流转（payload 里记录 from 和 to）。 */

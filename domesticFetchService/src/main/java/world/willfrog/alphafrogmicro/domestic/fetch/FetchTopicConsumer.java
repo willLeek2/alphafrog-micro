@@ -305,15 +305,15 @@ public class FetchTopicConsumer {
                         String flag = leaseManager.readCancelFlag(run.taskUuid);
                         if (FetchTaskLeaseManager.CANCEL_MODE_FORCE.equals(flag)) {
                             if (!ctx.isForceCancel()) {
-                                log.info("Fetch task [{}] attempt [{}] received FORCE cancel",
-                                        run.taskUuid, run.attemptUuid);
+                                log.info("Fetch task [{}] attempt [{}] attemptNo={} received FORCE cancel",
+                                        run.taskUuid, run.attemptUuid, run.attemptNo);
                             }
                             ctx.markCancelRequested(true);
                             run.interrupt();
                         } else if (FetchTaskLeaseManager.CANCEL_MODE_GRACEFUL.equals(flag)) {
                             if (!ctx.isCancelRequested()) {
-                                log.info("Fetch task [{}] attempt [{}] received GRACEFUL cancel",
-                                        run.taskUuid, run.attemptUuid);
+                                log.info("Fetch task [{}] attempt [{}] attemptNo={} received GRACEFUL cancel",
+                                        run.taskUuid, run.attemptUuid, run.attemptNo);
                             }
                             ctx.markCancelRequested(false);
                         }
@@ -328,24 +328,32 @@ public class FetchTopicConsumer {
                         } else if (expiresAt == FetchTaskLeaseManager.RENEW_FAILED_REDIS_ERROR) {
                             // Redis 暂时异常：不立刻自杀，下一轮（1 秒后）重试；期间若租约真被接手会被 W3 判过期
                             run.nextLeaseRenewAt = now + 1000L;
-                            log.warn("Fetch task [{}] attempt [{}] lease renew hit Redis error, will retry",
-                                    run.taskUuid, run.attemptUuid);
+                            log.warn("Fetch task [{}] attempt [{}] attemptNo={} lease renew hit Redis error, will retry, reason=redis_error",
+                                    run.taskUuid, run.attemptUuid, run.attemptNo);
                         } else {
-                            log.warn("Fetch task [{}] attempt [{}] lease is no longer owned (lost or taken over), cancelling self",
-                                    run.taskUuid, run.attemptUuid);
+                            log.warn("Fetch task [{}] attempt [{}] attemptNo={} lease is no longer owned (lost or taken over), cancelling self, reason=lease_lost_or_taken_over",
+                                    run.taskUuid, run.attemptUuid, run.attemptNo);
                             ctx.markLeaseLost("lease lost or taken over");
                             run.interrupt();
                         }
                     }
-                    // 心跳时间写回尝试行（失败只记日志）
+                    // 心跳时间写回尝试行：写回被拒时只记日志；租约过期导致的拒绝由 DAO 补写一次拒绝事件
                     if (now >= run.nextHeartbeatAt) {
                         OffsetDateTime hb = OffsetDateTime.now();
                         try {
-                            attemptDao.updateHeartbeat(run.attemptUuid, hb);
-                            run.lastHeartbeatAt = hb.toInstant().toEpochMilli();
+                            FetchAttemptHeartbeatDao.HeartbeatWriteResult result =
+                                    attemptDao.writeHeartbeatOrReject(run.taskUuid, run.attemptUuid,
+                                            run.attemptNo, hb);
+                            if (result.updated()) {
+                                run.lastHeartbeatAt = hb.toInstant().toEpochMilli();
+                            } else {
+                                log.warn("心跳写回被拒绝：taskUuid={} attemptUuid={} attemptNo={} reason={} attemptStatus={} rejectionEventRecorded={}",
+                                        result.taskUuid(), result.attemptUuid(), result.attemptNo(),
+                                        result.reason(), result.attemptStatus(), result.rejectionEventRecorded());
+                            }
                         } catch (Exception e) {
-                            log.warn("Fetch task [{}] attempt [{}] heartbeat writeback failed: {}",
-                                    run.taskUuid, run.attemptUuid, e.getMessage());
+                            log.warn("Fetch task [{}] attempt [{}] attemptNo={} heartbeat writeback failed: {}",
+                                    run.taskUuid, run.attemptUuid, run.attemptNo, e.getMessage());
                         }
                         run.nextHeartbeatAt = now + heartbeatIntervalSeconds * 1000L;
                     }
@@ -477,8 +485,8 @@ public class FetchTopicConsumer {
                 // 开始前检查取消标志：已取消则不再执行、不发 started，直接报 cancelled
                 String cancelFlag = leaseManager.readCancelFlag(taskUuid);
                 if (cancelFlag != null) {
-                    log.info("Fetch task [{}] attempt [{}] cancelled before start (flag={})",
-                            taskUuid, attemptUuid, cancelFlag);
+                    log.info("Fetch task [{}] attempt [{}] attemptNo={} cancelled before start (flag={})",
+                            taskUuid, attemptUuid, attemptNo, cancelFlag);
                     Outcome outcome = cancelledBeforeStartOutcome(ctx);
                     sendOutcome(taskUuid, taskName, taskSubTypeValue, run, ctx, outcome);
                     return;
@@ -506,9 +514,9 @@ public class FetchTopicConsumer {
                     return;
                 }
                 if (rows == 0) {
-                    // 尝试已被取消或换成了新尝试：不执行、不发结果，清理自己刚写的租约
-                    log.info("Fetch task [{}] attempt [{}] is no longer PENDING (cancelled or superseded), skip execution",
-                            taskUuid, attemptUuid);
+                    // 尝试已被取消、派发超时判失败或换成了新尝试：不执行、不发结果，清理自己刚写的租约
+                    log.warn("迟到/重复开始被拒绝：taskUuid={} attemptUuid={} attemptNo={} reason=attempt_not_pending（尝试已不在 PENDING，可能已取消、派发超时或已换新尝试）",
+                            taskUuid, attemptUuid, attemptNo);
                     leaseManager.deleteLeaseIfOwned(taskUuid, attemptUuid);
                     leaseWritten = false;
                     return;
@@ -1273,7 +1281,8 @@ public class FetchTopicConsumer {
             if (ctx != null && ctx.isLeaseLost()) {
                 // 租约丢失或被其他尝试接管：按瞬时失败上报，让控制面按重试规则处理；
                 // 若该尝试已被控制面判为失败/取消，控制面会按过期结果丢弃。
-                log.warn("Task [{}] stopped because lease was lost: {}", taskUuid, e.getMessage());
+                log.warn("Task [{}] attempt [{}] attemptNo={} stopped because lease was lost: reason={}",
+                        taskUuid, attemptUuid, attemptNo, e.getMessage());
                 String reason = ctx.getCancelReason() != null ? ctx.getCancelReason() : e.getMessage();
                 outcome = failureOutcome(ctx, taskName, FetchErrorCategory.TRANSIENT_ERROR,
                         "任务租约丢失（可能被其他执行程序接管）: " + reason,
@@ -1634,7 +1643,8 @@ public class FetchTopicConsumer {
 
     /**
      * 发送 result 前再核对一次取消标志：任务已跑完但取消标志已经写入时，晚到的结果按
-     * cancelled / NONE 上报（已取条数按 0 计），避免覆盖控制面已经写入的取消状态。
+     * cancelled 上报，避免覆盖控制面已经写入的取消状态；但已写入的数据必须保留——
+     * 保留实际已取条数 fetchedItemsCount，条数大于 0 时完成情况记 PARTIAL，等于 0 才记 NONE。
      * 结果状态本来就是 cancelled 时保留原结论（正常取消可以带 PARTIAL 条数）。
      */
     private Outcome applyLateCancelCheck(String taskUuid, String taskName, FetchTaskContext ctx, Outcome outcome) {
@@ -1650,14 +1660,17 @@ public class FetchTopicConsumer {
         if (flag == null) {
             return outcome;
         }
-        log.info("Fetch task [{}] cancel flag detected before sending result (flag={}), report cancelled/NONE",
-                taskUuid, flag);
+        int fetched = Math.max(0, outcome.fetchedItemsCount);
+        String completion = fetched > 0 ? "PARTIAL" : "NONE";
+        log.info("Fetch task [{}] attempt [{}] attemptNo={} cancel flag detected before sending result (flag={}), report cancelled with fetchedItemsCount={} completionStatus={}",
+                taskUuid, ctx != null ? ctx.getAttemptUuid() : null,
+                ctx != null ? ctx.getAttemptNo() : null, flag, fetched, completion);
         Outcome late = new Outcome();
         long now = System.currentTimeMillis();
-        String summary = "任务结束时检测到取消标志（" + flag + "），晚到结果按已取消上报";
+        String summary = "任务结束时检测到取消标志（" + flag + "），晚到结果按已取消上报，已写入条数予以保留";
         late.status = "cancelled";
-        late.fetchedItemsCount = 0;
-        late.completionStatus = "NONE";
+        late.fetchedItemsCount = fetched;
+        late.completionStatus = completion;
         late.message = summary;
         late.errorDetail = errorDetail(null, summary,
                 dataSourceFor(ctx, taskName), apiNameFor(ctx), paramsSummaryFor(ctx),
