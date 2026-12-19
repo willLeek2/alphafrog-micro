@@ -8,6 +8,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.market.MarketQuotePort;
 import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioMetricsService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
@@ -25,17 +26,20 @@ public class PortfolioController {
     private final HoldingService holdingService;
     private final TradeService tradeService;
     private final ValuationService valuationService;
+    private final PortfolioMetricsService portfolioMetricsService;
     private final MarketQuotePort marketQuotePort;
 
     public PortfolioController(PortfolioService portfolioService,
                                HoldingService holdingService,
                                TradeService tradeService,
                                ValuationService valuationService,
+                               PortfolioMetricsService portfolioMetricsService,
                                MarketQuotePort marketQuotePort) {
         this.portfolioService = portfolioService;
         this.holdingService = holdingService;
         this.tradeService = tradeService;
         this.valuationService = valuationService;
+        this.portfolioMetricsService = portfolioMetricsService;
         this.marketQuotePort = marketQuotePort;
     }
     @PostMapping
@@ -178,15 +182,7 @@ public class PortfolioController {
             @PathVariable("id") Long portfolioId,
             @RequestParam("from") String from,
             @RequestParam("to") String to) {
-        MetricsResponse resp = MetricsResponse.builder()
-                .returnPct(java.math.BigDecimal.ZERO)
-                .volatility(java.math.BigDecimal.ZERO)
-                .maxDrawdown(java.math.BigDecimal.ZERO)
-                .fromDate(from)
-                .toDate(to)
-                .note("占位实现，后续接入行情计算")
-                .build();
-        return ResponseWrapper.success(resp);
+        return ResponseWrapper.success(portfolioMetricsService.metrics(portfolioId, userId, from, to));
     }
 
     @GetMapping("/health")

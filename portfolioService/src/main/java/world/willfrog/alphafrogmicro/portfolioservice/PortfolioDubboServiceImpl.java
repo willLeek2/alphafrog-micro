@@ -9,6 +9,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.PortfolioRpcMarkers;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.market.MarketQuotePort;
 import world.willfrog.alphafrogmicro.portfolioservice.service.HoldingService;
+import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioMetricsService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.PortfolioService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.TradeService;
 import world.willfrog.alphafrogmicro.portfolioservice.service.ValuationService;
@@ -30,17 +31,20 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
     private final HoldingService holdingService;
     private final TradeService tradeService;
     private final ValuationService valuationService;
+    private final PortfolioMetricsService portfolioMetricsService;
     private final MarketQuotePort marketQuotePort;
 
     public PortfolioDubboServiceImpl(PortfolioService portfolioService,
                                      HoldingService holdingService,
                                      TradeService tradeService,
                                      ValuationService valuationService,
+                                     PortfolioMetricsService portfolioMetricsService,
                                      MarketQuotePort marketQuotePort) {
         this.portfolioService = portfolioService;
         this.holdingService = holdingService;
         this.tradeService = tradeService;
         this.valuationService = valuationService;
+        this.portfolioMetricsService = portfolioMetricsService;
         this.marketQuotePort = marketQuotePort;
     }
 
@@ -234,15 +238,8 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
 
     @Override
     public world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse metrics(MetricsRequest request) {
-        world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse.Builder b =
-                world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse.newBuilder();
-        b.setReturnPct("0")
-                .setVolatility("0")
-                .setMaxDrawdown("0")
-                .setNote("占位实现，后续接入行情计算")
-                .setFrom(nvl(request.getFrom()))
-                .setTo(nvl(request.getTo()));
-        return b.build();
+        return call(() -> toMetricsProto(portfolioMetricsService.metrics(
+                request.getPortfolioId(), request.getUserId(), request.getFrom(), request.getTo())));
     }
 
     private PortfolioMessage toProto(PortfolioResponse resp) {
@@ -364,6 +361,25 @@ public class PortfolioDubboServiceImpl extends DubboPortfolioDubboServiceTriple.
             throw new RpcException(RpcException.BIZ_EXCEPTION,
                     PortfolioRpcMarkers.formatBizPayload(ex.getCode().getCode(), ex.getMessage()));
         }
+    }
+
+    private world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse toMetricsProto(
+            world.willfrog.alphafrogmicro.portfolioservice.dto.MetricsResponse dto) {
+        world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse.Builder builder =
+                world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse.newBuilder()
+                        .setReturnPct(nvl(dto.getReturnPct()))
+                        .setVolatility(nvl(dto.getVolatility()))
+                        .setMaxDrawdown(nvl(dto.getMaxDrawdown()))
+                        .setCashRatio(nvl(dto.getCashRatio()))
+                        .setPositionRatio(nvl(dto.getPositionRatio()))
+                        .setDaysSinceLastRebalance(nvl(dto.getDaysSinceLastRebalance()))
+                        .setNote(nvl(dto.getNote()))
+                        .setFrom(nvl(dto.getFromDate()))
+                        .setTo(nvl(dto.getToDate()));
+        if (dto.getFieldReasons() != null) {
+            builder.putAllFieldReasons(dto.getFieldReasons());
+        }
+        return builder.build();
     }
 
     private world.willfrog.alphafrogmicro.portfolio.idl.ValuationResponse toValuationProto(

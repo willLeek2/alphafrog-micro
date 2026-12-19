@@ -196,6 +196,10 @@ message MetricsResponse {
   string note = 4;
   string from = 5;
   string to = 6;
+  string cash_ratio = 7;
+  string position_ratio = 8;
+  string days_since_last_rebalance = 9;
+  map<string, string> field_reasons = 10;
 }
 
 message StrategyMessage {

@@ -59,6 +59,7 @@ import world.willfrog.alphafrogmicro.frontend.service.AuthService;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 
 @RestController
@@ -476,7 +477,7 @@ public class PortfolioController {
             world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse response = portfolioDubboService.metrics(req);
             return ResponseWrapper.success(toMetricsResponse(response));
         } catch (RpcException e) {
-            return handleRpcError(e, "收益指标");
+            return handleMetricsRpcError(e);
         } catch (Exception e) {
             return handleError(e, "收益指标");
         }
@@ -686,13 +687,33 @@ public class PortfolioController {
 
     private MetricsResponse toMetricsResponse(world.willfrog.alphafrogmicro.portfolio.idl.MetricsResponse response) {
         return MetricsResponse.builder()
-                .returnPct(toDecimal(response.getReturnPct()))
-                .volatility(toDecimal(response.getVolatility()))
-                .maxDrawdown(toDecimal(response.getMaxDrawdown()))
-                .fromDate(emptyToNull(response.getFrom()))
-                .toDate(emptyToNull(response.getTo()))
-                .note(emptyToNull(response.getNote()))
+                .returnPct(nvl(response.getReturnPct()))
+                .volatility(nvl(response.getVolatility()))
+                .maxDrawdown(nvl(response.getMaxDrawdown()))
+                .cashRatio(nvl(response.getCashRatio()))
+                .positionRatio(nvl(response.getPositionRatio()))
+                .daysSinceLastRebalance(nvl(response.getDaysSinceLastRebalance()))
+                .fromDate(nvl(response.getFrom()))
+                .toDate(nvl(response.getTo()))
+                .note(nvl(response.getNote()))
+                .fieldReasons(new LinkedHashMap<>(response.getFieldReasonsMap()))
                 .build();
+    }
+
+    private <T> ResponseWrapper<T> handleMetricsRpcError(RpcException e) {
+        String message = e.getMessage() == null ? "" : e.getMessage();
+        String[] payload = PortfolioRpcMarkers.parseBizPayload(message);
+        if (payload != null) {
+            try {
+                int code = Integer.parseInt(payload[0]);
+                return ResponseWrapper.error(ResponseCode.getByCode(code), payload[1]);
+            } catch (NumberFormatException ignored) {
+                log.error("收益指标失败: {}", e.getMessage());
+            }
+        } else {
+            log.error("收益指标失败: {}", e.getMessage());
+        }
+        return ResponseWrapper.error(ResponseCode.SERVICE_UNAVAILABLE, "行情服务或计算服务不可用");
     }
 
     private String resolveUserId(Authentication authentication) {
