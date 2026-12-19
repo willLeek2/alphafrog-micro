@@ -124,4 +124,39 @@ class AgentAiServiceFactoryDashScopeTest {
         assertInstanceOf(DashScopeChatModel.class, model);
         assertEquals(budgetService, ReflectionTestUtils.getField(model, "budgetService"));
     }
+
+    @Test
+    void buildChatModel_shouldInjectTraceDetailWriterIntoRoutedModels() {
+        AgentAiServiceFactory factory = new AgentAiServiceFactory(
+                mock(AgentLlmResolver.class),
+                mock(AgentLlmProperties.class),
+                new ObjectMapper(),
+                mock(RawHttpLogger.class),
+                mock(AgentRunObservabilityService.class),
+                mock(OpenRouterCostService.class),
+                mock(AgentRunEventService.class),
+                mock(AgentLlmLocalConfigLoader.class),
+                mock(LangchainLlmLatencyWindow.class)
+        );
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        ReflectionTestUtils.setField(factory, "traceDetailWriter", writer);
+        ReflectionTestUtils.setField(factory, "openAiApiKey", "fallback-key");
+        ReflectionTestUtils.setField(factory, "maxTokens", 1024);
+        ReflectionTestUtils.setField(factory, "temperature", 0.6D);
+
+        AgentLlmResolver.ResolvedLlm dashScopeResolved = new AgentLlmResolver.ResolvedLlm(
+                "dashscope", "", "qwen-plus", "dashscope-key", "singapore", java.util.List.of(), null);
+        ChatModel dashScopeModel = factory.buildChatModelWithProviderOrderAndTemperature(
+                dashScopeResolved, java.util.List.of(), 0.0D, 1024);
+        assertInstanceOf(DashScopeChatModel.class, dashScopeModel);
+        assertEquals(writer, ReflectionTestUtils.getField(dashScopeModel, "traceDetailWriter"));
+
+        AgentLlmResolver.ResolvedLlm openRouterResolved = new AgentLlmResolver.ResolvedLlm(
+                "openrouter", "https://openrouter.ai/api/v1", "moonshotai/kimi-k2.5", "openrouter-key",
+                "", java.util.List.of("fireworks"), null);
+        ChatModel openRouterModel = factory.buildChatModelWithProviderOrderAndTemperature(
+                openRouterResolved, java.util.List.of("fireworks"), 0.0D, 1024);
+        assertInstanceOf(OpenRouterProviderRoutedChatModel.class, openRouterModel);
+        assertEquals(writer, ReflectionTestUtils.getField(openRouterModel, "traceDetailWriter"));
+    }
 }

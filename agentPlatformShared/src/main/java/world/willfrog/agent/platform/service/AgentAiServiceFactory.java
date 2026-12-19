@@ -31,6 +31,10 @@ public class AgentAiServiceFactory {
     @Autowired(required = false)
     private AgentRunBudgetService budgetService;
 
+    // 运行轨迹长期留存写入服务：由 Spring 字段注入（保留原构造签名），创建模型后传入；缺失时不写长期明细。
+    @Autowired(required = false)
+    private AgentRunTraceDetailWriter traceDetailWriter;
+
     @Value("${langchain4j.open-ai.api-key}")
     private String openAiApiKey;
 
@@ -141,6 +145,7 @@ public class AgentAiServiceFactory {
                     latencyWindow
             );
             model.setBudgetService(budgetService);
+            model.setTraceDetailWriter(traceDetailWriter);
             return model;
         }
         return buildChatModelWithTemperature(resolved, temperatureOverride, maxTokensOverride);
@@ -183,6 +188,7 @@ public class AgentAiServiceFactory {
                     latencyWindow
             );
             model.setBudgetService(budgetService);
+            model.setTraceDetailWriter(traceDetailWriter);
             return model;
         }
 
@@ -307,6 +313,7 @@ public class AgentAiServiceFactory {
                 latencyWindow
         );
         model.setBudgetService(budgetService);
+        model.setTraceDetailWriter(traceDetailWriter);
         return model;
     }
 
