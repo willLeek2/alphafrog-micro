@@ -9,8 +9,8 @@ import java.util.List;
 public interface EtfDailyDao {
 
     @Insert("INSERT INTO alphafrog_domestic_etf_daily (ts_code, trade_date, open, high, low, close, pre_close, " +
-            "change, pct_chg, vol, amount) VALUES (#{tsCode}, #{tradeDate}, #{open}, #{high}, #{low}, #{close}, " +
-            "#{preClose}, #{change}, #{pctChg}, #{vol}, #{amount}) " +
+            "change, pct_chg, vol, amount, written_at, data_revision) VALUES (#{tsCode}, #{tradeDate}, #{open}, #{high}, #{low}, #{close}, " +
+            "#{preClose}, #{change}, #{pctChg}, #{vol}, #{amount}, timezone('Asia/Shanghai', now()), 1) " +
             "ON CONFLICT (ts_code, trade_date) DO NOTHING")
     int insertEtfDaily(EtfDaily etfDaily);
 
@@ -28,7 +28,9 @@ public interface EtfDailyDao {
             @Result(property = "change", column = "change"),
             @Result(property = "pctChg", column = "pct_chg"),
             @Result(property = "vol", column = "vol"),
-            @Result(property = "amount", column = "amount")
+            @Result(property = "amount", column = "amount"),
+            @Result(property = "writtenAt", column = "written_at"),
+            @Result(property = "dataRevision", column = "data_revision")
     })
     List<EtfDaily> getByTsCodeAndDateRange(@Param("tsCode") String tsCode,
                                           @Param("startDate") long startDate,

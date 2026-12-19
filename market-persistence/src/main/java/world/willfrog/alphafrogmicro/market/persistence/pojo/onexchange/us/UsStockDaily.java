@@ -13,6 +13,7 @@ import lombok.Setter;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 
 /**
  * 美股股票与 ETF 日线：未复权四价、CRSP 复权四价、分红与拆股因子。
@@ -79,4 +80,10 @@ public class UsStockDaily {
 
     @Column(name = "updated_at")
     Instant updatedAt;
+
+    @Column(name = "written_at")
+    LocalDateTime writtenAt;
+
+    @Column(name = "data_revision")
+    Integer dataRevision;
 }

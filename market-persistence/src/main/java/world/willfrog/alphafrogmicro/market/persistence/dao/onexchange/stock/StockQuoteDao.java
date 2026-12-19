@@ -10,17 +10,17 @@ import java.util.List;
 public interface StockQuoteDao {
 
     @Insert({
-            "INSERT INTO alphafrog_stock_daily (ts_code, trade_date, close, open, high, low, pre_close, change, pct_chg, vol, amount) " +
+            "INSERT INTO alphafrog_stock_daily (ts_code, trade_date, close, open, high, low, pre_close, change, pct_chg, vol, amount, written_at, data_revision) " +
                     "VALUES (#{tsCode}, #{tradeDate}, #{close}, #{open}, #{high}, #{low}, #{preClose}, #{change}," +
-                    " #{pctChg}, #{vol}, #{amount})" +
+                    " #{pctChg}, #{vol}, #{amount}, timezone('Asia/Shanghai', now()), 1)" +
                     "ON CONFLICT(ts_code, trade_date) DO NOTHING"
     })
     int insertStockDaily(StockDaily stockDaily);
 
     // 每日指标写入：行不存在则写入骨架行（行情列留空），行已存在只更新估值与股本换手两列
     @Insert({
-            "INSERT INTO alphafrog_stock_daily (ts_code, trade_date, valuation, share_turnover) " +
-                    "VALUES (#{tsCode}, #{tradeDate}, #{valuation}::jsonb, #{shareTurnover}::jsonb) " +
+            "INSERT INTO alphafrog_stock_daily (ts_code, trade_date, valuation, share_turnover, written_at, data_revision) " +
+                    "VALUES (#{tsCode}, #{tradeDate}, #{valuation}::jsonb, #{shareTurnover}::jsonb, timezone('Asia/Shanghai', now()), 1) " +
                     "ON CONFLICT(ts_code, trade_date) DO UPDATE SET " +
                     "valuation = EXCLUDED.valuation, share_turnover = EXCLUDED.share_turnover"
     })
@@ -28,8 +28,8 @@ public interface StockQuoteDao {
 
     // 复权因子写入：行不存在则写入骨架行，行已存在只更新复权因子列
     @Insert({
-            "INSERT INTO alphafrog_stock_daily (ts_code, trade_date, adj_factor) " +
-                    "VALUES (#{tsCode}, #{tradeDate}, #{adjFactor}) " +
+            "INSERT INTO alphafrog_stock_daily (ts_code, trade_date, adj_factor, written_at, data_revision) " +
+                    "VALUES (#{tsCode}, #{tradeDate}, #{adjFactor}, timezone('Asia/Shanghai', now()), 1) " +
                     "ON CONFLICT(ts_code, trade_date) DO UPDATE SET " +
                     "adj_factor = EXCLUDED.adj_factor"
     })
@@ -56,7 +56,9 @@ public interface StockQuoteDao {
             @Result(property = "change", column = "change"),
             @Result(property = "pctChg", column = "pct_chg"),
             @Result(property = "vol", column = "vol"),
-            @Result(property = "amount", column = "amount")
+            @Result(property = "amount", column = "amount"),
+            @Result(property = "writtenAt", column = "written_at"),
+            @Result(property = "dataRevision", column = "data_revision")
     })
     @Cacheable(value = "stockDailyCacheV2", key = "'domestic:stock_daily:' + #tsCode + ':' + #startDate + ':' + #endDate", cacheManager = "stockDailyCacheManager")
     List<StockDaily> getStockDailyByTsCodeAndDateRange(@Param("tsCode") String tsCode,

@@ -88,6 +88,8 @@ message IndexDailyItem {
   // 指标库扩充新增：请求带对应列名时才返回（值来自 alphafrog_index_daily_basic）
   optional double peTtm = 13;
   optional double pb = 14;
+  string writtenAt = 15;
+  optional int32 dataRevision = 16;
 }
 
 // 根据时间范围获取单一指数行情
@@ -97,6 +99,8 @@ message IndexDailyByTsCodeAndDateRangeRequest {
   int64 endDate = 3;
   // 可选列：pe_ttm / pb；为空时只返回基础行情列
   repeated string includeColumns = 4;
+  string decisionTime = 5;
+  string availableBefore = 6;
 }
 
 message IndexDailyByTsCodeAndDateRangeResponse {
@@ -176,6 +180,8 @@ message CalendarTradingDaysCountRequest {
   string exchange = 1;
   int64 startDate = 2;
   int64 endDate = 3;
+  string decisionTime = 4;
+  string availableBefore = 5;
 }
 
 message CalendarTradingDaysCountResponse {

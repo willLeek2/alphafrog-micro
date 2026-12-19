@@ -43,6 +43,7 @@ message AssetInfoItem {
   string currType = 12;
   string listStatus = 13;
   optional int64 listDate = 14;
+  // 缺省表示未退市。库里为空、-1 或 0 时不设置本字段。
   optional int64 delistDate = 15;
   string isHs = 16;
   string actName = 17;
@@ -102,6 +103,10 @@ message GetAssetDailyRequest {
   repeated string includeColumns = 5;
   // raw_ohlc（默认，空值等于 raw_ohlc）或 adjusted；adjusted 只对 us_stock 生效
   string priceMode = 6;
+  // ISO-8601 带偏移的决策时点；与 availableBefore 都为空时不过滤
+  string decisionTime = 7;
+  // 额外截止时点；两个都有值时取更早的那个
+  string availableBefore = 8;
 }
 
 message AssetDailyItem {
@@ -133,6 +138,9 @@ message AssetDailyItem {
   string priceMode = 20;
   // CRSP 复权收盘价；raw_ohlc 与 adjusted 都返回
   optional double adjClose = 21;
+  // 写入时刻，东八区 ISO-8601；库里为空时返回空串
+  string writtenAt = 22;
+  optional int32 dataRevision = 23;
 }
 
 message GetAssetDailyResponse {
@@ -147,12 +155,16 @@ message GetEtfAdjFactorsRequest {
   string tsCode = 1;
   int64 startDate = 2;
   int64 endDate = 3;
+  string decisionTime = 4;
+  string availableBefore = 5;
 }
 
 message EtfAdjFactorItem {
   string tsCode = 1;
   int64 tradeDate = 2;
   optional double adjFactor = 3;
+  string writtenAt = 4;
+  optional int32 dataRevision = 5;
 }
 
 message GetEtfAdjFactorsResponse {

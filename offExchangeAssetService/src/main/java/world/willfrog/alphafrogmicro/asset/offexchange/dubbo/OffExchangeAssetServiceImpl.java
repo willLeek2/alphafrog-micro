@@ -22,6 +22,7 @@ import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyn
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyncResponse;
 import world.willfrog.alphafrogmicro.asset.offexchange.meili.OffExchangeMeiliSyncCoordinator;
 import world.willfrog.alphafrogmicro.asset.offexchange.query.FundQueryService;
+import world.willfrog.alphafrogmicro.common.utils.AvailabilityCutoff;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundNav;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundPortfolio;
@@ -31,6 +32,7 @@ import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 import world.willfrog.alphafrogmicro.market.persistence.tiingo.TiingoTsCodeNormalizer;
 
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
@@ -157,13 +159,17 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         long endDate = request.getEndDateTimestamp();
         String marketScope = normalizeMarketScope(request.getMarketScope());
         String usTsCode = normalizeUsFundTsCode(tsCode, marketScope);
+        OffsetDateTime cutoff = AvailabilityCutoff.resolve(
+                request.getDecisionTime(), request.getAvailableBefore());
         try {
             FundNavsResponse.Builder response = FundNavsResponse.newBuilder();
             if (!MARKET_SCOPE_US.equals(marketScope)) {
                 List<FundNav> cnNavs = fundQueryService.getFundNavs(tsCode, startDate, endDate);
                 if (cnNavs != null) {
                     for (FundNav nav : cnNavs) {
-                        if (nav != null) {
+                        if (nav != null
+                                && AvailabilityCutoff.visible(
+                                        cutoff, AvailabilityCutoff.fromFundAnnDate(nav.getAnnDate()))) {
                             response.addItems(toFundNavItem(nav));
                         }
                     }
@@ -339,6 +345,10 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         setDoubleIfPresent(item::setNetAsset, nav.getNetAsset());
         setDoubleIfPresent(item::setTotalNetAsset, nav.getTotalNetAsset());
         setDoubleIfPresent(item::setAdjNav, nav.getAdjNav());
+        item.setWrittenAt(AvailabilityCutoff.formatShanghai(nav.getWrittenAt()));
+        if (nav.getDataRevision() != null) {
+            item.setDataRevision(nav.getDataRevision());
+        }
         return item.build();
     }
 
@@ -351,6 +361,10 @@ public class OffExchangeAssetServiceImpl extends OffExchangeAssetServiceImplBase
         }
         setDoubleIfPresent(item::setUnitNav, nav.getUnitNav());
         setDoubleIfPresent(item::setAdjNav, nav.getAdjNav());
+        item.setWrittenAt(AvailabilityCutoff.formatShanghai(nav.getWrittenAt()));
+        if (nav.getDataRevision() != null) {
+            item.setDataRevision(nav.getDataRevision());
+        }
         return item.build();
     }
 

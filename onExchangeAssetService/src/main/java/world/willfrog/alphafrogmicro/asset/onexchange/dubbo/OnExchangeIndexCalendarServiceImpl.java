@@ -30,12 +30,14 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMemberItem;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersResponse;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.IndexQueryService;
+import world.willfrog.alphafrogmicro.common.utils.AvailabilityCutoff;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexDailyBasic;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexWeight;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.SwIndustryMember;
 
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -98,6 +100,8 @@ public class OnExchangeIndexCalendarServiceImpl
     @Override
     public IndexDailyByTsCodeAndDateRangeResponse getIndexDailyByTsCodeAndDateRange(
             IndexDailyByTsCodeAndDateRangeRequest request) {
+        OffsetDateTime cutoff = AvailabilityCutoff.resolve(
+                request.getDecisionTime(), request.getAvailableBefore());
         List<IndexDaily> indexDailies;
         try {
             indexDailies = indexQueryService.getIndexDailyByTsCodeAndDateRange(
@@ -133,7 +137,8 @@ public class OnExchangeIndexCalendarServiceImpl
         IndexDailyByTsCodeAndDateRangeResponse.Builder builder =
                 IndexDailyByTsCodeAndDateRangeResponse.newBuilder();
         for (IndexDaily indexDaily : indexDailies) {
-            if (indexDaily != null) {
+            if (indexDaily != null
+                    && AvailabilityCutoff.visible(cutoff, AvailabilityCutoff.fromShanghai(indexDaily.getWrittenAt()))) {
                 builder.addItems(toIndexDailyItem(indexDaily, wantPeTtm, wantPb, basicByTradeDate));
             }
         }
@@ -222,6 +227,7 @@ public class OnExchangeIndexCalendarServiceImpl
     @Override
     public CalendarTradingDaysCountResponse getTradingDaysCountByDateRange(
             CalendarTradingDaysCountRequest request) {
+        AvailabilityCutoff.resolve(request.getDecisionTime(), request.getAvailableBefore());
         IndexQueryService.TradingDaysCount count = indexQueryService.getTradingDaysCountByDateRange(
                 request.getExchange(), request.getStartDate(), request.getEndDate());
         return CalendarTradingDaysCountResponse.newBuilder()
@@ -354,6 +360,10 @@ public class OnExchangeIndexCalendarServiceImpl
             }
         }
         builder.addAllMissingFields(missingFields);
+        builder.setWrittenAt(AvailabilityCutoff.formatShanghai(indexDaily.getWrittenAt()));
+        if (indexDaily.getDataRevision() != null) {
+            builder.setDataRevision(indexDaily.getDataRevision());
+        }
         return builder.build();
     }
 

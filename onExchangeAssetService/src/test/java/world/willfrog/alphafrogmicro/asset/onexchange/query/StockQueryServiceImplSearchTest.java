@@ -209,4 +209,14 @@ public class StockQueryServiceImplSearchTest {
 
         assertTrue(service.findStockInfoByTsCode("600519.SH").isEmpty());
     }
+
+    @Test
+    public void getEarliestPositiveDelistDate_delegatesToDao() {
+        StockInfoDao stockInfoDao = mock(StockInfoDao.class);
+        when(stockInfoDao.getEarliestPositiveDelistDate("600519.SH")).thenReturn(20200101L);
+        StockQueryServiceImpl service = newService(stockInfoDao, mock(Client.class));
+
+        assertEquals(Long.valueOf(20200101L), service.getEarliestPositiveDelistDate("600519.SH"));
+        verify(stockInfoDao).getEarliestPositiveDelistDate("600519.SH");
+    }
 }

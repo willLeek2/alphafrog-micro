@@ -13,6 +13,7 @@ import lombok.Setter;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 
 /**
  * 美国场外共同基金每日净值。unit_nav 映射日终 close，adj_nav 映射 adjClose。
@@ -58,4 +59,10 @@ public class UsFundNav {
 
     @Column(name = "updated_at")
     Instant updatedAt;
+
+    @Column(name = "written_at")
+    LocalDateTime writtenAt;
+
+    @Column(name = "data_revision")
+    Integer dataRevision;
 }

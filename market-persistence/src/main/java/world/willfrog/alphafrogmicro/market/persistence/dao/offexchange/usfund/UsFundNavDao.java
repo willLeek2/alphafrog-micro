@@ -28,7 +28,9 @@ public interface UsFundNavDao {
             @Result(column = "split_factor", property = "splitFactor"),
             @Result(column = "volume", property = "volume"),
             @Result(column = "created_at", property = "createdAt"),
-            @Result(column = "updated_at", property = "updatedAt")
+            @Result(column = "updated_at", property = "updatedAt"),
+            @Result(column = "written_at", property = "writtenAt"),
+            @Result(column = "data_revision", property = "dataRevision")
     })
     List<UsFundNav> getByTsCodeAndDateRange(@Param("tsCode") String tsCode,
                                             @Param("startDate") LocalDate startDate,
@@ -54,9 +56,9 @@ public interface UsFundNavDao {
                                       @Param("limit") int limit);
 
     @Insert("INSERT INTO alphafrog_us_fund_nav " +
-            "(ts_code, nav_date, unit_nav, adj_nav, div_cash, split_factor, volume, created_at, updated_at) " +
+            "(ts_code, nav_date, unit_nav, adj_nav, div_cash, split_factor, volume, created_at, updated_at, written_at, data_revision) " +
             "VALUES (#{tsCode}, #{navDate}, #{unitNav}, #{adjNav}, #{divCash}, #{splitFactor}, #{volume}, " +
-            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) " +
+            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, timezone('Asia/Shanghai', now()), 1) " +
             "ON CONFLICT (ts_code, nav_date) DO UPDATE SET " +
             "unit_nav = EXCLUDED.unit_nav, adj_nav = EXCLUDED.adj_nav, " +
             "div_cash = EXCLUDED.div_cash, split_factor = EXCLUDED.split_factor, " +

@@ -35,7 +35,9 @@ public interface UsStockDailyDao {
             @Result(column = "div_cash", property = "divCash"),
             @Result(column = "split_factor", property = "splitFactor"),
             @Result(column = "created_at", property = "createdAt"),
-            @Result(column = "updated_at", property = "updatedAt")
+            @Result(column = "updated_at", property = "updatedAt"),
+            @Result(column = "written_at", property = "writtenAt"),
+            @Result(column = "data_revision", property = "dataRevision")
     })
     List<UsStockDaily> getByTsCodeAndDateRange(@Param("tsCode") String tsCode,
                                                @Param("startDate") LocalDate startDate,
@@ -63,10 +65,10 @@ public interface UsStockDailyDao {
     @Insert("INSERT INTO alphafrog_us_stock_daily " +
             "(ts_code, trade_date, open, high, low, close, volume, " +
             " adj_open, adj_high, adj_low, adj_close, adj_volume, div_cash, split_factor, " +
-            " created_at, updated_at) " +
+            " created_at, updated_at, written_at, data_revision) " +
             "VALUES (#{tsCode}, #{tradeDate}, #{open}, #{high}, #{low}, #{close}, #{volume}, " +
             "#{adjOpen}, #{adjHigh}, #{adjLow}, #{adjClose}, #{adjVolume}, #{divCash}, #{splitFactor}, " +
-            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) " +
+            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, timezone('Asia/Shanghai', now()), 1) " +
             "ON CONFLICT (ts_code, trade_date) DO UPDATE SET " +
             "open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close, " +
             "volume = EXCLUDED.volume, adj_open = EXCLUDED.adj_open, adj_high = EXCLUDED.adj_high, " +

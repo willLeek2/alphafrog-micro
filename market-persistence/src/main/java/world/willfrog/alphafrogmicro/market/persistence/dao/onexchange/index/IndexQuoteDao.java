@@ -7,8 +7,8 @@ import java.util.List;
 import java.util.Map;
 
 public interface IndexQuoteDao {
-    @Insert("INSERT INTO alphafrog_index_daily (ts_code, trade_date, close, open, high, low, pre_close, change, pct_chg, vol, amount) " +
-            "VALUES (#{tsCode}, #{tradeDate,jdbcType=BIGINT}, #{close}, #{open}, #{high}, #{low}, #{preClose}, #{change}, #{pctChg}, #{vol}, #{amount})" +
+    @Insert("INSERT INTO alphafrog_index_daily (ts_code, trade_date, close, open, high, low, pre_close, change, pct_chg, vol, amount, written_at, data_revision) " +
+            "VALUES (#{tsCode}, #{tradeDate,jdbcType=BIGINT}, #{close}, #{open}, #{high}, #{low}, #{preClose}, #{change}, #{pctChg}, #{vol}, #{amount}, timezone('Asia/Shanghai', now()), 1)" +
             "ON CONFLICT (ts_code, trade_date) DO NOTHING")
     int insertIndexDaily(IndexDaily indexDaily);
 
@@ -31,7 +31,9 @@ public interface IndexQuoteDao {
             @Result(column = "change", property = "change"),
             @Result(column = "pct_chg", property = "pctChg"),
             @Result(column = "vol", property = "vol"),
-            @Result(column = "amount", property = "amount")
+            @Result(column = "amount", property = "amount"),
+            @Result(column = "written_at", property = "writtenAt"),
+            @Result(column = "data_revision", property = "dataRevision")
     })
     List<IndexDaily> getIndexDailiesByTsCodeAndDateRange(@Param("tsCode") String tsCode, @Param("startDate") Long startDate, @Param("endDate") Long endDate);
 
@@ -52,7 +54,9 @@ public interface IndexQuoteDao {
             @Result(column = "change", property = "change"),
             @Result(column = "pct_chg", property = "pctChg"),
             @Result(column = "vol", property = "vol"),
-            @Result(column = "amount", property = "amount")
+            @Result(column = "amount", property = "amount"),
+            @Result(column = "written_at", property = "writtenAt"),
+            @Result(column = "data_revision", property = "dataRevision")
     })
     List<IndexDaily> getIndexDailiesByTradeDate(@Param("tradeDateTimestamp") long tradeDateTimestamp);
 

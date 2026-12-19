@@ -4,6 +4,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.springframework.stereotype.Service;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.StockQueryService;
+import world.willfrog.alphafrogmicro.common.utils.AvailabilityCutoff;
 import world.willfrog.alphafrogmicro.common.utils.DateConvertUtils;
 import world.willfrog.alphafrogmicro.domestic.idl.CbDailyItem;
 import world.willfrog.alphafrogmicro.domestic.idl.DomesticCbDailyByTsCodeAndDateRangeRequest;
@@ -126,8 +127,11 @@ public class DomesticStockServiceCompatImpl
         if (stockInfo.getListDate() != null) {
             builder.setListDate(stockInfo.getListDate());
         }
-        if (stockInfo.getDelistDate() != null) {
-            builder.setDelistDate(stockInfo.getDelistDate());
+        Long delistDate = AvailabilityCutoff.positiveOrNull(
+                stockQueryService.getEarliestPositiveDelistDate(stockInfo.getTsCode()),
+                stockInfo.getDelistDate());
+        if (delistDate != null) {
+            builder.setDelistDate(delistDate);
         }
         if (stockInfo.getIsHs() != null) {
             builder.setIsHs(stockInfo.getIsHs());

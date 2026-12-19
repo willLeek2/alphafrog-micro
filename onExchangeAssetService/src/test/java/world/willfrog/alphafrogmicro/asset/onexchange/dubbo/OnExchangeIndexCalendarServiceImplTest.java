@@ -27,16 +27,19 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMemberItem;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.SwIndustryMembersResponse;
 import world.willfrog.alphafrogmicro.asset.onexchange.query.IndexQueryService;
+import world.willfrog.alphafrogmicro.common.utils.AvailabilityCutoff;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexDaily;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexDailyBasic;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.IndexWeight;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.index.SwIndustryMember;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -355,5 +358,41 @@ public class OnExchangeIndexCalendarServiceImplTest {
         daily.setTradeDate(tradeDate);
         daily.setClose(close);
         return daily;
+    }
+
+    @Test
+    public void getIndexDailyByTsCodeAndDateRange_cutoffDropsLaterRows() {
+        IndexDaily visible = daily("000300.SH", 20240102L, 10.5);
+        visible.setWrittenAt(LocalDateTime.of(2026, 1, 5, 14, 0, 0));
+        IndexDaily hidden = daily("000300.SH", 20240103L, 11.0);
+        hidden.setWrittenAt(LocalDateTime.of(2026, 1, 5, 16, 0, 0));
+        when(indexQueryService.getIndexDailyByTsCodeAndDateRange("000300.SH", 20240101L, 20240131L))
+                .thenReturn(List.of(visible, hidden));
+        when(indexQueryService.getIndexCompleteness("000300.SH", 20240101L, 20240131L))
+                .thenReturn(new IndexQueryService.IndexCompleteness(
+                        true, 2, 2, 0, List.of(), false));
+
+        IndexDailyByTsCodeAndDateRangeResponse response = service.getIndexDailyByTsCodeAndDateRange(
+                IndexDailyByTsCodeAndDateRangeRequest.newBuilder()
+                        .setTsCode("000300.SH")
+                        .setStartDate(20240101L)
+                        .setEndDate(20240131L)
+                        .setDecisionTime("2026-01-05T15:00:00+08:00")
+                        .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals(20240102L, response.getItems(0).getTradeDate());
+        assertEquals("2026-01-05T14:00:00+08:00", response.getItems(0).getWrittenAt());
+    }
+
+    @Test
+    public void getIndexDailyByTsCodeAndDateRange_illegalDecisionTime_throwsBeforeQuery() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () ->
+                service.getIndexDailyByTsCodeAndDateRange(
+                        IndexDailyByTsCodeAndDateRangeRequest.newBuilder()
+                                .setTsCode("000300.SH")
+                                .setDecisionTime("not-a-time")
+                                .build()));
+        assertEquals(AvailabilityCutoff.FORMAT_REJECTED, thrown.getMessage());
     }
 }

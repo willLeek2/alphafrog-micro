@@ -29,6 +29,7 @@ message DomesticStockInfoFullItem {
   optional string currType = 12;
   optional string listStatus = 13;
   optional int64 listDate = 14;
+  // 缺省表示未退市。库里为空、-1 或 0 时不设置本字段。
   optional int64 delistDate = 15;
   optional string isHs = 16;
   optional string actName = 17;

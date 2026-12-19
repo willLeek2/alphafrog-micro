@@ -4,6 +4,8 @@ import jakarta.persistence.Column;
 import lombok.Getter;
 import lombok.Setter;
 
+import java.time.LocalDateTime;
+
 @Getter
 @Setter
 public class Quote {
@@ -39,6 +41,12 @@ public class Quote {
 
     @Column(name = "amount")
     public Double amount;
+
+    @Column(name = "written_at")
+    public LocalDateTime writtenAt;
+
+    @Column(name = "data_revision")
+    public Integer dataRevision;
 
 
     @Override

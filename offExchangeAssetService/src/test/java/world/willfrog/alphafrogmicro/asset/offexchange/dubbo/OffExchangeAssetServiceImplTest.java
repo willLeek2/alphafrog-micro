@@ -22,6 +22,7 @@ import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyn
 import world.willfrog.alphafrogmicro.asset.idl.offexchange.TriggerSearchIndexSyncResponse;
 import world.willfrog.alphafrogmicro.asset.offexchange.meili.OffExchangeMeiliSyncCoordinator;
 import world.willfrog.alphafrogmicro.asset.offexchange.query.FundQueryService;
+import world.willfrog.alphafrogmicro.common.utils.AvailabilityCutoff;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundNav;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.offexchange.fund.FundPortfolio;
@@ -35,6 +36,7 @@ import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -410,6 +412,66 @@ public class OffExchangeAssetServiceImplTest {
                 .setEndDateTimestamp(20240131L).setMarketScope("us").build());
 
         assertEquals(0, response.getItemsCount());
+    }
+
+    @Test
+    public void getFundNavs_cn_cutoffUsesAnnDateNextShanghaiMidnight() {
+        service = newService();
+        FundNav visible = new FundNav();
+        visible.setTsCode("000001.OF");
+        visible.setAnnDate(20240103L);
+        visible.setNavDate(20240102L);
+        visible.setUnitNav(1.1);
+        FundNav hidden = new FundNav();
+        hidden.setTsCode("000001.OF");
+        hidden.setAnnDate(20240105L);
+        hidden.setNavDate(20240104L);
+        hidden.setUnitNav(1.2);
+        when(fundQueryService.getFundNavs("000001.OF", 20240101L, 20240131L))
+                .thenReturn(List.of(visible, hidden));
+
+        FundNavsResponse response = service.getFundNavs(FundNavsRequest.newBuilder()
+                .setTsCode("000001.OF")
+                .setStartDateTimestamp(20240101L)
+                .setEndDateTimestamp(20240131L)
+                .setMarketScope("cn")
+                .setDecisionTime("2024-01-04T00:00:00+08:00")
+                .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals(20240102L, response.getItems(0).getNavDate());
+    }
+
+    @Test
+    public void getFundNavs_us_cutoffDoesNotDropRowsWithoutAvailableTime() {
+        service = newService();
+        UsFundNav nav = new UsFundNav();
+        nav.setTsCode("VFIAX.US");
+        nav.setNavDate(LocalDate.of(2024, 1, 2));
+        nav.setUnitNav(438.12);
+        when(fundQueryService.getUsFundNavs("VFIAX.US", 20240101L, 20240131L))
+                .thenReturn(List.of(nav));
+
+        FundNavsResponse response = service.getFundNavs(FundNavsRequest.newBuilder()
+                .setTsCode("VFIAX.US")
+                .setStartDateTimestamp(20240101L)
+                .setEndDateTimestamp(20240131L)
+                .setMarketScope("us")
+                .setDecisionTime("2020-01-01T00:00:00+08:00")
+                .build());
+
+        assertEquals(1, response.getItemsCount());
+    }
+
+    @Test
+    public void getFundNavs_illegalDecisionTime_throwsFixedMessage() {
+        service = newService();
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () ->
+                service.getFundNavs(FundNavsRequest.newBuilder()
+                        .setTsCode("000001.OF")
+                        .setDecisionTime("bad")
+                        .build()));
+        assertEquals(AvailabilityCutoff.FORMAT_REJECTED, thrown.getMessage());
     }
 
     // ========== getFundPortfolio / getFundPortfolioBySymbol ==========

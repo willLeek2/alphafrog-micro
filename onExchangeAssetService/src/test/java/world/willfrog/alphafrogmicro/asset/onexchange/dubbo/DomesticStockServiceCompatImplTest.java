@@ -95,6 +95,22 @@ public class DomesticStockServiceCompatImplTest {
     }
 
     @Test
+    public void getStockInfoByTsCode_zeroDelistDate_omitsField() {
+        StockQueryService stockQueryService = mock(StockQueryService.class);
+        StockInfo stockInfo = fullStock();
+        stockInfo.setDelistDate(0L);
+        when(stockQueryService.findStockInfoByTsCode("600519.SH")).thenReturn(List.of(stockInfo));
+        when(stockQueryService.getEarliestPositiveDelistDate("600519.SH")).thenReturn(null);
+        DomesticStockServiceCompatImpl impl = new DomesticStockServiceCompatImpl(stockQueryService);
+
+        DomesticStockInfoByTsCodeResponse response = impl.getStockInfoByTsCode(
+                DomesticStockInfoByTsCodeRequest.newBuilder().setTsCode("600519.SH").build());
+
+        assertTrue(response.hasItem());
+        assertFalse(response.getItem().hasDelistDate());
+    }
+
+    @Test
     public void getStockInfoByTsCode_noResidualValuesWhenMarketExchangeNull() {
         StockInfo stockInfo = fullStock();
         stockInfo.setMarket(null);

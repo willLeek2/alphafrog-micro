@@ -8,8 +8,8 @@ import java.util.List;
 @Mapper
 public interface EtfAdjFactorDao {
 
-    @Insert("INSERT INTO alphafrog_domestic_etf_adj_factor (ts_code, trade_date, adj_factor) " +
-            "VALUES (#{tsCode}, #{tradeDate}, #{adjFactor}) " +
+    @Insert("INSERT INTO alphafrog_domestic_etf_adj_factor (ts_code, trade_date, adj_factor, written_at, data_revision) " +
+            "VALUES (#{tsCode}, #{tradeDate}, #{adjFactor}, timezone('Asia/Shanghai', now()), 1) " +
             "ON CONFLICT (ts_code, trade_date) DO NOTHING")
     int insertEtfAdjFactor(EtfAdjFactor etfAdjFactor);
 
@@ -19,7 +19,9 @@ public interface EtfAdjFactorDao {
             @Result(property = "id", column = "id"),
             @Result(property = "tsCode", column = "ts_code"),
             @Result(property = "tradeDate", column = "trade_date"),
-            @Result(property = "adjFactor", column = "adj_factor")
+            @Result(property = "adjFactor", column = "adj_factor"),
+            @Result(property = "writtenAt", column = "written_at"),
+            @Result(property = "dataRevision", column = "data_revision")
     })
     List<EtfAdjFactor> getByTsCodeAndDateRange(@Param("tsCode") String tsCode,
                                               @Param("startDate") long startDate,

@@ -22,8 +22,10 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfD
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.quote.Quote;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.StockDaily;
+import world.willfrog.alphafrogmicro.common.utils.AvailabilityCutoff;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.stock.StockInfo;
 
+import java.time.OffsetDateTime;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -146,19 +148,27 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
             return ListedAssetAdjFactorResponse.newBuilder().build();
         }
 
+        OffsetDateTime cutoff = AvailabilityCutoff.resolve(
+                request.getDecisionTime(), request.getAvailableBefore());
         ListedAssetAdjFactorResponse.Builder response = ListedAssetAdjFactorResponse.newBuilder();
         try {
             List<EtfAdjFactor> rows = etfQueryService.getEtfAdjFactorsByTsCodeAndDateRange(
                     tsCode, request.getStartDate(), request.getEndDate());
             if (rows != null) {
                 for (EtfAdjFactor row : rows) {
-                    if (row == null) {
+                    if (row == null
+                            || !AvailabilityCutoff.visible(
+                                    cutoff, AvailabilityCutoff.fromShanghai(row.getWrittenAt()))) {
                         continue;
                     }
                     ListedAssetAdjFactorItem.Builder item = ListedAssetAdjFactorItem.newBuilder()
-                            .setTsCode(nullToEmpty(row.getTsCode()));
+                            .setTsCode(nullToEmpty(row.getTsCode()))
+                            .setWrittenAt(AvailabilityCutoff.formatShanghai(row.getWrittenAt()));
                     setLongIfPresent(item::setTradeDate, row.getTradeDate());
                     setDoubleIfPresent(item::setAdjFactor, row.getAdjFactor());
+                    if (row.getDataRevision() != null) {
+                        item.setDataRevision(row.getDataRevision());
+                    }
                     response.addItems(item.build());
                 }
             }
@@ -281,7 +291,9 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
         setStringIfPresent(item::setIndustry, stock.getIndustry());
         setStringIfPresent(item::setListStatus, stock.getListStatus());
         setLongIfPresent(item::setListDate, stock.getListDate());
-        setLongIfPresent(item::setDelistDate, stock.getDelistDate());
+        setLongIfPresent(item::setDelistDate, AvailabilityCutoff.positiveOrNull(
+                stockQueryService.getEarliestPositiveDelistDate(stock.getTsCode()),
+                stock.getDelistDate()));
         return item.build();
     }
 

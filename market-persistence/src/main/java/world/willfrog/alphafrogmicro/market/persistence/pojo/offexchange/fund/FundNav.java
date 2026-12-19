@@ -5,6 +5,8 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.LocalDateTime;
+
 @Entity
 @Getter
 @Setter
@@ -51,5 +53,11 @@ public class FundNav {
 
     @Column(name = "adj_nav")
     Double adjNav;
+
+    @Column(name = "written_at")
+    LocalDateTime writtenAt;
+
+    @Column(name = "data_revision")
+    Integer dataRevision;
 
 }

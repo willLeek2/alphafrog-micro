@@ -261,4 +261,33 @@ public class DomesticListedAssetServiceCompatImplTest {
         assertEquals(0.0, response.getItems(1).getAdjFactor(), 0.0);
         assertEquals(0L, response.getItems(1).getTradeDate());
     }
+
+    @Test
+    public void getListedAssetAdjFactors_cutoffDropsLaterRows() {
+        service = newService();
+        EtfAdjFactor visible = new EtfAdjFactor();
+        visible.setTsCode("510300.SH");
+        visible.setTradeDate(20240102L);
+        visible.setAdjFactor(1.2);
+        visible.setWrittenAt(java.time.LocalDateTime.of(2026, 1, 5, 14, 0, 0));
+        EtfAdjFactor hidden = new EtfAdjFactor();
+        hidden.setTsCode("510300.SH");
+        hidden.setTradeDate(20240103L);
+        hidden.setAdjFactor(1.3);
+        hidden.setWrittenAt(java.time.LocalDateTime.of(2026, 1, 5, 16, 0, 0));
+        when(etfQueryService.getEtfAdjFactorsByTsCodeAndDateRange("510300.SH", 20240101L, 20240131L))
+                .thenReturn(new ArrayList<>(List.of(visible, hidden)));
+
+        ListedAssetAdjFactorResponse response = service.getListedAssetAdjFactors(
+                ListedAssetAdjFactorRequest.newBuilder()
+                        .setTsCode("510300.SH")
+                        .setStartDate(20240101L)
+                        .setEndDate(20240131L)
+                        .setDecisionTime("2026-01-05T15:00:00+08:00")
+                        .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals(20240102L, response.getItems(0).getTradeDate());
+        assertEquals("2026-01-05T14:00:00+08:00", response.getItems(0).getWrittenAt());
+    }
 }

@@ -87,6 +87,11 @@ public class StockQueryServiceImpl implements StockQueryService {
     }
 
     @Override
+    public Long getEarliestPositiveDelistDate(String tsCode) {
+        return stockInfoDao.getEarliestPositiveDelistDate(tsCode);
+    }
+
+    @Override
     public List<StockInfo> searchStockInfoByName(String keyword, int limit) {
         return emptyIfNull(stockInfoDao.getStockInfoByName(keyword, limit, 0));
     }

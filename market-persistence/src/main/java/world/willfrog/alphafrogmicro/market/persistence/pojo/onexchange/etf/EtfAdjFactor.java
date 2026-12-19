@@ -5,6 +5,8 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.LocalDateTime;
+
 @Entity
 @Getter
 @Setter
@@ -25,4 +27,10 @@ public class EtfAdjFactor {
 
     @Column(name = "adj_factor", nullable = false)
     private Double adjFactor;
+
+    @Column(name = "written_at")
+    private LocalDateTime writtenAt;
+
+    @Column(name = "data_revision")
+    private Integer dataRevision;
 }

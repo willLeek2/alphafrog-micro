@@ -26,6 +26,7 @@ message ListedAssetInfoItem {
   optional string industry = 8;
   optional string listStatus = 9;
   optional int64 listDate = 10;
+  // 缺省表示未退市。库里为空、-1 或 0 时不设置本字段。
   optional int64 delistDate = 11;
   optional string etfType = 12;
   optional string indexCode = 13;
@@ -95,12 +96,16 @@ message ListedAssetAdjFactorItem {
   string tsCode = 1;
   int64 tradeDate = 2;
   double adjFactor = 3;
+  string writtenAt = 4;
+  optional int32 dataRevision = 5;
 }
 
 message ListedAssetAdjFactorRequest {
   string tsCode = 1;
   int64 startDate = 2;
   int64 endDate = 3;
+  string decisionTime = 4;
+  string availableBefore = 5;
 }
 
 message ListedAssetAdjFactorResponse {

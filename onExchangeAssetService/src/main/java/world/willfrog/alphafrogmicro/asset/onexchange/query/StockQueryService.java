@@ -27,6 +27,12 @@ public interface StockQueryService {
     /** 按股票代码精确查询（大小写不敏感），最多返回 10 条；没有命中返回空列表 */
     List<StockInfo> findStockInfoByTsCode(String tsCode);
 
+    /**
+     * 同一代码下大于 0 的最早退市日；没有正值时返回 null。
+     * 查询结果用这个值填 optional 退市日，空、-1、0 都不设置该字段。
+     */
+    Long getEarliestPositiveDelistDate(String tsCode);
+
     /** 按名称模糊查询（数据库 LIKE），作为 MeiliSearch 关闭或异常时的兜底 */
     List<StockInfo> searchStockInfoByName(String keyword, int limit);
 

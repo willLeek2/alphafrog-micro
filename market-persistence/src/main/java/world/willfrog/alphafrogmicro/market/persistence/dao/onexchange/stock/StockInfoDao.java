@@ -127,4 +127,9 @@ public interface StockInfoDao {
             @Param("minAverageAmount") Double minAverageAmount,
             @Param("candidateLimit") int candidateLimit);
 
+    @Select("SELECT MIN(delist_date) FROM alphafrog_stock_info "
+            + "WHERE UPPER(ts_code) = UPPER(#{tsCode}) "
+            + "AND delist_date IS NOT NULL AND delist_date > 0")
+    Long getEarliestPositiveDelistDate(@Param("tsCode") String tsCode);
+
 }

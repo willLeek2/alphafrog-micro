@@ -15,6 +15,8 @@ import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetInfoRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetAssetInfoResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetCryptoDailyRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetCryptoDailyResponse;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetEtfAdjFactorsRequest;
+import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetEtfAdjFactorsResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetEtfShareSizesRequest;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetEtfShareSizesResponse;
 import world.willfrog.alphafrogmicro.asset.idl.onexchange.GetFxDailyRequest;
@@ -32,7 +34,9 @@ import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.crypto.Cr
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.fx.FxDailyDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStockDailyDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.onexchange.us.UsStockInfoDao;
+import world.willfrog.alphafrogmicro.common.utils.AvailabilityCutoff;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.crypto.CryptoDaily;
+import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfAdjFactor;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfInfo;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.etf.EtfShareSize;
 import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.fx.FxDaily;
@@ -45,6 +49,7 @@ import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -455,6 +460,8 @@ public class OnExchangeAssetCoreServiceImplTest {
         assertTrue(item.hasClose());
         assertFalse(item.hasPreClose());
         assertFalse(item.hasAdjFactor());
+        assertEquals("", item.getWrittenAt());
+        assertFalse(item.hasDataRevision());
     }
 
     @Test
@@ -851,5 +858,113 @@ public class OnExchangeAssetCoreServiceImplTest {
         SearchResult searchResult = mock(SearchResult.class);
         when(searchResult.getHits()).thenReturn(new ArrayList<>(hits));
         when(index.search(any(SearchRequest.class))).thenReturn(searchResult);
+    }
+
+    @Test
+    public void getAssetDaily_cutoffDropsRowsWrittenAfterDecisionTime() {
+        service = newService();
+        StockDaily visible = new StockDaily();
+        visible.setTsCode("000001.SZ");
+        visible.setTradeDate(20240102L);
+        visible.setClose(10.0);
+        visible.setWrittenAt(LocalDateTime.of(2026, 1, 5, 14, 0, 0));
+        visible.setDataRevision(1);
+        StockDaily hidden = new StockDaily();
+        hidden.setTsCode("000001.SZ");
+        hidden.setTradeDate(20240103L);
+        hidden.setClose(10.5);
+        hidden.setWrittenAt(LocalDateTime.of(2026, 1, 5, 16, 0, 0));
+        StockDaily noTime = new StockDaily();
+        noTime.setTsCode("000001.SZ");
+        noTime.setTradeDate(20240104L);
+        noTime.setClose(10.8);
+        when(stockQueryService.getStockDailyByTsCodeAndDateRange("000001.SZ", 20240101L, 20240131L))
+                .thenReturn(new ArrayList<>(List.of(visible, hidden, noTime)));
+
+        GetAssetDailyResponse response = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("000001.SZ")
+                .setAssetType("stock")
+                .setStartDate(20240101L)
+                .setEndDate(20240131L)
+                .setDecisionTime("2026-01-05T15:00:00+08:00")
+                .build());
+
+        assertEquals(2, response.getItemsCount());
+        assertEquals(20240102L, response.getItems(0).getTradeDate());
+        assertEquals("2026-01-05T14:00:00+08:00", response.getItems(0).getWrittenAt());
+        assertEquals(1, response.getItems(0).getDataRevision());
+        assertEquals(20240104L, response.getItems(1).getTradeDate());
+        assertEquals("", response.getItems(1).getWrittenAt());
+    }
+
+    @Test
+    public void getAssetDaily_illegalDecisionTime_throwsFixedMessage() {
+        service = newService();
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () ->
+                service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                        .setTsCode("000001.SZ")
+                        .setAssetType("stock")
+                        .setDecisionTime("2026-01-05xyz")
+                        .build()));
+        assertEquals(AvailabilityCutoff.FORMAT_REJECTED, thrown.getMessage());
+    }
+
+    @Test
+    public void getAssetInfo_zeroDelistDate_omitsField() {
+        service = newService();
+        StockInfo stock = stockInfo();
+        stock.setDelistDate(0L);
+        when(stockQueryService.findStockInfoByTsCode("000001.SZ"))
+                .thenReturn(new ArrayList<>(List.of(stock)));
+        when(stockQueryService.getEarliestPositiveDelistDate("000001.SZ")).thenReturn(null);
+
+        GetAssetInfoResponse response = service.getAssetInfo(GetAssetInfoRequest.newBuilder()
+                .setTsCode("000001.SZ")
+                .setAssetType("stock")
+                .build());
+
+        assertTrue(response.hasItem());
+        assertFalse(response.getItem().hasDelistDate());
+    }
+
+    @Test
+    public void getAssetInfo_earliestPositiveDelistDate_overridesZeroOnRow() {
+        service = newService();
+        StockInfo stock = stockInfo();
+        stock.setDelistDate(0L);
+        when(stockQueryService.findStockInfoByTsCode("000001.SZ"))
+                .thenReturn(new ArrayList<>(List.of(stock)));
+        when(stockQueryService.getEarliestPositiveDelistDate("000001.SZ")).thenReturn(20200101L);
+
+        GetAssetInfoResponse response = service.getAssetInfo(GetAssetInfoRequest.newBuilder()
+                .setTsCode("000001.SZ")
+                .setAssetType("stock")
+                .build());
+
+        assertEquals(20200101L, response.getItem().getDelistDate());
+    }
+
+    @Test
+    public void getEtfAdjFactors_cutoffKeepsEqualWrittenAt() {
+        service = newService();
+        EtfAdjFactor row = new EtfAdjFactor();
+        row.setTsCode("510300.SH");
+        row.setTradeDate(20240102L);
+        row.setAdjFactor(1.2);
+        row.setWrittenAt(LocalDateTime.of(2026, 1, 5, 15, 0, 0));
+        row.setDataRevision(1);
+        when(etfQueryService.getEtfAdjFactorsByTsCodeAndDateRange("510300.SH", 20240101L, 20240131L))
+                .thenReturn(List.of(row));
+
+        GetEtfAdjFactorsResponse response = service.getEtfAdjFactors(GetEtfAdjFactorsRequest.newBuilder()
+                .setTsCode("510300.SH")
+                .setStartDate(20240101L)
+                .setEndDate(20240131L)
+                .setDecisionTime("2026-01-05T15:00:00+08:00")
+                .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals("2026-01-05T15:00:00+08:00", response.getItems(0).getWrittenAt());
+        assertEquals(1, response.getItems(0).getDataRevision());
     }
 }

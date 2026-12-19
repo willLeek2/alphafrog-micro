@@ -100,6 +100,8 @@ message FundNavItem {
   optional double netAsset = 7;
   optional double totalNetAsset = 8;
   optional double adjNav = 9;
+  string writtenAt = 10;
+  optional int32 dataRevision = 11;
 }
 
 // 根据基金代码和时间范围，查询基金净值
@@ -109,6 +111,8 @@ message FundNavsRequest {
   int64 endDateTimestamp = 3;
   // cn / us / all；为空按 cn
   string marketScope = 4;
+  string decisionTime = 5;
+  string availableBefore = 6;
 }
 
 message FundNavsResponse {
