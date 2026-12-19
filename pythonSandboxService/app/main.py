@@ -70,10 +70,12 @@ from .runtime_image_verify import (
     verify_runtime_image_platform,
 )
 from .sandbox_runner import run_in_sandbox
+from .archive_pack import reap_restore_staging_dirs
 from .security import (
     WorkspaceMount,
     reconcile_workspace_containers,
     verify_workspace_containers_stopped,
+    workspace_has_no_running_containers,
 )
 from .store import (
     DELETE_BUSY,
@@ -1011,6 +1013,13 @@ async def lifespan(app: FastAPI):
             sweep_error,
         )
 
+    try:
+        reaped = reap_restore_staging_dirs(config.persistent_workspace_root)
+        if reaped:
+            logger.info("WORKSPACE_RESTORE_STAGING_REAPED count=%s", reaped)
+    except Exception as reap_error:
+        logger.warning("WORKSPACE_RESTORE_STAGING_REAP_FAILED error=%s", reap_error)
+
     # Start Nacos config listener for hot-reloadable values.
     start_nacos_listener(config, dynamic_config)
 
@@ -1658,7 +1667,7 @@ async def persist_workspace_version(request: PersistWorkspaceVersionRequest):
         task_store,
         request,
         directory,
-        containers_stopped=lambda workspace_id: verify_workspace_containers_stopped(
+        containers_stopped=lambda workspace_id: workspace_has_no_running_containers(
             config, task_store, workspace_id
         ),
     )

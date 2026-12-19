@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -10,12 +12,18 @@ from typing import Callable, Optional
 from app.archive_http import (
     ArchiveHttpError,
     ArchivePrefixRejected,
+    ArchiveProtocolRejected,
     delete_object,
-    get_bytes,
-    put_bytes,
+    download_to_file,
+    put_file,
     require_allowed_object_key,
 )
-from app.archive_pack import ArchiveRejected, pack_workspace, unpack_workspace
+from app.archive_pack import (
+    DEFAULT_UNPACK_MAX_BYTES,
+    ArchiveRejected,
+    pack_workspace,
+    unpack_workspace,
+)
 from app.models import (
     ListWorkspaceVersionsRequest,
     ListWorkspaceVersionsResponse,
@@ -37,6 +45,7 @@ RESULT_BUSY = "BUSY"
 RESULT_REJECTED = "REJECTED"
 RESULT_RESTORED = "RESTORED"
 RESULT_MISSING = "MISSING"
+PARTIAL_TERMINAL_STATUSES = frozenset({"CANCELED", "PARTIAL"})
 
 
 def _format_time(value: Optional[datetime]) -> str:
@@ -77,6 +86,30 @@ def _to_info(row: version_store.VersionRow) -> WorkspaceVersionInfo:
     )
 
 
+def _version_status(terminal_status: str) -> str:
+    if terminal_status in PARTIAL_TERMINAL_STATUSES:
+        return "PARTIAL"
+    return "READY"
+
+
+def _abort_uploaded_object(request: PersistWorkspaceVersionRequest) -> None:
+    delete_url = (request.delete_url or "").strip()
+    if not delete_url:
+        logger.warning(
+            "persist aborted after upload without delete_url; object left in place object_key=%s",
+            request.object_key,
+        )
+        return
+    try:
+        delete_object(delete_url)
+    except Exception as error:
+        logger.warning(
+            "persist abort delete failed object_key=%s error=%s",
+            request.object_key,
+            error,
+        )
+
+
 def persist_workspace_version(
     store,
     request: PersistWorkspaceVersionRequest,
@@ -104,7 +137,9 @@ def persist_workspace_version(
             stale_versions=[_to_info(row) for row in stale],
         )
 
-    idle = store.confirm_workspace_persist_idle(request.workspace_id, request.run_id)
+    idle = store.confirm_workspace_persist_idle(
+        request.workspace_id, request.run_id, request.workspace_generation
+    )
     if idle is None:
         return PersistWorkspaceVersionResponse(result=RESULT_BUSY, error="workspace is busy")
     if not containers_stopped(request.workspace_id):
@@ -141,51 +176,79 @@ def persist_workspace_version(
         )
 
     try:
-        put_bytes(request.upload_url, packed.payload)
-    except ArchiveHttpError as error:
-        return PersistWorkspaceVersionResponse(
-            result=RESULT_BUSY, error=str(error)
-        )
+        try:
+            put_file(request.upload_url, packed.path)
+        except (ArchivePrefixRejected, ArchiveProtocolRejected) as rejected:
+            return PersistWorkspaceVersionResponse(
+                result=RESULT_REJECTED, error=str(rejected)
+            )
+        except ArchiveHttpError as error:
+            return PersistWorkspaceVersionResponse(
+                result=RESULT_BUSY, error=str(error)
+            )
 
-    if not store.recheck_workspace_persist_idle(request.workspace_id, idle.last_active_at):
-        return PersistWorkspaceVersionResponse(
-            result=RESULT_BUSY, error="workspace changed during pack"
-        )
+        expected_generation = request.workspace_generation or idle.generation
+        if not store.recheck_workspace_persist_idle(
+            request.workspace_id, idle.last_active_at, expected_generation
+        ):
+            _abort_uploaded_object(request)
+            return PersistWorkspaceVersionResponse(
+                result=RESULT_BUSY, error="workspace changed during pack"
+            )
 
-    completed_at = _parse_time(request.completed_at)
-    expires_at = completed_at + timedelta(days=retention_days)
-    row = store.insert_workspace_version(
-        logical_workspace_id=request.logical_workspace_id or request.workspace_id,
-        workspace_id=request.workspace_id,
-        run_id=request.run_id,
-        user_id=request.user_id or "",
-        workspace_generation=request.workspace_generation or idle.generation,
-        parent_version_id=request.parent_version_id or None,
-        object_key=request.object_key,
-        archive_sha256=packed.sha256,
-        archive_size_bytes=packed.size_bytes,
-        file_count=packed.file_count,
-        status="READY",
-        terminal_status=request.terminal_status or "",
-        completed_at=completed_at,
-        idempotency_key=request.idempotency_key,
-        source_task_id=request.source_task_id or None,
-        reject_reason=None,
-        expires_at=expires_at,
-    )
-    stale = store.list_stale_workspace_versions(row.logical_workspace_id, keep=max_versions)
-    logger.info(
-        "WORKSPACE_VERSION_PERSISTED workspace=%s version=%s files=%s stale=%s",
-        request.workspace_id,
-        row.version_id,
-        packed.file_count,
-        len(stale),
-    )
-    return PersistWorkspaceVersionResponse(
-        version=_to_info(row),
-        result=RESULT_EXISTING if row.idempotency_key == request.idempotency_key and existing else RESULT_CREATED,
-        stale_versions=[_to_info(item) for item in stale],
-    )
+        completed_at = _parse_time(request.completed_at)
+        expires_at = completed_at + timedelta(days=retention_days)
+        try:
+            row = store.insert_workspace_version(
+                logical_workspace_id=request.logical_workspace_id or request.workspace_id,
+                workspace_id=request.workspace_id,
+                run_id=request.run_id,
+                user_id=request.user_id or "",
+                workspace_generation=request.workspace_generation or idle.generation,
+                parent_version_id=request.parent_version_id or None,
+                object_key=request.object_key,
+                archive_sha256=packed.sha256,
+                archive_size_bytes=packed.size_bytes,
+                file_count=packed.file_count,
+                status=_version_status(request.terminal_status or ""),
+                terminal_status=request.terminal_status or "",
+                completed_at=completed_at,
+                idempotency_key=request.idempotency_key,
+                source_task_id=request.source_task_id or None,
+                reject_reason=None,
+                expires_at=expires_at,
+            )
+        except Exception as error:
+            logger.warning(
+                "WORKSPACE_VERSION_INSERT_FAILED workspace=%s object_key=%s error=%s",
+                request.workspace_id,
+                request.object_key,
+                error,
+            )
+            _abort_uploaded_object(request)
+            return PersistWorkspaceVersionResponse(result=RESULT_BUSY, error=str(error))
+        stale = store.list_stale_workspace_versions(row.logical_workspace_id, keep=max_versions)
+        logger.info(
+            "WORKSPACE_VERSION_PERSISTED workspace=%s version=%s files=%s stale=%s",
+            request.workspace_id,
+            row.version_id,
+            packed.file_count,
+            len(stale),
+        )
+        result = (
+            RESULT_EXISTING
+            if row.idempotency_key != request.idempotency_key
+            else RESULT_CREATED
+        )
+        return PersistWorkspaceVersionResponse(
+            version=_to_info(row),
+            result=result,
+            stale_versions=[_to_info(item) for item in stale],
+            soft_limit_exceeded=packed.soft_limit_exceeded,
+            skipped=list(packed.skipped),
+        )
+    finally:
+        packed.path.unlink(missing_ok=True)
 
 
 def restore_workspace_version(
@@ -214,9 +277,16 @@ def restore_workspace_version(
             workspace_id=request.workspace_id,
             error="workspace not found",
         )
+    fd, raw_path = tempfile.mkstemp(prefix="ws-archive-dl-", suffix=".tgz")
+    os.close(fd)
+    download_path = Path(raw_path)
     try:
-        payload = get_bytes(request.download_url)
-        file_count = unpack_workspace(payload, workspace_dir)
+        download_to_file(
+            request.download_url, download_path, max_bytes=DEFAULT_UNPACK_MAX_BYTES
+        )
+        file_count = unpack_workspace(
+            download_path, workspace_dir, unpack_max_bytes=DEFAULT_UNPACK_MAX_BYTES
+        )
         store.finish_workspace_restore(request.workspace_id, request.version_id)
         return RestoreWorkspaceVersionResponse(
             result=RESULT_RESTORED,
@@ -238,6 +308,8 @@ def restore_workspace_version(
             workspace_id=request.workspace_id,
             error=str(error),
         )
+    finally:
+        download_path.unlink(missing_ok=True)
 
 
 def list_workspace_versions(
@@ -261,6 +333,10 @@ def prune_workspace_version(
     try:
         delete_object(request.delete_url)
     except ArchivePrefixRejected as error:
+        return PruneWorkspaceVersionsResponse(
+            deleted=False, outcome="BUSY", error=str(error)
+        )
+    except ArchiveProtocolRejected as error:
         return PruneWorkspaceVersionsResponse(
             deleted=False, outcome="BUSY", error=str(error)
         )

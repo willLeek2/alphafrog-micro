@@ -1,18 +1,33 @@
 from __future__ import annotations
 
+import io
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from app.archive_pack import ArchiveRejected, pack_workspace, unpack_workspace
+from app.archive_pack import (
+    PERSISTENT_WORKSPACE_GID,
+    PERSISTENT_WORKSPACE_UID,
+    ArchiveRejected,
+    pack_workspace,
+    reap_restore_staging_dirs,
+    unpack_workspace,
+)
 
 
 class ArchivePackTest(unittest.TestCase):
+    def _pack(self, root: Path, **kwargs):
+        packed = pack_workspace(root, **kwargs)
+        self.addCleanup(packed.path.unlink, missing_ok=True)
+        return packed
+
     def test_missing_directory_is_empty_archive(self) -> None:
-        packed = pack_workspace(Path("/tmp/does-not-exist-workspace-archive"))
+        packed = self._pack(Path("/tmp/does-not-exist-workspace-archive"))
         self.assertEqual(0, packed.file_count)
         self.assertGreater(packed.size_bytes, 0)
+        self.assertTrue(packed.path.exists())
 
     def test_excludes_credentials_and_keeps_user_files(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -23,13 +38,49 @@ class ArchivePackTest(unittest.TestCase):
             (root / "trace.log").write_text("log", encoding="utf-8")
             (root / ".git").mkdir()
             (root / ".git" / "config").write_text("x", encoding="utf-8")
-            packed = pack_workspace(root)
+            packed = self._pack(root)
             self.assertEqual(1, packed.file_count)
             restored = Path(tempfile.mkdtemp())
-            unpack_workspace(packed.payload, restored)
+            unpack_workspace(packed.path, restored)
             self.assertTrue((restored / "notes.txt").exists())
             self.assertFalse((restored / ".env").exists())
             self.assertFalse((restored / ".git").exists())
+
+    def test_counts_empty_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "keep.txt").write_text("x", encoding="utf-8")
+            (root / "empty").mkdir()
+            packed = self._pack(root)
+            self.assertEqual(2, packed.file_count)
+            restored = Path(tempfile.mkdtemp())
+            unpack_workspace(packed.path, restored)
+            self.assertTrue((restored / "empty").is_dir())
+            self.assertTrue((restored / "keep.txt").exists())
+
+    def test_internal_symlink_is_dropped_without_counting(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "real.txt").write_text("hello", encoding="utf-8")
+            (root / "link.txt").symlink_to("real.txt")
+            packed = self._pack(root)
+            self.assertEqual(1, packed.file_count)
+            restored = Path(tempfile.mkdtemp())
+            unpack_workspace(packed.path, restored)
+            self.assertTrue((restored / "real.txt").exists())
+            self.assertFalse((restored / "link.txt").exists())
+
+    def test_circular_symlink_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "keep.txt").write_text("ok", encoding="utf-8")
+            left = root / "left"
+            right = root / "right"
+            left.symlink_to(right)
+            right.symlink_to(left)
+            packed = self._pack(root)
+            self.assertEqual(1, packed.file_count)
+            self.assertTrue(any("circular-symlink" in note for note in packed.skipped))
 
     def test_rejects_too_many_entries(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -41,14 +92,62 @@ class ArchivePackTest(unittest.TestCase):
 
     def test_rejects_escape_path_on_unpack(self) -> None:
         buffer = Path(tempfile.mkstemp(suffix=".tgz")[1])
+        self.addCleanup(buffer.unlink, missing_ok=True)
         with tarfile.open(buffer, "w:gz") as tar:
             info = tarfile.TarInfo(name="../escape.txt")
             payload = b"no"
             info.size = len(payload)
-            tar.addfile(info, fileobj=__import__("io").BytesIO(payload))
+            tar.addfile(info, fileobj=io.BytesIO(payload))
         dest = Path(tempfile.mkdtemp())
         with self.assertRaises(ArchiveRejected):
-            unpack_workspace(buffer.read_bytes(), dest)
+            unpack_workspace(buffer, dest)
+
+    def test_rejects_fifo_on_unpack(self) -> None:
+        buffer = Path(tempfile.mkstemp(suffix=".tgz")[1])
+        self.addCleanup(buffer.unlink, missing_ok=True)
+        with tarfile.open(buffer, "w:gz") as tar:
+            info = tarfile.TarInfo(name="pipe")
+            info.type = tarfile.FIFOTYPE
+            tar.addfile(info)
+        dest = Path(tempfile.mkdtemp())
+        with self.assertRaises(ArchiveRejected):
+            unpack_workspace(buffer, dest)
+
+    def test_unpack_counts_written_bytes(self) -> None:
+        buffer = Path(tempfile.mkstemp(suffix=".tgz")[1])
+        self.addCleanup(buffer.unlink, missing_ok=True)
+        payload = b"abcdef"
+        with tarfile.open(buffer, "w:gz") as tar:
+            info = tarfile.TarInfo(name="big.txt")
+            info.size = len(payload)
+            tar.addfile(info, fileobj=io.BytesIO(payload))
+        dest = Path(tempfile.mkdtemp())
+        with self.assertRaises(ArchiveRejected):
+            unpack_workspace(buffer, dest, unpack_max_bytes=3)
+
+    def test_unpack_chowns_extracted_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "notes.txt").write_text("ok", encoding="utf-8")
+            packed = self._pack(root)
+            restored = Path(tempfile.mkdtemp())
+            with mock.patch("app.archive_pack.os.chown") as chown:
+                unpack_workspace(packed.path, restored)
+            ids = {(uid, gid) for _path, uid, gid in (call.args for call in chown.call_args_list)}
+            self.assertIn((PERSISTENT_WORKSPACE_UID, PERSISTENT_WORKSPACE_GID), ids)
+
+    def test_reaps_leftover_staging_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            leftover = root / "ws-restore-abc"
+            leftover.mkdir()
+            (leftover / "stale.txt").write_text("x", encoding="utf-8")
+            keep = root / "workspace-keep"
+            keep.mkdir()
+            removed = reap_restore_staging_dirs(root)
+            self.assertEqual(1, removed)
+            self.assertFalse(leftover.exists())
+            self.assertTrue(keep.exists())
 
 
 if __name__ == "__main__":

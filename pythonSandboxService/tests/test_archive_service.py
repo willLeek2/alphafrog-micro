@@ -20,11 +20,11 @@ from app.models import PersistWorkspaceVersionRequest, RestoreWorkspaceVersionRe
 from app.store.versions import PersistIdleSnapshot, RestoreLockDecision, VersionRow
 
 
-def _version_row() -> VersionRow:
+def _version_row(**overrides) -> VersionRow:
     from datetime import datetime
 
     now = datetime(2026, 12, 19, 12, 0, 0)
-    return VersionRow(
+    fields = dict(
         version_id="11111111-1111-1111-1111-111111111111",
         logical_workspace_id="22222222-2222-2222-2222-222222222222",
         workspace_id="33333333-3333-3333-3333-333333333333",
@@ -46,6 +46,31 @@ def _version_row() -> VersionRow:
         last_used_at=now,
         expires_at=now,
     )
+    fields.update(overrides)
+    return VersionRow(**fields)
+
+
+def _idle() -> PersistIdleSnapshot:
+    return PersistIdleSnapshot(
+        workspace_id="33333333-3333-3333-3333-333333333333",
+        run_id="run-1",
+        generation="1",
+        last_active_at=None,
+        restored_version_id=None,
+    )
+
+
+def _packed(**overrides) -> SimpleNamespace:
+    fields = dict(
+        path=Path("/tmp/ws-archive-test.tgz"),
+        sha256="abc",
+        size_bytes=3,
+        file_count=1,
+        skipped=("left:circular-symlink",),
+        soft_limit_exceeded=True,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
 
 
 class ArchiveServiceTest(unittest.TestCase):
@@ -85,20 +110,33 @@ class ArchiveServiceTest(unittest.TestCase):
         )
         self.assertEqual(response.result, RESULT_BUSY)
 
+    def test_persist_busy_when_containers_running(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = None
+        store.confirm_workspace_persist_idle.return_value = _idle()
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="k",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
+        )
+        with mock.patch("app.archive_service.pack_workspace") as packer:
+            response = persist_workspace_version(
+                store, request, Path("/tmp/missing"), containers_stopped=lambda _: False
+            )
+        packer.assert_not_called()
+        self.assertEqual(response.result, RESULT_BUSY)
+
     def test_persist_creates_after_idle_pack_and_upload(self):
         store = mock.Mock()
         store.find_workspace_version_by_idempotency.return_value = None
-        store.confirm_workspace_persist_idle.return_value = PersistIdleSnapshot(
-            workspace_id="33333333-3333-3333-3333-333333333333",
-            run_id="run-1",
-            generation="1",
-            last_active_at=None,
-            restored_version_id=None,
-        )
+        store.confirm_workspace_persist_idle.return_value = _idle()
         store.recheck_workspace_persist_idle.return_value = True
-        store.insert_workspace_version.return_value = _version_row()
+        store.insert_workspace_version.return_value = _version_row(idempotency_key="k")
         store.list_stale_workspace_versions.return_value = [_version_row()]
-        packed = SimpleNamespace(payload=b"tar", sha256="abc", size_bytes=3, file_count=1)
+        packed = _packed()
         request = PersistWorkspaceVersionRequest(
             run_id="run-1",
             workspace_id="33333333-3333-3333-3333-333333333333",
@@ -109,8 +147,8 @@ class ArchiveServiceTest(unittest.TestCase):
             terminal_status="COMPLETED",
         )
         with mock.patch("app.archive_service.pack_workspace", return_value=packed), mock.patch(
-            "app.archive_service.put_bytes"
-        ) as uploader:
+            "app.archive_service.put_file"
+        ) as uploader, mock.patch.object(Path, "unlink"):
             with tempfile.TemporaryDirectory() as tmp:
                 response = persist_workspace_version(
                     store, request, Path(tmp), containers_stopped=lambda _: True
@@ -118,6 +156,114 @@ class ArchiveServiceTest(unittest.TestCase):
         uploader.assert_called_once()
         self.assertEqual(response.result, RESULT_CREATED)
         self.assertEqual(len(response.stale_versions), 1)
+        self.assertTrue(response.soft_limit_exceeded)
+        self.assertEqual(response.skipped, ["left:circular-symlink"])
+        self.assertEqual(store.insert_workspace_version.call_args.kwargs["status"], "READY")
+
+    def test_persist_canceled_and_partial_write_partial_status(self):
+        for terminal in ("CANCELED", "PARTIAL"):
+            with self.subTest(terminal=terminal):
+                store = mock.Mock()
+                store.find_workspace_version_by_idempotency.return_value = None
+                store.confirm_workspace_persist_idle.return_value = _idle()
+                store.recheck_workspace_persist_idle.return_value = True
+                store.insert_workspace_version.return_value = _version_row(
+                    status="PARTIAL", terminal_status=terminal, idempotency_key="k"
+                )
+                store.list_stale_workspace_versions.return_value = []
+                request = PersistWorkspaceVersionRequest(
+                    run_id="run-1",
+                    workspace_id="33333333-3333-3333-3333-333333333333",
+                    idempotency_key="k",
+                    upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+                    object_key="alphafrog-sandbox-v1/run-1.tgz",
+                    completed_at="2026-12-19T12:00:00Z",
+                    terminal_status=terminal,
+                )
+                with mock.patch(
+                    "app.archive_service.pack_workspace", return_value=_packed()
+                ), mock.patch("app.archive_service.put_file"), mock.patch.object(
+                    Path, "unlink"
+                ):
+                    persist_workspace_version(
+                        store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+                    )
+                self.assertEqual(
+                    store.insert_workspace_version.call_args.kwargs["status"], "PARTIAL"
+                )
+
+    def test_persist_recheck_busy_deletes_uploaded_object(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = None
+        store.confirm_workspace_persist_idle.return_value = _idle()
+        store.recheck_workspace_persist_idle.return_value = False
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="k",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
+            delete_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+        )
+        with mock.patch("app.archive_service.pack_workspace", return_value=_packed()), mock.patch(
+            "app.archive_service.put_file"
+        ), mock.patch("app.archive_service.delete_object") as deleter, mock.patch.object(
+            Path, "unlink"
+        ):
+            response = persist_workspace_version(
+                store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+            )
+        deleter.assert_called_once()
+        store.insert_workspace_version.assert_not_called()
+        self.assertEqual(response.result, RESULT_BUSY)
+
+    def test_persist_recheck_busy_without_delete_url_leaves_object(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = None
+        store.confirm_workspace_persist_idle.return_value = _idle()
+        store.recheck_workspace_persist_idle.return_value = False
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="k",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
+        )
+        with mock.patch("app.archive_service.pack_workspace", return_value=_packed()), mock.patch(
+            "app.archive_service.put_file"
+        ), mock.patch("app.archive_service.delete_object") as deleter, mock.patch.object(
+            Path, "unlink"
+        ):
+            response = persist_workspace_version(
+                store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+            )
+        deleter.assert_not_called()
+        self.assertEqual(response.result, RESULT_BUSY)
+
+    def test_persist_unique_conflict_returns_existing(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = None
+        store.confirm_workspace_persist_idle.return_value = _idle()
+        store.recheck_workspace_persist_idle.return_value = True
+        store.insert_workspace_version.return_value = _version_row()
+        store.list_stale_workspace_versions.return_value = []
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="other-key",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
+        )
+        with mock.patch("app.archive_service.pack_workspace", return_value=_packed()), mock.patch(
+            "app.archive_service.put_file"
+        ), mock.patch.object(Path, "unlink"):
+            response = persist_workspace_version(
+                store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+            )
+        self.assertEqual(response.result, RESULT_EXISTING)
 
     def test_persist_rejects_object_key_outside_prefix(self):
         store = mock.Mock()
@@ -130,7 +276,7 @@ class ArchiveServiceTest(unittest.TestCase):
             completed_at="2026-12-19T12:00:00Z",
         )
         with mock.patch("app.archive_service.pack_workspace") as packer, mock.patch(
-            "app.archive_service.put_bytes"
+            "app.archive_service.put_file"
         ) as uploader:
             response = persist_workspace_version(
                 store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
@@ -151,9 +297,9 @@ class ArchiveServiceTest(unittest.TestCase):
             workspace_id="33333333-3333-3333-3333-333333333333",
             version_id="11111111-1111-1111-1111-111111111111",
             idempotency_key="restore-1",
-            download_url="https://example.test/get",
+            download_url="https://example.test/alphafrog-sandbox-v1/get",
         )
-        with mock.patch("app.archive_service.get_bytes") as downloader:
+        with mock.patch("app.archive_service.download_to_file") as downloader:
             response = restore_workspace_version(store, request, Path("/tmp/ws"))
         downloader.assert_not_called()
         self.assertEqual(response.result, RESULT_EXISTING)
@@ -166,7 +312,7 @@ class ArchiveServiceTest(unittest.TestCase):
             workspace_id="33333333-3333-3333-3333-333333333333",
             version_id="11111111-1111-1111-1111-111111111111",
             idempotency_key="restore-1",
-            download_url="https://example.test/get",
+            download_url="https://example.test/alphafrog-sandbox-v1/get",
         )
         response = restore_workspace_version(store, request, Path("/tmp/ws"))
         self.assertEqual(response.result, RESULT_BUSY)

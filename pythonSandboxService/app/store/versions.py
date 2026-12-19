@@ -104,7 +104,23 @@ def find_by_id(conn, version_id: str) -> Optional[VersionRow]:
         return None if row is None else _row_to_version(row)
 
 
-def confirm_persist_idle(conn, *, workspace_id: str, run_id: str) -> Optional[PersistIdleSnapshot]:
+def _persist_idle_blocked(row: dict, *, run_id: str, generation: str) -> bool:
+    if row is None or row["run_id"] != run_id:
+        return True
+    if row["status"] in ("DELETING", "DELETED"):
+        return True
+    if row.get("restore_in_progress"):
+        return True
+    if generation and row["generation"] != generation:
+        return True
+    if row["holder_task_id"] is not None:
+        return True
+    return False
+
+
+def confirm_persist_idle(
+    conn, *, workspace_id: str, run_id: str, generation: str = ""
+) -> Optional[PersistIdleSnapshot]:
     """短事务：确认单写者空闲、没有排队或运行中任务。忙碌时返回 None。"""
     with conn.transaction():
         with conn.cursor(row_factory=dict_row) as cur:
@@ -114,9 +130,7 @@ def confirm_persist_idle(conn, *, workspace_id: str, run_id: str) -> Optional[Pe
                 (workspace_id,),
             )
             row = cur.fetchone()
-            if row is None or row["run_id"] != run_id:
-                return None
-            if row["holder_task_id"] is not None:
+            if _persist_idle_blocked(row, run_id=run_id, generation=generation):
                 return None
             cur.execute(
                 "SELECT 1 FROM alphafrog_sandbox_task"
@@ -139,18 +153,26 @@ def confirm_persist_idle(conn, *, workspace_id: str, run_id: str) -> Optional[Pe
 
 
 def recheck_persist_idle(
-    conn, *, workspace_id: str, last_active_at: Optional[datetime]
+    conn,
+    *,
+    workspace_id: str,
+    last_active_at: Optional[datetime],
+    generation: str = "",
 ) -> bool:
-    """压缩上传后再核：单写者仍空、最后活跃时间未变。"""
+    """压缩上传后再核：工作区仍可归档、单写者仍空、最后活跃时间未变。"""
     with conn.transaction():
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
-                "SELECT holder_task_id, last_active_at FROM alphafrog_sandbox_workspace"
+                "SELECT * FROM alphafrog_sandbox_workspace"
                 " WHERE workspace_id = %s FOR UPDATE",
                 (workspace_id,),
             )
             row = cur.fetchone()
-            if row is None or row["holder_task_id"] is not None:
+            if row is None:
+                return False
+            if _persist_idle_blocked(
+                row, run_id=row["run_id"], generation=generation
+            ):
                 return False
             current = from_db_time(row["last_active_at"])
             return current == last_active_at
@@ -193,7 +215,7 @@ def insert_version(
                     %s, %s, %s, %s, %s,
                     %s, %s, %s, %s
                 )
-                ON CONFLICT (idempotency_key) DO NOTHING
+                ON CONFLICT DO NOTHING
                 RETURNING *
                 """,
                 (
@@ -226,8 +248,24 @@ def insert_version(
                 (idempotency_key,),
             )
             existing = cur.fetchone()
+            if existing is not None:
+                return _row_to_version(existing)
+            cur.execute(
+                "SELECT * FROM alphafrog_sandbox_workspace_version"
+                " WHERE run_id = %s AND completed_at = %s",
+                (run_id, to_db_time(completed_at)),
+            )
+            existing = cur.fetchone()
+            if existing is not None:
+                return _row_to_version(existing)
+            cur.execute(
+                "SELECT * FROM alphafrog_sandbox_workspace_version"
+                " WHERE object_key = %s",
+                (object_key,),
+            )
+            existing = cur.fetchone()
             if existing is None:
-                raise RuntimeError("归档版本幂等写入后读不到已有行")
+                raise RuntimeError("归档版本唯一约束冲突后读不到已有行")
             return _row_to_version(existing)
 
 

@@ -5,11 +5,15 @@ from __future__ import annotations
 import logging
 import urllib.error
 import urllib.request
+from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+from app.archive_pack import STREAM_CHUNK_BYTES
 
 logger = logging.getLogger(__name__)
 
 ALLOWED_OBJECT_PREFIX = "alphafrog-sandbox-v1/"
+ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
 
 
 class ArchiveHttpError(Exception):
@@ -27,6 +31,12 @@ class ArchivePrefixRejected(Exception):
         self.object_key = object_key
 
 
+class ArchiveProtocolRejected(Exception):
+    def __init__(self, url: str):
+        super().__init__(f"短期链接只允许 http 或 https: {url}")
+        self.url = url
+
+
 def require_allowed_object_key(object_key: str) -> None:
     key = object_key or ""
     # 含 ".." 的路径一律拒绝：文件名本身带 ".." 的合法对象也会被拒绝，
@@ -39,28 +49,44 @@ def require_allowed_object_key(object_key: str) -> None:
 
 
 def _require_allowed_url(url: str) -> None:
-    path = unquote(urlparse(url).path or "")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ALLOWED_URL_SCHEMES:
+        raise ArchiveProtocolRejected(url)
+    path = unquote(parsed.path or "")
     if path.startswith("/"):
         path = path[1:]
     require_allowed_object_key(path)
 
 
-def put_bytes(url: str, payload: bytes, content_type: str = "application/gzip") -> None:
+def put_file(url: str, path: Path, content_type: str = "application/gzip") -> None:
     _require_allowed_url(url)
-    request = urllib.request.Request(
-        url,
-        data=payload,
-        method="PUT",
-        headers={"Content-Type": content_type, "Content-Length": str(len(payload))},
-    )
-    _open(request)
+    size = path.stat().st_size
+    with path.open("rb") as body:
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="PUT",
+            headers={"Content-Type": content_type, "Content-Length": str(size)},
+        )
+        _open(request)
 
 
-def get_bytes(url: str) -> bytes:
+def download_to_file(url: str, dest: Path, *, max_bytes: int) -> int:
     _require_allowed_url(url)
     request = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(request, timeout=600) as response:
-        return response.read()
+    written = 0
+    with urllib.request.urlopen(request, timeout=600) as response, dest.open("wb") as out:
+        while True:
+            chunk = response.read(STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > max_bytes:
+                raise ArchiveHttpError(
+                    413, f"下载对象超过上限 {max_bytes} 字节"
+                )
+            out.write(chunk)
+    return written
 
 
 def delete_object(url: str) -> None:

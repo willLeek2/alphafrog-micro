@@ -917,6 +917,9 @@ class PersistWorkspaceVersionRequest(BaseModel):
     completed_at: str = Field(..., min_length=1)
     user_id: str = ""
     logical_workspace_id: str = ""
+    # 编排侧可选附带同一对象的短期删除链接。上传后发现工作区又有活动时，
+    # 有该字段则删除刚上传的对象；没有则留下对象并返回 BUSY，由编排侧重试。
+    delete_url: str = ""
 
     @model_validator(mode="after")
     def validate_stripped_ids(self) -> "PersistWorkspaceVersionRequest":
@@ -926,6 +929,7 @@ class PersistWorkspaceVersionRequest(BaseModel):
         self.upload_url = self.upload_url.strip()
         self.object_key = self.object_key.strip()
         self.completed_at = self.completed_at.strip()
+        self.delete_url = self.delete_url.strip()
         if not self.run_id or not self.workspace_id or not self.idempotency_key:
             raise ValueError("run_id, workspace_id and idempotency_key must not be blank")
         if not self.upload_url or not self.object_key or not self.completed_at:
@@ -938,6 +942,8 @@ class PersistWorkspaceVersionResponse(BaseModel):
     result: str = ""
     error: Optional[str] = None
     stale_versions: List[WorkspaceVersionInfo] = Field(default_factory=list)
+    soft_limit_exceeded: bool = False
+    skipped: List[str] = Field(default_factory=list)
 
 
 class RestoreWorkspaceVersionRequest(BaseModel):

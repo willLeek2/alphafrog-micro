@@ -291,18 +291,27 @@ class DurableTaskStore:
         with self._pool.connection() as conn:
             return versions.find_by_id(conn, version_id)
 
-    def confirm_workspace_persist_idle(self, workspace_id: str, run_id: str):
+    def confirm_workspace_persist_idle(
+        self, workspace_id: str, run_id: str, generation: str = ""
+    ):
         if not _is_uuid(workspace_id):
             return None
         with self._pool.connection() as conn:
-            return versions.confirm_persist_idle(conn, workspace_id=workspace_id, run_id=run_id)
+            return versions.confirm_persist_idle(
+                conn, workspace_id=workspace_id, run_id=run_id, generation=generation
+            )
 
-    def recheck_workspace_persist_idle(self, workspace_id: str, last_active_at):
+    def recheck_workspace_persist_idle(
+        self, workspace_id: str, last_active_at, generation: str = ""
+    ):
         if not _is_uuid(workspace_id):
             return False
         with self._pool.connection() as conn:
             return versions.recheck_persist_idle(
-                conn, workspace_id=workspace_id, last_active_at=last_active_at
+                conn,
+                workspace_id=workspace_id,
+                last_active_at=last_active_at,
+                generation=generation,
             )
 
     def insert_workspace_version(self, **kwargs):
