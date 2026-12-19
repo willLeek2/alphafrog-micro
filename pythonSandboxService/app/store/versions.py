@@ -425,7 +425,9 @@ def try_begin_restore(
             return RestoreLockDecision(outcome="STARTED")
 
 
-def finish_restore(conn, *, workspace_id: str, version_id: str) -> None:
+def finish_restore(
+    conn, *, workspace_id: str, version_id: str, retention_days: int = 30
+) -> None:
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(
@@ -434,6 +436,20 @@ def finish_restore(conn, *, workspace_id: str, version_id: str) -> None:
                 " restored_version_id = %s, status_changed_at = now()"
                 " WHERE workspace_id = %s",
                 (version_id, workspace_id),
+            )
+            days = max(int(retention_days), 1)
+            cur.execute(
+                """
+                UPDATE alphafrog_sandbox_workspace_version
+                   SET last_used_at = now(),
+                       expires_at = now() + make_interval(days => %s)
+                 WHERE logical_workspace_id = (
+                        SELECT logical_workspace_id
+                          FROM alphafrog_sandbox_workspace_version
+                         WHERE version_id = %s
+                 )
+                """,
+                (days, version_id),
             )
 
 

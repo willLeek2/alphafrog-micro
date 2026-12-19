@@ -342,9 +342,16 @@ class DurableTaskStore:
                 conn, workspace_id=workspace_id, run_id=run_id, version_id=version_id
             )
 
-    def finish_workspace_restore(self, workspace_id: str, version_id: str) -> None:
+    def finish_workspace_restore(
+        self, workspace_id: str, version_id: str, retention_days: int = 30
+    ) -> None:
         with self._pool.connection() as conn:
-            versions.finish_restore(conn, workspace_id=workspace_id, version_id=version_id)
+            versions.finish_restore(
+                conn,
+                workspace_id=workspace_id,
+                version_id=version_id,
+                retention_days=retention_days,
+            )
 
     def abort_workspace_restore(self, workspace_id: str) -> None:
         with self._pool.connection() as conn:

@@ -110,4 +110,11 @@ class WorkspaceArchiveWebServiceTest {
         assertTrue(payload.get("url").toString().contains("Signature="));
         assertEquals(WorkspaceArchiveWebService.ARCHIVE_HINT, payload.get("hint"));
     }
+
+    @Test
+    void signedUrlTtlIsClampedToOneHour() {
+        assertEquals(3600L, WorkspaceArchiveWebService.clampSignedUrlTtlSeconds(7200L));
+        assertEquals(60L, WorkspaceArchiveWebService.clampSignedUrlTtlSeconds(1L));
+        assertEquals(900L, WorkspaceArchiveWebService.clampSignedUrlTtlSeconds(900L));
+    }
 }

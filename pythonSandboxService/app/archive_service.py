@@ -274,6 +274,7 @@ def restore_workspace_version(
     unpack_max_bytes: int = DEFAULT_UNPACK_MAX_BYTES,
     max_entries: int = DEFAULT_MAX_ENTRIES,
     wait_timeout_seconds: float = RESTORE_WAIT_TIMEOUT_SECONDS,
+    retention_days: int = 30,
 ) -> RestoreWorkspaceVersionResponse:
     deadline = time.monotonic() + max(wait_timeout_seconds, 0.0)
     while True:
@@ -314,7 +315,9 @@ def restore_workspace_version(
             unpack_max_bytes=unpack_max_bytes,
             max_entries=max_entries,
         )
-        store.finish_workspace_restore(request.workspace_id, request.version_id)
+        store.finish_workspace_restore(
+            request.workspace_id, request.version_id, retention_days=retention_days
+        )
         return RestoreWorkspaceVersionResponse(
             result=RESULT_RESTORED,
             restored_version_id=request.version_id,

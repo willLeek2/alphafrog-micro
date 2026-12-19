@@ -122,9 +122,12 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
         if (response == null || response.hasErrorDetail()) {
             throw unconfirmed(runId, "查询");
         }
-        return response.getOutcome() == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND
-                && response.hasWorkspace()
-                && response.hasLastActiveAt();
+        if (response.getOutcome() != WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND
+                || !response.hasWorkspace()) {
+            return false;
+        }
+        requireWorkspaceOwner(runId, response.getWorkspace());
+        return response.hasLastActiveAt();
     }
 
     @Override

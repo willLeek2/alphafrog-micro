@@ -13,6 +13,7 @@ from app.archive_service import (
     RESULT_CREATED,
     RESULT_EXISTING,
     RESULT_REJECTED,
+    RESULT_RESTORED,
     persist_workspace_version,
     prune_workspace_version,
     restore_workspace_version,
@@ -290,6 +291,30 @@ class ArchiveServiceTest(unittest.TestCase):
         uploader.assert_not_called()
         store.insert_workspace_version.assert_not_called()
         self.assertEqual(response.result, RESULT_REJECTED)
+
+    def test_restore_finishes_with_retention_days(self):
+        store = mock.Mock()
+        store.try_begin_workspace_restore.return_value = RestoreLockDecision(outcome="STARTED")
+        request = RestoreWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="restore-1",
+            download_url="https://example.test/alphafrog-sandbox-v1/get",
+        )
+        with mock.patch("app.archive_service.download_to_file"), mock.patch(
+            "app.archive_service.unpack_workspace", return_value=2
+        ), mock.patch("app.archive_service.os.close"), mock.patch(
+            "app.archive_service.tempfile.mkstemp", return_value=(3, "/tmp/ws-archive-dl-x.tgz")
+        ), mock.patch.object(Path, "unlink"):
+            response = restore_workspace_version(
+                store, request, Path("/tmp/ws"), retention_days=7
+            )
+        store.finish_workspace_restore.assert_called_once_with(
+            request.workspace_id, request.version_id, retention_days=7
+        )
+        self.assertEqual(response.result, RESULT_RESTORED)
+        self.assertEqual(response.file_count, 2)
 
     def test_restore_existing_skips_download(self):
         store = mock.Mock()

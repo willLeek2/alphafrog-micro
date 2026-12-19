@@ -1696,6 +1696,7 @@ async def restore_workspace_version(request: RestoreWorkspaceVersionRequest):
         directory,
         unpack_max_bytes=limits["archiveUnpackMaxBytes"],
         max_entries=limits["archiveMaxEntries"],
+        retention_days=limits["archiveRetentionDays"],
     )
 
 

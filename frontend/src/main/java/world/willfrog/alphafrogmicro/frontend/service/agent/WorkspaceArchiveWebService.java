@@ -82,7 +82,7 @@ public class WorkspaceArchiveWebService {
             return Map.of();
         }
         requireAllowed(version.getObjectKey());
-        Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
+        Instant expiresAt = Instant.now().plusSeconds(clampSignedUrlTtlSeconds(signedUrlTtlSeconds));
         AdminAuditLog audit = new AdminAuditLog();
         audit.setAuditId(UUID.randomUUID().toString());
         audit.setOperatorId(operatorId == null ? "" : operatorId);
@@ -162,6 +162,10 @@ public class WorkspaceArchiveWebService {
             return null;
         }
         return value.toInstant().toString();
+    }
+
+    static long clampSignedUrlTtlSeconds(long ttlSeconds) {
+        return Math.min(Math.max(ttlSeconds, 60L), 3600L);
     }
 
     private static void requireAllowed(String objectKey) {

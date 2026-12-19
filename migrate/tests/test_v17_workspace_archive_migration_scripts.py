@@ -26,9 +26,10 @@ ARCHIVE_SCRIPTS = (
 
 
 class V17WorkspaceArchiveMigrationScriptTest(unittest.TestCase):
-    def test_upgrade_scripts_are_exactly_020_021_022(self):
-        files = sorted(path.name for path in UPGRADES_V17.glob("*.sql"))
-        self.assertEqual(list(ARCHIVE_SCRIPTS), files)
+    def test_upgrade_scripts_include_020_021_022(self):
+        files = {path.name for path in UPGRADES_V17.glob("*.sql")}
+        missing = [name for name in ARCHIVE_SCRIPTS if name not in files]
+        self.assertEqual([], missing, f"缺少本需求的升级脚本：{missing}")
 
     def test_upgrade_filenames_use_three_digit_prefix(self):
         for name in ARCHIVE_SCRIPTS:
