@@ -16,7 +16,7 @@ import java.util.TreeMap;
  * 把冻结输入写成无空白、键有序的紧凑 JSON，并对 UTF-8 字节做 SHA-256。
  */
 public final class FrozenInputCanonicalizer {
-    static final DateTimeFormatter DECISION_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssxxx");
+    public static final DateTimeFormatter DECISION_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssxxx");
 
     private static final Comparator<String> CODE_POINT_ORDER = FrozenInputCanonicalizer::compareCodePoints;
     private static final Comparator<FrozenInput.FrozenRuleVersion> RANK_ORDER =
@@ -229,11 +229,15 @@ public final class FrozenInputCanonicalizer {
         sb.append('"');
     }
 
-    private static String formatDecisionTime(FrozenInput input) {
-        if (input.decisionTime() == null) {
+    public static String formatOffsetDateTime(java.time.OffsetDateTime value) {
+        if (value == null) {
             return "";
         }
-        return DECISION_TIME.format(input.decisionTime());
+        return DECISION_TIME.format(value);
+    }
+
+    private static String formatDecisionTime(FrozenInput input) {
+        return formatOffsetDateTime(input.decisionTime());
     }
 
     static String formatWeight(BigDecimal weight) {

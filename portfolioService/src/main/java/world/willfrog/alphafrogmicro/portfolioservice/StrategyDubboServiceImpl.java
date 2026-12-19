@@ -10,6 +10,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyNavResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetUpsertItem;
+import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInputCanonicalizer;
 import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.service.StrategyService;
 
@@ -263,7 +264,7 @@ public class StrategyDubboServiceImpl extends DubboStrategyDubboServiceTriple.St
     }
 
     private String toStr(OffsetDateTime d) {
-        return d == null ? "" : d.toString();
+        return FrozenInputCanonicalizer.formatOffsetDateTime(d);
     }
 
     private BigDecimal toDecimal(String s) {

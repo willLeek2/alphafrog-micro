@@ -6,10 +6,15 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.portfolioservice.backtest.StrategyBacktestPublisher;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.DefaultBacktestCostSettings;
+import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInputCanonicalizer;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.PortfolioPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyBacktestRunPo;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyDefinitionPo;
@@ -25,6 +30,7 @@ import world.willfrog.alphafrogmicro.portfolioservice.mapper.StrategyTargetMappe
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -32,6 +38,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -208,6 +216,153 @@ class StrategyBacktestCreateTest {
         assertEquals("pending", saved.getStatus());
         assertTrue(saved.getParamsJson().contains("\"ashareLimitPct\":\"0.1\""));
         assertTrue(saved.getParamsJson().contains("\"priceChoice\":\"MID_HL\""));
+        assertEquals(FrozenInputCanonicalizer.sha256Hex(saved.getFrozenInputJson()), saved.getInputVersion());
+    }
+
+    @Test
+    void newYorkPortfolioConvertsDecisionTimeWithSeconds() throws Exception {
+        stubHappyPath("America/New_York");
+
+        StrategyBacktestRunResponse response = service.createBacktestRun(STRATEGY_ID, USER_ID, validRequest());
+
+        ArgumentCaptor<StrategyBacktestRunPo> captor = ArgumentCaptor.forClass(StrategyBacktestRunPo.class);
+        verify(strategyBacktestRunMapper).insert(captor.capture());
+        assertEquals(
+                "2026-09-28T03:30:00-04:00",
+                FrozenInputCanonicalizer.formatOffsetDateTime(captor.getValue().getDecisionAt()));
+        assertEquals("America/New_York", response.getDecisionTimezone());
+    }
+
+    @Test
+    void requestTimezoneOverridesPortfolioTimezone() throws Exception {
+        stubHappyPath("America/New_York");
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setTimezone("Asia/Shanghai");
+
+        service.createBacktestRun(STRATEGY_ID, USER_ID, request);
+
+        ArgumentCaptor<StrategyBacktestRunPo> captor = ArgumentCaptor.forClass(StrategyBacktestRunPo.class);
+        verify(strategyBacktestRunMapper).insert(captor.capture());
+        assertEquals("Asia/Shanghai", captor.getValue().getDecisionTimezone());
+        assertEquals(
+                "2026-09-28T15:30:00+08:00",
+                FrozenInputCanonicalizer.formatOffsetDateTime(captor.getValue().getDecisionAt()));
+    }
+
+    @Test
+    void illegalTimezoneRejected() {
+        stubReadyStrategy();
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setTimezone("+08:00");
+
+        BizException error = assertThrows(
+                BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, request));
+        assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
+        assertEquals("时区无法识别", error.getMessage());
+        verify(strategyBacktestRunMapper, never()).insert(any());
+    }
+
+    @Test
+    void missingDecisionTimeRejected() {
+        when(strategyDefinitionMapper.findByIdAndUser(STRATEGY_ID, USER_ID)).thenReturn(activeStrategy(new BigDecimal("1000000")));
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setDecisionTime(null);
+
+        BizException error = assertThrows(
+                BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, request));
+        assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
+        assertEquals("参数格式错误", error.getMessage());
+    }
+
+    @Test
+    void fractionalDecisionTimeRejected() {
+        when(strategyDefinitionMapper.findByIdAndUser(STRATEGY_ID, USER_ID)).thenReturn(activeStrategy(new BigDecimal("1000000")));
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setDecisionTime("2026-09-28T15:30:00.1+08:00");
+
+        BizException error = assertThrows(
+                BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, request));
+        assertEquals("参数格式错误", error.getMessage());
+    }
+
+    @Test
+    void invertedRangeRejected() {
+        when(strategyDefinitionMapper.findByIdAndUser(STRATEGY_ID, USER_ID)).thenReturn(activeStrategy(new BigDecimal("1000000")));
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setStartDate(LocalDate.parse("2026-09-28"));
+        request.setEndDate(LocalDate.parse("2026-01-05"));
+
+        BizException error = assertThrows(
+                BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, request));
+        assertEquals("参数格式错误", error.getMessage());
+        verify(strategyBacktestRunMapper, never()).insert(any());
+    }
+
+    @Test
+    void negativeSlippageRejected() {
+        stubReadyStrategy();
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setParamsJson("{\"slippage\":\"-0.1\"}");
+
+        BizException error = assertThrows(
+                BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, request));
+        assertEquals("参数格式错误", error.getMessage());
+    }
+
+    @Test
+    void amountScaleOverTwoRejected() {
+        stubReadyStrategy();
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setParamsJson("{\"feeAmountBySymbol\":{\"600036.SH\":\"1.234\"}}");
+
+        BizException error = assertThrows(
+                BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, request));
+        assertEquals("参数格式错误", error.getMessage());
+    }
+
+    @Test
+    void trailingTokensInParamsJsonRejected() {
+        stubReadyStrategy();
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setParamsJson("{\"slippage\":\"0.1\"}xyz");
+
+        BizException error = assertThrows(
+                BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, request));
+        assertEquals("参数格式错误", error.getMessage());
+    }
+
+    @Test
+    void unknownParamsKeyRejected() {
+        stubReadyStrategy();
+        StrategyBacktestRunCreateRequest request = validRequest();
+        request.setParamsJson("{\"foo\":\"1\"}");
+
+        BizException error = assertThrows(
+                BizException.class, () -> service.createBacktestRun(STRATEGY_ID, USER_ID, request));
+        assertEquals("参数格式错误", error.getMessage());
+    }
+
+    @Test
+    void publishFailureMarksReturnedResponseFailedAfterCommit() throws Exception {
+        stubHappyPath("Asia/Shanghai");
+        when(publishFailureTransaction.execute(any())).thenAnswer(invocation -> {
+            TransactionCallback<?> callback = invocation.getArgument(0);
+            return callback.doInTransaction(org.mockito.Mockito.mock(TransactionStatus.class));
+        });
+        doThrow(new RuntimeException("mq down")).when(backtestPublisher).publish(any());
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            StrategyBacktestRunResponse response = service.createBacktestRun(STRATEGY_ID, USER_ID, validRequest());
+            assertEquals("pending", response.getStatus());
+            for (TransactionSynchronization synchronization :
+                    new ArrayList<>(TransactionSynchronizationManager.getSynchronizations())) {
+                synchronization.afterCommit();
+            }
+            assertEquals("failed", response.getStatus());
+            verify(strategyBacktestRunMapper).markFinished(eq(99L), eq(USER_ID), eq("failed"), any(), any());
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 
     private void stubReadyStrategy() {

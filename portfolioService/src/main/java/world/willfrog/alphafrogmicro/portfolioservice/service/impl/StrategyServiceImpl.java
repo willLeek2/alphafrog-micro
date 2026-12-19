@@ -1,6 +1,7 @@
 package world.willfrog.alphafrogmicro.portfolioservice.service.impl;
 
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -46,6 +47,7 @@ public class StrategyServiceImpl implements StrategyService {
     private final DefaultBacktestCostSettings costSettings;
     private final TransactionTemplate publishFailureTransaction;
 
+    @Autowired
     public StrategyServiceImpl(StrategyDefinitionMapper strategyDefinitionMapper,
                                StrategyTargetMapper strategyTargetMapper,
                                StrategyBacktestRunMapper strategyBacktestRunMapper,
@@ -335,8 +337,9 @@ public class StrategyServiceImpl implements StrategyService {
         run.setFrozenInputJson(frozenJson);
         strategyBacktestRunMapper.insert(run);
 
-        publishAfterCommit(run, strategyId, userId);
-        return toRunResponse(run);
+        StrategyBacktestRunResponse response = toRunResponse(run);
+        publishAfterCommit(run, strategyId, userId, response);
+        return response;
     }
 
     @Override
@@ -557,7 +560,11 @@ public class StrategyServiceImpl implements StrategyService {
         return frozen;
     }
 
-    private void publishAfterCommit(StrategyBacktestRunPo run, Long strategyId, String userId) {
+    private void publishAfterCommit(
+            StrategyBacktestRunPo run,
+            Long strategyId,
+            String userId,
+            StrategyBacktestRunResponse response) {
         Runnable publish = () -> {
             try {
                 backtestPublisher.publish(new StrategyBacktestRunEvent(run.getId(), strategyId, userId));
@@ -569,6 +576,7 @@ public class StrategyServiceImpl implements StrategyService {
                     return null;
                 });
                 run.setStatus("failed");
+                response.setStatus("failed");
             }
         };
         if (TransactionSynchronizationManager.isSynchronizationActive()) {

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.never;
@@ -18,7 +19,7 @@ class UnreadyStrictBacktestEngineTest {
 
         EngineNotReadyException error = assertThrows(
                 EngineNotReadyException.class,
-                () -> engine.execute(new BacktestEngineInput(11L, "user-1")));
+                () -> engine.execute(new BacktestEngineInput(11L, "user-1", "{}")));
 
         assertEquals("严格回测引擎未就绪", error.getMessage());
         verify(engine, never()).validateOrder(
@@ -31,6 +32,7 @@ class UnreadyStrictBacktestEngineTest {
     @Test
     void validateOrderDoesNotThrow() {
         UnreadyStrictBacktestEngine engine = new UnreadyStrictBacktestEngine();
-        engine.validateOrder("600900.SH", OrderSide.BUY, new BigDecimal("100"), new BigDecimal("1000"));
+        assertDoesNotThrow(() ->
+                engine.validateOrder("600900.SH", OrderSide.BUY, new BigDecimal("100"), new BigDecimal("1000")));
     }
 }

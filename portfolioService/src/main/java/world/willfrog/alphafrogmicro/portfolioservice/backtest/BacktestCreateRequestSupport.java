@@ -31,11 +31,14 @@ public final class BacktestCreateRequestSupport {
     static final String TIMEZONE_REJECTED = "时区无法识别";
 
     private static final Set<String> PRICE_CHOICES = Set.of("MID_HL", "OPEN", "HIGH", "LOW", "CLOSE");
+    private static final Set<String> ALLOWED_PARAM_KEYS = Set.of(
+            "feeBySymbol", "feeAmountBySymbol", "slippage", "taxRate", "priceChoice");
     private static final Set<String> LOT_KEYS = Set.of(
             "ashareLotSize", "ashareLotStep", "starLotSize", "starLotStep");
     private static final Set<String> LIMIT_KEYS = Set.of("ashareLimitPct", "starLimitPct");
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper()
-            .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+            .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     private BacktestCreateRequestSupport() {
     }
@@ -85,6 +88,13 @@ public final class BacktestCreateRequestSupport {
                 throw new BizException(ResponseCode.PARAM_ERROR, LIMIT_REJECTED);
             }
         }
+        Iterator<String> names = root.fieldNames();
+        while (names.hasNext()) {
+            String key = names.next();
+            if (!ALLOWED_PARAM_KEYS.contains(key)) {
+                throw new BizException(ResponseCode.PARAM_ERROR, PARAM_FORMAT);
+            }
+        }
 
         Map<String, BigDecimal> feeBySymbol = readDecimalMap(root.get("feeBySymbol"), false);
         Map<String, BigDecimal> feeAmountBySymbol = readDecimalMap(root.get("feeAmountBySymbol"), true);
@@ -120,7 +130,7 @@ public final class BacktestCreateRequestSupport {
         }
         JsonNode root;
         try {
-            root = OBJECT_MAPPER.readTree(paramsJson);
+            root = OBJECT_MAPPER.readValue(paramsJson, JsonNode.class);
         } catch (Exception ex) {
             throw new BizException(ResponseCode.PARAM_ERROR, PARAM_FORMAT);
         }
