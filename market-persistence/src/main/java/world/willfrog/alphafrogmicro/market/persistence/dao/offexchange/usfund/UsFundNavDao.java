@@ -55,13 +55,43 @@ public interface UsFundNavDao {
     List<UsFundNav> getLatestByTsCode(@Param("tsCode") String tsCode,
                                       @Param("limit") int limit);
 
-    @Insert("INSERT INTO alphafrog_us_fund_nav " +
-            "(ts_code, nav_date, unit_nav, adj_nav, div_cash, split_factor, volume, created_at, updated_at, written_at, data_revision) " +
-            "VALUES (#{tsCode}, #{navDate}, #{unitNav}, #{adjNav}, #{divCash}, #{splitFactor}, #{volume}, " +
-            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, timezone('Asia/Shanghai', now()), 1) " +
-            "ON CONFLICT (ts_code, nav_date) DO UPDATE SET " +
-            "unit_nav = EXCLUDED.unit_nav, adj_nav = EXCLUDED.adj_nav, " +
-            "div_cash = EXCLUDED.div_cash, split_factor = EXCLUDED.split_factor, " +
-            "volume = EXCLUDED.volume, updated_at = CURRENT_TIMESTAMP")
+    @Insert({
+            "WITH locked AS (",
+            "  SELECT * FROM alphafrog_us_fund_nav",
+            "  WHERE ts_code = #{tsCode} AND nav_date = #{navDate} FOR UPDATE",
+            "), inserted AS (",
+            "  INSERT INTO alphafrog_us_fund_nav",
+            "  (ts_code, nav_date, unit_nav, adj_nav, div_cash, split_factor, volume,",
+            "   created_at, updated_at, written_at, data_revision)",
+            "  SELECT #{tsCode}, #{navDate}, #{unitNav}, #{adjNav}, #{divCash}, #{splitFactor}, #{volume},",
+            "         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, timezone('Asia/Shanghai', now()), 1",
+            "  WHERE NOT EXISTS (SELECT 1 FROM locked)",
+            "  RETURNING id",
+            "), archived AS (",
+            "  INSERT INTO alphafrog_us_fund_nav_history",
+            "  (ts_code, nav_date, unit_nav, adj_nav, div_cash, split_factor, volume,",
+            "   written_at, created_at, updated_at, data_revision, archived_at)",
+            "  SELECT ts_code, nav_date, unit_nav, adj_nav, div_cash, split_factor, volume,",
+            "         written_at, created_at, updated_at, COALESCE(data_revision, 0), timezone('Asia/Shanghai', now())",
+            "  FROM locked",
+            "  WHERE unit_nav IS DISTINCT FROM #{unitNav} OR adj_nav IS DISTINCT FROM #{adjNav}",
+            "     OR div_cash IS DISTINCT FROM #{divCash} OR split_factor IS DISTINCT FROM #{splitFactor}",
+            "     OR volume IS DISTINCT FROM #{volume}",
+            "  RETURNING id",
+            "), updated AS (",
+            "  UPDATE alphafrog_us_fund_nav AS live SET",
+            "    unit_nav = #{unitNav}, adj_nav = #{adjNav}, div_cash = #{divCash},",
+            "    split_factor = #{splitFactor}, volume = #{volume},",
+            "    updated_at = CURRENT_TIMESTAMP, written_at = timezone('Asia/Shanghai', now()),",
+            "    data_revision = COALESCE(live.data_revision, 0) + 1",
+            "  FROM locked",
+            "  WHERE live.ts_code = locked.ts_code AND live.nav_date = locked.nav_date",
+            "    AND (locked.unit_nav IS DISTINCT FROM #{unitNav} OR locked.adj_nav IS DISTINCT FROM #{adjNav}",
+            "     OR locked.div_cash IS DISTINCT FROM #{divCash} OR locked.split_factor IS DISTINCT FROM #{splitFactor}",
+            "     OR locked.volume IS DISTINCT FROM #{volume})",
+            "  RETURNING live.id",
+            ")",
+            "SELECT COALESCE((SELECT COUNT(*) FROM inserted), 0) + COALESCE((SELECT COUNT(*) FROM updated), 0)"
+    })
     int upsert(UsFundNav row);
 }

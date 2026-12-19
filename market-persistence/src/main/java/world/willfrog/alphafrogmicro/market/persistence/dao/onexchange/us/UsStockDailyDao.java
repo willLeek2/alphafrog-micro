@@ -62,18 +62,54 @@ public interface UsStockDailyDao {
     List<UsStockDaily> getLatestByTsCode(@Param("tsCode") String tsCode,
                                          @Param("limit") int limit);
 
-    @Insert("INSERT INTO alphafrog_us_stock_daily " +
-            "(ts_code, trade_date, open, high, low, close, volume, " +
-            " adj_open, adj_high, adj_low, adj_close, adj_volume, div_cash, split_factor, " +
-            " created_at, updated_at, written_at, data_revision) " +
-            "VALUES (#{tsCode}, #{tradeDate}, #{open}, #{high}, #{low}, #{close}, #{volume}, " +
-            "#{adjOpen}, #{adjHigh}, #{adjLow}, #{adjClose}, #{adjVolume}, #{divCash}, #{splitFactor}, " +
-            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, timezone('Asia/Shanghai', now()), 1) " +
-            "ON CONFLICT (ts_code, trade_date) DO UPDATE SET " +
-            "open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close, " +
-            "volume = EXCLUDED.volume, adj_open = EXCLUDED.adj_open, adj_high = EXCLUDED.adj_high, " +
-            "adj_low = EXCLUDED.adj_low, adj_close = EXCLUDED.adj_close, adj_volume = EXCLUDED.adj_volume, " +
-            "div_cash = EXCLUDED.div_cash, split_factor = EXCLUDED.split_factor, " +
-            "updated_at = CURRENT_TIMESTAMP")
+    @Insert({
+            "WITH locked AS (",
+            "  SELECT * FROM alphafrog_us_stock_daily",
+            "  WHERE ts_code = #{tsCode} AND trade_date = #{tradeDate} FOR UPDATE",
+            "), inserted AS (",
+            "  INSERT INTO alphafrog_us_stock_daily",
+            "  (ts_code, trade_date, open, high, low, close, volume,",
+            "   adj_open, adj_high, adj_low, adj_close, adj_volume, div_cash, split_factor,",
+            "   created_at, updated_at, written_at, data_revision)",
+            "  SELECT #{tsCode}, #{tradeDate}, #{open}, #{high}, #{low}, #{close}, #{volume},",
+            "         #{adjOpen}, #{adjHigh}, #{adjLow}, #{adjClose}, #{adjVolume}, #{divCash}, #{splitFactor},",
+            "         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, timezone('Asia/Shanghai', now()), 1",
+            "  WHERE NOT EXISTS (SELECT 1 FROM locked)",
+            "  RETURNING id",
+            "), archived AS (",
+            "  INSERT INTO alphafrog_us_stock_daily_history",
+            "  (ts_code, trade_date, open, high, low, close, volume,",
+            "   adj_open, adj_high, adj_low, adj_close, adj_volume, div_cash, split_factor,",
+            "   written_at, created_at, updated_at, data_revision, archived_at)",
+            "  SELECT ts_code, trade_date, open, high, low, close, volume,",
+            "         adj_open, adj_high, adj_low, adj_close, adj_volume, div_cash, split_factor,",
+            "         written_at, created_at, updated_at, COALESCE(data_revision, 0), timezone('Asia/Shanghai', now())",
+            "  FROM locked",
+            "  WHERE open IS DISTINCT FROM #{open} OR high IS DISTINCT FROM #{high}",
+            "     OR low IS DISTINCT FROM #{low} OR close IS DISTINCT FROM #{close}",
+            "     OR volume IS DISTINCT FROM #{volume} OR adj_open IS DISTINCT FROM #{adjOpen}",
+            "     OR adj_high IS DISTINCT FROM #{adjHigh} OR adj_low IS DISTINCT FROM #{adjLow}",
+            "     OR adj_close IS DISTINCT FROM #{adjClose} OR adj_volume IS DISTINCT FROM #{adjVolume}",
+            "     OR div_cash IS DISTINCT FROM #{divCash} OR split_factor IS DISTINCT FROM #{splitFactor}",
+            "  RETURNING id",
+            "), updated AS (",
+            "  UPDATE alphafrog_us_stock_daily AS live SET",
+            "    open = #{open}, high = #{high}, low = #{low}, close = #{close}, volume = #{volume},",
+            "    adj_open = #{adjOpen}, adj_high = #{adjHigh}, adj_low = #{adjLow}, adj_close = #{adjClose},",
+            "    adj_volume = #{adjVolume}, div_cash = #{divCash}, split_factor = #{splitFactor},",
+            "    updated_at = CURRENT_TIMESTAMP, written_at = timezone('Asia/Shanghai', now()),",
+            "    data_revision = COALESCE(live.data_revision, 0) + 1",
+            "  FROM locked",
+            "  WHERE live.ts_code = locked.ts_code AND live.trade_date = locked.trade_date",
+            "    AND (locked.open IS DISTINCT FROM #{open} OR locked.high IS DISTINCT FROM #{high}",
+            "     OR locked.low IS DISTINCT FROM #{low} OR locked.close IS DISTINCT FROM #{close}",
+            "     OR locked.volume IS DISTINCT FROM #{volume} OR locked.adj_open IS DISTINCT FROM #{adjOpen}",
+            "     OR locked.adj_high IS DISTINCT FROM #{adjHigh} OR locked.adj_low IS DISTINCT FROM #{adjLow}",
+            "     OR locked.adj_close IS DISTINCT FROM #{adjClose} OR locked.adj_volume IS DISTINCT FROM #{adjVolume}",
+            "     OR locked.div_cash IS DISTINCT FROM #{divCash} OR locked.split_factor IS DISTINCT FROM #{splitFactor})",
+            "  RETURNING live.id",
+            ")",
+            "SELECT COALESCE((SELECT COUNT(*) FROM inserted), 0) + COALESCE((SELECT COUNT(*) FROM updated), 0)"
+    })
     int upsert(UsStockDaily row);
 }

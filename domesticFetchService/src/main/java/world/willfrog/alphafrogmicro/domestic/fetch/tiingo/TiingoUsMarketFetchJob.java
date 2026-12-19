@@ -6,6 +6,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.alphafrogmicro.domestic.fetch.config.FetchJobsConfig;
 import world.willfrog.alphafrogmicro.market.persistence.dao.offexchange.usfund.UsFundInfoDao;
 import world.willfrog.alphafrogmicro.market.persistence.dao.offexchange.usfund.UsFundNavDao;
@@ -70,6 +72,9 @@ public class TiingoUsMarketFetchJob {
     private final TiingoIndexSyncClient indexSyncClient;
     private final Clock clock;
     private final Object runLock = new Object();
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
 
     @Autowired
     public TiingoUsMarketFetchJob(TiingoSettings settings,
@@ -412,7 +417,7 @@ public class TiingoUsMarketFetchJob {
             return 0;
         }
         for (UsStockDaily row : rows) {
-            usStockDailyDao.upsert(row);
+            runInRowTransaction(() -> usStockDailyDao.upsert(row));
         }
         if (advanceCursor) {
             markPriceCursor(tsCode, start, end, latestTradeDate(rows), nyToday());
@@ -581,7 +586,7 @@ public class TiingoUsMarketFetchJob {
             return 0;
         }
         for (UsFundNav row : rows) {
-            usFundNavDao.upsert(row);
+            runInRowTransaction(() -> usFundNavDao.upsert(row));
         }
         if (advanceCursor) {
             markNavCursor(tsCode, start, end, latestNavDate(rows), publishedCutoff);
@@ -968,6 +973,14 @@ public class TiingoUsMarketFetchJob {
             }
         }
         return max;
+    }
+
+    private void runInRowTransaction(Runnable action) {
+        if (transactionManager == null) {
+            action.run();
+            return;
+        }
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> action.run());
     }
 
     private LocalDate nyToday() {
