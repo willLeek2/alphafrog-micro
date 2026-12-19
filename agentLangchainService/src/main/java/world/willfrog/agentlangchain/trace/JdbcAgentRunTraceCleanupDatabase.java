@@ -13,9 +13,9 @@ import java.sql.Statement;
 /**
  * 运行轨迹到期清理的 JDBC 实现：在一条专用连接上持有会话级咨询锁，每批一个独立短事务。
  *
- * <p>SQL 与 {@code AgentRunTraceDetailMapper} 的 {@code deleteDueBatch}、{@code countDue} 保持同一口径：
- * 只按 {@code (expires_at, id)} 索引定位到期行、只操作 {@code alphafrog_agent_run_trace_detail} 一张表，
- * 不触碰运行表或事件表。专用连接由本实现自行获取和关闭，不参与 Spring 事务也不复用 MyBatis 会话，
+ * <p>清理 SQL 只在本实现里：只按 {@code (expires_at, id)} 索引定位到期行、只操作
+ * {@code alphafrog_agent_run_trace_detail} 一张表，不触碰运行表或事件表；写入侧 Mapper 不再保留
+ * 未使用的清理语句。专用连接由本实现自行获取和关闭，不参与 Spring 事务也不复用 MyBatis 会话，
  * 这样会话级咨询锁与每批独立提交都落在同一条物理连接上。</p>
  */
 @Component
