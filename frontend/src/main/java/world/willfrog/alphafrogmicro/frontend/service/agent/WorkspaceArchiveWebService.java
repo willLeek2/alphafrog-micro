@@ -30,8 +30,12 @@ import java.util.UUID;
 public class WorkspaceArchiveWebService {
 
     static final String ARCHIVE_HINT = "归档只保留文件，不保留已安装的软件包和正在运行的进程";
+    static final String SOFT_LIMIT_HINT = "工作区已归档，但体积超过 1GiB 软上限";
+    static final String SKIPPED_ENTRIES_HINT = "工作区已归档，已跳过管道、符号链接等特殊文件";
+    static final String HARD_REJECT_HINT = "工作区未能归档";
     private static final Set<String> READABLE_STATUSES = Set.of("READY", "PARTIAL");
     private static final String OSS_UNCONFIGURED = "oss-unconfigured";
+    private static final String REJECTED = "REJECTED";
 
     private final WorkspaceArchiveQueryDao archiveQueryDao;
     private final AdminAuditLogDao adminAuditLogDao;
@@ -44,6 +48,9 @@ public class WorkspaceArchiveWebService {
         AgentRun run = archiveQueryDao.findOwnedVisibleRun(runId, userId);
         if (run != null) {
             return listByRun(run, userId);
+        }
+        if (archiveQueryDao.findRunById(runId) != null) {
+            return null;
         }
         String logicalId = archiveQueryDao.findLogicalWorkspaceIdByRunIdAndUserId(runId, userId);
         if (logicalId == null || logicalId.isBlank()) {
@@ -149,6 +156,9 @@ public class WorkspaceArchiveWebService {
     }
 
     Map<String, Object> toUserVersion(WorkspaceArchiveVersion row) {
+        boolean rejected = REJECTED.equals(row.getStatus());
+        boolean softLimitExceeded = Boolean.TRUE.equals(row.getSoftLimitExceeded());
+        List<String> skippedEntries = parseSkippedEntries(row.getSkippedEntries());
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("versionId", row.getVersionId());
         item.put("parentVersionId", row.getParentVersionId());
@@ -159,18 +169,53 @@ public class WorkspaceArchiveWebService {
         item.put("createdAt", formatTime(row.getCreatedAt()));
         item.put("terminalStatus", row.getTerminalStatus());
         item.put("versionStatus", row.getStatus());
-        item.put("rejectReason", row.getRejectReason());
-        item.put("softLimitExceeded", isSoftLimitExceeded(row));
+        item.put("rejectReason", rejected ? row.getRejectReason() : null);
+        item.put("softLimitExceeded", softLimitExceeded);
+        item.put("skippedEntries", skippedEntries);
+        item.put("hint", versionHint(rejected, softLimitExceeded, skippedEntries));
         return item;
     }
 
-    private static boolean isSoftLimitExceeded(WorkspaceArchiveVersion row) {
-        String reason = row.getRejectReason();
-        if (reason == null || reason.isBlank()) {
-            return false;
+    private static String versionHint(boolean rejected, boolean softLimitExceeded, List<String> skippedEntries) {
+        if (rejected) {
+            return HARD_REJECT_HINT;
         }
-        String normalized = reason.trim().toLowerCase().replace('-', '_');
-        return "soft_limit_exceeded".equals(normalized) || "soft_limit".equals(normalized);
+        List<String> parts = new ArrayList<>();
+        if (softLimitExceeded) {
+            parts.add(SOFT_LIMIT_HINT);
+        }
+        if (skippedEntries != null && !skippedEntries.isEmpty()) {
+            parts.add(SKIPPED_ENTRIES_HINT);
+        }
+        if (parts.isEmpty()) {
+            return null;
+        }
+        return String.join("；", parts);
+    }
+
+    private List<String> parseSkippedEntries(String raw) {
+        if (raw == null || raw.isBlank() || "null".equals(raw.trim())) {
+            return List.of();
+        }
+        try {
+            JsonNode node = objectMapper.readTree(raw);
+            if (node == null || !node.isArray()) {
+                return List.of();
+            }
+            List<String> items = new ArrayList<>();
+            for (JsonNode item : node) {
+                if (item == null || item.isNull()) {
+                    continue;
+                }
+                String text = item.asText();
+                if (text != null && !text.isBlank()) {
+                    items.add(text);
+                }
+            }
+            return items;
+        } catch (Exception ignored) {
+            return List.of();
+        }
     }
 
     private String afterJson(String runId, String versionId) {

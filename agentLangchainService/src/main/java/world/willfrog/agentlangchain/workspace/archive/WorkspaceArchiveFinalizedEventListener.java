@@ -8,7 +8,7 @@ import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
 
 @Component
-@ConditionalOnExpression("${agent.workspace.archive-enabled:false}")
+@ConditionalOnExpression("${agent.langchain.provider.enabled:false} and ${agent.workspace.archive-enabled:false}")
 @RequiredArgsConstructor
 @Slf4j
 public class WorkspaceArchiveFinalizedEventListener {

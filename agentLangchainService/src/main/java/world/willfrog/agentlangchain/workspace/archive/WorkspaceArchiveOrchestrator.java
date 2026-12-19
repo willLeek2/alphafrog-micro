@@ -40,7 +40,7 @@ import java.util.UUID;
  * 超限淘汰由编排侧签发单次删除链接，沙箱先删对象再删版本行。
  */
 @Component
-@ConditionalOnExpression("${agent.workspace.archive-enabled:false}")
+@ConditionalOnExpression("${agent.langchain.provider.enabled:false} and ${agent.workspace.archive-enabled:false}")
 @Slf4j
 public class WorkspaceArchiveOrchestrator {
 

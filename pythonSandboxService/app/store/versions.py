@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from psycopg.rows import dict_row
 
-from app.store._rows import from_db_time, to_db_time
+from app.store._rows import from_db_time, jsonb, to_db_time
 
 
 MAX_KEPT_VERSIONS = 3
@@ -37,6 +38,8 @@ class VersionRow:
     idempotency_key: str
     source_task_id: Optional[str]
     reject_reason: Optional[str]
+    soft_limit_exceeded: bool
+    skipped_entries: Tuple[str, ...]
     created_at: datetime
     last_used_at: datetime
     expires_at: Optional[datetime]
@@ -105,10 +108,20 @@ def _row_to_version(row: dict) -> VersionRow:
             str(row["source_task_id"]) if row["source_task_id"] is not None else None
         ),
         reject_reason=row["reject_reason"],
+        soft_limit_exceeded=bool(row.get("soft_limit_exceeded")),
+        skipped_entries=_skipped_entries_from_row(row.get("skipped_entries")),
         created_at=from_db_time(row["created_at"]),
         last_used_at=from_db_time(row["last_used_at"]),
         expires_at=from_db_time(row["expires_at"]),
     )
+
+
+def _skipped_entries_from_row(value) -> Tuple[str, ...]:
+    if not value:
+        return ()
+    if isinstance(value, str):
+        value = json.loads(value)
+    return tuple(str(item) for item in value)
 
 
 def find_by_idempotency(conn, idempotency_key: str) -> Optional[VersionRow]:
@@ -226,6 +239,8 @@ def insert_version(
     source_task_id: Optional[str],
     reject_reason: Optional[str],
     expires_at: Optional[datetime],
+    soft_limit_exceeded: bool = False,
+    skipped_entries: Optional[Sequence[str]] = None,
 ) -> VersionRow:
     version_id = str(uuid.uuid4())
     with conn.transaction():
@@ -236,12 +251,14 @@ def insert_version(
                     version_id, logical_workspace_id, workspace_id, run_id, user_id,
                     workspace_generation, parent_version_id, object_key, archive_sha256,
                     archive_size_bytes, file_count, status, terminal_status, completed_at,
-                    idempotency_key, source_task_id, reject_reason, expires_at
+                    idempotency_key, source_task_id, reject_reason, expires_at,
+                    soft_limit_exceeded, skipped_entries
                 ) VALUES (
                     %s, %s, %s, %s, %s,
                     %s, %s, %s, %s,
                     %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s
+                    %s, %s, %s, %s,
+                    %s, %s
                 )
                 ON CONFLICT DO NOTHING
                 RETURNING *
@@ -265,6 +282,8 @@ def insert_version(
                     source_task_id,
                     reject_reason,
                     to_db_time(expires_at),
+                    bool(soft_limit_exceeded),
+                    jsonb(list(skipped_entries or ())),
                 ),
             )
             inserted = cur.fetchone()
@@ -474,6 +493,7 @@ def finish_restore(
                    SET last_used_at = now(),
                        expires_at = now() + make_interval(days => %s)
                  WHERE status IN ('READY', 'PARTIAL')
+                   AND (expires_at IS NULL OR expires_at > now())
                    AND logical_workspace_id = (
                         SELECT logical_workspace_id
                           FROM alphafrog_sandbox_workspace_version

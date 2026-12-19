@@ -50,6 +50,8 @@ class WorkspaceArchiveWebServiceTest {
         run.setExt("{\"workspace_restore_logical_workspace_id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\"}");
         when(dao.findOwnedVisibleRun("run-1", "user-1")).thenReturn(run);
         WorkspaceArchiveVersion version = sampleVersion("READY", "soft-limit");
+        version.setSoftLimitExceeded(true);
+        version.setSkippedEntries("[\"fifo:pipe\"]");
         when(dao.listByLogicalWorkspaceId("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "user-1"))
                 .thenReturn(List.of(version));
 
@@ -70,8 +72,14 @@ class WorkspaceArchiveWebServiceTest {
         assertEquals(3, item.get("fileCount"));
         assertEquals("COMPLETED", item.get("terminalStatus"));
         assertEquals("READY", item.get("versionStatus"));
-        assertEquals("soft-limit", item.get("rejectReason"));
+        assertNull(item.get("rejectReason"));
         assertEquals(true, item.get("softLimitExceeded"));
+        assertEquals(List.of("fifo:pipe"), item.get("skippedEntries"));
+        assertEquals(
+                WorkspaceArchiveWebService.SOFT_LIMIT_HINT
+                        + "；"
+                        + WorkspaceArchiveWebService.SKIPPED_ENTRIES_HINT,
+                item.get("hint"));
         assertFalse(item.containsKey("url"));
         assertFalse(item.containsKey("downloadUrl"));
     }
@@ -79,6 +87,7 @@ class WorkspaceArchiveWebServiceTest {
     @Test
     void listForUserFallsBackToVersionTableWhenRunRowGone() {
         when(dao.findOwnedVisibleRun("run-1", "user-1")).thenReturn(null);
+        when(dao.findRunById("run-1")).thenReturn(null);
         when(dao.findLogicalWorkspaceIdByRunIdAndUserId("run-1", "user-1"))
                 .thenReturn("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
         when(dao.listByLogicalWorkspaceId("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "user-1"))
@@ -93,8 +102,50 @@ class WorkspaceArchiveWebServiceTest {
     @Test
     void listForUserReturnsNullWhenRunNotOwnedAndNoVersionFallback() {
         when(dao.findOwnedVisibleRun("run-1", "user-1")).thenReturn(null);
+        when(dao.findRunById("run-1")).thenReturn(null);
         when(dao.findLogicalWorkspaceIdByRunIdAndUserId("run-1", "user-1")).thenReturn(null);
         assertNull(service.listForUser("user-1", "run-1"));
+    }
+
+    @Test
+    void listForUserReturnsNullWhenRunRowIsSoftHidden() {
+        when(dao.findOwnedVisibleRun("run-1", "user-1")).thenReturn(null);
+        AgentRun hidden = new AgentRun();
+        hidden.setId("run-1");
+        when(dao.findRunById("run-1")).thenReturn(hidden);
+
+        assertNull(service.listForUser("user-1", "run-1"));
+        verify(dao, never()).findLogicalWorkspaceIdByRunIdAndUserId(any(), any());
+    }
+
+    @Test
+    void toUserVersionRejectedKeepsRejectReasonAndHardRejectHint() {
+        WorkspaceArchiveVersion version = sampleVersion("REJECTED", "压缩包超过拒绝上限");
+        version.setSoftLimitExceeded(false);
+        version.setSkippedEntries("[]");
+
+        Map<String, Object> item = service.toUserVersion(version);
+
+        assertEquals("压缩包超过拒绝上限", item.get("rejectReason"));
+        assertEquals(false, item.get("softLimitExceeded"));
+        assertEquals(List.of(), item.get("skippedEntries"));
+        assertEquals(WorkspaceArchiveWebService.HARD_REJECT_HINT, item.get("hint"));
+        assertEquals("run-1", item.get("runId"));
+        assertEquals("abc123", item.get("archiveSha256"));
+    }
+
+    @Test
+    void toUserVersionPartialOmitsRejectReasonAndUsesColumnSoftLimit() {
+        WorkspaceArchiveVersion version = sampleVersion("PARTIAL", "soft_limit_exceeded");
+        version.setSoftLimitExceeded(false);
+        version.setSkippedEntries("[\"outbound-symlink:out\"]");
+
+        Map<String, Object> item = service.toUserVersion(version);
+
+        assertNull(item.get("rejectReason"));
+        assertEquals(false, item.get("softLimitExceeded"));
+        assertEquals(List.of("outbound-symlink:out"), item.get("skippedEntries"));
+        assertEquals(WorkspaceArchiveWebService.SKIPPED_ENTRIES_HINT, item.get("hint"));
     }
 
     @Test
@@ -212,6 +263,8 @@ class WorkspaceArchiveWebServiceTest {
         version.setTerminalStatus("COMPLETED");
         version.setStatus(status);
         version.setRejectReason(rejectReason);
+        version.setSoftLimitExceeded(false);
+        version.setSkippedEntries("[]");
         return version;
     }
 }

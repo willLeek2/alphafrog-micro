@@ -6,6 +6,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.tools.python.WorkspaceArchiveRestorePort;
@@ -19,6 +20,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 @Component
+@ConditionalOnExpression("${agent.langchain.provider.enabled:false}")
 @Slf4j
 public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestorePort {
 

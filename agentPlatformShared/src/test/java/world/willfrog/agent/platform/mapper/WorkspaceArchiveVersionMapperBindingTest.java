@@ -36,5 +36,13 @@ class WorkspaceArchiveVersionMapperBindingTest {
                         "logicalWorkspaceId", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
                         "userId", "user-1"));
         assertThat(list.getSql()).contains("user_id");
+        assertThat(list.getSql()).contains("soft_limit_exceeded");
+        assertThat(list.getSql()).contains("skipped_entries");
+
+        BoundSql byId = configuration.getMappedStatement(prefix + "findById")
+                .getBoundSql(Map.of("versionId", "11111111-1111-1111-1111-111111111111"));
+        assertThat(byId.getSql()).contains("expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP");
+        assertThat(byId.getSql()).contains("soft_limit_exceeded");
+        assertThat(byId.getSql()).contains("skipped_entries");
     }
 }

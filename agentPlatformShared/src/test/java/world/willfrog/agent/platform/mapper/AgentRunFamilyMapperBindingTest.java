@@ -57,6 +57,11 @@ class AgentRunFamilyMapperBindingTest {
                 .getBoundSql(Map.of("id", "r1", "userId", "u", "reason", "workspace-not-archived"));
         assertThat(hide.getSql()).contains("deletion_started_at IS NULL");
         assertThat(hide.getSql()).doesNotContain("deletion_started_at IS NOT NULL");
+        assertThat(hide.getSql()).contains("hidden_idempotency_key");
+        assertThat(hide.getSql()).contains("idempotency_key = NULL");
+        assertThat(hide.getSql()).contains("request_digest = NULL");
+        assertThat(configuration.hasStatement(prefix + "findHiddenByUserIdempotencyKey")).isFalse();
+        assertThat(configuration.hasStatement(prefix + "resetHiddenForCreate")).isFalse();
 
         Map<String, Object> deploymentParams = new HashMap<>();
         deploymentParams.put("id", "r1");
@@ -68,10 +73,6 @@ class AgentRunFamilyMapperBindingTest {
                 .getBoundSql(Map.of("userId", "u", "idempotencyKey", "k"));
         assertThat(byDeployment.getSql()).contains("user_hidden_at IS NULL");
         assertThat(byIdempotency.getSql()).contains("user_hidden_at IS NULL");
-
-        BoundSql hidden = configuration.getMappedStatement(prefix + "findHiddenByUserIdempotencyKey")
-                .getBoundSql(Map.of("userId", "u", "idempotencyKey", "k"));
-        assertThat(hidden.getSql()).contains("user_hidden_at IS NOT NULL");
 
         Map<String, Object> resumeParams = new HashMap<>();
         resumeParams.put("id", "r1");

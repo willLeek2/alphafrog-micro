@@ -12,7 +12,7 @@ import java.util.concurrent.ThreadPoolExecutor;
  * 归档上传线程池。事件线程只写入冻结快照，打包上传在这个池上执行，避免阻塞终态发布。
  */
 @Configuration
-@ConditionalOnExpression("${agent.workspace.archive-enabled:false}")
+@ConditionalOnExpression("${agent.langchain.provider.enabled:false} and ${agent.workspace.archive-enabled:false}")
 public class WorkspaceArchiveExecutorConfig {
 
     @Bean(name = "workspaceArchiveExecutor")

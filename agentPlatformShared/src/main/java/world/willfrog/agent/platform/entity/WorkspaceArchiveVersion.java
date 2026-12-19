@@ -20,5 +20,7 @@ public class WorkspaceArchiveVersion {
     private String status;
     private String terminalStatus;
     private String rejectReason;
+    private Boolean softLimitExceeded;
+    private String skippedEntries;
     private java.time.OffsetDateTime createdAt;
 }

@@ -59,6 +59,8 @@ def _version_row(**overrides) -> VersionRow:
         idempotency_key="run-1:2026-12-19T12:00:00Z",
         source_task_id=None,
         reject_reason=None,
+        soft_limit_exceeded=False,
+        skipped_entries=(),
         created_at=now,
         last_used_at=now,
         expires_at=now,
@@ -83,7 +85,7 @@ def _packed(**overrides) -> SimpleNamespace:
         sha256="abc",
         size_bytes=3,
         file_count=1,
-        skipped=("left:circular-symlink",),
+        skipped=("cycle/left:circular-symlink",),
         soft_limit_exceeded=True,
     )
     fields.update(overrides)
@@ -165,6 +167,38 @@ class ArchiveServiceTest(unittest.TestCase):
             parent.logical_workspace_id,
         )
 
+    def test_persist_rejected_pack_keeps_reason_and_clears_soft_limit_column(self):
+        from app.archive_pack import ArchiveRejected
+
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = None
+        store.confirm_workspace_persist_idle.return_value = _idle()
+        store.insert_workspace_version.return_value = _version_row(
+            status="REJECTED",
+            reject_reason="文件数量至少 4，超过默认上限 3",
+        )
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="k",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
+        )
+        with mock.patch(
+            "app.archive_service.pack_workspace",
+            side_effect=ArchiveRejected("文件数量至少 4，超过默认上限 3"),
+        ):
+            response = persist_workspace_version(
+                store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+            )
+        kwargs = store.insert_workspace_version.call_args.kwargs
+        self.assertEqual(kwargs["status"], "REJECTED")
+        self.assertEqual(kwargs["reject_reason"], "文件数量至少 4，超过默认上限 3")
+        self.assertFalse(kwargs["soft_limit_exceeded"])
+        self.assertEqual(kwargs["skipped_entries"], [])
+        self.assertEqual(response.result, RESULT_REJECTED)
+
     def test_persist_busy_when_holder_present(self):
         store = mock.Mock()
         store.find_workspace_version_by_idempotency.return_value = None
@@ -229,12 +263,40 @@ class ArchiveServiceTest(unittest.TestCase):
         self.assertEqual(response.result, RESULT_CREATED)
         self.assertEqual(len(response.stale_versions), 1)
         self.assertTrue(response.soft_limit_exceeded)
-        self.assertEqual(response.skipped, ["left:circular-symlink"])
-        self.assertEqual(store.insert_workspace_version.call_args.kwargs["status"], "READY")
-        self.assertEqual(
-            store.insert_workspace_version.call_args.kwargs["reject_reason"],
-            "soft_limit_exceeded",
+        self.assertEqual(response.skipped, ["cycle/left:circular-symlink"])
+        kwargs = store.insert_workspace_version.call_args.kwargs
+        self.assertEqual(kwargs["status"], "READY")
+        self.assertIsNone(kwargs["reject_reason"])
+        self.assertTrue(kwargs["soft_limit_exceeded"])
+        self.assertEqual(kwargs["skipped_entries"], ["cycle/left:circular-symlink"])
+
+    def test_persist_truncates_stored_skipped_entries(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = None
+        store.confirm_workspace_persist_idle.return_value = _idle()
+        store.recheck_workspace_persist_idle.return_value = True
+        store.insert_workspace_version.return_value = _version_row(idempotency_key="k")
+        store.list_stale_workspace_versions.return_value = []
+        packed = _packed(skipped=tuple(f"devices/pipe{index}:fifo" for index in range(201)))
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="k",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
         )
+        with mock.patch("app.archive_service.pack_workspace", return_value=packed), mock.patch(
+            "app.archive_service.put_file"
+        ), mock.patch.object(Path, "unlink"):
+            response = persist_workspace_version(
+                store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+            )
+        stored = store.insert_workspace_version.call_args.kwargs["skipped_entries"]
+        self.assertEqual(len(stored), 200)
+        self.assertEqual(stored[0], "devices/pipe0:fifo")
+        self.assertEqual(stored[-1], "devices/pipe199:fifo")
+        self.assertEqual(len(response.skipped), 201)
 
     def test_persist_canceled_and_partial_write_partial_status(self):
         for terminal in ("CANCELED", "PARTIAL"):
@@ -264,9 +326,10 @@ class ArchiveServiceTest(unittest.TestCase):
                     persist_workspace_version(
                         store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
                     )
-                self.assertEqual(
-                    store.insert_workspace_version.call_args.kwargs["status"], "PARTIAL"
-                )
+                kwargs = store.insert_workspace_version.call_args.kwargs
+                self.assertEqual(kwargs["status"], "PARTIAL")
+                self.assertIsNone(kwargs["reject_reason"])
+                self.assertTrue(kwargs["soft_limit_exceeded"])
 
     def test_persist_recheck_busy_deletes_uploaded_object(self):
         store = mock.Mock()

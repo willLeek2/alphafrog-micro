@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS alphafrog_sandbox_workspace_version (
     idempotency_key TEXT NOT NULL,
     source_task_id UUID,
     reject_reason TEXT,
+    soft_limit_exceeded BOOLEAN NOT NULL DEFAULT FALSE,
+    skipped_entries JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     last_used_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at TIMESTAMPTZ
@@ -40,3 +42,9 @@ CREATE INDEX IF NOT EXISTS idx_sbwv_parent
 
 CREATE INDEX IF NOT EXISTS idx_sbwv_expires
     ON alphafrog_sandbox_workspace_version (expires_at);
+
+ALTER TABLE IF EXISTS alphafrog_sandbox_workspace_version
+    ADD COLUMN IF NOT EXISTS soft_limit_exceeded BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE IF EXISTS alphafrog_sandbox_workspace_version
+    ADD COLUMN IF NOT EXISTS skipped_entries JSONB NOT NULL DEFAULT '[]'::jsonb;

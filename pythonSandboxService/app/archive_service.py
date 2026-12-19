@@ -56,6 +56,7 @@ RESULT_MISSING = "MISSING"
 PARTIAL_TERMINAL_STATUSES = frozenset({"CANCELED", "PARTIAL"})
 RESTORE_WAIT_TIMEOUT_SECONDS = 30.0
 RESTORE_WAIT_POLL_SECONDS = 0.2
+MAX_STORED_SKIPPED_ENTRIES = 200
 
 
 def _format_time(value: Optional[datetime]) -> str:
@@ -100,6 +101,10 @@ def _version_status(terminal_status: str) -> str:
     if terminal_status in PARTIAL_TERMINAL_STATUSES:
         return "PARTIAL"
     return "READY"
+
+
+def _skipped_entries_for_store(entries) -> list[str]:
+    return [str(item) for item in list(entries)[:MAX_STORED_SKIPPED_ENTRIES]]
 
 
 def _file_sha256(path: Path) -> str:
@@ -217,6 +222,8 @@ def persist_workspace_version(
             source_task_id=request.source_task_id or None,
             reject_reason=rejected.reason,
             expires_at=None,
+            soft_limit_exceeded=False,
+            skipped_entries=[],
         )
         return PersistWorkspaceVersionResponse(
             version=_to_info(row),
@@ -264,8 +271,10 @@ def persist_workspace_version(
                 completed_at=completed_at,
                 idempotency_key=request.idempotency_key,
                 source_task_id=request.source_task_id or None,
-                reject_reason="soft_limit_exceeded" if packed.soft_limit_exceeded else None,
+                reject_reason=None,
                 expires_at=expires_at,
+                soft_limit_exceeded=packed.soft_limit_exceeded,
+                skipped_entries=_skipped_entries_for_store(packed.skipped),
             )
         except Exception as error:
             logger.warning(

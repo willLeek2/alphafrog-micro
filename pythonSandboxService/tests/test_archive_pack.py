@@ -75,13 +75,16 @@ class ArchivePackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             (root / "keep.txt").write_text("ok", encoding="utf-8")
-            left = root / "left"
-            right = root / "right"
+            nested = root / "cycle"
+            nested.mkdir()
+            left = nested / "left"
+            right = nested / "right"
             left.symlink_to(right)
             right.symlink_to(left)
             packed = self._pack(root)
-            self.assertEqual(1, packed.file_count)
-            self.assertTrue(any("circular-symlink" in note for note in packed.skipped))
+            self.assertEqual(2, packed.file_count)
+            self.assertIn("cycle/left:circular-symlink", packed.skipped)
+            self.assertIn("cycle/right:circular-symlink", packed.skipped)
 
     def test_internal_symlinks_do_not_consume_entry_quota(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -96,14 +99,17 @@ class ArchivePackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             (root / "keep.txt").write_text("ok", encoding="utf-8")
-            os.mkfifo(root / "pipe")
+            nested = root / "devices"
+            nested.mkdir()
+            os.mkfifo(nested / "pipe")
             packed = self._pack(root)
-            self.assertEqual(1, packed.file_count)
-            self.assertTrue(any("fifo" in note for note in packed.skipped))
+            self.assertEqual(2, packed.file_count)
+            self.assertIn("devices/pipe:fifo", packed.skipped)
             with tarfile.open(packed.path, "r:gz") as tar:
                 names = [member.name for member in tar.getmembers()]
                 types = [member.type for member in tar.getmembers()]
             self.assertNotIn("pipe", names)
+            self.assertNotIn("devices/pipe", names)
             self.assertNotIn(tarfile.FIFOTYPE, types)
 
     def test_hardlink_is_packed_as_regular_file(self) -> None:
@@ -127,10 +133,12 @@ class ArchivePackTest(unittest.TestCase):
             outside = Path(tempfile.mkdtemp())
             (outside / "secret.txt").write_text("no", encoding="utf-8")
             (root / "keep.txt").write_text("ok", encoding="utf-8")
-            (root / "out").symlink_to(outside)
+            nested = root / "links"
+            nested.mkdir()
+            (nested / "out").symlink_to(outside)
             packed = self._pack(root)
-            self.assertEqual(1, packed.file_count)
-            self.assertTrue(any("outbound-symlink" in note for note in packed.skipped))
+            self.assertEqual(2, packed.file_count)
+            self.assertIn("links/out:outbound-symlink", packed.skipped)
 
     def test_pack_aborts_when_raw_bytes_exceed_unpack_max(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

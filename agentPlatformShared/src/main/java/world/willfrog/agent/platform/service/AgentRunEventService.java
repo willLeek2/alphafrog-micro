@@ -414,13 +414,8 @@ public class AgentRunEventService {
         }
         log.info("[AgentRunEventService] 创建 Run: userId={}, stageConfigJson={}, isAdmin={}, schedulerVersion={}",
                 userId, stageConfigJson, isAdmin, frozenSchedulerVersion);
-        AgentRun hiddenToReset = normalizedIdempotencyKey == null
-                ? null
-                : runMapper.findHiddenByUserIdempotencyKey(userId, normalizedIdempotencyKey);
-        // 同键已隐藏行复用原 runId，避免唯一索引冲突，也让 ext 里的根身份与主表一致。
-        String runId = hiddenToReset != null
-                ? hiddenToReset.getId()
-                : java.util.UUID.randomUUID().toString().replace("-", "");
+        // 软隐藏会清空幂等键，同一幂等键再次创建走插入路径，得到新的 runId。
+        String runId = java.util.UUID.randomUUID().toString().replace("-", "");
 
         // ── 构建 ext 字段:聚合所有 run 级配置 ──
         Map<String, Object> ext = new HashMap<>();
@@ -523,7 +518,7 @@ public class AgentRunEventService {
         AgentRunEvent received;
         try {
             received = rootCreationTransactionTemplate().execute(status -> {
-                persistOrResetHiddenRun(run, normalizedIdempotencyKey);
+                runMapper.insert(run);
                 String persistedId = run.getId();
                 // 排进共享候选与创建同一条事务：资格行缺了，这条 Run 在候选里就没有位置，
                 // 而候选是三个版本共用的唯一入口——旧版本的 Run 也没有第二条路会来补它。
@@ -551,25 +546,8 @@ public class AgentRunEventService {
                 return new RunCreation(
                         reprojectReceivedFact(requireSameRequestDigest(raced, requestDigest, userId)), false);
             }
-            AgentRun hidden = runMapper.findHiddenByUserIdempotencyKey(userId, normalizedIdempotencyKey);
-            if (hidden == null) {
-                // 唯一索引报的是别的冲突（例如主键重复），这种情况不能猜，原样抛出。
-                throw duplicate;
-            }
-            log.info("[AgentRunEventService] 幂等键撞上已隐藏行，改为复位该行: userId={}, runId={}",
-                    userId, hidden.getId());
-            received = rootCreationTransactionTemplate().execute(status -> {
-                persistOrResetHiddenRun(run, normalizedIdempotencyKey);
-                String persistedId = run.getId();
-                if (!coordinationStore.ensure(persistedId)) {
-                    log.warn("这条 Run 建出来却没有排进共享候选，需要人看一眼: runId={}", persistedId);
-                }
-                if (leaseStore.acquire(persistedId, instanceIdentity.value(), serviceLeaseTtl()).isEmpty()) {
-                    throw new IllegalStateException(
-                            "创建 Run 时没有拿到服务所有权，整次创建回滚：runId=" + persistedId);
-                }
-                return persistEvent(persistedId, "RUN_RECEIVED", ext);
-            });
+            // 唯一索引报的是别的冲突（例如主键重复），这种情况不能猜，原样抛出。
+            throw duplicate;
         }
         runId = run.getId();
 
@@ -2311,28 +2289,6 @@ public class AgentRunEventService {
             return null;
         }
         return value.trim();
-    }
-
-    /**
-     * 同键已隐藏行复位成新创建；没有隐藏行时插入新行。
-     * 复位抢不到行时按唯一冲突处理，让调用方读回可见行。
-     */
-    private void persistOrResetHiddenRun(AgentRun run, String normalizedIdempotencyKey) {
-        if (normalizedIdempotencyKey != null) {
-            AgentRun hidden = runMapper.findHiddenByUserIdempotencyKey(
-                    run.getUserId(), normalizedIdempotencyKey);
-            if (hidden != null) {
-                run.setId(hidden.getId());
-                int reset = runMapper.resetHiddenForCreate(run);
-                if (reset == 1) {
-                    log.info("[AgentRunEventService] 复位已隐藏 Run 作为新创建: userId={}, runId={}",
-                            run.getUserId(), run.getId());
-                    return;
-                }
-                throw new DuplicateKeyException("hidden-reset-miss:" + hidden.getId());
-            }
-        }
-        runMapper.insert(run);
     }
 
     private FrozenWorkspaceRestore freezeWorkspaceRestore(

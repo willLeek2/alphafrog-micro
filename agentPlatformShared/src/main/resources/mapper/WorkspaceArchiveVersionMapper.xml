@@ -18,19 +18,22 @@
         <result property="status" column="status"/>
         <result property="terminalStatus" column="terminal_status"/>
         <result property="rejectReason" column="reject_reason"/>
+        <result property="softLimitExceeded" column="soft_limit_exceeded"/>
+        <result property="skippedEntries" column="skipped_entries"/>
         <result property="createdAt" column="created_at"/>
     </resultMap>
 
     <sql id="versionColumns">
         version_id, logical_workspace_id, workspace_id, run_id, user_id, parent_version_id,
         object_key, archive_sha256, archive_size_bytes, file_count, status, terminal_status,
-        reject_reason, created_at
+        reject_reason, soft_limit_exceeded, skipped_entries::text AS skipped_entries, created_at
     </sql>
 
     <select id="findById" resultMap="WorkspaceArchiveVersionMap">
         SELECT <include refid="versionColumns"/>
           FROM alphafrog_sandbox_workspace_version
          WHERE version_id = #{versionId}::uuid
+           AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
     </select>
 
     <select id="findLatestRecoverable" resultMap="WorkspaceArchiveVersionMap">

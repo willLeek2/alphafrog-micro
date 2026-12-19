@@ -56,7 +56,8 @@ public interface WorkspaceArchiveQueryDao {
 
     @Select("SELECT version_id, logical_workspace_id, workspace_id, run_id, user_id, parent_version_id, "
             + "object_key, archive_sha256, archive_size_bytes, file_count, status, terminal_status, "
-            + "reject_reason, created_at FROM alphafrog_sandbox_workspace_version "
+            + "reject_reason, soft_limit_exceeded, skipped_entries::text AS skipped_entries, created_at "
+            + "FROM alphafrog_sandbox_workspace_version "
             + "WHERE logical_workspace_id = #{logicalWorkspaceId}::uuid AND user_id = #{userId} "
             + "ORDER BY created_at DESC, version_id DESC")
     @Results(id = "archiveVersionRow", value = {
@@ -73,6 +74,8 @@ public interface WorkspaceArchiveQueryDao {
             @Result(property = "status", column = "status"),
             @Result(property = "terminalStatus", column = "terminal_status"),
             @Result(property = "rejectReason", column = "reject_reason"),
+            @Result(property = "softLimitExceeded", column = "soft_limit_exceeded"),
+            @Result(property = "skippedEntries", column = "skipped_entries"),
             @Result(property = "createdAt", column = "created_at")
     })
     List<WorkspaceArchiveVersion> selectByLogicalWorkspaceIdAndUser(
@@ -88,7 +91,8 @@ public interface WorkspaceArchiveQueryDao {
 
     @Select("SELECT version_id, logical_workspace_id, workspace_id, run_id, user_id, parent_version_id, "
             + "object_key, archive_sha256, archive_size_bytes, file_count, status, terminal_status, "
-            + "reject_reason, created_at FROM alphafrog_sandbox_workspace_version "
+            + "reject_reason, soft_limit_exceeded, skipped_entries::text AS skipped_entries, created_at "
+            + "FROM alphafrog_sandbox_workspace_version "
             + "WHERE version_id = #{versionId}::uuid")
     @Results(id = "archiveVersionByIdRow", value = {
             @Result(property = "versionId", column = "version_id"),
@@ -104,6 +108,8 @@ public interface WorkspaceArchiveQueryDao {
             @Result(property = "status", column = "status"),
             @Result(property = "terminalStatus", column = "terminal_status"),
             @Result(property = "rejectReason", column = "reject_reason"),
+            @Result(property = "softLimitExceeded", column = "soft_limit_exceeded"),
+            @Result(property = "skippedEntries", column = "skipped_entries"),
             @Result(property = "createdAt", column = "created_at")
     })
     WorkspaceArchiveVersion selectVersionById(@Param("versionId") String versionId);

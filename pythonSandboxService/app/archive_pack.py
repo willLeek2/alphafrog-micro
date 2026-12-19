@@ -222,9 +222,13 @@ def pack_workspace(
     skipped: list[str] = []
     names: list[tuple[Path, str]] = []
     if root.exists():
+        resolved_root = Path(os.path.realpath(str(root)))
         for path, archive_name, reasons in iter_archive_entries(root):
             if reasons:
-                skipped.extend(f"{path.name}:{reason}" for reason in reasons)
+                skipped.extend(
+                    f"{path.relative_to(resolved_root).as_posix()}:{reason}"
+                    for reason in reasons
+                )
                 continue
             names.append((path, archive_name))
             if len(names) > max_entries:
@@ -254,14 +258,14 @@ def pack_workspace(
                                 f"解包后至少 {raw_total} 字节，超过上限 {unpack_max_bytes}"
                             )
                     tar.inodes.clear()
-                    before = len(tar.getmembers())
+                    before = len(tar.members)
                     tar.add(
                         path,
                         arcname=archive_name,
                         recursive=False,
                         filter=_regular_file_filter,
                     )
-                    file_count += len(tar.getmembers()) - before
+                    file_count += len(tar.members) - before
                     if limiter.overflow:
                         break
         if limiter is not None and limiter.overflow:

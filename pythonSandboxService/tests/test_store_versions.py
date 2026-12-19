@@ -232,6 +232,18 @@ class StoreVersionsTest(unittest.TestCase):
             expires_at=None,
             reject_reason="too many files",
         )
+        expired_at = datetime.now(timezone.utc) - timedelta(days=1)
+        expired = self.insert_version(
+            logical_workspace_id=logical,
+            workspace_id=workspace_id,
+            status="READY",
+            expires_at=expired_at,
+        )
+        expired_before = self.conn.execute(
+            "SELECT expires_at FROM alphafrog_sandbox_workspace_version"
+            " WHERE version_id = %s",
+            (expired,),
+        ).fetchone()[0]
         versions.finish_restore(
             self.conn, workspace_id=workspace_id, version_id=ready, retention_days=7
         )
@@ -243,9 +255,15 @@ class StoreVersionsTest(unittest.TestCase):
                 (logical,),
             ).fetchall()
         }
+        expired_after = self.conn.execute(
+            "SELECT expires_at FROM alphafrog_sandbox_workspace_version"
+            " WHERE version_id = %s",
+            (expired,),
+        ).fetchone()[0]
         self.assertIsNotNone(rows[ready])
         self.assertIsNotNone(rows[partial])
         self.assertIsNone(rows[rejected])
+        self.assertEqual(expired_before, expired_after)
 
 
 if __name__ == "__main__":

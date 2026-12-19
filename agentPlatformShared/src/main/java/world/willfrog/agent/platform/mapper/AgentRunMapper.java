@@ -64,7 +64,11 @@ public interface AgentRunMapper {
     /** 最终物理删除只允许已封住的 Run。 */
     int deleteMarkedByIdAndUser(@Param("id") String id, @Param("userId") String userId);
 
-    /** 未成功归档时软隐藏，保留未清理本地工作区原因。 */
+    /**
+     * 未成功归档时软隐藏，保留未清理本地工作区原因。
+     * 同时清空幂等键与请求摘要，并把原幂等键写入 ext.hidden_idempotency_key，
+     * 以便同一幂等键再次创建时插入新行。
+     */
     int hideUnarchived(@Param("id") String id,
                        @Param("userId") String userId,
                        @Param("reason") String reason);
@@ -82,17 +86,6 @@ public interface AgentRunMapper {
      */
     AgentRun findByUserIdempotencyKey(@Param("userId") String userId,
                                       @Param("idempotencyKey") String idempotencyKey);
-
-    /**
-     * 读回同一用户同一幂等键、但已被软隐藏的 Run。创建路径用它复位该行，避免唯一索引冲突。
-     */
-    AgentRun findHiddenByUserIdempotencyKey(@Param("userId") String userId,
-                                           @Param("idempotencyKey") String idempotencyKey);
-
-    /**
-     * 把软隐藏行复位成一次新的创建：清隐藏标记、写回新请求字段。只更新仍处于隐藏态的那一行。
-     */
-    int resetHiddenForCreate(AgentRun run);
 
     AgentRun findByIdAndUserForDeployment(
             @Param("id") String id,
