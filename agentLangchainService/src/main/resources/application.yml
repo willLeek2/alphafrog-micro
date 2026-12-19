@@ -50,7 +50,8 @@ agent:
     export-enabled: ${AF_AGENT_WORKSPACE_EXPORT_ENABLED:false}
     archive-enabled: ${AF_AGENT_WORKSPACE_ARCHIVE_ENABLED:false}
     archive:
-      oss-endpoint: ${AF_OSS_ENDPOINT:}
+      # 默认新加坡内网地址，与知识库、compose 一致。生产北京桶由环境变量切到 oss-cn-beijing-internal.aliyuncs.com。
+      oss-endpoint: ${AF_OSS_ENDPOINT:oss-ap-southeast-1-internal.aliyuncs.com}
       oss-bucket: ${AF_OSS_BUCKET:}
       oss-access-key-id: ${AF_OSS_ACCESS_KEY_ID:}
       oss-access-key-secret: ${AF_OSS_ACCESS_KEY_SECRET:}

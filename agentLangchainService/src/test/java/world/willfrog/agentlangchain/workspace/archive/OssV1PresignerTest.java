@@ -25,6 +25,7 @@ class OssV1PresignerTest {
         assertThat(put).contains("alphafrog-v3-prod");
         assertThat(put).contains(ALLOWED_KEY);
         assertThat(put).contains("Signature=");
+        assertThat(put).contains("-internal.");
 
         String get = WorkspaceArchiveOssSigner.sign(
                 WorkspaceArchiveOssSigner.Permission.GET,
