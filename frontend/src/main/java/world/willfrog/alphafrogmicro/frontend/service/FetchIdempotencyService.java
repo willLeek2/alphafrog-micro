@@ -5,6 +5,7 @@ import com.alibaba.fastjson2.JSONObject;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -63,6 +64,7 @@ public class FetchIdempotencyService {
     private final FetchAdvisoryLockDao advisoryLockDao;
     private final TransactionTemplate transactionTemplate;
 
+    @Autowired
     public FetchIdempotencyService(AdminIdempotencyDao adminIdempotencyDao,
                                    FetchAdvisoryLockDao advisoryLockDao,
                                    PlatformTransactionManager transactionManager) {
