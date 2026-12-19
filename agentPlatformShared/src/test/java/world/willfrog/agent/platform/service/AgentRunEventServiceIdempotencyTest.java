@@ -197,11 +197,26 @@ class AgentRunEventServiceIdempotencyTest {
                 false, "openrouter", 2, false, "{}", DEPLOYMENT_ID, DEPLOYMENT_GENERATION_ID, false, false);
 
         assertThat(creation.created()).isTrue();
-        ArgumentCaptor<AgentRun> captor = ArgumentCaptor.forClass(AgentRun.class);
-        verify(runMapper).insert(captor.capture());
-        assertThat(captor.getValue().getId()).isNotBlank();
-        assertThat(captor.getValue().getId()).isNotEqualTo("r-hidden");
-        assertThat(captor.getValue().getIdempotencyKey()).isEqualTo(KEY);
+        ArgumentCaptor<AgentRun> insertedRun = ArgumentCaptor.forClass(AgentRun.class);
+        verify(runMapper).insert(insertedRun.capture());
+        String newRunId = insertedRun.getValue().getId();
+        assertThat(newRunId).isNotBlank().isNotEqualTo("r-hidden");
+        assertThat(insertedRun.getValue().getIdempotencyKey()).isEqualTo(KEY);
+
+        ArgumentCaptor<AgentRunEvent> insertedEvent = ArgumentCaptor.forClass(AgentRunEvent.class);
+        verify(eventMapper).insert(insertedEvent.capture());
+        assertThat(insertedEvent.getValue().getRunId()).isEqualTo(newRunId);
+
+        ArgumentCaptor<String> messageRunId = ArgumentCaptor.forClass(String.class);
+        verify(messageService).createInitialMessage(messageRunId.capture(), org.mockito.ArgumentMatchers.eq("hello"));
+        assertThat(messageRunId.getValue()).isEqualTo(newRunId);
+
+        org.mockito.ArgumentCaptor<String> ensuredRunId = ArgumentCaptor.forClass(String.class);
+        verify(coordinationStore).ensure(ensuredRunId.capture());
+        assertThat(ensuredRunId.getValue()).isEqualTo(newRunId);
+
+        verify(runMapper, never()).hideUnarchived(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
     }
 
     @Test

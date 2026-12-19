@@ -60,6 +60,11 @@ class AgentRunFamilyMapperBindingTest {
         assertThat(hide.getSql()).contains("hidden_idempotency_key");
         assertThat(hide.getSql()).contains("idempotency_key = NULL");
         assertThat(hide.getSql()).contains("request_digest = NULL");
+        assertThat(hide.getSql()).contains("UPDATE alphafrog_agent_run");
+        assertThat(hide.getSql()).doesNotContain("alphafrog_agent_message");
+        assertThat(hide.getSql()).doesNotContain("alphafrog_agent_run_event");
+        assertThat(hide.getSql()).doesNotContain("alphafrog_sandbox_workspace");
+        assertThat(hide.getSql()).doesNotContain("alphafrog_agent_credit");
         assertThat(configuration.hasStatement(prefix + "findHiddenByUserIdempotencyKey")).isFalse();
         assertThat(configuration.hasStatement(prefix + "resetHiddenForCreate")).isFalse();
 
