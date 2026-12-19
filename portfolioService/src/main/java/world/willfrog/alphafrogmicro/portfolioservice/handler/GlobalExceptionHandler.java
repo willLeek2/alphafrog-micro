@@ -5,6 +5,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
@@ -49,13 +51,25 @@ public class GlobalExceptionHandler {
         return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, DelistedBuyRejectedException.DEFAULT_REASON);
     }
 
-    @ExceptionHandler({MethodArgumentNotValidException.class, ConstraintViolationException.class})
+    @ExceptionHandler({
+            MethodArgumentNotValidException.class,
+            ConstraintViolationException.class,
+            MissingServletRequestParameterException.class
+    })
     public ResponseWrapper<Void> handleValidations(Exception ex) {
         return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "参数格式错误");
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseWrapper<Void> handleUnreadable(HttpMessageNotReadableException ex) {
+        return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "参数格式错误");
+    }
+
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    public ResponseWrapper<Void> handleMissingHeader(MissingRequestHeaderException ex) {
+        if ("X-User-Id".equals(ex.getHeaderName())) {
+            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+        }
         return ResponseWrapper.error(ResponseCode.PARAM_ERROR, "参数格式错误");
     }
 

@@ -44,7 +44,7 @@ class PortfolioMetricsServiceImplTest {
                 BizException.class, () -> service.metrics(9L, "u", "2026-01-05", "2026-09-28"));
 
         assertEquals(ResponseCode.DATA_NOT_FOUND, error.getCode());
-        assertEquals(PortfolioMetricsServiceImpl.NOT_FOUND_MESSAGE, error.getMessage());
+        assertEquals("组合不存在或不属于当前用户", error.getMessage());
         verify(metricCalculationService, never()).firstStepPortfolioMetrics(any(), any());
     }
 
@@ -54,7 +54,7 @@ class PortfolioMetricsServiceImplTest {
                 BizException.class, () -> service.metrics(1L, "u", "2026-09-28", "2026-01-05"));
 
         assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
-        assertEquals(PortfolioMetricsServiceImpl.RANGE_ORDER_MESSAGE, error.getMessage());
+        assertEquals("结束日期不得早于开始日期", error.getMessage());
         verify(portfolioMapper, never()).findByIdAndUser(any(), any());
     }
 
@@ -64,7 +64,7 @@ class PortfolioMetricsServiceImplTest {
                 BizException.class, () -> service.metrics(1L, "u", "20260105", "2026-09-28"));
 
         assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
-        assertEquals(PortfolioMetricsServiceImpl.DATE_FORMAT_MESSAGE, error.getMessage());
+        assertEquals("日期格式应为 yyyy-MM-dd", error.getMessage());
     }
 
     @Test
@@ -73,7 +73,26 @@ class PortfolioMetricsServiceImplTest {
                 BizException.class, () -> service.metrics(1L, "u", " ", "2026-09-28"));
 
         assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
-        assertEquals(PortfolioMetricsServiceImpl.DATE_FORMAT_MESSAGE, error.getMessage());
+        assertEquals("日期格式应为 yyyy-MM-dd", error.getMessage());
+    }
+
+    @Test
+    void trailingCharactersRejected() {
+        BizException error = assertThrows(
+                BizException.class, () -> service.metrics(1L, "u", "2026-01-05xyz", "2026-09-28"));
+
+        assertEquals(ResponseCode.PARAM_ERROR, error.getCode());
+        assertEquals("日期格式应为 yyyy-MM-dd", error.getMessage());
+    }
+
+    @Test
+    void missingUserRejected() {
+        BizException error = assertThrows(
+                BizException.class, () -> service.metrics(1L, " ", "2026-01-05", "2026-09-28"));
+
+        assertEquals(ResponseCode.UNAUTHORIZED, error.getCode());
+        assertEquals("未登录或用户不存在", error.getMessage());
+        verify(portfolioMapper, never()).findByIdAndUser(any(), any());
     }
 
     @Test
@@ -86,7 +105,7 @@ class PortfolioMetricsServiceImplTest {
                 BizException.class, () -> service.metrics(1L, "u", "2026-01-05", "2026-09-28"));
 
         assertEquals(ResponseCode.SERVICE_UNAVAILABLE, error.getCode());
-        assertEquals(PortfolioMetricsServiceImpl.UNAVAILABLE_MESSAGE, error.getMessage());
+        assertEquals("行情服务或计算服务不可用", error.getMessage());
     }
 
     @Test
@@ -100,6 +119,8 @@ class PortfolioMetricsServiceImplTest {
         assertEquals("", response.getCashRatio());
         assertEquals("", response.getDaysSinceLastRebalance());
         assertEquals(6, response.getFieldReasons().size());
-        assertEquals(DefaultMetricCalculationService.NOTE, response.getNote());
+        assertEquals(
+                "最大回撤按每日收盘或净值相对历史峰值计算，有局限。本步尚未接入含现金的每日总资产。",
+                response.getNote());
     }
 }

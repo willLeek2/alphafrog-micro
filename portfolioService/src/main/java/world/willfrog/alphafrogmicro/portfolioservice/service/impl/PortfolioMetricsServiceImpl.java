@@ -1,5 +1,7 @@
 package world.willfrog.alphafrogmicro.portfolioservice.service.impl;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.portfolioservice.calculation.MetricCalculationService;
@@ -20,6 +22,9 @@ public class PortfolioMetricsServiceImpl implements PortfolioMetricsService {
     public static final String RANGE_ORDER_MESSAGE = "结束日期不得早于开始日期";
     public static final String NOT_FOUND_MESSAGE = "组合不存在或不属于当前用户";
     public static final String UNAVAILABLE_MESSAGE = "行情服务或计算服务不可用";
+    public static final String UNAUTHORIZED_MESSAGE = "未登录或用户不存在";
+
+    private static final Logger log = LoggerFactory.getLogger(PortfolioMetricsServiceImpl.class);
 
     private final PortfolioMapper portfolioMapper;
     private final MetricCalculationService metricCalculationService;
@@ -32,6 +37,9 @@ public class PortfolioMetricsServiceImpl implements PortfolioMetricsService {
 
     @Override
     public MetricsResponse metrics(Long portfolioId, String userId, String from, String to) {
+        if (userId == null || userId.isBlank()) {
+            throw new BizException(ResponseCode.UNAUTHORIZED, UNAUTHORIZED_MESSAGE);
+        }
         LocalDate fromDate = parseRequiredDate(from);
         LocalDate toDate = parseRequiredDate(to);
         if (toDate.isBefore(fromDate)) {
@@ -44,6 +52,7 @@ public class PortfolioMetricsServiceImpl implements PortfolioMetricsService {
         try {
             return metricCalculationService.firstStepPortfolioMetrics(fromDate, toDate);
         } catch (MetricServiceUnavailableException ex) {
+            log.warn("Metric calculation unavailable: portfolioId={}", portfolioId, ex);
             throw new BizException(ResponseCode.SERVICE_UNAVAILABLE, UNAVAILABLE_MESSAGE);
         }
     }
@@ -52,12 +61,8 @@ public class PortfolioMetricsServiceImpl implements PortfolioMetricsService {
         if (raw == null || raw.isBlank()) {
             throw new BizException(ResponseCode.PARAM_ERROR, DATE_FORMAT_MESSAGE);
         }
-        String trimmed = raw.trim();
-        if (trimmed.length() < 10) {
-            throw new BizException(ResponseCode.PARAM_ERROR, DATE_FORMAT_MESSAGE);
-        }
         try {
-            return LocalDate.parse(trimmed.substring(0, 10));
+            return LocalDate.parse(raw.trim());
         } catch (DateTimeParseException ex) {
             throw new BizException(ResponseCode.PARAM_ERROR, DATE_FORMAT_MESSAGE);
         }

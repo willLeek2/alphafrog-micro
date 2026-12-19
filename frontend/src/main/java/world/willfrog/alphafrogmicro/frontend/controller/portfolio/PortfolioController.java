@@ -461,8 +461,8 @@ public class PortfolioController {
     @GetMapping("/{id}/metrics")
     public ResponseWrapper<MetricsResponse> metrics(Authentication authentication,
                                                     @PathVariable("id") Long portfolioId,
-                                                    @RequestParam("from") String from,
-                                                    @RequestParam("to") String to) {
+                                                    @RequestParam(value = "from", required = false) String from,
+                                                    @RequestParam(value = "to", required = false) String to) {
         String userId = resolveUserId(authentication);
         if (userId == null) {
             return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
@@ -693,9 +693,9 @@ public class PortfolioController {
                 .cashRatio(nvl(response.getCashRatio()))
                 .positionRatio(nvl(response.getPositionRatio()))
                 .daysSinceLastRebalance(nvl(response.getDaysSinceLastRebalance()))
-                .fromDate(nvl(response.getFrom()))
-                .toDate(nvl(response.getTo()))
-                .note(nvl(response.getNote()))
+                .fromDate(emptyToNull(response.getFrom()))
+                .toDate(emptyToNull(response.getTo()))
+                .note(emptyToNull(response.getNote()))
                 .fieldReasons(new LinkedHashMap<>(response.getFieldReasonsMap()))
                 .build();
     }

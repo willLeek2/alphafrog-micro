@@ -178,10 +178,10 @@ public class PortfolioController {
 
     @GetMapping("/{id}/metrics")
     public ResponseWrapper<MetricsResponse> metrics(
-            @RequestHeader("X-User-Id") String userId,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
             @PathVariable("id") Long portfolioId,
-            @RequestParam("from") String from,
-            @RequestParam("to") String to) {
+            @RequestParam(value = "from", required = false) String from,
+            @RequestParam(value = "to", required = false) String to) {
         return ResponseWrapper.success(portfolioMetricsService.metrics(portfolioId, userId, from, to));
     }
 

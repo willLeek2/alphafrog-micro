@@ -25,7 +25,9 @@ class DefaultMetricCalculationServiceTest {
         assertEquals("", response.getDaysSinceLastRebalance());
         assertEquals("2026-01-05", response.getFromDate());
         assertEquals("2026-09-28", response.getToDate());
-        assertEquals(DefaultMetricCalculationService.NOTE, response.getNote());
+        assertEquals(
+                "最大回撤按每日收盘或净值相对历史峰值计算，有局限。本步尚未接入含现金的每日总资产。",
+                response.getNote());
         assertEquals(
                 List.of(
                         "return_pct",
@@ -35,23 +37,11 @@ class DefaultMetricCalculationServiceTest {
                         "position_ratio",
                         "days_since_last_rebalance"),
                 List.copyOf(response.getFieldReasons().keySet()));
-        assertEquals(
-                DefaultMetricCalculationService.REASON_CASH_AND_HISTORY,
-                response.getFieldReasons().get("return_pct"));
-        assertEquals(
-                DefaultMetricCalculationService.REASON_CASH_AND_HISTORY,
-                response.getFieldReasons().get("volatility"));
-        assertEquals(
-                DefaultMetricCalculationService.REASON_CASH_AND_HISTORY,
-                response.getFieldReasons().get("max_drawdown"));
-        assertEquals(
-                DefaultMetricCalculationService.REASON_LEDGER,
-                response.getFieldReasons().get("cash_ratio"));
-        assertEquals(
-                DefaultMetricCalculationService.REASON_LEDGER,
-                response.getFieldReasons().get("position_ratio"));
-        assertEquals(
-                DefaultMetricCalculationService.REASON_REBALANCE,
-                response.getFieldReasons().get("days_since_last_rebalance"));
+        assertEquals("依赖组合 01 现金账本与历史估值尚未就绪", response.getFieldReasons().get("return_pct"));
+        assertEquals("依赖组合 01 现金账本与历史估值尚未就绪", response.getFieldReasons().get("volatility"));
+        assertEquals("依赖组合 01 现金账本与历史估值尚未就绪", response.getFieldReasons().get("max_drawdown"));
+        assertEquals("依赖组合 01 账本尚未就绪", response.getFieldReasons().get("cash_ratio"));
+        assertEquals("依赖组合 01 账本尚未就绪", response.getFieldReasons().get("position_ratio"));
+        assertEquals("依赖组合 01/02 调仓记录尚未就绪", response.getFieldReasons().get("days_since_last_rebalance"));
     }
 }
