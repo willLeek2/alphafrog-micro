@@ -7,7 +7,7 @@ import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -86,11 +86,21 @@ class CalculationObjectRegistryTest {
         assertEquals(2, response.getSeries().size());
         assertTrue(response.getSeries().get(0).getItems().isEmpty());
         assertTrue(response.getSeries().get(1).getItems().isEmpty());
-        assertEquals("无数据", response.getNoDataReason());
-        assertNull(response.getDataSnapshotId());
+        assertEquals("无数据；数据快照服务尚未接入", response.getNoDataReason());
+        assertEquals("", response.getDataSnapshotId());
         assertEquals("Asia/Shanghai", response.getTimezone());
         assertEquals(AdjustmentBasis.RAW, response.getSeries().get(0).getAdjustmentBasis());
         assertEquals(AdjustmentBasis.CUMULATIVE_ADJUSTED, response.getSeries().get(1).getAdjustmentBasis());
+        assertFalse(response.getSeries().get(0).getHasAvailableTime());
+    }
+
+    @Test
+    void missingTimezoneDefaultsToPortfolioAsiaShanghaiEvenForUsStock() {
+        FetchSeriesResponse response = registry.fetchSeries(validFetch()
+                .objectId("AAPL")
+                .symbolType(SymbolTypes.US_STOCK)
+                .build());
+        assertEquals("Asia/Shanghai", response.getTimezone());
     }
 
     private static FetchSeriesRequest.FetchSeriesRequestBuilder validFetch() {

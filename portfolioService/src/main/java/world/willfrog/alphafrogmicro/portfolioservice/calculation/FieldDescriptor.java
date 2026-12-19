@@ -8,7 +8,7 @@ import lombok.Getter;
  * 字段清单一项：标识、中文名、类型、单位、复权方式、是否有可用时间。
  */
 @Getter
-@Builder
+@Builder(toBuilder = true)
 @EqualsAndHashCode
 public class FieldDescriptor {
     private final String fieldId;

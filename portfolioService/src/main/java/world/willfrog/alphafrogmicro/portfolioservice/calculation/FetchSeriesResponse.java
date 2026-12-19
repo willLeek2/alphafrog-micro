@@ -6,7 +6,7 @@ import lombok.Data;
 import java.util.List;
 
 /**
- * 按决策时点取数响应。未接入数据快照时 {@code dataSnapshotId} 显式为空。
+ * 按决策时点取数响应。未接入数据快照时 {@code dataSnapshotId} 为空字符串，并在 {@code noDataReason} 写明原因。
  */
 @Data
 @Builder

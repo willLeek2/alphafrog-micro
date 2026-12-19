@@ -21,7 +21,7 @@ class MarketInstrumentFieldCatalogTest {
                 "vol", "amount", "adj_factor", "adj_close_cumulative",
                 "unit_nav", "accum_nav", "adj_nav", "ann_date", "ex_date"
         ), fieldIds);
-        assertEquals("1", MarketInstrumentFieldCatalog.PROVIDER_VERSION);
+        assertEquals("2", MarketInstrumentFieldCatalog.PROVIDER_VERSION);
     }
 
     @Test
@@ -34,15 +34,36 @@ class MarketInstrumentFieldCatalogTest {
         DescribeFieldsResponse first = provider.describeFields(request);
         DescribeFieldsResponse second = provider.describeFields(request);
         assertEquals(first.getFields(), second.getFields());
-        assertEquals(MarketInstrumentFieldCatalog.fields(), first.getFields());
+        assertEquals(MarketInstrumentFieldCatalog.fieldsFor(SymbolTypes.STOCK), first.getFields());
         assertEquals(MarketInstrumentFieldCatalog.PROVIDER_VERSION, first.getProviderVersion());
+        assertFalse(first.getFields().stream()
+                .filter(field -> "close".equals(field.getFieldId()))
+                .findFirst()
+                .orElseThrow()
+                .getHasAvailableTime());
+
+        DescribeFieldsResponse etf = provider.describeFields(DescribeFieldsRequest.builder()
+                .objectType(CalculationObjectType.MARKET_INSTRUMENT.name())
+                .symbolType(SymbolTypes.ETF)
+                .build());
+        assertTrue(etf.getFields().stream()
+                .filter(field -> "close".equals(field.getFieldId()))
+                .findFirst()
+                .orElseThrow()
+                .getHasAvailableTime());
+        assertFalse(etf.getFields().stream()
+                .filter(field -> "unit_nav".equals(field.getFieldId()))
+                .findFirst()
+                .orElseThrow()
+                .getHasAvailableTime());
     }
 
     @Test
     void cumulativeAdjustedIsPresentAndAsOfAdjustedIsAbsent() {
         FieldDescriptor constructed = MarketInstrumentFieldCatalog.require("adj_close_cumulative");
         assertEquals(AdjustmentBasis.CUMULATIVE_ADJUSTED, constructed.getAdjustmentBasis());
-        assertEquals("累计复权收盘价", constructed.getDisplayName());
+        assertEquals("累计复权构造收盘价", constructed.getDisplayName());
+        assertEquals(AdjustmentBasis.RAW, MarketInstrumentFieldCatalog.require("adj_nav").getAdjustmentBasis());
         assertEquals(ValueType.DECIMAL, constructed.getValueType());
         assertEquals("CNY", constructed.getUnit());
 

@@ -18,7 +18,7 @@ public class CatalogMarketInstrumentProvider implements CalculationObjectProvide
         return DescribeFieldsResponse.builder()
                 .objectType(request.getObjectType())
                 .providerVersion(MarketInstrumentFieldCatalog.PROVIDER_VERSION)
-                .fields(MarketInstrumentFieldCatalog.fields())
+                .fields(MarketInstrumentFieldCatalog.fieldsFor(request.getSymbolType()))
                 .build();
     }
 
@@ -27,9 +27,13 @@ public class CatalogMarketInstrumentProvider implements CalculationObjectProvide
         CalculationRequestValidator.validateFetch(request);
         String timezone = CalculationRequestValidator.resolveTimezone(
                 request.getTimezone(), request.getSymbolType(), request.getObjectType(), request.getObjectId());
+        List<FieldDescriptor> catalog = MarketInstrumentFieldCatalog.fieldsFor(request.getSymbolType());
         List<FieldSeries> series = new ArrayList<>();
         for (String fieldId : request.getFields()) {
-            FieldDescriptor descriptor = MarketInstrumentFieldCatalog.require(fieldId);
+            FieldDescriptor descriptor = catalog.stream()
+                    .filter(item -> item.getFieldId().equals(fieldId))
+                    .findFirst()
+                    .orElseGet(() -> MarketInstrumentFieldCatalog.require(fieldId));
             series.add(FieldSeries.builder()
                     .fieldId(descriptor.getFieldId())
                     .valueType(descriptor.getValueType())
@@ -44,10 +48,10 @@ public class CatalogMarketInstrumentProvider implements CalculationObjectProvide
                 .objectId(request.getObjectId())
                 .decisionTime(request.getDecisionTime())
                 .timezone(timezone)
-                .dataSnapshotId(null)
+                .dataSnapshotId("")
                 .dataCutoffDate(null)
                 .series(List.copyOf(series))
-                .noDataReason("无数据")
+                .noDataReason("无数据；数据快照服务尚未接入")
                 .build();
     }
 }

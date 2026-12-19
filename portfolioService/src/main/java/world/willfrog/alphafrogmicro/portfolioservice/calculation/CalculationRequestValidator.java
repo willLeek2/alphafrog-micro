@@ -1,7 +1,5 @@
 package world.willfrog.alphafrogmicro.portfolioservice.calculation;
 
-import world.willfrog.alphafrogmicro.portfolioservice.ledger.MarketCalendarPolicy;
-
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
@@ -77,7 +75,8 @@ public final class CalculationRequestValidator {
 
     public static String resolveTimezone(String timezone, String symbolType, String objectType, String objectId) {
         if (timezone == null || timezone.isBlank()) {
-            return MarketCalendarPolicy.zoneOf(symbolType).getId();
+            // 缺省取组合时区。1-1 尚未接入组合对象，先用东八区；不按美股标的改成纽约时区。
+            return "Asia/Shanghai";
         }
         try {
             return ZoneId.of(timezone.trim()).getId();
