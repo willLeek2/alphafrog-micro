@@ -1,15 +1,17 @@
 package world.willfrog.alphafrogmicro.portfolioservice.calculation;
 
-import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
+import java.util.Set;
 
 /**
  * 校验说明字段与按决策时点取数的入参。
  */
 public final class CalculationRequestValidator {
+    private static final Set<String> AVAILABLE_ZONE_IDS = Set.copyOf(ZoneId.getAvailableZoneIds());
+
     private CalculationRequestValidator() {
     }
 
@@ -75,15 +77,19 @@ public final class CalculationRequestValidator {
 
     public static String resolveTimezone(String timezone, String symbolType, String objectType, String objectId) {
         if (timezone == null || timezone.isBlank()) {
-            // 缺省取组合时区。1-1 尚未接入组合对象，先用东八区；不按美股标的改成纽约时区。
+            // 缺省取组合时区。计算对象本版尚未接入组合，先用东八区；不按美股标的改成纽约时区。
             return "Asia/Shanghai";
         }
-        try {
-            return ZoneId.of(timezone.trim()).getId();
-        } catch (DateTimeException ex) {
+        String trimmed = timezone.trim();
+        if (!isIanaTimezone(trimmed)) {
             throw new InvalidCalculationRequestException(
-                    "timezone 非法: " + timezone + "，" + objectHint(objectType, objectId));
+                    "时区无法识别: " + timezone + "，" + objectHint(objectType, objectId));
         }
+        return ZoneId.of(trimmed).getId();
+    }
+
+    public static boolean isIanaTimezone(String timezone) {
+        return timezone != null && AVAILABLE_ZONE_IDS.contains(timezone);
     }
 
     private static void validateOptionalSymbolType(String symbolType, String objectType, String objectId) {

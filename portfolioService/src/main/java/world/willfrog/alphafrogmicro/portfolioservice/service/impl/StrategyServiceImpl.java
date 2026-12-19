@@ -2,8 +2,19 @@ package world.willfrog.alphafrogmicro.portfolioservice.service.impl;
 
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
+import world.willfrog.alphafrogmicro.portfolioservice.backtest.BacktestCreateRequestSupport;
+import world.willfrog.alphafrogmicro.portfolioservice.backtest.StrategyBacktestPublisher;
+import world.willfrog.alphafrogmicro.portfolioservice.backtest.StrategyBacktestRunEvent;
+import world.willfrog.alphafrogmicro.portfolioservice.calculation.DefaultBacktestCostSettings;
+import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInput;
+import world.willfrog.alphafrogmicro.portfolioservice.calculation.FrozenInputCanonicalizer;
 import world.willfrog.alphafrogmicro.portfolioservice.constants.PortfolioConstants;
 import world.willfrog.alphafrogmicro.portfolioservice.domain.*;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.*;
@@ -15,6 +26,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -23,26 +35,45 @@ public class StrategyServiceImpl implements StrategyService {
 
     private static final Set<String> STRATEGY_STATUS_SET = Set.of("active", "archived");
     private static final Set<String> SYMBOL_TYPES = Set.of("stock", "etf", "index", "fund");
+    private static final BigDecimal WEIGHT_SUM_TOLERANCE = new BigDecimal("0.000001");
 
     private final StrategyDefinitionMapper strategyDefinitionMapper;
     private final StrategyTargetMapper strategyTargetMapper;
     private final StrategyBacktestRunMapper strategyBacktestRunMapper;
     private final StrategyNavMapper strategyNavMapper;
     private final PortfolioMapper portfolioMapper;
-    private final world.willfrog.alphafrogmicro.portfolioservice.backtest.StrategyBacktestPublisher backtestPublisher;
+    private final StrategyBacktestPublisher backtestPublisher;
+    private final DefaultBacktestCostSettings costSettings;
+    private final TransactionTemplate publishFailureTransaction;
 
     public StrategyServiceImpl(StrategyDefinitionMapper strategyDefinitionMapper,
                                StrategyTargetMapper strategyTargetMapper,
                                StrategyBacktestRunMapper strategyBacktestRunMapper,
                                StrategyNavMapper strategyNavMapper,
                                PortfolioMapper portfolioMapper,
-                               world.willfrog.alphafrogmicro.portfolioservice.backtest.StrategyBacktestPublisher backtestPublisher) {
+                               StrategyBacktestPublisher backtestPublisher,
+                               DefaultBacktestCostSettings costSettings,
+                               PlatformTransactionManager transactionManager) {
+        this(strategyDefinitionMapper, strategyTargetMapper, strategyBacktestRunMapper, strategyNavMapper,
+                portfolioMapper, backtestPublisher, costSettings, requiresNew(transactionManager));
+    }
+
+    StrategyServiceImpl(StrategyDefinitionMapper strategyDefinitionMapper,
+                        StrategyTargetMapper strategyTargetMapper,
+                        StrategyBacktestRunMapper strategyBacktestRunMapper,
+                        StrategyNavMapper strategyNavMapper,
+                        PortfolioMapper portfolioMapper,
+                        StrategyBacktestPublisher backtestPublisher,
+                        DefaultBacktestCostSettings costSettings,
+                        TransactionTemplate publishFailureTransaction) {
         this.strategyDefinitionMapper = strategyDefinitionMapper;
         this.strategyTargetMapper = strategyTargetMapper;
         this.strategyBacktestRunMapper = strategyBacktestRunMapper;
         this.strategyNavMapper = strategyNavMapper;
         this.portfolioMapper = portfolioMapper;
         this.backtestPublisher = backtestPublisher;
+        this.costSettings = costSettings;
+        this.publishFailureTransaction = publishFailureTransaction;
     }
 
     @Override
@@ -236,33 +267,75 @@ public class StrategyServiceImpl implements StrategyService {
             throw new BizException(ResponseCode.DATA_NOT_FOUND, "策略不存在或已归档");
         }
 
+        LocalDate startDate = request.getStartDate();
+        LocalDate endDate = request.getEndDate();
+        if (startDate == null || endDate == null || endDate.isBefore(startDate)) {
+            throw new BizException(ResponseCode.PARAM_ERROR, BacktestCreateRequestSupport.PARAM_FORMAT);
+        }
+        OffsetDateTime decisionTime = BacktestCreateRequestSupport.parseDecisionTime(request.getDecisionTime());
+
+        PortfolioPo portfolio = portfolioMapper.findByIdAndUser(strategy.getPortfolioId(), userId);
+        String timezone = BacktestCreateRequestSupport.resolveCreateTimezone(
+                request.getTimezone(),
+                portfolio == null ? null : portfolio.getTimezone());
+        OffsetDateTime decisionAt = BacktestCreateRequestSupport.convertToTimezone(decisionTime, timezone);
+
+        String paramsJson = request.getParamsJson();
+        if (paramsJson != null && paramsJson.length() > 8000) {
+            throw new BizException(ResponseCode.PARAM_ERROR, BacktestCreateRequestSupport.PARAM_FORMAT);
+        }
+        BacktestCreateRequestSupport.MergedCosts merged =
+                BacktestCreateRequestSupport.mergeCosts(paramsJson, costSettings);
+
+        BigDecimal capitalBase = strategy.getCapitalBase() == null ? BigDecimal.ZERO : strategy.getCapitalBase();
+        if (capitalBase.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "请先在组合里设置资金");
+        }
+
+        List<StrategyTargetPo> targets = strategyTargetMapper.listByStrategy(strategyId, userId);
+        validateCreateTargets(targets);
+
+        FrozenInput frozenInput = new FrozenInput(
+                merged.costs(),
+                "",
+                "",
+                decisionAt,
+                capitalBase,
+                "",
+                merged.priceChoice(),
+                new FrozenInput.FrozenRange(startDate.toString(), endDate.toString()),
+                List.of(),
+                "DISCIPLINE",
+                toFrozenTargets(targets),
+                timezone
+        );
+        String frozenJson = FrozenInputCanonicalizer.canonicalize(frozenInput);
+        String inputVersion = FrozenInputCanonicalizer.sha256Hex(frozenJson);
+        String liveCostsJson = FrozenInputCanonicalizer.canonicalizeLiveCosts(merged.costs(), merged.priceChoice());
+
         OffsetDateTime now = OffsetDateTime.now();
-        // 写入回测任务（pending），随后由 RabbitMQ 消费端执行回测
         StrategyBacktestRunPo run = new StrategyBacktestRunPo();
         run.setStrategyId(strategyId);
         run.setUserId(userId);
         run.setRunTime(now);
-        run.setStartDate(request.getStartDate());
-        run.setEndDate(request.getEndDate());
-        run.setParamsJson(defaultJson(request.getParamsJson()));
+        run.setStartDate(startDate);
+        run.setEndDate(endDate);
+        run.setParamsJson(liveCostsJson);
         run.setStatus("pending");
         run.setQueuedAt(now);
         run.setExtJson("{}");
+        run.setDecisionAt(decisionAt);
+        run.setDecisionTimezone(timezone);
+        run.setEngineVersion("");
+        run.setDataSnapshotId("");
+        run.setDataCutoffAt(null);
+        run.setInputVersion(inputVersion);
+        run.setResultHash("");
+        run.setAttemptNo(0);
+        run.setFrozenInputJson(frozenJson);
         strategyBacktestRunMapper.insert(run);
-        try {
-            // 发布回测事件，失败则将任务标记为 failed
-            backtestPublisher.publish(
-                    new world.willfrog.alphafrogmicro.portfolioservice.backtest.StrategyBacktestRunEvent(
-                            run.getId(),
-                            strategyId,
-                            userId
-                    )
-            );
-        } catch (Exception e) {
-            String message = StringUtils.abbreviate(e.getMessage(), 500);
-            strategyBacktestRunMapper.markFinished(run.getId(), userId, "failed", OffsetDateTime.now(), message);
-        }
 
+        publishAfterCommit(run, strategyId, userId);
         return toRunResponse(run);
     }
 
@@ -429,7 +502,91 @@ public class StrategyServiceImpl implements StrategyService {
                 .startDate(po.getStartDate())
                 .endDate(po.getEndDate())
                 .status(po.getStatus())
+                .decisionAt(po.getDecisionAt())
+                .decisionTimezone(po.getDecisionTimezone())
+                .engineVersion(po.getEngineVersion())
+                .dataSnapshotId(po.getDataSnapshotId())
+                .dataCutoffAt(po.getDataCutoffAt())
+                .inputVersion(po.getInputVersion())
+                .attemptNo(po.getAttemptNo())
+                .resultHash(po.getResultHash())
                 .build();
+    }
+
+    private void validateCreateTargets(List<StrategyTargetPo> targets) {
+        if (targets == null || targets.isEmpty()) {
+            throw new BizException(ResponseCode.BUSINESS_ERROR, "目标比例未配置");
+        }
+        for (StrategyTargetPo target : targets) {
+            String symbol = target.getSymbol();
+            if (symbol != null && symbol.endsWith(".BJ")) {
+                throw new BizException(ResponseCode.BUSINESS_ERROR, "北交所标的不纳入本版交易");
+            }
+        }
+        for (StrategyTargetPo target : targets) {
+            if ("index".equals(target.getSymbolType())) {
+                throw new BizException(ResponseCode.BUSINESS_ERROR, "指数只作指标输入，不能下单");
+            }
+        }
+        Set<String> seen = new HashSet<>();
+        for (StrategyTargetPo target : targets) {
+            String key = String.valueOf(target.getSymbol()) + '\0' + target.getSymbolType();
+            if (!seen.add(key)) {
+                throw new BizException(ResponseCode.PARAM_ERROR, "目标或规则名次重复");
+            }
+        }
+        BigDecimal sum = BigDecimal.ZERO;
+        for (StrategyTargetPo target : targets) {
+            BigDecimal weight = target.getTargetWeight() == null ? BigDecimal.ZERO : target.getTargetWeight();
+            sum = sum.add(weight);
+        }
+        if (sum.subtract(BigDecimal.ONE).abs().compareTo(WEIGHT_SUM_TOLERANCE) > 0) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "目标比例之和必须为 1");
+        }
+    }
+
+    private static List<FrozenInput.FrozenTarget> toFrozenTargets(List<StrategyTargetPo> targets) {
+        List<FrozenInput.FrozenTarget> frozen = new ArrayList<>(targets.size());
+        for (StrategyTargetPo target : targets) {
+            frozen.add(new FrozenInput.FrozenTarget(
+                    target.getSymbol(),
+                    target.getSymbolType(),
+                    target.getTargetWeight()
+            ));
+        }
+        return frozen;
+    }
+
+    private void publishAfterCommit(StrategyBacktestRunPo run, Long strategyId, String userId) {
+        Runnable publish = () -> {
+            try {
+                backtestPublisher.publish(new StrategyBacktestRunEvent(run.getId(), strategyId, userId));
+            } catch (Exception e) {
+                String message = StringUtils.abbreviate(e.getMessage(), 500);
+                publishFailureTransaction.execute(status -> {
+                    strategyBacktestRunMapper.markFinished(
+                            run.getId(), userId, "failed", OffsetDateTime.now(), message);
+                    return null;
+                });
+                run.setStatus("failed");
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    publish.run();
+                }
+            });
+        } else {
+            publish.run();
+        }
+    }
+
+    private static TransactionTemplate requiresNew(PlatformTransactionManager transactionManager) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return template;
     }
 
     private StrategyNavResponse toNavResponse(StrategyNavPo po) {

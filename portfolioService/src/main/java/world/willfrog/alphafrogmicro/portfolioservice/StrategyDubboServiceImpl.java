@@ -1,6 +1,8 @@
 package world.willfrog.alphafrogmicro.portfolioservice;
 
 import org.apache.dubbo.config.annotation.DubboService;
+import org.apache.dubbo.rpc.RpcException;
+import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
 import world.willfrog.alphafrogmicro.portfolio.idl.*;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.PageResult;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyBacktestRunResponse;
@@ -8,11 +10,13 @@ import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyNavResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetResponse;
 import world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetUpsertItem;
+import world.willfrog.alphafrogmicro.portfolioservice.exception.BizException;
 import world.willfrog.alphafrogmicro.portfolioservice.service.StrategyService;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 
 /**
@@ -29,123 +33,147 @@ public class StrategyDubboServiceImpl extends DubboStrategyDubboServiceTriple.St
 
     @Override
     public StrategyMessage createStrategy(StrategyCreateRequest request) {
-        world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyCreateRequest dto =
-                new world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyCreateRequest();
-        dto.setName(request.getName());
-        dto.setDescription(request.getDescription());
-        dto.setRuleJson(request.getRuleJson());
-        dto.setRebalanceRule(request.getRebalanceRule());
-        dto.setCapitalBase(toDecimal(request.getCapitalBase()));
-        dto.setStartDate(parseDate(request.getStartDate()));
-        dto.setEndDate(parseDate(request.getEndDate()));
-        dto.setBaseCurrency(request.getBaseCurrency());
-        dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
-        return toStrategyMessage(strategyService.create(request.getUserId(), dto));
+        return call(() -> {
+            world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyCreateRequest dto =
+                    new world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyCreateRequest();
+            dto.setName(request.getName());
+            dto.setDescription(request.getDescription());
+            dto.setRuleJson(request.getRuleJson());
+            dto.setRebalanceRule(request.getRebalanceRule());
+            dto.setCapitalBase(toDecimal(request.getCapitalBase()));
+            dto.setStartDate(parseDate(request.getStartDate()));
+            dto.setEndDate(parseDate(request.getEndDate()));
+            dto.setBaseCurrency(request.getBaseCurrency());
+            dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
+            return toStrategyMessage(strategyService.create(request.getUserId(), dto));
+        });
     }
 
     @Override
     public StrategyMessage updateStrategy(StrategyUpdateRequest request) {
-        world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyUpdateRequest dto =
-                new world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyUpdateRequest();
-        dto.setName(request.getName());
-        dto.setDescription(request.getDescription());
-        dto.setRuleJson(request.getRuleJson());
-        dto.setRebalanceRule(request.getRebalanceRule());
-        dto.setCapitalBase(toDecimal(request.getCapitalBase()));
-        dto.setStartDate(parseDate(request.getStartDate()));
-        dto.setEndDate(parseDate(request.getEndDate()));
-        dto.setStatus(request.getStatus());
-        dto.setBaseCurrency(request.getBaseCurrency());
-        dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
-        return toStrategyMessage(strategyService.update(request.getId(), request.getUserId(), dto));
+        return call(() -> {
+            world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyUpdateRequest dto =
+                    new world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyUpdateRequest();
+            dto.setName(request.getName());
+            dto.setDescription(request.getDescription());
+            dto.setRuleJson(request.getRuleJson());
+            dto.setRebalanceRule(request.getRebalanceRule());
+            dto.setCapitalBase(toDecimal(request.getCapitalBase()));
+            dto.setStartDate(parseDate(request.getStartDate()));
+            dto.setEndDate(parseDate(request.getEndDate()));
+            dto.setStatus(request.getStatus());
+            dto.setBaseCurrency(request.getBaseCurrency());
+            dto.setBenchmarkSymbol(request.getBenchmarkSymbol());
+            return toStrategyMessage(strategyService.update(request.getId(), request.getUserId(), dto));
+        });
     }
 
     @Override
     public PortfolioEmpty archiveStrategy(StrategyArchiveRequest request) {
-        strategyService.archive(request.getId(), request.getUserId());
-        return PortfolioEmpty.newBuilder().build();
+        return call(() -> {
+            strategyService.archive(request.getId(), request.getUserId());
+            return PortfolioEmpty.newBuilder().build();
+        });
     }
 
     @Override
     public StrategyMessage getStrategy(StrategyGetRequest request) {
-        return toStrategyMessage(strategyService.getById(request.getId(), request.getUserId()));
+        return call(() -> toStrategyMessage(strategyService.getById(request.getId(), request.getUserId())));
     }
 
     @Override
     public StrategyListResponse listStrategy(StrategyListRequest request) {
-        PageResult<StrategyResponse> page = strategyService.list(
-                request.getUserId(),
-                request.getStatus(),
-                request.getKeyword(),
-                request.getPage(),
-                request.getSize()
-        );
-        StrategyListResponse.Builder b = StrategyListResponse.newBuilder()
-                .setTotal(page.getTotal())
-                .setPage(page.getPage())
-                .setSize(page.getSize());
-        page.getItems().forEach(item -> b.addItems(toStrategyMessage(item)));
-        return b.build();
+        return call(() -> {
+            PageResult<StrategyResponse> page = strategyService.list(
+                    request.getUserId(),
+                    request.getStatus(),
+                    request.getKeyword(),
+                    request.getPage(),
+                    request.getSize()
+            );
+            StrategyListResponse.Builder b = StrategyListResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            page.getItems().forEach(item -> b.addItems(toStrategyMessage(item)));
+            return b.build();
+        });
     }
 
     @Override
     public StrategyTargetListResponse targetsBulkUpsert(StrategyTargetUpsertRequest request) {
-        world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetUpsertRequest dto =
-                new world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetUpsertRequest();
-        dto.setItems(request.getItemsList().stream().map(this::toTargetItem).toList());
-        List<StrategyTargetResponse> list = strategyService.upsertTargets(request.getStrategyId(), request.getUserId(), dto);
-        return toTargetListResponse(list);
+        return call(() -> {
+            world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetUpsertRequest dto =
+                    new world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyTargetUpsertRequest();
+            dto.setItems(request.getItemsList().stream().map(this::toTargetItem).toList());
+            List<StrategyTargetResponse> list =
+                    strategyService.upsertTargets(request.getStrategyId(), request.getUserId(), dto);
+            return toTargetListResponse(list);
+        });
     }
 
     @Override
     public StrategyTargetListResponse targetsList(StrategyTargetListRequest request) {
-        return toTargetListResponse(strategyService.listTargets(request.getStrategyId(), request.getUserId()));
+        return call(() -> toTargetListResponse(
+                strategyService.listTargets(request.getStrategyId(), request.getUserId())));
     }
 
     @Override
     public StrategyBacktestRunMessage backtestRunCreate(StrategyBacktestRunCreateRequest request) {
-        world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyBacktestRunCreateRequest dto =
-                new world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyBacktestRunCreateRequest();
-        dto.setStartDate(parseDate(request.getStartDate()));
-        dto.setEndDate(parseDate(request.getEndDate()));
-        dto.setParamsJson(request.getParamsJson());
-        return toRunMessage(strategyService.createBacktestRun(request.getStrategyId(), request.getUserId(), dto));
+        return call(() -> {
+            String paramsJson = request.getParamsJson();
+            if (paramsJson != null && paramsJson.length() > 8000) {
+                throw new BizException(ResponseCode.PARAM_ERROR, "参数格式错误");
+            }
+            world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyBacktestRunCreateRequest dto =
+                    new world.willfrog.alphafrogmicro.portfolioservice.dto.StrategyBacktestRunCreateRequest();
+            dto.setStartDate(parseDate(request.getStartDate()));
+            dto.setEndDate(parseDate(request.getEndDate()));
+            dto.setParamsJson(paramsJson);
+            dto.setDecisionTime(request.getDecisionTime());
+            dto.setTimezone(request.getTimezone());
+            return toRunMessage(strategyService.createBacktestRun(request.getStrategyId(), request.getUserId(), dto));
+        });
     }
 
     @Override
     public StrategyBacktestRunListResponse backtestRunList(StrategyBacktestRunListRequest request) {
-        PageResult<StrategyBacktestRunResponse> page = strategyService.listBacktestRuns(
-                request.getStrategyId(),
-                request.getUserId(),
-                request.getStatus(),
-                request.getPage(),
-                request.getSize()
-        );
-        StrategyBacktestRunListResponse.Builder b = StrategyBacktestRunListResponse.newBuilder()
-                .setTotal(page.getTotal())
-                .setPage(page.getPage())
-                .setSize(page.getSize());
-        page.getItems().forEach(item -> b.addItems(toRunMessage(item)));
-        return b.build();
+        return call(() -> {
+            PageResult<StrategyBacktestRunResponse> page = strategyService.listBacktestRuns(
+                    request.getStrategyId(),
+                    request.getUserId(),
+                    request.getStatus(),
+                    request.getPage(),
+                    request.getSize()
+            );
+            StrategyBacktestRunListResponse.Builder b = StrategyBacktestRunListResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            page.getItems().forEach(item -> b.addItems(toRunMessage(item)));
+            return b.build();
+        });
     }
 
     @Override
     public StrategyNavListResponse navList(StrategyNavListRequest request) {
-        PageResult<StrategyNavResponse> page = strategyService.listNav(
-                request.getStrategyId(),
-                request.getRunId(),
-                request.getUserId(),
-                parseDate(request.getFrom()),
-                parseDate(request.getTo()),
-                request.getPage(),
-                request.getSize()
-        );
-        StrategyNavListResponse.Builder b = StrategyNavListResponse.newBuilder()
-                .setTotal(page.getTotal())
-                .setPage(page.getPage())
-                .setSize(page.getSize());
-        page.getItems().forEach(item -> b.addItems(toNavMessage(item)));
-        return b.build();
+        return call(() -> {
+            PageResult<StrategyNavResponse> page = strategyService.listNav(
+                    request.getStrategyId(),
+                    request.getRunId(),
+                    request.getUserId(),
+                    parseDate(request.getFrom()),
+                    parseDate(request.getTo()),
+                    request.getPage(),
+                    request.getSize()
+            );
+            StrategyNavListResponse.Builder b = StrategyNavListResponse.newBuilder()
+                    .setTotal(page.getTotal())
+                    .setPage(page.getPage())
+                    .setSize(page.getSize());
+            page.getItems().forEach(item -> b.addItems(toNavMessage(item)));
+            return b.build();
+        });
     }
 
     private StrategyMessage toStrategyMessage(StrategyResponse resp) {
@@ -203,6 +231,14 @@ public class StrategyDubboServiceImpl extends DubboStrategyDubboServiceTriple.St
                 .setStartDate(toStr(resp.getStartDate()))
                 .setEndDate(toStr(resp.getEndDate()))
                 .setStatus(nvl(resp.getStatus()))
+                .setDecisionAt(toStr(resp.getDecisionAt()))
+                .setDecisionTimezone(nvl(resp.getDecisionTimezone()))
+                .setEngineVersion(nvl(resp.getEngineVersion()))
+                .setDataSnapshotId(nvl(resp.getDataSnapshotId()))
+                .setDataCutoffAt(toStr(resp.getDataCutoffAt()))
+                .setInputVersion(nvl(resp.getInputVersion()))
+                .setAttemptNo(resp.getAttemptNo() == null ? 0 : resp.getAttemptNo())
+                .setResultHash(nvl(resp.getResultHash()))
                 .build();
     }
 
@@ -241,7 +277,11 @@ public class StrategyDubboServiceImpl extends DubboStrategyDubboServiceTriple.St
         if (s == null || s.isBlank()) {
             return null;
         }
-        return LocalDate.parse(s);
+        try {
+            return LocalDate.parse(s);
+        } catch (DateTimeParseException ex) {
+            throw new BizException(ResponseCode.PARAM_ERROR, "参数格式错误");
+        }
     }
 
     private String nvl(String s) {
@@ -250,5 +290,14 @@ public class StrategyDubboServiceImpl extends DubboStrategyDubboServiceTriple.St
 
     private long nvl(Long v) {
         return v == null ? 0L : v;
+    }
+
+    private <T> T call(java.util.function.Supplier<T> action) {
+        try {
+            return action.get();
+        } catch (BizException ex) {
+            throw new RpcException(RpcException.BIZ_EXCEPTION,
+                    PortfolioRpcMarkers.formatBizPayload(ex.getCode().getCode(), ex.getMessage()));
+        }
     }
 }

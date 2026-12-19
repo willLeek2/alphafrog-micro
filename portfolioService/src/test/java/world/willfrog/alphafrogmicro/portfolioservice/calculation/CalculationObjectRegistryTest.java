@@ -118,7 +118,27 @@ class CalculationObjectRegistryTest {
                 InvalidCalculationRequestException.class,
                 () -> registry.fetchSeries(validFetch().timezone("Not/AZone").build()));
         assertEquals(ResponseCode.PARAM_ERROR, ex.getResponseCode());
-        assertTrue(ex.getMessage().contains("timezone 非法"));
+        assertTrue(ex.getMessage().contains("时区无法识别"));
+        assertTrue(ex.getMessage().contains(EXAMPLE_OBJECT_ID));
+    }
+
+    @Test
+    void offsetTimezoneRejected() {
+        InvalidCalculationRequestException ex = assertThrows(
+                InvalidCalculationRequestException.class,
+                () -> registry.fetchSeries(validFetch().timezone("+08:00").build()));
+        assertEquals(ResponseCode.PARAM_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("时区无法识别"));
+        assertTrue(ex.getMessage().contains(EXAMPLE_OBJECT_ID));
+    }
+
+    @Test
+    void gmtOffsetTimezoneRejected() {
+        InvalidCalculationRequestException ex = assertThrows(
+                InvalidCalculationRequestException.class,
+                () -> registry.fetchSeries(validFetch().timezone("GMT+8").build()));
+        assertEquals(ResponseCode.PARAM_ERROR, ex.getResponseCode());
+        assertTrue(ex.getMessage().contains("时区无法识别"));
         assertTrue(ex.getMessage().contains(EXAMPLE_OBJECT_ID));
     }
 

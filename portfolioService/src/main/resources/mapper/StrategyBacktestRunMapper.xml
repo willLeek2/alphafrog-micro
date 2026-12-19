@@ -34,10 +34,14 @@
     <insert id="insert" parameterType="world.willfrog.alphafrogmicro.portfolioservice.domain.StrategyBacktestRunPo"
             useGeneratedKeys="true" keyProperty="id" keyColumn="id">
         INSERT INTO alphafrog_strategy_backtest_run
-        (strategy_id, user_id, run_time, start_date, end_date, params_json, status, queued_at, ext)
+        (strategy_id, user_id, run_time, start_date, end_date, params_json, status, queued_at, ext,
+         decision_at, decision_timezone, engine_version, data_snapshot_id, data_cutoff_at,
+         input_version, result_hash, attempt_no, frozen_input_json)
         VALUES
         (#{strategyId}, #{userId}, #{runTime}, #{startDate}, #{endDate},
-         CAST(#{paramsJson} AS jsonb), #{status}, #{queuedAt}, CAST(#{extJson} AS jsonb))
+         CAST(#{paramsJson} AS jsonb), #{status}, #{queuedAt}, CAST(#{extJson} AS jsonb),
+         #{decisionAt}, #{decisionTimezone}, #{engineVersion}, #{dataSnapshotId}, #{dataCutoffAt},
+         #{inputVersion}, #{resultHash}, #{attemptNo}, #{frozenInputJson})
     </insert>
 
     <select id="findByIdAndUser" resultMap="StrategyBacktestRunResultMap">

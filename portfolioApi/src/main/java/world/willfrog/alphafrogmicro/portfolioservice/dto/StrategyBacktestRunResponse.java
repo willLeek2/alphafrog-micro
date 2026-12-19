@@ -15,4 +15,12 @@ public class StrategyBacktestRunResponse {
     private LocalDate startDate;
     private LocalDate endDate;
     private String status;
+    private OffsetDateTime decisionAt;
+    private String decisionTimezone;
+    private String engineVersion;
+    private String dataSnapshotId;
+    private OffsetDateTime dataCutoffAt;
+    private String inputVersion;
+    private Integer attemptNo;
+    private String resultHash;
 }

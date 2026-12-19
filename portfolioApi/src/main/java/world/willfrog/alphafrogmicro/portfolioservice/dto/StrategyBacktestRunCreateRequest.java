@@ -12,4 +12,7 @@ public class StrategyBacktestRunCreateRequest {
 
     @Size(max = 8000)
     private String paramsJson;
+
+    private String decisionTime;
+    private String timezone;
 }

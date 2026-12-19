@@ -301,6 +301,14 @@ message StrategyBacktestRunMessage {
   string start_date = 4;
   string end_date = 5;
   string status = 6;
+  string decision_at = 7;
+  string decision_timezone = 8;
+  string engine_version = 9;
+  string data_snapshot_id = 10;
+  string data_cutoff_at = 11;
+  string input_version = 12;
+  int32 attempt_no = 13;
+  string result_hash = 14;
 }
 
 message StrategyBacktestRunCreateRequest {
@@ -309,6 +317,8 @@ message StrategyBacktestRunCreateRequest {
   string start_date = 3;
   string end_date = 4;
   string params_json = 5;
+  string decision_time = 6;
+  string timezone = 7;
 }
 
 message StrategyBacktestRunListRequest {
