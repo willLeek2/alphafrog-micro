@@ -149,6 +149,24 @@ public class DomesticListedAssetServiceCompatImplTest {
     }
 
     @Test
+    public void searchListedAssets_stockBranch_mapsRowDelistWithoutDedicatedQuery() {
+        service = newService();
+        StockInfo listed = stockInfo();
+        listed.setDelistDate(20200101L);
+        when(stockQueryService.searchStockInfoByName("平安", 20))
+                .thenReturn(new ArrayList<>(List.of(listed)));
+
+        ListedAssetSearchResponse response = service.searchListedAssets(ListedAssetSearchRequest.newBuilder()
+                .setQuery("平安")
+                .addAssetTypes("stock")
+                .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals(20200101L, response.getItems(0).getDelistDate());
+        verify(stockQueryService, never()).getEarliestPositiveDelistDate(anyString());
+    }
+
+    @Test
     public void searchListedAssets_stockFillsLimit_etfBranchDoesNotAppend() {
         service = newService();
         List<StockInfo> stocks = new ArrayList<>();

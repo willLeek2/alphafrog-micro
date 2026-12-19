@@ -291,10 +291,11 @@ public class DomesticListedAssetServiceCompatImpl extends DomesticListedAssetSer
         setStringIfPresent(item::setIndustry, stock.getIndustry());
         setStringIfPresent(item::setListStatus, stock.getListStatus());
         setLongIfPresent(item::setListDate, stock.getListDate());
-        if (loadDedicatedDelist) {
-            setLongIfPresent(item::setDelistDate, AvailabilityCutoff.positiveDedicated(
-                    stockQueryService.getEarliestPositiveDelistDate(stock.getTsCode())));
-        }
+        Long delistDate = loadDedicatedDelist
+                ? AvailabilityCutoff.positiveDedicated(
+                        stockQueryService.getEarliestPositiveDelistDate(stock.getTsCode()))
+                : AvailabilityCutoff.positiveDedicated(stock.getDelistDate());
+        setLongIfPresent(item::setDelistDate, delistDate);
         return item.build();
     }
 

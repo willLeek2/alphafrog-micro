@@ -49,6 +49,7 @@ import world.willfrog.alphafrogmicro.market.persistence.pojo.onexchange.us.UsSto
 import world.willfrog.alphafrogmicro.market.persistence.tiingo.MarketDateMillis;
 
 import java.sql.SQLException;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -340,6 +341,29 @@ public class OnExchangeAssetCoreServiceImplTest {
         assertEquals("510300.SH", response.getItems(1).getTsCode());
         verify(usStockInfoDao, never()).searchByKeyword(anyString(), anyInt(), anyInt());
         verify(usStockInfoDao, never()).getByTsCode(anyString());
+    }
+
+    @Test
+    public void searchAssets_cnDatabaseSearch_mapsRowDelistWithoutDedicatedQuery() {
+        service = newService();
+        StockInfo listed = stockInfo();
+        listed.setDelistDate(20200101L);
+        StockInfo omitted = stockInfo();
+        omitted.setTsCode("000002.SZ");
+        omitted.setDelistDate(0L);
+        when(stockQueryService.searchStocks("平安", 20))
+                .thenReturn(new ArrayList<>(List.of(listed, omitted)));
+
+        SearchAssetsResponse response = service.searchAssets(SearchAssetsRequest.newBuilder()
+                .setQuery("平安")
+                .setMarketScope("cn")
+                .addAssetTypes("stock")
+                .build());
+
+        assertEquals(2, response.getItemsCount());
+        assertEquals(20200101L, response.getItems(0).getDelistDate());
+        assertFalse(response.getItems(1).hasDelistDate());
+        verify(stockQueryService, never()).getEarliestPositiveDelistDate(anyString());
     }
 
     @Test
@@ -705,6 +729,7 @@ public class OnExchangeAssetCoreServiceImplTest {
         winterRow.setHigh(7.2);
         winterRow.setLow(7.0);
         winterRow.setClose(7.15);
+        winterRow.setCreatedAt(Instant.parse("2026-01-05T07:00:00Z"));
         FxDaily summerRow = new FxDaily();
         summerRow.setTsCode("USDCNY.FX");
         summerRow.setTradeDate(summer);
@@ -724,6 +749,33 @@ public class OnExchangeAssetCoreServiceImplTest {
         assertEquals(winterMillis, response.getItems(0).getTradeDate());
         assertEquals(summerMillis, response.getItems(1).getTradeDate());
         assertEquals(7.15, response.getItems(0).getClose(), 0.000001);
+        assertEquals("2026-01-05T15:00:00+08:00", response.getItems(0).getCreatedAt());
+        assertEquals("", response.getItems(1).getCreatedAt());
+    }
+
+    @Test
+    public void getAssetDaily_crypto_mapsCreatedAt() {
+        service = newService();
+        LocalDate day = LocalDate.of(2026, 3, 8);
+        long millis = MarketDateMillis.toUtcEpochMilli(day);
+        CryptoDaily row = new CryptoDaily();
+        row.setTsCode("BTCUSD.CRYPTO");
+        row.setTradeDate(day);
+        row.setClose(68000.0);
+        row.setCreatedAt(Instant.parse("2026-01-05T07:00:00Z"));
+        when(cryptoDailyDao.getByTsCodeAndDateRange("BTCUSD.CRYPTO", day, day))
+                .thenReturn(new ArrayList<>(List.of(row)));
+
+        GetAssetDailyResponse response = service.getAssetDaily(GetAssetDailyRequest.newBuilder()
+                .setTsCode("BTCUSD.CRYPTO")
+                .setAssetType("crypto")
+                .setStartDate(millis)
+                .setEndDate(millis)
+                .build());
+
+        assertEquals(1, response.getItemsCount());
+        assertEquals("crypto", response.getItems(0).getAssetType());
+        assertEquals("2026-01-05T15:00:00+08:00", response.getItems(0).getCreatedAt());
     }
 
     @Test

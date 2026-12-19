@@ -708,10 +708,11 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         setStringIfPresent(item::setCurrType, stock.getCurrType());
         setStringIfPresent(item::setListStatus, stock.getListStatus());
         setLongIfPresent(item::setListDate, stock.getListDate());
-        if (loadDedicatedDelist) {
-            setLongIfPresent(item::setDelistDate, AvailabilityCutoff.positiveDedicated(
-                    stockQueryService.getEarliestPositiveDelistDate(stock.getTsCode())));
-        }
+        Long delistDate = loadDedicatedDelist
+                ? AvailabilityCutoff.positiveDedicated(
+                        stockQueryService.getEarliestPositiveDelistDate(stock.getTsCode()))
+                : AvailabilityCutoff.positiveDedicated(stock.getDelistDate());
+        setLongIfPresent(item::setDelistDate, delistDate);
         setStringIfPresent(item::setIsHs, stock.getIsHs());
         setStringIfPresent(item::setActName, stock.getActName());
         setStringIfPresent(item::setActEntType, stock.getActEntType());
@@ -891,6 +892,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         boolean hasOhlc = row.getOpen() != null && row.getHigh() != null
                 && row.getLow() != null && row.getClose() != null;
         item.setHasOhlc(hasOhlc);
+        item.setCreatedAt(AvailabilityCutoff.formatInstant(row.getCreatedAt()));
         return item.build();
     }
 
@@ -907,6 +909,7 @@ public class OnExchangeAssetCoreServiceImpl extends OnExchangeAssetCoreServiceIm
         boolean hasOhlc = row.getOpen() != null && row.getHigh() != null
                 && row.getLow() != null && row.getClose() != null;
         item.setHasOhlc(hasOhlc);
+        item.setCreatedAt(AvailabilityCutoff.formatInstant(row.getCreatedAt()));
         return item.build();
     }
 

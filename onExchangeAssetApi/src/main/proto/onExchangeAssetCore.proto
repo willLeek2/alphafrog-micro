@@ -44,7 +44,7 @@ message AssetInfoItem {
   string listStatus = 13;
   optional int64 listDate = 14;
   // 缺省表示未退市。库里为空、-1 或 0 时不设置本字段。
-  // 这一版新增该字段，字段清单版本号从 3 升到 4（最终是 4）。
+  // 这一版新增该字段，字段清单版本号从 3 升到 4。
   // 老版本调用方读不到这个字段时，同样按未退市处理。
   optional int64 delistDate = 15;
   string isHs = 16;

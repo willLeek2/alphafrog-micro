@@ -2,6 +2,7 @@ package world.willfrog.alphafrogmicro.common.utils;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -81,5 +82,12 @@ class AvailabilityCutoffTest {
     void formatShanghai_usesFixedOffsetSeconds() {
         LocalDateTime writtenAt = LocalDateTime.of(2026, 1, 5, 15, 0, 0);
         assertEquals("2026-01-05T15:00:00+08:00", AvailabilityCutoff.formatShanghai(writtenAt));
+    }
+
+    @Test
+    void formatInstant_usesShanghaiOffsetSeconds() {
+        Instant createdAt = Instant.parse("2026-01-05T07:00:00Z");
+        assertEquals("2026-01-05T15:00:00+08:00", AvailabilityCutoff.formatInstant(createdAt));
+        assertEquals("", AvailabilityCutoff.formatInstant(null));
     }
 }
