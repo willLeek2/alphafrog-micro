@@ -12,6 +12,7 @@ from app.archive_service import (
     RESULT_BUSY,
     RESULT_CREATED,
     RESULT_EXISTING,
+    RESULT_REJECTED,
     persist_workspace_version,
     restore_workspace_version,
 )
@@ -31,7 +32,7 @@ def _version_row() -> VersionRow:
         user_id="user-1",
         workspace_generation="1",
         parent_version_id=None,
-        object_key="archive/run-1.tgz",
+        object_key="alphafrog-sandbox-v1/run-1.tgz",
         archive_sha256="abc",
         archive_size_bytes=12,
         file_count=1,
@@ -56,8 +57,8 @@ class ArchiveServiceTest(unittest.TestCase):
             run_id="run-1",
             workspace_id="33333333-3333-3333-3333-333333333333",
             idempotency_key="run-1:2026-12-19T12:00:00Z",
-            upload_url="https://example.test/put",
-            object_key="archive/run-1.tgz",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
             completed_at="2026-12-19T12:00:00Z",
         )
         with mock.patch("app.archive_service.pack_workspace") as packer:
@@ -75,8 +76,8 @@ class ArchiveServiceTest(unittest.TestCase):
             run_id="run-1",
             workspace_id="33333333-3333-3333-3333-333333333333",
             idempotency_key="k",
-            upload_url="https://example.test/put",
-            object_key="archive/run-1.tgz",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
             completed_at="2026-12-19T12:00:00Z",
         )
         response = persist_workspace_version(
@@ -102,8 +103,8 @@ class ArchiveServiceTest(unittest.TestCase):
             run_id="run-1",
             workspace_id="33333333-3333-3333-3333-333333333333",
             idempotency_key="k",
-            upload_url="https://example.test/put",
-            object_key="archive/run-1.tgz",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-sandbox-v1/run-1.tgz",
             completed_at="2026-12-19T12:00:00Z",
             terminal_status="COMPLETED",
         )
@@ -117,6 +118,27 @@ class ArchiveServiceTest(unittest.TestCase):
         uploader.assert_called_once()
         self.assertEqual(response.result, RESULT_CREATED)
         self.assertEqual(len(response.stale_versions), 1)
+
+    def test_persist_rejects_object_key_outside_prefix(self):
+        store = mock.Mock()
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="k",
+            upload_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+            object_key="alphafrog-rag/secret.md",
+            completed_at="2026-12-19T12:00:00Z",
+        )
+        with mock.patch("app.archive_service.pack_workspace") as packer, mock.patch(
+            "app.archive_service.put_bytes"
+        ) as uploader:
+            response = persist_workspace_version(
+                store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+            )
+        packer.assert_not_called()
+        uploader.assert_not_called()
+        store.insert_workspace_version.assert_not_called()
+        self.assertEqual(response.result, RESULT_REJECTED)
 
     def test_restore_existing_skips_download(self):
         store = mock.Mock()

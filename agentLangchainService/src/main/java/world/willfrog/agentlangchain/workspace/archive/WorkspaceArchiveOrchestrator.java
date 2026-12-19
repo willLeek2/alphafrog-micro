@@ -68,8 +68,8 @@ public class WorkspaceArchiveOrchestrator {
     private String ossAccessKeyId = "";
     @Value("${agent.workspace.archive.oss-access-key-secret:}")
     private String ossAccessKeySecret = "";
-    @Value("${agent.workspace.archive.oss-prefix:workspace-archive}")
-    private String ossPrefix = "workspace-archive";
+    @Value("${agent.workspace.archive.oss-prefix:alphafrog-sandbox-v1}")
+    private String ossPrefix = "alphafrog-sandbox-v1";
     @Value("${agent.workspace.archive.signed-url-ttl-seconds:600}")
     private long signedUrlTtlSeconds = 600L;
 
@@ -128,6 +128,7 @@ public class WorkspaceArchiveOrchestrator {
         String workspaceId = query.getWorkspace().getWorkspaceId();
         String objectKey = ossPrefix + "/" + run.getId() + "/" + run.getCompletedAt().toInstant()
                 + ".tgz";
+        WorkspaceArchiveOssKeys.requireAllowed(objectKey);
         Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
         String uploadUrl = OssV1Presigner.sign(
                 OssV1Presigner.Permission.PUT, ossEndpoint, ossBucket, objectKey,
@@ -171,6 +172,13 @@ public class WorkspaceArchiveOrchestrator {
 
     private void pruneStale(String workspaceId, WorkspaceVersion stale) {
         if (stale.getObjectKey().isBlank() || stale.getVersionId().isBlank()) {
+            return;
+        }
+        try {
+            WorkspaceArchiveOssKeys.requireAllowed(stale.getObjectKey());
+        } catch (IllegalArgumentException rejected) {
+            log.warn("跳过越出 alphafrog-sandbox-v1/ 前缀的过期对象删除: versionId={} objectKey={}",
+                    stale.getVersionId(), stale.getObjectKey());
             return;
         }
         Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));

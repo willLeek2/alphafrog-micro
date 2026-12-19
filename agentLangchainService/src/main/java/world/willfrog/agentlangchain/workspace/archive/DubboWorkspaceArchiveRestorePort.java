@@ -37,8 +37,8 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
     private String ossAccessKeyId = "";
     @Value("${agent.workspace.archive.oss-access-key-secret:}")
     private String ossAccessKeySecret = "";
-    @Value("${agent.workspace.archive.oss-prefix:workspace-archive}")
-    private String ossPrefix = "workspace-archive";
+    @Value("${agent.workspace.archive.oss-prefix:alphafrog-sandbox-v1}")
+    private String ossPrefix = "alphafrog-sandbox-v1";
     @Value("${agent.workspace.archive.signed-url-ttl-seconds:600}")
     private long signedUrlTtlSeconds = 600L;
 
@@ -65,6 +65,7 @@ public class DubboWorkspaceArchiveRestorePort implements WorkspaceArchiveRestore
         if (storedKey != null && !storedKey.isBlank()) {
             objectKey = storedKey;
         }
+        WorkspaceArchiveOssKeys.requireAllowed(objectKey);
         Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
         String downloadUrl = OssV1Presigner.sign(
                 OssV1Presigner.Permission.GET, ossEndpoint, ossBucket, objectKey,

@@ -7,7 +7,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-from app.archive_http import ArchiveHttpError, delete_object, get_bytes, put_bytes
+from app.archive_http import (
+    ArchiveHttpError,
+    ArchivePrefixRejected,
+    delete_object,
+    get_bytes,
+    put_bytes,
+    require_allowed_object_key,
+)
 from app.archive_pack import ArchiveRejected, pack_workspace, unpack_workspace
 from app.models import (
     ListWorkspaceVersionsRequest,
@@ -79,6 +86,13 @@ def persist_workspace_version(
     retention_days: int = 30,
     max_versions: int = version_store.MAX_KEPT_VERSIONS,
 ) -> PersistWorkspaceVersionResponse:
+    try:
+        require_allowed_object_key(request.object_key)
+    except ArchivePrefixRejected as rejected:
+        return PersistWorkspaceVersionResponse(
+            result=RESULT_REJECTED, error=str(rejected)
+        )
+
     existing = store.find_workspace_version_by_idempotency(request.idempotency_key)
     if existing is not None:
         stale = store.list_stale_workspace_versions(
@@ -246,6 +260,10 @@ def prune_workspace_version(
         return PruneWorkspaceVersionsResponse(deleted=False, outcome="MISSING")
     try:
         delete_object(request.delete_url)
+    except ArchivePrefixRejected as error:
+        return PruneWorkspaceVersionsResponse(
+            deleted=False, outcome="BUSY", error=str(error)
+        )
     except ArchiveHttpError as error:
         return PruneWorkspaceVersionsResponse(
             deleted=False, outcome="BUSY", error=str(error)

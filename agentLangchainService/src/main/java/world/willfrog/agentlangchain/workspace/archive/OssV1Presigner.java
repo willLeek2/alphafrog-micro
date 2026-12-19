@@ -39,6 +39,7 @@ public final class OssV1Presigner {
         Objects.requireNonNull(accessKeyId, "accessKeyId");
         Objects.requireNonNull(accessKeySecret, "accessKeySecret");
         Objects.requireNonNull(expiresAt, "expiresAt");
+        WorkspaceArchiveOssKeys.requireAllowed(objectKey);
         long expires = expiresAt.getEpochSecond();
         String resource = "/" + bucket + "/" + objectKey;
         String stringToSign = permission.name() + "\n\n\n" + expires + "\n" + resource;
