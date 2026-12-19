@@ -22,4 +22,13 @@ public class StrategyBacktestRunPo {
     private OffsetDateTime createdAt;
     private OffsetDateTime updatedAt;
     private String extJson;
+    private OffsetDateTime decisionAt;
+    private String decisionTimezone;
+    private String engineVersion;
+    private String dataSnapshotId;
+    private OffsetDateTime dataCutoffAt;
+    private String inputVersion;
+    private String resultHash;
+    private Integer attemptNo;
+    private String frozenInputJson;
 }
