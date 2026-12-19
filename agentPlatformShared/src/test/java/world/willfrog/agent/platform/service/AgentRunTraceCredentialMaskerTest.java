@@ -251,7 +251,43 @@ class AgentRunTraceCredentialMaskerTest {
                 maskOnNewThreadWithDefaultStack("MODEL_OUTPUT", unclosedSingle));
     }
 
+    @Test
+    void escapedQuotesInsideQuotedValuesAreMaskedAndKeepTrailingText() throws Exception {
+        // 值内出现反斜杠转义引号时，匹配必须越过转义对，不能停在反斜杠处漏遮后面的内容，
+        // 也不能把引号后的普通文本一起吃进替换范围。
+        assertEquals("note=keep password=\"[REDACTED]\" tail=keep",
+                maskOnNewThreadWithDefaultStack("MODEL_OUTPUT",
+                        "note=keep password=\"abc\\\"def\" tail=keep"));
+        assertEquals("note=keep api_key='[REDACTED]' tail=keep",
+                maskOnNewThreadWithDefaultStack("MODEL_OUTPUT",
+                        "note=keep api_key='abc\\'def' tail=keep"));
+        assertEquals("note=keep secret=\"[REDACTED]",
+                maskOnNewThreadWithDefaultStack("MODEL_OUTPUT",
+                        "note=keep secret=\"abc\\\"def"));
+        assertEquals("note=keep secret='[REDACTED]",
+                maskOnNewThreadWithDefaultStack("MODEL_OUTPUT",
+                        "note=keep secret='abc\\'def"));
+    }
+
+    @Test
+    void thousandsOfEscapedQuotesFailClosedToWholePlaceholder() throws Exception {
+        // 已知限制：单个引号值内连续转义对极多时，正则递归深度随转义对数量增长，
+        // 默认栈下会抛 StackOverflowError；此时按既有失败处理整条返回 [REDACTED]，不泄露明文。
+        String escaped = "\\\"".repeat(50_000);
+        String input = "note=keep password=\"" + escaped + "\" tail=keep";
+        MaskResult result = maskWithResultOnNewThread("MODEL_OUTPUT", input);
+
+        assertTrue(result.failed(), "极多转义对触发栈溢出时应走失败路径");
+        assertEquals("[REDACTED]", result.content(), "失败路径整条替换为占位符，不能返回原文");
+    }
+
     private static String maskOnNewThreadWithDefaultStack(String contentType, String content) throws Exception {
+        MaskResult masked = maskWithResultOnNewThread(contentType, content);
+        assertFalse(masked.failed(), "长值脱敏不应因栈溢出回落为整体占位符");
+        return masked.content();
+    }
+
+    private static MaskResult maskWithResultOnNewThread(String contentType, String content) throws Exception {
         AtomicReference<MaskResult> result = new AtomicReference<>();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread thread = new Thread(() -> {
@@ -268,8 +304,7 @@ class AgentRunTraceCredentialMaskerTest {
         assertNull(failure.get(), () -> "长值脱敏不应向线程外抛异常: " + failure.get());
         MaskResult masked = result.get();
         assertNotNull(masked, "长值脱敏应返回结果");
-        assertFalse(masked.failed(), "长值脱敏不应因栈溢出回落为整体占位符");
-        return masked.content();
+        return masked;
     }
 
     @Test
