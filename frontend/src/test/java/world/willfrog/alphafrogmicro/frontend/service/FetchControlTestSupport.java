@@ -223,6 +223,8 @@ final class FetchControlTestSupport {
         final Map<String, AdminFetchAttempt> latestAttemptByTask = new ConcurrentHashMap<>();
         final Set<String> claimedTaskUuids = ConcurrentHashMap.newKeySet();
         final List<Long> keysetAfterIdCalls = Collections.synchronizedList(new ArrayList<>());
+        /** 每次键集分页查询发生时，该批次实时处于 PENDING 的任务总数（用来验证翻页期间列表变短）。 */
+        final List<Integer> keysetPendingCounts = Collections.synchronizedList(new ArrayList<>());
         final Map<String, Integer> maxAttemptNo = new ConcurrentHashMap<>();
 
         InMemoryDispatchState(String jobUuid, int taskCount) {
@@ -361,20 +363,21 @@ final class FetchControlTestSupport {
                 int limit = invocation.getArgument(2);
                 keysetAfterIdCalls.add(afterId);
                 List<AdminFetchTask> out = new ArrayList<>();
+                int pendingTotal = 0;
                 List<Long> ids = new ArrayList<>(tasksById.keySet());
                 Collections.sort(ids);
                 for (Long id : ids) {
-                    if (id <= afterId) {
+                    AdminFetchTask t = tasksById.get(id);
+                    if (!jobUuid.equals(t.getJobUuid()) || !"PENDING".equals(t.getStatus())) {
                         continue;
                     }
-                    AdminFetchTask t = tasksById.get(id);
-                    if (jobUuid.equals(t.getJobUuid()) && "PENDING".equals(t.getStatus())) {
-                        out.add(t);
-                        if (out.size() >= limit) {
-                            break;
-                        }
+                    pendingTotal++;
+                    if (id <= afterId || out.size() >= limit) {
+                        continue;
                     }
+                    out.add(t);
                 }
+                keysetPendingCounts.add(pendingTotal);
                 return out;
             });
             when(dao.getByTaskUuid(anyString())).thenAnswer(inv -> tasksByUuid.get((String) inv.getArgument(0)));
