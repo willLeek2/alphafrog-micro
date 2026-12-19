@@ -317,6 +317,9 @@ public class AgentController {
                             .setDebugMode(debugMode)
                             .setStageConfigJson(stageConfigJson)
                             .setGenerateArtifacts(Boolean.TRUE.equals(request.generateArtifacts()))
+                            .setWorkspaceRestoreVersionId(nvl(request.workspaceRestoreVersionId()))
+                            .setWorkspaceRestoreLogicalWorkspaceId(
+                                    nvl(request.workspaceRestoreLogicalWorkspaceId()))
                             .build());
             return ResponseWrapper.success(toRunResponse(run, caller.observabilityTier()));
         } catch (AgentPermissionDeniedException e) {

@@ -16,6 +16,8 @@ public record AgentRunCreateRequest(
         Integer plannerCandidateCount,
         @JsonAlias("debug_mode") Boolean debugMode,
         Boolean generateArtifacts,
-        @JsonProperty("stage_config_json") String stageConfigJson
+        @JsonProperty("stage_config_json") String stageConfigJson,
+        String workspaceRestoreVersionId,
+        String workspaceRestoreLogicalWorkspaceId
 ) {
 }

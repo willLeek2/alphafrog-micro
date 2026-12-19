@@ -21,7 +21,7 @@ from app.models import (
     WorkspaceExpiryCandidate,
     WorkspaceState,
 )
-from app.store import tasks, workspaces
+from app.store import tasks, versions, workspaces
 from app.store._pool import ConnectionPool
 
 
@@ -280,3 +280,63 @@ class DurableTaskStore:
             return DeleteDecision(outcome=DELETE_MISSING)
         with self._pool.connection() as conn:
             return workspaces.delete_workspace_finish(conn, workspace_id=workspace_id, disk_removed=disk_removed)
+
+    def find_workspace_version_by_idempotency(self, idempotency_key: str):
+        with self._pool.connection() as conn:
+            return versions.find_by_idempotency(conn, idempotency_key)
+
+    def find_workspace_version_by_id(self, version_id: str):
+        if not _is_uuid(version_id):
+            return None
+        with self._pool.connection() as conn:
+            return versions.find_by_id(conn, version_id)
+
+    def confirm_workspace_persist_idle(self, workspace_id: str, run_id: str):
+        if not _is_uuid(workspace_id):
+            return None
+        with self._pool.connection() as conn:
+            return versions.confirm_persist_idle(conn, workspace_id=workspace_id, run_id=run_id)
+
+    def recheck_workspace_persist_idle(self, workspace_id: str, last_active_at):
+        if not _is_uuid(workspace_id):
+            return False
+        with self._pool.connection() as conn:
+            return versions.recheck_persist_idle(
+                conn, workspace_id=workspace_id, last_active_at=last_active_at
+            )
+
+    def insert_workspace_version(self, **kwargs):
+        with self._pool.connection() as conn:
+            return versions.insert_version(conn, **kwargs)
+
+    def list_stale_workspace_versions(self, logical_workspace_id: str, keep: int = versions.MAX_KEPT_VERSIONS):
+        with self._pool.connection() as conn:
+            return versions.list_stale_versions(
+                conn, logical_workspace_id=logical_workspace_id, keep=keep
+            )
+
+    def list_workspace_versions(self, workspace_id: str, page_size: int, page_token: str):
+        with self._pool.connection() as conn:
+            return versions.list_versions(
+                conn, workspace_id=workspace_id, page_size=page_size, page_token=page_token
+            )
+
+    def try_begin_workspace_restore(self, workspace_id: str, run_id: str, version_id: str):
+        with self._pool.connection() as conn:
+            return versions.try_begin_restore(
+                conn, workspace_id=workspace_id, run_id=run_id, version_id=version_id
+            )
+
+    def finish_workspace_restore(self, workspace_id: str, version_id: str) -> None:
+        with self._pool.connection() as conn:
+            versions.finish_restore(conn, workspace_id=workspace_id, version_id=version_id)
+
+    def abort_workspace_restore(self, workspace_id: str) -> None:
+        with self._pool.connection() as conn:
+            versions.abort_restore(conn, workspace_id=workspace_id)
+
+    def delete_workspace_version_row(self, workspace_id: str, version_id: str) -> bool:
+        with self._pool.connection() as conn:
+            return versions.delete_version_row(
+                conn, workspace_id=workspace_id, version_id=version_id
+            )

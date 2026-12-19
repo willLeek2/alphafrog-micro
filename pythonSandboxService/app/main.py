@@ -36,6 +36,14 @@ from .models import (
     ExecutionEnvironment,
     ListWorkspaceExpiryCandidatesRequest,
     ListWorkspaceExpiryCandidatesResponse,
+    ListWorkspaceVersionsRequest,
+    ListWorkspaceVersionsResponse,
+    PersistWorkspaceVersionRequest,
+    PersistWorkspaceVersionResponse,
+    PruneWorkspaceVersionsRequest,
+    PruneWorkspaceVersionsResponse,
+    RestoreWorkspaceVersionRequest,
+    RestoreWorkspaceVersionResponse,
     InflightImageRefsResponse,
     OperationLookupResponse,
     QueryWorkspaceRequest,
@@ -47,6 +55,12 @@ from .models import (
     TaskStatus,
     WorkspaceDeleteOutcome,
     WorkspaceStatus,
+)
+from .archive_service import (
+    list_workspace_versions as list_workspace_versions_service,
+    persist_workspace_version as persist_workspace_version_service,
+    prune_workspace_version as prune_workspace_version_service,
+    restore_workspace_version as restore_workspace_version_service,
 )
 from .nacos_config import DynamicSandboxConfig, start_nacos_listener, stop_nacos_listener
 from .retry_classification import classify_terminal_retryable
@@ -1634,6 +1648,38 @@ async def list_workspace_expiry_candidates(
     return ListWorkspaceExpiryCandidatesResponse(
         candidates=candidates, next_page_token=next_token
     )
+
+
+@app.post("/workspaces/versions/persist", response_model=PersistWorkspaceVersionResponse)
+async def persist_workspace_version(request: PersistWorkspaceVersionRequest):
+    directory = _workspace_directory(request.workspace_id)
+    return await asyncio.to_thread(
+        persist_workspace_version_service,
+        task_store,
+        request,
+        directory,
+        containers_stopped=lambda workspace_id: verify_workspace_containers_stopped(
+            config, task_store, workspace_id
+        ),
+    )
+
+
+@app.post("/workspaces/versions/restore", response_model=RestoreWorkspaceVersionResponse)
+async def restore_workspace_version(request: RestoreWorkspaceVersionRequest):
+    directory = _workspace_directory(request.workspace_id)
+    return await asyncio.to_thread(
+        restore_workspace_version_service, task_store, request, directory
+    )
+
+
+@app.post("/workspaces/versions/list", response_model=ListWorkspaceVersionsResponse)
+async def list_workspace_versions(request: ListWorkspaceVersionsRequest):
+    return await asyncio.to_thread(list_workspace_versions_service, task_store, request)
+
+
+@app.post("/workspaces/versions/prune", response_model=PruneWorkspaceVersionsResponse)
+async def prune_workspace_version(request: PruneWorkspaceVersionsRequest):
+    return await asyncio.to_thread(prune_workspace_version_service, task_store, request)
 
 
 @app.get("/tasks/{task_id}", response_model=Task)

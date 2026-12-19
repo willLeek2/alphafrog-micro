@@ -147,7 +147,9 @@ public class AgentLangchainRunService {
                     schedulerVersion,
                     request.getGenerateArtifacts(),
                     isAdminUser(userId),
-                    capabilitySnapshot
+                    capabilitySnapshot,
+                    request.getWorkspaceRestoreVersionId(),
+                    request.getWorkspaceRestoreLogicalWorkspaceId()
             );
             run = creation.run();
             createdNow = creation.created();

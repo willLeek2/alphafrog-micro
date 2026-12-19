@@ -1,0 +1,154 @@
+"""归档保存与恢复：忙碌时不打包，恢复锁拦住并发解包。"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from app.archive_service import (
+    RESULT_BUSY,
+    RESULT_CREATED,
+    RESULT_EXISTING,
+    persist_workspace_version,
+    restore_workspace_version,
+)
+from app.models import PersistWorkspaceVersionRequest, RestoreWorkspaceVersionRequest
+from app.store.versions import PersistIdleSnapshot, RestoreLockDecision, VersionRow
+
+
+def _version_row() -> VersionRow:
+    from datetime import datetime
+
+    now = datetime(2026, 12, 19, 12, 0, 0)
+    return VersionRow(
+        version_id="11111111-1111-1111-1111-111111111111",
+        logical_workspace_id="22222222-2222-2222-2222-222222222222",
+        workspace_id="33333333-3333-3333-3333-333333333333",
+        run_id="run-1",
+        user_id="user-1",
+        workspace_generation="1",
+        parent_version_id=None,
+        object_key="archive/run-1.tgz",
+        archive_sha256="abc",
+        archive_size_bytes=12,
+        file_count=1,
+        status="READY",
+        terminal_status="COMPLETED",
+        completed_at=now,
+        idempotency_key="run-1:2026-12-19T12:00:00Z",
+        source_task_id=None,
+        reject_reason=None,
+        created_at=now,
+        last_used_at=now,
+        expires_at=now,
+    )
+
+
+class ArchiveServiceTest(unittest.TestCase):
+    def test_persist_returns_existing_without_packing(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = _version_row()
+        store.list_stale_workspace_versions.return_value = []
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="run-1:2026-12-19T12:00:00Z",
+            upload_url="https://example.test/put",
+            object_key="archive/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
+        )
+        with mock.patch("app.archive_service.pack_workspace") as packer:
+            response = persist_workspace_version(
+                store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+            )
+        packer.assert_not_called()
+        self.assertEqual(response.result, RESULT_EXISTING)
+
+    def test_persist_busy_when_holder_present(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = None
+        store.confirm_workspace_persist_idle.return_value = None
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="k",
+            upload_url="https://example.test/put",
+            object_key="archive/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
+        )
+        response = persist_workspace_version(
+            store, request, Path("/tmp/missing"), containers_stopped=lambda _: True
+        )
+        self.assertEqual(response.result, RESULT_BUSY)
+
+    def test_persist_creates_after_idle_pack_and_upload(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_idempotency.return_value = None
+        store.confirm_workspace_persist_idle.return_value = PersistIdleSnapshot(
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            run_id="run-1",
+            generation="1",
+            last_active_at=None,
+            restored_version_id=None,
+        )
+        store.recheck_workspace_persist_idle.return_value = True
+        store.insert_workspace_version.return_value = _version_row()
+        store.list_stale_workspace_versions.return_value = [_version_row()]
+        packed = SimpleNamespace(payload=b"tar", sha256="abc", size_bytes=3, file_count=1)
+        request = PersistWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            idempotency_key="k",
+            upload_url="https://example.test/put",
+            object_key="archive/run-1.tgz",
+            completed_at="2026-12-19T12:00:00Z",
+            terminal_status="COMPLETED",
+        )
+        with mock.patch("app.archive_service.pack_workspace", return_value=packed), mock.patch(
+            "app.archive_service.put_bytes"
+        ) as uploader:
+            with tempfile.TemporaryDirectory() as tmp:
+                response = persist_workspace_version(
+                    store, request, Path(tmp), containers_stopped=lambda _: True
+                )
+        uploader.assert_called_once()
+        self.assertEqual(response.result, RESULT_CREATED)
+        self.assertEqual(len(response.stale_versions), 1)
+
+    def test_restore_existing_skips_download(self):
+        store = mock.Mock()
+        store.try_begin_workspace_restore.return_value = RestoreLockDecision(
+            outcome="EXISTING",
+            restored_version_id="11111111-1111-1111-1111-111111111111",
+        )
+        request = RestoreWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="restore-1",
+            download_url="https://example.test/get",
+        )
+        with mock.patch("app.archive_service.get_bytes") as downloader:
+            response = restore_workspace_version(store, request, Path("/tmp/ws"))
+        downloader.assert_not_called()
+        self.assertEqual(response.result, RESULT_EXISTING)
+
+    def test_restore_busy_when_lock_held(self):
+        store = mock.Mock()
+        store.try_begin_workspace_restore.return_value = RestoreLockDecision(outcome="BUSY")
+        request = RestoreWorkspaceVersionRequest(
+            run_id="run-1",
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="restore-1",
+            download_url="https://example.test/get",
+        )
+        response = restore_workspace_version(store, request, Path("/tmp/ws"))
+        self.assertEqual(response.result, RESULT_BUSY)
+
+
+if __name__ == "__main__":
+    unittest.main()

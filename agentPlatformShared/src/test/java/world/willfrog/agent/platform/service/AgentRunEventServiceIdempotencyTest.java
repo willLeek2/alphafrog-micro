@@ -283,7 +283,7 @@ class AgentRunEventServiceIdempotencyTest {
 
     private static String digest(String message, String contextJson) {
         return RunRequestDigest.digest(new RunRequestFingerprint(USER, message, contextJson, "m", "e",
-                "openrouter", false, 2, false, false, "{}"), new ObjectMapper());
+                "openrouter", false, 2, false, false, "{}", null, null), new ObjectMapper());
     }
 
     private static AgentRun existingRun(String runId, String requestDigest) {

@@ -330,7 +330,7 @@ public class AgentRunEventService {
         return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
                 captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
                 deploymentId, deploymentGenerationId, laneTag, schedulerVersion, generateArtifacts,
-                isAdmin, null);
+                isAdmin, null, null, null);
     }
 
     /**
@@ -355,12 +355,40 @@ public class AgentRunEventService {
                               boolean generateArtifacts,
                               boolean isAdmin,
                               Map<String, Object> capabilitySnapshot) {
+        return createRun(userId, message, contextJson, idempotencyKey, modelName, endpointName,
+                captureLlmRequests, provider, plannerCandidateCount, debugMode, stageConfigJson,
+                deploymentId, deploymentGenerationId, laneTag, schedulerVersion, generateArtifacts,
+                isAdmin, capabilitySnapshot, null, null);
+    }
+
+    public RunCreation createRun(String userId,
+                              String message,
+                              String contextJson,
+                              String idempotencyKey,
+                              String modelName,
+                              String endpointName,
+                              boolean captureLlmRequests,
+                              String provider,
+                              int plannerCandidateCount,
+                              boolean debugMode,
+                              String stageConfigJson,
+                              String deploymentId,
+                              String deploymentGenerationId,
+                              String laneTag,
+                              String schedulerVersion,
+                              boolean generateArtifacts,
+                              boolean isAdmin,
+                              Map<String, Object> capabilitySnapshot,
+                              String workspaceRestoreVersionId,
+                              String workspaceRestoreLogicalWorkspaceId) {
         SchedulerVersion frozenSchedulerVersion = SchedulerVersion.fromWire(schedulerVersion);
         String normalizedIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
         String requestDigest = normalizedIdempotencyKey == null ? null : RunRequestDigest.digest(
                 new RunRequestFingerprint(userId, message, contextJson, modelName, endpointName,
                         provider, captureLlmRequests, plannerCandidateCount, debugMode,
-                        generateArtifacts, stageConfigJson),
+                        generateArtifacts, stageConfigJson,
+                        blankToNull(workspaceRestoreVersionId),
+                        blankToNull(workspaceRestoreLogicalWorkspaceId)),
                 objectMapper);
         if (normalizedIdempotencyKey != null) {
             AgentRun existing = runMapper.findByUserIdempotencyKey(userId, normalizedIdempotencyKey);
@@ -400,6 +428,15 @@ public class AgentRunEventService {
         world.willfrog.agent.platform.capability.RunCapabilitySnapshot.mergeSnapshot(ext, capabilitySnapshot);
         ext.put("turn_generation", 1);
         ext.put("generate_artifacts", generateArtifacts);
+        String frozenRestoreVersionId = blankToNull(workspaceRestoreVersionId);
+        String frozenRestoreLogicalId = blankToNull(workspaceRestoreLogicalWorkspaceId);
+        if (frozenRestoreVersionId != null) {
+            ext.put("workspace_restore_version_id", frozenRestoreVersionId);
+            ext.put("workspace_restore_parent_version_id", frozenRestoreVersionId);
+        }
+        if (frozenRestoreLogicalId != null) {
+            ext.put("workspace_restore_logical_workspace_id", frozenRestoreLogicalId);
+        }
         if (stageConfigJson != null && !stageConfigJson.isBlank()) {
             try {
                 // 存储为 JSON 对象而非字符串，便于后续解析
@@ -669,6 +706,9 @@ public class AgentRunEventService {
         ext.remove("acceptance_fixture_id");
         ext.remove("acceptance_control_id");
         ext.remove("debug_observability");
+        ext.remove("workspace_restore_version_id");
+        ext.remove("workspace_restore_logical_workspace_id");
+        ext.remove("workspace_restore_parent_version_id");
         if (modelName != null && !modelName.isBlank()) {
             ext.put("model_name", modelName);
         }
@@ -2220,6 +2260,13 @@ public class AgentRunEventService {
             return new RunConfig(false, AgentContext.WebSearchConfig.empty(), true, 0, false,
                     List.of(), List.of());
         }
+    }
+
+    private static String blankToNull(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value.trim();
     }
 
 }

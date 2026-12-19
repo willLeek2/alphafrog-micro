@@ -115,4 +115,8 @@ def workspace_from_row(row: Dict[str, Any]) -> WorkspaceState:
         last_active_at=from_db_time(row["last_active_at"]),
         seal_idempotency_key=row["seal_idempotency_key"],
         sealed_at=from_db_time(row["sealed_at"]),
+        restored_version_id=(
+            str(row["restored_version_id"]) if row.get("restored_version_id") is not None else None
+        ),
+        restore_in_progress=bool(row.get("restore_in_progress") or False),
     )

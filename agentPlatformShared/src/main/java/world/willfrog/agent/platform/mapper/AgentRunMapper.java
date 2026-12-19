@@ -61,6 +61,11 @@ public interface AgentRunMapper {
     /** 最终物理删除只允许已封住的 Run。 */
     int deleteMarkedByIdAndUser(@Param("id") String id, @Param("userId") String userId);
 
+    /** 未成功归档时软隐藏，保留未清理本地工作区原因。 */
+    int hideUnarchived(@Param("id") String id,
+                       @Param("userId") String userId,
+                       @Param("reason") String reason);
+
     /** 所有子 Run 删除后，移除父子关系；待投递记录由外键级联删除。 */
     int deleteChildIntentsByRoot(@Param("rootRunId") String rootRunId);
 

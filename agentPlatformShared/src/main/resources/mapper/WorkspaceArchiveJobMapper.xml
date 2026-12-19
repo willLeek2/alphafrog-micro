@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper">
+
+    <insert id="insertFrozenSnapshot">
+        INSERT INTO alphafrog_agent_workspace_archive_job
+            (job_id, run_id, user_id, completed_at, terminal_status, parent_version_id, status)
+        VALUES
+            (#{jobId}::uuid, #{runId}, #{userId}, #{completedAt}, #{terminalStatus},
+             #{parentVersionId}::uuid, 'PENDING')
+        ON CONFLICT (run_id, completed_at) DO NOTHING
+    </insert>
+
+    <select id="hasSucceeded" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM alphafrog_agent_workspace_archive_job
+             WHERE run_id = #{runId} AND status = 'SUCCEEDED'
+        )
+    </select>
+
+    <update id="markStatus">
+        UPDATE alphafrog_agent_workspace_archive_job
+           SET status = #{status},
+               version_id = #{versionId}::uuid,
+               object_key = #{objectKey},
+               error_text = #{errorText},
+               updated_at = CURRENT_TIMESTAMP
+         WHERE run_id = #{runId} AND completed_at = #{completedAt}
+    </update>
+</mapper>

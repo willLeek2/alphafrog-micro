@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 
 import java.util.List;
@@ -15,7 +16,9 @@ import static org.mockito.Mockito.*;
 class AgentRunFamilyDeletionServiceTest {
     private final AgentRunMapper runs = mock(AgentRunMapper.class);
     private final ChildRunIntentStore intents = mock(ChildRunIntentStore.class);
-    private final AgentRunFamilyDeletionService service = new AgentRunFamilyDeletionService(runs, intents);
+    private final WorkspaceArchiveJobMapper archiveJobs = mock(WorkspaceArchiveJobMapper.class);
+    private final AgentRunFamilyDeletionService service =
+            new AgentRunFamilyDeletionService(runs, intents, archiveJobs);
 
     @Test
     void activeChildKeepsRootAndHistoryIntact() {
@@ -53,6 +56,7 @@ class AgentRunFamilyDeletionServiceTest {
         when(runs.markDeletionStarted(anyString(), eq("user"))).thenReturn(1);
         when(runs.isDeletionStarted(anyString())).thenReturn(true);
         when(runs.deleteMarkedByIdAndUser(anyString(), eq("user"))).thenReturn(1);
+        when(archiveJobs.hasSucceeded(anyString())).thenReturn(true);
 
         AgentRunFamilyDeletionService.DeletionPlan plan = service.beginDeletion("root", "user");
         assertEquals(List.of("child-a", "child-b", "root"), plan.runIds());
@@ -146,6 +150,23 @@ class AgentRunFamilyDeletionServiceTest {
 
         assertEquals(List.of("disabled", "enabled", "missing", "malformed", "root"), plan.runIds());
         assertEquals(List.of("enabled", "missing", "malformed", "root"), plan.workspaceRunIds());
+    }
+
+    @Test
+    void unarchivedWorkspaceRunIsHiddenInsteadOfPhysicallyDeleted() {
+        when(runs.findByIdAndUserForUpdate("root", "user"))
+                .thenReturn(run("root", "user", AgentRunStatus.COMPLETED));
+        when(runs.listChildRunsByRootForUpdate("root")).thenReturn(List.of());
+        when(runs.markDeletionStarted(anyString(), eq("user"))).thenReturn(1);
+        when(runs.isDeletionStarted("root")).thenReturn(true);
+        when(archiveJobs.hasSucceeded("root")).thenReturn(false);
+        when(runs.hideUnarchived("root", "user", "workspace-not-archived")).thenReturn(1);
+
+        assertEquals(List.of("root"), service.finishDeletionAfterResourcesConfirmed(
+                "root", "user", List.of("root")));
+
+        verify(runs).hideUnarchived("root", "user", "workspace-not-archived");
+        verify(runs, never()).deleteMarkedByIdAndUser("root", "user");
     }
 
     private static AgentRun run(String id, String userId, AgentRunStatus status) {

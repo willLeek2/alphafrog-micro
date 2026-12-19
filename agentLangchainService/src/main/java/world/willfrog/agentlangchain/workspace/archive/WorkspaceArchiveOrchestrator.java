@@ -1,0 +1,215 @@
+package world.willfrog.agentlangchain.workspace.archive;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.dubbo.config.annotation.DubboReference;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.stereotype.Component;
+import world.willfrog.agent.platform.entity.AgentRun;
+import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
+import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
+import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionRequest;
+import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.PruneWorkspaceVersionsRequest;
+import world.willfrog.alphafrogmicro.sandbox.idl.PythonSandboxService;
+import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceRequest;
+import world.willfrog.alphafrogmicro.sandbox.idl.QueryWorkspaceResponse;
+import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceVersion;
+
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * 运行进入终态后冻结归档快照，签发只写短期链接，并让沙箱打包上传。
+ * 超限淘汰由编排侧签发单次删除链接，沙箱先删对象再删版本行。
+ */
+@Component
+@ConditionalOnExpression("${agent.workspace.archive-enabled:false}")
+@Slf4j
+public class WorkspaceArchiveOrchestrator {
+
+    private static final Set<String> ARCHIVE_STATUSES = Set.of(
+            AgentRunStatus.COMPLETED.name(),
+            AgentRunStatus.PARTIAL.name(),
+            AgentRunStatus.FAILED.name(),
+            AgentRunStatus.CANCELED.name());
+
+    private final AgentRunMapper runs;
+    private final WorkspaceArchiveJobMapper jobs;
+    private final ObjectMapper objectMapper;
+
+    @DubboReference(
+            timeout = 2_100_000,
+            retries = 0,
+            methods = {
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "persistWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0)
+            })
+    private PythonSandboxService sandbox;
+
+    @Value("${agent.workspace.archive.oss-endpoint:}")
+    private String ossEndpoint = "";
+    @Value("${agent.workspace.archive.oss-bucket:}")
+    private String ossBucket = "";
+    @Value("${agent.workspace.archive.oss-access-key-id:}")
+    private String ossAccessKeyId = "";
+    @Value("${agent.workspace.archive.oss-access-key-secret:}")
+    private String ossAccessKeySecret = "";
+    @Value("${agent.workspace.archive.oss-prefix:workspace-archive}")
+    private String ossPrefix = "workspace-archive";
+    @Value("${agent.workspace.archive.signed-url-ttl-seconds:600}")
+    private long signedUrlTtlSeconds = 600L;
+
+    public WorkspaceArchiveOrchestrator(AgentRunMapper runs,
+                                        WorkspaceArchiveJobMapper jobs,
+                                        ObjectMapper objectMapper) {
+        this.runs = runs;
+        this.jobs = jobs;
+        this.objectMapper = objectMapper;
+    }
+
+    public void onRunFinalized(AgentRunFinalizedEvent event) {
+        if (event == null || event.runId() == null || event.runId().isBlank()) {
+            return;
+        }
+        if (event.conservative()) {
+            log.info("跳过到期转入的归档: runId={} status={}", event.runId(), event.terminalStatus());
+            return;
+        }
+        if (event.terminalStatus() == null || !ARCHIVE_STATUSES.contains(event.terminalStatus())) {
+            log.info("跳过非归档终态: runId={} status={}", event.runId(), event.terminalStatus());
+            return;
+        }
+        AgentRun run = runs.findById(event.runId());
+        if (run == null || run.getCompletedAt() == null) {
+            log.warn("归档时运行主表没有完成时间: runId={}", event.runId());
+            return;
+        }
+        if (run.getStatus() == null || !ARCHIVE_STATUSES.contains(run.getStatus().name())) {
+            log.info("归档时运行已离开终态，放弃本次快照: runId={} status={}",
+                    event.runId(), run.getStatus());
+            return;
+        }
+        String parentVersionId = readExt(run, "workspace_restore_parent_version_id");
+        if (parentVersionId == null || parentVersionId.isBlank()) {
+            parentVersionId = readExt(run, "workspace_restore_version_id");
+        }
+        String jobId = UUID.randomUUID().toString();
+        jobs.insertFrozenSnapshot(jobId, run.getId(), run.getUserId(), run.getCompletedAt(),
+                run.getStatus().name(), blankToNull(parentVersionId));
+        persistIfConfigured(run);
+    }
+
+    void persistIfConfigured(AgentRun run) {
+        if (ossEndpoint.isBlank() || ossBucket.isBlank()
+                || ossAccessKeyId.isBlank() || ossAccessKeySecret.isBlank()) {
+            log.info("对象存储尚未配置，归档快照已冻结、暂不上传: runId={}", run.getId());
+            return;
+        }
+        QueryWorkspaceResponse query = sandbox.queryWorkspace(
+                QueryWorkspaceRequest.newBuilder().setRunId(run.getId()).build());
+        if (query == null || !query.hasWorkspace()) {
+            jobs.markStatus(run.getId(), run.getCompletedAt(), "SKIPPED", null, null, "no-local-workspace");
+            return;
+        }
+        String workspaceId = query.getWorkspace().getWorkspaceId();
+        String objectKey = ossPrefix + "/" + run.getId() + "/" + run.getCompletedAt().toInstant()
+                + ".tgz";
+        Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
+        String uploadUrl = OssV1Presigner.sign(
+                OssV1Presigner.Permission.PUT, ossEndpoint, ossBucket, objectKey,
+                ossAccessKeyId, ossAccessKeySecret, expiresAt);
+        String completedAt = run.getCompletedAt().withOffsetSameInstant(ZoneOffset.UTC).toString();
+        String idempotencyKey = run.getId() + ":" + completedAt;
+        PersistWorkspaceVersionResponse persisted = sandbox.persistWorkspaceVersion(
+                PersistWorkspaceVersionRequest.newBuilder()
+                        .setRunId(run.getId())
+                        .setWorkspaceId(workspaceId)
+                        .setWorkspaceGeneration(query.getWorkspace().getWorkspaceGeneration())
+                        .setParentVersionId(nvl(readExt(run, "workspace_restore_parent_version_id")))
+                        .setTerminalStatus(run.getStatus().name())
+                        .setIdempotencyKey(idempotencyKey)
+                        .setUploadUrl(uploadUrl)
+                        .setObjectKey(objectKey)
+                        .setCompletedAt(completedAt)
+                        .setUserId(nvl(run.getUserId()))
+                        .setLogicalWorkspaceId(nvl(readExt(run, "workspace_restore_logical_workspace_id")))
+                        .build());
+        if (persisted == null || persisted.hasErrorDetail() || !persisted.getError().isBlank()) {
+            jobs.markStatus(run.getId(), run.getCompletedAt(), "FAILED", null, objectKey,
+                    persisted == null ? "empty-persist-response" : persisted.getError());
+            return;
+        }
+        if ("BUSY".equals(persisted.getResult())) {
+            jobs.markStatus(run.getId(), run.getCompletedAt(), "PENDING", null, objectKey,
+                    persisted.getError());
+            return;
+        }
+        WorkspaceVersion version = persisted.getVersion();
+        jobs.markStatus(run.getId(), run.getCompletedAt(),
+                "REJECTED".equals(persisted.getResult()) ? "FAILED" : "SUCCEEDED",
+                version.getVersionId().isBlank() ? null : version.getVersionId(),
+                version.getObjectKey().isBlank() ? objectKey : version.getObjectKey(),
+                persisted.getError());
+        for (WorkspaceVersion stale : persisted.getStaleVersionsList()) {
+            pruneStale(workspaceId, stale);
+        }
+    }
+
+    private void pruneStale(String workspaceId, WorkspaceVersion stale) {
+        if (stale.getObjectKey().isBlank() || stale.getVersionId().isBlank()) {
+            return;
+        }
+        Instant expiresAt = Instant.now().plusSeconds(Math.max(signedUrlTtlSeconds, 60));
+        String deleteUrl = OssV1Presigner.sign(
+                OssV1Presigner.Permission.DELETE, ossEndpoint, ossBucket, stale.getObjectKey(),
+                ossAccessKeyId, ossAccessKeySecret, expiresAt);
+        sandbox.pruneWorkspaceVersions(PruneWorkspaceVersionsRequest.newBuilder()
+                .setWorkspaceId(workspaceId)
+                .setVersionId(stale.getVersionId())
+                .setIdempotencyKey("prune:" + stale.getVersionId())
+                .setDeleteUrl(deleteUrl)
+                .build());
+    }
+
+    private String readExt(AgentRun run, String key) {
+        if (run.getExt() == null || run.getExt().isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(run.getExt());
+            JsonNode value = node.path(key);
+            return value.isMissingNode() || value.isNull() ? null : value.asText();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String nvl(String value) {
+        return value == null ? "" : value;
+    }
+
+    private static String blankToNull(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value;
+    }
+
+    OffsetDateTime completedAtOrThrow(AgentRun run) {
+        return run.getCompletedAt();
+    }
+}

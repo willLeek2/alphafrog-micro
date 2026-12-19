@@ -17,7 +17,16 @@ logger = logging.getLogger(__name__)
 # Verbatim dynamic keys accepted in python-sandbox.json / Nacos payloads
 # (Spec §7.2, frozen contract §13).
 KEY_CONTAINER_MAX_CONCURRENCY = "containerMaxConcurrency"
-KNOWN_DYNAMIC_KEYS = frozenset({KEY_CONTAINER_MAX_CONCURRENCY, *OUTPUT_LIMIT_KEYS})
+ARCHIVE_DYNAMIC_KEYS = frozenset({
+    "archiveSoftLimitBytes",
+    "archiveRejectLimitBytes",
+    "archiveUnpackMaxBytes",
+    "archiveMaxEntries",
+    "workspaceVersionMaxCount",
+    "archiveRetentionDays",
+    "archiveSignedUrlTtlSeconds",
+})
+KNOWN_DYNAMIC_KEYS = frozenset({KEY_CONTAINER_MAX_CONCURRENCY, *OUTPUT_LIMIT_KEYS, *ARCHIVE_DYNAMIC_KEYS})
 
 # Source revision of the effective dynamic config before any Nacos payload has
 # been applied (contract §13: the task snapshot fixes the source revision).
@@ -267,6 +276,11 @@ class DynamicSandboxConfig:
                     "and the dynamic value is not read at runtime"
                 )
         for key in OUTPUT_LIMIT_KEYS:
+            if key in payload:
+                raw = payload[key]
+                if not _is_plain_int(raw) or raw < 0:
+                    errors.append(f"{key}={raw!r} must be an int >= 0")
+        for key in ARCHIVE_DYNAMIC_KEYS:
             if key in payload:
                 raw = payload[key]
                 if not _is_plain_int(raw) or raw < 0:

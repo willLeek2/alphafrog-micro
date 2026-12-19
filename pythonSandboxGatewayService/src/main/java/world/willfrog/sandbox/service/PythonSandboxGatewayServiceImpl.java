@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.apache.dubbo.rpc.RpcContext;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
@@ -39,6 +40,7 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
     private final RestTemplate longHttpClient;
     private final RestTemplate shortHttpClient;
     private final RestTemplate workspaceHttpClient;
+    private final RestTemplate archiveHttpClient;
     private final ObjectMapper objectMapper;
 
     @Value("${sandbox.service.url}")
@@ -81,9 +83,21 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
             @Qualifier("sandboxWorkspaceHttpClient") RestTemplate workspaceHttpClient,
             ObjectMapper objectMapper
     ) {
+        this(longHttpClient, shortHttpClient, workspaceHttpClient, workspaceHttpClient, objectMapper);
+    }
+
+    @Autowired
+    public PythonSandboxGatewayServiceImpl(
+            @Qualifier("sandboxLongHttpClient") RestTemplate longHttpClient,
+            @Qualifier("sandboxShortHttpClient") RestTemplate shortHttpClient,
+            @Qualifier("sandboxWorkspaceHttpClient") RestTemplate workspaceHttpClient,
+            @Qualifier("sandboxArchiveHttpClient") RestTemplate archiveHttpClient,
+            ObjectMapper objectMapper
+    ) {
         this.longHttpClient = longHttpClient;
         this.shortHttpClient = shortHttpClient;
         this.workspaceHttpClient = workspaceHttpClient;
+        this.archiveHttpClient = archiveHttpClient;
         this.objectMapper = objectMapper;
     }
 
@@ -1325,6 +1339,179 @@ public class PythonSandboxGatewayServiceImpl extends DubboPythonSandboxServiceTr
                             .build())
                     .build();
         }
+    }
+
+    @Override
+    public PersistWorkspaceVersionResponse persistWorkspaceVersion(PersistWorkspaceVersionRequest request) {
+        String endpoint = sandboxUrl + "/workspaces/versions/persist";
+        if (request == null
+                || isBlank(request.getRunId())
+                || isBlank(request.getWorkspaceId())
+                || isBlank(request.getIdempotencyKey())
+                || isBlank(request.getUploadUrl())
+                || isBlank(request.getObjectKey())
+                || isBlank(request.getCompletedAt())) {
+            return PersistWorkspaceVersionResponse.newBuilder()
+                    .setResult("REJECTED")
+                    .setError("persistWorkspaceVersion rejected: required fields are blank")
+                    .setErrorDetail(invalidArchiveArgument())
+                    .build();
+        }
+        ArchiveHttpCall call = postArchiveJson(endpoint, SandboxProtoJsonCodec.toJson(request, objectMapper));
+        if (call.detail() != null) {
+            return PersistWorkspaceVersionResponse.newBuilder()
+                    .setError(call.error())
+                    .setErrorDetail(call.detail())
+                    .build();
+        }
+        PersistWorkspaceVersionResponse.Builder result = PersistWorkspaceVersionResponse.newBuilder();
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result, Set.of("error", "errorDetail"));
+        return result.build();
+    }
+
+    @Override
+    public RestoreWorkspaceVersionResponse restoreWorkspaceVersion(RestoreWorkspaceVersionRequest request) {
+        String endpoint = sandboxUrl + "/workspaces/versions/restore";
+        if (request == null
+                || isBlank(request.getRunId())
+                || isBlank(request.getWorkspaceId())
+                || isBlank(request.getVersionId())
+                || isBlank(request.getDownloadUrl())
+                || isBlank(request.getIdempotencyKey())) {
+            return RestoreWorkspaceVersionResponse.newBuilder()
+                    .setResult("REJECTED")
+                    .setError("restoreWorkspaceVersion rejected: required fields are blank")
+                    .setErrorDetail(invalidArchiveArgument())
+                    .build();
+        }
+        ArchiveHttpCall call = postArchiveJson(endpoint, SandboxProtoJsonCodec.toJson(request, objectMapper));
+        if (call.detail() != null) {
+            return RestoreWorkspaceVersionResponse.newBuilder()
+                    .setError(call.error())
+                    .setErrorDetail(call.detail())
+                    .build();
+        }
+        RestoreWorkspaceVersionResponse.Builder result = RestoreWorkspaceVersionResponse.newBuilder();
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result, Set.of("error", "errorDetail"));
+        return result.build();
+    }
+
+    @Override
+    public ListWorkspaceVersionsResponse listWorkspaceVersions(ListWorkspaceVersionsRequest request) {
+        String endpoint = sandboxUrl + "/workspaces/versions/list";
+        if (request == null || isBlank(request.getWorkspaceId()) || request.getPageSize() <= 0) {
+            return ListWorkspaceVersionsResponse.newBuilder()
+                    .setError("listWorkspaceVersions rejected: workspaceId and positive pageSize are required")
+                    .setErrorDetail(invalidArchiveArgument())
+                    .build();
+        }
+        ArchiveHttpCall call = postArchiveJson(endpoint, SandboxProtoJsonCodec.toJson(request, objectMapper));
+        if (call.detail() != null) {
+            return ListWorkspaceVersionsResponse.newBuilder()
+                    .setError(call.error())
+                    .setErrorDetail(call.detail())
+                    .build();
+        }
+        ListWorkspaceVersionsResponse.Builder result = ListWorkspaceVersionsResponse.newBuilder();
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result, Set.of("error", "errorDetail"));
+        return result.build();
+    }
+
+    @Override
+    public PruneWorkspaceVersionsResponse pruneWorkspaceVersions(PruneWorkspaceVersionsRequest request) {
+        String endpoint = sandboxUrl + "/workspaces/versions/prune";
+        if (request == null
+                || isBlank(request.getWorkspaceId())
+                || isBlank(request.getVersionId())
+                || isBlank(request.getDeleteUrl())
+                || isBlank(request.getIdempotencyKey())) {
+            return PruneWorkspaceVersionsResponse.newBuilder()
+                    .setOutcome("REJECTED")
+                    .setError("pruneWorkspaceVersions rejected: required fields are blank")
+                    .setErrorDetail(invalidArchiveArgument())
+                    .build();
+        }
+        ArchiveHttpCall call = postArchiveJson(endpoint, SandboxProtoJsonCodec.toJson(request, objectMapper));
+        if (call.detail() != null) {
+            return PruneWorkspaceVersionsResponse.newBuilder()
+                    .setError(call.error())
+                    .setErrorDetail(call.detail())
+                    .build();
+        }
+        PruneWorkspaceVersionsResponse.Builder result = PruneWorkspaceVersionsResponse.newBuilder();
+        SandboxProtoJsonCodec.mergeFromJson(call.payload(), result, Set.of("error", "errorDetail"));
+        return result.build();
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private static SandboxErrorDetail invalidArchiveArgument() {
+        return SandboxErrorDetail.newBuilder()
+                .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT)
+                .build();
+    }
+
+    private record ArchiveHttpCall(JsonNode payload, String error, SandboxErrorDetail detail) {
+    }
+
+    private ArchiveHttpCall postArchiveJson(String endpoint, ObjectNode outboundJson) {
+        long startMs = System.currentTimeMillis();
+        try {
+            ResponseEntity<JsonNode> response = archiveHttpClient.postForEntity(
+                    endpoint, outboundJson, JsonNode.class);
+            int httpStatus = response.getStatusCode().value();
+            long durationMs = System.currentTimeMillis() - startMs;
+            JsonNode payload = response.getBody();
+            if (httpStatus != 200 || payload == null || !payload.isObject()) {
+                emitSandboxHttp("POST", endpoint, httpStatus, durationMs, "ERROR", "ARCHIVE_UNSPECIFIED");
+                return new ArchiveHttpCall(null, "Invalid archive response from sandbox",
+                        SandboxErrorDetail.newBuilder()
+                                .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
+                                .setDownstreamHttpStatus(httpStatus)
+                                .build());
+            }
+            emitSandboxHttp("POST", endpoint, httpStatus, durationMs, "OK", null);
+            return new ArchiveHttpCall(payload, null, null);
+        } catch (HttpClientErrorException.BadRequest | HttpClientErrorException.UnprocessableEntity e) {
+            return archiveCallFailure(endpoint, startMs,
+                    SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_INVALID_ARGUMENT, e);
+        } catch (HttpClientErrorException e) {
+            return archiveCallFailure(endpoint, startMs,
+                    SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED, e);
+        } catch (HttpServerErrorException e) {
+            return archiveCallFailure(endpoint, startMs,
+                    e.getStatusCode().value() == 503
+                            ? SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_OVERLOADED_OR_UNAVAILABLE
+                            : SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_DOWNSTREAM_FAILURE,
+                    e);
+        } catch (ResourceAccessException e) {
+            SandboxErrorDetail detail = buildTransportErrorDetail(e);
+            emitSandboxHttp("POST", endpoint, -1, System.currentTimeMillis() - startMs,
+                    "ERROR", "ARCHIVE_" + detail.getCategory());
+            return new ArchiveHttpCall(null, nonBlankOr(e, "archive transport failure"), detail);
+        } catch (Exception e) {
+            log.error("sandbox.archive.failed: endpoint={} error={}", endpoint, e.getMessage(), e);
+            emitSandboxHttp("POST", endpoint, -1, System.currentTimeMillis() - startMs,
+                    "ERROR", "ARCHIVE_UNSPECIFIED");
+            return new ArchiveHttpCall(null, nonBlankOr(e, "archive failed"),
+                    SandboxErrorDetail.newBuilder()
+                            .setCategory(SandboxHttpErrorCategory.SANDBOX_HTTP_ERROR_CATEGORY_UNSPECIFIED)
+                            .build());
+        }
+    }
+
+    private ArchiveHttpCall archiveCallFailure(String endpoint, long startMs,
+                                               SandboxHttpErrorCategory category, Exception error) {
+        int status = extractDownstreamHttpStatus(error);
+        emitSandboxHttp("POST", endpoint, status, System.currentTimeMillis() - startMs,
+                "ERROR", "ARCHIVE_" + category);
+        SandboxErrorDetail.Builder detail = SandboxErrorDetail.newBuilder().setCategory(category);
+        if (status > 0) {
+            detail.setDownstreamHttpStatus(status);
+        }
+        return new ArchiveHttpCall(null, nonBlankOr(error, "archive failed"), detail.build());
     }
 
     /** Shared failure carrier for the seal/query/expiry-candidates RPCs. */

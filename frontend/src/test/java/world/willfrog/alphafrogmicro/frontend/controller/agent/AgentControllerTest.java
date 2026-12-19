@@ -148,7 +148,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
         assertEquals("/api/agent/runs/run-new/stream", response.getData().streamUrl());
@@ -166,7 +166,7 @@ class AgentControllerTest {
 
         controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, true, null));
+                        null, null, null, null, null, null, true, null, null, null));
 
         ArgumentCaptor<world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest> captor =
                 ArgumentCaptor.forClass(world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest.class);
@@ -180,7 +180,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         verify(creditGateway, never()).hasPositiveRemainingCredit(any());
@@ -201,7 +201,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
         verify(agentDubboService).createRun(any());
@@ -220,7 +220,7 @@ class AgentControllerTest {
         AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
                 () -> controller.create(authentication,
                         new AgentRunCreateRequest("hello", null, null, null,
-                                null, null, null, null, null, true, null, null)));
+                                null, null, null, null, null, true, null, null, null, null)));
 
         assertEquals("当前业务角色无权使用调试与阶段模型覆盖参数", thrown.getMessage());
         assertTrue(thrown.deniedFields().contains("debugMode"));
@@ -240,7 +240,7 @@ class AgentControllerTest {
         AgentPermissionDeniedException thrown = assertThrows(AgentPermissionDeniedException.class,
                 () -> controller.create(authentication,
                         new AgentRunCreateRequest("hello", null, null, null,
-                                null, null, null, null, 3, null, null, null)));
+                                null, null, null, null, 3, null, null, null, null, null)));
 
         assertTrue(thrown.deniedFields().contains("plannerCandidateCount"));
         verify(agentDubboService, never()).createRun(any());
@@ -274,7 +274,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         assertEquals("credit 余额不足，无法创建新任务", response.getMessage());
@@ -294,7 +294,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         verify(agentDubboService, never()).createRun(any());
@@ -505,7 +505,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", context, topLevelConfig, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.SUCCESS.getCode(), response.getCode());
         verify(externalInfoDubboService, never()).listExternalChannels(any(ListExternalChannelsRequest.class));
@@ -682,7 +682,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("   ", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
         assertEquals("message 不能为空", response.getMessage());
@@ -697,7 +697,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.PARAM_ERROR.getCode(), response.getCode());
         assertEquals(400, response.getCode());
@@ -715,7 +715,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(ResponseCode.FORBIDDEN.getCode(), response.getCode());
         assertEquals("AGENT_PERMISSION_DENIED", response.getErrorCode());
@@ -729,7 +729,7 @@ class AgentControllerTest {
 
         var response = controller.create(authentication,
                 new AgentRunCreateRequest("hello", null, null, null,
-                        null, null, null, null, null, null, null, null));
+                        null, null, null, null, null, null, null, null, null, null));
 
         assertEquals(400, response.getCode());
         assertEquals("AGENT_SOURCE_INVALID", response.getErrorCode());
@@ -2042,12 +2042,12 @@ class AgentControllerTest {
 
     private static AgentRunCreateRequest createRequestWithConfig(AgentRunCreateConfig config) {
         return new AgentRunCreateRequest("hello", null, config, null,
-                null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null);
     }
 
     private static AgentRunCreateRequest createRequestWithContext(Map<String, Object> context) {
         return new AgentRunCreateRequest("hello", context, null, null,
-                null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null);
     }
 
     private static AgentRunCreateConfig webSearchConfig(boolean enabled, List<String> sources) {

@@ -10,6 +10,7 @@ import org.springframework.transaction.annotation.Transactional;
 import world.willfrog.agent.platform.childrun.ChildRunIntentStore;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 
 import java.util.ArrayList;
@@ -25,6 +26,7 @@ public class AgentRunFamilyDeletionService {
 
     private final AgentRunMapper runs;
     private final ChildRunIntentStore children;
+    private final WorkspaceArchiveJobMapper archiveJobs;
 
     /** 全部 Run 先持久禁止新资源；只有明确冻结为关闭的 Run 可以跳过沙箱确认。 */
     @Transactional
@@ -84,15 +86,12 @@ public class AgentRunFamilyDeletionService {
         List<String> deleted = new ArrayList<>(family.size());
         for (int i = 0; i < family.size() - 1; i++) {
             AgentRun child = family.get(i);
-            if (runs.deleteMarkedByIdAndUser(child.getId(), userId) != 1) {
-                throw new IllegalStateException("删除子 Run 时状态已变化：" + child.getId());
-            }
+            finishOne(child, userId);
             deleted.add(child.getId());
         }
         runs.deleteEmptyTreeCapacityByRoot(rootRunId);
-        if (runs.deleteMarkedByIdAndUser(rootRunId, userId) != 1) {
-            throw new IllegalStateException("删除父 Run 时状态已变化：" + rootRunId);
-        }
+        AgentRun root = family.get(family.size() - 1);
+        finishOne(root, userId);
         deleted.add(rootRunId);
         return List.copyOf(deleted);
     }
@@ -125,6 +124,20 @@ public class AgentRunFamilyDeletionService {
         family.addAll(childRuns);
         family.add(root);
         return List.copyOf(family);
+    }
+
+    private void finishOne(AgentRun run, String userId) {
+        boolean keepLocalWorkspace = !workspaceExplicitlyDisabled(run)
+                && (archiveJobs == null || !archiveJobs.hasSucceeded(run.getId()));
+        if (keepLocalWorkspace) {
+            if (runs.hideUnarchived(run.getId(), userId, "workspace-not-archived") != 1) {
+                throw new IllegalStateException("隐藏未归档 Run 时状态已变化：" + run.getId());
+            }
+            return;
+        }
+        if (runs.deleteMarkedByIdAndUser(run.getId(), userId) != 1) {
+            throw new IllegalStateException("删除 Run 时状态已变化：" + run.getId());
+        }
     }
 
     private static boolean terminal(AgentRunStatus status) {

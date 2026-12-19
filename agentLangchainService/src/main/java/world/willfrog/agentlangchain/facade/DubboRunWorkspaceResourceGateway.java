@@ -25,7 +25,19 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
     private final AgentRunMapper runs;
     private final RunOwnershipGateway ownership;
 
-    @DubboReference
+    @DubboReference(
+            timeout = 2_100_000,
+            retries = 0,
+            methods = {
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "persistWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0)
+            })
     private PythonSandboxService sandbox;
 
     public DubboRunWorkspaceResourceGateway(AgentRunMapper runs,
@@ -67,7 +79,7 @@ public class DubboRunWorkspaceResourceGateway implements RunWorkspaceResourceGat
         }
         WorkspaceQueryOutcome outcome = response.getOutcome();
         if (outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND) {
-            if (!response.hasWorkspace()) {
+            if (!response.hasWorkspace() || !response.hasLastActiveAt()) {
                 return new WorkspaceLookup(WorkspaceState.NEVER_CREATED, null, runId);
             }
             WorkspaceInfo workspace = response.getWorkspace();

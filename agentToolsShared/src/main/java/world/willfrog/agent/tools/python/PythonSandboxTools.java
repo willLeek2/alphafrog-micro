@@ -96,7 +96,19 @@ public class PythonSandboxTools {
         return ToolDescriptionTexts.require("executePython");
     }
 
-    @DubboReference
+    @DubboReference(
+            timeout = 2_100_000,
+            retries = 0,
+            methods = {
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "persistWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0)
+            })
     private PythonSandboxService pythonSandboxService;
 
     private final ObjectMapper objectMapper;
@@ -152,6 +164,9 @@ public class PythonSandboxTools {
 
     @Autowired(required = false)
     private WaitGroupStore waitGroupStore;
+
+    @Autowired(required = false)
+    private WorkspaceArchiveRestorePort workspaceArchiveRestorePort;
 
     @Autowired(required = false)
     private DataAnalysisCapacityProperties dataAnalysisCapacityProperties;
@@ -624,6 +639,14 @@ public class PythonSandboxTools {
                 requestBuilder.setRunId(runId)
                         .setWorkspaceId(workspace.getWorkspaceId())
                         .setWorkspaceGeneration(workspace.getWorkspaceGeneration());
+                if (workspaceArchiveRestorePort != null && agentRunMapper != null
+                        && deploymentIdentityProvider != null) {
+                    DeploymentIdentity identity = deploymentIdentityProvider.current();
+                    AgentRun currentRun = agentRunMapper.findByIdForDeployment(
+                            runId, identity.deploymentId(), identity.laneTag());
+                    workspaceArchiveRestorePort.restoreIfNeeded(
+                            currentRun, workspace.getWorkspaceId(), workspace.getWorkspaceGeneration());
+                }
             }
 
             // 014-new-03：Run 冻结的 generate_artifacts 开关为 true 时，向沙箱请求收割

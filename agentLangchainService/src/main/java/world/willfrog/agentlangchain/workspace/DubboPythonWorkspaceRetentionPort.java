@@ -24,7 +24,19 @@ import java.util.Set;
 public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetentionPort {
     private static final Set<String> LIVE_STATUSES = Set.of("active", "dirty", "deleting", "sealed");
 
-    @DubboReference
+    @DubboReference(
+            timeout = 2_100_000,
+            retries = 0,
+            methods = {
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "persistWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "restoreWorkspaceVersion", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "listWorkspaceVersions", timeout = 610_000, retries = 0),
+                    @org.apache.dubbo.config.annotation.Method(
+                            name = "pruneWorkspaceVersions", timeout = 610_000, retries = 0)
+            })
     private PythonSandboxService sandbox;
 
     @Override
@@ -74,15 +86,19 @@ public class DubboPythonWorkspaceRetentionPort implements PythonWorkspaceRetenti
             return new Lookup(LookupState.NOT_FOUND, null);
         }
         if (outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND && !response.hasWorkspace()) {
-            // 已封口但从未建盘。自动清理不会把它当作已删审计。
-            requireHealthy(response.hasLastActiveAt() && !response.hasDeletedAt(),
-                    "沙箱无盘封口记录缺少时间或误带删除时刻");
-            parseTime(response.getLastActiveAt());
+            // 已封口但从未建盘。没有最近活跃时间也没有本地目录。
+            requireHealthy(!response.hasDeletedAt(), "沙箱无盘封口记录误带删除时刻");
             return new Lookup(LookupState.FOUND, null);
         }
         requireHealthy(outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND
                         || outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND_DELETED,
                 "沙箱返回未知的查盘结果");
+        if (outcome == WorkspaceQueryOutcome.WORKSPACE_QUERY_FOUND
+                && response.hasWorkspace()
+                && !response.hasLastActiveAt()) {
+            requireHealthy(!response.hasDeletedAt(), "无目录工作区误带删除时刻");
+            return new Lookup(LookupState.FOUND, null);
+        }
         requireHealthy(response.hasWorkspace() && response.hasLastActiveAt(),
                 "沙箱查盘结果缺少工作区身份或活动时间");
         WorkspaceInfo info = response.getWorkspace();

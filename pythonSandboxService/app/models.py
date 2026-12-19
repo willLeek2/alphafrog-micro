@@ -613,6 +613,8 @@ class WorkspaceState(BaseModel):
     # as audit of WHEN the cleanup intent was first recorded.
     seal_idempotency_key: Optional[str] = None
     sealed_at: Optional[datetime] = None
+    restored_version_id: Optional[str] = None
+    restore_in_progress: bool = False
 
 
 class RunSealRecord(BaseModel):
@@ -882,6 +884,138 @@ class ListWorkspaceExpiryCandidatesResponse(BaseModel):
     # row, every row carries its run_id for the caller's re-check).
     candidates: List[WorkspaceExpiryCandidate]
     next_page_token: str = ""
+
+
+class WorkspaceVersionInfo(BaseModel):
+    version_id: str
+    logical_workspace_id: str = ""
+    workspace_id: str = ""
+    run_id: str = ""
+    workspace_generation: str = ""
+    parent_version_id: str = ""
+    object_key: str = ""
+    archive_sha256: str = ""
+    archive_size_bytes: int = 0
+    file_count: int = 0
+    status: str = ""
+    terminal_status: str = ""
+    created_at: str = ""
+    expires_at: str = ""
+    reject_reason: str = ""
+
+
+class PersistWorkspaceVersionRequest(BaseModel):
+    run_id: str = Field(..., min_length=1)
+    workspace_id: str = Field(..., min_length=1)
+    workspace_generation: str = ""
+    parent_version_id: str = ""
+    terminal_status: str = ""
+    source_task_id: str = ""
+    idempotency_key: str = Field(..., min_length=1)
+    upload_url: str = Field(..., min_length=1)
+    object_key: str = Field(..., min_length=1)
+    completed_at: str = Field(..., min_length=1)
+    user_id: str = ""
+    logical_workspace_id: str = ""
+
+    @model_validator(mode="after")
+    def validate_stripped_ids(self) -> "PersistWorkspaceVersionRequest":
+        self.run_id = self.run_id.strip()
+        self.workspace_id = self.workspace_id.strip()
+        self.idempotency_key = self.idempotency_key.strip()
+        self.upload_url = self.upload_url.strip()
+        self.object_key = self.object_key.strip()
+        self.completed_at = self.completed_at.strip()
+        if not self.run_id or not self.workspace_id or not self.idempotency_key:
+            raise ValueError("run_id, workspace_id and idempotency_key must not be blank")
+        if not self.upload_url or not self.object_key or not self.completed_at:
+            raise ValueError("upload_url, object_key and completed_at must not be blank")
+        return self
+
+
+class PersistWorkspaceVersionResponse(BaseModel):
+    version: Optional[WorkspaceVersionInfo] = None
+    result: str = ""
+    error: Optional[str] = None
+    stale_versions: List[WorkspaceVersionInfo] = Field(default_factory=list)
+
+
+class RestoreWorkspaceVersionRequest(BaseModel):
+    run_id: str = Field(..., min_length=1)
+    workspace_id: str = Field(..., min_length=1)
+    workspace_generation: str = ""
+    version_id: str = Field(..., min_length=1)
+    target_sandbox_id: str = ""
+    idempotency_key: str = Field(..., min_length=1)
+    download_url: str = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def validate_stripped_ids(self) -> "RestoreWorkspaceVersionRequest":
+        self.run_id = self.run_id.strip()
+        self.workspace_id = self.workspace_id.strip()
+        self.version_id = self.version_id.strip()
+        self.idempotency_key = self.idempotency_key.strip()
+        self.download_url = self.download_url.strip()
+        if not self.run_id or not self.workspace_id or not self.version_id:
+            raise ValueError("run_id, workspace_id and version_id must not be blank")
+        if not self.idempotency_key or not self.download_url:
+            raise ValueError("idempotency_key and download_url must not be blank")
+        return self
+
+
+class RestoreWorkspaceVersionResponse(BaseModel):
+    result: str = ""
+    restored_version_id: str = ""
+    target_sandbox_id: str = ""
+    workspace_id: str = ""
+    file_count: int = 0
+    error: Optional[str] = None
+
+
+class ListWorkspaceVersionsRequest(BaseModel):
+    workspace_id: str = Field(..., min_length=1)
+    page_size: int = Field(default=20, gt=0)
+    page_token: str = ""
+
+    @model_validator(mode="after")
+    def validate_stripped_ids(self) -> "ListWorkspaceVersionsRequest":
+        self.workspace_id = self.workspace_id.strip()
+        self.page_token = self.page_token.strip()
+        if not self.workspace_id:
+            raise ValueError("workspace_id must not be blank")
+        return self
+
+
+class ListWorkspaceVersionsResponse(BaseModel):
+    versions: List[WorkspaceVersionInfo] = Field(default_factory=list)
+    next_page_token: str = ""
+    error: Optional[str] = None
+
+
+class PruneWorkspaceVersionsRequest(BaseModel):
+    workspace_id: str = Field(..., min_length=1)
+    version_id: str = Field(..., min_length=1)
+    idempotency_key: str = Field(..., min_length=1)
+    delete_url: str = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def validate_stripped_ids(self) -> "PruneWorkspaceVersionsRequest":
+        self.workspace_id = self.workspace_id.strip()
+        self.version_id = self.version_id.strip()
+        self.idempotency_key = self.idempotency_key.strip()
+        self.delete_url = self.delete_url.strip()
+        if not self.workspace_id or not self.version_id or not self.idempotency_key:
+            raise ValueError("workspace_id, version_id and idempotency_key must not be blank")
+        if not self.delete_url:
+            raise ValueError("delete_url must not be blank")
+        return self
+
+
+class PruneWorkspaceVersionsResponse(BaseModel):
+    deleted: bool = False
+    deleted_version_ids: List[str] = Field(default_factory=list)
+    outcome: str = ""
+    error: Optional[str] = None
 
 
 class OperationLookupResponse(BaseModel):

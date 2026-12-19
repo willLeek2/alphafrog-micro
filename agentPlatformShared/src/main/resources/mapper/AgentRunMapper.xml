@@ -288,6 +288,14 @@
            AND deletion_started_at IS NOT NULL
     </delete>
 
+    <update id="hideUnarchived">
+        UPDATE alphafrog_agent_run
+           SET user_hidden_at = COALESCE(user_hidden_at, CURRENT_TIMESTAMP),
+               workspace_retained_reason = #{reason}
+         WHERE id = #{id} AND user_id = #{userId}
+           AND deletion_started_at IS NOT NULL
+    </update>
+
     <delete id="deleteChildIntentsByRoot">
         DELETE FROM alphafrog_agent_run_child_intent WHERE root_run_id = #{rootRunId}
     </delete>
@@ -421,6 +429,7 @@
                ) AS tool_calls
         FROM alphafrog_agent_run run_row
         WHERE user_id = #{userId}
+          AND user_hidden_at IS NULL
           AND COALESCE(run_row.ext -&gt;&gt; 'child_run', 'false') &lt;&gt; 'true'
         <if test="status != null">
             AND status = #{status}
@@ -437,6 +446,7 @@
         SELECT COUNT(1)
         FROM alphafrog_agent_run run_row
         WHERE user_id = #{userId}
+          AND user_hidden_at IS NULL
           AND COALESCE(run_row.ext -&gt;&gt; 'child_run', 'false') &lt;&gt; 'true'
         <if test="status != null">
             AND status = #{status}
@@ -506,6 +516,10 @@
     <update id="updateStatus">
         UPDATE alphafrog_agent_run
         SET status = #{status},
+            completed_at = CASE
+                WHEN #{status} IN ('CANCELED', 'EXPIRED') THEN COALESCE(completed_at, CURRENT_TIMESTAMP)
+                ELSE completed_at
+            END,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = #{id}
           AND user_id = #{userId}
