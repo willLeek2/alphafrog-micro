@@ -254,6 +254,33 @@ def test_cold_start_two_failures_out_of_thirty_fail():
     assert "失败 2 次" in verdicts[0].blocking_reason
 
 
+def test_cold_start_slow_sample_with_single_failure_reads_overall_rank():
+    # 28 次 1000 毫秒 + 1 次 2000 毫秒（超标）+ 1 次失败：总体升序序列的第 29 名
+    # （⌈0.95×30⌉）就是那次超标——失败按无穷大排在末尾。必须在成功耗时列表里
+    # 按总体名次读下标 28；若在 29 条成功样本上重新折算（⌈0.95×29⌉ = 28）就会
+    # 读到第 28 名的 1000 毫秒，把不达标误判成达标。
+    header = _header("cold_start")
+    samples = [_cold(header, i + 1, "warm_template_create", 1.0, 1000) for i in range(28)]
+    samples.append(_cold(header, 29, "warm_template_create", 1.0, 2000))
+    samples.append(_cold(header, 30, "warm_template_create", 1.0, None, success=False))
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[0].passed is False
+    assert "2000" in verdicts[0].blocking_reason
+    # 走的是"实测值高于阈值"这条，不是"落在失败样本上"那条。
+    assert "失败样本上" not in verdicts[0].blocking_reason
+
+
+def test_cold_start_single_failure_with_fast_samples_still_passes():
+    # 对照：29 次 900 毫秒 + 1 次失败，总体第 29 名是成功样本里的最后一条
+    # （900 毫秒），低于阈值 1000 毫秒 → 达标。按总体名次读取不能把这种
+    # 情况误判成不达标。
+    header = _header("cold_start")
+    samples = [_cold(header, i + 1, "pause_resume", 1.0, 900) for i in range(29)]
+    samples.append(_cold(header, 30, "pause_resume", 1.0, None, success=False))
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[1].passed is True
+
+
 def test_cold_start_no_cache_bucket_all_failed_is_fail_not_unverifiable():
     # 3GiB 档 10 次全部失败（成功率 0%）：没有任何成功耗时，若先查"有没有成功
     # 耗时"就会把明确的不达标说成无法判定；现在先查成功率 → 不达标。

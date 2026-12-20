@@ -205,7 +205,13 @@ def _success_rate(samples: list[RawSample]) -> float | None:
 
 
 def _p95(samples: list[RawSample]) -> float | None:
-    """成功样本耗时的第 95 百分位；无可用耗时返回 None。"""
+    """成功样本耗时的第 95 百分位（名次按成功样本数算）；无可用耗时返回 None。
+
+    只用在成功率门槛之后的场景（无缓存两档、文件同步、失败恢复、并发配额）：
+    当前样本量下任何一次失败都会先被成功率那条拦截，能走到这里时成功样本
+    就是全部样本，名次没有差别。若将来把轮数放大到"有失败仍过成功率线"，
+    这些场景也要改成按总体名次读取（写法见 evaluate_cold_start 的 _judge_case）。
+    """
     return percentile(_successful_durations(samples), 95)
 
 
@@ -291,7 +297,13 @@ def evaluate_cold_start(summary: MeasurementSummary, samples: list[RawSample]) -
         incomplete = _incomplete_successes(members)
         if incomplete:
             return _no_data_verdict(line, _incomplete_note(f"场景 {case} ", incomplete))
-        p95 = _p95(members)
+        # 总体第 rank 个元素就是升序成功耗时的下标 rank − 1：失败数不超过
+        # total − rank 时，总体升序序列的前 total − failure_count 项全是成功
+        # 耗时、末尾才是失败（无穷大）。不能在成功子集上再乘一次 0.95——
+        # 那会把"28 次达标 + 1 次超标 + 1 次失败"的总体第 29 名（超标那次）
+        # 错读成成功子集的第 28 名，把不达标误判成达标。
+        ordered_durations = sorted(_successful_durations(members))
+        p95 = ordered_durations[rank - 1] if len(ordered_durations) >= rank else None
         if p95 is None:
             return _no_data_verdict(
                 line, f"场景 {case} 没有样本，无法计算第 95 百分位"
