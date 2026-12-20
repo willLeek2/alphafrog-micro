@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.ResponseBody;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTask;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
+import world.willfrog.alphafrogmicro.frontend.service.AdminConsoleAccess;
 import world.willfrog.alphafrogmicro.frontend.service.AdminFetchTaskService;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.FetchApiException;
@@ -128,7 +129,10 @@ public class AdminFetchTaskController {
     @ResponseBody
     public ResponseEntity<?> getTaskDetail(Authentication authentication,
                                            @PathVariable String taskUuid) {
-        if (!isAdmin(authentication)) {
+        AdminConsoleAccess access;
+        try {
+            access = adminUserAccessService.resolveAdminAccess(authentication);
+        } catch (AdminAccessDeniedException e) {
             return forbidden();
         }
         if (taskUuid == null || taskUuid.isBlank()) {
@@ -140,9 +144,11 @@ public class AdminFetchTaskController {
         }
         Map<String, Object> map = convertTaskToMap(task, true);
         map.putAll(adminFetchTaskService.taskDetailExtras(task));
-        String debugBase64 = fetchTaskDebugService.getDebugRequestsBase64(taskUuid);
-        if (debugBase64 != null) {
-            map.put("debugRequestsBase64", debugBase64);
+        if (access.allowAdminWrite()) {
+            String debugBase64 = fetchTaskDebugService.getDebugRequestsBase64(taskUuid);
+            if (debugBase64 != null) {
+                map.put("debugRequestsBase64", debugBase64);
+            }
         }
         return ResponseEntity.ok(map);
     }
