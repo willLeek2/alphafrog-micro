@@ -124,17 +124,19 @@ class TiingoUsMarketFetchJobTest {
             Fixture fx = fixture(server, "token", clock);
             when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
             when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
-            fx.cursorDao.upsert("daily:AAPL.US", "2014-12-31");
+            fx.cursorDao.upsert("daily:AAPL.US", "2015-06-30");
 
             fx.job.runWindow1(new TiingoFetchParams(
                     LocalDate.of(2010, 1, 1), LocalDate.of(2019, 12, 31), "AAPL.US"));
 
             List<String> urls = takeUrls(server);
             assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/daily/AAPL/prices")
-                    && u.contains("startDate=2015-01-01")));
+                    && u.contains("startDate=2015-07-01")));
             assertFalse(urls.stream().anyMatch(u -> u.contains("/tiingo/daily/AAPL/prices")
                     && u.contains("startDate=2010-01-01")
                     && u.contains("endDate=2014-12-31")));
+            assertTrue(urls.stream().noneMatch(u -> u.contains("/tiingo/daily/AAPL/prices")
+                    && (u.contains("startDate=2015-06-30") || u.contains("startDate=2010-01-01"))));
             assertEquals("2019-12-31", fx.cursorDao.snapshot().get("daily:AAPL.US"));
             long aaplPriceCalls = urls.stream().filter(u -> u.contains("/tiingo/daily/AAPL/prices")).count();
             assertEquals(1, aaplPriceCalls);
@@ -467,6 +469,7 @@ class TiingoUsMarketFetchJobTest {
             fx.job.runWindow2(TiingoFetchParams.scheduled());
             assertEquals("15000", fx.cursorDao.snapshot().get("news:offset"));
             assertEquals("2024-07-04", fx.cursorDao.snapshot().get("news:batchEnd"));
+            assertEquals("2010-01-01", fx.cursorDao.snapshot().get("news:batchStart"));
             String crawlAfterFirst = fx.cursorDao.snapshot().get("news:crawlDate");
             assertTrue(crawlAfterFirst == null || crawlAfterFirst.isBlank());
 
@@ -498,8 +501,8 @@ class TiingoUsMarketFetchJobTest {
 
             List<String> urls = takeUrls(server);
             List<String> newsUrls = urls.stream().filter(u -> u.contains("/tiingo/news")).toList();
+            assertTrue(newsUrls.stream().allMatch(u -> u.contains("startDate=2010-01-01")));
             assertTrue(newsUrls.stream().anyMatch(u -> u.contains("offset=15000") && u.contains("endDate=2024-07-04")));
-            assertTrue(newsUrls.stream().noneMatch(u -> u.contains("offset=15000") && u.contains("startDate=")));
             assertTrue(newsUrls.stream().noneMatch(u -> u.contains("startDate=2024-07-04") && u.contains("offset=15000")));
             assertTrue(newsUrls.size() <= 40, "incremental should stop at watermark, news calls=" + newsUrls.size());
         }
@@ -1047,6 +1050,253 @@ class TiingoUsMarketFetchJobTest {
             assertTrue(aaplPrices.get() >= 1);
             assertTrue(hardStop.isAfter(clock.instant()));
         }
+    }
+
+
+    @Test
+    void legacyZipStartAndCursorNeverRequestBefore2010ForWindow1() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            String csv = """
+                    ticker,exchange,assetType,priceCurrency,startDate,endDate
+                    AAPL,NASDAQ,Stock,USD,1980-01-02,
+                    VFINX,NMFQS,Mutual Fund,USD,1980-01-02,
+                    """;
+            server.setDispatcher(new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getRequestUrl().encodedPath();
+                    if (path.contains("supported_tickers")) {
+                        Buffer body = new Buffer();
+                        body.write(TiingoTestSupport.zipCsv(csv));
+                        return new MockResponse().setResponseCode(200).setBody(body);
+                    }
+                    if (path.contains("/tiingo/daily/")) {
+                        return json("[]");
+                    }
+                    return new MockResponse().setResponseCode(404).setBody("missing");
+                }
+            });
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-03T20:20:00-04:00"));
+            when(fx.stockInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            when(fx.fundInfoDao.listActiveMissingName(anyInt())).thenReturn(List.of());
+            fx.cursorDao.upsert("daily:AAPL.US", "2005-12-31");
+
+            fx.job.runWindow1(TiingoFetchParams.scheduled());
+
+            List<String> urls = takeUrls(server);
+            List<String> priceUrls = urls.stream()
+                    .filter(u -> u.contains("/tiingo/daily/") && u.contains("/prices"))
+                    .toList();
+            assertFalse(priceUrls.isEmpty());
+            for (String url : priceUrls) {
+                LocalDate start = queryDate(url, "startDate");
+                assertTrue(start != null && !start.isBefore(LocalDate.of(2010, 1, 1)),
+                        "price request starts before 2010: " + url);
+            }
+            assertTrue(priceUrls.stream().anyMatch(u -> u.contains("/tiingo/daily/AAPL/prices")
+                    && u.contains("startDate=2010-01-01")));
+            assertTrue(priceUrls.stream().anyMatch(u -> u.contains("/tiingo/daily/SPY/prices")
+                    && u.contains("startDate=2010-01-01")));
+        }
+    }
+
+    @Test
+    void legacyFundStartAndCursorNeverRequestBefore2010ForWindow2() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(window2FloorDispatcher());
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            UsFundInfo fund = new UsFundInfo();
+            fund.setTsCode("VFINX.US");
+            fund.setTicker("VFINX");
+            fund.setIsActive(true);
+            fund.setStartDate(LocalDate.of(1980, 1, 2));
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenAnswer(inv ->
+                    ((Integer) inv.getArgument(0)) == 0 ? List.of(fund) : List.of());
+            fx.cursorDao.upsert("nav:VFINX.US", "2005-12-31");
+
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+
+            List<String> urls = takeUrls(server);
+            assertAllDatedRequestsStartAtOrAfter2010(urls);
+            assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/daily/VFINX/prices")
+                    && u.contains("startDate=2010-01-01")));
+            assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/fx/usdcny/prices")
+                    && u.contains("startDate=2010-01-01")));
+            assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/crypto/prices")
+                    && u.contains("startDate=2010-01-01")));
+            assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/news")
+                    && u.contains("startDate=2010-01-01")));
+        }
+    }
+
+    @Test
+    void manualStartDateBefore2010IsClampedForWindow2() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(window2FloorDispatcher());
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+
+            fx.job.runWindow2(new TiingoFetchParams(
+                    LocalDate.of(2000, 1, 1), LocalDate.of(2010, 1, 10), null));
+
+            List<String> urls = takeUrls(server);
+            assertAllDatedRequestsStartAtOrAfter2010(urls);
+            assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/fx/usdcny/prices")
+                    && u.contains("startDate=2010-01-01") && u.contains("endDate=2010-01-10")));
+            assertTrue(urls.stream().anyMatch(u -> u.contains("/tiingo/crypto/prices")
+                    && u.contains("startDate=2010-01-01") && u.contains("endDate=2010-01-10")));
+        }
+    }
+
+    @Test
+    void manualCorporateActionsClampsPre2010StartDate() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(window2FloorDispatcher());
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+
+            fx.job.runWindow2(new TiingoFetchParams(
+                    LocalDate.of(2000, 1, 1), LocalDate.of(2024, 12, 31), "AAPL.US"));
+            fx.job.runWindow2(new TiingoFetchParams(
+                    LocalDate.of(2000, 1, 1), LocalDate.of(2005, 1, 1), "AAPL.US"));
+
+            List<String> urls = takeUrls(server);
+            List<String> corporateUrls = urls.stream()
+                    .filter(u -> u.contains("/tiingo/corporate-actions/AAPL/"))
+                    .toList();
+            assertEquals(2, corporateUrls.size(),
+                    "request range entirely before 2010 must not call ticker corporate actions");
+            for (String url : corporateUrls) {
+                assertTrue(url.contains("startExDate=2010-01-01"), "corporate action starts before 2010: " + url);
+                assertTrue(url.contains("endExDate=2024-12-31"));
+            }
+        }
+    }
+
+    @Test
+    void newsLegacyInProgressBatchWithoutStartDateRestartsFromZero() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            NewsCatalog catalog = NewsCatalog.spanningThreeDays(11_000);
+            server.setDispatcher(newsCatalogDispatcher(catalog));
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+            fx.cursorDao.upsert("news:offset", "15000");
+            fx.cursorDao.upsert("news:batchEnd", "2024-07-04");
+            fx.cursorDao.upsert("news:batchCreatedAt", "2024-07-04T05:00:00Z");
+            fx.cursorDao.upsert("news:batchMaxCrawl", "2024-06-03T00:00:00Z");
+
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+
+            List<String> newsUrls = takeUrls(server).stream()
+                    .filter(u -> u.contains("/tiingo/news"))
+                    .toList();
+            assertFalse(newsUrls.isEmpty());
+            assertTrue(newsUrls.stream().allMatch(u -> u.contains("startDate=2010-01-01")),
+                    "restarted news batch must carry the 2010 floor");
+            assertTrue(newsUrls.stream().anyMatch(u -> u.contains("offset=0")),
+                    "legacy in-progress batch must restart from offset 0");
+            assertTrue(newsUrls.stream().noneMatch(u -> u.contains("offset=15000") && !u.contains("startDate=")));
+            assertEquals("15000", fx.cursorDao.snapshot().get("news:offset"));
+            assertEquals("2010-01-01", fx.cursorDao.snapshot().get("news:batchStart"));
+            assertEquals(15_000, fx.news.size());
+            assertTrue(fx.news.stream().allMatch(row -> row.getPublishedDate() != null
+                    && !row.getPublishedDate().isBefore(Instant.parse("2010-01-01T00:00:00Z"))));
+        }
+    }
+
+    @Test
+    void newsDropsPublishedDateBefore2010EvenIfUpstreamReturnsIt() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.setDispatcher(new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) {
+                    String path = request.getRequestUrl().encodedPath();
+                    if (path.equals("/tiingo/news")) {
+                        return json("""
+                                [{"id":901,"title":"old","url":"u","description":"d","source":"reuters.com",
+                                  "tickers":["AAPL"],"tags":[],
+                                  "publishedDate":"2009-12-31T23:00:00.000Z","crawlDate":"2009-12-31T23:05:00.000Z"},
+                                 {"id":902,"title":"new","url":"u","description":"d","source":"reuters.com",
+                                  "tickers":["AAPL"],"tags":[],
+                                  "publishedDate":"2024-06-01T12:00:00.000Z","crawlDate":"2024-06-01T12:05:00.000Z"}]
+                                """);
+                    }
+                    if (path.contains("/tiingo/fx/") || path.contains("/tiingo/crypto/prices")
+                            || path.contains("/tiingo/daily/") || path.contains("/tiingo/corporate-actions/")) {
+                        return json("[]");
+                    }
+                    return new MockResponse().setResponseCode(404).setBody("missing");
+                }
+            });
+            server.start();
+            Fixture fx = fixture(server, "token", TiingoTestSupport.clock("2024-07-04T01:20:00-04:00"));
+            when(fx.fundInfoDao.getAll(anyInt(), anyInt())).thenReturn(List.of());
+
+            fx.job.runWindow2(TiingoFetchParams.scheduled());
+
+            assertEquals(1, fx.news.size());
+            assertEquals(902L, fx.news.get(0).getTiingoId());
+            List<String> newsUrls = takeUrls(server).stream()
+                    .filter(u -> u.contains("/tiingo/news"))
+                    .toList();
+            assertTrue(newsUrls.stream().allMatch(u -> u.contains("startDate=2010-01-01")));
+        }
+    }
+
+    private static Dispatcher window2FloorDispatcher() {
+        return new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+                String path = request.getRequestUrl().encodedPath();
+                String full = request.getRequestUrl().toString();
+                if (path.equals("/tiingo/news")) {
+                    return json("[]");
+                }
+                if (path.contains("/tiingo/fx/usdcny/prices") && full.contains("2020-01-02")) {
+                    return json("[]");
+                }
+                if (path.contains("/tiingo/corporate-actions/splits") && full.contains("2020-08-31")) {
+                    return json("[]");
+                }
+                if (path.contains("/tiingo/corporate-actions/") || path.contains("/tiingo/crypto/prices")
+                        || path.contains("/tiingo/daily/") || path.contains("/tiingo/fx/")) {
+                    return json("[]");
+                }
+                return new MockResponse().setResponseCode(404).setBody("missing");
+            }
+        };
+    }
+
+    private static void assertAllDatedRequestsStartAtOrAfter2010(List<String> urls) {
+        List<String> dated = urls.stream()
+                .filter(u -> u.contains("/tiingo/daily/") || u.contains("/tiingo/fx/")
+                        || u.contains("/tiingo/crypto/prices") || u.contains("/tiingo/news"))
+                .toList();
+        assertFalse(dated.isEmpty());
+        for (String url : dated) {
+            LocalDate start = queryDate(url, "startDate");
+            assertTrue(start != null && !start.isBefore(LocalDate.of(2010, 1, 1)),
+                    "request starts before or without 2010 startDate: " + url);
+        }
+    }
+
+    private static LocalDate queryDate(String url, String name) {
+        String token = name + "=";
+        int idx = url.indexOf(token);
+        if (idx < 0) {
+            return null;
+        }
+        String rest = url.substring(idx + token.length());
+        int amp = rest.indexOf('&');
+        if (amp >= 0) {
+            rest = rest.substring(0, amp);
+        }
+        return LocalDate.parse(rest);
     }
 
     private static Dispatcher emptyPriceDispatcher() {

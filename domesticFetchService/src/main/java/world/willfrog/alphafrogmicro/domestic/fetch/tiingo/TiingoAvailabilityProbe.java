@@ -75,6 +75,7 @@ public class TiingoAvailabilityProbe {
         return RestClient.builder()
                 .baseUrl(settings.getApiBaseUrl())
                 .requestFactory(factory)
+                .requestInterceptor(TiingoClient.requestLoggingInterceptor())
                 .build();
     }
 

@@ -56,6 +56,8 @@ public class TiingoUsMarketFetchJob {
     public static final int NEWS_MAX_PAGES = 15;
     public static final String SPY_TICKER = "SPY";
     public static final String SPY_TS_CODE = "SPY.US";
+    private static final Instant NEWS_PUBLISHED_FLOOR =
+            TiingoBackfillPlanner.DEFAULT_HISTORY_START.atStartOfDay(ZoneOffset.UTC).toInstant();
 
     private final TiingoSettings settings;
     private final TiingoClient client;
@@ -798,8 +800,20 @@ public class TiingoUsMarketFetchJob {
         int offset = cursorStore.getNewsOffset().orElse(0);
         boolean hadSuccessfulPage = cursorStore.getNewsBatchMaxCrawl().isPresent();
         boolean stopOnWatermark = watermark != null;
-        if (offset == 0 && !hadSuccessfulPage) {
+        if (batchStart == null || batchStart.isBefore(TiingoBackfillPlanner.DEFAULT_HISTORY_START)) {
+            if (offset > 0 || hadSuccessfulPage || batchEnd != null || batchCreatedAt != null) {
+                // 旧批次没有 2010-01-01 起始下限，offset 对应的是另一份结果集；清掉旧分页位置后重开一批。
+                log.info("新闻续跑批次缺少 2010-01-01 起始下限（offset={}），清除旧分页位置后重新开始", offset);
+                cursorStore.clearNewsPaging();
+                offset = 0;
+                hadSuccessfulPage = false;
+            }
             batchStart = null;
+            batchEnd = null;
+            batchCreatedAt = null;
+        }
+        if (offset == 0 && !hadSuccessfulPage) {
+            batchStart = TiingoBackfillPlanner.DEFAULT_HISTORY_START;
             batchEnd = utcToday;
             batchCreatedAt = clock.instant();
             offset = 0;
@@ -837,7 +851,14 @@ public class TiingoUsMarketFetchJob {
                 log.warn("新闻页跳过坏记录 count={} offset={}", parsed.skipped(), requestOffset);
             }
             boolean pageOverlappedWatermark = false;
+            int acceptedRows = 0;
+            int filteredOldRows = 0;
             for (UsMarketNews row : parsed.rows()) {
+                if (row.getPublishedDate() != null && row.getPublishedDate().isBefore(NEWS_PUBLISHED_FLOOR)) {
+                    filteredOldRows++;
+                    continue;
+                }
+                acceptedRows++;
                 usMarketNewsDao.upsert(row);
                 if (row.getCrawlDate() != null && (maxCrawl == null || row.getCrawlDate().isAfter(maxCrawl))) {
                     maxCrawl = row.getCrawlDate();
@@ -846,8 +867,11 @@ public class TiingoUsMarketFetchJob {
                     pageOverlappedWatermark = true;
                 }
             }
-            count += parsed.rows().size();
-            FetchLimitGuard.addItems(parsed.rows().size());
+            if (filteredOldRows > 0) {
+                log.warn("新闻页过滤 {} 条早于 2010-01-01 的记录 offset={}", filteredOldRows, requestOffset);
+            }
+            count += acceptedRows;
+            FetchLimitGuard.addItems(acceptedRows);
             nextOffset = requestOffset + parsed.rawCount();
             persistNewsBatchWindow(batchStart, batchEnd, batchCreatedAt, maxCrawl);
             if (parsed.rawCount() < NEWS_PAGE_LIMIT) {
@@ -906,8 +930,16 @@ public class TiingoUsMarketFetchJob {
         LocalDate today = nyToday();
         if (params.tsCode() != null && !params.tsCode().isBlank()) {
             String ticker = TiingoTsCodeNormalizer.toTiingoUsTicker(params.tsCode());
-            LocalDate start = params.startDate() != null ? params.startDate() : today.minusDays(7);
+            LocalDate requestedStart = params.startDate() != null ? params.startDate() : today.minusDays(7);
+            LocalDate start = requestedStart.isBefore(TiingoBackfillPlanner.DEFAULT_HISTORY_START)
+                    ? TiingoBackfillPlanner.DEFAULT_HISTORY_START
+                    : requestedStart;
             LocalDate end = params.endDate() != null ? params.endDate() : today;
+            if (start.isAfter(end)) {
+                log.info("公司行为人工查询区间早于 2010-01-01，跳过 ticker={} start={} end={}",
+                        ticker, start, end);
+                return 0;
+            }
             count += storeSplits(retryPolicy.execute("corp-splits-" + ticker, deadline,
                     () -> client.getTickerSplits(ticker, start, end, deadline)));
             count += storeDistributions(retryPolicy.execute("corp-div-" + ticker, deadline,
