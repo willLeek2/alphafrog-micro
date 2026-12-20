@@ -334,6 +334,7 @@ public class WorkspaceArchiveOrchestrator {
         for (WorkspaceVersion stale : persisted.getStaleVersionsList()) {
             pruneStale(run, stale);
         }
+        retryPendingPrunes();
     }
 
     /**
@@ -347,7 +348,9 @@ public class WorkspaceArchiveOrchestrator {
         if (workspaceId != null && !workspaceId.isBlank()) {
             stale.setWorkspaceId(workspaceId);
         }
-        pruneStale(null, stale.build());
+        AgentRun laneCarrier = new AgentRun();
+        laneCarrier.setLaneTag(LaneScopeGateway.currentLaneTag());
+        pruneStale(laneCarrier, stale.build());
     }
 
     private void retryPendingPrunes() {
@@ -359,6 +362,10 @@ public class WorkspaceArchiveOrchestrator {
             try {
                 AgentRun run = row.getRunId() == null || row.getRunId().isBlank()
                         ? null : runs.findById(row.getRunId());
+                if (run == null) {
+                    run = new AgentRun();
+                    run.setLaneTag(row.getLaneTag());
+                }
                 pruneStale(run, toVersion(row));
             } catch (RuntimeException failure) {
                 log.warn("归档淘汰补偿失败，保留待重试: versionId={}", row.getVersionId(), failure);
@@ -412,7 +419,8 @@ public class WorkspaceArchiveOrchestrator {
         }
         if ("BUSY".equals(pruned.getOutcome())) {
             prunes.markAttempt(stale.getVersionId(), "PENDING", nvl(pruned.getError()));
-            log.info("淘汰过期版本忙碌，下次重试: versionId={}", stale.getVersionId());
+            log.info("淘汰过期版本忙碌，下次重试: versionId={} error={}",
+                    stale.getVersionId(), pruned.getError());
             return;
         }
         if ("REJECTED".equals(pruned.getOutcome()) && !pruned.getDeleted()) {
@@ -429,13 +437,17 @@ public class WorkspaceArchiveOrchestrator {
     }
 
     private void enqueuePrune(AgentRun run, WorkspaceVersion stale, String pruneWorkspaceId) {
+        String laneTag = run != null && run.getLaneTag() != null && !run.getLaneTag().isBlank()
+                ? run.getLaneTag()
+                : LaneScopeGateway.currentLaneTag();
         prunes.upsertPending(
                 UUID.randomUUID().toString(),
                 stale.getVersionId(),
                 pruneWorkspaceId,
                 blankToNull(stale.getLogicalWorkspaceId()),
                 stale.getObjectKey(),
-                run == null ? null : run.getId());
+                run == null || run.getId() == null || run.getId().isBlank() ? null : run.getId(),
+                blankToNull(laneTag));
     }
 
     private static WorkspaceVersion toVersion(WorkspaceArchivePrune row) {

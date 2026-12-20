@@ -81,6 +81,9 @@ public class AgentRunFamilyDeletionService {
     @Transactional
     public void hideUnarchivedRuns(String userId, List<String> hideRunIds) {
         for (String runId : hideRunIds) {
+            if (archiveJobs != null) {
+                archiveJobs.markAbandonedIfUnfinished(runId, "deletion-requested");
+            }
             if (runs.hideUnarchived(runId, userId, "workspace-not-archived") != 1) {
                 throw new IllegalStateException("隐藏未归档 Run 时状态已变化：" + runId);
             }
@@ -171,10 +174,9 @@ public class AgentRunFamilyDeletionService {
         if (running(root.getStatus())) {
             throw new IllegalStateException("run is running, cancel/pause first");
         }
-        if (children.hasUnsettledDescendants(rootRunId)
-                && archiveJobs != null
-                && archiveJobs.hasSucceeded(rootRunId)) {
-            throw new IllegalStateException("子代理或外部任务仍在收尾，稍后再删除父 Run");
+        if (children.hasUnsettledDescendants(rootRunId)) {
+            throw new IllegalStateException(
+                    "run_delete_unsettled: 子代理或外部任务仍在收尾，稍后再删除父 Run");
         }
 
         List<AgentRun> childRuns = runs.listChildRunsByRootForUpdate(rootRunId);

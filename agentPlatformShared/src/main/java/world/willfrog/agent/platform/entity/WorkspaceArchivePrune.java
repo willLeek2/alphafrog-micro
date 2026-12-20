@@ -13,6 +13,7 @@ public class WorkspaceArchivePrune {
     private String logicalWorkspaceId;
     private String objectKey;
     private String runId;
+    private String laneTag;
     private String status;
     private String errorText;
     private int attemptCount;

@@ -14,7 +14,8 @@ public interface WorkspaceArchivePruneMapper {
                       @Param("workspaceId") String workspaceId,
                       @Param("logicalWorkspaceId") String logicalWorkspaceId,
                       @Param("objectKey") String objectKey,
-                      @Param("runId") String runId);
+                      @Param("runId") String runId,
+                      @Param("laneTag") String laneTag);
 
     int markAttempt(@Param("versionId") String versionId,
                     @Param("status") String status,

@@ -322,7 +322,8 @@ class WorkspaceArchiveOrchestratorTest {
         orchestrator.persistIfConfigured(run, job);
 
         verify(prunes).upsertPending(anyString(), eq("44444444-4444-4444-4444-444444444444"),
-                eq("workspace-stale"), any(), eq("alphafrog-sandbox-v1/old/v.tgz"), eq("run-1"));
+                eq("workspace-stale"), any(), eq("alphafrog-sandbox-v1/old/v.tgz"), eq("run-1"),
+                eq("saved-lane"));
         verify(prunes).markAttempt(eq("44444444-4444-4444-4444-444444444444"), eq("PENDING"),
                 eq("AccessDenied"));
 

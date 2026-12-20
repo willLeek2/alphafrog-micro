@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS alphafrog_agent_workspace_archive_prune (
     logical_workspace_id TEXT,
     object_key TEXT NOT NULL,
     run_id TEXT,
+    lane_tag TEXT,
     status TEXT NOT NULL,
     error_text TEXT,
     attempt_count INTEGER NOT NULL DEFAULT 0,

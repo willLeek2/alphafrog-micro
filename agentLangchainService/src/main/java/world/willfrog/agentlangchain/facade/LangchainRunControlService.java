@@ -132,10 +132,10 @@ public class LangchainRunControlService {
         if (familyDeletionService == null) {
             throw new IllegalStateException("调用树删除服务不可用");
         }
+        List<AgentRun> family = familyDeletionService.snapshotDeletableFamily(run.getId(), run.getUserId());
         if (workspaceArchiveOrchestrator != null) {
             workspaceArchiveOrchestrator.abandonUnfinishedAndWait(run.getId());
         }
-        List<AgentRun> family = familyDeletionService.snapshotDeletableFamily(run.getId(), run.getUserId());
         boolean needsLookup = family.stream().anyMatch(familyDeletionService::needsWorkspaceLookup);
         if (needsLookup && workspaceDeletionCoordinator == null) {
             throw new IllegalStateException("沙箱工作区删除协调服务暂不可用，请稍后重试");

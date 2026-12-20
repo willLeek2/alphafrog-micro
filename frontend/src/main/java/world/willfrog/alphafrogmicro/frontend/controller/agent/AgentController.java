@@ -554,7 +554,7 @@ public class AgentController {
      * <ul>
      *   <li>401：用户未登录</li>
      *   <li>404：run 不存在</li>
-     *   <li>409：run 正在运行中，需先取消/暂停</li>
+     *   <li>409：run 正在运行中，或子代理/外部任务仍在收尾，需稍后再删除</li>
      * </ul>
      *
      * @param authentication 当前用户认证信息
@@ -2008,6 +2008,9 @@ public class AgentController {
         if (msg.contains("run is running")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 运行中，请先停止后删除");
         }
+        if (msg.contains("run_delete_unsettled")) {
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "子代理或外部任务仍在收尾，请稍后再删除");
+        }
         if (msg.contains("run expired")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 已过期，不能断点续跑，请新建 run");
         }
@@ -2109,6 +2112,9 @@ public class AgentController {
         }
         if (msg.contains("run is running")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 运行中，请先停止后删除");
+        }
+        if (msg.contains("run_delete_unsettled")) {
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "子代理或外部任务仍在收尾，请稍后再删除");
         }
         if (msg.contains("run expired")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 已过期，不能断点续跑，请新建 run");

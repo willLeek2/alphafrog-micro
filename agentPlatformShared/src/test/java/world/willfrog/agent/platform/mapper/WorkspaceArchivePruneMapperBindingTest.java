@@ -38,7 +38,8 @@ class WorkspaceArchivePruneMapperBindingTest {
                         "workspaceId", "ws",
                         "logicalWorkspaceId", "logical",
                         "objectKey", "alphafrog-sandbox-v1/a.tgz",
-                        "runId", "run-1"));
+                        "runId", "run-1",
+                        "laneTag", "v17-p02-archive"));
         assertThat(upsert.getSql()).contains("ON CONFLICT");
         assertThat(upsert.getSql()).contains("SUCCEEDED");
     }

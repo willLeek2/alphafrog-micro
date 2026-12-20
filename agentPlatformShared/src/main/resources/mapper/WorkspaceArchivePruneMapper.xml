@@ -10,6 +10,7 @@
         <result property="logicalWorkspaceId" column="logical_workspace_id"/>
         <result property="objectKey" column="object_key"/>
         <result property="runId" column="run_id"/>
+        <result property="laneTag" column="lane_tag"/>
         <result property="status" column="status"/>
         <result property="errorText" column="error_text"/>
         <result property="attemptCount" column="attempt_count"/>
@@ -17,20 +18,21 @@
 
     <sql id="pruneColumns">
         prune_id, version_id, workspace_id, logical_workspace_id,
-        object_key, run_id, status, error_text, attempt_count
+        object_key, run_id, lane_tag, status, error_text, attempt_count
     </sql>
 
     <insert id="upsertPending">
         INSERT INTO alphafrog_agent_workspace_archive_prune
-            (prune_id, version_id, workspace_id, logical_workspace_id, object_key, run_id, status, attempt_count)
+            (prune_id, version_id, workspace_id, logical_workspace_id, object_key, run_id, lane_tag, status, attempt_count)
         VALUES
             (#{pruneId}::uuid, #{versionId}::uuid, #{workspaceId}, #{logicalWorkspaceId},
-             #{objectKey}, #{runId}, 'PENDING', 0)
+             #{objectKey}, #{runId}, #{laneTag}, 'PENDING', 0)
         ON CONFLICT (version_id) DO UPDATE
            SET workspace_id = EXCLUDED.workspace_id,
                logical_workspace_id = EXCLUDED.logical_workspace_id,
                object_key = EXCLUDED.object_key,
                run_id = COALESCE(EXCLUDED.run_id, alphafrog_agent_workspace_archive_prune.run_id),
+               lane_tag = COALESCE(EXCLUDED.lane_tag, alphafrog_agent_workspace_archive_prune.lane_tag),
                updated_at = CURRENT_TIMESTAMP
          WHERE alphafrog_agent_workspace_archive_prune.status &lt;&gt; 'SUCCEEDED'
     </insert>
