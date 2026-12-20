@@ -176,6 +176,14 @@ def test_real_stub_measure_exit_3_keeps_partial_records(cli_env, capsys):
     assert not (output_dir / "report.json").exists()
     samples_path = output_dir / "samples.jsonl"
     assert not samples_path.exists() or samples_path.read_text(encoding="utf-8").strip() == ""
+    # 第一次以退出码 3 中断后，对同一目录第二次运行必须被拦截：退出码 2、
+    # 错误消息说明目录非空，上一次的运行头记录一个字节都不能变。
+    header_before = (output_dir / "header.json").read_bytes()
+    assert run_trial.main(_argv(cli_env)) == 2
+    payload2 = json.loads(capsys.readouterr().err.strip())
+    assert "输出目录已存在且非空" in payload2["error"]
+    assert "header.json" in payload2["error"]
+    assert (output_dir / "header.json").read_bytes() == header_before
 
 
 def test_missing_image_on_cold_start_exit_2(cli_env, capsys):
