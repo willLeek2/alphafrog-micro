@@ -61,14 +61,16 @@ public class WorkspaceArchiveOrchestrator {
     private static final Set<String> PERSIST_FINISHED = Set.of(
             "SUCCEEDED", "SKIPPED", "REJECTED", "ABANDONED");
     static final String DELETE_UNSETTLED_MESSAGE =
-            "run_delete_unsettled: 工作区归档或外部任务仍在收尾，请稍后再删除";
+            "run_delete_unsettled: 子代理或外部任务仍在收尾，请稍后再删除";
+    static final String DELETE_ARCHIVE_UNSETTLED_MESSAGE =
+            "run_delete_archive_unsettled: 工作区归档仍在收尾，请稍后再删除";
 
     private final AgentRunMapper runs;
     private final WorkspaceArchiveJobMapper jobs;
     private final WorkspaceArchivePruneMapper prunes;
     private final ObjectMapper objectMapper;
     private final RunOwnershipGateway ownership;
-    private final ConcurrentHashMap<String, ReentrantLock> persistLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PersistLockEntry> persistLocks = new ConcurrentHashMap<>();
 
     @DubboReference(
             timeout = 2_100_000,
@@ -133,12 +135,12 @@ public class WorkspaceArchiveOrchestrator {
             log.info("跳过非归档终态: runId={} status={}", event.runId(), event.terminalStatus());
             return;
         }
-        ReentrantLock lock = persistLock(event.runId());
-        lock.lock();
+        PersistLockEntry entry = retainPersistLock(event.runId());
+        entry.lock.lock();
         try {
             freezeSnapshotIfStillVisible(event.runId());
         } finally {
-            unlockPersist(event.runId(), lock);
+            unlockPersist(event.runId(), entry);
         }
     }
 
@@ -180,9 +182,12 @@ public class WorkspaceArchiveOrchestrator {
      */
     public AutoCloseable abandonUnfinishedAndWait(Collection<String> runIds) {
         PersistLockLease lease = new PersistLockLease();
+        List<String> ids = uniqueRunIds(runIds);
         try {
-            for (String runId : uniqueRunIds(runIds)) {
+            for (String runId : ids) {
                 lease.hold(runId, tryLockPersistOrThrow(runId));
+            }
+            for (String runId : ids) {
                 jobs.markAbandonedIfUnfinished(runId, "deletion-requested");
             }
             return lease;
@@ -196,25 +201,29 @@ public class WorkspaceArchiveOrchestrator {
             initialDelayString = "${agent.workspace.archive.retry-initial-ms:15000}")
     public void retryUnfinishedJobs() {
         String deploymentId = ownership.currentDeploymentId();
-        String laneTag = ownership.currentLaneTag();
-        List<WorkspaceArchiveJob> pending = jobs.listRetryable(20, deploymentId, laneTag);
-        if (pending != null) {
-            for (WorkspaceArchiveJob job : pending) {
-                try {
-                    AgentRun run = runs.findById(job.getRunId());
-                    if (run == null) {
-                        jobs.markAbandonedIfUnfinished(job.getRunId(), "orphan-run-deleted");
-                        continue;
+        String laneTag = LaneScopeGateway.normalizeLaneTag(ownership.currentLaneTag());
+        try {
+            List<WorkspaceArchiveJob> pending = jobs.listRetryable(20, deploymentId, laneTag);
+            if (pending != null) {
+                for (WorkspaceArchiveJob job : pending) {
+                    try {
+                        AgentRun run = runs.findById(job.getRunId());
+                        if (run == null) {
+                            jobs.markAbandonedIfUnfinished(job.getRunId(), "orphan-run-deleted");
+                            continue;
+                        }
+                        if (!ownership.owns(run)) {
+                            continue;
+                        }
+                        persistIfConfigured(run, job);
+                    } catch (RuntimeException failure) {
+                        log.warn("归档补偿上传失败，保留待重试: runId={} completedAt={}",
+                                job.getRunId(), job.getCompletedAt(), failure);
                     }
-                    if (!ownership.owns(run)) {
-                        continue;
-                    }
-                    persistIfConfigured(run, job);
-                } catch (RuntimeException failure) {
-                    log.warn("归档补偿上传失败，保留待重试: runId={} completedAt={}",
-                            job.getRunId(), job.getCompletedAt(), failure);
                 }
             }
+        } catch (RuntimeException failure) {
+            log.warn("归档作业补偿扫描失败，继续淘汰重试", failure);
         }
         retryPendingPrunes(laneTag);
     }
@@ -243,12 +252,12 @@ public class WorkspaceArchiveOrchestrator {
         if (run == null || job == null || job.getCompletedAt() == null) {
             return;
         }
-        ReentrantLock lock = persistLock(run.getId());
-        lock.lock();
+        PersistLockEntry entry = retainPersistLock(run.getId());
+        entry.lock.lock();
         try {
             persistIfConfiguredLocked(run, job);
         } finally {
-            unlockPersist(run.getId(), lock);
+            unlockPersist(run.getId(), entry);
         }
     }
 
@@ -359,7 +368,7 @@ public class WorkspaceArchiveOrchestrator {
         for (WorkspaceVersion stale : persisted.getStaleVersionsList()) {
             pruneStale(run, stale);
         }
-        retryPendingPrunes(ownership.currentLaneTag());
+        retryPendingPrunes(LaneScopeGateway.normalizeLaneTag(ownership.currentLaneTag()));
     }
 
     /**
@@ -390,6 +399,8 @@ public class WorkspaceArchiveOrchestrator {
                 if (run == null) {
                     run = new AgentRun();
                     run.setLaneTag(row.getLaneTag());
+                } else if (!ownership.owns(run)) {
+                    continue;
                 }
                 pruneStale(run, toVersion(row));
             } catch (RuntimeException failure) {
@@ -466,7 +477,7 @@ public class WorkspaceArchiveOrchestrator {
     }
 
     private void enqueuePrune(AgentRun run, WorkspaceVersion stale, String pruneWorkspaceId) {
-        String laneTag = run != null && run.getLaneTag() != null && !run.getLaneTag().isBlank()
+        String rawLaneTag = run != null && run.getLaneTag() != null && !run.getLaneTag().isBlank()
                 ? run.getLaneTag()
                 : LaneScopeGateway.currentLaneTag();
         prunes.upsertPending(
@@ -476,7 +487,7 @@ public class WorkspaceArchiveOrchestrator {
                 blankToNull(stale.getLogicalWorkspaceId()),
                 stale.getObjectKey(),
                 run == null || run.getId() == null || run.getId().isBlank() ? null : run.getId(),
-                blankToNull(laneTag));
+                LaneScopeGateway.normalizeLaneTag(rawLaneTag));
     }
 
     private static WorkspaceVersion toVersion(WorkspaceArchivePrune row) {
@@ -527,30 +538,41 @@ public class WorkspaceArchiveOrchestrator {
         return run.getCompletedAt();
     }
 
-    private ReentrantLock persistLock(String runId) {
-        return persistLocks.computeIfAbsent(runId, ignored -> new ReentrantLock());
+    private PersistLockEntry retainPersistLock(String runId) {
+        return persistLocks.compute(runId, (ignored, existing) -> {
+            PersistLockEntry entry = existing == null ? new PersistLockEntry() : existing;
+            entry.refs++;
+            return entry;
+        });
     }
 
-    private ReentrantLock tryLockPersistOrThrow(String runId) {
-        ReentrantLock lock = persistLock(runId);
+    private void releasePersistLock(String runId) {
+        persistLocks.computeIfPresent(runId, (ignored, entry) -> {
+            entry.refs--;
+            return entry.refs == 0 ? null : entry;
+        });
+    }
+
+    private PersistLockEntry tryLockPersistOrThrow(String runId) {
+        PersistLockEntry entry = retainPersistLock(runId);
         boolean acquired;
         try {
-            acquired = lock.tryLock(Math.max(0L, deleteLockWaitSeconds), TimeUnit.SECONDS);
+            acquired = entry.lock.tryLock(Math.max(0L, deleteLockWaitSeconds), TimeUnit.SECONDS);
         } catch (InterruptedException interrupted) {
+            releasePersistLock(runId);
             Thread.currentThread().interrupt();
-            throw new IllegalStateException(DELETE_UNSETTLED_MESSAGE, interrupted);
+            throw new IllegalStateException(DELETE_ARCHIVE_UNSETTLED_MESSAGE, interrupted);
         }
         if (!acquired) {
-            throw new IllegalStateException(DELETE_UNSETTLED_MESSAGE);
+            releasePersistLock(runId);
+            throw new IllegalStateException(DELETE_ARCHIVE_UNSETTLED_MESSAGE);
         }
-        return lock;
+        return entry;
     }
 
-    private void unlockPersist(String runId, ReentrantLock lock) {
-        lock.unlock();
-        if (!lock.hasQueuedThreads() && !lock.isLocked()) {
-            persistLocks.remove(runId, lock);
-        }
+    private void unlockPersist(String runId, PersistLockEntry entry) {
+        entry.lock.unlock();
+        releasePersistLock(runId);
     }
 
     private static List<String> uniqueRunIds(Collection<String> runIds) {
@@ -573,8 +595,8 @@ public class WorkspaceArchiveOrchestrator {
         private final List<HeldPersistLock> held = new ArrayList<>();
         private boolean closed;
 
-        private void hold(String runId, ReentrantLock lock) {
-            held.add(new HeldPersistLock(runId, lock));
+        private void hold(String runId, PersistLockEntry entry) {
+            held.add(new HeldPersistLock(runId, entry));
         }
 
         @Override
@@ -585,12 +607,17 @@ public class WorkspaceArchiveOrchestrator {
             closed = true;
             for (int index = held.size() - 1; index >= 0; index--) {
                 HeldPersistLock item = held.get(index);
-                unlockPersist(item.runId(), item.lock());
+                unlockPersist(item.runId(), item.entry());
             }
             held.clear();
         }
     }
 
-    private record HeldPersistLock(String runId, ReentrantLock lock) {
+    private record HeldPersistLock(String runId, PersistLockEntry entry) {
+    }
+
+    static final class PersistLockEntry {
+        final ReentrantLock lock = new ReentrantLock();
+        int refs;
     }
 }

@@ -31,7 +31,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -437,37 +436,23 @@ class WorkspaceArchiveOrchestratorTest {
 
     @Test
     void abandonThrowsWhenPersistLockBusy() throws Exception {
-        ReflectionTestUtils.setField(orchestrator, "deleteLockWaitSeconds", 0L);
-        ReentrantLock lock = new ReentrantLock();
-        CountDownLatch held = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        Thread holder = new Thread(() -> {
-            lock.lock();
-            try {
-                held.countDown();
-                release.await(5, TimeUnit.SECONDS);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            } finally {
-                lock.unlock();
-            }
-        });
-        holder.start();
-        assertTrue(held.await(5, TimeUnit.SECONDS));
-        try {
-            @SuppressWarnings("unchecked")
-            ConcurrentHashMap<String, ReentrantLock> locks =
-                    (ConcurrentHashMap<String, ReentrantLock>) ReflectionTestUtils.getField(
-                            orchestrator, "persistLocks");
-            locks.put("run-1", lock);
+        occupyPersistLock("run-1", () -> {
             IllegalStateException error = assertThrows(IllegalStateException.class,
                     () -> orchestrator.abandonUnfinishedAndWait(List.of("run-1")).close());
-            assertTrue(error.getMessage().contains("run_delete_unsettled"));
+            assertTrue(error.getMessage().contains("run_delete_archive_unsettled"));
             verify(jobs, never()).markAbandonedIfUnfinished(eq("run-1"), any());
-        } finally {
-            release.countDown();
-            holder.join(5_000);
-        }
+        });
+    }
+
+    @Test
+    void abandonDoesNotMarkEarlierRunsWhenLaterLockTimesOut() throws Exception {
+        occupyPersistLock("run-2", () -> {
+            IllegalStateException error = assertThrows(IllegalStateException.class,
+                    () -> orchestrator.abandonUnfinishedAndWait(List.of("run-1", "run-2")).close());
+            assertTrue(error.getMessage().contains("run_delete_archive_unsettled"));
+            verify(jobs, never()).markAbandonedIfUnfinished(eq("run-1"), any());
+            verify(jobs, never()).markAbandonedIfUnfinished(eq("run-2"), any());
+        });
     }
 
     @Test
@@ -478,6 +463,71 @@ class WorkspaceArchiveOrchestratorTest {
             lease.close();
         } catch (Exception ignored) {
             throw new AssertionError(ignored);
+        }
+    }
+
+    @Test
+    void jobRetryScanFailureDoesNotBlockPruneRetry() {
+        when(jobs.listRetryable(eq(20), eq("beta-test"), eq("saved-lane")))
+                .thenThrow(new RuntimeException("column reference user_id is ambiguous"));
+        when(prunes.listRetryable(eq(20), eq("saved-lane"))).thenReturn(List.of());
+
+        orchestrator.retryUnfinishedJobs();
+
+        verify(prunes).listRetryable(20, "saved-lane");
+    }
+
+    @Test
+    void pruneRetrySkipsRunsOwnedByOtherLane() {
+        WorkspaceArchivePrune pending = new WorkspaceArchivePrune();
+        pending.setVersionId("44444444-4444-4444-4444-444444444444");
+        pending.setWorkspaceId("workspace-stale");
+        pending.setObjectKey("alphafrog-sandbox-v1/old/v.tgz");
+        pending.setRunId("run-other");
+        pending.setStatus("PENDING");
+        AgentRun foreign = persistRun();
+        foreign.setId("run-other");
+        foreign.setLaneTag("other-lane");
+        when(jobs.listRetryable(eq(20), eq("beta-test"), eq("saved-lane"))).thenReturn(List.of());
+        when(prunes.listRetryable(eq(20), eq("saved-lane"))).thenReturn(List.of(pending));
+        when(runs.findById("run-other")).thenReturn(foreign);
+        when(ownership.owns(foreign)).thenReturn(false);
+
+        orchestrator.retryUnfinishedJobs();
+
+        verify(sandbox, never()).pruneWorkspaceVersions(any());
+    }
+
+    private void occupyPersistLock(String runId, Runnable action) throws Exception {
+        ReflectionTestUtils.setField(orchestrator, "deleteLockWaitSeconds", 0L);
+        WorkspaceArchiveOrchestrator.PersistLockEntry entry =
+                new WorkspaceArchiveOrchestrator.PersistLockEntry();
+        entry.refs = 1;
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            entry.lock.lock();
+            try {
+                held.countDown();
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                entry.lock.unlock();
+            }
+        });
+        holder.start();
+        assertTrue(held.await(5, TimeUnit.SECONDS));
+        try {
+            @SuppressWarnings("unchecked")
+            ConcurrentHashMap<String, WorkspaceArchiveOrchestrator.PersistLockEntry> locks =
+                    (ConcurrentHashMap<String, WorkspaceArchiveOrchestrator.PersistLockEntry>)
+                            ReflectionTestUtils.getField(orchestrator, "persistLocks");
+            locks.put(runId, entry);
+            action.run();
+        } finally {
+            release.countDown();
+            holder.join(5_000);
         }
     }
 

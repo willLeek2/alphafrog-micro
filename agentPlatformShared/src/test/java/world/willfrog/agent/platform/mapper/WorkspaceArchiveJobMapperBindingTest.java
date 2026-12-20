@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -29,8 +30,19 @@ class WorkspaceArchiveJobMapperBindingTest {
         BoundSql retryable = configuration.getMappedStatement(prefix + "listRetryable")
                 .getBoundSql(Map.of("limit", 20, "deploymentId", "beta-test", "laneTag", "lane-a"));
         assertThat(retryable.getSql()).contains("PENDING").contains("FAILED");
-        assertThat(retryable.getSql()).contains("IS NOT DISTINCT FROM");
+        assertThat(retryable.getSql()).contains("job.user_id");
+        assertThat(retryable.getSql()).contains("job.status");
+        assertThat(retryable.getSql()).contains("run_row.lane_tag =");
+        assertThat(retryable.getSql()).doesNotContain("IS NOT DISTINCT FROM");
         assertThat(retryable.getSql()).doesNotContain("REJECTED");
+
+        Map<String, Object> mainParams = new HashMap<>();
+        mainParams.put("limit", 20);
+        mainParams.put("deploymentId", "beta-test");
+        mainParams.put("laneTag", null);
+        BoundSql mainLane = configuration.getMappedStatement(prefix + "listRetryable")
+                .getBoundSql(mainParams);
+        assertThat(mainLane.getSql()).contains("run_row.lane_tag IS NULL");
 
         BoundSql succeeded = configuration.getMappedStatement(prefix + "hasSucceeded")
                 .getBoundSql(Map.of("runId", "run-1"));

@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -29,8 +30,16 @@ class WorkspaceArchivePruneMapperBindingTest {
         BoundSql retryable = configuration.getMappedStatement(prefix + "listRetryable")
                 .getBoundSql(Map.of("limit", 20, "laneTag", "lane-a"));
         assertThat(retryable.getSql()).contains("PENDING");
-        assertThat(retryable.getSql()).contains("IS NOT DISTINCT FROM");
+        assertThat(retryable.getSql()).contains("lane_tag =");
+        assertThat(retryable.getSql()).doesNotContain("IS NOT DISTINCT FROM");
         assertThat(retryable.getSql()).doesNotContain("SUCCEEDED");
+
+        Map<String, Object> mainParams = new HashMap<>();
+        mainParams.put("limit", 20);
+        mainParams.put("laneTag", null);
+        BoundSql mainLane = configuration.getMappedStatement(prefix + "listRetryable")
+                .getBoundSql(mainParams);
+        assertThat(mainLane.getSql()).contains("lane_tag IS NULL");
 
         BoundSql upsert = configuration.getMappedStatement(prefix + "upsertPending")
                 .getBoundSql(Map.of(

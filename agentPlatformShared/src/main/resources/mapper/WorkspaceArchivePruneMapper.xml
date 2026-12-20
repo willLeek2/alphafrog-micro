@@ -51,7 +51,15 @@
         SELECT <include refid="pruneColumns"/>
           FROM alphafrog_agent_workspace_archive_prune
          WHERE status = 'PENDING'
-           AND lane_tag IS NOT DISTINCT FROM #{laneTag}
+           AND
+           <choose>
+               <when test="laneTag == null or laneTag == ''">
+                   (lane_tag IS NULL OR lane_tag = '')
+               </when>
+               <otherwise>
+                   lane_tag = #{laneTag}
+               </otherwise>
+           </choose>
          ORDER BY updated_at ASC, prune_id ASC
          LIMIT #{limit}
     </select>

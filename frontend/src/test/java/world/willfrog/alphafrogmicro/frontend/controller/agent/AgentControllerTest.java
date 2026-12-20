@@ -182,6 +182,18 @@ class AgentControllerTest {
     }
 
     @Test
+    void deleteArchiveBusyReturnsHttp409WithArchiveMessage() {
+        when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class))).thenThrow(
+                new RpcException("run_delete_archive_unsettled: 工作区归档仍在收尾，请稍后再删除"));
+
+        var response = controller.delete(authentication, "run-1");
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertEquals(ResponseCode.DATA_EXIST.getCode(), response.getBody().getCode());
+        assertEquals("工作区归档仍在收尾，请稍后再删除", response.getBody().getMessage());
+    }
+
+    @Test
     void deleteRunningReturnsHttp409() {
         when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class)))
                 .thenThrow(new RpcException("run is running"));

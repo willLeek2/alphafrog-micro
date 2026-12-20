@@ -2025,6 +2025,9 @@ public class AgentController {
         if (msg.contains("run is running")) {
             return ResponseWrapper.error(ResponseCode.DATA_EXIST, "run 运行中，请先停止后删除");
         }
+        if (msg.contains("run_delete_archive_unsettled")) {
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "工作区归档仍在收尾，请稍后再删除");
+        }
         if (msg.contains("run_delete_unsettled")) {
             return ResponseWrapper.error(ResponseCode.DATA_EXIST,
                     extractChineseReason(e.getMessage(), "子代理或外部任务仍在收尾，请稍后再删除"));
@@ -2130,6 +2133,9 @@ public class AgentController {
         }
         if (msg.contains("run is running")) {
             return ResponseWrapper.error(ResponseCode.DATA_EXIST, "run 运行中，请先停止后删除");
+        }
+        if (msg.contains("run_delete_archive_unsettled")) {
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "工作区归档仍在收尾，请稍后再删除");
         }
         if (msg.contains("run_delete_unsettled")) {
             return ResponseWrapper.error(ResponseCode.DATA_EXIST,
