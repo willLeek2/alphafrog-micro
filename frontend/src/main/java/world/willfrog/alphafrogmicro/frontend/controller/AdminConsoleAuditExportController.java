@@ -159,6 +159,8 @@ public class AdminConsoleAuditExportController {
                     .body(resource);
         } catch (FetchApiException e) {
             return ResponseEntity.status(e.getHttpStatus()).body(errorBody(e.getErrorCode(), e.getMessage()));
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         } catch (Exception e) {
             log.error("下载审计导出失败 requestId={}", requestId, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)

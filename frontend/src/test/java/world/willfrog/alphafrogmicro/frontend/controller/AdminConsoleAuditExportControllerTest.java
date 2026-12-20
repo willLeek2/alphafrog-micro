@@ -1,0 +1,63 @@
+package world.willfrog.alphafrogmicro.frontend.controller;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
+import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
+import world.willfrog.alphafrogmicro.frontend.service.AdminConsoleAccess;
+import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
+import world.willfrog.alphafrogmicro.frontend.service.audit.AdminAuditExportService;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+
+@ExtendWith(MockitoExtension.class)
+class AdminConsoleAuditExportControllerTest {
+
+    @Mock
+    private AdminUserAccessService adminUserAccessService;
+    @Mock
+    private AdminAuditExportService adminAuditExportService;
+
+    private AdminConsoleAuditExportController controller;
+
+    @BeforeEach
+    void setUp() {
+        controller = new AdminConsoleAuditExportController(adminUserAccessService, adminAuditExportService);
+    }
+
+    @Test
+    void downloadDeniedForNonApplicantReturnsForbidden() {
+        Authentication authentication = mock(Authentication.class);
+        AdminConsoleAccess access = consoleAccess("other");
+        doReturn(access).when(adminUserAccessService)
+                .requireConsoleRead(authentication, RoleCapabilityDefaults.SECTION_FETCH_TASK);
+        doThrow(AdminAccessDeniedException.forbidden()).when(adminAuditExportService)
+                .requireDownloadable(access, "req-1");
+
+        ResponseEntity<?> response = controller.download(authentication, "req-1");
+
+        assertEquals(403, response.getStatusCode().value());
+        assertEquals(Map.of("error", "Forbidden", "errorCode", "FORBIDDEN"), response.getBody());
+    }
+
+    private static AdminConsoleAccess consoleAccess(String username) {
+        User user = new User();
+        user.setUsername(username);
+        user.setUserType(1127);
+        user.setStatus("ACTIVE");
+        return new AdminConsoleAccess(
+                user, "internal_admin_readonly", List.of(RoleCapabilityDefaults.SECTION_FETCH_TASK), false, true);
+    }
+}
