@@ -56,6 +56,11 @@ def _strip_comment_lines(text: str) -> str:
     return "\n".join(line.split("--", 1)[0] for line in text.splitlines())
 
 
+def _strip_dollar_quoted_bodies(text: str) -> str:
+    """去掉函数体里的 dollar-quote，避免 plpgsql 的 BEGIN 被当成脚本自己管事务。"""
+    return re.sub(r"\$audit_guard\$[\s\S]*?\$audit_guard\$", "$$ $$", text)
+
+
 class V17AdminConsoleScriptDiscoveryTest(unittest.TestCase):
 
     def test_filenames_match_framework_pattern(self):
@@ -116,7 +121,7 @@ class V17AdminConsoleScriptDiscoveryTest(unittest.TestCase):
 
     def test_upgrade_scripts_do_not_control_transactions_themselves(self):
         for name in PLATFORM05_SCRIPTS:
-            text = (UPGRADE_DIR / name).read_text(encoding="utf-8")
+            text = _strip_dollar_quoted_bodies((UPGRADE_DIR / name).read_text(encoding="utf-8"))
             for token in FORBIDDEN_TRANSACTION_TOKENS:
                 self.assertNotIn(token, text, f"{name} 里不允许出现 {token!r}")
             keyword = TRANSACTION_KEYWORD_PATTERN.search(text)
@@ -180,6 +185,41 @@ class V17AdminConsoleScriptDiscoveryTest(unittest.TestCase):
             text = (ROLLBACK_DIR / name).read_text(encoding="utf-8")
             found = FORBIDDEN_OWNERSHIP_PATTERN.search(text)
             self.assertIsNone(found, f"{name} 不允许写死属主或账号：{found.group(0) if found else ''!r}")
+
+    def test_audit_guard_blocks_business_update_delete_and_allows_cleanup_switch(self):
+        text = (UPGRADE_DIR / "040_admin_operation_audit.sql").read_text(encoding="utf-8")
+        self.assertIn("CREATE OR REPLACE FUNCTION alphafrog_admin_operation_audit_guard()", text)
+        self.assertIn("current_setting('alphafrog.audit_cleanup', true) = 'on'", text)
+        self.assertIn("TG_OP = 'DELETE'", text)
+        self.assertIn("RAISE EXCEPTION 'alphafrog_admin_operation_audit is insert-only'", text)
+        self.assertIn("BEFORE UPDATE OR DELETE ON alphafrog_admin_operation_audit", text)
+        self.assertIn("BEFORE TRUNCATE ON alphafrog_admin_operation_audit", text)
+        self.assertIn("SET LOCAL alphafrog.audit_cleanup = 'on'", text)
+        self.assertIn("RETURN OLD", text)
+        function_body = re.search(
+            r"\$audit_guard\$(.*?)\$audit_guard\$",
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(function_body, "必须有可识别的触发器函数体")
+        body = function_body.group(1)
+        delete_gate = re.search(
+            r"IF TG_OP = 'DELETE'\s+AND current_setting\('alphafrog\.audit_cleanup', true\) = 'on' THEN\s+RETURN OLD;",
+            body,
+        )
+        self.assertIsNotNone(delete_gate, "清理路径必须在同一事务打开开关后才 RETURN OLD")
+        self.assertIn("RAISE EXCEPTION", body)
+        raise_after_gate = body.find("RAISE EXCEPTION") > body.find("RETURN OLD")
+        self.assertTrue(raise_after_gate, "未打开开关的改、删必须落到 RAISE EXCEPTION")
+
+    def test_rollback_drops_audit_guard_before_table(self):
+        text = (ROLLBACK_DIR / "040_admin_operation_audit_down.sql").read_text(encoding="utf-8")
+        self.assertIn("DROP TRIGGER IF EXISTS trg_admin_operation_audit_no_update_delete", text)
+        self.assertIn("DROP TRIGGER IF EXISTS trg_admin_operation_audit_no_truncate", text)
+        self.assertIn("DROP FUNCTION IF EXISTS alphafrog_admin_operation_audit_guard()", text)
+        drop_fn = text.find("DROP FUNCTION IF EXISTS alphafrog_admin_operation_audit_guard()")
+        drop_table = text.find("DROP TABLE IF EXISTS alphafrog_admin_operation_audit")
+        self.assertGreater(drop_table, drop_fn, "回退必须先删触发器和函数，再删表")
 
     def test_rollback_scripts_drop_idempotently_in_a_transaction(self):
         for name, required in (

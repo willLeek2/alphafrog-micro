@@ -6,6 +6,11 @@
 
 BEGIN;
 
+DROP TRIGGER IF EXISTS trg_admin_operation_audit_no_update_delete
+    ON alphafrog_admin_operation_audit;
+DROP TRIGGER IF EXISTS trg_admin_operation_audit_no_truncate
+    ON alphafrog_admin_operation_audit;
+DROP FUNCTION IF EXISTS alphafrog_admin_operation_audit_guard();
 DROP TABLE IF EXISTS alphafrog_admin_operation_audit;
 
 COMMIT;

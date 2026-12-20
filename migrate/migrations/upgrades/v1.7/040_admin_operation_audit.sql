@@ -31,10 +31,41 @@ CREATE INDEX IF NOT EXISTS idx_admin_operation_audit_target_created
 CREATE INDEX IF NOT EXISTS idx_admin_operation_audit_expire_at
     ON alphafrog_admin_operation_audit(expire_at);
 
-COMMENT ON TABLE alphafrog_admin_operation_audit IS '管理后台人工操作审计（只插入，到期按 expire_at 由独立清理账号删除）';
+COMMENT ON TABLE alphafrog_admin_operation_audit IS '管理后台人工操作审计（只插入；到期清理须在同一事务打开 alphafrog.audit_cleanup）';
 COMMENT ON COLUMN alphafrog_admin_operation_audit.audit_id IS '应用生成的 32 位十六进制审计编号';
 COMMENT ON COLUMN alphafrog_admin_operation_audit.entry IS '入口：ADMIN / CONSOLE / USER';
 COMMENT ON COLUMN alphafrog_admin_operation_audit.action IS '操作类型，见 AdminOperationActions';
 COMMENT ON COLUMN alphafrog_admin_operation_audit.result IS '结果：SUCCESS / DENIED / FAILED';
 COMMENT ON COLUMN alphafrog_admin_operation_audit.retention_days IS '写入当时生效的保留天数';
 COMMENT ON COLUMN alphafrog_admin_operation_audit.expire_at IS '到期时间 = created_at + retention_days';
+
+-- 业务路径改、删、清空整表都会被拒绝。到期清理须在同一个事务里先执行：
+--     SET LOCAL alphafrog.audit_cleanup = 'on';
+-- 再 DELETE ... WHERE expire_at <= now()。触发器认出这个会话级开关才放行删除。
+CREATE OR REPLACE FUNCTION alphafrog_admin_operation_audit_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $audit_guard$
+BEGIN
+    IF TG_OP = 'DELETE'
+       AND current_setting('alphafrog.audit_cleanup', true) = 'on' THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'alphafrog_admin_operation_audit is insert-only'
+        USING ERRCODE = 'restrict_violation';
+END;
+$audit_guard$;
+
+DROP TRIGGER IF EXISTS trg_admin_operation_audit_no_update_delete
+    ON alphafrog_admin_operation_audit;
+CREATE TRIGGER trg_admin_operation_audit_no_update_delete
+    BEFORE UPDATE OR DELETE ON alphafrog_admin_operation_audit
+    FOR EACH ROW
+    EXECUTE FUNCTION alphafrog_admin_operation_audit_guard();
+
+DROP TRIGGER IF EXISTS trg_admin_operation_audit_no_truncate
+    ON alphafrog_admin_operation_audit;
+CREATE TRIGGER trg_admin_operation_audit_no_truncate
+    BEFORE TRUNCATE ON alphafrog_admin_operation_audit
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION alphafrog_admin_operation_audit_guard();
