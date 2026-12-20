@@ -216,3 +216,51 @@ def test_direct_egress_rejects_unrelated_no_proxy():
         assert_sandbox_reached_directly(
             {"https_proxy": "http://127.0.0.1:7890", "NO_PROXY": "localhost,127.0.0.1,.example.com"}
         )
+
+
+def test_direct_egress_both_spellings_covering_passes():
+    # 大小写两个写法都非空且都覆盖沙箱域名：放行。
+    assert_sandbox_reached_directly(
+        {
+            "https_proxy": "http://127.0.0.1:7890",
+            "no_proxy": "localhost,127.0.0.1,.sandbox.aliyuncs.com",
+            "NO_PROXY": "sandbox.aliyuncs.com",
+        }
+    )
+
+
+def test_direct_egress_lowercase_shadows_uppercase_so_both_must_cover():
+    # 测试机的真实场景：机器原本带小写 no_proxy="localhost,127.0.0.1"，操作者按提示
+    # 只设置了 大写 NO_PROXY=.sandbox.aliyuncs.com。请求库按环境变量顺序只采用其中
+    # 一个，实际请求很可能仍走代理、被钥匙的来源地址允许名单拒绝；前置检查不能
+    # 因为大写的那个覆盖了就放行。拒绝，并点名要改小写 no_proxy。
+    with pytest.raises(TrialEnvironmentError, match="no_proxy") as excinfo:
+        assert_sandbox_reached_directly(
+            {
+                "https_proxy": "http://127.0.0.1:7890",
+                "no_proxy": "localhost,127.0.0.1",
+                "NO_PROXY": ".sandbox.aliyuncs.com",
+            }
+        )
+    message = str(excinfo.value)
+    assert "no_proxy" in message and "NO_PROXY" in message
+    assert "遮蔽" in message
+
+
+def test_direct_egress_lowercase_covering_but_uppercase_not_also_rejects():
+    # 反过来：小写覆盖、大写不覆盖，同样不能放行（生效的可能是大写那个）。
+    with pytest.raises(TrialEnvironmentError, match="NO_PROXY"):
+        assert_sandbox_reached_directly(
+            {
+                "https_proxy": "http://127.0.0.1:7890",
+                "no_proxy": ".sandbox.aliyuncs.com",
+                "NO_PROXY": "localhost",
+            }
+        )
+
+
+def test_direct_egress_empty_lowercase_falls_back_to_uppercase():
+    # 小写为空（或只有空白）时不参与判断，只看大写：大写覆盖就放行。
+    assert_sandbox_reached_directly(
+        {"https_proxy": "http://127.0.0.1:7890", "no_proxy": "  ", "NO_PROXY": ".sandbox.aliyuncs.com"}
+    )

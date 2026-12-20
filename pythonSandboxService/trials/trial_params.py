@@ -12,7 +12,7 @@
   预期还要等多久才真的发起显式深休眠调用。文档写"默认 20 到 30 秒"，本骨架
   取左端点 20 作为默认值，这样默认行为正好对齐验收场景"空闲超过 20 秒时
   显式深休眠"；灵敏度试验可以热改成 25 或 30，因此校验为 [20, 30] 闭区间。
-两个参数保持独立、默认都是 20（该问题已由试验负责人 Cindy 拍板，不再挂待核实）。
+两个参数保持独立、默认都是 20（已确认：试验负责人，2026-12-20）。
 
 读取方式：运行开始时对 Nacos 做一次只读拉取（get_config），不注册监听、不启动
 后台线程。生产服务的监听器在 app/nacos_config.py，那套逻辑会长期占用连接并在
@@ -62,9 +62,10 @@ FORBIDDEN_NACOS_DATA_IDS: tuple[str, ...] = ("python-sandbox.json",)
 # 泳道候选链写法：泳道配置是"泳道名.生产配置名"链起来的，例如
 # lane-x.python-sandbox.json，同样属于生产沙箱服务的配置标识。
 FORBIDDEN_NACOS_DATA_ID_SUFFIXES: tuple[str, ...] = (".python-sandbox.json",)
-# 生产配置组（alphafrog-config）与 Nacos 默认组（DEFAULT_GROUP）。试验分组
-# 必须是专门的试验分组；按 Nacos 惯例组名不区分大小写，所以匹配时统一小写。
-FORBIDDEN_NACOS_GROUPS: tuple[str, ...] = ("alphafrog-config", "DEFAULT_GROUP")
+# 生产配置组（alphafrog-config）、主测试环境配置组（alphafrog-beta-config，由测试
+# 环境控制器注入容器）与 Nacos 默认组（DEFAULT_GROUP）。试验分组必须是专门的
+# 试验分组；按 Nacos 惯例组名不区分大小写，所以匹配时统一小写。
+FORBIDDEN_NACOS_GROUPS: tuple[str, ...] = ("alphafrog-config", "alphafrog-beta-config", "DEFAULT_GROUP")
 
 
 def is_forbidden_nacos_data_id(data_id: str) -> bool:
@@ -256,7 +257,8 @@ def load_trial_params() -> tuple[TrialParams, list[str]]:
       时直接拒绝。
     - AF_TRIAL_NACOS_GROUP：无默认值。配了地址但没配分组是配置错误，直接
       TrialError，避免误拉到默认分组里碰巧同名的配置；取值是生产/主测试环境
-      的组（alphafrog-config）或 Nacos 默认组（DEFAULT_GROUP，不区分大小写）
+      的组（alphafrog-config、alphafrog-beta-config）或 Nacos 默认组（DEFAULT_GROUP，
+      不区分大小写）
       时直接拒绝。
     - AF_TRIAL_NACOS_NAMESPACE：默认空串（公共命名空间）。
     - AF_TRIAL_NACOS_USER / AF_TRIAL_NACOS_PASSWORD：默认 nacos/nacos

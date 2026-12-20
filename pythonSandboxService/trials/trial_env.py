@@ -91,22 +91,48 @@ def assert_sandbox_reached_directly(environ: dict | None = None) -> None:
     （如 api.cn-beijing.sandbox.aliyuncs.com）：试验要连的不只是控制面接入点，
     执行命令与传文件还要连数据面域名 `<地域>.sandbox.aliyuncs.com` 和实例子
     域名，只排除控制面时数据面请求仍走代理、仍会被钥匙的来源地址允许名单拒绝。
+
+    代理豁免变量有大小写两个写法（no_proxy 与 NO_PROXY）。两个同时非空时，
+    请求库只会采用其中一个：标准库 urllib 与开发包底层的 httpx 都按环境变量的
+    先后顺序取最后一个（2026-12-20 实测），实际生效的是哪一个取决于机器上的
+    设置顺序，脚本无法预先知道。所以只要某个写法非空，就要求它也覆盖沙箱域名；
+    错误消息点名没有覆盖的那个写法，让人两个都改。
     """
     env = os.environ if environ is None else environ
     active_proxy = next((name for name in _PROXY_VARS if env.get(name, "").strip()), None)
     if active_proxy is None:
         return
-    no_proxy_values = [env.get("no_proxy", ""), env.get("NO_PROXY", "")]
-    for value in no_proxy_values:
-        for item in value.split(","):
-            entry = item.strip().lstrip(".").lower()
-            if _no_proxy_entry_covers_sandbox(entry):
-                return
+    candidates = _no_proxy_candidates(env)
+    if candidates and all(_no_proxy_value_covers_sandbox(value) for _, value in candidates):
+        return
+    if not candidates:
+        raise TrialEnvironmentError(
+            f"检测到代理环境变量 {active_proxy}，但没有设置 no_proxy / NO_PROXY："
+            "沙箱接入点必须直连（钥匙的来源地址允许名单按本机公网地址配置，走代理会被拒）。"
+            f"请清掉代理变量，或把 .{SANDBOX_DOMAIN_SUFFIX} 加进 NO_PROXY"
+        )
+    lacking = [name for name, value in candidates if not _no_proxy_value_covers_sandbox(value)]
     raise TrialEnvironmentError(
-        f"检测到代理环境变量 {active_proxy}，但 NO_PROXY 未包含 {SANDBOX_DOMAIN_SUFFIX}："
+        f"检测到代理环境变量 {active_proxy}，但 {'、'.join(lacking)} 未包含 {SANDBOX_DOMAIN_SUFFIX}："
         "沙箱接入点必须直连（钥匙的来源地址允许名单按本机公网地址配置，走代理会被拒）。"
-        f"请清掉代理变量，或把 .{SANDBOX_DOMAIN_SUFFIX} 加进 NO_PROXY"
+        "no_proxy 与 NO_PROXY 同时存在时请求库只采用其中一个（小写 no_proxy 常常遮蔽大写 NO_PROXY），"
+        f"所以每个非空的写法都要包含沙箱域名：请把 .{SANDBOX_DOMAIN_SUFFIX} 加进 {'、'.join(lacking)}，或清掉代理变量"
     )
+
+
+def _no_proxy_candidates(env: dict) -> list[tuple[str, str]]:
+    """返回当前非空的代理豁免变量 [(变量名, 取值)]，小写在前。"""
+    candidates: list[tuple[str, str]] = []
+    for name in ("no_proxy", "NO_PROXY"):
+        value = env.get(name, "").strip()
+        if value:
+            candidates.append((name, value))
+    return candidates
+
+
+def _no_proxy_value_covers_sandbox(value: str) -> bool:
+    """判断一条代理豁免变量的取值（逗号分隔的多项）里是否有任何一项覆盖整个沙箱域名后缀。"""
+    return any(_no_proxy_entry_covers_sandbox(item.strip().lstrip(".").lower()) for item in value.split(","))
 
 
 def _no_proxy_entry_covers_sandbox(entry: str) -> bool:

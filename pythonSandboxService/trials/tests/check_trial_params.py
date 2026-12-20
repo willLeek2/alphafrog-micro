@@ -248,6 +248,7 @@ def test_forbidden_data_id_matches_production_and_lane_chain():
 
 def test_forbidden_group_matches_production_and_default():
     assert is_forbidden_nacos_group("alphafrog-config")
+    assert is_forbidden_nacos_group("alphafrog-beta-config")
     assert is_forbidden_nacos_group("DEFAULT_GROUP")
     assert is_forbidden_nacos_group("default_group")  # 不区分大小写
     assert is_forbidden_nacos_group(" Alphafrog-Config ")
@@ -284,7 +285,7 @@ def test_forbidden_group_raises_before_any_request(monkeypatch):
     _install_fake_nacos(monkeypatch, ShouldNotBeConstructed)
     monkeypatch.setenv("AF_TRIAL_NACOS_ADDRESS", "nacos.example.com")
     monkeypatch.delenv("AF_TRIAL_NACOS_DATA_ID", raising=False)
-    for bad in ("alphafrog-config", "DEFAULT_GROUP", "default_group"):
+    for bad in ("alphafrog-config", "alphafrog-beta-config", "DEFAULT_GROUP", "default_group"):
         monkeypatch.setenv("AF_TRIAL_NACOS_GROUP", bad)
         with pytest.raises(TrialError, match="试验不得使用"):
             load_trial_params()

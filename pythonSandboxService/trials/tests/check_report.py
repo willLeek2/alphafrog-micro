@@ -213,7 +213,70 @@ def test_cold_start_evaluator_no_cache_missing_durations_unverifiable():
     verdicts = evaluate_cold_start(None, samples)
     assert verdicts[2].passed is None
     assert "3GiB" in verdicts[2].blocking_reason
-    assert "耗时数据" in verdicts[2].blocking_reason
+    assert "缺少有效耗时" in verdicts[2].blocking_reason
+
+
+def test_cold_start_success_without_duration_is_unverifiable():
+    # 29 条正常成功 + 1 条成功但缺耗时、0 条失败：第 95 百分位的名次落在成功样本上，
+    # 但成功样本里有缺耗时的，分位算不完整——不能当达标，也不是"落在失败样本上"。
+    header = _header("cold_start")
+    samples = [_cold(header, i + 1, "warm_template_create", 1.0, 900 + i) for i in range(29)]
+    samples.append(_cold(header, 30, "warm_template_create", 1.0, None))
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[0].passed is None
+    assert "1 条成功样本缺少有效耗时" in verdicts[0].blocking_reason
+    assert "失败样本上" not in verdicts[0].blocking_reason
+
+
+def test_cold_start_missing_duration_with_single_failure_is_unverifiable():
+    # 28 条正常成功 + 1 条成功但缺耗时 + 1 条失败：失败数 1 不超过 30 − 29，
+    # 名次落在成功样本上；缺耗时的成功样本让分位算不出来 → 无法判定，
+    # 不能张冠李戴说成"第 95 百分位落在失败样本上"。
+    header = _header("cold_start")
+    samples = [_cold(header, i + 1, "pause_resume", 1.0, 700 + i) for i in range(28)]
+    samples.append(_cold(header, 29, "pause_resume", 1.0, None))
+    samples.append(_cold(header, 30, "pause_resume", 1.0, None, success=False))
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[1].passed is None
+    assert "缺少有效耗时" in verdicts[1].blocking_reason
+    assert "失败样本上" not in verdicts[1].blocking_reason
+
+
+def test_cold_start_two_failures_out_of_thirty_fail():
+    # 30 个样本 2 次失败：失败数 2 > 30 − ⌈0.95×30⌉ = 1，第 95 百分位必然落在
+    # 失败样本上 → 不达标，直接按失败数判，不看耗时。
+    header = _header("cold_start")
+    samples = [_cold(header, i + 1, "warm_template_create", 1.0, 500) for i in range(28)]
+    samples.append(_cold(header, 29, "warm_template_create", 1.0, None, success=False))
+    samples.append(_cold(header, 30, "warm_template_create", 1.0, None, success=False))
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[0].passed is False
+    assert "失败 2 次" in verdicts[0].blocking_reason
+
+
+def test_cold_start_no_cache_bucket_all_failed_is_fail_not_unverifiable():
+    # 3GiB 档 10 次全部失败（成功率 0%）：没有任何成功耗时，若先查"有没有成功
+    # 耗时"就会把明确的不达标说成无法判定；现在先查成功率 → 不达标。
+    header = _header("cold_start")
+    samples = [_cold(header, i + 1, "cold_create_no_cache", 1.0, 11000) for i in range(10)]
+    samples += [
+        _cold(header, 11 + i, "cold_create_no_cache", 3.0, None, success=False)
+        for i in range(10)
+    ]
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[2].passed is False
+    assert "3GiB 档实测成功率 0.0%" in verdicts[2].blocking_reason
+
+
+def test_cold_start_no_cache_success_with_missing_duration_unverifiable():
+    # 两档成功率都达标，但 1GiB 档有成功样本缺耗时：不能丢掉它算分位 → 无法判定。
+    header = _header("cold_start")
+    samples = [_cold(header, i + 1, "cold_create_no_cache", 1.0, 11000) for i in range(9)]
+    samples.append(_cold(header, 10, "cold_create_no_cache", 1.0, None))
+    samples += [_cold(header, 10 + i, "cold_create_no_cache", 3.0, 12000) for i in range(1, 11)]
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[2].passed is None
+    assert "1GiB 档有 1 条成功样本缺少有效耗时" in verdicts[2].blocking_reason
 
 
 # --------------------------------------------------------------------------
@@ -289,7 +352,11 @@ def test_file_sync_50mib_judged_on_viable_channel_only():
 
     verdicts = evaluate_file_sync(None, samples)
     assert verdicts[1].passed is True
-    assert "原生接口因单次传输体积上限全部失败，不计入判定" in verdicts[1].blocking_reason
+    # 说明文字写样本数、成功数与实际的失败类型分布，不预设失败原因。
+    assert "原生接口 10 条样本" in verdicts[1].blocking_reason
+    assert "成功 0 条" in verdicts[1].blocking_reason
+    assert "PayloadTooLarge 10 条" in verdicts[1].blocking_reason
+    assert "不计入判定" in verdicts[1].blocking_reason
     assert "见附加汇总" in verdicts[1].blocking_reason
 
     # 被排除通道的样本数、成功数、失败数、错误类型分布要如实留在附加汇总里。
@@ -332,7 +399,8 @@ def test_file_sync_50mib_roundtrip_pairs_per_transfer_mode():
     # 可行通道（签名链接）的 3 轮全部一致 → 判定通过；被排除通道的不一致
     # 不得通过"同轮覆盖"泄漏进判定。
     assert verdicts[1].passed is True
-    assert "原生接口 6 条样本不计入判定" in verdicts[1].blocking_reason
+    assert "原生接口 6 条样本" in verdicts[1].blocking_reason
+    assert "成功 6 条" in verdicts[1].blocking_reason
 
 
 def test_file_sync_50mib_native_only_unverifiable():
@@ -391,7 +459,92 @@ def test_file_sync_50mib_excluded_channel_partially_succeeded_note():
 
     verdicts = evaluate_file_sync(None, samples)
     assert verdicts[1].passed is True
-    assert "原生接口 4 条样本不计入判定" in verdicts[1].blocking_reason
+    assert "原生接口 4 条样本" in verdicts[1].blocking_reason
+    assert "成功 3 条" in verdicts[1].blocking_reason
+
+
+def test_file_sync_50mib_single_failed_download_does_not_break_consistency():
+    # 验收允许 1% 以内的传输失败：100 轮里 99 轮往返一致、1 轮下载失败
+    # （成功率 99.5%，达标）。失败轮次已由成功率约束，不再进一致率分母——
+    # 否则 99/100 = 99% 会被判不达标，等于把 99% 的标准架空成 100%。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 101):
+        samples.append(_fs(header, index, "upload", 50, "presigned_url", 4000,
+                           sha=f"sha-{round_index}", round_index=round_index))
+        index += 1
+        if round_index == 7:
+            samples.append(_fs(header, index, "download", 50, "presigned_url", None,
+                               sha=None, round_index=round_index, success=False))
+        else:
+            samples.append(_fs(header, index, "download", 50, "presigned_url", 4200,
+                               sha=f"sha-{round_index}", round_index=round_index))
+        index += 1
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[1].passed is True
+    assert "99 轮" in verdicts[1].blocking_reason
+    assert "1 轮含失败记录" in verdicts[1].blocking_reason
+
+
+def test_file_sync_50mib_one_sided_rounds_unverifiable():
+    # 20 轮只有上传记录、只有 1 轮有下载记录：不能静默丢掉 19 个单边轮次、
+    # 按剩下 1 对判达标 → 无法判定，并写出残缺轮数。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 21):
+        samples.append(_fs(header, index, "upload", 50, "presigned_url", 4000,
+                           sha=f"sha-{round_index}", round_index=round_index))
+        index += 1
+    samples.append(_fs(header, index, "download", 50, "presigned_url", 4200, sha="sha-1", round_index=1))
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[1].passed is None
+    assert "往返样本残缺" in verdicts[1].blocking_reason
+    assert "19 轮" in verdicts[1].blocking_reason
+
+
+def test_file_sync_50mib_duplicate_records_unverifiable():
+    # 同一通道、同一轮、同一方向出现两条记录：无法确定该比哪一条 → 无法判定。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 6):
+        for direction in ("upload", "download"):
+            samples.append(_fs(header, index, direction, 50, "presigned_url", 4000,
+                               sha=f"sha-{round_index}", round_index=round_index))
+            index += 1
+    samples.append(_fs(header, index, "upload", 50, "presigned_url", 4100, sha="sha-3", round_index=3))
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[1].passed is None
+    assert "往返样本重复" in verdicts[1].blocking_reason
+
+
+def test_file_sync_50mib_success_without_sha_unverifiable():
+    # 上传与下载都成功但下载记录没有 sha256：无法核对 → 无法判定，不能默认一致。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 6):
+        samples.append(_fs(header, index, "upload", 50, "presigned_url", 4000,
+                           sha=f"sha-{round_index}", round_index=round_index))
+        index += 1
+        samples.append(_fs(header, index, "download", 50, "presigned_url", 4200,
+                           sha=None if round_index == 2 else f"sha-{round_index}", round_index=round_index))
+        index += 1
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[1].passed is None
+    assert "缺少 sha256" in verdicts[1].blocking_reason
+
+
+def test_file_sync_1mib_success_without_duration_unverifiable():
+    # 1 兆字节档成功率达标，但有一条成功样本缺耗时：不丢样本算分位 → 无法判定。
+    header = _header("file_sync")
+    samples = [_fs(header, i + 1, "upload", 1, "native_api", 400) for i in range(9)]
+    samples.append(_fs(header, 10, "upload", 1, "native_api", None))
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[0].passed is None
+    assert "缺少有效耗时" in verdicts[0].blocking_reason
 
 
 # --------------------------------------------------------------------------
@@ -469,6 +622,27 @@ def test_cost_evaluator_defers_until_real_bill_imported():
     for verdict in verdicts:
         assert verdict.passed is None
         assert "真实账单" in verdict.blocking_reason
+
+
+def test_failure_recovery_recovered_without_duration_unverifiable():
+    # 恢复成功、校验一致，但有一条恢复成功的样本缺耗时：不能丢掉它算分位 → 无法判定。
+    header = _header("failure_recovery")
+    samples = [
+        _recovery(header, i + 1, "persistent_kill_recovery", True, True, 3000 if i < 4 else None)
+        for i in range(5)
+    ]
+    verdicts = evaluate_failure_recovery(None, samples)
+    assert verdicts[0].passed is None
+    assert "缺少有效耗时" in verdicts[0].blocking_reason
+
+
+def test_concurrency_success_without_duration_unverifiable():
+    # 50 并发两簇都成功，但一簇的创建耗时缺失：不能丢掉它算分位 → 无法判定。
+    header = _header("concurrency")
+    samples = [_concurrency(header, 1, 50, 50, 3000), _concurrency(header, 2, 50, 50, None)]
+    verdicts = evaluate_concurrency(None, samples)
+    assert verdicts[0].passed is None
+    assert "缺少有效耗时" in verdicts[0].blocking_reason
 
 
 def test_concurrency_evaluator_pass_and_fail():
@@ -554,6 +728,30 @@ def test_runner_region_note_same_region_and_json_markdown_output():
     assert "trial-runner-01" in markdown
     assert "cn-hangzhou" in markdown
     assert "运行机地域说明" in markdown
+
+
+def test_markdown_renders_extra_summary_and_scope_note():
+    # 文字版报告要把附加汇总渲染出来（原生接口在 50 兆字节档的失败分布），
+    # 并在场景抬头说明"抬头统计全部原始样本、判定按适用通道"，避免抬头
+    # 成功率 50% 与下方"达标"并列却无解释。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 6):
+        for direction in ("upload", "download"):
+            samples.append(_fs(header, index, direction, 50, "native_api", None,
+                               sha=None, round_index=round_index, success=False,
+                               error_type="PayloadTooLarge"))
+            index += 1
+            samples.append(_fs(header, index, direction, 50, "presigned_url", 4000,
+                               sha=f"sha-{round_index}", round_index=round_index))
+            index += 1
+    markdown = report_to_markdown(build_report(header, samples))
+    assert "附加汇总" in markdown
+    assert "| 50MiB/native_api |" in markdown
+    assert "PayloadTooLarge 10" in markdown
+    assert "| 50MiB/presigned_url |" in markdown
+    assert "合格判定按下表各验收标准适用的分组或通道计算" in markdown
 
 
 def test_markdown_contains_verdict_words_and_conclusion():
