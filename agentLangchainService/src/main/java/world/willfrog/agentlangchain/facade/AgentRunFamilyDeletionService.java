@@ -171,7 +171,9 @@ public class AgentRunFamilyDeletionService {
         if (running(root.getStatus())) {
             throw new IllegalStateException("run is running, cancel/pause first");
         }
-        if (children.hasUnsettledDescendants(rootRunId)) {
+        if (children.hasUnsettledDescendants(rootRunId)
+                && archiveJobs != null
+                && archiveJobs.hasSucceeded(rootRunId)) {
             throw new IllegalStateException("子代理或外部任务仍在收尾，稍后再删除父 Run");
         }
 

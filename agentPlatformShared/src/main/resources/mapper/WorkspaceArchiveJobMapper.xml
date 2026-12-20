@@ -70,4 +70,25 @@
                updated_at = CURRENT_TIMESTAMP
          WHERE run_id = #{runId} AND completed_at = #{completedAt}
     </update>
+
+    <update id="markStatusIfUnfinished">
+        UPDATE alphafrog_agent_workspace_archive_job
+           SET status = #{status},
+               version_id = #{versionId}::uuid,
+               object_key = #{objectKey},
+               error_text = #{errorText},
+               updated_at = CURRENT_TIMESTAMP
+         WHERE run_id = #{runId}
+           AND completed_at = #{completedAt}
+           AND status IN ('PENDING', 'FAILED')
+    </update>
+
+    <update id="markAbandonedIfUnfinished">
+        UPDATE alphafrog_agent_workspace_archive_job
+           SET status = 'ABANDONED',
+               error_text = #{reason},
+               updated_at = CURRENT_TIMESTAMP
+         WHERE run_id = #{runId}
+           AND status IN ('PENDING', 'FAILED')
+    </update>
 </mapper>

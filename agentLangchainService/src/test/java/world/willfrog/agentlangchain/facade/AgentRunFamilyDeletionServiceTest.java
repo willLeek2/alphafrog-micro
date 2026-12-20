@@ -26,12 +26,26 @@ class AgentRunFamilyDeletionServiceTest {
         when(runs.findByIdAndUserForUpdate("root", "user"))
                 .thenReturn(run("root", "user", AgentRunStatus.COMPLETED));
         when(intents.hasUnsettledDescendants("root")).thenReturn(true);
+        when(archiveJobs.hasSucceeded("root")).thenReturn(true);
 
         assertThrows(IllegalStateException.class, () -> service.snapshotDeletableFamily("root", "user"));
 
         verify(runs, never()).deleteByIdAndUser(anyString(), anyString());
         verify(runs, never()).deleteChildIntentsByRoot(anyString());
         verify(runs, never()).markDeletionStarted(anyString(), anyString());
+    }
+
+    @Test
+    void unsettledUnarchivedFamilyCanBeSnapshottedForHide() {
+        when(runs.findByIdAndUserForUpdate("root", "user"))
+                .thenReturn(run("root", "user", AgentRunStatus.CANCELED));
+        when(intents.hasUnsettledDescendants("root")).thenReturn(true);
+        when(archiveJobs.hasSucceeded("root")).thenReturn(false);
+        when(runs.listChildRunsByRootForUpdate("root")).thenReturn(List.of());
+
+        List<AgentRun> family = service.snapshotDeletableFamily("root", "user");
+
+        assertEquals(List.of("root"), family.stream().map(AgentRun::getId).toList());
     }
 
     @Test

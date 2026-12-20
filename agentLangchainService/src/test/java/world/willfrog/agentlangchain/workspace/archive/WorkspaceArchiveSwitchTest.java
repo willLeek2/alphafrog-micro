@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchivePruneMapper;
 import world.willfrog.agent.tools.python.WorkspaceArchiveRestorePort;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -21,6 +22,7 @@ class WorkspaceArchiveSwitchTest {
         return new ApplicationContextRunner()
                 .withBean(AgentRunMapper.class, () -> mock(AgentRunMapper.class))
                 .withBean(WorkspaceArchiveJobMapper.class, () -> mock(WorkspaceArchiveJobMapper.class))
+                .withBean(WorkspaceArchivePruneMapper.class, () -> mock(WorkspaceArchivePruneMapper.class))
                 .withBean(ObjectMapper.class, ObjectMapper::new)
                 .withUserConfiguration(
                         WorkspaceArchiveExecutorConfig.class,

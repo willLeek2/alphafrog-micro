@@ -8,8 +8,10 @@ import org.springframework.test.util.ReflectionTestUtils;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.WorkspaceArchiveJob;
 import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
+import world.willfrog.agent.platform.entity.WorkspaceArchivePrune;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchivePruneMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionRequest;
@@ -40,9 +42,10 @@ class WorkspaceArchiveOrchestratorTest {
 
     private final AgentRunMapper runs = mock(AgentRunMapper.class);
     private final WorkspaceArchiveJobMapper jobs = mock(WorkspaceArchiveJobMapper.class);
+    private final WorkspaceArchivePruneMapper prunes = mock(WorkspaceArchivePruneMapper.class);
     private final PythonSandboxService sandbox = mock(PythonSandboxService.class);
     private final WorkspaceArchiveOrchestrator orchestrator =
-            new WorkspaceArchiveOrchestrator(runs, jobs, new ObjectMapper());
+            new WorkspaceArchiveOrchestrator(runs, jobs, prunes, new ObjectMapper());
 
     @BeforeEach
     void bindSandbox() {
@@ -120,13 +123,14 @@ class WorkspaceArchiveOrchestratorTest {
     void leavesPendingWhenWorkspaceRetentionNotSettled() {
         AgentRun run = persistRun();
         WorkspaceArchiveJob job = frozenJob();
+        stubPersistLookup(run, job);
         when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(false);
 
         orchestrator.persistIfConfigured(run, job);
 
         verify(sandbox, never()).queryWorkspace(any());
         verify(sandbox, never()).persistWorkspaceVersion(any());
-        verify(jobs, never()).markStatus(any(), any(), any(), any(), any(), any());
+        verify(jobs, never()).markStatusIfUnfinished(any(), any(), any(), any(), any(), any());
     }
 
     @Test
@@ -136,6 +140,7 @@ class WorkspaceArchiveOrchestratorTest {
         run.setExt("{\"workspace_restore_parent_version_id\":\"11111111-1111-1111-1111-111111111111\"}");
         WorkspaceArchiveJob job = frozenJob();
         AtomicReference<String> persistLane = new AtomicReference<>();
+        stubPersistLookup(run, job);
         when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(true);
         when(sandbox.queryWorkspace(any(QueryWorkspaceRequest.class))).thenReturn(
                 QueryWorkspaceResponse.newBuilder()
@@ -185,7 +190,7 @@ class WorkspaceArchiveOrchestratorTest {
         verify(sandbox).pruneWorkspaceVersions(pruneCaptor.capture());
         assertEquals("workspace-stale", pruneCaptor.getValue().getWorkspaceId());
         assertEquals("44444444-4444-4444-4444-444444444444", pruneCaptor.getValue().getVersionId());
-        verify(jobs).markStatus(eq("run-1"), eq(job.getCompletedAt()), eq("SUCCEEDED"),
+        verify(jobs).markStatusIfUnfinished(eq("run-1"), eq(job.getCompletedAt()), eq("SUCCEEDED"),
                 eq("33333333-3333-3333-3333-333333333333"),
                 eq("alphafrog-sandbox-v1/run-1/v.tgz"), any());
     }
@@ -194,6 +199,7 @@ class WorkspaceArchiveOrchestratorTest {
     void persistMapsRejectedResultToNonRetryableRejectedStatus() {
         AgentRun run = persistRun();
         WorkspaceArchiveJob job = frozenJob();
+        stubPersistLookup(run, job);
         when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(true);
         when(sandbox.queryWorkspace(any(QueryWorkspaceRequest.class))).thenReturn(
                 QueryWorkspaceResponse.newBuilder()
@@ -212,7 +218,7 @@ class WorkspaceArchiveOrchestratorTest {
 
         orchestrator.persistIfConfigured(run, job);
 
-        verify(jobs).markStatus(eq("run-1"), eq(job.getCompletedAt()), eq("REJECTED"),
+        verify(jobs).markStatusIfUnfinished(eq("run-1"), eq(job.getCompletedAt()), eq("REJECTED"),
                 eq(null), any(), eq("archive too large"));
         verify(sandbox, never()).pruneWorkspaceVersions(any());
     }
@@ -222,17 +228,19 @@ class WorkspaceArchiveOrchestratorTest {
         AgentRun run = persistRun();
         WorkspaceArchiveJob job = frozenJob();
         job.setStatus("REJECTED");
+        stubPersistLookup(run, job);
 
         orchestrator.persistIfConfigured(run, job);
 
         verify(sandbox, never()).queryWorkspace(any());
-        verify(jobs, never()).markStatus(any(), any(), any(), any(), any(), any());
+        verify(jobs, never()).markStatusIfUnfinished(any(), any(), any(), any(), any(), any());
     }
 
     @Test
     void persistSkippedFilesStillSucceed() {
         AgentRun run = persistRun();
         WorkspaceArchiveJob job = frozenJob();
+        stubPersistLookup(run, job);
         when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(true);
         when(sandbox.queryWorkspace(any(QueryWorkspaceRequest.class))).thenReturn(
                 QueryWorkspaceResponse.newBuilder()
@@ -256,7 +264,7 @@ class WorkspaceArchiveOrchestratorTest {
 
         orchestrator.persistIfConfigured(run, job);
 
-        verify(jobs).markStatus(eq("run-1"), eq(job.getCompletedAt()), eq("SUCCEEDED"),
+        verify(jobs).markStatusIfUnfinished(eq("run-1"), eq(job.getCompletedAt()), eq("SUCCEEDED"),
                 eq("33333333-3333-3333-3333-333333333333"),
                 eq("alphafrog-sandbox-v1/run-1/v.tgz"), any());
     }
@@ -266,13 +274,95 @@ class WorkspaceArchiveOrchestratorTest {
         WorkspaceArchiveJob job = frozenJob();
         AgentRun run = persistRun();
         when(jobs.listRetryable(20)).thenReturn(List.of(job));
-        when(runs.findById("run-1")).thenReturn(run);
+        when(prunes.listRetryable(20)).thenReturn(List.of());
+        stubPersistLookup(run, job);
         when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(false);
 
         orchestrator.retryUnfinishedJobs();
 
         verify(runs).isWorkspaceRetentionSettled("run-1");
         verify(sandbox, never()).persistWorkspaceVersion(any());
+    }
+
+    @Test
+    void busyPruneWritesRetryRecordAndCompensationReplays() {
+        AgentRun run = persistRun();
+        WorkspaceArchiveJob job = frozenJob();
+        stubPersistLookup(run, job);
+        when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(true);
+        when(sandbox.queryWorkspace(any(QueryWorkspaceRequest.class))).thenReturn(
+                QueryWorkspaceResponse.newBuilder()
+                        .setWorkspace(WorkspaceInfo.newBuilder()
+                                .setWorkspaceId("workspace-new")
+                                .setWorkspaceGeneration("gen-new")
+                                .setOwnedByRunId("run-1")
+                                .setStatus("sealed")
+                                .build())
+                        .build());
+        when(sandbox.persistWorkspaceVersion(any())).thenReturn(
+                PersistWorkspaceVersionResponse.newBuilder()
+                        .setResult("CREATED")
+                        .setVersion(WorkspaceVersion.newBuilder()
+                                .setVersionId("33333333-3333-3333-3333-333333333333")
+                                .setObjectKey("alphafrog-sandbox-v1/run-1/v.tgz")
+                                .build())
+                        .addStaleVersions(WorkspaceVersion.newBuilder()
+                                .setVersionId("44444444-4444-4444-4444-444444444444")
+                                .setWorkspaceId("workspace-stale")
+                                .setObjectKey("alphafrog-sandbox-v1/old/v.tgz")
+                                .build())
+                        .build());
+        when(sandbox.pruneWorkspaceVersions(any())).thenReturn(
+                PruneWorkspaceVersionsResponse.newBuilder()
+                        .setDeleted(false)
+                        .setOutcome("BUSY")
+                        .setError("AccessDenied")
+                        .build());
+
+        orchestrator.persistIfConfigured(run, job);
+
+        verify(prunes).upsertPending(anyString(), eq("44444444-4444-4444-4444-444444444444"),
+                eq("workspace-stale"), any(), eq("alphafrog-sandbox-v1/old/v.tgz"), eq("run-1"));
+        verify(prunes).markAttempt(eq("44444444-4444-4444-4444-444444444444"), eq("PENDING"),
+                eq("AccessDenied"));
+
+        WorkspaceArchivePrune pending = new WorkspaceArchivePrune();
+        pending.setVersionId("44444444-4444-4444-4444-444444444444");
+        pending.setWorkspaceId("workspace-stale");
+        pending.setObjectKey("alphafrog-sandbox-v1/old/v.tgz");
+        pending.setRunId("run-1");
+        pending.setStatus("PENDING");
+        when(jobs.listRetryable(20)).thenReturn(List.of());
+        when(prunes.listRetryable(20)).thenReturn(List.of(pending));
+        when(sandbox.pruneWorkspaceVersions(any())).thenReturn(
+                PruneWorkspaceVersionsResponse.newBuilder()
+                        .setDeleted(true)
+                        .setOutcome("DELETED")
+                        .build());
+
+        orchestrator.retryUnfinishedJobs();
+
+        verify(prunes).markAttempt(eq("44444444-4444-4444-4444-444444444444"), eq("SUCCEEDED"), any());
+    }
+
+    @Test
+    void hiddenRunAbandonsUnfinishedArchiveWithoutUploading() {
+        AgentRun run = persistRun();
+        run.setUserHiddenAt(OffsetDateTime.parse("2026-12-20T01:00:00Z"));
+        WorkspaceArchiveJob job = frozenJob();
+        when(runs.findById("run-1")).thenReturn(run);
+        when(jobs.findByRunAndCompletedAt(eq("run-1"), any())).thenReturn(job);
+
+        orchestrator.persistIfConfigured(run, job);
+
+        verify(jobs).markAbandonedIfUnfinished("run-1", "user-hidden");
+        verify(sandbox, never()).persistWorkspaceVersion(any());
+    }
+
+    private void stubPersistLookup(AgentRun run, WorkspaceArchiveJob job) {
+        when(runs.findById(run.getId())).thenReturn(run);
+        when(jobs.findByRunAndCompletedAt(eq(run.getId()), any())).thenReturn(job);
+        when(jobs.markStatusIfUnfinished(any(), any(), any(), any(), any(), any())).thenReturn(1);
     }
 
     private static AgentRun persistRun() {

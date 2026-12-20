@@ -35,5 +35,12 @@ class WorkspaceArchiveJobMapperBindingTest {
                 .getBoundSql(Map.of("runId", "run-1"));
         assertThat(succeeded.getSql()).contains("SUCCEEDED");
         assertThat(succeeded.getSql()).doesNotContain("REJECTED");
+
+        BoundSql abandon = configuration.getMappedStatement(prefix + "markAbandonedIfUnfinished")
+                .getBoundSql(Map.of("runId", "run-1", "reason", "deletion-requested"));
+        assertThat(abandon.getSql()).contains("ABANDONED");
+        assertThat(abandon.getSql()).contains("PENDING");
+        assertThat(abandon.getSql()).contains("FAILED");
+        assertThat(abandon.getSql()).doesNotContain("SUCCEEDED");
     }
 }

@@ -32,4 +32,16 @@ public interface WorkspaceArchiveJobMapper {
                    @Param("versionId") String versionId,
                    @Param("objectKey") String objectKey,
                    @Param("errorText") String errorText);
+
+    /** 仅当作业仍是 PENDING 或 FAILED 时写入终态，避免覆盖用户删除触发的停止。 */
+    int markStatusIfUnfinished(@Param("runId") String runId,
+                               @Param("completedAt") OffsetDateTime completedAt,
+                               @Param("status") String status,
+                               @Param("versionId") String versionId,
+                               @Param("objectKey") String objectKey,
+                               @Param("errorText") String errorText);
+
+    /** 把尚未成功的归档作业标为已停止，供删除请求先停归档再按未归档隐藏。 */
+    int markAbandonedIfUnfinished(@Param("runId") String runId,
+                                  @Param("reason") String reason);
 }

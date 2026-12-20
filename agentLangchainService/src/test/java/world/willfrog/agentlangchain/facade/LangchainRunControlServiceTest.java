@@ -21,6 +21,7 @@ import world.willfrog.agent.platform.service.AgentRunCreditSettlementService;
 import world.willfrog.agent.platform.service.AgentRunStateStore;
 import world.willfrog.agentlangchain.execution.LangchainLinearRunPipeline;
 import world.willfrog.agentlangchain.tooljob.CanceledWaitMemberStopWorker;
+import world.willfrog.agentlangchain.workspace.archive.WorkspaceArchiveOrchestrator;
 import world.willfrog.alphafrogmicro.agent.idl.CancelAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.DeleteAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.PauseAgentRunRequest;
@@ -178,8 +179,10 @@ class LangchainRunControlServiceTest {
     void unarchivedLocalWorkspaceIsHiddenWithoutSealOrPhysicalDelete() {
         AgentRunFamilyDeletionService family = mock(AgentRunFamilyDeletionService.class);
         RunWorkspaceDeletionCoordinator coordinator = mock(RunWorkspaceDeletionCoordinator.class);
+        WorkspaceArchiveOrchestrator archive = mock(WorkspaceArchiveOrchestrator.class);
         ReflectionTestUtils.setField(service, "familyDeletionService", family);
         ReflectionTestUtils.setField(service, "workspaceDeletionCoordinator", coordinator);
+        ReflectionTestUtils.setField(service, "workspaceArchiveOrchestrator", archive);
         when(readService.requireWritableRun("r1", "u1"))
                 .thenReturn(run(AgentRunStatus.COMPLETED));
         when(family.snapshotDeletableFamily("r1", "u1"))
@@ -191,6 +194,7 @@ class LangchainRunControlServiceTest {
 
         service.deleteRun(DeleteAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
 
+        verify(archive).abandonUnfinishedAndWait("r1");
         verify(family).beginPhysicalDeletion("r1", "u1", List.of());
         verify(coordinator, never()).sealFindAndDelete(any());
         verify(family, never()).finishDeletionAfterResourcesConfirmed(anyString(), anyString(), anyList());

@@ -13,9 +13,11 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.WorkspaceArchiveJob;
+import world.willfrog.agent.platform.entity.WorkspaceArchivePrune;
 import world.willfrog.agent.platform.event.AgentRunFinalizedEvent;
 import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
+import world.willfrog.agent.platform.mapper.WorkspaceArchivePruneMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
@@ -34,6 +36,8 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 运行进入终态后冻结归档快照，签发只写短期链接，并让沙箱打包上传。
@@ -49,10 +53,14 @@ public class WorkspaceArchiveOrchestrator {
             AgentRunStatus.PARTIAL.name(),
             AgentRunStatus.FAILED.name(),
             AgentRunStatus.CANCELED.name());
+    private static final Set<String> PERSIST_FINISHED = Set.of(
+            "SUCCEEDED", "SKIPPED", "REJECTED", "ABANDONED");
 
     private final AgentRunMapper runs;
     private final WorkspaceArchiveJobMapper jobs;
+    private final WorkspaceArchivePruneMapper prunes;
     private final ObjectMapper objectMapper;
+    private final ConcurrentHashMap<String, ReentrantLock> persistLocks = new ConcurrentHashMap<>();
 
     @DubboReference(
             timeout = 2_100_000,
@@ -93,9 +101,11 @@ public class WorkspaceArchiveOrchestrator {
 
     public WorkspaceArchiveOrchestrator(AgentRunMapper runs,
                                         WorkspaceArchiveJobMapper jobs,
+                                        WorkspaceArchivePruneMapper prunes,
                                         ObjectMapper objectMapper) {
         this.runs = runs;
         this.jobs = jobs;
+        this.prunes = prunes;
         this.objectMapper = objectMapper;
     }
 
@@ -116,6 +126,10 @@ public class WorkspaceArchiveOrchestrator {
             log.warn("归档时运行主表没有完成时间: runId={}", event.runId());
             return;
         }
+        if (run.getUserHiddenAt() != null || runs.isDeletionStarted(run.getId())) {
+            log.info("运行已隐藏或进入删除，放弃本次快照: runId={}", run.getId());
+            return;
+        }
         if (run.getStatus() == null || !ARCHIVE_STATUSES.contains(run.getStatus().name())) {
             log.info("归档时运行已离开终态，放弃本次快照: runId={} status={}",
                     event.runId(), run.getStatus());
@@ -132,31 +146,53 @@ public class WorkspaceArchiveOrchestrator {
         jobs.insertFrozenSnapshot(jobId, run.getId(), run.getUserId(), run.getCompletedAt(),
                 run.getStatus().name(), blankToNull(parentVersionId));
         WorkspaceArchiveJob job = jobs.findByRunAndCompletedAt(run.getId(), run.getCompletedAt());
-        if (job == null) {
+        if (job == null || persistFinished(job.getStatus())) {
             return;
         }
         submitPersist(run, job);
+    }
+
+    /**
+     * 删除请求到达时停止尚未成功的归档作业，并等待进行中的上传结束，
+     * 避免运行记录隐藏之后又生成归档版本。
+     */
+    public void abandonUnfinishedAndWait(String runId) {
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        jobs.markAbandonedIfUnfinished(runId, "deletion-requested");
+        ReentrantLock lock = persistLocks.get(runId);
+        if (lock == null) {
+            jobs.markAbandonedIfUnfinished(runId, "deletion-requested");
+            return;
+        }
+        lock.lock();
+        try {
+            jobs.markAbandonedIfUnfinished(runId, "deletion-requested");
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Scheduled(fixedDelayString = "${agent.workspace.archive.retry-ms:30000}",
             initialDelayString = "${agent.workspace.archive.retry-initial-ms:15000}")
     public void retryUnfinishedJobs() {
         List<WorkspaceArchiveJob> pending = jobs.listRetryable(20);
-        if (pending == null || pending.isEmpty()) {
-            return;
-        }
-        for (WorkspaceArchiveJob job : pending) {
-            try {
-                AgentRun run = runs.findById(job.getRunId());
-                if (run == null) {
-                    continue;
+        if (pending != null) {
+            for (WorkspaceArchiveJob job : pending) {
+                try {
+                    AgentRun run = runs.findById(job.getRunId());
+                    if (run == null) {
+                        continue;
+                    }
+                    persistIfConfigured(run, job);
+                } catch (RuntimeException failure) {
+                    log.warn("归档补偿上传失败，保留待重试: runId={} completedAt={}",
+                            job.getRunId(), job.getCompletedAt(), failure);
                 }
-                persistIfConfigured(run, job);
-            } catch (RuntimeException failure) {
-                log.warn("归档补偿上传失败，保留待重试: runId={} completedAt={}",
-                        job.getRunId(), job.getCompletedAt(), failure);
             }
         }
+        retryPendingPrunes();
     }
 
     private void submitPersist(AgentRun run, WorkspaceArchiveJob job) {
@@ -183,9 +219,25 @@ public class WorkspaceArchiveOrchestrator {
         if (run == null || job == null || job.getCompletedAt() == null) {
             return;
         }
-        if ("SUCCEEDED".equals(job.getStatus())
-                || "SKIPPED".equals(job.getStatus())
-                || "REJECTED".equals(job.getStatus())) {
+        ReentrantLock lock = persistLocks.computeIfAbsent(run.getId(), ignored -> new ReentrantLock());
+        lock.lock();
+        try {
+            persistIfConfiguredLocked(run, job);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void persistIfConfiguredLocked(AgentRun run, WorkspaceArchiveJob job) {
+        AgentRun latestRun = runs.findById(run.getId());
+        if (latestRun != null && (latestRun.getUserHiddenAt() != null
+                || runs.isDeletionStarted(latestRun.getId()))) {
+            jobs.markAbandonedIfUnfinished(run.getId(),
+                    latestRun.getUserHiddenAt() != null ? "user-hidden" : "deletion-started");
+            return;
+        }
+        WorkspaceArchiveJob latestJob = jobs.findByRunAndCompletedAt(run.getId(), job.getCompletedAt());
+        if (latestJob == null || persistFinished(latestJob.getStatus())) {
             return;
         }
         if (ossEndpoint.isBlank() || ossBucket.isBlank()
@@ -197,13 +249,14 @@ public class WorkspaceArchiveOrchestrator {
             log.info("工作区责任尚未结清，归档保持待重试: runId={}", run.getId());
             return;
         }
-        OffsetDateTime frozenCompletedAt = job.getCompletedAt();
-        String terminalStatus = nvl(job.getTerminalStatus());
-        String parentVersionId = nvl(job.getParentVersionId());
+        OffsetDateTime frozenCompletedAt = latestJob.getCompletedAt();
+        String terminalStatus = nvl(latestJob.getTerminalStatus());
+        String parentVersionId = nvl(latestJob.getParentVersionId());
         QueryWorkspaceResponse query = LaneScopeGateway.call(run, () -> sandbox.queryWorkspace(
                 QueryWorkspaceRequest.newBuilder().setRunId(run.getId()).build()));
         if (query == null || !query.hasWorkspace()) {
-            jobs.markStatus(run.getId(), frozenCompletedAt, "SKIPPED", null, null, "no-local-workspace");
+            jobs.markStatusIfUnfinished(run.getId(), frozenCompletedAt, "SKIPPED", null, null,
+                    "no-local-workspace");
             return;
         }
         String workspaceId = query.getWorkspace().getWorkspaceId();
@@ -235,33 +288,49 @@ public class WorkspaceArchiveOrchestrator {
                                 .setUserId(nvl(run.getUserId()))
                                 .setLogicalWorkspaceId(nvl(readExt(run, "workspace_restore_logical_workspace_id")))
                                 .build()));
+        WorkspaceArchiveJob afterPersist = jobs.findByRunAndCompletedAt(run.getId(), frozenCompletedAt);
+        if (afterPersist != null && persistFinished(afterPersist.getStatus())) {
+            if ("ABANDONED".equals(afterPersist.getStatus())
+                    && persisted != null
+                    && persisted.hasVersion()
+                    && !persisted.getVersion().getVersionId().isBlank()) {
+                pruneStale(run, persisted.getVersion());
+            }
+            return;
+        }
         if (persisted == null || persisted.hasErrorDetail()) {
-            jobs.markStatus(run.getId(), frozenCompletedAt, "FAILED", null, objectKey,
+            jobs.markStatusIfUnfinished(run.getId(), frozenCompletedAt, "FAILED", null, objectKey,
                     persisted == null ? "empty-persist-response" : persisted.getError());
             return;
         }
         if ("BUSY".equals(persisted.getResult())) {
-            jobs.markStatus(run.getId(), frozenCompletedAt, "PENDING", null, objectKey,
+            jobs.markStatusIfUnfinished(run.getId(), frozenCompletedAt, "PENDING", null, objectKey,
                     persisted.getError());
             return;
         }
         if ("REJECTED".equals(persisted.getResult())) {
-            jobs.markStatus(run.getId(), frozenCompletedAt, "REJECTED", null, objectKey,
+            jobs.markStatusIfUnfinished(run.getId(), frozenCompletedAt, "REJECTED", null, objectKey,
                     persisted.getError());
             return;
         }
         if (!persisted.getError().isBlank()
                 && !"CREATED".equals(persisted.getResult())
                 && !"EXISTING".equals(persisted.getResult())) {
-            jobs.markStatus(run.getId(), frozenCompletedAt, "FAILED", null, objectKey,
+            jobs.markStatusIfUnfinished(run.getId(), frozenCompletedAt, "FAILED", null, objectKey,
                     persisted.getError());
             return;
         }
         WorkspaceVersion version = persisted.getVersion();
-        jobs.markStatus(run.getId(), frozenCompletedAt, "SUCCEEDED",
+        int marked = jobs.markStatusIfUnfinished(run.getId(), frozenCompletedAt, "SUCCEEDED",
                 version.getVersionId().isBlank() ? null : version.getVersionId(),
                 version.getObjectKey().isBlank() ? objectKey : version.getObjectKey(),
                 persisted.getError());
+        if (marked != 1) {
+            if (!version.getVersionId().isBlank()) {
+                pruneStale(run, version);
+            }
+            return;
+        }
         for (WorkspaceVersion stale : persisted.getStaleVersionsList()) {
             pruneStale(run, stale);
         }
@@ -281,6 +350,22 @@ public class WorkspaceArchiveOrchestrator {
         pruneStale(null, stale.build());
     }
 
+    private void retryPendingPrunes() {
+        List<WorkspaceArchivePrune> pending = prunes.listRetryable(20);
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        for (WorkspaceArchivePrune row : pending) {
+            try {
+                AgentRun run = row.getRunId() == null || row.getRunId().isBlank()
+                        ? null : runs.findById(row.getRunId());
+                pruneStale(run, toVersion(row));
+            } catch (RuntimeException failure) {
+                log.warn("归档淘汰补偿失败，保留待重试: versionId={}", row.getVersionId(), failure);
+            }
+        }
+    }
+
     private void pruneStale(AgentRun run, WorkspaceVersion stale) {
         if (stale.getObjectKey().isBlank() || stale.getVersionId().isBlank()) {
             return;
@@ -292,6 +377,7 @@ public class WorkspaceArchiveOrchestrator {
             log.warn("跳过缺少工作区身份的归档删除: versionId={}", stale.getVersionId());
             return;
         }
+        enqueuePrune(run, stale, pruneWorkspaceId);
         if (ossEndpoint.isBlank() || ossBucket.isBlank()
                 || ossAccessKeyId.isBlank() || ossAccessKeySecret.isBlank()) {
             log.info("对象存储尚未配置，归档删除保留下次重试: versionId={}", stale.getVersionId());
@@ -318,18 +404,53 @@ public class WorkspaceArchiveOrchestrator {
                 ? sandbox.pruneWorkspaceVersions(request)
                 : LaneScopeGateway.call(run, () -> sandbox.pruneWorkspaceVersions(request));
         if (pruned == null || pruned.hasErrorDetail()) {
+            String error = pruned == null ? "empty" : pruned.getError();
+            prunes.markAttempt(stale.getVersionId(), "PENDING", error);
             log.warn("淘汰过期版本未得到确认: versionId={} error={}",
-                    stale.getVersionId(), pruned == null ? "empty" : pruned.getError());
+                    stale.getVersionId(), error);
             return;
         }
         if ("BUSY".equals(pruned.getOutcome())) {
+            prunes.markAttempt(stale.getVersionId(), "PENDING", nvl(pruned.getError()));
             log.info("淘汰过期版本忙碌，下次重试: versionId={}", stale.getVersionId());
             return;
         }
         if ("REJECTED".equals(pruned.getOutcome()) && !pruned.getDeleted()) {
+            prunes.markAttempt(stale.getVersionId(), "PENDING", nvl(pruned.getError()));
             log.warn("淘汰过期版本被拒绝: versionId={} error={}",
                     stale.getVersionId(), pruned.getError());
+            return;
         }
+        if (pruned.getDeleted() || "DELETED".equals(pruned.getOutcome())) {
+            prunes.markAttempt(stale.getVersionId(), "SUCCEEDED", nvl(pruned.getError()));
+        } else {
+            prunes.markAttempt(stale.getVersionId(), "PENDING", nvl(pruned.getError()));
+        }
+    }
+
+    private void enqueuePrune(AgentRun run, WorkspaceVersion stale, String pruneWorkspaceId) {
+        prunes.upsertPending(
+                UUID.randomUUID().toString(),
+                stale.getVersionId(),
+                pruneWorkspaceId,
+                blankToNull(stale.getLogicalWorkspaceId()),
+                stale.getObjectKey(),
+                run == null ? null : run.getId());
+    }
+
+    private static WorkspaceVersion toVersion(WorkspaceArchivePrune row) {
+        WorkspaceVersion.Builder builder = WorkspaceVersion.newBuilder()
+                .setVersionId(nvl(row.getVersionId()))
+                .setObjectKey(nvl(row.getObjectKey()))
+                .setWorkspaceId(nvl(row.getWorkspaceId()));
+        if (row.getLogicalWorkspaceId() != null && !row.getLogicalWorkspaceId().isBlank()) {
+            builder.setLogicalWorkspaceId(row.getLogicalWorkspaceId());
+        }
+        return builder.build();
+    }
+
+    private static boolean persistFinished(String status) {
+        return status != null && PERSIST_FINISHED.contains(status);
     }
 
     long effectiveSignedUrlTtlSeconds() {
