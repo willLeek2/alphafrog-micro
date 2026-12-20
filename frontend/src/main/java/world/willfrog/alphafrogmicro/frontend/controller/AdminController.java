@@ -5,19 +5,11 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.context.request.NativeWebRequest;
-import org.springframework.web.context.request.async.DeferredResult;
-import org.springframework.web.context.request.async.DeferredResultProcessingInterceptor;
-import org.springframework.web.context.request.async.WebAsyncManager;
-import org.springframework.web.context.request.async.WebAsyncUtils;
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AdminArchiveStream;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveOssUnavailableException;
 import world.willfrog.alphafrogmicro.frontend.service.agent.WorkspaceArchiveSizeMismatchException;
@@ -33,7 +25,8 @@ import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityMan
 import world.willfrog.alphafrogmicro.frontend.service.debug.AuthObservabilityScope;
 import world.willfrog.alphafrogmicro.frontend.service.agent.AgentExternalObservabilityMapper;
 
-import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,9 +55,6 @@ public class AdminController {
 
     @Autowired(required = false)
     private WorkspaceArchiveWebService workspaceArchiveWebService;
-
-    @Value("${alphafrog.workspace-archive.admin-proxy-read-timeout-millis:1800000}")
-    private long adminArchiveProxyReadTimeoutMillis = 1_800_000L;
 
     @PostMapping("/login")
     public ResponseEntity<String> login(@RequestBody Map<String, Object> loginRequest) {
@@ -799,15 +789,17 @@ public class AdminController {
     }
 
     @GetMapping("/agent-runs/{runId}/workspace-versions/{versionId}/content")
-    public ResponseEntity<?> viewWorkspaceVersion(Authentication authentication,
-                                                  HttpServletRequest request,
-                                                  @PathVariable String runId,
-                                                  @PathVariable String versionId) {
+    public void viewWorkspaceVersion(Authentication authentication,
+                                     HttpServletResponse response,
+                                     @PathVariable String runId,
+                                     @PathVariable String versionId) throws IOException {
         if (!isAdmin(authentication)) {
-            return ResponseEntity.status(403).body(Map.of("error", "Forbidden"));
+            writeAdminJsonError(response, 403, "Forbidden");
+            return;
         }
         if (workspaceArchiveWebService == null) {
-            return ResponseEntity.status(503).body(Map.of("error", "工作区归档查询暂不可用"));
+            writeAdminJsonError(response, 503, "工作区归档查询暂不可用");
+            return;
         }
         User adminUser = authService.getUserByUsername(authentication.getName());
         String operatorId = adminUser == null || adminUser.getUserId() == null
@@ -816,21 +808,18 @@ public class AdminController {
             AdminArchiveStream stream = workspaceArchiveWebService.openAdminArchiveStream(
                     operatorId, runId, versionId);
             if (stream == null) {
-                return ResponseEntity.status(404).body(Map.of("error", "Run or version not found"));
+                writeAdminJsonError(response, 404, "Run or version not found");
+                return;
             }
-            extendAdminArchiveProxyTimeout(request, adminArchiveProxyReadTimeoutMillis);
-            HttpHeaders headers = new HttpHeaders();
-            headers.setContentLength(stream.contentLength());
-            headers.set(HttpHeaders.CONTENT_TYPE, "application/gzip");
-            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"workspace-archive.tgz\"");
-            StreamingResponseBody body = stream.toStreamingBody();
-            return new ResponseEntity<>(body, headers, HttpStatus.OK);
+            response.setStatus(HttpServletResponse.SC_OK);
+            response.setContentType("application/gzip");
+            response.setContentLengthLong(stream.contentLength());
+            response.setHeader("Content-Disposition", "attachment; filename=\"workspace-archive.tgz\"");
+            stream.writeTo(response.getOutputStream());
         } catch (WorkspaceArchiveOssUnavailableException unavailable) {
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(Map.of("error", unavailable.getMessage()));
+            writeAdminJsonError(response, HttpStatus.SERVICE_UNAVAILABLE.value(), unavailable.getMessage());
         } catch (WorkspaceArchiveSizeMismatchException mismatch) {
-            return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
-                    .body(Map.of("error", mismatch.getMessage()));
+            writeAdminJsonError(response, HttpStatus.BAD_GATEWAY.value(), mismatch.getMessage());
         }
     }
 
@@ -1084,20 +1073,14 @@ public class AdminController {
         return Boolean.parseBoolean(String.valueOf(value));
     }
 
-    private static void extendAdminArchiveProxyTimeout(HttpServletRequest request, long timeoutMillis) {
-        WebAsyncManager asyncManager = WebAsyncUtils.getAsyncManager(request);
-        asyncManager.registerDeferredResultInterceptor(
-                "adminArchiveProxyTimeout",
-                new DeferredResultProcessingInterceptor() {
-                    @Override
-                    public <T> void preProcess(NativeWebRequest webRequest, DeferredResult<T> deferredResult) {
-                        HttpServletRequest nativeRequest = webRequest.getNativeRequest(HttpServletRequest.class);
-                        if (nativeRequest != null && nativeRequest.isAsyncStarted()
-                                && nativeRequest.getAsyncContext() != null) {
-                            nativeRequest.getAsyncContext().setTimeout(timeoutMillis);
-                        }
-                    }
-                });
+    private static void writeAdminJsonError(HttpServletResponse response, int status, String error) throws IOException {
+        if (response.isCommitted()) {
+            return;
+        }
+        response.resetBuffer();
+        response.setStatus(status);
+        response.setContentType("application/json;charset=UTF-8");
+        OUTBOUND_JSON.writeValue(response.getOutputStream(), Map.of("error", error));
     }
 
     private Integer readInt(Object value) {

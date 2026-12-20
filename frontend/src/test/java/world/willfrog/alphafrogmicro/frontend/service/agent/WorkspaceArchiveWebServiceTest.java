@@ -191,7 +191,7 @@ class WorkspaceArchiveWebServiceTest {
         assertNotNull(stream);
         assertEquals(payload.length, stream.contentLength());
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        stream.toStreamingBody().writeTo(out);
+        stream.writeTo(out);
         assertArrayEquals(payload, out.toByteArray());
     }
 
@@ -249,7 +249,7 @@ class WorkspaceArchiveWebServiceTest {
                 "99", "run-1", "11111111-1111-1111-1111-111111111111");
         verify(audits).insert(any());
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        assertThrows(IOException.class, () -> stream.toStreamingBody().writeTo(out));
+        assertThrows(IOException.class, () -> stream.writeTo(out));
         assertArrayEquals(payload, out.toByteArray());
     }
 
@@ -277,7 +277,7 @@ class WorkspaceArchiveWebServiceTest {
         assertNotNull(stream);
         verify(audits).insert(any());
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        stream.toStreamingBody().writeTo(out);
+        stream.writeTo(out);
         assertArrayEquals(payload, out.toByteArray());
     }
 

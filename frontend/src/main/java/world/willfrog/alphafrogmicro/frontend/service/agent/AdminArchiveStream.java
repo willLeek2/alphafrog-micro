@@ -2,7 +2,6 @@ package world.willfrog.alphafrogmicro.frontend.service.agent;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -17,7 +16,7 @@ import java.util.HexFormat;
 public final class AdminArchiveStream {
 
     private static final Logger log = LoggerFactory.getLogger(AdminArchiveStream.class);
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 64 * 1024;
 
     private final WorkspaceArchiveObjectFetcher.OpenedArchiveObject opened;
     private final long expectedBytes;
@@ -41,11 +40,7 @@ public final class AdminArchiveStream {
         return expectedBytes;
     }
 
-    public StreamingResponseBody toStreamingBody() {
-        return this::copyAndVerify;
-    }
-
-    private void copyAndVerify(OutputStream output) throws IOException {
+    public void writeTo(OutputStream output) throws IOException {
         MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
