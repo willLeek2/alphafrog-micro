@@ -3,6 +3,8 @@ package world.willfrog.alphafrogmicro.frontend.service.audit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminAuditExportRequestDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.AdminOperationAuditDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminAuditExportRequest;
@@ -14,6 +16,7 @@ import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException
 import world.willfrog.alphafrogmicro.frontend.service.AdminConsoleAccess;
 import world.willfrog.alphafrogmicro.frontend.service.FetchApiException;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -22,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -176,6 +180,48 @@ class AdminAuditExportServiceTest {
         assertEquals("FORBIDDEN", denied.errorCode());
         assertEquals(approved, service.requireDownloadable(access("alice"), "req-1"));
         assertEquals(approved, service.requireDownloadable(access("owner"), "req-1"));
+    }
+
+    @Test
+    void downloadIsRejectedWhenStatusIsNotApprovedEvenIfFilePathExists() {
+        AdminAuditExportRequest pending = pendingRequest(OffsetDateTime.parse("2026-11-01T00:00:00Z"));
+        pending.setFilePath(tempDir.resolve("audit-export-req-1.csv").toString());
+        pending.setFileExpiresAt(OffsetDateTime.now().plusHours(1));
+        when(exportRequestDao.findByRequestId("req-1")).thenReturn(pending);
+
+        FetchApiException pendingError = assertThrows(
+                FetchApiException.class,
+                () -> service.requireDownloadable(access("alice"), "req-1"));
+        assertEquals("INVALID_REQUEST", pendingError.getErrorCode());
+
+        pending.setStatus(AdminOperationActions.EXPORT_STATUS_REJECTED);
+        FetchApiException rejectedError = assertThrows(
+                FetchApiException.class,
+                () -> service.requireDownloadable(access("alice"), "req-1"));
+        assertEquals("INVALID_REQUEST", rejectedError.getErrorCode());
+    }
+
+    @Test
+    void approveDeletesWrittenFileWhenAuditRecordFailsAfterWrite() throws Exception {
+        AdminAuditExportRequest pending = pendingRequest(OffsetDateTime.parse("2026-11-01T00:00:00Z"));
+        when(exportRequestDao.findByRequestId("req-1")).thenReturn(pending);
+        when(auditDao.listByCreatedRange(any(), any())).thenReturn(List.of());
+        doThrow(new RuntimeException("audit insert failed"))
+                .when(auditService)
+                .record(any(), any(), any(), any(), any(), any(), any(), any());
+
+        Path written = tempDir.resolve("audit-export-req-1.csv");
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            assertThrows(RuntimeException.class, () -> service.approve(access("owner"), "req-1"));
+            assertEquals(true, Files.exists(written));
+            for (TransactionSynchronization sync : TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+            }
+            assertEquals(false, Files.exists(written));
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 
     private static AdminAuditExportRequest pendingRequest(OffsetDateTime rangeStart) {
