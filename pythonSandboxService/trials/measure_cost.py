@@ -62,7 +62,7 @@ def plan(
         f"成本：模拟总跨度 {TOTAL_SECONDS // 60} 分钟（{COMPUTE_SECONDS // 60} 分钟计算、"
         f"{WAIT_SECONDS // 60} 分钟等待）的运行，显式深休眠组与全程不暂停组各 1 次，"
         f"费用以厂商账单导出文件对账（等待时段按 idle_threshold_seconds="
-        f"{params.idle_threshold_seconds} 秒口径归因为等待模型输出）"
+        f"{params.idle_threshold_seconds} 秒的统计定义归因为等待模型输出）"
     )
     return SamplePlan(description=description, groups=groups, total_samples=2)
 

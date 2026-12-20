@@ -54,7 +54,7 @@ def _cold(header, index, case, size_gib, duration_ms, success=True):
     return make_sample(header, index, extra, duration_ms=duration_ms, success=success)
 
 
-def _fs(header, index, direction, size_mib, mode, duration_ms, sha=None, round_index=1, success=True):
+def _fs(header, index, direction, size_mib, mode, duration_ms, sha=None, round_index=1, success=True, error_type=None):
     access_mode = "read_only" if direction == "download" else "write_only"
     extra = FileSyncExtra(
         direction=direction,
@@ -67,7 +67,7 @@ def _fs(header, index, direction, size_mib, mode, duration_ms, sha=None, round_i
         sha256=sha,
         round_index=round_index,
     )
-    return make_sample(header, index, extra, duration_ms=duration_ms, success=success)
+    return make_sample(header, index, extra, duration_ms=duration_ms, success=success, error_type=error_type)
 
 
 def _egress(header, index, target, in_whitelist, reachable, blocked, bypass="none"):
@@ -145,13 +145,75 @@ def test_cold_start_evaluator_fail_quotes_measured_and_threshold():
 def test_cold_start_evaluator_no_cache_success_rate_fail():
     header = _header("cold_start")
     samples = []
+    index = 1
     for i in range(20):
-        success = i != 0  # 20 个里 1 个失败 → 成功率 95%，低于 99%
-        samples.append(_cold(header, i + 1, "cold_create_no_cache", 1.0, 11000, success=success))
+        success = i != 0  # 1GiB 档 20 个里 1 个失败 → 成功率 95%，低于 99%
+        samples.append(_cold(header, index, "cold_create_no_cache", 1.0, 11000, success=success))
+        index += 1
+    # 验收线覆盖两档：3GiB 档全部成功且耗时达标，让它不干扰这次失败判定。
+    for i in range(20):
+        samples.append(_cold(header, index, "cold_create_no_cache", 3.0, 12000))
+        index += 1
     verdicts = evaluate_cold_start(None, samples)
     assert verdicts[2].passed is False
     assert "成功率" in verdicts[2].blocking_reason
     assert "95" in verdicts[2].blocking_reason
+
+
+def test_cold_start_evaluator_counts_failures_into_p95():
+    # 30 个样本 29 次失败、只有 1 次成功：只拿成功样本算 p95 会"1 次也达标"。
+    # 失败按无穷大耗时计入后，第 95 百分位的名次落在失败样本上 → 不达标。
+    header = _header("cold_start")
+    samples = []
+    for i in range(29):
+        samples.append(_cold(header, i + 1, "warm_template_create", 1.0, None, success=False))
+    samples.append(_cold(header, 30, "warm_template_create", 1.0, 500))
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[0].passed is False
+    # 原因要写明总数与失败数，让人一眼看出是"失败太多"而不是"太慢"。
+    assert "共 30 次" in verdicts[0].blocking_reason
+    assert "失败 29 次" in verdicts[0].blocking_reason
+
+
+def test_cold_start_evaluator_single_failure_does_not_break_p95():
+    # 30 个样本只有 1 次失败：第 95 百分位（第 29 名）落在成功样本上，
+    # 耗时又达标 → 通过。单次失败不该把整条线判死。
+    header = _header("cold_start")
+    samples = []
+    for i in range(29):
+        samples.append(_cold(header, i + 1, "pause_resume", 1.0, 700 + i))
+    samples.append(_cold(header, 30, "pause_resume", 1.0, None, success=False))
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[1].passed is True
+
+
+def test_cold_start_evaluator_no_cache_missing_bucket_unverifiable():
+    # 无缓存首次新建只有 1 GiB 档样本：缺 3 GiB 档不能下结论，判"无法判定"
+    # 并写明缺哪一档（旧行为是只拿 1 GiB 档下结论）。
+    header = _header("cold_start")
+    samples = [_cold(header, i + 1, "cold_create_no_cache", 1.0, 11000) for i in range(20)]
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[2].passed is None
+    assert "3GiB" in verdicts[2].blocking_reason
+    assert "缺少" in verdicts[2].blocking_reason
+
+
+def test_cold_start_evaluator_no_cache_missing_durations_unverifiable():
+    # 两档样本都在，但 3GiB 档没有成功样本耗时：跳过比较会伪装成达标，
+    # 必须判"无法判定"并指出是哪一档缺耗时。
+    header = _header("cold_start")
+    samples = []
+    index = 1
+    for i in range(10):
+        samples.append(_cold(header, index, "cold_create_no_cache", 1.0, 11000))
+        index += 1
+    for i in range(10):
+        samples.append(_cold(header, index, "cold_create_no_cache", 3.0, None))
+        index += 1
+    verdicts = evaluate_cold_start(None, samples)
+    assert verdicts[2].passed is None
+    assert "3GiB" in verdicts[2].blocking_reason
+    assert "耗时数据" in verdicts[2].blocking_reason
 
 
 # --------------------------------------------------------------------------
@@ -187,20 +249,149 @@ def test_file_sync_evaluator_fail_on_slow_1mib():
 
 
 def test_file_sync_evaluator_fail_on_roundtrip_mismatch():
+    # 往返校验不一致要判不达标。50 兆字节档的判定通道是签名链接（可行通道），
+    # 所以这里用 presigned_url 构造不一致的往返。
     header = _header("file_sync")
     samples = []
     index = 1
     for round_index in range(1, 6):
-        samples.append(_fs(header, index, "upload", 50, "native_api", 4000,
+        samples.append(_fs(header, index, "upload", 50, "presigned_url", 4000,
                            sha="aa", round_index=round_index))
         index += 1
         # 下载回来的 sha 与上传不一致 → 往返校验一致率 0%
-        samples.append(_fs(header, index, "download", 50, "native_api", 4200,
+        samples.append(_fs(header, index, "download", 50, "presigned_url", 4200,
                            sha="bb", round_index=round_index))
         index += 1
     verdicts = evaluate_file_sync(None, samples)
     assert verdicts[1].passed is False
     assert "往返校验一致率" in verdicts[1].blocking_reason
+
+
+def test_file_sync_50mib_judged_on_viable_channel_only():
+    # 50 兆字节档：原生接口全部失败（单次传输体积上限），签名链接通道全部成功
+    # 且耗时达标。旧逻辑把两条通道混算，总成功率 50%，会误判不达标；新逻辑
+    # 只按可行通道（presigned_url）判定 → 通过，并在说明文字里写明排除原因。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 6):
+        for direction in ("upload", "download"):
+            # 原生接口在 50 兆字节档因单次传输体积上限全部失败（带错误类型）。
+            samples.append(_fs(header, index, direction, 50, "native_api", None,
+                               sha=None, round_index=round_index, success=False,
+                               error_type="PayloadTooLarge"))
+            index += 1
+    for round_index in range(1, 6):
+        for direction in ("upload", "download"):
+            samples.append(_fs(header, index, direction, 50, "presigned_url", 4000 + index,
+                               sha=f"sha-{round_index}", round_index=round_index))
+            index += 1
+
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[1].passed is True
+    assert "原生接口因单次传输体积上限全部失败，不计入判定" in verdicts[1].blocking_reason
+    assert "见附加汇总" in verdicts[1].blocking_reason
+
+    # 被排除通道的样本数、成功数、失败数、错误类型分布要如实留在附加汇总里。
+    report = build_report(header, samples)
+    per_mode = report.measurements[0].extra_summary["per_size_mode"]
+    native_summary = per_mode["50MiB/native_api"]
+    assert native_summary["sample_count"] == 10
+    assert native_summary["success_count"] == 0
+    assert native_summary["failure_count"] == 10
+    assert native_summary["error_type_counts"] == {"PayloadTooLarge": 10}
+
+
+def test_file_sync_50mib_roundtrip_pairs_per_transfer_mode():
+    # 两条通道的轮次序号都从 1 开始：同一轮次序号在两条通道各有不同的 sha256
+    # 时，必须按（通道, 轮次）分别配对、互不覆盖。旧逻辑只用 round_index 当键，
+    # 且对全部 50 兆字节样本一起配对——同一轮里后写入的通道会覆盖先写入通道
+    # 的 upload/download 值。
+    # 构造：签名链接（可行通道）3 轮往返一致；原生接口（被排除通道）3 轮往返
+    # 不一致；样本按"签名链接上传、原生上传、签名链接下载、原生下载"交错排列，
+    # 让原生接口的记录恰好排在签名链接之后。若配对被覆盖，可行通道的往返
+    # 会被原生接口的不一致 sha 污染而误判不达标；按通道配对则判定通过。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 4):
+        samples.append(_fs(header, index, "upload", 50, "presigned_url", 4200,
+                           sha=f"presigned-{round_index}", round_index=round_index))
+        index += 1
+        samples.append(_fs(header, index, "upload", 50, "native_api", 4000,
+                           sha=f"native-up-{round_index}", round_index=round_index))
+        index += 1
+        samples.append(_fs(header, index, "download", 50, "presigned_url", 4300,
+                           sha=f"presigned-{round_index}", round_index=round_index))
+        index += 1
+        samples.append(_fs(header, index, "download", 50, "native_api", 4100,
+                           sha=f"native-DOWN-{round_index}", round_index=round_index))
+        index += 1
+
+    verdicts = evaluate_file_sync(None, samples)
+    # 可行通道（签名链接）的 3 轮全部一致 → 判定通过；被排除通道的不一致
+    # 不得通过"同轮覆盖"泄漏进判定。
+    assert verdicts[1].passed is True
+    assert "原生接口 6 条样本不计入判定" in verdicts[1].blocking_reason
+
+
+def test_file_sync_50mib_native_only_unverifiable():
+    # 50 兆字节档只有原生接口样本：可行通道（预签名链接）一条样本都没有，
+    # 判"无法判定"，原因写明没有可行通道的样本。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 4):
+        for direction in ("upload", "download"):
+            samples.append(_fs(header, index, direction, 50, "native_api", 4000,
+                               sha="aa", round_index=round_index))
+            index += 1
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[1].passed is None
+    assert "没有可行通道（预签名链接）的样本" in verdicts[1].blocking_reason
+
+
+def test_file_sync_1mib_judges_both_channels_merged():
+    # 1 兆字节档两条通道都可行，维持合并判定：签名链接通道的失败要拖低合并
+    # 成功率（12 条里 1 条失败 → 91.7% < 100% → 不达标），不能只看原生接口。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for i in range(10):
+        samples.append(_fs(header, index, "upload" if i % 2 == 0 else "download", 1,
+                           "native_api", 400 + i))
+        index += 1
+    samples.append(_fs(header, index, "upload", 1, "presigned_url", 450)); index += 1
+    samples.append(_fs(header, index, "download", 1, "presigned_url", None, success=False))
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[0].passed is False
+    assert "91.7" in verdicts[0].blocking_reason
+
+
+def test_file_sync_50mib_excluded_channel_partially_succeeded_note():
+    # 被排除通道不是"全部失败"时，说明文字要如实写"有几条样本不计入判定"，
+    # 不能照抄"全部失败"的说法。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    # 原生接口 4 条：3 成 1 败（部分成功）。
+    for i in range(3):
+        samples.append(_fs(header, index, "upload" if i % 2 == 0 else "download", 50,
+                           "native_api", 4000, sha="aa", round_index=i + 1))
+        index += 1
+    samples.append(_fs(header, index, "download", 50, "native_api", None,
+                       sha=None, round_index=4, success=False))
+    index += 1
+    # 签名链接 5 轮全部成功且一致。
+    for round_index in range(1, 6):
+        for direction in ("upload", "download"):
+            samples.append(_fs(header, index, direction, 50, "presigned_url", 4200,
+                               sha=f"sha-{round_index}", round_index=round_index))
+            index += 1
+
+    verdicts = evaluate_file_sync(None, samples)
+    assert verdicts[1].passed is True
+    assert "原生接口 4 条样本不计入判定" in verdicts[1].blocking_reason
 
 
 # --------------------------------------------------------------------------
@@ -327,6 +518,42 @@ def test_production_cutover_recommended_is_always_false():
     # 即便该场景全部达标，报告也无权建议切换生产流量。
     assert report.conclusion.production_cutover_recommended is False
     assert report_to_dict(report)["conclusion"]["production_cutover_recommended"] is False
+
+
+def test_runner_region_note_undeclared_when_unknown():
+    # 运行机地域未声明（RunHeader 默认 unknown）：结论必须说明耗时的地域背景无法判断。
+    header = _header("cold_start")
+    report = build_report(header, [])
+    assert report.runner_region == "unknown"
+    assert "运行机地域未声明（AF_TRIAL_RUNNER_REGION）" in report.conclusion.runner_region_note
+
+
+def test_runner_region_note_cross_region_warns_about_network():
+    # 运行机在 cn-beijing、沙箱在 cn-hangzhou：耗时会含跨地域网络，必须提醒读者。
+    header = _header("cold_start")
+    header.runner_region = "cn-beijing"
+    report = build_report(header, [])
+    assert "试验运行机在 cn-beijing、沙箱在 cn-hangzhou" in report.conclusion.runner_region_note
+    assert "跨地域" in report.conclusion.runner_region_note
+
+
+def test_runner_region_note_same_region_and_json_markdown_output():
+    # 运行机与沙箱同地域：说明里写同在哪个地域；两个字段与说明都要进 JSON 和 Markdown。
+    header = _header("cold_start")
+    header.runner_region = "cn-hangzhou"
+    header.runner_host = "trial-runner-01"
+    report = build_report(header, [])
+    assert report.conclusion.runner_region_note == "运行机与沙箱同在 cn-hangzhou"
+
+    as_dict = report_to_dict(report)
+    assert as_dict["runner_region"] == "cn-hangzhou"
+    assert as_dict["runner_host"] == "trial-runner-01"
+    assert as_dict["conclusion"]["runner_region_note"] == report.conclusion.runner_region_note
+
+    markdown = report_to_markdown(report)
+    assert "trial-runner-01" in markdown
+    assert "cn-hangzhou" in markdown
+    assert "运行机地域说明" in markdown
 
 
 def test_markdown_contains_verdict_words_and_conclusion():

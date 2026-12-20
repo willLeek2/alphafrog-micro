@@ -69,7 +69,7 @@ def test_every_sandbox_operation_is_an_unimplemented_stub(monkeypatch):
 
 
 def test_abstract_method_order_and_spelling_are_frozen():
-    # 方法的定义顺序与拼写是评审口径的一部分：与规格逐字一致，顺序也一致。
+    # 方法的定义顺序与拼写是评审时要核对的内容：与规格逐字一致，顺序也一致。
     declared = [
         name
         for name, value in vars(SandboxProvider).items()

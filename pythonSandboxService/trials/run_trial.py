@@ -4,11 +4,14 @@
 
 1. 解析命令行参数（必填项、取值范围由 argparse 拦）；
 2. 跨字段规则校验（哪些选项只配哪些场景用）；
-3. --confirm-trial-only 确认标记，以及"沙箱接入点必须直连"的代理检查；
-4. 输出目录守卫（必须在 AF_TRIAL_RESULTS_ROOT 内、不在代码仓库里、无旧记录）；
-5. 读试验参数（内置默认值或 Nacos 一次只读拉取）；
-6. 取提供方并做试验环境校验；
-7. 以上全部通过后才建目录、写 header.json，然后跑测量、逐条落盘样本、
+3. --confirm-trial-only 确认标记；
+4. 反向守卫：任何环境变量带生产标识（AF_ENV/APP_ENV/… 含 prod）就拒绝；
+5. "沙箱必须直连"的代理检查；
+6. 输出目录守卫（必须在 AF_TRIAL_RESULTS_ROOT 内、不在代码仓库里、非空即拒绝）；
+7. 读试验参数（内置默认值或 Nacos 一次只读拉取）；配置里的未知键警告会写进
+   运行头部，并在标准错误输出一行 {"warnings": [...]}（无警告时不输出）；
+8. 取提供方并做试验环境校验；
+9. 以上全部通过后才建目录、写 header.json，然后跑测量、逐条落盘样本、
    生成报告、打印一行汇总 JSON。
 
 退出码约定：0 成功；2 试验流程内的可预期错误（参数、守卫、配置、提供方），
@@ -25,6 +28,7 @@ import argparse
 import json
 import os
 import secrets
+import socket
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,7 +44,12 @@ from trials.raw_record import (
     utc_now_iso,
 )
 from trials.report import build_report, write_report
-from trials.trial_env import assert_sandbox_reached_directly, assert_trial_only, resolve_output_dir
+from trials.trial_env import (
+    assert_not_production_environment,
+    assert_sandbox_reached_directly,
+    assert_trial_only,
+    resolve_output_dir,
+)
 from trials.trial_params import load_trial_params
 
 HEADER_FILENAME = "header.json"
@@ -146,17 +155,28 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _validate_scenario_options(args)
         assert_trial_only(args.confirm_trial_only)
+        # 反向守卫也在写盘之前：生产机上的任何环境标识都会被拒，试验脚本
+        # 绝不能在生产机上执行。
+        assert_not_production_environment()
         # 代理检查也在写盘之前：走代理会被钥匙的来源地址允许名单拒绝，没必要先建目录。
         assert_sandbox_reached_directly()
         # 守卫必须在任何写盘动作之前：resolve_output_dir 只校验不创建。
         output_dir = resolve_output_dir(args.output_dir)
         params, param_warnings = load_trial_params()
+        # 参数警告不能只打在屏幕上就丢：写一行到 stderr（无警告时不输出），
+        # 并随运行头部落盘，事后才能说清"这次运行忽略了哪些配置项"。
+        if param_warnings:
+            _emit_stderr({"warnings": param_warnings})
         provider = providers_registry.get_provider(args.provider)
         provider.assert_trial_environment()
 
         # 执行人来自环境变量 AF_TRIAL_OPERATOR（试验操作者的标识），刻意不设
         # 命令行选项，避免脚本里硬编码人名。
         operator = os.environ.get("AF_TRIAL_OPERATOR", "").strip() or "unknown"
+        # 运行机所在地域来自环境变量 AF_TRIAL_RUNNER_REGION（如 cn-beijing），
+        # 未声明记 unknown；主机名取本机 socket.gethostname()。两者都进运行
+        # 头部与报告，供解读耗时类数据时判断运行机与沙箱是否同在一个地域。
+        runner_region = os.environ.get("AF_TRIAL_RUNNER_REGION", "").strip() or "unknown"
 
         header = RunHeader(
             run_id=_new_run_id(),
@@ -169,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
             started_at=utc_now_iso(),
             params_snapshot=params.to_snapshot_dict(),
             results_root=os.environ.get("AF_TRIAL_RESULTS_ROOT", ""),
+            param_warnings=param_warnings,
+            runner_region=runner_region,
+            runner_host=socket.gethostname(),
         )
 
         output_dir.mkdir(parents=True, exist_ok=True)

@@ -39,6 +39,38 @@ def assert_trial_only(confirm_flag: bool) -> None:
         raise TrialEnvironmentError("未提供 --confirm-trial-only，拒绝执行")
 
 
+# 常见的环境标识变量。只要其中任何一个的取值（不区分大小写）包含 "prod"，
+# 就认为当前机器可能是生产机，试验必须拒绝执行。这是一层**反向**保护：
+# 正向的试验标记（AF_TRIAL_PROVIDER_PROFILE=trial）证明"这里是试验环境"，
+# 反向检查证明"这里至少不是生产机"——两层互相补位，防止有人在生产机上
+# 忘了配试验标记却顺手把试验脚本跑起来。
+PRODUCTION_ENV_HINT_VARS: tuple[str, ...] = (
+    "AF_ENV",
+    "APP_ENV",
+    "DEPLOY_ENV",
+    "ALPHAFROG_ENV",
+    "SPRING_PROFILES_ACTIVE",
+    "AF_TRIAL_PROVIDER_PROFILE",
+)
+
+
+def assert_not_production_environment(environ: dict | None = None) -> None:
+    """反向守卫：任何环境变量的取值表明当前在生产机上就拒绝执行。
+
+    检查 PRODUCTION_ENV_HINT_VARS 里的每个环境变量；任一取值（不区分大小写）
+    包含 "prod"（例如 APP_ENV=production、SPRING_PROFILES_ACTIVE=prod,mysql）
+    就抛 TrialEnvironmentError。取值为空视为未设置，不参与判断。
+
+    注意与提供方的正向检查（AF_TRIAL_PROVIDER_PROFILE 必须等于 trial）分工：
+    那条证明"试验标记在"，本条证明"生产标识不在"，两者独立、都要过。
+    """
+    env = os.environ if environ is None else environ
+    for name in PRODUCTION_ENV_HINT_VARS:
+        value = env.get(name, "").strip()
+        if value and "prod" in value.lower():
+            raise TrialEnvironmentError(f"检测到生产环境标识 {name}={value}，拒绝执行")
+
+
 # 阿里云智能体沙箱（e2b 兼容接口）的接入点与沙箱域名后缀：`api.<地域>.sandbox.aliyuncs.com`
 # 与 `<地域>.sandbox.aliyuncs.com`（2026-12-20 按官方文档与只读请求核实）。
 SANDBOX_DOMAIN_SUFFIX = "sandbox.aliyuncs.com"
@@ -47,13 +79,18 @@ _PROXY_VARS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_pr
 
 
 def assert_sandbox_reached_directly(environ: dict | None = None) -> None:
-    """沙箱接入点必须直连：配了代理却没把沙箱域名排除在代理之外时拒绝执行。
+    """沙箱必须直连：配了代理却没把整个沙箱域名后缀排除在代理之外时拒绝执行。
 
     原因（测试机运维 2026-12-20 实测）：机器上若设了 http_proxy / https_proxy，
     请求会从代理的出口地址出去，而不是机器自己的公网地址；而试验钥匙的
     「来源地址允许名单」按机器公网地址配置，走代理就会被拒
     （403 source IP is not allowed by API key policy）。两种处理任选其一：
     清掉代理变量，或把 sandbox.aliyuncs.com 加进 NO_PROXY。
+
+    注意必须排除**整个域名后缀** sandbox.aliyuncs.com，不能只写某个具体接入点
+    （如 api.cn-beijing.sandbox.aliyuncs.com）：试验要连的不只是控制面接入点，
+    执行命令与传文件还要连数据面域名 `<地域>.sandbox.aliyuncs.com` 和实例子
+    域名，只排除控制面时数据面请求仍走代理、仍会被钥匙的来源地址允许名单拒绝。
     """
     env = os.environ if environ is None else environ
     active_proxy = next((name for name in _PROXY_VARS if env.get(name, "").strip()), None)
@@ -73,17 +110,21 @@ def assert_sandbox_reached_directly(environ: dict | None = None) -> None:
 
 
 def _no_proxy_entry_covers_sandbox(entry: str) -> bool:
-    """判断 NO_PROXY 的一条是否覆盖沙箱接入点：`*`、等于后缀、比后缀更宽
-    （如 aliyuncs.com）、或比后缀更具体（如 api.cn-beijing.sandbox.aliyuncs.com）都算。"""
+    """判断 NO_PROXY 的一条是否覆盖**整个**沙箱域名后缀。
+
+    只接受三种：`*`（全排除）、等于 sandbox.aliyuncs.com、或比它更宽的后缀
+    （如 aliyuncs.com）。比它更具体的条目（如 api.cn-beijing.sandbox.aliyuncs.com，
+    只排除了控制面接入点）不算覆盖——数据面域名 `<地域>.sandbox.aliyuncs.com`
+    与实例子域名不在那条记录的覆盖范围内，请求仍会走代理被钥匙拒绝。
+    """
     if not entry:
         return False
     if entry == "*":
         return True
     if entry == SANDBOX_DOMAIN_SUFFIX:
         return True
-    if SANDBOX_DOMAIN_SUFFIX.endswith("." + entry):
-        return True
-    return entry.endswith("." + SANDBOX_DOMAIN_SUFFIX)
+    # 比后缀更宽的条目（后缀是它的子域名）同样放行。
+    return SANDBOX_DOMAIN_SUFFIX.endswith("." + entry)
 
 
 def resolve_output_dir(output_dir: str) -> Path:
@@ -95,8 +136,11 @@ def resolve_output_dir(output_dir: str) -> Path:
     2. 输出目录必须落在结果根目录之内；
     3. 输出目录（含其所有上级）不得在任何 Git 工作树里——否则试验输出会
        污染 Docker 构建上下文；
-    4. 目录若已存在且里面已有 report.json 或任何 *.jsonl，视为旧试验记录，
-       拒绝覆盖（新一次运行应换新目录，保证每次运行的记录互不混杂）。
+    4. 目录若已存在且**非空**，一律拒绝覆盖（错误消息列出目录里已有的条目名）。
+       只看 report.json / *.jsonl 这类"看起来像结果"的文件是不够的：运行在
+       测量阶段中断时，目录里可能只有 header.json（样本和报告还没生成），对
+       同一目录再跑一次会静默覆盖上一次的运行头记录。所以只要目录里有任何
+       条目就拦下——新一次运行应换新目录，保证每次运行的记录互不混杂。
     """
     results_root = os.environ.get("AF_TRIAL_RESULTS_ROOT", "").strip()
     if not results_root:
@@ -112,9 +156,11 @@ def resolve_output_dir(output_dir: str) -> Path:
         raise TrialEnvironmentError("输出目录位于代码仓库内，会污染构建上下文，拒绝执行")
 
     if output.exists():
-        if (output / "report.json").exists():
-            raise TrialEnvironmentError("输出目录已有试验记录，拒绝覆盖")
-        if any(output.glob("*.jsonl")):
-            raise TrialEnvironmentError("输出目录已有试验记录，拒绝覆盖")
+        existing_entries = sorted(child.name for child in output.iterdir())
+        if existing_entries:
+            raise TrialEnvironmentError(
+                "输出目录已存在且非空（已有条目：" + "、".join(existing_entries)
+                + "），拒绝覆盖：新一次运行请换新目录，保证每次运行的记录互不混杂"
+            )
 
     return output

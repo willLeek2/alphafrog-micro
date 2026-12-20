@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Type
@@ -60,6 +60,15 @@ class RunHeader:
     params_snapshot 是运行开始时的试验参数快照（trials.trial_params.
     TrialParams.to_snapshot_dict() 的产物），这样即使后来有人改了 Nacos 里的
     配置，历史运行也能说清当时用的是哪套数值。
+
+    param_warnings 是读取试验参数时产生的警告（例如配置里出现了未知键，被
+    忽略后只给警告）。这些警告必须落进运行头部：配置拼写错误会影响"这次
+    到底用了哪些参数"的追溯，只打印到标准错误上、进程一退出就丢了。
+
+    runner_region / runner_host 记录这次测量是从哪台机器、哪个地域发起的
+    （地域来自环境变量 AF_TRIAL_RUNNER_REGION，未声明记 unknown；主机名取
+    socket.gethostname()）。冷启动与文件同步的耗时受运行机与沙箱之间的网络
+    路径影响很大，没有这个信息，事后就无法解读这些耗时数字。
     """
 
     run_id: str
@@ -74,6 +83,11 @@ class RunHeader:
     # 用默认值 None 只是为了让排在必填字段后面的字段可省略，构建时必须实传。
     params_snapshot: dict | None = None
     results_root: str = ""
+    # 运行头部以下三个字段同样由调用方在构建时实传；给默认值只是为了保持
+    # "必填字段在前、可省字段在后"的排列。
+    param_warnings: list[str] = field(default_factory=list)
+    runner_region: str = "unknown"
+    runner_host: str = ""
 
     def to_dict(self) -> dict:
         """导出为可 JSON 序列化的 dict（写入 header.json 用）。"""

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -129,6 +130,11 @@ class Conclusion:
     compliance_confirmation: str = (
         "本版试验只用非敏感测试数据，不填写；将来评估生产切换时再确认数据存放地区与适用性"
     )
+    # 运行机与沙箱的地域关系说明：冷启动与文件同步都是耗时类测量，跨地域网络
+    # 往返会显著抬高耗时，读者必须先知道这次运行是从哪里发起的才能正确解读。
+    # 三种取值由 build_report 按 runner_region 与 header.region 的关系生成：
+    # 未声明 / 跨地域 / 同地域。None 表示报告没有可用的地域信息可写。
+    runner_region_note: str | None = None
 
 
 @dataclass
@@ -141,6 +147,12 @@ class TrialReport:
     provider: str = ""
     region: str = ""
     environment: str = "trial"
+    # 试验运行机所在地域与主机名：耗时类测量的解读前提。region 描述的是沙箱
+    # （被测对象）所在地域，runner_region 描述的是发起测量的机器所在地域，
+    # 两者不是一回事，缺一不可。运行机地域来自环境变量 AF_TRIAL_RUNNER_REGION，
+    # 未声明时记 unknown。
+    runner_region: str = "unknown"
+    runner_host: str = ""
     test_data: dict = field(default_factory=dict)
     acceptance_lines: list[dict] = field(default_factory=list)
     measurements: list[MeasurementSummary] = field(default_factory=list)
@@ -197,6 +209,30 @@ def _p95(samples: list[RawSample]) -> float | None:
     return percentile(_successful_durations(samples), 95)
 
 
+def _p95_with_failures(samples: list[RawSample]) -> float | None:
+    """把失败样本按"无穷大耗时"计入的第 95 百分位（最近秩法）。
+
+    raw_record.percentile 只对"有耗时的样本"算分位，而失败样本通常没有耗时，
+    会被悄悄丢掉——极端情况下 30 次失败 29 次、只有 1 次成功，成功样本自己
+    算出来的 p95 照样达标，判定就错了。这里把每个失败样本当成一个排在最后
+    的"无穷大耗时"一起参与排序：按最近秩法取第 ⌈0.95×n⌉ 个时，只要这个名次
+    落在失败样本上（返回 math.inf），就说明至少 5% 的尝试失败了，调用方直接
+    判不达标。全部样本成功且有耗时时，结果与 _p95 完全一致。
+
+    注意：成功但缺耗时的样本同样按无穷大处理（排序时沉底），但"名次落在
+    无穷大上"到底算失败还是算缺数据，由调用方结合失败样本数区分。
+    """
+    if not samples:
+        return None
+    values = sorted(
+        float(s.duration_ms) if (s.success and s.duration_ms is not None) else math.inf
+        for s in samples
+    )
+    n = len(values)
+    rank = min(max(math.ceil(95 / 100 * n), 1), n)
+    return values[rank - 1]
+
+
 def _no_data_verdict(line: AcceptanceLine, reason: str) -> Verdict:
     return Verdict(None, reason, None)
 
@@ -236,12 +272,27 @@ def evaluate_cold_start(summary: MeasurementSummary, samples: list[RawSample]) -
         members = [s for (c, _bucket_name), group in groups.items() if c == case for s in group]
         if not members:
             return _no_data_verdict(line, f"无样本：场景 {case} 未采集，待试验环境就绪后补测")
-        p95 = _p95(members)
+        p95 = _p95_with_failures(members)
         ms_clauses = _clauses(line.threshold, "毫秒")
         bound_op, bound = ms_clauses[0]
         if p95 is None:
             return _no_data_verdict(
-                line, f"场景 {case} 没有成功样本的耗时数据，无法计算第 95 百分位"
+                line, f"场景 {case} 没有样本，无法计算第 95 百分位"
+            )
+        if p95 == math.inf:
+            # 失败样本按无穷大耗时计入分位数：第 95 百分位的名次落在失败样本上，
+            # 说明至少 5% 的尝试失败了，耗时谈不上达标——只拿成功样本算 p95 会
+            # 把"30 次失败 29 次"误判成达标。
+            failure_count = sum(1 for s in members if not s.success)
+            if failure_count:
+                return _fail_verdict(
+                    line,
+                    f"场景 {case} 第 95 百分位落在失败样本上（共 {len(members)} 次，失败 {failure_count} 次）",
+                    f"排查场景 {case} 的失败原因并复测，使第 95 百分位（失败按无穷大耗时计）降到 {bound:.0f} 毫秒以内",
+                )
+            # 没有失败样本但名次仍落在无穷大上：是成功样本缺耗时，属于缺数据而不是不达标。
+            return _no_data_verdict(
+                line, f"场景 {case} 的成功样本缺少耗时数据，无法计算第 95 百分位"
             )
         if not _meets(p95, bound_op, bound):
             return _fail_verdict(
@@ -262,26 +313,45 @@ def evaluate_cold_start(summary: MeasurementSummary, samples: list[RawSample]) -
     if not no_cache_groups:
         verdicts.append(_no_data_verdict(no_cache_line, "无样本：无缓存首次新建未采集，待试验环境准备 1/3 GiB 镜像后补测"))
     else:
-        ms_op, ms_bound = _clauses(no_cache_line.threshold, "毫秒")[0]
-        rate_op, rate_bound = _clauses(no_cache_line.threshold, "%")[0]
-        failures: list[str] = []
-        for bucket, group in sorted(no_cache_groups.items()):
-            rate = _success_rate(group) or 0.0
-            if not _meets(rate * 100, rate_op, rate_bound):
-                failures.append(f"{bucket} 档实测成功率 {rate * 100:.1f}%，低于阈值 {rate_bound:.0f}%")
-            p95 = _p95(group)
-            if p95 is not None and not _meets(p95, ms_op, ms_bound):
-                failures.append(
-                    f"{bucket} 档实测第 95 百分位 {p95:.0f} 毫秒，高于阈值 {ms_bound:.0f} 毫秒"
-                )
-        if failures:
-            verdicts.append(_fail_verdict(
+        # 验收线同时覆盖 1 GiB 与 3 GiB 两档：缺任何一档都不能只拿另一档下结论，
+        # 否则"3 GiB 镜像还没测"会被伪装成"达标"。
+        missing_buckets = [bucket for bucket in ("1GiB", "3GiB") if bucket not in no_cache_groups]
+        if missing_buckets:
+            verdicts.append(_no_data_verdict(
                 no_cache_line,
-                "；".join(failures),
-                f"复测无缓存首次新建（1/3 GiB 两档），使成功率不低于 {rate_bound:.0f}% 且第 95 百分位不超过 {ms_bound:.0f} 毫秒",
+                f"无缓存首次新建缺少 {'、'.join(missing_buckets)} 档样本，两档必须齐备才能判定",
+            ))
+        elif any(_p95(no_cache_groups[bucket]) is None for bucket in ("1GiB", "3GiB")):
+            # 某档没有任何成功样本的耗时：跳过比较同样会把"没测到"伪装成达标，
+            # 必须明说无法判定，指出是哪一档缺耗时。
+            buckets_without_duration = [
+                bucket for bucket in ("1GiB", "3GiB") if _p95(no_cache_groups[bucket]) is None
+            ]
+            verdicts.append(_no_data_verdict(
+                no_cache_line,
+                f"{'、'.join(buckets_without_duration)} 档没有成功样本的耗时数据，无法判定",
             ))
         else:
-            verdicts.append(Verdict(True, None, None))
+            ms_op, ms_bound = _clauses(no_cache_line.threshold, "毫秒")[0]
+            rate_op, rate_bound = _clauses(no_cache_line.threshold, "%")[0]
+            failures: list[str] = []
+            for bucket, group in sorted(no_cache_groups.items()):
+                rate = _success_rate(group) or 0.0
+                if not _meets(rate * 100, rate_op, rate_bound):
+                    failures.append(f"{bucket} 档实测成功率 {rate * 100:.1f}%，低于阈值 {rate_bound:.0f}%")
+                p95 = _p95(group)
+                if p95 is not None and not _meets(p95, ms_op, ms_bound):
+                    failures.append(
+                        f"{bucket} 档实测第 95 百分位 {p95:.0f} 毫秒，高于阈值 {ms_bound:.0f} 毫秒"
+                    )
+            if failures:
+                verdicts.append(_fail_verdict(
+                    no_cache_line,
+                    "；".join(failures),
+                    f"复测无缓存首次新建（1/3 GiB 两档），使成功率不低于 {rate_bound:.0f}% 且第 95 百分位不超过 {ms_bound:.0f} 毫秒",
+                ))
+            else:
+                verdicts.append(Verdict(True, None, None))
     return verdicts
 
 
@@ -296,8 +366,27 @@ def evaluate_cost(summary: MeasurementSummary, samples: list[RawSample]) -> list
     ]
 
 
+# 大文件档位与"可行通道"。为什么 50 兆字节档只能按可行通道判定：沙箱原生
+# 文件接口（native_api）对单次传输有体积上限（审查人按 32 兆字节计，具体数值
+# 待试验实测），50 兆字节档走原生接口本来就会全部失败——这不是"文件同步能力
+# 不达标"，而是这条通道在这个体积下根本不可行。如果把两条通道的样本混在一起
+# 算成功率，原生接口的全部失败会把总成功率拖到 50%，把"签名链接通道完全可用"
+# 误判成不达标。所以 50 兆字节档的成功率、第 95 百分位、往返一致率只对
+# presigned_url（临时签名链接）判定；原生接口在 50 兆字节档的样本如实记入
+# extra_summary，不参与判定。1 兆字节档两条通道都可行，维持合并判定。
+LARGE_FILE_SIZE_MIB = 50
+LARGE_FILE_VIABLE_TRANSFER_MODES: tuple[str, ...] = ("presigned_url",)
+
+
 def evaluate_file_sync(summary: MeasurementSummary, samples: list[RawSample]) -> list[Verdict]:
-    """文件同步判定：按 size_mib 分档；往返一致率按 round_index 配对比对 sha256。"""
+    """文件同步判定：按 size_mib 分档；往返一致率按（通道, 轮次）配对比对 sha256。
+
+    往返配对键必须是 (transfer_mode, round_index) 而不是只看 round_index：两条
+    通道（原生接口 / 临时签名链接）的轮次序号各自从 1 开始编号，只按轮次配对
+    会让后写进去的通道覆盖前一条通道同一轮的 sha256，把"通道内自洽"错算成
+    "通道间不一致"（或反过来）。1 兆字节档两条通道都可行，合并判定；50 兆字节
+    档只对可行通道（presigned_url）判定，原因见 LARGE_FILE_SIZE_MIB 的注释。
+    """
     lines = ACCEPTANCE_LINES_BY_SCENARIO["file_sync"]
     if not samples:
         return [_no_data_verdict(line, "无样本") for line in lines]
@@ -340,53 +429,79 @@ def evaluate_file_sync(summary: MeasurementSummary, samples: list[RawSample]) ->
         else:
             verdict_1 = Verdict(True, None, None)
 
-    # ---- 50 兆字节档 ----
-    members_50 = [s for s in samples if _extra(s).get("size_mib") == 50]
+    # ---- 50 兆字节档：只按可行通道判定，原因见 LARGE_FILE_SIZE_MIB 的注释 ----
+    members_50 = [s for s in samples if _extra(s).get("size_mib") == LARGE_FILE_SIZE_MIB]
     if not members_50:
         verdict_50: Verdict = _no_data_verdict(line_50, "无样本：50 兆字节档未采集")
     else:
-        pre_verdict, rate_50, p95_50 = _rate_verdict(line_50, members_50)
-        ms_op_50, ms_bound_50 = _clauses(line_50.threshold, "毫秒")[0]
-        if pre_verdict is not None:
-            verdict_50 = pre_verdict
-        elif p95_50 is None:
-            verdict_50 = _no_data_verdict(line_50, "50 兆字节档没有成功样本的耗时数据，无法计算第 95 百分位")
-        elif not _meets(p95_50, ms_op_50, ms_bound_50):
-            verdict_50 = _fail_verdict(
-                line_50,
-                f"实测第 95 百分位 {p95_50:.0f} 毫秒，高于阈值 {ms_bound_50:.0f} 毫秒",
-                f"复测 50 兆字节档传输，把第 95 百分位压到 {ms_bound_50:.0f} 毫秒以内",
-            )
+        # 可行通道（presigned_url）的样本参与判定；其余通道（native_api）的样本
+        # 只如实统计，不参与判定——它们在这个体积下因单次传输体积上限不可行。
+        viable_members = [
+            s for s in members_50 if _extra(s).get("transfer_mode") in LARGE_FILE_VIABLE_TRANSFER_MODES
+        ]
+        excluded_members = [
+            s for s in members_50 if _extra(s).get("transfer_mode") not in LARGE_FILE_VIABLE_TRANSFER_MODES
+        ]
+        if not viable_members:
+            verdict_50 = _no_data_verdict(line_50, "没有可行通道（预签名链接）的样本，无法判定")
         else:
-            # 往返校验一致率：按 round_index 把上传/下载两条记录配对，比对 sha256。
-            # 一致率数据模型支持（sha256 + round_index），必须真的算，不许略过。
-            rounds: dict[int, dict[str, str | None]] = {}
-            for sample in members_50:
-                info = _extra(sample)
-                direction = info.get("direction")
-                if direction in ("upload", "download"):
-                    rounds.setdefault(int(info.get("round_index", 0)), {})[direction] = info.get("sha256")
-            pairs = [pair for pair in rounds.values() if "upload" in pair and "download" in pair]
-            if not pairs:
-                verdict_50 = _no_data_verdict(
-                    line_50, "无往返配对样本（同一轮上传与下载各一条），无法核验往返校验一致率"
+            pre_verdict, rate_50, p95_50 = _rate_verdict(line_50, viable_members)
+            ms_op_50, ms_bound_50 = _clauses(line_50.threshold, "毫秒")[0]
+            if pre_verdict is not None:
+                verdict_50 = pre_verdict
+            elif p95_50 is None:
+                verdict_50 = _no_data_verdict(line_50, "50 兆字节档可行通道没有成功样本的耗时数据，无法计算第 95 百分位")
+            elif not _meets(p95_50, ms_op_50, ms_bound_50):
+                verdict_50 = _fail_verdict(
+                    line_50,
+                    f"实测第 95 百分位 {p95_50:.0f} 毫秒，高于阈值 {ms_bound_50:.0f} 毫秒",
+                    f"复测 50 兆字节档传输，把第 95 百分位压到 {ms_bound_50:.0f} 毫秒以内",
                 )
             else:
-                consistent = sum(
-                    1
-                    for pair in pairs
-                    if pair["upload"] is not None and pair["upload"] == pair["download"]
-                )
-                consistency = consistent / len(pairs)
-                rate_op_100, rate_bound_100 = _clauses(line_50.threshold, "%")[1]
-                if not _meets(consistency * 100, rate_op_100, rate_bound_100):
-                    verdict_50 = _fail_verdict(
-                        line_50,
-                        f"往返校验一致率实测 {consistency * 100:.0f}%（{len(pairs)} 轮中 {len(pairs) - consistent} 轮不一致），低于阈值 {rate_bound_100:.0f}%",
-                        "排查不一致轮次的上传/下载 sha256 差异后复测 50 兆字节档",
+                # 往返校验一致率：按（通道, 轮次）把上传/下载两条记录配对，比对
+                # sha256。配对键必须带上通道：两条通道的轮次序号各自从 1 开始，
+                # 只按轮次配对会让后一条通道覆盖前一条通道同一轮的 sha256。
+                # 一致率数据模型支持（sha256 + round_index + transfer_mode），
+                # 必须真的算，不许略过。
+                rounds: dict[tuple[str, int], dict[str, str | None]] = {}
+                for sample in viable_members:
+                    info = _extra(sample)
+                    direction = info.get("direction")
+                    if direction in ("upload", "download"):
+                        key = (str(info.get("transfer_mode")), int(info.get("round_index", 0)))
+                        rounds.setdefault(key, {})[direction] = info.get("sha256")
+                pairs = [pair for pair in rounds.values() if "upload" in pair and "download" in pair]
+                if not pairs:
+                    verdict_50 = _no_data_verdict(
+                        line_50, "无往返配对样本（同一轮上传与下载各一条），无法核验往返校验一致率"
                     )
                 else:
-                    verdict_50 = Verdict(True, None, None)
+                    consistent = sum(
+                        1
+                        for pair in pairs
+                        if pair["upload"] is not None and pair["upload"] == pair["download"]
+                    )
+                    consistency = consistent / len(pairs)
+                    rate_op_100, rate_bound_100 = _clauses(line_50.threshold, "%")[1]
+                    if not _meets(consistency * 100, rate_op_100, rate_bound_100):
+                        verdict_50 = _fail_verdict(
+                            line_50,
+                            f"往返校验一致率实测 {consistency * 100:.0f}%（{len(pairs)} 轮中 {len(pairs) - consistent} 轮不一致），低于阈值 {rate_bound_100:.0f}%",
+                            "排查不一致轮次的上传/下载 sha256 差异后复测 50 兆字节档",
+                        )
+                    else:
+                        verdict_50 = Verdict(True, None, None)
+            # 判定通过、且该档还有被排除通道的样本时，在说明文字里写明排除原因，
+            # 避免读者把"达标"误读成"两条通道都测过且都达标"（数字只来自可行通道）。
+            if verdict_50.passed is True and excluded_members:
+                if all(not s.success for s in excluded_members):
+                    note = "原生接口因单次传输体积上限全部失败，不计入判定，见附加汇总"
+                else:
+                    note = (
+                        f"50 兆字节档判定只计可行通道（预签名链接）的样本，"
+                        f"原生接口 {len(excluded_members)} 条样本不计入判定，见附加汇总"
+                    )
+                verdict_50 = Verdict(True, note, None)
 
     return [verdict_1, verdict_50]
 
@@ -589,15 +704,33 @@ def _extra_summary(scenario: str, samples: list[RawSample]) -> dict:
             rollup[key] = _p95(members)
         return {"per_case_p95_ms": rollup}
     if scenario == "file_sync":
+        # 按（体积, 通道）分组如实汇总。50 兆字节档的判定只取可行通道
+        # （presigned_url），原生接口在那个体积下的成败与错误分布不参与判定，
+        # 但必须留在这里给读者看（见 LARGE_FILE_SIZE_MIB 的注释），所以每组
+        # 都带样本数、成功数、失败数、错误类型分布与 p95。
         rollup = {}
-        keys = sorted({(_extra(s).get("size_mib"), _extra(s).get("transfer_mode")) for s in samples})
+        keys = sorted(
+            {(_extra(s).get("size_mib"), _extra(s).get("transfer_mode")) for s in samples},
+            key=lambda pair: (pair[0] if pair[0] is not None else -1, str(pair[1])),
+        )
         for size, mode in keys:
             members = [
                 s for s in samples
                 if _extra(s).get("size_mib") == size and _extra(s).get("transfer_mode") == mode
             ]
-            rollup[f"{size}MiB/{mode}"] = _p95(members)
-        return {"per_size_mode_p95_ms": rollup}
+            error_type_counts: dict[str, int] = {}
+            for s in members:
+                if not s.success:
+                    error_key = s.error_type or "未知错误类型"
+                    error_type_counts[error_key] = error_type_counts.get(error_key, 0) + 1
+            rollup[f"{size}MiB/{mode}"] = {
+                "sample_count": len(members),
+                "success_count": sum(1 for s in members if s.success),
+                "failure_count": sum(1 for s in members if not s.success),
+                "error_type_counts": error_type_counts,
+                "p95_ms": _p95(members),
+            }
+        return {"per_size_mode": rollup}
     if scenario == "egress":
         whitelist = [s for s in samples if _extra(s).get("in_whitelist") is True and _extra(s).get("bypass_attempt") == "none"]
         bypass = [s for s in samples if _extra(s).get("in_whitelist") is not True or _extra(s).get("bypass_attempt") != "none"]
@@ -671,6 +804,31 @@ def _scenario_summary(scenario: str, samples: list[RawSample]) -> MeasurementSum
     return summary
 
 
+# 环境变量 AF_TRIAL_RUNNER_REGION 未设置（或留空）时运行机地域记 unknown，
+# 报告据此写"地域未声明"。
+RUNNER_REGION_UNDECLARED = "unknown"
+
+
+def _runner_region_note(runner_region: str, sandbox_region: str) -> str:
+    """按运行机地域与沙箱地域的关系生成结论里的说明文字。
+
+    为什么要专门写一条：冷启动与文件同步的验收阈值是耗时值，跨地域网络往返
+    （比如运行机在杭州、沙箱在北京）会把耗时整体抬高，直接拿这样的数字对照
+    "同地域内网"的阈值会冤枉（或侥幸放过）被测服务。所以报告必须主动说明
+    这次的数字是什么地域背景下的。
+    """
+    runner = (runner_region or "").strip() or RUNNER_REGION_UNDECLARED
+    sandbox = (sandbox_region or "").strip() or RUNNER_REGION_UNDECLARED
+    if runner == RUNNER_REGION_UNDECLARED:
+        return "运行机地域未声明（AF_TRIAL_RUNNER_REGION），冷启动与文件同步耗时的地域背景无法判断"
+    if runner != sandbox:
+        return (
+            f"试验运行机在 {runner}、沙箱在 {sandbox}：冷启动与文件同步耗时含跨地域网络，"
+            "不能当作同地域内网耗时"
+        )
+    return f"运行机与沙箱同在 {runner}"
+
+
 def build_report(header: RunHeader, samples: list[RawSample]) -> TrialReport:
     """把运行头部与原始样本组装成报告。
 
@@ -722,6 +880,8 @@ def build_report(header: RunHeader, samples: list[RawSample]) -> TrialReport:
         provider=header.provider,
         region=header.region,
         environment=header.environment,
+        runner_region=(header.runner_region or "").strip() or RUNNER_REGION_UNDECLARED,
+        runner_host=header.runner_host or "",
         test_data={
             "description": "非敏感合成测试数据：由试验脚本生成的随机内容与占位目标，不含任何真实用户数据",
             "size_mib": max(file_sync_sizes) if file_sync_sizes else 0,
@@ -739,6 +899,7 @@ def build_report(header: RunHeader, samples: list[RawSample]) -> TrialReport:
             production_cutover_recommended=False,
             overseas_sandbox_recommended=None,
             overseas_reason="待核实：海外沙箱可行性需在试验环境就绪后另行测量，本版未覆盖",
+            runner_region_note=_runner_region_note(header.runner_region, header.region),
         ),
     )
     return report
@@ -768,6 +929,9 @@ def report_to_markdown(report: TrialReport) -> str:
     lines.append(f"| 提供方 | {report.provider} |")
     lines.append(f"| 地域 | {report.region} |")
     lines.append(f"| 环境 | {report.environment} |")
+    lines.append(
+        f"| 试验运行机 | {report.runner_host or '未知主机'}（地域：{report.runner_region}） |"
+    )
     lines.append(f"| 测试数据 | {report.test_data.get('description', '')}（是否敏感：{'是' if report.test_data.get('sensitive') else '否'}） |")
     lines.append("")
     lines.append("判定词含义：达标 = 实测满足验收线；不达标 = 实测未满足；无法判定 = 试验阶段尚无数据或所需真实账单未导入。")
@@ -826,6 +990,11 @@ def report_to_markdown(report: TrialReport) -> str:
         f"- 海外沙箱建议：{report.conclusion.overseas_sandbox_recommended or '待核实'}"
         f"（{report.conclusion.overseas_reason or '—'}）"
     )
+    if report.conclusion.runner_region_note:
+        lines.append(
+            f"- 运行机地域说明：{report.conclusion.runner_region_note}"
+            f"（运行机地域 {report.runner_region} / 沙箱地域 {report.region}）"
+        )
     lines.append(f"- 数据合规确认：{report.conclusion.compliance_confirmation}")
     lines.append("")
     return "\n".join(lines)

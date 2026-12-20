@@ -6,6 +6,7 @@ import pytest
 
 from trials.errors import TrialEnvironmentError
 from trials.trial_env import (
+    assert_not_production_environment,
     assert_sandbox_reached_directly,
     assert_trial_only,
     inside_git_worktree,
@@ -69,6 +70,73 @@ def test_existing_jsonl_rejects_overwrite(monkeypatch, tmp_path):
         resolve_output_dir(str(out))
 
 
+def test_header_json_only_rejects_overwrite(monkeypatch, tmp_path):
+    # 场景：上次运行在测量阶段中断，目录里只留下运行头部（header.json），
+    # 样本与报告都还没生成。旧的校验只看 report.json / *.jsonl，对这种目录
+    # 放行，第二次运行会静默覆盖上一次的运行头记录；现在目录非空即拒绝。
+    results_root = tmp_path / "results"
+    out = results_root / "run-1"
+    out.mkdir(parents=True)
+    (out / "header.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("AF_TRIAL_RESULTS_ROOT", str(results_root))
+    with pytest.raises(TrialEnvironmentError, match="拒绝覆盖") as exc_info:
+        resolve_output_dir(str(out))
+    # 错误消息要列出目录里已有的条目名，方便人看清楚拦的是什么。
+    assert "header.json" in str(exc_info.value)
+
+
+def test_any_unrelated_entry_rejects_overwrite(monkeypatch, tmp_path):
+    # 目录里哪怕是无关文件（比如有人手动放了 README），也不能覆盖——
+    # "非空即拒绝"不判断文件类型，避免下一个"漏看的文件名"重演。
+    results_root = tmp_path / "results"
+    out = results_root / "run-1"
+    out.mkdir(parents=True)
+    (out / "notes.txt").write_text("上次中断留下的临时笔记", encoding="utf-8")
+    monkeypatch.setenv("AF_TRIAL_RESULTS_ROOT", str(results_root))
+    with pytest.raises(TrialEnvironmentError, match="notes.txt"):
+        resolve_output_dir(str(out))
+
+
+def test_existing_empty_dir_is_allowed(monkeypatch, tmp_path):
+    # 目录存在但为空：放行（run_trial 稍后用 exist_ok=True 创建并写入）。
+    results_root = tmp_path / "results"
+    out = results_root / "run-1"
+    out.mkdir(parents=True)
+    monkeypatch.setenv("AF_TRIAL_RESULTS_ROOT", str(results_root))
+    resolved = resolve_output_dir(str(out))
+    assert resolved == out.resolve()
+
+
+def test_assert_not_production_environment_flags_prod_values():
+    # 常见环境标识里任何一个带 prod（不区分大小写）都要拒绝，消息点名变量与取值。
+    for name, value in (
+        ("AF_ENV", "production"),
+        ("APP_ENV", "prod"),
+        ("DEPLOY_ENV", "Production"),
+        ("ALPHAFROG_ENV", "preprod"),
+        ("SPRING_PROFILES_ACTIVE", "prod,mysql"),
+        ("AF_TRIAL_PROVIDER_PROFILE", "production"),
+    ):
+        with pytest.raises(TrialEnvironmentError, match="检测到生产环境标识"):
+            assert_not_production_environment({name: value})
+        with pytest.raises(TrialEnvironmentError, match=f"{name}={value}"):
+            assert_not_production_environment({name: value})
+
+
+def test_assert_not_production_environment_ignores_non_prod_and_empty():
+    # 非 prod 取值、空串、未设置都不拦：这里只做反向检查，正向的"必须等于
+    # trial"由提供方自己校验，两边分工不同。
+    assert_not_production_environment({
+        "AF_ENV": "trial",
+        "APP_ENV": "staging",
+        "DEPLOY_ENV": "",
+        "ALPHAFROG_ENV": "dev",
+        "SPRING_PROFILES_ACTIVE": "default",
+        "AF_TRIAL_PROVIDER_PROFILE": "trial",
+    })
+    assert_not_production_environment({})
+
+
 def test_happy_path_returns_resolved_path_without_creating(monkeypatch, tmp_path):
     results_root = tmp_path / "results"
     results_root.mkdir()
@@ -114,16 +182,32 @@ def test_direct_egress_rejects_proxy_without_no_proxy():
         ".sandbox.aliyuncs.com",
         "sandbox.aliyuncs.com",
         "aliyuncs.com",
-        "api.cn-beijing.sandbox.aliyuncs.com",
         "localhost,127.0.0.1,.sandbox.aliyuncs.com",
         "*",
     ],
 )
 def test_direct_egress_accepts_no_proxy_covering_sandbox(no_proxy):
-    # NO_PROXY 覆盖沙箱域名（更宽、相等、更具体、写在列表里、全排除）都放行；
+    # NO_PROXY 覆盖整个沙箱域名后缀（相等、更宽、写在列表里、全排除）都放行；
     # 大小写变量名两种写法都认。
     assert_sandbox_reached_directly({"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": no_proxy})
     assert_sandbox_reached_directly({"https_proxy": "http://127.0.0.1:7890", "no_proxy": no_proxy})
+
+
+@pytest.mark.parametrize(
+    "no_proxy",
+    [
+        # 只排除控制面接入点：数据面域名 <地域>.sandbox.aliyuncs.com 与实例子
+        # 域名不在它的覆盖范围内，请求仍会走代理被钥匙的来源地址允许名单拒绝。
+        "api.cn-beijing.sandbox.aliyuncs.com",
+        "api.cn-beijing.sandbox.aliyuncs.com,cn-beijing.sandbox.aliyuncs.com",
+        ".example.com",
+        "",
+    ],
+)
+def test_direct_egress_rejects_partial_no_proxy(no_proxy):
+    # 比后缀更具体的条目只挡住了部分主机，不算覆盖：拒绝，让人改写成整个后缀。
+    with pytest.raises(TrialEnvironmentError, match="NO_PROXY"):
+        assert_sandbox_reached_directly({"https_proxy": "http://127.0.0.1:7890", "NO_PROXY": no_proxy})
 
 
 def test_direct_egress_rejects_unrelated_no_proxy():

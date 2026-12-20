@@ -12,6 +12,7 @@ import pytest
 
 from trials import run_trial
 from trials.raw_record import ColdStartExtra, make_sample
+from trials.trial_params import DEFAULT_TRIAL_PARAMS
 
 
 class FakeMeasure:
@@ -45,6 +46,11 @@ def cli_env(monkeypatch, tmp_path):
     monkeypatch.setenv("AF_TRIAL_PROVIDER_PROFILE", "trial")
     monkeypatch.setenv("AF_TRIAL_OPERATOR", "tester")
     monkeypatch.delenv("AF_TRIAL_NACOS_ADDRESS", raising=False)
+    monkeypatch.delenv("AF_TRIAL_RUNNER_REGION", raising=False)
+    # 测试要和宿主机的环境标识无关：宿主机若恰好设了任何带 prod 的环境变量，
+    # "反向生产检查"会先于被测行为触发，所以这里统一清掉。
+    for name in ("AF_ENV", "APP_ENV", "DEPLOY_ENV", "ALPHAFROG_ENV", "SPRING_PROFILES_ACTIVE"):
+        monkeypatch.delenv(name, raising=False)
     # 测试要和宿主机的代理设置无关：开发机上常设 http_proxy/https_proxy，
     # 不清掉的话"沙箱接入点必须直连"的守卫会先于被测行为触发。
     for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
@@ -214,3 +220,89 @@ def test_proxy_with_no_proxy_covering_sandbox_proceeds(cli_env, monkeypatch, cap
     assert code == 3
     payload = json.loads(capsys.readouterr().err.strip())
     assert payload["error_type"] == "NotImplementedError"
+
+
+def test_production_env_var_rejected_before_any_write(cli_env, monkeypatch, capsys):
+    # 反向守卫：宿主机环境变量带生产标识（APP_ENV=production）就在任何写盘之前拒绝。
+    monkeypatch.setenv("APP_ENV", "production")
+    code = run_trial.main(_argv(cli_env))
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "检测到生产环境标识" in payload["error"]
+    assert "APP_ENV=production" in payload["error"]
+    # 守卫在任何写盘之前：结果根目录下不应该出现任何东西。
+    assert list(cli_env.iterdir()) == []
+
+
+def test_spring_profile_with_prod_token_rejected(cli_env, monkeypatch, capsys):
+    # Spring 的 profile 可以是组合值（prod,mysql），只要包含 prod 就要拦。
+    monkeypatch.setenv("SPRING_PROFILES_ACTIVE", "prod,mysql")
+    code = run_trial.main(_argv(cli_env))
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "SPRING_PROFILES_ACTIVE=prod,mysql" in payload["error"]
+    assert list(cli_env.iterdir()) == []
+
+
+def test_param_warnings_written_to_header_and_stderr(cli_env, monkeypatch, capsys):
+    # 配置里的未知键警告不能丢：既写进运行头部（param_warnings），也在 stderr
+    # 输出一行 {"warnings": [...]}；无警告时不输出这一行。
+    warnings = ["忽略未知的试验配置项：typoCount（sandbox-trial.json 只认 [...]）"]
+
+    def fake_load_trial_params():
+        return DEFAULT_TRIAL_PARAMS, warnings
+
+    monkeypatch.setattr(run_trial, "load_trial_params", fake_load_trial_params)
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": FakeMeasure()})
+    output_dir = cli_env / "run-1"
+    code = run_trial.main(_argv(cli_env))
+
+    assert code == 0
+    header = json.loads((output_dir / "header.json").read_text(encoding="utf-8"))
+    assert header["param_warnings"] == warnings
+    stderr_lines = capsys.readouterr().err.strip().splitlines()
+    assert len(stderr_lines) == 1
+    emitted = json.loads(stderr_lines[0])
+    assert emitted == {"warnings": warnings}
+
+
+def test_param_warnings_absent_means_no_stderr_line(cli_env, monkeypatch, capsys):
+    # 无警告时不输出 {"warnings": ...} 行：stderr 应该是空的。
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": FakeMeasure()})
+    output_dir = cli_env / "run-1"
+    code = run_trial.main(_argv(cli_env))
+    assert code == 0
+    header = json.loads((output_dir / "header.json").read_text(encoding="utf-8"))
+    assert header["param_warnings"] == []
+    assert capsys.readouterr().err == ""
+
+
+def test_runner_region_and_host_recorded_in_header_and_report(cli_env, monkeypatch, capsys):
+    # 运行机地域来自 AF_TRIAL_RUNNER_REGION、主机名来自 socket.gethostname()，
+    # 都要进运行头部与报告；与沙箱地域不同时，结论要提醒耗时含跨地域网络。
+    monkeypatch.setenv("AF_TRIAL_RUNNER_REGION", "cn-hangzhou")
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": FakeMeasure()})
+    output_dir = cli_env / "run-1"
+    code = run_trial.main(_argv(cli_env))  # --region 是 cn-beijing
+
+    assert code == 0
+    header = json.loads((output_dir / "header.json").read_text(encoding="utf-8"))
+    assert header["runner_region"] == "cn-hangzhou"
+    assert header["runner_host"]  # 主机名非空（本机 socket.gethostname()）
+    report = json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["runner_region"] == "cn-hangzhou"
+    assert report["runner_host"] == header["runner_host"]
+    assert "试验运行机在 cn-hangzhou、沙箱在 cn-beijing" in report["conclusion"]["runner_region_note"]
+    markdown = (output_dir / "report.md").read_text(encoding="utf-8")
+    assert "跨地域" in markdown
+
+
+def test_runner_region_defaults_to_unknown(cli_env, monkeypatch, capsys):
+    # 未设置 AF_TRIAL_RUNNER_REGION：运行机地域记 unknown，结论说明地域背景无法判断。
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": FakeMeasure()})
+    output_dir = cli_env / "run-1"
+    assert run_trial.main(_argv(cli_env)) == 0
+    header = json.loads((output_dir / "header.json").read_text(encoding="utf-8"))
+    assert header["runner_region"] == "unknown"
+    report = json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
+    assert "运行机地域未声明" in report["conclusion"]["runner_region_note"]
