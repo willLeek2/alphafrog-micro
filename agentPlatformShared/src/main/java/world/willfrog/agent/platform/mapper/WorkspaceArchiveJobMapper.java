@@ -24,7 +24,12 @@ public interface WorkspaceArchiveJobMapper {
 
     String findLatestSucceededVersionId(@Param("runId") String runId);
 
-    List<WorkspaceArchiveJob> listRetryable(@Param("limit") int limit);
+    List<WorkspaceArchiveJob> listRetryable(@Param("limit") int limit,
+                                            @Param("deploymentId") String deploymentId,
+                                            @Param("laneTag") String laneTag);
+
+    int touchUpdatedAt(@Param("runId") String runId,
+                       @Param("completedAt") OffsetDateTime completedAt);
 
     int markStatus(@Param("runId") String runId,
                    @Param("completedAt") OffsetDateTime completedAt,

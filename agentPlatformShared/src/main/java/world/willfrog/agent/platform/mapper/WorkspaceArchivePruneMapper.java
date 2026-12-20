@@ -21,5 +21,6 @@ public interface WorkspaceArchivePruneMapper {
                     @Param("status") String status,
                     @Param("errorText") String errorText);
 
-    List<WorkspaceArchivePrune> listRetryable(@Param("limit") int limit);
+    List<WorkspaceArchivePrune> listRetryable(@Param("limit") int limit,
+                                              @Param("laneTag") String laneTag);
 }

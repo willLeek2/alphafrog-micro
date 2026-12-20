@@ -27,8 +27,9 @@ class WorkspaceArchiveJobMapperBindingTest {
 
         String prefix = WorkspaceArchiveJobMapper.class.getName() + ".";
         BoundSql retryable = configuration.getMappedStatement(prefix + "listRetryable")
-                .getBoundSql(Map.of("limit", 20));
+                .getBoundSql(Map.of("limit", 20, "deploymentId", "beta-test", "laneTag", "lane-a"));
         assertThat(retryable.getSql()).contains("PENDING").contains("FAILED");
+        assertThat(retryable.getSql()).contains("IS NOT DISTINCT FROM");
         assertThat(retryable.getSql()).doesNotContain("REJECTED");
 
         BoundSql succeeded = configuration.getMappedStatement(prefix + "hasSucceeded")

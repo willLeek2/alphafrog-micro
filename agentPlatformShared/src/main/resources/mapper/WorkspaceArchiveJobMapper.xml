@@ -55,11 +55,25 @@
 
     <select id="listRetryable" resultMap="WorkspaceArchiveJobMap">
         SELECT <include refid="jobColumns"/>
-          FROM alphafrog_agent_workspace_archive_job
-         WHERE status IN ('PENDING', 'FAILED')
-         ORDER BY updated_at ASC, job_id ASC
+          FROM alphafrog_agent_workspace_archive_job job
+          LEFT JOIN alphafrog_agent_run run_row ON run_row.id = job.run_id
+         WHERE job.status IN ('PENDING', 'FAILED')
+           AND (
+                run_row.id IS NULL
+                OR (
+                    run_row.deployment_id = #{deploymentId}
+                    AND run_row.lane_tag IS NOT DISTINCT FROM #{laneTag}
+                )
+           )
+         ORDER BY job.updated_at ASC, job.job_id ASC
          LIMIT #{limit}
     </select>
+
+    <update id="touchUpdatedAt">
+        UPDATE alphafrog_agent_workspace_archive_job
+           SET updated_at = CURRENT_TIMESTAMP
+         WHERE run_id = #{runId} AND completed_at = #{completedAt}
+    </update>
 
     <update id="markStatus">
         UPDATE alphafrog_agent_workspace_archive_job

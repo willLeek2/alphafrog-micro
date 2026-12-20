@@ -27,8 +27,9 @@ class WorkspaceArchivePruneMapperBindingTest {
 
         String prefix = WorkspaceArchivePruneMapper.class.getName() + ".";
         BoundSql retryable = configuration.getMappedStatement(prefix + "listRetryable")
-                .getBoundSql(Map.of("limit", 20));
+                .getBoundSql(Map.of("limit", 20, "laneTag", "lane-a"));
         assertThat(retryable.getSql()).contains("PENDING");
+        assertThat(retryable.getSql()).contains("IS NOT DISTINCT FROM");
         assertThat(retryable.getSql()).doesNotContain("SUCCEEDED");
 
         BoundSql upsert = configuration.getMappedStatement(prefix + "upsertPending")

@@ -20,6 +20,7 @@ import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchivePruneMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
 import world.willfrog.agentlangchain.gateway.LaneScopeGateway;
+import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.config.nacos.NacosMemoryConfigs;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionResponse;
@@ -33,10 +34,14 @@ import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceVersion;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -55,11 +60,14 @@ public class WorkspaceArchiveOrchestrator {
             AgentRunStatus.CANCELED.name());
     private static final Set<String> PERSIST_FINISHED = Set.of(
             "SUCCEEDED", "SKIPPED", "REJECTED", "ABANDONED");
+    static final String DELETE_UNSETTLED_MESSAGE =
+            "run_delete_unsettled: 工作区归档或外部任务仍在收尾，请稍后再删除";
 
     private final AgentRunMapper runs;
     private final WorkspaceArchiveJobMapper jobs;
     private final WorkspaceArchivePruneMapper prunes;
     private final ObjectMapper objectMapper;
+    private final RunOwnershipGateway ownership;
     private final ConcurrentHashMap<String, ReentrantLock> persistLocks = new ConcurrentHashMap<>();
 
     @DubboReference(
@@ -91,6 +99,8 @@ public class WorkspaceArchiveOrchestrator {
     private String ossPrefix = "alphafrog-sandbox-v1";
     @Value("${agent.workspace.archive.signed-url-ttl-seconds:900}")
     private long signedUrlTtlSeconds = WorkspaceArchiveOssSigner.DEFAULT_SIGNED_URL_TTL_SECONDS;
+    @Value("${agent.workspace.archive.delete-lock-wait-seconds:5}")
+    private long deleteLockWaitSeconds = 5;
 
     @Autowired(required = false)
     private NacosMemoryConfigs nacosMemoryConfigs;
@@ -102,11 +112,13 @@ public class WorkspaceArchiveOrchestrator {
     public WorkspaceArchiveOrchestrator(AgentRunMapper runs,
                                         WorkspaceArchiveJobMapper jobs,
                                         WorkspaceArchivePruneMapper prunes,
-                                        ObjectMapper objectMapper) {
+                                        ObjectMapper objectMapper,
+                                        RunOwnershipGateway ownership) {
         this.runs = runs;
         this.jobs = jobs;
         this.prunes = prunes;
         this.objectMapper = objectMapper;
+        this.ownership = ownership;
     }
 
     public void onRunFinalized(AgentRunFinalizedEvent event) {
@@ -121,9 +133,19 @@ public class WorkspaceArchiveOrchestrator {
             log.info("跳过非归档终态: runId={} status={}", event.runId(), event.terminalStatus());
             return;
         }
-        AgentRun run = runs.findById(event.runId());
+        ReentrantLock lock = persistLock(event.runId());
+        lock.lock();
+        try {
+            freezeSnapshotIfStillVisible(event.runId());
+        } finally {
+            unlockPersist(event.runId(), lock);
+        }
+    }
+
+    private void freezeSnapshotIfStillVisible(String runId) {
+        AgentRun run = runs.findById(runId);
         if (run == null || run.getCompletedAt() == null) {
-            log.warn("归档时运行主表没有完成时间: runId={}", event.runId());
+            log.warn("归档时运行主表没有完成时间: runId={}", runId);
             return;
         }
         if (run.getUserHiddenAt() != null || runs.isDeletionStarted(run.getId())) {
@@ -132,7 +154,7 @@ public class WorkspaceArchiveOrchestrator {
         }
         if (run.getStatus() == null || !ARCHIVE_STATUSES.contains(run.getStatus().name())) {
             log.info("归档时运行已离开终态，放弃本次快照: runId={} status={}",
-                    event.runId(), run.getStatus());
+                    runId, run.getStatus());
             return;
         }
         String parentVersionId = jobs.findLatestSucceededVersionId(run.getId());
@@ -153,36 +175,38 @@ public class WorkspaceArchiveOrchestrator {
     }
 
     /**
-     * 删除请求到达时停止尚未成功的归档作业，并等待进行中的上传结束，
-     * 避免运行记录隐藏之后又生成归档版本。
+     * 拿到这些运行的归档锁后，把尚未成功的作业标为因删除而停止。
+     * 调用方必须在软隐藏或物理删除分类写完之后关闭返回值，避免新建快照。
      */
-    public void abandonUnfinishedAndWait(String runId) {
-        if (runId == null || runId.isBlank()) {
-            return;
-        }
-        jobs.markAbandonedIfUnfinished(runId, "deletion-requested");
-        ReentrantLock lock = persistLocks.get(runId);
-        if (lock == null) {
-            jobs.markAbandonedIfUnfinished(runId, "deletion-requested");
-            return;
-        }
-        lock.lock();
+    public AutoCloseable abandonUnfinishedAndWait(Collection<String> runIds) {
+        PersistLockLease lease = new PersistLockLease();
         try {
-            jobs.markAbandonedIfUnfinished(runId, "deletion-requested");
-        } finally {
-            lock.unlock();
+            for (String runId : uniqueRunIds(runIds)) {
+                lease.hold(runId, tryLockPersistOrThrow(runId));
+                jobs.markAbandonedIfUnfinished(runId, "deletion-requested");
+            }
+            return lease;
+        } catch (RuntimeException failure) {
+            lease.close();
+            throw failure;
         }
     }
 
     @Scheduled(fixedDelayString = "${agent.workspace.archive.retry-ms:30000}",
             initialDelayString = "${agent.workspace.archive.retry-initial-ms:15000}")
     public void retryUnfinishedJobs() {
-        List<WorkspaceArchiveJob> pending = jobs.listRetryable(20);
+        String deploymentId = ownership.currentDeploymentId();
+        String laneTag = ownership.currentLaneTag();
+        List<WorkspaceArchiveJob> pending = jobs.listRetryable(20, deploymentId, laneTag);
         if (pending != null) {
             for (WorkspaceArchiveJob job : pending) {
                 try {
                     AgentRun run = runs.findById(job.getRunId());
                     if (run == null) {
+                        jobs.markAbandonedIfUnfinished(job.getRunId(), "orphan-run-deleted");
+                        continue;
+                    }
+                    if (!ownership.owns(run)) {
                         continue;
                     }
                     persistIfConfigured(run, job);
@@ -192,7 +216,7 @@ public class WorkspaceArchiveOrchestrator {
                 }
             }
         }
-        retryPendingPrunes();
+        retryPendingPrunes(laneTag);
     }
 
     private void submitPersist(AgentRun run, WorkspaceArchiveJob job) {
@@ -219,12 +243,12 @@ public class WorkspaceArchiveOrchestrator {
         if (run == null || job == null || job.getCompletedAt() == null) {
             return;
         }
-        ReentrantLock lock = persistLocks.computeIfAbsent(run.getId(), ignored -> new ReentrantLock());
+        ReentrantLock lock = persistLock(run.getId());
         lock.lock();
         try {
             persistIfConfiguredLocked(run, job);
         } finally {
-            lock.unlock();
+            unlockPersist(run.getId(), lock);
         }
     }
 
@@ -247,6 +271,7 @@ public class WorkspaceArchiveOrchestrator {
         }
         if (!runs.isWorkspaceRetentionSettled(run.getId())) {
             log.info("工作区责任尚未结清，归档保持待重试: runId={}", run.getId());
+            jobs.touchUpdatedAt(run.getId(), job.getCompletedAt());
             return;
         }
         OffsetDateTime frozenCompletedAt = latestJob.getCompletedAt();
@@ -334,7 +359,7 @@ public class WorkspaceArchiveOrchestrator {
         for (WorkspaceVersion stale : persisted.getStaleVersionsList()) {
             pruneStale(run, stale);
         }
-        retryPendingPrunes();
+        retryPendingPrunes(ownership.currentLaneTag());
     }
 
     /**
@@ -353,8 +378,8 @@ public class WorkspaceArchiveOrchestrator {
         pruneStale(laneCarrier, stale.build());
     }
 
-    private void retryPendingPrunes() {
-        List<WorkspaceArchivePrune> pending = prunes.listRetryable(20);
+    private void retryPendingPrunes(String laneTag) {
+        List<WorkspaceArchivePrune> pending = prunes.listRetryable(20, laneTag);
         if (pending == null || pending.isEmpty()) {
             return;
         }
@@ -384,17 +409,19 @@ public class WorkspaceArchiveOrchestrator {
             log.warn("跳过缺少工作区身份的归档删除: versionId={}", stale.getVersionId());
             return;
         }
+        try {
+            WorkspaceArchiveOssKeys.requireAllowed(stale.getObjectKey());
+        } catch (IllegalArgumentException rejected) {
+            enqueuePrune(run, stale, pruneWorkspaceId);
+            prunes.markAttempt(stale.getVersionId(), "REJECTED", rejected.getMessage());
+            log.warn("跳过越出 alphafrog-sandbox-v1/ 前缀的过期对象删除: versionId={} objectKey={}",
+                    stale.getVersionId(), stale.getObjectKey());
+            return;
+        }
         enqueuePrune(run, stale, pruneWorkspaceId);
         if (ossEndpoint.isBlank() || ossBucket.isBlank()
                 || ossAccessKeyId.isBlank() || ossAccessKeySecret.isBlank()) {
             log.info("对象存储尚未配置，归档删除保留下次重试: versionId={}", stale.getVersionId());
-            return;
-        }
-        try {
-            WorkspaceArchiveOssKeys.requireAllowed(stale.getObjectKey());
-        } catch (IllegalArgumentException rejected) {
-            log.warn("跳过越出 alphafrog-sandbox-v1/ 前缀的过期对象删除: versionId={} objectKey={}",
-                    stale.getVersionId(), stale.getObjectKey());
             return;
         }
         Instant expiresAt = Instant.now().plusSeconds(effectiveSignedUrlTtlSeconds());
@@ -423,17 +450,19 @@ public class WorkspaceArchiveOrchestrator {
                     stale.getVersionId(), pruned.getError());
             return;
         }
-        if ("REJECTED".equals(pruned.getOutcome()) && !pruned.getDeleted()) {
-            prunes.markAttempt(stale.getVersionId(), "PENDING", nvl(pruned.getError()));
+        if ("REJECTED".equals(pruned.getOutcome())) {
+            prunes.markAttempt(stale.getVersionId(), "REJECTED", nvl(pruned.getError()));
             log.warn("淘汰过期版本被拒绝: versionId={} error={}",
                     stale.getVersionId(), pruned.getError());
             return;
         }
-        if (pruned.getDeleted() || "DELETED".equals(pruned.getOutcome())) {
+        if (pruned.getDeleted()
+                || "DELETED".equals(pruned.getOutcome())
+                || "MISSING".equals(pruned.getOutcome())) {
             prunes.markAttempt(stale.getVersionId(), "SUCCEEDED", nvl(pruned.getError()));
-        } else {
-            prunes.markAttempt(stale.getVersionId(), "PENDING", nvl(pruned.getError()));
+            return;
         }
+        prunes.markAttempt(stale.getVersionId(), "PENDING", nvl(pruned.getError()));
     }
 
     private void enqueuePrune(AgentRun run, WorkspaceVersion stale, String pruneWorkspaceId) {
@@ -496,5 +525,72 @@ public class WorkspaceArchiveOrchestrator {
 
     OffsetDateTime completedAtOrThrow(AgentRun run) {
         return run.getCompletedAt();
+    }
+
+    private ReentrantLock persistLock(String runId) {
+        return persistLocks.computeIfAbsent(runId, ignored -> new ReentrantLock());
+    }
+
+    private ReentrantLock tryLockPersistOrThrow(String runId) {
+        ReentrantLock lock = persistLock(runId);
+        boolean acquired;
+        try {
+            acquired = lock.tryLock(Math.max(0L, deleteLockWaitSeconds), TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(DELETE_UNSETTLED_MESSAGE, interrupted);
+        }
+        if (!acquired) {
+            throw new IllegalStateException(DELETE_UNSETTLED_MESSAGE);
+        }
+        return lock;
+    }
+
+    private void unlockPersist(String runId, ReentrantLock lock) {
+        lock.unlock();
+        if (!lock.hasQueuedThreads() && !lock.isLocked()) {
+            persistLocks.remove(runId, lock);
+        }
+    }
+
+    private static List<String> uniqueRunIds(Collection<String> runIds) {
+        if (runIds == null || runIds.isEmpty()) {
+            return List.of();
+        }
+        LinkedHashSet<String> unique = new LinkedHashSet<>();
+        for (String runId : runIds) {
+            if (runId != null && !runId.isBlank()) {
+                unique.add(runId);
+            }
+        }
+        return List.copyOf(unique);
+    }
+
+    /**
+     * 删除流程持有的归档锁。关闭后才允许该运行再次建立归档快照。
+     */
+    public final class PersistLockLease implements AutoCloseable {
+        private final List<HeldPersistLock> held = new ArrayList<>();
+        private boolean closed;
+
+        private void hold(String runId, ReentrantLock lock) {
+            held.add(new HeldPersistLock(runId, lock));
+        }
+
+        @Override
+        public void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            for (int index = held.size() - 1; index >= 0; index--) {
+                HeldPersistLock item = held.get(index);
+                unlockPersist(item.runId(), item.lock());
+            }
+            held.clear();
+        }
+    }
+
+    private record HeldPersistLock(String runId, ReentrantLock lock) {
     }
 }

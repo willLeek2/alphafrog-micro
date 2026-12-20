@@ -7,6 +7,7 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchivePruneMapper;
 import world.willfrog.agent.tools.python.WorkspaceArchiveRestorePort;
+import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
@@ -23,6 +24,7 @@ class WorkspaceArchiveSwitchTest {
                 .withBean(AgentRunMapper.class, () -> mock(AgentRunMapper.class))
                 .withBean(WorkspaceArchiveJobMapper.class, () -> mock(WorkspaceArchiveJobMapper.class))
                 .withBean(WorkspaceArchivePruneMapper.class, () -> mock(WorkspaceArchivePruneMapper.class))
+                .withBean(RunOwnershipGateway.class, () -> mock(RunOwnershipGateway.class))
                 .withBean(ObjectMapper.class, ObjectMapper::new)
                 .withUserConfiguration(
                         WorkspaceArchiveExecutorConfig.class,

@@ -13,6 +13,7 @@ import world.willfrog.agent.platform.mapper.AgentRunMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchiveJobMapper;
 import world.willfrog.agent.platform.mapper.WorkspaceArchivePruneMapper;
 import world.willfrog.agent.platform.model.AgentRunStatus;
+import world.willfrog.agentlangchain.gateway.RunOwnershipGateway;
 import world.willfrog.alphafrogmicro.common.lane.LaneContext;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionRequest;
 import world.willfrog.alphafrogmicro.sandbox.idl.PersistWorkspaceVersionResponse;
@@ -26,13 +27,20 @@ import world.willfrog.alphafrogmicro.sandbox.idl.WorkspaceVersion;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -44,8 +52,9 @@ class WorkspaceArchiveOrchestratorTest {
     private final WorkspaceArchiveJobMapper jobs = mock(WorkspaceArchiveJobMapper.class);
     private final WorkspaceArchivePruneMapper prunes = mock(WorkspaceArchivePruneMapper.class);
     private final PythonSandboxService sandbox = mock(PythonSandboxService.class);
+    private final RunOwnershipGateway ownership = mock(RunOwnershipGateway.class);
     private final WorkspaceArchiveOrchestrator orchestrator =
-            new WorkspaceArchiveOrchestrator(runs, jobs, prunes, new ObjectMapper());
+            new WorkspaceArchiveOrchestrator(runs, jobs, prunes, new ObjectMapper(), ownership);
 
     @BeforeEach
     void bindSandbox() {
@@ -56,6 +65,9 @@ class WorkspaceArchiveOrchestratorTest {
         ReflectionTestUtils.setField(orchestrator, "ossAccessKeyId", "id");
         ReflectionTestUtils.setField(orchestrator, "ossAccessKeySecret", "secret");
         ReflectionTestUtils.setField(orchestrator, "ossPrefix", "alphafrog-sandbox-v1");
+        when(ownership.currentDeploymentId()).thenReturn("beta-test");
+        when(ownership.currentLaneTag()).thenReturn("saved-lane");
+        when(ownership.owns(any(AgentRun.class))).thenReturn(true);
         LaneContext.restore(null);
     }
 
@@ -131,6 +143,7 @@ class WorkspaceArchiveOrchestratorTest {
         verify(sandbox, never()).queryWorkspace(any());
         verify(sandbox, never()).persistWorkspaceVersion(any());
         verify(jobs, never()).markStatusIfUnfinished(any(), any(), any(), any(), any(), any());
+        verify(jobs).touchUpdatedAt("run-1", job.getCompletedAt());
     }
 
     @Test
@@ -273,8 +286,8 @@ class WorkspaceArchiveOrchestratorTest {
     void retryUnfinishedJobsReplaysPendingRows() {
         WorkspaceArchiveJob job = frozenJob();
         AgentRun run = persistRun();
-        when(jobs.listRetryable(20)).thenReturn(List.of(job));
-        when(prunes.listRetryable(20)).thenReturn(List.of());
+        when(jobs.listRetryable(eq(20), eq("beta-test"), eq("saved-lane"))).thenReturn(List.of(job));
+        when(prunes.listRetryable(eq(20), eq("saved-lane"))).thenReturn(List.of());
         stubPersistLookup(run, job);
         when(runs.isWorkspaceRetentionSettled("run-1")).thenReturn(false);
 
@@ -333,8 +346,8 @@ class WorkspaceArchiveOrchestratorTest {
         pending.setObjectKey("alphafrog-sandbox-v1/old/v.tgz");
         pending.setRunId("run-1");
         pending.setStatus("PENDING");
-        when(jobs.listRetryable(20)).thenReturn(List.of());
-        when(prunes.listRetryable(20)).thenReturn(List.of(pending));
+        when(jobs.listRetryable(eq(20), eq("beta-test"), eq("saved-lane"))).thenReturn(List.of());
+        when(prunes.listRetryable(eq(20), eq("saved-lane"))).thenReturn(List.of(pending));
         when(sandbox.pruneWorkspaceVersions(any())).thenReturn(
                 PruneWorkspaceVersionsResponse.newBuilder()
                         .setDeleted(true)
@@ -358,6 +371,114 @@ class WorkspaceArchiveOrchestratorTest {
 
         verify(jobs).markAbandonedIfUnfinished("run-1", "user-hidden");
         verify(sandbox, never()).persistWorkspaceVersion(any());
+    }
+
+    @Test
+    void missingPruneOutcomeStopsRetry() {
+        WorkspaceVersion stale = WorkspaceVersion.newBuilder()
+                .setVersionId("44444444-4444-4444-4444-444444444444")
+                .setWorkspaceId("workspace-stale")
+                .setObjectKey("alphafrog-sandbox-v1/old/v.tgz")
+                .build();
+        when(sandbox.pruneWorkspaceVersions(any())).thenReturn(
+                PruneWorkspaceVersionsResponse.newBuilder()
+                        .setDeleted(false)
+                        .setOutcome("MISSING")
+                        .build());
+
+        orchestrator.pruneExpiredArchive("workspace-stale", stale.getVersionId(), stale.getObjectKey());
+
+        verify(prunes).markAttempt(eq(stale.getVersionId()), eq("SUCCEEDED"), any());
+    }
+
+    @Test
+    void rejectedPruneOutcomeStopsRetry() {
+        when(sandbox.pruneWorkspaceVersions(any())).thenReturn(
+                PruneWorkspaceVersionsResponse.newBuilder()
+                        .setDeleted(false)
+                        .setOutcome("REJECTED")
+                        .setError("workspace mismatch")
+                        .build());
+
+        orchestrator.pruneExpiredArchive(
+                "workspace-stale",
+                "44444444-4444-4444-4444-444444444444",
+                "alphafrog-sandbox-v1/old/v.tgz");
+
+        verify(prunes).markAttempt(eq("44444444-4444-4444-4444-444444444444"), eq("REJECTED"),
+                eq("workspace mismatch"));
+    }
+
+    @Test
+    void prefixRejectedPruneDoesNotCallSandbox() {
+        orchestrator.pruneExpiredArchive(
+                "workspace-stale",
+                "44444444-4444-4444-4444-444444444444",
+                "alphafrog-rag/secret.md");
+
+        verify(prunes).upsertPending(anyString(), eq("44444444-4444-4444-4444-444444444444"),
+                eq("workspace-stale"), any(), eq("alphafrog-rag/secret.md"), isNull(), any());
+        verify(prunes).markAttempt(eq("44444444-4444-4444-4444-444444444444"), eq("REJECTED"), any());
+        verify(sandbox, never()).pruneWorkspaceVersions(any());
+    }
+
+    @Test
+    void retryAbandonsOrphanJobs() {
+        WorkspaceArchiveJob job = frozenJob();
+        when(jobs.listRetryable(eq(20), eq("beta-test"), eq("saved-lane"))).thenReturn(List.of(job));
+        when(prunes.listRetryable(eq(20), eq("saved-lane"))).thenReturn(List.of());
+        when(runs.findById("run-1")).thenReturn(null);
+
+        orchestrator.retryUnfinishedJobs();
+
+        verify(jobs).markAbandonedIfUnfinished("run-1", "orphan-run-deleted");
+        verify(sandbox, never()).persistWorkspaceVersion(any());
+    }
+
+    @Test
+    void abandonThrowsWhenPersistLockBusy() throws Exception {
+        ReflectionTestUtils.setField(orchestrator, "deleteLockWaitSeconds", 0L);
+        ReentrantLock lock = new ReentrantLock();
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            lock.lock();
+            try {
+                held.countDown();
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                lock.unlock();
+            }
+        });
+        holder.start();
+        assertTrue(held.await(5, TimeUnit.SECONDS));
+        try {
+            @SuppressWarnings("unchecked")
+            ConcurrentHashMap<String, ReentrantLock> locks =
+                    (ConcurrentHashMap<String, ReentrantLock>) ReflectionTestUtils.getField(
+                            orchestrator, "persistLocks");
+            locks.put("run-1", lock);
+            IllegalStateException error = assertThrows(IllegalStateException.class,
+                    () -> orchestrator.abandonUnfinishedAndWait(List.of("run-1")).close());
+            assertTrue(error.getMessage().contains("run_delete_unsettled"));
+            verify(jobs, never()).markAbandonedIfUnfinished(eq("run-1"), any());
+        } finally {
+            release.countDown();
+            holder.join(5_000);
+        }
+    }
+
+    @Test
+    void abandonMarksUnfinishedOnlyAfterLock() {
+        AutoCloseable lease = orchestrator.abandonUnfinishedAndWait(List.of("run-1"));
+        verify(jobs).markAbandonedIfUnfinished("run-1", "deletion-requested");
+        try {
+            lease.close();
+        } catch (Exception ignored) {
+            throw new AssertionError(ignored);
+        }
     }
 
     private void stubPersistLookup(AgentRun run, WorkspaceArchiveJob job) {

@@ -228,8 +228,11 @@ class PythonWorkspaceRetentionCoordinatorTest {
                 "22222222-2222-2222-2222-222222222222", "ws-2", "logical-2",
                 "alphafrog-sandbox-v1/b.tgz");
         String token = "opaque-cursor";
-        when(sandbox.listExpiredArchives(eq(""), eq(100)))
-                .thenReturn(new PythonWorkspaceRetentionPort.ExpiredArchivePage(List.of(first), token));
+        when(ownership.currentLaneTag()).thenReturn("lane-iso");
+        when(sandbox.listExpiredArchives(eq(""), eq(100))).thenAnswer(call -> {
+            assertThat(LaneScopeGateway.currentLaneTag()).isEqualTo("lane-iso");
+            return new PythonWorkspaceRetentionPort.ExpiredArchivePage(List.of(first), token);
+        });
         when(sandbox.listExpiredArchives(eq(token), eq(100)))
                 .thenReturn(new PythonWorkspaceRetentionPort.ExpiredArchivePage(List.of(second), ""));
 
@@ -239,6 +242,25 @@ class PythonWorkspaceRetentionCoordinatorTest {
         verify(archive).pruneExpiredArchive("ws-2", second.versionId(), second.objectKey());
         verify(sandbox).listExpiredArchives(eq(token), eq(100));
         verify(sandbox, never()).listExpiredArchives(eq(first.versionId()), anyInt());
+        assertThat(LaneScopeGateway.currentLaneTag()).isNull();
+    }
+
+    @Test
+    void expiredArchiveScanUsesProcessLaneWhenNoPersistedRuns() {
+        WorkspaceArchiveOrchestrator archive = mock(WorkspaceArchiveOrchestrator.class);
+        ReflectionTestUtils.setField(coordinator, "archiveOrchestrator", archive);
+        when(runs.listWorkspaceRetentionLanes("beta-test")).thenReturn(List.of());
+        when(ownership.currentLaneTag()).thenReturn("lane-iso");
+        when(sandbox.listExpiredArchives(eq(""), eq(100))).thenAnswer(call -> {
+            assertThat(LaneScopeGateway.currentLaneTag()).isEqualTo("lane-iso");
+            return new PythonWorkspaceRetentionPort.ExpiredArchivePage(List.of(), "");
+        });
+
+        coordinator.scan();
+
+        verify(sandbox).listExpiredArchives("", 100);
+        verify(archive, never()).pruneExpiredArchive(any(), any(), any());
+        assertThat(LaneScopeGateway.currentLaneTag()).isNull();
     }
 
     @Test

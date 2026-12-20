@@ -64,35 +64,27 @@ public class PythonWorkspaceRetentionCoordinator {
         String deploymentId = ownership.requireIdentity().deploymentId();
         scanInterruptedCleanup(deploymentId);
         scanNewCandidates(deploymentId);
-        scanExpiredArchives(deploymentId);
+        scanExpiredArchives();
     }
 
     /**
      * 分页 {@code expires_at < now()} 的归档版本，前缀校验后签发 DELETE，再删对象删行。
-     * 必须带上各泳道标签调用沙箱，不能打到未打标的旧实例。
+     * 只使用当前编排进程自己的泳道标签调用一次沙箱网关。
      */
-    private void scanExpiredArchives(String deploymentId) {
+    private void scanExpiredArchives() {
         if (archiveOrchestrator == null) {
             return;
         }
-        List<AgentRun> lanes = runs.listWorkspaceRetentionLanes(deploymentId);
-        if (lanes == null || lanes.isEmpty()) {
-            scanExpiredArchivesInCurrentScope();
-            return;
-        }
-        for (AgentRun lane : lanes) {
-            if (lane == null) {
-                continue;
-            }
-            try {
-                LaneScopeGateway.call(lane, () -> {
-                    scanExpiredArchivesInCurrentScope();
-                    return null;
-                });
-            } catch (RuntimeException failure) {
-                log.warn("Python 工作区泳道过期归档扫描失败，下轮重试: laneTag={}",
-                        lane.getLaneTag(), failure);
-            }
+        AgentRun laneCarrier = new AgentRun();
+        laneCarrier.setLaneTag(ownership.currentLaneTag());
+        try {
+            LaneScopeGateway.call(laneCarrier, () -> {
+                scanExpiredArchivesInCurrentScope();
+                return null;
+            });
+        } catch (RuntimeException failure) {
+            log.warn("Python 工作区过期归档扫描失败，下轮重试: laneTag={}",
+                    laneCarrier.getLaneTag(), failure);
         }
     }
 

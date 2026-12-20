@@ -192,14 +192,41 @@ class LangchainRunControlServiceTest {
                 .thenReturn(new AgentRunFamilyDeletionService.DeletionClassification(
                         List.of("r1"), List.of("r1"), List.of(), List.of()));
 
+        when(archive.abandonUnfinishedAndWait(any())).thenReturn(() -> {});
+
         service.deleteRun(DeleteAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
 
-        verify(archive).abandonUnfinishedAndWait("r1");
+        verify(archive).abandonUnfinishedAndWait(List.of("r1"));
         verify(family).beginPhysicalDeletion("r1", "u1", List.of());
         verify(coordinator, never()).sealFindAndDelete(any());
         verify(family, never()).finishDeletionAfterResourcesConfirmed(anyString(), anyString(), anyList());
         verify(family).hideUnarchivedRuns("u1", List.of("r1"));
         verify(stateStore).clear("r1");
+    }
+
+    @Test
+    void deleteAbandonsArchiveJobsForEveryFamilyMember() {
+        AgentRunFamilyDeletionService family = mock(AgentRunFamilyDeletionService.class);
+        WorkspaceArchiveOrchestrator archive = mock(WorkspaceArchiveOrchestrator.class);
+        ReflectionTestUtils.setField(service, "familyDeletionService", family);
+        ReflectionTestUtils.setField(service, "workspaceArchiveOrchestrator", archive);
+        AgentRun parent = run(AgentRunStatus.COMPLETED);
+        AgentRun child = run(AgentRunStatus.COMPLETED);
+        child.setId("r2");
+        when(readService.requireWritableRun("r1", "u1")).thenReturn(parent);
+        when(family.snapshotDeletableFamily("r1", "u1")).thenReturn(List.of(parent, child));
+        when(family.needsWorkspaceLookup(any())).thenReturn(false);
+        when(family.classify(any(), any()))
+                .thenReturn(new AgentRunFamilyDeletionService.DeletionClassification(
+                        List.of("r1", "r2"), List.of(), List.of("r1", "r2"), List.of()));
+        when(family.finishDeletionAfterResourcesConfirmed("r1", "u1", List.of("r1", "r2")))
+                .thenReturn(List.of("r1", "r2"));
+        when(archive.abandonUnfinishedAndWait(any())).thenReturn(() -> {});
+
+        service.deleteRun(DeleteAgentRunRequest.newBuilder().setUserId("u1").setId("r1").build());
+
+        verify(archive).abandonUnfinishedAndWait(List.of("r1", "r2"));
+        verify(family).hideUnarchivedRuns("u1", List.of());
     }
 
     @Test

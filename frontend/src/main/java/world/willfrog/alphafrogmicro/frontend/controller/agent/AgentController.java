@@ -8,6 +8,7 @@ import org.apache.dubbo.rpc.RpcException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -562,20 +563,20 @@ public class AgentController {
      * @return 删除成功返回 "ok"，失败返回对应错误码
      */
     @DeleteMapping(AGENT_RUNS + "/{runId}")
-    public ResponseWrapper<String> delete(Authentication authentication,
-                                          @PathVariable("runId") String runId) {
+    public ResponseEntity<ResponseWrapper<String>> delete(Authentication authentication,
+                                                          @PathVariable("runId") String runId) {
         AgentAuthSupport.AgentAuthContext caller = authSupport.resolve(authentication);
         String userId = caller.userId();
         if (userId == null) {
-            return ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在");
+            return toDeleteHttpEntity(ResponseWrapper.error(ResponseCode.UNAUTHORIZED, "未登录或用户不存在"));
         }
         try {
             resolveService().deleteRun(DeleteAgentRunRequest.newBuilder().setUserId(userId).setId(runId).build());
-            return ResponseWrapper.success("ok");
+            return ResponseEntity.ok(ResponseWrapper.success("ok"));
         } catch (RpcException e) {
-            return handleRpcError(e, "删除 agent run");
+            return toDeleteHttpEntity(handleRpcError(e, "删除 agent run"));
         } catch (Exception e) {
-            return handleError(e, "删除 agent run");
+            return toDeleteHttpEntity(handleError(e, "删除 agent run"));
         }
     }
 
@@ -1985,6 +1986,22 @@ public class AgentController {
         return item;
     }
 
+    private <T> ResponseEntity<ResponseWrapper<T>> toDeleteHttpEntity(ResponseWrapper<T> body) {
+        if (body == null || body.getCode() == null) {
+            return ResponseEntity.ok(body);
+        }
+        if (body.getCode() == ResponseCode.UNAUTHORIZED.getCode()) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(body);
+        }
+        if (body.getCode() == ResponseCode.DATA_NOT_FOUND.getCode()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(body);
+        }
+        if (body.getCode() == ResponseCode.DATA_EXIST.getCode()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+        }
+        return ResponseEntity.ok(body);
+    }
+
     private ResponseEntity<byte[]> snapshotPartError(int status, String code) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentLength(0);
@@ -2006,10 +2023,11 @@ public class AgentController {
             return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, "run 不存在");
         }
         if (msg.contains("run is running")) {
-            return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 运行中，请先停止后删除");
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "run 运行中，请先停止后删除");
         }
         if (msg.contains("run_delete_unsettled")) {
-            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "子代理或外部任务仍在收尾，请稍后再删除");
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST,
+                    extractChineseReason(e.getMessage(), "子代理或外部任务仍在收尾，请稍后再删除"));
         }
         if (msg.contains("run expired")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 已过期，不能断点续跑，请新建 run");
@@ -2111,10 +2129,11 @@ public class AgentController {
             return ResponseWrapper.error(ResponseCode.DATA_NOT_FOUND, "run 不存在");
         }
         if (msg.contains("run is running")) {
-            return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 运行中，请先停止后删除");
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "run 运行中，请先停止后删除");
         }
         if (msg.contains("run_delete_unsettled")) {
-            return ResponseWrapper.error(ResponseCode.DATA_EXIST, "子代理或外部任务仍在收尾，请稍后再删除");
+            return ResponseWrapper.error(ResponseCode.DATA_EXIST,
+                    extractChineseReason(e.getMessage(), "子代理或外部任务仍在收尾，请稍后再删除"));
         }
         if (msg.contains("run expired")) {
             return ResponseWrapper.error(ResponseCode.BUSINESS_ERROR, "run 已过期，不能断点续跑，请新建 run");

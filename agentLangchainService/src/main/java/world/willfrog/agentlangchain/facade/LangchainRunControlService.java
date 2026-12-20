@@ -133,32 +133,44 @@ public class LangchainRunControlService {
             throw new IllegalStateException("调用树删除服务不可用");
         }
         List<AgentRun> family = familyDeletionService.snapshotDeletableFamily(run.getId(), run.getUserId());
-        if (workspaceArchiveOrchestrator != null) {
-            workspaceArchiveOrchestrator.abandonUnfinishedAndWait(run.getId());
-        }
-        boolean needsLookup = family.stream().anyMatch(familyDeletionService::needsWorkspaceLookup);
-        if (needsLookup && workspaceDeletionCoordinator == null) {
-            throw new IllegalStateException("沙箱工作区删除协调服务暂不可用，请稍后重试");
-        }
-        AgentRunFamilyDeletionService.LocalWorkspaceProbe probe = needsLookup
-                ? workspaceDeletionCoordinator::hasCreatedLocalWorkspace
-                : ignored -> false;
-        AgentRunFamilyDeletionService.DeletionClassification deletion =
-                familyDeletionService.classify(family, probe);
-        familyDeletionService.beginPhysicalDeletion(
-                run.getId(), run.getUserId(), deletion.physicalRunIds());
-        if (!deletion.workspaceRunIds().isEmpty()) {
-            workspaceDeletionCoordinator.sealFindAndDelete(deletion.workspaceRunIds());
-        }
-        if (!deletion.physicalRunIds().isEmpty()) {
-            familyDeletionService.finishDeletionAfterResourcesConfirmed(
+        AutoCloseable archiveLease = null;
+        try {
+            if (workspaceArchiveOrchestrator != null) {
+                archiveLease = workspaceArchiveOrchestrator.abandonUnfinishedAndWait(
+                        family.stream().map(AgentRun::getId).toList());
+            }
+            boolean needsLookup = family.stream().anyMatch(familyDeletionService::needsWorkspaceLookup);
+            if (needsLookup && workspaceDeletionCoordinator == null) {
+                throw new IllegalStateException("沙箱工作区删除协调服务暂不可用，请稍后重试");
+            }
+            AgentRunFamilyDeletionService.LocalWorkspaceProbe probe = needsLookup
+                    ? workspaceDeletionCoordinator::hasCreatedLocalWorkspace
+                    : ignored -> false;
+            AgentRunFamilyDeletionService.DeletionClassification deletion =
+                    familyDeletionService.classify(family, probe);
+            familyDeletionService.beginPhysicalDeletion(
                     run.getId(), run.getUserId(), deletion.physicalRunIds());
+            if (!deletion.workspaceRunIds().isEmpty()) {
+                workspaceDeletionCoordinator.sealFindAndDelete(deletion.workspaceRunIds());
+            }
+            if (!deletion.physicalRunIds().isEmpty()) {
+                familyDeletionService.finishDeletionAfterResourcesConfirmed(
+                        run.getId(), run.getUserId(), deletion.physicalRunIds());
+            }
+            familyDeletionService.hideUnarchivedRuns(run.getUserId(), deletion.hideRunIds());
+            for (String deletedRunId : deletion.runIds()) {
+                stateStore.clear(deletedRunId);
+            }
+            return AgentEmpty.newBuilder().build();
+        } finally {
+            if (archiveLease != null) {
+                try {
+                    archiveLease.close();
+                } catch (Exception releaseFailure) {
+                    log.warn("释放归档锁失败: runId={}", run.getId(), releaseFailure);
+                }
+            }
         }
-        familyDeletionService.hideUnarchivedRuns(run.getUserId(), deletion.hideRunIds());
-        for (String deletedRunId : deletion.runIds()) {
-            stateStore.clear(deletedRunId);
-        }
-        return AgentEmpty.newBuilder().build();
     }
 
     /**

@@ -20,3 +20,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_awap_version
 
 CREATE INDEX IF NOT EXISTS idx_awap_status_updated
     ON alphafrog_agent_workspace_archive_prune (status, updated_at);
+
+ALTER TABLE IF EXISTS alphafrog_agent_workspace_archive_prune
+    ADD COLUMN IF NOT EXISTS lane_tag TEXT;

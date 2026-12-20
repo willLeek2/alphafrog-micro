@@ -541,6 +541,20 @@ class ArchiveServiceTest(unittest.TestCase):
             response = prune_workspace_version(store, request)
         deleter.assert_not_called()
         store.delete_workspace_version_row.assert_not_called()
+        self.assertEqual(response.outcome, "REJECTED")
+
+    def test_prune_missing_version_row_returns_missing(self):
+        store = mock.Mock()
+        store.find_workspace_version_by_id.return_value = None
+        request = PruneWorkspaceVersionsRequest(
+            workspace_id="33333333-3333-3333-3333-333333333333",
+            version_id="11111111-1111-1111-1111-111111111111",
+            idempotency_key="prune-1",
+            delete_url="https://example.test/alphafrog-sandbox-v1/run-1.tgz",
+        )
+        with mock.patch("app.archive_service.delete_object") as deleter:
+            response = prune_workspace_version(store, request)
+        deleter.assert_not_called()
         self.assertEqual(response.outcome, "MISSING")
 
     def test_restore_rejected_archive_is_not_busy(self):

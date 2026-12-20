@@ -448,10 +448,12 @@ def prune_workspace_version(
 ) -> PruneWorkspaceVersionsResponse:
     row = store.find_workspace_version_by_id(request.version_id)
     logical_id = getattr(request, "logical_workspace_id", "") or ""
-    if row is None or not version_store.version_identity_matches(
+    if row is None:
+        return PruneWorkspaceVersionsResponse(deleted=False, outcome="MISSING")
+    if not version_store.version_identity_matches(
         row, workspace_id=request.workspace_id, logical_workspace_id=logical_id
     ):
-        return PruneWorkspaceVersionsResponse(deleted=False, outcome="MISSING")
+        return PruneWorkspaceVersionsResponse(deleted=False, outcome="REJECTED")
     try:
         delete_object(request.delete_url)
     except ArchivePrefixRejected as error:

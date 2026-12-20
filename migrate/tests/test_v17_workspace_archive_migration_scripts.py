@@ -22,6 +22,7 @@ ARCHIVE_SCRIPTS = (
     "020_sandbox_workspace_version.sql",
     "021_sandbox_workspace_restore_columns.sql",
     "022_agent_run_workspace_archive.sql",
+    "023_agent_workspace_archive_prune.sql",
 )
 
 
@@ -70,6 +71,14 @@ class V17WorkspaceArchiveMigrationScriptTest(unittest.TestCase):
             script = next(migration for migration in migrations if migration.filename == name)
             self.assertEqual("v1.7", script.module)
             self.assertTrue(script.checksum)
+
+    def test_023_adds_lane_tag_idempotently(self):
+        text = (UPGRADES_V17 / "023_agent_workspace_archive_prune.sql").read_text(encoding="utf-8")
+        self.assertIn(
+            "ALTER TABLE IF EXISTS alphafrog_agent_workspace_archive_prune",
+            text,
+        )
+        self.assertIn("ADD COLUMN IF NOT EXISTS lane_tag TEXT;", text)
 
     def test_logical_created_index_orders_version_id_desc(self):
         text = (UPGRADES_V17 / "020_sandbox_workspace_version.sql").read_text(encoding="utf-8")

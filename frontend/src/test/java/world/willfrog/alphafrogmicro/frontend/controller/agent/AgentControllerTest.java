@@ -5,10 +5,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.apache.dubbo.rpc.RpcException;
 import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import world.willfrog.alphafrogmicro.agent.idl.AgentDubboService;
+import world.willfrog.alphafrogmicro.agent.idl.AgentEmpty;
 import world.willfrog.alphafrogmicro.agent.idl.AgentArtifactMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunEventMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunMessage;
@@ -38,6 +40,7 @@ import world.willfrog.agent.platform.capability.UserCapabilityResolver;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditRecordMessage;
 import world.willfrog.alphafrogmicro.agent.idl.AgentRunCreditSettlementSummaryMessage;
 import world.willfrog.alphafrogmicro.agent.idl.CreateAgentRunRequest;
+import world.willfrog.alphafrogmicro.agent.idl.DeleteAgentRunRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsRequest;
 import world.willfrog.alphafrogmicro.agent.idl.GetAgentRunCreditsResponse;
 import world.willfrog.alphafrogmicro.common.dto.ResponseCode;
@@ -164,6 +167,42 @@ class AgentControllerTest {
         var response = controller.listWorkspaceVersions(authentication, "run-missing");
 
         assertEquals(ResponseCode.DATA_NOT_FOUND.getCode(), response.getCode());
+    }
+
+    @Test
+    void deleteUnsettledReturnsHttp409WithChineseBody() {
+        when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class))).thenThrow(
+                new RpcException("run_delete_unsettled: 子代理或外部任务仍在收尾，请稍后再删除"));
+
+        var response = controller.delete(authentication, "run-1");
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertEquals(ResponseCode.DATA_EXIST.getCode(), response.getBody().getCode());
+        assertEquals("子代理或外部任务仍在收尾，请稍后再删除", response.getBody().getMessage());
+    }
+
+    @Test
+    void deleteRunningReturnsHttp409() {
+        when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class)))
+                .thenThrow(new RpcException("run is running"));
+
+        var response = controller.delete(authentication, "run-1");
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertEquals(ResponseCode.DATA_EXIST.getCode(), response.getBody().getCode());
+        assertEquals("run 运行中，请先停止后删除", response.getBody().getMessage());
+    }
+
+    @Test
+    void deleteSuccessReturnsHttp200() {
+        when(agentDubboService.deleteRun(any(DeleteAgentRunRequest.class)))
+                .thenReturn(AgentEmpty.getDefaultInstance());
+
+        var response = controller.delete(authentication, "run-1");
+
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+        assertEquals(ResponseCode.SUCCESS.getCode(), response.getBody().getCode());
+        assertEquals("ok", response.getBody().getData());
     }
 
     @Test
