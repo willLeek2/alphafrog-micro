@@ -35,6 +35,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -112,6 +113,10 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
 
     @Setter
     private AgentRunBudgetService budgetService;
+
+    // 运行轨迹长期留存写入服务：由 AgentAiServiceFactory 在创建模型后注入；保持原全参构造签名不变。
+    @Setter
+    private AgentRunTraceDetailWriter traceDetailWriter;
 
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {
@@ -277,6 +282,8 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             String reasoningContent = null;
             StreamingProgressTracker.StreamingProgressSnapshot progressSnapshot = null;
             OpenAiCompatibleChatModelSupport.SseAggregateResult aggregateResult = null;
+            // 提升到成功分支外：供成功路径的长期留存读取聚合后的响应体原文。
+            String aggregatedBody = null;
 
             if (statusCode >= 200 && statusCode < 300) {
                 if (attemptResult.streamError() != null || attemptResult.aggregateResult() == null) {
@@ -314,7 +321,7 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                 if (aggregateResult.lastUsage() != null && !aggregateResult.lastUsage().isEmpty()) {
                     aggregatedPayload.put("usage", aggregateResult.lastUsage());
                 }
-                String aggregatedBody = objectMapper.writeValueAsString(aggregatedPayload);
+                aggregatedBody = objectMapper.writeValueAsString(aggregatedPayload);
                 Map<String, String> responseHeaders = new java.util.HashMap<>();
                 responseHeaders.put("Content-Type", "application/json");
                 if (shouldCapture) {
@@ -377,6 +384,8 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             }
             
             // 上报成功观测：minimal billing trace 始终记录，raw HTTP/detail 仍由 capture 开关控制。
+            // 响应完成时间：用于长期留存的 occurred_at，不包含后续观测与实时事件上报耗时。
+            OffsetDateTime occurredAt = OffsetDateTime.now();
             String observabilityTraceId = null;
             if (observabilityService != null) {
                 observabilityTraceId = reportLlmCall(llmTraceId, requestRecord, responseRecord, curlCommand, requestStartedAt, durationMs, null,
@@ -388,6 +397,10 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
             String generationId = aggregateResult.lastId();
             emitLlmCallFinished(llmTraceId, tokenUsage, durationMs, actualCost, generationId, null,
                     observabilityTraceId, attemptResult.attempts());
+
+            // 运行轨迹长期留存：仅在成功路径、现有上报之后写入完整内容；失败 catch 路径不挂写入。
+            recordModelCallTrace(llmTraceId, requestUrl, requestHeaders, requestJson, statusCode,
+                    httpResponse, aggregatedBody, reasoningContent, aiMessage, aggregateResult, occurredAt);
 
             return ChatResponse.builder()
                     .aiMessage(aiMessage)
@@ -527,6 +540,66 @@ public class OpenRouterProviderRoutedChatModel implements ChatModel {
                 attempts,
                 llmCallId
         );
+    }
+
+    /**
+     * 把一次成功模型调用的完整内容提交给运行轨迹长期留存写入服务。
+     *
+     * <p>只传内容字符串与原始请求/响应片段：不在调用线程拼接 RAW_HTTP JSON、不做脱敏、不访问数据库；
+     * 写入服务内部及本方法都捕获全部异常，不改变原成功返回值。traceId 使用本次逻辑调用的
+     * {@code llmTraceId}（同一次逻辑调用内的 HTTP 重试共享同一 id，不按尝试拆行）。</p>
+     */
+    private void recordModelCallTrace(String llmTraceId,
+                                      String requestUrl,
+                                      Map<String, String> requestHeaders,
+                                      String requestJson,
+                                      int statusCode,
+                                      HttpResponse<?> httpResponse,
+                                      String aggregatedBody,
+                                      String reasoningContent,
+                                      AiMessage aiMessage,
+                                      OpenAiCompatibleChatModelSupport.SseAggregateResult aggregateResult,
+                                      OffsetDateTime occurredAt) {
+        AgentRunTraceDetailWriter writer = traceDetailWriter;
+        if (writer == null) {
+            return;
+        }
+        try {
+            String reasoning = reasoningContent;
+            if ((reasoning == null || reasoning.isBlank()) && aiMessage != null) {
+                reasoning = aiMessage.thinking();
+            }
+            if (reasoning != null && reasoning.isBlank()) {
+                reasoning = null;
+            }
+            String modelOutput = aggregateResult == null ? null : aggregateResult.content();
+            // 真实响应头从本次 HTTP 响应对象读取；不依赖 shouldCapture 或 RawHttpLogger。
+            AgentRunTraceRawHttp rawHttp = new AgentRunTraceRawHttp(
+                    requestUrl,
+                    "POST",
+                    requestHeaders,
+                    requestJson,
+                    statusCode,
+                    ModelCallTraceHooks.extractResponseHeaders(httpResponse),
+                    aggregatedBody);
+            boolean attempted = ModelCallTraceHooks.safeWriteModelCall(
+                    writer,
+                    log,
+                    endpointName,
+                    AgentContext.getRunId(),
+                    llmTraceId,
+                    occurredAt,
+                    requestJson,
+                    reasoning,
+                    modelOutput,
+                    rawHttp);
+            if (attempted) {
+                ModelCallTraceHooks.markProviderTraceWritten();
+            }
+        } catch (Throwable t) {
+            log.warn("运行轨迹长期留存组装模型调用内容异常（已忽略）: entry={} traceId={} error={}",
+                    endpointName, llmTraceId, t.getClass().getSimpleName());
+        }
     }
 
     private StreamingProgressTracker createStreamingProgressTracker(String llmTraceId,

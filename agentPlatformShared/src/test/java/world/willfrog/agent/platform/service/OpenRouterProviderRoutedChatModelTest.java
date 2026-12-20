@@ -2,33 +2,51 @@ package world.willfrog.agent.platform.service;
 
 import world.willfrog.agent.platform.service.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
 import dev.langchain4j.data.message.AiMessage;
+import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.openai.internal.OpenAiUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
+import world.willfrog.agent.platform.config.AgentLlmProperties;
 import world.willfrog.agent.platform.context.AgentContext;
+import world.willfrog.agent.platform.exception.ProviderChatException;
 import world.willfrog.agent.platform.exception.ProviderFailureCategory;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlocked;
+import world.willfrog.alphafrogmicro.common.racing.error.ModelSendBlockedException;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class OpenRouterProviderRoutedChatModelTest {
 
@@ -644,6 +662,416 @@ class OpenRouterProviderRoutedChatModelTest {
         );
 
         assertEquals("", code);
+    }
+
+    // ── 运行轨迹长期留存：成功路径挂接、失败不写、异常隔离 ──
+
+    @Test
+    void doChat_successPath_shouldWriteTraceDetailOnceWithAggregatedContentAndRawFragments() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-or-trace");
+        AgentContext.setUserId("user-or");
+        AgentContext.setPhase("execution");
+        String sse = """
+                data: {"id":"gen-or-1","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"先想"},"finish_reason":null}]}
+
+                data: {"id":"gen-or-1","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}]}
+
+                data: {"id":"gen-or-1","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{"reasoning_content":"一步"},"finish_reason":null}]}
+
+                data: {"id":"gen-or-1","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{"content":"世界"},"finish_reason":null}]}
+
+                data: {"id":"gen-or-1","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}
+
+                data: [DONE]
+
+                """;
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        HttpServer server = startServer(200, "text/event-stream", sse,
+                Map.of("X-Response-Trace", "or-resp-header-1"), requestBody);
+        try {
+            AgentRunEventService eventService = mock(AgentRunEventService.class);
+            AgentRunObservabilityService observabilityService = mock(AgentRunObservabilityService.class);
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            OpenRouterProviderRoutedChatModel model = newTraceModel(baseUrl, observabilityService, eventService, writer);
+            ChatRequest request = ChatRequest.builder()
+                    .messages(List.of(new UserMessage("请分析今天A股")))
+                    .build();
+
+            OffsetDateTime before = OffsetDateTime.now();
+            ChatResponse response = model.doChat(request);
+            OffsetDateTime after = OffsetDateTime.now();
+
+            assertEquals("你好世界", response.aiMessage().text());
+            assertEquals(7, response.metadata().tokenUsage().totalTokenCount());
+
+            ArgumentCaptor<String> runIdCaptor = ArgumentCaptor.forClass(String.class);
+            ArgumentCaptor<String> traceIdCaptor = ArgumentCaptor.forClass(String.class);
+            ArgumentCaptor<OffsetDateTime> occurredCaptor = ArgumentCaptor.forClass(OffsetDateTime.class);
+            ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+            ArgumentCaptor<String> reasoningCaptor = ArgumentCaptor.forClass(String.class);
+            ArgumentCaptor<String> outputCaptor = ArgumentCaptor.forClass(String.class);
+            ArgumentCaptor<AgentRunTraceRawHttp> rawCaptor = ArgumentCaptor.forClass(AgentRunTraceRawHttp.class);
+            verify(writer, times(1)).writeModelCall(runIdCaptor.capture(), traceIdCaptor.capture(),
+                    occurredCaptor.capture(), promptCaptor.capture(), reasoningCaptor.capture(),
+                    outputCaptor.capture(), rawCaptor.capture());
+
+            assertEquals("run-or-trace", runIdCaptor.getValue());
+            assertTrue(traceIdCaptor.getValue().matches("[0-9a-f]{32}"), traceIdCaptor.getValue());
+            assertEquals("先想一步", reasoningCaptor.getValue());
+            assertEquals("你好世界", outputCaptor.getValue());
+            OffsetDateTime occurredAt = occurredCaptor.getValue();
+            assertNotNull(occurredAt);
+            assertFalse(occurredAt.isBefore(before.minusSeconds(1)));
+            assertFalse(occurredAt.isAfter(after.plusSeconds(1)));
+
+            String prompt = promptCaptor.getValue();
+            assertTrue(prompt.contains("请分析今天A股"), prompt);
+            assertTrue(prompt.contains("\"stream\":true"), prompt);
+            assertTrue(prompt.contains("\"model\":\"moonshotai/kimi-k2.5\""), prompt);
+            assertEquals(prompt, requestBody.get());
+
+            AgentRunTraceRawHttp rawHttp = rawCaptor.getValue();
+            assertNotNull(rawHttp);
+            assertEquals(baseUrl + "/chat/completions", rawHttp.requestUrl());
+            assertEquals("POST", rawHttp.requestMethod());
+            assertEquals("Bearer test-key", rawHttp.requestHeaders().get("Authorization"));
+            assertEquals("custom-value", rawHttp.requestHeaders().get("X-Custom"));
+            assertEquals(prompt, rawHttp.requestBody());
+            assertEquals(200, rawHttp.responseStatusCode());
+            assertTrue(rawHttp.responseHeaders().entrySet().stream()
+                            .anyMatch(e -> e.getKey().equalsIgnoreCase("X-Response-Trace")
+                                    && "or-resp-header-1".equals(e.getValue())),
+                    rawHttp.responseHeaders().toString());
+            assertTrue(rawHttp.responseBody().contains("你好世界"), rawHttp.responseBody());
+            assertTrue(rawHttp.responseBody().contains("先想一步"), rawHttp.responseBody());
+            assertFalse(rawHttp.responseBody().startsWith("data:"));
+
+            ArgumentCaptor<Object> payloadCaptor = ArgumentCaptor.forClass(Object.class);
+            verify(eventService).append(eq("run-or-trace"), eq("user-or"), eq("LLM_CALL_FINISHED"),
+                    payloadCaptor.capture());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> finishedPayload = (Map<String, Object>) payloadCaptor.getValue();
+            assertEquals(traceIdCaptor.getValue(), finishedPayload.get("llm_call_id"));
+            assertEquals(Boolean.TRUE, finishedPayload.get("success"));
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    @Test
+    void doChat_successPath_shouldWriteTraceDetailEvenWhenObservabilityServiceIsNull() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-or-null-obs");
+        AgentContext.setUserId("user-or");
+        HttpServer server = startServer(200, "text/event-stream", simpleSse("ok"),
+                Map.of(), null);
+        try {
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            OpenRouterProviderRoutedChatModel model = newTraceModel(baseUrl, null,
+                    mock(AgentRunEventService.class), writer);
+
+            ChatResponse response = model.doChat(ChatRequest.builder()
+                    .messages(List.of(new UserMessage("hello")))
+                    .build());
+
+            assertEquals("ok", response.aiMessage().text());
+            ArgumentCaptor<AgentRunTraceRawHttp> rawCaptor = ArgumentCaptor.forClass(AgentRunTraceRawHttp.class);
+            verify(writer, times(1)).writeModelCall(eq("run-or-null-obs"), any(), any(), any(), any(), any(),
+                    rawCaptor.capture());
+            assertEquals(200, rawCaptor.getValue().responseStatusCode());
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    @Test
+    void doChat_shouldSkipTraceDetailWhenRunIdBlankAndLogWarning() throws Exception {
+        AgentContext.clear();
+        AgentContext.setUserId("user-or");
+        HttpServer server = startServer(200, "text/event-stream", simpleSse("ok"),
+                Map.of(), null);
+        try {
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            OpenRouterProviderRoutedChatModel model = newTraceModel(baseUrl,
+                    mock(AgentRunObservabilityService.class), mock(AgentRunEventService.class), writer);
+
+            try (AgentRunTraceTestSupport.LogCapture capture =
+                         new AgentRunTraceTestSupport.LogCapture(OpenRouterProviderRoutedChatModel.class.getName())) {
+                ChatResponse response = model.doChat(ChatRequest.builder()
+                        .messages(List.of(new UserMessage("hello")))
+                        .build());
+
+                assertEquals("ok", response.aiMessage().text());
+                assertTrue(capture.messages().stream().anyMatch(m -> m.contains("runId 为空")),
+                        capture.messages().toString());
+            }
+            verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    @Test
+    void doChat_shouldIgnoreWriterExceptionAndReturnSuccess() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-or-writer-fail");
+        AgentContext.setUserId("user-or");
+        HttpServer server = startServer(200, "text/event-stream", simpleSse("ok"),
+                Map.of(), null);
+        try {
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            doThrow(new RuntimeException("writer boom")).when(writer)
+                    .writeModelCall(any(), any(), any(), any(), any(), any(), any());
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            OpenRouterProviderRoutedChatModel model = newTraceModel(baseUrl,
+                    mock(AgentRunObservabilityService.class), mock(AgentRunEventService.class), writer);
+
+            ChatResponse response = model.doChat(ChatRequest.builder()
+                    .messages(List.of(new UserMessage("hello")))
+                    .build());
+
+            assertEquals("ok", response.aiMessage().text());
+            verify(writer, times(1)).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    @Test
+    void doChat_shouldIgnoreWriterErrorAndReturnOriginalSuccessResult() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-or-writer-error");
+        AgentContext.setUserId("user-or");
+        AgentContext.setPhase("execution");
+        String sse = """
+                data: {"id":"gen-or-writer-error","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}
+
+                data: {"id":"gen-or-writer-error","object":"chat.completion.chunk","created":1,"model":"moonshotai/kimi-k2.5","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}}
+
+                data: [DONE]
+
+                """;
+        HttpServer server = startServer(200, "text/event-stream", sse, Map.of(), null);
+        try {
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            doThrow(new OutOfMemoryError("simulated")).when(writer)
+                    .writeModelCall(any(), any(), any(), any(), any(), any(), any());
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            OpenRouterProviderRoutedChatModel model = newTraceModel(baseUrl,
+                    mock(AgentRunObservabilityService.class), mock(AgentRunEventService.class), writer);
+
+            ChatResponse response = model.doChat(ChatRequest.builder()
+                    .messages(List.of(new UserMessage("hello")))
+                    .build());
+
+            assertEquals("ok", response.aiMessage().text());
+            assertNotNull(response.metadata().tokenUsage());
+            assertEquals(5, response.metadata().tokenUsage().inputTokenCount());
+            assertEquals(6, response.metadata().tokenUsage().outputTokenCount());
+            assertEquals(11, response.metadata().tokenUsage().totalTokenCount());
+            verify(writer, times(1)).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    @Test
+    void doChat_failurePath_shouldNotWriteTraceDetail() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-or-http-fail");
+        AgentContext.setUserId("user-or");
+        HttpServer server = startServer(500, "application/json",
+                "{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}", Map.of(), null);
+        try {
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            OpenRouterProviderRoutedChatModel model = newTraceModel(baseUrl,
+                    mock(AgentRunObservabilityService.class), mock(AgentRunEventService.class), writer);
+
+            assertThrows(ProviderChatException.class, () -> model.doChat(ChatRequest.builder()
+                    .messages(List.of(new UserMessage("hello")))
+                    .build()));
+
+            verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    @Test
+    void doChat_blockedException_shouldRethrowSameInstanceBeforeAnyWrite() {
+        AgentContext.clear();
+        AgentContext.setRunId("run-or-blocked");
+        AgentContext.setUserId("user-or");
+        AgentRunEventService eventService = mock(AgentRunEventService.class);
+        AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+        doThrow(new RuntimeException("writer boom")).when(writer)
+                .writeModelCall(any(), any(), any(), any(), any(), any(), any());
+        OpenRouterProviderRoutedChatModel model = newTraceModel("http://127.0.0.1:1/v1",
+                mock(AgentRunObservabilityService.class), eventService, writer);
+        ModelSendBlockedException blocked = new ModelSendBlockedException(
+                ModelSendBlocked.PROMPT_UNREADABLE, "提示词不可读");
+        AgentRunBudgetService budgetService = mock(AgentRunBudgetService.class);
+        doThrow(blocked).when(budgetService).checkBeforeLlmCall();
+        model.setBudgetService(budgetService);
+
+        ModelSendBlockedException thrown = assertThrows(ModelSendBlockedException.class,
+                () -> model.doChat(ChatRequest.builder()
+                        .messages(List.of(new UserMessage("hello")))
+                        .build()));
+
+        assertSame(blocked, thrown);
+        verify(budgetService).checkBeforeLlmCall();
+        verify(eventService, never()).append(any(), any(), any(), any());
+        verify(writer, never()).writeModelCall(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void doChat_httpRetry_shouldWriteTraceDetailOnceWithSharedLlmTraceId() throws Exception {
+        AgentContext.clear();
+        AgentContext.setRunId("run-or-retry");
+        AgentContext.setUserId("user-or");
+        String sse = simpleSse("重试成功");
+        AtomicInteger requestCount = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            int call = requestCount.incrementAndGet();
+            if (call == 1) {
+                byte[] error = "{\"error\":{\"code\":\"server_error\",\"message\":\"temporary\"}}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(500, error.length);
+                exchange.getResponseBody().write(error);
+            } else {
+                byte[] bytes = sse.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+            exchange.close();
+        });
+        server.start();
+        try {
+            AgentLlmProperties properties = new AgentLlmProperties();
+            AgentLlmProperties.Runtime runtime = new AgentLlmProperties.Runtime();
+            AgentLlmProperties.Request requestConfig = new AgentLlmProperties.Request();
+            requestConfig.setMaxRetries(1);
+            AgentLlmProperties.Retry retry = new AgentLlmProperties.Retry();
+            retry.setBaseDelayMs(0L);
+            retry.setMaxDelayMs(0L);
+            retry.setJitterMs(0L);
+            requestConfig.setRetry(retry);
+            runtime.setRequest(requestConfig);
+            properties.setRuntime(runtime);
+            AgentLlmLocalConfigLoader loader = mock(AgentLlmLocalConfigLoader.class);
+            when(loader.current()).thenReturn(Optional.of(properties));
+            AgentRunEventService eventService = mock(AgentRunEventService.class);
+            AgentRunTraceDetailWriter writer = mock(AgentRunTraceDetailWriter.class);
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            OpenRouterProviderRoutedChatModel model = newTraceModel(baseUrl,
+                    mock(AgentRunObservabilityService.class), eventService, writer, loader);
+
+            ChatResponse response = model.doChat(ChatRequest.builder()
+                    .messages(List.of(new UserMessage("hello")))
+                    .build());
+
+            assertEquals("重试成功", response.aiMessage().text());
+            assertEquals(2, requestCount.get());
+            ArgumentCaptor<String> traceIdCaptor = ArgumentCaptor.forClass(String.class);
+            ArgumentCaptor<AgentRunTraceRawHttp> rawCaptor = ArgumentCaptor.forClass(AgentRunTraceRawHttp.class);
+            verify(writer, times(1)).writeModelCall(eq("run-or-retry"), traceIdCaptor.capture(), any(),
+                    any(), any(), eq("重试成功"), rawCaptor.capture());
+            assertEquals(200, rawCaptor.getValue().responseStatusCode());
+            assertTrue(rawCaptor.getValue().responseBody().contains("重试成功"));
+            ArgumentCaptor<Object> payloadCaptor = ArgumentCaptor.forClass(Object.class);
+            verify(eventService).append(eq("run-or-retry"), eq("user-or"), eq("LLM_CALL_FINISHED"),
+                    payloadCaptor.capture());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> finishedPayload = (Map<String, Object>) payloadCaptor.getValue();
+            assertEquals(traceIdCaptor.getValue(), finishedPayload.get("llm_call_id"));
+            assertEquals(2, finishedPayload.get("attempt_count"));
+        } finally {
+            server.stop(0);
+            AgentContext.clear();
+        }
+    }
+
+    private HttpServer startServer(int status,
+                                   String contentType,
+                                   String body,
+                                   Map<String, String> extraHeaders,
+                                   AtomicReference<String> requestBodyCapture) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            if (requestBodyCapture != null) {
+                requestBodyCapture.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            }
+            exchange.getResponseHeaders().add("Content-Type", contentType);
+            if (extraHeaders != null) {
+                extraHeaders.forEach((key, value) -> exchange.getResponseHeaders().add(key, value));
+            }
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        return server;
+    }
+
+    private static String simpleSse(String content) {
+        return "data: {\"id\":\"gen-or-simple\",\"object\":\"chat.completion.chunk\",\"created\":1,"
+                + "\"model\":\"moonshotai/kimi-k2.5\",\"choices\":[{\"index\":0,"
+                + "\"delta\":{\"role\":\"assistant\",\"content\":\"" + content + "\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"id\":\"gen-or-simple\",\"object\":\"chat.completion.chunk\",\"created\":1,"
+                + "\"model\":\"moonshotai/kimi-k2.5\",\"choices\":[{\"index\":0,"
+                + "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n\n";
+    }
+
+    private OpenRouterProviderRoutedChatModel newTraceModel(String baseUrl,
+                                                            AgentRunObservabilityService observabilityService,
+                                                            AgentRunEventService eventService,
+                                                            AgentRunTraceDetailWriter writer) {
+        return newTraceModel(baseUrl, observabilityService, eventService, writer,
+                mock(AgentLlmLocalConfigLoader.class));
+    }
+
+    private OpenRouterProviderRoutedChatModel newTraceModel(String baseUrl,
+                                                            AgentRunObservabilityService observabilityService,
+                                                            AgentRunEventService eventService,
+                                                            AgentRunTraceDetailWriter writer,
+                                                            AgentLlmLocalConfigLoader localConfigLoader) {
+        OpenRouterProviderRoutedChatModel model = new OpenRouterProviderRoutedChatModel(
+                new ObjectMapper(),
+                baseUrl,
+                "test-key",
+                Map.of("X-Custom", "custom-value"),
+                "moonshotai/kimi-k2.5",
+                0.7D,
+                1024,
+                List.of("fireworks"),
+                mock(RawHttpLogger.class),
+                observabilityService,
+                mock(OpenRouterCostService.class),
+                eventService,
+                "openrouter",
+                localConfigLoader,
+                mock(LangchainLlmLatencyWindow.class)
+        );
+        model.setTraceDetailWriter(writer);
+        return model;
     }
 
 }

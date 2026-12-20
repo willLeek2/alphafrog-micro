@@ -32,6 +32,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -73,6 +74,10 @@ public class DashScopeChatModel implements ChatModel {
 
     @Setter
     private AgentRunBudgetService budgetService;
+
+    // 运行轨迹长期留存写入服务：由 AgentAiServiceFactory 在创建模型后注入；保持原全参构造签名不变。
+    @Setter
+    private AgentRunTraceDetailWriter traceDetailWriter;
 
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {
@@ -168,6 +173,10 @@ public class DashScopeChatModel implements ChatModel {
             StreamingProgressTracker.StreamingProgressSnapshot progressSnapshot = null;
             String generationId = null;
             Map<String, Object> usageMap = null;
+            // 提升到分支外：供成功路径的长期留存读取原始响应体与完整模型输出正文。
+            String responseJson = null;
+            String aggregatedBody = null;
+            String rawModelOutputContent = null;
 
             if (useStream && statusCode >= 200 && statusCode < 300) {
                 // 流式响应：解析 SSE
@@ -183,9 +192,11 @@ public class DashScopeChatModel implements ChatModel {
                 reasoningContent = aggregateResult.reasoningContent();
                 generationId = aggregateResult.lastId();
                 usageMap = aggregateResult.lastUsage();
+                // 流式完整正文取聚合结果（保留模型原始正文，不取去掉 <think> 标签后的展示文本）。
+                rawModelOutputContent = aggregateResult.content();
 
                 // 为了 HTTP 捕获，将聚合后的响应体序列化
-                String aggregatedBody = objectMapper.writeValueAsString(
+                aggregatedBody = objectMapper.writeValueAsString(
                         objectMapper.convertValue(completion, new TypeReference<Map<String, Object>>() {
                         })
                 );
@@ -197,7 +208,7 @@ public class DashScopeChatModel implements ChatModel {
                 }
             } else {
                 // 非流式响应或错误：读取完整 body
-                String responseJson = attemptResult.errorBody();
+                responseJson = attemptResult.errorBody();
                 if (httpResponse != null) {
                     try (BufferedReader reader = new BufferedReader(
                             new InputStreamReader(httpResponse.body(), StandardCharsets.UTF_8))) {
@@ -228,6 +239,8 @@ public class DashScopeChatModel implements ChatModel {
                 completion = objectMapper.readValue(responseJson, ChatCompletionResponse.class);
                 // 非流式响应也可能包含 reasoning_content
                 reasoningContent = extractReasoningContentFromResponse(responseJson);
+                // 非流式完整正文：供成功路径的长期留存使用，保持模型原始正文（含 <think> 标签）。
+                rawModelOutputContent = extractModelOutputContent(completion);
             }
 
             AiMessage aiMessage = OpenAiUtils.aiMessageFrom(completion, true);
@@ -259,6 +272,8 @@ public class DashScopeChatModel implements ChatModel {
             billedCachedTokens = extractCachedTokensFromUsage(usageMap != null ? usageMap : completion.usage());
             FinishReason finishReason = OpenAiCompatibleChatModelSupport.extractFinishReason(completion);
             Double actualCost = extractActualCostFromUsage(usageMap);
+            // 响应完成时间：用于长期留存的 occurred_at，不包含后续观测与实时事件上报耗时。
+            OffsetDateTime occurredAt = OffsetDateTime.now();
 
             String observabilityTraceId = recordObservability(
                     shouldCapture,
@@ -275,6 +290,11 @@ public class DashScopeChatModel implements ChatModel {
                     progressSnapshot,
                     attempts);
             emitLlmCallFinished(llmTraceId, billedTokenUsage, durationMs, actualCost, generationId, null, observabilityTraceId, attempts);
+
+            // 运行轨迹长期留存：仅在流式/非流式成功路径、现有上报之后写入完整内容；失败 catch 路径不挂写入。
+            String responseBodyForTrace = useStream ? aggregatedBody : responseJson;
+            recordModelCallTrace(llmTraceId, requestUrl, requestHeaders, requestJson, statusCode,
+                    httpResponse, responseBodyForTrace, finalThinking, rawModelOutputContent, occurredAt);
 
             return ChatResponse.builder()
                     .aiMessage(aiMessage)
@@ -363,6 +383,72 @@ public class DashScopeChatModel implements ChatModel {
             log.debug("从非流式响应提取 reasoning_content 失败: {}", e.getMessage());
         }
         return null;
+    }
+
+    /**
+     * 把一次成功模型调用的完整内容提交给运行轨迹长期留存写入服务。
+     *
+     * <p>只传内容字符串与原始请求/响应片段：不在调用线程拼接 RAW_HTTP JSON、不做脱敏、不访问数据库；
+     * 写入服务内部及本方法都捕获全部异常，不改变原成功返回值。traceId 使用本次逻辑调用的
+     * {@code llmTraceId}，同一次逻辑调用内的 HTTP 重试共享同一 id。</p>
+     */
+    private void recordModelCallTrace(String llmTraceId,
+                                      String requestUrl,
+                                      Map<String, String> requestHeaders,
+                                      String requestJson,
+                                      int statusCode,
+                                      HttpResponse<?> httpResponse,
+                                      String responseBody,
+                                      String reasoningContent,
+                                      String modelOutputContent,
+                                      OffsetDateTime occurredAt) {
+        AgentRunTraceDetailWriter writer = traceDetailWriter;
+        if (writer == null) {
+            return;
+        }
+        try {
+            String reasoning = reasoningContent;
+            if (reasoning != null && reasoning.isBlank()) {
+                reasoning = null;
+            }
+            // 真实响应头从本次 HTTP 响应对象读取；不依赖 shouldCapture 或 RawHttpLogger。
+            AgentRunTraceRawHttp rawHttp = new AgentRunTraceRawHttp(
+                    requestUrl,
+                    "POST",
+                    requestHeaders,
+                    requestJson,
+                    statusCode,
+                    ModelCallTraceHooks.extractResponseHeaders(httpResponse),
+                    responseBody);
+            boolean attempted = ModelCallTraceHooks.safeWriteModelCall(
+                    writer,
+                    log,
+                    endpointName,
+                    AgentContext.getRunId(),
+                    llmTraceId,
+                    occurredAt,
+                    requestJson,
+                    reasoning,
+                    modelOutputContent,
+                    rawHttp);
+            if (attempted) {
+                ModelCallTraceHooks.markProviderTraceWritten();
+            }
+        } catch (Throwable t) {
+            log.warn("运行轨迹长期留存组装模型调用内容异常（已忽略）: entry={} traceId={} error={}",
+                    endpointName, llmTraceId, t.getClass().getSimpleName());
+        }
+    }
+
+    private String extractModelOutputContent(ChatCompletionResponse completion) {
+        if (completion == null || completion.choices() == null || completion.choices().isEmpty()) {
+            return null;
+        }
+        var choice = completion.choices().get(0);
+        if (choice == null || choice.message() == null) {
+            return null;
+        }
+        return choice.message().content();
     }
 
     private AttemptResult sendWithRetry(HttpRequest.Builder httpRequestBuilder,
