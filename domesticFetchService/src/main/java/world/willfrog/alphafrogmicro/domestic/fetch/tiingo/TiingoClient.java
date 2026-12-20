@@ -3,6 +3,7 @@ package world.willfrog.alphafrogmicro.domestic.fetch.tiingo;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.http.client.ClientHttpRequestInterceptor;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.util.UriBuilder;
@@ -41,6 +42,20 @@ import java.util.function.Function;
 public class TiingoClient {
 
     public static final String DATA_SOURCE = "tiingo";
+
+    /** 每次请求发出前记录接口路径和查询参数（不含请求头，令牌只在 Authorization 请求头中）。 */
+    private static final ClientHttpRequestInterceptor REQUEST_LOGGING_INTERCEPTOR = (request, body, execution) -> {
+        URI uri = request.getURI();
+        String pathAndQuery = uri.getRawQuery() == null
+                ? uri.getRawPath()
+                : uri.getRawPath() + "?" + uri.getRawQuery();
+        log.info("Tiingo HTTP 请求 method={} path={}", request.getMethod(), pathAndQuery);
+        return execution.execute(request, body);
+    };
+
+    static ClientHttpRequestInterceptor requestLoggingInterceptor() {
+        return REQUEST_LOGGING_INTERCEPTOR;
+    }
 
     private final RestClient restClient;
     private final TiingoSettings settings;
@@ -198,8 +213,6 @@ public class TiingoClient {
                         .uri(uriFunction)
                         .header("Authorization", "Token " + settings.getToken())
                         .exchange((request, response) -> {
-                            log.info("Tiingo HTTP 请求 api={} method={} url={}",
-                                    apiName, request.getMethod(), request.getURI());
                             long contentLength = response.getHeaders().getContentLength();
                             long maxBytes = FetchLimitGuard.responseByteLimit();
                             if (maxBytes > 0 && contentLength > maxBytes) {
@@ -281,6 +294,7 @@ public class TiingoClient {
         return RestClient.builder()
                 .baseUrl(settings.getApiBaseUrl())
                 .requestFactory(factory)
+                .requestInterceptor(REQUEST_LOGGING_INTERCEPTOR)
                 .build();
     }
 
