@@ -32,6 +32,8 @@ public final class AdminWriteActionMapper {
             Pattern.compile("^/admin/configs/([^/]+)/.+$");
     private static final Pattern AUDIT_EXPORT_REVIEW =
             Pattern.compile("^/admin/console/audit-exports/([^/]+):(approve|reject)$");
+    private static final Pattern AUDIT_EXPORT_FILE =
+            Pattern.compile("^/admin/console/audit-exports/([^/]+)/file$");
 
     private AdminWriteActionMapper() {
     }
@@ -128,6 +130,13 @@ public final class AdminWriteActionMapper {
                     AdminOperationActions.AUDIT_EXPORT_REQUEST,
                     AdminOperationActions.TARGET_AUDIT_EXPORT,
                     "");
+        }
+        Matcher exportFile = AUDIT_EXPORT_FILE.matcher(path);
+        if ("GET".equals(normalizedMethod) && exportFile.matches()) {
+            return new MappedAction(
+                    "AUDIT_EXPORT_DOWNLOAD",
+                    AdminOperationActions.TARGET_AUDIT_EXPORT,
+                    exportFile.group(1));
         }
         Matcher exportReview = AUDIT_EXPORT_REVIEW.matcher(path);
         if ("POST".equals(normalizedMethod) && exportReview.matches()) {

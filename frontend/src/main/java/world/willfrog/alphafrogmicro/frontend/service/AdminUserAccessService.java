@@ -108,6 +108,12 @@ public class AdminUserAccessService {
         return access;
     }
 
+    public void auditReadDenied(AdminConsoleAccess access) {
+        if (access != null) {
+            recordReadDenied(access);
+        }
+    }
+
     public AdminConsoleAccess requireConsoleRead(Authentication authentication, String section) {
         AdminConsoleAccess access = resolveAdminAccess(authentication);
         String required = section == null || section.isBlank()

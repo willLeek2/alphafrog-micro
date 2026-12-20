@@ -160,6 +160,7 @@ public class AdminConsoleAuditExportController {
         } catch (FetchApiException e) {
             return ResponseEntity.status(e.getHttpStatus()).body(errorBody(e.getErrorCode(), e.getMessage()));
         } catch (AdminAccessDeniedException e) {
+            adminUserAccessService.auditReadDenied(access);
             return e.toResponse();
         } catch (Exception e) {
             log.error("下载审计导出失败 requestId={}", requestId, e);

@@ -54,4 +54,13 @@ class AdminWriteActionMapperTest {
         assertEquals(AdminOperationActions.TARGET_AUDIT_EXPORT, mapped.targetType());
         assertEquals("", mapped.targetId());
     }
+
+    @Test
+    void mapsAuditExportDownload() {
+        AdminWriteActionMapper.MappedAction mapped =
+                AdminWriteActionMapper.from("GET", "/admin/console/audit-exports/req-1/file");
+        assertEquals("AUDIT_EXPORT_DOWNLOAD", mapped.intendedAction());
+        assertEquals(AdminOperationActions.TARGET_AUDIT_EXPORT, mapped.targetType());
+        assertEquals("req-1", mapped.targetId());
+    }
 }

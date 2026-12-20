@@ -1,12 +1,16 @@
 package world.willfrog.alphafrogmicro.frontend.controller;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.ResponseEntity;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.core.Authentication;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import world.willfrog.agent.platform.capability.RoleCapabilityDefaults;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
 import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
@@ -21,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 @ExtendWith(MockitoExtension.class)
 class AdminConsoleAuditExportControllerTest {
@@ -35,6 +40,14 @@ class AdminConsoleAuditExportControllerTest {
     @BeforeEach
     void setUp() {
         controller = new AdminConsoleAuditExportController(adminUserAccessService, adminAuditExportService);
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/admin/console/audit-exports/req-1/file");
+        request.setRequestURI("/admin/console/audit-exports/req-1/file");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+    }
+
+    @AfterEach
+    void clearRequest() {
+        RequestContextHolder.resetRequestAttributes();
     }
 
     @Test
@@ -50,6 +63,7 @@ class AdminConsoleAuditExportControllerTest {
 
         assertEquals(403, response.getStatusCode().value());
         assertEquals(Map.of("error", "Forbidden", "errorCode", "FORBIDDEN"), response.getBody());
+        verify(adminUserAccessService).auditReadDenied(access);
     }
 
     private static AdminConsoleAccess consoleAccess(String username) {
