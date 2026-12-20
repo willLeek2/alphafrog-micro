@@ -14,12 +14,21 @@ import world.willfrog.alphafrogmicro.common.dao.agent.AdminAuditLogDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.WorkspaceArchiveQueryDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminAuditLog;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.OffsetDateTime;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -34,8 +43,9 @@ class WorkspaceArchiveWebServiceTest {
     private final WorkspaceArchiveQueryDao dao = mock(WorkspaceArchiveQueryDao.class);
     private final AdminAuditLogDao audits = mock(AdminAuditLogDao.class);
     private final WorkspaceArchiveSignService signService = mock(WorkspaceArchiveSignService.class);
+    private final WorkspaceArchiveObjectFetcher objectFetcher = mock(WorkspaceArchiveObjectFetcher.class);
     private final WorkspaceArchiveWebService service =
-            new WorkspaceArchiveWebService(dao, audits, new ObjectMapper());
+            new WorkspaceArchiveWebService(dao, audits, new ObjectMapper(), objectFetcher);
 
     @BeforeEach
     void bindSigner() {
@@ -164,22 +174,12 @@ class WorkspaceArchiveWebServiceTest {
     }
 
     @Test
-    void adminReadUrlWritesAuditAfterSuccessfulSign() {
-        AgentRun run = new AgentRun();
-        run.setId("run-1");
-        run.setExt("{\"workspace_restore_logical_workspace_id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\"}");
-        WorkspaceArchiveVersion version = sampleVersion("READY", null);
-        version.setLogicalWorkspaceId("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
-        version.setObjectKey("alphafrog-sandbox-v1/run-1/v.tgz");
-        when(dao.findRunById("run-1")).thenReturn(run);
-        when(dao.findVersionById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
-        when(signService.signGet(any(SignWorkspaceArchiveGetRequest.class))).thenReturn(
-                SignWorkspaceArchiveGetResponse.newBuilder()
-                        .setUrl("https://oss.example/signed")
-                        .setExpiresAt("2026-12-19T12:15:00Z")
-                        .build());
+    void adminProxyWritesAuditBeforeStreamingMatchingBytes() throws Exception {
+        byte[] payload = "hello world!".getBytes(StandardCharsets.US_ASCII);
+        stubReadableVersion("READY", sha256(payload), payload.length);
+        when(objectFetcher.open("https://oss.example/signed")).thenReturn(opened(payload, payload.length));
 
-        Map<String, Object> payload = service.issueAdminReadUrl(
+        AdminArchiveStream stream = service.openAdminArchiveStream(
                 "99", "run-1", "11111111-1111-1111-1111-111111111111");
 
         ArgumentCaptor<AdminAuditLog> captor = ArgumentCaptor.forClass(AdminAuditLog.class);
@@ -188,12 +188,15 @@ class WorkspaceArchiveWebServiceTest {
         assertEquals("WORKSPACE_ARCHIVE_VERSION", captor.getValue().getTargetType());
         assertEquals("11111111-1111-1111-1111-111111111111", captor.getValue().getTargetId());
         assertTrue(captor.getValue().getAfterJson().contains("\"runId\":\"run-1\""));
-        assertEquals("https://oss.example/signed", payload.get("url"));
-        assertEquals(WorkspaceArchiveWebService.ARCHIVE_HINT, payload.get("hint"));
+        assertNotNull(stream);
+        assertEquals(payload.length, stream.contentLength());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        stream.toStreamingBody().writeTo(out);
+        assertArrayEquals(payload, out.toByteArray());
     }
 
     @Test
-    void adminReadUrlRejectsRejectedStatusWithoutSigning() {
+    void adminProxyRejectsRejectedStatusWithoutSigning() throws Exception {
         AgentRun run = new AgentRun();
         run.setId("run-1");
         run.setExt("{\"workspace_restore_logical_workspace_id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\"}");
@@ -202,40 +205,63 @@ class WorkspaceArchiveWebServiceTest {
         when(dao.findRunById("run-1")).thenReturn(run);
         when(dao.findVersionById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
 
-        Map<String, Object> payload = service.issueAdminReadUrl(
+        AdminArchiveStream stream = service.openAdminArchiveStream(
                 "99", "run-1", "11111111-1111-1111-1111-111111111111");
 
-        assertTrue(payload.isEmpty());
+        assertNull(stream);
         verify(signService, never()).signGet(any());
+        verify(objectFetcher, never()).open(any());
         verify(audits, never()).insert(any());
     }
 
     @Test
-    void adminReadUrlThrowsWhenOssUnconfigured() {
-        AgentRun run = new AgentRun();
-        run.setId("run-1");
-        run.setExt("{\"workspace_restore_logical_workspace_id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\"}");
-        WorkspaceArchiveVersion version = sampleVersion("READY", null);
-        version.setLogicalWorkspaceId("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
-        version.setObjectKey("alphafrog-sandbox-v1/run-1/v.tgz");
-        when(dao.findRunById("run-1")).thenReturn(run);
-        when(dao.findVersionById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
+    void adminProxyThrowsWhenOssUnconfigured() throws Exception {
+        stubReadableVersion("READY", "abc123", 12);
         when(signService.signGet(any())).thenReturn(
                 SignWorkspaceArchiveGetResponse.newBuilder()
                         .setError("oss-unconfigured")
                         .build());
 
         assertThrows(WorkspaceArchiveOssUnavailableException.class, () ->
-                service.issueAdminReadUrl("99", "run-1", "11111111-1111-1111-1111-111111111111"));
+                service.openAdminArchiveStream("99", "run-1", "11111111-1111-1111-1111-111111111111"));
+        verify(objectFetcher, never()).open(any());
         verify(audits, never()).insert(any());
     }
 
     @Test
-    void adminReadUrlFallsBackToVersionRunIdWhenRunRowGone() {
+    void adminProxyDoesNotStartStreamWhenObjectSizeDiffers() throws Exception {
+        byte[] payload = "hello world!".getBytes(StandardCharsets.US_ASCII);
+        stubReadableVersion("READY", sha256(payload), payload.length);
+        when(objectFetcher.open("https://oss.example/signed")).thenReturn(opened(payload, 99L));
+
+        assertThrows(WorkspaceArchiveSizeMismatchException.class, () ->
+                service.openAdminArchiveStream("99", "run-1", "11111111-1111-1111-1111-111111111111"));
+        verify(audits, never()).insert(any());
+    }
+
+    @Test
+    void adminProxyInterruptsWhenDigestDiffersAfterBytesWritten() throws Exception {
+        byte[] payload = "hello world!".getBytes(StandardCharsets.US_ASCII);
+        stubReadableVersion("READY", "deadbeef", payload.length);
+        when(objectFetcher.open("https://oss.example/signed")).thenReturn(opened(payload, payload.length));
+
+        AdminArchiveStream stream = service.openAdminArchiveStream(
+                "99", "run-1", "11111111-1111-1111-1111-111111111111");
+        verify(audits).insert(any());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        assertThrows(IOException.class, () -> stream.toStreamingBody().writeTo(out));
+        assertArrayEquals(payload, out.toByteArray());
+    }
+
+    @Test
+    void adminProxyFallsBackToVersionRunIdWhenRunRowGone() throws Exception {
+        byte[] payload = "hello world!".getBytes(StandardCharsets.US_ASCII);
         WorkspaceArchiveVersion version = sampleVersion("PARTIAL", null);
         version.setRunId("run-1");
         version.setLogicalWorkspaceId("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
         version.setObjectKey("alphafrog-sandbox-v1/run-1/v.tgz");
+        version.setArchiveSha256(sha256(payload));
+        version.setArchiveSizeBytes((long) payload.length);
         when(dao.findRunById("run-1")).thenReturn(null);
         when(dao.findVersionById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
         when(signService.signGet(any())).thenReturn(
@@ -243,12 +269,47 @@ class WorkspaceArchiveWebServiceTest {
                         .setUrl("https://oss.example/signed")
                         .setExpiresAt("2026-12-19T12:15:00Z")
                         .build());
+        when(objectFetcher.open("https://oss.example/signed")).thenReturn(opened(payload, payload.length));
 
-        Map<String, Object> payload = service.issueAdminReadUrl(
+        AdminArchiveStream stream = service.openAdminArchiveStream(
                 "99", "run-1", "11111111-1111-1111-1111-111111111111");
 
-        assertEquals("https://oss.example/signed", payload.get("url"));
+        assertNotNull(stream);
         verify(audits).insert(any());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        stream.toStreamingBody().writeTo(out);
+        assertArrayEquals(payload, out.toByteArray());
+    }
+
+    private void stubReadableVersion(String status, String sha256, long sizeBytes) {
+        AgentRun run = new AgentRun();
+        run.setId("run-1");
+        run.setExt("{\"workspace_restore_logical_workspace_id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\"}");
+        WorkspaceArchiveVersion version = sampleVersion(status, null);
+        version.setLogicalWorkspaceId("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        version.setObjectKey("alphafrog-sandbox-v1/run-1/v.tgz");
+        version.setArchiveSha256(sha256);
+        version.setArchiveSizeBytes(sizeBytes);
+        when(dao.findRunById("run-1")).thenReturn(run);
+        when(dao.findVersionById("11111111-1111-1111-1111-111111111111")).thenReturn(version);
+        when(signService.signGet(any(SignWorkspaceArchiveGetRequest.class))).thenReturn(
+                SignWorkspaceArchiveGetResponse.newBuilder()
+                        .setUrl("https://oss.example/signed")
+                        .setExpiresAt("2026-12-19T12:15:00Z")
+                        .build());
+    }
+
+    private static WorkspaceArchiveObjectFetcher.OpenedArchiveObject opened(byte[] payload, long contentLength) {
+        return new WorkspaceArchiveObjectFetcher.OpenedArchiveObject(
+                new ByteArrayInputStream(payload), contentLength, () -> { });
+    }
+
+    private static String sha256(byte[] payload) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(payload));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
     }
 
     private static WorkspaceArchiveVersion sampleVersion(String status, String rejectReason) {

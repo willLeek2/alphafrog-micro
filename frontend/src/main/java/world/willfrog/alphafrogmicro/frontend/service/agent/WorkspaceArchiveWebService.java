@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.entity.AgentRun;
@@ -15,6 +16,7 @@ import world.willfrog.alphafrogmicro.common.dao.agent.AdminAuditLogDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.WorkspaceArchiveQueryDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminAuditLog;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,8 +25,9 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * 用户按逻辑工作区列出归档版本；管理员按运行编号直查主表后向 langchain 申请只读链接，并写入审计日志。
+ * 用户按逻辑工作区列出归档版本；管理员按运行编号直查主表后，由认证网关读取对象存储并流式转发给浏览器。
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class WorkspaceArchiveWebService {
@@ -40,6 +43,7 @@ public class WorkspaceArchiveWebService {
     private final WorkspaceArchiveQueryDao archiveQueryDao;
     private final AdminAuditLogDao adminAuditLogDao;
     private final ObjectMapper objectMapper;
+    private final WorkspaceArchiveObjectFetcher objectFetcher;
 
     @DubboReference(group = "langchain", check = false)
     private WorkspaceArchiveSignService archiveSignService;
@@ -72,24 +76,28 @@ public class WorkspaceArchiveWebService {
         return listByLogical(runId, logicalId, userId);
     }
 
-    public Map<String, Object> issueAdminReadUrl(String operatorId, String runId, String versionId) {
+    public AdminArchiveStream openAdminArchiveStream(String operatorId, String runId, String versionId) {
         WorkspaceArchiveVersion version = archiveQueryDao.findVersionById(versionId);
         if (version == null) {
-            return Map.of();
+            return null;
         }
         AgentRun run = archiveQueryDao.findRunById(runId);
         if (run == null) {
             if (runId == null || !runId.equals(version.getRunId())) {
-                return Map.of();
+                return null;
             }
         } else {
             String logicalId = resolveLogicalWorkspaceId(run);
             if (logicalId == null || !logicalId.equals(version.getLogicalWorkspaceId())) {
-                return Map.of();
+                return null;
             }
         }
         if (version.getStatus() == null || !READABLE_STATUSES.contains(version.getStatus())) {
-            return Map.of();
+            return null;
+        }
+        Long expectedBytes = version.getArchiveSizeBytes();
+        if (expectedBytes == null || expectedBytes < 0L) {
+            throw new WorkspaceArchiveSizeMismatchException("版本记录缺少归档字节数，无法转发");
         }
         if (archiveSignService == null) {
             throw new WorkspaceArchiveOssUnavailableException("对象存储签发服务暂不可用");
@@ -100,28 +108,45 @@ public class WorkspaceArchiveWebService {
                         .build());
         if (signed == null || signed.getUrl().isBlank()) {
             if (signed != null && OSS_UNCONFIGURED.equals(signed.getError())) {
-                throw new WorkspaceArchiveOssUnavailableException("对象存储尚未配置，无法签发归档阅读链接");
+                throw new WorkspaceArchiveOssUnavailableException("对象存储尚未配置，无法读取归档内容");
             }
-            return Map.of();
+            return null;
         }
-        AdminAuditLog audit = new AdminAuditLog();
-        audit.setAuditId(UUID.randomUUID().toString());
-        audit.setOperatorId(operatorId == null ? "" : operatorId);
-        audit.setAction("VIEW_WORKSPACE_ARCHIVE");
-        audit.setTargetType("WORKSPACE_ARCHIVE_VERSION");
-        audit.setTargetId(versionId);
-        audit.setBeforeJson("{}");
-        audit.setAfterJson(afterJson(runId, versionId));
-        audit.setReason("authorized-content-view");
-        audit.setIdempotencyKey("workspace-archive-view:" + operatorId + ":" + versionId);
-        adminAuditLogDao.insert(audit);
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("runId", runId);
-        payload.put("versionId", versionId);
-        payload.put("url", signed.getUrl());
-        payload.put("expiresAt", signed.getExpiresAt());
-        payload.put("hint", ARCHIVE_HINT);
-        return payload;
+        WorkspaceArchiveObjectFetcher.OpenedArchiveObject opened;
+        try {
+            opened = objectFetcher.open(signed.getUrl());
+        } catch (IOException ex) {
+            log.warn("WORKSPACE_ARCHIVE_ADMIN_PROXY_OPEN_FAILED runId={} versionId={} reason={}",
+                    runId, versionId, ex.getMessage());
+            throw new WorkspaceArchiveOssUnavailableException("读取归档对象失败");
+        }
+        try {
+            if (opened.contentLength() != expectedBytes) {
+                log.warn("WORKSPACE_ARCHIVE_ADMIN_PROXY_SIZE_MISMATCH runId={} versionId={} versionBytes={} objectBytes={}",
+                        runId, versionId, expectedBytes, opened.contentLength());
+                throw new WorkspaceArchiveSizeMismatchException("归档对象大小与版本记录不一致");
+            }
+            AdminAuditLog audit = new AdminAuditLog();
+            audit.setAuditId(UUID.randomUUID().toString());
+            audit.setOperatorId(operatorId == null ? "" : operatorId);
+            audit.setAction("VIEW_WORKSPACE_ARCHIVE");
+            audit.setTargetType("WORKSPACE_ARCHIVE_VERSION");
+            audit.setTargetId(versionId);
+            audit.setBeforeJson("{}");
+            audit.setAfterJson(afterJson(runId, versionId));
+            audit.setReason("authorized-content-view");
+            audit.setIdempotencyKey("workspace-archive-view:" + operatorId + ":" + versionId);
+            adminAuditLogDao.insert(audit);
+            return new AdminArchiveStream(
+                    opened, expectedBytes, nvl(version.getArchiveSha256()), runId, versionId);
+        } catch (RuntimeException ex) {
+            try {
+                opened.close();
+            } catch (IOException closeEx) {
+                ex.addSuppressed(closeEx);
+            }
+            throw ex;
+        }
     }
 
     private Map<String, Object> listByRun(AgentRun run, String userId) {
