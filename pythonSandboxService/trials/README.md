@@ -1,0 +1,195 @@
+# 沙箱替换试验骨架（trials）
+
+## 1. 用途
+
+AlphaFrog 现在用本地 Docker 沙箱（`pythonSandboxService`）执行用户代码。团队准备评估把沙箱后端换成阿里云「Agent Sandbox」（对外接口与 e2b 兼容）是否可行。评估方式是：在一个与生产完全隔离的试验账号里跑六项测量，用数据决定要不要接：
+
+| 场景 | 标识 | 测什么 |
+| --- | --- | --- |
+| 冷启动 | `cold_start` | 预热模板新建、显式暂停后恢复、1/3 GiB 自定义镜像无缓存首次新建的耗时与成功率 |
+| 单次运行成本 | `cost` | 真实账单与估算的偏差、等待时段深休眠能省多少、单次典型 10 分钟费用 |
+| 文件同步 | `file_sync` | 1 MiB / 50 MiB 上传下载的耗时、成功率、往返校验一致率 |
+| 失败恢复 | `failure_recovery` | 配了外部持久存储后强杀，产物恢复成功率、恢复耗时、校验一致率 |
+| 出口策略 | `egress` | 白名单域名可达率、名单外域名 / 数字 IP 直连 / 自定义解析的拦截率 |
+| 并发配额 | `concurrency` | 同地域同时突发创建 50 / 100 个沙箱的成功率与耗时 |
+
+**当前是试验准备阶段骨架（`0.1.0-prep`）**：目录结构、命令行与安全守卫、原始记录和报告的数据模型、验收线常量、提供方抽象接口、六个测量桩已经就位；所有真实测量、厂商开发包调用、Nacos 试验配置拉取都是占位，代码里凡是没有核实的地方都标了 `待核实`。不要把本阶段代码当成能出测量结果的成品。
+
+## 2. 目录隔离（已核实，不需要再验证）
+
+以下事实已经核实过，写在这里供后来人直接引用：
+
+- `pythonSandboxService/` 是它自己的 Docker 构建上下文，而且**没有** `.dockerignore`——上下文就是整个目录；
+- `Dockerfile` 只拷贝 `requirements.txt` 和 `app/`；`Dockerfile.runtime` 是白名单拷贝（`requirements-image.lock`、`runtime/`、`runtime-config/matplotlibrc`、`scripts/` 里两个文件、`app/` 下八个指名的 `.py`、`.runtime-build/*.json`）；
+- 两个构建文件都**不会拷贝 `trials/`**，所以本目录天然不进任何生产镜像，不需要改任何构建文件；
+- 因为构建上下文是整个目录，试验的任何运行期输出（样本文件、结果、venv）都**绝不能写进仓库**，否则会被一起发给 Docker 守护进程、甚至打进镜像。
+
+一句话：本目录不注册为服务、不接网关、不改任何构建文件（不新增 `.dockerignore`，不动 `Dockerfile`/`Dockerfile.runtime`/`requirements.txt`/服务根 `README.md`/`pom.xml`）。它只是躺在构建上下文里但永远不会被拷贝的试验工具代码。
+
+## 3. 运行环境要求
+
+- Python 3.13，骨架阶段只用标准库；可选第三方依赖有两个：`nacos`（`nacos-sdk-python`，只在配置了 Nacos 地址时才延迟导入，测试永远不需要它，mock 掉）和 `e2b`（厂商开发包，官方文档指定 `e2b==2.31.0`、要求 Python ≥ 3.10；骨架阶段**不导入**，只把它的方法名写进了提供方类的说明里，等试验环境开通后真实实现时才装）。
+- **venv 必须建在仓库之外**，推荐位置：`/var/tmp/alphafrog-sandbox-trials/venv`。建在仓库里等于往构建上下文里塞几百兆垃圾。
+- **结果根目录通过环境变量 `AF_TRIAL_RESULTS_ROOT` 指定，必须在仓库之外**，推荐：`/var/tmp/alphafrog-sandbox-trials/results/`。命令行会在任何写盘之前校验：输出目录不在结果根目录内、或在任何 Git 工作树里、或目录里已有旧试验记录（`report.json` / `*.jsonl`），都会直接拒绝执行。
+- 50 兆字节的文件同步测试样本也在**结果根目录内**生成，用完随目录留存，不进仓库。
+
+## 4. 命令行用法
+
+工作目录切到 `pythonSandboxService/`，然后：
+
+```
+python -m trials \
+  --provider aliyun_agent_sandbox \
+  --scenario cold_start \
+  --output-dir /var/tmp/alphafrog-sandbox-trials/results/run-20261220-01 \
+  --region cn-beijing \
+  --image registry.example.com/af-trial/sandbox:1gib \
+  --confirm-trial-only
+```
+
+全部选项：
+
+| 选项 | 必填 | 说明 |
+| --- | --- | --- |
+| `--provider` | 是 | 沙箱提供方，当前只允许 `aliyun_agent_sandbox` |
+| `--scenario` | 是 | 六选一：`cold_start` / `cost` / `file_sync` / `failure_recovery` / `egress` / `concurrency` |
+| `--output-dir` | 是 | 本次运行的输出目录，必须在 `AF_TRIAL_RESULTS_ROOT` 内且在仓库之外 |
+| `--region` | 是 | 沙箱地域，需求文档定的是北京 `cn-beijing`；接入点按地域分开、钥匙与地域绑定，所以这个值必须和试验钥匙所在地域一致（地域是否改为别处待组长与 Cindy 决定） |
+| `--image` | 仅 `cold_start` 必填 | 自定义镜像引用；其他场景**禁止**携带 |
+| `--data-size-mib` | 仅 `file_sync` 必填 | 只允许 `1` 或 `50`；其他场景**禁止**携带 |
+| `--concurrency` | 仅 `concurrency` 必填 | 只允许 `50` 或 `100`；其他场景**禁止**携带 |
+| `--confirm-trial-only` | 是（标记） | 不带这个标记一律拒绝执行（试验会对厂商账号产生真实操作与费用） |
+
+执行人不是命令行选项，来自环境变量 `AF_TRIAL_OPERATOR`（默认 `unknown`）。
+
+跨字段规则的完整表述：`--image` 只在 `cold_start` 用且必填，出现在其他场景直接报错；`--data-size-mib` 只在 `file_sync` 用且必填；`--concurrency` 只在 `concurrency` 用且必填。规则在参数解析之后、任何写盘之前用中文错误信息拦截。
+
+退出码：
+
+| 退出码 | 含义 | stderr 输出 |
+| --- | --- | --- |
+| `0` | 成功 | 无（汇总走 stdout） |
+| `2` | 试验流程内可预期的错误：参数组合不对、守卫拦截、试验配置读取失败、提供方名不存在 | 一行 `{"error": "<中文消息>"}`，且保证没有任何文件被写出 |
+| `3` | 其他异常（含测量桩的“待试验环境”占位 `NotImplementedError`） | 一行 `{"error": "<脱敏消息>", "error_type": "<异常类型>"}`；已写入的 `samples.jsonl` 原样保留 |
+
+成功时 stdout 打印**一行**汇总 JSON：
+
+```json
+{"run_id": "20261220T083000Z-a1b2c3", "scenario": "cold_start", "success_count": 2, "failure_count": 0, "raw_record_path": "/var/tmp/alphafrog-sandbox-trials/results/run-1/samples.jsonl", "report_path": "/var/tmp/alphafrog-sandbox-trials/results/run-1/report.json"}
+```
+
+输出目录里会得到：`header.json`（运行头部，含参数快照）、`samples.jsonl`（逐条原始样本）、`report.json` + `report.md`（报告）。
+
+## 5. 五项配置与 Nacos
+
+五项试验参数放在**试验专用的 Nacos 配置**里（与生产服务的配置中心使用是两套：data-id 不同、键名不同、环境变量前缀 `AF_TRIAL_` 不同），data-id 固定 `sandbox-trial.json`。配置键是 camelCase，Python 字段是 snake_case，一一对应：
+
+| JSON 键 | Python 字段 | 默认 | 含义 |
+| --- | --- | --- | --- |
+| `coldStartSampleCount` | `cold_start_sample_count` | `30` | 冷启动每个分组采集多少次 |
+| `idleThresholdSeconds` | `idle_threshold_seconds` | `20` | **统计口径**：界定哪些空闲时段算“等待模型输出”，只用于事后统计归因；验收线“空闲超过 20 秒”是固定定义，不随此值变化 |
+| `maxInstanceTtlSeconds` | `max_instance_ttl_seconds` | `60` | 单个测试实例最长存活秒数，到期自动销毁，防止试验实例泄漏持续计费 |
+| `pauseThresholdSeconds` | `pause_threshold_seconds` | `20` | **执行口径**：预期等待超过这么多秒才真的发起显式深休眠调用；取文档区间 [20, 30] 的左端点作默认，恰好对齐验收场景；灵敏度试验可热改成 25 或 30，校验为闭区间，越界报错 |
+| `fileSyncRounds` | `file_sync_rounds` | `20` | 文件同步每个分组跑多少轮 |
+
+两个“20 秒”是刻意分开的（统计归因 vs 实际触发暂停），不要合并。
+
+环境变量：
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `AF_TRIAL_NACOS_ADDRESS` | 空 | 为空则用内置默认值，不碰网络；配了才拉 Nacos |
+| `AF_TRIAL_NACOS_DATA_ID` | `sandbox-trial.json` | 配置文件 ID |
+| `AF_TRIAL_NACOS_GROUP` | **无默认** | 配了地址但没配分组直接报错，避免误拉默认分组里碰巧同名的配置 |
+| `AF_TRIAL_NACOS_NAMESPACE` | 空 | 命名空间 |
+| `AF_TRIAL_NACOS_USER` / `AF_TRIAL_NACOS_PASSWORD` | `nacos` / `nacos` | 试验专用账号，与生产账号无关 |
+
+**为什么只读拉取、不监听**：试验是一次性短进程，只需要开始时的一个参数快照，所以运行开始时调一次 `get_config`（只读）就结束，不注册监听、不起后台线程。生产服务的监听器在 `app/nacos_config.py`，那套逻辑长期占用连接、配置变化时触发回调，是给生产进程用的；试验刻意不复用它，避免试验进程对生产配置中心产生任何写或订阅痕迹。拉取到的原始内容会算 sha256 前 16 位作为 `source_revision` 写进运行头部，事后能对上“这次跑的是哪一版配置”。SDK 报错时对外只说“读取试验配置失败（见部署配置）”，异常原文（可能含地址与凭据）绝不透出。
+
+运行头部 `params_snapshot` 里保存的是这五项的 camelCase 快照（外加 `source` 与 `source_revision`），这样历史运行永远能说清当时用的参数值。
+
+## 6. 原始记录字段
+
+公共字段（所有场景每条样本都有，`RawSample`）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `run_id` | str | 本次运行标识（UTC 时间戳 + 6 位随机 hex） |
+| `scenario` | str | 场景标识 |
+| `sample_index` | int | 运行内从 1 开始的序号，必须连续 |
+| `recorded_at` | str | ISO-8601 UTC 落盘时间 |
+| `duration_ms` | int 或 null | 耗时（分位数只对成功样本计算） |
+| `success` | bool | 这次采样成功与否 |
+| `error_type` / `error_message` | str 或 null | 错误类型 / 中文消息；非 TrialError 一律脱敏为“见部署配置” |
+| `raw_ref` | str 或 null | 原始证据文件位置（留在结果目录，报告只给摘要） |
+| `extra` | dict | 场景专属字段（见下） |
+
+场景专属字段（`extra`，六个场景各自固定一套）：
+
+**冷启动 `ColdStartExtra`**：`case`（`warm_template_create` / `pause_resume` / `cold_create_no_cache`）、`image_ref`、`image_size_gib`、`create_ms`、`ready_ms`、`sandbox_id`。
+
+**成本 `CostExtra`**：`billing_seconds`、`public_unit_price`、`estimated_amount`（金额一律字符串，十进制语义）、`actual_bill_amount`、`paused_seconds`、`paused_saving_amount`、`bill_source`、`pause_mode`（`explicit_deep_pause` / `no_pause`）。
+
+**文件同步 `FileSyncExtra`**：`direction`（`upload` / `download`）、`size_mib`、`size_bytes`、`transfer_mode`（`native_api` / `presigned_url`）、`access_mode`（`read_only` / `write_only`）、`started_at`、`finished_at`、`sha256`、`round_index`。文件同步的计时是**一次传输一条原始记录**，起止时间或时长、传了多少字节、只读还是只写、成败、走哪条通道（沙箱原生文件接口还是云对象存储临时签名链接）都写在同一条记录里。这套字段刻意与平台 02（工作区归档）将来需要的形状保持一致——将来在同一个试验环境里测真实归档传输时可以直接用同样的字段对比；成功率与分位耗时由本试验的报告模块从这些原始记录自行计算，**不取平台 02 的聚合值**。
+
+**失败恢复 `FailureRecoveryExtra`**：`scenario_kind`（`ephemeral_kill_control` 对照组 / `persistent_kill_recovery` 试验组）、`kill_at`、`artifact_name`、`sha256_before`、`sha256_after`、`recovered`、`consistent`、`incomplete_file_overwrote`（未写完的临时文件是否覆盖了已有产物，验收要求它不能是 True）。
+
+**出口策略 `EgressExtra`**：`target`、`in_whitelist`、`reachable`、`blocked`、`bypass_attempt`（`none` / `direct_ip` / `dns_override`）。
+
+**并发配额 `ConcurrencyExtra`**：`requested`、`succeeded`、`failed`、`quota_error_code`、`peak_created`。
+
+JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原样可读）、UTF-8。样本逐条追加，中途失败时已写入的行保留，便于事后核对跑到哪一步。
+
+## 7. 报告结构
+
+`report.json` 顶层：`report_version`、`generated_at`、`operator`、`provider`、`region`、`environment`（固定 `trial`）、`test_data`（含 `description`、`size_mib`、`sensitive` 固定 False）、`acceptance_lines`（13 条验收线全文）、`measurements`、`cross_cutting_checks`、`conclusion`。
+
+- **`measurements`**：每个场景一份汇总——样本数、成功/失败数、成功率、p50/p95（最近序位法，见 `raw_record.percentile` 的 docstring，保证可复现）、`acceptance_results`（逐条验收线的判定）、`sample_refs`、`extra_summary`（场景内分组概览）。零样本场景每条验收线都判“无法判定 / 无样本”。
+- **`acceptance_results`**：每条含 `key`、`metric`、`threshold`、`passed`（三态：`true` 达标 / `false` 不达标 / `null` 无法判定）、`blocking_reason`、`retest_conditions`。不达标或无法判定时，`blocking_reason` 必须引用实测值和阈值（例如“实测 6200 毫秒，高于阈值 1500 毫秒”）。阈值数值一律从 `acceptance.py` 的中文阈值文本现场解析，报告模块不复制任何数字。
+- **`cross_cutting_checks`**：四个跨场景核查项——`billing_while_waiting`（等待时段仍计费，成本试验里对照）、`no_direct_db_access`（远程沙箱连不到本机数据库：数据经只读临时签名链接拉取、产物经只写临时签名链接回传）、`no_secrets_in_sandbox_env`（平台密钥与数据库口令不进沙箱环境变量）、`presigned_url_revocability`（临时签名链接能否提前作废：改用临时访问凭据签发后再吊销凭据，未到期链接是否立刻失效；这是试验阶段专项核实点，不作既定前提）。骨架阶段 `result` 全为 `null`（待核实）。
+- **`conclusion`**：`overall`（`通过` / `不通过` / `受阻`）、`blocking_items`、`retest_conditions`、`production_cutover_recommended` **恒为 `False`**（这是硬约束：六项全部达标只说明具备接入条件，是否切换生产流量另行评审，报告无权替人决定，`build_report` 会忽略任何想把它置 True 的输入）、`production_cutover_note`、`overseas_sandbox_recommended` / `overseas_reason`（本版未覆盖，待核实）、`compliance_confirmation`（本版只用非敏感测试数据，不填写）。
+
+`report.md` 是同一份报告的可读中文 Markdown（概要表、按场景的验收线判定表、跨场景核查项表、结论），给人工评审用。
+
+## 8. 验收线来源
+
+13 条验收线全部来自需求文档**细节页第三章**（每条 `AcceptanceLine.basis` 均为“细节页第三章”），集中在 `trials/acceptance.py`，数量与分组：冷启动 3 条、成本 3 条、文件同步 2 条、失败恢复 1 条、出口策略 2 条、并发配额 2 条。所有阈值数值只在这一处出现；报告判定时从中文阈值文本解析数值。每条 `calibrated_after_test=True`：这些阈值是试验前定的目标值，试验跑完后要用实测数据校准一次（阈值定得是否现实），不是既定结论。
+
+## 9. 待核实清单
+
+骨架里所有 `待核实` 标记的汇总。负责人：Cindy（试验负责人）、capri-codex-m5（沙箱代码 owner）、ccqwen-Max-mbp、试验环境（试验账号与环境准备方）。
+
+| # | 位置 | 待核实内容 | 负责人 |
+| --- | --- | --- | --- |
+| 1 | `trial_params.py`（Nacos 拉取） | `NacosClient(server_addresses=…, namespace=…, username=…, password=…)` 与 `get_config(data_id, group)` 的调用形状照抄生产服务 `app/nacos_config.py`（同一个锁定版本 nacos-sdk-python==0.1.14，已在生产运行）；仍待核实的是：生产代码在每次拉取前会清理 SDK 落在当前目录的本地缓存（`nacos-data/`），试验脚本在同一目录反复运行时是否也要这样做 | capri-codex-m5 |
+| 2 | `trial_params.py`（Nacos 拉取） | 试验环境 Nacos 是否改过端口（默认按 8848 拼）、是否要求 https | 试验环境 |
+| 3 | `providers/base.py` 全部抽象方法 | 开发包真实方法名已按官方文档指定的 `e2b==2.31.0` 核对（2026-12-20，本机临时环境装包后用 `inspect` 读签名，未调用任何厂商接口）：创建 `Sandbox.create(template, timeout, allow_internet_access=True, network=SandboxNetworkOpts(allow_out, deny_out, rules, …), lifecycle=SandboxLifecycle(on_timeout='pause'\|'kill'))`，执行 `sbx.commands.run(cmd)` 返回 `CommandResult(stdout, stderr, exit_code, error)`，文件 `sbx.files` 与 `sbx.upload_url` / `sbx.download_url`，暂停 `sbx.pause(keep_memory=True)`，重连 `Sandbox.connect`，销毁 `sbx.kill()`，状态 `sbx.is_running()` / `sbx.get_info()`（`SandboxInfo` 含 `state`、`started_at`、`end_at`、`allow_internet_access`）。每个占位方法的说明里都写了对应关系。**仍待核实**：阿里云这一侧对这些方法的支持程度（暂停是否真的休眠不计费、签名链接有效期上限与能否提前作废、超时语义、状态枚举取值），要等试验环境开通后实测 | capri-codex-m5 |
+| 4 | `providers/aliyun_agent_sandbox.py::assert_trial_environment` | 接入形状已核实（官方文档 + 2026-12-20 只读请求）：接入点按地域分 `https://api.<地域>.sandbox.aliyuncs.com`，沙箱域名 `<地域>.sandbox.aliyuncs.com`，开发包用 `api_url` / `domain` / `api_key` 三个参数（或环境变量 `E2B_API_URL` / `E2B_DOMAIN` / `E2B_API_KEY`）；钥匙与地域绑定（拿去请求别的地域回 401 `api key is invalid`）；钥匙可配来源 IP 允许名单（不在名单内回 403 `source IP is not allowed by API key policy`）。**仍待核实**：真实校验要核对“接入点地域 == `--region`”且账号在试验允许列表里，等试验环境开通后补进去；当前只用环境变量 `AF_TRIAL_PROVIDER_PROFILE=trial` 占位 | capri-codex-m5 / 试验环境 |
+| 5 | `providers/aliyun_agent_sandbox.py::pause` | 开发包有 `sbx.pause(keep_memory=True)` 和 `sbx.beta_pause`（都返回 bool），所以“显式暂停”在接口层是有方法可调的。**仍待核实**：阿里云这一侧暂停后是否真的不计费、恢复要多久——决定成本试验能不能跑 | capri-codex-m5 |
+| 6 | `measure_cold_start.py` | 1 GiB / 3 GiB 两档自定义镜像由试验环境构建并推送，`image_ref` 当前是占位 | 试验环境 |
+| 7 | `measure_cold_start.py`（镜像档位注释） | 实际镜像体积与目标档位（1/3 GiB）的偏差要在测量时核实并回填 `image_size_gib` | 试验环境 |
+| 8 | `measure_failure_recovery.py` | 失败恢复每组轮数暂定 10，是否要进 `sandbox-trial.json` 成为第六项参数，待确认 | Cindy |
+| 9 | `measure_egress.py` | 白名单行情接口域名、名单外域名、公网数字 IP 的真实值由试验环境提供（当前全是占位字符串，不得当真） | 试验环境 |
+| 10 | `measure_egress.py` | 出口策略每组探测次数暂定 10，是否要进试验配置，待确认 | Cindy |
+| 11 | `measure_egress.py`（DNS 组） | 沙箱内能否自定义域名解析（改解析配置），决定 dns_override 组怎么实现 | capri-codex-m5 |
+| 12 | `report.py`（成本判定） | 真实账单从厂商账单导出后导入，才能判定成本三条验收线；导入方式与账单字段映射待定 | 试验环境 |
+| 13 | `report.py::build_report` | 海外沙箱可行性结论本版未覆盖，待试验环境就绪后另行测量 | Cindy |
+| 14 | `providers/registry.py` | 是否增加第二家提供方作对照（当前只登记 aliyun_agent_sandbox） | capri-codex-m5 |
+
+## 10. 如何运行测试
+
+测试文件统一命名为 `check_*.py`（**不是** `test_*.py`），在 `trials/tests/` 下。原因：`pythonSandboxService/` 整个目录是服务的构建上下文，服务的单元测试也住在 `pythonSandboxService/tests/`；如果有人在服务根目录随手跑一次默认的 `pytest`，`test_*.py` 会被默认收集规则收走、混进服务的单元测试。`check_*.py` 在默认收集规则下不会被收集。因此运行本目录测试必须显式指定收集规则：
+
+```
+conda run -n af-sandbox-scratch python -m pytest -o 'python_files=check_*.py' pythonSandboxService/trials/tests -q
+```
+
+（在仓库根目录执行；通配符要加单引号，否则 zsh 会先把它展开成文件名；该环境为 Python 3.13.18 + pytest 9.2.0，不需要安装任何依赖。）
+
+验证试验代码不会混进服务测试的收集检查（只收集、不执行；输出里不应出现任何 `trials/` 下的条目，服务自己 `tests/` 的收集报错与本目录无关）：
+
+```
+conda run -n af-sandbox-scratch python -m pytest pythonSandboxService --collect-only -q 2>&1 | tail -5
+```
+
+两条命令都不要用 Docker：本目录的测试全部进程内运行，不依赖容器与数据库。
