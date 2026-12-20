@@ -102,9 +102,7 @@ public class TiingoClient {
         query.put("sortBy", "crawlDate");
         query.put("limit", Integer.toString(limit));
         query.put("offset", Integer.toString(offset));
-        if (startDate != null) {
-            query.put("startDate", startDate.toString());
-        }
+        query.put("startDate", floorDate(startDate).toString());
         if (endDate != null) {
             query.put("endDate", endDate.toString());
         }
@@ -144,9 +142,7 @@ public class TiingoClient {
 
     public TiingoHttpResponse getTickerSplits(String ticker, LocalDate start, LocalDate end, Instant deadline) {
         Map<String, String> query = new LinkedHashMap<>();
-        if (start != null) {
-            query.put("startExDate", start.toString());
-        }
+        query.put("startExDate", floorDate(start).toString());
         if (end != null) {
             query.put("endExDate", end.toString());
         }
@@ -155,9 +151,7 @@ public class TiingoClient {
 
     public TiingoHttpResponse getTickerDistributions(String ticker, LocalDate start, LocalDate end, Instant deadline) {
         Map<String, String> query = new LinkedHashMap<>();
-        if (start != null) {
-            query.put("startExDate", start.toString());
-        }
+        query.put("startExDate", floorDate(start).toString());
         if (end != null) {
             query.put("endExDate", end.toString());
         }
@@ -204,6 +198,8 @@ public class TiingoClient {
                         .uri(uriFunction)
                         .header("Authorization", "Token " + settings.getToken())
                         .exchange((request, response) -> {
+                            log.info("Tiingo HTTP 请求 api={} method={} url={}",
+                                    apiName, request.getMethod(), request.getURI());
                             long contentLength = response.getHeaders().getContentLength();
                             long maxBytes = FetchLimitGuard.responseByteLimit();
                             if (maxBytes > 0 && contentLength > maxBytes) {
@@ -349,12 +345,19 @@ public class TiingoClient {
 
     private static Map<String, String> dateQuery(LocalDate start, LocalDate end) {
         Map<String, String> query = new LinkedHashMap<>();
-        if (start != null) {
-            query.put("startDate", start.toString());
-        }
+        query.put("startDate", floorDate(start).toString());
         if (end != null) {
             query.put("endDate", end.toString());
         }
         return query;
+    }
+
+    /** 所有带日期范围的请求都不早于 2010-01-01；未传起始日时按 2010-01-01 处理。 */
+    private static LocalDate floorDate(LocalDate date) {
+        LocalDate floor = TiingoBackfillPlanner.DEFAULT_HISTORY_START;
+        if (date == null || date.isBefore(floor)) {
+            return floor;
+        }
+        return date;
     }
 }
