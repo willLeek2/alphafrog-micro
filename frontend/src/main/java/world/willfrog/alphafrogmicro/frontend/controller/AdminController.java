@@ -804,22 +804,36 @@ public class AdminController {
         User adminUser = authService.getUserByUsername(authentication.getName());
         String operatorId = adminUser == null || adminUser.getUserId() == null
                 ? "" : String.valueOf(adminUser.getUserId());
+        AdminArchiveStream stream;
         try {
-            AdminArchiveStream stream = workspaceArchiveWebService.openAdminArchiveStream(
-                    operatorId, runId, versionId);
-            if (stream == null) {
-                writeAdminJsonError(response, 404, "Run or version not found");
-                return;
-            }
+            stream = workspaceArchiveWebService.openAdminArchiveStream(operatorId, runId, versionId);
+        } catch (WorkspaceArchiveOssUnavailableException unavailable) {
+            writeAdminJsonError(response, HttpStatus.SERVICE_UNAVAILABLE.value(), unavailable.getMessage());
+            return;
+        } catch (WorkspaceArchiveSizeMismatchException mismatch) {
+            writeAdminJsonError(response, HttpStatus.BAD_GATEWAY.value(), mismatch.getMessage());
+            return;
+        }
+        if (stream == null) {
+            writeAdminJsonError(response, 404, "Run or version not found");
+            return;
+        }
+        try (stream) {
             response.setStatus(HttpServletResponse.SC_OK);
             response.setContentType("application/gzip");
             response.setContentLengthLong(stream.contentLength());
             response.setHeader("Content-Disposition", "attachment; filename=\"workspace-archive.tgz\"");
-            stream.writeTo(response.getOutputStream());
-        } catch (WorkspaceArchiveOssUnavailableException unavailable) {
-            writeAdminJsonError(response, HttpStatus.SERVICE_UNAVAILABLE.value(), unavailable.getMessage());
-        } catch (WorkspaceArchiveSizeMismatchException mismatch) {
-            writeAdminJsonError(response, HttpStatus.BAD_GATEWAY.value(), mismatch.getMessage());
+            try {
+                stream.writeTo(response.getOutputStream());
+            } catch (IOException ex) {
+                if (!response.isCommitted()) {
+                    response.reset();
+                    writeAdminJsonError(response, HttpStatus.BAD_GATEWAY.value(), "读取归档内容失败");
+                    return;
+                }
+                response.getOutputStream().close();
+                throw ex;
+            }
         }
     }
 

@@ -45,14 +45,20 @@ public class HttpUrlArchiveObjectFetcher implements WorkspaceArchiveObjectFetche
             status = connection.getResponseCode();
         } catch (IOException ex) {
             connection.disconnect();
-            throw ex;
+            throw ArchiveProxyLog.redactedIoException(ex);
         }
         if (status != HttpURLConnection.HTTP_OK) {
             connection.disconnect();
             throw new IOException("object store HTTP " + status);
         }
         long contentLength = connection.getContentLengthLong();
-        InputStream body = connection.getInputStream();
+        InputStream body;
+        try {
+            body = connection.getInputStream();
+        } catch (IOException ex) {
+            connection.disconnect();
+            throw ArchiveProxyLog.redactedIoException(ex);
+        }
         return new OpenedArchiveObject(body, contentLength, connection::disconnect);
     }
 }

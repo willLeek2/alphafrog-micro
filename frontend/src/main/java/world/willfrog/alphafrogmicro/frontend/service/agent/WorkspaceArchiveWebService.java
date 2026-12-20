@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.dubbo.config.annotation.DubboReference;
+import org.apache.dubbo.rpc.RpcException;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import world.willfrog.agent.platform.entity.AgentRun;
 import world.willfrog.agent.platform.entity.WorkspaceArchiveVersion;
@@ -47,6 +49,9 @@ public class WorkspaceArchiveWebService {
 
     @DubboReference(group = "langchain", check = false)
     private WorkspaceArchiveSignService archiveSignService;
+
+    @Value("${alphafrog.workspace-archive.admin-proxy-read-timeout-millis:1800000}")
+    private long adminProxyReadTimeoutMillis = AdminArchiveStream.DEFAULT_TRANSFER_TIMEOUT_MILLIS;
 
     public Map<String, Object> listForUser(String userId, String runId) {
         AgentRun run = archiveQueryDao.findOwnedVisibleRun(runId, userId);
@@ -102,10 +107,17 @@ public class WorkspaceArchiveWebService {
         if (archiveSignService == null) {
             throw new WorkspaceArchiveOssUnavailableException("对象存储签发服务暂不可用");
         }
-        SignWorkspaceArchiveGetResponse signed = archiveSignService.signGet(
-                SignWorkspaceArchiveGetRequest.newBuilder()
-                        .setObjectKey(nvl(version.getObjectKey()))
-                        .build());
+        SignWorkspaceArchiveGetResponse signed;
+        try {
+            signed = archiveSignService.signGet(
+                    SignWorkspaceArchiveGetRequest.newBuilder()
+                            .setObjectKey(nvl(version.getObjectKey()))
+                            .build());
+        } catch (RpcException ex) {
+            log.warn("WORKSPACE_ARCHIVE_ADMIN_PROXY_SIGN_FAILED runId={} versionId={} reason={}",
+                    runId, versionId, ArchiveProxyLog.withoutQuery(ex.getMessage()));
+            throw new WorkspaceArchiveOssUnavailableException("对象存储签发服务暂不可用");
+        }
         if (signed == null || signed.getUrl().isBlank()) {
             if (signed != null && OSS_UNCONFIGURED.equals(signed.getError())) {
                 throw new WorkspaceArchiveOssUnavailableException("对象存储尚未配置，无法读取归档内容");
@@ -117,7 +129,7 @@ public class WorkspaceArchiveWebService {
             opened = objectFetcher.open(signed.getUrl());
         } catch (IOException ex) {
             log.warn("WORKSPACE_ARCHIVE_ADMIN_PROXY_OPEN_FAILED runId={} versionId={} reason={}",
-                    runId, versionId, ex.getMessage());
+                    runId, versionId, ArchiveProxyLog.withoutQuery(ex.getMessage()));
             throw new WorkspaceArchiveOssUnavailableException("读取归档对象失败");
         }
         try {
@@ -138,7 +150,12 @@ public class WorkspaceArchiveWebService {
             audit.setIdempotencyKey("workspace-archive-view:" + operatorId + ":" + versionId);
             adminAuditLogDao.insert(audit);
             return new AdminArchiveStream(
-                    opened, expectedBytes, nvl(version.getArchiveSha256()), runId, versionId);
+                    opened,
+                    expectedBytes,
+                    nvl(version.getArchiveSha256()),
+                    runId,
+                    versionId,
+                    adminProxyReadTimeoutMillis);
         } catch (RuntimeException ex) {
             try {
                 opened.close();

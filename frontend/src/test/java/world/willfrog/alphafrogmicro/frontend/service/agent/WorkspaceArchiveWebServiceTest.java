@@ -14,6 +14,8 @@ import world.willfrog.alphafrogmicro.common.dao.agent.AdminAuditLogDao;
 import world.willfrog.alphafrogmicro.common.dao.agent.WorkspaceArchiveQueryDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminAuditLog;
 
+import org.apache.dubbo.rpc.RpcException;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -24,6 +26,7 @@ import java.time.OffsetDateTime;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -232,15 +235,30 @@ class WorkspaceArchiveWebServiceTest {
     void adminProxyDoesNotStartStreamWhenObjectSizeDiffers() throws Exception {
         byte[] payload = "hello world!".getBytes(StandardCharsets.US_ASCII);
         stubReadableVersion("READY", sha256(payload), payload.length);
-        when(objectFetcher.open("https://oss.example/signed")).thenReturn(opened(payload, 99L));
+        AtomicBoolean closed = new AtomicBoolean();
+        when(objectFetcher.open("https://oss.example/signed"))
+                .thenReturn(opened(payload, 99L, closed));
 
         assertThrows(WorkspaceArchiveSizeMismatchException.class, () ->
                 service.openAdminArchiveStream("99", "run-1", "11111111-1111-1111-1111-111111111111"));
         verify(audits, never()).insert(any());
+        assertTrue(closed.get());
     }
 
     @Test
-    void adminProxyInterruptsWhenDigestDiffersAfterBytesWritten() throws Exception {
+    void adminProxyMapsRpcExceptionFromSignGetToOssUnavailable() throws Exception {
+        stubReadableVersion("READY", "abc123", 12);
+        when(signService.signGet(any())).thenThrow(new RpcException(
+                "Failed to invoke https://oss.example/obj?Expires=1&Signature=secret"));
+
+        assertThrows(WorkspaceArchiveOssUnavailableException.class, () ->
+                service.openAdminArchiveStream("99", "run-1", "11111111-1111-1111-1111-111111111111"));
+        verify(objectFetcher, never()).open(any());
+        verify(audits, never()).insert(any());
+    }
+
+    @Test
+    void adminProxyHoldsLastByteWhenDigestDiffers() throws Exception {
         byte[] payload = "hello world!".getBytes(StandardCharsets.US_ASCII);
         stubReadableVersion("READY", "deadbeef", payload.length);
         when(objectFetcher.open("https://oss.example/signed")).thenReturn(opened(payload, payload.length));
@@ -250,7 +268,8 @@ class WorkspaceArchiveWebServiceTest {
         verify(audits).insert(any());
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         assertThrows(IOException.class, () -> stream.writeTo(out));
-        assertArrayEquals(payload, out.toByteArray());
+        assertEquals(payload.length - 1, out.size());
+        assertArrayEquals(java.util.Arrays.copyOf(payload, payload.length - 1), out.toByteArray());
     }
 
     @Test
@@ -300,8 +319,13 @@ class WorkspaceArchiveWebServiceTest {
     }
 
     private static WorkspaceArchiveObjectFetcher.OpenedArchiveObject opened(byte[] payload, long contentLength) {
+        return opened(payload, contentLength, new AtomicBoolean());
+    }
+
+    private static WorkspaceArchiveObjectFetcher.OpenedArchiveObject opened(
+            byte[] payload, long contentLength, AtomicBoolean closed) {
         return new WorkspaceArchiveObjectFetcher.OpenedArchiveObject(
-                new ByteArrayInputStream(payload), contentLength, () -> { });
+                new ByteArrayInputStream(payload), contentLength, () -> closed.set(true));
     }
 
     private static String sha256(byte[] payload) {

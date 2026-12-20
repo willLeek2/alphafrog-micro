@@ -20,7 +20,7 @@ class WorkspaceArchiveWebServiceContextTest {
                 .withBean(WorkspaceArchiveQueryDao.class, () -> mock(WorkspaceArchiveQueryDao.class))
                 .withBean(AdminAuditLogDao.class, () -> mock(AdminAuditLogDao.class))
                 .withBean(ObjectMapper.class, ObjectMapper::new)
-                .withUserConfiguration(WorkspaceArchiveWebService.class)
+                .withUserConfiguration(WorkspaceArchiveWebService.class, HttpUrlArchiveObjectFetcher.class)
                 .run(ctx -> {
                     assertThat(ctx).hasNotFailed();
                     assertThat(ctx).hasSingleBean(WorkspaceArchiveWebService.class);
