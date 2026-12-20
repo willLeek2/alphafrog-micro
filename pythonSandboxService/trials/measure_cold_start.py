@@ -116,24 +116,44 @@ def plan(
     return SamplePlan(description=description, groups=groups, total_samples=total)
 
 
+def _ms(since: float) -> int:
+    """从 since 起经过的毫秒数，至少记 1 毫秒。
+
+    极快的操作按整毫秒截断会得到 0，报告把 0 毫秒的成功样本当成"缺少有效
+    耗时"；实际发生的操作不可能没有耗时，所以成功耗时统一至少记 1。
+    """
+    return max(1, int((time.perf_counter() - since) * 1000))
+
+
 def _wait_until_ready(provider: SandboxProvider, handle, *, since: float) -> int:
     """轮询沙箱命令通道直到可用，返回从 since 起经过的毫秒数。
 
-    就绪的执行规则：探测命令 true 以退出码 0 结束。超过 READYNESS_MAX_ATTEMPTS
-    次仍未成功就抛 TrialError——调用方把它记成一条失败样本，而不是无限等。
+    就绪的执行规则：探测命令 true 以退出码 0 结束。单次探测不成功有两种
+    形状——命令通道还没起来时命令以非零退出码结束，或者执行调用本身抛出
+    TrialError（连接被拒、超时等）——两种都只算这一次探测失败，记下最后一
+    个错误继续重试；超过 READYNESS_MAX_ATTEMPTS 次仍未成功才抛 TrialError，
+    消息带上最后一次的错误（已经过 safe_error 脱敏），调用方把它记成一条
+    失败样本，而不是无限等，也不是第一次不成功就放弃。
     """
     spec = ExecInput(
         sandbox_id=handle.sandbox_id,
         command=["true"],
         timeout_seconds=READYNESS_EXEC_TIMEOUT_SECONDS,
     )
+    last_error = "无探测记录"
     for _ in range(READYNESS_MAX_ATTEMPTS):
-        result = provider.exec(spec)
-        if result.exit_code == 0:
-            return int((time.perf_counter() - since) * 1000)
+        try:
+            result = provider.exec(spec)
+        except TrialError as exc:
+            # 单次探测的瞬时失败（连接被拒、超时等）：记下来，继续重试。
+            _, last_error = safe_error(exc)
+        else:
+            if result.exit_code == 0:
+                return _ms(since)
+            last_error = f"命令退出码 {result.exit_code}"
         time.sleep(READYNESS_POLL_INTERVAL_SECONDS)
     raise TrialError(
-        f"沙箱就绪探测 {READYNESS_MAX_ATTEMPTS} 次均未成功（命令通道不可用）"
+        f"沙箱就绪探测 {READYNESS_MAX_ATTEMPTS} 次均未成功（最后一次：{last_error}）"
     )
 
 
@@ -208,7 +228,7 @@ def _warm_template_create_sample(
     create_ms: int | None = None
     try:
         handle = _create_for_case(provider, params, header, template)
-        create_ms = int((time.perf_counter() - t0) * 1000)
+        create_ms = _ms(t0)
         sandbox_id = handle.sandbox_id
         ready_ms = _wait_until_ready(provider, handle, since=t0)
         extra = ColdStartExtra(
@@ -221,7 +241,7 @@ def _warm_template_create_sample(
         )
         return make_sample(header, index, extra, duration_ms=ready_ms, success=True)
     except Exception as exc:  # noqa: BLE001
-        elapsed = int((time.perf_counter() - t0) * 1000)
+        elapsed = _ms(t0)
         error_type = "create_failed" if sandbox_id is None else "readiness_failed"
         _, message = safe_error(exc)
         extra = ColdStartExtra(
@@ -257,9 +277,13 @@ def _pause_resume_sample(
 
     失败按发生的位置记成语义化的错误类型（create_failed / readiness_failed /
     marker_failed / pause_failed / resume_failed），
-    这就是要采集的真实结果，不绕过、不重试。恢复后标记文件内容不一致同样
-    记为恢复失败——提供方接口的约定是"恢复后的沙箱必须能继续执行命令与
-    传输"，文件丢了说明恢复不完整。无论成败都销毁沙箱。
+    这就是要采集的真实结果，不绕过、不重试。恢复后标记文件内容不一致或
+    读不回来同样记为恢复失败——提供方接口的约定是"恢复后的沙箱必须能继续
+    执行命令与传输"，文件丢了说明恢复不完整。
+
+    销毁放在 finally 里：无论样本成败、无论中途被键盘中断还是系统退出，都
+    要销毁实例。已暂停实例的到期自动销毁计时在暂停期间是挂起的，漏掉一次
+    销毁就会留下一个持续残留的实例。
     """
     t0 = time.perf_counter()
     sandbox_id: str | None = None
@@ -275,41 +299,36 @@ def _pause_resume_sample(
     resume_started: float | None = None
     marker_ok = False
     try:
-        handle = _create_for_case(provider, params, header, template)
-        create_ms = int((time.perf_counter() - t0) * 1000)
-        sandbox_id = handle.sandbox_id
-        ready_ms = _wait_until_ready(provider, handle, since=t0)
+        try:
+            handle = _create_for_case(provider, params, header, template)
+            sandbox_id = handle.sandbox_id
+            create_ms = _ms(t0)
+            ready_ms = _wait_until_ready(provider, handle, since=t0)
 
-        marker_path = f"/tmp/p04-marker-{index}"
-        marker_value = secrets.token_hex(16)
-        _write_marker(provider, handle, marker_path, marker_value)
-        if _read_marker(provider, handle, marker_path) != marker_value:
-            raise TrialError("标记文件写入后立即读回不一致（沙箱文件系统不可用）")
-        marker_ok = True
+            marker_path = f"/tmp/p04-marker-{index}"
+            marker_value = secrets.token_hex(16)
+            _write_marker(provider, handle, marker_path, marker_value)
+            if _read_marker(provider, handle, marker_path) != marker_value:
+                raise TrialError("标记文件写入后立即读回不一致（沙箱文件系统不可用）")
+            marker_ok = True
 
-        pause_started = time.perf_counter()
-        provider.pause(SandboxIdInput(sandbox_id=sandbox_id))
-        pause_ms = int((time.perf_counter() - pause_started) * 1000)
-        # 停留 5 秒让暂停真正生效；这 5 秒不在 resume_ms 的统计范围内。
-        time.sleep(PAUSE_HOLD_SECONDS)
+            pause_started = time.perf_counter()
+            provider.pause(SandboxIdInput(sandbox_id=sandbox_id))
+            pause_ms = _ms(pause_started)
+            # 停留 5 秒让暂停真正生效；这 5 秒不在 resume_ms 的统计范围内。
+            time.sleep(PAUSE_HOLD_SECONDS)
 
-        resume_started = time.perf_counter()
-        provider.resume(SandboxIdInput(sandbox_id=sandbox_id))
-        resume_ms = _wait_until_ready(provider, handle, since=resume_started)
-        duration_ms = resume_ms
-        file_survived = _read_marker(provider, handle, marker_path) == marker_value
-        if not file_survived:
-            error_type = "resume_failed"
-            error_message = "暂停恢复后标记文件内容不一致（恢复后的沙箱文件不可用）"
-            success = False
-    except Exception as exc:  # noqa: BLE001
-        _, message = safe_error(exc)
-        if error_type is None:
+            resume_started = time.perf_counter()
+            provider.resume(SandboxIdInput(sandbox_id=sandbox_id))
+            resume_ms = _wait_until_ready(provider, handle, since=resume_started)
+            duration_ms = resume_ms
+        except Exception as exc:  # noqa: BLE001
             # 按失败发生的位置给语义化的错误类型，方便报告里归因：还没建出
             # 沙箱 → create_failed；沙箱在但命令通道没就绪 → readiness_failed；
-            # 就绪了但标记文件写不进/读不回 → marker_failed；就绪且标记正常、
-            # 到暂停结束之间的失败 → pause_failed；其余（恢复阶段）→
-            # resume_failed。
+            # 就绪了但标记文件写不进/读不回（暂停之前）→ marker_failed；就绪
+            # 且标记正常、到暂停结束之间的失败 → pause_failed；其余（恢复
+            # 阶段）→ resume_failed。
+            _, message = safe_error(exc)
             if sandbox_id is None:
                 error_type = "create_failed"
             elif ready_ms is None:
@@ -320,13 +339,33 @@ def _pause_resume_sample(
                 error_type = "pause_failed"
             else:
                 error_type = "resume_failed"
-        error_message = message
-        success = False
-        if duration_ms is None:
+            error_message = message
+            success = False
             # 失败耗时：恢复阶段从 t1（发起恢复）起算，其余从 t0 起算——
             # 与成功样本的耗时统计定义保持同一段。
             since = resume_started if resume_started is not None else t0
-            duration_ms = int((time.perf_counter() - since) * 1000)
+            duration_ms = _ms(since)
+        else:
+            # 恢复后的标记文件核对单独处理：读命令抛错（文件不存在时开发包
+            # 对非零退出码抛异常、提供方还原成非零退出码后再由 _read_marker
+            # 报错）或读回来内容变了，都记"未保留"并判恢复失败——不能让这个
+            # 核对步骤的异常落到上面那个 except 里，否则 file_survived 会停在
+            # 空值，事后分不清"没核对"和"核对过但不一致"。
+            try:
+                file_survived = _read_marker(provider, handle, marker_path) == marker_value
+            except Exception as exc:  # noqa: BLE001
+                _, message = safe_error(exc)
+                error_type = "resume_failed"
+                error_message = f"暂停恢复后读取标记文件失败（{message}）"
+                file_survived = False
+                success = False
+            else:
+                if not file_survived:
+                    error_type = "resume_failed"
+                    error_message = "暂停恢复后标记文件内容不一致（恢复后的沙箱文件不可用）"
+                    success = False
+    finally:
+        _destroy_quietly(provider, sandbox_id)
     extra = ColdStartExtra(
         case=case,
         image_ref=template,
@@ -338,7 +377,7 @@ def _pause_resume_sample(
         resume_ms=resume_ms,
         file_survived=file_survived,
     )
-    sample = make_sample(
+    return make_sample(
         header,
         index,
         extra,
@@ -347,8 +386,6 @@ def _pause_resume_sample(
         error_type=error_type,
         error_message=error_message,
     )
-    _destroy_quietly(provider, sandbox_id)
-    return sample
 
 
 def run(

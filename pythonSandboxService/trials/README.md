@@ -13,7 +13,7 @@ AlphaFrog 现在用本地 Docker 沙箱（`pythonSandboxService`）执行用户�
 | 出口策略 | `egress` | 白名单域名可达率、名单外域名 / 数字 IP 直连 / 自定义解析的拦截率 |
 | 并发配额 | `concurrency` | 同地域同时突发创建 50 / 100 个沙箱的成功率与耗时 |
 
-**当前状态（2026-12-20 试验环境开通后更新）**：目录结构、命令行与安全守卫、原始记录和报告的数据模型、验收线常量、提供方抽象接口已经就位；提供方适配器（`providers/aliyun_agent_sandbox.py`）与冷启动、文件同步两个场景的真实采集已实现——创建/执行命令/查状态/销毁四个厂商调用已在测试机对真实服务实测通过，暂停/恢复/文件读写/签名链接的调用**待首次运行验证**；其余四个场景（cost / failure_recovery / egress / concurrency）仍是"待试验环境"占位。1/3 GiB 自定义镜像与对象存储桶就绪之前，`cold_create_no_cache` 与 `presigned_url` 通道不采集，报告对相应验收线如实判"无法判定"。代码里凡是没有核实的地方都标了 `待核实`，对应关系见第 9 节。
+**当前状态（2026-12-20 试验环境开通后更新）**：目录结构、命令行与安全守卫、原始记录和报告的数据模型、验收线常量、提供方抽象接口已经就位；提供方适配器（`providers/aliyun_agent_sandbox.py`）与冷启动、文件同步两个场景的真实采集已实现——创建/执行命令/查状态/销毁四个厂商调用由冒烟脚本在测试机对真实服务实测通过，暂停/恢复/文件读写三个调用由 2026-12-20 测试机小样本试跑（冷启动 6 次、文件同步 1 兆字节 2 轮，全部成功）实测通过，签名链接的调用等对象存储桶就绪后再实现；其余四个场景（cost / failure_recovery / egress / concurrency）仍是"待试验环境"占位。1/3 GiB 自定义镜像与对象存储桶就绪之前，`cold_create_no_cache` 与 `presigned_url` 通道不采集，报告对相应验收线如实判"无法判定"。代码里凡是没有核实的地方都标了 `待核实`，对应关系见第 9 节。
 
 ## 2. 目录隔离（已核实，不需要再验证）
 
@@ -32,7 +32,7 @@ AlphaFrog 现在用本地 Docker 沙箱（`pythonSandboxService`）执行用户�
 - **venv 必须建在仓库之外**，推荐位置：`/var/tmp/alphafrog-sandbox-trials/venv`。建在仓库里等于往构建上下文里塞几百兆垃圾。
 - **结果根目录通过环境变量 `AF_TRIAL_RESULTS_ROOT` 指定，必须在仓库之外**，推荐：`/var/tmp/alphafrog-sandbox-trials/results/`。命令行会在任何写盘之前校验：输出目录不在结果根目录内、或在任何 Git 工作树里、或目录已存在且**非空**，都会直接拒绝执行。非空即拒绝（不再只看 `report.json` / `*.jsonl`）是因为运行在测量阶段中断时目录里可能只有 `header.json`，对同一目录再跑一次会静默覆盖上一次的运行头记录。
 - **Nacos 缓存目录**（见第 5 节）也必须在仓库之外：默认落在结果根目录下的 `_cache/nacos`，可用 `AF_TRIAL_NACOS_CACHE_DIR` 显式指定，指定到仓库内会被拒绝。
-- 50 兆字节的文件同步测试样本也在**结果根目录内**生成，用完随目录留存，不进仓库。
+- 文件同步的测试数据（含 50 兆字节档）在**系统临时目录**（`tempfile.mkdtemp()`）里生成，每轮下载的目标文件也写在那里，采集结束后在 `finally` 中整目录删除；既不进仓库，也不进结果根目录，结果目录里只有原始记录与报告。
 - **不在生产机上跑（反向保护）**：命令行在任何写盘之前检查 `AF_ENV`、`APP_ENV`、`DEPLOY_ENV`、`ALPHAFROG_ENV`、`SPRING_PROFILES_ACTIVE`、`AF_TRIAL_PROVIDER_PROFILE` 六个环境变量，任一取值（不区分大小写）包含 `prod` 就拒绝执行（消息点名变量与取值）。它与提供方的正向检查（`AF_TRIAL_PROVIDER_PROFILE` 必须等于 `trial`）分工不同：正向证明"试验标记在"，反向证明"生产标识不在"，两层互相补位。
 - **沙箱必须直连（不止控制面）**：机器上若设了 `http_proxy` / `https_proxy`，命令行会检查 `no_proxy` / `NO_PROXY` 是否覆盖**整个** `sandbox.aliyuncs.com` 后缀，没覆盖就在写盘之前拒绝执行。原因有二：其一，走代理时请求从代理的出口地址出去，而试验钥匙的「来源地址允许名单」按机器公网地址配置，走代理会被拒（403 `source IP is not allowed by API key policy`）；其二，试验要连的不只是控制面接入点（`api.<地域>.sandbox.aliyuncs.com`），执行命令与传文件还要连数据面域名（`<地域>.sandbox.aliyuncs.com`）与实例子域名——`NO_PROXY` 里只写某个具体接入点（比后缀更具体的条目）不算覆盖，数据面请求仍会走代理。两种处理任选：清掉代理变量，或把 `.sandbox.aliyuncs.com` 加进 `NO_PROXY`。**大小写两种写法同时非空时**（例如机器原本带小写 `no_proxy=localhost,127.0.0.1`，操作者只补了大写 `NO_PROXY`），请求库按环境变量顺序只采用其中一个，所以每个非空的写法都必须包含沙箱域名后缀；前置检查对没覆盖的写法逐个点名拒绝。
 - **在测试机上跑真实测量（2026-12-20 起可用）**：除了上面的结果根目录与运行机地域，还要备齐五样——① 厂商钥匙放进环境变量 `E2B_API_KEY`（只放进进程环境，不写进任何文件或仓库；钥匙与地域绑定，当前地域 `cn-beijing`、可用模板 `ho5f4638c8aps8eddk8a`）；② `AF_TRIAL_PROVIDER_PROFILE=trial`（试验环境标记，缺了守卫直接拒绝）；③ `AF_TRIAL_RUNNER_REGION=cn-beijing`（运行机地域，报告要靠它解读耗时数字）；④ 代理：清掉 `http_proxy` / `https_proxy`，或把 `.sandbox.aliyuncs.com` 加进 `NO_PROXY`。提供方守卫还会用钥匙对该地域接入点做一次只读探测（GET `/sandboxes`，与 2026-12-20 冒烟脚本同形）：200 放行；401 说明钥匙与地域不匹配；403 说明本机公网地址不在钥匙的来源地址允许名单内（先按上一条处理代理）；⑤ `AF_TRIAL_SANDBOX_TEMPLATE=ho5f4638c8aps8eddk8a`：文件同步场景没有 `--image`，创建沙箱的模板从这个环境变量取（冷启动用 `--image`）。开发包对空模板会退回它自己的默认模板名 `base`，阿里云一侧没有这个名字，所以模板缺失时提供方在发任何请求之前就拒绝并点名这个变量。
@@ -168,7 +168,7 @@ python -m trials --provider aliyun_agent_sandbox --scenario cold_start \
 
 场景专属字段（`extra`，六个场景各自固定一套）：
 
-**冷启动 `ColdStartExtra`**：`case`（`warm_template_create` / `pause_resume` / `cold_create_no_cache`）、`image_ref`、`image_size_gib`（预热模板新建与暂停恢复两组记 `None`——它们不测镜像体积，报告按"体积未记录"归组，不会与 1/3 GiB 两档混淆）、`create_ms`、`ready_ms`、`sandbox_id`、`pause_ms` / `resume_ms` / `file_survived`（只有 `pause_resume` 组会填：暂停耗时、从发起恢复到恢复后第一条命令成功的耗时、暂停前写入的标记文件在恢复后是否还在；warm 组取默认值 `None`——不是"没测到"，是这组本来就不涉及暂停）。
+**冷启动 `ColdStartExtra`**：`case`（`warm_template_create` / `pause_resume` / `cold_create_no_cache`）、`image_ref`、`image_size_gib`（预热模板新建与暂停恢复两组记 `None`——它们不测镜像体积，报告按"体积未记录"归组，不会与 1/3 GiB 两档混淆）、`create_ms`、`ready_ms`、`sandbox_id`、`pause_ms` / `resume_ms` / `file_survived`（只有 `pause_resume` 组会填：暂停耗时、从发起恢复到恢复后第一条命令成功的耗时——不含随后核对标记文件的时间，暂停前写入的标记文件在恢复后是否还在且内容一致；标记文件读不回来或内容变了都记 `false` 并判恢复失败，不会停在空值；warm 组取默认值 `None`——不是"没测到"，是这组本来就不涉及暂停）。
 
 **成本 `CostExtra`**：`billing_seconds`、`public_unit_price`、`estimated_amount`（金额一律字符串，十进制语义）、`actual_bill_amount`、`paused_seconds`、`paused_saving_amount`、`bill_source`、`pause_mode`（`explicit_deep_pause` / `no_pause`）。
 
@@ -180,14 +180,14 @@ python -m trials --provider aliyun_agent_sandbox --scenario cold_start \
 
 **并发配额 `ConcurrencyExtra`**：`requested`、`succeeded`、`failed`、`quota_error_code`、`peak_created`。
 
-JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原样可读）、UTF-8。样本**逐条追加**：测量每产出一条样本就通过回调写一行 `samples.jsonl`（序号必须连续，错位当场拦截），运行中途被打断（退出码 3 或被杀）时已写入的行保留，便于事后核对跑到哪一步；测量返回的样本数与落盘条数不一致（测量实现漏了回调）时拒绝生成报告。
+JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原样可读）、UTF-8。样本**逐条追加**：测量每产出一条样本就通过回调写一行 `samples.jsonl`（序号必须连续，错位当场拦截；文件同步的上传记录在上传完成那一刻就写，不等下载结束），运行中途被打断（退出码 3 或被杀）时已写入的行保留，便于事后核对跑到哪一步；测量返回的样本数与落盘条数不一致（测量实现漏了回调）时拒绝生成报告。
 
 ## 7. 报告结构
 
 `report.json` 顶层：`report_version`、`generated_at`、`operator`、`provider`、`region`（沙箱所在地域）、`runner_region`（试验运行机所在地域，来自 `AF_TRIAL_RUNNER_REGION`，未声明记 `unknown`）、`runner_host`（运行机主机名）、`environment`（固定 `trial`）、`test_data`（含 `description`、`size_mib`、`sensitive` 固定 False）、`acceptance_lines`（13 条验收线全文）、`measurements`、`cross_cutting_checks`、`conclusion`。
 
 - **`measurements`**：每个场景一份汇总——样本数、成功/失败数、成功率、p50/p95（最近序位法，见 `raw_record.percentile` 的 docstring，保证可复现）、`acceptance_results`（逐条验收线的判定）、`sample_refs`、`extra_summary`（场景内分组概览）。零样本场景每条验收线都判“无法判定 / 无样本”。
-- **`extra_summary`（文件同步）**：按（体积, 通道）分组，每组如实给出 `sample_count` / `success_count` / `failure_count` / `error_type_counts` / `p95_ms`。50 兆字节档的判定只取**可行通道**（`presigned_url`，常量 `LARGE_FILE_VIABLE_TRANSFER_MODES`）——原生文件接口对单次传输有体积上限（暂按 32 兆字节估计，真实上限待试验实测，见待核实清单），50 兆字节走原生接口本来就会全部失败，混算会把总成功率拖到 50%、把「签名链接通道完全可用」误判成不达标；原生接口在该档的样本不参与判定、只留在附加汇总里，判定通过时的说明文字会写出原生接口的样本数、成功数与失败类型分布，并指向附加汇总。1 兆字节档两条通道都可行，维持合并判定。往返一致率按 **（通道, 轮次）** 配对：两条通道的轮次序号各自从 1 开始，只按轮次配对会互相覆盖。配对时同一（通道, 轮次, 方向）出现重复记录、或某轮只有单方向记录，判「无法判定」并写明重复或残缺的数量；含失败记录的轮次由成功率那条验收线约束，不计入一致率的分母；上传与下载都成功的轮次，两边的 sha256 必须非空且完全相等，缺一边判「无法判定」。成功率达标之后，成功样本里只要有缺有效耗时（为空或非正数）的，第 95 百分位判「无法判定」，不丢掉该样本硬算。文字版报告的场景抬头会说明「抬头的样本数与成功率是全部原始样本的统计，合格判定按各验收标准适用的分组或通道计算」，并把附加汇总渲染成表。
+- **`extra_summary`（文件同步）**：按（体积, 通道）分组，每组如实给出 `sample_count` / `success_count` / `failure_count` / `error_type_counts` / `p95_ms`。50 兆字节档的判定只取**可行通道**（`presigned_url`，常量 `LARGE_FILE_VIABLE_TRANSFER_MODES`）——原生文件接口对单次传输有体积上限（暂按 32 兆字节估计，真实上限待试验实测，见待核实清单），50 兆字节走原生接口本来就会全部失败，混算会把总成功率拖到 50%、把「签名链接通道完全可用」误判成不达标；原生接口在该档的样本不参与判定、只留在附加汇总里，判定通过时的说明文字会写出原生接口的样本数、成功数与失败类型分布，并指向附加汇总。1 兆字节档两条通道都可行，维持合并判定。往返一致率按 **（通道, 轮次）** 配对：两条通道的轮次序号各自从 1 开始，只按轮次配对会互相覆盖。配对时同一（通道, 轮次, 方向）出现重复记录、或某轮只有单方向记录，判「无法判定」并写明重复或残缺的数量；**内容损坏的轮次不豁免**：任一侧记了 `size_mismatch`、或上传与下载两侧 sha256 都有却不相等，这一轮直接判一致率不达标，不因它同时算失败轮次而排除出分母（否则轮数放大后会出现成功率 199/200 仍过 99%、一致率只看剩下 99 轮算出 100%，把真正的数据损坏误判成通过）；其余含失败记录的轮次（传输失败、沙箱没建出来）由成功率那条验收线约束，不计入一致率的分母；上传与下载都成功的轮次，两边的 sha256 必须非空且完全相等，缺一边判「无法判定」。成功率达标之后，成功样本里只要有缺有效耗时（为空或非正数）的，第 95 百分位判「无法判定」，不丢掉该样本硬算。文字版报告的场景抬头会说明「抬头的样本数与成功率是全部原始样本的统计，合格判定按各验收标准适用的分组或通道计算」，并把附加汇总渲染成表。
 - **冷启动的失败处理**：预热模板新建与暂停后恢复两条线按固定顺序判定。第一步看失败数：失败数大于「总样本数减第 95 百分位名次」时，第 95 百分位必然落在失败样本上，判不达标（原因写明共 n 次、失败 m 次）——只拿成功样本算分位会把「30 次失败 29 次」误判成达标。第二步看成功样本的耗时完整性：失败数不越线时，成功样本里只要有缺有效耗时（为空或非正数）的，判「无法判定」并写明条数，既不丢掉它硬算，也不说成「落在失败样本上」。第三步才拿全部成功样本的耗时算第 95 百分位（最近秩法）与阈值比较。无缓存首次新建必须 1 GiB 与 3 GiB 两档样本齐备（缺任一档判「无法判定」），齐备后先查每档成功率（整档全部失败判不达标），再查成功样本的耗时完整性，最后查分位。文件同步、失败恢复、并发配额在成功率通过后同样检查成功样本的耗时完整性。
 - **`acceptance_results`**：每条含 `key`、`metric`、`threshold`、`passed`（三态：`true` 达标 / `false` 不达标 / `null` 无法判定）、`blocking_reason`、`retest_conditions`。不达标或无法判定时，`blocking_reason` 必须引用实测值和阈值（例如“实测 6200 毫秒，高于阈值 1500 毫秒”）。阈值数值一律从 `acceptance.py` 的中文阈值文本现场解析，报告模块不复制任何数字。
 - **`cross_cutting_checks`**：四个跨场景核查项——`billing_while_waiting`（等待时段仍计费，成本试验里对照）、`no_direct_db_access`（远程沙箱连不到本机数据库：数据经只读临时签名链接拉取、产物经只写临时签名链接回传）、`no_secrets_in_sandbox_env`（平台密钥与数据库口令不进沙箱环境变量）、`presigned_url_revocability`（临时签名链接能否提前作废：改用临时访问凭据签发后再吊销凭据，未到期链接是否立刻失效；这是试验阶段专项核实点，不作既定前提）。骨架阶段 `result` 全为 `null`（待核实）。
@@ -207,9 +207,9 @@ JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原
 | --- | --- | --- | --- |
 | 1 | `measure_file_sync.py` / `report.py` | 沙箱**原生文件接口的单次传输体积上限**：暂按 32 兆字节估计（据此 50 兆字节档只按可行通道 presigned_url 判定，原生接口样本只入附加汇总），真实上限值要等试验环境实测后回填 | capri-codex-m5 |
 | 2 | `trial_params.py`（Nacos 拉取） | 试验环境 Nacos 是否改过端口（默认按 8848 拼）、是否要求 https | 试验环境 |
-| 3 | `providers/base.py` 全部抽象方法 | 开发包真实方法名已按官方文档指定的 `e2b==2.31.0` 核对（2026-12-20，本机临时环境装包后用 `inspect` 读签名，未调用任何厂商接口）：创建 `Sandbox.create(template, timeout, allow_internet_access=True, network=SandboxNetworkOpts(allow_out, deny_out, rules, …), lifecycle=SandboxLifecycle(on_timeout='pause'\|'kill'))`，执行 `sbx.commands.run(cmd)` 返回 `CommandResult(stdout, stderr, exit_code, error)`，文件 `sbx.files` 与 `sbx.upload_url` / `sbx.download_url`，暂停 `sbx.pause(keep_memory=True)`，重连 `Sandbox.connect`，销毁 `sbx.kill()`，状态 `sbx.is_running()` / `sbx.get_info()`（`SandboxInfo` 含 `state`、`started_at`、`end_at`、`allow_internet_access`）。每个方法的说明里都写了对应关系。**2026-12-20 进展**：创建 / 执行命令 / 查状态 / 销毁四个调用已在测试机对真实服务实测通过（冒烟脚本：创建约 480~520 毫秒、执行约 100 毫秒）；暂停、重连恢复、文件读写（`files.write` / `files.read`）、签名链接（`upload_url` / `download_url`）已按核对过的签名实现进适配器，**待首次运行验证**。**仍待核实**：暂停是否真的休眠不计费、签名链接有效期上限与能否提前作废、执行超时的真实语义、状态枚举取值、`image_ref=None`（账号默认模板，文件同步在用）在阿里云侧的行为 | capri-codex-m5 |
+| 3 | `providers/base.py` 全部抽象方法 | 开发包真实方法名已按官方文档指定的 `e2b==2.31.0` 核对（2026-12-20，本机临时环境装包后用 `inspect` 读签名，未调用任何厂商接口）：创建 `Sandbox.create(template, timeout, allow_internet_access=True, network=SandboxNetworkOpts(allow_out, deny_out, rules, …), lifecycle=SandboxLifecycle(on_timeout='pause'\|'kill'))`，执行 `sbx.commands.run(cmd)` 返回 `CommandResult(stdout, stderr, exit_code, error)`，文件 `sbx.files` 与 `sbx.upload_url` / `sbx.download_url`，暂停 `sbx.pause(keep_memory=True)`，重连 `Sandbox.connect`，销毁 `sbx.kill()`，状态 `sbx.is_running()` / `sbx.get_info()`（`SandboxInfo` 含 `state`、`started_at`、`end_at`、`allow_internet_access`）。每个方法的说明里都写了对应关系。**2026-12-20 进展**：创建 / 执行命令 / 查状态 / 销毁四个调用已在测试机对真实服务实测通过（冒烟脚本：创建约 480~520 毫秒、执行约 100 毫秒）；暂停、重连恢复、文件读写（`files.write` / `files.read`）已按核对过的签名实现进适配器，并由 2026-12-20 测试机小样本试跑实测通过（暂停调用本身每次 14 到 15 秒、恢复 807 到 956 毫秒、1 兆字节上传 110 毫秒 / 下载 58 到 75 毫秒）；签名链接（`upload_url` / `download_url`）等对象存储桶就绪后再实现。对照 2.31.0 源码核实的三个事实已落进适配器：命令非零退出码时开发包抛 `CommandExitException` 而不是返回结果，`exec()` 把它还原成带退出码的执行结果；重连不传 `timeout` 会把存活上限重置成默认 300 秒，每次 `connect` 都显式传回实例的存活上限；厂商异常包装成 `TrialError` 时用 `from None`，不把原始异常对象挂在 `__cause__` 上。**仍待核实**：暂停是否真的休眠不计费、暂停 14 到 15 秒对「暂停省钱」这笔账的影响（成本试验核对）、签名链接有效期上限与能否提前作废、执行超时的真实语义、状态枚举取值 | capri-codex-m5 |
 | 4 | `providers/aliyun_agent_sandbox.py::assert_trial_environment` | 接入形状已核实（官方文档 + 2026-12-20 只读请求）：接入点按地域分 `https://api.<地域>.sandbox.aliyuncs.com`，沙箱域名 `<地域>.sandbox.aliyuncs.com`，开发包用 `api_url` / `domain` / `api_key` 三个参数（或环境变量 `E2B_API_URL` / `E2B_DOMAIN` / `E2B_API_KEY`）；钥匙与地域绑定（拿去请求别的地域回 401 `api key is invalid`）；钥匙可配来源 IP 允许名单（不在名单内回 403 `source IP is not allowed by API key policy`）。**2026-12-20 进展**：真实校验已实现——试验标记与钥匙缺失/为空先拦；再用钥匙对该地域接入点做一次只读探测（GET `/sandboxes`，与冒烟脚本同形）：200 放行，401 判“钥匙与地域不匹配”，403 判“本机地址不在来源地址允许名单”并提示绕过代理。**仍待核实**：401/403 的中文结论是按当日冒烟实测的两种响应写的，服务端语义若变化再回填；钥匙在试验允许列表的核对以服务端为准 | capri-codex-m5 / 试验环境 |
-| 5 | `providers/aliyun_agent_sandbox.py::pause` | 开发包有 `sbx.pause(keep_memory=True)` 和 `sbx.beta_pause`（都返回 bool），所以“显式暂停”在接口层是有方法可调的。**2026-12-20 进展**：适配器已按 `pause(keep_memory=True)` 实现，冷启动 `pause_resume` 场景会真的调用它并计时，调用本身**待首次运行验证**。**仍待核实**：阿里云这一侧暂停后是否真的不计费、恢复要多久——决定成本试验能不能跑 | capri-codex-m5 |
+| 5 | `providers/aliyun_agent_sandbox.py::pause` | 开发包有 `sbx.pause(keep_memory=True)` 和 `sbx.beta_pause`（都返回 bool），所以“显式暂停”在接口层是有方法可调的。**2026-12-20 进展**：适配器已按 `pause(keep_memory=True)` 实现，冷启动 `pause_resume` 场景会真的调用它并计时。2026-12-20 测试机小样本实测：调用成功，但每次 14 到 15 秒才返回（三次 15227 / 14241 / 14156 毫秒），恢复 807 到 956 毫秒、标记文件全部保留。**仍待核实**：阿里云这一侧暂停后是否真的不计费，以及暂停本身的 14 到 15 秒能不能被省下的钱抵掉——成本试验专门核对 | capri-codex-m5 |
 | 6 | `measure_cold_start.py` | 1 GiB / 3 GiB 两档自定义镜像由试验环境构建并推送，`image_ref` 当前是占位。**2026-12-20 进展**：预热模板 `ho5f4638c8aps8eddk8a` 已就绪，冷启动采集只跑 `warm_template_create` 与 `pause_resume` 两 case；`cold_create_no_cache` 因两档镜像未就绪不采集、报告判“无法判定”，镜像就绪后放开 | 试验环境 |
 | 7 | `measure_cold_start.py`（镜像档位注释） | 实际镜像体积与目标档位（1/3 GiB）的偏差要在测量时核实并回填 `image_size_gib` | 试验环境 |
 | 8 | `measure_failure_recovery.py` | 失败恢复每组轮数暂定 10，是否要进 `sandbox-trial.json` 成为第六项参数，待确认 | Cindy |
@@ -219,8 +219,8 @@ JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原
 | 12 | `report.py`（成本判定） | 真实账单从厂商账单导出后导入，才能判定成本三条验收线；导入方式与账单字段映射待定 | 试验环境 |
 | 13 | `report.py::build_report` | 海外沙箱可行性结论本版未覆盖，待试验环境就绪后另行测量 | Cindy |
 | 14 | `providers/registry.py` | 是否增加第二家提供方作对照（当前只登记 aliyun_agent_sandbox） | capri-codex-m5 |
-| 15 | `measure_file_sync.py` | **2026-12-20 进展**：`native_api` 通道（沙箱原生文件接口 `files.write` / `files.read`）已实现，1 兆字节档今日可采；`presigned_url` 通道因对象存储桶未就绪**今日不采集**，50 兆字节档判“没有可行通道的样本，无法判定”，桶就绪后放开 `run()` 里的跳过条件即可补测。文件传输的调用本身（含 300 秒传输超时常量 `TRANSFER_REQUEST_TIMEOUT_SECONDS`）**待首次运行验证** | capri-codex-m5 |
-| 16 | `providers/aliyun_agent_sandbox.py::create`（模板解析） | 文件同步场景没有 `--image` 选项：创建沙箱时 `image_ref=None`，提供方从环境变量 `AF_TRIAL_SANDBOX_TEMPLATE` 取模板（测试机填当前可用的预热模板）。已核实：开发包 `e2b==2.31.0` 对 `template=None` 会退回它自己的默认模板名 `base`（`Sandbox.default_template`），阿里云一侧没有这个名字，所以两者都空时提供方在发请求之前直接报错、不让空模板落到开发包。**待首次运行验证**：用预热模板做文件传输的实际表现 | capri-codex-m5 |
+| 15 | `measure_file_sync.py` | **2026-12-20 进展**：`native_api` 通道（沙箱原生文件接口 `files.write` / `files.read`）已实现，1 兆字节档今日可采；`presigned_url` 通道因对象存储桶未就绪**今日不采集**，50 兆字节档判“没有可行通道的样本，无法判定”，桶就绪后放开 `run()` 里的跳过条件即可补测。1 兆字节档的调用已由 2026-12-20 测试机小样本试跑实测通过（上传 110 毫秒、下载 58 到 75 毫秒，字节数与 sha256 全部一致）；300 秒传输超时常量 `TRANSFER_REQUEST_TIMEOUT_SECONDS` 在 1 兆字节档未触发，**待 50 兆字节档验证** | capri-codex-m5 |
+| 16 | `providers/aliyun_agent_sandbox.py::create`（模板解析） | 文件同步场景没有 `--image` 选项：创建沙箱时 `image_ref=None`，提供方从环境变量 `AF_TRIAL_SANDBOX_TEMPLATE` 取模板（测试机填当前可用的预热模板）。已核实：开发包 `e2b==2.31.0` 对 `template=None` 会退回它自己的默认模板名 `base`（`Sandbox.default_template`），阿里云一侧没有这个名字，所以两者都空时提供方在发请求之前直接报错、不让空模板落到开发包。2026-12-20 测试机小样本试跑已验证：用预热模板做 1 兆字节文件传输正常；显式传入只有空白的 `image_ref` 会被拒绝、不悄悄退回环境变量 | capri-codex-m5 |
 
 ## 10. 如何运行测试
 
@@ -230,7 +230,7 @@ JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原
 conda run -n af-sandbox-scratch python -m pytest -o 'python_files=check_*.py' pythonSandboxService/trials/tests -q
 ```
 
-（在仓库根目录执行；通配符要加单引号，否则 zsh 会先把它展开成文件名；该环境为 Python 3.13.18 + pytest 9.2.0，205 项全部通过；Python 3.10.22 下同样 205 项全部通过。）
+（在仓库根目录执行；通配符要加单引号，否则 zsh 会先把它展开成文件名；该环境为 Python 3.13.18 + pytest 9.2.0，233 项全部通过；Python 3.10.22 下同样 233 项全部通过。其中 28 项是执行阶段第一批独立复核后补的：命令非零退出码还原成结果、输出脱敏、八个动作的厂商异常都不保留原始异常对象、重连显式传存活上限、空白镜像引用拒绝、就绪轮询对瞬时错误重试、恢复后标记文件读不回来记未保留、暂停恢复被中断仍销毁、文件同步上传记录先于下载落盘、内容损坏轮次不豁免一致率、模板环境变量检查先于读配置与探测，以及一条带敏感字样的假错误走完真实命令行后所有落盘内容只有星号的端到端检查。）
 
 验证试验代码不会混进服务测试的收集检查（只收集、不执行；输出里不应出现任何 `trials/` 下的条目，服务自己 `tests/` 的收集报错与本目录无关）：
 

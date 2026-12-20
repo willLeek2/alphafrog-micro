@@ -3,17 +3,20 @@
 执行顺序刻意安排成"先守卫、后写盘"：
 
 1. 解析命令行参数（必填项、取值范围由 argparse 拦）；
-2. 跨字段规则校验（哪些选项只配哪些场景用）；
+2. 跨字段规则校验（哪些选项只配哪些场景用；--image 去首尾空白）；
 3. --confirm-trial-only 确认标记；
 4. 反向守卫：任何环境变量带生产标识（AF_ENV/APP_ENV/… 含 prod）就拒绝；
 5. "沙箱必须直连"的代理检查；
-6. 输出目录守卫（必须在 AF_TRIAL_RESULTS_ROOT 内、不在代码仓库里、非空即拒绝）；
-7. 读试验参数（内置默认值或 Nacos 一次只读拉取）；配置里的未知键警告会写进
+6. 沙箱模板检查：冷启动以外的场景模板来自环境变量 AF_TRIAL_SANDBOX_TEMPLATE，
+   缺了在读配置与远端探测之前拒绝；
+7. 输出目录守卫（必须在 AF_TRIAL_RESULTS_ROOT 内、不在代码仓库里、非空即拒绝）；
+8. 读试验参数（内置默认值或 Nacos 一次只读拉取）；配置里的未知键警告会写进
    运行头部，并在标准错误输出一行 {"warnings": [...]}（无警告时不输出）；
    小样本试跑选项 --sample-count / --rounds 在这一步之后覆盖对应参数，
    覆盖记录写进运行头部 param_overrides；
-8. 取提供方并做试验环境校验（提供方拿到命令行 --region：接入点按地域分、
-   钥匙与地域绑定，守卫与真实操作都按同一地域拼接入点）；
+9. 取提供方并做试验环境校验（提供方拿到命令行 --region：接入点按地域分、
+   钥匙与地域绑定，守卫与真实操作都按同一地域拼接入点；还拿到实例存活上限，
+   重连时原样传回开发包）；
 9. 以上全部通过后才建目录、写 header.json，然后跑测量、逐条落盘样本、
    生成报告、打印一行汇总 JSON。
 
@@ -136,6 +139,9 @@ def _validate_scenario_options(args: argparse.Namespace) -> None:
     的关系；在这里抛 TrialError 才能保证 stderr 输出统一的 {"error": ...}。
     """
     if args.scenario == "cold_start":
+        # --image 先去首尾空白：纯空白等同于没给，不能让它绕过必填检查后
+        # 要么建出整批失败样本、要么悄悄退回环境变量里的模板。
+        args.image = (args.image or "").strip()
         if not args.image:
             raise TrialError("场景 cold_start 必须提供 --image（自定义镜像引用）")
     elif args.image is not None:
@@ -216,6 +222,17 @@ def main(argv: list[str] | None = None) -> int:
         assert_not_production_environment()
         # 代理检查也在写盘之前：走代理会被钥匙的来源地址允许名单拒绝，没必要先建目录。
         assert_sandbox_reached_directly()
+        # 冷启动以外的场景不接受 --image，创建沙箱的模板来自环境变量
+        # AF_TRIAL_SANDBOX_TEMPLATE；缺了就在读配置与远端探测之前拦下——否则
+        # 每一轮创建都会失败，白白产生一整轮失败样本（开发包对空模板会退回
+        # 默认名 base，阿里云一侧没有这个模板），而且缺模板时先去拉配置、探测
+        # 接入点都是白做。
+        sandbox_template = os.environ.get("AF_TRIAL_SANDBOX_TEMPLATE", "").strip() or None
+        if args.scenario != "cold_start" and not sandbox_template:
+            raise TrialError(
+                f"场景 {args.scenario} 不接受 --image，创建沙箱的模板来自环境变量 "
+                "AF_TRIAL_SANDBOX_TEMPLATE，当前未设置（填试验环境当前可用的预热模板）"
+            )
         # 守卫必须在任何写盘动作之前：resolve_output_dir 只校验不创建。
         output_dir = resolve_output_dir(args.output_dir)
         params, param_warnings = load_trial_params()
@@ -226,18 +243,15 @@ def main(argv: list[str] | None = None) -> int:
         # 并随运行头部落盘，事后才能说清"这次运行忽略了哪些配置项"。
         if param_warnings:
             _emit_stderr({"warnings": param_warnings})
-        provider = providers_registry.get_provider(args.provider, region=args.region)
+        # 提供方拿到命令行 --region（接入点按地域分、钥匙与地域绑定）和试验
+        # 参数里的实例存活上限：重连（含恢复暂停实例）时要把上限原样传回开发包，
+        # 否则开发包会把它重置成默认的 300 秒。
+        provider = providers_registry.get_provider(
+            args.provider,
+            region=args.region,
+            default_timeout_seconds=params.max_instance_ttl_seconds,
+        )
         provider.assert_trial_environment()
-        # 冷启动以外的场景不接受 --image，创建沙箱的模板来自环境变量
-        # AF_TRIAL_SANDBOX_TEMPLATE；缺了就在任何写盘之前拦下——否则每一轮
-        # 创建都会失败，白白产生一整轮失败样本（开发包对空模板会退回默认名
-        # base，阿里云一侧没有这个模板）。
-        sandbox_template = os.environ.get("AF_TRIAL_SANDBOX_TEMPLATE", "").strip() or None
-        if args.scenario != "cold_start" and not sandbox_template:
-            raise TrialError(
-                f"场景 {args.scenario} 不接受 --image，创建沙箱的模板来自环境变量 "
-                "AF_TRIAL_SANDBOX_TEMPLATE，当前未设置（填试验环境当前可用的预热模板）"
-            )
 
         # 执行人来自环境变量 AF_TRIAL_OPERATOR（试验操作者的标识），刻意不设
         # 命令行选项，避免脚本里硬编码人名。

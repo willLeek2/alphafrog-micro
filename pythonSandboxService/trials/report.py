@@ -409,8 +409,13 @@ def _roundtrip_verdict(line: AcceptanceLine, members: list[RawSample]) -> Verdic
     规则：
     - 同一（通道, 轮次, 方向）出现多条记录，或某一轮只有单方向记录（无论成败），
       说明往返样本重复或残缺，直接判无法判定并点名；
-    - 含失败记录的轮次不进入比对，它们的失败已由成功率 ≥ 99% 约束，再算进
-      一致率就等于把 99% 的标准架空成 100%；
+    - 内容损坏不豁免：任一侧记了 size_mismatch，或上传与下载两侧 sha256 都有
+      却不相等，这一轮就是往返内容不一致，直接判不达标——不能因为这一轮
+      同时也算"失败轮次"就把它排除出一致率的分母。否则轮数放大后会出现
+      "成功率 199/200 仍过 99%、一致率只看剩下 99 轮算出 100%"，把真正的
+      数据损坏误判成通过；
+    - 其余含失败记录的轮次（传输失败、沙箱没建出来）不进入比对，它们的失败
+      已由成功率 ≥ 99% 约束，再算进一致率就等于把 99% 的标准架空成 100%；
     - 上传与下载都成功的轮次，双边 sha256 必须非空且完全相等，缺 sha256 判
       无法判定，任一轮不一致判不达标（一致率要求 100%）。
     """
@@ -436,6 +441,26 @@ def _roundtrip_verdict(line: AcceptanceLine, members: list[RawSample]) -> Verdic
         shown = "、".join(f"通道 {m} 第 {r} 轮" for m, r in one_sided[:5])
         return _no_data_verdict(
             line, f"往返样本残缺：{len(one_sided)} 轮只有单方向记录、没有对向记录（{shown}），无法核验往返校验一致率"
+        )
+
+    corrupt_rounds: list[tuple[str, int]] = []
+    for key in sorted(rounds):
+        upload, download = rounds[key]["upload"], rounds[key]["download"]
+        upload_sha = _extra(upload).get("sha256")
+        download_sha = _extra(download).get("sha256")
+        if (
+            upload.error_type == "size_mismatch"
+            or download.error_type == "size_mismatch"
+            or (upload_sha and download_sha and upload_sha != download_sha)
+        ):
+            corrupt_rounds.append(key)
+    if corrupt_rounds:
+        shown = "、".join(f"通道 {m} 第 {r} 轮" for m, r in corrupt_rounds[:5])
+        return _fail_verdict(
+            line,
+            f"{len(corrupt_rounds)} 轮往返内容不一致（上传与下载的字节数或 sha256 对不上：{shown}），"
+            "往返校验一致率不达标；内容损坏的轮次不因同时记为失败而豁免出比对",
+            "排查不一致轮次的上传/下载 sha256 差异后复测 50 兆字节档",
         )
 
     failed_rounds = [key for key, pair in rounds.items() if not (pair["upload"].success and pair["download"].success)]

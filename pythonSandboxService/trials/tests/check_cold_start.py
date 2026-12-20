@@ -77,6 +77,11 @@ class FakeProvider:
         behavior = self.script.get("exec")
         if isinstance(behavior, Exception):
             raise behavior
+        remaining = int(self.script.get("exec_raises_first", 0))
+        if remaining:
+            # 模拟"命令通道还没起来，执行调用本身抛错"：前 N 次抛，之后正常。
+            self.script["exec_raises_first"] = remaining - 1
+            raise TrialError("在沙箱执行命令失败（ConnectionError）：连接被拒绝")
         exit_code = int(self.script.get("exec_exit_code", 0))
         stdout = ""
         command = spec.command
@@ -109,7 +114,7 @@ class FakeProvider:
     def pause(self, spec: SandboxIdInput) -> None:
         self.calls.append(("pause", spec.sandbox_id))
         behavior = self.script.get("pause")
-        if isinstance(behavior, Exception):
+        if isinstance(behavior, BaseException):
             raise behavior
         self._paused = True
         if self.script.get("pause_clears_files"):
@@ -155,7 +160,7 @@ def test_warm_template_create_samples_shape_and_duration_semantics():
         assert sample.extra["case"] == "warm_template_create"
         assert sample.extra["image_ref"] == TEMPLATE
         assert sample.extra["image_size_gib"] is None  # 与 1/3 GiB 档互不混淆
-        assert sample.extra["create_ms"] is not None
+        assert sample.extra["create_ms"] >= 1  # 成功耗时至少记 1 毫秒，不会被报告当成缺耗时
         assert sample.extra["ready_ms"] >= sample.extra["create_ms"]
         assert sample.extra["sandbox_id"] == f"sbx-{index}"
         assert sample.extra["pause_ms"] is None  # 这组不涉及暂停
@@ -370,3 +375,74 @@ def test_on_sample_called_once_per_sample_in_order():
     )
     assert [s.sample_index for s in seen] == [1, 2, 3, 4]
     assert all(a is b for a, b in zip(seen, samples))
+
+
+def test_readiness_polling_continues_when_exec_raises_transient_error():
+    # 命令通道没起来时，执行调用本身会抛错（连接被拒、超时）：前两次探测抛错、
+    # 第三次成功——样本成功，就绪耗时从 t0 起算，探测共三次（不是第一次就放弃）。
+    provider = FakeProvider(script={"exec_raises_first": 2})
+    samples = run(
+        _header(),
+        provider,
+        dataclasses.replace(DEFAULT_TRIAL_PARAMS, cold_start_sample_count=1),
+        _plan(cases=("warm_template_create",)),
+    )
+    sample = samples[0]
+    assert sample.success is True
+    assert sample.duration_ms == sample.extra["ready_ms"]
+    assert sample.extra["ready_ms"] >= 1
+    assert len([call for call in provider.calls if call[0] == "exec"]) == 3
+    assert provider.destroyed == ["sbx-1"]
+
+
+def test_readiness_failure_reports_last_probe_error():
+    # 每次探测都抛错：用满探测次数后才判失败，消息带最后一次的错误（已脱敏），
+    # 而不是把第一次的异常直接当成样本结果。
+    provider = FakeProvider(script={"exec": TrialError("执行命令失败（CommandExitException）：命令退出码 127")})
+    samples = run(
+        _header(),
+        provider,
+        dataclasses.replace(DEFAULT_TRIAL_PARAMS, cold_start_sample_count=1),
+        _plan(cases=("warm_template_create",)),
+    )
+    sample = samples[0]
+    assert sample.success is False
+    assert sample.error_type == "readiness_failed"
+    assert "最后一次" in sample.error_message and "127" in sample.error_message
+    assert len([call for call in provider.calls if call[0] == "exec"]) == measure_cold_start.READYNESS_MAX_ATTEMPTS
+    assert provider.destroyed == ["sbx-1"]
+
+
+def test_marker_missing_after_resume_is_recorded_as_not_survived():
+    # 恢复后标记文件不在了：读命令以非零退出码结束 → _read_marker 报错。这一轮
+    # 要记 file_survived=False（核对过、未保留）并判恢复失败，不能停在空值——
+    # 否则事后分不清"没核对"和"核对过但不一致"。
+    provider = FakeProvider(script={"pause_clears_files": True})
+    samples = run(
+        _header(),
+        provider,
+        dataclasses.replace(DEFAULT_TRIAL_PARAMS, cold_start_sample_count=1),
+        _plan(cases=("pause_resume",)),
+    )
+    sample = samples[0]
+    assert sample.success is False
+    assert sample.error_type == "resume_failed"
+    assert "读取标记文件失败" in sample.error_message
+    assert sample.extra["file_survived"] is False
+    assert sample.extra["resume_ms"] is not None  # 恢复本身完成了，核对才发现文件没了
+    assert provider.destroyed == ["sbx-1"]
+
+
+def test_pause_resume_destroys_sandbox_even_when_interrupted():
+    # 暂停之后被键盘中断（KeyboardInterrupt 不是 Exception 的子类，不会被记成
+    # 样本）：finally 里的销毁仍要执行——已暂停实例的到期自动销毁计时是挂起
+    # 的，漏一次销毁就留下一个持续残留的实例。
+    provider = FakeProvider(script={"pause": KeyboardInterrupt("模拟暂停阶段被中断")})
+    with pytest.raises(KeyboardInterrupt):
+        run(
+            _header(),
+            provider,
+            dataclasses.replace(DEFAULT_TRIAL_PARAMS, cold_start_sample_count=1),
+            _plan(cases=("pause_resume",)),
+        )
+    assert provider.destroyed == ["sbx-1"]

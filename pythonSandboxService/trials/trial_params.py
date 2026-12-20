@@ -340,9 +340,10 @@ def load_trial_params() -> tuple[TrialParams, list[str]]:
     except TrialError:
         raise
     except Exception as exc:  # noqa: BLE001 - 必须吞掉 SDK 异常原文
-        # 只记类型不记内容：SDK 异常文本可能携带地址与凭据，不得进入日志或消息。
+        # 只记类型不记内容：SDK 异常文本可能携带地址与凭据，不得进入日志或消息；
+        # from None 同理——不把原始异常对象挂在 __cause__ 上，外部打印堆栈时才不会带出。
         _suppressed_type = type(exc).__name__
-        raise TrialError("读取试验配置失败（见部署配置）") from exc
+        raise TrialError("读取试验配置失败（见部署配置）") from None
 
     if not isinstance(raw, str) or not raw.strip():
         # Nacos 上没有这份配置或内容为空时 SDK 通常返回 None，同样按失败处理。

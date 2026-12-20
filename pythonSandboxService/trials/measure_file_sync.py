@@ -29,7 +29,8 @@
 并说清楚缺什么。
 
 样本逐条回调：run() 每产出一条样本就调用一次 on_sample（命令行用它逐条追加
-写盘），运行中途被打断时已产出的样本不会丢。
+写盘）——上传记录在上传完成那一刻就回调、不等下载结束（下载最慢可能等
+300 秒），运行中途被打断时已产出的样本不会丢。
 """
 
 from __future__ import annotations
@@ -144,6 +145,15 @@ def _destroy_quietly(provider: SandboxProvider, sandbox_id: str | None) -> None:
         pass
 
 
+def _elapsed_ms(started: float) -> int:
+    """从 started（time.monotonic）起经过的毫秒数，至少记 1 毫秒。
+
+    极快的失败按整毫秒截断会得到 0，报告会把 0 毫秒当成"缺少有效耗时"；
+    实际发生的操作不可能没有耗时，统一至少记 1。
+    """
+    return max(1, int((time.monotonic() - started) * 1000))
+
+
 def _extra(direction: str, size_mib: int, size_bytes, mode: str, round_index: int,
            started_at, finished_at, sha256) -> FileSyncExtra:
     """组装一条传输的场景专属字段（access_mode 与方向一一对应）。"""
@@ -228,9 +238,7 @@ def _transfer_sample(
     except Exception as exc:  # noqa: BLE001
         _, message = safe_error(exc)
         finished_at = utc_now_iso()
-        duration_ms = duration_ms if duration_ms is not None else int(
-            (time.monotonic() - started) * 1000
-        )
+        duration_ms = duration_ms if duration_ms is not None else _elapsed_ms(started)
         return make_sample(
             header,
             index,
@@ -256,10 +264,17 @@ def run(
     沙箱失败时该轮两个方向各落一条失败样本（error_type=sandbox_create_failed），
     继续下一轮——轮次是配对与统计的基本单位，跳轮会让事后对不上账。
 
-    on_sample 给了就每产出一条样本调用一次（先上传、后下载），命令行用它逐条
-    写盘；返回值仍是完整的样本列表，两者内容一致。
+    on_sample 给了就每产出一条样本调用一次——上传记录在上传完成时立刻回调，
+    不等下载结束（下载最慢可能等 300 秒）；返回值仍是完整的样本列表，与回调
+    过的样本内容、顺序一致。
     """
     samples: list[RawSample] = []
+
+    def _emit(sample: RawSample) -> None:
+        samples.append(sample)
+        if on_sample is not None:
+            on_sample(sample)
+
     index = 0
     # 计划里的分组是 方向 × 通道 × 体积；同一（体积, 通道）的上传组与下载组
     # 描述的是同一轮的两条记录，这里按（体积, 通道）合并后逐轮执行。
@@ -293,46 +308,47 @@ def run(
                 index += 1
                 download_index = index
                 try:
-                    handle = provider.create(
-                        CreateSandboxInput(
-                            image_ref=None,
-                            region=header.region,
-                            timeout_seconds=params.max_instance_ttl_seconds,
+                    try:
+                        handle = provider.create(
+                            CreateSandboxInput(
+                                image_ref=None,
+                                region=header.region,
+                                timeout_seconds=params.max_instance_ttl_seconds,
+                            )
                         )
-                    )
+                    except Exception as exc:  # noqa: BLE001
+                        # 沙箱没建出来：这一轮上传与下载都无法发生，两个方向各落
+                        # 一条失败样本，如实记账后继续下一轮。
+                        _, message = safe_error(exc)
+                        elapsed = _elapsed_ms(started)
+                        _emit(make_sample(
+                            header, upload_index,
+                            _extra("upload", size_mib, None, mode, round_index, utc_now_iso(), utc_now_iso(), None),
+                            duration_ms=elapsed, success=False,
+                            error_type="sandbox_create_failed", error_message=message,
+                        ))
+                        _emit(make_sample(
+                            header, download_index,
+                            _extra("download", size_mib, None, mode, round_index, utc_now_iso(), utc_now_iso(), None),
+                            duration_ms=elapsed, success=False,
+                            error_type="sandbox_create_failed", error_message=message,
+                        ))
+                        continue
                     sandbox_id = handle.sandbox_id
                     upload_sample = _transfer_sample(
                         header, provider, upload_index, "upload", size_mib, size_bytes,
                         mode, round_index, sandbox_id, source_path, remote_path, expected_sha,
                     )
+                    # 上传一完成就落盘：下载最慢可能等 300 秒，等下载结束再一起
+                    # 写，中途中断会丢掉已经完成的上传样本。
+                    _emit(upload_sample)
                     download_sample = _transfer_sample(
                         header, provider, download_index, "download", size_mib, size_bytes,
                         mode, round_index, sandbox_id, download_target, remote_path, expected_sha,
                     )
-                except Exception as exc:  # noqa: BLE001
-                    # 沙箱没建出来：这一轮上传与下载都无法发生，两个方向各落
-                    # 一条失败样本，如实记账后继续下一轮。
-                    _, message = safe_error(exc)
-                    elapsed = int((time.monotonic() - started) * 1000)
-                    failed_extra = _extra("upload", size_mib, None, mode, round_index, utc_now_iso(), utc_now_iso(), None)
-                    upload_sample = make_sample(
-                        header, upload_index, failed_extra,
-                        duration_ms=elapsed, success=False,
-                        error_type="sandbox_create_failed", error_message=message,
-                    )
-                    download_sample = make_sample(
-                        header, download_index,
-                        _extra("download", size_mib, None, mode, round_index, utc_now_iso(), utc_now_iso(), None),
-                        duration_ms=elapsed, success=False,
-                        error_type="sandbox_create_failed", error_message=message,
-                    )
                 finally:
                     _destroy_quietly(provider, sandbox_id)
-                samples.append(upload_sample)
-                samples.append(download_sample)
-                if on_sample is not None:
-                    on_sample(upload_sample)
-                    on_sample(download_sample)
+                _emit(download_sample)
     finally:
         # 源文件与下载目标都在系统临时目录里，采集结束整目录删除（绝不写进
         # 代码仓库或结果根目录）。

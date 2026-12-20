@@ -546,3 +546,160 @@ def test_rounds_on_wrong_scenario_rejected(cli_env, capsys):
     assert code == 2
     payload = json.loads(capsys.readouterr().err.strip())
     assert "--rounds" in payload["error"]
+
+
+def test_blank_image_on_cold_start_rejected_before_any_write(cli_env, monkeypatch, capsys):
+    # --image 只有空白：等同于没给，必填检查不能被绕过（否则写出头部后要么
+    # 建出整批失败样本、要么悄悄退回环境变量里的模板）。
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": FakeMeasure()})
+    argv = _argv(cli_env)
+    argv[argv.index("--image") + 1] = "   "
+    assert run_trial.main(argv) == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "--image" in payload["error"]
+    assert list(cli_env.iterdir()) == []
+
+
+def test_image_surrounding_whitespace_is_stripped_and_recorded(cli_env, monkeypatch):
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": FakeMeasure()})
+    argv = _argv(cli_env)
+    argv[argv.index("--image") + 1] = "  ho5f4638c8aps8eddk8a \n"
+    assert run_trial.main(argv) == 0
+    header = json.loads((cli_env / "run-1" / "header.json").read_text(encoding="utf-8"))
+    assert header["image"] == "ho5f4638c8aps8eddk8a"
+
+
+def test_template_env_checked_before_config_load_and_probe(cli_env, monkeypatch, capsys):
+    # 缺模板环境变量时不该先去读配置、探测接入点：两个都打桩成记录器，断言都没被调用。
+    monkeypatch.setattr(run_trial, "MEASURES", {"file_sync": FakeFileSyncMeasure()})
+    config_loads: list = []
+    probes: list = []
+
+    def fake_load():
+        config_loads.append(1)
+        return DEFAULT_TRIAL_PARAMS, []
+
+    monkeypatch.setattr(run_trial, "load_trial_params", fake_load)
+    monkeypatch.setattr(
+        aliyun_agent_sandbox, "_probe_sandboxes", lambda api_url, api_key: probes.append(api_url) or 200
+    )
+    assert run_trial.main(_file_sync_argv(cli_env)) == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "AF_TRIAL_SANDBOX_TEMPLATE" in payload["error"]
+    assert config_loads == [] and probes == []
+    assert list(cli_env.iterdir()) == []
+
+
+def test_provider_gets_instance_ttl_for_reconnect(cli_env, monkeypatch):
+    # 提供方拿到试验参数里的实例存活上限：重连（含恢复暂停实例）时原样传回
+    # 开发包，否则开发包会把它重置成默认的 300 秒。
+    captured: dict = {}
+    real_get_provider = run_trial.providers_registry.get_provider
+
+    def spy(name, **kwargs):
+        captured.update(kwargs)
+        return real_get_provider(name, **kwargs)
+
+    monkeypatch.setattr(run_trial.providers_registry, "get_provider", spy)
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": FakeMeasure()})
+    assert run_trial.main(_argv(cli_env)) == 0
+    assert captured["region"] == "cn-beijing"
+    assert captured["default_timeout_seconds"] == DEFAULT_TRIAL_PARAMS.max_instance_ttl_seconds
+
+
+class _FakeCommandExit(Exception):
+    """e2b 2.31.0 对非零退出码抛出的异常形状（int 型 exit_code + stdout + stderr）。"""
+
+    def __init__(self, stdout, stderr, exit_code, error=None):
+        super().__init__(f"Command exited with code {exit_code}")
+        self.stdout, self.stderr, self.exit_code, self.error = stdout, stderr, exit_code, error
+
+
+def test_sensitive_text_in_sdk_errors_never_reaches_records(cli_env, monkeypatch, capsys):
+    """带敏感字样的假错误走一遍真实命令行 + 真实冷启动测量 + 真实适配器（假开发包）。
+
+    第 1 个样本：暂停调用抛出消息里带钥匙的异常；第 2 个样本：暂停成功、恢复后
+    读标记文件的命令以非零退出码结束且 stderr 里带钥匙。写进 header / samples /
+    report 与标准错误输出里的内容只能有 ***，不能有钥匙原文。
+    """
+    key = "cli-test-key-not-real"
+    state = {"pauses": 0, "marker": None, "resumed": False}
+
+    class FakeSbx:
+        def __init__(self):
+            self.sandbox_id = "sbx-leak"
+            self.commands = self
+            self.files = self
+
+        def run(self, cmd, timeout=None, **kwargs):
+            if cmd == "true":
+                return types.SimpleNamespace(stdout="", stderr="", exit_code=0, error=None)
+            if cmd.startswith("sh -c ") and "printf" in cmd:
+                import re
+                state["marker"] = re.search(r"[0-9a-f]{32}", cmd).group(0)  # 标记值是随机十六进制串
+                return types.SimpleNamespace(stdout="", stderr="", exit_code=0, error=None)
+            if cmd.startswith("cat "):
+                if state["resumed"]:
+                    # 恢复后标记文件读不回来：非零退出码，stderr 里带钥匙
+                    raise _FakeCommandExit("", f"cat: permission denied, caller had {key}\n", 1)
+                return types.SimpleNamespace(stdout=state["marker"] or "", stderr="", exit_code=0, error=None)
+            return types.SimpleNamespace(stdout="", stderr="", exit_code=0, error=None)
+
+        def pause(self, keep_memory=True, **kwargs):
+            state["pauses"] += 1
+            if state["pauses"] == 1:
+                raise RuntimeError(f"pause rejected, request header X-API-Key: {key}")
+            return True
+
+        def get_info(self, **kwargs):
+            return types.SimpleNamespace(sandbox_id=self.sandbox_id, template_id="t", state="running")
+
+    class FakeSandbox:
+        @classmethod
+        def create(cls, template=None, timeout=None, lifecycle=None, **kwargs):
+            state["resumed"] = False
+            return FakeSbx()
+
+        @classmethod
+        def connect(cls, sandbox_id=None, timeout=None, **kwargs):
+            state["resumed"] = True  # 重连即恢复
+            return FakeSbx()
+
+        @classmethod
+        def kill(cls, sandbox_id=None, **kwargs):
+            return True
+
+    class FakeLifecycle(dict):
+        pass
+
+    fake_e2b = types.ModuleType("e2b")
+    fake_e2b.Sandbox = FakeSandbox
+    fake_pkg = types.ModuleType("e2b.sandbox")
+    fake_api = types.ModuleType("e2b.sandbox.sandbox_api")
+    fake_api.SandboxLifecycle = FakeLifecycle
+    fake_pkg.sandbox_api = fake_api
+    fake_e2b.sandbox = fake_pkg
+    import sys
+    monkeypatch.setitem(sys.modules, "e2b", fake_e2b)
+    monkeypatch.setitem(sys.modules, "e2b.sandbox", fake_pkg)
+    monkeypatch.setitem(sys.modules, "e2b.sandbox.sandbox_api", fake_api)
+    from trials import measure_cold_start
+
+    monkeypatch.setattr(measure_cold_start, "READYNESS_POLL_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(measure_cold_start, "PAUSE_HOLD_SECONDS", 0)
+
+    assert run_trial.main(_argv(cli_env, **{"--sample-count": "2"})) == 0
+    output_dir = cli_env / "run-1"
+    blob = "".join(
+        (output_dir / name).read_text(encoding="utf-8")
+        for name in ("header.json", "samples.jsonl", "report.json", "report.md")
+    )
+    captured = capsys.readouterr()
+    assert key not in blob
+    assert key not in captured.err and key not in captured.out
+    samples = [json.loads(line) for line in (output_dir / "samples.jsonl").read_text(encoding="utf-8").splitlines()]
+    pause_samples = [s for s in samples if s["extra"]["case"] == "pause_resume"]
+    assert [s["error_type"] for s in pause_samples] == ["pause_failed", "resume_failed"]
+    assert "***" in pause_samples[0]["error_message"]  # 暂停失败：钥匙替换成星号
+    assert pause_samples[1]["extra"]["file_survived"] is False  # 恢复后读标记失败：记未保留
+    assert "读取标记文件失败" in pause_samples[1]["error_message"]

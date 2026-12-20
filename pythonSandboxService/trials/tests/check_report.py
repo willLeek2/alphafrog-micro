@@ -514,6 +514,34 @@ def test_file_sync_50mib_single_failed_download_does_not_break_consistency():
     assert "1 轮含失败记录" in verdicts[1].blocking_reason
 
 
+def test_file_sync_roundtrip_content_corruption_is_not_exempted_by_success_rate():
+    # 100 轮里 99 轮一致、1 轮下载内容与上传不一致（size_mismatch）：成功率
+    # 99.5% 仍达标，但内容损坏的轮次不能被排除出一致率分母——否则一致率
+    # 算出 99/99 = 100%，把真正的数据损坏误判成通过。
+    header = _header("file_sync")
+    samples = []
+    index = 1
+    for round_index in range(1, 101):
+        samples.append(_fs(header, index, "upload", 50, "presigned_url", 4000,
+                           sha=f"sha-{round_index}", round_index=round_index))
+        index += 1
+        if round_index == 7:
+            samples.append(_fs(header, index, "download", 50, "presigned_url", 4200,
+                               sha="sha-corrupt", round_index=round_index,
+                               success=False, error_type="size_mismatch"))
+        else:
+            samples.append(_fs(header, index, "download", 50, "presigned_url", 4200,
+                               sha=f"sha-{round_index}", round_index=round_index))
+        index += 1
+    verdicts = evaluate_file_sync(None, samples)
+    # 50 兆字节档是一条合并判定：成功率 199/200 = 99.5% 先过了门槛、第 95 百分位
+    # 也过，走到往返一致率这一步时不能再把损坏轮次排除出分母。
+    assert verdicts[1].passed is False
+    assert "往返内容不一致" in verdicts[1].blocking_reason
+    assert "第 7 轮" in verdicts[1].blocking_reason
+    assert "不达标" in verdicts[1].blocking_reason
+
+
 def test_file_sync_50mib_one_sided_rounds_unverifiable():
     # 20 轮只有上传记录、只有 1 轮有下载记录：不能静默丢掉 19 个单边轮次、
     # 按剩下 1 对判达标 → 无法判定，并写出残缺轮数。

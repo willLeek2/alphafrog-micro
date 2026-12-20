@@ -1,20 +1,27 @@
 """阿里云「Agent Sandbox」提供方：真实实现（e2b 兼容接口）。
 
 试验环境已于 2026-12-20 就绪（地域 cn-beijing、模板 ho5f4638c8aps8eddk8a），
-本类把骨架占位换成了真实实现。调用形状分两档写清楚：
+本类把骨架占位换成了真实实现。八个动作里除签名链接通道外都已对真实服务
+实测过：创建、执行命令、查状态、销毁由冒烟脚本验证（创建约半秒、执行约
+100 毫秒）；暂停、恢复、文件读写由 2026-12-20 测试机小样本试跑验证（冷启动
+6 次、文件同步 1 兆字节 2 轮全部成功；暂停调用本身每次 14 到 15 秒）。
+签名链接通道（upload_url / download_url）等对象存储桶就绪后再补（见
+upload/download 的说明）。方法签名都是在本机临时环境装 `e2b==2.31.0` 后
+只读核对源码得到的。
 
-- 2026-12-20 已在测试机实测通过：创建（Sandbox.create）、执行命令
-  （commands.run）、查状态（get_info）、销毁（kill）——冒烟脚本对真实服务
-  验证过创建约 480~520 毫秒、执行约 100 毫秒；
-- 待首次运行验证：暂停（pause）、恢复（Sandbox.connect）、文件读写
-  （files.write / files.read）、签名链接（upload_url / download_url）——
-  签名链接通道本次刻意不实现，等对象存储桶就绪后再补（见 upload/download
-  的说明）。这些方法签名的来源与实测结论一致：都是 2026-12-20 在本机临时
-  环境装 `e2b==2.31.0` 后用 inspect 读出的（只读签名，未调用厂商接口）。
+与开发包相关的三个约定（都是对照 2.31.0 源码核实的）：
+- 命令以非零退出码结束时开发包不返回结果、直接抛 CommandExitException，
+  exec() 把它还原成带退出码的执行结果（见 _command_exit_result）；
+- 重连（含恢复暂停实例）不传 timeout 会把存活上限重置成默认 300 秒，
+  每次 connect 都显式传回实例的存活上限（见 _timeout_for）；
+- 厂商异常包装成 TrialError 时用 from None，不把原始异常对象挂在
+  __cause__ 上。
 
 安全约定：钥匙只从环境变量 E2B_API_KEY 读进进程内存，不打印、不落盘、
 不进任何异常消息与 raw 字典。所有厂商异常包装成 TrialError 前都过
-_redact，异常原文里若混入钥匙一律替换成 ***。
+_redact，异常原文里若混入钥匙一律替换成 ***；命令输出（stdout / stderr）
+落盘前同样过 _redact。不记录开发包句柄上的任何数据面令牌
+（envd_access_token / traffic_access_token）。
 """
 
 from __future__ import annotations
@@ -104,6 +111,37 @@ def _status_text(value: Any) -> str:
     return str(inner)
 
 
+def _elapsed_ms(started: float) -> int:
+    """从 started 起经过的毫秒数，至少记 1 毫秒。
+
+    极快的操作（本地假开发包、几十微秒级的调用）按整毫秒截断会得到 0，
+    报告把 0 毫秒的成功样本当成"缺少有效耗时"；实际发生的操作不可能没有
+    耗时，所以成功耗时统一至少记 1。
+    """
+    return max(1, int((time.perf_counter() - started) * 1000))
+
+
+def _command_exit_result(exc: BaseException) -> tuple[int, str, str] | None:
+    """识别开发包对"命令以非零退出码结束"抛出的异常，还原成 (exit_code, stdout, stderr)。
+
+    e2b 2.31.0 的 CommandHandle.wait() 在退出码非零时直接抛
+    CommandExitException(stdout, stderr, exit_code, error)，不返回
+    CommandResult。这里不按类名识别（测试注入的是假模块），而按形状识别：
+    exit_code 是 int、同时带 stdout 与 stderr 两个属性。形状不符返回 None，
+    调用方按普通异常处理。
+    """
+    exit_code = getattr(exc, "exit_code", None)
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        return None
+    if not hasattr(exc, "stdout") or not hasattr(exc, "stderr"):
+        return None
+    return (
+        int(exit_code),
+        _redact(str(getattr(exc, "stdout", "") or "")),
+        _redact(str(getattr(exc, "stderr", "") or "")),
+    )
+
+
 @dataclass
 class _Connection:
     """一组连接参数：接入点与域名都按地域拼出（已核实形状）。"""
@@ -122,11 +160,27 @@ class AliyunAgentSandboxProvider(SandboxProvider):
 
     name: str = PROVIDER_ALIYUN_AGENT_SANDBOX
 
-    def __init__(self, region: str | None = None) -> None:
+    def __init__(self, region: str | None = None, default_timeout_seconds: int | None = None) -> None:
         self.region = (region or "").strip() or None
         # 已创建的沙箱的活句柄按 sandbox_id 缓存：同一实例后续的执行/传输/
         # 暂停/查状态都复用它，避免重复连接。句柄不在缓存时回退到 connect。
         self._sandboxes: dict[str, Any] = {}
+        # 每个实例创建时的存活上限（秒）：重连（含恢复）时原样传回开发包。
+        # 开发包对不传 timeout 的重连会退回它自己的默认值 300 秒（试验上限
+        # 60 秒的五倍），所以绝不能让它落空；本进程没创建过的实例用构造时
+        # 给的 default_timeout_seconds（命令行传试验参数 max_instance_ttl_seconds）。
+        self.default_timeout_seconds = int(default_timeout_seconds) if default_timeout_seconds else None
+        self._ttl_seconds: dict[str, int] = {}
+
+    def _timeout_for(self, sandbox_id: str) -> int:
+        """重连/恢复某个实例时应传给开发包的存活上限（秒）。"""
+        seconds = self._ttl_seconds.get(sandbox_id) or self.default_timeout_seconds
+        if not seconds:
+            raise TrialError(
+                f"重连沙箱 {sandbox_id} 缺少存活上限：本进程没有创建过它，构造提供方时也没给 "
+                "default_timeout_seconds；开发包对不传 timeout 的重连会退回默认 300 秒，拒绝放大"
+            )
+        return int(seconds)
 
     # ------------------------------------------------------------------
     # 内部工具
@@ -179,15 +233,27 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         )
 
     def _resolve_template(self, image_ref: str | None) -> str:
-        """创建沙箱用的模板：调用方给的镜像引用优先，没有就取环境变量。
+        """创建沙箱用的模板：调用方给的镜像引用优先，None 时取环境变量。
 
         开发包对 template=None 会退回默认模板名 "base"（e2b 2.31.0 的
         Sandbox.default_template），阿里云一侧没有这个名字，所以空模板不允许
         落到开发包：冷启动用命令行 --image 传预热模板或自定义镜像；文件同步
         没有 --image，由环境变量 AF_TRIAL_SANDBOX_TEMPLATE 指定（测试机填
         当前可用的预热模板）。两者都没有时在发任何请求之前报错。
+
+        image_ref 为 None 表示"调用方没有给"（文件同步就是这样），去取环境
+        变量；显式传了却只有空白（例如命令行 --image "   "）视为给错，直接
+        拒绝——不悄悄退回环境变量，否则头部记的模板和实际用的对不上。
         """
-        template = (image_ref or "").strip() or os.environ.get(TEMPLATE_ENV_VAR, "").strip()
+        if image_ref is not None:
+            template = image_ref.strip()
+            if not template:
+                raise TrialError(
+                    "创建沙箱的镜像引用只有空白：--image 必须是模板名或镜像引用"
+                    f"（文件同步场景不传 --image，模板来自环境变量 {TEMPLATE_ENV_VAR}）"
+                )
+        else:
+            template = os.environ.get(TEMPLATE_ENV_VAR, "").strip()
         if not template:
             raise TrialError(
                 "创建沙箱缺少模板：冷启动通过 --image 提供；文件同步通过环境变量 "
@@ -201,16 +267,19 @@ class AliyunAgentSandboxProvider(SandboxProvider):
 
         缓存只在同一个进程里有效；命令行一次运行一个进程，冷启动与文件同步
         的每一步都连续发生，缓存基本总能命中。重连（Sandbox.connect 类形式）
-        会把暂停中的沙箱自动恢复，形状待首次运行验证。
+        会把暂停中的沙箱自动恢复（2026-12-20 测试机小样本实测通过），重连
+        必须显式传存活上限，否则开发包会把它重置成默认的 300 秒。
         """
         cached = self._sandboxes.get(sandbox_id)
         if cached is not None:
             return cached
         module, _ = self._sdk()
         conn = self._connection()
+        timeout_seconds = self._timeout_for(sandbox_id)
         try:
             sbx = module.Sandbox.connect(
                 sandbox_id,
+                timeout=timeout_seconds,
                 api_key=conn.api_key,
                 api_url=conn.api_url,
                 domain=conn.domain,
@@ -218,7 +287,9 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure(f"重连沙箱 {sandbox_id}", exc) from exc
+            # from None：不把厂商原始异常对象挂在 __cause__ 上（它的消息里可能
+            # 带请求头或令牌原文，外部打印堆栈时会一起带出）。
+            raise self._wrap_failure(f"重连沙箱 {sandbox_id}", exc) from None
         self._sandboxes[sandbox_id] = sbx
         return sbx
 
@@ -257,10 +328,11 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except Exception as exc:  # noqa: BLE001
             # 不可达：消息里只带异常类名与脱敏后的原文（原文不含钥匙——钥匙
             # 在请求头里，URL 里没有），不给使用者留"看起来像地址"的线索。
+            # from None：原始异常对象不挂在 __cause__ 上。
             raise TrialEnvironmentError(
                 f"试验接入点探测失败（{type(exc).__name__}）：{_redact(str(exc))}；"
                 "请检查网络连通性与代理设置"
-            ) from exc
+            ) from None
         if status == 200:
             return
         if status == 401:
@@ -316,11 +388,13 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure("创建沙箱", exc) from exc
-        duration_ms = int((time.perf_counter() - started) * 1000)
+            raise self._wrap_failure("创建沙箱", exc) from None
+        duration_ms = _elapsed_ms(started)
         sandbox_id = str(sbx.sandbox_id)
-        # 活句柄入缓存：后续 exec/upload/download/pause/status 复用。
+        # 活句柄入缓存：后续 exec/upload/download/pause/status 复用；存活上限
+        # 也记下来，重连（含恢复）时原样传回开发包。
         self._sandboxes[sandbox_id] = sbx
+        self._ttl_seconds[sandbox_id] = int(spec.timeout_seconds)
         return SandboxHandle(
             sandbox_id=sandbox_id,
             provider=self.name,
@@ -331,15 +405,19 @@ class AliyunAgentSandboxProvider(SandboxProvider):
     def exec(self, spec: ExecInput) -> ExecResult:
         """在沙箱内执行命令，返回退出码与输出。
 
-        开发包对应方法：``sbx.commands.run(cmd, timeout=<秒>, ...)``，返回
-        ``CommandResult(stdout, stderr, exit_code, error)``。2026-12-20 已在
-        测试机实测（echo 等短命令约 100 毫秒）。
+        开发包对应方法：``sbx.commands.run(cmd, timeout=<秒>, ...)``。退出码
+        为 0 时返回 ``CommandResult(stdout, stderr, exit_code, error)``；
+        **退出码非零时不返回结果、直接抛 CommandExitException**（e2b 2.31.0
+        的 CommandHandle.wait() 就是这样写的），这里把它还原成带退出码的
+        执行结果返回——非零退出码是命令的正常结局之一，不是调用事故，就绪
+        轮询要靠它继续重试。2026-12-20 已在测试机实测（短命令约 100 毫秒）。
 
         命令拼接：spec.command 是参数列表，用 shlex.quote 逐段加引号后拼成
         一条 shell 字符串再交给开发包（开发包在沙箱里按 /bin/bash -l -c 执行）。
         `timeout` 参数在开发包 2.31.0 的签名里存在（默认 60 秒，单位秒，约束
         命令连接时长），已核对签名后实传。待核实：阿里云侧超时的真实语义
-        （超时算失败还是杀进程），以及 error 字段在非零退出码时是否为空。
+        （超时算失败还是杀进程）。stdout / stderr 过 _redact：沙箱里的命令
+        理论上可能回显环境变量，落盘前统一把钥匙值替换成 ***。
         """
         sbx = self._handle(spec.sandbox_id)
         cmd = " ".join(shlex.quote(part) for part in spec.command)
@@ -349,13 +427,19 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure(f"在沙箱 {spec.sandbox_id} 执行命令", exc) from exc
-        duration_ms = int((time.perf_counter() - started) * 1000)
+            exit_info = _command_exit_result(exc)
+            if exit_info is None:
+                raise self._wrap_failure(f"在沙箱 {spec.sandbox_id} 执行命令", exc) from None
+            exit_code, stdout, stderr = exit_info
+        else:
+            exit_code = int(result.exit_code)
+            stdout = _redact(str(result.stdout))
+            stderr = _redact(str(result.stderr))
         return ExecResult(
-            exit_code=int(result.exit_code),
-            stdout=str(result.stdout),
-            stderr=str(result.stderr),
-            duration_ms=duration_ms,
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            duration_ms=_elapsed_ms(started),
         )
 
     def upload(self, spec: TransferInput) -> TransferResult:
@@ -363,10 +447,9 @@ class AliyunAgentSandboxProvider(SandboxProvider):
 
         transfer_mode == native_api 时走沙箱原生文件接口：
         ``sbx.files.write(path, data: str|bytes|IO, request_timeout=<秒>)``，
-        返回 WriteInfo。签名已核对（2026-12-20，只读签名），调用本身
-        **待首次运行验证**。request_timeout 放宽到
-        TRANSFER_REQUEST_TIMEOUT_SECONDS（开发包默认 60 秒，50 兆字节档可能
-        不够，实测后回填）。
+        返回 WriteInfo。2026-12-20 测试机小样本实测通过（1 兆字节约 110 毫秒）。
+        request_timeout 放宽到 TRANSFER_REQUEST_TIMEOUT_SECONDS（开发包默认
+        60 秒，50 兆字节档可能不够，实测后回填）。
 
         transfer_mode == presigned_url 时按计划刻意不实现：对象存储桶还没就绪，
         签名链接通道（sbx.upload_url）的有效期与能否提前作废也待核实。调用方
@@ -387,8 +470,8 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure(f"上传文件到沙箱 {spec.sandbox_id}", exc) from exc
-        duration_ms = int((time.perf_counter() - started) * 1000)
+            raise self._wrap_failure(f"上传文件到沙箱 {spec.sandbox_id}", exc) from None
+        duration_ms = _elapsed_ms(started)
         sha256 = hashlib.sha256(data).hexdigest()
         return TransferResult(
             sha256=sha256,
@@ -401,8 +484,8 @@ class AliyunAgentSandboxProvider(SandboxProvider):
 
         transfer_mode == native_api 时走沙箱原生文件接口：
         ``sbx.files.read(path, format='bytes', request_timeout=<秒>)`` 返回
-        bytearray，写出本地文件。签名已核对（2026-12-20，只读签名），调用本身
-        **待首次运行验证**。
+        bytearray，写出本地文件。2026-12-20 测试机小样本实测通过（1 兆字节
+        约 60 到 75 毫秒）。
 
         transfer_mode == presigned_url 通道刻意不实现，理由同 upload。
         """
@@ -421,8 +504,8 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure(f"从沙箱 {spec.sandbox_id} 下载文件", exc) from exc
-        duration_ms = int((time.perf_counter() - started) * 1000)
+            raise self._wrap_failure(f"从沙箱 {spec.sandbox_id} 下载文件", exc) from None
+        duration_ms = _elapsed_ms(started)
         with open(spec.local_path, "wb") as fh:
             fh.write(data)
         sha256 = hashlib.sha256(data).hexdigest()
@@ -435,12 +518,13 @@ class AliyunAgentSandboxProvider(SandboxProvider):
     def pause(self, spec: SandboxIdInput) -> None:
         """显式暂停（深休眠）一个沙箱。
 
-        开发包对应方法：``sbx.pause(keep_memory=True)``，返回 bool；签名已核对
-        （2026-12-20），调用本身**待首次运行验证**。开发包对"已暂停"返回
-        False（HTTP 409），对"沙箱不存在"抛 NotFoundException——两者都不算
-        试验失败：已暂停等于暂停成功，不存在视为异常由上层如实记录。
-        待核实：阿里云这一侧暂停后是否真的不计费（深休眠）、恢复要多久——
-        这决定成本试验能不能跑。
+        开发包对应方法：``sbx.pause(keep_memory=True)``，返回 bool。2026-12-20
+        测试机小样本实测：调用成功，但**每次要 14 到 15 秒才返回**（三次分别
+        15227 / 14241 / 14156 毫秒），恢复 807 到 956 毫秒、标记文件保留。开发包
+        对"已暂停"返回 False（HTTP 409），对"沙箱不存在"抛 NotFoundException——
+        两者都不算试验失败：已暂停等于暂停成功，不存在视为异常由上层如实记录。
+        待核实：阿里云这一侧暂停后是否真的不计费（深休眠），以及暂停本身
+        的 14 到 15 秒对"暂停省钱"这笔账的影响——成本试验专门核对。
         """
         sbx = self._handle(spec.sandbox_id)
         try:
@@ -448,23 +532,24 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure(f"暂停沙箱 {spec.sandbox_id}", exc) from exc
+            raise self._wrap_failure(f"暂停沙箱 {spec.sandbox_id}", exc) from None
 
     def resume(self, spec: SandboxIdInput) -> SandboxHandle:
         """恢复一个已暂停的沙箱，返回句柄。
 
-        开发包对应方法：``Sandbox.connect(sandbox_id, api_key=, api_url=,
-        domain=)``（类形式；暂停中的沙箱会在 connect 时自动恢复）。签名已核对
-        （2026-12-20），调用本身**待首次运行验证**。恢复成功后把新句柄放入
-        缓存（同一个 sandbox_id 对应新连接），并返回同 id 的句柄。
-        待核实：恢复耗时怎么测（本试验由 measure_cold_start 计时）、是否返回
-        新句柄。
+        开发包对应方法：``Sandbox.connect(sandbox_id, timeout=, api_key=,
+        api_url=, domain=)``（类形式；暂停中的沙箱会在 connect 时自动恢复）。
+        2026-12-20 测试机小样本实测通过。timeout 必须显式传：开发包对不传的
+        重连会把存活上限重置成默认 300 秒（试验上限 60 秒的五倍）。恢复成功后
+        把新句柄放入缓存（同一个 sandbox_id 对应新连接），并返回同 id 的句柄。
         """
         module, _ = self._sdk()
         conn = self._connection()
+        timeout_seconds = self._timeout_for(spec.sandbox_id)
         try:
             sbx = module.Sandbox.connect(
                 spec.sandbox_id,
+                timeout=timeout_seconds,
                 api_key=conn.api_key,
                 api_url=conn.api_url,
                 domain=conn.domain,
@@ -472,7 +557,7 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure(f"恢复沙箱 {spec.sandbox_id}", exc) from exc
+            raise self._wrap_failure(f"恢复沙箱 {spec.sandbox_id}", exc) from None
         self._sandboxes[spec.sandbox_id] = sbx
         return SandboxHandle(
             sandbox_id=spec.sandbox_id,
@@ -503,10 +588,11 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure(f"销毁沙箱 {spec.sandbox_id}", exc) from exc
+            raise self._wrap_failure(f"销毁沙箱 {spec.sandbox_id}", exc) from None
         finally:
-            # 无论删除成败，本进程不再持有这个实例的句柄。
+            # 无论删除成败，本进程不再持有这个实例的句柄与存活上限。
             self._sandboxes.pop(spec.sandbox_id, None)
+            self._ttl_seconds.pop(spec.sandbox_id, None)
         # killed 为 False 表示沙箱本来就不存在：幂等成功，不抛错。
 
     def status(self, spec: SandboxIdInput) -> SandboxStatus:
@@ -524,7 +610,7 @@ class AliyunAgentSandboxProvider(SandboxProvider):
         except TrialError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise self._wrap_failure(f"查询沙箱 {spec.sandbox_id} 状态", exc) from exc
+            raise self._wrap_failure(f"查询沙箱 {spec.sandbox_id} 状态", exc) from None
         raw = {
             "sandbox_id": _status_text(getattr(info, "sandbox_id", "")),
             "template_id": _status_text(getattr(info, "template_id", "")),

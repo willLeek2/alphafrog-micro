@@ -42,6 +42,18 @@ class FakeLifecycle(dict):
     """SandboxLifecycle 的替身：按关键字构造成 dict，调用形状与真实 TypedDict 一致。"""
 
 
+class FakeCommandExit(Exception):
+    """CommandExitException 的替身：e2b 2.31.0 在命令非零退出时抛的就是这种形状
+    （int 型 exit_code + stdout + stderr，继承自 CommandResult）。"""
+
+    def __init__(self, stdout, stderr, exit_code, error=None):
+        super().__init__(f"Command exited with code {exit_code} and error:\n{stderr}")
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exit_code = exit_code
+        self.error = error
+
+
 class FakeCommands:
     def __init__(self, calls, script):
         self._calls = calls
@@ -144,7 +156,7 @@ def install_fake_sdk(monkeypatch, calls, script=None):
         @classmethod
         def connect(cls, sandbox_id=None, timeout=None, logger=None, api_key=None,
                     api_url=None, domain=None, **kwargs):
-            calls.append(("Sandbox.connect", sandbox_id, api_key, api_url, domain))
+            calls.append(("Sandbox.connect", sandbox_id, timeout, api_key, api_url, domain))
             behavior = script.get("connect")
             if isinstance(behavior, Exception):
                 raise behavior
@@ -345,7 +357,7 @@ def test_exec_joins_quotes_and_maps_result(env, monkeypatch):
     assert result.exit_code == 0
     assert result.stdout == "ok\n"
     assert result.stderr == ""
-    assert result.duration_ms >= 0
+    assert result.duration_ms >= 1  # 成功耗时至少记 1 毫秒，不会被报告当成缺耗时
 
 
 def test_exec_reuses_cached_handle_without_reconnect(env, monkeypatch):
@@ -358,12 +370,24 @@ def test_exec_reuses_cached_handle_without_reconnect(env, monkeypatch):
     assert [name for name, *_ in calls] == ["Sandbox.create", "commands.run"]
 
 
-def test_exec_unknown_id_falls_back_to_connect(env, monkeypatch):
+def test_exec_unknown_id_falls_back_to_connect_with_default_timeout(env, monkeypatch):
+    # 本进程没创建过的实例：重连时用构造提供的默认存活上限，绝不落空。
+    calls: list = []
+    install_fake_sdk(monkeypatch, calls)
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
+    provider.exec(ExecInput(sandbox_id="sbx-other", command=["true"], timeout_seconds=10))
+    assert ("Sandbox.connect", "sbx-other", 60, FAKE_KEY, FAKE_API_URL, FAKE_DOMAIN) in calls
+
+
+def test_connect_without_any_timeout_rejected_before_sdk_call(env, monkeypatch):
+    # 既没创建过、构造时也没给默认上限：拒绝重连——开发包对不传 timeout 的
+    # 重连会把存活上限重置成默认 300 秒（试验上限 60 秒的五倍）。
     calls: list = []
     install_fake_sdk(monkeypatch, calls)
     provider = AliyunAgentSandboxProvider(region=FAKE_REGION)
-    provider.exec(ExecInput(sandbox_id="sbx-other", command=["true"], timeout_seconds=10))
-    assert ("Sandbox.connect", "sbx-other", FAKE_KEY, FAKE_API_URL, FAKE_DOMAIN) in calls
+    with pytest.raises(TrialError, match="存活上限"):
+        provider.resume(SandboxIdInput(sandbox_id="sbx-unknown"))
+    assert calls == []  # 没有发生任何厂商调用
 
 
 # ---------------------------------------------------------------------------
@@ -391,7 +415,7 @@ def test_upload_reads_local_file_and_writes_via_files_api(env, monkeypatch, tmp_
 
     assert result.sha256 == hashlib.sha256(b"0123456789abcdef").hexdigest()
     assert result.size_bytes == 16
-    assert result.duration_ms >= 0
+    assert result.duration_ms >= 1
 
 
 def test_download_writes_local_file_with_received_bytes(env, monkeypatch, tmp_path):
@@ -476,14 +500,27 @@ def test_pause_sdk_error_is_redacted(env, monkeypatch):
 def test_resume_uses_connect_and_returns_same_id(env, monkeypatch):
     calls: list = []
     install_fake_sdk(monkeypatch, calls)
-    provider = AliyunAgentSandboxProvider(region=FAKE_REGION)
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
     handle = provider.resume(SandboxIdInput(sandbox_id="sbx-paused-1"))
     assert handle.sandbox_id == "sbx-paused-1"
     assert handle.region == FAKE_REGION
-    assert calls == [("Sandbox.connect", "sbx-paused-1", FAKE_KEY, FAKE_API_URL, FAKE_DOMAIN)]
+    assert calls == [("Sandbox.connect", "sbx-paused-1", 60, FAKE_KEY, FAKE_API_URL, FAKE_DOMAIN)]
     # 恢复后的新句柄入缓存：随后的操作不再重连。
     provider.exec(ExecInput(sandbox_id="sbx-paused-1", command=["true"], timeout_seconds=10))
     assert [name for name, *_ in calls][-1] == "commands.run"
+
+
+def test_connect_passes_timeout_recorded_at_create(env, monkeypatch):
+    # 恢复（重连）必须显式传回实例创建时的存活上限：开发包对不传 timeout 的
+    # 重连会把上限重置成默认 300 秒（试验上限 60 秒的五倍）。
+    calls: list = []
+    install_fake_sdk(monkeypatch, calls)
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION)
+    provider.create(CreateSandboxInput(image_ref="tpl-1", region=FAKE_REGION, timeout_seconds=60))
+    provider.pause(SandboxIdInput(sandbox_id="sbx-fake-1"))
+    provider.resume(SandboxIdInput(sandbox_id="sbx-fake-1"))
+    connect_calls = [c for c in calls if c[0] == "Sandbox.connect"]
+    assert connect_calls == [("Sandbox.connect", "sbx-fake-1", 60, FAKE_KEY, FAKE_API_URL, FAKE_DOMAIN)]
 
 
 def test_destroy_uses_kill_by_id_and_is_idempotent_on_not_found(env, monkeypatch):
@@ -502,11 +539,12 @@ def test_destroy_removes_cached_handle(env, monkeypatch):
     calls: list = []
     install_fake_sdk(monkeypatch, calls)
     provider = AliyunAgentSandboxProvider(region=FAKE_REGION)
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
     provider.create(CreateSandboxInput(image_ref="tpl-1", region=FAKE_REGION, timeout_seconds=60))
     provider.destroy(SandboxIdInput(sandbox_id="sbx-fake-1"))
-    # 销毁后同一 id 的操作要走重连（缓存里不再有句柄）。
+    # 销毁后同一 id 的操作要走重连（缓存里不再有句柄与存活上限，用默认上限）。
     provider.exec(ExecInput(sandbox_id="sbx-fake-1", command=["true"], timeout_seconds=10))
-    assert ("Sandbox.connect", "sbx-fake-1", FAKE_KEY, FAKE_API_URL, FAKE_DOMAIN) in calls
+    assert ("Sandbox.connect", "sbx-fake-1", 60, FAKE_KEY, FAKE_API_URL, FAKE_DOMAIN) in calls
 
 
 def test_status_maps_info_fields(env, monkeypatch):
@@ -538,3 +576,143 @@ def test_status_sdk_error_is_redacted(env, monkeypatch):
     with pytest.raises(TrialError) as exc_info:
         provider.status(SandboxIdInput(sandbox_id="sbx-fake-1"))
     assert FAKE_KEY not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# 命令非零退出码 / 异常链 / 空白镜像参数
+# ---------------------------------------------------------------------------
+
+
+def test_exec_nonzero_exit_returns_result_instead_of_raising(env, monkeypatch):
+    # e2b 2.31.0 对非零退出码不返回结果、直接抛 CommandExitException；适配器要把
+    # 它还原成带退出码的执行结果——就绪轮询靠它继续重试，而不是第一次就中止。
+    calls: list = []
+    install_fake_sdk(monkeypatch, calls, script={"run": FakeCommandExit("", "cat: No such file\n", 1)})
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
+    provider.create(CreateSandboxInput(image_ref="tpl-1", region=FAKE_REGION, timeout_seconds=60))
+    result = provider.exec(ExecInput(sandbox_id="sbx-fake-1", command=["cat", "/tmp/x"], timeout_seconds=10))
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == "cat: No such file\n"
+    assert result.duration_ms >= 1
+
+
+def test_exec_nonzero_exit_output_is_redacted(env, monkeypatch):
+    # 非零退出的输出里混进钥匙：还原成结果时同样要脱敏，写进记录的只有星号。
+    install_fake_sdk(
+        monkeypatch, [],
+        script={"run": FakeCommandExit("", f"env dump: E2B_API_KEY={FAKE_KEY}\n", 127)},
+    )
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
+    provider.create(CreateSandboxInput(image_ref="tpl-1", region=FAKE_REGION, timeout_seconds=60))
+    result = provider.exec(ExecInput(sandbox_id="sbx-fake-1", command=["env"], timeout_seconds=10))
+    assert result.exit_code == 127
+    assert FAKE_KEY not in result.stderr and "***" in result.stderr
+
+
+def test_exec_zero_exit_output_is_redacted_too(env, monkeypatch):
+    install_fake_sdk(
+        monkeypatch, [],
+        script={"run": SimpleNamespace(stdout=f"token {FAKE_KEY}\n", stderr="", exit_code=0, error=None)},
+    )
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
+    provider.create(CreateSandboxInput(image_ref="tpl-1", region=FAKE_REGION, timeout_seconds=60))
+    result = provider.exec(ExecInput(sandbox_id="sbx-fake-1", command=["env"], timeout_seconds=10))
+    assert result.exit_code == 0
+    assert FAKE_KEY not in result.stdout and "***" in result.stdout
+
+
+def test_exec_non_command_exit_error_has_no_chained_cause(env, monkeypatch):
+    # 不是命令退出类的异常：包装成 TrialError，__cause__ 为空、上下文被抑制——
+    # 厂商原始异常对象（消息里可能带请求头或令牌）不挂在异常链上。
+    original = RuntimeError(f"RPC failed, headers: X-API-Key: {FAKE_KEY}")
+    install_fake_sdk(monkeypatch, [], script={"run": original})
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
+    provider.create(CreateSandboxInput(image_ref="tpl-1", region=FAKE_REGION, timeout_seconds=60))
+    with pytest.raises(TrialError) as exc_info:
+        provider.exec(ExecInput(sandbox_id="sbx-fake-1", command=["true"], timeout_seconds=10))
+    assert FAKE_KEY not in str(exc_info.value)
+    assert "***" in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+
+
+@pytest.mark.parametrize(
+    "script_key, action",
+    [
+        ("create", "create"),
+        ("connect", "connect"),
+        ("run", "run"),
+        ("write", "write"),
+        ("read", "read"),
+        ("pause", "pause"),
+        ("get_info", "status"),
+        ("kill", "destroy"),
+    ],
+)
+def test_every_sdk_failure_is_wrapped_without_chained_cause(env, monkeypatch, tmp_path, script_key, action):
+    # 八个动作的厂商异常一律：消息脱敏（钥匙替换成 ***）、不保留原始异常对象。
+    leaked = RuntimeError(f"{script_key} failed with key {FAKE_KEY}")
+    calls: list = []
+    install_fake_sdk(monkeypatch, calls, script={script_key: leaked})
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
+    if script_key != "create":
+        provider.create(CreateSandboxInput(image_ref="tpl-1", region=FAKE_REGION, timeout_seconds=60))
+    local = tmp_path / "f.bin"
+    local.write_bytes(b"x")
+    with pytest.raises(TrialError) as exc_info:
+        if action == "create":
+            provider.create(CreateSandboxInput(image_ref="tpl-1", region=FAKE_REGION, timeout_seconds=60))
+        elif action == "connect":
+            provider.exec(ExecInput(sandbox_id="sbx-other", command=["true"], timeout_seconds=10))
+        elif action == "run":
+            provider.exec(ExecInput(sandbox_id="sbx-fake-1", command=["true"], timeout_seconds=10))
+        elif action == "write":
+            provider.upload(
+                TransferInput(
+                    sandbox_id="sbx-fake-1", local_path=str(local),
+                    remote_path="/tmp/p04-sync.bin", transfer_mode="native_api",
+                )
+            )
+        elif action == "read":
+            provider.download(
+                TransferInput(
+                    sandbox_id="sbx-fake-1", local_path=str(tmp_path / "out.bin"),
+                    remote_path="/tmp/p04-sync.bin", transfer_mode="native_api",
+                )
+            )
+        elif action == "pause":
+            provider.pause(SandboxIdInput(sandbox_id="sbx-fake-1"))
+        elif action == "status":
+            provider.status(SandboxIdInput(sandbox_id="sbx-fake-1"))
+        else:
+            provider.destroy(SandboxIdInput(sandbox_id="sbx-fake-1"))
+    assert FAKE_KEY not in str(exc_info.value)
+    assert "***" in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+
+
+def test_guard_unreachable_has_no_chained_cause(env, monkeypatch):
+    monkeypatch.setattr(
+        aliyun_agent_sandbox,
+        "_probe_sandboxes",
+        lambda api_url, api_key: (_ for _ in ()).throw(urllib.error.URLError(f"timeout, key {FAKE_KEY}")),
+    )
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION)
+    with pytest.raises(TrialError) as exc_info:
+        provider.assert_trial_environment()
+    assert FAKE_KEY not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+
+def test_create_blank_image_ref_rejected_before_sdk_call(env, monkeypatch):
+    # 显式传了只有空白的镜像引用（例如命令行 --image "   "）：视为给错、直接
+    # 拒绝，不悄悄退回环境变量里的模板——否则头部记的模板和实际用的对不上。
+    calls: list = []
+    install_fake_sdk(monkeypatch, calls)
+    monkeypatch.setenv("AF_TRIAL_SANDBOX_TEMPLATE", "env-template-must-not-be-used")
+    provider = AliyunAgentSandboxProvider(region=FAKE_REGION, default_timeout_seconds=60)
+    with pytest.raises(TrialError, match="空白"):
+        provider.create(CreateSandboxInput(image_ref="   ", region=FAKE_REGION, timeout_seconds=60))
+    assert calls == []  # 没有发生任何厂商调用

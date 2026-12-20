@@ -82,7 +82,7 @@ class FakeProvider:
     def download(self, spec: TransferInput) -> TransferResult:
         self.calls.append(("download", spec.sandbox_id, spec.remote_path))
         behavior = self.script.get("download")
-        if isinstance(behavior, Exception):
+        if isinstance(behavior, BaseException):
             raise behavior
         if spec.remote_path not in self.files:
             raise TrialError(f"远端文件不存在：{spec.remote_path}")
@@ -281,3 +281,35 @@ def test_unknown_transfer_mode_group_is_skipped_not_crashed():
         _plan(size_mib=1, modes=("presigned_url",), rounds=1),
     )
     assert samples == []
+
+
+def test_upload_record_is_emitted_before_download_starts():
+    # 上传记录在上传完成那一刻就回调：回调上传样本时下载还没开始——否则下载
+    # 最慢要等 300 秒，中途中断会丢掉已经完成的上传记录。
+    provider = FakeProvider()
+    snapshots: list = []
+
+    def on_sample(sample):
+        if sample.extra["direction"] == "upload":
+            snapshots.append([name for name, *_ in provider.calls])
+
+    run(
+        _header(), provider, dataclasses.replace(DEFAULT_TRIAL_PARAMS, file_sync_rounds=2), _plan(rounds=2),
+        on_sample=on_sample,
+    )
+    assert len(snapshots) == 2
+    for names in snapshots:
+        assert names[-1] == "upload"  # 回调上传样本时，最近一次厂商调用就是这次上传
+
+
+def test_interrupt_during_download_keeps_completed_upload_record():
+    # 下载阶段被中断（这里是键盘中断）：已回调的上传记录仍在，沙箱仍被销毁。
+    provider = FakeProvider(script={"download": KeyboardInterrupt("模拟下载阶段被中断")})
+    seen: list = []
+    with pytest.raises(KeyboardInterrupt):
+        run(
+            _header(), provider, dataclasses.replace(DEFAULT_TRIAL_PARAMS, file_sync_rounds=1), _plan(rounds=1),
+            on_sample=seen.append,
+        )
+    assert [(s.extra["round_index"], s.extra["direction"], s.success) for s in seen] == [(1, "upload", True)]
+    assert provider.destroyed == ["sbx-1"]
