@@ -43,6 +43,7 @@ public class TiingoHttpConfiguration {
         return RestClient.builder()
                 .baseUrl(settings.getApiBaseUrl())
                 .requestFactory(factory)
+                .requestInterceptor(TiingoClient.requestLoggingInterceptor())
                 .build();
     }
 }

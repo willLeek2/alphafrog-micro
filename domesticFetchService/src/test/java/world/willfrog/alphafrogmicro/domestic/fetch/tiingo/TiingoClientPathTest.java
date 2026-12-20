@@ -49,7 +49,36 @@ class TiingoClientPathTest {
             assertEquals("crawlDate", request.getRequestUrl().queryParameter("sortBy"));
             assertEquals("2024-07-04", request.getRequestUrl().queryParameter("endDate"));
             assertEquals("15000", request.getRequestUrl().queryParameter("offset"));
-            assertEquals(null, request.getRequestUrl().queryParameter("startDate"));
+            assertEquals("2010-01-01", request.getRequestUrl().queryParameter("startDate"));
+        }
+    }
+
+    @Test
+    void priceNewsAndCorporateQueriesUse2010FloorAsTotalGuard() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            for (int i = 0; i < 6; i++) {
+                server.enqueue(new MockResponse().setResponseCode(200).setBody("[]"));
+            }
+            server.start();
+            TiingoSettings settings = TiingoTestSupport.settings("secret-token", server);
+            TiingoClient client = new TiingoClient(
+                    TiingoTestSupport.restClient(server),
+                    settings,
+                    TiingoTestSupport.limiter(TiingoTestSupport.clock("2024-07-03T20:15:00Z")));
+            LocalDate end = LocalDate.of(2024, 7, 3);
+            client.getDailyPrices("AAPL", LocalDate.of(2000, 1, 1), end, null);
+            client.getDailyPrices("AAPL", null, end, null);
+            client.getDailyPrices("AAPL", LocalDate.of(2015, 1, 1), end, null);
+            client.getNews(1000, 0, LocalDate.of(2005, 1, 1), end, null);
+            client.getTickerSplits("AAPL", LocalDate.of(2000, 1, 1), end, null);
+            client.getTickerDistributions("AAPL", LocalDate.of(2000, 1, 1), end, null);
+
+            assertEquals("2010-01-01", server.takeRequest().getRequestUrl().queryParameter("startDate"));
+            assertEquals("2010-01-01", server.takeRequest().getRequestUrl().queryParameter("startDate"));
+            assertEquals("2015-01-01", server.takeRequest().getRequestUrl().queryParameter("startDate"));
+            assertEquals("2010-01-01", server.takeRequest().getRequestUrl().queryParameter("startDate"));
+            assertEquals("2010-01-01", server.takeRequest().getRequestUrl().queryParameter("startExDate"));
+            assertEquals("2010-01-01", server.takeRequest().getRequestUrl().queryParameter("startExDate"));
         }
     }
 
