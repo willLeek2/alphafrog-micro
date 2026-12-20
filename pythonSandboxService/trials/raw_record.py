@@ -86,6 +86,11 @@ class RunHeader:
     # 运行头部以下三个字段同样由调用方在构建时实传；给默认值只是为了保持
     # "必填字段在前、可省字段在后"的排列。
     param_warnings: list[str] = field(default_factory=list)
+    # 命令行小样本试跑覆盖的参数记录：键与 params_snapshot 一致（camelCase），
+    # 值形如 {"value": 生效值, "source": "cli_override"}。params_snapshot 记的
+    # 已经是覆盖后的生效值，这里补上"哪些项是命令行覆盖的、不是配置给的"；
+    # 没有覆盖时为空 dict。仅 --sample-count / --rounds 两个选项会写它。
+    param_overrides: dict = field(default_factory=dict)
     runner_region: str = "unknown"
     runner_host: str = ""
 
@@ -127,7 +132,14 @@ class ColdStartExtra:
     - warm_template_create：用已预热模板新建沙箱；
     - pause_resume：显式暂停（深休眠）后恢复；
     - cold_create_no_cache：自定义镜像无缓存首次新建（对应 1/3 GiB 两档）。
-    image_size_gib 是该档位的目标体积（1 或 3），实际镜像体积待核实。
+    image_size_gib 是该档位的目标体积（1 或 3），实际镜像体积待核实；
+    warm_template_create 与 pause_resume 两组不测镜像体积，记 None（报告
+    按"体积未记录"归组，不会与 1/3 GiB 两档混淆）。
+
+    pause_ms / resume_ms / file_survived 三个字段只有 pause_resume 组会填：
+    暂停耗时、从发起恢复到恢复后第一条命令成功的耗时、暂停前写入的标记
+    文件在恢复后是否还在。warm 组取默认值 None——不是"没测到"，是这组
+    本来就不涉及暂停。
     """
 
     case: str
@@ -136,6 +148,9 @@ class ColdStartExtra:
     create_ms: int | None
     ready_ms: int | None
     sandbox_id: str | None
+    pause_ms: int | None = None
+    resume_ms: int | None = None
+    file_survived: bool | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

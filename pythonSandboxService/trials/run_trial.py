@@ -10,7 +10,10 @@
 6. 输出目录守卫（必须在 AF_TRIAL_RESULTS_ROOT 内、不在代码仓库里、非空即拒绝）；
 7. 读试验参数（内置默认值或 Nacos 一次只读拉取）；配置里的未知键警告会写进
    运行头部，并在标准错误输出一行 {"warnings": [...]}（无警告时不输出）；
-8. 取提供方并做试验环境校验；
+   小样本试跑选项 --sample-count / --rounds 在这一步之后覆盖对应参数，
+   覆盖记录写进运行头部 param_overrides；
+8. 取提供方并做试验环境校验（提供方拿到命令行 --region：接入点按地域分、
+   钥匙与地域绑定，守卫与真实操作都按同一地域拼接入点）；
 9. 以上全部通过后才建目录、写 header.json，然后跑测量、逐条落盘样本、
    生成报告、打印一行汇总 JSON。
 
@@ -30,6 +33,7 @@ import os
 import secrets
 import socket
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,6 +41,7 @@ from trials.errors import TrialError
 from trials.measures_registry import MEASURES
 from trials.providers import registry as providers_registry
 from trials.raw_record import (
+    RawSample,
     RunHeader,
     append_jsonl,
     make_sample,
@@ -103,6 +108,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="并发档位（仅 concurrency 允许且必填，其他场景禁止）",
     )
     parser.add_argument(
+        "--sample-count",
+        type=int,
+        default=None,
+        help="小样本试跑：覆盖冷启动每组采集次数（试验配置 coldStartSampleCount），"
+        "仅 cold_start 允许；正式测量不带此选项",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=None,
+        help="小样本试跑：覆盖文件同步轮数（试验配置 fileSyncRounds），"
+        "仅 file_sync 允许；正式测量不带此选项",
+    )
+    parser.add_argument(
         "--confirm-trial-only",
         action="store_true",
         help="确认本次操作只针对试验环境（不带此标记一律拒绝执行）",
@@ -134,6 +153,43 @@ def _validate_scenario_options(args: argparse.Namespace) -> None:
     elif args.concurrency is not None:
         raise TrialError(f"场景 {args.scenario} 不允许提供 --concurrency（仅 concurrency 需要）")
 
+    # 小样本试跑选项同样各有归属场景，且必须是 ≥ 1 的整数。
+    if args.sample_count is not None:
+        _require_positive_int("--sample-count", args.sample_count)
+        if args.scenario != "cold_start":
+            raise TrialError(
+                f"场景 {args.scenario} 不允许提供 --sample-count（仅 cold_start 需要）"
+            )
+    if args.rounds is not None:
+        _require_positive_int("--rounds", args.rounds)
+        if args.scenario != "file_sync":
+            raise TrialError(
+                f"场景 {args.scenario} 不允许提供 --rounds（仅 file_sync 需要）"
+            )
+
+
+def _require_positive_int(option: str, value: int) -> None:
+    """小样本试跑选项必须是 ≥ 1 的整数（argparse 拦非整数，这里拦非正数）。"""
+    if value < 1:
+        raise TrialError(f"{option} 必须是 ≥ 1 的整数，收到的是：{value}")
+
+
+def _apply_cli_param_overrides(args: argparse.Namespace, params):
+    """把 --sample-count / --rounds 覆盖进试验参数，返回 (生效参数, 覆盖记录)。
+
+    覆盖记录的键与 params_snapshot 一致（camelCase），值形如
+    {"value": 生效值, "source": "cli_override"}。参数快照记的是覆盖后的生效
+    值，覆盖记录补上"哪些项不是配置给的"——报告能同时说清这两件事。
+    """
+    overrides: dict[str, dict] = {}
+    if args.sample_count is not None:
+        params = replace(params, cold_start_sample_count=args.sample_count)
+        overrides["coldStartSampleCount"] = {"value": args.sample_count, "source": "cli_override"}
+    if args.rounds is not None:
+        params = replace(params, file_sync_rounds=args.rounds)
+        overrides["fileSyncRounds"] = {"value": args.rounds, "source": "cli_override"}
+    return params, overrides
+
 
 def _new_run_id() -> str:
     """运行标识：UTC 时间戳（YYYYMMDDTHHMMSSZ）+ 6 位随机十六进制。"""
@@ -163,12 +219,25 @@ def main(argv: list[str] | None = None) -> int:
         # 守卫必须在任何写盘动作之前：resolve_output_dir 只校验不创建。
         output_dir = resolve_output_dir(args.output_dir)
         params, param_warnings = load_trial_params()
+        # 小样本试跑的命令行覆盖：在参数快照与采样计划之间生效（先覆盖、后
+        # 建计划，计划与测量拿到的都是生效值）。
+        params, param_overrides = _apply_cli_param_overrides(args, params)
         # 参数警告不能只打在屏幕上就丢：写一行到 stderr（无警告时不输出），
         # 并随运行头部落盘，事后才能说清"这次运行忽略了哪些配置项"。
         if param_warnings:
             _emit_stderr({"warnings": param_warnings})
-        provider = providers_registry.get_provider(args.provider)
+        provider = providers_registry.get_provider(args.provider, region=args.region)
         provider.assert_trial_environment()
+        # 冷启动以外的场景不接受 --image，创建沙箱的模板来自环境变量
+        # AF_TRIAL_SANDBOX_TEMPLATE；缺了就在任何写盘之前拦下——否则每一轮
+        # 创建都会失败，白白产生一整轮失败样本（开发包对空模板会退回默认名
+        # base，阿里云一侧没有这个模板）。
+        sandbox_template = os.environ.get("AF_TRIAL_SANDBOX_TEMPLATE", "").strip() or None
+        if args.scenario != "cold_start" and not sandbox_template:
+            raise TrialError(
+                f"场景 {args.scenario} 不接受 --image，创建沙箱的模板来自环境变量 "
+                "AF_TRIAL_SANDBOX_TEMPLATE，当前未设置（填试验环境当前可用的预热模板）"
+            )
 
         # 执行人来自环境变量 AF_TRIAL_OPERATOR（试验操作者的标识），刻意不设
         # 命令行选项，避免脚本里硬编码人名。
@@ -177,19 +246,24 @@ def main(argv: list[str] | None = None) -> int:
         # 未声明记 unknown；主机名取本机 socket.gethostname()。两者都进运行
         # 头部与报告，供解读耗时类数据时判断运行机与沙箱是否同在一个地域。
         runner_region = os.environ.get("AF_TRIAL_RUNNER_REGION", "").strip() or "unknown"
+        # file_sync 没有 --image：头部的 image 记环境变量 AF_TRIAL_SANDBOX_TEMPLATE
+        # 的值（上面已校验非空），事后能对上"这次用的是哪个模板"。冷启动的头部
+        # image 就是命令行的 --image。
+        header_image = args.image or sandbox_template
 
         header = RunHeader(
             run_id=_new_run_id(),
             scenario=args.scenario,
             provider=args.provider,
             region=args.region,
-            image=args.image,
+            image=header_image,
             operator=operator,
             environment="trial",
             started_at=utc_now_iso(),
             params_snapshot=params.to_snapshot_dict(),
             results_root=os.environ.get("AF_TRIAL_RESULTS_ROOT", ""),
             param_warnings=param_warnings,
+            param_overrides=param_overrides,
             runner_region=runner_region,
             runner_host=socket.gethostname(),
         )
@@ -208,16 +282,29 @@ def main(argv: list[str] | None = None) -> int:
             data_size_mib=args.data_size_mib,
             concurrency=args.concurrency,
         )
-        samples = measure.run(header, provider, params, sample_plan)
 
+        # 样本逐条落盘：测量每产出一条就写一行 samples.jsonl，运行中途被打断
+        # （退出码 3 或被杀）时已产出的样本原样保留。序号必须连续：错位说明
+        # 测量代码组装错了，当场拦截。
         samples_path = output_dir / SAMPLES_FILENAME
-        for index, sample in enumerate(samples, start=1):
-            if sample.sample_index != index:
-                # 序号必须连续：序号错位说明测量代码组装错了，当场拦截。
+        recorded: list[RawSample] = []
+
+        def _record(sample: RawSample) -> None:
+            expected = len(recorded) + 1
+            if sample.sample_index != expected:
                 raise TrialError(
-                    f"样本序号不连续：期望 {index}，实际 {sample.sample_index}"
+                    f"样本序号不连续：期望 {expected}，实际 {sample.sample_index}"
                 )
             append_jsonl(samples_path, sample.to_dict())
+            recorded.append(sample)
+
+        samples = measure.run(header, provider, params, sample_plan, on_sample=_record)
+        if len(samples) != len(recorded):
+            # 测量返回了样本却没有逐条回调：落盘的文件会缺样本，报告与原始
+            # 记录对不上——这是测量实现的错误，不能带着它生成报告。
+            raise TrialError(
+                f"测量返回 {len(samples)} 条样本，但逐条落盘 {len(recorded)} 条，测量实现没有回调 on_sample"
+            )
 
         report = build_report(header, samples)
         write_report(report, output_dir)

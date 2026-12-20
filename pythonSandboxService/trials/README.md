@@ -13,7 +13,7 @@ AlphaFrog 现在用本地 Docker 沙箱（`pythonSandboxService`）执行用户�
 | 出口策略 | `egress` | 白名单域名可达率、名单外域名 / 数字 IP 直连 / 自定义解析的拦截率 |
 | 并发配额 | `concurrency` | 同地域同时突发创建 50 / 100 个沙箱的成功率与耗时 |
 
-**当前是试验准备阶段骨架（`0.1.0-prep`）**：目录结构、命令行与安全守卫、原始记录和报告的数据模型、验收线常量、提供方抽象接口、六个测量桩已经就位；所有真实测量、厂商开发包调用、Nacos 试验配置拉取都是占位，代码里凡是没有核实的地方都标了 `待核实`。不要把本阶段代码当成能出测量结果的成品。
+**当前状态（2026-12-20 试验环境开通后更新）**：目录结构、命令行与安全守卫、原始记录和报告的数据模型、验收线常量、提供方抽象接口已经就位；提供方适配器（`providers/aliyun_agent_sandbox.py`）与冷启动、文件同步两个场景的真实采集已实现——创建/执行命令/查状态/销毁四个厂商调用已在测试机对真实服务实测通过，暂停/恢复/文件读写/签名链接的调用**待首次运行验证**；其余四个场景（cost / failure_recovery / egress / concurrency）仍是"待试验环境"占位。1/3 GiB 自定义镜像与对象存储桶就绪之前，`cold_create_no_cache` 与 `presigned_url` 通道不采集，报告对相应验收线如实判"无法判定"。代码里凡是没有核实的地方都标了 `待核实`，对应关系见第 9 节。
 
 ## 2. 目录隔离（已核实，不需要再验证）
 
@@ -28,13 +28,14 @@ AlphaFrog 现在用本地 Docker 沙箱（`pythonSandboxService`）执行用户�
 
 ## 3. 运行环境要求
 
-- Python 3.10 及以上都可以（骨架在 3.13.18 与 3.10.22 下测试均通过；官方开发包要求 ≥ 3.10）。生产沙箱服务用 3.13，但试验脚本独立运行，不强求同版本——测试机的系统 Python 是 3.10.12、缺 ensurepip，建不了带 pip 的虚拟环境，可以用 `python3 -m pip install --target <仓库外目录>` 装依赖再设 `PYTHONPATH`。骨架阶段只用标准库；可选第三方依赖有两个：`nacos`（`nacos-sdk-python`，只在配置了 Nacos 地址时才延迟导入，测试永远不需要它，mock 掉）和 `e2b`（厂商开发包，官方文档指定 `e2b==2.31.0`、要求 Python ≥ 3.10；骨架阶段**不导入**，只把它的方法名写进了提供方类的说明里，等试验环境开通后真实实现时才装）。
+- Python 3.10 及以上都可以（在 3.13.18 与 3.10.22 下测试均通过；官方开发包要求 ≥ 3.10）。生产沙箱服务用 3.13，但试验脚本独立运行，不强求同版本——测试机的系统 Python 是 3.10.12、缺 ensurepip，建不了带 pip 的虚拟环境，可以用 `python3 -m pip install --target <仓库外目录>` 装依赖再设 `PYTHONPATH`。守卫、参数、报告、记录这些部分只用标准库；可选第三方依赖有两个：`nacos`（`nacos-sdk-python`，只在配置了 Nacos 地址时才延迟导入，测试永远不需要它，mock 掉）和 `e2b`（厂商开发包，官方文档指定 `e2b==2.31.0`、要求 Python ≥ 3.10；2026-12-20 起提供方在真的要操作沙箱时才延迟导入它，测试全部用假模块注入，不依赖安装）。
 - **venv 必须建在仓库之外**，推荐位置：`/var/tmp/alphafrog-sandbox-trials/venv`。建在仓库里等于往构建上下文里塞几百兆垃圾。
 - **结果根目录通过环境变量 `AF_TRIAL_RESULTS_ROOT` 指定，必须在仓库之外**，推荐：`/var/tmp/alphafrog-sandbox-trials/results/`。命令行会在任何写盘之前校验：输出目录不在结果根目录内、或在任何 Git 工作树里、或目录已存在且**非空**，都会直接拒绝执行。非空即拒绝（不再只看 `report.json` / `*.jsonl`）是因为运行在测量阶段中断时目录里可能只有 `header.json`，对同一目录再跑一次会静默覆盖上一次的运行头记录。
 - **Nacos 缓存目录**（见第 5 节）也必须在仓库之外：默认落在结果根目录下的 `_cache/nacos`，可用 `AF_TRIAL_NACOS_CACHE_DIR` 显式指定，指定到仓库内会被拒绝。
 - 50 兆字节的文件同步测试样本也在**结果根目录内**生成，用完随目录留存，不进仓库。
 - **不在生产机上跑（反向保护）**：命令行在任何写盘之前检查 `AF_ENV`、`APP_ENV`、`DEPLOY_ENV`、`ALPHAFROG_ENV`、`SPRING_PROFILES_ACTIVE`、`AF_TRIAL_PROVIDER_PROFILE` 六个环境变量，任一取值（不区分大小写）包含 `prod` 就拒绝执行（消息点名变量与取值）。它与提供方的正向检查（`AF_TRIAL_PROVIDER_PROFILE` 必须等于 `trial`）分工不同：正向证明"试验标记在"，反向证明"生产标识不在"，两层互相补位。
 - **沙箱必须直连（不止控制面）**：机器上若设了 `http_proxy` / `https_proxy`，命令行会检查 `no_proxy` / `NO_PROXY` 是否覆盖**整个** `sandbox.aliyuncs.com` 后缀，没覆盖就在写盘之前拒绝执行。原因有二：其一，走代理时请求从代理的出口地址出去，而试验钥匙的「来源地址允许名单」按机器公网地址配置，走代理会被拒（403 `source IP is not allowed by API key policy`）；其二，试验要连的不只是控制面接入点（`api.<地域>.sandbox.aliyuncs.com`），执行命令与传文件还要连数据面域名（`<地域>.sandbox.aliyuncs.com`）与实例子域名——`NO_PROXY` 里只写某个具体接入点（比后缀更具体的条目）不算覆盖，数据面请求仍会走代理。两种处理任选：清掉代理变量，或把 `.sandbox.aliyuncs.com` 加进 `NO_PROXY`。**大小写两种写法同时非空时**（例如机器原本带小写 `no_proxy=localhost,127.0.0.1`，操作者只补了大写 `NO_PROXY`），请求库按环境变量顺序只采用其中一个，所以每个非空的写法都必须包含沙箱域名后缀；前置检查对没覆盖的写法逐个点名拒绝。
+- **在测试机上跑真实测量（2026-12-20 起可用）**：除了上面的结果根目录与运行机地域，还要备齐五样——① 厂商钥匙放进环境变量 `E2B_API_KEY`（只放进进程环境，不写进任何文件或仓库；钥匙与地域绑定，当前地域 `cn-beijing`、可用模板 `ho5f4638c8aps8eddk8a`）；② `AF_TRIAL_PROVIDER_PROFILE=trial`（试验环境标记，缺了守卫直接拒绝）；③ `AF_TRIAL_RUNNER_REGION=cn-beijing`（运行机地域，报告要靠它解读耗时数字）；④ 代理：清掉 `http_proxy` / `https_proxy`，或把 `.sandbox.aliyuncs.com` 加进 `NO_PROXY`。提供方守卫还会用钥匙对该地域接入点做一次只读探测（GET `/sandboxes`，与 2026-12-20 冒烟脚本同形）：200 放行；401 说明钥匙与地域不匹配；403 说明本机公网地址不在钥匙的来源地址允许名单内（先按上一条处理代理）；⑤ `AF_TRIAL_SANDBOX_TEMPLATE=ho5f4638c8aps8eddk8a`：文件同步场景没有 `--image`，创建沙箱的模板从这个环境变量取（冷启动用 `--image`）。开发包对空模板会退回它自己的默认模板名 `base`，阿里云一侧没有这个名字，所以模板缺失时提供方在发任何请求之前就拒绝并点名这个变量。
 
 ## 4. 命令行用法
 
@@ -46,9 +47,33 @@ python -m trials \
   --scenario cold_start \
   --output-dir /var/tmp/alphafrog-sandbox-trials/results/run-20261220-01 \
   --region cn-beijing \
-  --image registry.example.com/af-trial/sandbox:1gib \
+  --image ho5f4638c8aps8eddk8a \
   --confirm-trial-only
 ```
+
+（`--image` 填试验环境当前可用的预热模板 ID `ho5f4638c8aps8eddk8a`；1/3 GiB 自定义镜像构建推送后再换成对应镜像引用。预热模板新建与暂停恢复两种 case 与镜像体积无关，各采 `coldStartSampleCount` 次——采样计划按两个体积档各列了一组只是沿用同一张表，不会翻倍；无缓存首次新建才是两档各采一组，今日因镜像未就绪不采集。）
+
+**在测试机上的推荐跑法：先小样本、再全量**。第一次上机先用小样本确认钥匙、模板、文件传输都通，再跑正式样本量：
+
+```
+# 第一步：小样本试跑（冷启动每组 3 次，几十秒级）
+python -m trials --provider aliyun_agent_sandbox --scenario cold_start \
+  --output-dir /var/tmp/alphafrog-sandbox-trials/results/run-20261220-smoke-cold \
+  --region cn-beijing --image ho5f4638c8aps8eddk8a --sample-count 3 --confirm-trial-only
+
+# 第一步（续）：文件同步小样本（2 轮；模板来自环境变量 AF_TRIAL_SANDBOX_TEMPLATE，见第 3 节 ⑤）
+export AF_TRIAL_SANDBOX_TEMPLATE=ho5f4638c8aps8eddk8a
+python -m trials --provider aliyun_agent_sandbox --scenario file_sync \
+  --output-dir /var/tmp/alphafrog-sandbox-trials/results/run-20261220-smoke-fs \
+  --region cn-beijing --data-size-mib 1 --rounds 2 --confirm-trial-only
+
+# 第二步：全量（样本数与轮数回到试验配置的默认值，不带覆盖选项；换新输出目录）
+python -m trials --provider aliyun_agent_sandbox --scenario cold_start \
+  --output-dir /var/tmp/alphafrog-sandbox-trials/results/run-20261220-full-cold \
+  --region cn-beijing --image ho5f4638c8aps8eddk8a --confirm-trial-only
+```
+
+小样本覆盖会写进运行头部：`params_snapshot` 记覆盖后的生效值，`param_overrides` 记哪些项被命令行覆盖（`source=cli_override`），报告因此能同时说清"用了哪套数值"和"这套数值里哪些不是配置给的"。
 
 全部选项：
 
@@ -58,14 +83,16 @@ python -m trials \
 | `--scenario` | 是 | 六选一：`cold_start` / `cost` / `file_sync` / `failure_recovery` / `egress` / `concurrency` |
 | `--output-dir` | 是 | 本次运行的输出目录，必须在 `AF_TRIAL_RESULTS_ROOT` 内且在仓库之外 |
 | `--region` | 是 | 沙箱地域，需求文档定的是北京 `cn-beijing`；接入点按地域分开、钥匙与地域绑定，所以这个值必须和试验钥匙所在地域一致 |
-| `--image` | 仅 `cold_start` 必填 | 自定义镜像引用；其他场景**禁止**携带 |
+| `--image` | 仅 `cold_start` 必填 | 自定义镜像引用（当前填预热模板 ID）；其他场景**禁止**携带 |
 | `--data-size-mib` | 仅 `file_sync` 必填 | 只允许 `1` 或 `50`；其他场景**禁止**携带 |
 | `--concurrency` | 仅 `concurrency` 必填 | 只允许 `50` 或 `100`；其他场景**禁止**携带 |
+| `--sample-count` | 否 | 小样本试跑：覆盖冷启动每组采集次数（配置键 `coldStartSampleCount`），仅 `cold_start` 允许、必须 ≥ 1；正式测量不带 |
+| `--rounds` | 否 | 小样本试跑：覆盖文件同步轮数（配置键 `fileSyncRounds`），仅 `file_sync` 允许、必须 ≥ 1；正式测量不带 |
 | `--confirm-trial-only` | 是（标记） | 不带这个标记一律拒绝执行（试验会对厂商账号产生真实操作与费用） |
 
 执行人不是命令行选项，来自环境变量 `AF_TRIAL_OPERATOR`（默认 `unknown`）。
 
-跨字段规则的完整表述：`--image` 只在 `cold_start` 用且必填，出现在其他场景直接报错；`--data-size-mib` 只在 `file_sync` 用且必填；`--concurrency` 只在 `concurrency` 用且必填。规则在参数解析之后、任何写盘之前用中文错误信息拦截。
+跨字段规则的完整表述：`--image` 只在 `cold_start` 用且必填，出现在其他场景直接报错；`--data-size-mib` 只在 `file_sync` 用且必填；`--concurrency` 只在 `concurrency` 用且必填；`--sample-count` 只在 `cold_start` 用（可选）、`--rounds` 只在 `file_sync` 用（可选）。规则在参数解析之后、任何写盘之前用中文错误信息拦截。
 
 退出码：
 
@@ -89,7 +116,7 @@ python -m trials \
 
 | JSON 键 | Python 字段 | 默认 | 含义 |
 | --- | --- | --- | --- |
-| `coldStartSampleCount` | `cold_start_sample_count` | `30` | 冷启动每个分组采集多少次 |
+| `coldStartSampleCount` | `cold_start_sample_count` | `30` | 冷启动每种 case 采集多少次（预热模板新建、暂停恢复各这么多；无缓存首次新建 1 GiB / 3 GiB 两档各这么多） |
 | `idleThresholdSeconds` | `idle_threshold_seconds` | `20` | **统计定义**：界定哪些空闲时段算“等待模型输出”，只用于事后统计归因；验收线“空闲超过 20 秒”是固定定义，不随此值变化 |
 | `maxInstanceTtlSeconds` | `max_instance_ttl_seconds` | `60` | 单个测试实例最长存活秒数，到期自动销毁，防止试验实例泄漏持续计费 |
 | `pauseThresholdSeconds` | `pause_threshold_seconds` | `20` | **执行规则**：预期等待超过这么多秒才真的发起显式深休眠调用；取文档区间 [20, 30] 的左端点作默认，恰好对齐验收场景；灵敏度试验可热改成 25 或 30，校验为闭区间，越界报错 |
@@ -112,15 +139,16 @@ python -m trials \
 
 **为什么只读拉取、不监听**：试验是一次性短进程，只需要开始时的一个参数快照，所以运行开始时调一次 `get_config`（只读）就结束，不注册监听、不起后台线程。生产服务的监听器在 `app/nacos_config.py`，那套逻辑长期占用连接、配置变化时触发回调，是给生产进程用的；试验刻意不复用它，避免试验进程对生产配置中心产生任何写或订阅痕迹。拉取到的原始内容会算 sha256 前 16 位作为 `source_revision` 写进运行头部，事后能对上“这次跑的是哪一版配置”。SDK 报错时对外只说“读取试验配置失败（见部署配置）”，异常原文（可能含地址与凭据）绝不透出。
 
-运行头部 `params_snapshot` 里保存的是这五项的 camelCase 快照（外加 `source` 与 `source_revision`），这样历史运行永远能说清当时用的参数值。
+运行头部 `params_snapshot` 里保存的是这五项的 camelCase 快照（外加 `source` 与 `source_revision`），这样历史运行永远能说清当时用的参数值。小样本试跑的 `--sample-count` / `--rounds` 在读取配置之后、生成采样计划之前覆盖对应两项：`params_snapshot` 记录的是覆盖后的生效值，`param_overrides` 补充说明哪些项被命令行覆盖过；正式测量不带这两个选项，参数一律来自配置。
 
 ## 6. 原始记录字段
 
-运行头部（`header.json`，一次成文不再修改，`RunHeader`）除 `run_id`、`scenario`、`provider`、`region`、`image`、`operator`、`environment`、`started_at`、`params_snapshot`、`results_root` 之外，还带：
+运行头部（`header.json`，一次成文不再修改，`RunHeader`）除 `run_id`、`scenario`、`provider`、`region`、`image`（命令行 `--image`；文件同步场景记环境变量 `AF_TRIAL_SANDBOX_TEMPLATE` 的值，事后能对上这次用的哪个模板）、`operator`、`environment`、`started_at`、`params_snapshot`、`results_root` 之外，还带：
 
 | 字段 | 说明 |
 | --- | --- |
 | `param_warnings` | 读取试验参数时产生的警告列表（例如配置里出现未知键、被忽略）。只打在屏幕上进程一退出就丢了，所以随头部落盘；同时 stderr 会输出一行 `{"warnings": [...]}`（无警告时不输出） |
+| `param_overrides` | 命令行小样本试跑覆盖的参数记录：键与 `params_snapshot` 一致（camelCase），值形如 `{"value": 生效值, "source": "cli_override"}`。`params_snapshot` 记的已经是生效值，这里补上"哪些项是命令行覆盖的、不是配置给的"；没有覆盖时为空 dict |
 | `runner_region` | 试验**运行机**所在地域，来自环境变量 `AF_TRIAL_RUNNER_REGION`（如 `cn-beijing`），未设置记 `unknown`。它与 `region`（沙箱所在地域）不是一回事 |
 | `runner_host` | 运行机主机名（`socket.gethostname()`） |
 
@@ -140,7 +168,7 @@ python -m trials \
 
 场景专属字段（`extra`，六个场景各自固定一套）：
 
-**冷启动 `ColdStartExtra`**：`case`（`warm_template_create` / `pause_resume` / `cold_create_no_cache`）、`image_ref`、`image_size_gib`、`create_ms`、`ready_ms`、`sandbox_id`。
+**冷启动 `ColdStartExtra`**：`case`（`warm_template_create` / `pause_resume` / `cold_create_no_cache`）、`image_ref`、`image_size_gib`（预热模板新建与暂停恢复两组记 `None`——它们不测镜像体积，报告按"体积未记录"归组，不会与 1/3 GiB 两档混淆）、`create_ms`、`ready_ms`、`sandbox_id`、`pause_ms` / `resume_ms` / `file_survived`（只有 `pause_resume` 组会填：暂停耗时、从发起恢复到恢复后第一条命令成功的耗时、暂停前写入的标记文件在恢复后是否还在；warm 组取默认值 `None`——不是"没测到"，是这组本来就不涉及暂停）。
 
 **成本 `CostExtra`**：`billing_seconds`、`public_unit_price`、`estimated_amount`（金额一律字符串，十进制语义）、`actual_bill_amount`、`paused_seconds`、`paused_saving_amount`、`bill_source`、`pause_mode`（`explicit_deep_pause` / `no_pause`）。
 
@@ -152,7 +180,7 @@ python -m trials \
 
 **并发配额 `ConcurrencyExtra`**：`requested`、`succeeded`、`failed`、`quota_error_code`、`peak_created`。
 
-JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原样可读）、UTF-8。样本逐条追加，中途失败时已写入的行保留，便于事后核对跑到哪一步。
+JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原样可读）、UTF-8。样本**逐条追加**：测量每产出一条样本就通过回调写一行 `samples.jsonl`（序号必须连续，错位当场拦截），运行中途被打断（退出码 3 或被杀）时已写入的行保留，便于事后核对跑到哪一步；测量返回的样本数与落盘条数不一致（测量实现漏了回调）时拒绝生成报告。
 
 ## 7. 报告结构
 
@@ -179,10 +207,10 @@ JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原
 | --- | --- | --- | --- |
 | 1 | `measure_file_sync.py` / `report.py` | 沙箱**原生文件接口的单次传输体积上限**：暂按 32 兆字节估计（据此 50 兆字节档只按可行通道 presigned_url 判定，原生接口样本只入附加汇总），真实上限值要等试验环境实测后回填 | capri-codex-m5 |
 | 2 | `trial_params.py`（Nacos 拉取） | 试验环境 Nacos 是否改过端口（默认按 8848 拼）、是否要求 https | 试验环境 |
-| 3 | `providers/base.py` 全部抽象方法 | 开发包真实方法名已按官方文档指定的 `e2b==2.31.0` 核对（2026-12-20，本机临时环境装包后用 `inspect` 读签名，未调用任何厂商接口）：创建 `Sandbox.create(template, timeout, allow_internet_access=True, network=SandboxNetworkOpts(allow_out, deny_out, rules, …), lifecycle=SandboxLifecycle(on_timeout='pause'\|'kill'))`，执行 `sbx.commands.run(cmd)` 返回 `CommandResult(stdout, stderr, exit_code, error)`，文件 `sbx.files` 与 `sbx.upload_url` / `sbx.download_url`，暂停 `sbx.pause(keep_memory=True)`，重连 `Sandbox.connect`，销毁 `sbx.kill()`，状态 `sbx.is_running()` / `sbx.get_info()`（`SandboxInfo` 含 `state`、`started_at`、`end_at`、`allow_internet_access`）。每个占位方法的说明里都写了对应关系。**仍待核实**：阿里云这一侧对这些方法的支持程度（暂停是否真的休眠不计费、签名链接有效期上限与能否提前作废、超时语义、状态枚举取值），要等试验环境开通后实测 | capri-codex-m5 |
-| 4 | `providers/aliyun_agent_sandbox.py::assert_trial_environment` | 接入形状已核实（官方文档 + 2026-12-20 只读请求）：接入点按地域分 `https://api.<地域>.sandbox.aliyuncs.com`，沙箱域名 `<地域>.sandbox.aliyuncs.com`，开发包用 `api_url` / `domain` / `api_key` 三个参数（或环境变量 `E2B_API_URL` / `E2B_DOMAIN` / `E2B_API_KEY`）；钥匙与地域绑定（拿去请求别的地域回 401 `api key is invalid`）；钥匙可配来源 IP 允许名单（不在名单内回 403 `source IP is not allowed by API key policy`）。**仍待核实**：真实校验要核对“接入点地域 == `--region`”且账号在试验允许列表里，等试验环境开通后补进去；当前只用环境变量 `AF_TRIAL_PROVIDER_PROFILE=trial` 占位 | capri-codex-m5 / 试验环境 |
-| 5 | `providers/aliyun_agent_sandbox.py::pause` | 开发包有 `sbx.pause(keep_memory=True)` 和 `sbx.beta_pause`（都返回 bool），所以“显式暂停”在接口层是有方法可调的。**仍待核实**：阿里云这一侧暂停后是否真的不计费、恢复要多久——决定成本试验能不能跑 | capri-codex-m5 |
-| 6 | `measure_cold_start.py` | 1 GiB / 3 GiB 两档自定义镜像由试验环境构建并推送，`image_ref` 当前是占位 | 试验环境 |
+| 3 | `providers/base.py` 全部抽象方法 | 开发包真实方法名已按官方文档指定的 `e2b==2.31.0` 核对（2026-12-20，本机临时环境装包后用 `inspect` 读签名，未调用任何厂商接口）：创建 `Sandbox.create(template, timeout, allow_internet_access=True, network=SandboxNetworkOpts(allow_out, deny_out, rules, …), lifecycle=SandboxLifecycle(on_timeout='pause'\|'kill'))`，执行 `sbx.commands.run(cmd)` 返回 `CommandResult(stdout, stderr, exit_code, error)`，文件 `sbx.files` 与 `sbx.upload_url` / `sbx.download_url`，暂停 `sbx.pause(keep_memory=True)`，重连 `Sandbox.connect`，销毁 `sbx.kill()`，状态 `sbx.is_running()` / `sbx.get_info()`（`SandboxInfo` 含 `state`、`started_at`、`end_at`、`allow_internet_access`）。每个方法的说明里都写了对应关系。**2026-12-20 进展**：创建 / 执行命令 / 查状态 / 销毁四个调用已在测试机对真实服务实测通过（冒烟脚本：创建约 480~520 毫秒、执行约 100 毫秒）；暂停、重连恢复、文件读写（`files.write` / `files.read`）、签名链接（`upload_url` / `download_url`）已按核对过的签名实现进适配器，**待首次运行验证**。**仍待核实**：暂停是否真的休眠不计费、签名链接有效期上限与能否提前作废、执行超时的真实语义、状态枚举取值、`image_ref=None`（账号默认模板，文件同步在用）在阿里云侧的行为 | capri-codex-m5 |
+| 4 | `providers/aliyun_agent_sandbox.py::assert_trial_environment` | 接入形状已核实（官方文档 + 2026-12-20 只读请求）：接入点按地域分 `https://api.<地域>.sandbox.aliyuncs.com`，沙箱域名 `<地域>.sandbox.aliyuncs.com`，开发包用 `api_url` / `domain` / `api_key` 三个参数（或环境变量 `E2B_API_URL` / `E2B_DOMAIN` / `E2B_API_KEY`）；钥匙与地域绑定（拿去请求别的地域回 401 `api key is invalid`）；钥匙可配来源 IP 允许名单（不在名单内回 403 `source IP is not allowed by API key policy`）。**2026-12-20 进展**：真实校验已实现——试验标记与钥匙缺失/为空先拦；再用钥匙对该地域接入点做一次只读探测（GET `/sandboxes`，与冒烟脚本同形）：200 放行，401 判“钥匙与地域不匹配”，403 判“本机地址不在来源地址允许名单”并提示绕过代理。**仍待核实**：401/403 的中文结论是按当日冒烟实测的两种响应写的，服务端语义若变化再回填；钥匙在试验允许列表的核对以服务端为准 | capri-codex-m5 / 试验环境 |
+| 5 | `providers/aliyun_agent_sandbox.py::pause` | 开发包有 `sbx.pause(keep_memory=True)` 和 `sbx.beta_pause`（都返回 bool），所以“显式暂停”在接口层是有方法可调的。**2026-12-20 进展**：适配器已按 `pause(keep_memory=True)` 实现，冷启动 `pause_resume` 场景会真的调用它并计时，调用本身**待首次运行验证**。**仍待核实**：阿里云这一侧暂停后是否真的不计费、恢复要多久——决定成本试验能不能跑 | capri-codex-m5 |
+| 6 | `measure_cold_start.py` | 1 GiB / 3 GiB 两档自定义镜像由试验环境构建并推送，`image_ref` 当前是占位。**2026-12-20 进展**：预热模板 `ho5f4638c8aps8eddk8a` 已就绪，冷启动采集只跑 `warm_template_create` 与 `pause_resume` 两 case；`cold_create_no_cache` 因两档镜像未就绪不采集、报告判“无法判定”，镜像就绪后放开 | 试验环境 |
 | 7 | `measure_cold_start.py`（镜像档位注释） | 实际镜像体积与目标档位（1/3 GiB）的偏差要在测量时核实并回填 `image_size_gib` | 试验环境 |
 | 8 | `measure_failure_recovery.py` | 失败恢复每组轮数暂定 10，是否要进 `sandbox-trial.json` 成为第六项参数，待确认 | Cindy |
 | 9 | `measure_egress.py` | 白名单行情接口域名、名单外域名、公网数字 IP 的真实值由试验环境提供（当前全是占位字符串，不得当真） | 试验环境 |
@@ -191,6 +219,8 @@ JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原
 | 12 | `report.py`（成本判定） | 真实账单从厂商账单导出后导入，才能判定成本三条验收线；导入方式与账单字段映射待定 | 试验环境 |
 | 13 | `report.py::build_report` | 海外沙箱可行性结论本版未覆盖，待试验环境就绪后另行测量 | Cindy |
 | 14 | `providers/registry.py` | 是否增加第二家提供方作对照（当前只登记 aliyun_agent_sandbox） | capri-codex-m5 |
+| 15 | `measure_file_sync.py` | **2026-12-20 进展**：`native_api` 通道（沙箱原生文件接口 `files.write` / `files.read`）已实现，1 兆字节档今日可采；`presigned_url` 通道因对象存储桶未就绪**今日不采集**，50 兆字节档判“没有可行通道的样本，无法判定”，桶就绪后放开 `run()` 里的跳过条件即可补测。文件传输的调用本身（含 300 秒传输超时常量 `TRANSFER_REQUEST_TIMEOUT_SECONDS`）**待首次运行验证** | capri-codex-m5 |
+| 16 | `providers/aliyun_agent_sandbox.py::create`（模板解析） | 文件同步场景没有 `--image` 选项：创建沙箱时 `image_ref=None`，提供方从环境变量 `AF_TRIAL_SANDBOX_TEMPLATE` 取模板（测试机填当前可用的预热模板）。已核实：开发包 `e2b==2.31.0` 对 `template=None` 会退回它自己的默认模板名 `base`（`Sandbox.default_template`），阿里云一侧没有这个名字，所以两者都空时提供方在发请求之前直接报错、不让空模板落到开发包。**待首次运行验证**：用预热模板做文件传输的实际表现 | capri-codex-m5 |
 
 ## 10. 如何运行测试
 
@@ -200,7 +230,7 @@ JSONL 读写约定：一行一个 JSON 对象、`ensure_ascii=False`（中文原
 conda run -n af-sandbox-scratch python -m pytest -o 'python_files=check_*.py' pythonSandboxService/trials/tests -q
 ```
 
-（在仓库根目录执行；通配符要加单引号，否则 zsh 会先把它展开成文件名；该环境为 Python 3.13.18 + pytest 9.2.0，不需要安装任何依赖；Python 3.10.22 下同样 142 项全部通过。）
+（在仓库根目录执行；通配符要加单引号，否则 zsh 会先把它展开成文件名；该环境为 Python 3.13.18 + pytest 9.2.0，205 项全部通过；Python 3.10.22 下同样 205 项全部通过。）
 
 验证试验代码不会混进服务测试的收集检查（只收集、不执行；输出里不应出现任何 `trials/` 下的条目，服务自己 `tests/` 的收集报错与本目录无关）：
 

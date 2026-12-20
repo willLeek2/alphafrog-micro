@@ -1,8 +1,8 @@
 """命令行主流程（trials.run_trial）的端到端检查。
 
 方式：进程内调用 run_trial.main(argv)，用 monkeypatch 替换测量注册表里的
-真实测量桩（注入返回 2 条样本的假测量），提供方用真实的占位实现（只做
-试验环境标记校验，不做任何真实操作）。
+真实测量（注入返回 2 条样本的假测量），提供方用真实实现但把只读探测打桩、
+钥匙换成假值——命令行全程不发生任何网络请求与真实沙箱操作。
 """
 
 import json
@@ -11,7 +11,8 @@ import types
 import pytest
 
 from trials import run_trial
-from trials.raw_record import ColdStartExtra, make_sample
+from trials.providers import aliyun_agent_sandbox
+from trials.raw_record import ColdStartExtra, FileSyncExtra, make_sample
 from trials.trial_params import DEFAULT_TRIAL_PARAMS
 
 
@@ -20,10 +21,14 @@ class FakeMeasure:
 
     SCENARIO = "cold_start"
 
+    def __init__(self):
+        self.captured_params = []
+
     def plan(self, params, *, image_ref=None, data_size_mib=None, concurrency=None):
         return types.SimpleNamespace(description="假采样计划", groups=[], total_samples=2)
 
-    def run(self, header, provider, params, plan):
+    def run(self, header, provider, params, plan, on_sample=None):
+        self.captured_params.append(params)
         samples = []
         for index in (1, 2):
             extra = ColdStartExtra(
@@ -34,8 +39,23 @@ class FakeMeasure:
                 ready_ms=950 + index,
                 sandbox_id=f"sbx-{index}",
             )
-            samples.append(make_sample(header, index, extra, duration_ms=950 + index, success=True))
+            sample = make_sample(header, index, extra, duration_ms=950 + index, success=True)
+            samples.append(sample)
+            if on_sample is not None:
+                on_sample(sample)
         return samples
+
+
+class StubMeasure:
+    """占位假测量：run 抛 NotImplementedError，模拟还没实现的场景。"""
+
+    SCENARIO = "cold_start"
+
+    def plan(self, params, *, image_ref=None, data_size_mib=None, concurrency=None):
+        return types.SimpleNamespace(description="占位计划", groups=[], total_samples=1)
+
+    def run(self, header, provider, params, plan, on_sample=None):
+        raise NotImplementedError("待试验环境：占位测量")
 
 
 @pytest.fixture
@@ -45,8 +65,12 @@ def cli_env(monkeypatch, tmp_path):
     monkeypatch.setenv("AF_TRIAL_RESULTS_ROOT", str(results_root))
     monkeypatch.setenv("AF_TRIAL_PROVIDER_PROFILE", "trial")
     monkeypatch.setenv("AF_TRIAL_OPERATOR", "tester")
+    # 提供方守卫需要一把钥匙，但测试绝不碰网络：给假值、把只读探测打桩成 200。
+    monkeypatch.setenv("E2B_API_KEY", "cli-test-key-not-real")
+    monkeypatch.setattr(aliyun_agent_sandbox, "_probe_sandboxes", lambda api_url, api_key: 200)
     monkeypatch.delenv("AF_TRIAL_NACOS_ADDRESS", raising=False)
     monkeypatch.delenv("AF_TRIAL_RUNNER_REGION", raising=False)
+    monkeypatch.delenv("AF_TRIAL_SANDBOX_TEMPLATE", raising=False)
     # 测试要和宿主机的环境标识无关：宿主机若恰好设了任何带 prod 的环境变量，
     # "反向生产检查"会先于被测行为触发，所以这里统一清掉。
     for name in ("AF_ENV", "APP_ENV", "DEPLOY_ENV", "ALPHAFROG_ENV", "SPRING_PROFILES_ACTIVE"):
@@ -162,8 +186,10 @@ def test_unknown_provider_exit_2(cli_env):
     assert exc_info.value.code == 2
 
 
-def test_real_stub_measure_exit_3_keeps_partial_records(cli_env, capsys):
-    # 不注入假测量：真实测量桩全部是"待试验环境"占位，必然抛 NotImplementedError。
+def test_measure_crash_exit_3_keeps_partial_records(cli_env, monkeypatch, capsys):
+    # 测量阶段抛非 TrialError（以仍处占位的假测量模拟）：退出码 3，已写的
+    # header.json 原样保留，报告不出现。
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": StubMeasure()})
     output_dir = cli_env / "run-1"
     code = run_trial.main(_argv(cli_env))
     assert code == 3
@@ -221,9 +247,11 @@ def test_proxy_without_no_proxy_exit_2_and_no_files_written(cli_env, monkeypatch
 
 
 def test_proxy_with_no_proxy_covering_sandbox_proceeds(cli_env, monkeypatch, capsys):
-    # NO_PROXY 覆盖沙箱域名时代理设置不再拦截，流程走到测量桩（占位抛 NotImplementedError → 退出码 3）。
+    # NO_PROXY 覆盖沙箱域名时代理设置不再拦截，流程走到测量（注入抛
+    # NotImplementedError 的占位假测量 → 退出码 3）。
     monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
     monkeypatch.setenv("NO_PROXY", "localhost,.sandbox.aliyuncs.com")
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": StubMeasure()})
     code = run_trial.main(_argv(cli_env))
     assert code == 3
     payload = json.loads(capsys.readouterr().err.strip())
@@ -314,3 +342,207 @@ def test_runner_region_defaults_to_unknown(cli_env, monkeypatch, capsys):
     assert header["runner_region"] == "unknown"
     report = json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
     assert "运行机地域未声明" in report["conclusion"]["runner_region_note"]
+
+
+class FakeFileSyncMeasure:
+    """文件同步假测量：记录收到的参数，返回 1 条合成样本。"""
+
+    SCENARIO = "file_sync"
+
+    def __init__(self):
+        self.captured_params = []
+
+    def plan(self, params, *, image_ref=None, data_size_mib=None, concurrency=None):
+        return types.SimpleNamespace(description="假采样计划", groups=[], total_samples=1)
+
+    def run(self, header, provider, params, plan, on_sample=None):
+        self.captured_params.append(params)
+        extra = FileSyncExtra(
+            direction="upload",
+            size_mib=1,
+            size_bytes=1024 * 1024,
+            transfer_mode="native_api",
+            access_mode="write_only",
+            started_at=None,
+            finished_at=None,
+            sha256=None,
+            round_index=1,
+        )
+        sample = make_sample(header, 1, extra, duration_ms=5, success=True)
+        if on_sample is not None:
+            on_sample(sample)
+        return [sample]
+
+
+def _file_sync_argv(results_root, out_name="run-1", **extra):
+    args = [
+        "--provider", "aliyun_agent_sandbox",
+        "--scenario", "file_sync",
+        "--output-dir", str(results_root / out_name),
+        "--region", "cn-beijing",
+        "--data-size-mib", "1",
+        "--confirm-trial-only",
+    ]
+    for key, value in extra.items():
+        args += [key, value]
+    return args
+
+
+def test_sample_count_override_reaches_measure_and_header(cli_env, monkeypatch, capsys):
+    # --sample-count 3：生效值要传进测量，并写进运行头部（覆盖记录 + 生效快照）。
+    measure = FakeMeasure()
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": measure})
+    output_dir = cli_env / "run-1"
+    code = run_trial.main(_argv(cli_env, **{"--sample-count": "3"}))
+
+    assert code == 0
+    assert measure.captured_params[0].cold_start_sample_count == 3
+    header = json.loads((output_dir / "header.json").read_text(encoding="utf-8"))
+    assert header["param_overrides"] == {
+        "coldStartSampleCount": {"value": 3, "source": "cli_override"}
+    }
+    assert header["params_snapshot"]["coldStartSampleCount"] == 3
+    # 未覆盖的项保持配置值，覆盖记录里也不出现。
+    assert header["params_snapshot"]["fileSyncRounds"] == DEFAULT_TRIAL_PARAMS.file_sync_rounds
+
+
+def test_rounds_override_reaches_measure_and_header(cli_env, monkeypatch, capsys):
+    measure = FakeFileSyncMeasure()
+    monkeypatch.setattr(run_trial, "MEASURES", {"file_sync": measure})
+    monkeypatch.setenv("AF_TRIAL_SANDBOX_TEMPLATE", "ho5f4638c8aps8eddk8a")
+    output_dir = cli_env / "run-1"
+    code = run_trial.main(_file_sync_argv(cli_env, **{"--rounds": "2"}))
+
+    assert code == 0
+    assert measure.captured_params[0].file_sync_rounds == 2
+    header = json.loads((output_dir / "header.json").read_text(encoding="utf-8"))
+    assert header["param_overrides"] == {"fileSyncRounds": {"value": 2, "source": "cli_override"}}
+    assert header["params_snapshot"]["fileSyncRounds"] == 2
+
+
+def test_no_override_leaves_param_overrides_empty(cli_env, monkeypatch, capsys):
+    measure = FakeMeasure()
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": measure})
+    output_dir = cli_env / "run-1"
+    assert run_trial.main(_argv(cli_env)) == 0
+    header = json.loads((output_dir / "header.json").read_text(encoding="utf-8"))
+    assert header["param_overrides"] == {}
+    assert header["params_snapshot"]["coldStartSampleCount"] == DEFAULT_TRIAL_PARAMS.cold_start_sample_count
+
+
+class CrashingMidwayMeasure:
+    """产出第 1 条并回调后、第 2 条产出前崩掉：模拟运行中途被异常打断。"""
+
+    SCENARIO = "cold_start"
+
+    def plan(self, params, *, image_ref=None, data_size_mib=None, concurrency=None):
+        return types.SimpleNamespace(description="半途崩溃计划", groups=[], total_samples=2)
+
+    def run(self, header, provider, params, plan, on_sample=None):
+        extra = ColdStartExtra(
+            case="warm_template_create",
+            image_ref="registry/af:v1",
+            image_size_gib=1.0,
+            create_ms=1,
+            ready_ms=1,
+            sandbox_id="sbx-1",
+        )
+        on_sample(make_sample(header, 1, extra, duration_ms=1, success=True))
+        raise RuntimeError("模拟运行中途被异常打断")
+
+
+def test_samples_are_written_one_by_one_and_kept_when_run_crashes(cli_env, monkeypatch):
+    # 样本逐条落盘：第 1 条写出后测量崩掉（非 TrialError → 退出码 3），
+    # 已写的 header.json 与 samples.jsonl 的第 1 行原样保留，报告不出现——
+    # 全部采集完再一次性写盘的话，这一条样本就丢了。
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": CrashingMidwayMeasure()})
+    output_dir = cli_env / "run-1"
+    assert run_trial.main(_argv(cli_env)) == 3
+    lines = (output_dir / "samples.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["sample_index"] == 1
+    assert (output_dir / "header.json").exists()
+    assert not (output_dir / "report.json").exists()
+
+
+class NoCallbackMeasure(FakeMeasure):
+    """返回样本却不回调 on_sample：测量实现漏了逐条落盘。"""
+
+    def run(self, header, provider, params, plan, on_sample=None):
+        return FakeMeasure.run(self, header, provider, params, plan, on_sample=None)
+
+
+def test_measure_returning_samples_without_callback_is_rejected(cli_env, monkeypatch, capsys):
+    # 返回 2 条却一条都没回调：落盘文件会缺样本，报告与原始记录对不上——
+    # 当场拦下（退出码 2），报告不生成。
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": NoCallbackMeasure()})
+    output_dir = cli_env / "run-1"
+    assert run_trial.main(_argv(cli_env)) == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "on_sample" in payload["error"]
+    assert not (output_dir / "report.json").exists()
+
+
+def test_non_cold_start_without_template_env_rejected_before_any_write(cli_env, monkeypatch, capsys):
+    # 冷启动以外的场景没有 --image，模板只能来自环境变量；缺了就在写盘之前
+    # 拦下（退出码 2、点名变量），否则每一轮创建都会失败、白产生一整轮失败样本。
+    monkeypatch.setattr(run_trial, "MEASURES", {"file_sync": FakeFileSyncMeasure()})
+    assert run_trial.main(_file_sync_argv(cli_env)) == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "AF_TRIAL_SANDBOX_TEMPLATE" in payload["error"]
+    assert list(cli_env.iterdir()) == []  # 没有建目录、没有写任何文件
+
+
+def test_file_sync_header_records_template_from_env(cli_env, monkeypatch):
+    # file_sync 没有 --image：头部的 image 记环境变量 AF_TRIAL_SANDBOX_TEMPLATE
+    # （提供方创建沙箱时也从它取模板），事后能对上"这次用的是哪个模板"。
+    monkeypatch.setattr(run_trial, "MEASURES", {"file_sync": FakeFileSyncMeasure()})
+    monkeypatch.setenv("AF_TRIAL_SANDBOX_TEMPLATE", "ho5f4638c8aps8eddk8a")
+    assert run_trial.main(_file_sync_argv(cli_env)) == 0
+    header = json.loads((cli_env / "run-1" / "header.json").read_text(encoding="utf-8"))
+    assert header["image"] == "ho5f4638c8aps8eddk8a"
+    # 冷启动的头部 image 仍是命令行 --image，不受该环境变量影响。
+    monkeypatch.setattr(run_trial, "MEASURES", {"cold_start": FakeMeasure()})
+    assert run_trial.main(_argv(cli_env, out_name="run-2")) == 0
+    header2 = json.loads((cli_env / "run-2" / "header.json").read_text(encoding="utf-8"))
+    assert header2["image"] == "registry/af:v1"
+
+
+def test_sample_count_zero_rejected_before_any_write(cli_env, capsys):
+    # 0 不是合法的小样本数：在任何写盘之前拒绝，结果根目录保持为空。
+    code = run_trial.main(_argv(cli_env, **{"--sample-count": "0"}))
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "--sample-count" in payload["error"]
+    assert list(cli_env.iterdir()) == []
+
+
+def test_sample_count_negative_rejected_before_any_write(cli_env, capsys):
+    code = run_trial.main(_argv(cli_env, **{"--sample-count": "-3"}))
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "--sample-count" in payload["error"]
+    assert list(cli_env.iterdir()) == []
+
+
+def test_sample_count_non_integer_exits_via_argparse(cli_env):
+    with pytest.raises(SystemExit) as exc_info:
+        run_trial.main(_argv(cli_env, **{"--sample-count": "abc"}))
+    assert exc_info.value.code == 2
+
+
+def test_sample_count_on_wrong_scenario_rejected(cli_env, monkeypatch, capsys):
+    # --sample-count 只配 cold_start 用，file_sync 带上它直接报错。
+    monkeypatch.setattr(run_trial, "MEASURES", {"file_sync": FakeFileSyncMeasure()})
+    code = run_trial.main(_file_sync_argv(cli_env, **{"--sample-count": "3"}))
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "--sample-count" in payload["error"]
+
+
+def test_rounds_on_wrong_scenario_rejected(cli_env, capsys):
+    # --rounds 只配 file_sync 用，cold_start 带上它直接报错。
+    code = run_trial.main(_argv(cli_env, **{"--rounds": "2"}))
+    assert code == 2
+    payload = json.loads(capsys.readouterr().err.strip())
+    assert "--rounds" in payload["error"]

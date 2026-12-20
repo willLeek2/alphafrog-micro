@@ -17,10 +17,15 @@ PROVIDERS: dict[str, type[SandboxProvider]] = {
 }
 
 
-def get_provider(name: str) -> SandboxProvider:
-    """按名字实例化提供方；名字不存在时抛 TrialError 并列出允许的名字。"""
+def get_provider(name: str, **kwargs) -> SandboxProvider:
+    """按名字实例化提供方；名字不存在时抛 TrialError 并列出允许的名字。
+
+    kwargs 原样传给实现类的构造函数（例如 aliyun_agent_sandbox 需要
+    region=命令行 --region：接入点按地域分、钥匙与地域绑定，守卫与每个
+    真实操作都要按同一地域拼接入点）。
+    """
     provider_cls = PROVIDERS.get(name)
     if provider_cls is None:
         allowed = ", ".join(sorted(PROVIDERS))
         raise TrialError(f"未知的沙箱提供方：{name}。当前允许的提供方：{allowed}")
-    return provider_cls()
+    return provider_cls(**kwargs)

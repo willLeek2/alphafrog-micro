@@ -123,14 +123,36 @@ def test_egress_plan_covers_whitelist_and_three_bypass_kinds():
     assert all("待试验环境提供" in group["target"] for group in plan.groups)
 
 
-def test_every_measure_run_is_a_pending_stub():
-    provider = AliyunAgentSandboxProvider()
-    for scenario, module in MEASURES.items():
+def test_pending_measure_runs_are_still_stubs():
+    # 冷启动与文件同步的真实采集已实现（见 check_cold_start.py /
+    # check_file_sync.py / check_aliyun_adapter.py）；其余四个场景仍是
+    # "待试验环境"占位，这里逐个确认占位还在，防止有人误以为它们能出数。
+    provider = AliyunAgentSandboxProvider(region="cn-hangzhou")
+    pending_scenarios = ("cost", "failure_recovery", "egress", "concurrency")
+    for scenario in pending_scenarios:
+        module = MEASURES[scenario]
         params = DEFAULT_TRIAL_PARAMS
         plan = module.plan(params, **_plan_kwargs(scenario))
         assert plan.total_samples >= 1
         with pytest.raises(NotImplementedError, match="待试验环境"):
             module.run(_header(scenario), provider, params, plan)
+
+
+def test_implemented_measure_runs_are_no_longer_stubs():
+    # 反向确认：冷启动与文件同步的 run 不再是 NotImplementedError 占位。
+    # 用"零采集"的手工计划跑通（不触发任何真实沙箱操作，也不需要开发包）。
+    from trials.measure_cold_start import SamplePlan as ColdStartPlan
+    from trials.measure_file_sync import SamplePlan as FileSyncPlan
+
+    provider = AliyunAgentSandboxProvider(region="cn-hangzhou")
+    cold_plan = ColdStartPlan(
+        description="零采集计划",
+        groups=[{"case": "warm_template_create", "image_ref": "registry/af:v1", "sample_count": 0}],
+        total_samples=0,
+    )
+    assert MEASURES["cold_start"].run(_header("cold_start"), provider, DEFAULT_TRIAL_PARAMS, cold_plan) == []
+    sync_plan = FileSyncPlan(description="零采集计划", groups=[], total_samples=0)
+    assert MEASURES["file_sync"].run(_header("file_sync"), provider, DEFAULT_TRIAL_PARAMS, sync_plan) == []
 
 
 def test_measures_registry_matches_scenario_names():

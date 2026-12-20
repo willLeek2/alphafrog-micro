@@ -6,14 +6,9 @@ import pytest
 
 from trials.errors import TrialEnvironmentError, TrialError
 from trials.providers import PROVIDER_ALIYUN_AGENT_SANDBOX, get_provider
+from trials.providers import aliyun_agent_sandbox
 from trials.providers.aliyun_agent_sandbox import AliyunAgentSandboxProvider
-from trials.providers.base import (
-    CreateSandboxInput,
-    ExecInput,
-    SandboxIdInput,
-    SandboxProvider,
-    TransferInput,
-)
+from trials.providers.base import SandboxProvider
 from trials.providers.registry import PROVIDERS
 
 
@@ -36,9 +31,12 @@ def test_registry_has_exactly_the_aliyun_placeholder():
 
 
 def test_assert_trial_environment_requires_trial_marker(monkeypatch):
-    provider = AliyunAgentSandboxProvider()
+    # 守卫的第一关是试验标记；钥匙与只读探测在 check_aliyun_adapter.py 里
+    # 单独覆盖（这里把两者都备好，专门看标记这一关）。
+    provider = AliyunAgentSandboxProvider(region="cn-beijing")
     monkeypatch.setenv("AF_TRIAL_PROVIDER_PROFILE", "trial")
-    # 打了试验标记：守卫放行，不应抛异常。
+    monkeypatch.setenv("E2B_API_KEY", "probe-key-not-real")
+    monkeypatch.setattr(aliyun_agent_sandbox, "_probe_sandboxes", lambda api_url, api_key: 200)
     provider.assert_trial_environment()
 
     monkeypatch.setenv("AF_TRIAL_PROVIDER_PROFILE", "production")
@@ -50,22 +48,22 @@ def test_assert_trial_environment_requires_trial_marker(monkeypatch):
         provider.assert_trial_environment()
 
 
-def test_every_sandbox_operation_is_an_unimplemented_stub(monkeypatch):
-    monkeypatch.setenv("AF_TRIAL_PROVIDER_PROFILE", "trial")
-    provider = AliyunAgentSandboxProvider()
-    cases = [
-        ("create", (CreateSandboxInput(image_ref=None, region="cn-hangzhou", timeout_seconds=60),)),
-        ("exec", (ExecInput(sandbox_id="sbx-1", command=["true"], timeout_seconds=10),)),
-        ("upload", (TransferInput(sandbox_id="sbx-1", local_path="a", remote_path="b", transfer_mode="native_api"),)),
-        ("download", (TransferInput(sandbox_id="sbx-1", local_path="a", remote_path="b", transfer_mode="presigned_url"),)),
-        ("pause", (SandboxIdInput(sandbox_id="sbx-1"),)),
-        ("resume", (SandboxIdInput(sandbox_id="sbx-1"),)),
-        ("destroy", (SandboxIdInput(sandbox_id="sbx-1"),)),
-        ("status", (SandboxIdInput(sandbox_id="sbx-1"),)),
-    ]
-    for name, args in cases:
-        with pytest.raises(NotImplementedError, match="待核实"):
-            getattr(provider, name)(*args)
+def test_provider_operations_are_implemented_awaiting_first_live_run():
+    # 骨架阶段这个测试断言"全部操作都是 NotImplementedError 占位"；试验环境
+    # 就绪后占位换成了真实实现，改为断言方法都在、且类仍是抽象基类的子类。
+    # 真实行为（含假开发包注入）在 check_aliyun_adapter.py 里逐项覆盖。
+    provider = AliyunAgentSandboxProvider(region="cn-beijing")
+    for name in (
+        "create",
+        "exec",
+        "upload",
+        "download",
+        "pause",
+        "resume",
+        "destroy",
+        "status",
+    ):
+        assert callable(getattr(provider, name))
 
 
 def test_abstract_method_order_and_spelling_are_frozen():

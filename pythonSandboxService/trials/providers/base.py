@@ -24,7 +24,13 @@ PROVIDER_ALIYUN_AGENT_SANDBOX = "aliyun_agent_sandbox"
 
 @dataclass
 class CreateSandboxInput:
-    """创建沙箱的输入。image_ref 为空表示用提供方默认镜像（仅预热模板场景允许）。"""
+    """创建沙箱的输入。
+
+    image_ref 是沙箱模板（预热模板 ID、别名或自定义镜像引用）。为空时由提供方
+    取环境变量 AF_TRIAL_SANDBOX_TEMPLATE（文件同步场景没有 --image，走这条）；
+    两者都空提供方直接报错——开发包对空模板会退回默认名 base，阿里云一侧没有
+    这个模板，不能让空值落到开发包。
+    """
 
     image_ref: str | None
     region: str

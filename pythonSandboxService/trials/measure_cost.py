@@ -72,6 +72,7 @@ def run(
     provider: SandboxProvider,
     params: TrialParams,
     plan: SamplePlan,
+    on_sample=None,
 ) -> list[RawSample]:
     """真实测量入口，骨架阶段占位。"""
     raise NotImplementedError(
