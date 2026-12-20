@@ -13,7 +13,7 @@ import world.willfrog.alphafrogmicro.frontend.service.AuthService;
  *
  * <p>空凭证、签名失败或过期、登录状态已经结束、账号停用，各自返回固定说明。
  * 登录状态按令牌里的会话编号和账号版本号核对，已注销或已被新登录顶替的凭证视为登录已结束。
- * 账号是否可用走 {@link AuthService#isUserActive(User)}，空状态按该方法视为可用。</p>
+ * 账号是否可用走 {@link AuthService#isUserActive(User)}，空状态视为未启用。</p>
  */
 @Slf4j
 @DubboService(group = "frontend", protocol = "tri")

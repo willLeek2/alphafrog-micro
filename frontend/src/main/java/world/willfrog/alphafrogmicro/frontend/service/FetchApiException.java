@@ -50,4 +50,12 @@ public class FetchApiException extends RuntimeException {
     public static FetchApiException tooManyRequests(String errorCode, String message) {
         return new FetchApiException(429, errorCode, message);
     }
+
+    public static FetchApiException notFound(String errorCode, String message) {
+        return new FetchApiException(404, errorCode, message);
+    }
+
+    public static FetchApiException internalError(String errorCode, String message) {
+        return new FetchApiException(500, errorCode, message);
+    }
 }

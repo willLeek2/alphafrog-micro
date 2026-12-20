@@ -14,9 +14,9 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
-import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.agent.AdminFetchTask;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
 import world.willfrog.alphafrogmicro.frontend.service.AdminFetchTaskService;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.FetchApiException;
@@ -41,16 +41,17 @@ public class AdminFetchTaskController {
 
     private final AdminFetchTaskService adminFetchTaskService;
     private final AdminUserAccessService adminUserAccessService;
-    private final UserDao userDao;
     private final FetchTaskDebugService fetchTaskDebugService;
 
     @PostMapping
     @ResponseBody
     public ResponseEntity<?> createTask(Authentication authentication,
                                         @RequestBody(required = false) Map<String, Object> requestBody) {
-        User admin = currentAdmin(authentication);
-        if (admin == null) {
-            return forbidden();
+        User admin;
+        try {
+            admin = adminUserAccessService.requireAdminWrite(authentication).user();
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         if (requestBody == null) {
             return ResponseEntity.badRequest().body(errorBody("INVALID_PARAM", "Request body is required"));
@@ -150,9 +151,11 @@ public class AdminFetchTaskController {
     @ResponseBody
     public ResponseEntity<?> retryTasks(Authentication authentication,
                                         @RequestBody(required = false) Map<String, Object> requestBody) {
-        User admin = currentAdmin(authentication);
-        if (admin == null) {
-            return forbidden();
+        User admin;
+        try {
+            admin = adminUserAccessService.requireAdminWrite(authentication).user();
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         if (requestBody == null) {
             return ResponseEntity.badRequest().body(errorBody("INVALID_PARAM", "Request body is required"));
@@ -233,25 +236,6 @@ public class AdminFetchTaskController {
 
     private boolean isAdmin(Authentication authentication) {
         return adminUserAccessService.isActiveAdmin(authentication);
-    }
-
-    private User currentAdmin(Authentication authentication) {
-        if (authentication == null || !authentication.isAuthenticated()) {
-            return null;
-        }
-        List<User> users = userDao.getUserByUsername(authentication.getName());
-        if (users == null || users.isEmpty()) {
-            return null;
-        }
-        User user = users.get(0);
-        if (user.getUserType() == null || user.getUserType() != 1127) {
-            return null;
-        }
-        String status = user.getStatus();
-        if (status == null || !"ACTIVE".equalsIgnoreCase(status.trim())) {
-            return null;
-        }
-        return user;
     }
 
     private ResponseEntity<?> forbidden() {

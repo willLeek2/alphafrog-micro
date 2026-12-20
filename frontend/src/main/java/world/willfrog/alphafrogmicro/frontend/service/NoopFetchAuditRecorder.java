@@ -1,17 +1,13 @@
 package world.willfrog.alphafrogmicro.frontend.service;
 
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.stereotype.Component;
 
 import java.util.Map;
 
 /**
- * {@link FetchAuditRecorder} 的默认空实现。
- *
- * <p>平台 05 审计表尚未创建（impl-contract.md 第 4.5 节、第 9 节待裁定事项），
- * 本版本只保留调用点并打调试日志，不真正写库。等平台 05 提供表与写入服务后替换本实现。</p>
+ * {@link FetchAuditRecorder} 的空实现，供测试或不写库的装配使用。
+ * 生产默认实现是 {@link DbFetchAuditRecorder}。
  */
-@Component
 @Slf4j
 public class NoopFetchAuditRecorder implements FetchAuditRecorder {
 

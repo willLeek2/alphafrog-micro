@@ -15,8 +15,8 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
-import world.willfrog.alphafrogmicro.common.dao.user.UserDao;
 import world.willfrog.alphafrogmicro.common.pojo.user.User;
+import world.willfrog.alphafrogmicro.frontend.service.AdminAccessDeniedException;
 import world.willfrog.alphafrogmicro.frontend.service.AdminFetchJobService;
 import world.willfrog.alphafrogmicro.frontend.service.AdminUserAccessService;
 import world.willfrog.alphafrogmicro.frontend.service.FetchApiException;
@@ -44,7 +44,6 @@ public class AdminFetchJobController {
 
     private final AdminFetchJobService adminFetchJobService;
     private final AdminUserAccessService adminUserAccessService;
-    private final UserDao userDao;
 
     @GetMapping("/fetch-catalog")
     @ResponseBody
@@ -88,9 +87,11 @@ public class AdminFetchJobController {
     public ResponseEntity<?> createJob(Authentication authentication,
                                        @RequestBody(required = false) Map<String, Object> requestBody,
                                        @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
-        User admin = currentAdmin(authentication);
-        if (admin == null) {
-            return forbidden();
+        User admin;
+        try {
+            admin = adminUserAccessService.requireAdminWrite(authentication).user();
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         if (requestBody == null) {
             return ResponseEntity.badRequest().body(errorBody("INVALID_PARAM", "Request body is required"));
@@ -194,9 +195,11 @@ public class AdminFetchJobController {
     public ResponseEntity<?> cancelJob(Authentication authentication,
                                        @PathVariable String jobUuid,
                                        @RequestBody(required = false) Map<String, Object> requestBody) {
-        User admin = currentAdmin(authentication);
-        if (admin == null) {
-            return forbidden();
+        User admin;
+        try {
+            admin = adminUserAccessService.requireAdminWrite(authentication).user();
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         if (jobUuid == null || jobUuid.isBlank()) {
             return ResponseEntity.badRequest().body(errorBody("INVALID_PARAM", "jobUuid is required"));
@@ -219,9 +222,11 @@ public class AdminFetchJobController {
     @ResponseBody
     public ResponseEntity<?> deleteJob(Authentication authentication,
                                        @PathVariable String jobUuid) {
-        User admin = currentAdmin(authentication);
-        if (admin == null) {
-            return forbidden();
+        User admin;
+        try {
+            admin = adminUserAccessService.requireAdminWrite(authentication).user();
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         if (jobUuid == null || jobUuid.isBlank()) {
             return ResponseEntity.badRequest().body(errorBody("INVALID_PARAM", "jobUuid is required"));
@@ -244,9 +249,11 @@ public class AdminFetchJobController {
     @ResponseBody
     public ResponseEntity<?> retryJobFailures(Authentication authentication,
                                               @PathVariable String jobUuid) {
-        User admin = currentAdmin(authentication);
-        if (admin == null) {
-            return forbidden();
+        User admin;
+        try {
+            admin = adminUserAccessService.requireAdminWrite(authentication).user();
+        } catch (AdminAccessDeniedException e) {
+            return e.toResponse();
         }
         if (jobUuid == null || jobUuid.isBlank()) {
             return ResponseEntity.badRequest().body(errorBody("INVALID_PARAM", "jobUuid is required"));
@@ -269,26 +276,6 @@ public class AdminFetchJobController {
 
     private boolean isAdmin(Authentication authentication) {
         return adminUserAccessService.isActiveAdmin(authentication);
-    }
-
-    /** 返回当前启用管理员用户；非管理员或已停用返回 null。 */
-    private User currentAdmin(Authentication authentication) {
-        if (authentication == null || !authentication.isAuthenticated()) {
-            return null;
-        }
-        List<User> users = userDao.getUserByUsername(authentication.getName());
-        if (users == null || users.isEmpty()) {
-            return null;
-        }
-        User user = users.get(0);
-        if (user.getUserType() == null || user.getUserType() != 1127) {
-            return null;
-        }
-        String status = user.getStatus();
-        if (status == null || !"ACTIVE".equalsIgnoreCase(status.trim())) {
-            return null;
-        }
-        return user;
     }
 
     private ResponseEntity<?> forbidden() {
